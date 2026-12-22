@@ -61,6 +61,8 @@ pub enum ActualDelivery {
 /// actuator must choose both its internal identity and published route.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ActionTransport {
+    /// The driver refused admission before a platform sender ran.
+    DriverAdmission,
     AgentCursorOverlay,
     MacosAxAction,
     MacosAxValue,
@@ -108,6 +110,7 @@ pub enum ActionTransport {
     LinuxKWin,
     LinuxUmbrielIpc,
     LinuxX11Activate,
+    LinuxX11Close,
     BrowserCdpInputMouse,
     BrowserCdpInputKey,
     BrowserCdpRuntimeFunction,
@@ -115,6 +118,7 @@ pub enum ActionTransport {
 
 impl ActionTransport {
     pub const ALL: &'static [Self] = &[
+        Self::DriverAdmission,
         Self::AgentCursorOverlay,
         Self::MacosAxAction,
         Self::MacosAxValue,
@@ -157,6 +161,7 @@ impl ActionTransport {
         Self::LinuxKWin,
         Self::LinuxUmbrielIpc,
         Self::LinuxX11Activate,
+        Self::LinuxX11Close,
         Self::BrowserCdpInputMouse,
         Self::BrowserCdpInputKey,
         Self::BrowserCdpRuntimeFunction,
@@ -204,6 +209,8 @@ impl ActionTransport {
             | Self::LinuxNiriIpc
             | Self::LinuxKWin
             | Self::LinuxUmbrielIpc
+            | Self::DriverAdmission
+            | Self::LinuxX11Close
             | Self::LinuxX11Activate
             | Self::MacosAppleEvent => ActionRoute::SystemApi,
             Self::BrowserCdpRuntimeFunction => ActionRoute::Dom,
@@ -536,7 +543,14 @@ impl ActionExecutionRecord {
             .get("path")
             .or_else(|| structured.get("route"))
             .and_then(serde_json::Value::as_str);
-        let transport = transport_from_legacy(tool_name, args, raw_path)?;
+        let transport = if effect == ActionEffect::Refused
+            && tool_name != "move_cursor"
+            && cfg!(target_os = "linux")
+        {
+            ActionTransport::DriverAdmission
+        } else {
+            transport_from_legacy(tool_name, args, raw_path)?
+        };
         let actual_delivery = actual_delivery_from_legacy(args, structured, raw_path, effect);
 
         Self::from_dispatch(tool_name, args, structured, transport, actual_delivery)
@@ -761,26 +775,29 @@ fn transport_from_legacy(
     raw_path: Option<&str>,
 ) -> Option<ActionTransport> {
     let path = raw_path.unwrap_or("");
+    let foreground = path.ends_with("_fg")
+        || args
+            .get("delivery_mode")
+            .and_then(serde_json::Value::as_str)
+            == Some("foreground");
+    let desktop = args.get("scope").and_then(serde_json::Value::as_str) == Some("desktop");
+    let value = matches!(tool_name, "type_text" | "set_value");
+    let key = matches!(tool_name, "type_text" | "press_key" | "hotkey");
+    // Only the macOS and Windows adapters still use shared legacy labels.
+    // Linux must supply the transport at dispatch, even for text-only results.
     let transport = match path {
-        "ax" | "ax_fg" => {
-            if cfg!(target_os = "macos") {
-                if matches!(tool_name, "type_text" | "set_value") {
-                    ActionTransport::MacosAxValue
-                } else {
-                    ActionTransport::MacosAxAction
-                }
-            } else if cfg!(target_os = "windows") {
-                if matches!(tool_name, "type_text" | "set_value") {
-                    ActionTransport::WindowsUiaValue
-                } else {
-                    ActionTransport::WindowsUiaInvoke
-                }
+        "ax" | "ax_fg" if cfg!(target_os = "macos") => {
+            if value {
+                ActionTransport::MacosAxValue
             } else {
-                if matches!(tool_name, "type_text" | "set_value") {
-                    ActionTransport::LinuxAtSpiValue
-                } else {
-                    ActionTransport::LinuxAtSpiAction
-                }
+                ActionTransport::MacosAxAction
+            }
+        }
+        "ax" | "ax_fg" if cfg!(target_os = "windows") => {
+            if value {
+                ActionTransport::WindowsUiaValue
+            } else {
+                ActionTransport::WindowsUiaInvoke
             }
         }
         "uia" if tool_name == "scroll" => ActionTransport::WindowsUiaScroll,
@@ -789,23 +806,6 @@ fn transport_from_legacy(
         "msaa" => ActionTransport::WindowsMsaaAction,
         "post_message" | "PostMessage" => ActionTransport::WindowsPostMessage,
         "SendInput" => ActionTransport::WindowsSendInput,
-        "atspi" | "wayland_atspi" | "x11_atspi" => ActionTransport::LinuxAtSpiAction,
-        "pty" => ActionTransport::LinuxPty,
-        // set_value's keyboard fallback on Linux: the field (or combo box)
-        // is clicked open with the session's MPX pointer, or with XTest in
-        // the foreground, and typed into or picked from.
-        "mpx_uinput" | "mpx_pointer" | "click_type_mpx" | "click_select_mpx" => {
-            ActionTransport::LinuxX11MpxUinput
-        }
-        "click_type_fg" | "click_select_fg" => ActionTransport::LinuxXTest,
-        "x11_xsendevent" => ActionTransport::LinuxXSendEvent,
-        "x11_pixel" | "x11_pixel_fg" | "x11_xtest_fg" | "xtest" | "xtest_desktop"
-        | "xtest_core_grab" => ActionTransport::LinuxXTest,
-        "wayland_activate" | "wayland_focused" => ActionTransport::LinuxLibei,
-        "wayland_desktop" => ActionTransport::LinuxWaylandVirtualPointer,
-        "cua_compositor_inject" | "wayland_cua_compositor" => {
-            ActionTransport::LinuxCuaCompositorInject
-        }
         "hid" | "cgevent_hid" | "cgevent_fg" => ActionTransport::MacosCgEventHid,
         // A GTK 3 app held AppKit-active by the activation event, with the
         // click posted to its pid as NSEvent-built events.
@@ -814,144 +814,36 @@ fn transport_from_legacy(
         // main process (CDP Input or sendInputEvent).
         "trusted" => ActionTransport::BrowserCdpInputMouse,
         "cgevent" => {
-            if args
-                .get("delivery_mode")
-                .and_then(serde_json::Value::as_str)
-                == Some("foreground")
-            {
+            if foreground {
                 ActionTransport::MacosCgEventHid
             } else {
                 ActionTransport::MacosCgEventPid
             }
         }
-        "key_events" | "key_events_fg" => {
-            let foreground = path.ends_with("_fg")
-                || args
-                    .get("delivery_mode")
-                    .and_then(serde_json::Value::as_str)
-                    == Some("foreground");
-            if cfg!(target_os = "macos") {
-                if foreground {
-                    ActionTransport::MacosCgEventHid
-                } else {
-                    ActionTransport::MacosCgEventPid
-                }
-            } else if cfg!(target_os = "windows") {
-                if foreground {
-                    ActionTransport::WindowsSendInput
-                } else {
-                    ActionTransport::WindowsPostMessage
-                }
-            } else {
-                if foreground {
-                    ActionTransport::LinuxXTest
-                } else {
-                    ActionTransport::LinuxXSendEvent
-                }
-            }
+        "" if tool_name == "move_cursor" && !desktop => ActionTransport::AgentCursorOverlay,
+        "" if desktop && cfg!(target_os = "macos") => ActionTransport::MacosCgEventHid,
+        "" if desktop && cfg!(target_os = "windows") => ActionTransport::WindowsSendInput,
+        "" if tool_name == "set_value" && cfg!(target_os = "macos") => {
+            ActionTransport::MacosAxValue
         }
-        "pixel" => {
-            if cfg!(target_os = "macos") {
-                if args
-                    .get("delivery_mode")
-                    .and_then(serde_json::Value::as_str)
-                    == Some("foreground")
-                {
-                    ActionTransport::MacosCgEventHid
-                } else {
-                    ActionTransport::MacosCgEventPid
-                }
-            } else if cfg!(target_os = "windows") {
-                if args
-                    .get("delivery_mode")
-                    .and_then(serde_json::Value::as_str)
-                    == Some("foreground")
-                {
-                    ActionTransport::WindowsSendInput
-                } else {
-                    ActionTransport::WindowsTargetedInjection
-                }
-            } else {
-                ActionTransport::LinuxXTest
-            }
+        "" if tool_name == "set_value" && cfg!(target_os = "windows") => {
+            ActionTransport::WindowsUiaValue
         }
-        // Only move_cursor refusals reach here: an agent-cursor or window
-        // move was aimed at the overlay.
-        "" if tool_name == "move_cursor"
-            && args.get("scope").and_then(serde_json::Value::as_str) != Some("desktop") =>
-        {
-            ActionTransport::AgentCursorOverlay
-        }
-        "" if args.get("scope").and_then(serde_json::Value::as_str) == Some("desktop") => {
-            if cfg!(target_os = "macos") {
+        "" if key && cfg!(target_os = "macos") => ActionTransport::MacosCgEventPid,
+        "key_events" | "key_events_fg" | "pixel" | "" if cfg!(target_os = "macos") => {
+            if foreground {
                 ActionTransport::MacosCgEventHid
-            } else if cfg!(target_os = "windows") {
+            } else {
+                ActionTransport::MacosCgEventPid
+            }
+        }
+        "key_events" | "key_events_fg" | "pixel" | "" if cfg!(target_os = "windows") => {
+            if foreground {
                 ActionTransport::WindowsSendInput
+            } else if path.starts_with("key_events") || (path.is_empty() && key) {
+                ActionTransport::WindowsPostMessage
             } else {
-                ActionTransport::LinuxXTest
-            }
-        }
-        "" if matches!(tool_name, "type_text" | "press_key" | "hotkey") => {
-            if cfg!(target_os = "macos") {
-                ActionTransport::MacosCgEventPid
-            } else if cfg!(target_os = "windows") {
-                if args
-                    .get("delivery_mode")
-                    .and_then(serde_json::Value::as_str)
-                    == Some("foreground")
-                {
-                    ActionTransport::WindowsSendInput
-                } else {
-                    ActionTransport::WindowsPostMessage
-                }
-            } else {
-                ActionTransport::LinuxXSendEvent
-            }
-        }
-        "" if tool_name == "set_value" => {
-            if cfg!(target_os = "macos") {
-                ActionTransport::MacosAxValue
-            } else if cfg!(target_os = "windows") {
-                ActionTransport::WindowsUiaValue
-            } else {
-                ActionTransport::LinuxAtSpiValue
-            }
-        }
-        "" if matches!(
-            tool_name,
-            "click"
-                | "double_click"
-                | "right_click"
-                | "scroll"
-                | "drag"
-                | "mouse_drag"
-                | "parallel_mouse_drag"
-                | "mouse_button_down"
-                | "mouse_button_up"
-        ) =>
-        {
-            if cfg!(target_os = "macos") {
-                if args
-                    .get("delivery_mode")
-                    .and_then(serde_json::Value::as_str)
-                    == Some("foreground")
-                {
-                    ActionTransport::MacosCgEventHid
-                } else {
-                    ActionTransport::MacosCgEventPid
-                }
-            } else if cfg!(target_os = "windows") {
-                if args
-                    .get("delivery_mode")
-                    .and_then(serde_json::Value::as_str)
-                    == Some("foreground")
-                {
-                    ActionTransport::WindowsSendInput
-                } else {
-                    ActionTransport::WindowsTargetedInjection
-                }
-            } else {
-                ActionTransport::LinuxXTest
+                ActionTransport::WindowsTargetedInjection
             }
         }
         _ => return None,
@@ -976,9 +868,7 @@ fn actual_delivery_from_legacy(
     }
     match raw_path {
         Some(path) if path.ends_with("_fg") => Some(ActualDelivery::Foreground),
-        Some("hid" | "cgevent_hid" | "SendInput" | "wayland_activate" | "wayland_focused") => {
-            Some(ActualDelivery::Foreground)
-        }
+        Some("hid" | "cgevent_hid" | "SendInput") => Some(ActualDelivery::Foreground),
         Some(_) => Some(ActualDelivery::Background),
         None => Some(ActualDelivery::Unknown),
     }
@@ -1139,6 +1029,8 @@ fn transport_name(transport: ActionTransport) -> &'static str {
         ActionTransport::LinuxNiriIpc => "linux_niri_ipc",
         ActionTransport::LinuxKWin => "linux_kwin",
         ActionTransport::LinuxUmbrielIpc => "linux_umbriel_ipc",
+        ActionTransport::DriverAdmission => "driver_admission",
+        ActionTransport::LinuxX11Close => "linux_x11_close",
         ActionTransport::LinuxX11Activate => "linux_x11_activate",
 
         ActionTransport::BrowserCdpInputMouse => "browser_cdp_input_mouse",
@@ -1251,6 +1143,33 @@ pub enum ActionRecordValidationError {
     PartialRequiresDeliveredCount,
     RefusedCannotHaveDelivery,
     RefusedCannotHaveEvidence,
+}
+
+/// Test providers have no OS sender. Give their successful fake actions
+/// explicit receipts so they exercise the same contract as real producers.
+#[cfg(test)]
+pub(crate) fn fixture_result(
+    tool: &str,
+    args: &serde_json::Value,
+    mut result: crate::protocol::ToolResult,
+) -> crate::protocol::ToolResult {
+    if is_action_tool(tool) && result.is_error != Some(true) && result.action_record.is_none() {
+        let transport = match tool {
+            "type_text" | "set_value" => ActionTransport::MacosAxValue,
+            _ => ActionTransport::MacosAxAction,
+        };
+        result.action_record = ActionExecutionRecord::from_dispatch(
+            tool,
+            args,
+            result
+                .structured_content
+                .as_ref()
+                .unwrap_or(&serde_json::Value::Null),
+            transport,
+            Some(ActualDelivery::Unknown),
+        );
+    }
+    result
 }
 
 #[cfg(test)]
@@ -1744,7 +1663,7 @@ mod tests {
             "delivery_mode": "background",
         });
         let structured = serde_json::json!({
-            "path": "ax",
+            "path": "uia",
             "verified": true,
             "verify": "confirmed",
             "effect": "confirmed",
@@ -1783,7 +1702,7 @@ mod tests {
             (serde_json::json!("yes"), None),
         ] {
             let structured = serde_json::json!({
-                "path": "key_events",
+                "path": "post_message",
                 "verified": true,
                 "verify": "confirmed",
                 "effect": "confirmed",
@@ -1818,7 +1737,7 @@ mod tests {
                 tool,
                 &serde_json::json!({"delivery_mode": "background"}),
                 &serde_json::json!({
-                    "path": "ax",
+                    "path": "uia",
                     "verified": true,
                     "verify": "confirmed",
                     "effect": "confirmed",
@@ -1834,45 +1753,50 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
-    fn linux_set_value_keyboard_fallback_paths_normalize() {
-        // A successful set_value fallback must carry an execution record;
-        // without a transport the registry reports action_outcome_mismatch.
-        for (path, mode, transport, delivery) in [
-            (
-                "click_type_fg",
-                "foreground",
-                ActionTransport::LinuxXTest,
-                ActualDelivery::Foreground,
-            ),
-            (
-                "click_select_fg",
-                "foreground",
-                ActionTransport::LinuxXTest,
-                ActualDelivery::Foreground,
-            ),
-            (
-                "click_type_mpx",
-                "background",
-                ActionTransport::LinuxX11MpxUinput,
-                ActualDelivery::Background,
-            ),
-            (
-                "click_select_mpx",
-                "background",
-                ActionTransport::LinuxX11MpxUinput,
-                ActualDelivery::Background,
-            ),
+    fn linux_success_requires_a_sender_receipt() {
+        for payload in [
+            serde_json::Value::Null,
+            serde_json::json!({"path":"ax"}),
+            serde_json::json!({"path":"pixel"}),
+            serde_json::json!({"path":"key_events"}),
         ] {
-            let record = ActionExecutionRecord::from_legacy(
-                "set_value",
-                &serde_json::json!({ "delivery_mode": mode }),
-                &serde_json::json!({ "path": path, "verified": false, "effect": "unverifiable" }),
+            assert!(
+                ActionExecutionRecord::from_legacy("click", &serde_json::json!({}), &payload)
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn linux_sender_labels_cannot_forge_a_dispatch() {
+        for path in [
+            "wayland_desktop",
+            "wayland_focused",
+            "wayland_activate",
+            "x11_atspi",
+            "mpx_pointer",
+            "xtest",
+            "x11_xsendevent",
+            "click_type_fg",
+            "click_select_mpx",
+        ] {
+            let args = serde_json::json!({"delivery_mode":"foreground"});
+            let payload = serde_json::json!({"path":path,"effect":"unverifiable"});
+            assert!(
+                ActionExecutionRecord::from_legacy("click", &args, &payload).is_none(),
+                "{path}"
+            );
+            let sent = ActionExecutionRecord::from_dispatch(
+                "click",
+                &args,
+                &payload,
+                ActionTransport::LinuxLibei,
+                Some(ActualDelivery::Foreground),
             )
-            .unwrap_or_else(|| panic!("{path} should normalize"));
-            assert_eq!(record.transport, transport, "{path}");
-            assert_eq!(record.actual_delivery, Some(delivery), "{path}");
-            record.public_result().expect("public result");
+            .unwrap();
+            assert_eq!(sent.transport, ActionTransport::LinuxLibei);
         }
     }
 
@@ -1880,7 +1804,7 @@ mod tests {
     fn mpx_pointer_window_change_evidence_publishes_confirmed_effect() {
         // Linux MPX real-pointer click that opened a context menu: the popup
         // appearing is window-change evidence, so `confirmed` survives.
-        let record = ActionExecutionRecord::from_legacy(
+        let record = ActionExecutionRecord::from_dispatch(
             "right_click",
             &serde_json::json!({"delivery_mode": "background"}),
             &serde_json::json!({
@@ -1892,8 +1816,10 @@ mod tests {
                     {"kind": "screenshot_comparison", "detail": "4.4% of the region changed"}
                 ],
             }),
+            ActionTransport::LinuxX11MpxUinput,
+            Some(ActualDelivery::Background),
         )
-        .expect("mpx pointer click should normalize");
+        .expect("MPX click should preserve readback evidence");
         assert_eq!(record.transport, ActionTransport::LinuxX11MpxUinput);
         assert_eq!(record.effect, ActionEffect::Confirmed);
         assert_eq!(record.evidence.len(), 2);
@@ -1905,7 +1831,7 @@ mod tests {
 
     #[test]
     fn mpx_pointer_screenshot_evidence_alone_stays_unverifiable() {
-        let record = ActionExecutionRecord::from_legacy(
+        let record = ActionExecutionRecord::from_dispatch(
             "click",
             &serde_json::json!({"delivery_mode": "background"}),
             &serde_json::json!({
@@ -1914,20 +1840,12 @@ mod tests {
                 "effect": "confirmed",
                 "evidence": [{"kind": "screenshot_comparison", "detail": "2.8% changed"}],
             }),
+            ActionTransport::LinuxX11MpxUinput,
+            Some(ActualDelivery::Background),
         )
-        .expect("mpx pointer click should normalize");
+        .expect("MPX click should preserve readback evidence");
         assert_eq!(record.effect, ActionEffect::Unverifiable);
         assert_eq!(record.evidence.len(), 1);
-        assert_eq!(
-            ActionExecutionRecord::from_legacy(
-                "drag",
-                &serde_json::json!({"delivery_mode": "background"}),
-                &serde_json::json!({"path": "x11_xsendevent", "verified": false, "effect": "unverifiable"}),
-            )
-            .expect("legacy xsendevent drag should normalize")
-            .transport,
-            ActionTransport::LinuxXSendEvent
-        );
     }
 
     #[test]
@@ -1964,7 +1882,7 @@ mod tests {
             "click",
             &serde_json::json!({"delivery_mode": "foreground"}),
             &serde_json::json!({
-                "path": "pixel",
+                "path": "SendInput",
                 "verified": false,
                 "effect": "unverifiable",
             }),
@@ -2031,7 +1949,7 @@ mod tests {
             "type_text",
             &serde_json::json!({"delivery_mode": "background"}),
             &serde_json::json!({
-                "path": "key_events",
+                "path": "post_message",
                 "effect": "confirmed",
                 "characters": 3,
             }),
@@ -2052,7 +1970,7 @@ mod tests {
                 "type_text",
                 &serde_json::json!({}),
                 &serde_json::json!({
-                    "path": "key_events",
+                    "path": "post_message",
                     "effect": "partial",
                     "chars": 3,
                     "requested_chars": 3,
@@ -2066,7 +1984,7 @@ mod tests {
             "type_text",
             &serde_json::json!({}),
             &serde_json::json!({
-                "path": "key_events",
+                "path": "post_message",
                 "effect": "partial",
                 "requested_chars": 3,
                 "delivered_chars": 2,
@@ -2079,38 +1997,18 @@ mod tests {
     #[test]
     fn every_known_legacy_action_path_normalizes() {
         let paths = [
-            "ax",
-            "ax_fg",
             "uia",
             "uia_expand_collapse",
             "msaa",
             "post_message",
             "PostMessage",
             "SendInput",
-            "atspi",
-            "wayland_atspi",
-            "x11_atspi",
-            "pty",
-            "x11_pixel",
-            "x11_pixel_fg",
-            "x11_xtest_fg",
-            "xtest",
-            "xtest_desktop",
-            "xtest_core_grab",
-            "wayland_activate",
-            "wayland_focused",
-            "wayland_desktop",
-            "cua_compositor_inject",
-            "wayland_cua_compositor",
             "hid",
             "cgevent_hid",
             "cgevent",
             "cgevent_fg",
             "appkit_activated",
             "trusted",
-            "key_events",
-            "key_events_fg",
-            "pixel",
         ];
         for path in paths {
             assert!(
@@ -2145,6 +2043,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     fn every_legacy_text_only_action_is_conservatively_unverifiable() {
         let tools = [
             "click",

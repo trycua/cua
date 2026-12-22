@@ -45,7 +45,7 @@ impl Tool for Probe {
                 None => result,
             };
         }
-        if args["fail"] == true {
+        let result = if args["fail"] == true {
             ToolResult::error(format!("{} refused: probe asked to fail", self.def.name))
         } else if self.def.name == "set_value" {
             ToolResult::text("set_value done").with_structured(json!({
@@ -61,7 +61,8 @@ impl Tool for Probe {
             )
         } else {
             ToolResult::text(format!("{} done", self.def.name))
-        }
+        };
+        crate::action_record::fixture_result(&self.def.name, &args, result)
     }
 }
 

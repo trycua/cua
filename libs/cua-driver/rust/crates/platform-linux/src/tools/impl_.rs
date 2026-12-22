@@ -3331,12 +3331,7 @@ pub(crate) async fn wm_chord_background(
     xid: u64,
     key: &str,
     modifiers: &[String],
-    delivery: crate::input::delivery::DeliveryMode,
 ) -> Option<ToolResult> {
-    if delivery.is_foreground() || crate::session::is_wayland() || crate::wayland::is_inject_mode()
-    {
-        return None;
-    }
     let chord = wm_chord_kind(key, modifiers)?;
     let display = format!("{}+{}", modifiers.join("+"), key);
     match chord {

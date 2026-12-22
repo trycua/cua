@@ -306,8 +306,20 @@ impl Tool for KeyTool {
         if let Some(refusal) = unavailable_wayland_focused_input_background(delivery, true) {
             return refusal;
         }
-        if let Some(result) = wm_chord_background(pid, xid, &key, &mods, delivery).await {
-            return result;
+        if !plan.is_native() && delivery.is_background() {
+            if let Some(result) = wm_chord_background(pid, xid, &key, &mods).await {
+                return if result.is_error == Some(true) {
+                    result
+                } else {
+                    crate::interaction::recorded(
+                        result,
+                        tool,
+                        &args,
+                        ActionTransport::LinuxX11Close,
+                        ActualDelivery::Background,
+                    )
+                };
+            }
         }
         if let Some(refusal) = unavailable_qt_shortcut_background(pid, xid, &mods, delivery) {
             return refusal;

@@ -4086,12 +4086,16 @@ mod runtime_isolation_tests {
             &self.def
         }
 
-        async fn invoke(&self, _args: serde_json::Value) -> crate::protocol::ToolResult {
+        async fn invoke(&self, args: serde_json::Value) -> crate::protocol::ToolResult {
             self.seen
                 .lock()
                 .unwrap()
                 .push(crate::post_action_wait::current());
-            crate::protocol::ToolResult::text("input delivered")
+            crate::action_record::fixture_result(
+                &self.def.name,
+                &args,
+                crate::protocol::ToolResult::text("input delivered"),
+            )
         }
     }
 
@@ -4167,7 +4171,7 @@ mod runtime_isolation_tests {
                     ),
                 );
             }
-            result
+            crate::action_record::fixture_result(&self.def.name, &args, result)
         }
     }
 
@@ -4179,11 +4183,14 @@ mod runtime_isolation_tests {
 
         async fn invoke(&self, args: serde_json::Value) -> crate::protocol::ToolResult {
             self.hits.fetch_add(1, Ordering::SeqCst);
-            crate::protocol::ToolResult::text("private state").with_structured(serde_json::json!({
-                "pid": args["pid"].as_u64().unwrap_or(42),
-                "window_id": args["window_id"].as_u64().unwrap_or(7),
-                "snapshot_id": "synthetic-snapshot", "elements": []
-            }))
+            let result = crate::protocol::ToolResult::text("private state").with_structured(
+                serde_json::json!({
+                    "pid": args["pid"].as_u64().unwrap_or(42),
+                    "window_id": args["window_id"].as_u64().unwrap_or(7),
+                    "snapshot_id": "synthetic-snapshot", "elements": []
+                }),
+            );
+            crate::action_record::fixture_result(&self.def.name, &args, result)
         }
     }
 
@@ -7162,7 +7169,7 @@ resources:
     }
 
     #[tokio::test]
-    async fn canonical_dispatch_replaces_legacy_action_payload_with_the_closed_outcome() {
+    async fn canonical_dispatch_replaces_private_action_payload_with_the_closed_outcome() {
         let hits = Arc::new(AtomicUsize::new(0));
         let registry = input_registry(None, hits.clone());
         let context = standard_context();
@@ -7247,10 +7254,12 @@ resources:
         legacy: serde_json::Value,
     ) -> crate::protocol::ToolResult {
         let mut result = crate::protocol::ToolResult::text(text).with_structured(legacy.clone());
-        result.action_record = crate::action_record::ActionExecutionRecord::from_legacy(
+        result.action_record = crate::action_record::ActionExecutionRecord::from_dispatch(
             tool,
             &serde_json::json!({"pid": 42, "window_id": 7}),
             &legacy,
+            crate::action_record::ActionTransport::MacosAxAction,
+            Some(crate::action_record::ActualDelivery::Background),
         );
         publish_action_result(&mut result).expect("action should project");
         result

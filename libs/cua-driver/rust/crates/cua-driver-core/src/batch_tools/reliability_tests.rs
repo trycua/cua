@@ -529,7 +529,7 @@ impl Tool for Rerender {
 
     async fn invoke(&self, args: Value) -> ToolResult {
         let mut state = self.state.lock().unwrap();
-        match self.def.name.as_str() {
+        let result = match self.def.name.as_str() {
             "get_window_state" => {
                 state.snapshot += 1;
                 let snapshot = format!("s{:08x}", state.snapshot);
@@ -590,7 +590,8 @@ impl Tool for Rerender {
                 "bounds": {"x": 0.0, "y": 0.0, "width": 800.0, "height": 600.0}
             }]})),
             _ => ToolResult::text("ok"),
-        }
+        };
+        crate::action_record::fixture_result(&self.def.name, &args, result)
     }
 }
 

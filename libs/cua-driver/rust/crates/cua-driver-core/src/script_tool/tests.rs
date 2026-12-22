@@ -41,7 +41,7 @@ impl Tool for Fake {
             .lock()
             .unwrap()
             .push((name.clone(), args.clone()));
-        match name.as_str() {
+        let result=match name.as_str() {
             "list_windows" => ToolResult::text("windows").with_structured(json!({"windows": [{
                 "pid": 42, "window_id": 7, "app_name": "Notes", "title": "Draft",
                 "z_index": 1, "is_on_screen": true,
@@ -63,7 +63,8 @@ impl Tool for Fake {
                 .with_structured(json!({"code": "stale_element_token"})),
             _ if args["fail"] == true => ToolResult::error(format!("{name} refused: asked to fail")),
             _ => ToolResult::text(format!("{name} done")),
-        }
+        };
+        crate::action_record::fixture_result(&self.def.name, &args, result)
     }
 }
 

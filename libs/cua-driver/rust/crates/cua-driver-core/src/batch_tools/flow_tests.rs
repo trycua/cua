@@ -77,7 +77,7 @@ impl Tool for Fake {
         let mut ui = self.ui.lock().unwrap();
         let name = self.def.name.clone();
         ui.calls.push((name.clone(), args.clone()));
-        match name.as_str() {
+        let result=match name.as_str() {
             "list_windows" => {
                 let mut windows = vec![json!({
                     "pid": 42, "window_id": 7, "app_name": "Demo", "title": "Main",
@@ -162,7 +162,8 @@ impl Tool for Fake {
                 ToolResult::text(format!("{name} {label} done"))
             }
             other => ToolResult::text(format!("{other} done")),
-        }
+        };
+        crate::action_record::fixture_result(&self.def.name, &args, result)
     }
 }
 

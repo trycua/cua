@@ -455,6 +455,7 @@ impl Dispatch {
     /// Admission of a native send, immediately before handing it to the OS.
     /// A release of a key or button already down must bypass this veto.
     pub fn admit(&self) -> Result<()> {
+        crate::preemption::admit_send()?;
         self.permit(true)
     }
 

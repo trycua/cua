@@ -75,6 +75,7 @@ fn dispatch_mouse_event(route: PostRoute, pid: i32, event: &CGEvent) {
     if post_sink::record(route, event) {
         return;
     }
+    crate::input::source::tag_outgoing(event);
     let event_ptr = event.as_ptr() as *mut std::ffi::c_void;
     match route {
         PostRoute::SkyLight => {
@@ -1634,12 +1635,23 @@ where
     observe(from_x, from_y);
     std::thread::sleep(std::time::Duration::from_millis(40));
 
+    // The button is down on the HID queue, so it is down for the person too.
+    // Should they stop the agent mid-drag, it is released where it last was.
+    let held_button = crate::input::held_inputs::global_held_inputs().hold_button(
+        match button {
+            DragButton::Left => crate::input::held_inputs::HeldMouseButton::Left,
+            DragButton::Right => crate::input::held_inputs::HeldMouseButton::Right,
+            DragButton::Middle => crate::input::held_inputs::HeldMouseButton::Middle,
+        },
+        (from_x, from_y),
+    );
     super::keyboard::with_global_modifier_keys(modifiers, |flags| {
         let dispatch = Dispatch::current();
         play_drag(
             events,
             || dispatch.admit(),
             |spec| {
+                held_button.update_point((spec.point.x, spec.point.y));
                 let event_type = match spec.kind {
                     ForegroundDragEventKind::Move => CGEventType::MouseMoved,
                     ForegroundDragEventKind::Down => down_type,
@@ -2177,6 +2189,7 @@ pub fn scroll_wheel_at_xy(
         // f40 = target pid (Chromium synthetic-event filter).
         crate::input::skylight::set_integer_field(event_ptr, 40, pid as i64);
 
+        crate::input::source::tag_outgoing(&event);
         // Belt+suspenders post: SkyLight reaches backgrounded Chromium/Catalyst;
         // the public path lands on AppKit/WKWebView. Mouse-class → no auth envelope.
         crate::input::skylight::post_to_pid(pid as libc::pid_t, event_ptr, false);

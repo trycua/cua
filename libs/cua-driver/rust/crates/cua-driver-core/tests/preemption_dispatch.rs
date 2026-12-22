@@ -1,0 +1,333 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
+//! Human preemption at the dispatch seam and inside `run_steps`.
+//!
+//! The controller is armed for the whole process, so this lives in its own
+//! test binary and its tests take turns.
+
+use cua_driver_core::authorization::PermissionMode;
+use cua_driver_core::preemption::{
+    self, monotonic_now_ms, PhysicalEventKind, PhysicalInputEvent, PreemptionConfig,
+    PreemptionController, AGENT_EVENT_SOURCE_USER_DATA, MACOS_KEYCODE_ESCAPE,
+};
+use cua_driver_core::protocol::ToolResult;
+use cua_driver_core::session_authorization::{
+    EffectiveAuthorizationContext, SessionAuthorizationRegistry, SessionModeCeiling,
+};
+use cua_driver_core::tool::{Tool, ToolDef, ToolRegistry};
+use serde_json::{json, Value};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// What the person does while a step runs.
+type DuringStep = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
+struct Stub {
+    def: ToolDef,
+    calls: Arc<AtomicUsize>,
+    during: DuringStep,
+}
+
+#[async_trait::async_trait]
+impl Tool for Stub {
+    fn def(&self) -> &ToolDef {
+        &self.def
+    }
+
+    async fn invoke(&self, _args: Value) -> ToolResult {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(act) = self.during.lock().unwrap().take() {
+            act();
+        }
+        ToolResult::text("Posted")
+    }
+}
+
+fn unrestricted_context() -> Arc<EffectiveAuthorizationContext> {
+    let ceiling = SessionModeCeiling::for_trusted_sessions(
+        [PermissionMode::Unrestricted],
+        true,
+        Duration::from_secs(60),
+        Duration::from_secs(30),
+    )
+    .unwrap();
+    SessionAuthorizationRegistry::with_ceiling(ceiling)
+        .compatibility_context(PermissionMode::Unrestricted, None)
+        .unwrap()
+}
+
+struct Harness {
+    registry: Arc<ToolRegistry>,
+    clicks: Arc<AtomicUsize>,
+    during_click: DuringStep,
+}
+
+fn harness() -> Harness {
+    let mut registry = ToolRegistry::new();
+    registry.register_session_tools();
+    let clicks = Arc::new(AtomicUsize::new(0));
+    let during_click: DuringStep = Arc::default();
+    for name in ["click", "get_window_state"] {
+        let action = name == "click";
+        registry.register(Box::new(Stub {
+            def: ToolDef {
+                name: name.to_owned(),
+                description: "stub".to_owned(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "pid": {"type": "integer"},
+                        "window_id": {"type": "integer"},
+                        "session": {"type": "string"},
+                        "x": {"type": "number"},
+                        "y": {"type": "number"},
+                    },
+                }),
+                read_only: !action,
+                destructive: false,
+                idempotent: false,
+                open_world: false,
+            },
+            calls: if action {
+                clicks.clone()
+            } else {
+                Arc::default()
+            },
+            during: if action {
+                during_click.clone()
+            } else {
+                Arc::default()
+            },
+        }));
+    }
+    let registry = Arc::new(registry);
+    registry.init_self_weak();
+    Harness {
+        registry,
+        clicks,
+        during_click,
+    }
+}
+
+async fn call(registry: &ToolRegistry, tool: &str, args: Value) -> ToolResult {
+    registry
+        .invoke_with_context(tool, args, unrestricted_context())
+        .await
+}
+
+fn code(result: &ToolResult) -> Option<String> {
+    result.structured_content.as_ref()?["code"]
+        .as_str()
+        .map(str::to_owned)
+}
+
+/// Quiet periods short enough to wait out in a test.
+fn arm() -> Arc<PreemptionController> {
+    let controller = Arc::new(PreemptionController::new(
+        PreemptionConfig {
+            pointer_quiet_period_ms: 40,
+            keyboard_quiet_period_ms: 40,
+            click_quiet_period_ms: 40,
+            double_escape_window_ms: 400,
+        },
+        None,
+    ));
+    preemption::arm(controller.clone());
+    controller
+}
+
+fn human(kind: PhysicalEventKind) -> PhysicalInputEvent {
+    PhysicalInputEvent {
+        kind,
+        source_user_data: 0,
+        timestamp_ms: monotonic_now_ms(),
+    }
+}
+
+fn escape() -> PhysicalInputEvent {
+    human(PhysicalEventKind::KeyDown {
+        keycode: MACOS_KEYCODE_ESCAPE,
+        is_autorepeat: false,
+    })
+}
+
+async fn quiet() {
+    tokio::time::sleep(Duration::from_millis(80)).await;
+}
+
+fn window(session: &str) -> Value {
+    json!({"pid": 42, "window_id": 7, "session": session})
+}
+
+fn pixel(session: &str) -> Value {
+    json!({"pid": 42, "window_id": 7, "session": session, "x": 5, "y": 6})
+}
+
+#[tokio::test]
+async fn dispatch_is_unchanged_when_preemption_is_not_armed() {
+    let _turn = TURN.lock().await;
+    preemption::disarm();
+    let h = harness();
+    let result = call(&h.registry, "click", pixel("unarmed")).await;
+    assert_ne!(result.is_error, Some(true), "{result:?}");
+    assert_eq!(h.clicks.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn an_action_is_refused_while_the_person_is_busy_and_sent_once_they_are_quiet() {
+    let _turn = TURN.lock().await;
+    let controller = arm();
+    let h = harness();
+
+    controller.record_physical_event(human(PhysicalEventKind::KeyOther));
+    let refused = call(&h.registry, "click", window("busy")).await;
+    assert_eq!(code(&refused).as_deref(), Some("human_preempted"));
+    assert_eq!(h.clicks.load(Ordering::SeqCst), 0, "nothing was sent");
+
+    // A read is never refused.
+    let read = call(&h.registry, "get_window_state", window("busy")).await;
+    assert_ne!(read.is_error, Some(true), "{read:?}");
+
+    quiet().await;
+    let sent = call(&h.registry, "click", window("busy")).await;
+    assert_ne!(sent.is_error, Some(true), "{sent:?}");
+    assert_eq!(h.clicks.load(Ordering::SeqCst), 1);
+    preemption::disarm();
+}
+
+#[tokio::test]
+async fn a_pixel_action_needs_a_read_taken_after_the_interruption() {
+    let _turn = TURN.lock().await;
+    let controller = arm();
+    let h = harness();
+
+    controller.record_physical_event(human(PhysicalEventKind::PointerMove));
+    quiet().await;
+    let refused = call(&h.registry, "click", pixel("pixels")).await;
+    assert_eq!(
+        code(&refused).as_deref(),
+        Some("reobserve_required_after_interruption")
+    );
+    assert_eq!(h.clicks.load(Ordering::SeqCst), 0);
+
+    call(&h.registry, "get_window_state", window("pixels")).await;
+    let sent = call(&h.registry, "click", pixel("pixels")).await;
+    assert_ne!(sent.is_error, Some(true), "{sent:?}");
+    assert_eq!(h.clicks.load(Ordering::SeqCst), 1);
+    preemption::disarm();
+}
+
+#[tokio::test]
+async fn the_drivers_own_events_do_not_stop_its_batch() {
+    let _turn = TURN.lock().await;
+    let controller = arm();
+    let h = harness();
+    let own = controller.clone();
+    *h.during_click.lock().unwrap() = Some(Box::new(move || {
+        own.record_physical_event(PhysicalInputEvent {
+            kind: PhysicalEventKind::ClickOrScroll,
+            source_user_data: AGENT_EVENT_SOURCE_USER_DATA,
+            timestamp_ms: monotonic_now_ms(),
+        });
+    }));
+
+    let batch = call(
+        &h.registry,
+        "run_steps",
+        json!({"session": "own", "steps": [
+            {"tool": "click", "args": {"pid": 42, "window_id": 7}},
+            {"tool": "click", "args": {"pid": 42, "window_id": 7}},
+        ]}),
+    )
+    .await;
+    assert_ne!(batch.is_error, Some(true), "{batch:?}");
+    assert_eq!(h.clicks.load(Ordering::SeqCst), 2);
+    preemption::disarm();
+}
+
+#[tokio::test]
+async fn physical_input_during_a_step_stops_the_batch_before_the_next_one() {
+    let _turn = TURN.lock().await;
+    let controller = arm();
+    let h = harness();
+    let person = controller.clone();
+    *h.during_click.lock().unwrap() = Some(Box::new(move || {
+        person.record_physical_event(human(PhysicalEventKind::PointerMove));
+    }));
+
+    let batch = call(
+        &h.registry,
+        "run_steps",
+        json!({"session": "moved", "steps": [
+            {"tool": "click", "args": {"pid": 42, "window_id": 7}},
+            {"tool": "click", "args": {"pid": 42, "window_id": 7}},
+            {"tool": "click", "args": {"pid": 42, "window_id": 7}},
+        ]}),
+    )
+    .await;
+    assert_eq!(batch.is_error, Some(true));
+    assert_eq!(
+        h.clicks.load(Ordering::SeqCst),
+        1,
+        "only the first step ran"
+    );
+    let report = batch.structured_content.unwrap();
+    assert_eq!(report["executed"], 2, "{report}");
+    assert_eq!(report["failed_step"], 1, "{report}");
+    assert_eq!(report["steps"][1]["phase"], "preempted", "{report}");
+    assert_eq!(report["steps"][1]["code"], "human_preempted", "{report}");
+    preemption::disarm();
+}
+
+#[tokio::test]
+async fn a_double_escape_stops_the_batch_and_holds_until_the_session_reads_again() {
+    let _turn = TURN.lock().await;
+    let controller = arm();
+    let h = harness();
+    let person = controller.clone();
+    *h.during_click.lock().unwrap() = Some(Box::new(move || {
+        person.record_physical_event(escape());
+        person.record_physical_event(escape());
+    }));
+
+    let batch = call(
+        &h.registry,
+        "run_steps",
+        json!({"session": "stop", "steps": [
+            {"tool": "click", "args": {"pid": 42, "window_id": 7}},
+            {"tool": "click", "args": {"pid": 42, "window_id": 7}},
+        ]}),
+    )
+    .await;
+    assert_eq!(batch.is_error, Some(true));
+    assert_eq!(h.clicks.load(Ordering::SeqCst), 1);
+    let report = batch.structured_content.unwrap();
+    assert_eq!(
+        report["steps"][1]["code"], "double_escape_abort",
+        "{report}"
+    );
+    assert_eq!(report["steps"][1]["retryable"], false, "{report}");
+
+    // A native send still in flight is vetoed at its next event.
+    assert!(controller.kill_switch_engaged());
+    assert!(preemption::admit_send().is_err());
+
+    // Waiting does not lift it.
+    quiet().await;
+    let refused = call(&h.registry, "click", window("stop")).await;
+    assert_eq!(code(&refused).as_deref(), Some("double_escape_abort"));
+    assert_eq!(h.clicks.load(Ordering::SeqCst), 1);
+
+    // Told, then a fresh read: the session may act again.
+    call(&h.registry, "get_window_state", window("stop")).await;
+    assert!(!controller.kill_switch_engaged());
+    assert!(preemption::admit_send().is_ok());
+    let sent = call(&h.registry, "click", pixel("stop")).await;
+    assert_ne!(sent.is_error, Some(true), "{sent:?}");
+    assert_eq!(h.clicks.load(Ordering::SeqCst), 2);
+    preemption::disarm();
+}

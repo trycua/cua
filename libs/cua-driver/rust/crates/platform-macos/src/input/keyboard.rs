@@ -432,6 +432,7 @@ pub fn press_key_global(prompt: PromptInput, key: &str, modifiers: &[&str]) -> a
         .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
     let mut active_flags = CGEventFlags::CGEventFlagNull;
     let mut pressed_modifiers: Vec<(u16, CGEventFlags)> = Vec::new();
+    let _held = hold_global_modifiers(modifiers);
 
     // A flag-only base-key event can leave the HID modifier state latched on
     // macOS. Model a physical chord instead: modifier downs in caller order,
@@ -480,6 +481,7 @@ pub(super) fn with_global_modifier_keys<T>(
         .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
     let mut active_flags = CGEventFlags::CGEventFlagNull;
     let mut pressed = Vec::new();
+    let _held = hold_global_modifiers(modifiers);
 
     for modifier in modifiers {
         let Some((key_code, flag)) = modifier_key_code_and_flag(modifier) else {
@@ -511,7 +513,7 @@ fn post_hid_key(event: &CGEvent) {
     if hid_sink::record() {
         return;
     }
-    event.post(core_graphics::event::CGEventTapLocation::HID);
+    crate::input::source::post_hid(event);
 }
 
 /// Test seam for [`post_hid_key`]: while a [`hid_sink::Capture`] is live on
@@ -568,6 +570,19 @@ fn post_global_key(
     event.set_flags(flags);
     post_hid_key(&event);
     Ok(())
+}
+
+/// Modifiers about to go down on the HID queue are down for the person too.
+/// Tracked until the chord ends, so the kill switch can release them at once.
+fn hold_global_modifiers(
+    modifiers: &[&str],
+) -> crate::input::held_inputs::HeldInputsGuard<'static> {
+    crate::input::held_inputs::global_held_inputs().hold_modifiers(
+        modifiers
+            .iter()
+            .filter_map(|modifier| modifier_key_code_and_flag(modifier))
+            .map(|(key_code, _)| key_code),
+    )
 }
 
 fn release_global_modifiers(
@@ -946,6 +961,8 @@ pub(super) fn post_keyboard_event(pid: i32, event: &CGEvent) {
 /// the returned closure only submits, so a check made just before calling it
 /// is the last thing before the post.
 fn prepare_keyboard_event(pid: i32, event: &CGEvent) -> impl FnOnce() + '_ {
+    // Before the authentication message is built from the event.
+    crate::input::source::tag_outgoing(event);
     let event_ptr = event.as_ptr() as *mut std::ffi::c_void;
     // attachAuthMessage = true: required for Chromium keyboard on macOS 14+.
     let post = crate::input::skylight::prepare_post_to_pid(pid as libc::pid_t, event_ptr, true);
@@ -989,6 +1006,7 @@ fn post_key_no_auth(
     let event = CGEvent::new_keyboard_event(source, key_code, key_down)
         .map_err(|_| anyhow::anyhow!("CGEvent::new_keyboard_event failed"))?;
     event.set_flags(flags);
+    crate::input::source::tag_outgoing(&event);
     let event_ptr = event.as_ptr() as *mut std::ffi::c_void;
     // attach_auth_message = false → IOHIDPostEvent path → NSMenu fires
     if !crate::input::skylight::post_to_pid(pid as libc::pid_t, event_ptr, false) {

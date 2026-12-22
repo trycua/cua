@@ -1533,6 +1533,9 @@ pub fn register_all(
     // from elements no caller sets a timeout on, so one blocked app cannot
     // hold a tool for the system's longer default.
     crate::ax::responsiveness::install_default_messaging_timeout();
+    // Off unless the operator asked for it and Input Monitoring is already
+    // granted; never prompts. Unarmed, dispatch is exactly as before.
+    let _ = crate::input::preemption::arm_if_requested();
     cua_driver_core::desktop_state::desktop().install(crate::events::watch);
     let state = Arc::new(ToolState::new_with_runtime_services(
         registry.capture_service(),

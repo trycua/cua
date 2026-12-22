@@ -374,6 +374,8 @@ enum Phase {
     Action,
     Expect,
     Budget,
+    /// The person at the machine used it; the step was not attempted.
+    Preempted,
 }
 
 impl Phase {
@@ -384,6 +386,7 @@ impl Phase {
             Phase::Action => "action",
             Phase::Expect => "expect",
             Phase::Budget => "time_budget",
+            Phase::Preempted => "preempted",
         }
     }
 }
@@ -636,11 +639,32 @@ impl Plan {
         // even without `observe`, so the caller can act without another read.
         let mut recovery: Option<Recovery> = None;
 
+        // The rest of a plan was made for the desktop as it was when the batch
+        // began. Once the person touches it, no later step runs.
+        let preemption = crate::preemption::armed();
+        let batch_start_revision = preemption
+            .as_ref()
+            .map_or(0, |preemption| preemption.interruption_revision());
+
         for (index, step) in self.steps.into_iter().enumerate() {
             if index > 0 && !self.delay.is_zero() {
                 tokio::time::sleep(self.delay).await;
             }
-            let outcome = if started.elapsed() >= Duration::from_millis(MAX_BATCH_MS) {
+            let preempted = preemption.as_ref().and_then(|preemption| {
+                preemption
+                    .check_batch_step(self.session.as_deref(), batch_start_revision)
+                    .err()
+            });
+            let outcome = if let Some(nack) = preempted {
+                failure(
+                    index,
+                    step.label(),
+                    Phase::Preempted,
+                    nack.reason.as_str(),
+                    nack.message(),
+                    nack.structured(),
+                )
+            } else if started.elapsed() >= Duration::from_millis(MAX_BATCH_MS) {
                 failure(
                     index,
                     step.label(),

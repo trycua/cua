@@ -28,7 +28,7 @@ use cua_driver_core::desktop_state::Dispatch;
 use super::delivery::{hyprland_input_result, isolated_hyprland_refusal, plugin_refusal};
 use crate::interaction::{recorded, Admitted, WindowInputRoute};
 use crate::layout::space::{Aimed, Point, WindowLocal};
-use crate::wayland::{self, hyprland_input as plugin};
+use crate::wayland::{self, cua_compositor as inject, hyprland_input as plugin};
 use cua_driver_core::action_record::ActualDelivery;
 use cua_driver_core::{action_record::ActionTransport, protocol::ToolResult};
 use serde_json::Value;
@@ -116,20 +116,20 @@ impl WindowCommand {
         match self {
             Self::Key { key, mut modifiers } => {
                 if modifiers.is_empty() {
-                    wayland::inject_press_key(pid, id, &key)?;
+                    inject::press_key(pid, id, &key)?;
                 } else {
                     modifiers.push(key);
-                    wayland::inject_hotkey(pid, id, &modifiers)?;
+                    inject::hotkey(pid, id, &modifiers)?;
                 }
             }
-            Self::Text { text, .. } => wayland::inject_type_text(pid, id, &text)?,
+            Self::Text { text, .. } => inject::type_text(pid, id, &text)?,
             Self::Click {
                 point,
                 button,
                 count,
             } => {
                 let (x, y) = point.local.xy();
-                wayland::inject_click(pid, id, x, y, count.try_into()?, button)?;
+                inject::click(pid, id, x, y, count.try_into()?, button)?;
             }
             Self::Drag {
                 from,
@@ -138,7 +138,7 @@ impl WindowCommand {
                 button,
                 ..
             } => {
-                wayland::inject_drag(
+                inject::drag(
                     pid,
                     id,
                     from.local.xy(),
@@ -154,7 +154,7 @@ impl WindowCommand {
                 by,
             } => {
                 let (x, y) = point.local.xy();
-                wayland::inject_scroll(pid, id, x, y, &direction, plan.wheel_ticks(amount, by))?;
+                inject::scroll(pid, id, x, y, &direction, plan.wheel_ticks(amount, by))?;
             }
             _ => bail!("background_unavailable: no exact-target delivery for this action"),
         }
@@ -490,7 +490,7 @@ pub(crate) struct WindowDrag {
 /// Resolve every target before drawing a press or sending the first event.
 pub(crate) enum ParallelDrags {
     Mpx(Vec<(String, super::VirtualPointerDrag)>),
-    Injected(Vec<wayland::InjectDrag>),
+    Injected(Vec<inject::InjectDrag>),
 }
 
 impl ParallelDrags {
@@ -500,8 +500,8 @@ impl ParallelDrags {
             WindowInputRoute::CuaInject => {
                 let mut inputs = Vec::with_capacity(drags.len());
                 for (idx, drag) in drags.into_iter().enumerate() {
-                    inputs.push(wayland::InjectDrag {
-                        app_id: wayland::inject_target_for_window(drag.window)?,
+                    inputs.push(inject::InjectDrag {
+                        app_id: inject::target_for_window(drag.window)?,
                         idx,
                         x_button: drag.button.into(),
                         path: drag.path.into_iter().map(Point::xy).collect(),
@@ -565,8 +565,9 @@ impl ParallelDrags {
         match self {
             Self::Mpx(drags) => super::send_parallel_virtual_pointer_drags(&drags)
                 .map(|()| ActionTransport::LinuxX11MpxUinput),
-            Self::Injected(drags) => wayland::inject_parallel_drags(&drags)
-                .map(|()| ActionTransport::LinuxCuaCompositorInject),
+            Self::Injected(drags) => {
+                inject::parallel_drags(&drags).map(|()| ActionTransport::LinuxCuaCompositorInject)
+            }
         }
     }
 }

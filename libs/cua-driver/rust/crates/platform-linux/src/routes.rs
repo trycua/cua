@@ -512,7 +512,7 @@ mod tests {
                     "tools/impl_.rs" => 4500,
                     "tools/click.rs" => 2000,
                     "tools/get_window_state.rs" => 1400,
-                    "wayland/mod.rs" => 4900,
+                    "wayland/mod.rs" => 4100,
                     _ => usize::MAX,
                 };
                 assert!(

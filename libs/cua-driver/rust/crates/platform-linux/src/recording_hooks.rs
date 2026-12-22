@@ -61,7 +61,7 @@ fn app_state_json_for_blocking(
     // A dismissed dialog never authorizes evidence from its siblings.
     let window_id = resolve_window_for_recording(pid, window_id)?.xid;
     let timeout = std::time::Duration::from_millis(budget.timeout_ms);
-    let result = if crate::wayland::is_inject_mode() {
+    let result = if crate::session::native_is(crate::session::Compositor::Injected) {
         // One attempt per call: the shared recorder retries an empty walk with
         // bounded backoff and a longer budget (see `capture_state_with_retry`).
         crate::atspi::walk_tree_for_recording(pid, window_id, timeout)

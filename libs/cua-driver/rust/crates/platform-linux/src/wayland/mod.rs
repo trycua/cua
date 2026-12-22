@@ -13,7 +13,7 @@
 //! it; otherwise they use output crops only for visible, compositor-attested
 //! surfaces and return a typed identity error.
 
-mod cua_compositor_capture;
+pub(crate) mod cua_compositor;
 mod dynamic_library;
 pub mod ext_screencopy;
 pub mod ext_toplevel;
@@ -122,7 +122,6 @@ use crate::capture::{CaptureRefusal, DisplayFrame, WindowPixels};
 use cua_driver_core::action_record::ActionTransport;
 use cua_driver_core::image_utils::CapturedImage;
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
 
 use crate::interaction::Prepared;
 
@@ -1090,7 +1089,7 @@ impl WindowRoute {
                 }
                 return niri_window_capture(xid, pid, layout.revision).into();
             }
-            WindowRoute::CuaCompositor => cua_compositor_capture::capture(xid, pid)
+            WindowRoute::CuaCompositor => cua_compositor::capture(xid, pid)
                 .map_err(|error| {
                     surface_identity_unproven(xid, format!("cua-compositor: {error:#}"))
                 })
@@ -1740,21 +1739,6 @@ pub(crate) fn refuse_kwin_input(window_id: u64) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(crate) fn activate_injected(
-    permit: &crate::interaction::ForegroundPermit,
-    pid: u32,
-    id: u64,
-) -> anyhow::Result<()> {
-    permit.check()?;
-    anyhow::ensure!(
-        is_inject_mode(),
-        "foreground_unavailable: no attested injected socket"
-    );
-    inject_send(&[format!("f {pid}")])?;
-    remember_inject_focused_target(pid, id);
-    Ok(())
-}
-
 /// Map a cua/X11 pointer button (1=left / 2=middle / 3=right) to its evdev
 /// code, which is what `zwlr_virtual_pointer_v1::button` expects.
 pub fn evdev_pointer_button(button: u8) -> u32 {
@@ -2286,7 +2270,8 @@ impl<'a> Pointer<'a> {
             Ok(match route {
                 Injected => {
                     anyhow::ensure!(
-                        desktop.is_some() && is_inject_mode(),
+                        desktop.is_some()
+                            && crate::session::native_is(crate::session::Compositor::Injected),
                         "desktop injection unavailable"
                     );
                     Prepared::new(LinuxCuaCompositorInject, move || match self {
@@ -2295,7 +2280,7 @@ impl<'a> Pointer<'a> {
                         } => {
                             let (x, y) = at.xy();
                             let btn = evdev_pointer_button(button);
-                            inject_send(&[format!("d {x} {y} {} {btn}", count.max(1))])
+                            cua_compositor::click_desktop(x, y, count.max(1), btn)
                         }
                         Self::Scroll {
                             at,
@@ -2304,7 +2289,7 @@ impl<'a> Pointer<'a> {
                             ..
                         } => {
                             let (x, y) = at.xy();
-                            inject_scroll_desktop(x, y, direction, ticks)
+                            cua_compositor::scroll_desktop(x, y, direction, ticks)
                         }
                         Self::Drag {
                             from,
@@ -2313,7 +2298,7 @@ impl<'a> Pointer<'a> {
                             duration_ms,
                             button,
                             ..
-                        } => inject_drag_desktop(
+                        } => cua_compositor::drag_desktop(
                             from.xy(),
                             to.xy(),
                             steps,
@@ -2581,11 +2566,11 @@ impl KeyboardRoute {
         let candidate = || -> anyhow::Result<Option<Prepared<'_>>> {
             Ok(Some(match self {
                 Self::Injected => {
-                    let (pid, id) = inject_focused_target()?;
+                    let (pid, id) = cua_compositor::focused_target()?;
                     Prepared::new(LinuxCuaCompositorInject, move || match keys {
-                        Keys::Text(text) => inject_type_text(pid, id, text),
-                        Keys::Press(key) => inject_press_key(pid, id, key),
-                        Keys::Chord(chord) => inject_hotkey(pid, id, chord),
+                        Keys::Text(text) => cua_compositor::type_text(pid, id, text),
+                        Keys::Press(key) => cua_compositor::press_key(pid, id, key),
+                        Keys::Chord(chord) => cua_compositor::hotkey(pid, id, chord),
                     })
                 }
                 Self::Niri => {
@@ -2987,415 +2972,6 @@ fn key_to_evdev(key: &str) -> Option<u32> {
     Some(code)
 }
 
-// ── Nested cua-compositor injection ────────────────────────────────────────
-//
-// When cua-driver's nested compositor is `cua-compositor` (our patched wlroots,
-// see nix/cua-driver/compositor/), it exposes a line-protocol control socket at
-// $CUA_INJECT_SOCKET for what stock Wayland forbids: focus-FREE per-surface
-// keyboard injection and MULTI-cursor pointer injection, routed by stable PID
-// when available and xdg app_id only as a fallback. These helpers speak that
-// protocol.
-//
-// The protocol is a simple line-based v1 exchange with per-command
-// acknowledgement: the client sends `INJECT_PROTO_HELLO` and the compositor
-// echoes it (or replies `err ...`), then every command line is answered by
-// exactly one `ok` / `err <reason>` line. The client fails on a protocol
-// mismatch, a read timeout, an EOF, or any compositor error line — an
-// acknowledgement is transport evidence only, not proof the target changed.
-
-/// Version banner exchanged at connect time: the client sends this line and the
-/// compositor must echo it back verbatim to confirm both speak v1.
-const INJECT_PROTO_HELLO: &str = "cua-inject v1";
-
-/// The exact named keys the nested compositor's `k` command can emit — the
-/// whitelist in `cua_key_named` (cua_compositor_patch.py). Compared
-/// case-insensitively, matching the compositor's `strcasecmp`.
-const INJECT_NAMED_KEYS: &[&str] = &[
-    "enter",
-    "return",
-    "tab",
-    "escape",
-    "esc",
-    "backspace",
-    "space",
-    "up",
-    "down",
-    "left",
-    "right",
-    "f1",
-    "f2",
-    "f3",
-    "f4",
-    "f5",
-    "f6",
-    "f7",
-    "f8",
-    "f9",
-    "f10",
-    "f11",
-    "f12",
-];
-
-/// The control socket path, when running against the nested cua-compositor.
-pub fn inject_socket_path() -> Option<String> {
-    let session = crate::session::current();
-    if session.native() != Some(crate::session::Compositor::Injected) {
-        return None;
-    }
-    session
-        .endpoints
-        .text("CUA_INJECT_SOCKET")
-        .map(str::to_owned)
-}
-
-/// True when input should be routed through the nested cua-compositor's control
-/// socket (focus-free / multi-cursor) rather than wtype / virtual-pointer.
-pub fn is_inject_mode() -> bool {
-    inject_socket_path().is_some()
-}
-
-static INJECT_FOCUSED_TARGET: OnceLock<Mutex<Option<(u32, u64)>>> = OnceLock::new();
-
-fn remember_inject_focused_target(pid: u32, window_id: u64) {
-    let target = INJECT_FOCUSED_TARGET.get_or_init(|| Mutex::new(None));
-    if let Ok(mut target) = target.lock() {
-        *target = Some((pid, window_id));
-    }
-}
-
-fn inject_focused_target() -> anyhow::Result<(u32, u64)> {
-    INJECT_FOCUSED_TARGET
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .ok()
-        .and_then(|target| *target)
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "foreground_unavailable: cua-compositor has no verified foreground target; \
-                 call bring_to_front before desktop keyboard input"
-            )
-        })
-}
-
-fn inject_scroll_axis(direction: &str) -> anyhow::Result<(u32, f64)> {
-    match direction.to_ascii_lowercase().as_str() {
-        "up" => Ok((0, -15.0)),
-        "down" | "page" => Ok((0, 15.0)),
-        "left" => Ok((1, -15.0)),
-        "right" => Ok((1, 15.0)),
-        _ => anyhow::bail!("unsupported cua-compositor scroll direction {direction:?}"),
-    }
-}
-
-/// Desktop wheel lines for the nested compositor. The compositor hit-tests
-/// the point against its scene, the same as a desktop click; AT-SPI has no
-/// stacking order for this compositor, so the driver must not pick a window.
-fn inject_scroll_desktop_lines(
-    x: i32,
-    y: i32,
-    direction: &str,
-    amount: u32,
-) -> anyhow::Result<Vec<String>> {
-    let (axis, value) = inject_scroll_axis(direction)?;
-    Ok(vec![
-        format!("e {x} {y} {axis} {value:.1}");
-        amount.max(1) as usize
-    ])
-}
-
-fn inject_scroll_desktop(x: i32, y: i32, direction: &str, amount: u32) -> anyhow::Result<()> {
-    inject_send(&inject_scroll_desktop_lines(x, y, direction, amount)?)
-}
-
-/// Desktop drag lines for the nested compositor: move to `from`, press,
-/// `steps` motions toward `to` ending on it, release there. The compositor
-/// hit-tests the press like a desktop click and keeps the motions and the
-/// release on the pressed surface.
-fn inject_drag_desktop_lines(
-    from: (i32, i32),
-    to: (i32, i32),
-    steps: u32,
-    btn: u32,
-) -> Vec<String> {
-    let n = steps.clamp(1, MAX_DRAG_STEPS);
-    let mut lines = vec![
-        format!("n {} {}", from.0, from.1),
-        format!("p {} {} {btn} 1", from.0, from.1),
-    ];
-    lines.extend((1..=n).map(|s| {
-        let t = f64::from(s) / f64::from(n);
-        let x = f64::from(from.0) + (f64::from(to.0) - f64::from(from.0)) * t;
-        let y = f64::from(from.1) + (f64::from(to.1) - f64::from(from.1)) * t;
-        format!("n {} {}", x.round() as i64, y.round() as i64)
-    }));
-    lines.push(format!("p {} {} {btn} 0", to.0, to.1));
-    lines
-}
-
-/// Send [`inject_drag_desktop_lines`] spread over `duration_ms`. A failed
-/// line after the press still sends the release, so no button stays held.
-fn inject_drag_desktop(
-    from: (i32, i32),
-    to: (i32, i32),
-    steps: u32,
-    duration_ms: u64,
-    btn: u32,
-) -> anyhow::Result<()> {
-    let lines = inject_drag_desktop_lines(from, to, steps, btn);
-    let (release, lines) = lines.split_last().expect("a drag has a release line");
-    let gap = std::time::Duration::from_millis(duration_ms / (lines.len() as u64).max(1));
-    let mut result = Ok(());
-    for line in lines {
-        result = inject_send(std::slice::from_ref(line));
-        if result.is_err() {
-            break;
-        }
-        crate::interaction::pause(gap);
-    }
-    let released = inject_send(std::slice::from_ref(release));
-    result.and(released)
-}
-
-/// Reject any character the nested compositor cannot type before it reaches the
-/// wire. The compositor's chartab (`cua_init_keymap`) only covers printable
-/// ASCII (`0x20..=0x7E`) plus newline and tab; anything else — Unicode, other
-/// control bytes — would be silently dropped, so fail loudly instead.
-fn validate_injectable_text(text: &str) -> anyhow::Result<()> {
-    for ch in text.chars() {
-        let ok = ch == '\n' || ch == '\t' || (ch.is_ascii() && !ch.is_ascii_control());
-        if !ok {
-            anyhow::bail!(
-                "cua-compositor cannot type {ch:?}: only printable ASCII plus newline and tab \
-                 are supported in the v1 injection protocol"
-            );
-        }
-    }
-    Ok(())
-}
-
-/// Reject any key name outside the compositor's named-key whitelist before
-/// sending. Mirrors `cua_key_named`; unsupported names must fail here rather
-/// than being silently ignored by the compositor.
-fn validate_injectable_key(key: &str) -> anyhow::Result<()> {
-    let normalized = key.trim().to_ascii_lowercase();
-    if INJECT_NAMED_KEYS.contains(&normalized.as_str()) {
-        Ok(())
-    } else {
-        anyhow::bail!(
-            "cua-compositor does not support key {key:?}; supported keys: {}",
-            INJECT_NAMED_KEYS.join(", ")
-        );
-    }
-}
-
-fn validate_injectable_hotkey(keys: &[String]) -> anyhow::Result<(String, String)> {
-    let (key, modifiers) = keys
-        .split_last()
-        .ok_or_else(|| anyhow::anyhow!("cua-compositor hotkey requires a non-modifier key"))?;
-    let key = key.trim().to_ascii_lowercase();
-    if !(key.len() == 1 && key.is_ascii()) && !INJECT_NAMED_KEYS.contains(&key.as_str()) {
-        anyhow::bail!("cua-compositor does not support hotkey key {key:?}");
-    }
-    let mut normalized = Vec::with_capacity(modifiers.len());
-    for modifier in modifiers {
-        let modifier = modifier.trim().to_ascii_lowercase();
-        let canonical = match modifier.as_str() {
-            "ctrl" | "control" => "ctrl",
-            "shift" => "shift",
-            "alt" | "option" => "alt",
-            "meta" | "super" | "win" | "cmd" => "meta",
-            _ => anyhow::bail!("cua-compositor does not support modifier {modifier:?}"),
-        };
-        normalized.push(canonical);
-    }
-    if normalized.is_empty() {
-        anyhow::bail!("cua-compositor hotkey requires at least one modifier");
-    }
-    Ok((normalized.join(","), key))
-}
-
-/// Interpret the compositor's handshake reply. Accepts only the verbatim v1
-/// banner; a compositor `err ...` line or anything else is a protocol mismatch.
-fn parse_inject_hello(line: &str) -> anyhow::Result<()> {
-    let trimmed = line.trim();
-    if trimmed == INJECT_PROTO_HELLO {
-        Ok(())
-    } else if let Some(reason) = trimmed.strip_prefix("err") {
-        anyhow::bail!(
-            "cua-compositor rejected the v1 handshake:{}",
-            if reason.trim().is_empty() {
-                String::new()
-            } else {
-                format!(" {}", reason.trim())
-            }
-        )
-    } else {
-        anyhow::bail!(
-            "cua-compositor protocol mismatch: expected {INJECT_PROTO_HELLO:?}, got {trimmed:?}"
-        )
-    }
-}
-
-/// Interpret a single per-command acknowledgement line. `ok` succeeds; `err
-/// <reason>` and any unrecognised line fail.
-fn parse_inject_reply(line: &str) -> anyhow::Result<()> {
-    let trimmed = line.trim();
-    if trimmed == "ok" {
-        Ok(())
-    } else if let Some(reason) = trimmed.strip_prefix("err") {
-        let reason = reason.trim();
-        if reason.is_empty() {
-            anyhow::bail!("cua-compositor rejected the command");
-        }
-        anyhow::bail!("cua-compositor rejected the command: {reason}")
-    } else {
-        anyhow::bail!("unexpected cua-compositor response: {trimmed:?}")
-    }
-}
-
-/// Read one newline-terminated response line, mapping timeout and EOF to clear
-/// errors so the caller never blocks forever on an unresponsive compositor.
-fn read_inject_line(reader: &mut impl std::io::BufRead) -> anyhow::Result<String> {
-    let mut line = String::new();
-    let n = reader.read_line(&mut line).map_err(|e| {
-        if matches!(
-            e.kind(),
-            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-        ) {
-            anyhow::anyhow!("cua-compositor did not respond within the timeout")
-        } else {
-            anyhow::anyhow!("cua-compositor read failed: {e}")
-        }
-    })?;
-    if n == 0 {
-        anyhow::bail!("cua-compositor closed the connection before responding");
-    }
-    Ok(line)
-}
-
-/// Connect to the nested cua-compositor control socket, perform the v1
-/// handshake, then send each command line and require exactly one
-/// acknowledgement per command. Fails on protocol mismatch, timeout, EOF, or a
-/// compositor error line — the earlier fire-and-forget path hid all of these.
-fn inject_exchange(lines: &[String]) -> anyhow::Result<Vec<String>> {
-    use std::io::{BufReader, Write};
-    use std::os::unix::net::UnixStream;
-    let path = inject_socket_path().ok_or_else(|| anyhow::anyhow!("CUA_INJECT_SOCKET not set"))?;
-    // The nested compositor may still be starting; retry the connect briefly.
-    let connect_by = crate::interaction::operation_deadline(std::time::Duration::from_secs(3));
-    let stream = loop {
-        match UnixStream::connect(&path) {
-            Ok(s) => break s,
-            Err(_) if std::time::Instant::now() < connect_by => {
-                crate::interaction::pause(std::time::Duration::from_millis(50))
-            }
-            Err(_) => anyhow::bail!("could not connect to inject socket {path}"),
-        }
-    };
-    let read_by = crate::interaction::operation_deadline(std::time::Duration::from_secs(5));
-    crate::session::current().verify_peer(std::os::fd::AsRawFd::as_raw_fd(&stream))?;
-    let mut writer = stream.try_clone()?;
-    let mut reader = BufReader::new(stream);
-    let read_line = |reader: &mut BufReader<UnixStream>| {
-        let remaining = read_by.saturating_duration_since(std::time::Instant::now());
-        anyhow::ensure!(
-            !remaining.is_zero(),
-            "cua-compositor did not respond within the timeout"
-        );
-        reader.get_ref().set_read_timeout(Some(remaining))?;
-        read_inject_line(reader)
-    };
-
-    // v1 handshake: send our banner and require the compositor to echo it.
-    writeln!(writer, "{INJECT_PROTO_HELLO}")?;
-    writer.flush()?;
-    parse_inject_hello(&read_line(&mut reader)?)?;
-
-    let mut replies = Vec::with_capacity(lines.len());
-    // One command per line; block on its response before the next.
-    for l in lines {
-        writeln!(writer, "{l}")?;
-        writer.flush()?;
-        replies.push(read_line(&mut reader)?);
-    }
-    Ok(replies)
-}
-
-fn inject_send(lines: &[String]) -> anyhow::Result<()> {
-    for reply in inject_exchange(lines)? {
-        parse_inject_reply(&reply)?;
-    }
-    Ok(())
-}
-
-/// One `g <pid>` reply from the nested compositor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct InjectGeometry {
-    /// Rebases AT-SPI `Window` coordinates into output coordinates.
-    pub(crate) accessibility_offset: (i32, i32),
-    /// Top-left of the window's root surface in the output.
-    pub(crate) origin: (i32, i32),
-    /// The xdg window geometry size. GTK's AT-SPI frame also counts its
-    /// client-side shadow, so only this size matches the captured window.
-    /// Compositor builds that predate it omit it.
-    size: Option<(u32, u32)>,
-}
-
-fn parse_inject_geometry(line: &str) -> anyhow::Result<InjectGeometry> {
-    let fields = line.split_whitespace().collect::<Vec<_>>();
-    if fields.first() == Some(&"geometry") && matches!(fields.len(), 5 | 7) {
-        let size = match fields.get(5..7) {
-            Some([width, height]) => {
-                let size: (u32, u32) = (width.parse()?, height.parse()?);
-                anyhow::ensure!(
-                    size.0 > 0 && size.1 > 0,
-                    "cua-compositor reported an empty window geometry"
-                );
-                Some(size)
-            }
-            _ => None,
-        };
-        return Ok(InjectGeometry {
-            accessibility_offset: (fields[1].parse()?, fields[2].parse()?),
-            origin: (fields[3].parse()?, fields[4].parse()?),
-            size,
-        });
-    }
-    if let Some(reason) = line.trim().strip_prefix("err") {
-        anyhow::bail!("cua-compositor geometry query failed: {}", reason.trim());
-    }
-    anyhow::bail!(
-        "unexpected cua-compositor geometry response: {:?}",
-        line.trim()
-    )
-}
-
-pub(crate) fn inject_geometry(pid: u32) -> Option<InjectGeometry> {
-    if !is_inject_mode() || pid == 0 {
-        return None;
-    }
-    let replies = inject_exchange(&[format!("g {pid}")]).ok()?;
-    replies
-        .first()
-        .and_then(|line| parse_inject_geometry(line).ok())
-}
-
-/// Return the offset that rebases native Wayland accessibility coordinates into
-/// the nested compositor's root-surface/output coordinate space.
-pub fn inject_accessibility_offset(pid: u32) -> Option<(i32, i32)> {
-    inject_geometry(pid).map(|geometry| geometry.accessibility_offset)
-}
-
-/// Replace an AT-SPI window rectangle with the one the nested compositor
-/// places and captures.
-pub(crate) fn apply_inject_geometry(window: &mut WindowInfo, geometry: InjectGeometry) {
-    (window.x, window.y) = geometry.origin;
-    if let Some((width, height)) = geometry.size {
-        window.width = width;
-        window.height = height;
-    }
-}
-
 /// An app id is only a label. Never resolve a control target from it.
 pub fn app_id_for_window(window_id: u64) -> Option<String> {
     let label = crate::inventory::resolve(crate::inventory::WindowKey::current(window_id), None)
@@ -3417,206 +2993,6 @@ pub fn wm_class_dispatch(window_id: u64) -> Option<(String, String)> {
         return Some((app.clone(), app));
     }
     crate::x11::wm_class_for_window(window_id)
-}
-
-fn to_hex(s: &str) -> String {
-    s.bytes().map(|b| format!("{b:02x}")).collect()
-}
-
-/// The private compositor accepts only a unique, live client for this PID.
-pub fn inject_target_for_window(window_id: u64) -> anyhow::Result<String> {
-    inject_target_for_window_with_pid(window_id, None)
-}
-
-fn inject_target_for_window_with_pid(
-    window_id: u64,
-    target_pid: Option<u32>,
-) -> anyhow::Result<String> {
-    let target =
-        crate::inventory::resolve(crate::inventory::WindowKey::current(window_id), target_pid)?;
-    anyhow::ensure!(
-        target.provider == crate::inventory::Provider::Injected,
-        "not an injected window"
-    );
-    let owner = target.require_exact()?;
-    Ok(inject_client(owner.pid, target_pid.is_some()))
-}
-
-/// A root selector allows the private compositor to check a browser client
-/// which belongs to a renderer child of the owner process.
-fn inject_client(pid: u32, root: bool) -> String {
-    let selector = if root { "root" } else { "pid" };
-    format!("{selector}:{pid}")
-}
-
-pub fn inject_type_text(target_pid: u32, window_id: u64, text: &str) -> anyhow::Result<()> {
-    validate_injectable_text(text)?;
-    let app = inject_target_for_window_with_pid(window_id, Some(target_pid))?;
-    inject_send(&[format!("t {app} {}", to_hex(text))])
-}
-
-/// Focus-free named-key press into the window's surface. Rejects any key
-/// outside the compositor's whitelist before touching the socket.
-pub fn inject_press_key(target_pid: u32, window_id: u64, key: &str) -> anyhow::Result<()> {
-    validate_injectable_key(key)?;
-    let app = inject_target_for_window_with_pid(window_id, Some(target_pid))?;
-    inject_send(&[format!("k {app} {}", key.trim())])
-}
-
-/// Focus-free modifier chord into the target surface.
-pub fn inject_hotkey(target_pid: u32, window_id: u64, keys: &[String]) -> anyhow::Result<()> {
-    let (modifiers, key) = validate_injectable_hotkey(keys)?;
-    let app = inject_target_for_window_with_pid(window_id, Some(target_pid))?;
-    inject_send(&[format!("h {app} {modifiers} {key}")])
-}
-
-/// Focus-free wheel/axis input at one target-local point.
-pub fn inject_scroll(
-    target_pid: u32,
-    window_id: u64,
-    x: f64,
-    y: f64,
-    direction: &str,
-    amount: u32,
-) -> anyhow::Result<()> {
-    let app = inject_target_for_window_with_pid(window_id, Some(target_pid))?;
-    let (axis, value) = inject_scroll_axis(direction)?;
-    let mut lines = vec![format!("m {app} 0 {x:.1} {y:.1}")];
-    lines.extend((0..amount.max(1)).map(|_| format!("a {app} 0 {axis} {value:.1}")));
-    inject_send(&lines)
-}
-
-/// Focus-free click into the window's surface via the nested cua-compositor.
-/// Coordinates are window-local, matching the rest of the inject protocol.
-pub fn inject_click(
-    target_pid: u32,
-    window_id: u64,
-    x: f64,
-    y: f64,
-    count: u32,
-    button: u8,
-) -> anyhow::Result<()> {
-    let app = inject_target_for_window_with_pid(window_id, Some(target_pid))?;
-    let btn = evdev_pointer_button(button);
-    let n = count.max(1);
-    let mut lines = Vec::with_capacity((n as usize) * 4);
-    for i in 0..n {
-        if i > 0 {
-            // The line protocol is batch-oriented, so use a tiny move-only
-            // separator between clicks to give the compositor a frame boundary
-            // without introducing a protocol-level sleep primitive.
-            lines.push(format!("m {app} 0 {x:.1} {y:.1}"));
-        }
-        lines.push(format!("m {app} 0 {x:.1} {y:.1}"));
-        lines.push(format!("b {app} 0 {btn} 1"));
-        lines.push(format!("b {app} 0 {btn} 0"));
-    }
-    inject_send(&lines)
-}
-
-/// A single pointer drag for `inject_parallel_drags`: window-local waypoints,
-/// driven by cursor `idx` so several run concurrently on one window.
-pub struct InjectDrag {
-    pub app_id: String,
-    pub idx: usize,
-    pub x_button: u32,
-    pub path: Vec<(f64, f64)>,
-    pub steps: usize,
-}
-
-fn resample(path: &[(f64, f64)], steps: usize) -> Vec<(f64, f64)> {
-    if path.len() < 2 || steps == 0 {
-        return path.to_vec();
-    }
-    let seglen: Vec<f64> = path
-        .windows(2)
-        .map(|w| ((w[1].0 - w[0].0).powi(2) + (w[1].1 - w[0].1).powi(2)).sqrt())
-        .collect();
-    let total: f64 = seglen.iter().sum();
-    if total == 0.0 {
-        return vec![path[0]; steps + 1];
-    }
-    let mut out = Vec::with_capacity(steps + 1);
-    for s in 0..=steps {
-        let target = total * (s as f64) / (steps as f64);
-        let mut acc = 0.0;
-        let mut pt = path[path.len() - 1];
-        for (i, &l) in seglen.iter().enumerate() {
-            if acc + l >= target || i == seglen.len() - 1 {
-                let f = if l > 0.0 { (target - acc) / l } else { 0.0 };
-                pt = (
-                    path[i].0 + (path[i + 1].0 - path[i].0) * f,
-                    path[i].1 + (path[i + 1].1 - path[i].1) * f,
-                );
-                break;
-            }
-            acc += l;
-        }
-        out.push(pt);
-    }
-    out
-}
-
-/// Run N pointer drags concurrently on their target windows: each cursor presses
-/// at its start, glides through its (interleaved) waypoints, and releases. This
-/// is true multi-cursor — each `idx` is an independent cursor in the compositor.
-pub fn inject_parallel_drags(drags: &[InjectDrag]) -> anyhow::Result<()> {
-    if drags.is_empty() {
-        return Ok(());
-    }
-    let resampled: Vec<Vec<(f64, f64)>> = drags
-        .iter()
-        .map(|d| resample(&d.path, d.steps.max(1)))
-        .collect();
-    let max_steps = resampled.iter().map(|p| p.len()).max().unwrap_or(0);
-    let mut lines = Vec::new();
-    // Press each cursor at its start point.
-    for (d, pts) in drags.iter().zip(&resampled) {
-        let (x, y) = pts[0];
-        lines.push(format!("m {} {} {x:.1} {y:.1}", d.app_id, d.idx));
-        lines.push(format!(
-            "b {} {} {} 1",
-            d.app_id,
-            d.idx,
-            evdev_pointer_button(d.x_button.try_into()?)
-        ));
-    }
-    // Glide all cursors together, one interleaved step at a time.
-    for s in 1..max_steps {
-        for (d, pts) in drags.iter().zip(&resampled) {
-            let (x, y) = pts[s.min(pts.len() - 1)];
-            lines.push(format!("m {} {} {x:.1} {y:.1}", d.app_id, d.idx));
-        }
-    }
-    // Release each cursor.
-    for (d, _) in drags.iter().zip(&resampled) {
-        lines.push(format!(
-            "b {} {} {} 0",
-            d.app_id,
-            d.idx,
-            evdev_pointer_button(d.x_button.try_into()?)
-        ));
-    }
-    inject_send(&lines)
-}
-
-/// Focus-free single drag using the same per-surface path as parallel drags.
-pub fn inject_drag(
-    target_pid: u32,
-    window_id: u64,
-    from: (f64, f64),
-    to: (f64, f64),
-    steps: usize,
-    x_button: u32,
-) -> anyhow::Result<()> {
-    let app_id = inject_target_for_window_with_pid(window_id, Some(target_pid))?;
-    inject_parallel_drags(&[InjectDrag {
-        app_id,
-        idx: 0,
-        x_button,
-        path: vec![from, to],
-        steps,
-    }])
 }
 
 /// A niri window as a listing entry. Only a placed floating window has
@@ -4282,13 +3658,6 @@ mod tests {
     }
 
     #[test]
-    fn injector_never_accepts_an_arbitrary_pid_or_application_label() {
-        assert_eq!(inject_client(123, true), "root:123");
-        assert_eq!(inject_client(123, false), "pid:123");
-        assert!(inject_target_for_window_with_pid(0, Some(123)).is_err());
-    }
-
-    #[test]
     fn ambiguous_enrichment_does_not_attest_an_owner() {
         let result = enrich_native_windows(
             vec![window(77, None, "Duplicate")],
@@ -4473,61 +3842,6 @@ mod tests {
     }
 
     #[test]
-    fn injectable_text_accepts_printable_ascii_newline_and_tab() {
-        validate_injectable_text("Hello, World! 123 @#$%\t\n").expect("printable ASCII is typable");
-        // The full printable ASCII span the compositor chartab covers.
-        let printable: String = (0x20u8..=0x7e).map(|b| b as char).collect();
-        validate_injectable_text(&printable).expect("every printable ASCII byte is typable");
-    }
-
-    #[test]
-    fn injectable_text_rejects_unicode_and_other_controls() {
-        for bad in [
-            "café",
-            "emoji 😀",
-            "bell\u{07}",
-            "null\u{00}",
-            "delete\u{7f}",
-            "cr\r",
-        ] {
-            assert!(
-                validate_injectable_text(bad).is_err(),
-                "{bad:?} must be rejected before it reaches the compositor"
-            );
-        }
-    }
-
-    #[test]
-    fn injectable_key_accepts_whitelist_case_insensitively() {
-        for good in [
-            "enter", "Enter", "RETURN", "tab", "Escape", "esc", "space", "up", "Left", "f1", "F12",
-        ] {
-            validate_injectable_key(good).unwrap_or_else(|e| panic!("{good:?} should pass: {e}"));
-        }
-    }
-
-    #[test]
-    fn injectable_key_rejects_unsupported_names() {
-        for bad in ["f13", "ctrl", "a", "delete", "home", "pageup", ""] {
-            assert!(
-                validate_injectable_key(bad).is_err(),
-                "{bad:?} is not in the compositor whitelist"
-            );
-        }
-    }
-
-    #[test]
-    fn injectable_hotkey_normalizes_supported_chords() {
-        let keys = vec!["control".to_owned(), "SHIFT".to_owned(), "7".to_owned()];
-        assert_eq!(
-            validate_injectable_hotkey(&keys).expect("supported chord"),
-            ("ctrl,shift".to_owned(), "7".to_owned())
-        );
-        assert!(validate_injectable_hotkey(&["7".to_owned()]).is_err());
-        assert!(validate_injectable_hotkey(&["hyper".to_owned(), "k".to_owned()]).is_err());
-    }
-
-    #[test]
     fn standalone_modifiers_map_to_native_keyboard_keys() {
         for (aliases, keysym, evdev) in [
             (&["ctrl", "control"][..], "Control_L", 29),
@@ -4568,125 +3882,6 @@ mod tests {
                 "-s", "20", "-m", "shift", "-m", "ctrl",
             ]
         );
-    }
-
-    #[test]
-    fn compositor_geometry_replaces_the_shadowed_accessibility_frame() {
-        // GTK3's accessible frame on cua-compositor counts its 26x23 px
-        // client-side shadow; the compositor places and captures 560x757.
-        let mut window = WindowInfo {
-            xid: 1,
-            pid: Some(7),
-            app_name: "main.py".into(),
-            title: "CuaTestHarness GTK3".into(),
-            is_on_screen: true,
-            z_index: None,
-            x: 0,
-            y: 0,
-            width: 612,
-            height: 809,
-        };
-        let reply = parse_inject_geometry("geometry -26 -23 0 0 560 757").unwrap();
-        apply_inject_geometry(&mut window, reply);
-        assert_eq!(
-            (window.x, window.y, window.width, window.height),
-            (0, 0, 560, 757)
-        );
-
-        let older = parse_inject_geometry("geometry -26 -23 40 50").unwrap();
-        apply_inject_geometry(&mut window, older);
-        assert_eq!(
-            (window.x, window.y, window.width, window.height),
-            (40, 50, 560, 757)
-        );
-    }
-
-    #[test]
-    fn desktop_drag_sends_press_motions_and_release_at_the_endpoints() {
-        assert_eq!(
-            inject_drag_desktop_lines((10, 20), (50, -20), 4, 272),
-            vec![
-                "n 10 20",
-                "p 10 20 272 1",
-                "n 20 10",
-                "n 30 0",
-                "n 40 -10",
-                "n 50 -20",
-                "p 50 -20 272 0",
-            ]
-        );
-        // Zero steps still reaches the endpoint before the release.
-        assert_eq!(
-            inject_drag_desktop_lines((1, 2), (3, 4), 0, 273),
-            vec!["n 1 2", "p 1 2 273 1", "n 3 4", "p 3 4 273 0"]
-        );
-    }
-
-    #[test]
-    fn desktop_scroll_sends_one_compositor_hit_tested_wheel_line_per_tick() {
-        assert_eq!(
-            inject_scroll_desktop_lines(118, 740, "down", 3).unwrap(),
-            vec!["e 118 740 0 15.0"; 3]
-        );
-        assert_eq!(
-            inject_scroll_desktop_lines(5, 6, "LEFT", 0).unwrap(),
-            vec!["e 5 6 1 -15.0"]
-        );
-        assert_eq!(
-            inject_scroll_desktop_lines(5, 6, "up", 1).unwrap(),
-            vec!["e 5 6 0 -15.0"]
-        );
-        assert_eq!(
-            inject_scroll_desktop_lines(5, 6, "diagonal", 1)
-                .unwrap_err()
-                .to_string(),
-            "unsupported cua-compositor scroll direction \"diagonal\""
-        );
-    }
-
-    #[test]
-    fn hello_reply_parses_exact_banner_and_rejects_mismatch() {
-        parse_inject_hello("cua-inject v1\n").expect("verbatim banner is accepted");
-        parse_inject_hello("  cua-inject v1  ").expect("surrounding whitespace is tolerated");
-        assert!(parse_inject_hello("cua-inject v2").is_err());
-        assert!(parse_inject_hello("err unsupported-version").is_err());
-        assert!(parse_inject_hello("garbage").is_err());
-    }
-
-    #[test]
-    fn command_reply_parses_ok_and_surfaces_error_reason() {
-        parse_inject_reply("ok\n").expect("ok is success");
-        parse_inject_reply("ok").expect("ok without newline is success");
-        let err = parse_inject_reply("err ambiguous-app-id\n").unwrap_err();
-        assert!(err.to_string().contains("ambiguous-app-id"));
-        assert!(parse_inject_reply("err").is_err());
-        assert!(parse_inject_reply("maybe").is_err());
-    }
-
-    #[test]
-    fn geometry_reply_is_strict_and_signed() {
-        assert_eq!(
-            parse_inject_geometry("geometry -4 23 10 20\n").unwrap(),
-            InjectGeometry {
-                accessibility_offset: (-4, 23),
-                origin: (10, 20),
-                size: None,
-            }
-        );
-        assert_eq!(
-            parse_inject_geometry("geometry -26 -23 0 0 560 757").unwrap(),
-            InjectGeometry {
-                accessibility_offset: (-26, -23),
-                origin: (0, 0),
-                size: Some((560, 757)),
-            }
-        );
-        assert!(parse_inject_geometry("geometry 1").is_err());
-        assert!(parse_inject_geometry("geometry -26 -23 0 0 560").is_err());
-        assert!(parse_inject_geometry("geometry -26 -23 0 0 0 757").is_err());
-        assert!(parse_inject_geometry("geometry -26 -23 0 0 -560 757").is_err());
-        assert!(parse_inject_geometry("err target-not-found").is_err());
-        assert!(parse_inject_geometry("ok").is_err());
     }
 }
 

@@ -719,9 +719,9 @@ fn protocols(session: &LinuxSession, filter: Option<u32>) -> Result<Listing> {
                 let geometry = info
                     .pid
                     .filter(|pid| counts.get(pid) == Some(&1))
-                    .and_then(wayland::inject_geometry);
+                    .and_then(wayland::cua_compositor::geometry);
                 if let Some(g) = geometry {
-                    wayland::apply_inject_geometry(&mut info, g);
+                    wayland::cua_compositor::apply_geometry(&mut info, g);
                     let mut record = WindowRecord::new(generation, provider, info);
                     record.content_offset = (
                         g.accessibility_offset.0.saturating_sub(g.origin.0),

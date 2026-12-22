@@ -780,7 +780,7 @@ impl ForegroundRoute {
                 );
                 Ok(())
             }
-            Self::Injected => crate::wayland::activate_injected(permit, pid, id),
+            Self::Injected => crate::wayland::cua_compositor::activate(permit, pid, id),
         }
     }
 

@@ -909,6 +909,125 @@ class PinsTest(unittest.TestCase):
         self.assertEqual(self.out.read_text(), "competitor")
         self.assertEqual([p.name for p in self.out.parent.iterdir()], [self.out.name])
 
+    def test_browser_pin_recording_and_check(self) -> None:
+        root = Path(self.tmp.name)
+        bin_dir = root / "browser-bin"
+        bin_dir.mkdir()
+        chromium = bin_dir / "chromium"
+        chromium.write_text('#!/bin/sh\necho "Chromium 156.0.4"\n')
+        chromium.chmod(0o755)
+        alt = root / "alt-browser"
+        alt.write_text('#!/bin/sh\necho "Chromium 157.0.0"\n')
+        alt.chmod(0o755)
+        env = {k: v for k, v in os.environ.items() if k != desktop.LINUX_BROWSER_ENV}
+        env["PATH"] = str(bin_dir)
+
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.object(pins_tool, "in_checkout", return_value=False),
+        ):
+            self.assertEqual(self.run_tool(), 0)
+        pins = json.loads(self.out.read_text())
+        self.assertEqual(
+            pins["browser"],
+            {
+                "name": "chromium",
+                "path": str(chromium),
+                "resolved_path": str(chromium.resolve()),
+                "version": "Chromium 156.0.4",
+            },
+        )
+        # observed_pins + check_pins passes on match and fails on version drift.
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.object(desktop, "detect_platform", return_value="linux"),
+            mock.patch.object(ca, "CLAUDE_BIN", Path("/nonexistent")),
+        ):
+            rows = dict(
+                (n, s)
+                for n, s, _ in rb.check_pins({"platform": "linux", "browser": pins["browser"]}, [])
+            )
+            self.assertEqual(rows["pin browser"], "pass")
+            chromium.write_text('#!/bin/sh\necho "Chromium 156.0.99"\n')
+            rows = dict(
+                (n, s)
+                for n, s, _ in rb.check_pins({"platform": "linux", "browser": pins["browser"]}, [])
+            )
+            self.assertEqual(rows["pin browser"], "fail")
+            chromium.unlink()
+            rows = dict(
+                (n, s)
+                for n, s, _ in rb.check_pins({"platform": "linux", "browser": pins["browser"]}, [])
+            )
+            self.assertEqual(rows["pin browser"], "fail")
+
+        # When no browser is installed, the browser pin is omitted.
+        out_empty = root / "pins" / "linux-nobrowser.json"
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.object(pins_tool, "in_checkout", return_value=False),
+        ):
+            self.assertEqual(
+                pins_tool.main(
+                    [
+                        "--cua-bin",
+                        str(self.bin),
+                        "--cua-skills",
+                        str(self.skills),
+                        "--doctor-json",
+                        str(self.doctor),
+                        "--out",
+                        str(out_empty),
+                    ]
+                ),
+                0,
+            )
+        self.assertNotIn("browser", json.loads(out_empty.read_text()))
+
+        # --browser-bin wins over CDB_BROWSER_BIN, and missing explicit overrides fail.
+        out2 = root / "pins" / "linux-alt.json"
+        with (
+            mock.patch.dict(os.environ, {desktop.LINUX_BROWSER_ENV: str(chromium)}),
+            mock.patch.object(pins_tool, "in_checkout", return_value=False),
+        ):
+            self.assertEqual(
+                pins_tool.main(
+                    [
+                        "--cua-bin",
+                        str(self.bin),
+                        "--cua-skills",
+                        str(self.skills),
+                        "--doctor-json",
+                        str(self.doctor),
+                        "--out",
+                        str(out2),
+                        "--browser-bin",
+                        str(alt),
+                    ]
+                ),
+                0,
+            )
+        self.assertEqual(json.loads(out2.read_text())["browser"]["version"], "Chromium 157.0.0")
+        out3 = root / "pins" / "linux-missing.json"
+        with (
+            mock.patch.dict(os.environ, {desktop.LINUX_BROWSER_ENV: str(root / "nope")}),
+            mock.patch.object(pins_tool, "in_checkout", return_value=False),
+            self.assertRaises(SystemExit),
+        ):
+            pins_tool.main(
+                [
+                    "--cua-bin",
+                    str(self.bin),
+                    "--cua-skills",
+                    str(self.skills),
+                    "--doctor-json",
+                    str(self.doctor),
+                    "--out",
+                    str(out3),
+                ]
+            )
+        self.assertFalse(out3.exists())
+
     def test_refuses_inside_checkout(self) -> None:
         self.out = BENCH / "should-not-exist.json"
         with self.assertRaises(SystemExit):

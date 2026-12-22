@@ -42,74 +42,110 @@ public actor SSHClient {
 
     /// Execute a command on the remote host
     public func execute(command: String, timeout: TimeInterval = 60) async throws -> SSHResult {
-        let channel = try await connect()
+        let hasTimeout = timeout > 0 && timeout.isFinite
+        let deadline: NIODeadline? = hasTimeout ? .now() + Self.timeAmount(for: timeout) : nil
+        let effectiveConnectTimeout = Self.effectiveConnectTimeout(
+            connectTimeout: connectTimeout,
+            commandTimeout: timeout
+        )
+        let channel = try await connect(timeout: effectiveConnectTimeout)
+        let eventLoop = channel.eventLoop
 
         // Create a promise for the result
-        let resultPromise = channel.eventLoop.makePromise(of: SSHResult.self)
+        let resultPromise = eventLoop.makePromise(of: SSHResult.self)
         let resultState = CommandResultState(promise: resultPromise)
+
+        // Schedule the timeout before opening the SSH session channel so a TCP
+        // connection that stalls during SSH banner exchange, handshake, auth,
+        // or channel open cannot block indefinitely.
+        var timeoutTask: Scheduled<Void>?
+        if let deadline {
+            let remaining = deadline - .now()
+            if remaining <= .nanoseconds(0) {
+                resultState.fail(SSHError.timeout)
+                channel.close(promise: nil)
+                throw SSHError.timeout
+            }
+            timeoutTask = eventLoop.scheduleTask(in: remaining) {
+                resultState.fail(SSHError.timeout)
+                channel.close(promise: nil)
+            }
+        }
+        defer {
+            timeoutTask?.cancel()
+        }
 
         // Create the child promise only after locating NIOSSHHandler. If the
         // connection closes first, flatMap is skipped; a promise created outside
         // this closure would then be released unfulfilled and SwiftNIO traps in
         // EventLoopFuture.deinit.
-        let childChannel: Channel
-        do {
-            childChannel = try await Self.makeChildChannelFuture(
-                handlerFuture: channel.pipeline.handler(type: NIOSSHHandler.self),
-                eventLoop: channel.eventLoop
-            ) { sshHandler, childChannelPromise in
-                sshHandler.createChannel(childChannelPromise) { childChannel, channelType in
-                    guard channelType == .session else {
-                        return channel.eventLoop.makeFailedFuture(
-                            SSHError.connectionFailed("Invalid channel type")
-                        )
-                    }
-
-                    return childChannel.eventLoop.makeCompletedFuture {
-                        let execHandler = CommandExecHandler(
-                            command: command,
-                            resultState: resultState
-                        )
-                        try childChannel.pipeline.syncOperations.addHandler(execHandler)
-                    }
+        let childChannelFuture = Self.makeChildChannelFuture(
+            handlerFuture: channel.pipeline.handler(type: NIOSSHHandler.self),
+            eventLoop: eventLoop
+        ) { sshHandler, childChannelPromise in
+            sshHandler.createChannel(childChannelPromise) { childChannel, channelType in
+                guard channelType == .session else {
+                    return eventLoop.makeFailedFuture(
+                        SSHError.connectionFailed("Invalid channel type")
+                    )
                 }
-            }.get()
-        } catch {
-            // The command handler never took ownership of resultState, so resolve
-            // its promise before unwinding this operation.
-            resultState.fail(error)
-            try? await channel.close().get()
-            throw error
+
+                return childChannel.eventLoop.makeCompletedFuture {
+                    let execHandler = CommandExecHandler(
+                        command: command,
+                        resultState: resultState
+                    )
+                    try childChannel.pipeline.syncOperations.addHandler(execHandler)
+                }
+            }
         }
 
-        // Set up timeout if specified
-        if timeout > 0 {
-            let timeoutTask = channel.eventLoop.scheduleTask(in: .seconds(Int64(timeout))) {
-                resultState.fail(SSHError.timeout)
-                childChannel.close(promise: nil)
+        childChannelFuture.whenFailure { error in
+            if let sshError = error as? SSHError {
+                resultState.fail(sshError)
+            } else if error is IOError
+                || error is NIOConnectionError
+                || error is ChannelError
+                || error is ChannelPipelineError
+            {
+                resultState.fail(SSHError.connectionFailed(String(describing: error)))
+            } else if let nioSSHError = error as? NIOSSHError,
+                nioSSHError.type == .tcpShutdown || nioSSHError.type == .creatingChannelAfterClosure
+            {
+                resultState.fail(SSHError.connectionFailed(String(describing: nioSSHError)))
+            } else {
+                resultState.fail(error)
             }
+        }
 
-            // Cancel timeout when result is received
+        channel.closeFuture.whenComplete { _ in
+            resultState.fail(SSHError.connectionFailed("SSH connection closed unexpectedly"))
+        }
+
+        if let scheduledTimeout = timeoutTask {
             resultState.futureResult.whenComplete { _ in
-                timeoutTask.cancel()
+                scheduledTimeout.cancel()
             }
         }
 
         do {
-            let result = try await resultState.futureResult.get()
-            try? await childChannel.closeFuture.get()
-            try? await channel.close().get()
+            let result = try await withTaskCancellationHandler {
+                try await resultState.futureResult.get()
+            } onCancel: {
+                resultState.fail(CancellationError())
+                channel.close(promise: nil)
+            }
+            channel.close(promise: nil)
             return result
         } catch {
-            try? await childChannel.close().get()
-            try? await channel.close().get()
+            channel.close(promise: nil)
             throw error
         }
     }
 
     /// Start an interactive SSH session
     public func interactive() async throws {
-        let channel = try await connect()
+        let channel = try await connect(timeout: connectTimeout)
 
         // As in execute(), do not allocate the child promise until handler
         // lookup succeeds or a disconnect race can leak an unfulfilled promise.
@@ -165,7 +201,7 @@ public actor SSHClient {
     }
 
     /// Connect to the SSH server and return the channel
-    private func connect() async throws -> Channel {
+    private func connect(timeout: TimeInterval) async throws -> Channel {
         let user = self.user
         let password = self.password
         let bootstrap = ClientBootstrap(group: Self.sharedEventLoopGroup)
@@ -190,13 +226,30 @@ public actor SSHClient {
             }
             .channelOption(ChannelOptions.socket(SocketOptionLevel(SOL_SOCKET), SO_REUSEADDR), value: 1)
             .channelOption(ChannelOptions.socket(SocketOptionLevel(IPPROTO_TCP), TCP_NODELAY), value: 1)
-            .connectTimeout(.seconds(max(1, Int64(connectTimeout.rounded(.up)))))
+            .connectTimeout(Self.timeAmount(for: Self.effectiveConnectTimeout(connectTimeout: timeout, commandTimeout: 0)))
 
         do {
             return try await bootstrap.connect(host: host, port: port).get()
         } catch {
             throw SSHError.connectionFailed(error.localizedDescription)
         }
+    }
+
+    static func effectiveConnectTimeout(
+        connectTimeout: TimeInterval,
+        commandTimeout: TimeInterval
+    ) -> TimeInterval {
+        let validConnect = connectTimeout > 0 && connectTimeout.isFinite ? connectTimeout : 30
+        if commandTimeout > 0 && commandTimeout.isFinite {
+            return min(validConnect, commandTimeout)
+        }
+        return validConnect
+    }
+
+    private static func timeAmount(for seconds: TimeInterval) -> TimeAmount {
+        let maxNanoseconds = TimeInterval(Int64.max / 2)
+        let clamped = min(max(seconds * 1_000_000_000, 1), maxNanoseconds)
+        return .nanoseconds(Int64(clamped.rounded(.up)))
     }
 }
 

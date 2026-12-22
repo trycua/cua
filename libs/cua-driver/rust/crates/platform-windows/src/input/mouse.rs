@@ -12,7 +12,7 @@ use cua_driver_core::desktop_state::{desktop, Dispatch};
 use std::thread::sleep;
 use std::time::Duration;
 use windows::core::{Error, Owned};
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
 use windows::Win32::System::Diagnostics::Debug::{self, GetThreadContext, CONTEXT};
 use windows::Win32::System::Threading;
@@ -23,13 +23,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_WHEEL, MOUSEINPUT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    ChildWindowFromPointEx, GetAncestor, GetClassLongPtrW, GetCursorPos, GetForegroundWindow,
-    GetSystemMetrics, GetWindowLongPtrW, IsWindow, PostMessageW, SetCursorPos, SetWindowPos,
-    WindowFromPoint, CS_DBLCLKS, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, CWP_SKIPTRANSPARENT, GA_ROOT,
-    GCL_STYLE, GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, SM_CXVIRTUALSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN,
-    WM_MBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WS_EX_TOPMOST,
+    ChildWindowFromPointEx, GetAncestor, GetClassLongPtrW, GetClipCursor, GetCursorPos,
+    GetForegroundWindow, GetSystemMetrics, GetWindowLongPtrW, IsWindow, PostMessageW, SetCursorPos,
+    SetWindowPos, WindowFromPoint, CS_DBLCLKS, CWP_SKIPDISABLED, CWP_SKIPINVISIBLE,
+    CWP_SKIPTRANSPARENT, GA_ROOT, GCL_STYLE, GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK,
+    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WS_EX_TOPMOST,
 };
 
 const MK_LBUTTON: u32 = 0x0001;
@@ -816,6 +817,15 @@ fn send_click_synthesized_mods_impl(
         // Move the cursor so the OS hover state matches before the click; the
         // MOUSEEVENTF_MOVE input ensures Chromium's input filter sees a
         // coordinated move event.
+        if mode == ClickMode::Window {
+            let mut clip = RECT::default();
+            let clip = GetClipCursor(&mut clip).ok().map(|()| clip);
+            if cursor_clip_excludes_point(clip, sx, sy) {
+                bail!(
+                    "foreground_unavailable: Windows cursor clip excludes requested point ({sx}, {sy}); no mouse input was sent"
+                );
+            }
+        }
         let _ = SetCursorPos(sx, sy);
 
         // Windows can clamp a successful move if the clip changes. Check
@@ -953,6 +963,16 @@ fn verify_window_click_position(sx: i32, sy: i32, actual: Option<POINT>) -> Resu
 
 fn cursor_still_at_injected_click(x: i32, y: i32, click_x: i32, click_y: i32) -> bool {
     x.abs_diff(click_x) <= 2 && y.abs_diff(click_y) <= 2
+}
+
+fn cursor_clip_excludes_point(clip: Option<RECT>, x: i32, y: i32) -> bool {
+    let Some(clip) = clip else {
+        return false;
+    };
+    if clip.left >= clip.right || clip.top >= clip.bottom {
+        return false;
+    }
+    x < clip.left || x >= clip.right || y < clip.top || y >= clip.bottom
 }
 
 /// Press-hold-move-release drag via `SendInput`, used by the `drag` tool's
@@ -1526,6 +1546,39 @@ mod cursor_restore_tests {
         assert!(!cursor_still_at_injected_click(-97, 200, -100, 200));
         assert!(!cursor_still_at_injected_click(-100, 203, -100, 200));
         assert!(!cursor_still_at_injected_click(i32::MIN, 0, i32::MAX, 0));
+    }
+}
+
+#[cfg(test)]
+mod cursor_clip_tests {
+    use super::cursor_clip_excludes_point;
+    use windows::Win32::Foundation::RECT;
+
+    #[test]
+    fn refuses_points_outside_a_valid_clip_and_allows_inclusive_top_left() {
+        let clip = RECT {
+            left: -100,
+            top: 20,
+            right: 50,
+            bottom: 120,
+        };
+        assert!(!cursor_clip_excludes_point(Some(clip), -100, 20));
+        assert!(!cursor_clip_excludes_point(Some(clip), 49, 119));
+        assert!(cursor_clip_excludes_point(Some(clip), -101, 20));
+        assert!(cursor_clip_excludes_point(Some(clip), 50, 20));
+        assert!(cursor_clip_excludes_point(Some(clip), 0, 120));
+    }
+
+    #[test]
+    fn invalid_or_unavailable_clip_preserves_the_existing_path() {
+        let invalid = RECT {
+            left: 10,
+            top: 20,
+            right: 10,
+            bottom: 30,
+        };
+        assert!(!cursor_clip_excludes_point(Some(invalid), 1, 2));
+        assert!(!cursor_clip_excludes_point(None, 1, 2));
     }
 }
 

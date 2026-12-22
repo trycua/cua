@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.43.12](https://github.com/trycua/cua/compare/cua-spaces-v0.43.11...cua-spaces-v0.43.12) (2026-12-22)
+
+
+### Bug Fixes
+
+* **cua-cluster:** honor cancels while recording job acceptance ([#10078](https://github.com/trycua/cua/issues/10078)) ([47e018b](https://github.com/trycua/cua/commit/47e018b0e031e14f5a50e5c96aa44f0552871b7a))
+
 ## [0.43.11](https://github.com/trycua/cua/compare/cua-spaces-v0.43.10...cua-spaces-v0.43.11) (2026-12-22)
 
 

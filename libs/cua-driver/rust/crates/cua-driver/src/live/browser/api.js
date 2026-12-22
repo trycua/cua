@@ -19,7 +19,7 @@
       return call(method, args);
     };
     const snapshot = (opts = {}) => remember(send("snapshot", { opts }));
-    const query = (find, actionsOnly = false) => {
+    const query = (find, actionsOnly = false, action = null) => {
       if (typeof find === "string") find = { text: find };
       if (!find || typeof find !== "object" ||
           Object.keys(find).some(k => !["role", "name", "text", "nth"].includes(k)))
@@ -30,8 +30,9 @@
       }
       if (!(role || name || text)) throw Error("Specify role, name or text");
       if (nth !== undefined && !(Number.isInteger(nth) && nth >= 0)) throw Error("Invalid nth");
-      const state = send("snapshot", {});
-      if (mutated) remember(state);
+      const q = name || text || role;
+      const state = send("snapshot", q ? { opts: { query: q } } : {});
+      if (mutated && !q) remember(state);
       const { refs, content } = state;
       const lower = s => (s || "").toLowerCase();
       let rows = (actionsOnly ? refs : refs.concat(content || [])).filter(row =>
@@ -41,16 +42,24 @@
         const exact = rows.filter(row => lower(row.name) === lower(name));
         rows = exact.length ? exact : rows.filter(row => lower(row.name).includes(lower(name)));
       }
+      if (action) {
+        const capable = rows.filter(row => !row.actions || row.actions.includes(action));
+        if (capable.length) rows = capable;
+      }
       return nth === undefined ? rows : rows.slice(nth, nth + 1);
     };
-    const target = (t, allowFocus = false) => {
+    const target = (t, allowFocus = false, action = null) => {
       if (typeof t === "string") return t;
       if (typeof t?.ref === "string") return t.ref;
       const rows = t == null && allowFocus
         ? send("snapshot", {}).refs.filter(row => row.states?.focused)
-        : query(t, true);
-      if (rows.length !== 1)
-        throw Error(rows.length + " matching controls. Specify a unique locator or a current ref");
+        : query(t, true, action);
+      if (rows.length !== 1) {
+        const hint = rows.length > 1
+          ? ` (${rows.slice(0, 5).map(r => `[${r.ref}] ${r.role} ${JSON.stringify(r.name ?? "")}`).join(", ")})`
+          : "";
+        throw Error(`${rows.length} matching controls${hint}. Specify a unique locator or a current ref`);
+      }
       return rows[0].ref;
     };
     const change = (method, args) => {
@@ -80,16 +89,16 @@
           sleep(Math.min(left, 100));
         }
       },
-      click: (t, opts = {}) => change("click", { ref: target(t), opts }),
-      type: (text, t, opts = {}) => change("type", { ref: target(t, true), text, opts }),
-      select: (t, opt) => change("select", { ref: target(t), opt }),
-      scroll: (t, dir, amount = 3) => change("scroll", { ref: target(t), dir, amount }),
+      click: (t, opts = {}) => change("click", { ref: target(t, false, "click"), opts }),
+      type: (text, t, opts = {}) => change("type", { ref: target(t, true, "type"), text, opts }),
+      select: (t, opt) => change("select", { ref: target(t, false, "click"), opt }),
+      scroll: (t, dir, amount = 3) => change("scroll", { ref: target(t, false, "scroll"), dir, amount }),
       key: (combo, t) => change("key", { ref: target(t, true), combo }),
-      hover: t => change("hover", { ref: target(t) }),
-      upload: (t, files) => change("upload", { ref: target(t), files }),
+      hover: t => change("hover", { ref: target(t, false, "pointer") }),
+      upload: (t, files) => change("upload", { ref: target(t, false, "upload"), files }),
       dialog: (action, promptText) => action === "inspect"
         ? remember(send("dialog", { action })) : change("dialog", { action, promptText }),
-      download: (t, opts = {}) => remember(send("download", { ref: target(t), opts })),
+      download: (t, opts = {}) => remember(send("download", { ref: target(t, false, "click"), opts })),
       sleep,
     });
     current = page;

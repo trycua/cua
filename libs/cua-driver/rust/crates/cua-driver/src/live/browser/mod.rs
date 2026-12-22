@@ -66,9 +66,9 @@ pub(super) fn tool(desktop: &Desktop) -> Value {
         "{} lists windows. Scripts disabled.".into()
     } else {
         format!(
-            r#"{{}} lists windows. Sync JS uses browser.attach() first, then browser.page(). Actions return a fresh text snapshot unless you return a value. t is a DOM ref or Find.
+            r#"{{}} lists windows. Sync JS (no await/.then): call browser.attach() first, then browser.page(). Actions return a fresh text snapshot unless you return a value. t is a DOM ref or Find.
 browser.list(): {{pid,window_id,product,cdp,activeTabHint}}[]
-browser.attach(ref?:pid|{{pid,window_id}}|name,opts?:{{strategy:"existing_profile"}}|{{profile:{{mode:"isolated_new"|"isolated_named",name?}}}}): Page
+browser.attach(ref?:pid|window|{{pid,window_id}}|name,opts?:{{strategy:"existing_profile"}}|{{profile:{{mode:"isolated_new"|"isolated_named",name?}}}}): Page
 {launch}browser.page(): Page
 type Find = {{role?,name?,text?,nth?}}
 interface Page {{

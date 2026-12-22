@@ -93,7 +93,19 @@ pub(super) fn choose(windows: Vec<Window>, reference: &Value) -> Result<Window> 
         Value::Null => {}
         Value::Number(_) => matching.retain(|w| *reference == w.pid),
         Value::Object(_) => {
-            only(reference, &["pid", "window_id"])?;
+            only(
+                reference,
+                &[
+                    "pid",
+                    "window_id",
+                    "app",
+                    "engine",
+                    "product",
+                    "cdp",
+                    "activeTabHint",
+                    "tab",
+                ],
+            )?;
             ensure!(
                 reference["pid"].is_u64() && reference["window_id"].is_u64(),
                 "expected {{pid,window_id}}"
@@ -159,6 +171,23 @@ mod tests {
                 assert!(choose(pair(), &reference).is_err());
                 assert_eq!(
                     choose(pair(), &json!({"pid":42,"window_id":2})).unwrap().id,
+                    2
+                );
+                assert_eq!(
+                    choose(
+                        pair(),
+                        &json!({
+                            "pid": 42,
+                            "window_id": 2,
+                            "app": "chrome",
+                            "engine": "chromium",
+                            "product": "google_chrome",
+                            "cdp": "attach",
+                            "activeTabHint": "New Tab"
+                        })
+                    )
+                    .unwrap()
+                    .id,
                     2
                 );
             }

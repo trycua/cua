@@ -29,6 +29,7 @@ harness_libreoffice_test::harness_lo_vcl_font_color_expand_opens_picker | Option
 
 # Experimental motion-policy isolated-browser test, pending native qualification.
 standalone_browser_behavior_test::standalone_browser_reduced_motion_policy | Manual driver-owned Chromium/isolated-profile E2E: no canonical host runner selects this experimental policy row; run with disposable desktop and source-built Driver
+packed_mcp_surface_test::chrome_preserves_page_and_checks_download_approval_across_native_turns | Manual real-Chrome browser codemode + download approval gate; runs against a live Chromium instance
 
 # Real input or real per-user state outside a canonical harness row.
 protocol_media_test::zoom_from_zoom_click_round_trip | Sends real input to a live desktop window; kept off plain cargo test by #4100 for manual disposable-desktop runs

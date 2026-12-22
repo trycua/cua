@@ -461,33 +461,33 @@ pub(crate) fn build_layout_index(snapshot: &Value, metrics: &Value) -> LayoutInd
         let node_indices = layout
             .get("nodeIndex")
             .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let bounds = layout
             .get("bounds")
             .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let styles = layout
             .get("styles")
             .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let paint_orders = layout
             .get("paintOrders")
             .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let client_rects = layout
             .get("clientRects")
             .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let scroll_rects = layout
             .get("scrollRects")
             .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
 
         for (layout_idx, node_index) in node_indices.iter().enumerate() {
             let Some(node_index) = node_index.as_u64().and_then(|v| usize::try_from(v).ok()) else {
@@ -644,6 +644,30 @@ pub(crate) fn compose_accessibility_tree(
 }
 
 fn apply_page_occlusion(nodes: &mut [SemanticNode], dom: &DomIndex, layout: &LayoutIndex) {
+    let overlays: Vec<(i64, i64, Rect)> = layout
+        .nodes
+        .iter()
+        .filter_map(|(&backend, overlay)| {
+            let paint = overlay.paint_order?;
+            let bounds = overlay.bounds.filter(|bounds| bounds.has_area())?;
+            if !overlay
+                .styles
+                .get("position")
+                .is_some_and(|position| matches!(position.as_str(), "fixed" | "absolute"))
+                || overlay
+                    .styles
+                    .get("pointer-events")
+                    .is_some_and(|value| value == "none")
+                || layout_hidden(overlay)
+            {
+                return None;
+            }
+            Some((backend, paint, bounds))
+        })
+        .collect();
+    if overlays.is_empty() {
+        return;
+    }
     for node in nodes {
         if node.visibility != BrowserVisibility::InViewport {
             continue;
@@ -657,27 +681,11 @@ fn apply_page_occlusion(nodes: &mut [SemanticNode], dom: &DomIndex, layout: &Lay
         let (Some(target_bounds), Some(target_paint)) = (target.bounds, target.paint_order) else {
             continue;
         };
-        let covered = layout.nodes.iter().any(|(&backend, overlay)| {
-            if backend == target_backend
-                || dom.shares_dom_branch(backend, target_backend)
-                || overlay
-                    .paint_order
-                    .is_none_or(|paint| paint <= target_paint)
-                || !overlay
-                    .styles
-                    .get("position")
-                    .is_some_and(|position| matches!(position.as_str(), "fixed" | "absolute"))
-                || overlay
-                    .styles
-                    .get("pointer-events")
-                    .is_some_and(|value| value == "none")
-                || layout_hidden(overlay)
-            {
-                return false;
-            }
-            overlay
-                .bounds
-                .is_some_and(|bounds| bounds.has_area() && bounds.covers(target_bounds))
+        let covered = overlays.iter().any(|&(backend, paint, bounds)| {
+            paint > target_paint
+                && backend != target_backend
+                && bounds.covers(target_bounds)
+                && !dom.shares_dom_branch(backend, target_backend)
         });
         if covered {
             node.visibility = BrowserVisibility::PageOccluded;

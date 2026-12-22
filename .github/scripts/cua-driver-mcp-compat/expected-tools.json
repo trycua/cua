@@ -3,6 +3,7 @@
   "packedTools": [
     "apps",
     "browser",
+    "browser_download",
     "computer",
     "recording"
   ],

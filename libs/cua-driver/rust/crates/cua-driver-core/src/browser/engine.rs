@@ -2845,14 +2845,24 @@ impl BrowserEngine {
             );
         } else {
             for (index, identity) in identities.into_iter().enumerate() {
-                let ax = conn
+                let ax = match conn
                     .call(
                         Some(cdp_session),
                         "Accessibility.getFullAXTree",
                         json!({ "frameId": identity.frame_id }),
                     )
                     .await
-                    .map_err(|error| route_err("Accessibility.getFullAXTree failed", error))?;
+                {
+                    Ok(ax) => ax,
+                    Err(_) if index > 0 => {
+                        result.unprovable_frame_count += 1;
+                        result.complete = false;
+                        continue;
+                    }
+                    Err(error) => {
+                        return Err(route_err("Accessibility.getFullAXTree failed", error));
+                    }
+                };
                 let kind = if oopif_target_id.is_some() {
                     FrameKind::Oopif
                 } else if index == 0 {

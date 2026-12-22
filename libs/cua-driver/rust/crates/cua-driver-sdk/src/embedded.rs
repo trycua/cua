@@ -1068,6 +1068,9 @@ pub(crate) fn allowed_environment_name(name: &str) -> bool {
                 | "PROGRAMDATA"
                 | "DISPLAY"
                 | "WAYLAND_DISPLAY"
+                | "NIRI_SOCKET"
+                | "SWAYSOCK"
+                | "HYPRLAND_INSTANCE_SIGNATURE"
                 | "CUA_DRIVER_RS_ENABLE_WAYLAND"
                 | "XDG_RUNTIME_DIR"
                 | "XDG_SESSION_TYPE"
@@ -1668,6 +1671,9 @@ mod tests {
     #[test]
     fn desktop_identity_and_accessibility_controls_reach_the_child() {
         for name in [
+            "NIRI_SOCKET",
+            "SWAYSOCK",
+            "HYPRLAND_INSTANCE_SIGNATURE",
             "XDG_CURRENT_DESKTOP",
             "XDG_SESSION_DESKTOP",
             "DESKTOP_SESSION",

@@ -3,6 +3,7 @@
 
 use async_trait::async_trait;
 use cua_driver_core::{
+    desktop_state::{spawn_blocking_unleased, Dispatch},
     protocol::ToolResult,
     tool::{Tool, ToolDef},
 };
@@ -228,7 +229,8 @@ impl Tool for LaunchAppTool {
         // blocking task returns (pid, app_info, windows). Suppression
         // upgrade happens AFTER the blocking call returns (back on the
         // async runtime), then we sleep holding the targeted lease.
-        let launch_result = tokio::task::spawn_blocking(move || {
+        let launch_result = spawn_blocking_unleased(move || {
+            Dispatch::current().check_abort()?;
             let pid = if let Some(ref bid) = bundle_id {
                 if urls.is_empty()
                     && additional_arguments.is_empty()

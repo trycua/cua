@@ -2022,8 +2022,9 @@ fn type_text_in_key_window(
                     wid,
                     || {
                         if let Some(element) = remembered {
-                            let _ = crate::input::ax_actions::focus_element(element as usize);
-                            if let Some(selection) = selection {
+                            let refocused =
+                                crate::input::ax_actions::focus_element(element as usize);
+                            if let (Ok(()), Some(selection)) = (refocused, selection) {
                                 unsafe { set_raw_attr(element, SELECTED_RANGE, selection) };
                             }
                         }

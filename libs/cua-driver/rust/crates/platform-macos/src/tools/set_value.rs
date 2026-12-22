@@ -195,7 +195,7 @@ impl Tool for SetValueTool {
             Some(NameTarget::FinderItem(path)) => {
                 let new_name = value.clone();
                 let rename_path = path.clone();
-                let renamed = tokio::task::spawn_blocking(move || {
+                let renamed = spawn_blocking_unleased(move || {
                     crate::apple_events::finder_rename(&rename_path, &new_name)
                 })
                 .await;
@@ -1940,8 +1940,9 @@ pub(super) fn popup_menu_is_open(popup: AXUIElementRef) -> bool {
 
 /// Close a menu this call opened, without choosing anything. `AXCancel` is
 /// enough for AppKit; Chromium's menu ignores it, so fall back to Escape sent
-/// to the app (the open menu is what receives it).
-fn dismiss_popup_menu(popup: AXUIElementRef, pid: i32) {
+/// to the app (the open menu is what receives it). A double Escape holds that
+/// key back unless `opened_here`: this call pressed the menu open.
+fn dismiss_popup_menu(popup: AXUIElementRef, pid: i32, opened_here: bool) {
     for child in unsafe { copy_children(popup) } {
         let role = unsafe { copy_string_attr(child, "AXRole") }.unwrap_or_default();
         if role == "AXMenu" {
@@ -1952,7 +1953,11 @@ fn dismiss_popup_menu(popup: AXUIElementRef, pid: i32) {
     let deadline = std::time::Instant::now() + POPUP_CLOSE_TIMEOUT;
     while popup_menu_is_open(popup) {
         if std::time::Instant::now() >= deadline {
-            let _ = crate::input::keyboard::press_key_no_auth(pid, "escape", &[]);
+            let _ = if opened_here {
+                crate::input::keyboard::close_open_menu(pid)
+            } else {
+                crate::input::keyboard::press_key_no_auth(pid, "escape", &[])
+            };
             std::thread::sleep(POPUP_CLOSE_TIMEOUT);
             return;
         }
@@ -2376,7 +2381,7 @@ fn select_appkit_popup_by_type_select(
     let restore_focus = |previous: Option<AXUIElementRef>| {
         if let Some(previous) = previous {
             if previous as usize != popup_address {
-                let _ = crate::input::ax_actions::focus_element(previous as usize);
+                crate::input::ax_actions::give_focus_back(previous as usize);
             }
             unsafe { CFRelease(previous as _) };
         }
@@ -2479,6 +2484,9 @@ fn select_chromium_popup_by_typeahead(
             "✅ '{wanted}' is already selected in AXPopUpButton [{element_index}] \
              \"{element_title}\"; nothing was changed."
         ));
+    }
+    if Dispatch::current().check_abort().is_err() {
+        return None;
     }
     // Focus moves inside the page only: no activation, no window order change.
     unsafe { crate::ax::bindings::set_bool_attr_true(popup, "AXFocused") };
@@ -2603,13 +2611,16 @@ fn select_popup_option(
         // pressing again would close it.
         if !already_open {
             let popup_address = element as usize;
+            let call = Dispatch::current();
             press_thread = Some(std::thread::spawn(move || unsafe {
                 let popup = popup_address as AXUIElementRef;
                 crate::ax::bindings::AXUIElementSetMessagingTimeout(
                     popup,
                     POPUP_PRESS_TIMEOUT_SECONDS,
                 );
-                let _ = perform_action(popup, "AXPress");
+                if call.check_abort().is_ok() {
+                    let _ = perform_action(popup, "AXPress");
+                }
                 crate::ax::bindings::AXUIElementSetMessagingTimeout(popup, 0.0);
             }));
         }
@@ -2642,10 +2653,11 @@ fn select_popup_option(
             std::thread::sleep(POPUP_POLL_INTERVAL);
         }
         if options.is_empty() {
-            dismiss_popup_menu(element, pid);
+            dismiss_popup_menu(element, pid, press_thread.is_some());
             if let Some(press) = press_thread.take() {
                 let _ = press.join();
             }
+            Dispatch::current().check_abort()?;
             anyhow::bail!(
                 "AXPopUpButton [{element_index}] \"{element_title}\" exposed no options even \
                  after its menu was opened, so nothing was selected. Click the popup, then \
@@ -2679,7 +2691,7 @@ fn select_popup_option(
                 )))
             } else {
                 if opened_menu {
-                    dismiss_popup_menu(element, pid);
+                    dismiss_popup_menu(element, pid, press_thread.is_some());
                 }
                 Err(stopped.unwrap_or_else(|| {
                     anyhow::anyhow!("AXPress on menu item failed with error {err}")
@@ -2688,7 +2700,7 @@ fn select_popup_option(
         }
         None => {
             if opened_menu {
-                dismiss_popup_menu(element, pid);
+                dismiss_popup_menu(element, pid, press_thread.is_some());
             }
             Err(anyhow::anyhow!(
                 "No option matching '{value}' in AXPopUpButton [{element_index}] \
@@ -3106,6 +3118,7 @@ fn set_select_via_js(
 
     let apple_script =
         format!("tell application \"Safari\" to do JavaScript \"{js}\" in front document");
+    Dispatch::current().check_abort()?;
 
     // Spawn osascript with a 10-second deadline. A stuck Safari permission
     // prompt or unresponsive renderer can cause wait() to block indefinitely,

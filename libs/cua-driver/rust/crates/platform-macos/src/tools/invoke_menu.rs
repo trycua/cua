@@ -9,7 +9,7 @@ use cua_driver_core::{
         ActionEffect, ActionEvidence, ActionExecutionRecord, ActionTransport, ActualDelivery,
         EvidenceKind, RequestedDelivery,
     },
-    desktop_state::{spawn_blocking, Dispatch},
+    desktop_state::{spawn_blocking, spawn_blocking_unleased, Dispatch},
     protocol::ToolResult,
     tool::{Tool, ToolDef},
 };
@@ -403,7 +403,11 @@ fn live_frontmost_app() -> Option<i32> {
 /// disabled even though the application itself is frontmost. Raise and mark
 /// only the requested AX window, then require an exact focused-window readback
 /// before menu resolution proceeds.
-fn focus_ax_window(pid: i32, window_id: u32) -> Result<(), String> {
+fn focus_ax_window(
+    pid: i32,
+    window_id: u32,
+    may_focus: impl Fn() -> Result<(), String>,
+) -> Result<(), String> {
     unsafe {
         let app = AXUIElementCreateApplication(pid);
         if app.is_null() {
@@ -430,20 +434,35 @@ fn focus_ax_window(pid: i32, window_id: u32) -> Result<(), String> {
         // raise/main/focus completes the corresponding visible and semantic
         // state; these writes remain best-effort for applications that expose
         // only a subset of the attributes.
-        let _ = perform_action(target, "AXRaise");
-        let _ = set_bool_attr_true(target, "AXMain");
-        let _ = set_bool_attr_true(target, "AXFocused");
+        let focused = (|| {
+            may_focus()?;
+            let _ = perform_action(target, "AXRaise");
+            may_focus()?;
+            let _ = set_bool_attr_true(target, "AXMain");
+            may_focus()?;
+            let _ = set_bool_attr_true(target, "AXFocused");
+            Ok(())
+        })();
         CFRelease(target as CFTypeRef);
+        focused
     }
-    Ok(())
 }
 
-fn focus_ax_window_with_thread_affinity(pid: i32, window_id: u32) -> Result<(), String> {
+fn focus_ax_window_with_thread_affinity(
+    pid: i32,
+    window_id: u32,
+    focus: Focus,
+) -> Result<(), String> {
     // An embedded driver targeting its own window must raise it on AppKit's
     // main queue; see `ax::main_thread`. Only the AX mutation moves there; the
-    // blocking worker keeps readiness polling and menu traversal.
+    // blocking worker keeps readiness polling and menu traversal. The main
+    // queue does not carry the call, so the closure takes what stops it.
+    let call = Dispatch::current();
     crate::ax::main_thread::run_ax_mutation(pid, MAIN_QUEUE_TIMEOUT, move || {
-        focus_ax_window(pid, window_id)
+        focus_ax_window(pid, window_id, || match focus {
+            Focus::Take => not_stopped_in(&call),
+            Focus::GiveBack => Ok(()),
+        })
     })
     .unwrap_or_else(|error| {
         Err(format!(
@@ -452,7 +471,15 @@ fn focus_ax_window_with_thread_affinity(pid: i32, window_id: u32) -> Result<(), 
     })
 }
 
-fn focus_exact_window(pid: i32, window_id: u32) -> Result<(), String> {
+/// Why a window is made key. Giving the person's window back is cleanup, so a
+/// double Escape does not hold it back.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Focus {
+    Take,
+    GiveBack,
+}
+
+fn focus_exact_window(pid: i32, window_id: u32, focus: Focus) -> Result<(), String> {
     let native_key_requested = crate::input::skylight::make_exact_window_key(pid, window_id);
     if !native_key_requested
         && live_frontmost_pid(pid, window_id) != Some(pid)
@@ -464,7 +491,7 @@ fn focus_exact_window(pid: i32, window_id: u32) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(120));
     }
 
-    focus_ax_window_with_thread_affinity(pid, window_id)?;
+    focus_ax_window_with_thread_affinity(pid, window_id, focus)?;
 
     // AXFocusedWindow can lead AppKit's native `isKeyWindow` state while the
     // WindowServer activation is still settling. Menu validation observes the
@@ -655,8 +682,11 @@ fn make_menu_window_key(
 
 /// Refuse once the person pressed Escape twice during this call.
 fn not_stopped() -> Result<(), String> {
-    Dispatch::current()
-        .check_abort()
+    not_stopped_in(&Dispatch::current())
+}
+
+fn not_stopped_in(call: &Dispatch) -> Result<(), String> {
+    call.check_abort()
         .map_err(|stopped| format!("invoke_menu: {stopped}"))
 }
 
@@ -1287,7 +1317,7 @@ pub(super) async fn run_in_background(
                 crate::apps::get_app_name_for_pid(pid).unwrap_or_else(|| "the app".into());
             let save_file = file.clone();
             let save_app = app_name.clone();
-            let saved = tokio::task::spawn_blocking(move || {
+            let saved = spawn_blocking_unleased(move || {
                 crate::apple_events::save_document(&bundle_id, &save_app, &save_file)
             })
             .await;
@@ -1483,7 +1513,7 @@ impl Tool for InvokeMenuTool {
             let needs_activation = prior_frontmost != Some(pid);
 
             let result = not_stopped()
-                .and_then(|()| focus_exact_window(pid, window_id))
+                .and_then(|()| focus_exact_window(pid, window_id, Focus::Take))
                 .and_then(|()| unsafe { invoke_path(pid, &path) });
 
             // Restore the exact prior key window when one was observable,
@@ -1498,7 +1528,7 @@ impl Tool for InvokeMenuTool {
                     result.is_ok(),
                 ) {
                     let restored_exact = prior_frontmost_window.is_some_and(|prior_window_id| {
-                        focus_exact_window(prior_pid, prior_window_id).is_ok()
+                        focus_exact_window(prior_pid, prior_window_id, Focus::GiveBack).is_ok()
                     });
                     if needs_activation && !restored_exact {
                         let _ = crate::apps::activate_pid(prior_pid);

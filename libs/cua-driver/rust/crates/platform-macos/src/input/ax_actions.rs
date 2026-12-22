@@ -36,6 +36,7 @@ pub fn select_nearest_container(element_ptr: usize) -> Option<String> {
         let role = unsafe { copy_string_attr(current, "AXRole") }.unwrap_or_default();
         if is_selectable_container_role(&role)
             && unsafe { copy_bool_attr(current, "AXSelected") }.is_some()
+            && Dispatch::current().check_abort().is_ok()
         {
             let err = unsafe { set_bool_attr_true(current, "AXSelected") };
             if err == kAXErrorSuccess
@@ -295,14 +296,20 @@ pub fn map_action(action: &str) -> anyhow::Result<&'static str> {
 }
 
 /// Set AXFocused=true on an element (for pre-focusing before key press).
+/// Fails only once the person stopped the agent.
 pub fn focus_element(element_ptr: usize) -> anyhow::Result<()> {
+    Dispatch::current().check_abort()?;
+    give_focus_back(element_ptr);
+    Ok(())
+}
+
+/// Set AXFocused=true on the element that had focus before the driver took
+/// it. This is cleanup, so a double Escape does not hold it back.
+pub fn give_focus_back(element_ptr: usize) {
     let err = unsafe { set_bool_attr_true(element_ptr as AXUIElementRef, "AXFocused") };
-    if err == kAXErrorSuccess {
-        Ok(())
-    } else {
+    if err != kAXErrorSuccess {
         // Focus errors are often benign (element doesn't support focus).
         tracing::warn!("AXSetAttribute(AXFocused) returned {err}");
-        Ok(())
     }
 }
 

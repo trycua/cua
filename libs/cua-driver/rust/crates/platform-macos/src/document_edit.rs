@@ -227,7 +227,9 @@ unsafe fn caret_to_end_of(element: AXUIElementRef) {
     if !value.is_null() {
         use core_foundation::{base::TCFType, string::CFString};
         let attr = CFString::new("AXSelectedTextRange");
-        let _ = AXUIElementSetAttributeValue(element, attr.as_concrete_TypeRef(), value as _);
+        if Dispatch::current().check_abort().is_ok() {
+            let _ = AXUIElementSetAttributeValue(element, attr.as_concrete_TypeRef(), value as _);
+        }
         core_foundation::base::CFRelease(value as _);
     }
 }

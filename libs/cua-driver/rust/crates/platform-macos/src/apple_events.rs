@@ -115,8 +115,15 @@ pub struct ScriptRefusal {
 
 /// Run `script` with `osascript`, passing `args` to its `on run argv`
 /// handler. Arguments never become script source, so a file name cannot
-/// inject AppleScript. Returns the script's result text.
+/// inject AppleScript. Returns the script's result text. Refuses once the
+/// person stopped the agent.
 pub fn run_script(script: &str, args: &[&str], timeout: Duration) -> Result<String, ScriptRefusal> {
+    if let Err(stopped) = cua_driver_core::desktop_state::Dispatch::current().check_abort() {
+        return Err(ScriptRefusal {
+            code: "double_escape_abort",
+            reason: stopped.to_string(),
+        });
+    }
     // A script that tells an app which is not running makes LaunchServices
     // start it with osascript's environment; never hand it the driver's.
     let mut child =

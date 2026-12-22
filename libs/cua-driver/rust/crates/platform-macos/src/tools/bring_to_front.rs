@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use core_graphics::display::CGDisplay;
 use cua_driver_core::{
-    desktop_state::Dispatch,
+    desktop_state::{spawn_blocking_unleased, Dispatch},
     protocol::ToolResult,
     tool::{DesktopLease, Tool, ToolDef},
 };
@@ -537,8 +537,11 @@ impl Tool for BringToFrontTool {
         // poll all block; keep them off the async worker. The worker keeps the
         // desktop lease, so a cancelled call cannot hand the lane on early.
         let lease = DesktopLease::current();
-        tokio::task::spawn_blocking(move || {
+        spawn_blocking_unleased(move || {
             let _lease = lease;
+            if let Err(stopped) = Dispatch::current().check_abort() {
+                return ToolResult::error(format!("bring_to_front: {stopped}"));
+            }
             Self::activate_blocking(pid, window_id)
         })
         .await

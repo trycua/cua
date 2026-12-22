@@ -418,6 +418,16 @@ pub fn press_key_no_auth(pid: i32, key: &str, modifiers: &[&str]) -> anyhow::Res
     Ok(())
 }
 
+/// Escape for a menu the driver itself opened and just saw open. This is
+/// cleanup, so a double Escape does not hold it back.
+pub fn close_open_menu(pid: i32) -> anyhow::Result<()> {
+    let key_code = target_key_code(pid, "escape", &[])?;
+    let [down, up] = pid_key_press(key_code, CGEventFlags::CGEventFlagNull);
+    send_key_no_auth(pid, down.0, down.1, down.2)?;
+    key_gap_sleep();
+    send_key_no_auth(pid, up.0, up.1, up.2)
+}
+
 /// Press and release one key on the global HID queue.
 ///
 /// This is reserved for an explicitly approved, bounded foreground assist.
@@ -1031,6 +1041,15 @@ fn post_key_no_auth(
     if key_down {
         Dispatch::current().admit()?;
     }
+    send_key_no_auth(pid, key_code, key_down, flags)
+}
+
+fn send_key_no_auth(
+    pid: i32,
+    key_code: u16,
+    key_down: bool,
+    flags: CGEventFlags,
+) -> anyhow::Result<()> {
     let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
         .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
     let event = CGEvent::new_keyboard_event(source, key_code, key_down)

@@ -9,6 +9,7 @@ use cua_driver_core::{
         effect_from_value_readback, ActionEvidence, ActionExecutionRecord, ActionTransport,
         ActualDelivery, EvidenceKind, RequestedDelivery,
     },
+    desktop_state::{spawn_blocking_unleased, Dispatch},
     protocol::ToolResult,
     tool::{Tool, ToolDef},
 };
@@ -286,7 +287,19 @@ fn apply_frame(
                         "could not read the current WindowServer frame of window_id {window_id}"
                     )
                 });
+                // Putting a parked window back is cleanup: a double Escape
+                // does not hold it back.
+                let restoring = matches!(operation, Operation::Restore(..));
+                let may_write = || {
+                    if restoring {
+                        return Ok(());
+                    }
+                    Dispatch::current()
+                        .check_abort()
+                        .map_err(|stopped| stopped.to_string())
+                };
                 before.and_then(|before| {
+                    may_write()?;
                     let current = logical.filter(|f| f.is_valid()).unwrap_or(before);
                     let minimized = if matches!(operation, Operation::Direct) {
                         None
@@ -318,6 +331,10 @@ fn apply_frame(
                     let apply_mutations = |mutations: &[FrameMutation]| {
                         let mut errors = Vec::new();
                         for mutation in mutations {
+                            if let Err(stopped) = may_write() {
+                                errors.push(stopped);
+                                break;
+                            }
                             let (attribute, error) = match mutation {
                                 FrameMutation::Position => (
                                     "AXPosition",
@@ -344,12 +361,13 @@ fn apply_frame(
 
                     let mut observed = None;
                     for attempt in 0..20 {
+                        let stopped = may_write().is_err();
                         std::thread::sleep(std::time::Duration::from_millis(50));
 
                         // Tahoe can settle either mutation while rolling the other one
                         // back. Correct only the component that still differs so the two
                         // writes converge instead of continually undoing each other.
-                        if attempt < 6 {
+                        if attempt < 6 && !stopped {
                             if let Some(rect) = element_screen_rect(target) {
                                 let corrections =
                                     corrective_mutations(requested, Frame::from_ax(rect));
@@ -460,7 +478,7 @@ impl Tool for SetWindowFrameTool {
                 Ok(input) => input,
                 Err(result) => return result,
             };
-        let outcome = match tokio::task::spawn_blocking(move || mutate_and_verify(&input)).await {
+        let outcome = match spawn_blocking_unleased(move || mutate_and_verify(&input)).await {
             Ok(Ok(outcome)) => outcome,
             Ok(Err(error)) => return ToolResult::error(format!("set_window_frame: {error}")),
             Err(error) => {

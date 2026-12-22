@@ -401,7 +401,7 @@ where
             Err(error) => return BackgroundMenuDispatch::Handled(error),
         }
     } else if let Some(ptr) = element_ptr {
-        match tokio::task::spawn_blocking(move || focus_ax(ptr)).await {
+        match cua_driver_core::desktop_state::spawn_blocking_unleased(move || focus_ax(ptr)).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => return BackgroundMenuDispatch::Handled(error),
             Err(error) => {

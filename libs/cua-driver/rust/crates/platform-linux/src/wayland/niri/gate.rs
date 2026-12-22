@@ -8,18 +8,16 @@
 use super::*;
 use crate::interaction::policy::{self, Miss, Point};
 
-/// A layout point for pointer input and, when it was translated from window
-/// coordinates on niri, the window rectangle that translation used. The
-/// pointer gate refuses the point if the window no longer has that rectangle.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AimedPoint {
-    pub point: (i32, i32),
-    pub rect: Option<Rect>,
-}
+use crate::layout::space::Aimed;
 
-impl From<(i32, i32)> for AimedPoint {
-    fn from(point: (i32, i32)) -> Self {
-        Self { point, rect: None }
+impl From<crate::inventory::Placement> for Rect {
+    fn from(p: crate::inventory::Placement) -> Self {
+        Self {
+            x: p.x,
+            y: p.y,
+            width: p.width,
+            height: p.height,
+        }
     }
 }
 
@@ -40,18 +38,6 @@ pub fn tiled_refusal(window_id: u64) -> Option<anyhow::Error> {
     }
 }
 
-/// Translate window coordinates into the global layout. A floating window's
-/// coordinates are window-local; the rectangle used travels with the point so
-/// the pointer gate can prove it still holds. A window without a place (a
-/// tiled one) refuses instead of passing `(x, y)` through as output
-/// coordinates.
-pub fn aim(window_id: u64, x: i32, y: i32) -> Result<AimedPoint> {
-    let scene = ipc().scene().map_err(input_unavailable)?;
-    single_output_pointer(&scene)?;
-    let window = scene.window(window_id).map_err(input_unavailable)?;
-    aim_at(&window, x, y)
-}
-
 /// Window-addressed pointer input needs a single output: with several, the
 /// virtual pointer's absolute motion spans their bounding box, and nothing
 /// has shown that niri maps it the way the driver computes it.
@@ -64,12 +50,21 @@ pub(super) fn single_output_pointer(scene: &Scene) -> Result<()> {
     }
 }
 
-pub(super) fn aim_at(window: &Window, x: i32, y: i32) -> Result<AimedPoint> {
-    let rect = placed_or_refuse(window)?.rect;
-    Ok(AimedPoint {
-        point: (rect.x.saturating_add(x), rect.y.saturating_add(y)),
-        rect: Some(rect),
-    })
+#[cfg(test)]
+pub(super) fn aim_at(window: &Window, x: i32, y: i32) -> Result<Aimed> {
+    let r = placed_or_refuse(window)?.rect;
+    let rect = crate::inventory::Placement {
+        x: r.x,
+        y: r.y,
+        width: r.width,
+        height: r.height,
+    };
+    Ok(Aimed::fixture(
+        crate::layout::space::Point::<crate::layout::space::WindowLocal>::new(x, y)
+            .logical(rect.tuple())?
+            .xy(),
+        Some(rect),
+    ))
 }
 
 /// A pointer action admitted on the current layout. [`Self::holds`] reads
@@ -80,7 +75,7 @@ pub struct PointerGate<C = fn(Instant) -> Result<UnixStream>> {
     ipc: Ipc<C>,
     window: Option<u64>,
     /// The points, each carrying the rectangle it was admitted on.
-    points: Vec<AimedPoint>,
+    points: Vec<Aimed>,
     /// The pointer space the action's session scales motions by.
     space: (i32, i32, u32, u32),
 }
@@ -119,8 +114,6 @@ pub enum Target {
     Window(u64),
     /// Pixels of the single output, as `get_desktop_state` shows it.
     Desktop,
-    /// Nothing to check beyond the session and the pointer space.
-    Unaddressed,
 }
 
 /// The one entry point for niri pointer input: refuse points the virtual
@@ -131,12 +124,12 @@ pub enum Target {
 pub fn prepare_target(
     target: Target,
     space: (i32, i32, u32, u32),
-    points: &[AimedPoint],
-) -> Result<Option<PointerGate>> {
+    points: &[Aimed],
+) -> Result<PointerGate> {
     let (origin_x, origin_y, width, height) = space;
     if let Some((x, y)) = points
         .iter()
-        .map(|aimed| aimed.point)
+        .map(|aimed| aimed.xy())
         .find(|&(x, y)| !super::super::pointer_reaches(origin_x, origin_y, width, height, x, y))
     {
         bail!("foreground_unavailable: point ({x}, {y}) is outside the niri pointer space");
@@ -154,17 +147,16 @@ pub fn prepare_target(
     .map_err(input_unavailable)?;
     match target {
         Target::Window(id) => {
-            let rect = gate_pointer(&scene, id, points)?;
+            single_output_pointer(&scene)?;
+            pointer_admission(&scene.window(id).map_err(input_unavailable)?, points)?;
             activate_in(&mut gate.ipc, id, None, FOCUS_CONFIRM_TIMEOUT)
                 .map_err(input_unavailable)?;
             gate.window = Some(id);
-            gate.points = admitted_on(points, rect);
         }
         Target::Desktop => desktop_admission(&scene, &gate.points)?,
-        Target::Unaddressed => return Ok(None),
     }
     gate.holds()?;
-    Ok(Some(gate))
+    Ok(gate)
 }
 
 fn settled_window(scene: impl FnMut(Instant) -> Result<Scene>, id: u64) -> Result<Scene> {
@@ -179,37 +171,16 @@ fn settled_window(scene: impl FnMut(Instant) -> Result<Scene>, id: u64) -> Resul
     )
 }
 
-/// Admit window-addressed pointer input on a floating window: the target
-/// must still have the rectangle each point was translated against, and
-/// every point must land on it rather than on another floating window. A
-/// point given in layout coordinates carries no rectangle to compare. A
-/// window without a place (a tiled one) refuses. Returns the rectangle
-/// admitted.
-fn gate_pointer(scene: &Scene, window_id: u64, points: &[AimedPoint]) -> Result<Rect> {
-    single_output_pointer(scene)?;
-    let window = scene.window(window_id).map_err(input_unavailable)?;
-    pointer_admission(&window, points)?;
-    Ok(placed_or_refuse(&window)?.rect)
-}
-
-/// `points` as admitted on `rect`: later rechecks compare every point with it.
-fn admitted_on(points: &[AimedPoint], rect: Rect) -> Vec<AimedPoint> {
-    points
-        .iter()
-        .map(|aimed| AimedPoint {
-            rect: Some(rect),
-            ..*aimed
-        })
-        .collect()
-}
-
-fn pointer_admission(window: &Window, points: &[AimedPoint]) -> Result<()> {
+/// A window aim must carry its original placement. A raw desktop point
+/// cannot acquire a window target after a focus change.
+fn pointer_admission(window: &Window, points: &[Aimed]) -> Result<()> {
     let placed = placed_or_refuse(window)?;
-    for &AimedPoint {
-        point: (x, y),
-        rect,
-    } in points
-    {
+    for &aimed in points {
+        let (x, y) = aimed.xy();
+        let rect = aimed.placement().map(Rect::from);
+        if rect.is_none() {
+            bail!("foreground_unavailable: missing niri window placement")
+        }
         let moved_from = rect.filter(|expected| {
             !policy::fresh(expected, &interaction::facts::Fact::Known(placed.rect))
         });
@@ -247,11 +218,11 @@ fn pointer_admission(window: &Window, points: &[AimedPoint]) -> Result<()> {
 /// Admit desktop-scope points: pixels of the desktop frame a
 /// `get_desktop_state` screenshot shows. With several outputs the frame is
 /// their bounding box, so a point in a gap between outputs refuses.
-pub(super) fn desktop_admission(scene: &Scene, points: &[AimedPoint]) -> Result<()> {
+pub(super) fn desktop_admission(scene: &Scene, points: &[Aimed]) -> Result<()> {
     let frame = super::screen_frame_in(scene).map_err(input_unavailable)?;
     match points
         .iter()
-        .map(|aimed| aimed.point)
+        .map(|aimed| aimed.xy())
         .find(|&(x, y)| !frame.output_contains_layout(x, y))
     {
         Some((x, y)) => Err(foreground_unavailable(format!(
@@ -267,18 +238,22 @@ mod tests {
     use serde_json::json;
     use std::sync::{Arc, Mutex};
 
-    fn aimed_on(point: (i32, i32), rect: Rect) -> AimedPoint {
-        AimedPoint {
+    fn aimed_on(point: (i32, i32), r: Rect) -> Aimed {
+        Aimed::fixture(
             point,
-            rect: Some(rect),
-        }
+            Some(crate::inventory::Placement {
+                x: r.x,
+                y: r.y,
+                width: r.width,
+                height: r.height,
+            }),
+        )
     }
 
     #[test]
     fn a_window_that_moved_after_admission_refuses_the_next_event() {
         let admitted = one_output(vec![floating(7, 1, (100.0, 60.0), (300, 200))]);
-        let rect = gate_pointer(&admitted, 7, &[(150, 100).into()]).unwrap();
-        let points = admitted_on(&[(150, 100).into()], rect);
+        let points = [aim_at(&placed_window(&admitted, 7), 50, 40).unwrap()];
         let moved = one_output(vec![floating(7, 1, (120.0, 60.0), (300, 200))]);
         assert_eq!(
             pointer_admission(&placed_window(&moved, 7), &points)
@@ -304,11 +279,11 @@ mod tests {
             ..Fake::default()
         }));
         let admitted = one_output(fake.lock().unwrap().windows.clone());
-        let rect = gate_pointer(&admitted, 7, &[(150, 100).into()]).unwrap();
+        let aim = aim_at(&placed_window(&admitted, 7), 50, 40).unwrap();
         let mut gate = PointerGate {
             ipc: fake_ipc(&fake),
             window: Some(7),
-            points: admitted_on(&[(150, 100).into()], rect),
+            points: vec![aim],
             space: admitted.pointer_space().unwrap(),
         };
         gate.holds().unwrap();
@@ -406,7 +381,7 @@ mod tests {
         ]);
         let window = placed_window(&scene, 7);
         let rect = window.placement.as_ref().unwrap().rect;
-        assert!(pointer_admission(&window, &[(150, 100).into()]).is_ok());
+        assert!(pointer_admission(&window, &[Aimed::fixture((150, 100), None)]).is_err());
         assert!(pointer_admission(&window, &[aimed_on((150, 100), rect)]).is_ok());
         let earlier = Rect { x: 0, ..rect };
         assert_eq!(
@@ -414,18 +389,18 @@ mod tests {
             "foreground_unavailable: niri window 7 moved from Rect { x: 0, y: 60, width: 300, height: 200 } to Rect { x: 100, y: 60, width: 300, height: 200 } after its coordinates were computed; take a new screenshot"
         );
         assert_eq!(
-            pointer_admission(&window, &[(360, 210).into()]).unwrap_err().to_string(),
+            pointer_admission(&window, &[aimed_on((360, 210),rect)]).unwrap_err().to_string(),
             "foreground_unavailable: point (360, 210) lies under another floating window, and niri reports no stacking order"
         );
         assert_eq!(
-            pointer_admission(&window, &[(150, 100).into(), (5, 5).into()]).unwrap_err().to_string(),
+            pointer_admission(&window, &[aimed_on((150, 100),rect), aimed_on((5, 5),rect)]).unwrap_err().to_string(),
             "foreground_unavailable: point (5, 5) is outside niri window 7 at Rect { x: 100, y: 60, width: 300, height: 200 }"
         );
         // Taller than the 853x480 output: its bottom is not shown.
         let scene = one_output(vec![floating(9, 1, (100.0, 60.0), (300, 500))]);
         let tall = placed_window(&scene, 9);
         assert_eq!(
-            pointer_admission(&tall, &[(150, 500).into()]).unwrap_err().to_string(),
+            pointer_admission(&tall, &[aimed_on((150,500),tall.placement.as_ref().unwrap().rect)]).unwrap_err().to_string(),
             "foreground_unavailable: point (150, 500) is past the edge of niri output winit, where window 9 is not shown"
         );
         let tiled = one_output(vec![tiled(5, 1, (402.0, 448.0))])
@@ -462,15 +437,15 @@ mod tests {
         let aimed = aim_at(&window, 10, 20).unwrap();
         assert_eq!(
             aimed,
-            AimedPoint {
-                point: (110, 80),
-                rect: Some(Rect {
+            aimed_on(
+                (110, 80),
+                Rect {
                     x: 100,
                     y: 60,
                     width: 300,
                     height: 200
-                })
-            }
+                }
+            )
         );
         pointer_admission(&window, &[aimed]).unwrap();
     }
@@ -478,9 +453,16 @@ mod tests {
     #[test]
     fn desktop_pixels_are_admitted_on_the_outputs_the_capture_shows() {
         let scene = tiled_scene(Some(5));
-        desktop_admission(&scene, &[(2500, 400).into(), (2100, 100).into()]).unwrap();
+        desktop_admission(
+            &scene,
+            &[
+                Aimed::fixture((2500, 400), None),
+                Aimed::fixture((2100, 100), None),
+            ],
+        )
+        .unwrap();
         assert_eq!(
-            desktop_admission(&scene, &[(10, 100).into()])
+            desktop_admission(&scene, &[Aimed::fixture((10, 100),None)])
                 .unwrap_err()
                 .to_string(),
             "foreground_unavailable: point (10, 100) is outside every niri output the get_desktop_state capture shows"
@@ -498,9 +480,16 @@ mod tests {
             ],
             false,
         );
-        desktop_admission(&scene, &[(50, 50).into(), (250, 50).into()]).unwrap();
+        desktop_admission(
+            &scene,
+            &[
+                Aimed::fixture((50, 50), None),
+                Aimed::fixture((250, 50), None),
+            ],
+        )
+        .unwrap();
         assert!(
-            desktop_admission(&scene, &[(150, 50).into()]).is_err(),
+            desktop_admission(&scene, &[Aimed::fixture((150, 50), None)]).is_err(),
             "the bounding-box gap is not on any output"
         );
     }

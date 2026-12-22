@@ -184,6 +184,26 @@ impl WindowRecord {
             .context("window_identity_stale: window owner exited")
     }
 
+    /// A shared sender needs compositor focus on this exact live surface.
+    /// X11 focus is never evidence for a native Wayland action.
+    pub(crate) fn has_focus(&self) -> Result<bool> {
+        use crate::wayland::{hyprland, kwin_gate, niri, shell_helper};
+        let pid = self.require_exact()?.pid;
+        let id = self.key.id;
+        Ok(match self.provider {
+            Provider::Mutter => {
+                shell_helper::trusted_focus(crate::interaction::operation_deadline(
+                    std::time::Duration::from_secs(1),
+                ))? == Some((Some(pid), id))
+            }
+            Provider::KWin | Provider::KWinHelper => kwin_gate::active_window()? == Some(id),
+            Provider::Hyprland => hyprland::target_is_active(id, Some(pid))?,
+            Provider::Niri => niri::keyboard_focus()? == Some(id),
+            Provider::Sway | Provider::Umbriel => self.focused == Some(true),
+            _ => false,
+        })
+    }
+
     /// A fresh observation must name the same owner and the same native
     /// handle. A prior successful list is never sufficient.
     pub fn refresh(&self) -> Result<Self> {

@@ -12,9 +12,9 @@ use std::sync::Arc;
 
 use super::impl_::{
     drag_steps, foreground_budget, held_target_mismatch, mouse_button_name, mouse_hold_json,
-    overlay_glide_to_for, overlay_move_to_target_for, overlay_snap_to_for,
-    persistent_pointer_coordinates, require_point_args, resolve_cursor_key, screenshot_scale,
-    spawn_blocking_bounded, window_local_to_screen, AimedPoint, MouseHoldState, ToolState,
+    overlay_glide_to_for, overlay_move_to_target_for, overlay_snap_to_for, require_point_args,
+    resolve_cursor_key, screenshot_scale, spawn_blocking_bounded, window_local_to_screen,
+    MouseHoldState, ToolState,
 };
 
 fn overlay_move_to_for(cursor_id: &str, sx: f64, sy: f64, heading: Option<f64>) {
@@ -150,24 +150,15 @@ impl Tool for MouseDragTool {
             // X11 keeps the existing input::send_motion path.
             let cid_inner = cursor_id.clone();
             let move_result = if is_wl {
-                match persistent_pointer_coordinates(
-                    is_wl,
-                    xid,
-                    ix.round() as i32,
-                    iy.round() as i32,
-                    crate::wayland::window_local_to_output,
-                ) {
-                    Ok(AimedPoint {
-                        point: (output_x, output_y),
-                        ..
-                    }) => {
-                        spawn_blocking_bounded("mouse_drag", foreground_budget(0), move || {
-                            crate::wayland::persistent_vptr::move_to(&cid_inner, output_x, output_y)
-                        })
-                        .await
-                    }
-                    Err(error) => Ok(Err(error)),
-                }
+                spawn_blocking_bounded("mouse_drag", foreground_budget(0), move || {
+                    let at = crate::layout::space::Aimed::window(
+                        xid,
+                        ix.round() as i32,
+                        iy.round() as i32,
+                    )?;
+                    crate::wayland::persistent_vptr::move_to(&cid_inner, at)
+                })
+                .await
             } else {
                 spawn_blocking_bounded("mouse_drag", foreground_budget(0), move || {
                     crate::input::send_motion(

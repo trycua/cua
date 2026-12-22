@@ -452,18 +452,14 @@ impl Tool for DragTool {
                 );
             }
             let owner = named_session_cursor_key(&args);
-            let points = crate::wayland::window_local_to_output(
+            let points = crate::layout::space::Aimed::window(
                 xid,
                 from_x.round() as i32,
                 from_y.round() as i32,
             )
             .and_then(|from| {
-                crate::wayland::window_local_to_output(
-                    xid,
-                    to_x.round() as i32,
-                    to_y.round() as i32,
-                )
-                .map(|to| (from.point, to.point))
+                crate::layout::space::Aimed::window(xid, to_x.round() as i32, to_y.round() as i32)
+                    .map(|to| (from.xy(), to.xy()))
             });
             let (from, to) = match points {
                 Ok(points) => points,
@@ -522,18 +518,14 @@ impl Tool for DragTool {
                 );
             }
             let owner = named_session_cursor_key(&args);
-            let points = crate::wayland::window_local_to_output(
+            let points = crate::layout::space::Aimed::window(
                 xid,
                 from_x.round() as i32,
                 from_y.round() as i32,
             )
             .and_then(|from| {
-                crate::wayland::window_local_to_output(
-                    xid,
-                    to_x.round() as i32,
-                    to_y.round() as i32,
-                )
-                .map(|to| (from.point, to.point))
+                crate::layout::space::Aimed::window(xid, to_x.round() as i32, to_y.round() as i32)
+                    .map(|to| (from.xy(), to.xy()))
             });
             let (from, to) = match points {
                 Ok(points) => points,
@@ -583,13 +575,13 @@ impl Tool for DragTool {
         );
         let wayland_points = match crate::session::is_wayland()
             .then(|| {
-                crate::wayland::window_local_to_output(
+                crate::layout::space::Aimed::window(
                     xid,
                     from_x.round() as i32,
                     from_y.round() as i32,
                 )
                 .and_then(|from| {
-                    crate::wayland::window_local_to_output(
+                    crate::layout::space::Aimed::window(
                         xid,
                         to_x.round() as i32,
                         to_y.round() as i32,
@@ -603,7 +595,7 @@ impl Tool for DragTool {
             Err(error) => return input_error_result(error),
         };
         let screen_from = if let Some((from, _)) = wayland_points {
-            Some((from.point.0 as f64, from.point.1 as f64))
+            Some((from.xy().0 as f64, from.xy().1 as f64))
         } else {
             tokio::task::spawn_blocking(move || window_local_to_screen(xid, from_x, from_y))
                 .await
@@ -627,15 +619,9 @@ impl Tool for DragTool {
         // Native Wayland: emit press + interpolated motion + release as one
         // virtual-pointer (wlroots) or libei (GNOME/KDE) sequence, output-relative
         // coords. Returns early so we don't fall into the X11 XSendEvent loop below.
-        if crate::session::is_wayland() {
+        if let Some((from_aimed, to_aimed)) = wayland_points {
             let steps_u32 = steps as u32;
             let inject = crate::wayland::is_inject_mode();
-            let (from_aimed, to_aimed) = wayland_points.unwrap_or_else(|| {
-                (
-                    (from_x.round() as i32, from_y.round() as i32).into(),
-                    (to_x.round() as i32, to_y.round() as i32).into(),
-                )
-            });
             let drag_result = spawn_blocking_bounded(
                 "drag",
                 foreground_budget(steps) + std::time::Duration::from_millis(duration_ms),
@@ -668,7 +654,7 @@ impl Tool for DragTool {
                 },
             );
             let ((from_output_x, from_output_y), (to_output_x, to_output_y)) =
-                (from_aimed.point, to_aimed.point);
+                (from_aimed.xy(), to_aimed.xy());
             let visual_drag = track_overlay_drag_for(
                 cursor_id.clone(),
                 (f64::from(from_output_x), f64::from(from_output_y)),

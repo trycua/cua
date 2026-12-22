@@ -142,7 +142,7 @@ fn setup_not_ready_message(descriptor: &BrowserSetupDescriptor) -> String {
 fn close_tab(pid: u32, window_id: u64) -> anyhow::Result<()> {
     with_target_foreground(pid, window_id, session_policy().setup, || {
         crate::security_prompt::refuse_active_prompt()?;
-        if crate::session::backend() != crate::session::Backend::X11 {
+        if crate::session::is_wayland() {
             crate::wayland::hotkey(window_id, &["ctrl".to_owned(), "w".to_owned()])
         } else {
             crate::input::send_key_xtest("w", &["ctrl"])
@@ -246,7 +246,7 @@ fn trusted_setup_navigation(
     descriptor: &BrowserSetupDescriptor,
     clipboard: &dyn cua_driver_core::clipboard::ClipboardBackend,
 ) -> anyhow::Result<()> {
-    let wayland = crate::session::backend() != crate::session::Backend::X11;
+    let wayland = crate::session::is_wayland();
     crate::security_prompt::refuse_active_prompt()?;
 
     // A fresh tab, so the setup page never displaces a page the user was on.

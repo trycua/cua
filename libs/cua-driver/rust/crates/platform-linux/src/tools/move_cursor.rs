@@ -148,11 +148,11 @@ impl MoveCursorTool {
         let screen = if crate::session::is_wayland() {
             let (lx, ly) = (x.round() as i32, y.round() as i32);
             match tokio::task::spawn_blocking(move || {
-                crate::wayland::window_local_to_output(xid, lx, ly)
+                crate::layout::space::Aimed::window(xid, lx, ly)
             })
             .await
             {
-                Ok(Ok(aimed)) => Some((aimed.point.0 as f64, aimed.point.1 as f64)),
+                Ok(Ok(aimed)) => Some((aimed.xy().0 as f64, aimed.xy().1 as f64)),
                 Ok(Err(error)) => return input_error_result(error),
                 Err(error) => return ToolResult::error(format!("Task error: {error}")),
             }

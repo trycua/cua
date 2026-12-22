@@ -14,8 +14,8 @@ use super::impl_::{
     coordinate_frame_schema, desktop_frame_requested, desktop_frame_unmapped,
     desktop_to_window_local, foreground_budget, input_error_result, mouse_button_name,
     mouse_hold_json, overlay_glide_to_for, overlay_snap_to_for, parse_mouse_button,
-    persistent_pointer_coordinates, press_and_record_x11_hold, resolve_cursor_key,
-    screenshot_scale, spawn_blocking_bounded, window_local_to_screen, MouseHoldState, ToolState,
+    press_and_record_x11_hold, resolve_cursor_key, screenshot_scale, spawn_blocking_bounded,
+    window_local_to_screen, MouseHoldState, ToolState,
 };
 
 // ── mouse_button_down / mouse_drag / mouse_button_up ────────────────────────
@@ -141,13 +141,7 @@ impl Tool for MouseButtonDownTool {
         // the existing input::send_button_down behaviour.
         let result = if is_wl {
             let cid = cursor_id.clone();
-            let aimed = match persistent_pointer_coordinates(
-                is_wl,
-                xid,
-                xi,
-                yi,
-                crate::wayland::window_local_to_output,
-            ) {
+            let aimed = match crate::layout::space::Aimed::window(xid, xi, yi) {
                 Ok(point) => point,
                 Err(error) => return input_error_result(error),
             };

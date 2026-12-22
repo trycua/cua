@@ -340,6 +340,7 @@ struct Request {
 #[derive(Clone)]
 struct Ticket {
     action: Arc<Action>,
+    aim: Option<super::Aimed>,
     deadline: Instant,
     sent: Arc<AtomicBool>,
 }
@@ -351,6 +352,7 @@ impl Ticket {
         Self {
             deadline: deadline.min(action.deadline()),
             action,
+            aim: None,
             sent: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -377,6 +379,12 @@ impl Ticket {
     }
 
     fn admit<T>(&self, send: impl FnOnce() -> T) -> anyhow::Result<T> {
+        self.check()?;
+        // Never block a caller's cancellation while reading compositor
+        // state. Check the deadline again inside the admitted send.
+        if let Some(aim) = self.aim {
+            aim.holds()?;
+        }
         self.action.admit(|| {
             self.check()?;
             self.sent.store(true, Ordering::Release);
@@ -523,8 +531,12 @@ mod supervisor_tests {
     }
 }
 
-fn submit(build: impl FnOnce(Sender<anyhow::Result<()>>) -> Cmd) -> anyhow::Result<()> {
-    let ticket = Ticket::new(REPLY_WAIT, REPLY_WAIT);
+fn submit(
+    aim: Option<super::Aimed>,
+    build: impl FnOnce(Sender<anyhow::Result<()>>) -> Cmd,
+) -> anyhow::Result<()> {
+    let mut ticket = Ticket::new(REPLY_WAIT, REPLY_WAIT);
+    ticket.aim = aim;
     let worker = SUPERVISOR.ready(&ticket)?;
     let (reply, result) = bounded(1);
     ticket.enqueue(&worker, build(reply))?;
@@ -644,7 +656,7 @@ pub fn ensure_started() -> anyhow::Result<()> {
 }
 
 fn wait_until_ready(interface: &'static str) -> anyhow::Result<()> {
-    submit(|reply| Cmd::WaitReady { interface, reply })
+    submit(None, |reply| Cmd::WaitReady { interface, reply })
 }
 
 /// Negotiate a resumed absolute-pointer device without emitting input.
@@ -668,10 +680,11 @@ pub fn wait_keyboard_ready() -> anyhow::Result<()> {
 /// Move the cursor to absolute (x, y) within the announced device region,
 /// then press + release `button`. Blocks until the EIS server has
 /// received the event sequence.
-pub fn click(x: f64, y: f64, button: Button) -> anyhow::Result<()> {
-    submit(|reply| Cmd::Click {
-        x,
-        y,
+pub fn click(at: super::Aimed, button: Button) -> anyhow::Result<()> {
+    let (x, y) = at.xy();
+    submit(Some(at), |reply| Cmd::Click {
+        x: x.into(),
+        y: y.into(),
         button,
         reply,
     })
@@ -679,13 +692,18 @@ pub fn click(x: f64, y: f64, button: Button) -> anyhow::Result<()> {
 
 /// Move the cursor to absolute (x, y) inside the device region (no
 /// button press).
-pub fn move_absolute(x: f64, y: f64) -> anyhow::Result<()> {
-    submit(|reply| Cmd::MoveAbsolute { x, y, reply })
+pub fn move_absolute(at: super::Aimed) -> anyhow::Result<()> {
+    let (x, y) = at.xy();
+    submit(Some(at), |reply| Cmd::MoveAbsolute {
+        x: x.into(),
+        y: y.into(),
+        reply,
+    })
 }
 
 /// Scroll by (dx, dy) logical units. Positive y scrolls down.
-pub fn scroll(dx: f64, dy: f64) -> anyhow::Result<()> {
-    submit(|reply| Cmd::Scroll { dx, dy, reply })
+pub(super) fn scroll(at: super::Aimed, dx: f64, dy: f64) -> anyhow::Result<()> {
+    submit(Some(at), |reply| Cmd::Scroll { dx, dy, reply })
 }
 
 /// Type `text` into whatever has keyboard focus: exactly, or refused with
@@ -782,7 +800,7 @@ pub fn text_pacing(text: &str) -> Duration {
 /// Press + release a key by evdev code (e.g. `KEY_ENTER` = 28). For
 /// modifier combos use the keyboard interface's modifier state explicitly.
 pub fn press_key(keycode: u32) -> anyhow::Result<()> {
-    submit(|reply| Cmd::PressKey { keycode, reply })
+    submit(None, |reply| Cmd::PressKey { keycode, reply })
 }
 
 /// Submit an ordered sequence of evdev key press/release transitions.
@@ -796,7 +814,7 @@ pub fn key_sequence(transitions: &[KeyTransition]) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    submit(|reply| Cmd::KeySequence {
+    submit(None, |reply| Cmd::KeySequence {
         transitions: transitions.to_vec(),
         reply,
     })
@@ -823,20 +841,23 @@ fn emit_key_transitions(transitions: &[KeyTransition], mut emit: impl FnMut(KeyT
 /// to (to_x, to_y), then release — a genuine button-held drag (text selection /
 /// drag-and-drop / slider). Coordinates are absolute within the announced
 /// device region, like [`click`].
-pub fn drag(
-    from_x: f64,
-    from_y: f64,
-    to_x: f64,
-    to_y: f64,
+pub(super) fn drag(
+    from: super::Aimed,
+    to: super::Aimed,
     steps: u32,
     duration_ms: u64,
     button: Button,
 ) -> anyhow::Result<()> {
-    submit(|reply| Cmd::Drag {
-        from_x,
-        from_y,
-        to_x,
-        to_y,
+    ensure!(
+        from.same_target(to),
+        "layout_changed: drag endpoints use different targets or layouts"
+    );
+    let ((from_x, from_y), (to_x, to_y)) = (from.xy(), to.xy());
+    submit(Some(from), |reply| Cmd::Drag {
+        from_x: from_x.into(),
+        from_y: from_y.into(),
+        to_x: to_x.into(),
+        to_y: to_y.into(),
         steps,
         duration_ms,
         button,
@@ -2643,7 +2664,7 @@ pub(super) mod local_eis {
         let _gate = fixture.gate.lock().unwrap_or_else(|e| e.into_inner());
         fixture.local.log.lock().unwrap().clear();
         let result = f();
-        move_absolute(1.0, 1.0).unwrap();
+        move_absolute(crate::layout::space::Aimed::fixture((1, 1), None)).unwrap();
         let mut events = std::mem::take(&mut *fixture.local.log.lock().unwrap());
         assert!(matches!(events.pop(), Some(Emitted::Motion(_, x, y)) if x == 1.0 && y == 1.0));
         (result, events)
@@ -2762,7 +2783,12 @@ mod tests {
 
     #[test]
     fn click_on_second_monitor_sends_layout_coordinate_unchanged() {
-        let (result, events) = record(|| click(6237.0, 1014.0, Button::Left));
+        let (result, events) = record(|| {
+            click(
+                crate::layout::space::Aimed::fixture((6237, 1014), None),
+                Button::Left,
+            )
+        });
         result.unwrap();
         assert_eq!(
             events,
@@ -2776,25 +2802,40 @@ mod tests {
 
     #[test]
     fn click_routes_to_the_device_owning_the_region() {
-        let (result, events) = record(|| click(11_000.0, 50.0, Button::Left));
+        let (result, events) = record(|| {
+            click(
+                crate::layout::space::Aimed::fixture((11_000, 50), None),
+                Button::Left,
+            )
+        });
         result.unwrap();
         assert_eq!(events[0], motion("far", 11_000.0, 50.0));
     }
 
     #[test]
     fn move_sends_layout_coordinate_unchanged_and_origin_literally() {
-        let (result, events) = record(|| move_absolute(6237.0, 1014.0));
+        let (result, events) =
+            record(|| move_absolute(crate::layout::space::Aimed::fixture((6237, 1014), None)));
         result.unwrap();
         assert_eq!(events, vec![motion("wide", 6237.0, 1014.0)]);
 
-        let (result, events) = record(|| move_absolute(0.0, 0.0));
+        let (result, events) =
+            record(|| move_absolute(crate::layout::space::Aimed::fixture((0, 0), None)));
         result.unwrap();
         assert_eq!(events, vec![motion("wide", 0.0, 0.0)]);
     }
 
     #[test]
     fn drag_across_regions_of_one_device_holds_button_over_unchanged_endpoints() {
-        let (result, events) = record(|| drag(0.0, 0.0, 6237.0, 1014.0, 4, 0, Button::Left));
+        let (result, events) = record(|| {
+            drag(
+                crate::layout::space::Aimed::fixture((0, 0), None),
+                crate::layout::space::Aimed::fixture((6237, 1014), None),
+                4,
+                0,
+                Button::Left,
+            )
+        });
         result.unwrap();
         assert_eq!(events.first(), Some(&motion("wide", 0.0, 0.0)));
         assert_eq!(events[1], Emitted::Button(LEFT, true));
@@ -2811,7 +2852,13 @@ mod tests {
                 let action = action.clone();
                 move || {
                     let _bound = crate::input::action::bind(action);
-                    drag(0., 0., 100., 100., 80, 4000, Button::Left)
+                    drag(
+                        crate::layout::space::Aimed::fixture((0, 0), None),
+                        crate::layout::space::Aimed::fixture((100, 100), None),
+                        80,
+                        4000,
+                        Button::Left,
+                    )
                 }
             });
             local_eis::wait_for_press(LEFT);
@@ -2833,7 +2880,15 @@ mod tests {
     }
     #[test]
     fn drag_endpoint_outside_selected_device_fails_before_any_event() {
-        let (result, events) = record(|| drag(100.0, 100.0, 11_000.0, 100.0, 4, 0, Button::Left));
+        let (result, events) = record(|| {
+            drag(
+                crate::layout::space::Aimed::fixture((100, 100), None),
+                crate::layout::space::Aimed::fixture((11_000, 100), None),
+                4,
+                0,
+                Button::Left,
+            )
+        });
         assert_eq!(
             result.unwrap_err().to_string(),
             "libei: (11000, 100) lies outside every announced pointer region"
@@ -2845,9 +2900,18 @@ mod tests {
     fn pointer_commands_outside_every_region_fail_before_any_event() {
         let (result, events) = record(|| {
             (
-                click(8000.0, 100.0, Button::Left),
-                move_absolute(8000.0, 100.0),
-                drag(8000.0, 100.0, 100.0, 100.0, 4, 0, Button::Left),
+                click(
+                    crate::layout::space::Aimed::fixture((8000, 100), None),
+                    Button::Left,
+                ),
+                move_absolute(crate::layout::space::Aimed::fixture((8000, 100), None)),
+                drag(
+                    crate::layout::space::Aimed::fixture((8000, 100), None),
+                    crate::layout::space::Aimed::fixture((100, 100), None),
+                    4,
+                    0,
+                    Button::Left,
+                ),
             )
         });
         for r in [result.0, result.1, result.2] {

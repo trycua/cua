@@ -40,11 +40,15 @@ pub(crate) mod space {
         }
     }
     #[cfg(target_os = "linux")]
+    pub use native::Aimed;
+    #[cfg(target_os = "linux")]
     pub(crate) use native::*;
 
     #[cfg(target_os = "linux")]
     mod native {
+        use crate::inventory::{self, Placement, WindowBasis, WindowKey, WindowRecord};
         use crate::layout::LayoutSnapshot;
+        use anyhow::{ensure, Context};
 
         use super::{DesktopFramePx, DesktopLogical, Point, WindowLocal};
         impl<S> Point<S> {
@@ -71,11 +75,11 @@ pub(crate) mod space {
         impl std::fmt::Display for GeometryRefusal {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 f.write_str(match self {
-            Self::Overflow=>"geometry_unavailable: coordinate overflow",
-            Self::OutsideLayout=>"desktop point is not on a powered monitor in the current layout, call get_desktop_state again",
-            Self::OutsideWindow=>"point is outside the target window",
-            Self::Unplaced=>"geometry_unavailable: no exact placement for the target window",
-        })
+                    Self::Overflow => "geometry_unavailable: coordinate overflow",
+                    Self::OutsideLayout => "desktop point is not on a powered monitor in the current layout, call get_desktop_state again",
+                    Self::OutsideWindow => "point is outside the target window",
+                    Self::Unplaced => "geometry_unavailable: no exact placement for the target window",
+                })
             }
         }
         impl std::error::Error for GeometryRefusal {}
@@ -116,6 +120,146 @@ pub(crate) mod space {
                     return Err(GeometryRefusal::OutsideWindow);
                 }
                 self.offset((rect.0, rect.1))
+            }
+        }
+
+        /// The only coordinates admitted to a native pointer sender. Window
+        /// identity, placement and layout travel together from translation to
+        /// each send, including a send delayed by portal consent.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub struct Aimed {
+            point: Point<DesktopLogical>,
+            revision: [u8; 32],
+            target: Option<(WindowBasis, Placement)>,
+        }
+
+        impl Aimed {
+            /// Resolve a pixel of the currently reported desktop frame.
+            pub fn on_desktop(x: i32, y: i32) -> anyhow::Result<Self> {
+                Self::desktop(&LayoutSnapshot::current()?, x, y)
+            }
+
+            pub(crate) fn window(id: u64, x: i32, y: i32) -> anyhow::Result<Self> {
+                let record = inventory::resolve(WindowKey::current(id), None)?;
+                if record.placement.is_none() && record.provider == inventory::Provider::Niri {
+                    if let Some(error) = crate::wayland::niri::tiled_refusal(id) {
+                        return Err(error);
+                    }
+                }
+                Self::local(&LayoutSnapshot::current()?, &record, Point::new(x, y))
+            }
+
+            pub(crate) fn local(
+                layout: &LayoutSnapshot,
+                record: &WindowRecord,
+                point: Point<WindowLocal>,
+            ) -> anyhow::Result<Self> {
+                record.require_exact()?;
+                let rect = record.placement.ok_or(GeometryRefusal::Unplaced)?;
+                let basis = record.basis().context("surface_identity_unproven")?;
+                ensure!(basis.key.generation == layout.generation, "layout_changed");
+                Ok(Self {
+                    point: point.logical(rect.tuple())?.on_output(layout)?,
+                    revision: layout.revision,
+                    target: Some((basis, rect)),
+                })
+            }
+
+            /// AT-SPI may supply a logical screen point for an exact element.
+            /// Prove it belongs to the target before using the shared pointer.
+            pub(crate) fn element(pid: u32, id: u64, x: i32, y: i32) -> anyhow::Result<Self> {
+                let record = inventory::exact(pid, id)?;
+                let rect = record.placement.ok_or(GeometryRefusal::Unplaced)?;
+                let local = Point::new(
+                    x.checked_sub(rect.x).ok_or(GeometryRefusal::Overflow)?,
+                    y.checked_sub(rect.y).ok_or(GeometryRefusal::Overflow)?,
+                );
+                Self::local(&LayoutSnapshot::current()?, &record, local)
+            }
+
+            pub(crate) fn desktop(layout: &LayoutSnapshot, x: i32, y: i32) -> anyhow::Result<Self> {
+                let (x, y) = layout.input_layout(x, y)?;
+                Ok(Self {
+                    point: Point::new(x, y),
+                    revision: layout.revision,
+                    target: None,
+                })
+            }
+
+            pub(crate) fn xy(self) -> (i32, i32) {
+                self.point.xy()
+            }
+            pub(crate) fn window_id(self) -> Option<u64> {
+                self.target.map(|(b, _)| b.key.id)
+            }
+            pub(crate) fn placement(self) -> Option<Placement> {
+                self.target.map(|(_, p)| p)
+            }
+
+            pub(crate) fn check(
+                self,
+                layout: &LayoutSnapshot,
+                window: Option<&WindowRecord>,
+            ) -> anyhow::Result<()> {
+                ensure!(
+                    self.revision == layout.revision,
+                    "layout_changed: target monitor changed"
+                );
+                let actual = window
+                    .map(|w| -> anyhow::Result<_> {
+                        Ok((
+                            w.basis().context("surface_identity_unproven")?,
+                            w.placement.ok_or(GeometryRefusal::Unplaced)?,
+                        ))
+                    })
+                    .transpose()?;
+                ensure!(self.target == actual, "geometry_changed: window moved, resized or changed owner, take a new screenshot");
+                Ok(())
+            }
+
+            pub(crate) fn same_target(self, other: Self) -> bool {
+                self.target == other.target && self.revision == other.revision
+            }
+
+            pub(crate) fn holds(self) -> anyhow::Result<()> {
+                #[cfg(test)]
+                if self.revision == [0; 32] {
+                    return Ok(());
+                }
+
+                let record = self
+                    .target
+                    .map(|(basis, _)| inventory::resolve(basis.key, Some(basis.owner.pid)))
+                    .transpose()?;
+                self.check(&LayoutSnapshot::current()?, record.as_ref())?;
+                if let Some(window) = record {
+                    ensure!(
+                        window.has_focus()?,
+                        "foreground_unavailable: target lost focus before pointer input"
+                    );
+                }
+                Ok(())
+            }
+
+            #[cfg(test)]
+            pub(crate) fn fixture((x, y): (i32, i32), placement: Option<Placement>) -> Self {
+                Self {
+                    point: Point::new(x, y),
+                    revision: [0; 32],
+                    target: placement.map(|r| {
+                        (
+                            WindowBasis {
+                                key: WindowKey::current(7),
+                                owner: crate::session::ProcessInstance::read(std::process::id())
+                                    .unwrap(),
+                                provider: inventory::Provider::Niri,
+                                size: (r.width, r.height),
+                                content_offset: (0, 0),
+                            },
+                            r,
+                        )
+                    }),
+                }
             }
         }
 
@@ -733,7 +877,16 @@ mod native {
             let mut second = output("B", 100, 0);
             let snapshot = layout(vec![output("A", 0, 0), second.clone()]);
             let original = snapshot.window_dimensions(&w).unwrap();
+            use crate::layout::space::{Aimed, Point};
+            let aimed = Aimed::local(&snapshot, &w, Point::new(0, 0)).unwrap();
+            assert_eq!(aimed.xy(), (5, 10));
+            aimed.check(&snapshot, Some(&w)).unwrap();
+            assert!(Aimed::local(&snapshot, &w, Point::new(70, 0)).is_err());
+            assert!(aimed.check(&snapshot, None).is_err());
+            let swapped = layout(vec![output("B", 0, 0), output("A", 100, 0)]);
+            assert!(aimed.check(&swapped, Some(&w)).is_err());
             w.placement.as_mut().unwrap().x = 115;
+            assert!(aimed.check(&snapshot, Some(&w)).is_err());
             w.info.title = "new title".into();
             assert_eq!(original, snapshot.window_dimensions(&w).unwrap());
             second.transform = 2;

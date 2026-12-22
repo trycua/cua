@@ -26,21 +26,18 @@ fn main() {
         std::env::var("DBUS_SESSION_BUS_ADDRESS").ok(),
     );
 
-    // Try a no-op move first — opens the portal handshake + EIS context.
+    let at = platform_linux::wayland::Aimed::on_desktop(500, 400).expect("missing desktop point");
+    // Move first — opens the portal handshake + EIS context.
     eprintln!("\n-- move_absolute(500, 400) --");
     let t = std::time::Instant::now();
-    match platform_linux::wayland::libei::move_absolute(500.0, 400.0) {
+    match platform_linux::wayland::libei::move_absolute(at) {
         Ok(()) => eprintln!("  OK in {:?}", t.elapsed()),
         Err(e) => eprintln!("  ERR after {:?}: {}", t.elapsed(), e),
     }
 
     eprintln!("\n-- click(500, 400, Left) --");
     let t = std::time::Instant::now();
-    match platform_linux::wayland::libei::click(
-        500.0,
-        400.0,
-        platform_linux::wayland::libei::Button::Left,
-    ) {
+    match platform_linux::wayland::libei::click(at, platform_linux::wayland::libei::Button::Left) {
         Ok(()) => eprintln!("  OK in {:?}", t.elapsed()),
         Err(e) => eprintln!("  ERR after {:?}: {}", t.elapsed(), e),
     }

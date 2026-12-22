@@ -38,7 +38,7 @@ use crossbeam_channel::{bounded, Receiver, Sender};
 use wayland_client::{protocol::wl_pointer::ButtonState, Connection};
 use wayland_protocols_wlr::virtual_pointer::v1::client::zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1;
 
-use super::{evdev_pointer_button, open_vptr_session, AimedPoint};
+use super::{evdev_pointer_button, open_vptr_session, Aimed};
 use crate::input::action::Action;
 
 /// One in-flight command from the public API to the owner thread.
@@ -46,7 +46,7 @@ enum Cmd {
     Press {
         cursor_id: String,
         window_id: u64,
-        at: AimedPoint,
+        at: Aimed,
         button: u8,
         /// The tool call the press serves: bound on the owner thread, so a
         /// call that has ended presses nothing.
@@ -55,8 +55,7 @@ enum Cmd {
     },
     MoveTo {
         cursor_id: String,
-        x: i32,
-        y: i32,
+        at: Aimed,
         action: Option<Arc<Action>>,
         reply: Sender<anyhow::Result<()>>,
     },
@@ -86,10 +85,10 @@ trait Owner {
         &mut self,
         cursor_id: &str,
         window_id: u64,
-        at: AimedPoint,
+        at: Aimed,
         button: u8,
     ) -> anyhow::Result<()>;
-    fn move_to(&mut self, cursor_id: &str, x: i32, y: i32) -> anyhow::Result<()>;
+    fn move_to(&mut self, cursor_id: &str, at: Aimed) -> anyhow::Result<()>;
     fn release(&mut self, cursor_id: &str, button: u8) -> anyhow::Result<()>;
     fn release_unrecorded(&mut self, cursor_id: &str) -> anyhow::Result<bool>;
     fn forget(&mut self, cursor_id: &str);
@@ -106,7 +105,7 @@ impl Owner for Pointers {
         &mut self,
         cursor_id: &str,
         window_id: u64,
-        at: AimedPoint,
+        at: Aimed,
         button: u8,
     ) -> anyhow::Result<()> {
         // A press that went down but was never recorded (its release failed)
@@ -123,11 +122,12 @@ impl Owner for Pointers {
         // as long as the Connection is alive).
         let mut sess = open_vptr_session(Some(window_id))?;
         let (w, h) = (sess.output_w, sess.output_h);
-        let (px, py) = sess.abs(at.point.0, at.point.1);
-        super::niri_pointer_gate(Some(window_id), None, &sess, &[at])?;
+        let (px, py) = sess.abs(at.xy().0, at.xy().1);
+        let mut gate = super::pointer_gate(Some(window_id), None, &sess, &[at])?;
         let btn = evdev_pointer_button(button);
         sess.motion(px, py)?;
         // A press whose round trip fails is released when `sess` drops.
+        gate.holds()?;
         sess.press(btn)?;
 
         // The vptr proxy stays valid while its connection lives: keep both for
@@ -139,6 +139,7 @@ impl Owner for Pointers {
         self.0.insert(
             cursor_id.to_string(),
             ActivePointer {
+                target: at,
                 vptr,
                 held: HashSet::from([btn]),
                 out_w: w,
@@ -150,11 +151,14 @@ impl Owner for Pointers {
         Ok(())
     }
 
-    fn move_to(&mut self, cursor_id: &str, x: i32, y: i32) -> anyhow::Result<()> {
+    fn move_to(&mut self, cursor_id: &str, at: Aimed) -> anyhow::Result<()> {
+        anyhow::ensure!(self.0.get(cursor_id).is_some_and(|held| held.target.same_target(at)),
+            "geometry_changed: held pointer has another target or layout, release it before retrying");
+        at.holds()?;
         move_held(
             &mut self.0,
             cursor_id,
-            (x, y),
+            at.xy(),
             super::niri_pointer_space_now,
             roundtrip_on_persistent,
         )
@@ -231,6 +235,7 @@ impl std::error::Error for HeldPointerEnded {}
 
 /// State held inside the owner thread for one cursor_id.
 struct ActivePointer<D = ZwlrVirtualPointerV1> {
+    target: Aimed,
     vptr: D,
     /// evdev codes of buttons currently held down. When this set becomes
     /// empty the vptr is destroyed and the entry dropped from the map.
@@ -284,13 +289,12 @@ fn owner_thread(rx: Receiver<Cmd>, mut owner: impl Owner, held: Arc<HeldCursors>
             }
             Cmd::MoveTo {
                 cursor_id,
-                x,
-                y,
+                at,
                 action,
                 reply,
             } => {
                 let _bound = action.map(crate::input::action::bind);
-                let moved = owner.move_to(&cursor_id, x, y);
+                let moved = owner.move_to(&cursor_id, at);
                 held.publish(&cursor_id, &owner, false);
                 let _ = reply.send(moved);
             }
@@ -633,10 +637,10 @@ fn request_by<T>(
 /// nobody recorded. If that release fails, the hold is recorded anyway, so
 /// `mouse_button_up` can release it; when `record` itself panicked, the
 /// cursor stays with the owner for [`release_unrecorded`].
-pub fn press(
+pub(crate) fn press(
     cursor_id: &str,
     window_id: u64,
-    at: AimedPoint,
+    at: Aimed,
     button: u8,
     record: impl FnOnce(),
 ) -> anyhow::Result<()> {
@@ -656,7 +660,7 @@ fn press_on(
     held: &HeldCursors,
     cursor_id: &str,
     window_id: u64,
-    at: AimedPoint,
+    at: Aimed,
     button: u8,
     record: impl FnOnce(),
 ) -> anyhow::Result<()> {
@@ -736,15 +740,14 @@ impl Drop for UnrecordedPress<'_> {
 /// Emit motion_absolute on the held cursor's virtual-pointer, for the tool
 /// call bound to this thread. Errors if there is no held button for
 /// `cursor_id`.
-pub fn move_to(cursor_id: &str, x: i32, y: i32) -> anyhow::Result<()> {
-    move_on(tx(), cursor_id, x, y)
+pub(crate) fn move_to(cursor_id: &str, at: Aimed) -> anyhow::Result<()> {
+    move_on(tx(), cursor_id, at)
 }
 
-fn move_on(tx: &Sender<Cmd>, cursor_id: &str, x: i32, y: i32) -> anyhow::Result<()> {
+fn move_on(tx: &Sender<Cmd>, cursor_id: &str, at: Aimed) -> anyhow::Result<()> {
     request(tx, |reply| Cmd::MoveTo {
         cursor_id: cursor_id.to_string(),
-        x,
-        y,
+        at,
         action: crate::input::action::current(),
         reply,
     })
@@ -892,6 +895,7 @@ mod tests {
         HashMap::from([(
             "drag".to_owned(),
             ActivePointer {
+                target: Aimed::fixture((0, 0), None),
                 vptr: device,
                 held: HashSet::from([0x110]),
                 out_w: 1280,
@@ -915,7 +919,7 @@ mod tests {
     }
 
     impl Owner for Wire {
-        fn press(&mut self, _: &str, _: u64, _: AimedPoint, _: u8) -> anyhow::Result<()> {
+        fn press(&mut self, _: &str, _: u64, _: Aimed, _: u8) -> anyhow::Result<()> {
             crate::input::action::admit(|| self.sent.lock().unwrap().push("press"))?;
             self.held = true;
             if self.caller_leaves_during_press {
@@ -924,7 +928,7 @@ mod tests {
             Ok(())
         }
 
-        fn move_to(&mut self, _: &str, _: i32, _: i32) -> anyhow::Result<()> {
+        fn move_to(&mut self, _: &str, _: Aimed) -> anyhow::Result<()> {
             crate::input::action::admit(|| self.sent.lock().unwrap().push("motion"))
         }
 
@@ -1015,13 +1019,13 @@ mod tests {
             &HeldCursors::default(),
             "drag",
             1,
-            (10, 10).into(),
+            Aimed::fixture((10, 10), None),
             1,
             || recorded = true,
         )
         .unwrap_err();
         assert!(timed_out(&pressed), "{pressed:#}");
-        let moved = move_on(&tx, "drag", 20, 20).unwrap_err();
+        let moved = move_on(&tx, "drag", Aimed::fixture((20, 20), None)).unwrap_err();
         assert!(timed_out(&moved), "{moved:#}");
         assert!(sent.lock().unwrap().is_empty());
         assert!(!recorded);
@@ -1039,7 +1043,7 @@ mod tests {
             &HeldCursors::default(),
             "drag",
             1,
-            (10, 10).into(),
+            Aimed::fixture((10, 10), None),
             1,
             || recorded = true,
         )
@@ -1057,7 +1061,7 @@ mod tests {
             &HeldCursors::default(),
             "drag",
             1,
-            (10, 10).into(),
+            Aimed::fixture((10, 10), None),
             1,
             || recorded = true,
         )
@@ -1076,7 +1080,7 @@ mod tests {
                 &HeldCursors::default(),
                 "drag",
                 1,
-                (10, 10).into(),
+                Aimed::fixture((10, 10), None),
                 1,
                 || panic!("recording failed"),
             )
@@ -1096,7 +1100,7 @@ mod tests {
                 &HeldCursors::default(),
                 "drag",
                 1,
-                (10, 10).into(),
+                Aimed::fixture((10, 10), None),
                 1,
                 || panic!("recording failed"),
             )
@@ -1123,7 +1127,7 @@ mod tests {
             &HeldCursors::default(),
             "drag",
             1,
-            (10, 10).into(),
+            Aimed::fixture((10, 10), None),
             1,
             || recorded = true,
         )
@@ -1197,7 +1201,16 @@ mod tests {
         // Session end's release of a recorded hold timed out; the release
         // ran late and lifted the button. The retry finds nothing held.
         let (tx, sent, held) = owner_publishing(false, Default::default());
-        press_on(&tx, &held, "session", 1, (10, 10).into(), 1, || ()).unwrap();
+        press_on(
+            &tx,
+            &held,
+            "session",
+            1,
+            Aimed::fixture((10, 10), None),
+            1,
+            || (),
+        )
+        .unwrap();
         release_on(&tx, "session", 1).unwrap();
         let wait = std::time::Duration::from_secs(5);
         let retried = release_within(&held, || &tx, "session", 1, wait);
@@ -1210,7 +1223,16 @@ mod tests {
         let held = HeldCursors::default();
         let (tx, rx) = bounded::<Cmd>(1);
         drop(rx);
-        press_on(&tx, &held, "dead", 1, (10, 10).into(), 1, || ()).unwrap_err();
+        press_on(
+            &tx,
+            &held,
+            "dead",
+            1,
+            Aimed::fixture((10, 10), None),
+            1,
+            || (),
+        )
+        .unwrap_err();
         assert!(!held.contains("dead"));
     }
 
@@ -1258,10 +1280,10 @@ mod tests {
             std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
         );
         impl Owner for Holding {
-            fn press(&mut self, _: &str, _: u64, _: AimedPoint, _: u8) -> anyhow::Result<()> {
+            fn press(&mut self, _: &str, _: u64, _: Aimed, _: u8) -> anyhow::Result<()> {
                 unreachable!()
             }
-            fn move_to(&mut self, _: &str, _: i32, _: i32) -> anyhow::Result<()> {
+            fn move_to(&mut self, _: &str, _: Aimed) -> anyhow::Result<()> {
                 unreachable!()
             }
             fn release(&mut self, _: &str, _: u8) -> anyhow::Result<()> {
@@ -1309,7 +1331,15 @@ mod tests {
         let pressing = thread::spawn({
             let (tx, held) = (tx.clone(), held.clone());
             move || {
-                let _ = press_on(&tx, &held, "session", 1, (10, 10).into(), 1, || ());
+                let _ = press_on(
+                    &tx,
+                    &held,
+                    "session",
+                    1,
+                    Aimed::fixture((10, 10), None),
+                    1,
+                    || (),
+                );
             }
         });
         while tx.is_empty() {
@@ -1333,9 +1363,15 @@ mod tests {
         let release_fails = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let (tx, sent, held) = owner_publishing(false, release_fails.clone());
         let pressed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            press_on(&tx, &held, "session", 1, (10, 10).into(), 1, || {
-                panic!("recording failed")
-            })
+            press_on(
+                &tx,
+                &held,
+                "session",
+                1,
+                Aimed::fixture((10, 10), None),
+                1,
+                || panic!("recording failed"),
+            )
         }));
         assert!(pressed.is_err());
         release_fails.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -1383,7 +1419,7 @@ mod tests {
     }
 
     #[test]
-    fn a_release_niri_did_not_answer_in_time_keeps_the_cursor_for_another_try() {
+    fn a_release_timeout_keeps_the_cursor_for_another_try() {
         for unrecorded in [false, true] {
             let device = Recorder::default();
             let mut active = held(&device);
@@ -1395,10 +1431,7 @@ mod tests {
                 &mut forgotten,
             )
             .unwrap_err();
-            assert_eq!(
-                refused.to_string(),
-                "compositor roundtrip failed: niri did not answer a Wayland round trip in time"
-            );
+            assert!(answers_later(&refused), "{refused:#}");
             assert!(active.contains_key("drag"), "unrecorded: {unrecorded}");
             assert!(!forgotten);
         }

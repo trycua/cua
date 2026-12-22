@@ -375,8 +375,12 @@ fn trusted_allow_click(pid: u32, window_id: u64) -> anyhow::Result<()> {
             })?;
         let (center_x, center_y) = exact_button_center(&tree.bounds, index)?;
         crate::security_prompt::refuse_active_prompt()?;
-        if crate::session::backend() != crate::session::Backend::X11 {
-            crate::wayland::click_focused((center_x, center_y).into(), 1, 1)
+        if crate::session::is_wayland() {
+            crate::wayland::click_focused(
+                crate::layout::space::Aimed::element(pid, window_id, center_x, center_y)?,
+                1,
+                1,
+            )
         } else {
             crate::input::send_click_xtest_desktop(center_x, center_y, 1, 1)
         }

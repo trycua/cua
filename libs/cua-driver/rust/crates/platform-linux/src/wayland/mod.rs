@@ -30,8 +30,8 @@ pub mod kwin_helper;
 mod kwin_keystate;
 pub(crate) mod logical_layout;
 pub mod niri;
+pub use crate::layout::space::Aimed;
 pub use niri::keyboard::call_budget as niri_keyboard_budget;
-pub(crate) use niri::AimedPoint;
 pub mod overlay;
 pub mod persistent_vptr;
 pub(crate) mod portal;
@@ -1913,23 +1913,6 @@ fn event_time_ms() -> u32 {
         .clamp(1, u32::MAX as u128) as u32
 }
 
-/// Click a native Wayland toplevel identified by its `window_id` (the
-/// foreign-toplevel protocol id from `list_windows`) at output-relative
-/// `(x, y)`, with `button` (1/2/3 = left/middle/right) emitted `count` times.
-/// A literal (0, 0) is a real pixel on every route.
-pub fn click(window_id: u64, at: AimedPoint, count: u32, button: u8) -> anyhow::Result<()> {
-    kwin_bound(Some(window_id), || {
-        with_libei_fallback(
-            || click_vptr(Some(window_id), at, count, button, None),
-            || {
-                libei_wait_pointer_ready()?;
-                activate_window_for_input(window_id)?;
-                libei_click(at.point.0, at.point.1, count, button)
-            },
-        )
-    })
-}
-
 /// Click through a foreground target already guarded by
 /// [`crate::interaction::with_target_foreground`]. wlroots keeps its native
 /// virtual-pointer path.
@@ -1938,8 +1921,7 @@ pub fn click(window_id: u64, at: AimedPoint, count: u32, button: u8) -> anyhow::
 /// KWin/GNOME/Sway ownership and focus are freshly verified immediately before
 /// the actual libei dispatch.
 #[cfg(feature = "portal-input")]
-pub fn click_focused(at: AimedPoint, count: u32, button: u8) -> anyhow::Result<()> {
-    let (x, y) = at.point;
+pub(crate) fn click_focused(at: Aimed, count: u32, button: u8) -> anyhow::Result<()> {
     with_libei_fallback(
         || click_vptr(None, at, count, button, None),
         || {
@@ -1949,16 +1931,16 @@ pub fn click_focused(at: AimedPoint, count: u32, button: u8) -> anyhow::Result<(
                     pid,
                     window_id,
                     crate::interaction::RestoreMode::RestorePrevious,
-                    || libei_click(x, y, count, button),
+                    || libei_click(at, count, button),
                 );
             }
-            libei_click(x, y, count, button)
+            libei_click(at, count, button)
         },
     )
 }
 
 #[cfg(not(feature = "portal-input"))]
-pub fn click_focused(at: AimedPoint, count: u32, button: u8) -> anyhow::Result<()> {
+pub(crate) fn click_focused(at: Aimed, count: u32, button: u8) -> anyhow::Result<()> {
     click_vptr(None, at, count, button, None)
 }
 
@@ -2048,54 +2030,75 @@ fn held_motions<S>(
     Ok(())
 }
 
-/// On niri, admit the action's pointer input through [`niri::prepare_target`]:
-/// input addressed to a window, by id or by an outer foreground target,
-/// proves each layout point lands on that window and then activates it.
-/// Desktop-scope input names no window: its points are pixels of the single
-/// output. Recheck the gate with [`niri_gate_holds`] before each event.
-fn niri_pointer_gate(
+/// One proof covers a single click or a gesture whose endpoints used
+/// the same target and layout. niri additionally checks obscuration.
+struct PointerGate {
+    at: Aimed,
+    niri: Option<niri::PointerGate>,
+}
+impl PointerGate {
+    fn holds(&mut self) -> anyhow::Result<()> {
+        self.at.holds()?;
+        if let Some(gate) = &mut self.niri {
+            gate.holds()?;
+        }
+        Ok(())
+    }
+}
+
+fn pointer_gate(
     window_id: Option<u64>,
     desktop: Option<&LayoutSnapshot>,
     sess: &VptrSession,
-    points: &[AimedPoint],
-) -> anyhow::Result<Option<niri::PointerGate>> {
-    if !crate::session::native_is(crate::session::Compositor::Niri) {
-        return Ok(None);
-    }
-    let window_id = window_id.or_else(|| {
-        desktop
-            .is_none()
-            .then(current_foreground_target)
-            .flatten()
-            .map(|(_, id)| id)
-    });
-    let target = match (window_id, desktop) {
-        (Some(id), _) => niri::Target::Window(id),
-        (None, Some(_)) => niri::Target::Desktop,
-        (None, None) => niri::Target::Unaddressed,
+    points: &[Aimed],
+) -> anyhow::Result<PointerGate> {
+    let id = if desktop.is_some() {
+        None
+    } else {
+        window_id.or_else(|| current_foreground_target().map(|(_, id)| id))
     };
+    let at = *points
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("pointer input has no aim"))?;
+    anyhow::ensure!(
+        at.window_id() == id && points.iter().all(|&p| at.same_target(p)),
+        "geometry_changed: pointer target or layout changed"
+    );
     let space = (sess.origin_x, sess.origin_y, sess.output_w, sess.output_h);
-    niri::prepare_target(target, space, points)
+    for &point in points {
+        let (x, y) = point.xy();
+        anyhow::ensure!(
+            pointer_reaches(space.0, space.1, space.2, space.3, x, y),
+            "foreground_unavailable: point ({x}, {y}) is outside the pointer space"
+        );
+    }
+    let niri = if crate::session::native_is(crate::session::Compositor::Niri) {
+        Some(niri::prepare_target(
+            id.map_or(niri::Target::Desktop, niri::Target::Window),
+            space,
+            points,
+        )?)
+    } else {
+        None
+    };
+    at.holds()?;
+    Ok(PointerGate { at, niri })
 }
 
-fn niri_gate_holds(gate: &mut Option<niri::PointerGate>) -> anyhow::Result<()> {
-    gate.as_mut().map_or(Ok(()), niri::PointerGate::holds)
-}
-
-/// wlroots virtual-pointer implementation of [`click`]. Falls back to libei via
+/// A click via the virtual pointer. Falls back to libei via
 /// [`with_libei_fallback`] when the compositor exposes no virtual-pointer.
 fn click_vptr(
     window_id: Option<u64>,
-    at: AimedPoint,
+    at: Aimed,
     count: u32,
     button: u8,
     desktop: Option<&LayoutSnapshot>,
 ) -> anyhow::Result<()> {
     let mut sess = open_vptr_session_in(window_id, desktop)?;
     crate::interaction::pause(std::time::Duration::from_millis(40));
-    let (x, y) = at.point;
+    let (x, y) = at.xy();
     let (px, py) = sess.abs(x, y);
-    let mut gate = niri_pointer_gate(window_id, desktop, &sess, &[at])?;
+    let mut gate = pointer_gate(window_id, desktop, &sess, &[at])?;
     let btn = evdev_pointer_button(button);
     sess.point_at(px, py)?;
     crate::interaction::pause(std::time::Duration::from_millis(15));
@@ -2109,7 +2112,7 @@ fn click_vptr(
             crate::interaction::pause(std::time::Duration::from_millis(15));
             Ok(())
         },
-        |_| niri_gate_holds(&mut gate),
+        |_| gate.holds(),
         |sess, _| {
             sess.press(btn)?;
             crate::interaction::pause(std::time::Duration::from_millis(20));
@@ -2130,24 +2133,6 @@ pub fn scroll(window_id: u64, direction: &str, amount: u32) -> anyhow::Result<()
     scroll_at(window_id, None, direction, amount)
 }
 
-/// Translate window-local screenshot coordinates into compositor output
-/// coordinates when the active compositor exposes the target geometry.
-/// On niri a window without a reported place (a tiled one) refuses: passing
-/// `(x, y)` through would aim window-local coordinates at the layout origin.
-/// On niri the point carries the rectangle used, so the pointer gate refuses
-/// if the window moved before the input is sent.
-pub fn window_local_to_output(window_id: u64, x: i32, y: i32) -> anyhow::Result<AimedPoint> {
-    if crate::session::native_is(crate::session::Compositor::Niri) {
-        return niri::aim(window_id, x, y);
-    }
-    use crate::layout::space::{GeometryRefusal, Point, WindowLocal};
-    let rect = window_geometry(window_id).ok_or(GeometryRefusal::Unplaced)?;
-    let point = Point::<WindowLocal>::new(x, y)
-        .logical(rect)?
-        .on_output(&LayoutSnapshot::current()?)?;
-    Ok(point.xy().into())
-}
-
 /// Only an exact, live key may establish a window's logical placement.
 pub fn window_geometry(window_id: u64) -> Option<(i32, i32, u32, u32)> {
     let record =
@@ -2159,35 +2144,32 @@ pub fn window_geometry(window_id: u64) -> Option<(i32, i32, u32, u32)> {
 /// Scroll after positioning the synthetic pointer over an output-relative
 /// target. Wayland routes wheel events to the surface beneath the pointer, so
 /// pixel-addressed scrolls must not inherit an unrelated cursor position.
-pub fn scroll_at(
+pub(crate) fn scroll_at(
     window_id: u64,
-    point: Option<AimedPoint>,
+    point: Option<Aimed>,
     direction: &str,
     amount: u32,
 ) -> anyhow::Result<()> {
-    let point = match point {
-        Some(p) => Some(p),
+    let at = match point {
+        Some(p) => p,
         None => {
             let (_, _, width, height) = window_geometry(window_id)
                 .ok_or(crate::layout::space::GeometryRefusal::Unplaced)?;
-            Some(window_local_to_output(
+            Aimed::window(
                 window_id,
                 i32::try_from(width / 2)?,
                 i32::try_from(height / 2)?,
-            )?)
+            )?
         }
     };
     let direction = direction.to_string();
     kwin_bound(Some(window_id), || {
         with_libei_fallback(
-            || scroll_vptr(Some(window_id), point, &direction, amount, None),
+            || scroll_vptr(Some(window_id), at, &direction, amount, None),
             || {
                 libei_wait_scroll_ready()?;
                 activate_window_for_input(window_id)?;
-                if let Some(AimedPoint { point: (x, y), .. }) = point {
-                    libei_move_absolute(x, y)?;
-                }
-                libei_scroll(&direction, amount)
+                libei_scroll(at, &direction, amount)
             },
         )
     })
@@ -2196,20 +2178,18 @@ pub fn scroll_at(
 /// wlroots virtual-pointer implementation of [`scroll`].
 fn scroll_vptr(
     window_id: Option<u64>,
-    point: Option<AimedPoint>,
+    at: Aimed,
     direction: &str,
     amount: u32,
     desktop: Option<&LayoutSnapshot>,
 ) -> anyhow::Result<()> {
     let mut sess = open_vptr_session_in(window_id, desktop)?;
-    let mut gate = None;
-    if let Some(aimed) = point {
-        let (px, py) = sess.abs(aimed.point.0, aimed.point.1);
-        gate = niri_pointer_gate(window_id, desktop, &sess, &[aimed])?;
-        sess.point_at(px, py)?;
-        record_synth_cursor(sess.origin_x + px as i32, sess.origin_y + py as i32);
-        crate::interaction::pause(std::time::Duration::from_millis(15));
-    }
+    let (x, y) = at.xy();
+    let (px, py) = sess.abs(x, y);
+    let mut gate = pointer_gate(window_id, desktop, &sess, &[at])?;
+    sess.point_at(px, py)?;
+    record_synth_cursor(x, y);
+    crate::interaction::pause(std::time::Duration::from_millis(15));
     let (axis, sign): (Axis, i32) = match direction.to_ascii_lowercase().as_str() {
         "up" => (Axis::VerticalScroll, -1),
         "down" => (Axis::VerticalScroll, 1),
@@ -2228,7 +2208,7 @@ fn scroll_vptr(
             crate::interaction::pause(std::time::Duration::from_millis(25));
             Ok(())
         },
-        |_| niri_gate_holds(&mut gate),
+        |_| gate.holds(),
         |sess, _| {
             sess.send(|vptr| {
                 vptr.axis_source(AxisSource::Wheel);
@@ -2325,30 +2305,13 @@ fn x11_pointer_position() -> anyhow::Result<(i32, i32)> {
     Ok((reply.root_x as i32, reply.root_y as i32))
 }
 
-/// Warp the cursor to absolute output coordinates `(x, y)` using
-/// `zwlr_virtual_pointer_v1::motion_absolute`. Clamps to the output bounds
-/// reported by `open_vptr_session`. Emits a motion + frame and roundtrips so
-/// the compositor commits the warp before returning. Records the position in
-/// the synthetic-cursor registry so `last_synth_cursor_pos` can report it.
-pub fn move_cursor_absolute(window_id: Option<u64>, x: i32, y: i32) -> anyhow::Result<()> {
-    with_libei_fallback(
-        || move_cursor_absolute_vptr(window_id, x, y, None),
-        || libei_move_absolute(x, y),
-    )
-}
-
-/// wlroots virtual-pointer implementation of [`move_cursor_absolute`].
-fn move_cursor_absolute_vptr(
-    window_id: Option<u64>,
-    x: i32,
-    y: i32,
-    desktop: Option<&LayoutSnapshot>,
-) -> anyhow::Result<()> {
-    let mut sess = open_vptr_session_in(window_id, desktop)?;
+fn move_cursor_absolute_vptr(at: Aimed, desktop: &LayoutSnapshot) -> anyhow::Result<()> {
+    let mut sess = open_vptr_session_in(None, Some(desktop))?;
+    let (x, y) = at.xy();
     let (px, py) = sess.abs(x, y);
-    niri_pointer_gate(window_id, desktop, &sess, &[(x, y).into()])?;
+    pointer_gate(None, Some(desktop), &sess, &[at])?;
     sess.motion(px, py)?;
-    record_synth_cursor(sess.origin_x + px as i32, sess.origin_y + py as i32);
+    record_synth_cursor(x, y);
     sess.finish()
 }
 
@@ -2357,22 +2320,21 @@ fn move_cursor_absolute_vptr(
 /// straight segment to `(to_x, to_y)`, then a release. Coordinates are
 /// output-relative; window-local coords need the nested cua-compositor
 /// injection socket (`CUA_INJECT_SOCKET`).
-pub fn drag(
+pub(crate) fn drag(
     window_id: u64,
-    from: AimedPoint,
-    to: AimedPoint,
+    from: Aimed,
+    to: Aimed,
     steps: u32,
     duration_ms: u64,
     button: u8,
 ) -> anyhow::Result<()> {
-    let ((from_x, from_y), (to_x, to_y)) = (from.point, to.point);
     kwin_bound(Some(window_id), || {
         with_libei_fallback(
             || drag_vptr(Some(window_id), from, to, steps, button, None),
             || {
                 libei_wait_pointer_ready()?;
                 activate_window_for_input(window_id)?;
-                libei_drag(from_x, from_y, to_x, to_y, steps, duration_ms, button)
+                libei_drag(from, to, steps, duration_ms, button)
             },
         )
     })
@@ -2408,8 +2370,8 @@ fn drag_path(
 /// wlroots virtual-pointer implementation of [`drag`].
 fn drag_vptr(
     window_id: Option<u64>,
-    from: AimedPoint,
-    to: AimedPoint,
+    from: Aimed,
+    to: Aimed,
     steps: u32,
     button: u8,
     desktop: Option<&LayoutSnapshot>,
@@ -2420,19 +2382,19 @@ fn drag_vptr(
     let btn = evdev_pointer_button(button);
     let (origin_x, origin_y) = (sess.origin_x, sess.origin_y);
     let clamp_xy = |x: i32, y: i32| pointer_abs(origin_x, origin_y, w, h, x, y);
-    let ((from_x, from_y), (to_x, to_y)) = (from.point, to.point);
+    let ((from_x, from_y), (to_x, to_y)) = (from.xy(), to.xy());
     let (fx, fy) = clamp_xy(from_x, from_y);
     let (tx, ty) = clamp_xy(to_x, to_y);
-    let mut gate = niri_pointer_gate(window_id, desktop, &sess, &[from, to])?;
+    let mut gate = pointer_gate(window_id, desktop, &sess, &[from, to])?;
     sess.motion(fx, fy)?;
     crate::interaction::pause(std::time::Duration::from_millis(15));
-    niri_gate_holds(&mut gate)?;
+    gate.holds()?;
     sess.press(btn)?;
     let path = drag_path((from_x, from_y), (to_x, to_y), steps, (tx, ty), clamp_xy);
     held_motions(
         &mut sess,
         path,
-        |_| niri_gate_holds(&mut gate),
+        |_| gate.holds(),
         |sess, (x, y)| {
             sess.motion(x, y)?;
             crate::interaction::pause(std::time::Duration::from_millis(8));
@@ -2467,19 +2429,18 @@ impl DesktopPointerRoute {
                 inject_send(&[format!("d {x} {y} {} {btn}", (count as u32).max(1))]).into()
             }
             DesktopPointerRoute::VirtualPointer => {
-                let (x, y) = match space.input_layout(x, y) {
+                let at = match Aimed::desktop(space, x, y) {
                     Ok(point) => point,
                     Err(error) => return Outcome::Refused(error),
                 };
                 let on_niri = crate::session::native_is(crate::session::Compositor::Niri);
                 virtual_pointer_outcome(
                     on_niri,
-                    click_vptr(None, (x, y).into(), count as u32, button, Some(space)),
+                    click_vptr(None, at, count as u32, button, Some(space)),
                 )
             }
-            DesktopPointerRoute::Libei => space
-                .input_layout(x, y)
-                .and_then(|(x, y)| libei_click_point(x, y, count as u32, button))
+            DesktopPointerRoute::Libei => Aimed::desktop(space, x, y)
+                .and_then(|at| libei_click(at, count as u32, button))
                 .into(),
             DesktopPointerRoute::X11 => crate::input::send_click_xtest_desktop_with_modifiers(
                 x, y, button, count, modifiers,
@@ -2505,22 +2466,20 @@ impl DesktopPointerRoute {
                 inject_scroll_desktop(x, y, direction, ticks).into()
             }
             DesktopPointerRoute::VirtualPointer => {
-                let (x, y) = match space.input_layout(x, y) {
+                let at = match Aimed::desktop(space, x, y) {
                     Ok(point) => point,
                     Err(error) => return Outcome::Refused(error),
                 };
                 let on_niri = crate::session::native_is(crate::session::Compositor::Niri);
                 virtual_pointer_outcome(
                     on_niri,
-                    scroll_vptr(None, Some((x, y).into()), direction, ticks, Some(space)),
+                    scroll_vptr(None, at, direction, ticks, Some(space)),
                 )
             }
-            DesktopPointerRoute::Libei => space
-                .input_layout(x, y)
-                .and_then(|(x, y)| {
+            DesktopPointerRoute::Libei => Aimed::desktop(space, x, y)
+                .and_then(|at| {
                     libei_wait_scroll_ready()?;
-                    libei_move_absolute(x, y)?;
-                    libei_scroll(direction, ticks)
+                    libei_scroll(at, direction, ticks)
                 })
                 .into(),
             DesktopPointerRoute::X11 => {
@@ -2541,8 +2500,8 @@ impl DesktopPointerRoute {
         } = drag;
         let layout = || -> anyhow::Result<_> {
             Ok((
-                space.input_layout(from.0, from.1)?,
-                space.input_layout(to.0, to.1)?,
+                Aimed::desktop(space, from.0, from.1)?,
+                Aimed::desktop(space, to.0, to.1)?,
             ))
         };
         match self {
@@ -2567,28 +2526,13 @@ impl DesktopPointerRoute {
                 let on_niri = crate::session::native_is(crate::session::Compositor::Niri);
                 virtual_pointer_outcome(
                     on_niri,
-                    drag_vptr(
-                        None,
-                        from.into(),
-                        to.into(),
-                        steps as u32,
-                        button,
-                        Some(space),
-                    ),
+                    drag_vptr(None, from, to, steps as u32, button, Some(space)),
                 )
             }
             DesktopPointerRoute::Libei => layout()
-                .and_then(|((from_x, from_y), (to_x, to_y))| {
+                .and_then(|(from, to)| {
                     libei_wait_pointer_ready()?;
-                    libei_drag(
-                        from_x,
-                        from_y,
-                        to_x,
-                        to_y,
-                        steps as u32,
-                        duration_ms,
-                        button,
-                    )
+                    libei_drag(from, to, steps as u32, duration_ms, button)
                 })
                 .into(),
             DesktopPointerRoute::X11 => crate::input::send_drag_xtest_desktop_with_modifiers(
@@ -2615,20 +2559,19 @@ impl DesktopPointerRoute {
         match self {
             DesktopPointerRoute::Injected => Outcome::NotApplicable,
             DesktopPointerRoute::VirtualPointer => {
-                let (x, y) = match space.input_layout(x, y) {
+                let at = match Aimed::desktop(space, x, y) {
                     Ok(point) => point,
                     Err(error) => return Outcome::Refused(error),
                 };
                 let on_niri = crate::session::native_is(crate::session::Compositor::Niri);
                 virtual_pointer_outcome(
                     on_niri,
-                    move_cursor_absolute_vptr(None, x, y, Some(space))
+                    move_cursor_absolute_vptr(at, space)
                         .map(|()| ActionTransport::LinuxWaylandVirtualPointer),
                 )
             }
-            DesktopPointerRoute::Libei => space
-                .input_layout(x, y)
-                .and_then(|(x, y)| libei_move_absolute(x, y))
+            DesktopPointerRoute::Libei => Aimed::desktop(space, x, y)
+                .and_then(libei_move_absolute)
                 .map(|()| ActionTransport::LinuxLibei)
                 .into(),
             DesktopPointerRoute::X11 => crate::input::send_move_xtest_desktop(x, y)
@@ -3126,33 +3069,20 @@ fn libei_wait_keyboard_ready() -> anyhow::Result<()> {
     unreachable!("libei fallback compiled out (no portal-input feature)")
 }
 #[cfg(not(feature = "portal-input"))]
-fn libei_click(_x: i32, _y: i32, _count: u32, _button: u8) -> anyhow::Result<()> {
-    unreachable!("libei fallback compiled out (no portal-input feature)")
+fn libei_click(_: Aimed, _: u32, _: u8) -> anyhow::Result<()> {
+    anyhow::bail!("native portal input is not compiled")
 }
 #[cfg(not(feature = "portal-input"))]
-fn libei_click_point(_x: i32, _y: i32, _count: u32, _button: u8) -> anyhow::Result<()> {
-    unreachable!("libei fallback compiled out (no portal-input feature)")
+fn libei_scroll(_: Aimed, _: &str, _: u32) -> anyhow::Result<()> {
+    anyhow::bail!("native portal input is not compiled")
 }
 #[cfg(not(feature = "portal-input"))]
-fn libei_scroll(_direction: &str, _amount: u32) -> anyhow::Result<()> {
-    unreachable!("libei fallback compiled out (no portal-input feature)")
+fn libei_move_absolute(_: Aimed) -> anyhow::Result<()> {
+    anyhow::bail!("native portal input is not compiled")
 }
 #[cfg(not(feature = "portal-input"))]
-fn libei_move_absolute(_x: i32, _y: i32) -> anyhow::Result<()> {
-    unreachable!("libei fallback compiled out (no portal-input feature)")
-}
-#[cfg(not(feature = "portal-input"))]
-#[allow(clippy::too_many_arguments)]
-fn libei_drag(
-    _from_x: i32,
-    _from_y: i32,
-    _to_x: i32,
-    _to_y: i32,
-    _steps: u32,
-    _duration_ms: u64,
-    _button: u8,
-) -> anyhow::Result<()> {
-    unreachable!("libei fallback compiled out (no portal-input feature)")
+fn libei_drag(_: Aimed, _: Aimed, _: u32, _: u64, _: u8) -> anyhow::Result<()> {
+    anyhow::bail!("native portal input is not compiled")
 }
 #[cfg(not(feature = "portal-input"))]
 fn libei_type_text(_text: &str) -> anyhow::Result<()> {
@@ -3187,28 +3117,22 @@ fn libei_wait_keyboard_ready() -> anyhow::Result<()> {
 }
 
 #[cfg(feature = "portal-input")]
-fn libei_click(x: i32, y: i32, count: u32, button: u8) -> anyhow::Result<()> {
-    libei_click_point(x, y, count, button)
-}
-
-/// Click exactly at layout point `(x, y)`. Desktop-scope clicks use this: there
-/// `(0, 0)` is a real pixel of the screenshot, not "the output centre".
-#[cfg(feature = "portal-input")]
-fn libei_click_point(x: i32, y: i32, count: u32, button: u8) -> anyhow::Result<()> {
+fn libei_click(at: Aimed, count: u32, button: u8) -> anyhow::Result<()> {
+    let (x, y) = at.xy();
     let btn = cua_button_to_libei(button);
-    libei::move_absolute(x as f64, y as f64)?;
+    libei::move_absolute(at)?;
     for i in 0..count.max(1) {
         if i > 0 {
             crate::interaction::pause(std::time::Duration::from_millis(80));
         }
-        libei::click(x as f64, y as f64, btn)?;
+        libei::click(at, btn)?;
     }
     record_synth_cursor(x, y);
     Ok(())
 }
 
 #[cfg(feature = "portal-input")]
-fn libei_scroll(direction: &str, amount: u32) -> anyhow::Result<()> {
+fn libei_scroll(at: Aimed, direction: &str, amount: u32) -> anyhow::Result<()> {
     // libei scroll is logical-unit deltas; mirror the wlroots ±10/tick step.
     let (dx, dy): (f64, f64) = match direction.to_ascii_lowercase().as_str() {
         "up" => (0.0, -10.0),
@@ -3217,46 +3141,35 @@ fn libei_scroll(direction: &str, amount: u32) -> anyhow::Result<()> {
         "right" => (10.0, 0.0),
         other => anyhow::bail!("unknown scroll direction: {other}"),
     };
+    libei_move_absolute(at)?;
     for i in 0..amount.max(1) {
         if i > 0 {
             crate::interaction::pause(std::time::Duration::from_millis(25));
         }
-        libei::scroll(dx, dy)?;
+        libei::scroll(at, dx, dy)?;
     }
     Ok(())
 }
 
 #[cfg(feature = "portal-input")]
-fn libei_move_absolute(x: i32, y: i32) -> anyhow::Result<()> {
-    libei::move_absolute(x as f64, y as f64)?;
+fn libei_move_absolute(at: Aimed) -> anyhow::Result<()> {
+    let (x, y) = at.xy();
+    libei::move_absolute(at)?;
     record_synth_cursor(x, y);
     Ok(())
 }
 
 #[cfg(feature = "portal-input")]
 fn libei_drag(
-    from_x: i32,
-    from_y: i32,
-    to_x: i32,
-    to_y: i32,
+    from: Aimed,
+    to: Aimed,
     steps: u32,
     duration_ms: u64,
     button: u8,
 ) -> anyhow::Result<()> {
-    // ei_button exposes separate Press/Released states, so the libei worker can
-    // hold the button across the interpolated motion — a genuine
-    // press→move→release drag.
-    let btn = cua_button_to_libei(button);
-    libei::drag(
-        from_x as f64,
-        from_y as f64,
-        to_x as f64,
-        to_y as f64,
-        steps,
-        duration_ms,
-        btn,
-    )?;
-    record_synth_cursor(to_x, to_y);
+    libei::drag(from, to, steps, duration_ms, cua_button_to_libei(button))?;
+    let (x, y) = to.xy();
+    record_synth_cursor(x, y);
     Ok(())
 }
 
@@ -4646,7 +4559,7 @@ mod tests {
 
         #[test]
         fn click_adapter_does_not_clamp_or_shift_second_monitor_point() {
-            let (result, events) = record(|| libei_click(6237, 1014, 1, 1));
+            let (result, events) = record(|| libei_click(Aimed::fixture((6237, 1014), None), 1, 1));
             result.unwrap();
             assert_eq!(events[0], motion(6237.0, 1014.0));
             assert_eq!(events[1], motion(6237.0, 1014.0));
@@ -4654,7 +4567,7 @@ mod tests {
 
         #[test]
         fn click_at_origin_preserves_literal_origin() {
-            let (result, events) = record(|| libei_click(0, 0, 1, 1));
+            let (result, events) = record(|| libei_click(Aimed::fixture((0, 0), None), 1, 1));
             result.unwrap();
             assert!(!events.contains(&motion(1920.0, 1080.0)));
             assert_eq!(events.first(), Some(&motion(0.0, 0.0)));
@@ -4669,26 +4582,27 @@ mod tests {
         }
 
         #[test]
-        fn desktop_click_adapter_keeps_literal_origin() {
-            let (result, events) = record(|| libei_click_point(0, 0, 1, 1));
-            result.unwrap();
-            assert_eq!(events[0], motion(0.0, 0.0));
-            assert_eq!(events[1], motion(0.0, 0.0));
-        }
-
-        #[test]
         fn move_adapter_keeps_second_monitor_point_and_literal_origin() {
-            let (result, events) = record(|| libei_move_absolute(6237, 1014));
+            let (result, events) =
+                record(|| libei_move_absolute(Aimed::fixture((6237, 1014), None)));
             result.unwrap();
             assert_eq!(events, vec![motion(6237.0, 1014.0)]);
-            let (result, events) = record(|| libei_move_absolute(0, 0));
+            let (result, events) = record(|| libei_move_absolute(Aimed::fixture((0, 0), None)));
             result.unwrap();
             assert_eq!(events, vec![motion(0.0, 0.0)]);
         }
 
         #[test]
         fn drag_adapter_keeps_endpoints_and_literal_origin() {
-            let (result, events) = record(|| libei_drag(0, 0, 6237, 1014, 2, 0, 1));
+            let (result, events) = record(|| {
+                libei_drag(
+                    Aimed::fixture((0, 0), None),
+                    Aimed::fixture((6237, 1014), None),
+                    2,
+                    0,
+                    1,
+                )
+            });
             result.unwrap();
             assert_eq!(events.first(), Some(&motion(0.0, 0.0)));
             assert_eq!(events[events.len() - 2], motion(6237.0, 1014.0));
@@ -4696,10 +4610,8 @@ mod tests {
 
         #[test]
         fn positioned_scroll_scrolls_after_a_valid_move() {
-            let (result, events) = record(|| {
-                libei_move_absolute(6237, 1014)?;
-                libei_scroll("down", 1)
-            });
+            let (result, events) =
+                record(|| libei_scroll(Aimed::fixture((6237, 1014), None), "down", 1));
             result.unwrap();
             assert_eq!(
                 events,
@@ -4709,10 +4621,8 @@ mod tests {
 
         #[test]
         fn positioned_scroll_to_an_invalid_point_emits_no_scroll() {
-            let (result, events) = record(|| {
-                libei_move_absolute(8000, 100)?;
-                libei_scroll("down", 1)
-            });
+            let (result, events) =
+                record(|| libei_scroll(Aimed::fixture((8000, 100), None), "down", 1));
             assert_eq!(
                 result.unwrap_err().to_string(),
                 "libei: (8000, 100) lies outside every announced pointer region"

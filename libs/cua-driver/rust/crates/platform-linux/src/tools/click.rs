@@ -31,7 +31,7 @@ use super::impl_::{
     synthetic_pointer_is_dropped, unavailable_chromium_background,
     unavailable_wayland_focused_input_background, window_local_to_screen,
     window_scope_unproven_refusal, with_pixel_points, x11_background_click,
-    x11_pixel_click_no_focus_steal, AimedPoint, CoordinateContext, PointerRoute, ToolState,
+    x11_pixel_click_no_focus_steal, CoordinateContext, PointerRoute, ToolState,
 };
 
 #[cfg(test)]
@@ -1809,17 +1809,15 @@ impl Tool for ClickTool {
         // always window-local screenshot pixels; native Wayland translates
         // through compositor/AT-SPI geometry while X11 uses XTranslateCoordinates.
         let wayland_output_point = if crate::session::is_wayland() {
-            match crate::wayland::window_local_to_output(xid, x.round() as i32, y.round() as i32) {
+            match crate::layout::space::Aimed::window(xid, x.round() as i32, y.round() as i32) {
                 Ok(point) => Some(point),
                 Err(error) => return input_error_result(error),
             }
         } else {
             None
         };
-        let glide_target = if let Some(AimedPoint {
-            point: (sx, sy), ..
-        }) = wayland_output_point
-        {
+        let glide_target = if let Some(at) = wayland_output_point {
+            let (sx, sy) = at.xy();
             Some((sx as f64, sy as f64))
         } else {
             tokio::task::spawn_blocking(move || window_local_to_screen(xid, x, y))
@@ -1834,8 +1832,6 @@ impl Tool for ClickTool {
         let (xi, yi) = (x as i32, y as i32);
         let pixel_screen_point =
             glide_target.map(|(sx, sy)| (sx.round() as i32, sy.round() as i32));
-        let aimed = wayland_output_point.unwrap_or_else(|| (xi, yi).into());
-        let (output_x, output_y) = aimed.point;
         if hyprland_foreground(delivery) {
             if !modifiers.is_empty() {
                 return foreground_hyprland_refusal("modified clicks are unsupported");
@@ -1863,6 +1859,10 @@ impl Tool for ClickTool {
                 );
             }
             if button == 1 && count == 1 {
+                let Some(aimed) = wayland_output_point else {
+                    return isolated_hyprland_refusal("missing exact placement");
+                };
+                let (output_x, output_y) = aimed.xy();
                 let semantic = tokio::task::spawn_blocking(move || {
                     crate::atspi::perform_action_at_screen_point(pid, xid, output_x, output_y)
                 })
@@ -1907,7 +1907,8 @@ impl Tool for ClickTool {
         // Mirrors macOS/Windows.
         let fg_budget = foreground_budget(0);
         let result = spawn_blocking_bounded("foreground click", fg_budget, move || -> anyhow::Result<(&'static str, Option<crate::input::ForegroundReport>, Option<PointerRoute>, Option<crate::input::FocusGuardReport>)> {
-            if crate::session::is_wayland() {
+            if let Some(aimed) = wayland_output_point {
+                let (output_x,output_y) = aimed.xy();
                 if !modifiers_for_task.is_empty() {
                     anyhow::bail!(
                         "modified coordinate clicks are unavailable on native Wayland: \

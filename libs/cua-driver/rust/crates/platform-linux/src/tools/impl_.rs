@@ -16,7 +16,6 @@ use std::sync::{Arc, RwLock};
 
 use crate::atspi::Snapshots;
 pub(crate) use crate::input::action::spawn_blocking_bounded;
-pub(crate) use crate::wayland::AimedPoint;
 use cursor_overlay::CursorRegistry;
 
 use super::{
@@ -4018,21 +4017,6 @@ fn background_keyboard_refusal_names_missing_atspi_bus() {
 
 #[cfg(test)]
 #[test]
-fn persistent_wayland_pointer_coordinates_include_window_origin() {
-    let output = persistent_pointer_coordinates(true, 7, 10, 20, |window_id, x, y| {
-        assert_eq!(window_id, 7);
-        Ok((x + 100, y + 200).into())
-    });
-    assert_eq!(output.unwrap().point, (110, 220));
-
-    let x11 = persistent_pointer_coordinates(false, 7, 10, 20, |_, _, _| {
-        panic!("X11 coordinates must remain window-local")
-    });
-    assert_eq!(x11.unwrap().point, (10, 20));
-}
-
-#[cfg(test)]
-#[test]
 fn nested_inject_focus_point_maps_screenshot_pixels_or_refuses() {
     let state = ToolState::new();
     let args = json!({ "pid": 41, "window_id": 9, "x": 387.0, "y": 133.5 });
@@ -4495,20 +4479,6 @@ pub(crate) fn held_target_mismatch(
 
 pub(crate) fn clear_mouse_hold_after_release(state: &ToolState, cursor_id: &str) {
     state.mouse_hold.lock().unwrap().remove(cursor_id);
-}
-
-pub(crate) fn persistent_pointer_coordinates(
-    is_wayland: bool,
-    window_id: u64,
-    x: i32,
-    y: i32,
-    window_local_to_output: impl FnOnce(u64, i32, i32) -> anyhow::Result<AimedPoint>,
-) -> anyhow::Result<AimedPoint> {
-    if is_wayland {
-        window_local_to_output(window_id, x, y)
-    } else {
-        Ok((x, y).into())
-    }
 }
 
 fn release_mouse_hold_for_session<Release>(

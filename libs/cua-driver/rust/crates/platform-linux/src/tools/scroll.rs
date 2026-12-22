@@ -677,7 +677,7 @@ impl Tool for ScrollTool {
             };
             let output_point = match local_point
                 .map(|(x, y)| {
-                    crate::wayland::window_local_to_output(xid, x.round() as i32, y.round() as i32)
+                    crate::layout::space::Aimed::window(xid, x.round() as i32, y.round() as i32)
                 })
                 .transpose()
             {

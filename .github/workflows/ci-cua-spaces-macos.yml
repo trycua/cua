@@ -30,7 +30,10 @@ on:
       # The shared keyboard shortcuts the core reads (palette.rs).
       - "apps/cua-spaces-web/src/lib/keybindings.json"
       - "libs/cua/crates/cua-spaces-ffi/**"
+      # The embedded app registers the daemon. Its integration tests are
+      # separate Cargo targets and do not go into the Swift library.
       - "libs/cua/crates/cua-spaces-ext/**"
+      - "!libs/cua/crates/cua-spaces-ext/tests/**"
       - "libs/cua/crates/cua-teleport/**"
       - "libs/cua/crates/cua-keyvault/**"
       - "libs/cua/crates/cua-sdk/**"
@@ -60,6 +63,7 @@ on:
       - "apps/cua-spaces-web/src/lib/keybindings.json"
       - "libs/cua/crates/cua-spaces-ffi/**"
       - "libs/cua/crates/cua-spaces-ext/**"
+      - "!libs/cua/crates/cua-spaces-ext/tests/**"
       - "libs/cua/crates/cua-teleport/**"
       - "libs/cua/crates/cua-keyvault/**"
       - "libs/cua/crates/cua-sdk/**"

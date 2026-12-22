@@ -10,6 +10,7 @@ of them, and the producer checks the claim against a real build.
 
 import hashlib
 import importlib.util
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -141,9 +142,16 @@ def test_the_files_outside_the_hashed_tree_are_derived_from_the_code(extra):
 def test_nothing_inside_libs_cua_is_left_out_unless_the_build_reads_it(extra):
     # The skills (embedded by cua-agent-setup) and the proto directory (the
     # contract the build compiles) hold Markdown the hash would otherwise drop,
-    # and so do the bench files cua-cli embeds.
+    # and so do the bench files cua-cli embeds. The scanner also sees CLI
+    # source files including fixtures from the integration test directory.
     inside = [p for p in extra if p.startswith("libs/cua/")]
-    assert inside == ["libs/cua/bench", "libs/cua/proto", "libs/cua/skills"]
+    assert inside == [
+        "libs/cua/bench",
+        "libs/cua/crates/cua-cli/tests/fixtures/upgrade/0.7.0/cli-tree.txt",
+        "libs/cua/crates/cua-cli/tests/fixtures/upgrade/0.7.0/mcp-tools.txt",
+        "libs/cua/proto",
+        "libs/cua/skills",
+    ]
 
 
 # ------------------------------------------------------------------ the key
@@ -184,6 +192,44 @@ def test_what_the_build_does_not_read_does_not_change_the_key(lines):
     assert any(p.startswith("libs/cua/skills/") and p.endswith(".md") for p in paths)
     # Order and duplicates do not matter.
     assert key_of(list(reversed(lines)) + lines[:3]) == key_of(lines)
+
+
+@needs_toml
+def test_ext_integration_tests_are_separate_but_the_daemon_ships(lines):
+    ext = "libs/cua/crates/cua-spaces-ext"
+    paths = {line.split("\t", 1)[1] for line in lines}
+    assert not any(p.startswith(f"{ext}/tests/") for p in paths)
+    for path in (f"{ext}/src/daemon/site_login.rs", f"{ext}/Cargo.toml",
+                 "libs/cua/crates/cua-spaces-ffi/src/lib.rs"):
+        assert key_of(with_changed_blob(lines, path)) != key_of(lines)
+    for event in ("pull_request", "push"):
+        patterns = MACOS[True][event]["paths"]
+        assert patterns.index(f"{ext}/**") < patterns.index(f"!{ext}/tests/**")
+        assert not any(p.startswith("!") and glob_matches(p[1:], f"{ext}/src/daemon/site_login.rs")
+                       for p in patterns)
+
+
+def test_library_reads_of_integration_fixtures_still_count(tmp_path, monkeypatch):
+    crate = tmp_path / "libs/cua/crates/example"
+    (crate / "src").mkdir(parents=True)
+    (crate / "src/lib.rs").write_text('const FIXTURE: &str = include_str!("../tests/fixture");')
+    monkeypatch.setattr(inputs, "closure", lambda root: {"example": crate})
+    assert inputs.extra_inputs(tmp_path) == ["libs/cua/crates/example/tests/fixture"]
+
+
+@pytest.mark.parametrize("mode", ["read", "seed", "none"])
+def test_only_the_producer_forces_recompilation(tmp_path, mode):
+    build = next(s for s in ACTION["runs"]["steps"] if s.get("name") == "Build the slice")
+    assert build["env"]["COMPILE_CACHE"] == "${{ inputs.compile-cache }}"
+    # Exercise the real build script. Even an empty SCCACHE_RECACHE forces a miss.
+    cargo = tmp_path / "cargo"
+    cargo.write_text('#!/bin/sh\necho "${SCCACHE_RECACHE-unset} $*"\n')
+    cargo.chmod(0o755)
+    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "SCCACHE_RECACHE": "",
+           "COMPILE_CACHE": mode, "TRIPLE": "aarch64-apple-darwin"}
+    cmd = subprocess.check_output(["bash", "-euc", build["run"]], env=env, text=True).split()
+    assert cmd[0] == ("1" if mode == "seed" else "unset")
+    assert cmd[1:8] == ["build", "--locked", "--release", "-p", "cua-spaces-ffi", "-p", "cua-spaces-cli"]
 
 
 def test_the_action_keys_the_cache_on_the_script():

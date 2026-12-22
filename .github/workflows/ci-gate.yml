@@ -47,6 +47,7 @@ jobs:
           sparse-checkout: |
             /.github/ci-areas.json
             /.github/scripts/ci_gate_driver_bound.py
+            /.github/scripts/ci_gate_main_merge.py
             /.github/scripts/ci_gate_post_publish_installer.py
             /.github/scripts/ci_gate_scope.py
             /.github/scripts/ci_graph.py
@@ -161,8 +162,8 @@ jobs:
           fi
       # Every pull request needs a sign-off on its head commit. Which one depends on where the code lives:
       #  - A branch of this repository (members and agents, any author): a `local-ci` commit status, set
-      #    by `bin/ci --signoff` (or our Mac CI runner, which `ci-remote-sweep` starts for each such PR)
-      #    after a green quick run.
+      #    by `bin/ci --quick --signoff` or our Mac CI runner. A pure main merge can carry the
+      #    first parent's sign-off if the new head also passed CI: Quick (last step).
       #  - A fork (community): untrusted code, which never runs on our Macs. Its sign-off is a successful
       #    `CI: Quick` run (ci-quick.yml, `bin/ci --quick`) on the head commit in GitHub Actions: a
       #    pull_request job with a read-only token and no secrets.
@@ -184,9 +185,8 @@ jobs:
       # trailer changes the sign-off.
       # The requirement is report-only (a warning) until the repository variable REQUIRE_LOCAL_CI is
       # set to "true"; that variable is the one switch that makes a missing sign-off block the merge.
-      # A sign-off can take 20-40 minutes (a queued run on the Mac runner), so it is checked twice:
-      # here, once and without waiting, so a failure fails the gate at once; and after the other
-      # workflows have finished (the last step), where a still-missing sign-off is waited for.
+      # Fail fast on a red sign-off. Check again when the other workflows finish. A later
+      # successful status wakes a failed gate through ci-gate-recheck.yml.
       - name: Check the sign-off on the pull request (fail fast)
         id: signoff
         env:
@@ -207,7 +207,7 @@ jobs:
           api "repos/$GITHUB_REPOSITORY/pulls/$pr" > "$pr_json"
           # One jq call per field: a tab-separated line shifts every later field when one is empty
           # (a deleted fork has no head repository).
-          sha=$(jq -r '.head.sha' "$pr_json")
+          sha=${PR_HEAD_SHA:-$(jq -r '.head.sha' "$pr_json")}
           head_repo=$(jq -r '.head.repo.full_name // ""' "$pr_json")
           head_ref=$(jq -r '.head.ref // ""' "$pr_json")
           pr_labels=$(jq -r '[.labels[].name] | join(",")' "$pr_json")
@@ -220,7 +220,7 @@ jobs:
             what="no sign-off (Release Please pull request)"
           elif [[ "$head_repo" == "$GITHUB_REPOSITORY" ]]; then
             kind=local
-            what="a successful local-ci status (bin/ci --quick, then bin/ci --signoff)"
+            what="a successful local-ci status (bin/ci --quick --signoff)"
             # The driver-bound pull request: the base commit's script checks every condition (see
             # above) and prints driver-bound only when all hold. A missing script or any error
             # keeps the local-ci status.
@@ -252,7 +252,7 @@ jobs:
             exit 0
           fi
           if [[ "$kind" == local ]]; then
-            state=$(api "repos/$GITHUB_REPOSITORY/commits/$sha/statuses?per_page=100" --jq '[.[] | select(.context == "local-ci")][0].state // ""')
+            state=$(api --paginate "repos/$GITHUB_REPOSITORY/commits/$sha/statuses?per_page=100" --jq '.[] | select(.context == "local-ci") | .state' | sed -n '1p')
           else
             # The newest run only: an older one may have been cancelled by a newer push.
             state=$(api "repos/$GITHUB_REPOSITORY/actions/workflows/ci-quick.yml/runs?head_sha=$sha&event=pull_request&per_page=30" \
@@ -447,37 +447,53 @@ jobs:
           done
           exit $failed
 
-      # Last step: the other workflows are done, so only the sign-off can still be missing. Wait for
-      # it (bounded, 75 minutes: a queued 20-40 minute run on the Mac runner plus slack). A failure
-      # fails at once. Report-only mode looks once and only warns.
+      # The workflows (including CI: Quick) are done. Give a verdict now. A late
+      # sign-off reruns the failed gate instead of tying up a runner for 75 minutes.
       - name: Require the sign-off on the pull request
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ steps.signoff.outputs.sha }}
           KIND: ${{ steps.signoff.outputs.kind }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          QUEUE_REF: ${{ github.event.merge_group.head_ref }}
           REQUIRE_LOCAL_CI: ${{ vars.REQUIRE_LOCAL_CI }}
         run: |
           set -euo pipefail
           api() { local out; for _ in 1 2 3 4 5 6; do out=$(gh api "$@") && { printf '%s\n' "$out"; return; }; sleep 20; done; return 1; }
           sha=$SHA
           if [[ "$KIND" == release ]]; then echo "sign-off: not required (Release Please pull request)"; exit 0; fi
-          tries=1
-          # Polled every 15 s (it was 60 s, so a sign-off that landed just after a poll cost up to a
-          # minute). Still bounded at 75 minutes.
-          [[ "${REQUIRE_LOCAL_CI:-}" == true ]] && tries=300
-          for i in $(seq 1 "$tries"); do
-            if [[ "$KIND" == local ]]; then
-              state=$(api "repos/$GITHUB_REPOSITORY/commits/$sha/statuses?per_page=100" --jq '[.[] | select(.context == "local-ci")][0].state // ""')
-            else
-              state=$(api "repos/$GITHUB_REPOSITORY/actions/workflows/ci-quick.yml/runs?head_sha=$sha&event=pull_request&per_page=30" \
-                --jq '[.workflow_runs[]] | sort_by(.created_at) | last | if . == null or .status != "completed" then "" elif .conclusion == "success" then "success" elif .conclusion == "cancelled" then "" else "failure" end')
-            fi
-            if [[ "$state" == success ]]; then echo "sign-off: success"; exit 0; fi
-            [[ "$state" == failure || "$state" == error ]] && break
-            (( i < tries )) && sleep 15
-          done
+          local_state() {
+            api --paginate "repos/$GITHUB_REPOSITORY/commits/$1/statuses?per_page=100" --jq '.[] | select(.context == "local-ci") | .state' | sed -n '1p'
+          }
+          quick_state() {
+            api "repos/$GITHUB_REPOSITORY/actions/workflows/ci-quick.yml/runs?head_sha=$sha&event=pull_request&per_page=30" \
+              --jq '[.workflow_runs[]] | sort_by(.created_at) | last | if . == null or .status != "completed" then "" elif .conclusion == "success" then "success" elif .conclusion == "cancelled" then "" else "failure" end'
+          }
           if [[ "$KIND" == local ]]; then
-            msg="Run bin/ci --quick and bin/ci --signoff on this head commit. (local-ci on ${sha:0:10}: ${state:-not set})"
+            state=$(local_state "$sha")
+            # Never override an explicit status, even pending. Avoid fetching
+            # history for ordinary pushes. Only the trusted base helper can
+            # prove a merge eligible. Any doubt needs a new sign-off.
+            if [[ -z "$state" && -f base/.github/scripts/ci_gate_main_merge.py &&
+                  "$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$sha" --jq '.parents | length')" == 2 ]]; then
+              inherited=
+              parent=$(python3 -I base/.github/scripts/ci_gate_main_merge.py) || parent=
+              if [[ "$parent" =~ ^[0-9a-f]{40}$ && "$(local_state "$parent")" == success && "$(quick_state)" == success ]]; then
+                inherited=$parent
+              fi
+              # A signer may have posted while we were checking the parent.
+              state=$(local_state "$sha")
+              if [[ -z "$state" && -n "$inherited" ]]; then
+                echo "sign-off: pure main merge of ${inherited:0:10} (local-ci) with CI: Quick on ${sha:0:10}"
+                exit 0
+              fi
+            fi
+          else
+            state=$(quick_state)
+          fi
+          if [[ "$state" == success ]]; then echo "sign-off: success"; exit 0; fi
+          if [[ "$KIND" == local ]]; then
+            msg="Run bin/ci --quick --signoff on this head commit. (local-ci on ${sha:0:10}: ${state:-not set})"
           elif [[ "$KIND" == driver-bound ]]; then
             msg="The CI: Quick workflow has no successful run on this head commit of the automated driver-bound pull request. (${sha:0:10}: ${state:-not run yet})"
           elif [[ "$KIND" == post-publish-installer ]]; then

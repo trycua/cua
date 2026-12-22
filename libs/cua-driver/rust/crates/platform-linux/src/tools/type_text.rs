@@ -352,6 +352,11 @@ impl Tool for TypeTextTool {
     }
 
     async fn invoke(&self, args: Value) -> ToolResult {
+        let plan = crate::interaction::Planned::new(
+            crate::interaction::Gesture::Text,
+            crate::input::delivery::DeliveryMode::from_args(&args),
+        )
+        .admit();
         use cua_driver_core::tool_args::ArgsExt;
         let pacing = crate::input::TypePacing::from_args(&args);
         if (args.opt_str("scope").as_deref() == Some("desktop")
@@ -369,7 +374,7 @@ impl Tool for TypeTextTool {
             }
             position_named_session_keyboard_cursor(&self.state, &args, 0, 0, None, None, false)
                 .await;
-            let wayland = crate::session::is_wayland();
+            let wayland = plan.is_native();
             let result = spawn_blocking_bounded(
                 "desktop type_text",
                 text_typing_budget(&text) + paced_extra(text.chars().count(), pacing),
@@ -434,11 +439,6 @@ impl Tool for TypeTextTool {
         if let Some(refusal) = refuse_if_disabled(pid, &resolved, "type_text").await {
             return refusal;
         }
-        let plan = crate::interaction::Planned::new(
-            crate::interaction::Gesture::Text,
-            crate::input::delivery::DeliveryMode::from_args(&args),
-        )
-        .admit();
         let delivery = plan.delivery();
         let px = args.get("x").and_then(Value::as_f64);
         let py = args.get("y").and_then(Value::as_f64);

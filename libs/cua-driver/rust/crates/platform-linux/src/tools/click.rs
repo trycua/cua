@@ -26,9 +26,9 @@ use super::impl_::{
     prove_token_element, push_evidence, refuse_if_disabled, require_point_args, resolve_cursor_key,
     resolve_element_local_coords, reveal_pointer_action_for, reveal_pointer_action_target_for,
     screenshot_scale, spawn_blocking_bounded, synthetic_pointer_is_dropped,
-    unavailable_chromium_background, unavailable_wayland_focused_input_background,
-    window_local_to_screen, window_scope_unproven_refusal, with_pixel_points, x11_background_click,
-    x11_pixel_click_no_focus_steal, CoordinateContext, PointerRoute, ToolState,
+    unavailable_chromium_background, window_local_to_screen, window_scope_unproven_refusal,
+    with_pixel_points, x11_background_click, x11_pixel_click_no_focus_steal, CoordinateContext,
+    PointerRoute, ToolState,
 };
 use crate::interaction::{recorded, sent};
 use cua_driver_core::action_record::{ActionTransport, ActualDelivery};
@@ -274,16 +274,6 @@ async fn attach_focused_cell(mut result: ToolResult, pid: u32) -> ToolResult {
     result
 }
 
-fn coordinate_click_context(
-    native_refusal: Option<ToolResult>,
-    resolve_context: impl FnOnce() -> Result<CoordinateContext, ToolResult>,
-) -> Result<CoordinateContext, ToolResult> {
-    if let Some(refusal) = native_refusal {
-        return Err(refusal);
-    }
-    resolve_context()
-}
-
 fn element_click_prefers_ax(
     hyprland_foreground: bool,
     button: u8,
@@ -418,36 +408,6 @@ fn hyprland_foreground_semantic_click_preserves_pointer_gestures() {
     }
 }
 
-#[cfg(test)]
-#[test]
-fn coordinate_click_keeps_wayland_background_refusal_ahead_of_screenshot_context() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    let resolved = AtomicBool::new(false);
-    let native_refusal = crate::input::delivery::background_unavailable_error(
-        crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,
-    );
-    let result = coordinate_click_context(Some(native_refusal), || {
-        resolved.store(true, Ordering::SeqCst);
-        Ok(CoordinateContext::Screenshot(7.35))
-    })
-    .expect_err("unsupported Wayland background delivery must refuse");
-
-    assert_eq!(
-        result.structured_content.as_ref().unwrap()["code"],
-        "background_unavailable"
-    );
-    assert!(
-        !resolved.load(Ordering::SeqCst),
-        "snapshot context must not be consulted before the native refusal"
-    );
-}
-
-// ── click ─────────────────────────────────────────────────────────────────────
-
-/// Normalize aliases before validation or availability checks, including
-/// security-prompt validation. Resolving coordinates, tokens and delivery
-/// then follows the same single path as an explicitly parameterized click.
 #[derive(Clone, Copy)]
 pub(super) enum ClickAlias {
     Right,
@@ -1138,6 +1098,11 @@ impl Tool for ClickTool {
                 }
             }
             let button = parse_mouse_button(input.button.unwrap_or(ClickButton::Left).as_str());
+            let plan = crate::interaction::Planned::new(
+                crate::interaction::Gesture::Click { button, count: n },
+                crate::input::delivery::DeliveryMode::Foreground,
+            )
+            .admit();
             let space = match desktop_input_space().await {
                 Ok(space) => space,
                 Err(error) => {
@@ -1168,7 +1133,7 @@ impl Tool for ClickTool {
             let (overlay_x, overlay_y) = space.to_layout(sx, sy);
             let arrival = prepare_desktop_click_cursor(
                 desktop_click_awaits_cursor_arrival(
-                    crate::session::is_wayland()
+                    plan.is_native()
                         && crate::overlay::wayland_overlay_backend()
                             == crate::overlay::WaylandOverlayBackend::LayerShell,
                     crate::overlay::draws_cursor(&cursor_id),
@@ -1206,7 +1171,7 @@ impl Tool for ClickTool {
                 return ToolResult::error(error.to_string());
             }
             let r = spawn_blocking_bounded("desktop click", foreground_budget(0), move || {
-                if crate::session::is_wayland() && !modifiers.is_empty() {
+                if plan.is_native() && !modifiers.is_empty() {
                     anyhow::bail!(
                         "modified desktop clicks are unavailable on native Wayland: \
                          the virtual-pointer route cannot carry keyboard modifier state"
@@ -1696,24 +1661,11 @@ impl Tool for ClickTool {
             )
             .with_structured(json!({ "code": "invalid_arguments" }));
         }
-        let native_refusal = (!isolated_background)
-            .then(|| unavailable_wayland_focused_input_background(delivery, true))
-            .flatten();
-        // The screenshot point the capture was bound to, before it is mapped.
         let capture_point = (x, y);
-        if desktop_frame {
-            // Desktop pixels: no zoom/screenshot scaling; translated once below.
-            if let Some(refusal) = native_refusal {
-                return refusal;
-            }
-        } else if let Some(capture_id) = capture_id_arg.clone() {
-            if let Some(refusal) = native_refusal {
-                return refusal;
-            }
-            // A click that may still be refused after its point is mapped (a
-            // Chromium background click that finds no accessible control)
-            // must not spend the one-shot capture: the foreground retry
-            // reuses it. Spend it once the click is dispatched.
+        if let Some(refusal) = plan.physical_refusal() {
+            return refusal;
+        }
+        if let Some(capture_id) = capture_id_arg.clone() {
             let admitted = if chromium_atspi_only {
                 crate::capture_action_frame::preview_window_click(
                     &self.state.capture_service,
@@ -1739,8 +1691,8 @@ impl Tool for ClickTool {
                 Ok(point) => (x, y) = point,
                 Err(error) => return capture_admission_error(error),
             }
-        } else {
-            let context = match coordinate_click_context(native_refusal, || {
+        } else if !desktop_frame {
+            let context = match plan.coordinates(|| {
                 if from_zoom {
                     self.state
                         .zoom_context(&args, pid, Some(xid))

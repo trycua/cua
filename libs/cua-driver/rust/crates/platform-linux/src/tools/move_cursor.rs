@@ -15,9 +15,8 @@ use std::sync::Arc;
 use crate::routes::LinuxPointer as _;
 
 use super::impl_::{
-    foreground_budget, input_error_result, named_session_cursor_key, resolve_cursor_key,
-    reveal_pointer_action_for, screenshot_scale, spawn_blocking_bounded, spawn_isolated_hyprland,
-    ToolState,
+    foreground_budget, input_error_result, resolve_cursor_key, reveal_pointer_action_for,
+    screenshot_scale, spawn_blocking_bounded, start_plugin, ToolState,
 };
 
 // ── move_cursor ───────────────────────────────────────────────────────────────
@@ -145,7 +144,10 @@ impl MoveCursorTool {
             }
             Err(refusal) => return refusal,
         }
-        let screen = if crate::session::is_wayland() {
+        let delivery = crate::input::delivery::DeliveryMode::from_args(args);
+        let plan =
+            crate::interaction::Planned::new(crate::interaction::Gesture::Hover, delivery).admit();
+        let screen = if plan.is_native() {
             let (lx, ly) = (x.round() as i32, y.round() as i32);
             match tokio::task::spawn_blocking(move || {
                 crate::layout::space::Aimed::window(xid, lx, ly)
@@ -173,9 +175,6 @@ impl MoveCursorTool {
         let moved = format!(
             "Agent cursor '{cursor_id}' moved over window {xid} at ({shot_x:.0}, {shot_y:.0})"
         );
-        let delivery = crate::input::delivery::DeliveryMode::from_args(args);
-        let plan =
-            crate::interaction::Planned::new(crate::interaction::Gesture::Hover, delivery).admit();
         if !plan.is_native() {
             if let Some((sx, sy)) = screen {
                 return self
@@ -186,18 +185,8 @@ impl MoveCursorTool {
         if !plan.isolated() {
             return window_hover_result(&moved, args, HoverOutcome::Unavailable);
         }
-        let owner = named_session_cursor_key(args);
         let action = crate::wayland::hyprland_input::Action::Hover { x, y };
-        let (_cancellation, dispatch) = match spawn_isolated_hyprland(args, move |cancellation| {
-            crate::wayland::hyprland_input::execute(
-                plan,
-                owner,
-                (pid, xid),
-                action.into(),
-                None,
-                cancellation,
-            )
-        }) {
+        let (_cancellation, dispatch) = match start_plugin(plan, args, (pid, xid), action, None) {
             Ok(dispatch) => dispatch,
             Err(_) => return window_hover_result(&moved, args, HoverOutcome::Unavailable),
         };

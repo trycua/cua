@@ -17,51 +17,15 @@ use super::impl_::{
     coordinate_frame_schema, desktop_frame_requested, desktop_frame_unmapped, desktop_input_space,
     desktop_to_window_local, drag_steps, foreground_budget, input_error_result,
     invalid_pointer_arguments, keys_refused_for_focused_app_while_action_runs,
-    keys_refused_while_action_runs, named_session_cursor_key, overlay_glide_to_for,
-    overlay_snap_to_for, parse_mouse_button, plugin_outcome, plugin_refusal, press_x11_drag_start,
-    resolve_cursor_key, screenshot_scale, spawn_blocking_bounded, spawn_isolated_hyprland,
-    synthetic_pointer_is_dropped, unavailable_chromium_background,
-    unavailable_synthetic_pointer_background, unavailable_wayland_focused_input_background,
+    keys_refused_while_action_runs, overlay_glide_to_for, overlay_snap_to_for, parse_mouse_button,
+    plugin_action_with_overlay, plugin_refusal, press_x11_drag_start, resolve_cursor_key,
+    screenshot_scale, spawn_blocking_bounded, synthetic_pointer_is_dropped,
+    unavailable_chromium_background, unavailable_synthetic_pointer_background,
     unavailable_webkit_background, window_local_to_screen, CoordinateContext, PointerRoute,
     ToolState,
 };
 use crate::interaction::{recorded, sent};
 use cua_driver_core::action_record::{ActionTransport, ActualDelivery};
-
-fn coordinate_drag_context(
-    native_refusal: Option<ToolResult>,
-    resolve_context: impl FnOnce() -> Result<CoordinateContext, ToolResult>,
-) -> Result<CoordinateContext, ToolResult> {
-    if let Some(refusal) = native_refusal {
-        return Err(refusal);
-    }
-    resolve_context()
-}
-
-#[cfg(test)]
-#[test]
-fn coordinate_drag_keeps_wayland_background_refusal_ahead_of_screenshot_context() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    let resolved = AtomicBool::new(false);
-    let native_refusal = crate::input::delivery::background_unavailable_error(
-        crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,
-    );
-    let result = coordinate_drag_context(Some(native_refusal), || {
-        resolved.store(true, Ordering::SeqCst);
-        Ok(CoordinateContext::Screenshot(7.35))
-    })
-    .expect_err("unsupported Wayland background delivery must refuse drag");
-
-    assert_eq!(
-        result.structured_content.as_ref().unwrap()["code"],
-        "background_unavailable"
-    );
-    assert!(
-        !resolved.load(Ordering::SeqCst),
-        "drag snapshot context must not be consulted before the native refusal"
-    );
-}
 
 async fn track_overlay_drag_for(
     cursor_id: String,
@@ -194,15 +158,13 @@ impl DragTool {
 #[async_trait]
 impl Tool for DragTool {
     fn has_independent_input_lane(&self, args: &Value) -> bool {
-        // This opt-in branch below either uses its own leased synthetic seat
-        // or refuses. It never falls back to primary-seat input. All ordinary
-        // Linux routes retain the common process-wide input coordinator.
-        // Socket availability can change between admission and invocation.
-        // Native Hyprland window drags remain fail-closed on their own lane.
         args.opt_str("scope").as_deref() != Some("desktop")
-            && !crate::input::delivery::DeliveryMode::from_args(args).is_foreground()
-            && crate::session::is_wayland()
-            && crate::session::native_is(crate::session::Compositor::Hyprland)
+            && crate::interaction::Planned::new(
+                crate::interaction::Gesture::Drag,
+                crate::input::delivery::DeliveryMode::from_args(args),
+            )
+            .admit()
+            .isolated()
     }
 
     fn def(&self) -> &ToolDef {
@@ -234,6 +196,11 @@ impl Tool for DragTool {
         })
     }
     async fn invoke(&self, args: Value) -> ToolResult {
+        let plan = crate::interaction::Planned::new(
+            crate::interaction::Gesture::Drag,
+            crate::input::delivery::DeliveryMode::from_args(&args),
+        )
+        .admit();
         let cursor_id = resolve_cursor_key(&args);
         let modifiers: Vec<String> = args.str_array("modifier");
         if args.opt_str("scope").as_deref() == Some("desktop")
@@ -250,7 +217,7 @@ impl Tool for DragTool {
             let duration_ms = input.duration_ms.unwrap_or(500).min(10_000);
             let steps = input.steps.unwrap_or(20).clamp(1, 200) as usize;
             let modifiers = input.modifier.unwrap_or_default();
-            let wayland = crate::session::is_wayland();
+            let wayland = plan.is_native();
             if wayland && !modifiers.is_empty() {
                 return wayland_modified_drag_refusal();
             }
@@ -321,11 +288,6 @@ impl Tool for DragTool {
             Some(v) => v,
             None => return ToolResult::error("window_id is required on Linux."),
         };
-        let plan = crate::interaction::Planned::new(
-            crate::interaction::Gesture::Drag,
-            crate::input::delivery::DeliveryMode::from_args(&args),
-        )
-        .admit();
         let delivery = plan.delivery();
         // A foreground drag presses its modifiers as real keys.
         if delivery.is_foreground() && !modifiers.is_empty() {
@@ -339,7 +301,7 @@ impl Tool for DragTool {
             && args.str_or("button", "left") == "left"
             && crate::input::gtk3_drag_available()
             && crate::input::targeted::synthetic_input_ignored_by(pid) == Some("GTK3");
-        let native_refusal = if !isolated_background {
+        if !isolated_background {
             if plan.is_native() && !modifiers.is_empty() {
                 return wayland_modified_drag_refusal();
             }
@@ -354,14 +316,11 @@ impl Tool for DragTool {
                     return refusal;
                 }
             }
-            unavailable_wayland_focused_input_background(delivery, true)
-        } else {
-            None
-        };
+        }
 
         let from_zoom = args.bool_or("from_zoom", false);
         let desktop_frame = desktop_frame_requested(&args);
-        let context = match coordinate_drag_context(native_refusal, || {
+        let context = match plan.coordinates(|| {
             if desktop_frame {
                 // Desktop pixels: no zoom/screenshot scaling; translated below.
                 Ok(CoordinateContext::Screenshot(1.0))
@@ -449,10 +408,6 @@ impl Tool for DragTool {
             if button_str != "left" || args.get("modifier").is_some_and(|value| !value.is_null()) {
                 return plugin_refusal(plan, "only an unmodified left drag is supported");
             }
-            if !crate::wayland::hyprland_input::enabled() {
-                return plugin_refusal(plan, "Hyprland input plugin is unavailable");
-            }
-            let owner = named_session_cursor_key(&args);
             let aim = |x: f64, y: f64| {
                 crate::layout::space::Aimed::window(xid, x.round() as i32, y.round() as i32)
             };
@@ -460,40 +415,30 @@ impl Tool for DragTool {
                 (Ok(from), Ok(to)) => (from.xy(), to.xy()),
                 (Err(error), _) | (_, Err(error)) => return input_error_result(error),
             };
-            let (started, acknowledged) = tokio::sync::oneshot::channel();
-            let (_cancellation, mut dispatch) =
-                match spawn_isolated_hyprland(&args, move |cancellation| {
-                    crate::wayland::hyprland_input::execute(
-                        plan,
-                        owner,
-                        (pid, xid),
-                        crate::wayland::hyprland_input::Action::Drag {
-                            from: (from_x, from_y),
-                            to: (to_x, to_y),
-                            duration_ms,
-                        }
-                        .into(),
-                        Some(started),
-                        cancellation,
-                    )
-                }) {
-                    Ok(dispatch) => dispatch,
-                    Err(_) => {
-                        return plugin_refusal(plan, "authenticated admitted lifecycle required")
-                    }
-                };
-            let acknowledged = acknowledged.await.is_ok();
-            let result = if acknowledged {
-                overlay_snap_to_for(&cursor_id, from.0 as f64, from.1 as f64, None);
-                tokio::select! {
-                    result = &mut dispatch => result,
-                    () = track_overlay_drag_for(cursor_id.clone(), (from.0 as f64, from.1 as f64),
-                        (to.0 as f64, to.1 as f64), duration_ms, steps) => dispatch.await,
-                }
-            } else {
-                dispatch.await
+            let input = crate::wayland::hyprland_input::Action::Drag {
+                from: (from_x, from_y),
+                to: (to_x, to_y),
+                duration_ms,
             };
-            return plugin_outcome(plan, result, acknowledged);
+            return plugin_action_with_overlay(
+                plan,
+                &args,
+                pid,
+                xid,
+                input,
+                Some(async move {
+                    overlay_snap_to_for(&cursor_id, from.0 as f64, from.1 as f64, None);
+                    track_overlay_drag_for(
+                        cursor_id,
+                        (from.0 as f64, from.1 as f64),
+                        (to.0 as f64, to.1 as f64),
+                        duration_ms,
+                        steps,
+                    )
+                    .await;
+                }),
+            )
+            .await;
         }
         crate::overlay::send_command_for(
             cursor_id.clone(),

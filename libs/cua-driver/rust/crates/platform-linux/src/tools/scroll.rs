@@ -20,104 +20,11 @@ use super::impl_::{
     named_session_cursor_key, plugin_action, plugin_refusal, prove_token_element,
     resolve_cursor_key, resolve_element_local_coords, reveal_pointer_action_for, screenshot_scale,
     spawn_blocking_bounded, stale_observed_element, unavailable_chromium_background,
-    unavailable_synthetic_pointer_background, unavailable_wayland_focused_input_background,
-    unavailable_webkit_background, window_local_to_screen, window_screen_center, ToolState,
+    unavailable_synthetic_pointer_background, unavailable_webkit_background,
+    window_local_to_screen, window_screen_center, ToolState,
 };
 use crate::interaction::sent;
 use cua_driver_core::action_record::{ActionTransport, ActualDelivery};
-
-/// Wheel detents for a compositor scroll: one per line. On niri a page is
-/// the detent approximation the Hyprland route documents; other compositors
-/// keep one detent per page, which no run has measured against.
-fn wheel_ticks(amount: usize, by: cua_driver_contract::ScrollBy, niri: bool) -> u32 {
-    let detents = match by {
-        cua_driver_contract::ScrollBy::Page if niri => {
-            amount * crate::wayland::hyprland_input::PAGE_WHEEL_DETENTS
-        }
-        _ => amount,
-    };
-    detents as u32
-}
-
-#[cfg(test)]
-#[test]
-fn a_niri_page_scroll_sends_more_than_one_detent_per_page() {
-    // `by: "page"` used to send `amount` detents, the same as lines: two
-    // pages moved a WebKitGTK scroller 80 px under niri, less than its
-    // 128 px viewport.
-    use cua_driver_contract::ScrollBy;
-    assert_eq!(wheel_ticks(2, ScrollBy::Line, true), 2);
-    assert_eq!(
-        wheel_ticks(2, ScrollBy::Page, true),
-        2 * crate::wayland::hyprland_input::PAGE_WHEEL_DETENTS as u32
-    );
-    // Sway, KWin and GNOME keep their earlier page scroll.
-    assert_eq!(wheel_ticks(2, ScrollBy::Page, false), 2);
-}
-
-/// Pixel scroll shares click and drag's refusal order: an unsupported native
-/// background delivery must report `background_unavailable` before the
-/// screenshot frame is consulted, because native Wayland may legitimately
-/// withhold the screenshot (`surface_identity_unproven`) that the frame needs.
-fn coordinate_scroll_scale(
-    native_refusal: Option<ToolResult>,
-    resolve_scale: impl FnOnce() -> Result<f64, ToolResult>,
-) -> Result<f64, ToolResult> {
-    if let Some(refusal) = native_refusal {
-        return Err(refusal);
-    }
-    resolve_scale()
-}
-
-#[cfg(test)]
-#[test]
-fn coordinate_scroll_keeps_wayland_background_refusal_ahead_of_screenshot_context() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    let resolved = AtomicBool::new(false);
-    let native_refusal = crate::input::delivery::background_unavailable_error(
-        crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,
-    );
-    let result = coordinate_scroll_scale(Some(native_refusal), || {
-        resolved.store(true, Ordering::SeqCst);
-        Err(ToolResult::error(
-            "screenshot context must not be consulted",
-        ))
-    })
-    .expect_err("unsupported Wayland background delivery must refuse pixel scroll");
-
-    assert_eq!(
-        result.structured_content.as_ref().unwrap()["code"],
-        "background_unavailable"
-    );
-    assert!(
-        !resolved.load(Ordering::SeqCst),
-        "scroll snapshot context must not be consulted before the native refusal"
-    );
-    assert_eq!(coordinate_scroll_scale(None, || Ok(1.5)).unwrap(), 1.5);
-
-    let source = include_str!("scroll.rs");
-    let invoke = source
-        .rsplit_once("impl Tool for ScrollTool {")
-        .unwrap()
-        .1
-        .split_once("async fn invoke")
-        .unwrap()
-        .1;
-    let (before_scale, _) = invoke
-        .split_once("coordinate_scroll_scale(native_refusal")
-        .expect("pixel scroll must resolve its frame through the refusal-first helper");
-    assert!(
-        before_scale.contains("unavailable_wayland_focused_input_background(delivery, true)"),
-        "pixel scroll must compute the native Wayland refusal before its frame"
-    );
-    assert!(
-        !before_scale.contains("screenshot_scale("),
-        "pixel scroll must not consult the screenshot frame before the native refusal"
-    );
-}
-
-// ── scroll ────────────────────────────────────────────────────────────────────
 
 pub struct ScrollTool {
     pub(crate) state: Arc<ToolState>,
@@ -263,6 +170,11 @@ impl Tool for ScrollTool {
     }
 
     async fn invoke(&self, args: Value) -> ToolResult {
+        let plan = crate::interaction::Planned::new(
+            crate::interaction::Gesture::Scroll,
+            crate::input::delivery::DeliveryMode::from_args(&args),
+        )
+        .admit();
         let cursor_id = resolve_cursor_key(&args);
         if args.opt_str("scope").as_deref() == Some("desktop")
             && args.get("pid").is_none()
@@ -277,10 +189,9 @@ impl Tool for ScrollTool {
             let x = x.round() as i32;
             let y = y.round() as i32;
             let amount = input.amount.unwrap_or(3).clamp(1, 50) as usize;
-            let ticks = wheel_ticks(
+            let ticks = plan.wheel_ticks(
                 amount,
                 input.by.unwrap_or(cua_driver_contract::ScrollBy::Line),
-                crate::session::native_is(crate::session::Compositor::Niri),
             );
             let display = direction.clone();
             let space = match desktop_input_space().await {
@@ -361,11 +272,6 @@ impl Tool for ScrollTool {
             Ok(target) => target,
             Err(refusal) => return refusal,
         };
-        let plan = crate::interaction::Planned::new(
-            crate::interaction::Gesture::Scroll,
-            crate::input::delivery::DeliveryMode::from_args(&args),
-        )
-        .admit();
         let delivery = plan.delivery();
         let isolated_background = plan.isolated();
         let pixel_target = match (
@@ -373,6 +279,9 @@ impl Tool for ScrollTool {
             args.get("y").and_then(|value| value.as_f64()),
         ) {
             (Some(x), Some(y)) if desktop_frame_requested(&args) => {
+                if let Some(refusal) = plan.physical_refusal() {
+                    return refusal;
+                }
                 // Desktop-frame pixels (from get_desktop_state) against a named
                 // window: map into the window-local frame the pipeline expects.
                 match tokio::task::spawn_blocking(move || desktop_to_window_local(xid, x, y)).await
@@ -387,12 +296,9 @@ impl Tool for ScrollTool {
                 // Apply the same buffer-to-window ratio as click/drag before
                 // positioning either the agent cursor or the input device.
                 // An unsupported native background delivery refuses first.
-                let native_refusal = (!isolated_background)
-                    .then(|| unavailable_wayland_focused_input_background(delivery, true))
-                    .flatten();
-                let ratio = match coordinate_scroll_scale(native_refusal, || {
-                    screenshot_scale(&self.state, &args, pid, Some(xid))
-                }) {
+                let ratio = match plan
+                    .coordinates(|| screenshot_scale(&self.state, &args, pid, Some(xid)))
+                {
                     Ok(ratio) => ratio,
                     Err(refusal) => return refusal,
                 };
@@ -537,7 +443,7 @@ impl Tool for ScrollTool {
         }
 
         if plan.is_native() {
-            if let Some(refusal) = unavailable_wayland_focused_input_background(delivery, false) {
+            if let Some(refusal) = plan.physical_refusal() {
                 return refusal;
             }
             let direction_for_wayland = direction.clone();
@@ -574,11 +480,7 @@ impl Tool for ScrollTool {
                 Ok(point) => point,
                 Err(error) => return input_error_result(error),
             };
-            let ticks = wheel_ticks(
-                amount,
-                by,
-                crate::session::native_is(crate::session::Compositor::Niri),
-            );
+            let ticks = plan.wheel_ticks(amount, by);
             let result =
                 spawn_blocking_bounded("scroll", foreground_budget(ticks as usize), move || {
                     plan.foreground(pid, xid, || {

@@ -128,6 +128,7 @@ pub(crate) struct Planned {
 }
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Admitted {
+    native: Option<Compositor>,
     pub(crate) route: WindowInputRoute,
     requested: DeliveryMode,
     admission: Admission,
@@ -182,6 +183,7 @@ impl Planned {
             Admission::Background
         };
         Admitted {
+            native,
             route,
             requested: delivery,
             admission,
@@ -205,10 +207,46 @@ impl Admitted {
         }
     }
     pub(crate) fn is_native(self) -> bool {
-        !matches!(
-            self.route,
-            WindowInputRoute::X11Foreground | WindowInputRoute::X11Background
-        )
+        self.native.is_some()
+    }
+
+    /// An accessible operation may run without a foreground loan. A shared
+    /// keyboard or pointer cannot. Resolve this before reading a screenshot
+    /// token so a missing image never hides a strict-background refusal.
+    pub(crate) fn physical_refusal(self) -> Option<ToolResult> {
+        if self.route != WindowInputRoute::Semantic {
+            return None;
+        }
+        if self.requested.is_foreground() {
+            return Some(
+                ToolResult::error("No attested foreground input route for this window.")
+                    .with_structured(
+                        serde_json::json!({"code":"foreground_unavailable","effect":"refused"}),
+                    ),
+            );
+        }
+        Some(crate::input::delivery::background_unavailable_error(
+            crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,
+        ))
+    }
+
+    pub(crate) fn coordinates<T>(
+        self,
+        resolve: impl FnOnce() -> std::result::Result<T, ToolResult>,
+    ) -> std::result::Result<T, ToolResult> {
+        match self.physical_refusal() {
+            Some(reason) => Err(reason),
+            None => resolve(),
+        }
+    }
+
+    pub(crate) fn wheel_ticks(self, amount: usize, by: cua_driver_contract::ScrollBy) -> u32 {
+        match (self.native, by) {
+            (Some(Compositor::Niri), cua_driver_contract::ScrollBy::Page) => {
+                (amount * crate::wayland::hyprland_input::PAGE_WHEEL_DETENTS) as u32
+            }
+            _ => amount as u32,
+        }
     }
     pub(crate) fn isolated(self) -> bool {
         self.route == WindowInputRoute::HyprlandIsolated
@@ -1279,6 +1317,69 @@ mod tests {
             "unobserved"
         );
         assert_eq!(initial.effect(FocusWitness::Unobserved), "unobserved");
+    }
+
+    #[test]
+    fn a_shared_background_pointer_refuses_before_resolving_any_pixels() {
+        use Compositor::*;
+        for native in [
+            None,
+            Some(Sway),
+            Some(Hyprland),
+            Some(Niri),
+            Some(Umbriel),
+            Some(Mutter),
+            Some(KWin),
+            Some(Generic),
+            Some(Injected),
+        ] {
+            for isolated in [false, true] {
+                let facts = InputFacts {
+                    generation: 3,
+                    native,
+                    proven: true,
+                    isolated,
+                    brief: true,
+                };
+                for gesture in [
+                    Gesture::Click {
+                        button: 3,
+                        count: 1,
+                    },
+                    Gesture::Drag,
+                    Gesture::Scroll,
+                ] {
+                    let plan = Planned::new(gesture, DeliveryMode::BackgroundStrict).plan(facts);
+                    let independent = native.is_none()
+                        || native == Some(Injected)
+                        || (native == Some(Hyprland) && isolated);
+                    let result = plan.coordinates(|| {
+                        assert!(
+                            independent,
+                            "read pixels before refusing a shared pointer on {native:?}"
+                        );
+                        Ok(123)
+                    });
+                    if independent {
+                        assert_eq!(result.unwrap(), 123);
+                    } else {
+                        assert_eq!(
+                            result.unwrap_err().structured_content.unwrap()["code"],
+                            "background_unavailable"
+                        );
+                    }
+                    assert_eq!(plan.wheel_ticks(2, cua_driver_contract::ScrollBy::Line), 2);
+                    assert_eq!(
+                        plan.wheel_ticks(2, cua_driver_contract::ScrollBy::Page),
+                        if native == Some(Niri) {
+                            2 * crate::wayland::hyprland_input::PAGE_WHEEL_DETENTS as u32
+                        } else {
+                            2
+                        }
+                    );
+                }
+            }
+        }
     }
 
     #[test]

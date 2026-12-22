@@ -22,8 +22,7 @@ use super::impl_::{
     prove_token_element, resolve_cursor_key, resolve_element_local_coords, spawn_blocking_bounded,
     split_key_combo, stale_observed_element, unavailable_chromium_background,
     unavailable_gtk_keyboard_background, unavailable_qt_shortcut_background,
-    unavailable_wayland_focused_input_background, unavailable_webkit_keyboard_background,
-    wm_chord_background, KeyRoute, ToolState,
+    unavailable_webkit_keyboard_background, wm_chord_background, KeyRoute, ToolState,
 };
 
 /// True when `key` names the Enter key in the shared X keysym vocabulary
@@ -89,8 +88,8 @@ impl Key {
             crate::wayland::hotkey_focused(&self.chord())
         }
     }
-    fn send_desktop(self) -> anyhow::Result<ActionTransport> {
-        if crate::session::is_wayland() {
+    fn send_desktop(self, plan: crate::interaction::Admitted) -> anyhow::Result<ActionTransport> {
+        if plan.is_native() {
             return self.send_native();
         }
         let mods = self.mods.iter().map(String::as_str).collect::<Vec<_>>();
@@ -195,6 +194,11 @@ impl Tool for KeyTool {
     }
 
     async fn invoke(&self, args: Value) -> ToolResult {
+        let plan = crate::interaction::Planned::new(
+            crate::interaction::Gesture::Key,
+            crate::input::delivery::DeliveryMode::from_args(&args),
+        )
+        .admit();
         use cua_driver_core::tool_args::ArgsExt;
         let tool = self.kind.name();
         let stroke = match self.kind.parse(&args) {
@@ -209,7 +213,7 @@ impl Tool for KeyTool {
             position_named_session_keyboard_cursor(&self.state, &args, 0, 0, None, None, false)
                 .await;
             return match spawn_blocking_bounded(tool, foreground_budget(1), move || {
-                stroke.send_desktop()
+                stroke.send_desktop(plan)
             })
             .await
             {
@@ -259,11 +263,6 @@ impl Tool for KeyTool {
         // Reuses click's translation + delivery_mode; after it, deliver via the plain
         // background path (the focus-click already handled fronting when fg). Pass x,y
         // (no element_token) for Chromium/Electron surfaces the AX path can't focus.
-        let plan = crate::interaction::Planned::new(
-            crate::interaction::Gesture::Key,
-            crate::input::delivery::DeliveryMode::from_args(&args),
-        )
-        .admit();
         let delivery = plan.delivery();
         if plan.isolated() {
             if xid_opt.is_none() {
@@ -303,7 +302,7 @@ impl Tool for KeyTool {
         if let Some(refusal) = unavailable_gtk_keyboard_background(pid, delivery) {
             return refusal;
         }
-        if let Some(refusal) = unavailable_wayland_focused_input_background(delivery, true) {
+        if let Some(refusal) = plan.physical_refusal() {
             return refusal;
         }
         if !plan.is_native() && delivery.is_background() {

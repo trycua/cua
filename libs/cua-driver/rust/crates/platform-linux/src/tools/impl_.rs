@@ -2690,20 +2690,6 @@ mod synthetic_pointer_tests {
     }
 }
 
-pub(crate) fn unavailable_wayland_focused_input_background(
-    delivery: crate::input::delivery::DeliveryMode,
-    focus_free_inject_supported: bool,
-) -> Option<ToolResult> {
-    (crate::session::is_wayland()
-        && !(focus_free_inject_supported && crate::wayland::is_inject_mode())
-        && !delivery.is_foreground())
-    .then(|| {
-        crate::input::delivery::background_unavailable_error(
-            crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,
-        )
-    })
-}
-
 #[derive(Debug)]
 pub(crate) enum CoordinateContext {
     Zoom(ZoomContext),
@@ -3673,7 +3659,7 @@ pub(crate) fn hyprland_input_result(result: anyhow::Result<Value>, foreground: b
     }
 }
 
-pub(crate) fn plugin_outcome(
+fn plugin_outcome(
     plan: crate::interaction::Admitted,
     result: Result<anyhow::Result<Value>, tokio::task::JoinError>,
     started: bool,
@@ -3698,18 +3684,38 @@ pub(crate) fn plugin_refusal(
     }
 }
 
-pub(crate) fn spawn_isolated_hyprland(
-    args: &Value,
-    work: impl FnOnce(crate::wayland::hyprland_input::ActionCancellation) -> anyhow::Result<Value>
-        + Send
-        + 'static,
-) -> Result<
+type PluginDispatch = Result<
     (
         crate::wayland::hyprland_input::CancelOnDrop,
         tokio::task::JoinHandle<anyhow::Result<Value>>,
     ),
     ToolResult,
-> {
+>;
+
+pub(super) fn start_plugin(
+    plan: crate::interaction::Admitted,
+    args: &Value,
+    target: (u32, u64),
+    input: impl Into<crate::wayland::hyprland_input::Command>,
+    started: Option<tokio::sync::oneshot::Sender<()>>,
+) -> PluginDispatch {
+    if !plan.plugin() || !crate::wayland::hyprland_input::enabled() {
+        return Err(plugin_refusal(plan, "Hyprland input plugin is unavailable"));
+    }
+    let owner = named_session_cursor_key(args);
+    let input = input.into();
+    spawn_isolated_hyprland(args, move |cancellation| {
+        crate::wayland::hyprland_input::execute(plan, owner, target, input, started, cancellation)
+    })
+    .map_err(|_| plugin_refusal(plan, "authenticated admitted lifecycle required"))
+}
+
+fn spawn_isolated_hyprland(
+    args: &Value,
+    work: impl FnOnce(crate::wayland::hyprland_input::ActionCancellation) -> anyhow::Result<Value>
+        + Send
+        + 'static,
+) -> PluginDispatch {
     use cua_driver_core::session;
     let owner = named_session_cursor_key(args)
         .ok_or_else(|| isolated_hyprland_refusal("authenticated lifecycle required"))?;
@@ -3754,17 +3760,34 @@ pub(crate) async fn plugin_action(
     xid: u64,
     input: impl Into<crate::wayland::hyprland_input::Command>,
 ) -> ToolResult {
-    if !plan.plugin() || !crate::wayland::hyprland_input::enabled() {
-        return plugin_refusal(plan, "Hyprland input plugin is unavailable");
-    }
-    let owner = named_session_cursor_key(args);
-    let input = input.into();
-    let (_cancellation, dispatch) = match spawn_isolated_hyprland(args, move |cancellation| {
-        crate::wayland::hyprland_input::execute(plan, owner, (pid, xid), input, None, cancellation)
-    }) {
+    plugin_action_with_overlay(plan, args, pid, xid, input, None::<std::future::Ready<()>>).await
+}
+
+/// The overlay may follow a drag only once the sender has acknowledged the
+/// press. Every plugin action keeps the same lifecycle lease until completion.
+pub(crate) async fn plugin_action_with_overlay(
+    plan: crate::interaction::Admitted,
+    args: &Value,
+    pid: u32,
+    xid: u64,
+    input: impl Into<crate::wayland::hyprland_input::Command>,
+    overlay: Option<impl std::future::Future<Output = ()>>,
+) -> ToolResult {
+    let (started, acknowledged) = tokio::sync::oneshot::channel();
+    let started = overlay.as_ref().map(|_| started);
+    let (_cancellation, mut dispatch) = match start_plugin(plan, args, (pid, xid), input, started) {
         Ok(dispatch) => dispatch,
-        Err(_) => return plugin_refusal(plan, "authenticated admitted lifecycle required"),
+        Err(refusal) => return refusal,
     };
+    if let Some(overlay) = overlay {
+        if acknowledged.await.is_ok() {
+            let result = tokio::select! {
+                result=&mut dispatch=>result,
+                ()=overlay=>dispatch.await,
+            };
+            return plugin_outcome(plan, result, true);
+        }
+    }
     plugin_outcome(plan, dispatch.await, false)
 }
 

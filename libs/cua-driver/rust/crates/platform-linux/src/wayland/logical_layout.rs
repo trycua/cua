@@ -140,11 +140,7 @@ impl Dispatch<wl_output::WlOutput, usize> for Report {
                 height,
                 ..
             } => {
-                let current = matches!(
-                    flags,
-                    wayland_client::WEnum::Value(f) if f.contains(wl_output::Mode::Current)
-                );
-                if current {
+                if super::is_current_output_mode(flags) {
                     rect.mode_width = width;
                     rect.mode_height = height;
                 }

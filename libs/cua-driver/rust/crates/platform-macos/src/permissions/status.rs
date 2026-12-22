@@ -69,6 +69,16 @@ pub fn screen_recording_granted() -> bool {
     unsafe { CGPreflightScreenCaptureAccess() }
 }
 
+/// Silent Input Monitoring preflight. Listening to input needs this grant;
+/// posting events and the startup gate do not.
+pub fn input_monitoring_granted() -> bool {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGPreflightListenEventAccess() -> bool;
+    }
+    unsafe { CGPreflightListenEventAccess() }
+}
+
 /// Raise the Accessibility TCC prompt if not yet granted.  No-op when
 /// already active.  Mirrors Swift `Permissions.requestAccessibility()`.
 pub fn request_accessibility() -> bool {

@@ -263,6 +263,47 @@ struct PopupProbe {
     has_graphic_access: bool,
 }
 
+#[derive(Clone, Copy)]
+struct HitProbe {
+    target: u32,
+    has_graphic_access: bool,
+}
+
+#[derive(Clone, Copy)]
+struct CoverProbe {
+    target: u32,
+    x: f64,
+    y: f64,
+    own_pid: i32,
+    has_graphic_access: bool,
+}
+
+/// Confirm whether a geometric candidate above `target` actually receives a
+/// mouse hit, preferring AppKit's public hit-test when available, falling back
+/// to SkyLight's thread-safe hit-test when AppKit cannot run (e.g. no `NSApp`
+/// or no pumped main queue), and failing closed to `fallback` whenever
+/// hit-testing cannot confirm pass-through.
+fn resolve_hit_over(
+    windows: &[WindowDescription],
+    probe: HitProbe,
+    fallback: WindowDescription,
+    matches: impl Fn(&WindowDescription) -> bool,
+    run_appkit: impl FnOnce() -> Option<Option<WindowDescription>>,
+    mut skylight_hit_below: impl FnMut(u32) -> Option<u32>,
+) -> Option<WindowDescription> {
+    if !probe.has_graphic_access {
+        return Some(fallback);
+    }
+    let hit = match run_appkit() {
+        Some(result) => result,
+        None => {
+            mouse_hit_matching(windows, probe.target, matches, &mut skylight_hit_below).cloned()
+        }
+    }
+    .unwrap_or(fallback);
+    (hit.window_id != probe.target).then_some(hit)
+}
+
 /// Resolve [`same_app_surface_over`] against a snapshot, preferring AppKit's
 /// public mouse hit-test when available, falling back to SkyLight's
 /// thread-safe hit-test when AppKit cannot run (e.g. no `NSApp` or no pumped
@@ -272,26 +313,20 @@ fn resolve_surface_over(
     windows: &[WindowDescription],
     probe: PopupProbe,
     run_appkit: impl FnOnce() -> Option<Option<WindowDescription>>,
-    mut skylight_hit_below: impl FnMut(u32) -> Option<u32>,
+    skylight_hit_below: impl FnMut(u32) -> Option<u32>,
 ) -> Option<WindowDescription> {
     let fallback = surface_over_in(windows, probe.pid, probe.target, probe.x, probe.y)?;
-    if !probe.has_graphic_access {
-        return Some(fallback);
-    }
-    let hit = match run_appkit() {
-        Some(result) => result,
-        None => mouse_hit_in(
-            windows,
-            probe.pid,
-            probe.target,
-            probe.x,
-            probe.y,
-            &mut skylight_hit_below,
-        )
-        .cloned(),
-    }
-    .unwrap_or(fallback);
-    (hit.window_id != probe.target).then_some(hit)
+    resolve_hit_over(
+        windows,
+        HitProbe {
+            target: probe.target,
+            has_graphic_access: probe.has_graphic_access,
+        },
+        fallback,
+        |window| popup_candidate_at(window, probe.pid, probe.x, probe.y),
+        run_appkit,
+        skylight_hit_below,
+    )
 }
 
 /// Run AppKit's `windowNumberAtPoint:belowWindowWithWindowNumber:` only when
@@ -307,20 +342,37 @@ fn appkit_mouse_hit(
     x: f64,
     y: f64,
 ) -> Option<Option<WindowDescription>> {
+    appkit_mouse_hit_matching(windows, target, x, y, move |window| {
+        popup_candidate_at(window, pid, x, y)
+    })
+}
+
+fn appkit_mouse_hit_matching(
+    windows: &[WindowDescription],
+    target: u32,
+    x: f64,
+    y: f64,
+    matches: impl Fn(&WindowDescription) -> bool + Send + 'static,
+) -> Option<Option<WindowDescription>> {
     if !crate::ax::main_thread::can_run_appkit_on_main_thread() {
         return None;
     }
     if let Some(mtm) = objc2_foundation::MainThreadMarker::new() {
-        return Some(appkit_mouse_hit_on_main(windows, pid, target, x, y, mtm));
+        return Some(appkit_mouse_hit_on_main(
+            windows, target, x, y, mtm, &matches,
+        ));
     }
-    let snapshot = windows.to_vec();
+    let Some(at) = windows.iter().position(|window| window.window_id == target) else {
+        return Some(None);
+    };
+    let snapshot = windows[..=at].to_vec();
     // The selector runs in the driver process, regardless of the hit window's owner.
     crate::ax::main_thread::run_ax_mutation(
         std::process::id() as i32,
         std::time::Duration::from_millis(100),
         move || {
             let mtm = objc2_foundation::MainThreadMarker::new()?;
-            appkit_mouse_hit_on_main(&snapshot, pid, target, x, y, mtm)
+            appkit_mouse_hit_on_main(&snapshot, target, x, y, mtm, &matches)
         },
     )
     .ok()
@@ -328,11 +380,11 @@ fn appkit_mouse_hit(
 
 fn appkit_mouse_hit_on_main(
     windows: &[WindowDescription],
-    pid: i32,
     target: u32,
     x: f64,
     y: f64,
     mtm: objc2_foundation::MainThreadMarker,
+    matches: impl Fn(&WindowDescription) -> bool,
 ) -> Option<WindowDescription> {
     use core_graphics::display::CGDisplay;
     use objc2_app_kit::NSWindow;
@@ -344,7 +396,7 @@ fn appkit_mouse_hit_on_main(
     }
     // Both coordinate spaces use global points, with opposite y axes.
     let point = NSPoint::new(x, height - y);
-    mouse_hit_in(windows, pid, target, x, y, |below| {
+    mouse_hit_matching(windows, target, matches, |below| {
         // SAFETY: the marker proves this runs on the AppKit main thread.
         let number = unsafe {
             NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(point, below as isize, mtm)
@@ -408,13 +460,12 @@ fn popup_candidate_at(window: &WindowDescription, pid: i32, x: f64, y: f64) -> b
         && y < b.y + b.height
 }
 
-/// Confirm a popup or the target using mouse hits in the snapshot's z-order.
-fn mouse_hit_in(
+/// Confirm `target` or a window matching `matches` using mouse hits in the
+/// snapshot's front-to-back z-order.
+fn mouse_hit_matching(
     windows: &[WindowDescription],
-    pid: i32,
     target: u32,
-    x: f64,
-    y: f64,
+    matches: impl Fn(&WindowDescription) -> bool,
     mut hit_below: impl FnMut(u32) -> Option<u32>,
 ) -> Option<&WindowDescription> {
     let at = windows
@@ -425,12 +476,30 @@ fn mouse_hit_in(
     loop {
         let hit = hit_below(below)?;
         let window = remaining.find(|window| window.window_id == hit)?;
-        if hit == target || popup_candidate_at(window, pid, x, y) {
+        if hit == target || matches(window) {
             return Some(window);
         }
-        // A foreign window or ordinary sibling can hide a real popup below it.
+        // Keep searching below windows that are ignored for this check.
         below = hit;
     }
+}
+
+/// Confirm a popup or the target using mouse hits in the snapshot's z-order.
+#[cfg(test)]
+fn mouse_hit_in(
+    windows: &[WindowDescription],
+    pid: i32,
+    target: u32,
+    x: f64,
+    y: f64,
+    hit_below: impl FnMut(u32) -> Option<u32>,
+) -> Option<&WindowDescription> {
+    mouse_hit_matching(
+        windows,
+        target,
+        |window| popup_candidate_at(window, pid, x, y),
+        hit_below,
+    )
 }
 
 /// Bounds of on-screen window `target` when no other visible window in front
@@ -460,16 +529,110 @@ pub(crate) fn topmost_window_at(x: f64, y: f64) -> Option<u32> {
     topmost_in(&on_screen_descriptions(), x, y, std::process::id() as i32)
 }
 
+fn bounds_contain_point(bounds: &WindowBounds, x: f64, y: f64) -> bool {
+    x.is_finite()
+        && y.is_finite()
+        && x >= bounds.x
+        && x < bounds.x + bounds.width
+        && y >= bounds.y
+        && y < bounds.y + bounds.height
+}
+
+fn is_visible_other_window(window: &WindowDescription, own_pid: i32) -> bool {
+    window.pid != own_pid && window.is_on_screen && window.alpha > 0.0
+}
+
 /// [`topmost_window_at`] over a front-to-back on-screen window list.
 fn topmost_in(windows: &[WindowDescription], x: f64, y: f64, own_pid: i32) -> Option<u32> {
     windows
         .iter()
-        .filter(|window| window.pid != own_pid && window.is_on_screen && window.alpha > 0.0)
-        .find(|window| {
-            let b = &window.bounds;
-            x >= b.x && x < b.x + b.width && y >= b.y && y < b.y + b.height
-        })
+        .filter(|window| is_visible_other_window(window, own_pid))
+        .find(|window| bounds_contain_point(&window.bounds, x, y))
         .map(|window| window.window_id)
+}
+
+/// Result of checking whether `target` can receive a screen-point click at `(x, y)`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum WindowCover {
+    /// `target` is on screen, contains `(x, y)`, and no other interactive window covers it.
+    Uncovered,
+    /// Another visible, non-driver window sits in front of `target` and would
+    /// receive the click (or pass-through could not be confirmed).
+    Covered(WindowDescription),
+    /// `target` is not in the on-screen window list.
+    TargetMissing,
+    /// `target` is on screen, but its bounds do not contain `(x, y)`.
+    PointOutsideTarget,
+}
+
+/// Whether `target` is uncovered at screen point `(x, y)`.
+///
+/// Considers visible, non-driver windows in front of `target` on every layer
+/// (including floating palettes, modal panels, alerts, and popup menus), and
+/// uses AppKit/SkyLight mouse hit-testing to ignore click-through surfaces such
+/// as screen dimmers and notification overlays. Fails closed when `target` is
+/// missing, `(x, y)` is outside `target`'s bounds, or hit-testing cannot
+/// confirm pass-through.
+pub(crate) fn window_covering(target: u32, x: f64, y: f64) -> WindowCover {
+    let windows = on_screen_descriptions();
+    let own_pid = std::process::id() as i32;
+    let probe = CoverProbe {
+        target,
+        x,
+        y,
+        own_pid,
+        has_graphic_access: crate::session::has_graphic_access(),
+    };
+    covering_in(
+        &windows,
+        probe,
+        || {
+            appkit_mouse_hit_matching(&windows, target, x, y, move |window| {
+                is_visible_other_window(window, own_pid)
+            })
+        },
+        |below| crate::input::skylight::window_at_point_below(x, y, below),
+    )
+}
+
+/// [`window_covering`] over a front-to-back on-screen window list.
+fn covering_in(
+    windows: &[WindowDescription],
+    probe: CoverProbe,
+    run_appkit: impl FnOnce() -> Option<Option<WindowDescription>>,
+    skylight_hit_below: impl FnMut(u32) -> Option<u32>,
+) -> WindowCover {
+    let Some(at) = windows
+        .iter()
+        .position(|window| window.window_id == probe.target && window.is_on_screen)
+    else {
+        return WindowCover::TargetMissing;
+    };
+    if !bounds_contain_point(&windows[at].bounds, probe.x, probe.y) {
+        return WindowCover::PointOutsideTarget;
+    }
+    let Some(front) = topmost_in(&windows[..at], probe.x, probe.y, probe.own_pid) else {
+        return WindowCover::Uncovered;
+    };
+    let fallback = windows[..at]
+        .iter()
+        .find(|window| window.window_id == front)
+        .expect("topmost_in returned an id from windows[..at]")
+        .clone();
+    match resolve_hit_over(
+        &windows[..=at],
+        HitProbe {
+            target: probe.target,
+            has_graphic_access: probe.has_graphic_access,
+        },
+        fallback,
+        |window| is_visible_other_window(window, probe.own_pid),
+        run_appkit,
+        skylight_hit_below,
+    ) {
+        Some(cover) => WindowCover::Covered(cover),
+        None => WindowCover::Uncovered,
+    }
 }
 
 /// AppKit's theme-widget XPC service. While something holds a window-sharing
@@ -1243,6 +1406,249 @@ fn poll_until_no_menu(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cover_window(window_id: u32, pid: i32, layer: i32, alpha: f64, x: f64) -> WindowDescription {
+        WindowDescription {
+            window_id,
+            pid,
+            app_name: "App".into(),
+            title: String::new(),
+            bounds: WindowBounds {
+                x,
+                y: 0.0,
+                width: 100.0,
+                height: 100.0,
+            },
+            layer,
+            is_on_screen: true,
+            alpha,
+        }
+    }
+
+    #[test]
+    fn covering_reports_missing_target_and_out_of_bounds_points() {
+        const OWN: i32 = 1;
+        let off_screen = WindowDescription {
+            is_on_screen: false,
+            ..cover_window(8, 42, 0, 1.0, 0.0)
+        };
+        let empty = WindowDescription {
+            bounds: WindowBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 0.0,
+                height: 100.0,
+            },
+            ..cover_window(9, 42, 0, 1.0, 0.0)
+        };
+        let windows = vec![cover_window(7, 42, 0, 1.0, 0.0), off_screen, empty];
+        let check = |target, x, y| {
+            covering_in(
+                &windows,
+                CoverProbe {
+                    target,
+                    x,
+                    y,
+                    own_pid: OWN,
+                    has_graphic_access: true,
+                },
+                || panic!("AppKit must not run when target is missing or point is outside"),
+                |_| panic!("SkyLight must not run when target is missing or point is outside"),
+            )
+        };
+        assert_eq!(check(99, 50.0, 50.0), WindowCover::TargetMissing);
+        assert_eq!(check(8, 50.0, 50.0), WindowCover::TargetMissing);
+        assert_eq!(check(7, 0.0, 0.0), WindowCover::Uncovered);
+        for (x, y) in [
+            (-0.1, 50.0),
+            (50.0, -0.1),
+            (100.0, 50.0),
+            (50.0, 100.0),
+            (150.0, 50.0),
+            (f64::NAN, 50.0),
+            (50.0, f64::INFINITY),
+        ] {
+            assert_eq!(
+                check(7, x, y),
+                WindowCover::PointOutsideTarget,
+                "point ({x}, {y})"
+            );
+        }
+        assert_eq!(check(9, 0.0, 50.0), WindowCover::PointOutsideTarget);
+    }
+
+    #[test]
+    fn covering_ignores_own_transparent_off_screen_and_behind_windows_without_hit_testing() {
+        const OWN: i32 = 1;
+        let off_screen = WindowDescription {
+            is_on_screen: false,
+            ..cover_window(4, 35, 25, 1.0, 0.0)
+        };
+        let windows = vec![
+            cover_window(2, OWN, 25, 1.0, 0.0),
+            cover_window(3, 30, 8, 0.0, 0.0),
+            cover_window(11, 31, 8, -0.5, 0.0),
+            cover_window(12, 32, 8, f64::NAN, 0.0),
+            off_screen,
+            cover_window(5, 40, 0, 1.0, 60.0),
+            cover_window(7, 42, 0, 1.0, 0.0),
+            cover_window(8, 50, 0, 1.0, 0.0),
+        ];
+        let cover = covering_in(
+            &windows,
+            CoverProbe {
+                target: 7,
+                x: 50.0,
+                y: 50.0,
+                own_pid: OWN,
+                has_graphic_access: true,
+            },
+            || panic!("AppKit must not run without a geometric covering candidate"),
+            |_| panic!("SkyLight must not run without a geometric covering candidate"),
+        );
+        assert_eq!(cover, WindowCover::Uncovered);
+    }
+
+    #[test]
+    fn covering_detects_same_and_higher_layer_occluders_and_skips_click_through_overlays() {
+        const OWN: i32 = 1;
+        let own_overlay = cover_window(1, OWN, 25, 1.0, 0.0);
+        let dimmer = cover_window(2, 20, 25, 0.3, 0.0);
+        let floating = cover_window(3, 21, 3, 1.0, 0.0);
+        let modal = cover_window(4, 42, MODAL_PANEL_LAYER, 1.0, 0.0);
+        let popup = cover_window(5, 42, MENU_WINDOW_LAYER, 1.0, 0.0);
+        let same_layer = cover_window(6, 40, 0, 1.0, 0.0);
+        let target = cover_window(7, 42, 0, 1.0, 0.0);
+        let behind = cover_window(8, 50, 0, 1.0, 0.0);
+        let probe = CoverProbe {
+            target: 7,
+            x: 50.0,
+            y: 50.0,
+            own_pid: OWN,
+            has_graphic_access: true,
+        };
+
+        // Higher-layer click-through dimmer passes through to target via AppKit or SkyLight.
+        let with_dimmer = vec![dimmer.clone(), target.clone()];
+        assert_eq!(
+            covering_in(
+                &with_dimmer,
+                probe,
+                || Some(Some(target.clone())),
+                |_| panic!("SkyLight must not run after AppKit returned a result"),
+            ),
+            WindowCover::Uncovered
+        );
+        assert_eq!(
+            covering_in(&with_dimmer, probe, || None, |_| Some(7)),
+            WindowCover::Uncovered
+        );
+
+        // Real interactive windows on higher layers and the same layer are reported.
+        for occluder in [&popup, &modal, &floating, &same_layer] {
+            let windows = vec![dimmer.clone(), occluder.clone(), target.clone()];
+            assert_eq!(
+                covering_in(
+                    &windows,
+                    probe,
+                    || Some(Some(occluder.clone())),
+                    |_| panic!("SkyLight must not run after AppKit returned a result"),
+                ),
+                WindowCover::Covered(occluder.clone())
+            );
+            assert_eq!(
+                covering_in(&windows, probe, || None, |_| Some(occluder.window_id)),
+                WindowCover::Covered(occluder.clone())
+            );
+        }
+
+        // Own-PID windows returned by hit-testing are stepped past until the real hit.
+        let with_own = vec![
+            own_overlay.clone(),
+            dimmer.clone(),
+            modal.clone(),
+            target.clone(),
+        ];
+        assert_eq!(
+            covering_in(
+                &with_own,
+                probe,
+                || None,
+                |below| match below {
+                    0 => Some(1),
+                    1 => Some(7),
+                    _ => panic!("unexpected hit-test boundary {below}"),
+                },
+            ),
+            WindowCover::Uncovered
+        );
+        assert_eq!(
+            covering_in(
+                &with_own,
+                probe,
+                || None,
+                |below| match below {
+                    0 => Some(1),
+                    1 => Some(4),
+                    _ => panic!("unexpected hit-test boundary {below}"),
+                },
+            ),
+            WindowCover::Covered(modal.clone())
+        );
+
+        // Fail closed when headless, when AppKit returns None, or when SkyLight is inconsistent.
+        let headless = CoverProbe {
+            has_graphic_access: false,
+            ..probe
+        };
+        assert_eq!(
+            covering_in(
+                &with_own,
+                headless,
+                || panic!("AppKit must not run without graphic access"),
+                |_| panic!("SkyLight must not run without graphic access"),
+            ),
+            WindowCover::Covered(dimmer.clone())
+        );
+        assert_eq!(
+            covering_in(
+                &with_dimmer,
+                probe,
+                || Some(None),
+                |_| panic!("SkyLight must not run after AppKit returned None"),
+            ),
+            WindowCover::Covered(dimmer.clone())
+        );
+        let with_behind = vec![own_overlay, dimmer.clone(), target, behind];
+        for inconsistent in [None, Some(1), Some(8), Some(999)] {
+            assert_eq!(
+                covering_in(
+                    &with_behind,
+                    probe,
+                    || None,
+                    |below| match below {
+                        0 => Some(1),
+                        1 => inconsistent,
+                        _ => panic!("unexpected hit-test boundary {below}"),
+                    },
+                ),
+                WindowCover::Covered(dimmer.clone())
+            );
+        }
+
+        // A popup target is covered only by windows in front of it, not behind it.
+        let front_popup = cover_window(10, 42, MENU_WINDOW_LAYER, 1.0, 0.0);
+        let popup_probe = CoverProbe { target: 5, ..probe };
+        assert_eq!(
+            covering_in(
+                &[front_popup.clone(), popup, same_layer],
+                popup_probe,
+                || None,
+                |_| Some(10),
+            ),
+            WindowCover::Covered(front_popup)
+        );
+    }
 
     #[test]
     fn the_window_list_admits_modal_panels_and_no_other_accessory_layer() {

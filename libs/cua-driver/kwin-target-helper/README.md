@@ -92,7 +92,7 @@ The exported D-Bus surface:
 | Method | Since | Returns |
 |---|---|---|
 | `GetVersion()` | 1 | the protocol version |
-| `GetWindows()` | 1 | window snapshots (protocol 2 adds each window's KWin `uuid`) |
+| `GetWindows()` | 1 | window snapshots (protocol 2 adds each window's KWin `uuid`; current helpers also add `surface`, the client's surface including any shadow it draws) |
 | `GetPopups()` | optional on 2 | visible popups with a verified same-PID chain to their active top-level (UUID, parent UUID, PID and stacking order). Without this method the driver lists only top-level windows. |
 | `GetFocus(uuid)` | 2 | whether keyboard and pointer focus are on that window or its transients |
 | `ArmInput(uuid, client)` | 2 | an input gate id, or an error |

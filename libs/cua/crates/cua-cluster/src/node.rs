@@ -806,7 +806,7 @@ impl NodeJobs {
             dedicated: offers.kinds.iter().any(|k| k == crate::model::KIND_MACHINE),
             job_services: true,
             kinds: offers.kinds,
-            accelerators: crate::sysinfo::accelerators_free(g.used_vram_mb),
+            accelerators: crate::sysinfo::accelerators_status(g.used_vram_mb),
             addresses: crate::sysinfo::addresses(),
             usd_per_hour: crate::sysinfo::usd_per_hour(),
             self_fence_after_ms: {

@@ -48,6 +48,8 @@ The final focus model includes a cleared selection and menu or modal
 events carrying only the target window id. These exercise existing states
 through additional transitions. A cleared selection invalidates a proof.
 A menu or modal on the guarded window latches an interruption.
+The idle clock revision pauses idle time while a worker is busy and
+restarts it when the worker ends. Only TLC checked that revision.
 
 | Model | Generated | Distinct | Depth | Invariants | Mutations |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -59,13 +61,14 @@ A menu or modal on the guarded window latches an interruption.
 | Initial subscription | 7,867 | 3,578 | 14 | 5 | 7 |
 | Pending background activation | 142,165 | 51,246 | 17 | 19 | 30 |
 | Initial delayed-dialog readback | 1,253 | 583 | 9 | 10 | 12 |
-| [Admission with incomplete notifications](desktop_state.tla) | 161,317 | 51,246 | 17 | 19 | 33 |
+| Admission with incomplete notifications | 161,317 | 51,246 | 17 | 19 | 33 |
+| [Idle time between workers](desktop_state.tla) | 182,279 | 59,866 | 18 | 19 | 33 |
 | [Subscription and frame ownership](desktop_watch.tla) | 173,075 | 77,598 | 14 | 6 | 10 |
 | [Late dialog and a cleared selection](desktop_handback.tla) | 1,861 | 719 | 10 | 11 | 15 |
 
-Both checkers finished each positive graph with an empty queue, no
-deadlocks and no violations. Each mutation failed with exit 12 and the
-named invariant. The first eight rows record development runs. The last
+Each checker that ran finished each positive graph with an empty queue,
+no deadlocks and no violations. Each mutation failed with exit 12 and the
+named invariant. The first nine rows record development runs. The last
 three are the current models, with 36 invariants and 58 controls in total.
 Each negative configuration checks its model’s full set of invariants.
 
@@ -78,7 +81,7 @@ Each negative configuration checks its model’s full set of invariants.
 | FreshAtSend | launder | Let an unrelated event revive a stale proof. |
 | DamageIsNotDelivery | damage_receipt | Credit a repaint as delivery. |
 | WallBound | reset_clock | Send twice with gaps below the idle limit and stay open at the wall limit. |
-| IdleBound | heartbeat | Let two ticks elapse without sending and keep permission. |
+| IdleBound | heartbeat | Let two ticks elapse with no send and no busy worker and keep permission. |
 | InterruptionLatched | steal, modal, disconnect | Remain ready after the corresponding native event. |
 | InterruptionLatched | menu_pid, modal_pid | Ignore an event naming the target window when its PID was unavailable. |
 | InterruptionLatched | cancel, error | Remain ready when the request is cancelled or fails. |
@@ -210,7 +213,8 @@ borrowed foreground and an armed background guard on one desktop lane.
 There are up to two sends, two delivered structural events, a repaint and
 two focus replies. An unrelated reply can precede the matching one. The
 small clock uses three ticks for total time and two for idle time so that
-each limit can independently expire. These are ordering abstractions.
+each limit can independently expire. Idle time pauses while a worker is
+busy and restarts when it ends. These are ordering abstractions.
 The runtime uses monotonic clocks at admission and in the independent
 deadline worker. An unrelated notification can advance a current ticket.
 The separate validity bit in the model witnesses an intervening change even

@@ -1490,9 +1490,9 @@ checksum = "a6ef517f0926dd24a1582492c791b6a4818a4d94e789a334894aa15b0d12f55c"
 
 [[package]]
 name = "cookie"
-version = "0.18.2"
+version = "0.18.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1a373e3602691c3cdea496d2f0ee5935151e6168fe87739483c463db1b2f2f87"
+checksum = "d55f2d6c30eeec7d5c6f98bd4395d4abb1895629eab97ee6522d340623615f8a"
 dependencies = [
  "percent-encoding",
  "time",
@@ -1709,7 +1709,7 @@ dependencies = [
 
 [[package]]
 name = "cua-auth"
-version = "0.33.4"
+version = "0.33.5"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -1733,7 +1733,7 @@ dependencies = [
 
 [[package]]
 name = "cua-chromium-storage"
-version = "0.33.4"
+version = "0.33.5"
 dependencies = [
  "base64 0.22.1",
  "cua-teleport-bundle",
@@ -1748,7 +1748,7 @@ dependencies = [
 
 [[package]]
 name = "cua-cluster"
-version = "0.33.4"
+version = "0.33.5"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1854,7 +1854,7 @@ dependencies = [
 
 [[package]]
 name = "cua-home"
-version = "0.33.4"
+version = "0.33.5"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -1862,7 +1862,7 @@ dependencies = [
 
 [[package]]
 name = "cua-host"
-version = "0.33.4"
+version = "0.33.5"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -1888,7 +1888,7 @@ dependencies = [
 
 [[package]]
 name = "cua-hotspot"
-version = "0.33.4"
+version = "0.33.5"
 dependencies = [
  "futures-util",
  "tokio",
@@ -1896,7 +1896,7 @@ dependencies = [
 
 [[package]]
 name = "cua-logging"
-version = "0.33.4"
+version = "0.33.5"
 dependencies = [
  "tracing",
  "tracing-appender",
@@ -1905,7 +1905,7 @@ dependencies = [
 
 [[package]]
 name = "cua-machine-seal"
-version = "0.33.4"
+version = "0.33.5"
 dependencies = [
  "chacha20poly1305 0.11.0",
  "cua-home",
@@ -1919,7 +1919,7 @@ dependencies = [
 
 [[package]]
 name = "cua-media-codec"
-version = "0.33.4"
+version = "0.33.5"
 dependencies = [
  "audiopus_sys",
  "libloading",
@@ -1935,7 +1935,7 @@ dependencies = [
 
 [[package]]
 name = "cua-media-protocol"
-version = "0.33.4"
+version = "0.33.5"
 dependencies = [
  "serde",
  "serde_json",
@@ -1943,7 +1943,7 @@ dependencies = [
 
 [[package]]
 name = "cua-media-transport"
-version = "0.33.4"
+version = "0.33.5"
 dependencies = [
  "cua-media-protocol",
  "quinn",
@@ -1956,7 +1956,7 @@ dependencies = [
 
 [[package]]
 name = "cua-mesh"
-version = "0.33.4"
+version = "0.33.5"
 dependencies = [
  "base64 0.22.1",
  "boringtun",
@@ -1987,7 +1987,7 @@ dependencies = [
 
 [[package]]
 name = "cua-oidc"
-version = "0.22.0"
+version = "0.22.1"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -2019,7 +2019,7 @@ dependencies = [
 
 [[package]]
 name = "cua-proto"
-version = "0.33.4"
+version = "0.33.5"
 dependencies = [
  "pbjson",
  "pbjson-build",
@@ -2035,7 +2035,7 @@ dependencies = [
 
 [[package]]
 name = "cua-push"
-version = "0.33.4"
+version = "0.33.5"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2051,7 +2051,7 @@ dependencies = [
 
 [[package]]
 name = "cua-relay"
-version = "0.22.0"
+version = "0.22.1"
 dependencies = [
  "axum 0.8.9",
  "base64 0.22.1",
@@ -2094,7 +2094,7 @@ dependencies = [
 
 [[package]]
 name = "cua-snapshot-sync"
-version = "0.33.4"
+version = "0.33.5"
 dependencies = [
  "async-trait",
  "axum 0.8.9",
@@ -2115,7 +2115,7 @@ dependencies = [
 
 [[package]]
 name = "cua-spacesd"
-version = "0.22.0"
+version = "0.22.1"
 dependencies = [
  "axum 0.7.9",
  "bytes",
@@ -2162,7 +2162,7 @@ dependencies = [
 
 [[package]]
 name = "cua-spacesd-client"
-version = "0.33.4"
+version = "0.33.5"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -2199,7 +2199,7 @@ dependencies = [
 
 [[package]]
 name = "cua-spacesd-desktop"
-version = "0.22.0"
+version = "0.22.1"
 dependencies = [
  "async-trait",
  "axum 0.8.9",
@@ -2248,7 +2248,7 @@ dependencies = [
 
 [[package]]
 name = "cua-spacesd-doctor"
-version = "0.22.0"
+version = "0.22.1"
 dependencies = [
  "bytes",
  "cua-hotspot",
@@ -2282,7 +2282,7 @@ dependencies = [
 
 [[package]]
 name = "cua-spacesd-html5"
-version = "0.33.4"
+version = "0.33.5"
 dependencies = [
  "axum 0.8.9",
  "http",
@@ -2290,7 +2290,7 @@ dependencies = [
 
 [[package]]
 name = "cua-spacesd-provider-api"
-version = "0.22.0"
+version = "0.22.1"
 dependencies = [
  "cua-media-protocol",
  "serde_json",
@@ -2299,7 +2299,7 @@ dependencies = [
 
 [[package]]
 name = "cua-spacesd-server"
-version = "0.22.0"
+version = "0.22.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2367,7 +2367,7 @@ dependencies = [
 
 [[package]]
 name = "cua-spacesd-session"
-version = "0.22.0"
+version = "0.22.1"
 dependencies = [
  "cua-media-codec",
  "cua-media-protocol",
@@ -2384,7 +2384,7 @@ dependencies = [
 
 [[package]]
 name = "cua-spacesd-socks"
-version = "0.22.0"
+version = "0.22.1"
 dependencies = [
  "cua-hotspot",
  "futures-util",
@@ -2394,14 +2394,14 @@ dependencies = [
 
 [[package]]
 name = "cua-spacesd-supervise"
-version = "0.22.0"
+version = "0.22.1"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "cua-spacesd-teleport"
-version = "0.22.0"
+version = "0.22.1"
 dependencies = [
  "cua-chromium-storage",
  "cua-teleport-bundle",
@@ -2418,7 +2418,7 @@ dependencies = [
 
 [[package]]
 name = "cua-spacesd-test-apps"
-version = "0.22.0"
+version = "0.22.1"
 dependencies = [
  "libc",
  "libloading",
@@ -2429,7 +2429,7 @@ dependencies = [
 
 [[package]]
 name = "cua-telemetry"
-version = "0.33.4"
+version = "0.33.5"
 dependencies = [
  "hex",
  "rand 0.9.5",
@@ -2442,7 +2442,7 @@ dependencies = [
 
 [[package]]
 name = "cua-teleport-bundle"
-version = "0.33.4"
+version = "0.33.5"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -2461,7 +2461,7 @@ dependencies = [
 
 [[package]]
 name = "cua-volume"
-version = "0.33.4"
+version = "0.33.5"
 dependencies = [
  "async-trait",
  "cua-home",

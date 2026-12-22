@@ -10,13 +10,13 @@
 
 use core_graphics::{
     event::{CGEvent, CGEventFlags},
-    event_source::{CGEventSource, CGEventSourceStateID},
+    event_source::CGEventSource,
 };
 use cua_driver_core::{desktop_state::Dispatch, security_prompt::PromptInput};
 use foreign_types::ForeignType;
 use std::sync::{Arc, Mutex};
 
-use super::input_source;
+use super::{input_source, source::agent_event_source};
 
 const SCREEN_SHARING_BUNDLE_ID: &str = "com.apple.ScreenSharing";
 const IOS_SIMULATOR_BUNDLE_ID: &str = "com.apple.iphonesimulator";
@@ -275,8 +275,7 @@ pub fn type_text_while_keys(
     inter_char_delay_ms: u64,
     mut may_send: impl FnMut() -> bool,
 ) -> anyhow::Result<usize> {
-    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
-        .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
+    let source = agent_event_source()?;
     let layout = current_layout();
     let mut sent = 0;
     for ch in text.chars() {
@@ -315,8 +314,7 @@ pub fn type_text_while_keys(
 
 /// Type a string character-by-character to `pid`.
 pub fn type_text(pid: i32, text: &str) -> anyhow::Result<()> {
-    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
-        .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
+    let source = agent_event_source()?;
 
     for ch in text.chars() {
         let (down, up) = char_key_events(&source, ch)?;
@@ -349,8 +347,7 @@ pub fn type_text_while(
     inter_char_delay_ms: u64,
     mut may_send: impl FnMut() -> bool,
 ) -> anyhow::Result<usize> {
-    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
-        .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
+    let source = agent_event_source()?;
     let mut sent = 0;
     if inter_char_delay_ms == 0 {
         for chunk in plan_chunks(text) {
@@ -428,8 +425,7 @@ pub fn press_key_global(prompt: PromptInput, key: &str, modifiers: &[&str]) -> a
 
     // The HID queue reaches the frontmost app, which may be Screen Sharing.
     let key_code = target_key_code(crate::apps::frontmost_pid(), key, modifiers)?;
-    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
-        .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
+    let source = agent_event_source()?;
     let mut active_flags = CGEventFlags::CGEventFlagNull;
     let mut pressed_modifiers: Vec<(u16, CGEventFlags)> = Vec::new();
 
@@ -476,8 +472,7 @@ pub(super) fn with_global_modifier_keys<T>(
     modifiers: &[&str],
     gesture: impl FnOnce(CGEventFlags) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
-        .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
+    let source = agent_event_source()?;
     let mut active_flags = CGEventFlags::CGEventFlagNull;
     let mut pressed = Vec::new();
 
@@ -659,8 +654,7 @@ pub fn type_text_global(
 ) -> anyhow::Result<()> {
     crate::security_prompt::refuse_frontmost_keys(prompt)?;
 
-    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
-        .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
+    let source = agent_event_source()?;
     for ch in text.chars() {
         let (down, up) = char_key_events(&source, ch)?;
         Dispatch::current().admit()?;
@@ -807,7 +801,9 @@ fn create_bare_keyboard_event(key_code: u16, key_down: bool) -> anyhow::Result<C
         if event_ref.is_null() {
             anyhow::bail!("CGEventCreateKeyboardEvent with default source failed");
         }
-        Ok(CGEvent::from_ptr(event_ref))
+        let event = CGEvent::from_ptr(event_ref);
+        super::source::stamp_agent_event(&event);
+        Ok(event)
     }
 }
 
@@ -964,8 +960,7 @@ fn post_key(pid: i32, key_code: u16, key_down: bool, flags: CGEventFlags) -> any
 }
 
 fn key_event(key_code: u16, key_down: bool, flags: CGEventFlags) -> anyhow::Result<CGEvent> {
-    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
-        .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
+    let source = agent_event_source()?;
     let event = CGEvent::new_keyboard_event(source, key_code, key_down)
         .map_err(|_| anyhow::anyhow!("CGEvent::new_keyboard_event failed"))?;
     // HIDSystemState can inherit physically held modifiers. Always overwrite
@@ -984,8 +979,7 @@ fn post_key_no_auth(
     if key_down {
         Dispatch::current().admit()?;
     }
-    let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
-        .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
+    let source = agent_event_source()?;
     let event = CGEvent::new_keyboard_event(source, key_code, key_down)
         .map_err(|_| anyhow::anyhow!("CGEvent::new_keyboard_event failed"))?;
     event.set_flags(flags);
@@ -1409,7 +1403,10 @@ fn unknown_key_message(key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core_graphics::event::CGEventType;
+    use core_graphics::{
+        event::{CGEventType, EventField},
+        event_source::CGEventSourceStateID,
+    };
 
     #[test]
     fn interrupted_chords_release_only_the_modifiers_that_went_down() {
@@ -1614,6 +1611,10 @@ mod tests {
     #[test]
     fn bare_modifier_events_derive_type_and_flags_from_default_source() {
         let shift_down = create_bare_keyboard_event(SHIFT_KEY_CODE, true).unwrap();
+        assert_eq!(
+            shift_down.get_integer_value_field(EventField::EVENT_SOURCE_USER_DATA),
+            crate::input::AGENT_EVENT_SOURCE_USER_DATA
+        );
         assert_eq!(
             shift_down.get_type() as u32,
             CGEventType::FlagsChanged as u32

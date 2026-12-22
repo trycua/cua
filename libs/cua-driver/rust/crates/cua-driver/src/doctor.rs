@@ -60,6 +60,8 @@ pub struct Probe {
     /// Optional multi-line detail (continuation lines indented under the
     /// summary in text mode, separate JSON field in `--json` mode).
     pub detail: Option<String>,
+    /// Machine-readable probe values, when available.
+    pub data: Option<serde_json::Value>,
 }
 
 impl Probe {
@@ -69,6 +71,7 @@ impl Probe {
             status: Status::Ok,
             message: message.into(),
             detail: None,
+            data: None,
         }
     }
     pub fn warn(label: impl Into<String>, message: impl Into<String>) -> Self {
@@ -77,6 +80,7 @@ impl Probe {
             status: Status::Warn,
             message: message.into(),
             detail: None,
+            data: None,
         }
     }
     pub fn err(label: impl Into<String>, message: impl Into<String>) -> Self {
@@ -85,6 +89,7 @@ impl Probe {
             status: Status::Err,
             message: message.into(),
             detail: None,
+            data: None,
         }
     }
     pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
@@ -133,7 +138,7 @@ impl Report {
     }
 
     /// JSON rendering: `{ "probes": [...], "ok": bool }`. Each probe is
-    /// `{ "label", "status", "message", "detail" }`.
+    /// `{ "label", "status", "message" }` with optional `detail` and `data`.
     pub fn to_json(&self) -> serde_json::Value {
         let probes: Vec<serde_json::Value> = self
             .probes
@@ -151,6 +156,9 @@ impl Report {
                 );
                 if let Some(d) = &p.detail {
                     obj.insert("detail".into(), serde_json::Value::String(d.clone()));
+                }
+                if let Some(data) = &p.data {
+                    obj.insert("data".into(), data.clone());
                 }
                 serde_json::Value::Object(obj)
             })
@@ -626,6 +634,39 @@ fn append_platform_probes(report: &mut Report) {
         &legacy_plist,
         Path::new("/usr/local/bin/cua-driver-update"),
     );
+    append_input_probes(
+        report,
+        platform_macos::permissions::status::input_monitoring_granted(),
+        platform_macos::input::diagnostics::secure_event_input_enabled(),
+    );
+}
+
+#[cfg(target_os = "macos")]
+fn append_input_probes(report: &mut Report, monitoring: bool, secure: Option<bool>) {
+    let mut access = Probe::ok(
+        "input monitoring",
+        if monitoring {
+            "granted"
+        } else {
+            "not granted (optional, not used for sending input)"
+        },
+    );
+    access.data = Some(serde_json::json!({ "input_monitoring": monitoring }));
+    report.push(access);
+
+    let mut input = match secure {
+        Some(false) => Probe::ok("secure event input", "inactive"),
+        Some(true) => Probe::ok(
+            "secure event input",
+            "active; macOS hides key presses from event listeners, the driver still sends keys",
+        ),
+        None => Probe::warn(
+            "secure event input",
+            "unknown; the main thread did not respond",
+        ),
+    };
+    input.data = Some(serde_json::json!({ "secure_event_input_enabled": secure }));
+    report.push(input);
 }
 
 /// Remove a stale legacy updater LaunchAgent and script, reporting each.
@@ -914,6 +955,29 @@ mod tests {
             (two.status, two.message.as_str()),
             (Status::Ok, "2 top-level windows")
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn input_probes_warn_only_when_the_state_is_unknown() {
+        let probes = |monitoring, secure| {
+            let mut report = Report::default();
+            append_input_probes(&mut report, monitoring, secure);
+            let json = report.to_json();
+            assert_eq!(json["ok"], true);
+            json["probes"].clone()
+        };
+
+        let active = probes(false, Some(true));
+        assert_eq!(active[0]["status"], "ok");
+        assert_eq!(active[0]["data"]["input_monitoring"], false);
+        assert_eq!(active[1]["status"], "ok");
+        assert_eq!(active[1]["data"]["secure_event_input_enabled"], true);
+
+        let unknown = probes(true, None);
+        assert_eq!(unknown[0]["status"], "ok");
+        assert_eq!(unknown[1]["status"], "warn");
+        assert!(unknown[1]["data"]["secure_event_input_enabled"].is_null());
     }
 
     #[test]

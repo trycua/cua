@@ -21,6 +21,8 @@ use core_graphics::{
 use cua_driver_core::{desktop_state::Dispatch, security_prompt::PromptInput};
 use foreign_types::ForeignType;
 
+use super::held_inputs::{global_held_inputs, HeldInput, HeldInputsTracker, HeldMouseButton, Hold};
+
 /// Bounds on the wait between a desktop click's warp and its press.
 const WARP_SETTLE_CAP: std::time::Duration = std::time::Duration::from_millis(40);
 const WARP_POLL: std::time::Duration = std::time::Duration::from_millis(2);
@@ -237,21 +239,24 @@ fn click_at_xy_desktop_inner(
     } else {
         None
     };
-    let (down_ty, up_ty, btn) = match button {
+    let (down_ty, up_ty, btn, held) = match button {
         "right" => (
             CGEventType::RightMouseDown,
             CGEventType::RightMouseUp,
             CGMouseButton::Right,
+            HeldMouseButton::Right,
         ),
         "middle" => (
             CGEventType::OtherMouseDown,
             CGEventType::OtherMouseUp,
             CGMouseButton::Center,
+            HeldMouseButton::Middle,
         ),
         _ => (
             CGEventType::LeftMouseDown,
             CGEventType::LeftMouseUp,
             CGMouseButton::Left,
+            HeldMouseButton::Left,
         ),
     };
     // Warp the REAL cursor to the point first (the macOS peer of Linux XTest's
@@ -313,10 +318,19 @@ fn click_at_xy_desktop_inner(
                 core_graphics::event::EventField::MOUSE_EVENT_CLICK_STATE,
                 (pair_index + 1) as i64,
             );
-            Dispatch::current().admit()?;
-            dispatch_mouse_event(PostRoute::Hid, 0, &down);
+            let hold = global_held_inputs().press(
+                HeldInput::Button(held, (point.x, point.y)),
+                || Dispatch::current().admit(),
+                || {
+                    dispatch_mouse_event(PostRoute::Hid, 0, &down);
+                    Ok(())
+                },
+            )?;
             std::thread::sleep(cua_driver_core::input_pacing::click_gap());
-            dispatch_mouse_event(PostRoute::Hid, 0, &up);
+            hold.release(|| {
+                dispatch_mouse_event(PostRoute::Hid, 0, &up);
+                Ok(())
+            })?;
             if count > 1 {
                 std::thread::sleep(cua_driver_core::input_pacing::multi_click_gap());
             }
@@ -1562,6 +1576,9 @@ where
     super::keyboard::with_global_modifier_keys(modifiers, |flags| {
         let dispatch = Dispatch::current();
         play_drag(
+            global_held_inputs(),
+            button.held(),
+            std::time::Duration::from_millis(50),
             events,
             || dispatch.admit(),
             |spec| {
@@ -1594,10 +1611,7 @@ where
                     ForegroundDragEventKind::Dragged => {
                         let _ = warp_cursor(spec.point);
                     }
-                    ForegroundDragEventKind::Up => {
-                        std::thread::sleep(std::time::Duration::from_millis(50));
-                    }
-                    ForegroundDragEventKind::Down => {}
+                    ForegroundDragEventKind::Down | ForegroundDragEventKind::Up => {}
                 }
 
                 post_drag_mouse_event(
@@ -1699,23 +1713,15 @@ where
     observe(from_x, from_y);
     std::thread::sleep(std::time::Duration::from_millis(40));
 
-    // The button is down on the HID queue, so it is down for the person too.
-    // Should they stop the agent mid-drag, it is released where it last was.
-    let held_button = crate::input::held_inputs::global_held_inputs().hold_button(
-        match button {
-            DragButton::Left => crate::input::held_inputs::HeldMouseButton::Left,
-            DragButton::Right => crate::input::held_inputs::HeldMouseButton::Right,
-            DragButton::Middle => crate::input::held_inputs::HeldMouseButton::Middle,
-        },
-        (from_x, from_y),
-    );
     super::keyboard::with_global_modifier_keys(modifiers, |flags| {
         let dispatch = Dispatch::current();
         play_drag(
+            global_held_inputs(),
+            button.held(),
+            std::time::Duration::ZERO,
             events,
             || dispatch.admit(),
             |spec| {
-                held_button.update_point((spec.point.x, spec.point.y));
                 let event_type = match spec.kind {
                     ForegroundDragEventKind::Move => CGEventType::MouseMoved,
                     ForegroundDragEventKind::Down => down_type,
@@ -1775,34 +1781,69 @@ struct ForegroundDragEvent {
 
 /// Once down is posted, an error, unwind or revoked lease still owes
 /// one up at the last accepted position, never at the requested destination.
+/// An up the tracker already sent for the kill switch is not sent again.
+/// `settle` passes before the up.
 fn play_drag(
+    tracker: &HeldInputsTracker,
+    button: HeldMouseButton,
+    settle: std::time::Duration,
     events: Vec<ForegroundDragEvent>,
     mut admit: impl FnMut() -> anyhow::Result<()>,
     post: impl FnMut(ForegroundDragEvent) -> anyhow::Result<()>,
     mut after: impl FnMut(ForegroundDragEvent),
 ) -> anyhow::Result<()> {
-    struct Button<F: FnMut(ForegroundDragEvent) -> anyhow::Result<()>> {
-        held: Option<ForegroundDragEvent>,
+    struct Button<'a, F: FnMut(ForegroundDragEvent) -> anyhow::Result<()>> {
+        held: Option<(Hold<'a>, ForegroundDragEvent)>,
+        settle: std::time::Duration,
         post: F,
     }
-    impl<F: FnMut(ForegroundDragEvent) -> anyhow::Result<()>> Drop for Button<F> {
+    impl<F: FnMut(ForegroundDragEvent) -> anyhow::Result<()>> Button<'_, F> {
+        fn release(&mut self, up: ForegroundDragEvent) -> anyhow::Result<()> {
+            if let Some((hold, _)) = &self.held {
+                std::thread::sleep(self.settle);
+                hold.release(|| (self.post)(up))?;
+                self.held = None;
+            }
+            Ok(())
+        }
+    }
+    impl<F: FnMut(ForegroundDragEvent) -> anyhow::Result<()>> Drop for Button<'_, F> {
         fn drop(&mut self) {
-            if let Some(last) = self.held {
-                let _ = (self.post)(ForegroundDragEvent {
+            if let Some((_, last)) = self.held {
+                let _ = self.release(ForegroundDragEvent {
                     kind: ForegroundDragEventKind::Up,
                     ..last
                 });
             }
         }
     }
-    let mut button = Button { held: None, post };
+    let mut gesture = Button {
+        held: None,
+        settle,
+        post,
+    };
     for spec in events {
-        use ForegroundDragEventKind::*;
-        if spec.kind != Up {
-            admit()?;
+        let point = (spec.point.x, spec.point.y);
+        match spec.kind {
+            ForegroundDragEventKind::Move => {
+                admit()?;
+                (gesture.post)(spec)?;
+            }
+            ForegroundDragEventKind::Down => {
+                let hold = tracker.press(HeldInput::Button(button, point), &mut admit, || {
+                    (gesture.post)(spec)
+                })?;
+                gesture.held = Some((hold, spec));
+            }
+            ForegroundDragEventKind::Dragged => {
+                admit()?;
+                if let Some((hold, last)) = &mut gesture.held {
+                    hold.drag(point, || (gesture.post)(spec))?;
+                    *last = spec;
+                }
+            }
+            ForegroundDragEventKind::Up => gesture.release(spec)?,
         }
-        (button.post)(spec)?;
-        button.held = matches!(spec.kind, Down | Dragged).then_some(spec);
         after(spec);
     }
     Ok(())
@@ -1864,6 +1905,16 @@ pub enum DragButton {
     Left,
     Right,
     Middle,
+}
+
+impl DragButton {
+    fn held(self) -> HeldMouseButton {
+        match self {
+            Self::Left => HeldMouseButton::Left,
+            Self::Right => HeldMouseButton::Right,
+            Self::Middle => HeldMouseButton::Middle,
+        }
+    }
 }
 
 /// Middle-click at `(x, y)` with optional modifier keys.
@@ -2469,6 +2520,9 @@ mod tests {
         let mut sent = Vec::new();
         let mut calls = 0;
         let result = play_drag(
+            &HeldInputsTracker::new(),
+            HeldMouseButton::Left,
+            std::time::Duration::ZERO,
             foreground_drag_events(1., 1., 9., 9., 4),
             || {
                 calls += 1;
@@ -2483,6 +2537,41 @@ mod tests {
         );
         assert!(result.is_err());
         assert_eq!(sent, [(Move, 1.), (Down, 1.), (Dragged, 3.), (Up, 3.)]);
+    }
+
+    #[test]
+    fn a_drag_the_kill_switch_released_posts_no_second_up() {
+        use ForegroundDragEventKind::*;
+        struct Released(std::cell::RefCell<Vec<(f64, f64)>>);
+        impl crate::input::held_inputs::ReleasePoster for Released {
+            fn mouse_up(&self, _button: HeldMouseButton, point: (f64, f64)) {
+                self.0.borrow_mut().push(point);
+            }
+            fn key_up(&self, _key_code: u16) {}
+        }
+        let tracker = HeldInputsTracker::new();
+        let released = Released(Default::default());
+        let mut sent = Vec::new();
+        let result = play_drag(
+            &tracker,
+            HeldMouseButton::Left,
+            std::time::Duration::ZERO,
+            foreground_drag_events(1., 1., 9., 9., 4),
+            || Ok(()),
+            |event| {
+                sent.push((event.kind, event.point.x));
+                Ok(())
+            },
+            |event| {
+                // Nothing went down yet, then the button is at 3.
+                if event.kind == Move || event.point.x == 3. {
+                    tracker.release_all_with(&released);
+                }
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(sent, [(Move, 1.), (Down, 1.), (Dragged, 3.)]);
+        assert_eq!(*released.0.borrow(), [(3., 3.)]);
     }
 
     /// The person can stop a background drag at any event. It posts nothing

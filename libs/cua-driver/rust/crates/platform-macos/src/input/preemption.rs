@@ -339,8 +339,7 @@ fn start() -> Result<&'static str, NotArmed> {
         Some(Arc::new(|| {
             let released = super::held_inputs::release_all_held_inputs();
             tracing::warn!(
-                buttons = released.buttons.len(),
-                modifiers = released.modifiers.len(),
+                released = released.len(),
                 "double Escape: stopped the agent's input and released what it held"
             );
         })),

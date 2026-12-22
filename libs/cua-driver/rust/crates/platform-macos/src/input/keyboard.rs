@@ -9,13 +9,14 @@
 //! (required on macOS 14+ for VS Code, Chrome, Electron apps).
 
 use core_graphics::{
-    event::{CGEvent, CGEventFlags},
+    event::{CGEvent, CGEventFlags, EventField},
     event_source::{CGEventSource, CGEventSourceStateID},
 };
 use cua_driver_core::{desktop_state::Dispatch, security_prompt::PromptInput};
 use foreign_types::ForeignType;
 use std::sync::{Arc, Mutex};
 
+use super::held_inputs::{global_held_inputs, HeldInput, HeldInputsTracker, Hold};
 use super::input_source;
 
 const SCREEN_SHARING_BUNDLE_ID: &str = "com.apple.ScreenSharing";
@@ -431,8 +432,7 @@ pub fn press_key_global(prompt: PromptInput, key: &str, modifiers: &[&str]) -> a
     let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
         .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
     let mut active_flags = CGEventFlags::CGEventFlagNull;
-    let mut pressed_modifiers: Vec<(u16, CGEventFlags)> = Vec::new();
-    let _held = hold_global_modifiers(modifiers);
+    let mut pressed_modifiers: Vec<GlobalModifier> = Vec::new();
 
     // A flag-only base-key event can leave the HID modifier state latched on
     // macOS. Model a physical chord instead: modifier downs in caller order,
@@ -444,23 +444,29 @@ pub fn press_key_global(prompt: PromptInput, key: &str, modifiers: &[&str]) -> a
         };
         if pressed_modifiers
             .iter()
-            .any(|(pressed_code, _)| *pressed_code == modifier_code)
+            .any(|pressed| pressed.key_code == modifier_code)
         {
             continue;
         }
         active_flags |= modifier_flag;
-        if let Err(error) = post_global_key(&source, modifier_code, true, active_flags) {
-            release_global_modifiers(&source, &pressed_modifiers, active_flags);
-            return Err(error);
+        match press_global_key(&source, modifier_code, active_flags) {
+            Ok(hold) => pressed_modifiers.push(GlobalModifier {
+                key_code: modifier_code,
+                flag: modifier_flag,
+                hold,
+            }),
+            Err(error) => {
+                release_global_modifiers(&source, &pressed_modifiers, active_flags);
+                return Err(error);
+            }
         }
-        pressed_modifiers.push((modifier_code, modifier_flag));
         key_gap_sleep();
     }
 
     let result = (|| {
-        post_global_key(&source, key_code, true, active_flags)?;
+        let hold = press_global_key(&source, key_code, active_flags)?;
         key_gap_sleep();
-        post_global_key(&source, key_code, false, active_flags)
+        hold.release(|| post_global_key(&source, key_code, false, active_flags))
     })();
 
     release_global_modifiers(&source, &pressed_modifiers, active_flags);
@@ -480,25 +486,27 @@ pub(super) fn with_global_modifier_keys<T>(
     let source = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
         .map_err(|_| anyhow::anyhow!("CGEventSource::new failed"))?;
     let mut active_flags = CGEventFlags::CGEventFlagNull;
-    let mut pressed = Vec::new();
-    let _held = hold_global_modifiers(modifiers);
+    let mut pressed: Vec<GlobalModifier> = Vec::new();
 
     for modifier in modifiers {
         let Some((key_code, flag)) = modifier_key_code_and_flag(modifier) else {
             continue;
         };
-        if pressed
-            .iter()
-            .any(|(pressed_code, _)| *pressed_code == key_code)
-        {
+        if pressed.iter().any(|pressed| pressed.key_code == key_code) {
             continue;
         }
         active_flags |= flag;
-        if let Err(error) = post_global_key(&source, key_code, true, active_flags) {
-            release_global_modifiers(&source, &pressed, active_flags);
-            return Err(error);
+        match press_global_key(&source, key_code, active_flags) {
+            Ok(hold) => pressed.push(GlobalModifier {
+                key_code,
+                flag,
+                hold,
+            }),
+            Err(error) => {
+                release_global_modifiers(&source, &pressed, active_flags);
+                return Err(error);
+            }
         }
-        pressed.push((key_code, flag));
         key_gap_sleep();
     }
 
@@ -556,15 +564,33 @@ pub(crate) mod hid_sink {
     }
 }
 
+/// A modifier that is down on the HID queue.
+struct GlobalModifier {
+    key_code: u16,
+    flag: CGEventFlags,
+    hold: Hold<'static>,
+}
+
+/// Admit and post one key-down on the HID queue, where it is down for the
+/// person too, and track it so the kill switch can release it at once.
+fn press_global_key(
+    source: &CGEventSource,
+    key_code: u16,
+    flags: CGEventFlags,
+) -> anyhow::Result<Hold<'static>> {
+    global_held_inputs().press(
+        HeldInput::Key(key_code),
+        || Dispatch::current().admit(),
+        || post_global_key(source, key_code, true, flags),
+    )
+}
+
 fn post_global_key(
     source: &CGEventSource,
     key_code: u16,
     key_down: bool,
     flags: CGEventFlags,
 ) -> anyhow::Result<()> {
-    if key_down {
-        Dispatch::current().admit()?;
-    }
     let event = CGEvent::new_keyboard_event(source.clone(), key_code, key_down)
         .map_err(|_| anyhow::anyhow!("CGEvent keyboard event creation failed"))?;
     event.set_flags(flags);
@@ -572,30 +598,16 @@ fn post_global_key(
     Ok(())
 }
 
-/// Modifiers about to go down on the HID queue are down for the person too.
-/// Tracked until the chord ends, so the kill switch can release them at once.
-fn hold_global_modifiers(
-    modifiers: &[&str],
-) -> crate::input::held_inputs::HeldInputsGuard<'static> {
-    crate::input::held_inputs::global_held_inputs().hold_modifiers(
-        modifiers
-            .iter()
-            .filter_map(|modifier| modifier_key_code_and_flag(modifier))
-            .map(|(key_code, _)| key_code),
-    )
-}
-
 fn release_global_modifiers(
     source: &CGEventSource,
-    pressed: &[(u16, CGEventFlags)],
+    pressed: &[GlobalModifier],
     mut active_flags: CGEventFlags,
 ) {
-    for &(key_code, flag) in pressed.iter().rev() {
-        active_flags.remove(flag);
-        if let Ok(event) = CGEvent::new_keyboard_event(source.clone(), key_code, false) {
-            event.set_flags(active_flags);
-            post_hid_key(&event);
-        }
+    for modifier in pressed.iter().rev() {
+        active_flags.remove(modifier.flag);
+        let _ = modifier
+            .hold
+            .release(|| post_global_key(source, modifier.key_code, false, active_flags));
         key_gap_sleep();
     }
 }
@@ -766,31 +778,49 @@ pub fn press_key_bare_global(
 fn post_chord(events: &[CGEvent]) -> anyhow::Result<()> {
     let dispatch = Dispatch::current();
     play_chord(
+        global_held_inputs(),
         events,
-        || dispatch.admit(),
         |event| {
-            post_hid_key(event);
-            key_gap_sleep();
+            let key_code = event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE);
+            u16::try_from(key_code).unwrap_or(u16::MAX)
         },
+        || dispatch.admit(),
+        post_hid_key,
+        key_gap_sleep,
     )
 }
 
 /// Both physical-text and bare chords are prebuilt in mirrored order.
-/// On interruption send only the ups corresponding to downs already posted.
+/// On interruption send only the ups corresponding to downs already posted,
+/// less any the tracker already sent for the kill switch.
 fn play_chord<T>(
+    tracker: &HeldInputsTracker,
     events: &[T],
+    key_code: impl Fn(&T) -> u16,
     mut admit: impl FnMut() -> anyhow::Result<()>,
     mut post: impl FnMut(&T),
+    gap: impl Fn(),
 ) -> anyhow::Result<()> {
     debug_assert_eq!(events.len() % 2, 0);
-    let mut held = 0;
-    let result = events[..events.len() / 2].iter().try_for_each(|event| {
-        admit()?;
-        post(event);
-        held += 1;
+    let (downs, ups) = events.split_at(events.len() / 2);
+    let mut held = Vec::with_capacity(downs.len());
+    let result = downs.iter().try_for_each(|event| {
+        held.push(
+            tracker.press(HeldInput::Key(key_code(event)), &mut admit, || {
+                post(event);
+                Ok(())
+            })?,
+        );
+        gap();
         Ok(())
     });
-    events[events.len() - held..].iter().for_each(post);
+    for (hold, event) in held.iter().rev().zip(&ups[ups.len() - held.len()..]) {
+        let _ = hold.release(|| {
+            post(event);
+            Ok(())
+        });
+        gap();
+    }
     result
 }
 
@@ -1435,13 +1465,16 @@ mod tests {
             let mut attempts = 0;
             let mut sent = Vec::new();
             let result = play_chord(
+                &HeldInputsTracker::new(),
                 &[1, 2, 3, -3, -2, -1],
+                |key: &i32| key.unsigned_abs() as u16,
                 || {
                     attempts += 1;
                     anyhow::ensure!(attempts <= allowed, "focus lost");
                     Ok(())
                 },
                 |key| sent.push(*key),
+                || {},
             );
             assert_eq!(result.is_ok(), allowed == 3);
             assert_eq!(
@@ -1451,6 +1484,43 @@ mod tests {
                     .collect::<Vec<_>>()
             );
         }
+    }
+
+    #[test]
+    fn a_chord_the_kill_switch_released_posts_no_second_up() {
+        struct Released(std::cell::RefCell<Vec<u16>>);
+        impl crate::input::held_inputs::ReleasePoster for Released {
+            fn mouse_up(
+                &self,
+                _button: crate::input::held_inputs::HeldMouseButton,
+                _point: (f64, f64),
+            ) {
+            }
+            fn key_up(&self, key_code: u16) {
+                self.0.borrow_mut().push(key_code);
+            }
+        }
+        let tracker = HeldInputsTracker::new();
+        let released = Released(Default::default());
+        let sent = std::cell::RefCell::new(Vec::new());
+        let result = play_chord(
+            &tracker,
+            &[1, 2, 3, -3, -2, -1],
+            |key: &i32| key.unsigned_abs() as u16,
+            || {
+                anyhow::ensure!(released.0.borrow().is_empty(), "stopped");
+                Ok(())
+            },
+            |key| sent.borrow_mut().push(*key),
+            || {
+                if *sent.borrow() == [1, 2] {
+                    tracker.release_all_with(&released);
+                }
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(*sent.borrow(), [1, 2], "the third key never goes down");
+        assert_eq!(*released.0.borrow(), [2, 1]);
     }
 
     #[test]

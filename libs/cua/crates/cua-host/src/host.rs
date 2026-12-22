@@ -2327,7 +2327,7 @@ impl Host {
             let manager = self.manager_for_config(&config);
             manager.install(&self.service_spec(&config))?;
             if config.sharing {
-                manager.start()?;
+                start_and_confirm(manager.as_ref(), &self.paths.log(), self.confirm_timing).await?;
             }
         }
         if nothing && config.sharing {
@@ -2679,10 +2679,13 @@ impl Host {
             RelayClient::new(url)?.stop_sharing(&token, id).await?;
         }
         let manager = self.manager_for_config(&config);
-        if let Err(e) = manager
-            .install(&self.service_spec(&config))
-            .and_then(|()| manager.start())
-        {
+        let started = match manager.install(&self.service_spec(&config)) {
+            Ok(()) => {
+                start_and_confirm(manager.as_ref(), &self.paths.log(), self.confirm_timing).await
+            }
+            Err(e) => Err(e),
+        };
+        if let Err(e) = started {
             // Still paused (and refusing clients), so the next sign-in
             // check tries again instead of finding a sharing host that is
             // not running.

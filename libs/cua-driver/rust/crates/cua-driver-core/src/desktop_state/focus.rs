@@ -88,6 +88,9 @@ pub(super) struct Loan {
     releases: usize,
     started: Instant,
     last_input: Instant,
+    // An element worker can spend most of the idle gap inside its native
+    // call, so a Borrowed idle gap starts at worker completion.
+    ended: Option<Instant>,
     ticket: u64,
     restore: Option<Restore>,
     release: Release,
@@ -103,7 +106,10 @@ impl Loan {
             if self.phase == Phase::Acquiring {
                 wall
             } else {
-                wall.min(self.last_input + MAX_IDLE_GAP)
+                let idle = self
+                    .ended
+                    .map_or(self.last_input, |end| self.last_input.max(end));
+                wall.min(idle + MAX_IDLE_GAP)
             }
         })
     }
@@ -644,6 +650,7 @@ impl Worker {
                 bail!("input interrupted: the original background focus changed");
             }
             loan.busy = true;
+            loan.ended = None;
         } else {
             state.loan = Some(Loan {
                 owner: owner.clone(),
@@ -654,6 +661,7 @@ impl Worker {
                 phase: Phase::Acquiring,
                 started: now,
                 last_input: now,
+                ended: None,
                 ticket: epoch,
                 busy: true,
                 releases: 0,
@@ -744,6 +752,7 @@ impl Drop for Worker {
         let mut state = hub.lock();
         let loan = state.loan.as_mut().expect("drain before release");
         loan.busy = false;
+        loan.ended = Some(Instant::now());
         if loan.mode == Mode::Background {
             loan.last_input = Instant::now();
         }
@@ -953,6 +962,7 @@ mod tests {
             releases: 0,
             started: start,
             last_input: start,
+            ended: None,
             ticket: 0,
             restore: None,
             release: Release::Request,
@@ -1309,6 +1319,23 @@ mod tests {
             error.downcast_ref::<FocusCleanupError>(),
             Some(FocusCleanupError::Restore(_))
         ));
+
+        // An element worker sleeps inside the native call and the batched
+        // report window follows it. The idle gap of a Borrowed loan must
+        // start at worker completion, not at validation (#9981).
+        request(async {
+            let worker = Worker::begin(TARGET, PRIOR, Mode::Borrowed, |_| Ok(())).unwrap();
+            worker.checked(desktop().snapshot().epoch).unwrap();
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            drop(worker);
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            Dispatch::current()
+                .prepare(TARGET, true)
+                .await
+                .expect("a slow element worker must not expire the next step's borrowed focus");
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test(start_paused = true)]

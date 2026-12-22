@@ -816,10 +816,7 @@ pub fn focused_control(pid: u32) -> Option<(String, String)> {
 }
 
 pub fn get_element_bounds(pid: u32, idx: usize) -> Result<(i32, i32, u32, u32)> {
-    if let Some(bounds) = cached_bounds(pid, None, idx) {
-        return Ok(bounds);
-    }
-    native::get_element_bounds(pid, idx)
+    element_bounds(pid, None, idx)
 }
 
 pub fn get_element_bounds_for_window(
@@ -827,32 +824,34 @@ pub fn get_element_bounds_for_window(
     xid: u64,
     idx: usize,
 ) -> Result<(i32, i32, u32, u32)> {
-    if let Some(bounds) = cached_bounds(pid, Some(xid), idx) {
-        return Ok(bounds);
-    }
-    native::get_element_bounds_for_window(pid, xid, idx)
+    element_bounds(pid, Some(xid), idx)
 }
 
-/// Bounds for element `idx` from the last snapshot of (pid, xid): the frame
-/// the snapshot recorded, or — when the snapshot ran out of bounds budget —
-/// one `GetExtents` on the cached object identity. `None` only when the
-/// snapshot never saw the element (or the object is gone), in which case the
-/// caller re-walks.
-fn cached_bounds(pid: u32, xid: Option<u64>, idx: usize) -> Option<(i32, i32, u32, u32)> {
-    let element = cache::cached_element(pid, xid, idx)?;
-    if let Some(bounds) = element.screen_bounds(pid, xid).ok()? {
-        return Some(bounds);
+/// A mismatched owner, stale generation or resized frame invalidates the
+/// measurement. Rewalking an unrelated element at the same index cannot
+/// repair it. Native clients without a cached frame need their toolkit root.
+fn element_bounds(pid: u32, xid: Option<u64>, idx: usize) -> Result<(i32, i32, u32, u32)> {
+    let Some(element) = cache::cached_element(pid, xid, idx) else {
+        return native::element_bounds_by_walk(pid, xid, WindowElement::Index(idx));
+    };
+    if let Some(bounds) = element.screen_bounds(pid, xid)? {
+        return Ok(bounds);
     }
-    let object_ref = element.object_ref.as_ref()?;
-    match native::element_bounds_ref(object_ref, pid, xid.unwrap_or(0), element.in_web_content) {
-        Ok(bounds) => Some(bounds),
-        Err(error) => {
-            tracing::debug!(
-                "cached element {idx} (pid {pid}) bounds lookup failed, re-resolving: {error:#}"
-            );
-            None
+    if crate::session::is_wayland() {
+        return native::element_bounds_by_walk(
+            pid,
+            xid,
+            WindowElement::Identity(element.identity.clone()),
+        );
+    }
+    if let Some(object) = element.object_ref.as_ref() {
+        if let Ok(bounds) =
+            native::element_bounds_ref(object, pid, xid.unwrap_or(0), element.in_web_content)
+        {
+            return Ok(bounds);
         }
     }
+    native::element_bounds_by_walk(pid, xid, WindowElement::Index(idx))
 }
 
 pub use native::{is_window_membership_unproven, WindowElement, WindowProof};
@@ -990,7 +989,7 @@ pub fn read_value_token(token: &TokenElement) -> Option<String> {
 }
 
 /// Screen bounds of the token's element: the frame its snapshot recorded, or
-/// one `GetExtents` on the observed object.
+/// a measurement from the same object and its scoped frame.
 pub fn token_bounds(
     pid: u32,
     xid: Option<u64>,
@@ -999,14 +998,18 @@ pub fn token_bounds(
     if let Some(bounds) = token.observed.screen_bounds(pid, xid)? {
         return Ok(bounds);
     }
+    if crate::session::is_wayland() {
+        return native::element_bounds_by_walk(
+            pid,
+            xid,
+            WindowElement::Identity(token.observed.identity.clone()),
+        );
+    }
     token.act(
         |object| {
             native::element_bounds_ref(object, pid, xid.unwrap_or(0), token.observed.in_web_content)
         },
-        |idx| match xid {
-            Some(xid) => native::get_element_bounds_for_window(pid, xid, idx),
-            None => native::get_element_bounds(pid, idx),
-        },
+        |idx| native::element_bounds_by_walk(pid, xid, WindowElement::Index(idx)),
     )
 }
 

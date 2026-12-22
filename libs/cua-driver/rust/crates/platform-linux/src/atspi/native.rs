@@ -131,7 +131,7 @@ async fn within_half_budget<T>(fut: impl std::future::Future<Output = T>) -> Opt
 /// duration regardless of any `timeout`/`timeout_at` wrapped around the
 /// *outer* future, because that outer future never gets polled again until
 /// the blocking call returns. `get_window_state`'s bounds phase hit exactly
-/// this on LibreOffice: `window_to_screen_offset`/`x11_window_origin` open a
+/// this on LibreOffice: `x11_gtk_offset`/`x11_window_origin` open a
 /// fresh X11 connection and block on `GetGeometry`/`TranslateCoordinates`
 /// replies with no timeout, and when the X server is slow to answer (busy
 /// servicing LibreOffice's own heavy repaint traffic) that single call could
@@ -4151,7 +4151,7 @@ pub(super) fn walk_tree_bounded_with_timeout(
             bounds_backstop,
             OP_DEADLINE.scope(
                 bounds_deadline,
-                element_and_display_bounds(&visited, pid, xid, scoped_frame, true),
+                measure(&visited, pid, xid, scoped_frame, BoundsRequest::Snapshot),
             ),
         )
         .await
@@ -6775,22 +6775,17 @@ pub fn element_bounds_ref(
             "web-content bounds need the document origin; re-walk"
         ));
     }
-    if crate::session::is_wayland() && crate::session::native_is(crate::session::Compositor::Niri) {
-        return Err(anyhow!(
-            "niri element bounds need the window's frame size check; re-walk"
-        ));
-    }
-    let offset = window_to_screen_offset(pid, xid, None);
-    require_exact_origin(offset, xid, exact_wayland_origin_required(xid))?;
+    anyhow::ensure!(
+        !crate::session::is_wayland(),
+        "native element bounds require a scoped frame"
+    );
+    let offset = x11_gtk_offset(pid, xid);
     let coord = if offset.is_some() {
         CoordType::Window
     } else {
         CoordType::Screen
     };
-    let display = (!crate::session::is_wayland())
-        .then(x11_display_size)
-        .flatten();
-    let origin_attested = native_wayland_origin_attested(pid, xid);
+    let display = x11_display_size();
     bounded_for(
         REF_ACTION_BUDGET,
         async {
@@ -6808,7 +6803,7 @@ pub fn element_bounds_ref(
             };
             if coord == CoordType::Window {
                 if let Some(Ok(raw)) = call(component.get_extents(CoordType::Screen)).await {
-                    if screen_answer_overrides_window(raw, display, origin_attested) {
+                    if screen_extents_trusted(raw, display) {
                         return project_screen_extents(raw, (0, 0), None)
                             .ok_or_else(|| anyhow!("cached element reports no on-screen extents"));
                     }
@@ -8412,9 +8407,9 @@ pub fn perform_action_at_screen_point(
             // rebasing and embedded WebProcess insets. Bounds retain application-
             // wide indices even when only the target window's nodes are emitted.
             let action_nodes: Vec<&Visited> = visited.iter().filter(|v| is_indexable(v)).collect();
-            let frames: Vec<_> = element_bounds_for_visited(&visited, pid, xid, scoped_frame)
+            let frames: Vec<_> = measure(&visited, pid, xid, scoped_frame, BoundsRequest::HitTest)
                 .await
-                .0
+                .actions
                 .into_iter()
                 .filter(|&(idx, ..)| {
                     !crate::at_point_policy::is_top_level_shell_role(&action_nodes[idx].role)
@@ -9109,19 +9104,6 @@ pub fn read_value_ref(object_ref: &ObjectRef) -> Result<Option<String>> {
     )
 }
 
-pub fn get_element_bounds(pid: u32, idx: usize) -> Result<(i32, i32, u32, u32)> {
-    if crate::session::is_wayland() {
-        let record = crate::inventory::for_pid(pid)?;
-        return get_element_bounds_for_window(pid, record.key.id, idx);
-    }
-    element_bounds_by_walk(pid, 0, idx)
-}
-
-/// Resolve element `idx` against a fresh walk and read its screen bounds.
-/// `xid != 0` walks the caller's window FIRST — the same visiting order (and
-/// therefore the same index space) `get_window_state` used for the snapshot
-/// the index came from; an application-wide pre-order would number a
-/// multi-window app (GIMP's docks, LibreOffice dialogs) differently.
 /// Screen bounds a walk resolved are usable for a pointer action only when
 /// they have a real size and intersect the display. `display` is `None` when
 /// the display size is unknown (Wayland); the size check still applies.
@@ -9143,110 +9125,20 @@ pub(crate) fn walk_bounds_usable(
     Some((x, y, w, h))
 }
 
-fn require_exact_origin(offset: Option<(i32, i32)>, xid: u64, required: bool) -> Result<()> {
-    if offset.is_none() && required {
-        return Err(anyhow!("window {xid} has no exact compositor frame"));
-    }
-    Ok(())
-}
-
-fn element_bounds_by_walk(pid: u32, xid: u64, idx: usize) -> Result<(i32, i32, u32, u32)> {
-    // Synchronous X11 lookups stay on the caller's blocking thread, outside
-    // the AT-SPI runtime.
-    let offset = window_to_screen_offset(pid, xid, None);
-    require_exact_origin(offset, xid, exact_wayland_origin_required(xid))?;
-    let display = (!crate::session::is_wayland())
-        .then(x11_display_size)
-        .flatten();
-    bounded_for(
-        INDEX_RESOLVE_BUDGET,
-        async {
-            let conn = shared_connection().await?;
-            let Collected {
-                visited,
-                scoped_frame,
-                ..
-            } = collect_visited_bounded(conn, pid, xid, None, None)
-                .await?
-                .ok_or_else(|| anyhow!("no AT-SPI application for pid {pid}"))?;
-            let web_document_origin = web_document_origin_for_visited(&visited, pid, xid, None)
-                .await
-                .unwrap_or((0, 0));
-            let action_nodes: Vec<&Visited> = visited.iter().filter(|v| is_indexable(v)).collect();
-            let target = action_nodes
-                .get(idx)
-                .ok_or_else(|| anyhow!("element {idx} not found"))?;
-            gnome_window_bound_element_async(pid, xid, target.frame_ordinal, scoped_frame).await?;
-            if !target.has_component {
-                return Err(anyhow!("element {idx} exposes no Component interface"));
-            }
-            let comp = target
-                .acc
-                .proxies()
-                .await
-                .map_err(|e| anyhow!("interface proxies unavailable: {e}"))?
-                .component()
-                .await
-                .map_err(|e| anyhow!("Component unavailable: {e}"))?;
-            // Prefer WINDOW coords + a deterministic screen offset — fixes GTK4,
-            // whose CoordType::Screen collapses every element to (0,0). Fall back to
-            // Screen on Wayland / when no X11 window resolves (offset is None).
-            match offset {
-                Some((ox, oy)) => {
-                    let raw = comp
-                        .get_extents(CoordType::Window)
-                        .await
-                        .map_err(|e| anyhow!("getExtents failed: {e}"))?;
-                    let document_origin = target.in_web_doc.then_some(web_document_origin);
-                    // An unrealized widget (a menu item whose menu is closed)
-                    // answers (0,0,0,0) in Window coordinates; projected onto
-                    // the window origin that would be a "valid" centre at the
-                    // window's top-left corner. Refuse it like the cached
-                    // path does.
-                    walk_bounds_usable(
-                        project_screen_extents(raw, (ox, oy), document_origin),
-                        display,
-                    )
-                    .ok_or_else(|| {
-                        anyhow!(
-                            "element {idx} ({}) reports no usable on-screen extents                              (raw window extents {raw:?}); it may be inside a closed menu                              or an unmapped page",
-                            target.role
-                        )
-                    })
-                }
-                None => {
-                    let raw = comp
-                        .get_extents(CoordType::Screen)
-                        .await
-                        .map_err(|e| anyhow!("getExtents failed: {e}"))?;
-                    walk_bounds_usable(project_screen_extents(raw, (0, 0), None), display)
-                        .ok_or_else(|| {
-                            anyhow!(
-                                "element {idx} ({}) reports no usable on-screen extents                                  (raw screen extents {raw:?})",
-                                target.role
-                            )
-                        })
-                }
-            }
-        },
-        || {
-            Err(anyhow!(
-                "get_element_bounds timed out for pid {pid} (app unresponsive to AT-SPI)"
-            ))
-        },
-    )
-}
-
-pub fn get_element_bounds_for_window(
+/// The measured index and its root are resolved in one traversal. Tokens
+/// bind to the observed object even after a sibling changes the index order.
+/// A native toolkit cannot reconstruct the frame or its decorations from
+/// GetExtents on the element alone.
+pub(super) fn element_bounds_by_walk(
     pid: u32,
-    xid: u64,
-    idx: usize,
+    xid: Option<u64>,
+    element: WindowElement,
 ) -> Result<(i32, i32, u32, u32)> {
-    if !crate::session::is_wayland()
-        || !crate::session::native_is(crate::session::Compositor::Hyprland)
-    {
-        return element_bounds_by_walk(pid, xid, idx);
-    }
+    let xid = match xid {
+        Some(id) => id,
+        None if crate::session::is_wayland() => crate::inventory::for_pid(pid)?.key.id,
+        None => 0,
+    };
     bounded_for(
         INDEX_RESOLVE_BUDGET,
         async {
@@ -9258,30 +9150,45 @@ pub fn get_element_bounds_for_window(
             } = collect_visited_bounded(conn, pid, xid, None, None)
                 .await?
                 .context("no AT-SPI application")?;
-            let scope =
-                scoped_frame.context("Hyprland accessibility window identity is unproven")?;
-            let target = visited
+            let target = element.find(&visited).context("element no longer exists")?;
+            if crate::session::is_wayland() {
+                window_element_membership(Some(target.frame_ordinal), scoped_frame, || {
+                    scoped_frame.is_some()
+                })?;
+            }
+            let idx = visited
                 .iter()
                 .filter(|v| is_indexable(v))
-                .nth(idx)
-                .context("element no longer exists")?;
-            if target.frame_ordinal != scope {
-                return Err(anyhow!("element does not belong to the requested window"));
-            }
-            element_bounds_for_visited(&visited, pid, xid, Some(scope))
-                .await
-                .0
+                .position(|v| std::ptr::eq(v, target))
+                .context("element is no longer actionable")?;
+            let measured = measure(
+                &visited,
+                pid,
+                xid,
+                scoped_frame,
+                BoundsRequest::Element(idx),
+            )
+            .await;
+            let bounds = measured
+                .actions
                 .into_iter()
-                .find(|(index, ..)| *index == idx)
-                .map(|(_, x, y, w, h)| (x, y, w, h))
-                .context("element has no compositor-attested screen bounds")
+                .find(|(i, ..)| *i == idx)
+                .map(|(_, x, y, w, h)| (x, y, w, h));
+            let display = if crate::session::is_wayland() {
+                None
+            } else {
+                bounded_blocking(x11_display_size).await.flatten()
+            };
+            walk_bounds_usable(bounds, display).with_context(|| {
+                measured
+                    .suppressed
+                    .unwrap_or_else(|| format!("element {idx} has no usable on-screen extents"))
+            })
         },
-        || Err(anyhow!("Hyprland element bounds timed out")),
+        || Err(anyhow!("get_element_bounds timed out for pid {pid}")),
     )
 }
 
-/// Real on-screen origin (root-relative top-left) of an X11 window, or `None`
-/// if it can't be resolved. Mirrors `list_windows`' geometry path.
 /// Size of the X11 display, for sanity-checking screen extents.
 fn x11_display_size() -> Option<(u32, u32)> {
     use x11rb::connection::Connection as _;
@@ -9313,21 +9220,6 @@ pub(crate) fn screen_extents_trusted(
         None => true,
     }
 }
-
-/// Whether a `CoordType::Screen` answer may override the Window-relative
-/// reconstruction. GTK3 on native Wayland reports window-local values as
-/// `Screen` (no display bounds exist to reject them), so a compositor-attested
-/// native client's origin plus `Window` extents must win. XWayland clients
-/// report true screen extents and are never attested.
-fn screen_answer_overrides_window(
-    raw: (i32, i32, i32, i32),
-    display: Option<(u32, u32)>,
-    native_origin_attested: bool,
-) -> bool {
-    !native_origin_attested && screen_extents_trusted(raw, display)
-}
-
-use crate::inventory::native_origin_attested as native_wayland_origin_attested;
 
 pub(crate) fn x11_window_origin(xid: u64) -> Option<(i32, i32)> {
     x11_window_geometry(xid).map(|(x, y, _, _)| (x, y))
@@ -9431,11 +9323,8 @@ fn parse_gtk_frame_extents(vals: &[u32]) -> Option<(i32, i32)> {
 /// toolkits (Qt, etc.) have no such property *and* report correct Screen
 /// extents, so we return `None` for them — callers keep the unchanged Screen
 /// path and the WINDOW reconstruction can never regress a toolkit that was
-/// already correct. On native Wayland the inventory supplies exact origins.
-fn window_to_screen_offset(pid: u32, xid: u64, _title: Option<&str>) -> Option<(i32, i32)> {
-    if crate::session::is_wayland() {
-        return crate::inventory::origin(pid, xid);
-    }
+/// already correct.
+fn x11_gtk_offset(pid: u32, xid: u64) -> Option<(i32, i32)> {
     // Resolve a usable window xid. `xid == 0` means "no hint" (get_element_bounds
     // has no window context); fall back to this pid's first window — the same
     // convention resolve_element_local_coords uses. Guard the 0 case explicitly:
@@ -9449,12 +9338,7 @@ fn window_to_screen_offset(pid: u32, xid: u64, _title: Option<&str>) -> Option<(
     // the legacy Screen path (which those toolkits report correctly).
     let (fl, ft) = gtk_frame_extents(win_xid)?;
     let (ox, oy) = x11_window_origin(win_xid)?;
-    Some((ox + fl, oy + ft))
-}
-
-/// Toolkit Screen coordinates cannot establish a native compositor origin.
-fn exact_wayland_origin_required(_xid: u64) -> bool {
-    crate::session::is_wayland()
+    Some((ox.checked_add(fl)?, oy.checked_add(ft)?))
 }
 
 fn combine_wayland_content_offsets(
@@ -9815,49 +9699,6 @@ async fn window_scope_proven_async(pid: u32, xid: u64, scoped_frame: Option<usiz
         .unwrap_or(false)
 }
 
-/// [`window_bound_element`] where GNOME's rules apply: Wayland outside
-/// Hyprland with an attested Shell helper or a GNOME session. X11, Hyprland
-/// and compositors without a GNOME Shell keep their routes.
-fn gnome_window_bound_element(
-    pid: u32,
-    xid: u64,
-    element_frame: usize,
-    scoped_frame: Option<usize>,
-) -> Result<()> {
-    if xid == 0
-        || !crate::session::is_wayland()
-        || crate::session::native_is(crate::session::Compositor::Hyprland)
-    {
-        return Ok(());
-    }
-    let shell_windows = crate::inventory::shell_ids(pid);
-    if shell_windows.is_none() && !crate::session::native_is(crate::session::Compositor::Mutter) {
-        return Ok(());
-    }
-    window_bound_element(element_frame, scoped_frame, || {
-        gnome_window_scope_proven(xid, scoped_frame, false, || true, || shell_windows)
-    })
-}
-
-async fn gnome_window_bound_element_async(
-    pid: u32,
-    xid: u64,
-    element_frame: usize,
-    scoped_frame: Option<usize>,
-) -> Result<()> {
-    if xid == 0
-        || !crate::session::is_wayland()
-        || crate::session::native_is(crate::session::Compositor::Hyprland)
-    {
-        return Ok(());
-    }
-    bounded_blocking(move || gnome_window_bound_element(pid, xid, element_frame, scoped_frame))
-        .await
-        .unwrap_or_else(|| {
-            Err(WindowMembershipUnproven("the window-membership check timed out").into())
-        })
-}
-
 /// Whether a snapshot of window `xid` may bind its elements to that window as
 /// element tokens. Compositors addressed by exact window ids (Hyprland, niri)
 /// need a correlated top-level, since an application-wide walk can include
@@ -10014,36 +9855,22 @@ pub fn require_window_element(pid: u32, xid: u64, element: WindowElement) -> Res
     )
 }
 
-/// Screen-coordinate bounds for the exact visited sequence rendered into the
-/// current snapshot. Nodes without a usable Component interface, or whose
-/// extents query fails/times out, are omitted rather than borrowing another
-/// live traversal's ordinal.
-///
-/// GTK4 caveat: GTK4's AT-SPI bridge returns `GetExtents(Screen)` as `(0,0)`
-/// for every element (issue #1564 / the #1739 a11y rework), so a screen query
-/// is useless. Instead we query `CoordType::Window` (which GTK4 *does* report
-/// correctly, per-widget) and add a deterministic screen offset — the X11
-/// window origin plus the GTK4 CSD shadow inset from `_GTK_FRAME_EXTENTS` (see
-/// [`window_to_screen_offset`]). For GTK3/Qt the inset is absent, so the
-/// offset is just the X11 origin and the result matches the old screen path.
-///
-/// Returns `(element_index, x, y, width, height)` tuples.
-async fn element_bounds_for_visited(
-    visited: &[Visited<'_>],
-    pid: u32,
-    xid: u64,
-    scoped_frame: Option<usize>,
-) -> (Vec<(usize, i32, i32, u32, u32)>, bool, Option<String>) {
-    let result = element_and_display_bounds(visited, pid, xid, scoped_frame, false).await;
-    (result.actions, result.complete, result.suppressed)
+#[derive(Clone, Copy)]
+enum BoundsRequest {
+    Snapshot,
+    HitTest,
+    Element(usize),
 }
 
-async fn element_and_display_bounds(
+/// Resolve frames from exactly the walk that produced the indices. A
+/// single-element query needs the same root proof and projection as a
+/// snapshot, but queries only that component after establishing the frame.
+async fn measure(
     visited: &[Visited<'_>],
     pid: u32,
     xid: u64,
     scoped_frame: Option<usize>,
-    include_display: bool,
+    request: BoundsRequest,
 ) -> super::Measured {
     use super::Measured;
     // Native Window extents are already local. Keep them separate until
@@ -10075,7 +9902,7 @@ async fn element_and_display_bounds(
             Some(record.content_offset)
         }
         Some(_) => Some((0, 0)),
-        None => bounded_blocking(move || window_to_screen_offset(pid, xid, None))
+        None => bounded_blocking(move || x11_gtk_offset(pid, xid))
             .await
             .flatten(),
     };
@@ -10223,7 +10050,7 @@ async fn element_and_display_bounds(
 
     let mut action_nodes: Vec<&Visited> = visited.iter().filter(|v| is_indexable(v)).collect();
     let action_count = action_nodes.len();
-    if include_display {
+    if matches!(request, BoundsRequest::Snapshot) {
         // The rows `render` shows without an index, in the same order.
         action_nodes.extend(visited.iter().filter(|v| {
             scoped_frame.is_none_or(|frame| frame == v.frame_ordinal)
@@ -10246,6 +10073,7 @@ async fn element_and_display_bounds(
     let queries = scoped_component_nodes(&action_nodes, scoped_frame, |node| {
         (node.frame_ordinal, node.has_component)
     })
+    .filter(|(idx, _)| !matches!(request,BoundsRequest::Element(only) if only!=*idx))
     .map(|(idx, node)| async move {
         let proxies = call(node.acc.proxies()).await?.ok()?;
         let comp = call(proxies.component()).await?.ok()?;
@@ -10254,7 +10082,7 @@ async fn element_and_display_bounds(
         // origin path.
         if allow_screen && coord == CoordType::Window && !node.in_web_doc {
             if let Some(Ok(raw)) = call(comp.get_extents(CoordType::Screen)).await {
-                if screen_answer_overrides_window(raw, display, false) {
+                if screen_extents_trusted(raw, display) {
                     return project_screen_extents(raw, (0, 0), None).map(|bounds| (idx, bounds));
                 }
             }
@@ -10375,63 +10203,21 @@ mod screen_extents_tests {
 }
 
 #[cfg(test)]
-mod screen_override_tests {
-    use super::{project_screen_extents, screen_answer_overrides_window};
+mod projection_tests {
+    use super::project_screen_extents;
 
     #[test]
-    fn attested_origin_rejects_window_local_screen_answer() {
-        // GTK3 on Hyprland reports window-local (12,211) as Screen; with no
-        // display bounds it would otherwise pass `screen_extents_trusted`.
-        let local = (12, 211, 917, 34);
-        assert!(screen_answer_overrides_window(local, None, false));
-        assert!(!screen_answer_overrides_window(local, None, true));
-        // Window extents plus the attested nonzero origin give screen space.
-        assert_eq!(
-            project_screen_extents(local, (955, 349), None),
-            Some((967, 560, 917, 34))
-        );
-    }
-
-    #[test]
-    fn xwayland_or_unattested_screen_answer_wins() {
-        // XWayland GTK/LibreOffice report true screen extents; without an
-        // exact native-client attestation they must not be discarded. A zero
-        // address never attests, without consulting the compositor.
-        assert!(!super::native_wayland_origin_attested(1, 0));
-        assert!(super::screen_answer_overrides_window(
-            (967, 560, 917, 34),
-            None,
-            super::native_wayland_origin_attested(1, 0)
-        ));
-    }
-
-    #[test]
-    fn x11_screen_answer_still_wins_with_display_bounds() {
-        let screen = (70, 110, 848, 433);
-        assert!(screen_answer_overrides_window(
-            screen,
-            Some((1920, 1080)),
-            false
-        ));
-    }
-
-    #[test]
-    fn invalid_screen_answers_never_override() {
-        for attested in [false, true] {
-            assert!(!screen_answer_overrides_window(
-                (i32::MIN, i32::MIN, 1, 1),
-                None,
-                attested
-            ));
-            assert!(!screen_answer_overrides_window(
-                (0, 0, 100, 20),
-                None,
-                attested
-            ));
+    fn window_local_coordinates_reject_unrealized_or_overflowing_bounds() {
+        for rect in [
+            (i32::MIN, i32::MIN, 1, 1),
+            (0, 0, 0, 0),
+            (i32::MAX, 0, 10, 10),
+        ] {
+            assert_eq!(project_screen_extents(rect, (955, 349), None), None);
         }
         assert_eq!(
-            project_screen_extents((i32::MIN, i32::MIN, 1, 1), (955, 349), None),
-            None
+            project_screen_extents((12, 211, 917, 34), (955, 349), None),
+            Some((967, 560, 917, 34))
         );
     }
 
@@ -10735,7 +10521,7 @@ mod coord_tests {
     }
 
     // Regression coverage for #42: a synchronous, un-timed blocking call
-    // (the shape of `window_to_screen_offset`/`x11_window_origin`'s raw X11
+    // (the shape of `x11_gtk_offset`/`x11_window_origin`'s raw X11
     // round-trips) executed directly inside the bounds phase must not be
     // able to hold the walk hostage past the operation's deadline, even
     // though the blocking work itself cannot be cancelled once started.

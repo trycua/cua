@@ -153,7 +153,7 @@ async fn same_named_item_on_chain(
 /// Screen point to toolkit `Window` coordinates for `GetAccessibleAtPoint`.
 ///
 /// GTK4 snapshot frames are `screen = client_origin + gtk_inset + window_xy`
-/// (`window_to_screen_offset`): `GetExtents(Screen)` collapses to `(0, 0)`, so
+/// (`x11_gtk_offset`): `GetExtents(Screen)` collapses to `(0, 0)`, so
 /// the driver rebuilds them from `CoordType::Window` plus `_GTK_FRAME_EXTENTS`.
 /// Asking at-point with only `client_origin` subtracted lands one shadow away,
 /// on the neighbouring control — GNOME Calculator's "1" was reported as owned

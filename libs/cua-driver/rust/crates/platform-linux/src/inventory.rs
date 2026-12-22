@@ -452,23 +452,6 @@ pub(crate) fn is_kwin(id: u64) -> bool {
     crate::wayland::kwin_capture::listed(id)
 }
 
-pub(crate) fn origin(pid: u32, id: u64) -> Option<(i32, i32)> {
-    let record = if id == 0 {
-        for_pid(pid)
-    } else {
-        exact(pid, id)
-    }
-    .ok()?;
-    let rect = record.placement?;
-    if record.provider == Provider::Injected {
-        return Some((
-            rect.x.checked_add(record.content_offset.0)?,
-            rect.y.checked_add(record.content_offset.1)?,
-        ));
-    }
-    Some((rect.x, rect.y))
-}
-
 /// Only the Shell which attested these ids can prove GNOME membership.
 /// Do not substitute AT-SPI discovery if WinRects disappears during a walk.
 pub(crate) fn shell_ids(pid: u32) -> Option<Vec<u64>> {
@@ -476,21 +459,6 @@ pub(crate) fn shell_ids(pid: u32) -> Option<Vec<u64>> {
         return None;
     }
     crate::wayland::shell_helper::trusted_window_ids_for_pid(pid)
-}
-
-pub(crate) fn native_origin_attested(pid: u32, id: u64) -> bool {
-    if !session::is_wayland() || id == 0 {
-        return false;
-    }
-    exact(pid, id).is_ok_and(|r| {
-        r.placement.is_some()
-            && match r.provider {
-                Provider::Hyprland | Provider::KWin => r.xwayland == Some(false),
-                Provider::Niri | Provider::Injected => true,
-                Provider::Sway | Provider::Mutter | Provider::Umbriel => r.xwayland != Some(true),
-                _ => false,
-            }
-    })
 }
 
 pub const XWAYLAND_NOTE:&str="XWayland lists X11 windows only. Native Wayland windows may be hidden. Set CUA_DRIVER_RS_ENABLE_WAYLAND=1 and restart the driver for native Wayland support.";

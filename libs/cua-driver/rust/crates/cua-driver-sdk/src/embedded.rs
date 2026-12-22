@@ -1072,6 +1072,7 @@ pub(crate) fn allowed_environment_name(name: &str) -> bool {
                 | "SWAYSOCK"
                 | "HYPRLAND_INSTANCE_SIGNATURE"
                 | "CUA_DRIVER_RS_ENABLE_WAYLAND"
+                | "CUA_DRIVER_HUMAN_PREEMPTION"
                 | "XDG_RUNTIME_DIR"
                 | "XDG_SESSION_TYPE"
                 | "DBUS_SESSION_BUS_ADDRESS"
@@ -1509,6 +1510,7 @@ mod tests {
             "CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS"
         ));
         assert!(allowed_environment_name("CUA_DRIVER_WINDOW_CHANGE_POLL_MS"));
+        assert!(allowed_environment_name("CUA_DRIVER_HUMAN_PREEMPTION"));
     }
 
     #[test]

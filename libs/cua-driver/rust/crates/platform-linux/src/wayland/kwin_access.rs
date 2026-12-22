@@ -267,12 +267,18 @@ pub fn status() -> Status {
     }
 }
 
+/// KWin `(major, minor)` release paired with its full reported version string.
+pub type KwinVersion = ((u32, u32), String);
+
+/// `kwin-capture` status paired with the optional reported KWin version.
+pub type DoctorStatus = (Status, Option<KwinVersion>);
+
 /// If this session is KDE/KWin (explicitly named in `XDG_CURRENT_DESKTOP`,
 /// previously recognized, or answering `org.kde.KWin.supportInformation`),
 /// return its `kwin-capture` status and optional `(major.minor, version)`.
 /// Returns `None` on non-KDE compositors and on non-opted-in XWayland sessions
 /// where `kwin-capture` is off with no desktop entry on disk.
-pub fn doctor_status(native_wayland: bool) -> Option<(Status, Option<((u32, u32), String)>)> {
+pub fn doctor_status(native_wayland: bool) -> Option<DoctorStatus> {
     doctor_status_with(
         native_wayland,
         super::kwin_capture::may_be_session(),
@@ -290,9 +296,9 @@ fn doctor_status_with(
     read_entry: impl FnOnce() -> Entry,
     read_setting: impl FnOnce() -> Setting,
     confirmed_kde: impl FnOnce() -> bool,
-    read_version: impl FnOnce() -> Option<((u32, u32), String)>,
+    read_version: impl FnOnce() -> Option<KwinVersion>,
     portal_denies: impl FnOnce() -> bool,
-) -> Option<(Status, Option<((u32, u32), String)>)> {
+) -> Option<DoctorStatus> {
     if !may_be_kde {
         return None;
     }
@@ -793,7 +799,7 @@ mod tests {
                 Status {
                     setting: Setting::Off,
                     kept_off: false,
-                    entry,
+                    entry: Entry::Other(entry),
                 },
                 None,
             ))

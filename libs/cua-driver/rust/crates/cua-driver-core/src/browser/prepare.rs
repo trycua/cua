@@ -18,8 +18,9 @@ use super::engine::unsupported_engine_refusal;
 use super::platform::{
     BrowserConsentAction, BrowserConsentOutcome, BrowserConsentRequest,
     ExistingProfileSetupOutcome, ExistingProfileSetupRequest, IsolatedBrowserProcess,
-    PrepareAction, PrepareAttachment, PrepareAttachmentKind, PrepareOutcome, PrepareProfile,
-    PrepareProfileMode, PrepareRequest, PrepareSideEffects, PrepareStrategy,
+    IsolatedLaunchForeground, PrepareAction, PrepareAttachment, PrepareAttachmentKind,
+    PrepareOutcome, PrepareProfile, PrepareProfileMode, PrepareRequest, PrepareSideEffects,
+    PrepareStrategy,
 };
 use super::refusal::{BrowserRefusal, BrowserRefusalCode};
 use super::types::{
@@ -415,6 +416,75 @@ fn note_attach_foreground(
                 }
             }
         }
+    }
+}
+
+/// Reconcile an isolated browser launch's foreground signals, restoring
+/// `previous_front` when the launched browser (or its promoted launcher-handoff
+/// pid) is still frontmost and the platform launch guard has not stood down.
+///
+/// Follows the same contract as existing-profile attachment:
+/// - `foregrounded_window` is `true` whenever the browser came to the front
+///   during the call, even if it was restored or another app later took focus.
+/// - `restored_frontmost_app` is `true` only when the browser came forward and
+///   the prior frontmost app was brought back (never while the browser remains
+///   frontmost).
+fn resolve_isolated_launch_foreground(
+    previous_front: Option<i64>,
+    current_front: Option<i64>,
+    child_pid: i64,
+    runtime_pid: Option<i64>,
+    launch_fg: IsolatedLaunchForeground,
+    watch_saw: bool,
+    restore: impl FnOnce(i64, i64) -> bool,
+) -> (bool, bool) {
+    let browser_in_front =
+        current_front.filter(|pid| *pid == child_pid || runtime_pid == Some(*pid));
+    let came_forward = launch_fg.came_forward || watch_saw || browser_in_front.is_some();
+    let Some(browser_pid) = browser_in_front else {
+        return (came_forward, came_forward && launch_fg.restored_frontmost);
+    };
+    if !launch_fg.may_restore {
+        return (came_forward, false);
+    }
+    let Some(previous) = previous_front.filter(|prev| *prev != browser_pid) else {
+        return (came_forward, false);
+    };
+    (came_forward, restore(previous, browser_pid))
+}
+
+async fn finalize_isolated_launch_foreground(
+    platform: &Arc<dyn super::platform::BrowserPlatform>,
+    previous_front: Option<i64>,
+    child_pid: i64,
+    runtime_pid: Option<i64>,
+    launch_fg: IsolatedLaunchForeground,
+    watch_saw: bool,
+) -> (bool, bool) {
+    let current_front = platform.frontmost_app_pid();
+    let mut pending_restore = None;
+    let outcome = resolve_isolated_launch_foreground(
+        previous_front,
+        current_front,
+        child_pid,
+        runtime_pid,
+        launch_fg,
+        watch_saw,
+        |previous, browser_pid| {
+            pending_restore = Some((previous, browser_pid));
+            false
+        },
+    );
+    if let Some((previous, browser_pid)) = pending_restore {
+        let platform = Arc::clone(platform);
+        let restored = tokio::task::spawn_blocking(move || {
+            platform.restore_frontmost_app(previous, browser_pid)
+        })
+        .await
+        .unwrap_or(false);
+        (outcome.0, restored)
+    } else {
+        outcome
     }
 }
 
@@ -1414,6 +1484,7 @@ impl BrowserEngine {
                 return Err(error);
             }
         };
+        let previous_front = self.platform.frontmost_app_pid();
         let mut child = match self
             .platform
             .spawn_isolated_browser(command, &prepared_profile.path)
@@ -1429,12 +1500,15 @@ impl BrowserEngine {
                 return Err(error);
             }
         };
+        let child_pid = i64::from(child.id());
+        let previous_front = previous_front.filter(|front| *front != child_pid);
+        let foreground_watch = self.platform.watch_browser_foreground(child_pid);
         let launched =
             match wait_for_spawned_endpoint(child.as_mut(), &prepared_profile.path, &self.platform)
                 .await
             {
                 Ok(endpoint) => {
-                    match attest_spawned_endpoint(self, i64::from(child.id()), endpoint).await {
+                    match attest_spawned_endpoint(self, child_pid, endpoint).await {
                         Ok(endpoint) => {
                             // Chromium reads its keychain secret during startup; a
                             // prompt that showed up just before DevTools answered
@@ -1450,13 +1524,45 @@ impl BrowserEngine {
                 }
                 Err(error) => Err(error),
             };
+        let runtime_pid = launched
+            .as_ref()
+            .ok()
+            .map(|endpoint| endpoint.ownership.owner_pid);
+        let (mut child, launch_fg) = tokio::task::spawn_blocking(move || {
+            let report = child.finish_launch_foreground(runtime_pid);
+            (child, report)
+        })
+        .await
+        .expect("isolated launch foreground task panicked");
+        let watch_saw = foreground_watch.is_some_and(|watch| watch.finish());
+        let (foregrounded_window, restored_frontmost_app) = finalize_isolated_launch_foreground(
+            &self.platform,
+            previous_front,
+            child_pid,
+            runtime_pid,
+            launch_fg,
+            watch_saw,
+        )
+        .await;
         let endpoint = match launched {
             Ok(endpoint) => {
                 self.isolated_launch_breaker.record_success();
                 endpoint
             }
-            Err(error) => {
+            Err(mut error) => {
                 cleanup_created_profile_as_browser(child.as_mut(), &prepared_profile);
+                if foregrounded_window || restored_frontmost_app {
+                    if error.detail.is_none() {
+                        error.detail = Some(serde_json::json!({}));
+                    }
+                    let mut result: Result<PrepareOutcome, BrowserRefusal> = Err(error);
+                    note_attach_foreground(
+                        &mut result,
+                        foregrounded_window,
+                        Some(restored_frontmost_app),
+                    );
+                    error = result.unwrap_err();
+                }
                 let failure = if error
                     .detail
                     .as_ref()
@@ -1507,6 +1613,8 @@ impl BrowserEngine {
                 launched_browser: true,
                 created_profile: prepared_profile.created,
                 reused_driver_profile: !prepared_profile.created,
+                foregrounded_window,
+                restored_frontmost_app,
                 ..PrepareSideEffects::default()
             },
             attachment: None,
@@ -3174,5 +3282,205 @@ mod tests {
             ["--no-sandbox"]
         );
         assert!(flags(&[("CUA_DRIVER_BROWSER_NO_SECCOMP_SANDBOX", "0")]).is_empty());
+    }
+
+    #[test]
+    fn resolve_isolated_launch_foreground_enforces_restore_and_reporting_contract() {
+        let mut restores = Vec::new();
+        let default_fg = IsolatedLaunchForeground::default();
+
+        // 1. Prior foreground preserved -> both flags false, no restore.
+        assert_eq!(
+            resolve_isolated_launch_foreground(
+                Some(99),
+                Some(99),
+                500,
+                Some(500),
+                default_fg,
+                false,
+                |p, b| {
+                    restores.push((p, b));
+                    true
+                }
+            ),
+            (false, false)
+        );
+        assert!(restores.is_empty());
+
+        // 2. Browser steals foreground, restore succeeds -> (true, true).
+        assert_eq!(
+            resolve_isolated_launch_foreground(
+                Some(99),
+                Some(500),
+                500,
+                Some(500),
+                default_fg,
+                false,
+                |p, b| {
+                    restores.push((p, b));
+                    true
+                }
+            ),
+            (true, true)
+        );
+        assert_eq!(restores, vec![(99, 500)]);
+        restores.clear();
+
+        // 3. Browser steals foreground, platform guard already restored it -> (true, true), no extra restore.
+        let guard_restored = IsolatedLaunchForeground {
+            came_forward: true,
+            restored_frontmost: true,
+            may_restore: true,
+        };
+        assert_eq!(
+            resolve_isolated_launch_foreground(
+                Some(99),
+                Some(99),
+                500,
+                Some(500),
+                guard_restored,
+                false,
+                |p, b| {
+                    restores.push((p, b));
+                    true
+                }
+            ),
+            (true, true)
+        );
+        assert!(restores.is_empty());
+
+        // 4. Guard restored earlier, then browser popped back and final restore fails -> (true, false).
+        assert_eq!(
+            resolve_isolated_launch_foreground(
+                Some(99),
+                Some(500),
+                500,
+                Some(500),
+                guard_restored,
+                false,
+                |p, b| {
+                    restores.push((p, b));
+                    false
+                }
+            ),
+            (true, false)
+        );
+        assert_eq!(restores, vec![(99, 500)]);
+        restores.clear();
+
+        // 5. Browser steals foreground, restore fails -> (true, false).
+        assert_eq!(
+            resolve_isolated_launch_foreground(
+                Some(99),
+                Some(500),
+                500,
+                Some(500),
+                default_fg,
+                true,
+                |p, b| {
+                    restores.push((p, b));
+                    false
+                }
+            ),
+            (true, false)
+        );
+        assert_eq!(restores, vec![(99, 500)]);
+        restores.clear();
+
+        // 6. User switches to a third app without browser ever stealing -> (false, false), no restore.
+        assert_eq!(
+            resolve_isolated_launch_foreground(
+                Some(99),
+                Some(77),
+                500,
+                Some(500),
+                default_fg,
+                false,
+                |p, b| {
+                    restores.push((p, b));
+                    true
+                }
+            ),
+            (false, false)
+        );
+        assert!(restores.is_empty());
+
+        // 7. Browser briefly stole, then user switched to a third app -> (true, false), no restore.
+        assert_eq!(
+            resolve_isolated_launch_foreground(
+                Some(99),
+                Some(77),
+                500,
+                Some(500),
+                default_fg,
+                true,
+                |p, b| {
+                    restores.push((p, b));
+                    true
+                }
+            ),
+            (true, false)
+        );
+        assert!(restores.is_empty());
+
+        // 8. Guard stood down (user or driver activated browser) -> (true, false), no restore.
+        let stood_down = IsolatedLaunchForeground {
+            came_forward: true,
+            restored_frontmost: false,
+            may_restore: false,
+        };
+        assert_eq!(
+            resolve_isolated_launch_foreground(
+                Some(99),
+                Some(500),
+                500,
+                Some(500),
+                stood_down,
+                false,
+                |p, b| {
+                    restores.push((p, b));
+                    true
+                }
+            ),
+            (true, false)
+        );
+        assert!(restores.is_empty());
+
+        // 9. Launcher-stub handoff: promoted runtime_pid in front is restored.
+        assert_eq!(
+            resolve_isolated_launch_foreground(
+                Some(99),
+                Some(501),
+                500,
+                Some(501),
+                default_fg,
+                false,
+                |p, b| {
+                    restores.push((p, b));
+                    true
+                }
+            ),
+            (true, true)
+        );
+        assert_eq!(restores, vec![(99, 501)]);
+        restores.clear();
+
+        // 10. No prior frontmost app -> steal reported without calling restore.
+        assert_eq!(
+            resolve_isolated_launch_foreground(
+                None,
+                Some(500),
+                500,
+                Some(500),
+                default_fg,
+                false,
+                |p, b| {
+                    restores.push((p, b));
+                    true
+                }
+            ),
+            (true, false)
+        );
+        assert!(restores.is_empty());
     }
 }

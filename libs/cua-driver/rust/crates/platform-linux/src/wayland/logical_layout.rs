@@ -140,11 +140,7 @@ impl Dispatch<wl_output::WlOutput, usize> for Report {
                 height,
                 ..
             } => {
-                let current = matches!(
-                    flags,
-                    wayland_client::WEnum::Value(f) if f.contains(wl_output::Mode::Current)
-                );
-                if current {
+                if super::is_current_output_mode(flags) {
                     rect.mode_width = width;
                     rect.mode_height = height;
                 }
@@ -325,7 +321,7 @@ pub(crate) struct DesktopLayout {
 }
 
 /// `major.minor` and the full version from KWin's support report.
-fn reported_version(support: &str) -> Option<((u32, u32), String)> {
+pub(crate) fn reported_version(support: &str) -> Option<((u32, u32), String)> {
     let (_, rest) = support.split_once("KWin version: ")?;
     let end = rest
         .find(|c: char| !c.is_ascii_digit() && c != '.')

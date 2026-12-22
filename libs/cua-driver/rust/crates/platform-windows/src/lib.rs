@@ -121,6 +121,11 @@ mod explorer_handoff;
 #[cfg(any(target_os = "windows", test))]
 mod browser_launch_token;
 
+// Pure foreground-guard state machine for isolated browser launches;
+// cfg-independent so its unit tests run on any host.
+#[cfg(any(target_os = "windows", test))]
+mod browser_launch_focus;
+
 #[cfg(target_os = "windows")]
 mod browser_standard_user;
 

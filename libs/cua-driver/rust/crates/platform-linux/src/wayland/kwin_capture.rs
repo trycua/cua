@@ -133,6 +133,14 @@ impl Dispatch<OrgKdePlasmaStackingOrder, ()> for Windows {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("KWin window management protocol unavailable")]
+pub(crate) struct ProtocolUnavailable;
+
+pub(crate) fn is_protocol_unavailable(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<ProtocolUnavailable>())
+}
+
 /// A Plasma window-management connection, past its registry roundtrip.
 struct Plasma {
     connection: Connection,
@@ -156,10 +164,7 @@ impl Plasma {
             "KWin registry",
             |state| state.roundtrips == 1,
         )?;
-        let manager = state
-            .manager
-            .clone()
-            .context("KWin window management protocol unavailable")?;
+        let manager = state.manager.clone().ok_or(ProtocolUnavailable)?;
         Ok(Self {
             connection,
             queue,
@@ -815,8 +820,16 @@ pub fn activate(window_id: u64, pid: Option<u32>) -> anyhow::Result<()> {
     if popup_owner(window_id).is_some() {
         return Ok(());
     }
-    let plasma = Plasma::connect(Connection::connect_to_env()?)
-        .context("foreground_unavailable: KWin window management protocol unavailable")?;
+    let plasma = Plasma::connect(Connection::connect_to_env()?).map_err(|error| {
+        let base = "foreground_unavailable: KWin window management protocol unavailable";
+        let hint = is_protocol_unavailable(&error)
+            .then(super::kwin_access::input_refusal_hint)
+            .flatten();
+        match hint {
+            Some(hint) => anyhow::anyhow!("{base}. {hint}"),
+            None => error.context(base),
+        }
+    })?;
     request_active(plasma, uuid)
         .context("foreground_unavailable: KWin did not confirm the window became active")
 }

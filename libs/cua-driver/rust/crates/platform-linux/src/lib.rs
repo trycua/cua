@@ -83,7 +83,17 @@ pub mod video_wayland;
 #[cfg(target_os = "linux")]
 pub mod wayland;
 
+// Pure WAYLAND_DISPLAY validation and missing-display diagnostics; un-gated so
+// their unit tests run on every host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod wayland_display;
+
 pub mod desktop;
+
+// Pure KWin desktop-entry registration diagnostics; un-gated so their unit
+// tests run on every host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub mod kwin_registration;
 
 mod routes;
 
@@ -116,6 +126,11 @@ pub mod terminal;
 // on every host.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod at_point_policy;
+
+// Pure screen-lock probe ordering, session matching, admission decisions, and
+// guard wrapper; un-gated so their unit tests run on every host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod screen_lock;
 
 #[cfg(target_os = "linux")]
 pub mod xauth;

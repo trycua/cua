@@ -1518,7 +1518,12 @@ impl Dispatch<WlOutput, OutputData> for OverlayState {
                 state.topology_dirty |= output.wl_origin != Some((x, y));
                 output.wl_origin = Some((x, y));
             }
-            wl_output::Event::Mode { width, height, .. } if width > 0 && height > 0 => {
+            wl_output::Event::Mode {
+                flags,
+                width,
+                height,
+                ..
+            } if width > 0 && height > 0 && super::is_current_output_mode(flags) => {
                 state.topology_dirty |= output.mode_size != Some((width as u32, height as u32));
                 output.mode_size = Some((width as u32, height as u32));
             }
@@ -2770,5 +2775,59 @@ mod click_arrival_tests {
     async fn disabled_overlay_skips_arrival_and_allows_input() {
         CONFIG_ENABLED.store(false, Ordering::Release);
         animate_and_wait("agent".into(), 10.0, 20.0).await.unwrap();
+    }
+
+    #[test]
+    fn overlay_output_ignores_non_current_modes() {
+        use std::io::{Read, Write};
+
+        let (connection, mut queue, mut server, mut state) = callback_peer();
+        let qh = queue.handle();
+        let registry = connection.display().get_registry(&qh, ());
+        let reg_id = registry.id().protocol_id();
+        let mut global = Vec::new();
+        global.extend_from_slice(&1u32.to_ne_bytes());
+        global.extend_from_slice(&10u32.to_ne_bytes());
+        global.extend_from_slice(b"wl_output\0\0\0");
+        global.extend_from_slice(&4u32.to_ne_bytes());
+        let size = (8 + global.len()) as u32;
+        server.write_all(&reg_id.to_ne_bytes()).unwrap();
+        server.write_all(&(size << 16).to_ne_bytes()).unwrap();
+        server.write_all(&global).unwrap();
+        connection.flush().unwrap();
+        let mut req = [0u8; 12];
+        server.read_exact(&mut req).unwrap();
+        queue.blocking_dispatch(&mut state).unwrap();
+
+        let out_id = state.outputs[&1].output.id().protocol_id();
+        state.topology_dirty = false;
+        let send_mode =
+            |server: &mut std::os::unix::net::UnixStream, flags: u32, w: i32, h: i32| {
+                server.write_all(&out_id.to_ne_bytes()).unwrap();
+                server
+                    .write_all(&((24u32 << 16) | 1).to_ne_bytes())
+                    .unwrap();
+                server.write_all(&flags.to_ne_bytes()).unwrap();
+                server.write_all(&w.to_ne_bytes()).unwrap();
+                server.write_all(&h.to_ne_bytes()).unwrap();
+                server.write_all(&60_000i32.to_ne_bytes()).unwrap();
+            };
+        send_mode(&mut server, 0x2, 1920, 1080);
+        send_mode(&mut server, 0x1 | 0x2, 1366, 768);
+        send_mode(&mut server, 0, 640, 480);
+        queue.blocking_dispatch(&mut state).unwrap();
+        assert_eq!(state.outputs[&1].mode_size, Some((1366, 768)));
+        assert!(state.topology_dirty);
+
+        state.topology_dirty = false;
+        send_mode(&mut server, 0, 800, 600);
+        queue.blocking_dispatch(&mut state).unwrap();
+        assert_eq!(state.outputs[&1].mode_size, Some((1366, 768)));
+        assert!(!state.topology_dirty);
+
+        send_mode(&mut server, 0x1, 1280, 720);
+        queue.blocking_dispatch(&mut state).unwrap();
+        assert_eq!(state.outputs[&1].mode_size, Some((1280, 720)));
+        assert!(state.topology_dirty);
     }
 }

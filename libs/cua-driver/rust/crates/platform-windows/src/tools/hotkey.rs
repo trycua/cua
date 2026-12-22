@@ -75,8 +75,9 @@ impl Tool for HotkeyTool {
                 win/windows) before the key. Use window_id to select an HWND when the pid has multiple \
                 windows.\n\
                 \n\
-                In background, XAML, WinUI and UWP use a matching UIA accelerator. Other targets use \
-                PostMessage where supported. Missing accelerators and unsupported posted modifiers return \
+                In background, XAML, WinUI and UWP use a matching UIA accelerator. With an explicit \
+                window_id, a classic Win32 menu can handle an advertised Ctrl shortcut. Other targets \
+                use PostMessage where supported. Missing shortcuts and unsupported posted modifiers return \
                 background_unavailable. Explicit foreground uses SendInput and may briefly switch focus. \
                 Check the current state before retrying a chord.".into(),
             input_schema: json!({
@@ -325,32 +326,8 @@ impl Tool for HotkeyTool {
             };
         }
 
-        // Non-XAML target. Three routing decisions:
-        //   1. PostMessage WM_KEYDOWN/UP — no foreground swap, no focus
-        //      theft. Modifier state is encoded in the LPARAM bits, not
-        //      in GetKeyState, so apps that read modifier state directly
-        //      from the message (Chromium's `Browser::HandleKeyboardEvent`,
-        //      Chromium renderer's input handler, every web app) see
-        //      Ctrl+X correctly. Apps that consult `GetKeyState` via
-        //      `TranslateAccelerator` (LibreOffice, FAR, classic Notepad)
-        //      DON'T fire the accelerator — the modifier looks unset to
-        //      them.
-        //   2. SendInput synthesized hotkey — pushes events onto the
-        //      *system input queue*. Updates GetKeyState system-wide, so
-        //      TranslateAccelerator-based apps see Ctrl+S as a real
-        //      accelerator. Trade-off: brief foreground swap so SendInput
-        //      lands on the right HWND. **This is the only path that
-        //      violates the no-foreground contract** — we minimise its
-        //      use to apps that genuinely require it.
-        //
-        // Routing:
-        //   - No modifiers → PostMessage (no accelerator concern).
-        //   - Modifiers + delivery_mode:"background" → background_unavailable
-        //     unless the target is proven to honour posted modifiers (see
-        //     `would_be_silently_dropped`); a posted chord otherwise lands as
-        //     its bare key (#7711).
-        //   - delivery_mode:"foreground" → SendInput (the
-        //     TranslateAccelerator path). The foreground swap stays.
+        // A posted modifier doesn't update GetKeyState. The bare key could
+        // land in the document (#7711), so never post a refused chord.
         let has_modifiers = !mods.is_empty();
         // delivery_mode:"background" — refuse if PostMessage of the key combo
         // would be silently dropped on this target.
@@ -362,11 +339,35 @@ impl Tool for HotkeyTool {
         if delivery.is_background()
             && (px_focus || crate::input::delivery::would_be_silently_dropped(hwnd, event_kind))
         {
-            // macOS-aligned: a `background` hotkey never fronts. This combo would
-            // be silently dropped (VCL/classic-Win32 TranslateAccelerator, or
-            // Chromium key-combos) and only a foreground/focus grab lands it —
-            // which background must not do. Surface background_unavailable; the
-            // agent escalates to delivery_mode:"foreground".
+            // A menu command applies to the entire window. Never substitute
+            // it for input aimed at a control or a guessed window of the PID.
+            if has_modifiers
+                && elem_idx.is_none()
+                && args.get("x").is_none()
+                && args.get("y").is_none()
+                && matches!(
+                    args.get("scope").and_then(Value::as_str),
+                    None | Some("window")
+                )
+                && args.opt_u64("window_id") == Some(hwnd)
+                && raw_pid == i64::from(pid)
+            {
+                let posted = spawn_blocking(move || {
+                    crate::input::menu_shortcut::try_post(pid, hwnd, &full_keys)
+                })
+                .await;
+                match posted {
+                    Ok(Some(())) => {
+                        return ToolResult::text(format!(
+                            "Posted the menu command for {key_display} to window {hwnd}. \
+                             Verify its effect from fresh state."
+                        ))
+                        .with_structured(json!({"path": "PostMessage", "effect": "unverifiable"}));
+                    }
+                    Ok(None) => {}
+                    Err(e) => return ToolResult::error(format!("Task error: {e}")),
+                }
+            }
             return crate::input::delivery::background_unavailable_error(hwnd, event_kind);
         }
         // delivery_mode:"foreground" — explicit SendInput swap (the path that

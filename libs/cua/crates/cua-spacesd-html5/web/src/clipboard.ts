@@ -53,7 +53,7 @@ export interface ClipboardOffer {
   content: ClipContent;
   /** "Always while I'm viewing" is on offer. */
   offersAlways: boolean;
-  answer(choice: "not-now" | "once" | "always"): Promise<void>;
+  answer(choice: "not-now" | "once" | "always"): Promise<boolean>;
 }
 
 export interface ClipboardSyncOptions {
@@ -75,6 +75,7 @@ export class ClipboardSync {
   private generation: bigint | null = null;
   private lastGuest: ClipContent | null = null;
   private lastPushed: ClipContent | null = null;
+  private writeSeq = 0;
   private timer: number | null = null;
   private stopped = true;
   private readonly off: Array<() => void> = [];
@@ -144,10 +145,15 @@ export class ClipboardSync {
       answer: async (choice) => {
         this.clearOffer();
         // The answer counts only for a tab the user is still looking at.
-        if (choice === "not-now" || (this.mode !== "on" && !this.viewing()) || this.mode === "off") return;
+        if (choice === "not-now" || (this.mode !== "on" && !this.viewing()) || this.mode === "off") return false;
         if (choice === "always" && offersAlways(this.mode)) this.always = true;
-        if (direction === "to-guest") await this.setGuest(content);
-        else await this.writeHost(content);
+        try {
+          if (direction === "to-guest") return await this.setGuest(content);
+          return await this.writeHost(content);
+        } catch (error) {
+          this.options.onError?.(`clipboard: ${String((error as Error)?.message ?? error)}`);
+          return false;
+        }
       },
     });
   }
@@ -166,10 +172,14 @@ export class ClipboardSync {
     for (const delay of [150, 400, 900]) window.setTimeout(() => void this.poll(), delay);
   }
 
-  /** `paste` in the viewer: set the guest clipboard from the event. */
-  async fromPasteEvent(event: ClipboardEvent): Promise<void> {
+  /**
+   * `paste` in the viewer: set the guest clipboard from the event.
+   * Returns `false` only when an accepted host-to-guest write failed so the
+   * caller can skip emitting a paste shortcut for stale guest content.
+   */
+  async fromPasteEvent(event: ClipboardEvent): Promise<boolean> {
     const data = event.clipboardData;
-    if (!data) return;
+    if (!data) return true;
     const content: ClipContent = {};
     const text = data.getData("text/plain");
     if (text) content.text = text;
@@ -179,34 +189,51 @@ export class ClipboardSync {
         if (file && file.size <= MAX_IMAGE_BYTES) content.png = new Uint8Array(await file.arrayBuffer());
       }
     }
-    if (isEmpty(content)) return;
+    if (isEmpty(content)) return true;
     switch (this.decide("to-guest", "paste")) {
       case "allow":
-        await this.setGuest(content);
-        break;
+        return await this.setGuest(content);
       case "prompt":
         this.offer("to-guest", content);
-        break;
+        return true;
       case "deny":
-        break;
+        return true;
     }
   }
 
-  /** Put `content` on the guest clipboard (skips a no-op). */
-  async setGuest(content: ClipContent): Promise<void> {
-    if (sameContent(content, this.lastGuest)) return;
-    if (content.text && new TextEncoder().encode(content.text).byteLength > MAX_TEXT_BYTES) {
-      this.options.onError?.("clipboard text over 1 MiB was not sent");
-      delete content.text;
+  /** Put `content` on the guest clipboard before releasing a paste. */
+  async setGuest(content: ClipContent): Promise<boolean> {
+    // A guest copy can change the clipboard between polls. Cached content
+    // cannot prove this write is a no-op, especially for an explicit paste.
+    const payload: ClipContent = {};
+    if (content.text) {
+      if (new TextEncoder().encode(content.text).byteLength > MAX_TEXT_BYTES) {
+        this.options.onError?.("clipboard text over 1 MiB was not sent");
+      } else {
+        payload.text = content.text;
+      }
     }
-    if (isEmpty(content)) return;
-    const response = await this.options.api.computer.setClipboard({
-      content: { text: content.text, imagePng: content.png, filePaths: [] },
-    });
-    this.generation = response.generation;
-    this.lastGuest = content;
-    this.lastPushed = content;
-    this.options.onSynced?.("to-guest", content);
+    if (content.png) payload.png = content.png;
+    if (isEmpty(payload)) return false;
+    const seq = ++this.writeSeq;
+    let generation: bigint;
+    try {
+      const response = await this.options.api.computer.setClipboard({
+        content: { text: payload.text, imagePng: payload.png, filePaths: [] },
+      });
+      generation = response.generation;
+    } catch (error) {
+      this.options.onError?.(`clipboard: ${String((error as Error)?.message ?? error)}`);
+      return false;
+    }
+    if (seq === this.writeSeq) {
+      this.generation = generation;
+      this.lastGuest = payload;
+      this.lastPushed = payload;
+      this.needsBaseline = false;
+      this.options.onSynced?.("to-guest", payload);
+    }
+    return true;
   }
 
   /** Push the host clipboard when the page may read it without a prompt. */
@@ -244,8 +271,10 @@ export class ClipboardSync {
       return;
     }
     this.busy = true;
+    const startSeq = this.writeSeq;
     try {
       const response = await this.options.api.computer.getClipboard({});
+      if (this.writeSeq !== startSeq) return;
       const generation = response.generation;
       if (this.generation !== null && generation === this.generation) {
         if (this.copyUntil === 0) this.needsBaseline = false;
@@ -283,7 +312,7 @@ export class ClipboardSync {
     }
   }
 
-  private async writeHost(content: ClipContent): Promise<void> {
+  private async writeHost(content: ClipContent): Promise<boolean> {
     const write = async () => {
       await writeHost(content);
       this.lastPushed = content;
@@ -296,8 +325,10 @@ export class ClipboardSync {
         write(),
         new Promise<never>((_, reject) => window.setTimeout(() => reject(new Error("clipboard write needs a gesture")), 1500)),
       ]);
+      return true;
     } catch {
       this.options.onNeedsGesture?.(write);
+      return false;
     }
   }
 }

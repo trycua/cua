@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.33.6](https://github.com/trycua/cua/compare/cua-sdk-v0.33.5...cua-sdk-v0.33.6) (2026-12-22)
+
+
+### Bug Fixes
+
+* **cua-cluster:** honor cancels while recording job acceptance ([#10078](https://github.com/trycua/cua/issues/10078)) ([47e018b](https://github.com/trycua/cua/commit/47e018b0e031e14f5a50e5c96aa44f0552871b7a))
+* **cua-spacesd:** restore repeated viewer clipboard pastes ([#10083](https://github.com/trycua/cua/issues/10083)) ([adecd24](https://github.com/trycua/cua/commit/adecd24fbb904ebf0426f3504e30840630d57680))
+
 ## [0.33.5](https://github.com/trycua/cua/compare/cua-sdk-v0.33.4...cua-sdk-v0.33.5) (2026-12-22)
 
 

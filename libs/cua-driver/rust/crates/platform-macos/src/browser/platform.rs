@@ -13,8 +13,8 @@ use async_trait::async_trait;
 use cua_driver_core::browser::platform::{
     select_isolated_browser_executable, BrowserConsentOutcome, BrowserConsentRequest,
     BrowserForegroundWatch, BrowserPlatform, ExistingProfileSetupOutcome,
-    ExistingProfileSetupRequest, IsolatedBrowserProcess, PrepareAction, PrepareOutcome,
-    PrepareRequest,
+    ExistingProfileSetupRequest, IsolatedBrowserProcess, IsolatedLaunchForeground, PrepareAction,
+    PrepareOutcome, PrepareRequest,
 };
 use cua_driver_core::browser::refusal::{BrowserRefusal, BrowserRefusalCode};
 use cua_driver_core::browser::types::{
@@ -311,6 +311,7 @@ impl SelfActivationGuard {
                     front,
                     &flag,
                     &seen,
+                    None,
                     crate::focus_arbiter::UndoWatch::arm(),
                     true,
                 );
@@ -346,9 +347,53 @@ impl Drop for SelfActivationGuard {
 const ISOLATED_LAUNCH_GUARD_WINDOW: Duration = Duration::from_millis(2800);
 const ISOLATED_LAUNCH_GUARD_SLICE: Duration = Duration::from_millis(10);
 
+struct SelfActivationRestore<'a> {
+    attempted: &'a std::sync::atomic::AtomicBool,
+    restored: &'a std::sync::atomic::AtomicBool,
+}
+
+#[derive(Default)]
+struct IsolatedLaunchGuardState {
+    stop: std::sync::atomic::AtomicBool,
+    attempted_restore: std::sync::atomic::AtomicBool,
+    stood_down: std::sync::atomic::AtomicBool,
+    deadline_reached: std::sync::atomic::AtomicBool,
+    came_forward: Arc<std::sync::atomic::AtomicBool>,
+    restored: Arc<std::sync::atomic::AtomicBool>,
+}
+
+fn isolated_launch_foreground_report(
+    state: &IsolatedLaunchGuardState,
+    prior_front: Option<i32>,
+    watch_armed: bool,
+    current_front: impl FnOnce() -> Option<i32>,
+) -> IsolatedLaunchForeground {
+    use std::sync::atomic::Ordering;
+    let came_forward = state.came_forward.load(Ordering::SeqCst);
+    let attempted_restore = state.attempted_restore.load(Ordering::SeqCst);
+    let restored = state.restored.load(Ordering::SeqCst);
+    let stood_down = state.stood_down.load(Ordering::SeqCst);
+    let deadline_reached = state.deadline_reached.load(Ordering::SeqCst);
+    let restored_frontmost = if restored {
+        true
+    } else if attempted_restore && !stood_down && prior_front.is_some() {
+        current_front() == prior_front
+    } else {
+        false
+    };
+    let may_restore = !stood_down && (deadline_reached || watch_armed);
+    IsolatedLaunchForeground {
+        came_forward: came_forward || restored_frontmost,
+        restored_frontmost,
+        may_restore,
+    }
+}
+
 struct GuardedIsolatedBrowserChild {
     child: std::process::Child,
-    stop: Arc<std::sync::atomic::AtomicBool>,
+    state: Arc<IsolatedLaunchGuardState>,
+    prior_front: Option<i32>,
+    watch: Option<crate::focus_arbiter::UndoWatch>,
 }
 
 impl IsolatedBrowserProcess for GuardedIsolatedBrowserChild {
@@ -359,26 +404,43 @@ impl IsolatedBrowserProcess for GuardedIsolatedBrowserChild {
     fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
         let status = self.child.try_wait()?;
         if status.is_some() {
-            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.state
+                .stop
+                .store(true, std::sync::atomic::Ordering::SeqCst);
         }
         Ok(status)
     }
 
     fn kill(&mut self) -> std::io::Result<()> {
-        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.state
+            .stop
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         self.child.kill()
     }
 
     fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
         let status = self.child.wait();
-        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.state
+            .stop
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         status
+    }
+
+    fn finish_launch_foreground(&mut self, _runtime_pid: Option<i64>) -> IsolatedLaunchForeground {
+        isolated_launch_foreground_report(
+            &self.state,
+            self.prior_front,
+            self.watch.as_ref().is_none_or(|watch| watch.is_armed()),
+            crate::input::skylight::front_process_pid,
+        )
     }
 }
 
 impl Drop for GuardedIsolatedBrowserChild {
     fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.state
+            .stop
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -387,6 +449,7 @@ fn watch_self_activation(
     front: i32,
     stop: &std::sync::atomic::AtomicBool,
     came_forward: &std::sync::atomic::AtomicBool,
+    restore: Option<SelfActivationRestore<'_>>,
     mut undo: crate::focus_arbiter::UndoWatch,
     rearm: bool,
 ) {
@@ -407,6 +470,7 @@ fn watch_self_activation(
     // leaves Chrome alone until Chrome is no longer in front, then holds off
     // briefly and re-arms. Without it, the first of those ends the watch.
     let mut quiet_until = Instant::now();
+    let mut pending_restore_confirm = false;
     while !stop.load(Ordering::SeqCst) {
         if !undo.is_armed() {
             if !rearm {
@@ -429,9 +493,30 @@ fn watch_self_activation(
                     if !rekey() {
                         crate::key_focus_guard::revert_now(pid, front, &undo);
                     }
+                    if let Some(flags) = &restore {
+                        flags.attempted.store(true, Ordering::SeqCst);
+                        if crate::input::skylight::front_process_pid() == Some(front) {
+                            flags.restored.store(true, Ordering::SeqCst);
+                            pending_restore_confirm = false;
+                        } else {
+                            flags.restored.store(false, Ordering::SeqCst);
+                            pending_restore_confirm = true;
+                        }
+                    }
+                } else {
+                    pending_restore_confirm = false;
+                    if let Some(flags) = &restore {
+                        flags.restored.store(false, Ordering::SeqCst);
+                    }
                 }
                 last_rekey = Instant::now();
             } else if front_now == Some(front) {
+                if pending_restore_confirm {
+                    if let Some(flags) = &restore {
+                        flags.restored.store(true, Ordering::SeqCst);
+                    }
+                    pending_restore_confirm = false;
+                }
                 if !above_before
                     && last_order_check.elapsed() >= Duration::from_millis(20)
                     && {
@@ -444,8 +529,15 @@ fn watch_self_activation(
                     // activates itself.
                     came_forward.store(true, Ordering::SeqCst);
                     rekey();
-                    if crate::key_focus_guard::target_window_above_front(pid, front) {
-                        crate::key_focus_guard::restore_order_now(pid, front, &undo);
+                    let order_restored =
+                        if crate::key_focus_guard::target_window_above_front(pid, front) {
+                            crate::key_focus_guard::restore_order_now(pid, front, &undo)
+                        } else {
+                            true
+                        };
+                    if let Some(flags) = &restore {
+                        flags.attempted.store(true, Ordering::SeqCst);
+                        flags.restored.store(order_restored, Ordering::SeqCst);
                     }
                 } else if crate::input::skylight::key_focus_pid() != Some(front)
                     && last_rekey.elapsed() >= Duration::from_millis(30)
@@ -455,6 +547,8 @@ fn watch_self_activation(
                     rekey();
                     last_rekey = Instant::now();
                 }
+            } else {
+                pending_restore_confirm = false;
             }
         }
         std::thread::sleep(Duration::from_millis(2));
@@ -1035,34 +1129,47 @@ impl BrowserPlatform for MacOsBrowserPlatform {
                 format!("could not launch an isolated browser process: {error}"),
             )
         })?;
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let state = Arc::new(IsolatedLaunchGuardState::default());
+        let mut child_watch = None;
         if let (Some(prior), Ok(child_pid)) = (prior_front, i32::try_from(child.id())) {
             let front_moved = crate::input::skylight::front_process_pid()
                 .is_some_and(|front| front != prior && front != child_pid);
-            if prior != child_pid && watch.epoch().is_current() && !front_moved {
-                let lease = crate::focus_steal::FocusStealPreventer::begin_suppression_for(
+            if prior == child_pid || !watch.epoch().is_current() || front_moved {
+                state
+                    .stood_down
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            } else {
+                child_watch = Some(watch.clone());
+                let lease = crate::focus_steal::FocusStealPreventer::begin_suppression_for_observed(
                     Some(child_pid),
                     prior,
                     "BrowserPrepare.isolated",
                     watch.clone(),
+                    Arc::clone(&state.came_forward),
+                    Arc::clone(&state.restored),
                 );
-                let guard_stop = Arc::clone(&stop);
+                let guard_state = Arc::clone(&state);
                 std::thread::spawn(move || {
+                    use std::sync::atomic::Ordering;
                     let deadline = std::time::Instant::now() + ISOLATED_LAUNCH_GUARD_WINDOW;
-                    let came_forward = std::sync::atomic::AtomicBool::new(false);
                     let launch_watch = watch.clone();
                     std::thread::scope(|s| {
-                        s.spawn(|| {
+                        let watch_state = Arc::clone(&guard_state);
+                        s.spawn(move || {
                             watch_self_activation(
                                 child_pid,
                                 prior,
-                                &guard_stop,
-                                &came_forward,
+                                &watch_state.stop,
+                                &watch_state.came_forward,
+                                Some(SelfActivationRestore {
+                                    attempted: &watch_state.attempted_restore,
+                                    restored: &watch_state.restored,
+                                }),
                                 watch,
                                 false,
                             )
                         });
-                        while !guard_stop.load(std::sync::atomic::Ordering::SeqCst)
+                        while !guard_state.stop.load(Ordering::SeqCst)
                             && std::time::Instant::now() < deadline
                         {
                             // One-shot: once the driver activates an app or the
@@ -1077,17 +1184,33 @@ impl BrowserPlatform for MacOsBrowserPlatform {
                             }
                             std::thread::sleep(ISOLATED_LAUNCH_GUARD_SLICE);
                         }
+                        let stopped = guard_state.stop.load(Ordering::SeqCst);
+                        let third_app = crate::input::skylight::front_process_pid()
+                            .is_some_and(|front| front != prior && front != child_pid);
+                        if !launch_watch.is_armed() || third_app {
+                            guard_state.stood_down.store(true, Ordering::SeqCst);
+                        } else if !stopped {
+                            // Store before `leave()` so a concurrent reader
+                            // does not mistake deadline expiry for a user or
+                            // driver stand-down.
+                            guard_state.deadline_reached.store(true, Ordering::SeqCst);
+                        }
                         // Disarm the shared watch first: a restore the
                         // watcher has already started rechecks it before
                         // each step.
                         launch_watch.leave();
-                        guard_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                        guard_state.stop.store(true, Ordering::SeqCst);
                         drop(lease);
                     });
                 });
             }
         }
-        Ok(Box::new(GuardedIsolatedBrowserChild { child, stop }))
+        Ok(Box::new(GuardedIsolatedBrowserChild {
+            child,
+            state,
+            prior_front,
+            watch: child_watch,
+        }))
     }
 
     fn standalone_trusted_input_background_limitation(&self) -> Option<&'static str> {
@@ -2535,15 +2658,86 @@ mod tests {
 
     #[test]
     fn guarded_isolated_child_stops_the_launch_guard_once_the_child_exits() {
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        use std::sync::atomic::Ordering;
+        let state = Arc::new(IsolatedLaunchGuardState::default());
         let mut child = GuardedIsolatedBrowserChild {
             child: std::process::Command::new("/usr/bin/true")
                 .spawn()
                 .expect("spawn /usr/bin/true"),
-            stop: Arc::clone(&stop),
+            state: Arc::clone(&state),
+            prior_front: None,
+            watch: None,
         };
-        assert!(!stop.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!state.stop.load(Ordering::SeqCst));
         assert!(child.wait().expect("wait on /usr/bin/true").success());
-        assert!(stop.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(state.stop.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn isolated_launch_foreground_report_distinguishes_restore_deadline_and_stand_down() {
+        use std::sync::atomic::Ordering;
+        let clean = IsolatedLaunchGuardState::default();
+        assert_eq!(
+            isolated_launch_foreground_report(&clean, Some(99), true, || panic!("no poll needed")),
+            IsolatedLaunchForeground {
+                came_forward: false,
+                restored_frontmost: false,
+                may_restore: true,
+            }
+        );
+
+        let reverted = IsolatedLaunchGuardState::default();
+        reverted.came_forward.store(true, Ordering::SeqCst);
+        reverted.restored.store(true, Ordering::SeqCst);
+        assert_eq!(
+            isolated_launch_foreground_report(&reverted, Some(99), true, || Some(500)),
+            IsolatedLaunchForeground {
+                came_forward: true,
+                restored_frontmost: true,
+                may_restore: true,
+            }
+        );
+
+        let pending_confirm = IsolatedLaunchGuardState::default();
+        pending_confirm.came_forward.store(true, Ordering::SeqCst);
+        pending_confirm
+            .attempted_restore
+            .store(true, Ordering::SeqCst);
+        assert!(
+            isolated_launch_foreground_report(&pending_confirm, Some(99), true, || Some(99))
+                .restored_frontmost
+        );
+        assert!(
+            !isolated_launch_foreground_report(&pending_confirm, Some(99), true, || Some(500))
+                .restored_frontmost
+        );
+
+        // Deadline expiry disarms the watch, yet still allows core to restore if
+        // the browser finishes a slow cold launch in the foreground.
+        let expired = IsolatedLaunchGuardState::default();
+        expired.deadline_reached.store(true, Ordering::SeqCst);
+        assert!(
+            isolated_launch_foreground_report(&expired, Some(99), false, || Some(500)).may_restore
+        );
+
+        // Standing down after a user or driver focus switch disables core restore.
+        let stood_down = IsolatedLaunchGuardState::default();
+        stood_down.stood_down.store(true, Ordering::SeqCst);
+        stood_down.came_forward.store(true, Ordering::SeqCst);
+        assert_eq!(
+            isolated_launch_foreground_report(&stood_down, Some(99), false, || Some(99)),
+            IsolatedLaunchForeground {
+                came_forward: true,
+                restored_frontmost: false,
+                may_restore: false,
+            }
+        );
+
+        // Watch disarmed without deadline expiry (user clicked Chrome mid-launch).
+        let watch_left = IsolatedLaunchGuardState::default();
+        assert!(
+            !isolated_launch_foreground_report(&watch_left, Some(99), false, || Some(500))
+                .may_restore
+        );
     }
 }

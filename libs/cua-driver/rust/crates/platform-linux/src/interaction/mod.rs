@@ -126,6 +126,10 @@ pub fn with_target_foreground<T>(
         return with_x11_foreground(window_id, ForegroundOptions::pointer(), mode, body)
             .map(|(value, _report)| value);
     }
+    admit_lock(
+        policy::Scope::TargetBoundInput,
+        facts::Fact::Unknown("checked before focusing the target".into()),
+    )?;
     let body = || {
         let focused = if niri::is_session() {
             match niri::keyboard_focus() {
@@ -223,7 +227,11 @@ pub fn with_target_foreground<T>(
     if kwin_helper::trusted_window_for_id(pid, window_id).is_some() {
         // A helper token has no activation route; KWin input goes through the
         // window handles of the KWin capture adapter above.
-        policy::delivery(&facts::Fact::Known(false))?;
+        return Err(append_kwin_registration_hint(
+            policy::delivery(&facts::Fact::Known(false))
+                .expect_err("Known(false) delivery always refuses"),
+            true,
+        ));
     }
     if shell_helper::trusted_window_for_id(pid, window_id).is_some() {
         return transaction(
@@ -243,9 +251,25 @@ pub fn with_target_foreground<T>(
             |(), (pid, prior), cleanup| shell_helper::trusted_focus_window(pid, prior, cleanup),
         );
     }
-    anyhow::bail!(
-        "foreground_unavailable: no trusted Wayland compositor adapter can confirm exact target window {window_id} for pid {pid}; no global keyboard input was sent"
-    )
+    Err(append_kwin_registration_hint(
+        anyhow::anyhow!(
+            "foreground_unavailable: no trusted Wayland compositor adapter can confirm exact target window {window_id} for pid {pid}; no global keyboard input was sent"
+        ),
+        crate::wayland::kwin_capture::is_confirmed_session(),
+    ))
+}
+
+fn append_kwin_registration_hint(error: anyhow::Error, confirmed_kwin: bool) -> anyhow::Error {
+    let hint = confirmed_kwin
+        .then(crate::wayland::kwin_access::input_refusal_hint)
+        .flatten();
+    match hint {
+        Some(hint) => anyhow::anyhow!(
+            "{}",
+            crate::kwin_registration::append_hint(&error.to_string(), Some(&hint))
+        ),
+        None => error,
+    }
 }
 
 /// Which previously active KWin window to re-activate after an action on
@@ -280,6 +304,13 @@ pub fn with_x11_foreground<T>(
     let _transaction = (mode == RestoreMode::RestorePrevious)
         .then(hold_transaction)
         .transpose()?;
+    // Refuse before capturing or changing X11 focus so a locked screen (or a
+    // failed probe against an owned screensaver) never steals focus or stalls
+    // inside `foreground::activate` and returns `foreground_unavailable`.
+    admit_lock(
+        policy::Scope::TargetBoundInput,
+        facts::Fact::Unknown("checked before activating the target".into()),
+    )?;
     let target_pid = crate::x11::window_pid(xid).or(opts.target_pid);
     let target = Window {
         pid: target_pid.unwrap_or_default(),
@@ -335,6 +366,10 @@ pub fn with_x11_foreground<T>(
     // Never re-activate after a loss, even between two SDK calls.
     let may_activate = worker.first && saved.id != xid;
     let activated = foreground::activate(xid, opts, may_activate)?;
+    // Re-check after activation (in case the screen locked while waiting for
+    // focus). `LockState::Unknown` (an owned screensaver or live probe failed)
+    // still refuses even though `activate` confirmed X11 focus, while
+    // `LockState::Unavailable` (headless Xvfb) requires this confirmed focus.
     admit_lock(policy::Scope::WindowInput, facts::Fact::Known(true))?;
     activated.validate(&worker)?;
     let value = worker.run(body)?;

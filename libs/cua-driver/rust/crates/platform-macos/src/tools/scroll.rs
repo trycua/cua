@@ -4,7 +4,7 @@
 use async_trait::async_trait;
 use core_foundation::base::{CFRelease, CFTypeRef};
 use cua_driver_contract::{ScrollBy, ScrollDirection, ScrollInput};
-use cua_driver_core::desktop_state::spawn_blocking;
+use cua_driver_core::desktop_state::{spawn_blocking, Dispatch};
 use cua_driver_core::{
     protocol::ToolResult,
     tool::{Tool, ToolDef},
@@ -28,6 +28,95 @@ use super::ToolState;
 /// tuning deferred (host is screen-recording); centralized here for one-line edits.
 const WHEEL_STEP_LINE_PX: i32 = 120;
 const WHEEL_STEP_PAGE_PX: i32 = 600;
+const SCROLL_PRE_FOCUS_SETTLE: std::time::Duration = std::time::Duration::from_millis(30);
+const SCROLL_KEY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+
+fn keyboard_fallback_action() -> cua_driver_core::background_input::BackgroundAction {
+    super::window_keyboard_action(cua_driver_core::background_input::BackgroundAction::GenericKey)
+}
+
+/// Run `work` while keeping `scope` and `lease` alive, dropping `scope`
+/// (which restores the previous key window) before `lease` (which releases the
+/// per-PID mutation mutex) on both normal return and unwind.
+fn run_under_key_scope_and_lease<S, L, T>(scope: S, lease: L, work: impl FnOnce() -> T) -> T {
+    let _lease = lease;
+    let _scope = scope;
+    work()
+}
+
+fn dispatch_scroll_keystrokes(
+    amount: usize,
+    mut send_one: impl FnMut() -> anyhow::Result<bool>,
+    mut pause: impl FnMut(),
+    stopped_message: impl FnOnce(usize, usize) -> String,
+) -> anyhow::Result<()> {
+    for sent in 0..amount {
+        if !send_one()? {
+            anyhow::bail!("{}", stopped_message(sent, amount));
+        }
+        pause();
+    }
+    Ok(())
+}
+
+fn scroll_panel_closed_message(sent: usize, total: usize) -> String {
+    if sent == 0 {
+        "the panel closed before the scroll key was sent, so nothing was sent".to_string()
+    } else {
+        format!("the panel closed after {sent} of {total} scroll key(s), so scrolling stopped")
+    }
+}
+
+fn scroll_focus_lost_message(pid: i32, wid: u32, sent: usize, total: usize) -> String {
+    if sent == 0 {
+        format!(
+            "window {wid} lost keyboard focus to another window of pid {pid} before any scroll \
+             key was sent, so nothing was sent"
+        )
+    } else {
+        format!(
+            "window {wid} lost keyboard focus to another window of pid {pid} after {sent} of \
+             {total} scroll key(s), so scrolling stopped"
+        )
+    }
+}
+
+/// Post `amount` scroll keys for a background, window-addressed call.
+///
+/// Resolves an attached Open and Save Panel Service sheet once before the loop
+/// (matching `type_text` and `press_key::press_background_key`) rather than
+/// per key, so if the panel closes mid-scroll the remaining keys stop instead
+/// of spilling into the host window. Otherwise checks that no sibling window
+/// took keyboard focus immediately before each key-down.
+fn send_background_scroll_keystrokes(
+    pid: i32,
+    wid: u32,
+    key: &str,
+    amount: usize,
+) -> anyhow::Result<()> {
+    if let Some(route) = crate::windows::PanelRoute::find(pid, Some(wid), true) {
+        return dispatch_scroll_keystrokes(
+            amount,
+            || {
+                crate::input::keyboard::press_key_while(route.recipient, key, &[], || {
+                    route.holds(pid, Some(wid))
+                })
+            },
+            || std::thread::sleep(SCROLL_KEY_INTERVAL),
+            scroll_panel_closed_message,
+        );
+    }
+    dispatch_scroll_keystrokes(
+        amount,
+        || {
+            crate::input::keyboard::press_key_while(pid, key, &[], || {
+                !crate::input::skylight::sibling_window_focused(pid, wid)
+            })
+        },
+        || std::thread::sleep(SCROLL_KEY_INTERVAL),
+        |sent, total| scroll_focus_lost_message(pid, wid, sent, total),
+    )
+}
 
 /// Resolved pixel-wheel target in screen space, plus optional window-local
 /// stamp + window id for backgrounded delivery.
@@ -668,11 +757,7 @@ impl Tool for ScrollTool {
             if let Some(wid) = window_id {
                 if let Some(lease) = _mutation_lease.as_ref() {
                     if let Err(refusal_result) = lease
-                        .gate_again(
-                            wid,
-                            pre_focus_ptr,
-                            cua_driver_core::background_input::BackgroundAction::GenericKey,
-                        )
+                        .gate_again(wid, pre_focus_ptr, keyboard_fallback_action())
                         .await
                     {
                         return refusal_result;
@@ -682,7 +767,7 @@ impl Tool for ScrollTool {
                         pid,
                         wid,
                         pre_focus_ptr,
-                        cua_driver_core::background_input::BackgroundAction::GenericKey,
+                        keyboard_fallback_action(),
                     )
                     .await
                     {
@@ -697,19 +782,42 @@ impl Tool for ScrollTool {
         // front meanwhile would drop these keystrokes. Without a point, the
         // accessibility route scrolls at the window's center, so a call that
         // named an element is refused instead (it may sit in another pane).
+        let scroll_distance = (step.unsigned_abs() as usize * amount) as f64;
         if chromium_browser && !wheel_reaches_window(pid, window_id) {
-            if pre_focus_ptr.is_some() {
-                return ToolResult::error(
-                    "scroll: the browser window left the front during the call; retry the scroll"
-                        .to_string(),
-                );
-            }
-            return background_reveal_scroll(
+            return fallback_chromium_left_front(
                 pid,
                 window_id,
-                None,
                 &direction,
-                (step.unsigned_abs() as usize * amount) as f64,
+                scroll_distance,
+                pre_focus_ptr,
+                &mut _mutation_lease,
+            )
+            .await;
+        }
+
+        // Match press_key's exact-window transport before any focus write or
+        // key post. If the addressed window cannot be made key, refuse.
+        let fg = delivery_mode.is_foreground();
+        let key_scope = match super::acquire_key_scope(pid, window_id, fg).await {
+            Ok(scope) => scope,
+            Err(refusal) => return refusal,
+        };
+
+        // Priming key-window records pauses to let the app settle; if a
+        // Chrome-family window left the front meanwhile, restore the key scope
+        // off the runtime and take the same accessibility fallback.
+        if chromium_browser
+            && key_scope
+                .as_ref()
+                .is_some_and(|scope| scope.posted_records())
+            && !wheel_reaches_window(pid, window_id)
+        {
+            let _ = spawn_blocking(move || drop(key_scope)).await;
+            return fallback_chromium_left_front(
+                pid,
+                window_id,
+                &direction,
+                scroll_distance,
                 pre_focus_ptr,
                 &mut _mutation_lease,
             )
@@ -726,28 +834,37 @@ impl Tool for ScrollTool {
         // snapshot suppressor and the targeted FocusGuard lease.
         let prior_front = apps::frontmost_pid();
         let snapshot = WindowChangeDetector::snapshot(prior_front);
+        // Share the mutation lease with the blocking worker so cancelling the
+        // tool call cannot release the per-PID lock before the worker finishes
+        // posting keys and drops `key_scope` (matching `set_value`), while a
+        // finished call still holds the lease through observation below.
+        let _mutation_lease = _mutation_lease.map(Arc::new);
+        let worker_lease = _mutation_lease.clone();
 
         let result = focus_guard::with_focus_suppressed(
             Some(pid),
             prior_front,
             "scroll.CGEvent",
             || async move {
-                // Pre-focus the element under suppression so its
-                // side-effects are captured by the snapshot + lease.
-                if let Some(guard) = pre_focus_guard {
-                    let _ = spawn_blocking(move || {
-                        crate::input::ax_actions::focus_element(guard.as_ptr())
-                    })
-                    .await;
-                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-                }
-
                 spawn_blocking(move || {
-                    for _ in 0..amount {
-                        crate::input::keyboard::press_key(pid, &key, &[])?;
-                        std::thread::sleep(std::time::Duration::from_millis(50));
-                    }
-                    Ok::<(), anyhow::Error>(())
+                    run_under_key_scope_and_lease(key_scope, worker_lease, || {
+                        // Pre-focus the element under suppression so its
+                        // side-effects are captured by the snapshot + lease.
+                        if let Some(guard) = pre_focus_guard {
+                            let _ = crate::input::ax_actions::focus_element(guard.as_ptr());
+                            std::thread::sleep(SCROLL_PRE_FOCUS_SETTLE);
+                            Dispatch::current().admit()?;
+                        }
+                        if let Some(wid) = window_id.filter(|_| !fg) {
+                            send_background_scroll_keystrokes(pid, wid, &key, amount)
+                        } else {
+                            for _ in 0..amount {
+                                crate::input::keyboard::press_key(pid, &key, &[])?;
+                                std::thread::sleep(SCROLL_KEY_INTERVAL);
+                            }
+                            Ok(())
+                        }
+                    })
                 })
                 .await
             },
@@ -784,6 +901,32 @@ fn wheel_reaches_window(pid: i32, window_id: Option<u32>) -> bool {
         frontmost,
         &windows,
     )
+}
+
+async fn fallback_chromium_left_front(
+    pid: i32,
+    window_id: Option<u32>,
+    direction: &str,
+    distance: f64,
+    pre_focus_ptr: Option<usize>,
+    lease: &mut Option<super::BackgroundMutationLease>,
+) -> ToolResult {
+    if pre_focus_ptr.is_some() {
+        return ToolResult::error(
+            "scroll: the browser window left the front during the call; retry the scroll"
+                .to_string(),
+        );
+    }
+    background_reveal_scroll(
+        pid,
+        window_id,
+        None,
+        direction,
+        distance,
+        pre_focus_ptr,
+        lease,
+    )
+    .await
 }
 
 /// Background scroll for Electron/Chromium windows, which drop background
@@ -951,6 +1094,408 @@ unsafe fn collect_ax_buttons(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyboard_fallback_matches_the_window_scoped_keyboard_route() {
+        use cua_driver_core::background_input::{
+            decide_background_input, BackgroundAction, BackgroundInputDecision,
+            BackgroundTargetFacts, ElementAncestry, ExactWindowTarget, WindowServerOwnership,
+        };
+        let target = ExactWindowTarget {
+            pid: 42,
+            window_id: 700,
+        };
+        let facts = BackgroundTargetFacts {
+            window_server: WindowServerOwnership::SamePid,
+            ax_window_present: true,
+            target_minimized: Some(false),
+            app_hidden: Some(false),
+            competing_keyboard_destinations: 1,
+            element: ElementAncestry::NotAddressed,
+            screen_locked: false,
+            locked_on_screen_siblings: None,
+            app_unresponsive: false,
+        };
+        let decision = decide_background_input(target, &facts, keyboard_fallback_action());
+        if crate::input::skylight::is_focus_without_raise_available() {
+            assert!(
+                decision.is_execute(),
+                "exact-window scrolling was refused: {decision:?}"
+            );
+        } else {
+            let BackgroundInputDecision::Refuse(refusal) = decision else {
+                panic!("without the key-window transport, a competing window must refuse");
+            };
+            assert_eq!(refusal.code, "same_pid_keyboard_ambiguity");
+        }
+        assert!(matches!(
+            decide_background_input(target, &facts, BackgroundAction::GenericKey),
+            BackgroundInputDecision::Refuse(refusal)
+                if refusal.code == "same_pid_keyboard_ambiguity"
+        ));
+    }
+
+    #[test]
+    fn keyboard_fallback_action_preserves_other_exact_target_refusals() {
+        use cua_driver_core::background_input::{
+            decide_background_input, refusal_codes, BackgroundAction, BackgroundInputDecision,
+            BackgroundTargetFacts, ElementAncestry, ExactWindowTarget, WindowServerOwnership,
+        };
+        assert_eq!(
+            keyboard_fallback_action(),
+            super::super::window_keyboard_action(BackgroundAction::GenericKey)
+        );
+        let target = ExactWindowTarget {
+            pid: 42,
+            window_id: 700,
+        };
+        let with_sibling_popup = BackgroundTargetFacts {
+            window_server: WindowServerOwnership::SamePid,
+            ax_window_present: true,
+            target_minimized: Some(false),
+            app_hidden: Some(false),
+            competing_keyboard_destinations: 1,
+            element: ElementAncestry::NotAddressed,
+            screen_locked: false,
+            locked_on_screen_siblings: None,
+            app_unresponsive: false,
+        };
+        assert!(decide_background_input(
+            target,
+            &with_sibling_popup,
+            BackgroundAction::ExactWindowKeys
+        )
+        .is_execute());
+        assert!(matches!(
+            decide_background_input(target, &with_sibling_popup, BackgroundAction::GenericKey),
+            BackgroundInputDecision::Refuse(refusal)
+                if refusal.code == refusal_codes::SAME_PID_KEYBOARD_AMBIGUITY
+        ));
+
+        let blocked_cases = [
+            (
+                "missing window",
+                BackgroundTargetFacts {
+                    window_server: WindowServerOwnership::NotFound,
+                    ..with_sibling_popup.clone()
+                },
+                refusal_codes::WINDOW_NOT_FOUND,
+            ),
+            (
+                "foreign owner",
+                BackgroundTargetFacts {
+                    window_server: WindowServerOwnership::ForeignPid { owner_pid: 99 },
+                    ..with_sibling_popup.clone()
+                },
+                refusal_codes::OWNER_PID_MISMATCH,
+            ),
+            (
+                "screen locked",
+                BackgroundTargetFacts {
+                    screen_locked: true,
+                    ..with_sibling_popup.clone()
+                },
+                refusal_codes::SCREEN_LOCKED,
+            ),
+            (
+                "app unresponsive",
+                BackgroundTargetFacts {
+                    app_unresponsive: true,
+                    ..with_sibling_popup.clone()
+                },
+                refusal_codes::APP_UNRESPONSIVE,
+            ),
+            (
+                "off-space or unresolved",
+                BackgroundTargetFacts {
+                    ax_window_present: false,
+                    ..with_sibling_popup.clone()
+                },
+                refusal_codes::OFF_SPACE_OR_AX_UNRESOLVED,
+            ),
+            (
+                "minimized window",
+                BackgroundTargetFacts {
+                    target_minimized: Some(true),
+                    ..with_sibling_popup.clone()
+                },
+                refusal_codes::MINIMIZED_OR_HIDDEN,
+            ),
+            (
+                "unknown minimized state",
+                BackgroundTargetFacts {
+                    target_minimized: None,
+                    ..with_sibling_popup.clone()
+                },
+                refusal_codes::MINIMIZED_OR_HIDDEN,
+            ),
+            (
+                "hidden app",
+                BackgroundTargetFacts {
+                    app_hidden: Some(true),
+                    ..with_sibling_popup.clone()
+                },
+                refusal_codes::MINIMIZED_OR_HIDDEN,
+            ),
+            (
+                "unknown hidden state",
+                BackgroundTargetFacts {
+                    app_hidden: None,
+                    ..with_sibling_popup.clone()
+                },
+                refusal_codes::MINIMIZED_OR_HIDDEN,
+            ),
+            (
+                "element outside target window",
+                BackgroundTargetFacts {
+                    element: ElementAncestry::OutsideTargetWindow,
+                    ..with_sibling_popup.clone()
+                },
+                refusal_codes::ELEMENT_OUTSIDE_TARGET_WINDOW,
+            ),
+            (
+                "element ancestry unproven",
+                BackgroundTargetFacts {
+                    element: ElementAncestry::Unproven,
+                    ..with_sibling_popup.clone()
+                },
+                refusal_codes::ELEMENT_OUTSIDE_TARGET_WINDOW,
+            ),
+            (
+                "semantic-only popup menu element",
+                BackgroundTargetFacts {
+                    element: ElementAncestry::ProvenSemanticOnly,
+                    ..with_sibling_popup
+                },
+                refusal_codes::ELEMENT_OUTSIDE_TARGET_WINDOW,
+            ),
+        ];
+        for (label, facts, expected_code) in blocked_cases {
+            let decision =
+                decide_background_input(target, &facts, BackgroundAction::ExactWindowKeys);
+            match decision {
+                BackgroundInputDecision::Refuse(refusal) => {
+                    assert_eq!(refusal.code, expected_code, "{label}");
+                }
+                BackgroundInputDecision::Execute { .. } => {
+                    panic!("{label} must stay refused under ExactWindowKeys");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exact_window_key_confirmation_handles_sheets_siblings_and_unfocusable_panels() {
+        use crate::ax::exact_target::AxWindowId;
+        use crate::input::skylight::{prime_exact_window_key, KeyFocus, KeyPrime};
+        use std::cell::Cell;
+
+        let sheet_focus = KeyFocus {
+            window: Some(AxWindowId::sheet(102, 91)),
+            element_window: Some(102),
+        };
+        // A focused attached sheet confirms both the sheet itself and its
+        // parent window, matching `press_key` / `skylight` keyboard routing.
+        for target in [102, 91] {
+            assert_eq!(
+                prime_exact_window_key(
+                    target,
+                    || sheet_focus,
+                    || panic!("record"),
+                    || panic!("ax")
+                ),
+                Ok(KeyPrime::AlreadyKey),
+                "target {target}"
+            );
+        }
+        // An unrelated sibling window is refused while the sheet keeps focus.
+        let sibling = prime_exact_window_key(200, || sheet_focus, || true, || true);
+        assert!(sibling.unwrap_err().contains("no keys were sent"));
+
+        // A nested sheet confirms itself and still refuses an unrelated sibling.
+        let nested_focus = KeyFocus {
+            window: Some(AxWindowId::nested_sheet(110, 102, 91)),
+            element_window: Some(110),
+        };
+        assert_eq!(
+            prime_exact_window_key(110, || nested_focus, || panic!("record"), || panic!("ax")),
+            Ok(KeyPrime::AlreadyKey)
+        );
+        assert!(
+            prime_exact_window_key(200, || nested_focus, || true, || true)
+                .unwrap_err()
+                .contains("no keys were sent")
+        );
+
+        // An unfocused/closed sheet is refused when only its parent is focused.
+        let parent_focus = KeyFocus {
+            window: Some(AxWindowId::window(91)),
+            element_window: Some(91),
+        };
+        assert!(
+            prime_exact_window_key(102, || parent_focus, || true, || true)
+                .unwrap_err()
+                .contains("no keys were sent")
+        );
+
+        // An unfocusable panel (or unreadable focus) is refused even when
+        // priming calls report success, so no scroll keys can be posted.
+        assert!(
+            prime_exact_window_key(300, || parent_focus, || true, || true)
+                .unwrap_err()
+                .contains("no keys were sent")
+        );
+        let unknown_focus = KeyFocus {
+            window: None,
+            element_window: None,
+        };
+        assert!(
+            prime_exact_window_key(300, || unknown_focus, || true, || true)
+                .unwrap_err()
+                .contains("no keys were sent")
+        );
+
+        // A target window initially behind a sibling popup succeeds once
+        // key-window records move focus onto the target.
+        let live_focus = Cell::new(KeyFocus {
+            window: Some(AxWindowId::window(105)),
+            element_window: Some(105),
+        });
+        assert_eq!(
+            prime_exact_window_key(
+                91,
+                || live_focus.get(),
+                || {
+                    live_focus.set(parent_focus);
+                    true
+                },
+                || panic!("ax"),
+            ),
+            Ok(KeyPrime::KeyRecords)
+        );
+
+        // Pid-only calls without a window_id hold no key scope.
+        assert!(super::super::key_scope(42, None).unwrap().is_none());
+    }
+
+    #[test]
+    fn dispatch_scroll_keystrokes_stops_when_target_is_lost_or_panel_closes() {
+        let mut sent = 0usize;
+        let mut pauses = 0usize;
+        dispatch_scroll_keystrokes(
+            3,
+            || {
+                sent += 1;
+                Ok(true)
+            },
+            || pauses += 1,
+            scroll_panel_closed_message,
+        )
+        .unwrap();
+        assert_eq!((sent, pauses), (3, 3));
+
+        // Guard rejects before the first key: nothing sent, no pause.
+        let mut attempts = 0usize;
+        let mut pauses = 0usize;
+        let error = dispatch_scroll_keystrokes(
+            3,
+            || {
+                attempts += 1;
+                Ok(false)
+            },
+            || pauses += 1,
+            scroll_panel_closed_message,
+        )
+        .unwrap_err();
+        assert_eq!((attempts, pauses), (1, 0));
+        assert!(error.to_string().contains("nothing was sent"), "{error}");
+
+        // Guard rejects on the third of five keys: stops immediately after two.
+        let mut attempts = 0usize;
+        let mut pauses = 0usize;
+        let error = dispatch_scroll_keystrokes(
+            5,
+            || {
+                attempts += 1;
+                Ok(attempts <= 2)
+            },
+            || pauses += 1,
+            |done, total| scroll_focus_lost_message(42, 700, done, total),
+        )
+        .unwrap_err();
+        assert_eq!((attempts, pauses), (3, 2));
+        let text = error.to_string();
+        assert!(text.contains("2 of 5"), "{text}");
+        assert!(text.contains("window 700"), "{text}");
+        assert!(text.contains("pid 42"), "{text}");
+
+        // A send error propagates immediately without pausing or retrying.
+        let mut attempts = 0usize;
+        let mut pauses = 0usize;
+        let error = dispatch_scroll_keystrokes(
+            4,
+            || {
+                attempts += 1;
+                anyhow::bail!("interrupted")
+            },
+            || pauses += 1,
+            scroll_panel_closed_message,
+        )
+        .unwrap_err();
+        assert_eq!((attempts, pauses), (1, 0));
+        assert!(error.to_string().contains("interrupted"), "{error}");
+    }
+
+    #[test]
+    fn scroll_stop_messages_distinguish_before_first_key_and_mid_scroll() {
+        assert!(scroll_panel_closed_message(0, 3).contains("nothing was sent"));
+        assert!(scroll_panel_closed_message(2, 5).contains("2 of 5"));
+        let before = scroll_focus_lost_message(42, 700, 0, 3);
+        assert!(before.contains("nothing was sent"), "{before}");
+        assert!(before.contains("window 700"), "{before}");
+        let mid = scroll_focus_lost_message(42, 700, 2, 5);
+        assert!(mid.contains("2 of 5"), "{mid}");
+        assert!(mid.contains("pid 42"), "{mid}");
+    }
+
+    #[test]
+    fn key_scope_is_dropped_before_mutation_lease_on_return_and_unwind() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct RecordDrop(&'static str, Rc<RefCell<Vec<&'static str>>>);
+        impl Drop for RecordDrop {
+            fn drop(&mut self) {
+                self.1.borrow_mut().push(self.0);
+            }
+        }
+
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let value = run_under_key_scope_and_lease(
+            RecordDrop("scope", Rc::clone(&events)),
+            RecordDrop("lease", Rc::clone(&events)),
+            || {
+                events.borrow_mut().push("work");
+                7
+            },
+        );
+        assert_eq!(value, 7);
+        assert_eq!(*events.borrow(), vec!["work", "scope", "lease"]);
+
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_under_key_scope_and_lease(
+                RecordDrop("scope", Rc::clone(&events)),
+                RecordDrop("lease", Rc::clone(&events)),
+                || {
+                    events.borrow_mut().push("panic");
+                    panic!("boom");
+                },
+            )
+        }));
+        assert!(unwind.is_err());
+        assert_eq!(*events.borrow(), vec!["panic", "scope", "lease"]);
+    }
 
     #[test]
     fn amount_is_clamped_to_the_advertised_range() {

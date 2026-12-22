@@ -50,11 +50,10 @@ use super::Pin;
 use crate::error::{Result, VmmError};
 use crate::host;
 
-/// The Ubuntu release of the pinned rootfs. Ubuntu, not Alpine: cua's engine
-/// helper (checkpoints, egress rules) runs in a privileged container that
-/// bind-mounts the engine's `/usr` and starts `/usr/bin/sleep`, and calls
-/// `chroot`, so the engine's Linux must have Ubuntu's merged-`/usr`
-/// layout and GNU userland, as the Mac's runtime (Colima's Ubuntu) does.
+/// The Ubuntu release of the pinned rootfs. Kept on Ubuntu rather than Alpine
+/// so the managed Windows runtime matches the Mac runtime's (Colima's) GNU
+/// userland and ships `docker.io`, `nftables`, `iproute2`, `socat` and the
+/// tools [`HELPER_CHECK`] verifies.
 pub const BASE_VERSION: &str = "24.04.5";
 
 /// What the one-time setup installs, from Ubuntu's archive.
@@ -464,10 +463,10 @@ pub fn install_script() -> String {
 }
 
 /// What the engine helper needs of the engine's Linux (`container::snapshot`
-/// bind-mounts `/usr`, starts `/usr/bin/sleep` and runs `chroot`;
-/// `container::egress` runs `ip`, `nsenter` and `nft` in it):
+/// bind-mounts `/` at `/host`, starts `sh` with `sleep` from `PATH` and runs
+/// `chroot`; `container::egress` runs `ip`, `nsenter` and `nft` in it):
 /// setup fails with a clear message instead of every later create doing so.
-pub const HELPER_CHECK: &str = "test -x /usr/bin/sleep && command -v chroot >/dev/null && command -v nft >/dev/null && command -v nsenter >/dev/null && command -v ip >/dev/null || { echo 'the runtime image lacks /usr/bin/sleep, chroot, nft, nsenter or ip (merged /usr layout)' >&2; exit 1; }";
+pub const HELPER_CHECK: &str = "command -v sh >/dev/null && command -v sleep >/dev/null && command -v chroot >/dev/null && command -v nft >/dev/null && command -v nsenter >/dev/null && command -v ip >/dev/null || { echo 'the runtime image lacks sh, sleep, chroot, nft, nsenter or ip' >&2; exit 1; }";
 
 /// The program that is the engine: Docker's daemon on [`GUEST_SOCKET`].
 pub const DOCKERD_SCRIPT: &str = "mkdir -p /run/cua && exec dockerd --host=unix:///run/cua/docker.sock --pidfile=/run/cua/dockerd.pid >>/var/log/dockerd.log 2>&1";
@@ -1041,15 +1040,16 @@ mod tests {
         assert!(marker_in(tmp.path()).exists());
     }
 
-    /// The engine helper (`container::snapshot`) bind-mounts the engine's `/usr` and
-    /// starts `/usr/bin/sleep`: an Alpine engine had no such file and every
-    /// Space that needed the helper failed with "stat /usr/bin/sleep".
+    /// The engine helper (`container::snapshot`) resolves `sh`, `sleep` and
+    /// `chroot` on `PATH` through `/host`, and `container::egress` runs `nft`,
+    /// `nsenter` and `ip` inside it.
     #[test]
     fn the_engine_linux_has_what_the_helper_runs() {
         let s = install_script();
         assert!(s.contains(HELPER_CHECK), "{s}");
         assert!(
-            HELPER_CHECK.contains("/usr/bin/sleep")
+            HELPER_CHECK.contains("command -v sh ")
+                && HELPER_CHECK.contains("command -v sleep ")
                 && HELPER_CHECK.contains("command -v chroot ")
                 && HELPER_CHECK.contains("nft")
                 && HELPER_CHECK.contains("nsenter")
@@ -1062,10 +1062,13 @@ mod tests {
             rootfs_pin().url.contains("ubuntu-base"),
             "an Ubuntu rootfs, like the Mac's runtime"
         );
-        let helper = include_str!("container/snapshot.rs");
+        let helper = include_str!("container/snapshot.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
         assert!(
-            helper.contains("/usr/bin/sleep"),
-            "the helper's entrypoint this check is for"
+            helper.contains("sleep 3600") && !helper.contains("\"/usr/bin/sleep\""),
+            "the helper must resolve sleep on PATH instead of hardcoding /usr/bin/sleep"
         );
     }
 

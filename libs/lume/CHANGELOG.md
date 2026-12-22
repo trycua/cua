@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.11.2](https://github.com/trycua/cua/compare/lume-v0.11.1...lume-v0.11.2) (2026-12-22)
+
+
+### Bug Fixes
+
+* **lume:** report running when run lock is held without session marker ([#10091](https://github.com/trycua/cua/issues/10091)) ([5a11e3a](https://github.com/trycua/cua/commit/5a11e3add70d4b85a3dd5db0f4c3b3a992aefd4e)), closes [#9092](https://github.com/trycua/cua/issues/9092)
+
+## [0.11.1](https://github.com/trycua/cua/compare/lume-v0.11.0...lume-v0.11.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **lume:** drain SSH output before waiting for exit ([#10085](https://github.com/trycua/cua/issues/10085)) ([debd4a3](https://github.com/trycua/cua/commit/debd4a3d413849862ce588ae482a13bf866441de))
+
 ## [0.11.0](https://github.com/trycua/cua/compare/lume-v0.10.0...lume-v0.11.0) (2026-12-12)
 
 

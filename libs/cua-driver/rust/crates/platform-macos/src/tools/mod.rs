@@ -1033,9 +1033,8 @@ pub(crate) async fn focus_by_pixel(
             return Ok(true);
         }
     } else if !foreground {
-        return Err(cua_driver_core::protocol::ToolResult::error(format!(
-            "focus pixel-click at ({x:.0},{y:.0}) failed."
-        )));
+        // Keep ClickTool's refusal code, reason, and recovery guidance.
+        return Err(focus);
     }
 
     // Some renderer surfaces do not expose a usable AX focus action. The
@@ -1057,9 +1056,8 @@ pub(crate) async fn focus_by_pixel(
         .invoke(click_args)
         .await;
     if focus.is_error == Some(true) {
-        return Err(cua_driver_core::protocol::ToolResult::error(format!(
-            "focus pixel-click at ({x:.0},{y:.0}) failed."
-        )));
+        // Keep ClickTool's refusal code, reason, and recovery guidance.
+        return Err(focus);
     }
     // Let the renderer register focus before the keystrokes.
     await_pixel_focus(pid, window_id, x, y).await;
@@ -1087,6 +1085,312 @@ fn focus_click_args(
         args[cua_driver_core::snapshot_store::NATIVE_WINDOW_PIXELS_ARG] = serde_json::json!(true);
     }
     args
+}
+
+#[cfg(test)]
+mod pixel_focus_refusal_tests {
+    use super::*;
+    use crate::ax::snapshot::AxSnapshot;
+    use cua_driver_core::authorization::PermissionMode;
+    use cua_driver_core::protocol::{Content, ToolResult};
+    use cua_driver_core::session_authorization::{
+        EffectiveAuthorizationContext, SessionAuthorizationRegistry, SessionModeCeiling,
+    };
+    use cua_driver_core::snapshot_store::NATIVE_WINDOW_PIXELS_ARG;
+    use cua_driver_core::tool::{Tool, ToolDef};
+    use std::time::Duration;
+
+    fn unrestricted_context() -> Arc<EffectiveAuthorizationContext> {
+        let ceiling = SessionModeCeiling::for_trusted_sessions(
+            [PermissionMode::Unrestricted],
+            true,
+            Duration::from_secs(60),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        SessionAuthorizationRegistry::with_ceiling(ceiling)
+            .compatibility_context(PermissionMode::Unrestricted, None)
+            .unwrap()
+    }
+
+    fn first_text(result: &ToolResult) -> &str {
+        result
+            .content
+            .iter()
+            .find_map(|content| match content {
+                Content::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .expect("error text")
+    }
+
+    struct SeedSnapshotTool {
+        def: ToolDef,
+        state: Arc<ToolState>,
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for SeedSnapshotTool {
+        fn def(&self) -> &ToolDef {
+            &self.def
+        }
+
+        async fn invoke(&self, args: serde_json::Value) -> ToolResult {
+            let pid = args["pid"].as_i64().expect("pid") as i32;
+            let wid = args["window_id"].as_u64().expect("window_id");
+            let session_id = args.get("_session_id").and_then(serde_json::Value::as_str);
+            self.state
+                .snapshots
+                .publish_for_session(pid, wid, AxSnapshot::from_nodes(&[]), session_id, Some(1.0))
+                .expect("snapshot published");
+            ToolResult::text("seeded")
+        }
+    }
+
+    fn test_registry(state: Arc<ToolState>) -> ToolRegistry {
+        let mut registry = ToolRegistry::new();
+        registry.register_session_tools();
+        registry.register(Box::new(SeedSnapshotTool {
+            def: ToolDef {
+                name: "get_window_state".to_owned(),
+                description: "seed a test screenshot snapshot for the dispatched session"
+                    .to_owned(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "pid": {"type": "integer"},
+                        "window_id": {"type": "integer"},
+                        "session": {"type": "string"},
+                    },
+                    "required": ["pid", "window_id"],
+                }),
+                read_only: true,
+                destructive: false,
+                idempotent: true,
+                open_world: false,
+            },
+            state: state.clone(),
+        }));
+        registry.register(Box::new(click::ClickTool::new(state.clone())));
+        registry.register(Box::new(type_text::TypeTextTool::new(state)));
+        registry
+    }
+
+    #[tokio::test]
+    async fn keyboard_pixel_focus_preserves_the_click_refusal_in_both_delivery_modes() {
+        // No real window, snapshot, or input: both click rungs must refuse
+        // screenshot coordinates before attempting any native delivery.
+        let state = Arc::new(ToolState::new(false, true, None));
+        let pid = i32::MAX;
+        let wid = u32::MAX;
+        for foreground in [false, true] {
+            let expected = click::ClickTool::new(state.clone())
+                .invoke(serde_json::json!({
+                    "pid": pid, "window_id": wid, "x": 12, "y": 34,
+                    "delivery_mode": if foreground { "foreground" } else { "background" },
+                    "action": if foreground { "press" } else { "focus" },
+                    "session": "pixel-focus-refusal",
+                }))
+                .await;
+            let structured = expected
+                .structured_content
+                .as_ref()
+                .expect("structured refusal");
+            assert_eq!(structured["code"], "screenshot_context_missing");
+            assert_eq!(structured["reason"], "window_never_read");
+            let actual = focus_by_pixel(
+                &state,
+                pid,
+                Some(wid),
+                12.0,
+                34.0,
+                foreground,
+                Some("pixel-focus-refusal".into()),
+                None,
+                false,
+                false,
+                None,
+            )
+            .await
+            .expect_err("unread screenshot coordinates must not reach keyboard delivery");
+            assert_eq!(
+                serde_json::to_value(actual).unwrap(),
+                serde_json::to_value(expected).unwrap(),
+                "foreground={foreground}: preserve the entire refusal, including recovery guidance",
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn native_pixel_focus_preserves_the_click_refusal_in_both_delivery_modes() {
+        // Native window pixels skip the screenshot-context gate and hit the
+        // live-frame refusal instead; both rungs must return it intact.
+        let state = Arc::new(ToolState::new(false, true, None));
+        let pid = i32::MAX;
+        let wid = u32::MAX;
+        for foreground in [false, true] {
+            let mut click_args = serde_json::json!({
+                "pid": pid, "window_id": wid, "x": 12, "y": 34,
+                "delivery_mode": if foreground { "foreground" } else { "background" },
+                "action": if foreground { "press" } else { "focus" },
+                "session": "pixel-focus-refusal-native",
+            });
+            click_args[NATIVE_WINDOW_PIXELS_ARG] = serde_json::json!(true);
+            let expected = click::ClickTool::new(state.clone())
+                .invoke(click_args)
+                .await;
+            let structured = expected
+                .structured_content
+                .as_ref()
+                .expect("structured refusal");
+            assert_eq!(structured["code"], "px_window_not_found");
+            let actual = focus_by_pixel(
+                &state,
+                pid,
+                Some(wid),
+                12.0,
+                34.0,
+                foreground,
+                Some("pixel-focus-refusal-native".into()),
+                None,
+                false,
+                true,
+                None,
+            )
+            .await
+            .expect_err("native pixels for a missing window must not reach keyboard delivery");
+            assert_eq!(
+                serde_json::to_value(actual).unwrap(),
+                serde_json::to_value(expected).unwrap(),
+                "foreground={foreground}: preserve the native-pixel refusal verbatim",
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn type_text_dispatch_preserves_pixel_focus_refusal_and_recovery_guidance() {
+        let state = Arc::new(ToolState::new(false, true, None));
+        let registry = test_registry(state);
+        let ctx = unrestricted_context();
+        let pid = i32::MAX;
+        let wid = u32::MAX;
+
+        // Background without window_id reaches the background focus rung;
+        // foreground with window_id bypasses the background gate and reaches
+        // the foreground fallback rung.
+        for (foreground, window_id) in [(false, None), (true, Some(wid))] {
+            let delivery_mode = if foreground {
+                "foreground"
+            } else {
+                "background"
+            };
+            let action = if foreground { "press" } else { "focus" };
+            let mut click_args = serde_json::json!({
+                "pid": pid,
+                "x": 12,
+                "y": 34,
+                "delivery_mode": delivery_mode,
+                "action": action,
+                "session": format!("pixel-focus-click-{delivery_mode}"),
+            });
+            let mut type_args = serde_json::json!({
+                "pid": pid,
+                "x": 12,
+                "y": 34,
+                "text": "hello",
+                "delivery_mode": delivery_mode,
+                "session": format!("pixel-focus-type-{delivery_mode}"),
+            });
+            if let Some(id) = window_id {
+                click_args["window_id"] = serde_json::json!(id);
+                type_args["window_id"] = serde_json::json!(id);
+            }
+
+            let expected = registry
+                .invoke_with_context("click", click_args, ctx.clone())
+                .await;
+            let actual = registry
+                .invoke_with_context("type_text", type_args, ctx.clone())
+                .await;
+
+            assert_eq!(actual.is_error, Some(true), "delivery_mode={delivery_mode}");
+            assert!(
+                !first_text(&actual).contains("focus pixel-click"),
+                "delivery_mode={delivery_mode}: refusal text must not be masked: {}",
+                first_text(&actual),
+            );
+            let structured = actual
+                .structured_content
+                .as_ref()
+                .expect("structured refusal");
+            assert_eq!(structured["code"], "screenshot_context_missing");
+            assert_eq!(structured["reason"], "window_never_read");
+            assert!(
+                structured["hint"]
+                    .as_str()
+                    .is_some_and(|hint| !hint.is_empty()),
+                "delivery_mode={delivery_mode}: preserve producer hint",
+            );
+            assert_eq!(
+                serde_json::to_value(actual).unwrap(),
+                serde_json::to_value(expected).unwrap(),
+                "delivery_mode={delivery_mode}: preserve the full dispatched refusal",
+            );
+        }
+
+        // Once a screenshot frame exists for the session, ClickTool refuses
+        // with px_window_not_found; keeping that structured payload intact lets
+        // ToolRegistry attach both hint and next_call.
+        let session = "pixel-focus-type-missing-window";
+        let seed = registry
+            .invoke_with_context(
+                "get_window_state",
+                serde_json::json!({ "pid": pid, "window_id": wid, "session": session }),
+                ctx.clone(),
+            )
+            .await;
+        assert_ne!(seed.is_error, Some(true));
+
+        let actual = registry
+            .invoke_with_context(
+                "type_text",
+                serde_json::json!({
+                    "pid": pid,
+                    "window_id": wid,
+                    "x": 12,
+                    "y": 34,
+                    "text": "hello",
+                    "delivery_mode": "foreground",
+                    "session": session,
+                }),
+                ctx,
+            )
+            .await;
+        assert_eq!(actual.is_error, Some(true));
+        assert!(
+            !first_text(&actual).contains("focus pixel-click"),
+            "refusal text must not be masked: {}",
+            first_text(&actual),
+        );
+        let structured = actual
+            .structured_content
+            .as_ref()
+            .expect("structured refusal");
+        assert_eq!(structured["code"], "px_window_not_found");
+        assert!(
+            structured["hint"]
+                .as_str()
+                .is_some_and(|hint| !hint.is_empty()),
+            "ToolRegistry must attach recovery hint for preserved refusal code",
+        );
+        assert_eq!(
+            structured["next_call"],
+            serde_json::json!({
+                "tool": "list_windows",
+                "arguments": { "pid": pid },
+            }),
+        );
+    }
 }
 
 /// Longest a pixel focus-click waits for the focused element to cover its

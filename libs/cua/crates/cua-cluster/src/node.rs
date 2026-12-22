@@ -1018,8 +1018,8 @@ impl NodeJobs {
         }
         let ext = self.external();
         let mut acks: Vec<Option<Ack>> = vec![None; specs.len()];
-        // Accepted now: (index, previous live record, superseded run).
-        let mut accepted: Vec<(usize, Option<JobRecord>)> = Vec::new();
+        // Accepted now: (index, previous live record, cancellation token).
+        let mut accepted = Vec::new();
         // The kind each accepted job runs as here.
         let mut kinds: Vec<String> = vec![String::new(); specs.len()];
         let mut to_write = Vec::new();
@@ -1064,12 +1064,6 @@ impl NodeJobs {
                     continue;
                 }
                 kinds[i] = self.exec.kind_of(spec);
-                // A newer attempt supersedes one still running here.
-                if let Some(run) = g.runs.get(&spec.job_id)
-                    && run.attempt < spec.attempt
-                {
-                    run.token.cancel();
-                }
                 let rec = JobRecord {
                     job_id: spec.job_id.clone(),
                     attempt: spec.attempt,
@@ -1104,42 +1098,60 @@ impl NodeJobs {
                 }
                 g.running += 1;
                 *g.running_by_kind.entry(kinds[i].clone()).or_default() += 1;
+                // Make the attempt cancelable as soon as it is visible as
+                // running. A cancel or a newer attempt can arrive while the
+                // ledger write below is still in flight.
+                let token = CancellationToken::new();
+                let run = RunHandle {
+                    attempt: spec.attempt,
+                    token: token.clone(),
+                    gang: is_gang_member(spec),
+                    started: Instant::now(),
+                };
+                if let Some(old) = g.runs.insert(spec.job_id.clone(), run) {
+                    old.token.cancel();
+                }
                 g.jobs.insert(spec.job_id.clone(), rec.clone());
+                acks[i] = Some(Ack::Accepted(rec.clone()));
                 to_write.push(rec);
-                accepted.push((i, prev));
+                accepted.push((i, prev, token));
             }
         }
         if !to_write.is_empty() {
             match self.writer.append(to_write, true).await {
-                Ok(_) => {
-                    for (i, _) in &accepted {
-                        let mut spec = specs[*i].clone();
+                Ok(seqs) => {
+                    for ((i, _, token), seq) in accepted.into_iter().zip(seqs) {
+                        let mut spec = specs[i].clone();
                         // The executor sees the kind it runs as here.
-                        spec.kind = kinds[*i].clone();
-                        let token = CancellationToken::new();
-                        let rec = {
-                            let mut g = self.inner.lock().expect("jobs");
-                            g.runs.insert(
-                                spec.job_id.clone(),
-                                RunHandle {
-                                    attempt: spec.attempt,
-                                    token: token.clone(),
-                                    gang: is_gang_member(&spec),
-                                    started: Instant::now(),
-                                },
-                            );
-                            g.jobs.get(&spec.job_id).cloned().unwrap_or_default()
-                        };
-                        acks[*i] = Some(Ack::Accepted(rec));
+                        spec.kind = kinds[i].clone();
+                        if let Some(Ack::Accepted(rec)) = &mut acks[i] {
+                            rec.seq = seq;
+                        }
                         let me = self.clone();
                         tokio::spawn(async move { me.execute(spec, token).await });
                     }
                 }
                 Err(e) => {
                     let mut g = self.inner.lock().expect("jobs");
-                    for (i, prev) in accepted {
+                    for (i, prev, _) in accepted.into_iter().rev() {
                         let spec = &specs[i];
                         release(&mut g, spec, &kinds[i]);
+                        acks[i] = Some(Ack::Rejected(format!(
+                            "this host could not record the job: {e}"
+                        )));
+                        if g.runs
+                            .get(&spec.job_id)
+                            .is_some_and(|r| r.attempt == spec.attempt)
+                        {
+                            g.runs.remove(&spec.job_id);
+                        }
+                        // Do not roll back a newer delivery or fence.
+                        if g.jobs
+                            .get(&spec.job_id)
+                            .is_some_and(|r| r.attempt != spec.attempt)
+                        {
+                            continue;
+                        }
                         match prev {
                             Some(p) => {
                                 g.jobs.insert(spec.job_id.clone(), p);
@@ -1148,9 +1160,6 @@ impl NodeJobs {
                                 g.jobs.remove(&spec.job_id);
                             }
                         }
-                        acks[i] = Some(Ack::Rejected(format!(
-                            "this host could not record the job: {e}"
-                        )));
                     }
                 }
             }
@@ -1168,7 +1177,11 @@ impl NodeJobs {
     async fn execute(self: Arc<Self>, spec: JobSpec, token: CancellationToken) {
         let space = space_name(&spec.job_id, spec.attempt);
         let started = Instant::now();
-        let outcome = self.exec.run(&spec, &space, token.clone()).await;
+        let outcome = if token.is_cancelled() {
+            ExecOutcome::ended(ExecEnd::Canceled)
+        } else {
+            self.exec.run(&spec, &space, token).await
+        };
         tracing::debug!(job = %spec.job_id, attempt = spec.attempt, ms = started.elapsed().as_millis() as u64, end = ?outcome.end, "job ended");
         let max = spec.max_output_bytes as usize;
         let (stdout, t1) = tail(outcome.stdout, max);

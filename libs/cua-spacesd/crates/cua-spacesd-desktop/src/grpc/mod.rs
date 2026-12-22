@@ -81,6 +81,7 @@ pub(crate) struct DesktopState {
     pub ctx: ServerContext,
     pub leases: Arc<InputLeases>,
     pub screenshots: Mutex<VecDeque<ScreenshotRecord>>,
+    pub clipboard: Mutex<computer::ClipboardState>,
     pub a11y: Mutex<HashMap<String, A11ySnapshotRecord>>,
     pub quic: Mutex<Option<media_quic::QuicMedia>>,
     /// Who drives the pointer (presence ownership and probe idle gating).
@@ -154,6 +155,7 @@ impl DesktopServiceProvider {
             ctx,
             leases,
             screenshots: Mutex::new(VecDeque::new()),
+            clipboard: Mutex::new(computer::ClipboardState::default()),
             a11y: Mutex::new(HashMap::new()),
             quic: Mutex::new(None),
             activity: cua_spacesd_session::input_activity::global().clone(),

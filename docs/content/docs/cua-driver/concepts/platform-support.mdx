@@ -38,7 +38,7 @@ routes where the app has a real X11 window.
 | Sway (wlroots) | Supported with limits | The full Electron, Tauri, GTK, and capture catalog | Focus-bound raw background input refuses. Other wlroots compositors unproven. |
 | niri | Supported with limits | The full Electron, Tauri, GTK, and capture catalog on floating windows in a nested niri session; tiled windows once niri reports their position | Needs niri 25.08 or later. No background input. Releases after 26.04 expose per-toplevel capture (niri#4599), and window capture uses that exact toplevel source; 26.04 has no per-toplevel protocol, so placed windows are cropped from the output. Tiled windows get window-coordinate input, and cropped window capture, only on niri releases that report `tile_pos_in_workspace_view` for them (niri#4711, after 26.04), and only while they intersect the workspace view; on 26.04 both refuse a tiled window and point at `get_desktop_state`. Window capture copies the window's output, including with several outputs, and `get_desktop_state`/desktop-scope input use the composed bounding box; window-coordinate input still needs one output. Overlapping floating windows refuse pointer input and output crops; the toplevel source captures a covered window's own content. Keep animations under 1 s. Client-side-decorated apps need `prefer-no-csd` for element frames; when frames are omitted, `get_window_state` returns `frame_suppressed` and `frame_suppressed_reason`. |
 | GNOME/Mutter | Supported with limits | AT-SPI, GTK controls, compositor geometry and capture, foreground activation, portal/libei input | Needs the bundled [WinRects Shell helper](/cua-driver/quickstart) and one Shell restart. Portal video recording incomplete. |
-| KDE/KWin | Experimental | Plasma 6 startup, GTK AT-SPI discovery, portal availability | Raw target-addressed input runs only in the foreground with the optional Cua KWin helper's input gate loaded, and otherwise refuses. Desktop video through the portal ScreenCast needs a `portal-capture` build and a one-time portal monitor grant. |
+| KDE/KWin | Experimental | Plasma 6 startup, GTK AT-SPI discovery, portal availability | Raw target-addressed input runs only in the foreground with the optional Cua KWin helper's input gate loaded, and otherwise refuses. On KWin 6.7 and older, desktop-entry grants follow the registered executable path; see [KDE and KWin](#kde-and-kwin). Desktop video through the portal ScreenCast needs a `portal-capture` build and a one-time portal monitor grant. |
 | Hyprland / Omarchy | Experimental | [Qualified isolated input](#hyprland-and-omarchy) since 0.24.0 | Does not inherit Sway coverage. |
 | `cua-compositor` (nested) | Experimental | Native GTK behavior, capture, per-surface raw input | Owns its own compositor; says nothing about stock Wayland. |
 | XWayland | Supported with limits | X11 routes for real X11 windows; AT-SPI fallback | Depends on whether the app actually uses X11. |
@@ -57,6 +57,14 @@ an error instead of falling back to sampled capture.
 Distribution names (Ubuntu, Arch) do not matter much; what matters is the
 display session and the app's backend. A portal grant belongs to the runtime
 that received it and may prompt again after a restart.
+
+### KDE and KWin
+
+On KDE Plasma Wayland, exact window listing, window capture, and activation use `org_kde_plasma_window_management` and `org.kde.KWin.ScreenShot2` when enabled with `cua-driver kwin-capture on` (off by default; see [`cua-driver kwin-capture`](/cua-driver/reference/cli/serve-and-configure#cua-driver-kwin-capture)).
+
+On KWin 6.7 and older with permission checks enabled, those desktop-entry grants are stored in `~/.local/share/applications/ai.cua.driver.desktop` (under `$XDG_DATA_HOME` when set) and follow the registered executable path (`Exec`). KWin resolves symlinks when checking, so standard release installs registered through `packages/current` keep their grant across updates. KWin 6.8 and newer do not check this desktop entry.
+
+If you move the binary or upgrade to a new versioned executable path, the existing entry still names the previous executable and KWin 6.7 and older withhold `org_kde_plasma_window_management` and `ScreenShot2` from the new binary. Window listing then falls back to the optional read-only KWin helper when loaded, and foreground input against those helper IDs is refused. After moving or upgrading a binary, run `cua-driver kwin-capture status` (or `cua-driver doctor`) and rerun `cua-driver kwin-capture on` with that binary if the entry is missing or names another executable.
 
 ### Hyprland and Omarchy
 

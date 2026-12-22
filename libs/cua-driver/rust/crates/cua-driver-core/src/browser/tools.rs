@@ -946,6 +946,78 @@ mod tests {
         managed_extension_policy: std::sync::Mutex<Option<String>>,
         /// The arguments of each isolated browser command core built.
         launched_args: std::sync::Mutex<Vec<Vec<String>>>,
+        /// Optional foreground simulation for isolated launch tests.
+        #[cfg(unix)]
+        focus: std::sync::Mutex<Option<MockLaunchFocus>>,
+    }
+
+    #[cfg(unix)]
+    #[derive(Clone, Default)]
+    struct MockLaunchFocus {
+        /// Frontmost PID returned by `frontmost_app_pid` before and after launch.
+        frontmost: Option<i64>,
+        /// If `true`, `spawn_isolated_browser` switches `frontmost` to the spawned child PID.
+        steal_on_spawn: bool,
+        /// If `Some(pid)`, `spawn_isolated_browser` switches `frontmost` to this third app
+        /// (after `steal_on_spawn` when both are set).
+        switch_to_third_app: Option<i64>,
+        /// Value returned by `watch_browser_foreground`'s `finish()`.
+        watch_saw_activation: bool,
+        /// Value returned by `IsolatedBrowserProcess::finish_launch_foreground()`.
+        guard_report: crate::browser::IsolatedLaunchForeground,
+        /// Value returned by `restore_frontmost_app`.
+        restore_succeeds: bool,
+        /// Recorded `(previous_pid, browser_pid)` restore calls.
+        restores: Vec<(i64, i64)>,
+        /// Recorded `runtime_pid` passed to `finish_launch_foreground`.
+        finished_runtime_pids: Vec<Option<i64>>,
+    }
+
+    #[cfg(unix)]
+    struct MockForegroundWatch(bool);
+
+    #[cfg(unix)]
+    impl crate::browser::BrowserForegroundWatch for MockForegroundWatch {
+        fn finish(self: Box<Self>) -> bool {
+            self.0
+        }
+    }
+
+    #[cfg(unix)]
+    struct ObservedMockChild {
+        inner: std::process::Child,
+        launches: Arc<LaunchSignals>,
+    }
+
+    #[cfg(unix)]
+    impl crate::browser::IsolatedBrowserProcess for ObservedMockChild {
+        fn id(&self) -> u32 {
+            self.inner.id()
+        }
+
+        fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+            self.inner.try_wait()
+        }
+
+        fn kill(&mut self) -> std::io::Result<()> {
+            self.inner.kill()
+        }
+
+        fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+            self.inner.wait()
+        }
+
+        fn finish_launch_foreground(
+            &mut self,
+            runtime_pid: Option<i64>,
+        ) -> crate::browser::IsolatedLaunchForeground {
+            let mut guard = self.launches.focus.lock().unwrap();
+            let Some(focus) = guard.as_mut() else {
+                return crate::browser::IsolatedLaunchForeground::default();
+            };
+            focus.finished_runtime_pids.push(runtime_pid);
+            focus.guard_report
+        }
     }
 
     impl MockPlatform {
@@ -1149,7 +1221,65 @@ mod tests {
             stand_in.arg("30");
             #[cfg(unix)]
             std::os::unix::process::CommandExt::process_group(&mut stand_in, 0);
-            Ok(Box::new(stand_in.spawn().unwrap()))
+            let child = stand_in.spawn().unwrap();
+            #[cfg(unix)]
+            {
+                let child_pid = i64::from(child.id());
+                if let Some(focus) = self.launches.focus.lock().unwrap().as_mut() {
+                    if focus.steal_on_spawn {
+                        focus.frontmost = Some(child_pid);
+                    }
+                    if let Some(third) = focus.switch_to_third_app {
+                        focus.frontmost = Some(third);
+                    }
+                }
+                Ok(Box::new(ObservedMockChild {
+                    inner: child,
+                    launches: Arc::clone(&self.launches),
+                }))
+            }
+            #[cfg(not(unix))]
+            Ok(Box::new(child))
+        }
+
+        #[cfg(unix)]
+        fn frontmost_app_pid(&self) -> Option<i64> {
+            self.launches
+                .focus
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|focus| focus.frontmost)
+        }
+
+        #[cfg(unix)]
+        fn watch_browser_foreground(
+            &self,
+            _browser_pid: i64,
+        ) -> Option<Box<dyn crate::browser::BrowserForegroundWatch>> {
+            let saw = self
+                .launches
+                .focus
+                .lock()
+                .unwrap()
+                .as_ref()?
+                .watch_saw_activation;
+            Some(Box::new(MockForegroundWatch(saw)))
+        }
+
+        #[cfg(unix)]
+        fn restore_frontmost_app(&self, previous_pid: i64, browser_pid: i64) -> bool {
+            let mut guard = self.launches.focus.lock().unwrap();
+            let Some(focus) = guard.as_mut() else {
+                return false;
+            };
+            focus.restores.push((previous_pid, browser_pid));
+            if focus.restore_succeeds {
+                focus.frontmost = Some(previous_pid);
+                true
+            } else {
+                false
+            }
         }
     }
 
@@ -1675,6 +1805,175 @@ mod tests {
             "{refusal}"
         );
         assert_eq!(launches.spawned.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn isolated_launch_preserves_and_reports_foreground_accurately() {
+        use crate::browser::IsolatedLaunchForeground;
+
+        let run = |focus: MockLaunchFocus| async move {
+            let launches = Arc::new(LaunchSignals::default());
+            *launches.focus.lock().unwrap() = Some(focus);
+            let engine = observed_launching_engine(std::time::Duration::ZERO, launches.clone());
+            let (session, owner) = start_lifecycle_session(None);
+            let prepared =
+                prepare_isolated(&engine, &session, &owner, json!({ "mode": "isolated_new" }))
+                    .await;
+            let pid = prepared["prepared_pid"].as_i64().unwrap();
+            crate::session::end_session(&session);
+            let final_focus = launches.focus.lock().unwrap().clone().unwrap();
+            (prepared, pid, final_focus)
+        };
+
+        // Prior foreground never stolen -> both false, no restore.
+        let (prepared, pid, focus) = run(MockLaunchFocus {
+            frontmost: Some(99),
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(prepared["side_effects"]["foregrounded_window"], false);
+        assert_eq!(prepared["side_effects"]["restored_frontmost_app"], false);
+        assert!(focus.restores.is_empty());
+        assert_eq!(focus.finished_runtime_pids, vec![Some(pid)]);
+        assert_eq!(focus.frontmost, Some(99));
+
+        // Browser steals foreground and restore succeeds -> both true (matches #7884 contract).
+        let (prepared, pid, focus) = run(MockLaunchFocus {
+            frontmost: Some(99),
+            steal_on_spawn: true,
+            restore_succeeds: true,
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(prepared["side_effects"]["foregrounded_window"], true);
+        assert_eq!(prepared["side_effects"]["restored_frontmost_app"], true);
+        assert_eq!(focus.restores, vec![(99, pid)]);
+        assert_eq!(focus.frontmost, Some(99));
+
+        // Platform launch guard already restored the prior app before prepare finished.
+        let (prepared, _pid, focus) = run(MockLaunchFocus {
+            frontmost: Some(99),
+            guard_report: IsolatedLaunchForeground {
+                came_forward: true,
+                restored_frontmost: true,
+                may_restore: true,
+            },
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(prepared["side_effects"]["foregrounded_window"], true);
+        assert_eq!(prepared["side_effects"]["restored_frontmost_app"], true);
+        assert!(focus.restores.is_empty());
+
+        // Guard restored earlier, then browser popped back and final restore fails.
+        let (prepared, pid, focus) = run(MockLaunchFocus {
+            frontmost: Some(99),
+            steal_on_spawn: true,
+            guard_report: IsolatedLaunchForeground {
+                came_forward: true,
+                restored_frontmost: true,
+                may_restore: true,
+            },
+            restore_succeeds: false,
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(prepared["side_effects"]["foregrounded_window"], true);
+        assert_eq!(prepared["side_effects"]["restored_frontmost_app"], false);
+        assert_eq!(focus.restores, vec![(99, pid)]);
+
+        // Browser steals foreground and restore fails -> remains foreground, reported honestly.
+        let (prepared, pid, focus) = run(MockLaunchFocus {
+            frontmost: Some(99),
+            steal_on_spawn: true,
+            restore_succeeds: false,
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(prepared["side_effects"]["foregrounded_window"], true);
+        assert_eq!(prepared["side_effects"]["restored_frontmost_app"], false);
+        assert_eq!(focus.restores, vec![(99, pid)]);
+        assert_eq!(focus.frontmost, Some(pid));
+
+        // User switches to a third app mid-launch without browser stealing -> untouched.
+        let (prepared, _pid, focus) = run(MockLaunchFocus {
+            frontmost: Some(99),
+            switch_to_third_app: Some(77),
+            restore_succeeds: true,
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(prepared["side_effects"]["foregrounded_window"], false);
+        assert_eq!(prepared["side_effects"]["restored_frontmost_app"], false);
+        assert!(focus.restores.is_empty());
+        assert_eq!(focus.frontmost, Some(77));
+
+        // Browser briefly stole foreground, then user switched to a third app -> untouched.
+        let (prepared, _pid, focus) = run(MockLaunchFocus {
+            frontmost: Some(99),
+            steal_on_spawn: true,
+            switch_to_third_app: Some(77),
+            watch_saw_activation: true,
+            restore_succeeds: true,
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(prepared["side_effects"]["foregrounded_window"], true);
+        assert_eq!(prepared["side_effects"]["restored_frontmost_app"], false);
+        assert!(focus.restores.is_empty());
+        assert_eq!(focus.frontmost, Some(77));
+
+        // Guard stood down (e.g. user clicked the launched browser) -> no restore.
+        let (prepared, pid, focus) = run(MockLaunchFocus {
+            frontmost: Some(99),
+            steal_on_spawn: true,
+            guard_report: IsolatedLaunchForeground {
+                came_forward: true,
+                restored_frontmost: false,
+                may_restore: false,
+            },
+            restore_succeeds: true,
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(prepared["side_effects"]["foregrounded_window"], true);
+        assert_eq!(prepared["side_effects"]["restored_frontmost_app"], false);
+        assert!(focus.restores.is_empty());
+        assert_eq!(focus.frontmost, Some(pid));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_isolated_launch_records_foreground_steal_and_restores_prior() {
+        use std::sync::atomic::Ordering;
+        let launches = Arc::new(LaunchSignals::default());
+        launches.prompt_on_launch.store(true, Ordering::SeqCst);
+        *launches.focus.lock().unwrap() = Some(MockLaunchFocus {
+            frontmost: Some(99),
+            steal_on_spawn: true,
+            restore_succeeds: true,
+            ..Default::default()
+        });
+        let tool = BrowserPrepareTool::new(observed_launching_engine(
+            std::time::Duration::ZERO,
+            launches.clone(),
+        ));
+        let response = tool
+            .invoke(json!({
+                "allow_launch": true,
+                "profile": { "mode": "isolated_new" },
+                "session": "prompt-on-launch-with-steal"
+            }))
+            .await;
+        let refusal = &structured(&response)["refusal"];
+        assert_eq!(refusal["detail"]["reason"], "security_prompt_appeared");
+        assert_eq!(refusal["detail"]["foregrounded_window"], true);
+        assert_eq!(refusal["detail"]["restored_frontmost_app"], true);
+        let focus = launches.focus.lock().unwrap().clone().unwrap();
+        assert_eq!(focus.finished_runtime_pids, vec![None]);
+        assert_eq!(focus.restores.len(), 1);
+        assert_eq!(focus.restores[0].0, 99);
     }
 
     #[tokio::test]

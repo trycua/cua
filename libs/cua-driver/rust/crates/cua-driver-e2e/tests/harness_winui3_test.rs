@@ -1110,7 +1110,7 @@ fn harness_winui3_text_drag_select() {
         assert_eq!(stable_text(&state_path, "txt-selectable-selection"), "");
 
         // The default capture carries the screenshot the pixel coordinates
-        // are measured in; an `ax` read of a WinUI3 window has none.
+        // are measured in; `include_screenshot: false` omits it.
         let snap = driver.call(
             "get_window_state",
             serde_json::json!({"pid": pid as i64, "window_id": wid}),

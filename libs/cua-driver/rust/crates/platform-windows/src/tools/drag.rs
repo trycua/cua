@@ -255,11 +255,10 @@ impl Tool for DragTool {
         // The refusal names the drag's own event kind (mouse_move), not the
         // click kind the shared click/double-click gate reports.
         if delivery.is_background() {
-            let is_winui3 = tokio::task::spawn_blocking(move || {
-                crate::input::delivery::is_winui3_target_window(hwnd)
-            })
-            .await
-            .unwrap_or(false);
+            let is_winui3 =
+                spawn_blocking(move || crate::input::delivery::is_winui3_target_window(hwnd))
+                    .await
+                    .unwrap_or(false);
             if is_winui3 {
                 return crate::input::delivery::background_unavailable_error(
                     hwnd,

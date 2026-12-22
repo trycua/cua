@@ -73,6 +73,42 @@ fn press_key_chord(mods: &[String], key: &str) -> Option<Vec<String>> {
     Some(chord)
 }
 
+#[cfg(test)]
+#[test]
+fn press_key_wayland_foreground_uses_target_foreground_after_background_refusal() {
+    use crate::desktop::{Compositor, Desktop};
+    use crate::interaction::{foreground_policy, RestoreMode};
+
+    assert_eq!(
+        foreground_policy(Desktop::Wayland(Compositor::Other)).key,
+        RestoreMode::RestorePrevious
+    );
+    let source = include_str!("press_key.rs");
+    let invoke = source
+        .rsplit_once("impl Tool for PressKeyTool {")
+        .unwrap()
+        .1
+        .split_once("async fn invoke")
+        .unwrap()
+        .1;
+    let bg_refusal = invoke
+        .find("unavailable_wayland_focused_input_background")
+        .expect("press_key must refuse background delivery on native Wayland");
+    let wayland_branch = invoke
+        .find("if crate::wayland::is_wayland() {")
+        .expect("press_key must keep its native Wayland branch");
+    assert!(bg_refusal < wayland_branch);
+    let tail = &invoke[wayland_branch..];
+    let fg_guard = tail
+        .find("crate::interaction::with_target_foreground")
+        .expect("press_key must activate and verify via with_target_foreground");
+    let focused_send = tail
+        .find("crate::wayland::press_key_focused")
+        .expect("press_key must inject keys only inside the verified foreground transaction");
+    assert!(fg_guard < focused_send);
+    assert!(tail.contains("crate::interaction::session_policy().key"));
+}
+
 #[async_trait]
 impl Tool for PressKeyTool {
     fn def(&self) -> &ToolDef {

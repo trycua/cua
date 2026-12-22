@@ -72,11 +72,15 @@ pub struct AtspiNode {
     pub role: String,
     pub name: Option<String>,
     pub value: Option<String>,
-    /// Checked state when the accessibility backend exposes one for a toggle.
-    pub checked: Option<bool>,
+    /// Checked state when AT-SPI marks the control `CHECKABLE`
+    /// (`true`, `false`, or `"mixed"` for `INDETERMINATE`).
+    pub checked: Option<cua_driver_contract::CheckedState>,
+    /// Expanded state when AT-SPI marks the control `EXPANDABLE`.
+    pub expanded: Option<bool>,
     /// Enabled state when the accessibility backend returned a state set.
     pub enabled: Option<bool>,
-    /// Toggle/selection state for selectable controls.
+    /// Selection state for selectable controls (not conflated with `checked` on
+    /// checkboxes).
     pub selected: Option<bool>,
     /// Keyboard-focus state when the native AT-SPI state set is available.
     /// Browser consent uses this as structural contradiction evidence; it is
@@ -1051,6 +1055,7 @@ pub(crate) fn x11_property_tree(
         name: (!title.is_empty()).then_some(title),
         value: None,
         checked: None,
+        expanded: None,
         enabled: None,
         selected: None,
         focused: None,
@@ -1142,6 +1147,7 @@ mod budget_tests {
                 name: Some(name.into()),
                 value: None,
                 checked: None,
+                expanded: None,
                 enabled: Some(true),
                 selected: None,
                 focused: None,
@@ -1446,6 +1452,7 @@ mod token_dispatch_tests {
             name: Some("Cancel".into()),
             value: None,
             checked: None,
+            expanded: None,
             enabled: Some(true),
             selected: None,
             focused: None,

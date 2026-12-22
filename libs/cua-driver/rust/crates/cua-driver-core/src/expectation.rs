@@ -784,6 +784,8 @@ fn project_element(element: &Value) -> Value {
         "value",
         "enabled",
         "selected",
+        "checked",
+        "expanded",
         "display_only",
         "frame",
     ] {

@@ -1582,6 +1582,14 @@
                     "null"
                   ]
                 },
+                "checked": {
+                  "enum": [
+                    true,
+                    false,
+                    "mixed",
+                    null
+                  ]
+                },
                 "custom_actions": {
                   "items": {
                     "properties": {
@@ -1618,6 +1626,12 @@
                   ]
                 },
                 "enabled": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "expanded": {
                   "type": [
                     "boolean",
                     "null"

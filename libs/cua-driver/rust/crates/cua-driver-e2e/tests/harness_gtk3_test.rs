@@ -1706,6 +1706,10 @@ fn harness_gtk3_verify_state() {
                         }},
                         {"element": {
                             "selector": {"label_contains": "chk-agree"},
+                            "exists": true
+                        }},
+                        {"element": {
+                            "selector": {"label_contains": "selection-alpha"},
                             "exists": true,
                             "selected": false
                         }}

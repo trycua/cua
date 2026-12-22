@@ -10,14 +10,16 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::windows::process::CommandExt as _;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use cua_driver_core::browser::platform::{
     BrowserConsentOutcome, BrowserConsentRequest, BrowserPlatform, BrowserVisualAction,
     BrowserVisualActionKind, ExistingProfileSetupOutcome, ExistingProfileSetupRequest,
-    IsolatedBrowserProcess, PrepareAction, PrepareOutcome, PrepareRequest,
+    IsolatedBrowserProcess, IsolatedLaunchForeground, PrepareAction, PrepareOutcome,
+    PrepareRequest,
 };
 use cua_driver_core::browser::refusal::{BrowserRefusal, BrowserRefusalCode};
 use cua_driver_core::browser::types::{
@@ -39,9 +41,10 @@ use crate::browser_isolated_selection::{
     decide_isolated_browser, InstallationWriteAccess, IsolatedBrowserDecision,
     IsolatedCandidateFacts, NO_PROTECTED_BROWSER_MESSAGE,
 };
+use crate::browser_launch_focus::{ForegroundWindow, LaunchFocusGuard, LaunchFocusStep};
 use crate::browser_standard_user::{
-    browser_launch_context, require_profile_writable, spawn_with_token, with_impersonation,
-    BrowserLaunchContext,
+    browser_launch_context, require_profile_writable, spawn_with_token, spawn_without_activation,
+    with_impersonation, BrowserLaunchContext,
 };
 use windows::core::{BOOL, PCWSTR};
 use windows::Win32::Foundation::{
@@ -69,15 +72,29 @@ use windows::Win32::System::Threading::{
     PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::Shell::{
     FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, SHGetKnownFolderPath, KF_FLAG_DEFAULT,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetWindowRect, GA_ROOT};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetAncestor, GetForegroundWindow, GetGUIThreadInfo, GetWindowRect, GetWindowThreadProcessId,
+    IsIconic, GA_ROOT, GUITHREADINFO, GUI_INMENUMODE, GUI_POPUPMENUMODE,
+};
+
+const WINDOWS_LAUNCH_WATCH_CEILING: Duration = Duration::from_secs(30);
+const WINDOWS_LAUNCH_WATCH_SLICE: Duration = Duration::from_millis(15);
+const WINDOWS_LAUNCH_RESTORE_GAP: Duration = Duration::from_millis(200);
+const WINDOWS_WINDOW_APPEAR_WAIT: Duration = Duration::from_millis(800);
+const WINDOWS_WINDOW_APPEAR_POLL: Duration = Duration::from_millis(25);
+const WINDOWS_POST_WINDOW_SETTLE: Duration = Duration::from_millis(120);
+const WINDOWS_POST_WINDOW_POLL: Duration = Duration::from_millis(20);
+const WINDOWS_FINAL_RESTORE_ATTEMPTS: usize = 2;
 
 #[derive(Clone)]
 pub struct WindowsBrowserPlatform {
     cursor_registry: Arc<cursor_overlay::CursorRegistry>,
     browser_cursors: Arc<Mutex<BrowserCursorTracker>>,
+    last_foreground_by_pid: Arc<Mutex<HashMap<u32, u64>>>,
 }
 
 impl WindowsBrowserPlatform {
@@ -85,7 +102,343 @@ impl WindowsBrowserPlatform {
         Self {
             cursor_registry,
             browser_cursors: Arc::new(Mutex::new(BrowserCursorTracker::default())),
+            last_foreground_by_pid: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+}
+
+fn lock_focus_guard(state: &Mutex<LaunchFocusGuard>) -> MutexGuard<'_, LaunchFocusGuard> {
+    state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn current_foreground_window() -> Option<ForegroundWindow> {
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let id = hwnd.0 as usize as u64;
+    let pid = crate::win32::window_owner_pid(id)?;
+    Some(ForegroundWindow { hwnd: id, pid })
+}
+
+fn prior_window_restorable(window: ForegroundWindow) -> bool {
+    if window.hwnd == 0 || window.pid == 0 {
+        return false;
+    }
+    if crate::win32::window_owner_pid(window.hwnd) != Some(window.pid) {
+        return false;
+    }
+    let hwnd = HWND(window.hwnd as usize as *mut c_void);
+    unsafe { IsWindowEnabled(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
+}
+
+fn menu_open_on_foreground(hwnd_id: u64) -> bool {
+    let hwnd = HWND(hwnd_id as usize as *mut c_void);
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    let tid = unsafe { GetWindowThreadProcessId(hwnd, None) };
+    if tid == 0 || unsafe { GetGUIThreadInfo(tid, &mut info) }.is_err() {
+        return false;
+    }
+    (info.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE)).0 != 0
+}
+
+fn restore_foreground_window_assisted(
+    target: ForegroundWindow,
+    is_still_browser: impl Fn(u32) -> bool,
+) -> bool {
+    if !prior_window_restorable(target) {
+        return false;
+    }
+    let Some(current) = current_foreground_window() else {
+        return false;
+    };
+    if !is_still_browser(current.pid) || menu_open_on_foreground(current.hwnd) {
+        return false;
+    }
+    let target_hwnd = HWND(target.hwnd as usize as *mut c_void);
+    let _ = unsafe { crate::input::force_foreground_assisted(target_hwnd) };
+    current_foreground_window() == Some(target)
+}
+
+fn observe_with_descendant_check(
+    state: &Mutex<LaunchFocusGuard>,
+    current: Option<ForegroundWindow>,
+) -> LaunchFocusStep {
+    let check = {
+        let guard = lock_focus_guard(state);
+        guard
+            .needs_descendant_check(current)
+            .map(|pid| (guard.child_pid(), pid))
+    };
+    if let Some((child_pid, candidate_pid)) = check {
+        let is_descendant = child_pid != 0
+            && crate::win32::related_processes(child_pid, "").contains(&candidate_pid);
+        let mut guard = lock_focus_guard(state);
+        if is_descendant {
+            guard.add_browser_pid(candidate_pid);
+        } else {
+            guard.mark_unrelated_pid(candidate_pid);
+        }
+        return guard.observe(current);
+    }
+    lock_focus_guard(state).observe(current)
+}
+
+fn release_foreground_lock(lock: &Mutex<Option<crate::input::ForegroundLockGuard>>) {
+    if let Ok(mut slot) = lock.lock() {
+        *slot = None;
+    }
+}
+
+fn poll_and_restore_windows_launch(
+    state: &Mutex<LaunchFocusGuard>,
+    foreground_lock: &Mutex<Option<crate::input::ForegroundLockGuard>>,
+    last_restore_attempt: &mut Option<Instant>,
+    min_restore_gap: Duration,
+) -> LaunchFocusStep {
+    let current = current_foreground_window();
+    let step = observe_with_descendant_check(state, current);
+    if step != LaunchFocusStep::Restore {
+        return step;
+    }
+    if last_restore_attempt.is_some_and(|at| at.elapsed() < min_restore_gap) {
+        return step;
+    }
+    let (prior, browser_pids) = {
+        let guard = lock_focus_guard(state);
+        let Some(prior) = guard.prior() else {
+            return LaunchFocusStep::KeepWatching;
+        };
+        (prior, guard.browser_pids())
+    };
+    if current.is_some_and(|window| menu_open_on_foreground(window.hwnd)) {
+        return LaunchFocusStep::KeepWatching;
+    }
+    if !prior_window_restorable(prior) {
+        lock_focus_guard(state).mark_prior_unrestorable();
+        release_foreground_lock(foreground_lock);
+        return LaunchFocusStep::StandDown;
+    }
+    release_foreground_lock(foreground_lock);
+    *last_restore_attempt = Some(Instant::now());
+    let restored = restore_foreground_window_assisted(prior, |pid| browser_pids.contains(&pid));
+    let after = current_foreground_window();
+    if restored {
+        lock_focus_guard(state).record_restore(true);
+    } else if after.is_some_and(|window| window != prior && !browser_pids.contains(&window.pid)) {
+        lock_focus_guard(state).record_restore(false);
+        return observe_with_descendant_check(state, after);
+    } else {
+        lock_focus_guard(state).record_restore(false);
+    }
+    LaunchFocusStep::Restore
+}
+
+struct GuardedWindowsBrowserProcess {
+    child: Box<dyn IsolatedBrowserProcess>,
+    state: Arc<Mutex<LaunchFocusGuard>>,
+    foreground_lock: Arc<Mutex<Option<crate::input::ForegroundLockGuard>>>,
+    stop: Arc<AtomicBool>,
+    watcher: Option<std::thread::JoinHandle<()>>,
+}
+
+impl GuardedWindowsBrowserProcess {
+    fn start(
+        child: Box<dyn IsolatedBrowserProcess>,
+        prior: Option<ForegroundWindow>,
+        foreground_lock: crate::input::ForegroundLockGuard,
+    ) -> Self {
+        let child_pid = child.id();
+        let state = Arc::new(Mutex::new(LaunchFocusGuard::new(prior, child_pid)));
+        let foreground_lock = Arc::new(Mutex::new(Some(foreground_lock)));
+        let stop = Arc::new(AtomicBool::new(false));
+        let watcher = if child_pid != 0 {
+            let watch_state = Arc::clone(&state);
+            let watch_lock = Arc::clone(&foreground_lock);
+            let watch_stop = Arc::clone(&stop);
+            Some(std::thread::spawn(move || {
+                let deadline = Instant::now() + WINDOWS_LAUNCH_WATCH_CEILING;
+                let mut last_attempt = None;
+                while !watch_stop.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    let step = poll_and_restore_windows_launch(
+                        &watch_state,
+                        &watch_lock,
+                        &mut last_attempt,
+                        WINDOWS_LAUNCH_RESTORE_GAP,
+                    );
+                    if step == LaunchFocusStep::StandDown {
+                        release_foreground_lock(&watch_lock);
+                    }
+                    let done = {
+                        let guard = lock_focus_guard(&watch_state);
+                        guard.stood_down() && guard.came_forward()
+                    };
+                    if done {
+                        break;
+                    }
+                    std::thread::sleep(WINDOWS_LAUNCH_WATCH_SLICE);
+                }
+                release_foreground_lock(&watch_lock);
+            }))
+        } else {
+            None
+        };
+        Self {
+            child,
+            state,
+            foreground_lock,
+            stop,
+            watcher,
+        }
+    }
+
+    fn stop_watcher(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(watcher) = self.watcher.take() {
+            let _ = watcher.join();
+        }
+    }
+
+    fn has_visible_browser_window(&self, runtime_pid: u32) -> bool {
+        let child_pid = self.child.id();
+        !crate::win32::list_windows(Some(runtime_pid)).is_empty()
+            || (child_pid != 0
+                && child_pid != runtime_pid
+                && !crate::win32::list_windows(Some(child_pid)).is_empty())
+    }
+}
+
+impl IsolatedBrowserProcess for GuardedWindowsBrowserProcess {
+    fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        self.child.try_wait()
+    }
+
+    fn kill(&mut self) -> std::io::Result<()> {
+        self.stop_watcher();
+        release_foreground_lock(&self.foreground_lock);
+        self.child.kill()
+    }
+
+    fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        let status = self.child.wait();
+        self.stop_watcher();
+        release_foreground_lock(&self.foreground_lock);
+        status
+    }
+
+    fn with_browser_file_authority(&self, work: &mut dyn FnMut()) -> std::io::Result<()> {
+        self.child.with_browser_file_authority(work)
+    }
+
+    fn finish_launch_foreground(&mut self, runtime_pid: Option<i64>) -> IsolatedLaunchForeground {
+        self.stop_watcher();
+        let runtime_pid = runtime_pid
+            .and_then(|pid| u32::try_from(pid).ok())
+            .filter(|pid| *pid != 0);
+        if let Some(pid) = runtime_pid {
+            lock_focus_guard(&self.state).promote_runtime_pid(pid);
+        }
+        let mut last_attempt = None;
+        if let Some(rt_pid) = runtime_pid {
+            // Chromium can publish DevToolsActivePort shortly before showing
+            // and activating its first window. Wait briefly only while no
+            // window is visible yet and the browser has not already activated.
+            let appear_deadline = Instant::now() + WINDOWS_WINDOW_APPEAR_WAIT;
+            while Instant::now() < appear_deadline {
+                let keep_waiting = {
+                    let guard = lock_focus_guard(&self.state);
+                    !guard.came_forward() && !guard.stood_down()
+                };
+                if !keep_waiting || self.has_visible_browser_window(rt_pid) {
+                    break;
+                }
+                let step = poll_and_restore_windows_launch(
+                    &self.state,
+                    &self.foreground_lock,
+                    &mut last_attempt,
+                    Duration::from_millis(50),
+                );
+                if matches!(step, LaunchFocusStep::Restore | LaunchFocusStep::StandDown) {
+                    break;
+                }
+                std::thread::sleep(WINDOWS_WINDOW_APPEAR_POLL);
+            }
+
+            let settle_deadline = Instant::now() + WINDOWS_POST_WINDOW_SETTLE;
+            while Instant::now() < settle_deadline {
+                let keep_waiting = {
+                    let guard = lock_focus_guard(&self.state);
+                    !guard.came_forward() && !guard.stood_down()
+                };
+                if !keep_waiting {
+                    break;
+                }
+                let step = poll_and_restore_windows_launch(
+                    &self.state,
+                    &self.foreground_lock,
+                    &mut last_attempt,
+                    Duration::from_millis(50),
+                );
+                if matches!(step, LaunchFocusStep::Restore | LaunchFocusStep::StandDown) {
+                    break;
+                }
+                std::thread::sleep(WINDOWS_POST_WINDOW_POLL);
+            }
+
+            for attempt in 0..WINDOWS_FINAL_RESTORE_ATTEMPTS {
+                let can_try = {
+                    let guard = lock_focus_guard(&self.state);
+                    !guard.stood_down() && guard.prior().is_some()
+                };
+                if !can_try {
+                    break;
+                }
+                let step = poll_and_restore_windows_launch(
+                    &self.state,
+                    &self.foreground_lock,
+                    &mut last_attempt,
+                    Duration::ZERO,
+                );
+                if step != LaunchFocusStep::Restore
+                    || lock_focus_guard(&self.state).restored_frontmost()
+                {
+                    break;
+                }
+                if attempt + 1 < WINDOWS_FINAL_RESTORE_ATTEMPTS {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        } else {
+            let _ = poll_and_restore_windows_launch(
+                &self.state,
+                &self.foreground_lock,
+                &mut last_attempt,
+                Duration::ZERO,
+            );
+        }
+        release_foreground_lock(&self.foreground_lock);
+        let current = current_foreground_window();
+        let _ = observe_with_descendant_check(&self.state, current);
+        lock_focus_guard(&self.state).report(current, false)
+    }
+}
+
+impl Drop for GuardedWindowsBrowserProcess {
+    fn drop(&mut self) {
+        self.stop_watcher();
+        release_foreground_lock(&self.foreground_lock);
     }
 }
 
@@ -2012,18 +2365,39 @@ impl BrowserPlatform for WindowsBrowserPlatform {
         mut command: std::process::Command,
         profile: &std::path::Path,
     ) -> Result<Box<dyn IsolatedBrowserProcess>, BrowserRefusal> {
-        match browser_launch_context()? {
-            BrowserLaunchContext::Driver => command
-                .spawn()
-                .map(|child| Box::new(child) as Box<dyn IsolatedBrowserProcess>)
-                .map_err(|error| {
-                    BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserRouteUnavailable,
-                        format!("could not launch an isolated browser process: {error}"),
-                    )
-                }),
+        let context = browser_launch_context()?;
+        if let BrowserLaunchContext::StandardUser(token) = &context {
+            require_profile_writable(token, profile)?;
+        }
+        let prior = current_foreground_window();
+        let foreground_lock = crate::input::ForegroundLockGuard::acquire();
+        let child: Box<dyn IsolatedBrowserProcess> = match context {
+            BrowserLaunchContext::Driver => {
+                let can_use_no_activate = command.get_envs().next().is_none()
+                    && command.get_current_dir().is_none()
+                    && std::env::var_os("CUA_E2E_BROWSER_STDERR").is_none();
+                if can_use_no_activate {
+                    spawn_without_activation(&command)
+                        .map(|child| Box::new(child) as Box<dyn IsolatedBrowserProcess>)
+                        .map_err(|error| {
+                            BrowserRefusal::new(
+                                BrowserRefusalCode::BrowserRouteUnavailable,
+                                format!("could not launch an isolated browser process: {error}"),
+                            )
+                        })?
+                } else {
+                    command
+                        .spawn()
+                        .map(|child| Box::new(child) as Box<dyn IsolatedBrowserProcess>)
+                        .map_err(|error| {
+                            BrowserRefusal::new(
+                                BrowserRefusalCode::BrowserRouteUnavailable,
+                                format!("could not launch an isolated browser process: {error}"),
+                            )
+                        })?
+                }
+            }
             BrowserLaunchContext::StandardUser(token) => {
-                require_profile_writable(&token, profile)?;
                 tracing::info!(
                     "launching the isolated browser with a standard-user token derived from the \
                      elevated Driver token"
@@ -2038,9 +2412,64 @@ impl BrowserPlatform for WindowsBrowserPlatform {
                                  token: {error}"
                             ),
                         )
-                    })
+                    })?
             }
+        };
+        Ok(Box::new(GuardedWindowsBrowserProcess::start(
+            child,
+            prior,
+            foreground_lock,
+        )))
+    }
+
+    fn frontmost_app_pid(&self) -> Option<i64> {
+        let current = current_foreground_window()?;
+        if let Ok(mut map) = self.last_foreground_by_pid.lock() {
+            if map.len() >= 64 && !map.contains_key(&current.pid) {
+                map.clear();
+            }
+            map.insert(current.pid, current.hwnd);
         }
+        Some(i64::from(current.pid))
+    }
+
+    fn restore_frontmost_app(&self, previous_pid: i64, browser_pid: i64) -> bool {
+        let (Ok(previous), Ok(browser)) = (u32::try_from(previous_pid), u32::try_from(browser_pid))
+        else {
+            return false;
+        };
+        if previous == 0 || browser == 0 || previous == browser {
+            return false;
+        }
+        let Some(current) = current_foreground_window() else {
+            return false;
+        };
+        if current.pid != browser || menu_open_on_foreground(current.hwnd) {
+            return false;
+        }
+        let remembered = self
+            .last_foreground_by_pid
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&previous).copied())
+            .map(|hwnd| ForegroundWindow {
+                hwnd,
+                pid: previous,
+            })
+            .filter(|window| prior_window_restorable(*window));
+        let target = remembered.or_else(|| {
+            crate::win32::list_windows(Some(previous))
+                .into_iter()
+                .map(|window| ForegroundWindow {
+                    hwnd: window.hwnd,
+                    pid: window.pid,
+                })
+                .find(|window| prior_window_restorable(*window))
+        });
+        let Some(target) = target else {
+            return false;
+        };
+        restore_foreground_window_assisted(target, |pid| pid == browser)
     }
 
     async fn visualize_browser_action(&self, action: BrowserVisualAction) {

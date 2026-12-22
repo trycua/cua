@@ -21,6 +21,34 @@ use super::types::{
     BrowserClassification, BrowserProduct, NativeWindowInfo, OwnedEndpoint, ProcessFingerprint,
 };
 
+/// Foreground activity observed while launching a driver-owned isolated
+/// browser, returned just before `browser_prepare` finishes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IsolatedLaunchForeground {
+    /// The browser came to the front (or raised a window above the user's
+    /// frontmost window) during startup, even if the guard restored the prior
+    /// app or another app took the front before the call returned.
+    pub came_forward: bool,
+    /// The platform's launch guard already restored the prior frontmost app
+    /// after the browser came forward.
+    pub restored_frontmost: bool,
+    /// Whether core may still call [`BrowserPlatform::restore_frontmost_app`]
+    /// if the browser is currently frontmost. `false` when the guard stood
+    /// down after a user or driver focus change, or when the platform already
+    /// finished its own bounded restore pass.
+    pub may_restore: bool,
+}
+
+impl Default for IsolatedLaunchForeground {
+    fn default() -> Self {
+        Self {
+            came_forward: false,
+            restored_frontmost: false,
+            may_restore: true,
+        }
+    }
+}
+
 /// Root process of a driver-owned isolated browser that core launched.
 ///
 /// Core keeps this handle for the browser's lifetime to observe launcher
@@ -43,6 +71,15 @@ pub trait IsolatedBrowserProcess: Send {
     fn with_browser_file_authority(&self, work: &mut dyn FnMut()) -> std::io::Result<()> {
         work();
         Ok(())
+    }
+
+    /// Snapshot (and, on platforms with an in-call launch guard, settle and
+    /// finalize) foreground activity observed during startup. `runtime_pid` is
+    /// `Some` with the attested browser pid when startup succeeded (differing
+    /// from [`Self::id`] after a launcher-stub handoff), or `None` when startup
+    /// failed and no settle wait should run.
+    fn finish_launch_foreground(&mut self, _runtime_pid: Option<i64>) -> IsolatedLaunchForeground {
+        IsolatedLaunchForeground::default()
     }
 }
 
@@ -333,8 +370,9 @@ pub struct PrepareSideEffects {
     pub focused_setup_address_field: bool,
     pub foregrounded_window: bool,
     pub injected_global_input: bool,
-    /// A foreground attachment left the browser in front, and the app that
-    /// was in front before the call was brought back.
+    /// A foreground attachment or isolated browser launch brought the browser
+    /// to the front, and the app that was in front before the call was brought
+    /// back.
     pub restored_frontmost_app: bool,
 }
 
@@ -742,15 +780,7 @@ mod tests {
                 ),
                 (
                     "watch_browser_foreground",
-                    "not implemented: a foreground attachment leaves the browser in front",
-                ),
-                (
-                    "frontmost_app_pid",
-                    "not implemented: a foreground attachment leaves the browser in front",
-                ),
-                (
-                    "restore_frontmost_app",
-                    "not implemented: a foreground attachment leaves the browser in front",
+                    "not implemented: isolated launches use the spawn guard and end-of-call frontmost checks",
                 ),
             ],
         ),

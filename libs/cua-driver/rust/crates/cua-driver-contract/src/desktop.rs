@@ -155,7 +155,7 @@ fn contract<I: ToolInput, O: ToolOutput>(
 fn get_desktop_state() -> ToolContract {
     contract::<GetDesktopStateInput, DesktopStateOutput>(
         "get_desktop_state",
-        "Capture the complete primary display at native resolution for a desktop-scope GUI loop.",
+        "Capture the complete primary display for a desktop-scope GUI loop (omitting max_image_dimension defaults to 1366 px on macOS; pass 0 for full-size native capture; Linux and Windows return full-size capture by default).",
         &["screen.capture", "screen.dimensions"],
         ToolAnnotations {
             read_only: true,

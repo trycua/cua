@@ -3,11 +3,13 @@
 
 //! `get_desktop_state` — full-display vision screenshot (macOS).
 //!
-//! Vision-only desktop capture: grabs the ENTIRE main display at native
-//! pixel size (no downscale) so screen-absolute pixel picks land exactly,
-//! then reports the true screen size + backing scale. No AX walk, no
-//! pid/window_id. This is the capture surface for actions with a primary-display
-//! desktop target and screen-absolute coordinates.
+//! Vision-only desktop capture: grabs the ENTIRE main display and applies
+//! `max_image_dimension` (call arg, then session override, then global config,
+//! which defaults to 1366 px; pass `0` for full-size native pixels) so
+//! desktop-scope pixel picks map back to the screen through the session's
+//! recorded scale or `capture_id`, then reports the true screen size + backing
+//! scale. No AX walk, no pid/window_id. This is the capture surface for actions
+//! with a primary-display desktop target and screen-absolute coordinates.
 //!
 //! Mirrors `get_window_state.rs`'s vision ToolResult shape: an `image_png`
 //! content part (or a written-out file path), a text summary line, and a
@@ -41,9 +43,11 @@ fn def() -> &'static ToolDef {
     DEF.get_or_init(|| ToolDef {
         name: "get_desktop_state".into(),
         description: "Capture the full display. The long edge is capped at \
-            `max_image_dimension` (the configured default unless given); pixels of the \
-            returned image map back to the screen through its capture. Use its PNG as the coordinate source for actions \
-            whose target is {kind:\"desktop\",display_id:\"primary\"}. Returns the true \
+            `max_image_dimension` (the configured default, 1366 px, unless given; \
+            pass 0 for full-size native capture); pixels of the returned image map \
+            back to the screen through the session's desktop capture scale or its \
+            `capture_id`. Use its PNG as the coordinate source for actions whose \
+            target is {kind:\"desktop\",display_id:\"primary\"}. Returns the true \
             screen size and backing scale factor. Vision-only: no AX tree walk."
             .into(),
         input_schema: serde_json::json!({
@@ -102,8 +106,9 @@ impl Tool for GetDesktopStateTool {
             None => return ToolResult::error("No main display detected."),
         };
 
-        // Capture the FULL display at native size — no resize. Run the
-        // blocking display capture off the async runtime.
+        // Capture the full display at native size, then downsize below if
+        // `max_image_dimension` caps it. Run the blocking display capture off
+        // the async runtime.
         let out_file = screenshot_out_file.clone();
         let res = tokio::task::spawn_blocking(
             move || -> anyhow::Result<(

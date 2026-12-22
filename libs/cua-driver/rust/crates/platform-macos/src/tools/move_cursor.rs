@@ -37,14 +37,14 @@ fn def() -> &'static ToolDef {
             overlay, in screen points. Other macOS hover and tooltips follow the real pointer, \
             so most background apps see no hover; for a web page in Chrome, Edge or Brave use \
             browser_pointer hover instead. With scope=desktop, moves the user's real OS pointer \
-            in native get_desktop_state screenshot coordinates; over a window of an app that is \
+            in get_desktop_state screenshot coordinates; over a window of an app that is \
             not in front it refuses unless delivery_mode is \"foreground\".".into(),
         input_schema: serde_json::json!({
             "type": "object",
             "required": ["x", "y"],
             "properties": {
                 "session": cua_driver_core::tool_schema::session_schema(),
-                "x": { "type": "number", "description": "Destination X. Window target: window screenshot pixels. No target: screen points for the agent cursor overlay. Desktop scope: native get_desktop_state screenshot pixels." },
+                "x": { "type": "number", "description": "Destination X. Window target: window screenshot pixels. No target: screen points for the agent cursor overlay. Desktop scope: get_desktop_state screenshot pixels." },
                 "y": { "type": "number", "description": "Destination Y, in the same space as x." },
                 "scope": { "type": "string", "enum": ["window", "desktop"], "default": "window", "description": "\"window\" (default) moves only the agent cursor overlay; \"desktop\" moves the real OS pointer." },
                 "cursor_id": { "type": "string", "description": "Cursor instance to move. Default: 'default'." },

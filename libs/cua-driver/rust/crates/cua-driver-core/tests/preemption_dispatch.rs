@@ -510,6 +510,27 @@ async fn runtimes_using_the_same_label_or_none_do_not_clear_each_other() {
 }
 
 #[tokio::test]
+async fn sessions_that_are_one_caller_are_told_and_cleared_together() {
+    let _turn = TURN.lock().await;
+    let controller = arm();
+    let h = harness();
+    double_escape(&controller);
+    quiet().await;
+    let agent = || Dispatch::current().with_preemption_caller("agent".into());
+    let refused = agent().scope(call(&h, "click", window("lookup"))).await;
+    assert_eq!(code(&refused).as_deref(), Some("double_escape_abort"));
+    let read = call(&h, "get_window_state", window("actor"));
+    assert_ne!(agent().scope(read).await.is_error, Some(true));
+    let sent = agent().scope(call(&h, "click", window("lookup"))).await;
+    assert_ne!(sent.is_error, Some(true), "{sent:?}");
+
+    // The same session outside the shared caller was told nothing.
+    let refused = call(&h, "click", window("actor")).await;
+    assert_eq!(code(&refused).as_deref(), Some("double_escape_abort"));
+    preemption::disarm();
+}
+
+#[tokio::test]
 async fn a_session_started_again_under_an_old_label_knows_nothing() {
     let _turn = TURN.lock().await;
     let controller = arm();

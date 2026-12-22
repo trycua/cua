@@ -2427,6 +2427,7 @@ mod tests {
     fn browser_mutations_are_computer_actions_but_reads_and_prepare_are_not() {
         let args = serde_json::json!({"session": "test-session"});
         for tool_name in [
+            "browser_cdp",
             "browser_navigate",
             "browser_motion_policy",
             "browser_click",

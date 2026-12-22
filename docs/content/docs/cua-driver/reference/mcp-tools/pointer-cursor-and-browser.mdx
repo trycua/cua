@@ -29,6 +29,7 @@ import { Tab, Tabs } from 'fumadocs-ui/components/tabs';
 | [`get_browser_state`](#get_browser_state) | Read-only browser inspection. | macOS, Linux, Windows |
 | [`browser_prepare`](#browser_prepare) | Attach the browser tools to a browser. | macOS, Linux, Windows |
 | [`browser_navigate`](#browser_navigate) | Navigate one tab of an exactly-bound browser target to a new URL (http/https/about only). | macOS, Linux, Windows |
+| [`browser_cdp`](#browser_cdp) | Send one policy-filtered Chrome DevTools Protocol command to an exactly bound tab. | macOS, Linux, Windows |
 | [`browser_motion_policy`](#browser_motion_policy) | Apply or clear the standard prefers-reduced-motion media emulation for one exactly-bound driver-owned browser tab. | macOS, Linux, Windows |
 | [`browser_click`](#browser_click) | Click a page element (by ref) or viewport coordinates in an exactly-bound tab. | macOS, Linux, Windows |
 | [`browser_type`](#browser_type) | Type text into an exactly-bound tab via the Input domain. | macOS, Linux, Windows |
@@ -532,6 +533,7 @@ Effect: read-only, idempotent. Platforms: macOS, Linux, Windows.
 | <span id="get_browser_state--max_image_dimension"></span>`max_image_dimension` | `integer` |  | Long-edge cap for the requested screenshot, in pixels. Omitted or 0 returns the native viewport resolution. pixel_to_css_scale_x/y describe the delivered image. Requires include_screenshot:true. Minimum: 0. |
 | <span id="get_browser_state--pid"></span>`pid` | `integer` |  | Native browser process id (bind mode). |
 | <span id="get_browser_state--query"></span>`query` | `string` |  | Read-only semantic match over role, accessible name, and visible text. |
+| <span id="get_browser_state--refresh_target_id"></span>`refresh_target_id` | `string` |  | Bind mode only. Refresh this exact binding and retain IDs for tabs still in the same window. |
 | <span id="get_browser_state--scope_ref"></span>`scope_ref` | `string` |  | Current semantic/content ref whose subtree should be observed. |
 | <span id="get_browser_state--screenshot_clip"></span>`screenshot_clip` | `object` |  | Capture only this region of the viewport, in viewport CSS pixels from its top-left corner (the space of pixel_to_css_scale_x/y and browser_pointer). A region running past the right or bottom edge is cut to the viewport and reported with clip_clamped:true. A region with no visible part refuses. Requires include_screenshot:true. |
 | <span id="get_browser_state--screenshot_clip-height"></span>`screenshot_clip.height` | `number` |  | Height in CSS px, greater than 0. |
@@ -582,6 +584,27 @@ Effect: mutating. Platforms: macOS, Linux, Windows.
 
 ```json
 {"target_id":"<target_id>","tab_id":"<tab_id>","url":"<url>"}
+```
+
+### `browser_cdp`
+
+Send one policy-filtered Chrome DevTools Protocol command to an exactly bound tab. Page.navigate accepts HTTP, HTTPS or about:blank. Runtime.evaluate executes JavaScript with the page's privileges.
+
+Effect: mutating. Platforms: macOS, Linux, Windows.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| <span id="browser_cdp--delivery_mode"></span>`delivery_mode` | `"background" \| "foreground"` | `"background"` | background (default) refuses trusted input where it would activate the browser window, including Linux Chromium and macOS Chromium configurations whose trusted route cannot stay in the background. foreground accepts that activation, for a browser whose window nobody else is using (for example inside a sandbox). |
+| <span id="browser_cdp--method"></span>`method` | `string` | required | CDP method name (e.g. Page.navigate, Runtime.evaluate). |
+| <span id="browser_cdp--params"></span>`params` | `object` |  | Parameters for this tab command. |
+| <span id="browser_cdp--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. Browser targets, tabs, and refs belong to the resolved lifecycle session. |
+| <span id="browser_cdp--tab_id"></span>`tab_id` | `string` | required | Opaque tab id from get_browser_state (session-scoped). |
+| <span id="browser_cdp--target_id"></span>`target_id` | `string` | required | Opaque browser target id minted by get_browser_state (session-scoped; never a CDP id). |
+
+**Example arguments**
+
+```json
+{"target_id":"<target_id>","tab_id":"<tab_id>","method":"<method>"}
 ```
 
 ### `browser_motion_policy`

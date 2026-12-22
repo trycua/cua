@@ -1,10 +1,33 @@
 ---
 title: Drive a browser
-description: Bind a browser window, snapshot its tab, and navigate, click, and type without raising it; attach to a logged-in Chrome, Edge or Brave profile.
+description: Inspect a tab and run browser steps over MCP, or bind a Chromium window through the full tool registry.
 ---
 
 import { Callout } from 'fumadocs-ui/components/callout';
 
+## Use the default MCP browser
+
+Call `browser` with `{}` to observe the selected or frontmost supported browser.
+To choose another browser process, select its PID with `apps`. The host
+must authorize access to the profile. Each turn returns the tabs, the page
+address and title, controls with viewport coordinates and text. Later turns
+on the same page can show just the changes.
+
+Batch up to 20 steps. For example,
+`{"steps":[{"cdp":"Page.navigate","params":{"url":"https://example.org/"}},{"eval":"document.title"}]}`
+opens a page and returns its title. `eval` runs in the selected page with
+that page's privileges. Use `Input.*` CDP commands for trusted input,
+`{"sleep_ms":250}` to wait or `{"tab":"t2"}` to change the selected tab.
+A failure stops the batch. Check the completed steps and current view before
+retrying any action.
+
+Use `{"query":"Support|Contact"}` to find matches beyond the viewport and
+`{"image":true,"format":"jpeg","max_width":800}` to add a screenshot.
+Coordinates in the text are viewport CSS pixels, even when the image is scaled.
+
+## Use the full registry
+
+The following sections cover the SDK and `cua-driver mcp --legacy-mcp`.
 The `browser_*` tools act inside Chromium and Electron pages through the Chrome
 DevTools Protocol (CDP), bound to the exact native window you picked. They
 reach an occluded tab without moving the real cursor or taking keyboard focus.

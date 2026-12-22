@@ -582,6 +582,7 @@ impl AgentSessionState {
             tool_name,
             "get_browser_state"
                 | "browser_prepare"
+                | "browser_cdp"
                 | "browser_navigate"
                 | "browser_motion_policy"
                 | "browser_click"

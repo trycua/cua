@@ -65,7 +65,7 @@ build/Build/Products/Debug/MyApp.app`): resolve the
   activation intent and raises its window to be key. Even when
   delivered to a backgrounded pid via `hotkey`, the downstream app
   pulls focus. For an exactly bound Chromium page, use
-  `browser_navigate`; otherwise, in Chrome, open a window of your own
+  [page navigation](BROWSER.md); otherwise, in Chrome, open a window of your own
   with `launch_app` and `creates_new_application_instance: true`,
   `additional_arguments: ["--new-window", url]` (plus
   `--profile-directory=<profile>` for a specific profile), then diff
@@ -158,8 +158,8 @@ is safe even for apps that normally foreground on media-load
 | Move or resize one exact window       | `set_window_frame({pid, window_id, x, y, width, height})`                              | `osascript` position/size writes or title-bar dragging      |
 | Click / type / scroll / keys          | `click`, `type_text`, `scroll`, `press_key`, `hotkey`                                  | `osascript`, `cliclick`, raw `CGEvent`, `open <url>`        |
 | Loop, branch or retry over app actions | `run_script({script})` (sandboxed JavaScript over the `cua` API, one call); `run_steps` for a fixed list | an AppleScript or shell loop around `osascript` or `cua-driver` calls |
-| Drag / drag-and-drop / marquee select | `drag({pid, window_id, from_x, from_y, to_x, to_y})` in the background (pixel-only: macOS AX has no semantic drag). Verify with a screenshot; `delivery_mode:"foreground"` only if nothing changed. A bound browser tab: `browser_pointer` `action:"drag"` | `cliclick dd:`, `osascript drag`, refusing a drag-only step as "needs the window in front" |
-| Hover (reveal a hover-only control)   | Window-targeted `move_cursor`; its result says whether it hovered (AX alternate UI or an Electron page). A web page in Chrome, Edge or Brave: `browser_pointer` hover after `get_browser_state`. If not, look for the same command elsewhere (menu item, context menu, shortcut, help text in `get_window_state`); only `move_cursor({scope:"desktop", delivery_mode:"foreground"})` (moves the user's pointer) or `bring_to_front` reveals it, and only if the user allows it | assuming a window-targeted `move_cursor` hovered when its result says the app sees no hover; a desktop `move_cursor` over a background browser page |
+| Drag / drag-and-drop / marquee select | `drag({pid, window_id, from_x, from_y, to_x, to_y})` in the background (pixel-only: macOS AX has no semantic drag). Verify with a screenshot; `delivery_mode:"foreground"` only if nothing changed. A bound browser tab: [page drag](BROWSER.md) | `cliclick dd:`, `osascript drag`, refusing a drag-only step as "needs the window in front" |
+| Hover (reveal a hover-only control)   | Window-targeted `move_cursor`; its result says whether it hovered (AX alternate UI or an Electron page). A web page in Chrome, Edge or Brave: [page hover](BROWSER.md) on the bound tab. If not, look for the same command elsewhere (menu item, context menu, shortcut, help text in `get_window_state`); only `move_cursor({scope:"desktop", delivery_mode:"foreground"})` (moves the user's pointer) or `bring_to_front` reveals it, and only if the user allows it | assuming a window-targeted `move_cursor` hovered when its result says the app sees no hover; a desktop `move_cursor` over a background browser page |
 | Screenshot                            | `get_window_state` (window) or authorized `get_desktop_state` (desktop)                | `screencapture`                                             |
 | Quit an app                           | ask the user first, then `hotkey({pid, keys:["cmd","q"]})`                             | `kill`, `killall`, `pkill`                                  |
 | Hand a file/URL to an app             | `launch_app({bundle_id, urls:[<path>]})`                                               | `open -a <App> <path>`, `open <url>`                        |
@@ -662,7 +662,7 @@ action Cua Driver checks WindowServer's front process and, if the target
 made itself frontmost, re-activates the user's app and hands its window
 key focus back within a few tens of milliseconds. Prefer routes that do
 not ask the app to come forward: `set_value` on the address field or
-`browser_navigate` instead of `cmd+L`, and `AXOpen` through
+[page navigation](BROWSER.md) instead of `cmd+L`, and `AXOpen` through
 `double_click` on an element instead of a pixel double-click.
 
 ### Work off the user's screen: `agent_display`
@@ -707,9 +707,8 @@ and how:
   the app's main process, so page hover effects update. Native tooltips do
   not show.
 
-For a web page in Chrome, Edge or Brave use `browser_pointer` hover: a
-window-target `move_cursor` there says the page saw no hover and names
-`get_browser_state` as the next call. Otherwise `move_cursor` moves only the
+For a web page in Chrome, Edge or Brave use [page hover](BROWSER.md). A
+window-target `move_cursor` can report that the page saw no hover. Otherwise `move_cursor` moves only the
 agent cursor and says so. Look for the same command elsewhere first: a menu
 item, a context menu, a keyboard shortcut, or the control's help text in
 `get_window_state` (toolbar tooltips are usually there as `help=`).
@@ -723,8 +722,7 @@ Otherwise the step needs the user's pointer (`move_cursor` with
 user's real pointer. When the point lands on a window of an app that is not
 in front, they refuse with `background_unavailable` before sending anything,
 unless the call passes `delivery_mode:"foreground"`. Over a web browser the
-refusal names the browser tools (`get_browser_state`, then
-`browser_pointer`, `browser_click` or `browser_type`) instead of foreground.
+refusal recommends [browser tools](BROWSER.md) for page content.
 Points over the app in front, or over no window, behave as before.
 
 ### `delivery_mode` on the pointer family (macOS)
@@ -752,7 +750,7 @@ restores the prior frontmost app.
 
 A native `<input type="range">` in Chrome does not follow a background drag
 (pointer-event widgets do). Use `set_value` on its slider element, or
-`browser_pointer` `action:"drag"` on a bound tab, which sends the drag
+[page drag](BROWSER.md) on a bound tab, which sends the drag
 through CDP `Input.dispatchMouseEvent` with the button held.
 
 A drag that starts a macOS drag-and-drop session (reordering a list by drag
@@ -982,8 +980,7 @@ window, and PID-routes its bounded checkbox-pixel fallback. The same control's
 state must verify after mutation; unsupported appearance, scale, zoom,
 window-size, or toolbar geometry refuses without a click.
 
-CDP's trusted pointer route (the `browser_click` and `browser_pointer`
-default) stays in the background on macOS Chrome: it delivers trusted events
+CDP's trusted pointer route stays in the background on macOS Chrome: it delivers trusted events
 to the bound tab, even an inactive one, without activating or raising the
 browser window. Use `input_route:"dom_event"` only when synthetic events are
 acceptable; controls that check `event.isTrusted` ignore it. Embedded Electron has a separately bounded route;

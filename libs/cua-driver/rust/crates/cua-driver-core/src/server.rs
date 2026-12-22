@@ -571,6 +571,7 @@ pub fn is_computer_action(tool_name: &str, operation: ToolOperation) -> bool {
                         | "app.kill"
                         | "window.activate"
                         | "window.frame.set"
+                        | "browser.cdp"
                         | "browser.navigate"
                         | "browser.motion.policy"
                         | "browser.input.click"
@@ -781,6 +782,7 @@ fn structured_refusal_code(tool_name: &str, result: Option<&serde_json::Value>) 
         tool_name,
         "get_browser_state"
             | "browser_prepare"
+            | "browser_cdp"
             | "browser_navigate"
             | "browser_motion_policy"
             | "browser_click"

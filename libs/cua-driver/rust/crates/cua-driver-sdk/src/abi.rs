@@ -580,19 +580,12 @@ fn start_invoke_completion(
     context: *mut c_void,
 ) -> Result<*mut CuaDriverOperation, AbiFailure> {
     let executor = abi_executor()?.handle().clone();
-    let invoke = invoke_runtime_to_json(runtime, name, arguments, mode);
-    // Trusted adapter calls cross an executor only on Windows. Carry the
-    // scoped script bridge/gesture to this operation, never over the ABI.
-    #[cfg(target_os = "windows")]
-    if matches!(mode, InvokeMode::TrustedAdapter) {
-        return spawn_completion(
-            executor,
-            cua_driver_core::script_tool::adapter::inherit(invoke),
-            callback,
-            context,
-        );
-    }
-    spawn_completion(executor, invoke, callback, context)
+    spawn_completion(
+        executor,
+        invoke_runtime_to_json(runtime, name, arguments, mode),
+        callback,
+        context,
+    )
 }
 
 fn spawn_completion<F>(

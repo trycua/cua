@@ -335,6 +335,7 @@ const LEGACY_PAGE_MUTATING_ACTIONS: &[&str] = &[
 ];
 
 const BROWSER_BOUND_INPUT_OPERATIONS: &[&str] = &[
+    "browser_cdp",
     "browser_navigate",
     "browser_motion_policy",
     "browser_click",
@@ -921,6 +922,7 @@ pub fn advertised_risk_for(tool: &str) -> RiskAssessment {
         | "start_recording"
         | "get_browser_state"
         | "browser_prepare"
+        | "browser_cdp"
         | "browser_navigate"
         | "browser_motion_policy"
         | "browser_click"

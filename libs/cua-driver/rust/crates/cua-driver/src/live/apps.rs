@@ -111,7 +111,7 @@ impl Live {
         visible(&structured(&reply)?)
     }
 
-    fn selected(&self) -> Option<u32> {
+    pub(super) fn selected(&self) -> Option<u32> {
         let usable = !matches!(self.state, super::State::Stopped);
         (usable && self.driver.target.verify().is_ok()).then_some(self.driver.target.pid)
     }
@@ -192,6 +192,7 @@ impl Live {
             None
         };
         self.bind(pid).await?;
+        self.browser.app_selected(pid);
         if let Some(id) = window {
             self.focus_window(id).await?;
         }

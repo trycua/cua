@@ -1,227 +1,368 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use super::*;
-use cua_driver_core::browser::ScriptInput;
+//! Read only the compact renderer result. Tab images use the same Capture
+//! options as the native camera, without building a DOM snapshot or refs.
 
-// Give JS the typed refs for queries. On the wire keep the outline and
-// actionable index, without repeating all content rows or target metadata.
-pub(super) fn render(value: &Value) -> String {
-    let text = if let (Some(tree), Some(refs)) = (value["tree"].as_str(), value["refs"].as_array())
-    {
-        let mut text = format!("{} · {}", value["title"], value["url"]);
-        if value["complete"] == false {
-            text.push_str(" (partial, use snapshot({query:…}) to narrow)");
-        }
-        for r in refs {
-            text.push_str(&format!(
-                "\n[{}] {} {}",
-                r["ref"].as_str().unwrap_or_default(),
-                r["role"].as_str().unwrap_or_default(),
-                r["name"]
-            ));
-        }
-        format!("{text}\n{tree}")
-    } else {
-        value
-            .as_str()
-            .map(str::to_owned)
-            .unwrap_or_else(|| value.to_string())
-    };
-    if let Some((end, _)) = text.char_indices().nth(12_000) {
-        format!("{}… [truncated]", &text[..end])
-    } else {
-        text
+use super::*;
+use std::collections::HashSet;
+
+const OUTPUT_LIMIT: usize = 8_000;
+const VIEW: &str = include_str!("view.js");
+
+pub(super) struct LastView {
+    tab: String,
+    url: String,
+    nav_epoch: Option<u64>,
+    lines: Vec<String>,
+}
+
+pub(super) fn render_value(value: &Value, limit: usize) -> String {
+    match value.as_str() {
+        Some(text) => truncate(text, limit),
+        None => truncate(&value.to_string(), limit),
     }
 }
 
+fn truncate(text: &str, max: usize) -> String {
+    if let Some((end, _)) = text.char_indices().nth(max) {
+        format!("{}…", &text[..end])
+    } else {
+        text.to_owned()
+    }
+}
+
+fn compact_delta(prev: &[String], next: &[String]) -> Option<String> {
+    if prev == next {
+        return Some("(no page changes)".into());
+    }
+    // Preserve multiplicity and order, including repeated lines. A broad
+    // change (e.g. a scroll) is cheaper and clearer as a new view.
+    let prefix = prev.iter().zip(next).take_while(|(a, b)| a == b).count();
+    let old = &prev[prefix..];
+    let new = &next[prefix..];
+    let suffix = old
+        .iter()
+        .rev()
+        .zip(new.iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let old = &old[..old.len() - suffix];
+    let new = &new[..new.len() - suffix];
+    // Two counters or states may change on opposite sides of a long,
+    // unchanged section. Skip equal rows when positions still line up.
+    let (removed, added): (Vec<_>, Vec<_>) = if old.len() == new.len() {
+        old.iter().zip(new).filter(|(a, b)| a != b).unzip()
+    } else {
+        (old.iter().collect(), new.iter().collect())
+    };
+    let mut delta = format!("[delta -{} +{}]", removed.len(), added.len());
+    for (sign, lines) in [('-', removed), ('+', added)] {
+        for line in lines {
+            delta.push_str(&format!("\n{sign} {line}"));
+        }
+    }
+    (delta.len() < next.iter().map(|s| s.len() + 1).sum()).then_some(delta)
+}
+
+fn render_body(view: LastView, last: &mut Option<LastView>, query: Option<&str>) -> String {
+    if let Some(q) = query {
+        return if view.lines.is_empty() {
+            format!("No matches for {q:?}")
+        } else {
+            view.lines.join("\n")
+        };
+    }
+    let body = last
+        .as_ref()
+        .filter(|prior| {
+            prior.tab == view.tab && prior.url == view.url && prior.nav_epoch == view.nav_epoch
+        })
+        .and_then(|prior| compact_delta(&prior.lines, &view.lines))
+        .unwrap_or_else(|| view.lines.join("\n"));
+    *last = Some(view);
+    body
+}
+
+fn ax_lines(ax: &Value, query: Option<&str>) -> Vec<String> {
+    let terms: Vec<_> = query
+        .unwrap_or_default()
+        .split('|')
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    let mut seen = HashSet::new();
+    let mut remaining: usize = 5_000;
+    let mut lines = Vec::new();
+    for node in ax["nodes"].as_array().into_iter().flatten() {
+        let role = node["role"]["value"].as_str().unwrap_or_default();
+        let name = node["name"]["value"].as_str().unwrap_or_default().trim();
+        if node["ignored"] == true
+            || matches!(role, "" | "InlineTextBox")
+            || name.is_empty()
+            || !seen.insert((role, name))
+        {
+            continue;
+        }
+        let text = name.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !terms.is_empty() {
+            let hay = format!("{role} {text}").to_lowercase();
+            if !terms.iter().any(|term| hay.contains(term)) {
+                continue;
+            }
+        }
+        let line = format!("{role} {}", truncate(&text, 200));
+        remaining = remaining.saturating_sub(line.len() + 1);
+        lines.push(line);
+        if remaining == 0 || lines.len() == 80 {
+            break;
+        }
+    }
+    lines
+}
+
 impl Host<'_> {
-    pub(super) async fn snapshot(&mut self, opts: Option<&Value>) -> Result<Value> {
-        let mut params = self.page()?.args()?;
-        params["snapshot_format"] = json!("semantic_v2");
-        let mut image = false;
-        if let Some(opts) = opts {
-            only(opts, &["query", "image", "format", "quality", "max_width"])?;
-            if let Some(query) = opts.get("query") {
-                params["query"] = json!(string(query)?);
-            }
-            if let Some(v) = opts.get("image") {
-                image = v.as_bool().context("image must be boolean")?;
-            }
-            if image {
-                Capture::parse(opts)?.apply(&mut params, true);
-                params["include_screenshot"] = json!(true);
-            } else {
-                ensure!(
-                    ["format", "quality", "max_width"]
-                        .iter()
-                        .all(|k| opts.get(k).is_none()),
-                    "image options require image:true"
-                );
-            }
-        }
-        let (mut data, reply) = self.page_call("get_browser_state", params).await?;
-        if image {
-            let [frame] = reply.images.as_slice() else {
-                bail!("no unique tab image")
-            };
-            ensure!(
-                frame.data_base64.len() <= crate::live::MAX_FRAME_BYTES,
-                "oversized tab image"
-            );
-            self.image =
-                Some(json!({"type":"image","mimeType":frame.mime_type,"data":frame.data_base64}));
-        }
-        ensure!(
-            data["outline"].is_string() && data["refs"].is_array(),
-            "missing semantic snapshot"
-        );
-        Ok(
-            json!({"title":data["page"]["title"],"url":data["page"]["url"],"tree":data["outline"].take(),
-            "complete":data["snapshot"]["complete"], "refs":data["refs"].take(), "content":data["content_refs"].take()}),
-        )
+    pub(super) async fn cdp_receipt(&self, method: &str, params: Value) -> Result<Value> {
+        let mut args = self.binding()?.args()?;
+        args["method"] = json!(method);
+        args["params"] = params;
+        args["delivery_mode"] = json!(self.delivery());
+        let (data, _) = self.page_call("browser_cdp", args).await?;
+        Ok(data)
     }
 
-    pub(super) async fn action(&mut self, op: &str, args: &Value) -> Result<Value> {
-        let page = self.page()?;
-        let mut params = page.args()?;
-        let opts = &args["opts"];
-        if !matches!(op, "goto" | "dialog") {
-            params["ref"] = json!(string(&args["ref"])?);
-        }
-        let mut gesture = None;
-        let tool = match op {
-            "goto" => {
-                params["url"] = json!(string(&args["url"])?);
-                "browser_navigate"
-            }
-            "click" => {
-                only(opts, &["button", "count", "modifiers"])?;
-                params["delivery_mode"] = json!(self.delivery());
-                let input = ScriptInput::click(opts)?;
-                if let Some(action) = input.pointer_action() {
-                    params["action"] = json!(action);
-                    "browser_pointer"
-                } else {
-                    gesture = Some(input);
-                    "browser_click"
-                }
-            }
-            "hover" | "scroll" => {
-                params["delivery_mode"] = json!(self.delivery());
-                params["action"] = json!(op);
-                if op == "scroll" {
-                    let amount = args["amount"]
-                        .as_i64()
-                        .filter(|n| (1..=50).contains(n))
-                        .context("amount must be 1 to 50")?
-                        * 80;
-                    let (axis, delta) = match string(&args["dir"])? {
-                        "up" => ("delta_y", -amount),
-                        "down" => ("delta_y", amount),
-                        "left" => ("delta_x", -amount),
-                        "right" => ("delta_x", amount),
-                        _ => bail!("expected up, down, left or right"),
-                    };
-                    params[axis] = json!(delta);
-                }
-                "browser_pointer"
-            }
-            "type" => {
-                only(opts, &["replace", "submit"])?;
-                let mut text = string(&args["text"])?.to_owned();
-                for key in ["submit", "replace"] {
-                    ensure!(
-                        opts.get(key).is_none_or(Value::is_boolean),
-                        "{key} must be boolean"
-                    );
-                }
-                if opts["submit"] == true {
-                    text.push('\n');
-                }
-                params["text"] = json!(text);
-                params["replace"] = json!(opts["replace"] == true);
-                "browser_type"
-            }
-            "key" => {
-                gesture = Some(ScriptInput::key(string(&args["combo"])?)?);
-                params["text"] = json!("");
-                "browser_type"
-            }
-            "select" => {
-                let opt = &args["opt"];
-                if opt.is_string() {
-                    params["label"] = opt.clone();
-                } else {
-                    only(opt, &["label", "value"])?;
-                    for key in ["label", "value"] {
-                        if let Some(v) = opt.get(key) {
-                            params[key] = json!(string(v)?);
-                        }
-                    }
-                }
-                "browser_select"
-            }
-            "upload" => {
-                params["files"] = args["files"].clone();
-                "browser_set_input_files"
-            }
-            "download" => {
-                ensure!(
-                    self.desktop.lists("browser_download"),
-                    "browser_download is not enabled"
-                );
-                only(opts, &["destinationRoot", "timeoutMs"])?;
-                let download = Download::new(params, opts)?;
-                let request = download.request.clone();
-                self.download = Some(download);
-                return Ok(request);
-            }
-            "dialog" => {
-                params["action"] = args["action"].clone();
-                if args["action"] != "inspect" {
-                    params["dialog_id"] = json!(page
-                        .dialog
-                        .as_deref()
-                        .context("inspect the dialog before resolving it")?);
-                    params["delivery_mode"] = json!(self.delivery());
-                }
-                if let Some(text) = args.get("promptText") {
-                    params["prompt_text"] = json!(string(text)?);
-                }
-                "browser_dialog"
-            }
-            _ => bail!("unknown browser method"),
-        };
-        // An action on this process can change the native view too. CDP
-        // pixels are never an input anchor for the packed computer tool.
-        if page.driver.target.pid == self.live.driver.target.pid
-            && self.live.ready().is_some()
-            && args["action"] != "inspect"
+    fn tab_header(&self) -> Result<String> {
+        let binding = self.binding()?;
+        let mut parts = vec![format!("*{}", binding.tab_id)];
+        for tab in binding
+            .tabs
+            .iter()
+            .filter(|t| t.id != binding.tab_id)
+            .take(11)
         {
-            self.live.clear_native().await;
-            self.live.state = crate::live::State::Idle;
+            parts.push(format!(
+                "{} {} {}",
+                tab.id,
+                truncate(&tab.title, 40),
+                truncate(&tab.url, 70)
+            ));
         }
-        self.log.browser_step(tool);
-        let call = self.page_call(tool, params);
-        let (data, _) = match gesture {
-            Some(input) => input.scope(call).await?,
-            None => call.await?,
+        if binding.tabs.len() > parts.len() {
+            parts.push(format!("+{} more", binding.tabs.len() - parts.len()));
+        }
+        Ok(format!("Tabs: {}", parts.join(" | ")))
+    }
+
+    pub(super) async fn observe(&mut self, query: Option<&str>) -> Result<String> {
+        let mut header = self.tab_header()?;
+        let binding = self.binding()?;
+        let tab = binding.tab()?;
+        let expression = format!(
+            "{VIEW}({})",
+            serde_json::to_string(query.unwrap_or_default())?
+        );
+        let eval = timeout(
+            Duration::from_secs(5),
+            self.cdp_receipt(
+                "Runtime.evaluate",
+                json!({
+                    "expression":expression, "returnByValue":true, "timeout":1500
+                }),
+            ),
+        )
+        .await;
+        let receipt = match &eval {
+            Ok(Ok(r)) => r,
+            _ => &Value::Null,
         };
-        if op == "dialog" || data["dialog"]["present"] == true {
-            let dialog = if op == "dialog" {
-                &data
-            } else {
-                &data["dialog"]
-            };
-            self.live.browser.page.as_mut().unwrap().dialog = dialog["dialog_id"]
-                .as_str()
-                .filter(|_| dialog["present"] == true)
-                .map(str::to_owned);
-            return Ok(
-                json!({"present":dialog["present"],"kind":dialog["kind"],"resolvable":dialog["resolvable"]}),
+        let value = &receipt["result"]["result"]["value"];
+        let url = value["url"].as_str().unwrap_or(&tab.url);
+        let title = value["title"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&tab.title);
+        header.push_str(&format!(
+            "\nURL: {}\nTitle: {}",
+            truncate(url, 800),
+            truncate(title, 140)
+        ));
+        if let Some([y, height, width, vh]) = value["scroll"].as_array().map(Vec::as_slice) {
+            header.push_str(&format!("\nScroll: {y}/{height} ({width}x{vh})"));
+        }
+        if let Some(focus) = value["focused"].as_str().filter(|s| !s.is_empty()) {
+            header.push_str(&format!(" | Focused: {}", truncate(focus, 120)));
+        }
+        if eval.is_err() || receipt["interrupted_by_navigation"] == true {
+            // A busy renderer cannot service a second, much larger AX read
+            // either. Leave history untouched and expose the committed URL.
+            return Ok(format!(
+                "{header}\nPage still loading. Observe again with {{}}."
+            ));
+        }
+        if let Ok(Err(error)) = &eval {
+            if error_code(error) == Some("browser_action_unavailable") {
+                return Ok(format!("{header}\n{error}"));
+            }
+        }
+        let mut lines = Vec::new();
+        let controls = value["controls"].as_array().map_or(&[][..], Vec::as_slice);
+        lines.extend(controls.iter().filter_map(Value::as_str).map(str::to_owned));
+        let total = value["total"].as_u64().unwrap_or_default() as usize;
+        if total > controls.len() {
+            lines.push(format!(
+                "… {} more controls (narrow with query)",
+                total - controls.len()
+            ));
+        }
+        let mut text = value["text"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .peekable();
+        if text.peek().is_some() {
+            lines.push("Text:".into());
+            lines.extend(text.map(str::to_owned));
+        }
+        let html = matches!(
+            value["type"].as_str(),
+            Some("text/html" | "application/xhtml+xml")
+        );
+        if !html || (query.is_none() && lines.is_empty() && url != "about:blank") {
+            header.push_str("\nAccessibility:");
+            match timeout(
+                Duration::from_millis(1800),
+                self.cdp_receipt("Accessibility.getFullAXTree", json!({})),
+            )
+            .await
+            {
+                Ok(Ok(ax)) => {
+                    let tree = ax.get("pdf_viewer").unwrap_or(&ax["result"]);
+                    lines = ax_lines(tree, query);
+                }
+                Ok(Err(error))
+                    if error
+                        .to_string()
+                        .contains("Frame with the given frameId is not found") => {}
+                Ok(Err(error)) => bail!("{header} {error}"),
+                Err(_) => bail!("{header} page still loading. Retry the observation."),
+            }
+        }
+        if query.is_none() && lines.is_empty() {
+            lines.push("(no page text yet)".into());
+        }
+        let view = LastView {
+            tab: tab.id.clone(),
+            url: url.into(),
+            nav_epoch: receipt["nav_epoch"].as_u64(),
+            lines,
+        };
+        let binding = self.live.browser.attached_mut()?;
+        if binding
+            .last_view
+            .as_ref()
+            .is_some_and(|old| old.url != view.url)
+        {
+            binding.last_view = None;
+        }
+        let body = render_body(view, &mut binding.last_view, query);
+        Ok(truncate(&format!("{header}\n{body}"), OUTPUT_LIMIT))
+    }
+
+    pub(super) async fn capture_image(&self, capture: Capture) -> Result<Value> {
+        let mut params = self.binding()?.args()?;
+        params["include_screenshot"] = json!(true);
+        params["include_snapshot"] = json!(false);
+        capture.apply(&mut params, true);
+        let (_, reply) = self.page_call("get_browser_state", params).await?;
+        let [frame] = reply.images.as_slice() else {
+            bail!("No unique tab image")
+        };
+        ensure!(
+            frame.data_base64.len() <= crate::live::MAX_FRAME_BYTES,
+            "Oversized tab image"
+        );
+        Ok(json!({"type":"image","mimeType":frame.mime_type,"data":frame.data_base64}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn view(tab: &str, url: &str, lines: &[&str]) -> LastView {
+        LastView {
+            tab: tab.into(),
+            url: url.into(),
+            nav_epoch: Some(1),
+            lines: lines.iter().map(|s| (*s).into()).collect(),
+        }
+    }
+
+    #[test]
+    fn deltas_only_compare_full_views_of_the_same_tab_and_url() {
+        let mut last = None;
+        let initial = || {
+            view(
+                "t1",
+                "a",
+                &["unchanged long first line", "old", "old", "unchanged last"],
+            )
+        };
+        assert!(render_body(initial(), &mut last, None).contains("first line"));
+        assert!(render_body(initial(), &mut last, None).contains("no page changes"));
+        assert!(
+            render_body(view("t1", "a", &[]), &mut last, Some("unrelated")).contains("No matches")
+        );
+        let changed = view(
+            "t1",
+            "a",
+            &["unchanged long first line", "new", "old", "unchanged last"],
+        );
+        assert_eq!(
+            render_body(changed, &mut last, None),
+            "[delta -1 +1]\n- old\n+ new"
+        );
+        for (tab, url) in [("t2", "a"), ("t2", "b")] {
+            assert_eq!(
+                render_body(view(tab, url, &["old"]), &mut last, None),
+                "old"
             );
         }
-        Ok(Value::Null)
+        assert_eq!(truncate("a🙌b", 2), "a🙌…");
+    }
+
+    #[test]
+    fn a_new_document_at_the_same_url_starts_a_fresh_view() {
+        let first = view("t1", "https://fixture.test/", &["ready"]);
+        let mut last = Some(first);
+        let mut next = view("t1", "https://fixture.test/", &["ready"]);
+        next.nav_epoch = Some(2);
+        assert_eq!(render_body(next, &mut last, None), "ready");
+    }
+
+    #[test]
+    fn delta_omits_unchanged_rows_between_separate_updates() {
+        let middle = "unchanged control with a long label and coordinates";
+        let old = view("t1", "a", &["a", middle, "b"]);
+        let new = view("t1", "a", &["c", middle, "d"]);
+        assert_eq!(
+            compact_delta(&old.lines, &new.lines).unwrap(),
+            "[delta -2 +2]\n- a\n- b\n+ c\n+ d"
+        );
+    }
+
+    #[test]
+    fn ax_text_skips_duplicates_and_hidden_nodes_and_searches_before_clipping() {
+        let ax = json!({"nodes":[
+            {"role":{"value":"RootWebArea"},"name":{"value":"2022 Form 8843"}},
+            {"role":{"value":"StaticText"},"name":{"value":"Café"}},
+            {"role":{"value":"StaticText"},"name":{"value":"Café"}},
+            {"role":{"value":"InlineTextBox"},"name":{"value":"Café"}},
+            {"ignored":true,"role":{"value":"link"},"name":{"value":"hidden"}}
+        ]});
+        assert_eq!(ax_lines(&ax, Some("absent | CAFÉ")), ["StaticText Café"]);
+        assert_eq!(ax_lines(&ax, None).len(), 2);
     }
 }

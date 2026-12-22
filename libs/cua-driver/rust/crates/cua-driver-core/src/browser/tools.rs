@@ -23,7 +23,7 @@ use crate::tool::{ProtectedResourceOwnership, Tool, ToolDef, ToolRegistry};
 use crate::tool_args::ArgsExt;
 
 use super::action_outcome::BrowserAction;
-use super::cdp_ws::CdpConnection;
+use super::cdp_ws::{CdpConnection, CdpMethodPolicy};
 use super::download::BrowserDownloadTool;
 use super::engine::{
     BrowserEngine, BrowserTabScreenshot, CaptureTabScreenshotError, TabScreenshotRequest,
@@ -47,6 +47,7 @@ use super::types::{BindingQuality, EndpointAccessClass};
 pub fn register_browser_tools(engine: &Arc<BrowserEngine>, registry: &mut ToolRegistry) {
     registry.register(Box::new(GetBrowserStateTool::new(engine.clone())));
     registry.register(Box::new(BrowserPrepareTool::new(engine.clone())));
+    registry.register(Box::new(BrowserCdpTool::new(engine.clone())));
     registry.register(Box::new(BrowserNavigateTool::new(engine.clone())));
     registry.register(Box::new(BrowserMotionPolicyTool::new(engine.clone())));
     registry.register(Box::new(BrowserClickTool::new(engine.clone())));
@@ -335,12 +336,14 @@ pub(crate) async fn browser_resource_ownership(
     let runtime_session = crate::tool::current_dispatch_authorization_context()
         .map(|context| context.runtime_session_key(session))
         .unwrap_or_else(|| session.to_owned());
-    let pid = args.get("pid").and_then(Value::as_i64).or_else(|| {
-        args.get("target_id")
-            .and_then(Value::as_str)
-            .and_then(|target_id| engine.store.get_target(&runtime_session, target_id).ok())
-            .map(|target| target.pid)
-    });
+    // In tab mode only the verified capability can identify the owner.
+    let pid = match args.get("target_id") {
+        Some(id) => id
+            .as_str()
+            .and_then(|id| engine.store.get_target(&runtime_session, id).ok())
+            .map(|target| target.pid),
+        None => args.get("pid").and_then(Value::as_i64),
+    };
     let Some(pid) = pid else {
         return ProtectedResourceOwnership::UserOwned;
     };
@@ -379,15 +382,24 @@ pub(crate) async fn browser_protected_resource_scope(
         .map(|context| context.runtime_session_key(session))
         .unwrap_or_else(|| session.to_owned());
     let (validated, live_origin) = engine
-        .attest_protected_tab(&runtime_session, target_id, tab_id)
+        .attest_protected_tab(
+            &runtime_session,
+            target_id,
+            tab_id,
+            tool_name == "browser_cdp",
+        )
         .await?;
     let target = validated.record;
     let tab = validated.tab;
-    let requested_origin = if tool_name == "browser_navigate" {
-        let requested = args
-            .get("url")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "browser_navigate requires a destination URL".to_owned())?;
+    let navigation = match tool_name {
+        "browser_navigate" => Some(&args["url"]),
+        "browser_cdp" if args["method"] == "Page.navigate" => Some(&args["params"]["url"]),
+        _ => None,
+    };
+    let requested_origin = if let Some(destination) = navigation {
+        let requested = destination
+            .as_str()
+            .ok_or_else(|| "browser navigation requires a destination URL".to_owned())?;
         if requested.to_ascii_lowercase().starts_with("about:") {
             Some("about:".to_owned())
         } else {
@@ -400,7 +412,8 @@ pub(crate) async fn browser_protected_resource_scope(
     };
     let action_class = match tool_name {
         "get_browser_state" => "page_observation",
-        "browser_navigate" => "navigation",
+        _ if navigation.is_some() => "navigation",
+        "browser_cdp" => "tab_cdp",
         "browser_dialog" => "page_dialog_resolution",
         _ => "page_input",
     };
@@ -712,6 +725,7 @@ impl GetBrowserStateTool {
                 "properties": {
                     "pid": { "type": "integer", "description": "Native browser process id (bind mode)." },
                     "window_id": { "type": "integer", "description": "Native window id owned by pid (bind mode)." },
+                    "refresh_target_id": { "type": "string", "description": "Bind mode only. Refresh this exact binding and retain IDs for tabs still in the same window." },
                     "target_id": schema_target_id(),
                     "tab_id": schema_tab_id(),
                     "session": schema_session(),
@@ -863,6 +877,19 @@ impl Tool for GetBrowserStateTool {
             Some(_) => {
                 return ToolResult::error("Field include_snapshot has wrong type: expected boolean")
             }
+        };
+        let refresh = match args.get("refresh_target_id") {
+            None => None,
+            Some(Value::String(id))
+                if !id.trim().is_empty()
+                    && args.get("target_id").is_none()
+                    && args.get("tab_id").is_none() =>
+            {
+                Some(id.as_str())
+            }
+            _ => return invalid_browser_state_arguments(
+                "refresh_target_id requires a non-empty target id in bind mode (pid + window_id)",
+            ),
         };
         // Snapshot mode: target_id (+ tab_id) — uses existing capabilities.
         if let Some(target_id) = args.opt_str("target_id") {
@@ -1101,7 +1128,13 @@ impl Tool for GetBrowserStateTool {
         let transport_session = args.opt_str("_transport_session_id");
         match self
             .engine
-            .bind_native(&session, transport_session.as_deref(), pid, window_id)
+            .bind_native(
+                &session,
+                transport_session.as_deref(),
+                pid,
+                window_id,
+                refresh,
+            )
             .await
         {
             Ok((target_id, record)) => format_bind_result(target_id, &record),
@@ -1681,6 +1714,295 @@ impl Tool for BrowserNavigateTool {
     }
 }
 
+// ── browser_cdp ──────────────────────────────────────────────────────────────
+
+pub struct BrowserCdpTool {
+    def: ToolDef,
+    engine: Arc<BrowserEngine>,
+}
+
+impl BrowserCdpTool {
+    pub fn new(engine: Arc<BrowserEngine>) -> Self {
+        let def = ToolDef {
+            name: "browser_cdp".into(),
+            description: "Send one policy-filtered Chrome DevTools Protocol command to an \
+                exactly bound tab. Page.navigate accepts HTTP, HTTPS or about:blank. \
+                Runtime.evaluate executes JavaScript with the page's privileges."
+                .into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "target_id": schema_target_id(),
+                    "tab_id": schema_tab_id(),
+                    "method": { "type": "string", "description": "CDP method name (e.g. Page.navigate, Runtime.evaluate)." },
+                    "params": { "type": "object", "description": "Parameters for this tab command.", "additionalProperties": true },
+                    "session": schema_session(),
+                    "delivery_mode": schema_delivery_mode(),
+                },
+                "required": ["target_id", "tab_id", "method"],
+                "additionalProperties": false
+            }),
+            read_only: false,
+            destructive: false,
+            idempotent: false,
+            open_world: true,
+        };
+        Self { def, engine }
+    }
+}
+
+fn validate_tab_command(method: &str, params: &Value) -> Result<(), String> {
+    if method == "Page.captureScreenshot" {
+        return Err(
+            "Use image:true with optional format, quality and max_width for a scaled screenshot."
+                .into(),
+        );
+    }
+    if !CdpMethodPolicy::allows_tab_command(method) {
+        return Err(format!(
+            "CDP policy blocked {method:?}. Use a supported tab command such as \
+             Page.navigate, Runtime.evaluate, DOM.querySelector or Input.dispatchMouseEvent."
+        ));
+    }
+    if !params.is_object() {
+        return Err(format!("{method} requires a params object"));
+    }
+    if method == "Page.reload" && params.get("scriptToEvaluateOnLoad").is_some() {
+        return Err(
+            "Page.reload does not admit a script on load. Use Runtime.evaluate separately.".into(),
+        );
+    }
+    if method == "Page.navigate" {
+        let raw = params["url"]
+            .as_str()
+            .ok_or("Page.navigate requires params.url")?;
+        let valid = raw == "about:blank"
+            || raw.split_once("://").is_some_and(|(scheme, _)| {
+                (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+                    && url::Url::parse(raw).is_ok_and(|url| url.has_host())
+            });
+        if !valid {
+            return Err(
+                "Page.navigate requires an absolute http:// or https:// URL or about:blank".into(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cdp_failure(method: &str, result: &Value) -> Option<String> {
+    if method == "Page.navigate" {
+        if result["isDownload"] == true {
+            return Some("Page.navigate returned a download instead of a page".into());
+        }
+        if let Some(error) = result["errorText"].as_str().filter(|s| !s.is_empty()) {
+            return Some(format!("Page.navigate failed: {error}"));
+        }
+    }
+    let details = result.get("exceptionDetails")?;
+    let reason = details["exception"]["description"]
+        .as_str()
+        .or_else(|| details["exception"]["value"].as_str())
+        .or_else(|| details["text"].as_str())
+        .unwrap_or("JavaScript exception")
+        .lines()
+        .next()
+        .unwrap_or_default();
+    let location = details["lineNumber"]
+        .as_u64()
+        .map_or(String::new(), |line| {
+            format!(" at line {}", line.saturating_add(1))
+        });
+    Some(format!(
+        "{method} threw{location}: {}",
+        reason.chars().take(500).collect::<String>()
+    ))
+}
+
+#[async_trait]
+impl Tool for BrowserCdpTool {
+    fn def(&self) -> &ToolDef {
+        &self.def
+    }
+
+    async fn protected_resource_ownership(
+        &self,
+        adapter_id: &str,
+        args: &Value,
+    ) -> ProtectedResourceOwnership {
+        if adapter_id == "browser_bound_input" {
+            browser_resource_ownership(&self.engine, args).await
+        } else {
+            ProtectedResourceOwnership::UserOwned
+        }
+    }
+
+    async fn protected_resource_scope(
+        &self,
+        adapter_id: &str,
+        args: &Value,
+    ) -> Result<Option<Value>, crate::tool::ProtectedResourceScopeError> {
+        if adapter_id == "browser_bound_input" {
+            browser_protected_resource_scope(&self.engine, args, "browser_cdp").await
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn invoke(&self, args: Value) -> ToolResult {
+        let (target_id, tab_id, method) = match (
+            args.require_str("target_id"),
+            args.require_str("tab_id"),
+            args.require_str("method"),
+        ) {
+            (Ok(t), Ok(tab), Ok(m)) => (t, tab, m),
+            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return e,
+        };
+        let session = match require_explicit_session(&args) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        let params = args.get("params").cloned().unwrap_or_else(|| json!({}));
+        if let Err(reason) = validate_tab_command(&method, &params) {
+            return ToolResult::error(reason);
+        }
+        let foreground = match parse_delivery_mode(&args) {
+            Ok(foreground) => foreground,
+            Err(error) => return ToolResult::error(error),
+        };
+        let _mutation = match self
+            .engine
+            .lock_mutation(&session, &target_id, &tab_id)
+            .await
+        {
+            Ok(guard) => guard,
+            Err(refusal) => return refusal.to_tool_result(),
+        };
+        let validated = match self
+            .engine
+            .validate_tab(&session, &target_id, Some(&tab_id), true)
+            .await
+        {
+            Ok(v) => v,
+            Err(refusal) => return refusal.to_tool_result(),
+        };
+        if !foreground
+            && (method == "Page.bringToFront"
+                || (method.starts_with("Input.")
+                    && validated.record.cdp_window_id.is_some()
+                    && self
+                        .engine
+                        .platform
+                        .standalone_trusted_input_background_limitation()
+                        .is_some()))
+        {
+            return BrowserRefusal::new(BrowserRefusalCode::BackgroundUnavailable,
+                format!("{method} may activate the browser. Foreground delivery requires host approval."))
+                .to_tool_result();
+        }
+        let conn = &validated.conn;
+        let target = &validated.tab.cdp_target_id;
+        let state = conn.browser_state();
+        let handling = method == "Page.handleJavaScriptDialog";
+        if !handling && conn.dialog_state(target).is_none() {
+            state.enable(conn, target).await;
+        }
+        let before = state.settled(target, None).await;
+        let dialog = conn.dialog_state(target);
+        let blocked = |dialog: &super::cdp_ws::CdpDialogState| {
+            let hint = if dialog.detached {
+                "Close it in the browser."
+            } else {
+                "Use Page.handleJavaScriptDialog with accept:true or false."
+            };
+            BrowserRefusal::new(
+                BrowserRefusalCode::BrowserActionUnavailable,
+                format!("A {} dialog is blocking this tab. {hint}", dialog.kind),
+            )
+            .with_detail(json!({"dialog":dialog_block(dialog)}))
+            .to_tool_result()
+        };
+        let cdp_session = match &dialog {
+            Some(open) if !handling || open.detached => return blocked(open),
+            Some(open) => &open.session_id,
+            None if handling => {
+                return ToolResult::error("Page.handleJavaScriptDialog: no open dialog on this tab")
+            }
+            None => &validated.cdp_session,
+        };
+        let full_tree = method == "Accessibility.getFullAXTree" && params == json!({});
+        let result = if handling {
+            conn.call(Some(cdp_session), &method, params).await
+        } else {
+            // Page code and input can open a modal before Chrome replies.
+            // Preserve the exact dialog session so a later step can resolve it.
+            match conn
+                .call_until_dialog(target, cdp_session, &method, params)
+                .await
+            {
+                Ok(result) => result,
+                Err(open) => return blocked(&open),
+            }
+        };
+        let interrupted = result
+            .as_ref()
+            .is_err_and(|e| e.is::<super::cdp_ws::ContextGone>());
+        if result.is_ok() {
+            if let Some(open) = dialog {
+                conn.clear_dialog_state(target, open.generation);
+            }
+        }
+        // The event stream, not the spelling of a command, determines
+        // whether it replaced a document (including eval and trusted input).
+        let after = state
+            .settled(target, if interrupted { before } else { None })
+            .await;
+        let navigated = matches!((before, after), (Some(a), Some(b)) if b > a);
+        if navigated {
+            self.engine
+                .store
+                .invalidate_tab_snapshots(&session, &target_id, &tab_id);
+        }
+        let result = match result {
+            Ok(result) => result,
+            Err(_) if interrupted && navigated => {
+                return ToolResult::text("ok").with_structured(json!({
+                    "status":"ok", "nav_epoch":after, "interrupted_by_navigation":true
+                }));
+            }
+            Err(error) => return ToolResult::error(error.to_string()),
+        };
+        if let Some(error) = cdp_failure(&method, &result) {
+            // A parser error has executed no code. Never signal a retry for
+            // a page that throws a lookalike exception after a side effect.
+            let details = &result["exceptionDetails"];
+            if method == "Runtime.evaluate"
+                && details["exception"]["description"] == "SyntaxError: Illegal return statement"
+                && details.get("stackTrace").is_none()
+            {
+                return ToolResult::error(error).with_structured(json!({"code":"illegal_return"}));
+            }
+            return ToolResult::error(error);
+        }
+        let mut receipt = json!({"status":"ok", "nav_epoch":after});
+        if full_tree
+            && result["nodes"].as_array().is_some_and(|nodes| {
+                nodes.iter().any(|n| n["role"]["value"] == "Iframe")
+                    && !nodes
+                        .iter()
+                        .any(|n| n["name"]["value"].as_str().is_some_and(|v| !v.is_empty()))
+            })
+        {
+            if let Some(viewer) = self.engine.pdf_viewer_tree(&validated).await {
+                receipt["pdf_viewer"] = viewer;
+            }
+        }
+        // Keep the raw response intact even when a PDF viewer was found.
+        receipt["result"] = result;
+        ToolResult::text("ok").with_structured(receipt)
+    }
+}
+
 // ── browser_click ────────────────────────────────────────────────────────────
 
 pub struct BrowserClickTool {
@@ -1884,15 +2206,6 @@ impl BrowserClickTool {
                         format!("semantic ref {r} does not declare the click action"),
                     ));
                 }
-                if entry.semantic
-                    && super::ScriptInput::current_click() != ("left", 1, 0)
-                    && !entry.actions.contains(&BrowserActionKind::Pointer)
-                {
-                    return Err(BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserActionUnavailable,
-                        format!("semantic ref {r} does not declare the pointer action"),
-                    ));
-                }
                 let frame_session = self
                     .engine
                     .frame_session_for_mutation(
@@ -1964,8 +2277,9 @@ impl BrowserClickTool {
             }
             let key = uuid::Uuid::new_v4().to_string();
             let before = read_dom_click_state(conn, cdp, &object_id, &key, true).await;
-            let click = conn.call(
-                Some(cdp),
+            let click = conn.call_until_dialog(
+                cdp_target_id,
+                cdp,
                 "Runtime.callFunctionOn",
                 json!({
                     "objectId": object_id,
@@ -1976,7 +2290,7 @@ impl BrowserClickTool {
             );
             // A sequence that threw counts nothing: its handlers' mutations
             // may not include the click's.
-            let outcome = match call_until_dialog(conn, cdp_target_id, click).await {
+            let outcome = match click.await {
                 Ok(Ok(reply)) if reply.get("exceptionDetails").is_none() => Ok(reply
                     .pointer("/result/value/pageMutations")
                     .and_then(Value::as_u64)
@@ -2124,29 +2438,20 @@ impl BrowserClickTool {
 
         let mut delivery_error = None;
         let mut opened = None;
-        let (button, count, modifiers) = super::ScriptInput::current_click();
-        for (event_type, click_count) in
-            (1..=count).flat_map(|n| [("mousePressed", n), ("mouseReleased", n)])
-        {
-            if opened.is_some() && event_type == "mousePressed" {
-                break;
-            }
-            if click_count > 1 && event_type == "mousePressed" {
-                // A previous click may have moved or removed the node.
-                if let Some(backend) = backend_node_id {
-                    if let Err(refusal) = confirm_ref_point(conn, cdp, backend, (x, y)).await {
-                        return Err(refuse_in_focus_emulation(conn, cdp, refusal).await);
-                    }
-                }
-            }
-            let mut event =
-                json!({"type":event_type,"x":x,"y":y,"button":button,"clickCount":click_count});
-            if modifiers != 0 {
-                event["modifiers"] = json!(modifiers)
-            }
-
-            let press = conn.call(Some(cdp), "Input.dispatchMouseEvent", event);
-            match call_until_dialog(conn, cdp_target_id, press).await {
+        for (event_type, click_count) in [("mousePressed", 1), ("mouseReleased", 1)] {
+            let press = conn.call_until_dialog(
+                cdp_target_id,
+                cdp,
+                "Input.dispatchMouseEvent",
+                json!({
+                    "type": event_type,
+                    "x": x,
+                    "y": y,
+                    "button": "left",
+                    "clickCount": click_count,
+                }),
+            );
+            match press.await {
                 Ok(Ok(_)) => {}
                 Ok(Err(error)) => {
                     delivery_error = Some(error);
@@ -2260,26 +2565,6 @@ impl BrowserClickTool {
         ))
         .with_structured(structured)
         .with_action_record(action.opened_dialog(delivery)))
-    }
-}
-
-/// Await `call` unless a page-owned dialog opens on the tab first. The dialog
-/// blocks the renderer, so the call's reply would not come until it closes.
-async fn call_until_dialog(
-    conn: &super::cdp_ws::CdpConnection,
-    cdp_target_id: &str,
-    call: impl std::future::Future<Output = anyhow::Result<Value>>,
-) -> Result<anyhow::Result<Value>, super::cdp_ws::CdpDialogState> {
-    tokio::pin!(call);
-    loop {
-        tokio::select! {
-            replied = &mut call => return Ok(replied),
-            _ = tokio::time::sleep(std::time::Duration::from_millis(25)) => {
-                if let Some(open) = conn.dialog_state(cdp_target_id) {
-                    return Err(open);
-                }
-            }
-        }
     }
 }
 
@@ -2930,14 +3215,13 @@ impl BrowserTypeTool {
                 .await;
         }
 
-        let key = super::ScriptInput::current_key();
-        let requested_chars = text.chars().count() + usize::from(key.is_some());
+        let requested_chars = text.chars().count();
         let mut replaced_chars = 0usize;
         let mut enter = EnterDelivery::NotSent;
         let (typed, delivered_chars) = if mode == "insert_text" {
             // Replacement and the trailing Enter are key-path input, which an
             // inactive tab drops without focus emulation.
-            let emulate_focus = replace || submit_enter || key.is_some();
+            let emulate_focus = replace || submit_enter;
             if emulate_focus {
                 if let Err(detail) =
                     enter_focus_emulation(conn, cdp, entry.backend_node_id, &object_id).await
@@ -2969,18 +3253,7 @@ impl BrowserTypeTool {
             // An empty insertText is a no-op, so "clear the field" needs an
             // explicit deletion of the selection we just made. Delete keeps the
             // same event path as typing; it is not a value assignment.
-            let mut call = if let Some(mut key) = key {
-                // A scoped editing key follows the same validated, focused
-                // editable path. Always attempt keyUp, even after a timeout.
-                key["type"] = json!("keyDown");
-                let down = conn
-                    .call(Some(cdp), "Input.dispatchKeyEvent", key.clone())
-                    .await;
-                key["type"] = json!("keyUp");
-                key.as_object_mut().unwrap().remove("text");
-                let up = conn.call(Some(cdp), "Input.dispatchKeyEvent", key).await;
-                down.and(up)
-            } else if replace && text.is_empty() {
+            let mut call = if replace && text.is_empty() {
                 if replaced_chars == 0 {
                     Ok(json!({}))
                 } else {
@@ -4394,6 +4667,7 @@ mod tests {
                 BrowserPrepareTool::new(e.clone()).def().clone(),
                 "browser_prepare",
             ),
+            (BrowserCdpTool::new(e.clone()).def().clone(), "browser_cdp"),
             (
                 BrowserNavigateTool::new(e.clone()).def().clone(),
                 "browser_navigate",
@@ -4439,6 +4713,7 @@ mod tests {
         // client, even when the immediate delivery route is local CDP.
         for def in [
             BrowserPrepareTool::new(e.clone()).def().clone(),
+            BrowserCdpTool::new(e.clone()).def().clone(),
             BrowserNavigateTool::new(e.clone()).def().clone(),
             BrowserMotionPolicyTool::new(e.clone()).def().clone(),
             BrowserClickTool::new(e.clone()).def().clone(),
@@ -4494,6 +4769,19 @@ mod tests {
             &result.content[0],
             Content::Text { text, .. } if text.contains("expected boolean")
         ));
+    }
+
+    #[tokio::test]
+    async fn refresh_rejects_empty_or_mixed_bind_and_snapshot_ids() {
+        for args in [
+            json!({"pid":1, "window_id":2,"refresh_target_id":""}),
+            json!({"pid":1, "window_id":2,"refresh_target_id":false}),
+            json!({"target_id":"a","tab_id":"b","refresh_target_id":"a"}),
+        ] {
+            assert!(invalid_arguments_detail(args)
+                .await
+                .contains("refresh_target_id"));
+        }
     }
 
     async fn invalid_arguments_detail(args: Value) -> String {
@@ -5414,10 +5702,99 @@ mod tests {
         crate::session::end_session(&session);
     }
 
+    #[test]
+    fn tab_policy_blocks_privileged_and_untargeted_commands() {
+        for method in [
+            "Network.getCookies",
+            "Network.getAllCookies",
+            "Network.setCookie",
+            "Storage.getCookies",
+            "Storage.clearDataForOrigin",
+            "DOMStorage.getDOMStorageItems",
+            "Browser.setDownloadBehavior",
+            "Page.setDownloadBehavior",
+            "Browser.cancelDownload",
+            "Fetch.enable",
+            "Debugger.enable",
+            "DOM.setFileInputFiles",
+            "Browser.close",
+            "Browser.crash",
+            "Target.sendMessageToTarget",
+            "Target.attachToTarget",
+            "Target.getTargets",
+            "Page.close",
+            "Page.crash",
+            "Page.setLifecycleEventsEnabled",
+            "Runtime.enable",
+            "Target.setDiscoverTargets",
+            "Page.addScriptToEvaluateOnNewDocument",
+            "Unknown.method",
+        ] {
+            let error = validate_tab_command(method, &json!({})).unwrap_err();
+            assert!(
+                error.contains("policy blocked") && error.contains(method),
+                "{error}"
+            );
+        }
+        let screenshot = validate_tab_command("Page.captureScreenshot", &json!({})).unwrap_err();
+        assert!(screenshot.contains("image:true"), "{screenshot}");
+        for method in [
+            "Runtime.evaluate",
+            "DOM.querySelector",
+            "Input.insertText",
+            "Page.handleJavaScriptDialog",
+            "Emulation.setEmulatedMedia",
+            "Accessibility.getFullAXTree",
+        ] {
+            validate_tab_command(method, &json!({})).unwrap();
+            assert!(validate_tab_command(method, &json!([])).is_err());
+        }
+    }
+
+    #[test]
+    fn tab_navigation_requires_an_absolute_web_url_and_reports_renderer_errors() {
+        for url in [
+            "https://example.test/",
+            "HTTP://example.test",
+            "about:blank",
+        ] {
+            validate_tab_command("Page.navigate", &json!({"url": url})).unwrap();
+        }
+        for url in [
+            "javascript:void(0)",
+            "data:,abc",
+            "file:///tmp",
+            "chrome://version",
+            "https://",
+            "//example.test",
+            "about:settings",
+            "",
+        ] {
+            assert!(
+                validate_tab_command("Page.navigate", &json!({"url":url})).is_err(),
+                "{url}"
+            );
+        }
+        assert!(validate_tab_command("Page.navigate", &json!({})).is_err());
+        assert_eq!(
+            cdp_failure("Page.navigate", &json!({"errorText":"net::ERR_ABORTED"})).unwrap(),
+            "Page.navigate failed: net::ERR_ABORTED"
+        );
+        assert_eq!(cdp_failure("Runtime.evaluate", &json!({"exceptionDetails":{
+            "text":"Uncaught", "lineNumber":1, "exception":{"description":"TypeError: no match\n at fn()"}
+        }})).unwrap(), "Runtime.evaluate threw at line 2: TypeError: no match");
+    }
+
     #[tokio::test]
     async fn mutations_on_unknown_targets_refuse_binding_stale() {
         let e = engine();
         for result in [
+            BrowserCdpTool::new(e.clone())
+                .invoke(json!({
+                    "target_id": "bt999", "tab_id": "tab1", "method": "Runtime.evaluate",
+                    "params": {"expression":"1"}, "_session_id": "run-1"
+                }))
+                .await,
             BrowserNavigateTool::new(e.clone())
                 .invoke(json!({
                     "target_id": "bt999", "tab_id": "tab1",

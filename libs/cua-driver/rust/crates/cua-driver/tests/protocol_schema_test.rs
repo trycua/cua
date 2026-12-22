@@ -164,6 +164,7 @@ fn assert_tools_list_schema_shape(mut d: RawDriver) {
     for name in [
         "get_browser_state",
         "browser_prepare",
+        "browser_cdp",
         "browser_navigate",
         "browser_click",
         "browser_type",
@@ -193,6 +194,7 @@ fn assert_tools_list_schema_shape(mut d: RawDriver) {
     );
     for (name, required) in [
         ("browser_prepare", &[][..]),
+        ("browser_cdp", &["target_id", "tab_id", "method"][..]),
         ("browser_navigate", &["target_id", "tab_id", "url"][..]),
         ("browser_click", &["target_id", "tab_id"][..]),
         ("browser_type", &["target_id", "tab_id", "ref", "text"][..]),
@@ -233,6 +235,7 @@ fn assert_tools_list_schema_shape(mut d: RawDriver) {
         "browser_dialog",
         // Trusted browser input may activate the browser window (Linux
         // Chromium); foreground accepts that.
+        "browser_cdp",
         "browser_click",
         "browser_pointer",
         // Existing-profile attachment that would bring the browser forward

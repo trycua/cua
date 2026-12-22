@@ -3,7 +3,6 @@
   "packedTools": [
     "apps",
     "browser",
-    "browser_download",
     "computer",
     "recording"
   ],
@@ -14,6 +13,7 @@
   },
   "baseTools": [
     "bring_to_front",
+    "browser_cdp",
     "browser_click",
     "browser_dialog",
     "browser_download",

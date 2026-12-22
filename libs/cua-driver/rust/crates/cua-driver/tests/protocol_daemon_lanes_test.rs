@@ -169,7 +169,7 @@ async fn a_native_client_cannot_widen_the_daemon_policy_or_manifest() {
                 .iter()
                 .all(|t| t["name"] != "browser" && t["name"] != "browser_download"));
             let mut command = request(10, "tools/call");
-            command["params"] = json!({"name":"browser","arguments":{"script":"return 42"}});
+            command["params"] = json!({"name":"browser","arguments":{}});
             lanes::send(&mut client.writer, &command).await.unwrap();
             assert_eq!(reply(&mut client, 10).await["error"]["code"], -32602);
         }
@@ -243,12 +243,12 @@ async fn disconnect_releases_the_daemon_mapping_before_the_next_call() {
 }
 
 #[tokio::test]
-async fn browser_scripts_respect_the_daemons_filtered_inventory() {
+async fn browser_batches_respect_the_daemons_filtered_inventory() {
     let directory = tempfile::tempdir().unwrap();
     let policy = directory.path().join("policy.yaml");
     std::fs::write(
         &policy,
-        "allow:\n  tools: [get_browser_state, run_script]\n",
+        "allow:\n  tools: [get_browser_state, browser_cdp]\n",
     )
     .unwrap();
     let driver =
@@ -279,28 +279,27 @@ async fn browser_scripts_respect_the_daemons_filtered_inventory() {
         ["apps", "computer", "browser"]
     );
     assert!(tools[0]["inputSchema"]["properties"].get("focus").is_none());
-    assert!(!tools[2]["description"]
-        .as_str()
-        .unwrap()
-        .contains("browser.launch"));
-    assert!(tools[2]["inputSchema"]["properties"]["script"].is_object());
-    let mut command = request(3, "tools/call");
-    command["params"] = json!({"name":"browser","arguments":{"script":"return 6*7"}});
-    lanes::send(&mut client.writer, &command).await.unwrap();
-    assert_eq!(
-        reply(&mut client, 3).await["result"]["content"][0]["text"],
-        "42"
-    );
-
+    let properties = &tools[2]["inputSchema"]["properties"];
+    assert!(properties.get("script").is_none());
+    assert_eq!(properties["steps"]["type"], "array");
+    // The policy lets the packed browser dispatch its own CDP calls. It
+    // must not expose raw target/session routing or the old scripting API.
     for (id, name, args) in [
-        (4, "browser", json!({"script":"browser.launch('Chrome')"})),
-        (5, "apps", json!({"focus":true,"select":1})),
+        (3, "browser", json!({"script":"return 42"})),
+        (4, "browser_cdp", json!({"method":"Page.reload"})),
+        (5, "get_browser_state", json!({})),
+        (6, "browser", json!({"steps":[{"sleep_ms":0}]})),
     ] {
         let mut command = request(id, "tools/call");
         command["params"] = json!({"name":name,"arguments":args});
         lanes::send(&mut client.writer, &command).await.unwrap();
         let result = reply(&mut client, id).await;
-        assert_eq!(result["result"]["isError"], true, "{result}");
-        assert!(result.to_string().contains("not enabled"), "{result}");
+        assert_eq!(result["error"]["code"], -32602, "{result}");
     }
+    let mut command = request(7, "tools/call");
+    command["params"] = json!({"name":"apps","arguments":{"focus":true,"select":1}});
+    lanes::send(&mut client.writer, &command).await.unwrap();
+    let result = reply(&mut client, 7).await;
+    assert_eq!(result["result"]["isError"], true, "{result}");
+    assert!(result.to_string().contains("not enabled"), "{result}");
 }

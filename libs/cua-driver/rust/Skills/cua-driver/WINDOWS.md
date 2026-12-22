@@ -741,7 +741,7 @@ expects background operation.
 
 WebView2 inside a non-browser host is not automatically equivalent to a
 standalone Edge target. Use typed browser mutation only when
-`get_browser_state` returns an exact binding and `mutation_allowed:true` for
+[browser inspection](BROWSER.md) confirms an exact, writable binding for
 the selected `(pid, window_id)`. Otherwise use the native UIA/PX route or
 accept the structured refusal. Firefox page mutation is not supported by the
 typed browser tools yet.

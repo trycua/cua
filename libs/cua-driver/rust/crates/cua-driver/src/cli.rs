@@ -795,8 +795,8 @@ pub fn parse_command() -> Command {
         println!("                                      Revocation is deny-only and never needs a token.");
         println!();
         println!("mcp options:");
-        println!("  Use apps and computer for desktop apps. When allowed, browser runs");
-        println!("  JavaScript for web pages. Downloads need separate browser_download approval.");
+        println!("  Use apps and computer for desktop apps. When allowed, browser attaches");
+        println!("  to the selected or front browser and returns page changes after each batch.");
         println!("  Use recording to record the session when available.");
         println!("  --pid <pid>             Serve only computer, locked to this process.");
         println!("  --foreground            Allow focus changes and real pointer movement.");
@@ -4804,7 +4804,7 @@ fn cli_docs_literal() -> serde_json::Value {
             {
                 "name": "mcp",
                 "abstract": "Run the stdio MCP server.",
-                "discussion": "Use apps to select a desktop app and computer to observe and act on it. When policy permits, browser lists open browser windows or runs a JavaScript program against a consented tab. Page snapshots are text by default. Downloads require separate browser_download approval. The recording tool records the session. --pid PID serves only computer, locked to that process. On Windows and Linux, bare cua-driver mcp owns the runtime until stdin closes. On macOS it connects to CuaDriver.app to retain the app identity for desktop permissions. Pass --direct for a process-owned runtime and TCC attribution. --legacy-mcp, --socket, --text-only and embedded hosts serve the full registry.",
+                "discussion": "Use apps to select a desktop app and computer to observe and act on it. When policy permits, browser attaches to the selected or front browser and returns tabs and page changes. Use query to search the page, image for a screenshot, or steps to batch page JavaScript, CDP commands, tab changes and waits. The recording tool records the session. --pid PID serves only computer, locked to that process. On Windows and Linux, bare cua-driver mcp owns the runtime until stdin closes. On macOS it connects to CuaDriver.app to retain the app identity for desktop permissions. Pass --direct for a process-owned runtime and TCC attribution. --legacy-mcp, --socket, --text-only and embedded hosts serve the full registry.",
                 "arguments": no_args,
                 "options": [
                     {"name":"socket","short_name":null,"help":"Select an explicit daemon socket or named-pipe endpoint.","type":"String","default_value":null,"is_optional":true},

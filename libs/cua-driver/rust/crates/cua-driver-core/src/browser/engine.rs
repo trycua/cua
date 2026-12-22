@@ -804,6 +804,7 @@ pub(crate) enum FrameTreeError {
 pub(crate) struct AttachedChildFrame {
     pub session_id: String,
     pub target_id: String,
+    extension: bool,
 }
 
 pub(crate) enum AttachError {
@@ -1656,6 +1657,7 @@ impl BrowserEngine {
         transport_session: Option<&str>,
         pid: i64,
         window_id: u64,
+        refresh_target_id: Option<&str>,
     ) -> Result<(String, TargetRecord), BrowserRefusal> {
         let class = self.platform.classify_browser(pid).await?;
         if !class.is_browser {
@@ -1853,7 +1855,12 @@ impl BrowserEngine {
             quality,
             tabs,
         };
-        let target_id = self.store.mint_target(session, record.clone());
+        let target_id = if let Some(id) = refresh_target_id {
+            self.store.refresh_target(session, id, record)?;
+            id.to_owned()
+        } else {
+            self.store.mint_target(session, record)
+        };
         let record = self.store.get_target(session, &target_id)?;
         Ok((target_id, record))
     }
@@ -1887,6 +1894,16 @@ impl BrowserEngine {
         session: &str,
         target_id: &str,
         tab_id: Option<&str>,
+    ) -> Result<ValidatedTab, BrowserRefusal> {
+        self.validate_tab(session, target_id, tab_id, false).await
+    }
+
+    pub(super) async fn validate_tab(
+        &self,
+        session: &str,
+        target_id: &str,
+        tab_id: Option<&str>,
+        reuse_session: bool,
     ) -> Result<ValidatedTab, BrowserRefusal> {
         let record = self.store.get_target(session, target_id)?;
 
@@ -2103,7 +2120,18 @@ impl BrowserEngine {
             ));
         }
 
-        let cdp_session = self.attach(&conn, &tab.cdp_target_id).await?;
+        // Keep page-local CDP handles usable across raw commands. Only reuse
+        // after re-proving the complete binding above, never across grants.
+        let cdp_session = match reuse_session.then(|| conn.tab_session(tab_id)).flatten() {
+            Some(id) => id,
+            None => {
+                let id = self.attach(&conn, &tab.cdp_target_id).await?;
+                if reuse_session {
+                    conn.remember_tab_session(tab_id, &id);
+                }
+                id
+            }
+        };
         let dispatch_context = crate::tool::current_dispatch_authorization_context();
         if dispatch_context
             .as_deref()
@@ -2184,9 +2212,10 @@ impl BrowserEngine {
         session: &str,
         target_id: &str,
         tab_id: &str,
+        reuse_session: bool,
     ) -> Result<(ValidatedTab, String), BrowserRefusal> {
         let validated = self
-            .revalidate_for_mutation(session, target_id, Some(tab_id))
+            .validate_tab(session, target_id, Some(tab_id), reuse_session)
             .await?;
         let live_url = self
             .live_top_level_url(
@@ -2304,9 +2333,8 @@ impl BrowserEngine {
     /// Containment: only `Target.attachedToTarget` events scoped to
     /// this exact tab session are honored, and only `type == "iframe"`
     /// targets — a child announced on any other session (or a popup
-    /// page target) is ignored. Each operation attaches its own fresh
-    /// tab session, so the parent-session filter is per-operation
-    /// unique even on the shared pooled connection.
+    /// page target) is ignored. Raw tab commands serialize access to
+    /// their pooled tab session. Other operations use fresh sessions.
     async fn attached_iframe_children(
         &self,
         conn: &CdpConnection,
@@ -2346,11 +2374,52 @@ impl BrowserEngine {
                 continue;
             };
             out.push(AttachedChildFrame {
+                extension: info["url"]
+                    .as_str()
+                    .is_some_and(|url| url.starts_with("chrome-extension://")),
                 session_id: session_id.to_owned(),
                 target_id: target_id.to_owned(),
             });
         }
         Ok(out)
+    }
+
+    /// Chromium's PDF wrapper can expose just an unnamed iframe. Its viewer
+    /// lives in a separate renderer. Read only that viewer's AX tree, never
+    /// accepting a caller-provided child, target or session id.
+    pub(super) async fn pdf_viewer_tree(&self, tab: &ValidatedTab) -> Option<Value> {
+        let conn = &tab.conn;
+        let parent = &tab.cdp_session;
+        let tree = conn
+            .call(Some(parent), "Page.getFrameTree", json!({}))
+            .await
+            .ok()?;
+        if tree["frameTree"]["frame"]["mimeType"] != "application/pdf" {
+            return None;
+        }
+        let children = self.attached_iframe_children(conn, parent).await.ok()?;
+        let viewer = match children.as_slice() {
+            [child] if child.extension => conn
+                .call_with_timeout(
+                    Some(&child.session_id),
+                    "Accessibility.getFullAXTree",
+                    json!({}),
+                    std::time::Duration::from_millis(750),
+                )
+                .await
+                .ok(),
+            _ => None,
+        };
+        // Disabling auto-attach also detaches the children. The pooled tab
+        // session must not keep collecting child sessions across turns.
+        let _ = conn
+            .call(
+                Some(parent),
+                "Target.setAutoAttach",
+                json!({"autoAttach":false, "waitForDebuggerOnStart":false, "flatten":true}),
+            )
+            .await;
+        viewer
     }
 
     /// Re-prove a ref's frame/document identity and return the CDP

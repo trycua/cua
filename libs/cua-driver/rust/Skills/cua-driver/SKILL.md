@@ -41,8 +41,7 @@ When an MCP tool list starts with `apps` and `computer`, the server packs its to
 | --- | --- |
 | `apps` | `{}` lists visible apps and window IDs. Choose with `{"select":PID}` or launch with `{"launch":"Name"}`. Add `"focus":true` only when offered and needed. Selection ends the current view. |
 | `computer` | `{}` returns a screenshot, numbered controls and a single-use `view`. Batch up to 12 actions with `{"view":N,"actions":[...]}`. Use `{"format":"jpeg","quality":80,"max_width":800}` for a smaller image. `{"stop":true}` clears the selection and browser attachment. |
-| `browser` | For page content, `{}` lists browser windows without connecting. Use `{"script":"browser.attach()"}`, then `{"script":"browser.page().click({name:'Next'})"}`. See [Browser](BROWSER.md). |
-| `browser_download` | Ask the host to approve the exact request from `page.download` in a separate call. |
+| `browser` | `{}` attaches to the selected or front browser and shows tabs and page changes. Use `query` for full-page search, `image` for a screenshot, or `steps` for page `eval`, `cdp`, `tab` and `sleep_ms`. See [Browser](BROWSER.md). |
 | `recording` | `{"action":"get_recording_state","arguments":{}}` runs a [recording](RECORDING.md) tool. |
 
 A recording started without a `session` label also keeps the actions of `computer` and `browser`. `cua-driver mcp --pid PID` serves only `computer`, locked by the host to that process. `--legacy-mcp`, `--socket`, `--text-only`, and embedded hosts serve the full tool list that the rest of this file uses.
@@ -72,7 +71,7 @@ The MCP server instructions carry the same rules, so they apply even when this f
 | Use pixels when semantics cannot reach it | Fresh target screenshot, then `x,y` on the same target                                                | [Workflow](WORKFLOW.md)                               |
 | Verify the outcome                        | `verify_state({pid, window_id, expect})` or a fresh snapshot read by the agent                        | [Workflow](WORKFLOW.md)                               |
 | Operate the authorized desktop            | `get_desktop_state` → input with `target:{kind:"desktop",display_id:"primary"}` → `get_desktop_state` | [Workflow](WORKFLOW.md), [Linux](LINUX.md) on Wayland |
-| Drive supported browser page content      | `get_browser_state` → `browser_prepare` from `detail.next_call` if refused → typed browser action      | [Browser](BROWSER.md)                                 |
+| Drive supported browser page content      | Use the [page workflow](BROWSER.md) for your transport      | [Browser](BROWSER.md)                                 |
 | Browser tools refuse in the background   | Not blocked: fill the page through `get_window_state` + `set_value`/click; if the first read shows only browser chrome, read again. BLOCKED only after that fails | [Browser](BROWSER.md) |
 | Record an explicitly requested run        | `start_recording` → actions → `stop_recording`; verify artifacts                                      | [Recording](RECORDING.md)                             |
 | Finish                                    | Stop after proof; `end_session` for this run, not `cua-driver stop` on a shared service               | [Runtime](RUNTIME.md)                                 |
@@ -103,10 +102,10 @@ Check the installed version and advertised schema before using unfamiliar parame
 | `surface_identity_unproven` or screenshot permission wait | [Wayland capture recovery](LINUX.md#capture-recovery)                                                                                                               |
 | `background_unavailable`                                  | Not a stop: that input route is closed, the task is not. Read `get_window_state` and act by element (`element_token`, `invoke_menu`); foreground only if authorized |
 | `window_scope_unproven`                                   | The driver could not prove the element belongs to that window, and sent nothing. Read that exact window again; on GNOME, see [GNOME notes](LINUX.md#gnomemutter)    |
-| Web page in a browser                                     | Refs from `get_browser_state` with `browser_click` / `browser_type`; pixel clicks only when no ref exists                                                           |
+| Web page in a browser                                     | Use the [browser guide](BROWSER.md) for page content and native tools for browser chrome                                                           |
 | LibreOffice, Preview and other macOS editors              | [macOS recipes](MACOS.md#libreoffice-numbers-and-other-editors-in-the-background)                                                                                   |
 | Text did not visibly change                               | Reobserve before retrying; [text and value semantics](WORKFLOW.md#act-once)                                                                                         |
-| Browser setup, binding, or ref refused                    | [Browser recovery](BROWSER.md#recovery-rules)                                                                                                                       |
+| Browser setup, binding, or ref refused                    | [Browser recovery](BROWSER.md)                                                                                                                       |
 | Any refusal, `unverifiable` or `suspected_noop`           | Read `hint` and make `next_call`; [Refusals and hints](WORKFLOW.md#refusals-and-hints)                                                                              |
 
 ## References

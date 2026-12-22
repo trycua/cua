@@ -1,117 +1,168 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use super::{
-    discovery::{choose, Window},
-    *,
-};
+//! One attachment per live actor. Only a verified capability can be sent to
+//! the registry. The short tab ids in observations are local aliases.
+
+use super::*;
 use crate::live::target::Target;
+use serde::Deserialize;
 use std::sync::Arc;
 
-struct Tabs {
-    target: String,
-    list: Vec<Value>,
+#[derive(Default)]
+pub(super) enum Attachment {
+    #[default]
+    Detached,
+    Attached(Box<Binding>),
 }
 
-impl Tabs {
-    fn read(data: &Value) -> Result<Self> {
-        ensure!(data["mode"] == "bind", "browser binding unavailable");
-        let list = data["tabs"].as_array().context("missing tabs")?.iter().map(|t|
-            json!({"id":t["tab_id"],"title":t["title"],"url":t["url"],"active":t["active"]})).collect();
-        Ok(Self {
-            target: string(&data["target_id"])?.into(),
-            list,
-        })
-    }
-
-    fn active(&self) -> Option<&str> {
-        if let [tab] = self.list.as_slice() {
-            return tab["id"].as_str();
-        }
-        let mut active = self.list.iter().filter(|t| t["active"] == true);
-        let first = active.next()?;
-        if active.next().is_some() {
-            return None;
-        }
-        first["id"].as_str()
-    }
-}
-
-pub(super) struct Page {
+pub(super) struct Binding {
     pub driver: Driver,
-    pub window: u64,
-    tabs: Tabs,
-    // Listing tabs mints new ids. Keep the user's original pair pinned
-    // until an explicit tab(id), even if the active tab changed.
-    pub selected: Option<(String, String)>,
-    pub dialog: Option<String>,
+    pub window_id: u64,
+    target_id: String,
+    pub tabs: Vec<Tab>,
+    pub tab_id: String,
+    pinned: bool,
+    pub last_view: Option<page::LastView>,
 }
 
-impl Page {
-    pub fn choices(&self) -> Value {
-        if self.selected.is_none() {
-            json!({"tabs":self.tabs.list})
-        } else {
-            json!({})
+#[derive(Deserialize)]
+pub(super) struct Tab {
+    #[serde(skip)]
+    pub id: String,
+    tab_id: String,
+    pub title: String,
+    pub url: String,
+    active: Option<bool>,
+}
+
+impl Session {
+    pub(super) fn attached(&self) -> Option<&Binding> {
+        match &self.state {
+            Attachment::Detached => None,
+            Attachment::Attached(binding) => Some(binding),
         }
     }
 
-    pub fn args(&self) -> Result<Value> {
-        let (target, tab) = self
-            .selected
-            .as_ref()
-            .context("Choose a tab with tab(id) from tabs()")?;
-        Ok(json!({"target_id":target,"tab_id":tab}))
+    pub(super) fn attached_mut(&mut self) -> Result<&mut Binding> {
+        match &mut self.state {
+            Attachment::Detached => bail!("Browser detached. Check apps."),
+            Attachment::Attached(binding) => Ok(binding),
+        }
+    }
+
+    pub(super) fn detach(&mut self) {
+        self.state = Attachment::Detached;
+    }
+
+    pub(in crate::live) fn app_selected(&mut self, pid: u32) {
+        if self.attached().is_some_and(|b| b.driver.target.pid != pid) {
+            self.detach();
+        }
     }
 }
 
-// Input uses ActionResult. Setup and reads use the browser refusal
-// envelope. Neither requires an MCP transport error to signal refusal.
+// Give new ids only to new capabilities. A title change, tab reorder or
+// navigation must never retarget a step that names an existing tab.
+fn update_tabs(
+    tabs: &mut [Tab],
+    previous: &[Tab],
+    next_id: &mut u64,
+    selected: &str,
+    pinned: bool,
+) -> Result<(String, bool)> {
+    for tab in tabs.iter_mut() {
+        tab.id = previous
+            .iter()
+            .find(|old| old.tab_id == tab.tab_id)
+            .map(|old| old.id.clone())
+            .unwrap_or_else(|| {
+                *next_id += 1;
+                format!("t{next_id}")
+            });
+    }
+    let prior = tabs.iter().find(|t| t.id == selected);
+    let active = tabs.iter().find(|t| t.active == Some(true));
+    let selection = if pinned {
+        prior.or(active)
+    } else {
+        active.or(prior)
+    }
+    .or_else(|| tabs.first())
+    .context("No page tabs remain in this browser window. Check apps.")?;
+    Ok((selection.id.clone(), pinned && prior.is_some()))
+}
+
+impl Binding {
+    pub(super) fn tab(&self) -> Result<&Tab> {
+        self.tabs
+            .iter()
+            .find(|t| t.id == self.tab_id)
+            .context("Selected tab is no longer open")
+    }
+
+    pub(super) fn args(&self) -> Result<Value> {
+        Ok(json!({"target_id":self.target_id,"tab_id":self.tab()?.tab_id}))
+    }
+
+    fn select(&mut self, id: &str) -> Result<()> {
+        ensure!(
+            self.tabs.iter().any(|t| t.id == id),
+            "Unknown tab {id:?}. Choose an id from Tabs."
+        );
+        self.tab_id = id.to_owned();
+        self.pinned = true;
+        self.last_view = None;
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct Refusal {
+    code: String,
+    message: String,
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+pub(super) fn error_code(error: &anyhow::Error) -> Option<&str> {
+    error.downcast_ref::<Refusal>().map(|e| e.code.as_str())
+}
+
 fn accepted(reply: &ToolResult, data: &Value) -> Result<()> {
     if reply.is_error
         || matches!(data["status"].as_str(), Some("refused" | "partial"))
         || !data["refusal"].is_null()
-        || (data.get("effect").is_some() && !crate::live::dispatched(true, data))
     {
-        let code = data["error"]["code"]
+        let reason = data["refusal"]["message"].as_str().unwrap_or(&reply.text);
+        let code = data["refusal"]["code"]
             .as_str()
-            .or_else(|| data["refusal"]["code"].as_str())
-            .or_else(|| data["effect"].as_str())
-            .unwrap_or("browser operation failed");
-        if code == "browser_ref_stale" {
-            bail!("{code}: use snapshot() for new DOM refs or use a {{role,name}} locator")
+            .or_else(|| data["code"].as_str())
+            .unwrap_or("command_failed");
+        return Err(Refusal {
+            code: code.into(),
+            message: reason.chars().take(600).collect(),
         }
-        let detail = reply.text.chars().take(600).collect::<String>();
-        bail!("{code}: {detail}");
+        .into());
     }
-    ensure!(data.is_object(), "browser returned no receipt");
+    ensure!(data.is_object(), "Missing browser receipt");
     Ok(())
 }
 
-fn launch_args(name: &str, opts: &Value) -> Result<Value> {
-    only(opts, &["urls"])?;
-    ensure!(!name.trim().is_empty(), "empty browser name");
-    let mut launch = json!({"name":name});
-    if let Some(urls) = opts.get("urls") {
-        for entry in urls.as_array().context("expected an array of URLs")? {
-            let url = string(entry)?;
-            ensure!(
-                url.starts_with("http://") || url.starts_with("https://") || url == "about:blank",
-                "expected an HTTP(S) URL or about:blank"
-            );
-        }
-        // The Linux urls-only path uses xdg-open and returns no browser PID.
-        let key = if cfg!(target_os = "linux") {
-            "additional_arguments"
-        } else {
-            "urls"
-        };
-        launch[key] = urls.clone();
-    }
-    Ok(launch)
-}
-
 impl Host<'_> {
+    pub(super) fn binding(&self) -> Result<&Binding> {
+        self.live
+            .browser
+            .attached()
+            .context("Browser detached. Check apps.")
+    }
+
     pub(super) fn delivery(&self) -> &'static str {
         if self.live.driver.foreground {
             "foreground"
@@ -124,171 +175,157 @@ impl Host<'_> {
         &self,
         driver: &Driver,
         tool: &str,
-        mut params: Value,
+        mut args: Value,
     ) -> Result<(Value, ToolResult)> {
         ensure!(
             self.desktop.lists(tool),
-            "{tool} is not enabled by the host"
+            "Browser operation disabled by the host"
         );
-        params["session"] = json!(self.desktop.transport());
-        // An isolated launch has no existing process to verify. The core
-        // attests the installation and owns the resulting process lifetime.
-        let reply = if tool == "browser_prepare" && params.get("profile").is_some() {
-            invoke(driver, tool, params).await?
-        } else {
-            call(driver, tool, params).await?
-        };
+        args["session"] = json!(self.desktop.transport());
+        let reply = call(driver, tool, args).await?;
         Ok((structured(&reply).unwrap_or_default(), reply))
     }
 
-    pub(super) async fn page_call(&self, tool: &str, params: Value) -> Result<(Value, ToolResult)> {
-        let (data, reply) = self.send(&self.page()?.driver, tool, params).await?;
+    pub(super) async fn page_call(&self, tool: &str, args: Value) -> Result<(Value, ToolResult)> {
+        let (data, reply) = self.send(&self.binding()?.driver, tool, args).await?;
         accepted(&reply, &data)?;
         Ok((data, reply))
     }
 
-    async fn launched(&self, pid: &Value) -> Result<Window> {
-        ensure!(
-            pid.as_u64().is_some_and(|n| n > 0),
-            "No launched PID. Use browser.list()"
-        );
-        for delay in [0, 100, 250, 500, 1000, 2000] {
-            tokio::time::sleep(Duration::from_millis(delay)).await;
-            let windows = self.live.browser_windows().await?;
-            if windows.iter().any(|w| w.pid == *pid) {
-                return choose(windows, pid);
+    // This is the only automatic retry. It runs before any step is dispatched,
+    // never in response to failure or uncertain delivery of an input command.
+    pub(super) async fn attach(&mut self) -> Result<()> {
+        let window = match self.live.browser_window().await {
+            Ok(window) => window,
+            Err(error) => {
+                self.live.browser.detach();
+                return Err(error);
             }
-        }
-        bail!("No visible browser window for launched PID {pid}. Use browser.list()")
-    }
-
-    async fn prepare(&mut self, driver: &Driver, params: Value) -> Result<Value> {
-        let (data, reply) = self.send(driver, "browser_prepare", params).await?;
-        accepted(&reply, &data)?;
-        let effects: Vec<_> = data["side_effects"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .filter_map(|(k, v)| (*v == true).then_some(k.as_str()))
-            .collect();
-        if !effects.is_empty() {
-            self.log
-                .push(format!("Browser setup: {}", effects.join(", ")));
-        }
-        ensure!(
-            data["prepared"] == true,
-            "browser setup unavailable: {}",
-            data["message"]
-        );
-        Ok(data)
-    }
-
-    pub(super) async fn attach(&mut self, op: &str, args: &Value) -> Result<Value> {
-        ensure!(
-            self.desktop.lists("get_browser_state"),
-            "browser access is not enabled"
-        );
-        let opts = &args["opts"];
-        let mut driver = self.live.driver.clone();
-        let window = if op == "launch" {
-            ensure!(
-                self.desktop.lists("launch_app"),
-                "launch_app is not enabled by the host"
-            );
-            let launch = launch_args(string(&args["name"])?, opts)?;
-            let reply = invoke(&driver, "launch_app", launch).await?;
-            ensure!(!reply.is_error, "launch failed: {}", reply.text);
-            self.launched(&structured(&reply)?["pid"]).await?
-        } else if let Some(profile) = opts.get("profile") {
-            only(opts, &["profile"])?;
-            only(profile, &["mode", "name"])?;
-            ensure!(driver.foreground, "isolated launch requires --foreground");
-            let original = if args["ref"].is_null() {
-                None
-            } else {
-                Some(choose(self.live.browser_windows().await?, &args["ref"])?.pid)
-            };
-            let data = self
-                .prepare(&driver, json!({"profile":profile, "allow_launch":true}))
-                .await?;
-            ensure!(
-                data["action"] == "launched_isolated_browser"
-                    && original.is_none_or(|pid| data["prepared_pid"] != pid),
-                "expected a distinct driver-owned browser"
-            );
-            self.launched(&data["prepared_pid"]).await?
-        } else {
-            only(opts, &["strategy"])?;
-            ensure!(
-                opts.get("strategy").is_none_or(|s| s == "existing_profile"),
-                "unknown attachment strategy"
-            );
-            choose(self.live.browser_windows().await?, &args["ref"])?
         };
-        driver.target = Arc::new(Target::select(window.pid)?);
-        let anchor = json!({"pid":window.pid,"window_id":window.id});
-        let mut bound = None;
-        if opts.get("strategy").is_none() {
-            let (data, reply) = self
-                .send(&driver, "get_browser_state", anchor.clone())
-                .await?;
-            if opts.get("profile").is_some()
-                || !matches!(
-                    data["refusal"]["code"].as_str(),
-                    Some("browser_requires_setup" | "browser_consent_required")
-                )
-            {
-                accepted(&reply, &data)?;
-                bound = Some(Tabs::read(&data)?);
+        if self.live.browser.attached().is_some_and(|b| {
+            b.driver.target.pid == window.pid
+                && b.window_id == window.id
+                && b.driver.target.verify().is_ok()
+        }) {
+            match self.refresh_tabs().await {
+                Ok(()) => return Ok(()),
+                Err(e)
+                    if matches!(
+                        error_code(&e),
+                        Some(
+                            "browser_binding_stale"
+                                | "browser_tab_not_found"
+                                | "browser_wrong_target_refused"
+                        )
+                    ) =>
+                {
+                    self.log
+                        .push("Previous binding expired. Reattaching before any steps.");
+                }
+                Err(e) => return Err(e),
             }
         }
-        let tabs = if let Some(tabs) = bound {
-            tabs
-        } else {
+        self.live.browser.detach();
+        let mut driver = self.live.driver.clone();
+        if self.live.selected() != Some(window.pid) {
+            driver.target = Arc::new(Target::select(window.pid)?);
+        }
+        let anchor = json!({"pid":window.pid,"window_id":window.id});
+        let (mut data, mut reply) = self
+            .send(&driver, "get_browser_state", anchor.clone())
+            .await?;
+        if matches!(
+            data["refusal"]["code"].as_str(),
+            Some("browser_requires_setup" | "browser_consent_required")
+        ) {
             let mut setup = anchor.clone();
             setup["strategy"] = json!({"kind":"existing_profile"});
             setup["delivery_mode"] = json!(self.delivery());
-            let data = self.prepare(&driver, setup).await?;
+            let (prep, receipt) = self.send(&driver, "browser_prepare", setup).await?;
+            accepted(&receipt, &prep)?;
             ensure!(
-                data["prepared_pid"].is_null() || data["prepared_pid"] == window.pid,
-                "Browser PID changed. Attach again"
+                prep["prepared"] == true,
+                "Browser setup unavailable: {}",
+                prep["message"]
             );
-            let (data, reply) = self.send(&driver, "get_browser_state", anchor).await?;
-            accepted(&reply, &data)?;
-            Tabs::read(&data)?
-        };
-        let selected = tabs.active().map(|id| (tabs.target.clone(), id.to_owned()));
-        let page = Page {
+            ensure!(
+                prep["prepared_pid"].is_null() || prep["prepared_pid"] == window.pid,
+                "Browser process changed during setup. Check apps."
+            );
+            (data, reply) = self.send(&driver, "get_browser_state", anchor).await?;
+        }
+        accepted(&reply, &data)?;
+        ensure!(
+            data["binding_quality"] == "exact",
+            "Cannot prove the browser window. Check apps."
+        );
+        let mut tabs: Vec<Tab> = serde_json::from_value(data["tabs"].take())?;
+        let (tab_id, pinned) =
+            update_tabs(&mut tabs, &[], &mut self.live.browser.next_id, "", false)?;
+        self.live.browser.state = Attachment::Attached(Box::new(Binding {
             driver,
-            window: window.id,
+            window_id: window.id,
+            target_id: string(&data["target_id"])?.into(),
             tabs,
-            selected,
-            dialog: None,
-        };
-        let choices = page.choices();
-        self.live.browser.page = Some(page);
-        Ok(choices)
+            tab_id,
+            pinned,
+            last_view: None,
+        }));
+        Ok(())
     }
 
-    pub(super) async fn tabs(&mut self, op: &str, args: &Value) -> Result<Value> {
-        let page = self.page()?;
-        if op == "tabs" {
-            let params = json!({"pid":page.driver.target.pid,"window_id":page.window});
-            let (data, _) = self.page_call("get_browser_state", params).await?;
-            let tabs = Tabs::read(&data)?;
-            let result = json!(tabs.list);
-            self.live.browser.page.as_mut().unwrap().tabs = tabs;
-            return Ok(result);
+    pub(super) async fn refresh_tabs(&mut self) -> Result<()> {
+        let result = self.refresh_binding().await;
+        if result.is_err() {
+            self.live.browser.detach();
         }
-        let id = string(&args["id"])?;
+        result
+    }
+
+    async fn refresh_binding(&mut self) -> Result<()> {
+        let binding = self.binding()?;
+        let params = json!({"pid":binding.driver.target.pid,"window_id":binding.window_id,
+            "refresh_target_id":binding.target_id});
+        let (mut data, reply) = self
+            .send(&binding.driver, "get_browser_state", params)
+            .await?;
+        accepted(&reply, &data)?;
         ensure!(
-            page.tabs.list.iter().any(|tab| tab["id"] == id),
-            "unknown tab, refresh tabs()"
+            data["target_id"] == binding.target_id && data["binding_quality"] == "exact",
+            "Browser binding changed. Check apps."
         );
-        let page = self.live.browser.page.as_mut().unwrap();
-        page.selected = Some((page.tabs.target.clone(), id.into()));
-        page.dialog = None;
-        Ok(Value::Null)
+        let mut tabs: Vec<Tab> = serde_json::from_value(data["tabs"].take())?;
+        let mut next = self.live.browser.next_id;
+        let (selected, pinned) = update_tabs(
+            &mut tabs,
+            &binding.tabs,
+            &mut next,
+            &binding.tab_id,
+            binding.pinned,
+        )?;
+        self.live.browser.next_id = next;
+        let binding = self.live.browser.attached_mut()?;
+        if selected != binding.tab_id {
+            let reason = if tabs.iter().any(|t| t.id == binding.tab_id) {
+                "Active tab changed"
+            } else {
+                "Selected tab closed"
+            };
+            self.log.push(format!("{reason}. Switched to {selected}."));
+            binding.last_view = None;
+        }
+        binding.tab_id = selected;
+        binding.tabs = tabs;
+        binding.pinned = pinned;
+        self.dirty_tabs = false;
+        Ok(())
+    }
+
+    pub(super) async fn select_tab(&mut self, id: &str) -> Result<()> {
+        if self.dirty_tabs {
+            self.refresh_tabs().await?;
+        }
+        self.live.browser.attached_mut()?.select(id)
     }
 }
 
@@ -296,39 +333,39 @@ impl Host<'_> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn only_select_a_single_or_uniquely_active_tab() {
-        let mut data = json!({"target_id":"browser","mode":"bind","tabs":[
-            {"tab_id":"one","active":true},{"tab_id":"two","active":true}
-        ]});
-        assert_eq!(Tabs::read(&data).unwrap().active(), None);
-        data["tabs"][0]["active"] = json!(false);
-        assert_eq!(Tabs::read(&data).unwrap().active(), Some("two"));
-        data["tabs"][1]["active"] = json!(false);
-        assert_eq!(Tabs::read(&data).unwrap().active(), None);
-        data["tabs"].as_array_mut().unwrap().pop();
-        assert_eq!(Tabs::read(&data).unwrap().active(), Some("one"));
+    fn tab(id: &str, active: bool) -> Tab {
+        Tab {
+            id: String::new(),
+            tab_id: id.into(),
+            title: String::new(),
+            url: String::new(),
+            active: Some(active),
+        }
     }
 
     #[test]
-    fn launch_accepts_urls_and_never_raw_browser_arguments() {
-        let urls = json!(["https://example.test/", "about:blank"]);
-        let key = if cfg!(target_os = "linux") {
-            "additional_arguments"
-        } else {
-            "urls"
-        };
+    fn tabs_follow_active_until_pinned_and_never_recycle_closed_aliases() {
+        let mut counter = 0;
+        let mut first = [tab("x", false), tab("y", true)];
         assert_eq!(
-            launch_args("Chrome", &json!({"urls":urls})).unwrap()[key],
-            urls
+            update_tabs(&mut first, &[], &mut counter, "", false).unwrap(),
+            ("t2".into(), false)
         );
-        for opts in [
-            json!({"additional_arguments":["--version"]}),
-            json!({"urls":["--version"]}),
-            json!({"urls":["file:///tmp/index.html"]}),
-            json!({"urls":"https://example.test/"}),
-        ] {
-            assert!(launch_args("Chrome", &opts).is_err());
-        }
+        let mut reordered = [tab("y", false), tab("x", true)];
+        assert_eq!(
+            update_tabs(&mut reordered, &first, &mut counter, "t2", true).unwrap(),
+            ("t2".into(), true)
+        );
+        assert_eq!(
+            update_tabs(&mut reordered, &first, &mut counter, "t2", false).unwrap(),
+            ("t1".into(), false)
+        );
+        let mut remaining = [tab("z", false), tab("x", true)];
+        assert_eq!(
+            update_tabs(&mut remaining, &reordered, &mut counter, "t2", true).unwrap(),
+            ("t1".into(), false)
+        );
+        assert_eq!(remaining[0].id, "t3");
+        assert!(update_tabs(&mut [], &remaining, &mut counter, "t1", true).is_err());
     }
 }

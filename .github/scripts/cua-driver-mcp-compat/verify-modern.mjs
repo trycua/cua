@@ -251,11 +251,15 @@ try {
     assert.equal(content.uri, uri);
     assert.equal(content.mimeType, 'text/markdown');
     const data = Buffer.from(content.text, 'utf8');
-    assert.deepEqual(
-      data,
-      readFileSync(join(sourcePack, name)),
-      `${name}: embedded source mismatch`
-    );
+    const source = readFileSync(join(sourcePack, name));
+    const split = packed && name === 'BROWSER.md'
+      ? source.indexOf('### CLI and legacy MCP')
+      : source.length;
+    assert(split > 0, 'missing browser guide boundary');
+    assert.deepEqual(data, source.subarray(0, split), `${name}: embedded source mismatch`);
+    if (packed) {
+      assert.doesNotMatch(content.text, /browser_|get_browser_state|browser\.(?:list|attach|page)\(|semantic_v2/);
+    }
     assert.equal(manifest.size, data.length);
     assert.equal(manifest.digest, `sha256:${createHash('sha256').update(data).digest('hex')}`);
     bytes += data.length;

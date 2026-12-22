@@ -31,9 +31,9 @@ use super::platform::{
 use super::pointer::BrowserPointerTool;
 use super::refusal::BrowserRefusal;
 use super::tools::{
-    browser_protected_resource_scope, BrowserClickTool, BrowserDialogTool, BrowserMotionPolicyTool,
-    BrowserNavigateTool, BrowserPrepareTool, BrowserSelectTool, BrowserTypeTool,
-    GetBrowserStateTool,
+    browser_protected_resource_scope, BrowserCdpTool, BrowserClickTool, BrowserDialogTool,
+    BrowserMotionPolicyTool, BrowserNavigateTool, BrowserPrepareTool, BrowserSelectTool,
+    BrowserTypeTool, GetBrowserStateTool,
 };
 use super::types::{
     BrowserClassification, BrowserEngineFamily, BrowserProcessRole, BrowserProduct,
@@ -55,6 +55,7 @@ pub(super) struct FixtureState {
     oopif_supported: bool,
     oopif_present: bool,
     emit_rogue_attach: bool,
+    pdf_viewer: bool,
     main_url: String,
     main_loader: String,
     iframe_loader: String,
@@ -182,6 +183,7 @@ impl Default for FixtureState {
             oopif_supported: true,
             oopif_present: true,
             emit_rogue_attach: false,
+            pdf_viewer: false,
             main_url: "https://fixture.test/".into(),
             windowless_targets: Vec::new(),
             sibling_tabs: Vec::new(),
@@ -684,6 +686,7 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                     "frame": {
                         "id": "F_MAIN",
                         "loaderId": st.main_loader.clone(),
+                        "mimeType": if st.pdf_viewer { "application/pdf" } else { "text/html" },
                         "url": st.main_url.clone(),
                     },
                     "childFrames": [{
@@ -742,6 +745,9 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                 }))
             }
             "DOM.getDocument" if is_oopif => MockReply::ok(oopif_document()),
+            "Accessibility.getFullAXTree" if is_tab && st.pdf_viewer => {
+                MockReply::ok(json!({"nodes":[{"role":{"value":"Iframe"}}]}))
+            }
             "Accessibility.getFullAXTree" if is_tab => {
                 let frame_id = call.params["frameId"].as_str().unwrap_or("F_MAIN");
                 if st.semantic_large_page {
@@ -827,6 +833,29 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                     (None, None) => MockReply::err(-32000, "No node found at given location"),
                 }
             }
+            "Runtime.evaluate" if call.params["expression"] == "location.replace('/next')" => {
+                let session_id = st.page_sessions.last().cloned();
+                MockReply::err(-32000, "Inspected target navigated or closed").with_events(vec![
+                    MockEvent {
+                        method: "Page.frameNavigated".into(),
+                        session_id: session_id.clone(),
+                        params: json!({"frame":{"id":"F_MAIN","loaderId":"L_NEXT"}}),
+                    },
+                    MockEvent {
+                        method: "Page.lifecycleEvent".into(),
+                        session_id,
+                        params: json!({"frameId":"F_MAIN","loaderId":"L_NEXT","name":"DOMContentLoaded"}),
+                    },
+                ])
+            }
+            "Runtime.evaluate"
+                if call.params["expression"]
+                    == "throw Error('Execution context was destroyed')" =>
+            {
+                MockReply::ok(
+                    json!({"exceptionDetails":{"exception":{"description":"Error: Execution context was destroyed"}}}),
+                )
+            }
             "Runtime.evaluate"
                 if call.params["expression"] == "document.visibilityState === 'visible'" =>
             {
@@ -862,7 +891,7 @@ fn fixture_handler(state: SharedState) -> MockHandler {
                             "targetInfo": {
                                 "targetId": "T_OOPIF",
                                 "type": "iframe",
-                                "url": "https://ads.example/frame",
+                                "url": if st.pdf_viewer {"chrome-extension://pdf/index.html"} else {"https://ads.example/frame"},
                                 "attached": true,
                             },
                             "waitingForDebugger": false,
@@ -3614,6 +3643,114 @@ async fn semantic_query_and_content_scope_are_read_only_and_precise() {
     assert_eq!(scoped["content_refs"][0]["name"], "Visible message");
     assert!(recorded_calls(&f, "Page.bringToFront").is_empty());
     assert!(recorded_calls(&f, "Target.activateTarget").is_empty());
+}
+
+#[tokio::test]
+async fn pdf_viewer_ax_is_scoped_to_the_verified_tab_and_preserves_the_raw_tree() {
+    let f = fixture_with(|st| {
+        st.pdf_viewer = true;
+        st.emit_rogue_attach = true;
+    })
+    .await;
+    let (target, tab) = bind(&f).await;
+    let tool = BrowserCdpTool::new(f.engine.clone());
+    let mut args = json!({
+        "target_id":target, "tab_id":tab, "session":SESSION, "method":"Accessibility.getFullAXTree"
+    });
+    for _ in 0..2 {
+        let reply = tool.invoke(args.clone()).await;
+        let data = structured(&reply);
+        assert_eq!(data["result"]["nodes"][0]["role"]["value"], "Iframe");
+        assert_eq!(
+            data["pdf_viewer"]["nodes"][1]["name"]["value"],
+            "Embedded input"
+        );
+    }
+    args["params"] = json!({"frameId":"F_MAIN"});
+    let reply = tool.invoke(args).await;
+    let data = structured(&reply);
+    assert!(data.get("pdf_viewer").is_none());
+    let auto = recorded_calls(&f, "Target.setAutoAttach");
+    assert_eq!(auto.len(), 4);
+    assert_eq!(auto.last().unwrap().1["autoAttach"], false);
+    let trees = recorded_calls(&f, "Accessibility.getFullAXTree");
+    assert_eq!(trees.len(), 5);
+    assert!(trees[1].0.as_deref().unwrap().starts_with("oopif-sess-"));
+    assert!(trees[3].0.as_deref().unwrap().starts_with("oopif-sess-"));
+}
+
+#[tokio::test]
+async fn raw_tab_commands_keep_one_attachment_and_revalidate_every_call() {
+    let f = fixture().await;
+    let (target, tab) = bind(&f).await;
+    let tool = BrowserCdpTool::new(f.engine.clone());
+    let args = json!({
+        "target_id":target, "tab_id":tab, "session":SESSION,
+        "method":"Runtime.evaluate", "params":{"expression":"document.visibilityState === 'visible'"}
+    });
+    let first = tool.invoke(args.clone()).await;
+    assert_eq!(structured(&first)["result"]["result"]["value"], true);
+    let refreshed = GetBrowserStateTool::new(f.engine.clone())
+        .invoke(json!({
+            "session": SESSION, "pid":1, "window_id":7, "refresh_target_id":target
+        }))
+        .await;
+    assert_eq!(structured(&refreshed)["tabs"][0]["tab_id"], tab);
+    assert_eq!(f.engine.store.target_count(SESSION), 1);
+    let mut nav = args.clone();
+    nav["method"] = json!("Page.navigate");
+    nav["params"] = json!({"url":"https://fixture.test/next"});
+    let scope = browser_protected_resource_scope(&f.engine, &nav, "browser_cdp")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(scope["requested_origin"], "https://fixture.test");
+    assert_eq!(scope["action_class"], "navigation");
+    let moved = tool.invoke(nav).await;
+    assert_eq!(structured(&moved)["result"]["loaderId"], "L_MAIN_NAVIGATED");
+    assert_eq!(recorded_calls(&f, "Target.attachToTarget").len(), 1);
+    assert!(recorded_calls(&f, "Target.getTargets").len() >= 4);
+    let first_session = &recorded_calls(&f, "Runtime.evaluate")[0].0;
+    assert!(first_session.is_some());
+    assert_eq!(&recorded_calls(&f, "Page.navigate")[0].0, first_session);
+    let mut denied = args.clone();
+    denied["method"] = json!("DOM.setFileInputFiles");
+    assert_eq!(tool.invoke(denied).await.is_error, Some(true));
+    assert!(recorded_calls(&f, "DOM.setFileInputFiles").is_empty());
+    let mut stale = args;
+    stale["session"] = json!("unrelated-session");
+    assert_eq!(
+        structured(&tool.invoke(stale).await)["refusal"]["code"],
+        "browser_binding_stale"
+    );
+    assert_eq!(recorded_calls(&f, "Runtime.evaluate").len(), 1);
+}
+
+#[tokio::test]
+async fn command_uses_ordered_main_frame_events_without_probing_or_replaying() {
+    let f = fixture().await;
+    let (target, tab) = bind(&f).await;
+    let tool = BrowserCdpTool::new(f.engine.clone());
+    let command = |expr: &str| {
+        json!({
+            "target_id":target, "tab_id":tab, "session":SESSION,
+            "method":"Runtime.evaluate", "params":{"expression":expr}
+        })
+    };
+    let result = tool.invoke(command("location.replace('/next')")).await;
+    let data = structured(&result);
+    assert_eq!(data["interrupted_by_navigation"], true, "{data}");
+    assert_eq!(data["nav_epoch"], 1);
+    let threw = tool
+        .invoke(command("throw Error('Execution context was destroyed')"))
+        .await;
+    assert_eq!(threw.is_error, Some(true));
+    assert_eq!(
+        recorded_calls(&f, "Page.setLifecycleEventsEnabled").len(),
+        1
+    );
+    assert!(recorded_calls(&f, "Page.getFrameTree").is_empty());
+    assert_eq!(recorded_calls(&f, "Runtime.evaluate").len(), 2);
 }
 
 #[tokio::test]

@@ -13,9 +13,7 @@ use tokio::{sync::mpsc, time::Instant};
 
 #[derive(Serialize)]
 struct Step {
-    action: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tool: Option<&'static str>,
+    action: &'static str,
     start_ms: u64,
     end_ms: Option<u64>,
     ok: Option<bool>,
@@ -31,6 +29,7 @@ pub(super) struct Journal {
     unconfirmed: bool,
     window_change_ms: Option<u64>,
     pub history: Option<Value>,
+    browser_error: Option<Value>,
 }
 
 impl Journal {
@@ -45,6 +44,7 @@ impl Journal {
             unconfirmed: false,
             window_change_ms: None,
             history: None,
+            browser_error: None,
         }
     }
 
@@ -81,33 +81,19 @@ impl Journal {
         self.begin_step(action.name());
     }
 
-    // Scripts discover their steps as they run. A caught exception belongs
-    // in the timeline, but the script itself may still recover successfully.
-    pub fn begin_script(&mut self, op: &str) {
-        self.requested += 1;
-        self.begin_step(op);
-    }
-
-    fn begin_step(&mut self, op: &str) {
+    pub fn begin_step(&mut self, action: &'static str) {
         self.steps.push(Step {
-            action: op.into(),
-            tool: None,
+            action,
             start_ms: self.elapsed(),
             end_ms: None,
             ok: None,
         });
     }
 
-    // Distinguish browser methods from the canonical tools they dispatch.
-    // Record the registry route without copying targets, text or URLs.
-    pub fn browser_step(&mut self, tool: &'static str) {
-        self.steps.last_mut().expect("script operation").tool = Some(tool);
-    }
-
-    pub fn end_script(&mut self, ok: bool) {
-        let failed = self.failed;
-        self.receipt(ok);
-        self.failed = failed;
+    pub fn browser_failure(&mut self, code: &str, step: Option<usize>, message: String) {
+        self.browser_error
+            .get_or_insert_with(|| json!({"code":code,"step":step}));
+        self.fail(message);
     }
 
     pub fn receipt(&mut self, ok: bool) {
@@ -205,7 +191,7 @@ impl Journal {
         }
         // Some clients replace all text blocks with structuredContent.
         // Keep receipts, control indices and image labels in content.
-        json!({"content":self.content,"isError":self.failed,
+        let mut result = json!({"content":self.content,"isError":self.failed,
             "_meta":{"ai.cua/live":{
                 "view":ready.map(|(v, _)| v.id), "window":ready.map(|(v, _)| v.window),
                 "source":ready.map(|(_, c)| c.backend),
@@ -216,7 +202,11 @@ impl Journal {
                     "window_change_ms":self.window_change_ms, "history":self.history
                 }
             }}
-        })
+        });
+        if let Some(error) = self.browser_error {
+            result["_meta"]["ai.cua/live"]["error"] = error;
+        }
+        result
     }
 }
 
@@ -225,18 +215,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_routed_actions_name_a_browser_tool() {
-        let mut log = Journal::new(0);
-        log.begin_script("click");
-        log.end_script(true);
-        log.begin_script("click");
-        log.browser_step("browser_click");
-        log.end_script(false);
+    fn browser_batch_keeps_the_first_error_and_skipped_step_count() {
+        let mut log = Journal::new(3);
+        log.begin_step("eval");
+        log.receipt(true);
+        log.begin_step("cdp");
+        log.receipt(false);
+        log.browser_failure("command_failed", Some(2), "denied".into());
+        log.browser_failure("observe", None, "tab closed".into());
         let reply = log.finish(None);
-        let steps = &reply["_meta"]["ai.cua/live"]["timeline"]["steps"];
-        assert!(steps[0].get("tool").is_none());
-        assert_eq!(steps[1]["tool"], "browser_click");
-        assert_eq!(steps[1]["ok"], false);
+        let meta = &reply["_meta"]["ai.cua/live"];
+        assert_eq!(meta["unattempted"], 1);
+        assert_eq!(meta["completed"], 1);
+        assert_eq!(meta["error"], json!({"code":"command_failed","step":2}));
+        assert_eq!(meta["timeline"]["steps"][1]["ok"], false);
     }
 
     #[test]

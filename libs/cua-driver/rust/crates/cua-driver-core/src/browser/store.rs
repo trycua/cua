@@ -302,6 +302,61 @@ impl BrowserStore {
         id
     }
 
+    /// A live tab list refresh repeats the full native bind. Keep a capability
+    /// only for the same page target in the same proven window and generation.
+    /// Normal bind calls still mint independent capabilities.
+    pub(super) fn refresh_target(
+        &self,
+        session: &str,
+        id: &str,
+        mut fresh: TargetRecord,
+    ) -> Result<(), BrowserRefusal> {
+        let mut sessions = self.inner.lock().unwrap();
+        let prior = sessions
+            .get_mut(session)
+            .and_then(|s| s.targets.get_mut(id))
+            .filter(|old| {
+                old.quality == BindingQuality::Exact
+                    && fresh.quality == BindingQuality::Exact
+                    && old.pid == fresh.pid
+                    && old.endpoint_owner_pid == fresh.endpoint_owner_pid
+                    && old.fingerprint.matches(&fresh.fingerprint)
+                    && old.window_id == fresh.window_id
+                    && old.cdp_window_id == fresh.cdp_window_id
+                    && old.ws_url == fresh.ws_url
+                    && old.endpoint_transport == fresh.endpoint_transport
+                    && old.endpoint_access_class == fresh.endpoint_access_class
+                    && old.transport_session == fresh.transport_session
+                    && old.generation == fresh.generation
+            })
+            .ok_or_else(|| {
+                BrowserRefusal::new(
+                    BrowserRefusalCode::BrowserBindingStale,
+                    "the original browser binding changed; bind the window again",
+                )
+            })?;
+        let mut old_tabs: HashMap<_, _> = std::mem::take(&mut prior.tabs)
+            .into_values()
+            .map(|tab| (tab.cdp_target_id.clone(), tab))
+            .collect();
+        fresh.tabs = fresh
+            .tabs
+            .into_values()
+            .map(|mut tab| {
+                if let Some(old) = old_tabs.remove(&tab.cdp_target_id) {
+                    tab.tab_id = old.tab_id;
+                    if tab.url == old.url {
+                        tab.snapshots = old.snapshots;
+                    }
+                }
+                (tab.tab_id.clone(), tab)
+            })
+            .collect();
+        fresh.target_id = id.into();
+        *prior = fresh;
+        Ok(())
+    }
+
     /// Mint a fresh tab id (caller stores it via [`Self::update_target`]).
     pub fn mint_tab_id(&self) -> String {
         format!("tab-{}", Uuid::new_v4())
@@ -556,6 +611,35 @@ mod tests {
             );
         });
         (store, tid, tab_id, ext)
+    }
+
+    #[test]
+    fn refreshing_does_not_transfer_capabilities_across_grants_or_tabs() {
+        let (store, id, tab, reference) = store_with_ref();
+        let original = store.get_target("sess-a", &id).unwrap();
+        let mut new_grant = original.clone();
+        new_grant.generation += 1;
+        let mut new_window = original.clone();
+        new_window.window_id += 1;
+        for other in [new_grant, new_window] {
+            assert!(store.refresh_target("sess-a", &id, other).is_err());
+        }
+        assert!(store
+            .refresh_target("sess-b", &id, original.clone())
+            .is_err());
+        store.resolve_ref("sess-a", &id, &tab, &reference).unwrap();
+        let mut fresh = record();
+        let mut replacement = original.tabs[&tab].clone();
+        replacement.tab_id = store.mint_tab_id();
+        replacement.cdp_target_id = "another-page".into();
+        replacement.snapshots.clear();
+        fresh.tabs.insert(replacement.tab_id.clone(), replacement);
+        store.refresh_target("sess-a", &id, fresh).unwrap();
+        assert!(!store
+            .get_target("sess-a", &id)
+            .unwrap()
+            .tabs
+            .contains_key(&tab));
     }
 
     #[test]

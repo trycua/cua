@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! This test owns its X11 desktop, Chrome profile, local page and downloads.
-//! Check the fixture's event journal and file contents independently of MCP.
+//! This test owns its X11 desktop, Chrome profile and local page.
+//! Check the fixture's event journal and rendered controls independently of MCP.
 
 use super::*;
 use base64::Engine;
@@ -10,31 +10,56 @@ use cua_driver_testkit::{spawn_in_job, BrowserFixtureServer, ChildReaper};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-fn script(client: &mut Client, script: &str) -> Value {
-    let reply = client.call("browser", json!({"script":script}));
-    assert_eq!(reply["result"]["isError"], false, "{reply}");
-    assert!(reply["result"]["content"]
+fn all_text(reply: &Value) -> String {
+    reply["result"]["content"]
         .as_array()
         .unwrap()
         .iter()
-        .all(|c| c["type"] == "text"));
-    reply
+        .filter_map(|c| c["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
-fn pending(client: &mut Client) -> Value {
-    let reply = script(client, "browser.page().download({name:'Report'})");
-    let line = text(&reply);
-    serde_json::from_str(&line[line.find('{').unwrap()..]).unwrap()
+fn steps(client: &mut Client, batch: Value) -> String {
+    let reply = client.call("browser", json!({"steps":batch}));
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    assert_eq!(
+        reply["result"]["_meta"]["ai.cua/live"]["completed"],
+        batch.as_array().unwrap().len()
+    );
+    all_text(&reply)
+}
+
+fn check_jpeg(image: &Value, max_dim: u32) {
+    assert_eq!(image["mimeType"], "image/jpeg");
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(image["data"].as_str().unwrap())
+        .unwrap();
+    let frame = image::load_from_memory(&bytes).unwrap();
+    assert!((max_dim - 1..=max_dim).contains(&frame.width().max(frame.height())));
 }
 
 #[test]
 #[ignore = "isolated Linux X11 desktop with Google Chrome, Openbox and AT-SPI"]
-fn chrome_preserves_page_and_checks_download_approval_across_native_turns() {
+fn chrome_streams_verified_tab_commands_across_native_turns() {
     let fixture = BrowserFixtureServer::start(
         r#"<!doctype html><head><title>Browser MCP test</title></head>
-      <label>Name<input id="editor"></label><button id="save">Save</button>
-      <a href="/download" download>Report</a><p id="result"></p>
-      <script>save.onclick=e=>{
+      <label>Name<input id="editor" placeholder="Your name"></label><button id="save">Save</button>
+      <a id="report" href="/report">Report</a>
+      <input type="password" value="secret-fixture-value">
+      <input type="checkbox" checked><input type="radio" name="choice">
+      <select id="country"><option>England</option><option>Scotland</option></select>
+      <div id="host"></div><p id="result">Ready</p>
+      <iframe id="frame" style="position:absolute;left:50px;top:230px;border:0"
+          srcdoc="<button id='nested' style='position:absolute;left:10px;top:20px;width:100px;height:40px'>Nested</button>"></iframe>
+      <button disabled aria-expanded="false">Other</button>
+      <div class="find"><div><button>Find</button></div></div>
+      <label>Search<input placeholder="Search jobs"></label>
+      <div style="height:3000px"></div><a data-test="deep" href="/destination">Bottom link</a>
+      <script>
+      host.attachShadow({mode:'open'}).innerHTML='<button id="inside">Shadow button</button>';
+      for(let n=0;n<20;n++)country.add(new Option('Choice '+n));
+      save.onclick=e=>{
         result.textContent="Saved "+editor.value;
         fetch('/state',{method:"POST",body:JSON.stringify({name:editor.value,trusted:e.isTrusted})});
       }</script>"#,
@@ -73,36 +98,65 @@ fn chrome_preserves_page_and_checks_download_approval_across_native_turns() {
     let mut client =
         Client::start(&["--direct", "--foreground", "--grant", "existing-profile"]).unwrap();
     let deadline = Instant::now() + Duration::from_secs(35);
-    let window = loop {
-        let list = client.call("browser", json!({}));
-        assert_eq!(list["result"]["isError"], false, "{list}");
-        let windows: Vec<Value> = serde_json::from_str(text(&list)).unwrap();
-        if let Some(window) = windows.iter().find(|w| {
-            w["pid"] == pid
-                && w["activeTabHint"]
-                    .as_str()
-                    .is_some_and(|s| s.contains("Browser MCP test"))
-        }) {
-            assert_eq!(window["cdp"], "attach");
-            assert_eq!(window["engine"], "chromium");
-            assert!(window.get("endpoint").is_none() && window.get("target_id").is_none());
-            break window["window_id"].as_u64().unwrap();
+    loop {
+        let list = client.call("apps", json!({}));
+        if text(&list).contains("Browser MCP test") && text(&list).contains(&pid.to_string()) {
+            break;
         }
         assert!(Instant::now() < deadline, "Chrome window missing: {list}");
         std::thread::sleep(Duration::from_millis(100));
-    };
-    let attach =
-        format!("browser.attach({{pid:{pid},window_id:{window}}},{{strategy:'existing_profile'}})");
+    }
     let mut other = Client::start(&["--direct", "--foreground"]).unwrap();
-    let denied = other.call("browser", json!({"script":attach}));
+    let denied = other.call("browser", json!({}));
     assert_eq!(denied["result"]["isError"], true, "{denied}");
     assert!(!denied.to_string().contains("ws://"));
-    let attached = script(&mut client, &attach);
-    assert!(attached["result"]["content"]
-        .to_string()
-        .contains("textbox"));
-    let windows = script(&mut client, "return await browser.list()");
-    assert!(text(&windows).contains(r#""cdp":"attached""#));
+    let first = client.call("browser", json!({}));
+    assert_eq!(first["result"]["isError"], false, "{first}");
+    for expected in [
+        "Tabs: *t1",
+        "#editor",
+        "#save",
+        "#host >>> #inside",
+        "Shadow button",
+        ".find button",
+        r#"input[placeholder="Search jobs"]"#,
+        "#frame >> #nested \"Nested\" @(110,270)",
+        "placeholder=\"Your name\"",
+        "[disabled,collapsed]",
+        "href=\"/report\"",
+        "[checked]",
+        "[unchecked]",
+        "Scotland",
+        "@(",
+    ] {
+        assert!(
+            text(&first).contains(expected),
+            "missing {expected} in {first}"
+        );
+    }
+    assert!(!text(&first).contains("secret-fixture-value"));
+    assert!(!text(&first).contains("Bottom link"));
+    let filtered = client.call("browser", json!({"query":"missing|destination|Choice 19"}));
+    assert!(
+        text(&filtered).contains("Bottom link") && text(&filtered).contains("offscreen"),
+        "{filtered}"
+    );
+    assert!(text(&filtered).contains("Choice 19") && !text(&filtered).contains("#editor"));
+    let same = client.call("browser", json!({}));
+    assert!(text(&same).contains("no page changes"), "{same}");
+    let evaluated = steps(
+        &mut client,
+        json!([
+            {"tab":"t1"}, {"eval":"return await Promise.resolve(document.title)"},
+            {"eval":"[typeof process, typeof cua, typeof window]"},
+            {"sleep_ms":1}
+        ]),
+    );
+    assert!(
+        evaluated.contains("2. eval: Browser MCP test")
+            && evaluated.contains(r#"["undefined","undefined","object"]"#),
+        "{evaluated}"
+    );
     let apps = client.call("apps", json!({}));
     assert!(text(&apps).contains(r#""cdp":"attached""#) && text(&apps).contains(r#""windows":["#));
     assert_eq!(
@@ -119,26 +173,39 @@ fn chrome_preserves_page_and_checks_download_approval_across_native_turns() {
         .unwrap()
         .last()
         .unwrap();
-    assert_eq!(image["mimeType"], "image/jpeg");
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(image["data"].as_str().unwrap())
-        .unwrap();
-    let frame = image::load_from_memory(&bytes).unwrap();
-    // The aspect-preserving resizer can round the long edge down one pixel.
-    assert!((599..=600).contains(&frame.width().max(frame.height())));
+    check_jpeg(image, 600);
 
-    let saved = script(
+    let middle = steps(
         &mut client,
-        r#"
-        const p = browser.page();
-        const tabs = p.tabs();
-        p.tab(tabs[0].id);
-        const field = p.waitFor({role:"textbox",name:"Name"})[0];
-        p.type("Ada",field,{replace:true});
-        await p.click({role:"button",name:"Save"});
-    "#,
+        json!([{"eval":"editor.focus(); (()=>{const r=save.getBoundingClientRect();return [r.x+r.width/2,r.y+r.height/2]})()"}]),
     );
-    assert!(text(&saved).contains("Saved Ada"), "{saved}");
+    assert!(middle.contains("Focused: #editor"), "{middle}");
+    let position: Vec<f64> = serde_json::from_str(
+        middle
+            .lines()
+            .next()
+            .unwrap()
+            .strip_prefix("1. eval: ")
+            .unwrap(),
+    )
+    .unwrap();
+    let saved = steps(
+        &mut client,
+        json!([
+            {"cdp":"Input.insertText","params":{"text":"Ada"}},
+            {"cdp":"Input.dispatchMouseEvent","params":{"type":"mousePressed","x":position[0],"y":position[1],"button":"left","clickCount":1}},
+            {"cdp":"Input.dispatchMouseEvent","params":{"type":"mouseReleased","x":position[0],"y":position[1],"button":"left","clickCount":1}}
+        ]),
+    );
+    assert!(saved.contains("Saved Ada"), "{saved}");
+    let delta = steps(
+        &mut client,
+        json!([{"eval":"result.textContent='Updated'"}]),
+    );
+    assert!(
+        delta.contains("[delta") && delta.contains("+ Updated"),
+        "{delta}"
+    );
     let deadline = Instant::now() + Duration::from_secs(5);
     while !fixture.has_observed("Ada") && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
@@ -155,56 +222,108 @@ fn chrome_preserves_page_and_checks_download_approval_across_native_turns() {
     assert_eq!(stale["result"]["_meta"]["ai.cua/live"]["attempted"], 0);
     let pic = client.call(
         "browser",
-        json!({"script":"browser.page().snapshot({image:true,format:'jpeg',quality:70,max_width:500})"}),
+        json!({"tab":"t1","image":true,"format":"jpeg","quality":70,"max_width":500}),
     );
-    assert_eq!(
-        pic["result"]["content"][1]["mimeType"],
-        "image/jpeg",
-        "{}",
-        text(&pic)
-    );
-    let late = client.call(
-        "browser",
-        json!({"script":"const p=browser.page();p.download({name:'Report'});p.tabs()"}),
-    );
-    assert_eq!(late["result"]["isError"], true);
-    assert!(late.to_string().contains("last call"));
+    assert_eq!(pic["result"]["isError"], false, "{}", text(&pic));
+    check_jpeg(&pic["result"]["content"][1], 500);
 
-    let downloads = tempfile::tempdir().unwrap();
-    let mut request = pending(&mut client);
-    request["destinationRoot"] = json!(downloads.path().canonicalize().unwrap());
-    assert_eq!(
-        refusal(&other.call("browser_download", request.clone())).0,
-        -32602
+    for (command, reason) in [
+        (json!({"cdp":"Network.getCookies"}), "policy blocked"),
+        (json!({"cdp":"Page.captureScreenshot"}), "image:true"),
+        (
+            json!({"cdp":"Browser.setDownloadBehavior"}),
+            "policy blocked",
+        ),
+        (json!({"cdp":"DOM.setFileInputFiles"}), "policy blocked"),
+        (
+            json!({"cdp":"Page.navigate","params":{"url":"file:///tmp"}}),
+            "absolute http",
+        ),
+        (json!({"eval":"throw Error(42)"}), "Error: 42"),
+    ] {
+        let reply = client.call("browser",json!({"steps":[
+            {"eval":"result.textContent='Retained'"},command,{"eval":"result.textContent='Skipped'"}
+        ]}));
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        let message = all_text(&reply);
+        assert!(
+            message.contains("1. eval: Retained")
+                && message.contains(reason)
+                && message.contains("Step 2")
+                && message.contains("Tabs: *t1")
+                && !message.contains("Skipped"),
+            "{reply}"
+        );
+        let meta = &reply["result"]["_meta"]["ai.cua/live"];
+        assert_eq!(meta["attempted"], 2);
+        assert_eq!(meta["completed"], 1);
+        assert_eq!(meta["unattempted"], 1);
+        assert_eq!(meta["error"]["step"], 2);
+    }
+    let throwing=client.call("browser",json!({"steps":[{"eval":"window.times=(window.times||0)+1; throw new SyntaxError('Illegal return statement')"}]}));
+    assert_eq!(throwing["result"]["isError"], true, "{throwing}");
+    assert!(steps(&mut client, json!([{"eval":"window.times"}])).contains("1. eval: 1"));
+    let start = Instant::now();
+    let modal = client.call("browser", json!({"steps":[{"eval":"alert('Modal')"}]}));
+    assert!(
+        all_text(&modal).contains("Page.handleJavaScriptDialog"),
+        "{modal}"
     );
-    let mut changed = request.clone();
-    changed["ref"] = json!("p0:1");
-    assert_eq!(refusal(&client.call("browser_download", changed)).0, -32602);
-    assert_eq!(
-        refusal(&client.call("browser_download", request.clone())).0,
-        -32602
+    assert!(start.elapsed() < Duration::from_secs(5));
+    steps(
+        &mut client,
+        json!([{"cdp":"Page.handleJavaScriptDialog","params":{"accept":true}}]),
     );
-    let mut expired = pending(&mut client);
-    expired["destinationRoot"] = request["destinationRoot"].clone();
-    script(&mut client, "return 42");
-    assert_eq!(refusal(&client.call("browser_download", expired)).0, -32602);
-    let mut approved = pending(&mut client);
-    approved["destinationRoot"] = request["destinationRoot"].clone();
-    assert_eq!(downloads.path().read_dir().unwrap().count(), 0);
-    let receipt = client.call("browser_download", approved.clone());
-    assert_ne!(receipt["result"]["isError"], true, "{receipt}");
-    assert_eq!(
-        refusal(&client.call("browser_download", approved)).0,
-        -32602
+    let opened = steps(
+        &mut client,
+        json!([{"eval":"window.second=window.open('about:blank','_blank'); !!second"},{"sleep_ms":300}]),
     );
-    let mut files = downloads.path().read_dir().unwrap();
-    let file = files.next().unwrap().unwrap();
-    assert_eq!(
-        std::fs::read(file.path()).unwrap(),
-        b"CUA_DRIVER_BROWSER_DOWNLOAD_FIXTURE_V1\n"
+    assert!(opened.contains("t2"), "{opened}");
+    let switch = steps(
+        &mut client,
+        json!([{"tab":"t2"},{"eval":"location.href"},{"tab":"t1"},{"eval":"document.title"}]),
     );
-    assert!(files.next().is_none());
+    assert!(
+        switch.contains("2. eval: about:blank") && switch.contains("4. eval: Browser MCP test"),
+        "{switch}"
+    );
+    // Let the selected popup close itself on its next message. A timer in
+    // the background opener can be throttled, racing selection and refresh.
+    let closed = steps(
+        &mut client,
+        json!([
+            {"tab":"t2"},
+            {"eval":"window.addEventListener('message', () => window.close(), {once:true}); window.postMessage('close', '*')"},
+            {"sleep_ms":300}
+        ]),
+    );
+    assert!(
+        closed.contains("Selected tab closed. Switched to t1.") && closed.contains("Tabs: *t1"),
+        "{closed}"
+    );
+    let nav = steps(
+        &mut client,
+        json!([{"cdp":"Page.navigate","params":{"url":fixture.page_url()}}]),
+    );
+    assert!(
+        nav.contains("#editor") && !nav.contains("no page changes"),
+        "{nav}"
+    );
+    // A pending V8 promise is interrupted by the document it navigates to.
+    // Finish the batch in the new document without replaying that navigation.
+    let nav = steps(
+        &mut client,
+        json!([
+            {"eval":"new Promise(() => location.assign('/fixture?from=eval'))"},
+            {"eval":"[document.readyState, location.search]"}
+        ]),
+    );
+    assert!(
+        nav.contains("1. eval: navigated") && nav.contains("?from=eval") && nav.contains("#editor"),
+        "{nav}"
+    );
+    assert!(!nav.contains("loading"), "{nav}");
     assert_eq!(client.request("stop", json!({}))["result"]["stopped"], true);
-    let detached = client.call("browser", json!({"script":"browser.page()"}));
-    assert_eq!(detached["result"]["isError"], true);
+    let apps = client.call("apps", json!({}));
+    assert!(!text(&apps).contains(r#""cdp":"attached""#));
 }

@@ -31,7 +31,6 @@ pub(crate) struct Limits {
     pub max_calls: u32,
     pub memory_bytes: usize,
     pub stack_bytes: usize,
-    pub api: Option<&'static str>,
 }
 
 /// One driver operation the script asked for.
@@ -44,7 +43,7 @@ pub(crate) struct HostCall {
 }
 
 #[derive(Debug, Clone)]
-pub struct HostError {
+pub(crate) struct HostError {
     pub message: String,
     pub code: Option<String>,
 }
@@ -234,10 +233,6 @@ fn run_inner(
         };
         globals.set("__log", log).map_err(internal)?;
 
-        if let Some(api) = limits.api {
-            let factory: Function = ctx.eval(api).map_err(internal)?;
-            globals.set("__api", factory).map_err(internal)?;
-        }
         let mut prelude_options = EvalOptions::default();
         prelude_options.global = true;
         prelude_options.strict = true;

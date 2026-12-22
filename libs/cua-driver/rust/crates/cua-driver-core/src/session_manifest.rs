@@ -154,6 +154,29 @@ impl SessionManifest {
                     ));
                 }
             }
+            "browser_cdp" if args["method"] == "Page.navigate" => {
+                let url = args
+                    .pointer("/params/url")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| "Page.navigate requires params.url".to_owned())?;
+                self.authorize_browser_url(url)?;
+            }
+            // An origin ceiling cannot bound arbitrary page code or a history entry.
+            "browser_cdp"
+                if matches!(
+                    args["method"].as_str(),
+                    Some(
+                        "Runtime.evaluate"
+                            | "Runtime.callFunctionOn"
+                            | "Page.navigateToHistoryEntry"
+                    )
+                ) =>
+            {
+                return Err(
+                    "the capability manifest requires typed browser operations for this method"
+                        .into(),
+                )
+            }
             "browser_navigate" => {
                 let url = args
                     .get("url")
@@ -1887,7 +1910,7 @@ resources:
     origins:
       - https://app.example.com
 allow:
-  tools: [browser_prepare, browser_navigate]
+  tools: [browser_prepare, browser_navigate, browser_cdp]
 "#,
         )
         .unwrap();
@@ -1910,6 +1933,26 @@ allow:
                     "window_id": 8,
                     "strategy": {"kind": "existing_profile"}
                 }),
+            )
+            .is_err());
+        let navigate = |url: serde_json::Value| {
+            manifest.authorize_call(
+                "browser_cdp",
+                &serde_json::json!({"method":"Page.navigate", "params":{"url":url}}),
+            )
+        };
+        navigate(serde_json::json!("https://app.example.com/work?q=1")).unwrap();
+        for invalid in [
+            serde_json::json!("https://other.example.com/"),
+            serde_json::json!("file:///tmp"),
+            serde_json::Value::Null,
+        ] {
+            assert!(navigate(invalid).is_err());
+        }
+        assert!(manifest
+            .authorize_call(
+                "browser_cdp",
+                &serde_json::json!({"method":"Runtime.evaluate"})
             )
             .is_err());
         manifest

@@ -12,16 +12,17 @@ version numbers, so “MCP 2.0” is not a precise protocol revision name.
 ## Default tools
 
 Use `apps` and `computer` for desktop apps. The policy-filtered inventory can
-also offer `browser`, `browser_download` and `recording`. A host that starts
-`mcp --pid PID` exposes only `computer` for that process.
+also offer `browser` and `recording`. A host that starts `mcp --pid PID`
+exposes only `computer` for that process.
 
-The default `browser` accepts `{}` to list visible browser windows or
-`{"script":"browser.attach()"}` to attach with host consent. It replaces the
-previous `action` and `arguments` input. The sandbox exposes only the browser
-API to scripts and shares the registry's permission checks, bound tab,
-cursor and recording behavior. The limit is 64 KiB of JavaScript, 30 seconds,
-100 operations and a 32 MiB heap. The host can disable scripts by disabling
-`run_script`. See [Browser](../rust/Skills/cua-driver/BROWSER.md) for examples.
+The default `browser` accepts `{}` to observe the selected or front browser.
+Each call returns tabs and a condensed view or changes. Use `query` to
+search the whole rendered page, `tab` to choose a tab, and `image` to add
+a screenshot. Batch up to 20 `steps` using `eval` in Chrome's V8 renderer,
+`cdp` with optional `params`, `tab` or `sleep_ms`. Each step uses the live
+actor's permissions and journal. A failure stops the remaining steps and
+reports earlier effects. See [Browser](../rust/Skills/cua-driver/BROWSER.md)
+for examples.
 
 For the individual `get_browser_state`, `browser_prepare` and `browser_*`
 schemas, start `cua-driver mcp --legacy-mcp`. The `recording` tool still
@@ -96,9 +97,11 @@ Use `resources/read` to fetch a listed URI. For example, a modern request is:
 }
 ```
 
-The eight-file pack includes the main skill, README, platform guides, browser
-guide, recording guide, and embedding guide. It is embedded in the endpoint
-binary, so serving it needs no separate skill installation. Only those exact
+The bundled pack includes the main skill, platform guides, browser guide,
+recording guide and embedding guide. Packed MCP serves just the default MCP
+section of the browser guide and its introduction. The full registry also
+includes the CLI and legacy instructions. Each manifest describes the exact
+bytes served by its transport. Only those exact
 resource URIs are readable. Directory listing, archives, arbitrary local
 files, and script execution are not supported by this endpoint.
 

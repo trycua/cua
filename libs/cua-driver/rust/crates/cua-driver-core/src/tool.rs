@@ -980,7 +980,7 @@ pub const LEGACY_CONFIG_KEY: &str = "experimental_script";
 ///   `agent_cursor.set_badge`, `agent_cursor.state`
 /// - `recording.start`, `recording.stop`, `recording.state`
 /// - `page.action`
-/// - `browser.state`, `browser.prepare`, `browser.navigate`,
+/// - `browser.state`, `browser.prepare`, `browser.cdp`, `browser.navigate`,
 ///   `browser.motion.policy`,
 ///   `browser.input.click`, `browser.input.type`, `browser.input.files`,
 ///   `browser.dialog`
@@ -1094,6 +1094,7 @@ pub fn default_capabilities_for(tool_name: &str) -> Vec<String> {
         // page via CDP, not on the OS input layer.
         "get_browser_state" => &["browser.state"],
         "browser_prepare" => &["browser.prepare"],
+        "browser_cdp" => &["browser.cdp"],
         "browser_navigate" => &["browser.navigate"],
         "browser_motion_policy" => &["browser.motion.policy"],
         "browser_click" => &["browser.input.click"],
@@ -8209,6 +8210,7 @@ mod capability_tests {
         // browser-tool v1
         "get_browser_state",
         "browser_prepare",
+        "browser_cdp",
         "browser_navigate",
         "browser_motion_policy",
         "browser_click",
@@ -8298,6 +8300,7 @@ mod capability_tests {
         // browser-tool v1
         "browser.state",
         "browser.prepare",
+        "browser.cdp",
         "browser.navigate",
         "browser.motion.policy",
         "browser.input.click",

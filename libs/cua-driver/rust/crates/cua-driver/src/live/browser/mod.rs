@@ -1,236 +1,180 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! The default MCP browser tool. QuickJS can only call these methods.
-//! The live connection owns the binding, delivery mode and download request.
-//! All operations still go through the policy-filtered SDK registry.
+//! Browser batches share the live actor, target checks, journal and camera.
+//! Page code runs in the selected renderer. No caller can supply the transport,
+//! connection, process, profile grant or DevTools session.
 
 mod binding;
 mod discovery;
-mod download;
 mod page;
+mod request;
 
-use super::{call, camera::Capture, invoke, structured, transport::Desktop, Driver, Journal, Live};
+use super::{call, camera::Capture, structured, transport::Desktop, Driver, Journal, Live, State};
 use anyhow::{bail, ensure, Context, Result};
-use async_trait::async_trait;
-use binding::Page;
-use cua_driver_core::script_tool::{
-    adapter::{self, HostError, ScriptHost},
-    MAX_SCRIPT_BYTES, RUN_SCRIPT_TOOL,
-};
+use binding::{error_code, Attachment};
 use cua_driver_sdk::ToolResult;
-pub(super) use download::Download;
+use request::Step;
+pub(super) use request::{tool, Request};
 use serde_json::{json, Value};
 use std::time::Duration;
+use tokio::time::{sleep, timeout};
 
 #[derive(Default)]
 pub(super) struct Session {
-    page: Option<Page>,
-    pub pending: Option<Download>,
-}
-
-pub(super) struct Request {
-    script: Option<String>,
-}
-
-impl Request {
-    // Only omission means discovery. Null, blank and non-object requests
-    // should never trigger a window listing.
-    pub(super) fn parse(args: &Value) -> Result<Self> {
-        only(args, &["script"])?;
-        let script = args.get("script").map(string).transpose()?;
-        if let Some(script) = script {
-            ensure!(
-                !script.trim().is_empty() && script.len() <= MAX_SCRIPT_BYTES,
-                "expected 1 to {MAX_SCRIPT_BYTES} bytes of JavaScript"
-            );
-        }
-        Ok(Self {
-            script: script.map(str::to_owned),
-        })
-    }
-}
-
-pub(super) fn tool(desktop: &Desktop) -> Value {
-    let launch = if desktop.lists("launch_app") {
-        "browser.launch(name,{urls?:string[]}?): Page\n"
-    } else {
-        ""
-    };
-    let download = if desktop.lists("browser_download") {
-        "\n  download(t,{destinationRoot?,timeoutMs?}?): Request"
-    } else {
-        ""
-    };
-    let description = if !desktop.lists(RUN_SCRIPT_TOOL) {
-        "{} lists windows. Scripts disabled.".into()
-    } else {
-        format!(
-            r#"{{}} lists windows. Sync JS (no await/.then): call browser.attach() first, then browser.page(). Actions return a fresh text snapshot unless you return a value. t is a DOM ref or Find.
-browser.list(): {{pid,window_id,product,cdp,activeTabHint}}[]
-browser.attach(ref?:pid|window|{{pid,window_id}}|name,opts?:{{strategy:"existing_profile"}}|{{profile:{{mode:"isolated_new"|"isolated_named",name?}}}}): Page
-{launch}browser.page(): Page
-type Find = {{role?,name?,text?,nth?}}
-interface Page {{
-  tabs(); tab(id); goto(url); snapshot({{image?,query?,format?,quality?,max_width?}}?): {{title,url,tree,refs}}
-  query(find); waitFor(find,{{timeoutMs?,gone?}}?)
-  click(t,{{button?,count?,modifiers?}}?); type(text,t?,{{replace?,submit?}}?)
-  select(t,label|{{value}}); scroll(t,"up"|"down"|"left"|"right",amount?); key(combo,t?); hover(t)
-  upload(t,files); dialog("inspect"|"accept"|"dismiss",promptText?); sleep(ms){download}
-}}"#
-        )
-    };
-    json!({
-        "name":"browser", "description":description,
-        "annotations":{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":true},
-        "inputSchema":{"type":"object","additionalProperties":false,"properties":{
-            "script":{"type":"string","minLength":1,"maxLength":MAX_SCRIPT_BYTES}
-        }}
-    })
-}
-
-struct Host<'a> {
-    live: &'a mut Live,
-    desktop: &'a Desktop,
-    log: &'a mut Journal,
-    download: Option<Download>,
-    image: Option<Value>,
-}
-
-pub(super) async fn run(
-    live: &mut Live,
-    desktop: &Desktop,
-    request: Request,
-    log: &mut Journal,
-) -> Result<()> {
-    let mut host = Host {
-        live,
-        desktop,
-        log,
-        download: None,
-        image: None,
-    };
-    let Some(script) = request.script else {
-        let windows = host.list().await?;
-        host.log.push(windows.to_string());
-        return Ok(());
-    };
-    ensure!(
-        desktop.lists(RUN_SCRIPT_TOOL),
-        "Browser scripts are disabled by the host"
-    );
-    let driver = host.live.driver.clone();
-    let result = cua_driver_core::desktop_state::request(adapter::with_api(
-        include_str!("api.js"),
-        &mut host,
-        invoke(&driver, RUN_SCRIPT_TOOL, json!({"script":script})),
-    ))
-    .await;
-    let reply = match result {
-        Ok(reply) => reply?,
-        Err(error) => {
-            // Focus restoration is part of delivery. Discard all handles
-            // on cleanup failure even if the page operation succeeded.
-            host.live.stop().await;
-            return Err(error);
-        }
-    };
-    let data = structured(&reply).unwrap_or_default();
-    for line in data["console"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-    {
-        host.log.push(line);
-    }
-    if reply.is_error || data["ok"] != true {
-        bail!(
-            "{}",
-            reply.text.lines().next().unwrap_or("Browser script failed")
-        );
-    }
-    if let Some(download) = host.download {
-        host.log.push(format!(
-            "Pending host approval. Call browser_download with {}",
-            download.request
-        ));
-        host.live.browser.pending = Some(download);
-    } else if !data["value"].is_null() {
-        host.log.push(page::render(&data["value"]));
-    }
-    if let Some(image) = host.image {
-        host.log.content.push(image);
-    }
-    if host.log.content.is_empty() {
-        host.log.push("OK");
-    }
-    Ok(())
-}
-
-#[async_trait]
-impl ScriptHost for Host<'_> {
-    async fn call(&mut self, op: &str, args: Value) -> Result<Value, HostError> {
-        self.log.begin_script(op);
-        let result = self.dispatch(op, args).await;
-        self.log.end_script(result.is_ok());
-        result.map_err(|e| HostError::new(e.to_string(), "browser_error"))
-    }
+    state: Attachment,
+    next_id: u64,
 }
 
 fn string(value: &Value) -> Result<&str> {
     value.as_str().context("expected a string")
 }
 
-fn only(opts: &Value, keys: &[&str]) -> Result<()> {
-    for key in opts
-        .as_object()
-        .context("expected an options object")?
-        .keys()
-    {
-        ensure!(keys.contains(&key.as_str()), "unknown option {key}");
+struct Host<'a> {
+    live: &'a mut Live,
+    desktop: &'a Desktop,
+    log: &'a mut Journal,
+    dirty_tabs: bool,
+}
+
+pub(super) async fn run(live: &mut Live, desktop: &Desktop, request: Request, log: &mut Journal) {
+    let mut host = Host {
+        live,
+        desktop,
+        log,
+        dirty_tabs: false,
+    };
+    if let Err(error) = host.attach().await {
+        host.fail("attach", None, error);
+        return;
     }
-    Ok(())
+    if let Err(error) = host.execute(request.tab, request.steps).await {
+        host.fail("tab", None, error);
+    }
+    // Preserve receipts and show partial effects even after a failed step.
+    if let Err(error) = host
+        .observe_turn(request.query.as_deref(), request.capture)
+        .await
+    {
+        host.fail("observe", None, error);
+    }
 }
 
 impl Host<'_> {
-    fn page(&self) -> Result<&Page> {
-        self.live
-            .browser
-            .page
-            .as_ref()
-            .context("Use browser.attach() first")
+    fn fail(&mut self, phase: &str, index: Option<usize>, error: anyhow::Error) {
+        let code = error_code(&error).unwrap_or(phase);
+        let label = index.map_or_else(|| phase.to_owned(), |i| format!("Step {i} ({phase})"));
+        self.log
+            .browser_failure(code, index, format!("{label}: {error}"));
     }
 
-    async fn list(&self) -> Result<Value> {
-        let windows = self.live.browser_windows().await?;
-        Ok(Value::Array(windows.into_iter().map(|w| w.info).collect()))
-    }
-
-    async fn dispatch(&mut self, op: &str, args: Value) -> Result<Value> {
-        ensure!(
-            self.download.take().is_none(),
-            "download must be the last call"
-        );
-        match op {
-            "list" => self.list().await,
-            "attach" | "launch" => self.attach(op, &args).await,
-            "page" => {
-                let page = self.page()?;
-                page.driver.target.verify()?;
-                Ok(page.choices())
-            }
-            "tabs" | "tab" => self.tabs(op, &args).await,
-            "snapshot" => self.snapshot(args.get("opts")).await,
-            "pause" => {
-                let ms = args["ms"]
-                    .as_u64()
-                    .filter(|&n| n <= 30_000)
-                    .context("sleep needs 0 to 30000 ms")?;
-                tokio::time::sleep(Duration::from_millis(ms)).await;
-                Ok(Value::Null)
-            }
-            _ => self.action(op, &args).await,
+    async fn execute(&mut self, tab: Option<String>, steps: Vec<Step>) -> Result<()> {
+        if let Some(id) = tab {
+            self.select_tab(&id).await?;
         }
+        let mut remaining = 8000;
+        for (i, step) in steps.into_iter().enumerate() {
+            let name = step.name();
+            self.log.begin_step(name);
+            let result = self.dispatch(step).await;
+            self.log.receipt(result.is_ok());
+            match result {
+                Ok(value) => {
+                    let value = page::render_value(&value, remaining.min(4000));
+                    remaining = remaining.saturating_sub(value.chars().count());
+                    self.log.push(format!("{}. {name}: {value}", i + 1));
+                }
+                Err(error) => {
+                    self.fail(name, Some(i + 1), error);
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn observe_turn(&mut self, query: Option<&str>, capture: Option<Capture>) -> Result<()> {
+        if self.dirty_tabs {
+            self.refresh_tabs().await?;
+        }
+        let view = self.observe(query).await?;
+        self.log.push(view);
+        if let Some(capture) = capture {
+            let image = self.capture_image(capture).await?;
+            self.log.content.push(image);
+        }
+        Ok(())
+    }
+
+    async fn dispatch(&mut self, step: Step) -> Result<Value> {
+        // Even page JavaScript can change the screen. Invalidate a native
+        // input anchor on this PID before dispatch, including on cancellation.
+        if matches!(step, Step::Eval { .. } | Step::Cdp { .. })
+            && self.binding()?.driver.target.pid == self.live.driver.target.pid
+            && self.live.ready().is_some()
+        {
+            self.live.clear_native().await;
+            self.live.state = State::Idle;
+        }
+        self.dirty_tabs |= !matches!(step, Step::Tab { .. });
+        match step {
+            Step::Sleep { sleep_ms } => {
+                sleep(Duration::from_millis(sleep_ms)).await;
+                Ok(json!("ok"))
+            }
+            Step::Tab { tab } => {
+                self.select_tab(&tab).await?;
+                Ok(Value::String(tab))
+            }
+            Step::Eval { eval } => self.eval(&eval).await,
+            Step::Cdp { cdp, params } => {
+                let mut receipt = self.cdp_receipt(&cdp, Value::Object(params)).await?;
+                if receipt["interrupted_by_navigation"] == true {
+                    return Ok(json!("navigated"));
+                }
+                let result = receipt["result"].take();
+                if result.as_object().is_some_and(|object| object.is_empty()) {
+                    Ok(json!("ok"))
+                } else {
+                    Ok(result)
+                }
+            }
+        }
+    }
+
+    async fn eval(&self, code: &str) -> Result<Value> {
+        let evaluate = |expression: String| {
+            self.cdp_receipt(
+                "Runtime.evaluate",
+                json!({
+                    "expression":expression, "returnByValue":true, "awaitPromise":true,
+                    "userGesture":true, "timeout":4000
+                }),
+            )
+        };
+        let call = async {
+            match evaluate(code.to_owned()).await {
+                Err(e) if error_code(&e) == Some("illegal_return") => {
+                    evaluate(format!("(async () => {{\n{code}\n}})()")).await
+                }
+                result => result,
+            }
+        };
+        let mut receipt = timeout(Duration::from_secs(5), call)
+            .await
+            .context("eval timed out. Check the page for effects or an open dialog.")??;
+        if receipt["interrupted_by_navigation"] == true {
+            return Ok(json!("navigated"));
+        }
+        let mut value = receipt["result"]["result"].take();
+        Ok(if let Some(raw) = value.get_mut("value") {
+            raw.take()
+        } else {
+            value["unserializableValue"]
+                .as_str()
+                .or_else(|| value["description"].as_str())
+                .unwrap_or("undefined")
+                .into()
+        })
     }
 }

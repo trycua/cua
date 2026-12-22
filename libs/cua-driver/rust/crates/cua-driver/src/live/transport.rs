@@ -6,11 +6,10 @@
 //! queue behind it. Only the compatibility edges emit raw MCP.
 //!
 //! With `--pid` it serves only `computer`, and a Stop, cancellation or
-//! disconnect ends the session. The desktop surface adds `apps` and the
-//! browser sandbox. All calls, including `recording`, go through the
-//! canonical registry of the same runtime. There a Stop or cancellation
-//! interrupts `computer` or `apps` and clears the selection, and the session
-//! continues. A v1 connection also supports a tools-only surface. It uses
+//! disconnect ends the session. The desktop surface adds `apps`, `browser`
+//! and `recording`. All four share the runtime's registry. A Stop or
+//! cancellation interrupts the live turn and clears the selection while
+//! keeping the desktop session open. A v1 tools-only connection uses
 //! the daemon's ordinary call boundary, with no live selection or routers.
 
 use super::{apps, browser, preview, program, text, Journal, Live};
@@ -102,7 +101,9 @@ impl Desktop {
                 .filter_map(Value::as_str)
                 .any(|cap| cap.starts_with(family))
         };
-        let browser = tools.iter().any(|t| has(t, "browser.") || has(t, "page."));
+        let browser = ["get_browser_state", "browser_cdp"]
+            .iter()
+            .all(|name| tools.iter().any(|t| t["name"] == *name));
         let members: Vec<_> = tools.iter().filter(|t| has(t, "recording.")).collect();
         let recording = (!members.is_empty()).then(|| Recording {
             tool: recording_tool(&members),
@@ -125,13 +126,7 @@ impl Desktop {
             .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == name))
     }
 
-    fn route(
-        &self,
-        req: &Request,
-        name: &str,
-        args: Value,
-        live: &mut Live,
-    ) -> Result<Call, String> {
+    fn route(&self, req: &Request, name: &str, args: Value) -> Result<Call, String> {
         // The forwarded call keeps the caller's metadata, so the registry
         // admits it in the same protocol era as a legacy call.
         let meta = req.params.as_ref().and_then(|p| p.get("_meta"));
@@ -148,18 +143,10 @@ impl Desktop {
             };
             Call::Forward(request)
         };
-        if name == "browser_download" {
-            let pending = live
-                .browser
-                .pending
-                .take()
-                .ok_or("no pending browser download")?;
-            return Ok(forward(
-                name,
-                pending
-                    .consume(args, self.transport())
-                    .map_err(|e| e.to_string())?,
-            ));
+        // Packed clients must go through the live tab selection and policy checks.
+        // The full registry transport handles legacy browser calls separately.
+        if name.starts_with("browser_") || matches!(name, "page" | "get_browser_state") {
+            return Err("unknown tool".into());
         }
         if let Some(route) = self.recording.as_ref().filter(|_| name == "recording") {
             let routed: Routed = serde_json::from_value(args)
@@ -169,7 +156,7 @@ impl Desktop {
             }
             return Ok(forward(&routed.action, Value::Object(routed.arguments)));
         }
-        // Unlisted legacy names stay callable with their usual semantics.
+        // Other unlisted legacy names keep their usual semantics.
         if self.direct.sdk.is_known_tool(name) {
             return Ok(forward(name, args));
         }
@@ -262,22 +249,16 @@ fn tools(live: &Live, desktop: Option<&Desktop>) -> Value {
             ),
         );
         if desktop.browser {
-            list.push(browser::tool(desktop));
+            list.push(browser::tool());
         }
         if let Some(recording) = &desktop.recording {
             list.push(recording.tool.clone());
-        }
-        if desktop.browser
-            && desktop.lists("browser_download")
-            && desktop.lists(cua_driver_core::script_tool::RUN_SCRIPT_TOOL)
-        {
-            list.push(browser::Download::tool());
         }
     }
     tools
 }
 
-fn parse_call(req: &Request, desktop: Option<&Desktop>, live: &mut Live) -> Result<Call, String> {
+fn parse_call(req: &Request, desktop: Option<&Desktop>) -> Result<Call, String> {
     let call = req.tool_call().map_err(|_| "missing tool")?;
     match (call.name.as_str(), desktop) {
         ("computer", _) => serde_json::from_value(call.args)
@@ -286,13 +267,10 @@ fn parse_call(req: &Request, desktop: Option<&Desktop>, live: &mut Live) -> Resu
         ("apps", Some(_)) => serde_json::from_value(call.args)
             .map(Call::Apps)
             .map_err(|e| format!("Invalid apps request, nothing sent: {e}")),
-        ("browser", Some(d)) if d.browser => {
-            live.browser.pending = None;
-            browser::Request::parse(&call.args)
-                .map(Call::Browser)
-                .map_err(|e| format!("Invalid browser request, nothing sent: {e}"))
-        }
-        (name, Some(desktop)) => desktop.route(req, name, call.args, live),
+        ("browser", Some(d)) if d.browser => browser::Request::parse(&call.args)
+            .map(Call::Browser)
+            .map_err(|e| format!("Invalid browser request, nothing sent: {e}")),
+        (name, Some(desktop)) => desktop.route(req, name, call.args),
         (_, None) => Err("unknown tool".into()),
     }
 }
@@ -363,11 +341,10 @@ fn answer(
             }
         });
     }
-    let browser_scripts = desktop
-        .is_some_and(|d| d.browser && d.lists(cua_driver_core::script_tool::RUN_SCRIPT_TOOL));
+    let browser_enabled = desktop.is_some_and(|d| d.browser);
     let desktop = desktop.is_some();
     if desktop && skill_request(req) {
-        if let Some(reply) = mcp_skills::handle(req, id.clone()) {
+        if let Some(reply) = mcp_skills::handle_packed(req, id.clone()) {
             return reply;
         }
     }
@@ -376,7 +353,7 @@ fn answer(
         "resources/list" if desktop => {
             let mut resources = vec![preview::resource()];
             resources.extend(
-                mcp_skills::resources()
+                mcp_skills::packed_resources()
                     .as_array()
                     .into_iter()
                     .flatten()
@@ -396,7 +373,7 @@ fn answer(
             if desktop {
                 info["capabilities"] = mcp_wire::server_capabilities();
                 info["capabilities"]["resources"]["subscribe"] = json!(true);
-                info["instructions"] = json!(if browser_scripts {
+                info["instructions"] = json!(if browser_enabled {
                     "Use browser for web pages. For native windows use apps then computer."
                 } else {
                     "Select a PID with apps, then use computer."
@@ -522,9 +499,7 @@ async fn run(
         }
         Call::Browser(request) => {
             let desktop = desktop.expect("browser requires desktop surface");
-            if let Err(error) = Box::pin(browser::run(live, desktop, request, log)).await {
-                log.fail(error.to_string());
-            }
+            Box::pin(browser::run(live, desktop, request, log)).await;
         }
         Call::Apps(request) => match live.apps(request, desktop.is_some_and(|d| d.browser)).await {
             Ok(message) => log.push(message),
@@ -659,7 +634,7 @@ async fn requests(
             }
             Call::Forward(req)
         } else {
-            match parse_call(&req, desktop, live) {
+            match parse_call(&req, desktop) {
                 Ok(call) => call,
                 Err(message) => {
                     let reply = Response::error(id, -32602, message);
@@ -670,6 +645,7 @@ async fn requests(
         };
         let total = match &call {
             Call::Turn(turn) => turn.actions.len(),
+            Call::Browser(request) => request.len(),
             _ => 0,
         };
         if matches!(call, Call::Turn(_) | Call::Browser(_)) && streaming {

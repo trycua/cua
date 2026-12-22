@@ -474,27 +474,43 @@ fn process_family_pids(root: i64) -> Result<HashSet<i64>, BrowserRefusal> {
     Ok(descendant_pids(root, relationships))
 }
 
+fn process_socket_inodes(pid: i64) -> impl Iterator<Item = u64> {
+    std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| std::fs::read_link(entry.path()).ok())
+        .filter_map(|target| {
+            target
+                .to_str()?
+                .strip_prefix("socket:[")?
+                .strip_suffix(']')?
+                .parse()
+                .ok()
+        })
+}
+
 fn socket_inodes_for_process_tree(pid: i64) -> Result<HashSet<u64>, BrowserRefusal> {
-    let process_family = process_family_pids(pid)?;
-    let mut inodes = HashSet::new();
-    for owner_pid in process_family {
-        let Ok(directory) = std::fs::read_dir(format!("/proc/{owner_pid}/fd")) else {
-            continue;
-        };
-        inodes.extend(
-            directory
-                .flatten()
-                .filter_map(|entry| std::fs::read_link(entry.path()).ok())
-                .filter_map(|target| {
-                    let target = target.to_string_lossy();
-                    target
-                        .strip_prefix("socket:[")
-                        .and_then(|value| value.strip_suffix(']'))
-                        .and_then(|value| value.parse::<u64>().ok())
-                }),
-        );
-    }
-    Ok(inodes)
+    Ok(process_family_pids(pid)?
+        .into_iter()
+        .flat_map(process_socket_inodes)
+        .collect())
+}
+
+// When the port is already known, check the selected browser's live
+// descriptors first. Initial discovery still checks the entire process
+// tree for ambiguous endpoints. Never cache a proof between commands.
+fn owns_ipv4_loopback_port(pid: i64, port: u16) -> bool {
+    let Ok(table) = std::fs::read_to_string("/proc/net/tcp") else {
+        return false;
+    };
+    let Some((_, inode)) = parse_proc_net_loopback_listeners(&table)
+        .into_iter()
+        .find(|(candidate, _)| *candidate == port)
+    else {
+        return false;
+    };
+    process_socket_inodes(pid).any(|owned| owned == inode)
 }
 
 fn loopback_ports_for_pid(pid: i64) -> Result<Vec<u16>, BrowserRefusal> {
@@ -721,7 +737,7 @@ fn active_port_endpoint(pid: i64) -> Result<Option<OwnedEndpoint>, BrowserRefusa
             "the browser's DevToolsActivePort file did not contain one exact browser endpoint",
         ));
     };
-    if !loopback_ports_for_pid(pid)?.contains(&port) {
+    if !owns_ipv4_loopback_port(pid, port) && !loopback_ports_for_pid(pid)?.contains(&port) {
         return Ok(None);
     }
     Ok(Some(OwnedEndpoint {
@@ -1340,15 +1356,22 @@ impl BrowserPlatform for LinuxBrowserPlatform {
         if self.classify_browser(pid).await?.product_kind == BrowserProduct::Helium {
             return Ok(None);
         }
-        let ports = tokio::task::spawn_blocking(move || loopback_ports_for_pid(pid))
-            .await
-            .map_err(|error| {
-                BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserRouteUnavailable,
-                    format!("listener inspection task failed: {error}"),
-                )
-            })??;
-        if !ports.contains(&port) {
+        let ipv4 = expected_ws_url.starts_with("ws://127.0.0.1:");
+        let owned = tokio::task::spawn_blocking(move || {
+            if ipv4 && owns_ipv4_loopback_port(pid, port) {
+                return Ok(true);
+            }
+            // Chromium may also delegate the listener to a utility child.
+            loopback_ports_for_pid(pid).map(|ports| ports.contains(&port))
+        })
+        .await
+        .map_err(|error| {
+            BrowserRefusal::new(
+                BrowserRefusalCode::BrowserRouteUnavailable,
+                format!("listener inspection task failed: {error}"),
+            )
+        })??;
+        if !owned {
             return Ok(None);
         }
         Ok(Some(OwnedEndpoint {
@@ -1981,6 +2004,17 @@ mod tests {
     }
 
     #[test]
+    fn owner_check_requires_a_live_listener_on_the_selected_pid() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let pid = i64::from(std::process::id());
+        assert!(owns_ipv4_loopback_port(pid, port));
+        assert!(!owns_ipv4_loopback_port(-1, port));
+        drop(listener);
+        assert!(!owns_ipv4_loopback_port(pid, port));
+    }
+
+    #[test]
     fn process_family_contains_only_transitive_descendants() {
         assert_eq!(
             descendant_pids(10, [(11, 10), (12, 11), (20, 1), (21, 20)]),
@@ -2175,6 +2209,8 @@ mod tests {
 
     #[test]
     fn process_owns_profile_directory_requires_this_exact_process_to_hold_the_socket() {
+        use std::os::unix::fs::PermissionsExt;
+
         let pid = i64::from(std::process::id());
 
         // No SingletonSocket symlink at all.
@@ -2198,6 +2234,9 @@ mod tests {
         let _listener =
             std::os::unix::net::UnixListener::bind(&owned_sock).expect("bind owned socket");
         let profile = tempfile::tempdir().expect("real candidate directory");
+        // Make the positive fixture private even with a group-writable umask.
+        std::fs::set_permissions(profile.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("private profile permissions");
         std::os::unix::fs::symlink(&owned_sock, profile.path().join("SingletonSocket"))
             .expect("symlink real SingletonSocket");
         assert!(process_owns_profile_directory(pid, profile.path()).is_some());
@@ -2211,7 +2250,6 @@ mod tests {
 
         // Another directory aliasing that same live socket, but writable by
         // other users (as `/tmp` is), must not pass as the profile.
-        use std::os::unix::fs::PermissionsExt;
         for mode in [0o777, 0o1777, 0o720] {
             let alias = tempfile::tempdir().expect("alias candidate directory");
             std::os::unix::fs::symlink(&owned_sock, alias.path().join("SingletonSocket"))

@@ -79,18 +79,11 @@ repository checkout is required. The installer keeps the flat Markdown layout.
 
 ## Browser model
 
-Browser work starts from the same native `(pid, window_id)` selection as every
-other app. `get_browser_state` binds that exact window to a session-scoped
-target and tab, then returns short-lived page refs for `browser_click`,
-`browser_type`, and `browser_navigate`.
-
-Setup is never a hidden read side effect. `browser_prepare` requires explicit
-approval before launching a driver-managed profile or attaching to an existing
-authenticated profile. Trusted pointer input and synthetic DOM clicks are
-reported as different routes; the driver refuses instead of silently changing
-trust class or foregrounding a standalone browser.
-
-See `BROWSER.md` for the supported surface and exact recovery rules.
+The packed `browser` tool uses the process selected with `apps` or the
+frontmost supported browser. The driver verifies the process, binds the
+window and checks access before sending commands to a tab. Each turn
+returns a condensed page view. See [Browser](BROWSER.md) for consent,
+tab selection and the API for each transport.
 
 ## Recording
 

@@ -2246,6 +2246,10 @@
       "description": "Read-only semantic match over role, accessible name, and visible text.",
       "type": "string"
      },
+     "refresh_target_id": {
+      "description": "Bind mode only. Refresh this exact binding and retain IDs for tabs still in the same window.",
+      "type": "string"
+     },
      "scope_ref": {
       "description": "Current semantic/content ref whose subtree should be observed.",
       "type": "string"
@@ -2399,6 +2403,54 @@
     "type": "object"
    },
    "name": "browser_prepare",
+   "read_only": false
+  },
+  {
+   "description": "Send one policy-filtered Chrome DevTools Protocol command to an exactly bound tab. Page.navigate accepts HTTP, HTTPS or about:blank. Runtime.evaluate executes JavaScript with the page's privileges.",
+   "destructive": false,
+   "idempotent": false,
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "delivery_mode": {
+      "default": "background",
+      "description": "background (default) refuses trusted input where it would activate the browser window, including Linux Chromium and macOS Chromium configurations whose trusted route cannot stay in the background. foreground accepts that activation, for a browser whose window nobody else is using (for example inside a sandbox).",
+      "enum": [
+       "background",
+       "foreground"
+      ],
+      "type": "string"
+     },
+     "method": {
+      "description": "CDP method name (e.g. Page.navigate, Runtime.evaluate).",
+      "type": "string"
+     },
+     "params": {
+      "additionalProperties": true,
+      "description": "Parameters for this tab command.",
+      "type": "object"
+     },
+     "session": {
+      "description": "For multi-call work, prefer a short public session label and repeat it on every call that accepts it. Browser targets, tabs, and refs belong to the resolved lifecycle session.",
+      "type": "string"
+     },
+     "tab_id": {
+      "description": "Opaque tab id from get_browser_state (session-scoped).",
+      "type": "string"
+     },
+     "target_id": {
+      "description": "Opaque browser target id minted by get_browser_state (session-scoped; never a CDP id).",
+      "type": "string"
+     }
+    },
+    "required": [
+     "target_id",
+     "tab_id",
+     "method"
+    ],
+    "type": "object"
+   },
+   "name": "browser_cdp",
    "read_only": false
   },
   {

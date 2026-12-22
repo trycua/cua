@@ -1,4 +1,5 @@
 import Foundation
+@preconcurrency import NIOConcurrencyHelpers
 
 enum RemoteDesktopCopyError: Error, LocalizedError {
     case noFilesSelected
@@ -197,10 +198,26 @@ public final class SystemSSHClient: Sendable {
             }
         }
 
+        let (stdoutData, stderrData) = Self.readCommandOutput(
+            stdout: stdoutPipe.fileHandleForReading, stderr: stderrPipe.fileHandleForReading
+        )
         process.waitUntilExit()
+        return Self.commandResult(exitCode: process.terminationStatus, stdout: stdoutData, stderr: stderrData)
+    }
 
-        let stdoutData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-        let stderrData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+    static func readCommandOutput(stdout: FileHandle, stderr: FileHandle) -> (Data, Data) {
+        let capturedStderr = NIOLockedValueBox(Data())
+        let reads = DispatchGroup()
+        DispatchQueue.global().async(group: reads) {
+            let data = stderr.readDataToEndOfFile()
+            capturedStderr.withLockedValue { $0 = data }
+        }
+        let stdoutData = stdout.readDataToEndOfFile()
+        reads.wait()
+        return (stdoutData, capturedStderr.withLockedValue { $0 })
+    }
+
+    static func commandResult(exitCode: Int32, stdout stdoutData: Data, stderr stderrData: Data) -> SSHResult {
         let output = String(data: stdoutData, encoding: .utf8) ?? ""
         let errorOutput = String(data: stderrData, encoding: .utf8) ?? ""
 
@@ -216,8 +233,10 @@ public final class SystemSSHClient: Sendable {
         let combinedOutput = filteredError.isEmpty ? output : output + filteredError
 
         return SSHResult(
-            exitCode: process.terminationStatus,
-            output: combinedOutput
+            exitCode: exitCode,
+            output: combinedOutput,
+            outputData: stdoutData,
+            errorData: stderrData
         )
     }
 

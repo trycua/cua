@@ -32,7 +32,7 @@ On Linux, some Chromium and Electron applications decide whether to expose contr
 
 Without `--pid`, `cua-driver mcp` on Linux, Windows, and macOS serves the desktop surface: `apps({})` lists apps with visible windows and `apps({"select":PID})` points `computer` at one, with the session's own delivery and policy. On macOS, bare `mcp` upgrades its connection to the signed `CuaDriver.app` daemon (`packed_mcp_stream`) so Accessibility and Screen Recording grants stay on the app bundle without re-prompting. Selecting another app ends the current view. When the host permits foreground input, add `"focus":true` to selection or launch to activate the app.
 
-For web pages, `browser({})` lists open browsers. Use `browser({"script":"browser.attach()"})` for the front browser and `browser({"script":"browser.page().click({name:'Next'})"})` to continue. The [browser guide](../../rust/Skills/cua-driver/BROWSER.md) covers consent, semantic snapshots and separate host approval for downloads.
+For web pages, `browser({})` attaches to the selected browser or the front browser and returns tabs, controls and page text. Use `browser({"query":"Next|Continue"})` to find controls across the page, including below the fold. For example, `browser({"steps":[{"eval":"document.title"}]})` reads the title in Chrome and returns the latest view. The [browser guide](../../rust/Skills/cua-driver/BROWSER.md) covers consent, tab selection, trusted input and screenshots.
 
 The recording tool keeps its action syntax, for example `{"action":"get_recording_state","arguments":{}}`. A recording started without a `session` label covers both desktop and page actions. `cua-driver mcp --legacy-mcp` serves the full legacy tool surface.
 

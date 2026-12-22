@@ -41,6 +41,11 @@ const MAX_CDP_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 /// person-consent bound of `browser_prepare`, which cancels the dial first.
 const CONSENT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(150);
 
+/// Page input that was never sent, because the person stopped the agent.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct InputRefused(String);
+
 /// Whether a command is new page input, which a double Escape by the person
 /// holds back. A release, and the character of a key already down, only finish
 /// what was sent, so they always go through.
@@ -548,9 +553,6 @@ impl CdpConnection {
         if self.is_closed() {
             anyhow::bail!("CDP socket closed before {method}");
         }
-        if starts_input(method, &params) {
-            crate::desktop_state::Dispatch::current().check_abort()?;
-        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.demux.pending.lock().unwrap().insert(id, tx);
@@ -562,12 +564,20 @@ impl CdpConnection {
             anyhow::bail!("CDP socket closed before {method}");
         }
 
+        let starts_input = starts_input(method, &params);
         let mut msg = serde_json::json!({ "id": id, "method": method, "params": params });
         if let Some(sid) = session_id {
             msg["sessionId"] = Value::String(sid.to_owned());
         }
         let sent = {
             let mut writer = self.writer.lock().await;
+            // Checked with the writer held: waiting for it can take a while.
+            if starts_input {
+                if let Err(stopped) = crate::desktop_state::Dispatch::current().check_abort() {
+                    self.demux.pending.lock().unwrap().remove(&id);
+                    return Err(InputRefused(stopped.to_string()).into());
+                }
+            }
             writer.send(Message::Text(msg.to_string())).await
         };
         if let Err(e) = sent {

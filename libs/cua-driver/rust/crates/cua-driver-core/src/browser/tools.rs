@@ -23,7 +23,7 @@ use crate::tool::{ProtectedResourceOwnership, Tool, ToolDef, ToolRegistry};
 use crate::tool_args::ArgsExt;
 
 use super::action_outcome::BrowserAction;
-use super::cdp_ws::CdpConnection;
+use super::cdp_ws::{CdpConnection, InputRefused};
 use super::download::BrowserDownloadTool;
 use super::engine::{
     BrowserEngine, BrowserTabScreenshot, CaptureTabScreenshotError, TabScreenshotRequest,
@@ -3181,9 +3181,13 @@ impl BrowserTypeTool {
                 } else {
                     Ok(json!({}))
                 };
-                let up = conn
-                    .call(Some(cdp), "Input.dispatchKeyEvent", up_params)
-                    .await;
+                // A key that was never pressed has nothing to release.
+                let up = if matches!(&down, Err(error) if error.is::<InputRefused>()) {
+                    Ok(json!({}))
+                } else {
+                    conn.call(Some(cdp), "Input.dispatchKeyEvent", up_params)
+                        .await
+                };
                 if let Err(e) = down.and(character).and(up) {
                     result = Err(e);
                     break;

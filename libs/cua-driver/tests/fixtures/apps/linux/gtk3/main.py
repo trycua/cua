@@ -299,6 +299,9 @@ class HarnessWindow(Gtk.Window):
         GLib.timeout_add(250, self.show_prompt)
 
     def show_prompt(self):
+        # Opening a cold dialog can block the GTK main loop after the
+        # timer fires. Keep both stages inside the stacking oracle.
+        GLib.usleep(250_000)
         dialog = Gtk.Dialog(title="Review changes", transient_for=self, modal=True)
         dialog.set_focus_on_map(False)
         dialog.add_button("Keep private", Gtk.ResponseType.REJECT)

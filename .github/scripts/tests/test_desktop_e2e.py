@@ -315,14 +315,25 @@ def test_browser_shards_keep_each_product_and_case_once(tmp_path):
         return subprocess.run(["bash", "-euc", script, "_", product, skip],
                               cwd=tmp_path, capture_output=True, text=True, check=check)
 
+    rust = (ROOT / "libs/cua-driver/rust/crates/cua-driver-e2e/tests/standalone_browser_behavior_test.rs").read_text()
+    # Check every common and macOS case against its Rust declaration. The
+    # other cases require Linux features or exercise non-macOS policy.
+    expected = set(re.findall(r"standalone_browser_test!\(\s*(\w+),", rust)) - {
+        "standalone_browser_capture_bound_pixel_click_background_refusal",
+        "standalone_browser_capture_bound_pixel_click_background_control",
+        "standalone_browser_generic_wayland_existing_profile_refusal",
+        "standalone_browser_existing_profile_standard_refusal",
+    }
+    assert "standalone_browser_cdp_modal" in expected
     rows = []
     for product in ("chrome", "edge"):
         invoke(product)
         group = [line.split() for line in (tmp_path / "results").read_text().splitlines()]
-        assert len(group) >= 27 and group[0][1] == product
+        assert group[0][1] == product
+        assert {name for name, _ in group} == expected
         assert {p for _, p in group} == {"chrome", "edge"}
         rows.extend((name, p) for name, p in group)
     assert len(rows) == len(set(rows))
     assert set(rows) == {(name, p) for name, _ in rows for p in ("chrome", "edge")}
     assert invoke("safari", check=False).returncode != 0
-    assert invoke("chrome", "standalone_browser_dialogs", check=False).returncode != 0
+    assert invoke("chrome", "standalone_browser_cdp_modal", check=False).returncode != 0

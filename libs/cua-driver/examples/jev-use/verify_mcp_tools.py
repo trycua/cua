@@ -13,10 +13,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "python"))
 from driver_env import DRIVER_ARGS, driver_environment  # noqa: E402
 
 REQUIRED_TOOLS = {
-    "browser_click",
-    "browser_navigate",
+    "browser_cdp",
     "browser_prepare",
-    "browser_type",
     "get_browser_state",
     "list_windows",
 }

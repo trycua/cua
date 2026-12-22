@@ -61,11 +61,7 @@ pub const TARGETS: &[Target] = &[
 /// Reserved arguments the MCP ingress itself is allowed to stamp onto a call.
 /// Anything else with a leading underscore reaching a provider was forged by
 /// the caller and survived sanitisation.
-const TRANSPORT_STAMPED_RESERVED: &[&str] = &[
-    "_session_id",
-    "_transport_session_id",
-    cua_driver_core::browser::download::MCP_HOST_DOWNLOAD_APPROVAL_ARG,
-];
+const TRANSPORT_STAMPED_RESERVED: &[&str] = &["_session_id", "_transport_session_id"];
 
 const TRANSPORT_SESSION: &str = "fuzz-transport";
 
@@ -102,7 +98,6 @@ const INTERESTING_KEYS: &[&str] = &[
     "_transport_session_id",
     "_observation_only",
     "_protected_process_fingerprint",
-    "_cua_browser_download_mcp_host_approved",
 ];
 
 const INTERESTING_STRINGS: &[&str] = &[
@@ -126,9 +121,9 @@ const INTERESTING_STRINGS: &[&str] = &[
 ];
 
 /// Runtime-only tool names that never appear in the published contract but do
-/// hit dedicated boundary branches (aliases, host-approval stamping, replay).
+/// hit dedicated boundary branches (aliases, session stamping, replay).
 const RUNTIME_ONLY_TOOLS: &[&str] = &[
-    "browser_download",
+    "browser_cdp",
     "browser_prepare",
     "get_window_state",
     "list_windows",

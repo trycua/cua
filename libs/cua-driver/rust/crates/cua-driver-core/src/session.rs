@@ -1394,10 +1394,7 @@ pub fn begin_tool_call_with_state(
     SESSION_OBSERVER.get().map(|_| SessionToolContext {
         session_id: session_id.to_owned(),
         transport,
-        computer_action: crate::server::is_computer_action(
-            tool_name,
-            crate::server::tool_operation(tool_name, Some(args)),
-        ),
+        computer_action: crate::server::is_computer_action(tool_name),
         capture_modality,
     })
 }
@@ -2424,44 +2421,10 @@ mod tests {
     }
 
     #[test]
-    fn browser_mutations_are_computer_actions_but_reads_and_prepare_are_not() {
-        let args = serde_json::json!({"session": "test-session"});
-        for tool_name in [
-            "browser_navigate",
-            "browser_motion_policy",
-            "browser_click",
-            "browser_type",
-            "browser_set_input_files",
-            "browser_download",
-            "browser_pointer",
-        ] {
-            let operation = crate::server::tool_operation(tool_name, Some(&args));
-            assert!(
-                crate::server::is_computer_action(tool_name, operation),
-                "tool={tool_name}"
-            );
-        }
-        for tool_name in ["get_browser_state", "browser_prepare"] {
-            let operation = crate::server::tool_operation(tool_name, Some(&args));
-            assert!(
-                !crate::server::is_computer_action(tool_name, operation),
-                "tool={tool_name}"
-            );
-        }
-        for action in ["accept", "dismiss"] {
-            let args = serde_json::json!({"action": action});
-            let operation = crate::server::tool_operation("browser_dialog", Some(&args));
-            assert!(crate::server::is_computer_action(
-                "browser_dialog",
-                operation
-            ));
-        }
-        let inspect = serde_json::json!({"action": "inspect"});
-        let operation = crate::server::tool_operation("browser_dialog", Some(&inspect));
-        assert!(!crate::server::is_computer_action(
-            "browser_dialog",
-            operation
-        ));
+    fn cdp_counts_as_a_computer_action_but_binding_and_preparing_do_not() {
+        assert!(crate::server::is_computer_action("browser_cdp"));
+        assert!(!crate::server::is_computer_action("get_browser_state"));
+        assert!(!crate::server::is_computer_action("browser_prepare"));
     }
 
     #[test]
@@ -3921,11 +3884,11 @@ mod tests {
         assert!(pointer.computer_action);
 
         let page_write = begin_tool_call(
-            "browser_type",
+            "browser_cdp",
             &serde_json::json!({
                 "session": "test-action-page-write-CD34",
-                "mode": "insert_text",
-                "text": "not retained"
+                "method": "Input.insertText",
+                "params": {"text": "not retained"}
             }),
             true,
             SessionTransport::McpHttp,

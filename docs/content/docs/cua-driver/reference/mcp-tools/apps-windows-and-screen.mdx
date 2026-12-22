@@ -456,7 +456,7 @@ For an open context menu or popover, read the click result's `popup.window_id` t
 
 Read the UIA tree and screenshot of one HWND. window_id must belong to pid. No other window is substituted. Read before element actions and use `<snapshot_id>:N` as the element_token for row [N]. A new tree replaces this session's tokens for that window. Use `since:"latest"` for changes or `query` to narrow a large tree. Truncated results are partial. UIA may supply automation_id and flag password fields with is_password.
 
-Cross-check the image. Click in delivered screenshot pixels (centre of screenshot_frame). `frame` uses desktop coordinates and frame_scale reports resizing. Browser permission bubbles can lie outside the window. Check capture_coverage. For page dialogs use browser_dialog. After an ineffective action, use a fresh get_desktop_state only if authorized for desktop input, then verify with another desktop snapshot.
+Cross-check the image. Click in delivered screenshot pixels (centre of screenshot_frame). `frame` uses desktop coordinates and frame_scale reports resizing. Browser permission bubbles can lie outside the window. Check capture_coverage. For page dialogs use browser_cdp with Page.handleJavaScriptDialog. After an ineffective action, use a fresh get_desktop_state only if authorized for desktop input, then verify with another desktop snapshot.
 
 **Windows parameters**
 

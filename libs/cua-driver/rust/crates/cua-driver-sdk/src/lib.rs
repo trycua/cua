@@ -3194,7 +3194,7 @@ mod tests {
     #[test]
     fn result_normalization_rejects_an_unsubstantiated_confirmation() {
         let error = normalize_result(
-            "browser_click",
+            "click",
             serde_json::json!({
                 "content": [{"type": "text", "text": "claimed success"}],
                 "structuredContent": {

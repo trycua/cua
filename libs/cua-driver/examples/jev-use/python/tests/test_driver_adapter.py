@@ -42,10 +42,11 @@ class DriverAdapterTest(unittest.IsolatedAsyncioTestCase):
     async def test_driver_repeats_explicit_session_label(self) -> None:
         session = FakeSession()
         driver = Driver(session, "jev-test")
-        await driver.call("browser_type", {"ref": "p2:0"})
+        command = {"target_id": "target", "tab_id": "tab", "method": "Page.getFrameTree"}
+        await driver.call("browser_cdp", command)
         self.assertEqual(
             session.calls,
-            [("browser_type", {"ref": "p2:0", "session": "jev-test"})],
+            [("browser_cdp", {**command, "session": "jev-test"})],
         )
 
     async def test_visual_tool_is_optional_and_uses_the_public_contract_when_advertised(
@@ -191,11 +192,16 @@ class DriverAdapterTest(unittest.IsolatedAsyncioTestCase):
 
     def page(self, *, submit_ref: bool):
         refs = [
-            {"role": "textbox", "name": "verification value", "ref": "p1:0", "value": "expected"}
+            {
+                "role": "textbox",
+                "name": "verification value",
+                "objectId": "p1:0",
+                "value": "expected",
+            }
         ]
         if submit_ref:
-            refs.append({"role": "button", "name": "Submit", "ref": "p1:1"})
-        return {"target_id": "target", "tab_id": "tab", "refs": refs}
+            refs.append({"role": "button", "name": "Submit", "objectId": "p1:1"})
+        return {"target_id": "target", "tab_id": "tab", "controls": refs}
 
     async def test_visual_parse_runs_only_when_it_can_contribute_a_candidate(self) -> None:
         tools = {"get_window_state", "parse_visual_regions", "click"}
@@ -205,7 +211,7 @@ class DriverAdapterTest(unittest.IsolatedAsyncioTestCase):
         candidates, visual, status = await candidates_for_step(
             Driver(session, "jev-test"), self.page(submit_ref=True), "expected", 7, 9, tools, True
         )
-        self.assertEqual(candidates[0].tool, "browser_click")
+        self.assertEqual(candidates[0].tool, "browser_cdp")
         self.assertIsNone(visual)
         self.assertEqual(status, {"status": "skipped", "reason": "page_structure_candidate"})
         self.assertEqual(session.calls, [])
@@ -247,7 +253,7 @@ class DriverAdapterTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(status["status"], "ok")
         self.assertEqual(visual.capture_id, "capture-submit")
-        self.assertEqual(candidates[0].tool, "browser_click")
+        self.assertEqual(candidates[0].tool, "browser_cdp")
 
         session = FakeSession(responses=[{"capture_id": "capture-submit"}, payload])
         candidates, _, _ = await candidates_for_step(
@@ -292,7 +298,7 @@ class DriverAdapterTest(unittest.IsolatedAsyncioTestCase):
             },
             capture_id="c",
         )
-        dom = Candidate("submit-form", "dom", "browser_click", {"ref": "p1:1"})
+        dom = Candidate("submit-form", "dom", "browser_cdp", {"objectId": "p1:1"})
         self.assertEqual(
             background_refusal_code(
                 background, DriverToolError("refused", "background_unavailable")
@@ -388,11 +394,11 @@ class DriverAdapterTest(unittest.IsolatedAsyncioTestCase):
         page = {
             "target_id": "target",
             "tab_id": "tab",
-            "refs": [
+            "controls": [
                 {
                     "role": "textbox",
                     "name": "verification value",
-                    "ref": "p1:0",
+                    "objectId": "p1:0",
                     "value": "expected",
                 }
             ],

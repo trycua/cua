@@ -3293,6 +3293,7 @@ async fn collect_visited_bounded_opts<'a>(
             state_r
                 .as_ref()
                 .and_then(|state| state.as_ref().ok())
+                .filter(|state| !state.contains(State::Indeterminate))
                 .map(|state| state.contains(State::Checked))
         } else {
             None
@@ -3340,7 +3341,13 @@ async fn collect_visited_bounded_opts<'a>(
         let mut value: Option<String> = None;
         let mut document_uri: Option<String> = None;
         let mut text_content = String::new();
-        if has_action || has_value || has_text || has_document {
+        // A closed, non-editable combo often has no Value or Text. Read
+        // the current selection, just as set_value does for its readback.
+        let combo_selection = role_lower == "combo box"
+            && !has_editable
+            && !has_value
+            && ifaces.contains(Interface::Selection);
+        if has_action || has_value || has_text || has_document || combo_selection {
             if let Some(Ok(proxies)) = call(acc.proxies()).await {
                 if has_action {
                     if let Some(Ok(ap)) = call(proxies.action()).await {
@@ -3367,6 +3374,8 @@ async fn collect_visited_bounded_opts<'a>(
                             .and_then(|r| r.ok())
                             .map(format_value);
                     }
+                } else if combo_selection {
+                    value = selected_child_name(conn, &proxies).await;
                 }
                 // Text content is where editable/entry text (the typed string)
                 // lives; `name` is usually empty for such widgets.
@@ -3981,6 +3990,7 @@ fn indexed_row_body(
     name: &str,
     description: &str,
     value: Option<&str>,
+    checked: Option<bool>,
     enabled: Option<bool>,
     actions: &[String],
 ) -> String {
@@ -3994,7 +4004,12 @@ fn indexed_row_body(
     } else {
         String::new()
     };
-    format!("{role} \"{name}\"{desc}{val_part} [{attrs}]")
+    let check = match checked {
+        Some(true) => " checked=true",
+        Some(false) => " checked=false",
+        None => "",
+    };
+    format!("{role} \"{name}\"{desc}{val_part}{check} [{attrs}]")
 }
 
 /// A display-only row as [`render`] prints it, without its indent.
@@ -4051,6 +4066,7 @@ fn indexed_row(
         &name,
         &v.description,
         v.value.as_deref(),
+        v.checked,
         v.enabled,
         &v.actions,
     );
@@ -9819,7 +9835,7 @@ pub fn options_showing_ref(object_ref: &ObjectRef) -> bool {
 }
 
 /// Name of the selected child of a `Selection` element (a combo box's
-/// active option), for the `set_value` read-back.
+/// active option), for observations and the `set_value` read-back.
 async fn selected_child_name(
     conn: &AccessibilityConnection,
     proxies: &atspi::proxy::proxy_ext::Proxies<'_>,
@@ -12442,6 +12458,14 @@ mod coord_tests {
         assert_eq!(indexed_row_attrs(None, &[]), "actions=[]");
     }
 
+    #[test]
+    fn checkbox_state_is_distinct_from_the_action_catalogue() {
+        let row = |checked| indexed_row_body("check box", "Save", "", None, checked, None, &[]);
+        assert!(row(Some(true)).contains(" checked=true [actions="));
+        assert!(row(Some(false)).contains(" checked=false [actions="));
+        assert!(!row(None).contains("checked="));
+    }
+
     /// A query walk counts the row `render` prints, index and notes
     /// included, so a query for any part of it spends the budget (#6270).
     #[test]
@@ -12451,6 +12475,7 @@ mod coord_tests {
             "menu",
             "File",
             "Apply the changes",
+            None,
             None,
             Some(true),
             &click,

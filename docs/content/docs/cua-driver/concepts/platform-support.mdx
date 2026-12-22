@@ -102,19 +102,21 @@ upgrade proof, and the full native catalog on an integrated candidate.
 
 ## Browser routes
 
-Browser mutation always starts from an exact native `(pid, window_id)` binding.
+The packed `browser` tool and the full registry use the same binding.
+The driver verifies the process and native window before sending CDP commands
+to a selected tab. In the full registry, bind with `get_browser_state` and
+pass its `target_id` and `tab_id` to `browser_cdp`.
 
-| Surface | Proven | Limit |
+| Surface | Browser access | Limit |
 | --- | --- | --- |
-| Chrome and Edge on Windows | Snapshot, navigate, type, trusted background click, DOM pointer actions, dialogs, file assignment, downloads, frames, multi-tab | Elevated-integrity targets refuse. |
-| Chrome on macOS | The same | Trusted pointer input stays in the background, including inactive tabs. |
-| Chrome and Edge on Linux X11 | The same, except trusted pointer input | Trusted pointer returns `browser_input_trust_unavailable`; dialogs need foreground. |
-| Chrome on Sway | Exact binding when compositor identity and geometry agree | Generic GNOME or KDE Wayland is read-only. |
-| Electron (Windows, macOS, X11, Sway) | Typed mutation while one native window maps to one page | A second page or window invalidates the route. |
-| Brave, Vivaldi, Opera, Arc | Detected, not release-accepted | Use at your own risk. |
-| Tauri, WKWebView, WebKitGTK, split-process WebView2, Safari, Firefox | Browser identity and a clean refusal | Use native accessibility and pixel actions. |
+| Chrome and Edge on Windows | Tab navigation, page inspection, viewport screenshots and input | Elevated-integrity targets refuse. |
+| Chrome on macOS | Tab CDP including trusted pointer input in background tabs | Attaching an existing profile can require a visible permission prompt. |
+| Chrome and Edge on Linux X11 | Tab CDP after an exact window match | Standalone Chromium can activate its window on `Input.*`. These commands require authorized foreground delivery. |
+| Chromium on Wayland | Window binding depends on compositor identity and geometry | Use the [browser guide](/cua-driver/guides/browsers#attach-to-a-logged-in-profile) to check the supported browser and desktop combinations. |
+| Electron on Windows, macOS, X11 and Sway | Tab CDP when one native window maps to one page | The app must expose an owned DevTools endpoint. Ambiguous bindings refuse. |
+| Tauri, WKWebView, WebKitGTK, split-process WebView2, Safari and Firefox | Native accessibility and pixel actions | The tab CDP route is unavailable. |
 
-Logged-in profile attachment is covered in [Browsers](/cua-driver/guides/browsers#attach-to-a-logged-in-profile).
+See [Browsers](/cua-driver/guides/browsers) for isolated profiles, existing-profile approval and command examples.
 
 ## Boundaries and remaining work
 

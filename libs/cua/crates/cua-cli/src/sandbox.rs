@@ -2232,7 +2232,7 @@ async fn create(
                     out,
                     format!(
                         "\nBrowser ready ({}): session {}, target_id {}, tab_id {}\n\
-                         Drive it from an agent with the cua MCP server: call_tool {{\"space\": \"{}\", \"tool\": \"browser_navigate\", ...}}\n\
+                         Drive it from an agent with the cua MCP server: call_tool {{\"space\": \"{}\", \"tool\": \"browser_cdp\", ...}} with the IDs above, method and params\n\
                          (see the cua-sandboxes skill), watch it with `cua sb view {}`.",
                         b["url"].as_str().unwrap_or("about:blank"),
                         b["session"].as_str().unwrap_or_default(),

@@ -6,14 +6,13 @@
 //! queue behind it. Only the compatibility edges emit raw MCP.
 //!
 //! With `--pid` it serves only `computer`, and a Stop, cancellation or
-//! disconnect ends the session. The desktop surface adds `apps`, and routes
-//! `browser`, `recording` and the unlisted legacy tool names to the
-//! canonical registry of the same runtime. There a Stop or cancellation
-//! interrupts `computer` or `apps` and clears the selection, and the session
-//! continues. A v1 connection also supports a tools-only surface. It uses
+//! disconnect ends the session. The desktop surface adds `apps`, `browser`
+//! and `recording`. All four share the runtime's registry. A Stop or
+//! cancellation interrupts the live turn and clears the selection while
+//! keeping the desktop session open. A v1 tools-only connection uses
 //! the daemon's ordinary call boundary, with no live selection or routers.
 
-use super::{apps, preview, program, text, Journal, Live};
+use super::{apps, browser, preview, program, text, Journal, Live};
 use crate::proxy::Registry;
 use anyhow::Result;
 use cua_driver_core::{
@@ -40,34 +39,17 @@ use output::Output;
 
 type Message = serde_json::Result<Request>;
 
-/// A packed tool that forwards to one listed registry tool per call.
-struct Route {
-    name: &'static str,
+/// Recording remains a single registry operation per call.
+struct Recording {
     tool: Value,
     actions: Vec<String>,
 }
 
-// Name, capability families and summary. Every call on the connection,
-// `computer` included, carries its transport, so a recording started here
-// records `computer` too.
-const ROUTES: &[(&str, &[&str], &str)] = &[
-    (
-        "browser",
-        &["browser.", "page."],
-        "Inspect and act on web pages through the browser's own protocol.",
-    ),
-    (
-        "recording",
-        &["recording."],
-        "Record this session's actions and screenshots.",
-    ),
-];
-
 /// The registry side of the desktop surface.
 pub struct Desktop {
     direct: Arc<crate::proxy::DirectTransport>,
-    routes: Vec<Route>,
-    launch: bool,
+    recording: Option<Recording>,
+    browser: bool,
     // Some for the full registry. Packed sessions are the only ones
     // that expose the live actor, preview and selection tools.
     registry: Option<Registry>,
@@ -84,6 +66,7 @@ struct Routed {
 enum Call {
     Turn(program::Turn),
     Apps(apps::Request),
+    Browser(browser::Request),
     Forward(Request),
 }
 
@@ -101,8 +84,8 @@ impl Desktop {
         Self {
             direct: Arc::new(crate::proxy::DirectTransport::from_adapter(sdk)),
             registry: Some(registry),
-            routes: vec![],
-            launch: false,
+            recording: None,
+            browser: false,
         }
     }
 
@@ -110,37 +93,37 @@ impl Desktop {
         // The policy-filtered legacy inventory gates every packed tool.
         let listed = direct.sdk.inventory();
         let tools = listed["tools"].as_array().map_or(&[][..], Vec::as_slice);
-        let routes = ROUTES
+        let has = |tool: &Value, family: &str| {
+            tool["capabilities"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .any(|cap| cap.starts_with(family))
+        };
+        let browser = ["get_browser_state", "browser_cdp"]
             .iter()
-            .map(|(name, families, summary)| {
-                let members: Vec<&Value> = tools
-                    .iter()
-                    .filter(|tool| {
-                        tool["capabilities"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(Value::as_str)
-                            .any(|cap| families.iter().any(|family| cap.starts_with(family)))
-                    })
-                    .collect();
-                Route {
-                    name,
-                    tool: router(name, summary, &members),
-                    actions: members
-                        .iter()
-                        .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
-                        .collect(),
-                }
-            })
-            .collect();
-        let launch = tools.iter().any(|tool| tool["name"] == "launch_app");
+            .all(|name| tools.iter().any(|t| t["name"] == *name));
+        let members: Vec<_> = tools.iter().filter(|t| has(t, "recording.")).collect();
+        let recording = (!members.is_empty()).then(|| Recording {
+            tool: recording_tool(&members),
+            actions: members
+                .iter()
+                .filter_map(|t| t["name"].as_str().map(str::to_owned))
+                .collect(),
+        });
         Self {
             direct: Arc::new(direct),
-            routes,
-            launch,
+            recording,
+            browser,
             registry: None,
         }
+    }
+
+    pub(super) fn lists(&self, name: &str) -> bool {
+        self.direct.sdk.inventory()["tools"]
+            .as_array()
+            .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == name))
     }
 
     fn route(&self, req: &Request, name: &str, args: Value) -> Result<Call, String> {
@@ -160,8 +143,12 @@ impl Desktop {
             };
             Call::Forward(request)
         };
-        let listed = |route: &&Route| route.name == name && !route.actions.is_empty();
-        if let Some(route) = self.routes.iter().find(listed) {
+        // Packed clients must go through the live tab selection and policy checks.
+        // The full registry transport handles legacy browser calls separately.
+        if name.starts_with("browser_") || matches!(name, "page" | "get_browser_state") {
+            return Err("unknown tool".into());
+        }
+        if let Some(route) = self.recording.as_ref().filter(|_| name == "recording") {
             let routed: Routed = serde_json::from_value(args)
                 .map_err(|e| format!("Invalid {name} request, nothing sent: {e}"))?;
             if !route.actions.contains(&routed.action) {
@@ -169,7 +156,7 @@ impl Desktop {
             }
             return Ok(forward(&routed.action, Value::Object(routed.arguments)));
         }
-        // Unlisted legacy names stay callable with their usual semantics.
+        // Other unlisted legacy names keep their usual semantics.
         if self.direct.sdk.is_known_tool(name) {
             return Ok(forward(name, args));
         }
@@ -213,7 +200,7 @@ impl Desktop {
     }
 }
 
-fn router(name: &str, summary: &str, members: &[&Value]) -> Value {
+fn recording_tool(members: &[&Value]) -> Value {
     let actions: Vec<_> = members.iter().map(|tool| &tool["name"]).collect();
     let signatures: Vec<String> = members
         .iter()
@@ -232,15 +219,11 @@ fn router(name: &str, summary: &str, members: &[&Value]) -> Value {
         })
         .collect();
     json!({
-        "name":name,
-        "description":format!(
-            "{summary} action names one tool and arguments holds its input, e.g. {{\"action\":\"{}\",\"arguments\":{{}}}}. Tools and required arguments: {}. The cua-driver skill documents each tool.",
-            actions.first().and_then(|a| a.as_str()).unwrap_or_default(),
-            signatures.join(", ")
-        ),
+        "name":"recording",
+        "description":format!("Record session actions. {}", signatures.join(", ")),
         "inputSchema":{"type":"object","additionalProperties":false,"required":["action"],"properties":{
             "action":{"type":"string","enum":actions},
-            "arguments":{"type":"object","additionalProperties":true,"description":"Input of the selected tool."}
+            "arguments":{"type":"object","additionalProperties":true}
         }}
     })
 }
@@ -257,14 +240,20 @@ fn tools(live: &Live, desktop: Option<&Desktop>) -> Value {
     );
     if let Some(desktop) = desktop {
         let list = tools["tools"].as_array_mut().expect("tool list");
-        list.insert(0, apps::tool(desktop.launch));
-        list.extend(
-            desktop
-                .routes
-                .iter()
-                .filter(|route| !route.actions.is_empty())
-                .map(|route| route.tool.clone()),
+        list.insert(
+            0,
+            apps::tool(
+                desktop.lists("launch_app"),
+                live.driver.foreground && desktop.lists("bring_to_front"),
+                desktop.browser,
+            ),
         );
+        if desktop.browser {
+            list.push(browser::tool());
+        }
+        if let Some(recording) = &desktop.recording {
+            list.push(recording.tool.clone());
+        }
     }
     tools
 }
@@ -278,6 +267,9 @@ fn parse_call(req: &Request, desktop: Option<&Desktop>) -> Result<Call, String> 
         ("apps", Some(_)) => serde_json::from_value(call.args)
             .map(Call::Apps)
             .map_err(|e| format!("Invalid apps request, nothing sent: {e}")),
+        ("browser", Some(d)) if d.browser => browser::Request::parse(&call.args)
+            .map(Call::Browser)
+            .map_err(|e| format!("Invalid browser request, nothing sent: {e}")),
         (name, Some(desktop)) => desktop.route(req, name, call.args),
         (_, None) => Err("unknown tool".into()),
     }
@@ -349,9 +341,10 @@ fn answer(
             }
         });
     }
+    let browser_enabled = desktop.is_some_and(|d| d.browser);
     let desktop = desktop.is_some();
     if desktop && skill_request(req) {
-        if let Some(reply) = mcp_skills::handle(req, id.clone()) {
+        if let Some(reply) = mcp_skills::handle_packed(req, id.clone()) {
             return reply;
         }
     }
@@ -360,7 +353,7 @@ fn answer(
         "resources/list" if desktop => {
             let mut resources = vec![preview::resource()];
             resources.extend(
-                mcp_skills::resources()
+                mcp_skills::packed_resources()
                     .as_array()
                     .into_iter()
                     .flatten()
@@ -380,14 +373,14 @@ fn answer(
             if desktop {
                 info["capabilities"] = mcp_wire::server_capabilities();
                 info["capabilities"]["resources"]["subscribe"] = json!(true);
-                info["instructions"] = json!(
-                    "Use apps({}) to list apps and apps({\"select\":PID}) to choose one, then computer({}) to see it. Batch known actions and stop at decisions. Views are single-use."
-                );
+                info["instructions"] = json!(if browser_enabled {
+                    "Use browser for web pages. For native windows use apps then computer."
+                } else {
+                    "Select a PID with apps, then use computer."
+                });
             } else {
                 info["capabilities"] = json!({"tools":{},"resources":{"subscribe":true}});
-                info["instructions"] = json!(
-                    "Use computer({}) to see the authorized app. Batch known actions and stop at decisions. Views are single-use."
-                );
+                info["instructions"] = json!("Use computer for the authorized app.");
             }
             Response::ok(id, info)
         }
@@ -497,7 +490,18 @@ async fn run(
 ) -> Option<Response> {
     match call {
         Call::Turn(turn) => live.turn(turn, log).await,
-        Call::Apps(request) => match live.apps(request).await {
+        Call::Apps(request)
+            if request.focus
+                && live.driver.foreground
+                && !desktop.is_some_and(|d| d.lists("bring_to_front")) =>
+        {
+            log.fail("focus is not enabled by the host")
+        }
+        Call::Browser(request) => {
+            let desktop = desktop.expect("browser requires desktop surface");
+            Box::pin(browser::run(live, desktop, request, log)).await;
+        }
+        Call::Apps(request) => match live.apps(request, desktop.is_some_and(|d| d.browser)).await {
             Ok(message) => log.push(message),
             Err(error) => log.fail(error.to_string()),
         },
@@ -641,9 +645,10 @@ async fn requests(
         };
         let total = match &call {
             Call::Turn(turn) => turn.actions.len(),
+            Call::Browser(request) => request.len(),
             _ => 0,
         };
-        if matches!(call, Call::Turn(_)) && streaming {
+        if matches!(call, Call::Turn(_) | Call::Browser(_)) && streaming {
             let reply = Response::error(
                 id,
                 -32602,
@@ -662,7 +667,7 @@ async fn requests(
         // At most one receipt per admitted action. A viewer cannot
         // back up native dispatch by requesting per-step progress.
         let (tx, mut steps) = mpsc::channel(12);
-        if token.is_string() || token.is_i64() || token.is_u64() {
+        if total > 0 && (token.is_string() || token.is_i64() || token.is_u64()) {
             log.progress = Some(tx);
         }
         // Keep the journal outside the future. On stop, drop the

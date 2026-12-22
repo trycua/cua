@@ -125,27 +125,32 @@ async function runFixture(scenario: Scenario, log: string) {
           windows: [{ window_id: 7, is_on_screen: true, bounds: { width: 800, height: 600 } }],
         };
       } else if (name === 'get_browser_state') {
-        if (args.snapshot_format !== 'semantic_v2') {
-          data = { target_id: 'target', tabs: [{ tab_id: 'tab', active: true }] };
-        } else {
-          observations += 1;
-          const noSubmit =
-            (observations === 2 &&
-              ['reobserve', 'abstain', 'no-choice'].includes(scenario.mode ?? '')) ||
-            (observations >= 2 && scenario.mode === 'visual-refusal');
-          const submitRef = scenario.mode === 'ref-reused' ? 'p1:1' : `p${observations}:1`;
-          data = {
-            target_id: 'target',
-            tab_id: 'tab',
-            refs: [
-              { role: 'textbox', name: 'verification value', ref: `p${observations}:0`, value },
-              ...(noSubmit ? [] : [{ role: 'button', name: 'Submit', ref: submitRef }]),
+        data = { target_id: 'target', tabs: [{ tab_id: 'tab', active: true }] };
+      } else if (name === 'browser_cdp' && args.method === 'Runtime.evaluate') {
+        observations += 1;
+        data = { result: { result: { objectId: 'controls' } } };
+      } else if (name === 'browser_cdp' && args.method === 'Runtime.getProperties') {
+        const noSubmit =
+          (observations === 2 &&
+            ['reobserve', 'abstain', 'no-choice'].includes(scenario.mode ?? '')) ||
+          (observations >= 2 && scenario.mode === 'visual-refusal');
+        const submitId = scenario.mode === 'ref-reused' ? 'p1:1' : 'p' + observations + ':1';
+        const node = (name: string, objectId: string) => ({
+          name,
+          value: { subtype: 'node', objectId },
+        });
+        data = {
+          result: {
+            result: [
+              node('field', 'p' + observations + ':0'),
+              { name: 'value', value: { value } },
+              ...(noSubmit ? [] : [node('submit0', submitId)]),
               ...(scenario.mode === 'duplicate-submit' && observations === 2
-                ? [{ role: 'button', name: 'Submit', ref: 'p2:2' }]
+                ? [node('submit1', 'p2:2')]
                 : []),
             ],
-          };
-        }
+          },
+        };
       } else if (name === 'get_window_state') {
         data = { capture_id: visual.capture.capture_id };
       } else if (name === 'parse_visual_regions') {
@@ -153,15 +158,22 @@ async function runFixture(scenario: Scenario, log: string) {
           ...visual,
           capture: { ...visual.capture, source: { kind: 'window', pid: 42, window_id: 7 } },
         };
-      } else if (name === 'browser_type' || name === 'browser_click' || name === 'click') {
+      } else if (
+        (name === 'browser_cdp' && args.method === 'Runtime.callFunctionOn') ||
+        name === 'click'
+      ) {
+        const params = args.params as
+          | { objectId: string; arguments: { value: string }[] }
+          | undefined;
+        const text = params?.arguments?.[0]?.value;
         actions.push({
           tool: name,
-          ref: args.ref,
+          objectId: params?.objectId,
           session: args.session,
           ...(name === 'click' ? { delivery_mode: args.delivery_mode } : {}),
         });
         if (
-          (scenario.actionError && name === 'browser_click') ||
+          (scenario.actionError && name === 'browser_cdp' && text === undefined) ||
           (name === 'click' && args.delivery_mode === 'background')
         ) {
           return {
@@ -172,9 +184,14 @@ async function runFixture(scenario: Scenario, log: string) {
             },
           };
         }
-        if (name === 'browser_type') value = String(args.text);
+        if (text !== undefined) value = text;
         else submitted = value;
-      } else if (name !== 'browser_navigate') {
+      } else if (
+        name === 'browser_cdp' &&
+        ['Page.navigate', 'Runtime.releaseObjectGroup'].includes(String(args.method))
+      ) {
+        data = { result: {} };
+      } else {
         throw new Error(`unexpected Driver tool ${name}`);
       }
       return { content: [], structuredContent: data };
@@ -263,15 +280,14 @@ if (process.argv[2] === '--fixture-run') {
     assert.equal(steps[1].provider_decision_ms, 0);
     assert.deepEqual(steps[1].guarded_completion, {
       status: 'accepted',
-      prior_ref: 'p1:1',
-      fresh_ref: 'p2:1',
+      fresh_handle: true,
       verification_field: 'contains_required_token',
       submit_matches: 1,
       session: receipt.actions[0].session,
     });
     assert.deepEqual(receipt.actions, [
-      { tool: 'browser_type', ref: 'p1:0', session: receipt.actions[0].session },
-      { tool: 'browser_click', ref: 'p2:1', session: receipt.actions[0].session },
+      { tool: 'browser_cdp', objectId: 'p1:0', session: receipt.actions[0].session },
+      { tool: 'browser_cdp', objectId: 'p2:1', session: receipt.actions[0].session },
     ]);
     assert.equal(events.at(-1)?.outcome, 'verified');
   });
@@ -299,7 +315,7 @@ if (process.argv[2] === '--fixture-run') {
       assert.equal(step.confidence, 1);
       assert.equal(step.probabilities[step.candidate], 1);
     }
-    assert.equal(receipt.actions[1].ref, 'p2:1');
+    assert.equal(receipt.actions[1].objectId, 'p2:1');
   });
 
   test('runner logs a declined reobserve step and consumes the pending proof once', () => {
@@ -318,7 +334,7 @@ if (process.argv[2] === '--fixture-run') {
     assert.equal(steps[1].confidence, 1);
     assert.equal(steps[2].decision_route, 'provider');
     assert.equal(Object.hasOwn(steps[2], 'guarded_completion'), false);
-    assert.equal(receipt.actions[1].ref, 'p3:1');
+    assert.equal(receipt.actions[1].objectId, 'p3:1');
   });
 
   for (const mode of ['abstain', 'no-choice'] as const) {
@@ -354,10 +370,10 @@ if (process.argv[2] === '--fixture-run') {
     assert.equal(steps[1].candidate, 'submit-form');
     assert.deepEqual(steps[1].probabilities, { 'submit-form': 1, reobserve: 0, abstain: 0 });
     assert.deepEqual(
-      receipt.actions.map((action: Record<string, unknown>) => [action.tool, action.ref]),
+      receipt.actions.map((action: Record<string, unknown>) => [action.tool, action.objectId]),
       [
-        ['browser_type', 'p1:0'],
-        ['browser_click', 'p2:1'],
+        ['browser_cdp', 'p1:0'],
+        ['browser_cdp', 'p2:1'],
       ]
     );
     assert.equal(events.at(-1)?.outcome, 'verified');
@@ -367,7 +383,7 @@ if (process.argv[2] === '--fixture-run') {
   test('runner retains declined telemetry on a normal provider action', () => {
     const { events, status } = runScenario({ mode: 'ref-reused' });
     assert.equal(status, 0);
-    assert.deepEqual(events[1].guarded_completion, { status: 'declined', reason: 'ref_reused' });
+    assert.deepEqual(events[1].guarded_completion, { status: 'declined', reason: 'handle_reused' });
     assert.equal(events[1].decision_route, 'provider');
     assert.equal(events[1].confidence, 1);
     assert.deepEqual(events[1].probabilities, { 'submit-form': 1, reobserve: 0, abstain: 0 });
@@ -388,7 +404,7 @@ if (process.argv[2] === '--fixture-run') {
         assert.equal(outcome.step, 2);
         assert.equal(outcome.phase, 'action');
         assert.equal(outcome.error, 'DriverToolError');
-        assert.equal(outcome.tool, 'browser_click');
+        assert.equal(outcome.tool, 'browser_cdp');
         if (!guarded) assert.equal(Object.hasOwn(outcome, 'guarded_completion'), false);
         else
           assert.deepEqual(
@@ -396,13 +412,12 @@ if (process.argv[2] === '--fixture-run') {
             mode === 'accepted'
               ? {
                   status: 'accepted',
-                  prior_ref: 'p1:1',
-                  fresh_ref: 'p2:1',
+                  fresh_handle: true,
                   verification_field: 'contains_required_token',
                   submit_matches: 1,
                   session: receipt.actions[0].session,
                 }
-              : { status: 'declined', reason: 'ref_reused' }
+              : { status: 'declined', reason: 'handle_reused' }
           );
         assert.equal(receipt.actions.length, 2);
         assert.equal(jsonl.includes(TOKEN), false);
@@ -449,7 +464,7 @@ if (process.argv[2] === '--fixture-run') {
         visual: { status: 'skipped', reason: 'disabled' },
         guarded_completion: {
           status: 'declined',
-          reason: providerError ? 'ref_reused' : 'candidate_not_unique',
+          reason: providerError ? 'handle_reused' : 'candidate_not_unique',
         },
       });
       if (providerError) {
@@ -510,7 +525,7 @@ if (process.argv[2] === '--fixture-run') {
     for (const request of s1Requests) {
       assert.equal(request.schema, 'cua.jev_choice_request_v1');
       const wire = JSON.stringify(request);
-      for (const forbidden of [TOKEN, 'arguments', 'browser_type']) {
+      for (const forbidden of [TOKEN, 'arguments', 'browser_cdp']) {
         assert.equal(wire.includes(forbidden), false, forbidden);
       }
     }

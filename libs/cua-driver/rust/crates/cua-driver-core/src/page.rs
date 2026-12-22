@@ -13,9 +13,8 @@
 //! - **Windows** uses UIA TextPattern + FindAll.
 //! - **Linux** uses AT-SPI.
 //!
-//! The tool is read-only. Its page actions (run JavaScript, click, type,
-//! enable Apple Events JavaScript) were removed; use `get_browser_state` and
-//! the typed `browser_*` tools to act on a page.
+//! For actions on a supported Chromium page, bind with `get_browser_state`
+//! and send tab commands with `browser_cdp`.
 
 use async_trait::async_trait;
 use serde_json::Value;
@@ -67,11 +66,9 @@ fn def() -> &'static ToolDef {
     DEF.get_or_init(|| ToolDef {
         name: "page".into(),
         description: "Read-only legacy browser compatibility tool: read a page's text or \
-            query its DOM. Prefer get_browser_state and the typed browser_* tools for exact \
-            targeting, endpoint ownership, and consent; use this tool to read Safari and \
-            Firefox pages, which the typed tools do not cover. It cannot run JavaScript, \
-            click, or type: those page actions were removed, so act with the browser_* \
-            tools. Supports Chrome, Brave, Edge, Safari (via AppleScript on macOS), Electron \
+            query its DOM. For Chromium, bind with get_browser_state and send commands \
+            with browser_cdp. Use page for read-only access to Safari and Firefox. \
+            Supports Chrome, Brave, Edge, Safari (via AppleScript on macOS), Electron \
             apps (via CDP), Chromium/Firefox on Windows (via UIA), and \
             WKWebView/Tauri/AT-SPI fallbacks.\n\n\
             Actions:\n\
@@ -186,7 +183,7 @@ impl Tool for PageTool {
             | "type_keystrokes"
             | "enable_javascript_apple_events" => ToolResult::error(format!(
                 "page action {action:?} was removed; `page` only reads (get_text, query_dom). \
-                 Use get_browser_state and the typed browser_* tools to act on a page."
+                 Use get_browser_state and browser_cdp to act on a supported page."
             )),
 
             other => ToolResult::error(format!("Unknown action: {other}")),

@@ -980,10 +980,7 @@ pub const LEGACY_CONFIG_KEY: &str = "experimental_script";
 ///   `agent_cursor.set_badge`, `agent_cursor.state`
 /// - `recording.start`, `recording.stop`, `recording.state`
 /// - `page.action`
-/// - `browser.state`, `browser.prepare`, `browser.navigate`,
-///   `browser.motion.policy`,
-///   `browser.input.click`, `browser.input.type`, `browser.input.files`,
-///   `browser.dialog`
+/// - `browser.state`, `browser.prepare`, `browser.cdp`
 /// - `driver.update_check`, `driver.guide`, `driver.probe`
 ///
 /// Tools with no entry get `[]` — that's fine, it just means
@@ -1094,15 +1091,7 @@ pub fn default_capabilities_for(tool_name: &str) -> Vec<String> {
         // page via CDP, not on the OS input layer.
         "get_browser_state" => &["browser.state"],
         "browser_prepare" => &["browser.prepare"],
-        "browser_navigate" => &["browser.navigate"],
-        "browser_motion_policy" => &["browser.motion.policy"],
-        "browser_click" => &["browser.input.click"],
-        "browser_type" => &["browser.input.type"],
-        "browser_select" => &["browser.input.select"],
-        "browser_dialog" => &["browser.dialog"],
-        "browser_set_input_files" => &["browser.input.files"],
-        "browser_download" => &["browser.download"],
-        "browser_pointer" => &["browser.input.pointer"],
+        "browser_cdp" => &["browser.cdp"],
 
         // ── driver self-service ──────────────────────────────────────
         "check_for_update" => &["driver.update_check"],
@@ -1299,7 +1288,6 @@ impl Drop for RuntimeCleanup {
 pub struct TrustedInvocationEvidence {
     session_id: Option<String>,
     transport_session_id: Option<String>,
-    browser_download_mcp_host_approved: bool,
     /// Who originated the input (`_input_origin`): a trusted host relaying
     /// a human's input marks it so no agent cursor is drawn for it.
     input_origin: Option<crate::agent_cursor::InputOrigin>,
@@ -1322,10 +1310,6 @@ impl TrustedInvocationEvidence {
                 .remove("_transport_session_id")
                 .and_then(|value| value.as_str().map(str::to_owned))
                 .filter(|value| !value.is_empty());
-            evidence.browser_download_mcp_host_approved = arguments
-                .remove(crate::browser::download::MCP_HOST_DOWNLOAD_APPROVAL_ARG)
-                .and_then(|value| value.as_bool())
-                == Some(true);
             evidence.input_origin = arguments
                 .remove(crate::agent_cursor::INPUT_ORIGIN_ARG)
                 .and_then(|value| {
@@ -1380,12 +1364,6 @@ impl TrustedInvocationEvidence {
         let Some(arguments) = args.as_object_mut() else {
             return;
         };
-        if self.browser_download_mcp_host_approved {
-            arguments.insert(
-                crate::browser::download::MCP_HOST_DOWNLOAD_APPROVAL_ARG.to_owned(),
-                Value::Bool(true),
-            );
-        }
         if self.native_window_pixels {
             arguments.insert(
                 crate::snapshot_store::NATIVE_WINDOW_PIXELS_ARG.to_owned(),
@@ -2496,44 +2474,6 @@ impl ToolRegistry {
                 return protected_consent_refusal(error);
             }
         }
-        if has_adapter("browser_consequential_action")
-            && (tool
-                .protected_resource_ownership("browser_consequential_action", &public_args)
-                .await
-                != ProtectedResourceOwnership::DriverOwned
-                || context.capability_manifest().is_some())
-        {
-            let approved_scope = match self
-                .authorize_attested_resource(
-                    tool.as_ref(),
-                    "browser_consequential_action",
-                    crate::authorization::RiskClass::R3,
-                    &public_args,
-                    context,
-                    &identity,
-                    "Allow Cua to resolve this exact page-owned browser dialog",
-                    Duration::from_secs(5 * 60),
-                    Duration::from_secs(30 * 60),
-                )
-                .await
-            {
-                Ok(scope) => scope,
-                Err(refusal) => return refusal,
-            };
-            if let Err(refusal) = self
-                .validate_attested_resource(
-                    tool.as_ref(),
-                    "browser_consequential_action",
-                    &public_args,
-                    context,
-                    &identity,
-                    &approved_scope,
-                )
-                .await
-            {
-                return refusal;
-            }
-        }
         if has_adapter("browser_bound_input")
             && (tool
                 .protected_resource_ownership("browser_bound_input", &public_args)
@@ -2675,7 +2615,7 @@ impl ToolRegistry {
                     | "start_session"
                     | "end_session"
             );
-        let private_consent_turn = is_existing_profile_prepare(name, &args);
+        let private_turn = name == "browser_cdp" || is_existing_profile_prepare(name, &args);
         let dispatch = crate::desktop_state::Dispatch::current();
         let target = crate::desktop_state::Window {
             pid: args["pid"]
@@ -2721,7 +2661,7 @@ impl ToolRegistry {
                         session: identity.lifecycle(),
                         transport: identity.transport(),
                     };
-                    if private_consent_turn {
+                    if private_turn {
                         self.recording
                             .begin_private_turn(name, &recording_args, start_ms, caller)
                     } else {
@@ -2886,7 +2826,11 @@ impl ToolRegistry {
             crate::blocking::run_blocking_section(|| {
                 self.recording.finish_turn_with_outcome(
                     pending_turn,
-                    recording_result_text.as_deref().unwrap_or(""),
+                    if name == "browser_cdp" {
+                        ""
+                    } else {
+                        recording_result_text.as_deref().unwrap_or("")
+                    },
                     result.action_record.as_ref(),
                     result.is_error == Some(true),
                 );
@@ -2909,48 +2853,21 @@ impl ToolRegistry {
         {
             return Ok(());
         }
-        let browser_target = args.get("target_id").and_then(Value::as_str);
-        let browser_tab = args.get("tab_id").and_then(Value::as_str);
         if context.mode() == crate::authorization::PermissionMode::Standard
             && context.capability_manifest().is_none()
         {
-            // Standard observation is promptless, but browser observations
-            // still have to attest their live target before dispatch.
-            if browser_target.is_some()
-                && tool
-                    .protected_resource_scope("private_observation", args)
-                    .await
-                    .map_err(crate::consent::ConsentError::ProtectedScope)?
-                    .is_none()
-            {
-                return Err(crate::consent::ConsentError::Provider(
-                    "browser observation did not attest a live top-level origin".to_owned(),
-                ));
-            }
             // Whole-display scope discovery is X11-specific on Linux. It is
             // not a grant boundary in standard mode and must not turn routine
             // promptless operation into a pure-Wayland failure.
             return Ok(());
         }
-        let browser_scope = tool
+        // Prefer an adapter's attested identity over a caller-supplied pid.
+        let attested = tool
             .protected_resource_scope("private_observation", args)
             .await
             .map_err(crate::consent::ConsentError::ProtectedScope)?;
-        let (mut resource, summary) = if let Some(resource) = browser_scope {
-            let target_id = browser_target.unwrap_or("unknown");
-            (
-                resource,
-                match browser_tab {
-                    Some(tab_id) => {
-                        format!("Allow Cua to observe browser target {target_id}, tab {tab_id}")
-                    }
-                    None => format!("Allow Cua to observe browser target {target_id}"),
-                },
-            )
-        } else if browser_target.is_some() {
-            return Err(crate::consent::ConsentError::Provider(
-                "browser observation did not attest a live top-level origin".to_owned(),
-            ));
+        let (mut resource, summary) = if let Some(resource) = attested {
+            (resource, "Allow Cua to observe this resource".to_owned())
         } else if let Some(window_id) = args.get("window_id").and_then(Value::as_u64) {
             let pid = args.get("pid").and_then(Value::as_i64);
             (
@@ -3218,38 +3135,6 @@ impl ToolRegistry {
             return Ok(());
         }
         let (resource, summary) = match tool_name {
-            "browser_set_input_files" => {
-                let files = canonical_upload_files(args)?;
-                let count = files.len();
-                args["files"] = serde_json::json!(files);
-                (
-                    serde_json::json!({
-                        "kind": "browser_upload",
-                        "target_id": args.get("target_id").and_then(Value::as_str),
-                        "tab_id": args.get("tab_id").and_then(Value::as_str),
-                        "ref": args.get("ref").and_then(Value::as_str),
-                        "direction": "local_to_browser",
-                        "canonical_paths": files,
-                    }),
-                    format!("Allow Cua to upload {count} exact local file(s) to this browser tab"),
-                )
-            }
-            "browser_download" => {
-                let destination =
-                    canonical_existing_directory(required_path_arg(args, "destination_root")?)?;
-                args["destination_root"] = Value::String(destination.clone());
-                (
-                    serde_json::json!({
-                        "kind": "browser_download",
-                        "target_id": args.get("target_id").and_then(Value::as_str),
-                        "tab_id": args.get("tab_id").and_then(Value::as_str),
-                        "ref": args.get("ref").and_then(Value::as_str),
-                        "direction": "browser_to_local",
-                        "canonical_destination_root": destination,
-                    }),
-                    "Allow Cua to download one file from this browser tab to the exact destination directory".to_owned(),
-                )
-            }
             "clipboard_write" => {
                 let (argument, content_kind) =
                     if args.get("image_path").and_then(Value::as_str).is_some() {
@@ -3565,20 +3450,6 @@ fn expanded_path(raw: &str) -> Result<PathBuf, ToolResult> {
     }
 }
 
-fn canonical_existing_directory(raw: &str) -> Result<String, ToolResult> {
-    let path = expanded_path(raw)?;
-    let metadata = std::fs::symlink_metadata(&path)
-        .map_err(|_| protected_scope_refusal("the exact directory does not exist"))?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(protected_scope_refusal(
-            "the exact path must name a directory directly, not a link or file",
-        ));
-    }
-    std::fs::canonicalize(path)
-        .map(|path| path.to_string_lossy().into_owned())
-        .map_err(|_| protected_scope_refusal("the exact directory could not be canonicalized"))
-}
-
 /// Where every symbolic link under `directory` resolves, for a capability
 /// manifest to check against files.deny. A link to a directory is walked
 /// too, so a link nested beyond it is found. A missing directory has none.
@@ -3629,38 +3500,6 @@ fn canonical_link_targets(
     targets.sort();
     targets.dedup();
     Ok(targets)
-}
-
-fn canonical_upload_files(args: &Value) -> Result<Vec<String>, ToolResult> {
-    let files = args
-        .get("files")
-        .and_then(Value::as_array)
-        .filter(|files| !files.is_empty() && files.len() <= 32)
-        .ok_or_else(|| protected_scope_refusal("files must contain between 1 and 32 paths"))?;
-    files
-        .iter()
-        .map(|value| {
-            let raw = value
-                .as_str()
-                .ok_or_else(|| protected_scope_refusal("every upload path must be a string"))?;
-            let path = Path::new(raw);
-            if !path.is_absolute() {
-                return Err(protected_scope_refusal(
-                    "every upload path must be absolute",
-                ));
-            }
-            let metadata = std::fs::symlink_metadata(path)
-                .map_err(|_| protected_scope_refusal("an exact upload path does not exist"))?;
-            if metadata.file_type().is_symlink() || !metadata.is_file() {
-                return Err(protected_scope_refusal(
-                    "upload paths must name regular files directly, not links or directories",
-                ));
-            }
-            std::fs::canonicalize(path)
-                .map(|path| path.to_string_lossy().into_owned())
-                .map_err(|_| protected_scope_refusal("an upload path could not be canonicalized"))
-        })
-        .collect()
 }
 
 fn canonical_existing_file(raw: &str) -> Result<String, ToolResult> {
@@ -4102,18 +3941,9 @@ mod runtime_isolation_tests {
             }
         }
 
-        async fn invoke(&self, args: serde_json::Value) -> crate::protocol::ToolResult {
+        async fn invoke(&self, _args: serde_json::Value) -> crate::protocol::ToolResult {
             self.hits.fetch_add(1, Ordering::SeqCst);
-            let result = crate::protocol::ToolResult::text("attested operation ran");
-            // Like the real producers, a browser action attaches its own record.
-            if self.def.name.starts_with("browser_") {
-                let record = crate::browser::action_outcome::BrowserAction::pointer(&args)
-                    .unverifiable(crate::action_record::ActualDelivery::Background)
-                    .build()
-                    .expect("probe record");
-                return result.with_action_record(record);
-            }
-            result
+            crate::protocol::ToolResult::text("attested operation ran")
         }
     }
 
@@ -4126,8 +3956,7 @@ mod runtime_isolation_tests {
         async fn invoke(&self, args: serde_json::Value) -> crate::protocol::ToolResult {
             self.hits.fetch_add(1, Ordering::SeqCst);
             self.last_args.lock().unwrap().replace(args.clone());
-            let result = crate::protocol::ToolResult::text("file operation ran")
-                .with_structured(serde_json::json!({"received": args}));
+            let result = crate::protocol::ToolResult::text("operation ran");
             // Like the real producers, a move_cursor attaches its own record.
             if self.def.name == "move_cursor" {
                 return result.with_action_record(
@@ -4260,7 +4089,7 @@ mod runtime_isolation_tests {
             hits,
             last_args,
             def: super::ToolDef {
-                name: "browser_set_input_files".into(),
+                name: "clipboard_write".into(),
                 description: "test file transfer".into(),
                 input_schema: serde_json::json!({"type": "object"}),
                 read_only: false,
@@ -6011,13 +5840,10 @@ resources:
         let no_host_hits = Arc::new(AtomicUsize::new(0));
         let no_host = file_registry(None, no_host_hits.clone(), Arc::new(Mutex::new(None)))
             .invoke_with_context(
-                "browser_set_input_files",
+                "clipboard_write",
                 serde_json::json!({
-                    "target_id": "browser",
-                    "tab_id": "tab",
-                    "ref": "p1:0",
                     "session": "transfer",
-                    "files": [first],
+                    "file_path": first,
                 }),
                 standard_context(),
             )
@@ -6035,13 +5861,10 @@ resources:
         for path in [&first, &first, &second] {
             let result = registry
                 .invoke_with_context(
-                    "browser_set_input_files",
+                    "clipboard_write",
                     serde_json::json!({
-                        "target_id": "browser",
-                        "tab_id": "tab",
-                        "ref": "p1:0",
                         "session": "transfer",
-                        "files": [path],
+                        "file_path": path,
                     }),
                     context.clone(),
                 )
@@ -6055,7 +5878,7 @@ resources:
             .to_string_lossy()
             .into_owned();
         assert_eq!(
-            last_args.lock().unwrap().as_ref().unwrap()["files"][0],
+            last_args.lock().unwrap().as_ref().unwrap()["file_path"],
             expected
         );
     }
@@ -6223,12 +6046,13 @@ resources:
     #[tokio::test]
     async fn standard_browser_input_uses_the_existing_binding_without_action_grants() {
         let no_host_hits = Arc::new(AtomicUsize::new(0));
-        let no_host = attested_registry("browser_click", None, no_host_hits.clone(), false)
+        let no_host = attested_registry("browser_cdp", None, no_host_hits.clone(), false)
             .invoke_with_context(
-                "browser_click",
+                "browser_cdp",
                 serde_json::json!({
                     "target_id": "target-1",
                     "tab_id": "tab-1",
+                    "method": "Page.reload",
                     "session": "browser"
                 }),
                 standard_context(),
@@ -6242,15 +6066,16 @@ resources:
             requests: AtomicUsize::new(0),
         });
         let registry =
-            attested_registry("browser_click", Some(provider.clone()), hits.clone(), false);
+            attested_registry("browser_cdp", Some(provider.clone()), hits.clone(), false);
         let context = standard_context();
         for _ in 0..2 {
             let result = registry
                 .invoke_with_context(
-                    "browser_click",
+                    "browser_cdp",
                     serde_json::json!({
                         "target_id": "target-1",
                         "tab_id": "tab-1",
+                    "method": "Page.reload",
                         "session": "browser"
                     }),
                     context.clone(),
@@ -6768,14 +6593,14 @@ resources:
         let provider = Arc::new(AcceptingProvider {
             requests: AtomicUsize::new(0),
         });
-        let registry =
-            attested_registry("browser_click", Some(provider.clone()), hits.clone(), true);
+        let registry = attested_registry("browser_cdp", Some(provider.clone()), hits.clone(), true);
         let result = registry
             .invoke_with_context(
-                "browser_click",
+                "browser_cdp",
                 serde_json::json!({
                     "target_id": "target-1",
                     "tab_id": "tab-1",
+                    "method": "Page.reload",
                     "session": "browser"
                 }),
                 standard_context(),
@@ -6795,75 +6620,42 @@ resources:
 
     #[tokio::test]
     async fn a_plain_string_scope_error_keeps_the_generic_refusal_codes() {
-        for (name, read_only, code) in [
-            ("get_browser_state", true, "authorization_host_failed"),
-            ("browser_click", false, "protected_resource_scope_invalid"),
-        ] {
-            let mut registry = super::ToolRegistry::new_with_protected_consent_provider(Some(
-                Arc::new(AcceptingProvider {
-                    requests: AtomicUsize::new(0),
-                }),
-            ));
-            registry.register(Box::new(StringScopeProbe {
-                def: super::ToolDef {
-                    name: name.to_owned(),
-                    description: "test string scope error".into(),
-                    input_schema: serde_json::json!({"type": "object"}),
-                    read_only,
-                    destructive: false,
-                    idempotent: read_only,
-                    open_world: true,
-                },
-            }));
-            let result = registry
-                .invoke_with_context(
-                    name,
-                    serde_json::json!({
-                        "target_id": "target-1",
-                        "tab_id": "tab-1",
-                        "session": "browser"
-                    }),
-                    standard_context(),
-                )
-                .await;
-            assert_eq!(
-                result
-                    .structured_content
-                    .as_ref()
-                    .and_then(|value| value.pointer("/refusal/code"))
-                    .and_then(serde_json::Value::as_str),
-                Some(code),
-                "{name}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn browser_observation_without_a_live_origin_attestation_fails_closed() {
-        let hits = Arc::new(AtomicUsize::new(0));
-        let provider = Arc::new(AcceptingProvider {
-            requests: AtomicUsize::new(0),
-        });
-        let registry =
-            observation_registry_for("get_browser_state", Some(provider.clone()), hits.clone());
+        let mut registry = super::ToolRegistry::new_with_protected_consent_provider(Some(
+            Arc::new(AcceptingProvider {
+                requests: AtomicUsize::new(0),
+            }),
+        ));
+        registry.register(Box::new(StringScopeProbe {
+            def: super::ToolDef {
+                name: "browser_cdp".into(),
+                description: "test string scope error".into(),
+                input_schema: serde_json::json!({"type": "object"}),
+                read_only: false,
+                destructive: false,
+                idempotent: false,
+                open_world: true,
+            },
+        }));
         let result = registry
             .invoke_with_context(
-                "get_browser_state",
+                "browser_cdp",
                 serde_json::json!({
-                    "target_id": "caller-supplied-target",
-                    "tab_id": "caller-supplied-tab",
+                    "target_id": "target-1",
+                    "tab_id": "tab-1",
+                    "method": "Page.reload",
                     "session": "browser"
                 }),
                 standard_context(),
             )
             .await;
-        assert_eq!(result.is_error, Some(true));
-        assert_eq!(hits.load(Ordering::SeqCst), 0);
-        assert_eq!(provider.requests.load(Ordering::SeqCst), 0);
-        assert!(result
-            .content
-            .iter()
-            .any(|item| format!("{item:?}").contains("live top-level origin")));
+        assert_eq!(
+            result
+                .structured_content
+                .as_ref()
+                .and_then(|value| value.pointer("/refusal/code"))
+                .and_then(serde_json::Value::as_str),
+            Some("protected_resource_scope_invalid")
+        );
     }
 
     #[tokio::test]
@@ -6873,11 +6665,11 @@ resources:
         let registry = file_registry(None, hits.clone(), last_args.clone());
         let result = registry
             .invoke_with_context(
-                "browser_set_input_files",
+                "clipboard_write",
                 serde_json::json!({
                     "_protected_process_fingerprint": {"pid": 1},
                     "_session_id": "forged",
-                    "files": ["/does/not/matter"]
+                    "file_path": "/does/not/matter"
                 }),
                 unrestricted_context(),
             )
@@ -6886,8 +6678,8 @@ resources:
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         let received = last_args.lock().unwrap().clone().unwrap();
         assert!(received.get("_protected_process_fingerprint").is_none());
-        // A file adapter's canonical paths reach the platform with the same
-        // implicit session every other sessionless call gets.
+        // An unrestricted file call gets the same implicit session as
+        // every other sessionless call.
         assert!(received["_session_id"]
             .as_str()
             .is_some_and(|session| session.ends_with(":implicit-direct")));
@@ -6902,9 +6694,8 @@ resources:
             "session": "public",
             "_session_id": "trusted-owner",
             "_transport_session_id": "transport-a",
-            "_cua_browser_download_mcp_host_approved": true,
             "_protected_process_fingerprint": {"pid": 1},
-            "files": ["/does/not/matter"]
+            "file_path": "/does/not/matter"
         });
         let evidence = TrustedInvocationEvidence::extract_from_adapter_args(&mut args);
         assert!(args
@@ -6915,7 +6706,7 @@ resources:
 
         let result = registry
             .invoke_with_context_and_evidence(
-                "browser_set_input_files",
+                "clipboard_write",
                 args,
                 unrestricted_context(),
                 evidence,
@@ -6932,10 +6723,6 @@ resources:
             .get("_transport_session_id")
             .and_then(serde_json::Value::as_str)
             .is_some_and(|value| value.ends_with(":transport-a")));
-        assert_eq!(
-            received["_cua_browser_download_mcp_host_approved"],
-            serde_json::Value::Bool(true)
-        );
         assert!(received.get("_protected_process_fingerprint").is_none());
     }
 
@@ -7297,32 +7084,6 @@ resources:
         assert!(first_text(&result).starts_with("✅ Selected nearest AXRow"));
     }
 
-    #[test]
-    fn action_projection_keeps_browser_refusal_diagnostics_and_closes_structured_content() {
-        let refusal = crate::browser::refusal::BrowserRefusal::new(
-            crate::browser::refusal::BrowserRefusalCode::BrowserRefStale,
-            "take a fresh browser snapshot",
-        );
-        let mut result = crate::browser::action_outcome::BrowserAction::pointer(
-            &serde_json::json!({"input_route": "trusted"}),
-        )
-        .finish(Err(refusal));
-
-        publish_action_result(&mut result).expect("browser refusal should project");
-        let structured = result.structured_content.as_ref().unwrap();
-        assert_eq!(structured["effect"], "refused");
-        assert_eq!(structured["route"], "trusted_input");
-        assert_eq!(structured["escalation"]["target"], "page");
-        assert!(structured.get("refusal").is_none());
-        assert!(result.content.iter().any(|content| {
-            matches!(
-                content,
-                crate::protocol::Content::Text { text, .. }
-                    if text.contains("browser_ref_stale")
-            )
-        }));
-    }
-
     #[tokio::test]
     async fn element_tokens_resolve_only_in_the_runtime_that_published_them() {
         let pid = 8_675_309;
@@ -7510,12 +7271,7 @@ resources:
     #[test]
     fn every_native_action_result_tool_takes_the_desktop_lane() {
         use super::is_physical_desktop_action;
-        // Browser tools are exempt; the browser engine's registration test
-        // owns that contract.
-        for name in cua_driver_contract::ACTION_RESULT_TOOLS
-            .iter()
-            .filter(|name| !name.starts_with("browser_"))
-        {
+        for name in cua_driver_contract::ACTION_RESULT_TOOLS {
             assert!(is_physical_desktop_action(name), "{name}");
         }
         assert!(is_physical_desktop_action("bring_to_front"));
@@ -7984,19 +7740,15 @@ fn is_existing_profile_prepare(tool_name: &str, args: &Value) -> bool {
 }
 
 fn recording_args_for(tool_name: &str, args: &Value) -> Value {
+    // CDP parameters can contain credentials, executable code, or page data.
+    if tool_name == "browser_cdp" {
+        return serde_json::json!({"method": args["method"]});
+    }
     let mut redacted = args.clone();
     if let Some(arguments) = redacted.as_object_mut() {
         match tool_name {
             "browser_prepare" => {
                 arguments.remove("_transport_session_id");
-            }
-            "browser_dialog" => {
-                if arguments.contains_key("prompt_text") {
-                    arguments.insert(
-                        "prompt_text".to_owned(),
-                        Value::String("[redacted]".to_owned()),
-                    );
-                }
             }
             "clipboard_write" => {
                 for field in ["text", "image_path", "file_path"] {
@@ -8005,25 +7757,6 @@ fn recording_args_for(tool_name: &str, args: &Value) -> Value {
                     }
                 }
             }
-            "browser_set_input_files" => {
-                if let Some(count) = arguments
-                    .get("files")
-                    .and_then(Value::as_array)
-                    .map(Vec::len)
-                {
-                    arguments.insert("files".to_owned(), serde_json::json!({ "count": count }));
-                }
-            }
-            "browser_download" => {
-                arguments.remove("_cua_browser_download_mcp_host_approved");
-                if arguments.contains_key("destination_root") {
-                    arguments.insert(
-                        "destination_root".to_owned(),
-                        Value::String("[redacted]".to_owned()),
-                    );
-                }
-            }
-            "browser_pointer" => {}
             _ => {}
         }
     }
@@ -8063,43 +7796,18 @@ mod capability_tests {
     }
 
     #[test]
-    fn browser_sensitive_recording_args_are_path_and_text_free() {
-        let dialog = recording_args_for(
-            "browser_dialog",
-            &serde_json::json!({"action": "accept", "prompt_text": "private reply"}),
-        );
-        assert_eq!(dialog["prompt_text"], "[redacted]");
-
-        let upload = recording_args_for(
-            "browser_set_input_files",
-            &serde_json::json!({"files": ["/private/one", "/private/two"]}),
-        );
-        assert_eq!(upload["files"], serde_json::json!({"count": 2}));
-
-        let download = recording_args_for(
-            "browser_download",
+    fn cdp_recordings_omit_scripts_and_arguments() {
+        let recorded = recording_args_for(
+            "browser_cdp",
             &serde_json::json!({
-                "destination_root": "/private/destination",
-                "_cua_browser_download_mcp_host_approved": true,
+                "target_id": "opaque", "method":"Runtime.callFunctionOn",
+                "params":{"arguments":[{"value":"private"}],"functionDeclaration":"private"}
             }),
         );
-        assert_eq!(download["destination_root"], "[redacted]");
-        assert!(download
-            .get("_cua_browser_download_mcp_host_approved")
-            .is_none());
-
-        let serialized = serde_json::json!([dialog, upload, download]).to_string();
-        for forbidden in [
-            "private reply",
-            "/private/one",
-            "/private/two",
-            "/private/destination",
-        ] {
-            assert!(
-                !serialized.contains(forbidden),
-                "recording leaked {forbidden}"
-            );
-        }
+        assert_eq!(
+            recorded,
+            serde_json::json!({"method":"Runtime.callFunctionOn"})
+        );
     }
 
     #[test]
@@ -8206,18 +7914,10 @@ mod capability_tests {
         "check_for_update",
         "get_guide",
         "probe",
-        // browser-tool v1
+        // Browser binding and CDP
         "get_browser_state",
         "browser_prepare",
-        "browser_navigate",
-        "browser_motion_policy",
-        "browser_click",
-        "browser_type",
-        "browser_select",
-        "browser_dialog",
-        "browser_set_input_files",
-        "browser_download",
-        "browser_pointer",
+        "browser_cdp",
         "parse_visual_regions",
         "agent_display",
     ];
@@ -8295,18 +7995,10 @@ mod capability_tests {
         "visual.regions.parse",
         // page
         "page.action",
-        // browser-tool v1
+        // Browser binding and CDP
         "browser.state",
         "browser.prepare",
-        "browser.navigate",
-        "browser.motion.policy",
-        "browser.input.click",
-        "browser.input.type",
-        "browser.input.select",
-        "browser.input.files",
-        "browser.dialog",
-        "browser.download",
-        "browser.input.pointer",
+        "browser.cdp",
         // driver self
         "driver.update_check",
         "driver.guide",
@@ -8599,7 +8291,7 @@ mod capability_tests {
     fn action_tools_advertise_the_same_closed_output_schema() {
         let expected =
             <cua_driver_contract::ActionResult as cua_driver_contract::ToolOutput>::output_schema();
-        for name in ["click", "browser_click", "browser_pointer", "browser_type"] {
+        for name in cua_driver_contract::ACTION_RESULT_TOOLS {
             let entry = action_tool_entry(name);
             // The success variant is unchanged and still closed; it now sits
             // beside the refusal envelope instead of standing alone.

@@ -31,7 +31,10 @@ use cua_teleport::passwords::{encrypt_for_tests, write_login_data_for_tests};
 use cua_teleport::{FakeHost, HostOutput, Platform};
 use serde_json::{Value, json};
 
-const SITE: &str = "http://login.example.test:8000/";
+// Both hosts reach the same loopback fixture inside the Space, but they
+// are separate origins. Only SITE has an imported login.
+const SITE: &str = "http://127.0.0.1:8000/";
+const OTHER_ORIGIN: &str = "http://localhost:8000/";
 const SAFE_STORAGE: &str = "synthetic-safe-storage";
 
 fn env(k: &str) -> Option<String> {
@@ -56,9 +59,10 @@ impl Rig {
     async fn tool(&self, name: &str, args: Value) -> (bool, Value) {
         let out = self.mcp.call(name, args).await;
         let v = out.to_result();
+        let wire = v.to_string();
         assert!(
-            !v.to_string().contains(&self.password),
-            "{name} leaked the password"
+            !wire.contains(&self.password) && !wire.contains(&self.user),
+            "{name} exposed sign-in credentials"
         );
         let body = match v.get("structuredContent") {
             Some(s) => s.clone(),
@@ -74,10 +78,7 @@ impl Rig {
     async fn site_status(&self) -> Value {
         let s = self.spaces.space(&self.space).await.unwrap();
         let out = s
-            .bash(
-                "curl -s http://login.example.test:8000/status",
-                Duration::from_secs(30),
-            )
+            .bash(&format!("curl -fsS {SITE}status"), Duration::from_secs(30))
             .await
             .unwrap();
         serde_json::from_str(out.stdout.trim()).unwrap_or(Value::Null)
@@ -245,8 +246,8 @@ async fn scenarios() {
     assert!(err, "{v}");
     assert_eq!(v["error"]["kind"], "login_refused", "{v}");
     let s = r.site_status().await;
-    assert_eq!(s["attempts"], 0, "declined: the site saw no attempt: {s}");
-    assert_eq!(s["signed_in"], Value::Null);
+    assert_eq!(s["attempts"], 0, "a declined login reached the site");
+    assert!(s["signed_in"].is_null());
     println!("declined: refused, site attempts = 0");
 
     // 2. Approved, in the Keyvault's own browser in the Space.
@@ -276,23 +277,25 @@ async fn scenarios() {
     r.log
         .push(json!({"step": "approve -> signed in (own browser)", "ms": fill_ms}));
     let s = r.site_status().await;
-    assert_eq!(s["signed_in"].as_str(), Some(r.user.as_str()), "{s}");
-    assert_eq!(s["attempts"], 1, "{s}");
+    assert!(s["signed_in"].as_str() == Some(r.user.as_str()));
+    assert_eq!(s["attempts"], 1);
     println!("approved: signed in via the Keyvault's browser in {fill_ms} ms");
     // The page itself shows it, in the tab the tool returned.
     let state = r
         .driver(
-            "get_browser_state",
+            "browser_cdp",
             json!({"session": v["session"], "target_id": v["target_id"],
-                   "tab_id": v["tab_id"], "snapshot_format": "semantic_v2"}),
+                "tab_id": v["tab_id"], "method":"Runtime.evaluate",
+                "params":{"expression":"document.body.innerText.includes('Welcome')", "returnByValue":true}}),
         )
         .await;
-    assert!(
-        state.to_string().contains("Welcome"),
+    assert_eq!(
+        state["result"]["result"]["value"], true,
         "the tab shows the signed-in page"
     );
 
-    // 3. The agent's own tab: open the site like an agent does, then ask.
+    // 3. Approve a fill in the agent's tab. The driver must still check
+    // the live origin, even when both origins serve the identical form.
     let session = "agent-ada";
     let prepared = r
         .driver(
@@ -329,49 +332,73 @@ async fn scenarios() {
         .await;
     let target = bound["target_id"].as_str().unwrap().to_string();
     let tab = bound["tabs"][0]["tab_id"].as_str().unwrap().to_string();
-    r.driver(
-        "browser_navigate",
-        json!({"session": session, "target_id": target, "tab_id": tab, "url": SITE}),
-    )
-    .await;
-    let (_, v) = r
-        .tool(
-            "request_site_login",
-            json!({"space": r.space, "url": SITE, "agent": "ada",
-                   "session": session, "target_id": target, "tab_id": tab}),
+    for url in [OTHER_ORIGIN, SITE] {
+        r.driver(
+            "browser_cdp",
+            json!({"session": session, "target_id": target, "tab_id": tab,
+                   "method": "Page.navigate", "params": {"url": url}}),
         )
         .await;
-    let id = v["request_id"].as_str().unwrap().to_string();
-    let t = Instant::now();
-    broker
-        .approve(&r.cua, &id, Default::default())
-        .await
-        .unwrap();
-    let (err, v) = r
-        .tool(
-            "request_site_login",
-            json!({"space": r.space, "url": SITE, "request_id": id, "wait_secs": 30,
-                   "session": session, "target_id": target, "tab_id": tab}),
-        )
-        .await;
-    let own_ms = t.elapsed().as_millis();
-    assert!(!err, "{v}");
-    assert_eq!(v["status"], "filled", "{v}");
-    assert_eq!(
-        v["tab_id"].as_str(),
-        Some(tab.as_str()),
-        "filled the agent's tab"
-    );
-    let s = r.site_status().await;
-    assert_eq!(s["attempts"], 2, "{s}");
-    r.log
-        .push(json!({"step": "approve -> signed in (agent's tab)", "ms": own_ms}));
-    println!("approved: signed in the agent's own tab in {own_ms} ms");
+        let (err, pending) = r
+            .tool(
+                "request_site_login",
+                json!({"space": r.space, "url": SITE, "agent": "ada",
+                       "session": session, "target_id": target, "tab_id": tab}),
+            )
+            .await;
+        assert!(!err);
+        let id = pending["request_id"].as_str().unwrap();
+        let t = Instant::now();
+        broker
+            .approve(&r.cua, id, Default::default())
+            .await
+            .unwrap();
+        let (err, result) = r
+            .tool(
+                "request_site_login",
+                json!({"space": r.space, "url": SITE, "request_id": id, "wait_secs": 30,
+                       "session": session, "target_id": target, "tab_id": tab}),
+            )
+            .await;
+        if url == OTHER_ORIGIN {
+            assert!(err, "the saved login must stay on its exact origin");
+            assert_eq!(r.site_status().await["attempts"], 1);
+            let empty = r.driver(
+                "browser_cdp",
+                json!({"session": session, "target_id": target, "tab_id": tab,
+                       "method": "Runtime.evaluate", "params": {
+                           "expression": "location.origin === 'http://localhost:8000' && document.querySelector('#password').value === '' && document.querySelector('#username').value === ''",
+                           "returnByValue": true
+                       }}),
+            ).await;
+            assert_eq!(
+                empty["result"]["result"]["value"], true,
+                "foreign fields stayed empty"
+            );
+            continue;
+        }
+        let own_ms = t.elapsed().as_millis();
+        assert!(!err, "{result}");
+        assert_eq!(result["status"], "filled");
+        assert_eq!(result["submitted"], true);
+        assert_eq!(
+            result["tab_id"].as_str(),
+            Some(tab.as_str()),
+            "filled the agent's tab"
+        );
+        assert_eq!(r.site_status().await["attempts"], 2);
+        r.log
+            .push(json!({"step": "approve -> signed in (agent's tab)", "ms": own_ms}));
+        println!("approved: signed in the agent's own tab in {own_ms} ms");
+    }
 
     // The audit tells the story, without the password.
     let audit = broker.audit_tail(&r.cua, 200).await.unwrap();
     let text = serde_json::to_string(&audit).unwrap();
-    assert!(!text.contains(&r.password), "audit has no password");
+    assert!(
+        !text.contains(&r.password) && !text.contains(&r.user),
+        "audit exposed sign-in credentials"
+    );
     let fills = audit
         .iter()
         .filter(|e| e.event.kind == "login.fill" && e.event.decision == "allow")

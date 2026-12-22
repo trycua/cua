@@ -245,7 +245,7 @@ jobs:
           echo "Candidate SHA: $(git rev-parse HEAD)"
           "$CUA_DRIVER_BIN" --version
           tools="$($CUA_DRIVER_BIN list-tools)"
-          for name in browser_prepare list_windows get_browser_state browser_navigate browser_type browser_click; do
+          for name in browser_prepare list_windows get_browser_state browser_cdp; do
             grep -Fq "$name" <<< "$tools"
           done
       - name: Run both mock agents through MCP on X11
@@ -281,7 +281,7 @@ jobs:
             --output-dir "$proof/guarded-completion"
           uv run --frozen python verify_setup.py --typescript --guarded-completion \
             --guarded-completion-decline --output-dir "$proof/guarded-completion-decline"
-          # Visual-path fixture: Submit has no DOM button ref. Without the
+          # Visual-path fixture: Submit has no DOM button. Without the
           # cua-perception extension, both runners must log not_installed on
           # every step that attempts a visual parse, fall back to the
           # page-structure path, and never submit.
@@ -318,7 +318,7 @@ jobs:
           }
           assert all(item["observed"] == {"submitted": "jev-guide-mock"} for item in summary["checks"])
           assert all(item["acted_path"] == "page_structure" for item in summary["checks"])
-          assert all(item["submit_tool"] == "browser_click" for item in summary["checks"])
+          assert all(item["submit_tool"] == "browser_cdp" for item in summary["checks"])
           guarded = json.loads((root / "guarded-completion" / "summary.json").read_text())
           assert guarded["complete"] is True
           assert guarded["guarded_completion_requested"] is True
@@ -340,7 +340,7 @@ jobs:
           assert all(item["decision_routes"] == ["provider", "provider"]
                      and item["observed"] == {"submitted": "jev-guide-mock"}
                      for item in declined["checks"])
-          # Page-structure refs exist on every default-fixture step, so the
+          # Page controls exist on every default-fixture step, so the
           # visual parse is skipped rather than paid for and discarded.
           assert all(item["visual_statuses"] and set(item["visual_statuses"]) == {"skipped"}
                      for item in summary["checks"])
@@ -354,7 +354,7 @@ jobs:
           for item in visual["checks"]:
               assert item["acted_path"] is None and item["submit_tool"] is None
               assert item["observed"] == {"submitted": None}
-              # Typing has a page ref (parse skipped); every Submit decision
+              # Typing has a page control (parse skipped); every Submit decision
               # has none, so each one attempts the parse and logs not_installed.
               statuses = item["visual_statuses"]
               assert statuses[0] == "skipped", statuses
@@ -487,7 +487,7 @@ jobs:
           # runners' own outcome events are not the oracle.
           assert all(item["observed"] == {"submitted": "jev-guide-mock"} for item in summary["checks"])
           assert all(item["acted_path"] == "page_structure" for item in summary["checks"])
-          assert all(item["submit_tool"] == "browser_click" for item in summary["checks"])
+          assert all(item["submit_tool"] == "browser_cdp" for item in summary["checks"])
           forbidden = ("typesafe_api_key", "authorization", "environment", "image_base64", "screenshot")
           for path in root.iterdir():
               if path.name == "summary.json" or path.suffix == ".jsonl":
@@ -753,7 +753,7 @@ jobs:
           # runners' own outcome events are not the oracle.
           assert all(item["observed"] == {"submitted": "jev-guide-mock"} for item in summary["checks"])
           assert all(item["acted_path"] == "page_structure" for item in summary["checks"])
-          assert all(item["submit_tool"] == "browser_click" for item in summary["checks"])
+          assert all(item["submit_tool"] == "browser_cdp" for item in summary["checks"])
           forbidden = ("typesafe_api_key", "authorization", "environment", "image_base64", "screenshot")
           for path in root.iterdir():
               if path.name == "summary.json" or path.suffix == ".jsonl":

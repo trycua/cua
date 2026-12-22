@@ -265,7 +265,7 @@
         "hermetic",
         "container"
       ],
-      "checks": "a fresh-agent session through the host `cua mcp` server only (official MCP Python SDK, no LLM): hermetic: images_list returns the published catalog with browser_tools, sandbox_create takes browser, teleport_browser_session exists; container: images_list -> sandbox_create {browser: true} on linux -> read, fill (browser_type), check and submit (browser_click) a form served in the sandbox -> tab screenshot -> sandbox_delete"
+      "checks": "a fresh-agent session through the host `cua mcp` server only (official MCP Python SDK, no LLM): hermetic: images_list returns the published catalog with browser_tools, sandbox_create takes browser, teleport_browser_session exists; container: images_list -> sandbox_create {browser: true} on linux -> browser_cdp (Page.navigate, Runtime.evaluate, Input.insertText) to read, fill and submit the sandbox form -> Page.captureScreenshot -> sandbox_delete"
     },
     {
       "id": "share-a-link",

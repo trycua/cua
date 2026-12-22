@@ -41,7 +41,7 @@ an unconfirmed action.
 | Field | Values |
 | --- | --- |
 | `effect` | `confirmed`, `partial`, `unverifiable`, `suspected_noop`, `refused` |
-| `route` | `accessibility`, `synthetic_events`, `global_input`, `dom`, `trusted_input` |
+| `route` | `accessibility`, `synthetic_events`, `global_input`, `system_api`, `trusted_input` |
 | `delivery.mode` | `background`, `foreground`, `not_applicable`, `unknown` |
 | `evidence[].kind` | `value_readback`, `window_change` |
 | `evidence[].detail` | optional human readback behind the evidence |
@@ -58,11 +58,12 @@ The action-result tools are:
 `click`, `double_click`, `right_click`, `scroll`, `drag`, `mouse_drag`,
 `parallel_mouse_drag`, `move_cursor`, `mouse_button_down`, `mouse_button_up`,
 `type_text`, `press_key`, `hotkey`, `set_value`,
-`set_window_frame`, `invoke_menu`, `browser_click`, `browser_pointer`, and
-`browser_type`.
+`set_window_frame` and `invoke_menu`.
 
-Other mutating tools such as application launch, window activation, browser
-navigation, dialogs, uploads, and downloads retain their own typed results.
+Application launch, window activation and browser commands have their own
+results. `browser_cdp` returns a CDP result and a navigation counter. Verify
+the expected page state before repeating an action, especially when a
+navigation interrupted the command.
 
 Every tool that advertises a native pointer, keyboard, menu, or window-frame
 capability must be an action-result tool. `protocol_schema_test`
@@ -181,14 +182,7 @@ an error, and it is never sent for a step that already runs inside `run_steps`
 or `run_script`. The logic is in `rust/crates/cua-driver-core/src/batch_nudge.rs`.
 
 `suspected_noop` is advisory. It means a bounded readable state remained
-unchanged, not that the action failed. For a ref-targeted `browser_click`,
-on both the `dom_event` and `trusted` routes, the readback covers bounded
-semantic and form state on the target plus the document URL. A change in it
-reports `confirmed` with `value_readback` evidence. An unchanged readback
-remains `unverifiable`, with readback evidence: effects elsewhere on the page
-can be invisible to that readback, so verify the expected postcondition before
-retrying. A missing readback, a click that opens a page dialog, and a
-coordinate-targeted click carry no readback evidence and stay `unverifiable`.
+unchanged. Verify the expected postcondition before retrying.
 
 ## Window target resolution
 

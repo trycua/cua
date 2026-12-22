@@ -579,16 +579,7 @@ impl AgentSessionState {
         }
         let used_browser = matches!(
             tool_name,
-            "get_browser_state"
-                | "browser_prepare"
-                | "browser_navigate"
-                | "browser_motion_policy"
-                | "browser_click"
-                | "browser_type"
-                | "browser_dialog"
-                | "browser_set_input_files"
-                | "browser_download"
-                | "browser_pointer"
+            "get_browser_state" | "browser_prepare" | "browser_cdp"
         );
         let refused = outcome.refusal_code.is_refusal();
         let completed_computer_action = computer_action && !refused;
@@ -3324,12 +3315,12 @@ mod tests {
         };
 
         let outcome = ToolCompletionObservation {
-            tool_name: "browser_click".into(),
-            operation: ToolOperation::BrowserClickTrusted,
+            tool_name: "browser_cdp".into(),
+            operation: ToolOperation::BrowserCdp,
             computer_action: true,
             success: true,
             error_class: ToolErrorClass::None,
-            refusal_code: ToolRefusalCode::BrowserInputTrustUnavailable,
+            refusal_code: ToolRefusalCode::BrowserActionUnavailable,
             duration_bucket: DurationBucket::Ms50To249,
             output_type: OutputType::Text,
             output_size_bucket: OutputSizeBucket::Under1KiB,
@@ -3339,9 +3330,9 @@ mod tests {
         assert_eq!(event_properties["error_class"], "none");
         assert_eq!(
             event_properties["refusal_code"],
-            "browser_input_trust_unavailable"
+            "browser_action_unavailable"
         );
-        assert_eq!(event_properties["operation"], "browser_click_trusted");
+        assert_eq!(event_properties["operation"], "browser_cdp");
 
         let mut state = AgentSessionState::new(
             Transport::McpStdio,
@@ -3366,17 +3357,9 @@ mod tests {
         };
 
         for (tool_name, operation) in [
-            ("browser_motion_policy", ToolOperation::NotApplicable),
-            ("browser_dialog", ToolOperation::BrowserDialogAccept),
-            (
-                "browser_set_input_files",
-                ToolOperation::BrowserSetInputFiles,
-            ),
-            ("browser_download", ToolOperation::BrowserDownload),
-            (
-                "browser_pointer",
-                ToolOperation::BrowserPointerDoubleClickDomEvent,
-            ),
+            ("get_browser_state", ToolOperation::BrowserBind),
+            ("browser_prepare", ToolOperation::BrowserPrepareIsolated),
+            ("browser_cdp", ToolOperation::BrowserCdp),
         ] {
             let mut state = AgentSessionState::new(
                 Transport::McpStdio,
@@ -3532,8 +3515,8 @@ mod tests {
             ToolErrorClass, ToolOperation,
         };
         let properties = tool_completion_properties(ToolCompletionObservation {
-            tool_name: "browser_type".into(),
-            operation: ToolOperation::BrowserTypeInsertText,
+            tool_name: "browser_cdp".into(),
+            operation: ToolOperation::BrowserCdp,
             computer_action: true,
             success: true,
             error_class: ToolErrorClass::None,
@@ -3542,7 +3525,7 @@ mod tests {
             output_type: OutputType::Text,
             output_size_bucket: OutputSizeBucket::Under1KiB,
         });
-        assert_eq!(properties["operation"], "browser_type_insert_text");
+        assert_eq!(properties["operation"], "browser_cdp");
         assert_eq!(properties["computer_action"], true);
         let serialized = serde_json::to_string(&properties).unwrap();
         for forbidden in ["selector", "private typed text", "script"] {

@@ -1856,7 +1856,7 @@ mod tests {
         let pid = prepared["prepared_pid"].as_i64().expect("prepared pid");
 
         assert_eq!(
-            evict_idle_with_prefix(Duration::ZERO, &owner),
+            evict_idle_with_prefix(std::time::Duration::ZERO, &owner),
             vec![owner.clone()]
         );
         assert!(engine.is_driver_owned_pid_for_session(&session, pid).await);
@@ -1885,7 +1885,7 @@ mod tests {
         );
 
         assert_eq!(
-            crate::session::evict_idle_with_prefix(Duration::ZERO, &session),
+            crate::session::evict_idle_with_prefix(std::time::Duration::ZERO, &session),
             vec![session.clone()]
         );
 
@@ -1937,7 +1937,7 @@ mod tests {
 
         // Reaping the browser forgets only its own launch, not the app's.
         assert_eq!(
-            crate::session::evict_idle_with_prefix(Duration::ZERO, &session),
+            crate::session::evict_idle_with_prefix(std::time::Duration::ZERO, &session),
             vec![session.clone()]
         );
         assert!(ownership.reprove_driver_owned_process(&session, &reused));

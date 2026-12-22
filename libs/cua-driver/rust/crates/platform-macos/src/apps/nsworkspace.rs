@@ -116,6 +116,13 @@ fn application_event(target_already_running: bool, creates_new_instance: bool) -
 /// the calling thread forever.
 pub(crate) const COMPLETION_TIMEOUT: Duration = Duration::from_secs(30);
 const COMPLETION_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// Bounded grace window given to LaunchServices' completion handler before
+/// reconciliation may settle on a process that was already running.
+///
+/// The clean launch helper exits as soon as `wait_for_completion` returns;
+/// returning a pre-existing PID on the first poll lets the helper exit before
+/// LaunchServices finishes delivering the open or reopen event to the app.
+const EXISTING_TARGET_GRACE: Duration = Duration::from_secs(5);
 
 /// Errors returned by the NSWorkspace launch helpers.
 #[derive(Debug, thiserror::Error)]
@@ -456,6 +463,18 @@ impl Reconciliation {
     fn target_already_running(&self) -> bool {
         !self.pids_before_request.is_empty()
     }
+
+    fn grace(&self) -> Duration {
+        reconciliation_grace(self.target_already_running(), self.require_new_pid)
+    }
+}
+
+fn reconciliation_grace(target_already_running: bool, require_new_pid: bool) -> Duration {
+    if target_already_running && !require_new_pid {
+        EXISTING_TARGET_GRACE
+    } else {
+        Duration::ZERO
+    }
 }
 
 fn running_pids_for_bundle(bundle_id: &str) -> HashSet<i32> {
@@ -537,23 +556,33 @@ fn make_completion_block(
 /// `NSRunningApplication` without delivering the callback to a background
 /// daemon. Treating the callback as the sole success signal turns that state
 /// into a false 30-second timeout. Poll the authoritative running-app state
-/// while retaining the callback as the preferred source of Cocoa errors.
+/// while retaining the callback as the preferred source of Cocoa errors. When
+/// targeting an already-running instance without creating a new one, defer
+/// reconciliation for [`EXISTING_TARGET_GRACE`] so the completion handler can
+/// settle first and deliver the open or reopen event before the helper exits.
 fn wait_for_completion(
     rx: std::sync::mpsc::Receiver<CompletionResult>,
     reconciliation: Reconciliation,
 ) -> Result<Retained<NSRunningApplication>, LaunchError> {
-    wait_for_launch_signal(rx, COMPLETION_TIMEOUT, COMPLETION_POLL_INTERVAL, || {
-        reconciliation.running_application()
-    })
+    wait_for_launch_signal(
+        rx,
+        COMPLETION_TIMEOUT,
+        COMPLETION_POLL_INTERVAL,
+        reconciliation.grace(),
+        || reconciliation.running_application(),
+    )
 }
 
 fn wait_for_launch_signal<T>(
     rx: std::sync::mpsc::Receiver<Result<T, LaunchError>>,
     timeout: Duration,
     poll_interval: Duration,
+    reconcile_grace: Duration,
     mut reconcile: impl FnMut() -> Option<T>,
 ) -> Result<T, LaunchError> {
-    let deadline = Instant::now() + timeout;
+    let started = Instant::now();
+    let deadline = started + timeout;
+    let reconcile_at = started + reconcile_grace.min(timeout);
     let mut callback_disconnected = false;
 
     loop {
@@ -567,15 +596,22 @@ fn wait_for_launch_signal<T>(
             }
         }
 
-        if let Some(running) = reconcile() {
-            return Ok(running);
+        let mut now = Instant::now();
+        if now >= reconcile_at {
+            if let Some(running) = reconcile() {
+                return Ok(running);
+            }
+            now = Instant::now();
         }
 
-        let now = Instant::now();
         if now >= deadline {
             return Err(LaunchError::Timeout);
         }
-        let wait = poll_interval.min(deadline.saturating_duration_since(now));
+        let wait = if now < reconcile_at {
+            reconcile_at.saturating_duration_since(now)
+        } else {
+            poll_interval.min(deadline.saturating_duration_since(now))
+        };
 
         if callback_disconnected {
             std::thread::sleep(wait);
@@ -595,12 +631,13 @@ fn wait_for_launch_signal<T>(
 #[cfg(test)]
 mod tests {
     use super::{
-        application_event, reconciliation_pid, wait_for_launch_signal, ApplicationEvent,
-        LaunchError, K_AE_OPEN_APPLICATION, K_AE_REOPEN_APPLICATION,
+        application_event, reconciliation_grace, reconciliation_pid, wait_for_launch_signal,
+        ApplicationEvent, LaunchError, Reconciliation, EXISTING_TARGET_GRACE,
+        K_AE_OPEN_APPLICATION, K_AE_REOPEN_APPLICATION,
     };
     use std::collections::HashSet;
     use std::sync::mpsc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn missing_callback_reconciles_registered_process() {
@@ -610,6 +647,7 @@ mod tests {
             rx,
             Duration::from_millis(100),
             Duration::from_millis(1),
+            Duration::ZERO,
             || {
                 polls += 1;
                 (polls == 3).then_some(4242)
@@ -629,6 +667,7 @@ mod tests {
             rx,
             Duration::from_millis(100),
             Duration::from_millis(1),
+            Duration::ZERO,
             || Some(4242),
         );
 
@@ -642,6 +681,7 @@ mod tests {
             rx,
             Duration::from_millis(5),
             Duration::from_millis(1),
+            Duration::ZERO,
             || None,
         );
 
@@ -663,6 +703,233 @@ mod tests {
             reconciliation_pid(&HashSet::from([100]), &before, false),
             Some(100)
         );
+    }
+
+    #[test]
+    fn existing_target_reconciliation_uses_grace_only_when_reusing_running_app() {
+        let existing = Reconciliation {
+            bundle_id: Some("com.example.App".to_owned()),
+            pids_before_request: HashSet::from([100]),
+            require_new_pid: false,
+        };
+        let cold = Reconciliation {
+            bundle_id: Some("com.example.App".to_owned()),
+            pids_before_request: HashSet::new(),
+            require_new_pid: false,
+        };
+        let new_instance = Reconciliation {
+            bundle_id: Some("com.example.App".to_owned()),
+            pids_before_request: HashSet::from([100]),
+            require_new_pid: true,
+        };
+
+        assert!(!EXISTING_TARGET_GRACE.is_zero());
+        assert_eq!(existing.grace(), EXISTING_TARGET_GRACE);
+        assert_eq!(cold.grace(), Duration::ZERO);
+        assert_eq!(new_instance.grace(), Duration::ZERO);
+    }
+
+    #[test]
+    fn reconciliation_waits_for_grace_window_before_settling() {
+        let (_tx, rx) = mpsc::sync_channel(1);
+        let grace = Duration::from_millis(40);
+        let started = Instant::now();
+        let mut polls = 0;
+
+        let result = wait_for_launch_signal(
+            rx,
+            Duration::from_secs(5),
+            Duration::from_millis(5),
+            grace,
+            || {
+                polls += 1;
+                Some(100)
+            },
+        );
+
+        let elapsed = started.elapsed();
+        assert_eq!(result.unwrap(), 100);
+        assert_eq!(polls, 1);
+        assert!(elapsed >= grace);
+        assert!(elapsed < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn cold_launch_and_new_instance_reconcile_without_grace_delay() {
+        let (_tx, rx) = mpsc::sync_channel(1);
+        let mut polls = 0;
+        let cold = wait_for_launch_signal(
+            rx,
+            Duration::from_secs(5),
+            Duration::from_millis(50),
+            reconciliation_grace(false, false),
+            || {
+                polls += 1;
+                Some(100)
+            },
+        );
+        assert_eq!(cold.unwrap(), 100);
+        assert_eq!(polls, 1);
+
+        let (_tx, rx) = mpsc::sync_channel(1);
+        let before = HashSet::from([100]);
+        let mut polls = 0;
+        let new_instance = wait_for_launch_signal(
+            rx,
+            Duration::from_secs(5),
+            Duration::from_millis(1),
+            reconciliation_grace(true, true),
+            || {
+                polls += 1;
+                let current = if polls == 1 {
+                    HashSet::from([100])
+                } else {
+                    HashSet::from([100, 200])
+                };
+                reconciliation_pid(&current, &before, true)
+            },
+        );
+        assert_eq!(new_instance.unwrap(), 200);
+        assert_eq!(polls, 2);
+    }
+
+    #[test]
+    fn callback_arriving_during_grace_window_wins_immediately() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let started = Instant::now();
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            tx.send(Ok(200)).unwrap();
+        });
+        let mut polls = 0;
+
+        let result = wait_for_launch_signal(
+            rx,
+            Duration::from_secs(10),
+            Duration::from_millis(50),
+            EXISTING_TARGET_GRACE,
+            || {
+                polls += 1;
+                Some(100)
+            },
+        );
+        sender.join().unwrap();
+
+        assert_eq!(result.unwrap(), 200);
+        assert_eq!(polls, 0);
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn callback_error_arriving_during_grace_window_wins_over_existing_pid() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let started = Instant::now();
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            tx.send(Err(LaunchError::Cocoa("denied".to_owned())))
+                .unwrap();
+        });
+        let mut polls = 0;
+
+        let result = wait_for_launch_signal(
+            rx,
+            Duration::from_secs(10),
+            Duration::from_millis(50),
+            EXISTING_TARGET_GRACE,
+            || {
+                polls += 1;
+                Some(100)
+            },
+        );
+        sender.join().unwrap();
+
+        assert!(matches!(result, Err(LaunchError::Cocoa(message)) if message == "denied"));
+        assert_eq!(polls, 0);
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn grace_window_clamps_to_shorter_timeout() {
+        let timeout = Duration::from_millis(40);
+
+        let (_tx, rx) = mpsc::sync_channel(1);
+        let started = Instant::now();
+        let mut polls = 0;
+        let running = wait_for_launch_signal(
+            rx,
+            timeout,
+            Duration::from_millis(5),
+            EXISTING_TARGET_GRACE,
+            || {
+                polls += 1;
+                Some(100)
+            },
+        );
+        let elapsed = started.elapsed();
+        assert_eq!(running.unwrap(), 100);
+        assert_eq!(polls, 1);
+        assert!(elapsed >= timeout);
+        assert!(elapsed < Duration::from_secs(2));
+
+        let (_tx, rx) = mpsc::sync_channel::<Result<i32, LaunchError>>(1);
+        let started = Instant::now();
+        let mut polls = 0;
+        let timed_out = wait_for_launch_signal(
+            rx,
+            timeout,
+            Duration::from_millis(5),
+            EXISTING_TARGET_GRACE,
+            || {
+                polls += 1;
+                None
+            },
+        );
+        let elapsed = started.elapsed();
+        assert!(matches!(timed_out, Err(LaunchError::Timeout)));
+        assert_eq!(polls, 1);
+        assert!(elapsed >= timeout);
+        assert!(elapsed < Duration::from_secs(2));
+
+        let (_tx, rx) = mpsc::sync_channel(1);
+        let mut polls = 0;
+        let immediate = wait_for_launch_signal(
+            rx,
+            Duration::ZERO,
+            Duration::from_millis(5),
+            EXISTING_TARGET_GRACE,
+            || {
+                polls += 1;
+                Some(100)
+            },
+        );
+        assert_eq!(immediate.unwrap(), 100);
+        assert_eq!(polls, 1);
+    }
+
+    #[test]
+    fn disconnected_callback_still_waits_for_grace_window() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        drop(tx);
+        let grace = Duration::from_millis(40);
+        let started = Instant::now();
+        let mut polls = 0;
+
+        let result = wait_for_launch_signal(
+            rx,
+            Duration::from_secs(5),
+            Duration::from_millis(5),
+            grace,
+            || {
+                polls += 1;
+                Some(100)
+            },
+        );
+
+        let elapsed = started.elapsed();
+        assert_eq!(result.unwrap(), 100);
+        assert_eq!(polls, 1);
+        assert!(elapsed >= grace);
+        assert!(elapsed < Duration::from_secs(2));
     }
 
     #[test]

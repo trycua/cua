@@ -14,8 +14,9 @@
 //!   restore, so a clone has its own IP. Everything else is plain runsc.
 //! * **The helper.** Checkpoints are taken by `runsc checkpoint
 //!   --leave-running` as root in the engine's Linux, through a small
-//!   privileged runc container ([`HELPER_NAME`], an empty image plus the
-//!   host's `/usr` and `/`); `docker exec` into it runs the wrapper's `cua`
+//!   privileged runc container ([`HELPER_NAME`], an empty image mounting the
+//!   host's `/` at `/host` with `bin`, `sbin`, `usr`, `lib` and `lib64`
+//!   symlinked into `host/`); `docker exec` into it runs the wrapper's `cua`
 //!   control commands. The checkpoint (memory, and the root filesystem
 //!   writes gVisor keeps in its overlay) lives in the engine
 //!   (`/var/lib/docker/cua-runsc/<home>/`); records of what it is live in
@@ -69,9 +70,24 @@ pub const WRAPPER_VERSION: &str = "1";
 pub const ANNOTATION_RESTORE: &str = "ai.cua.restore";
 /// The privileged helper container (one per engine).
 pub const HELPER_NAME: &str = "cua-runsc-helper";
-/// Its image: empty but for the directories and symlinks the host's `/usr`
-/// needs (imported, never pulled).
-pub const HELPER_IMAGE: &str = "cua-vmm/helper:1";
+/// Its image: empty but for container mount points and symlinks into `/host`
+/// so both merged-`/usr` and split-`/usr` engines resolve binaries and dynamic
+/// linkers without extra host bind mounts (imported, never pulled).
+pub const HELPER_IMAGE: &str = "cua-vmm/helper:2";
+/// The engine root bind-mounted into the helper container.
+const HELPER_BIND: &str = "/:/host";
+/// The OCI runtime used for the helper container (never gVisor).
+const HELPER_RUNTIME: &str = "runc";
+/// Memory ceiling for the helper container.
+const HELPER_MEMORY_BYTES: i64 = 256 * 1024 * 1024;
+/// Standard `PATH` covering merged-`/usr` and split-`/usr` layouts.
+const HELPER_PATH_ENV: &str = "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+/// Keep-alive script for the helper container: resolves `sleep` on `PATH` (so
+/// both `/bin/sleep` and `/usr/bin/sleep` work) with a POSIX integer duration
+/// (no `sleep infinity` requirement), stops promptly on `SIGTERM`/`SIGINT`,
+/// and exits instead of spinning if `sleep` is missing or fails.
+const HELPER_IDLE_SCRIPT: &str =
+    "trap 'exit 0' TERM INT; while :; do sleep 3600 & wait \"$!\" || exit $?; done";
 /// Golden checkpoints kept per cua home (oldest removed first).
 pub const MAX_GOLDEN: usize = 4;
 /// Turns warm starts off (`0`).
@@ -373,12 +389,20 @@ pub fn random_hex(n: usize) -> String {
     random_bytes(n).iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// The helper image: the directories a container needs and symlinks into
-/// the host's `/usr`, which the helper mounts (Ubuntu's merged-/usr
-/// layout: `bin`, `sbin`, `lib`, `lib64`).
+/// The helper image: empty directories that Docker/runc mount into (so the
+/// engine's `/etc`, `/proc`, `/sys`, `/dev`, `/tmp` and `/run` stay untouched),
+/// plus relative symlinks exposing the engine host's standard binary and
+/// library trees through `/host`.
+///
+/// Mounting only `/:/host` works on both merged-`/usr` engines (where
+/// `/host/bin` -> `usr/bin` or `/usr/bin`) and split-`/usr` engines such as
+/// OrbStack and Alpine (where `sleep`, `sh`, `busybox` and `ld-musl` live under
+/// `/bin` and `/lib` rather than `/usr`), without bind-mounting optional paths
+/// such as `/lib64` (absent on Alpine and many arm64 hosts, where Docker would
+/// either fail on a read-only engine root or create an empty directory on `/`).
 fn helper_tar() -> Result<Vec<u8>> {
     let mut b = tar::Builder::new(Vec::new());
-    for d in ["usr", "host", "proc", "sys", "dev", "etc", "tmp", "run"] {
+    for d in ["host", "proc", "sys", "dev", "etc", "tmp", "run"] {
         let mut h = tar::Header::new_gnu();
         h.set_entry_type(tar::EntryType::Directory);
         h.set_mode(0o755);
@@ -386,10 +410,11 @@ fn helper_tar() -> Result<Vec<u8>> {
         b.append_data(&mut h, format!("{d}/"), std::io::empty())?;
     }
     for (l, t) in [
-        ("bin", "usr/bin"),
-        ("sbin", "usr/sbin"),
-        ("lib", "usr/lib"),
-        ("lib64", "usr/lib64"),
+        ("bin", "host/bin"),
+        ("sbin", "host/sbin"),
+        ("usr", "host/usr"),
+        ("lib", "host/lib"),
+        ("lib64", "host/lib64"),
     ] {
         let mut h = tar::Header::new_gnu();
         h.set_entry_type(tar::EntryType::Symlink);
@@ -398,6 +423,96 @@ fn helper_tar() -> Result<Vec<u8>> {
         b.append_link(&mut h, l, t)?;
     }
     Ok(b.into_inner()?)
+}
+
+fn helper_entrypoint() -> Vec<String> {
+    vec!["sh".into(), "-c".into(), HELPER_IDLE_SCRIPT.into()]
+}
+
+fn helper_body() -> ContainerCreateBody {
+    let mut labels = std::collections::HashMap::new();
+    labels.insert(LABEL_MANAGED.to_string(), "true".to_string());
+    labels.insert(LABEL_KIND.to_string(), "helper".to_string());
+    labels.insert(LABEL_CREATED.to_string(), host::now_secs().to_string());
+    labels.insert(LABEL_HOME.to_string(), super::home_tag());
+    ContainerCreateBody {
+        image: Some(HELPER_IMAGE.into()),
+        entrypoint: Some(helper_entrypoint()),
+        env: Some(vec![HELPER_PATH_ENV.into()]),
+        labels: Some(labels),
+        host_config: Some(HostConfig {
+            runtime: Some(HELPER_RUNTIME.into()),
+            privileged: Some(true),
+            pid_mode: Some("host".into()),
+            network_mode: Some("none".into()),
+            binds: Some(vec![HELPER_BIND.into()]),
+            // A ceiling for runsc's client; the checkpoint itself is
+            // written by the Space's own sandbox.
+            memory: Some(HELPER_MEMORY_BYTES),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+fn helper_exec_options(argv: &[&str]) -> CreateExecOptions<String> {
+    let mut cmd: Vec<String> = vec!["chroot".into(), "/host".into()];
+    cmd.extend(argv.iter().map(|s| s.to_string()));
+    CreateExecOptions {
+        cmd: Some(cmd),
+        env: Some(vec![HELPER_PATH_ENV.into()]),
+        attach_stdout: Some(true),
+        attach_stderr: Some(true),
+        ..Default::default()
+    }
+}
+
+fn helper_image_matches(image: Option<&str>) -> bool {
+    image.is_some_and(|img| {
+        img == HELPER_IMAGE || img.strip_prefix("localhost/") == Some(HELPER_IMAGE)
+    })
+}
+
+fn helper_bind_matches(binds: Option<&[String]>) -> bool {
+    let Some([bind]) = binds else {
+        return false;
+    };
+    if bind == HELPER_BIND {
+        return true;
+    }
+    // Podman reports expanded mount options (e.g. `/:/host:rw,rprivate,rbind`).
+    bind.strip_prefix("/:/host:")
+        .is_some_and(|opts| !opts.is_empty() && !opts.split(',').any(|flag| flag == "ro"))
+}
+
+/// Whether an existing helper container matches the current image, entrypoint,
+/// `PATH`, labels and host configuration. Older helpers (such as
+/// `cua-vmm/helper:1` with `/usr/bin/sleep` and `/usr:/usr:ro`) return `false`
+/// so [`Helper::ensure`] removes and recreates them whether they are `created`,
+/// `exited` or still `running`. `LABEL_HOME` is intentionally ignored because
+/// one helper container is shared per engine across `CUA_HOME`s.
+fn helper_matches(inspect: &bollard::models::ContainerInspectResponse) -> bool {
+    let (Some(cfg), Some(hc)) = (inspect.config.as_ref(), inspect.host_config.as_ref()) else {
+        return false;
+    };
+    let labels_ok = cfg.labels.as_ref().is_some_and(|l| {
+        l.get(LABEL_MANAGED).map(String::as_str) == Some("true")
+            && l.get(LABEL_KIND).map(String::as_str) == Some("helper")
+    });
+    let env_ok = cfg
+        .env
+        .as_deref()
+        .is_some_and(|env| env.iter().any(|kv| kv == HELPER_PATH_ENV));
+    labels_ok
+        && helper_image_matches(cfg.image.as_deref())
+        && cfg.entrypoint.as_deref() == Some(helper_entrypoint().as_slice())
+        && cfg.cmd.as_deref().unwrap_or_default().is_empty()
+        && env_ok
+        && hc.runtime.as_deref() == Some(HELPER_RUNTIME)
+        && hc.privileged == Some(true)
+        && hc.pid_mode.as_deref() == Some("host")
+        && hc.network_mode.as_deref() == Some("none")
+        && helper_bind_matches(hc.binds.as_deref())
 }
 
 /// Output of a helper command.
@@ -431,10 +546,13 @@ impl Helper {
             from_src: Some("-".into()),
             repo: Some(repo.into()),
             tag: Some(tag.into()),
-            changes: vec![format!(
-                "LABEL {LABEL_MANAGED}=true {LABEL_KIND}=helper {LABEL_HOME}={}",
-                super::home_tag()
-            )],
+            changes: vec![
+                format!(
+                    "LABEL {LABEL_MANAGED}=true {LABEL_KIND}=helper {LABEL_HOME}={}",
+                    super::home_tag()
+                ),
+                format!("ENV {HELPER_PATH_ENV}"),
+            ],
             ..Default::default()
         };
         let body = bollard::body_full(helper_tar()?.into());
@@ -445,51 +563,75 @@ impl Helper {
         Ok(())
     }
 
-    /// Creates and starts the helper container when it is not running.
+    fn start_ok(res: std::result::Result<(), bollard::errors::Error>) -> bool {
+        matches!(
+            res,
+            Ok(())
+                | Err(bollard::errors::Error::DockerResponseServerError {
+                    status_code: 304,
+                    ..
+                })
+        )
+    }
+
+    async fn remove_helper(&self, target: &str) -> Result<()> {
+        match self
+            .docker
+            .remove_container(
+                target,
+                Some(bollard::query_parameters::RemoveContainerOptions {
+                    force: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(e) if is_not_found(&e) => Ok(()),
+            Err(e) => Err(engine_err(e)),
+        }
+    }
+
+    /// Creates and starts the helper container when it is missing, stopped or
+    /// does not match the current helper specification.
     pub async fn ensure(&self) -> Result<()> {
         match self.docker.inspect_container(HELPER_NAME, None).await {
-            Ok(i) if i.state.as_ref().and_then(|s| s.running) == Some(true) => return Ok(()),
-            Ok(_) => {
-                if self.docker.start_container(HELPER_NAME, None).await.is_ok() {
-                    return Ok(());
+            Ok(i) if helper_matches(&i) => {
+                let paused_or_restarting = i
+                    .state
+                    .as_ref()
+                    .is_some_and(|s| s.paused == Some(true) || s.restarting == Some(true));
+                if !paused_or_restarting {
+                    if i.state.as_ref().and_then(|s| s.running) == Some(true) {
+                        return Ok(());
+                    }
+                    if Self::start_ok(self.docker.start_container(HELPER_NAME, None).await) {
+                        return Ok(());
+                    }
                 }
-                let _ = self
-                    .docker
-                    .remove_container(
-                        HELPER_NAME,
-                        Some(bollard::query_parameters::RemoveContainerOptions {
-                            force: true,
-                            ..Default::default()
-                        }),
-                    )
-                    .await;
+                let target =
+                    i.id.as_deref()
+                        .filter(|id| !id.is_empty())
+                        .unwrap_or(HELPER_NAME);
+                self.remove_helper(target).await?;
+            }
+            Ok(i) => {
+                tracing::info!(
+                    container = HELPER_NAME,
+                    "recreating outdated engine helper container"
+                );
+                // Remove by container ID when available so a concurrent
+                // upgrade that already replaced the stale container is kept.
+                let target =
+                    i.id.as_deref()
+                        .filter(|id| !id.is_empty())
+                        .unwrap_or(HELPER_NAME);
+                self.remove_helper(target).await?;
             }
             Err(e) if is_not_found(&e) => {}
             Err(e) => return Err(engine_err(e)),
         }
         self.ensure_image().await?;
-        let mut labels = std::collections::HashMap::new();
-        labels.insert(LABEL_MANAGED.to_string(), "true".to_string());
-        labels.insert(LABEL_KIND.to_string(), "helper".to_string());
-        labels.insert(LABEL_CREATED.to_string(), host::now_secs().to_string());
-        labels.insert(LABEL_HOME.to_string(), super::home_tag());
-        let body = ContainerCreateBody {
-            image: Some(HELPER_IMAGE.into()),
-            entrypoint: Some(vec!["/usr/bin/sleep".into(), "infinity".into()]),
-            labels: Some(labels),
-            host_config: Some(HostConfig {
-                runtime: Some("runc".into()),
-                privileged: Some(true),
-                pid_mode: Some("host".into()),
-                network_mode: Some("none".into()),
-                binds: Some(vec!["/usr:/usr:ro".into(), "/:/host".into()]),
-                // A ceiling for runsc's client; the checkpoint itself is
-                // written by the Space's own sandbox.
-                memory: Some(256 * 1024 * 1024),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
         match self
             .docker
             .create_container(
@@ -497,7 +639,7 @@ impl Helper {
                     name: Some(HELPER_NAME.into()),
                     platform: String::new(),
                 }),
-                body,
+                helper_body(),
             )
             .await
         {
@@ -518,23 +660,15 @@ impl Helper {
     }
 
     /// Runs `argv` as root in the engine's own filesystem (`chroot /host`).
-    /// `chroot` is found on `PATH`: GNU coreutils installs it in `/usr/sbin`,
-    /// uutils (Ubuntu 25.10 and later) in `/usr/bin`.
+    /// `chroot` is found on `PATH`: GNU coreutils and BusyBox/Alpine install it
+    /// in `/usr/sbin`, uutils (Ubuntu 25.10 and later) in `/usr/bin`, and other
+    /// split-`/usr` layouts may keep it in `/sbin` or `/bin`.
     pub async fn run(&self, argv: &[&str], timeout: Duration) -> Result<HelperOut> {
-        let mut cmd: Vec<String> = vec!["chroot".into(), "/host".into()];
-        cmd.extend(argv.iter().map(|s| s.to_string()));
+        let opts = helper_exec_options(argv);
         let fut = async {
             let created = self
                 .docker
-                .create_exec(
-                    HELPER_NAME,
-                    CreateExecOptions::<String> {
-                        cmd: Some(cmd),
-                        attach_stdout: Some(true),
-                        attach_stderr: Some(true),
-                        ..Default::default()
-                    },
-                )
+                .create_exec(HELPER_NAME, opts)
                 .await
                 .map_err(engine_err)?;
             let started = self
@@ -1324,17 +1458,890 @@ mod tests {
         );
     }
 
+    fn parse_helper_tar() -> BTreeMap<String, (tar::EntryType, Option<String>)> {
+        let raw = helper_tar().unwrap();
+        let mut archive = tar::Archive::new(&raw[..]);
+        let mut entries = BTreeMap::new();
+        for entry in archive.entries().unwrap() {
+            let entry = entry.unwrap();
+            let path = entry
+                .path()
+                .unwrap()
+                .to_string_lossy()
+                .trim_end_matches('/')
+                .to_string();
+            let kind = entry.header().entry_type();
+            let link = entry
+                .link_name()
+                .unwrap()
+                .map(|p| p.to_string_lossy().into_owned());
+            entries.insert(path, (kind, link));
+        }
+        entries
+    }
+
     #[test]
-    fn helper_image_is_a_valid_tar() {
-        let t = helper_tar().unwrap();
-        let mut a = tar::Archive::new(&t[..]);
-        let names: Vec<String> = a
-            .entries()
-            .unwrap()
-            .map(|e| e.unwrap().path().unwrap().to_string_lossy().into_owned())
+    fn helper_image_exposes_host_trees_without_assuming_merged_usr() {
+        let entries = parse_helper_tar();
+        for dir in ["host", "proc", "sys", "dev", "etc", "tmp", "run"] {
+            assert_eq!(
+                entries.get(dir),
+                Some(&(tar::EntryType::Directory, None)),
+                "{dir} must be a real directory so runtime mounts never touch /host/{dir}"
+            );
+        }
+        for (link, target) in [
+            ("bin", "host/bin"),
+            ("sbin", "host/sbin"),
+            ("usr", "host/usr"),
+            ("lib", "host/lib"),
+            ("lib64", "host/lib64"),
+        ] {
+            assert_eq!(
+                entries.get(link),
+                Some(&(tar::EntryType::Symlink, Some(target.to_string()))),
+                "{link} must symlink to {target}"
+            );
+        }
+        assert_eq!(entries.len(), 12, "unexpected tar entries: {entries:?}");
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum FakeNode {
+        Dir,
+        File,
+        Symlink(String),
+    }
+
+    /// Resolves `path` anchored at `/` (matching Linux path resolution after
+    /// `pivot_root`), returning the canonical path and final node when it exists.
+    fn resolve_in_root(
+        fs: &BTreeMap<String, FakeNode>,
+        path: &str,
+    ) -> std::result::Result<Option<(String, FakeNode)>, &'static str> {
+        let mut stack: Vec<String> = Vec::new();
+        let mut pending: std::collections::VecDeque<String> = path
+            .split('/')
+            .filter(|c| !c.is_empty())
+            .map(str::to_string)
             .collect();
-        assert!(names.contains(&"host/".to_string()) || names.contains(&"host".to_string()));
-        assert!(names.contains(&"lib".to_string()));
+        let mut symlinks = 0usize;
+        while let Some(comp) = pending.pop_front() {
+            if comp == "." {
+                continue;
+            }
+            if comp == ".." {
+                stack.pop();
+                continue;
+            }
+            stack.push(comp);
+            let cur = format!("/{}", stack.join("/"));
+            match fs.get(&cur) {
+                Some(FakeNode::Symlink(target)) => {
+                    symlinks += 1;
+                    if symlinks > 40 {
+                        return Err("ELOOP");
+                    }
+                    stack.pop();
+                    if target.starts_with('/') {
+                        stack.clear();
+                    }
+                    let parts: Vec<String> = target
+                        .split('/')
+                        .filter(|c| !c.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    for part in parts.into_iter().rev() {
+                        pending.push_front(part);
+                    }
+                }
+                Some(FakeNode::Dir) => {}
+                Some(FakeNode::File) => {
+                    if !pending.is_empty() {
+                        return Ok(None);
+                    }
+                }
+                None => return Ok(None),
+            }
+        }
+        let final_path = format!("/{}", stack.join("/"));
+        Ok(fs.get(&final_path).cloned().map(|n| (final_path, n)))
+    }
+
+    fn mount_host_into_helper(host_entries: &[(&str, FakeNode)]) -> BTreeMap<String, FakeNode> {
+        let mut fs = BTreeMap::new();
+        for (name, (kind, link)) in parse_helper_tar() {
+            let node = match kind {
+                tar::EntryType::Directory => FakeNode::Dir,
+                tar::EntryType::Symlink => FakeNode::Symlink(link.unwrap()),
+                other => panic!("unexpected entry type {other:?} for {name}"),
+            };
+            fs.insert(format!("/{name}"), node);
+        }
+        for (path, node) in host_entries {
+            let rel = path.trim_start_matches('/');
+            let mut prefix = String::from("/host");
+            let parts: Vec<&str> = rel.split('/').filter(|c| !c.is_empty()).collect();
+            for dir in &parts[..parts.len().saturating_sub(1)] {
+                prefix.push('/');
+                prefix.push_str(dir);
+                fs.entry(prefix.clone()).or_insert(FakeNode::Dir);
+            }
+            fs.insert(format!("/host/{rel}"), node.clone());
+        }
+        fs
+    }
+
+    fn look_path(fs: &BTreeMap<String, FakeNode>, name: &str) -> Option<String> {
+        let path_val = HELPER_PATH_ENV.strip_prefix("PATH=").unwrap();
+        for dir in path_val.split(':') {
+            let candidate = format!("{dir}/{name}");
+            if let Ok(Some((resolved, FakeNode::File))) = resolve_in_root(fs, &candidate) {
+                return Some(resolved);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn helper_image_layout_resolves_split_and_merged_usr_trees() {
+        // Split-/usr (OrbStack / Alpine arm64, no /lib64): sleep and sh live in
+        // /bin as absolute symlinks to /bin/busybox; chroot uses a relative link.
+        let orbstack = mount_host_into_helper(&[
+            ("/bin/busybox", FakeNode::File),
+            ("/bin/sh", FakeNode::Symlink("/bin/busybox".into())),
+            ("/bin/sleep", FakeNode::Symlink("/bin/busybox".into())),
+            (
+                "/usr/sbin/chroot",
+                FakeNode::Symlink("../../bin/busybox".into()),
+            ),
+            ("/usr/bin/test", FakeNode::Symlink("/bin/busybox".into())),
+            ("/lib/ld-musl-aarch64.so.1", FakeNode::File),
+        ]);
+        assert_eq!(
+            resolve_in_root(&orbstack, "/usr/bin/sleep"),
+            Ok(None),
+            "split-/usr fixture must not have /usr/bin/sleep"
+        );
+        for tool in ["sh", "sleep", "chroot", "test"] {
+            assert_eq!(
+                look_path(&orbstack, tool).as_deref(),
+                Some("/host/bin/busybox"),
+                "failed to resolve {tool} on split-/usr"
+            );
+        }
+        assert_eq!(
+            resolve_in_root(&orbstack, "/lib/ld-musl-aarch64.so.1"),
+            Ok(Some((
+                "/host/lib/ld-musl-aarch64.so.1".into(),
+                FakeNode::File
+            )))
+        );
+        assert_eq!(resolve_in_root(&orbstack, "/lib64"), Ok(None));
+
+        // Merged-/usr with relative symlinks (Ubuntu 24.04 / Debian / Fedora x86_64).
+        let ubuntu_rel = mount_host_into_helper(&[
+            ("/bin", FakeNode::Symlink("usr/bin".into())),
+            ("/sbin", FakeNode::Symlink("usr/sbin".into())),
+            ("/lib", FakeNode::Symlink("usr/lib".into())),
+            ("/lib64", FakeNode::Symlink("usr/lib64".into())),
+            ("/usr/bin/dash", FakeNode::File),
+            ("/usr/bin/sh", FakeNode::Symlink("dash".into())),
+            ("/usr/bin/sleep", FakeNode::File),
+            ("/usr/sbin/chroot", FakeNode::File),
+            ("/usr/lib64/ld-linux-x86-64.so.2", FakeNode::File),
+        ]);
+        assert_eq!(
+            look_path(&ubuntu_rel, "sh").as_deref(),
+            Some("/host/usr/bin/dash")
+        );
+        assert_eq!(
+            look_path(&ubuntu_rel, "sleep").as_deref(),
+            Some("/host/usr/bin/sleep")
+        );
+        assert_eq!(
+            look_path(&ubuntu_rel, "chroot").as_deref(),
+            Some("/host/usr/sbin/chroot")
+        );
+        assert_eq!(
+            resolve_in_root(&ubuntu_rel, "/lib64/ld-linux-x86-64.so.2"),
+            Ok(Some((
+                "/host/usr/lib64/ld-linux-x86-64.so.2".into(),
+                FakeNode::File
+            )))
+        );
+
+        // Merged-/usr with absolute symlinks and uutils chroot in /usr/bin (arm64, no /lib64).
+        let merged_abs = mount_host_into_helper(&[
+            ("/bin", FakeNode::Symlink("/usr/bin".into())),
+            ("/sbin", FakeNode::Symlink("/usr/sbin".into())),
+            ("/lib", FakeNode::Symlink("/usr/lib".into())),
+            ("/usr/bin/sh", FakeNode::File),
+            ("/usr/bin/sleep", FakeNode::File),
+            ("/usr/bin/chroot", FakeNode::File),
+            ("/usr/lib/ld-linux-aarch64.so.1", FakeNode::File),
+        ]);
+        assert_eq!(
+            look_path(&merged_abs, "sh").as_deref(),
+            Some("/host/usr/bin/sh")
+        );
+        assert_eq!(
+            look_path(&merged_abs, "sleep").as_deref(),
+            Some("/host/usr/bin/sleep")
+        );
+        assert_eq!(
+            look_path(&merged_abs, "chroot").as_deref(),
+            Some("/host/usr/bin/chroot")
+        );
+        assert_eq!(
+            resolve_in_root(&merged_abs, "/lib/ld-linux-aarch64.so.1"),
+            Ok(Some((
+                "/host/usr/lib/ld-linux-aarch64.so.1".into(),
+                FakeNode::File
+            )))
+        );
+
+        // Split-/usr glibc x86_64 (chroot in /sbin, loader in /lib64).
+        let split_glibc = mount_host_into_helper(&[
+            ("/bin/sh", FakeNode::File),
+            ("/bin/sleep", FakeNode::File),
+            ("/sbin/chroot", FakeNode::File),
+            ("/lib/x86_64-linux-gnu/libc.so.6", FakeNode::File),
+            ("/lib64/ld-linux-x86-64.so.2", FakeNode::File),
+        ]);
+        assert_eq!(
+            look_path(&split_glibc, "sh").as_deref(),
+            Some("/host/bin/sh")
+        );
+        assert_eq!(
+            look_path(&split_glibc, "sleep").as_deref(),
+            Some("/host/bin/sleep")
+        );
+        assert_eq!(
+            look_path(&split_glibc, "chroot").as_deref(),
+            Some("/host/sbin/chroot")
+        );
+        assert_eq!(
+            resolve_in_root(&split_glibc, "/lib64/ld-linux-x86-64.so.2"),
+            Ok(Some((
+                "/host/lib64/ld-linux-x86-64.so.2".into(),
+                FakeNode::File
+            )))
+        );
+    }
+
+    #[test]
+    fn helper_body_and_exec_use_host_root_and_path() {
+        let body = helper_body();
+        assert_eq!(body.image.as_deref(), Some(HELPER_IMAGE));
+        assert_ne!(HELPER_IMAGE, "cua-vmm/helper:1");
+        assert_eq!(
+            body.entrypoint.as_deref(),
+            Some(
+                [
+                    "sh".to_string(),
+                    "-c".to_string(),
+                    HELPER_IDLE_SCRIPT.to_string()
+                ]
+                .as_slice()
+            )
+        );
+        assert!(!HELPER_IDLE_SCRIPT.contains("/usr/bin/sleep"));
+        assert!(!HELPER_IDLE_SCRIPT.contains("infinity"));
+        assert_eq!(body.cmd, None);
+        assert_eq!(body.env, Some(vec![HELPER_PATH_ENV.to_string()]));
+        let labels = body.labels.unwrap();
+        assert_eq!(labels.get(LABEL_MANAGED).map(String::as_str), Some("true"));
+        assert_eq!(labels.get(LABEL_KIND).map(String::as_str), Some("helper"));
+        assert!(labels.contains_key(LABEL_CREATED));
+        assert!(labels.contains_key(LABEL_HOME));
+        let hc = body.host_config.unwrap();
+        assert_eq!(hc.runtime.as_deref(), Some("runc"));
+        assert_eq!(hc.privileged, Some(true));
+        assert_eq!(hc.pid_mode.as_deref(), Some("host"));
+        assert_eq!(hc.network_mode.as_deref(), Some("none"));
+        assert_eq!(hc.binds, Some(vec!["/:/host".to_string()]));
+        assert_eq!(hc.memory, Some(256 * 1024 * 1024));
+
+        let exec = helper_exec_options(&["nsenter", "-t", "1", "-n", "--", "sh", "-c", "true"]);
+        assert_eq!(
+            exec.cmd.unwrap(),
+            vec![
+                "chroot", "/host", "nsenter", "-t", "1", "-n", "--", "sh", "-c", "true"
+            ]
+        );
+        assert_eq!(exec.env, Some(vec![HELPER_PATH_ENV.to_string()]));
+        assert_eq!(exec.attach_stdout, Some(true));
+        assert_eq!(exec.attach_stderr, Some(true));
+    }
+
+    fn current_helper_inspect_json(id: &str, running: bool, paused: bool) -> serde_json::Value {
+        serde_json::json!({
+            "Id": id,
+            "State": {
+                "Running": running,
+                "Paused": paused,
+                "Restarting": false,
+                "Status": if paused { "paused" } else if running { "running" } else { "exited" }
+            },
+            "Config": {
+                "Image": HELPER_IMAGE,
+                "Entrypoint": helper_entrypoint(),
+                "Cmd": null,
+                "Env": [HELPER_PATH_ENV, "HOSTNAME=helper"],
+                "Labels": {
+                    LABEL_MANAGED: "true",
+                    LABEL_KIND: "helper",
+                    LABEL_HOME: "other-home-tag"
+                }
+            },
+            "HostConfig": {
+                "Runtime": "runc",
+                "Privileged": true,
+                "PidMode": "host",
+                "NetworkMode": "none",
+                "Binds": ["/:/host"],
+                "Memory": 0
+            }
+        })
+    }
+
+    fn legacy_helper_inspect_json(id: &str, running: bool) -> serde_json::Value {
+        serde_json::json!({
+            "Id": id,
+            "State": {
+                "Running": running,
+                "Paused": false,
+                "Restarting": false,
+                "Status": if running { "running" } else { "created" }
+            },
+            "Config": {
+                "Image": "cua-vmm/helper:1",
+                "Entrypoint": ["/usr/bin/sleep", "infinity"],
+                "Env": ["HOSTNAME=helper"],
+                "Labels": {
+                    LABEL_MANAGED: "true",
+                    LABEL_KIND: "helper",
+                    LABEL_HOME: "deadbeef1234"
+                }
+            },
+            "HostConfig": {
+                "Runtime": "runc",
+                "Privileged": true,
+                "PidMode": "host",
+                "NetworkMode": "none",
+                "Binds": ["/usr:/usr:ro", "/:/host"],
+                "Memory": 268435456
+            }
+        })
+    }
+
+    fn inspect_from(v: serde_json::Value) -> bollard::models::ContainerInspectResponse {
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn helper_matches_accepts_current_and_rejects_stale_configs() {
+        assert!(helper_matches(&inspect_from(current_helper_inspect_json(
+            "ok", true, false
+        ))));
+
+        // Empty Cmd vec, Podman localhost/ prefix, and expanded rw bind options.
+        let mut podman = current_helper_inspect_json("pod", true, false);
+        podman["Config"]["Cmd"] = serde_json::json!([]);
+        podman["Config"]["Image"] = serde_json::json!(format!("localhost/{HELPER_IMAGE}"));
+        podman["HostConfig"]["Binds"] = serde_json::json!(["/:/host:rw,rprivate,rbind"]);
+        assert!(helper_matches(&inspect_from(podman)));
+
+        // Legacy cua-vmm/helper:1.
+        assert!(!helper_matches(&inspect_from(legacy_helper_inspect_json(
+            "old", false
+        ))));
+        assert!(!helper_matches(&inspect_from(legacy_helper_inspect_json(
+            "old", true
+        ))));
+
+        type Mutation = (&'static str, fn(&mut serde_json::Value));
+        let mutations: [Mutation; 13] = [
+            ("old image", |v| {
+                v["Config"]["Image"] = serde_json::json!("cua-vmm/helper:1");
+            }),
+            ("untagged digest", |v| {
+                v["Config"]["Image"] = serde_json::json!("sha256:abc123");
+            }),
+            ("old entrypoint", |v| {
+                v["Config"]["Entrypoint"] = serde_json::json!(["/usr/bin/sleep", "infinity"]);
+            }),
+            ("non-empty cmd", |v| {
+                v["Config"]["Cmd"] = serde_json::json!(["extra"]);
+            }),
+            ("missing PATH", |v| {
+                v["Config"]["Env"] = serde_json::json!(["HOSTNAME=helper"]);
+            }),
+            ("legacy binds", |v| {
+                v["HostConfig"]["Binds"] = serde_json::json!(["/usr:/usr:ro", "/:/host"]);
+            }),
+            ("read-only host bind", |v| {
+                v["HostConfig"]["Binds"] = serde_json::json!(["/:/host:ro,rprivate"]);
+            }),
+            ("wrong runtime", |v| {
+                v["HostConfig"]["Runtime"] = serde_json::json!("runsc");
+            }),
+            ("not privileged", |v| {
+                v["HostConfig"]["Privileged"] = serde_json::json!(false);
+            }),
+            ("wrong pid mode", |v| {
+                v["HostConfig"]["PidMode"] = serde_json::json!("");
+            }),
+            ("wrong network mode", |v| {
+                v["HostConfig"]["NetworkMode"] = serde_json::json!("bridge");
+            }),
+            ("wrong kind label", |v| {
+                v["Config"]["Labels"][LABEL_KIND] = serde_json::json!("sandbox");
+            }),
+            ("missing managed label", |v| {
+                v["Config"]["Labels"].as_object_mut().unwrap().clear();
+            }),
+        ];
+        for (label, mutate) in mutations {
+            let mut v = current_helper_inspect_json("m", true, false);
+            mutate(&mut v);
+            assert!(
+                !helper_matches(&inspect_from(v)),
+                "expected mismatch for {label}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn helper_idle_script_exits_on_sigterm_and_when_sleep_missing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sentinel = dir.path().join("keep");
+        let arg_file = dir.path().join("arg");
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(&sentinel, b"1").unwrap();
+        let fake_sleep = bin.join("sleep");
+        std::fs::write(
+            &fake_sleep,
+            format!(
+                "#!/bin/sh\nprintf '%s' \"$1\" > '{}'\nn=0\nwhile [ -f '{}' ] && [ \"$n\" -lt 200 ]; do /bin/sleep 0.05; n=$((n + 1)); done\n",
+                arg_file.display(),
+                sentinel.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_sleep, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", HELPER_IDLE_SCRIPT])
+            .env_clear()
+            .env("PATH", &bin)
+            .spawn()
+            .unwrap();
+        let start = std::time::Instant::now();
+        while !arg_file.exists() && start.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(std::fs::read_to_string(&arg_file).unwrap(), "3600");
+        assert!(child.try_wait().unwrap().is_none());
+
+        let pid = i32::try_from(child.id()).unwrap();
+        assert!(pid > 1);
+        // SAFETY: `pid` is the live direct child spawned above.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+
+        let wait_start = std::time::Instant::now();
+        let status = loop {
+            if let Some(st) = child.try_wait().unwrap() {
+                break st;
+            }
+            if wait_start.elapsed() >= Duration::from_secs(3) {
+                let _ = child.kill();
+                let _ = std::fs::remove_file(&sentinel);
+                panic!("helper idle script did not exit promptly on SIGTERM");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let _ = std::fs::remove_file(&sentinel);
+        assert_eq!(
+            status.code(),
+            Some(0),
+            "expected clean exit 0, got {status}"
+        );
+
+        // Without `sleep` on PATH the script must exit non-zero instead of spinning.
+        let empty = dir.path().join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", HELPER_IDLE_SCRIPT])
+            .env_clear()
+            .env("PATH", &empty)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "expected failure when sleep missing");
+    }
+
+    #[derive(Clone, Debug)]
+    struct RecordedReq {
+        method: String,
+        target: String,
+        body: Vec<u8>,
+    }
+
+    async fn spawn_fake_docker<F>(
+        handler: F,
+    ) -> (Docker, std::sync::Arc<std::sync::Mutex<Vec<RecordedReq>>>)
+    where
+        F: Fn(&RecordedReq) -> (u16, String, Vec<u8>) + Send + Sync + 'static,
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log_task = log.clone();
+        let handler = std::sync::Arc::new(handler);
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let log = log_task.clone();
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                    let mut lines = head.lines();
+                    let req_line = lines.next().unwrap_or_default();
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or_default().to_string();
+                    let target = parts.next().unwrap_or_default().to_string();
+                    let mut content_len = 0usize;
+                    let mut chunked = false;
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            } else if k.eq_ignore_ascii_case("transfer-encoding")
+                                && v.to_ascii_lowercase().contains("chunked")
+                            {
+                                chunked = true;
+                            }
+                        }
+                    }
+                    let mut rest = buf[header_end..].to_vec();
+                    let body = if chunked {
+                        let mut decoded = Vec::new();
+                        loop {
+                            let Some(crlf) = rest.windows(2).position(|w| w == b"\r\n") else {
+                                let n = sock.read(&mut tmp).await.unwrap_or(0);
+                                if n == 0 {
+                                    break;
+                                }
+                                rest.extend_from_slice(&tmp[..n]);
+                                continue;
+                            };
+                            let sz_str = String::from_utf8_lossy(&rest[..crlf]);
+                            let sz = usize::from_str_radix(
+                                sz_str.split(';').next().unwrap_or("0").trim(),
+                                16,
+                            )
+                            .unwrap_or(0);
+                            while rest.len() < crlf + 2 + sz + 2 {
+                                let n = sock.read(&mut tmp).await.unwrap_or(0);
+                                if n == 0 {
+                                    break;
+                                }
+                                rest.extend_from_slice(&tmp[..n]);
+                            }
+                            if sz == 0 {
+                                break;
+                            }
+                            decoded.extend_from_slice(&rest[crlf + 2..crlf + 2 + sz]);
+                            rest.drain(..crlf + 2 + sz + 2);
+                        }
+                        decoded
+                    } else {
+                        while rest.len() < content_len {
+                            let n = sock.read(&mut tmp).await.unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            rest.extend_from_slice(&tmp[..n]);
+                        }
+                        rest.truncate(content_len);
+                        rest
+                    };
+                    let req = RecordedReq {
+                        method,
+                        target,
+                        body,
+                    };
+                    let (status, content_type, resp_body) = handler(&req);
+                    log.lock().unwrap().push(req);
+                    let resp = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        resp_body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(&resp_body).await;
+                });
+            }
+        });
+
+        let docker =
+            Docker::connect_with_http(&format!("http://{addr}"), 10, bollard::API_DEFAULT_VERSION)
+                .unwrap();
+        (docker, log)
+    }
+
+    fn strip_api_version(target: &str) -> &str {
+        if let Some(rest) = target.strip_prefix("/v")
+            && let Some(idx) = rest.find('/')
+            && rest[..idx].chars().all(|c| c.is_ascii_digit() || c == '.')
+        {
+            return &rest[idx..];
+        }
+        target
+    }
+
+    fn json_resp(status: u16, v: serde_json::Value) -> (u16, String, Vec<u8>) {
+        (
+            status,
+            "application/json".into(),
+            v.to_string().into_bytes(),
+        )
+    }
+
+    #[tokio::test]
+    async fn helper_ensure_recreates_stale_created_and_running_and_handles_races() {
+        // 1. Fresh engine: imports cua-vmm/helper:2 with ENV PATH, creates, starts.
+        let (docker, log) = spawn_fake_docker(|req| {
+            let p = strip_api_version(&req.target);
+            match (req.method.as_str(), p.split('?').next().unwrap()) {
+                ("GET", "/containers/cua-runsc-helper/json") => {
+                    json_resp(404, serde_json::json!({"message": "No such container"}))
+                }
+                ("GET", path) if path.starts_with("/images/") && path.ends_with("/json") => {
+                    json_resp(404, serde_json::json!({"message": "No such image"}))
+                }
+                ("POST", "/images/create") => {
+                    json_resp(200, serde_json::json!({"status": "sha256:helper2"}))
+                }
+                ("POST", "/containers/create") => {
+                    json_resp(201, serde_json::json!({"Id": "new-1", "Warnings": []}))
+                }
+                ("POST", "/containers/cua-runsc-helper/start") => {
+                    (204, "application/json".into(), vec![])
+                }
+                other => panic!("unexpected request: {other:?}"),
+            }
+        })
+        .await;
+        Helper::new(docker).ensure().await.unwrap();
+        let reqs = log.lock().unwrap().clone();
+        let methods: Vec<String> = reqs
+            .iter()
+            .map(|r| {
+                format!(
+                    "{} {}",
+                    r.method,
+                    strip_api_version(&r.target).split('?').next().unwrap()
+                )
+            })
+            .collect();
+        assert_eq!(methods[0], "GET /containers/cua-runsc-helper/json");
+        assert!(methods[1].starts_with("GET /images/"));
+        assert_eq!(methods[2], "POST /images/create");
+        assert_eq!(methods[3], "POST /containers/create");
+        assert_eq!(methods[4], "POST /containers/cua-runsc-helper/start");
+        assert!(reqs[2].target.contains("tag=2"), "{}", reqs[2].target);
+        assert!(reqs[2].target.contains("ENV"), "{}", reqs[2].target);
+        assert_eq!(reqs[2].body, helper_tar().unwrap());
+        let created: serde_json::Value = serde_json::from_slice(&reqs[3].body).unwrap();
+        assert_eq!(created["Image"], HELPER_IMAGE);
+        assert_eq!(
+            created["HostConfig"]["Binds"],
+            serde_json::json!(["/:/host"])
+        );
+        assert_eq!(created["Env"], serde_json::json!([HELPER_PATH_ENV]));
+
+        // 2 & 3. Legacy cua-vmm/helper:1 (both stuck `created` on OrbStack and `running` on Ubuntu)
+        // is removed by container ID without attempting to start it, then recreated.
+        for (old_id, running) in [("old-created", false), ("old-running", true)] {
+            let (docker, log) = spawn_fake_docker(move |req| {
+                let p = strip_api_version(&req.target);
+                let path = p.split('?').next().unwrap();
+                match (req.method.as_str(), path) {
+                    ("GET", "/containers/cua-runsc-helper/json") => {
+                        json_resp(200, legacy_helper_inspect_json(old_id, running))
+                    }
+                    ("DELETE", d) if d == format!("/containers/{old_id}") => {
+                        assert!(p.contains("force=true"), "{p}");
+                        (204, "application/json".into(), vec![])
+                    }
+                    ("GET", ip) if ip.starts_with("/images/") && ip.ends_with("/json") => {
+                        json_resp(200, serde_json::json!({"Id": "sha256:helper2"}))
+                    }
+                    ("POST", "/containers/create") => {
+                        json_resp(201, serde_json::json!({"Id": "new-2", "Warnings": []}))
+                    }
+                    ("POST", "/containers/cua-runsc-helper/start") => {
+                        (204, "application/json".into(), vec![])
+                    }
+                    other => panic!("unexpected request for {old_id}: {other:?}"),
+                }
+            })
+            .await;
+            Helper::new(docker).ensure().await.unwrap();
+            let reqs = log.lock().unwrap().clone();
+            let starts = reqs
+                .iter()
+                .filter(|r| r.method == "POST" && r.target.contains("/start"))
+                .count();
+            assert_eq!(starts, 1, "must not start stale {old_id} before recreating");
+            assert!(
+                reqs.iter()
+                    .any(|r| r.method == "DELETE" && r.target.contains(old_id)),
+                "must remove stale container by id {old_id}"
+            );
+        }
+
+        // 4. Current matching helper already running: single inspect only.
+        let (docker, log) = spawn_fake_docker(|req| {
+            let path = strip_api_version(&req.target).split('?').next().unwrap();
+            assert_eq!(
+                (req.method.as_str(), path),
+                ("GET", "/containers/cua-runsc-helper/json")
+            );
+            json_resp(200, current_helper_inspect_json("cur-run", true, false))
+        })
+        .await;
+        Helper::new(docker).ensure().await.unwrap();
+        assert_eq!(log.lock().unwrap().len(), 1);
+
+        // 5. Current matching helper stopped: restarted in place without recreate.
+        let (docker, log) = spawn_fake_docker(|req| {
+            let path = strip_api_version(&req.target).split('?').next().unwrap();
+            match (req.method.as_str(), path) {
+                ("GET", "/containers/cua-runsc-helper/json") => {
+                    json_resp(200, current_helper_inspect_json("cur-stop", false, false))
+                }
+                ("POST", "/containers/cua-runsc-helper/start") => {
+                    (204, "application/json".into(), vec![])
+                }
+                other => panic!("unexpected request: {other:?}"),
+            }
+        })
+        .await;
+        Helper::new(docker).ensure().await.unwrap();
+        assert_eq!(log.lock().unwrap().len(), 2);
+
+        // 6. Current matching helper stopped whose start fails: removed and recreated.
+        let start_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sc = start_calls.clone();
+        let (docker, log) = spawn_fake_docker(move |req| {
+            let path = strip_api_version(&req.target).split('?').next().unwrap();
+            match (req.method.as_str(), path) {
+                ("GET", "/containers/cua-runsc-helper/json") => {
+                    json_resp(200, current_helper_inspect_json("cur-bad", false, false))
+                }
+                ("POST", "/containers/cua-runsc-helper/start") => {
+                    if sc.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                        json_resp(
+                            500,
+                            serde_json::json!({"message": "OCI runtime create failed"}),
+                        )
+                    } else {
+                        (204, "application/json".into(), vec![])
+                    }
+                }
+                ("DELETE", "/containers/cur-bad") => (204, "application/json".into(), vec![]),
+                ("GET", ip) if ip.starts_with("/images/") && ip.ends_with("/json") => {
+                    json_resp(200, serde_json::json!({"Id": "sha256:helper2"}))
+                }
+                ("POST", "/containers/create") => {
+                    json_resp(201, serde_json::json!({"Id": "cur-new", "Warnings": []}))
+                }
+                other => panic!("unexpected request: {other:?}"),
+            }
+        })
+        .await;
+        Helper::new(docker).ensure().await.unwrap();
+        assert_eq!(start_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(
+            log.lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.method == "DELETE" && r.target.contains("cur-bad"))
+        );
+
+        // 7. Paused helper (`Running: true, Paused: true`): recreated instead of treated as running.
+        let (docker, log) = spawn_fake_docker(|req| {
+            let path = strip_api_version(&req.target).split('?').next().unwrap();
+            match (req.method.as_str(), path) {
+                ("GET", "/containers/cua-runsc-helper/json") => {
+                    json_resp(200, current_helper_inspect_json("cur-paused", true, true))
+                }
+                ("DELETE", "/containers/cur-paused") => (204, "application/json".into(), vec![]),
+                ("GET", ip) if ip.starts_with("/images/") && ip.ends_with("/json") => {
+                    json_resp(200, serde_json::json!({"Id": "sha256:helper2"}))
+                }
+                ("POST", "/containers/create") => {
+                    json_resp(201, serde_json::json!({"Id": "cur-fresh", "Warnings": []}))
+                }
+                ("POST", "/containers/cua-runsc-helper/start") => {
+                    (204, "application/json".into(), vec![])
+                }
+                other => panic!("unexpected request: {other:?}"),
+            }
+        })
+        .await;
+        Helper::new(docker).ensure().await.unwrap();
+        assert!(
+            log.lock()
+                .unwrap()
+                .iter()
+                .any(|r| r.method == "DELETE" && r.target.contains("cur-paused"))
+        );
+
+        // 8. Concurrent upgrade race: stale remove returns 404, create returns 409, start returns 304.
+        let (docker, _) = spawn_fake_docker(|req| {
+            let path = strip_api_version(&req.target).split('?').next().unwrap();
+            match (req.method.as_str(), path) {
+                ("GET", "/containers/cua-runsc-helper/json") => {
+                    json_resp(200, legacy_helper_inspect_json("old-race", false))
+                }
+                ("DELETE", "/containers/old-race") => {
+                    json_resp(404, serde_json::json!({"message": "No such container"}))
+                }
+                ("GET", ip) if ip.starts_with("/images/") && ip.ends_with("/json") => {
+                    json_resp(200, serde_json::json!({"Id": "sha256:helper2"}))
+                }
+                ("POST", "/containers/create") => {
+                    json_resp(409, serde_json::json!({"message": "Conflict"}))
+                }
+                ("POST", "/containers/cua-runsc-helper/start") => {
+                    (304, "application/json".into(), vec![])
+                }
+                other => panic!("unexpected request: {other:?}"),
+            }
+        })
+        .await;
+        Helper::new(docker).ensure().await.unwrap();
     }
 
     /// The wrapper, run against a fake runsc that records its argv.

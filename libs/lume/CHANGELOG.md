@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.11.3](https://github.com/trycua/cua/compare/lume-v0.11.2...lume-v0.11.3) (2026-12-22)
+
+
+### Bug Fixes
+
+* **lume:** locate Recovery menus via OCR and pin English prev-lang:kbd ([#10155](https://github.com/trycua/cua/issues/10155)) ([7ff5ab2](https://github.com/trycua/cua/commit/7ff5ab2d36f8ff96c5dcecb26731760a5c91e950)), closes [#7525](https://github.com/trycua/cua/issues/7525)
+* **lume:** skip Setup Assistant across macOS builds and add SSH fallback ([#10156](https://github.com/trycua/cua/issues/10156)) ([b3da926](https://github.com/trycua/cua/commit/b3da926a09eba8d5ae4dbe4cb97c9ba9c1529803))
+
 ## [0.11.2](https://github.com/trycua/cua/compare/lume-v0.11.1...lume-v0.11.2) (2026-12-22)
 
 

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.22.3](https://github.com/trycua/cua/compare/cua-spacesd-v0.22.2...cua-spacesd-v0.22.3) (2026-12-22)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** declare no frame reordering in the macOS H.264 SPS ([#10128](https://github.com/trycua/cua/issues/10128)) ([d4daf0c](https://github.com/trycua/cua/commit/d4daf0c8abc7c9ca33d7666fd35b908a1b8af703))
+
 ## [0.22.2](https://github.com/trycua/cua/compare/cua-spacesd-v0.22.1...cua-spacesd-v0.22.2) (2026-12-22)
 
 

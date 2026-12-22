@@ -534,6 +534,42 @@ fn window_class_name(hwnd: HWND) -> String {
     }
 }
 
+/// One launch poll. A packaged desktop app such as Notepad owns its windows
+/// directly, so waiting for an ApplicationFrameHost frame will always time out.
+pub(crate) fn find_packaged_launch_windows(app_pid: u32) -> Vec<WindowInfo> {
+    select_packaged_launch_windows(
+        resolve_uwp_host_window(app_pid),
+        || list_windows(Some(app_pid)),
+        window_class_name,
+    )
+}
+
+fn select_packaged_launch_windows(
+    frame: Option<WindowInfo>,
+    app_windows: impl FnOnce() -> Vec<WindowInfo>,
+    class_name: impl Fn(HWND) -> String,
+) -> Vec<WindowInfo> {
+    if let Some(frame) = frame {
+        return vec![frame];
+    }
+
+    // A CoreWindow can still be waiting to be reparented into its frame.
+    // Once a directly owned window is ready, keep the whole PID listing in
+    // z-order, including minimized windows, just like the normal launch path.
+    let windows = app_windows();
+    if windows.iter().any(|w| {
+        w.is_on_screen
+            && !matches!(
+                class_name(HWND(w.hwnd as *mut _)).as_str(),
+                "" | "Windows.UI.Core.CoreWindow"
+            )
+    }) {
+        windows
+    } else {
+        Vec::new()
+    }
+}
+
 /// Resolve a packaged-app (UWP) process id to the `ApplicationFrameWindow`
 /// that actually hosts it.
 ///
@@ -838,8 +874,8 @@ mod exact_window_tests {
     use super::{
         exact_window_from_probe, lookup_window_for_pid_with, merge_top_level_windows,
         owner_chain_reaches_target, post_action_foreground_allowed, select_new_explorer_windows,
-        target_dismissed, window_is_on_screen, PidWindowLookup, PostActionForegroundRelation,
-        WindowInfo,
+        select_packaged_launch_windows, target_dismissed, window_is_on_screen, PidWindowLookup,
+        PostActionForegroundRelation, WindowInfo,
     };
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -856,6 +892,45 @@ mod exact_window_tests {
             is_on_screen: true,
             minimized: false,
         }
+    }
+
+    #[test]
+    fn packaged_desktop_windows_are_ready_on_the_first_frame_miss() {
+        let mut minimized = window(42, 11);
+        minimized.minimized = true;
+        minimized.is_on_screen = false;
+        let wins = select_packaged_launch_windows(
+            None,
+            || vec![window(42, 10), minimized],
+            |_| "Notepad".into(),
+        );
+        assert_eq!(wins.iter().map(|w| w.hwnd).collect::<Vec<_>>(), [10, 11]);
+    }
+
+    #[test]
+    fn a_transient_core_window_or_off_screen_window_does_not_end_the_frame_wait() {
+        let mut hidden = window(42, 11);
+        hidden.is_on_screen = false;
+        let wins = select_packaged_launch_windows(
+            None,
+            || vec![window(42, 10), hidden],
+            |hwnd| match hwnd.0 as u64 {
+                10 => "Windows.UI.Core.CoreWindow".into(),
+                _ => "Notepad".into(),
+            },
+        );
+        assert!(wins.is_empty());
+    }
+
+    #[test]
+    fn a_hosted_launch_reports_only_the_matching_frame_and_its_owner() {
+        let wins = select_packaged_launch_windows(
+            Some(window(77, 20)),
+            || vec![window(42, 10)],
+            |_| "Notepad".into(),
+        );
+        assert_eq!(wins.len(), 1);
+        assert_eq!((wins[0].pid, wins[0].hwnd), (77, 20));
     }
 
     #[test]

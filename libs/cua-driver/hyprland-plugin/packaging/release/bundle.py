@@ -65,6 +65,7 @@ tests/desktop_fault_policy_fixture.cpp
 tests/desktop_fault_policy_test.py
 tests/drag_geometry_test.cpp
 tests/external_pointer_motion_test.cpp
+tests/foreground_constraint_test.py
 tests/foreground_route_test.cpp
 tests/foreground_modifiers_test.py
 tests/input_grant_test.cpp

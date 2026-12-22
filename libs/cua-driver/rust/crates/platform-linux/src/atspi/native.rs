@@ -714,6 +714,7 @@ struct Visited<'a> {
     enabled: Option<bool>,
     selected: Option<bool>,
     selectable: bool,
+    editable_state: bool,
     /// False when the toolkit's state set is known and marks the widget
     /// neither `Showing` nor `Visible`: it exists in the tree but is hidden
     /// (a widget on an unmapped page). Unknown state sets count as showing.
@@ -3290,6 +3291,10 @@ async fn collect_visited_bounded_opts<'a>(
             .as_ref()
             .and_then(|state| state.as_ref().ok())
             .is_some_and(|state| state.contains(State::Selectable));
+        let editable_state = state_r
+            .as_ref()
+            .and_then(|state| state.as_ref().ok())
+            .is_some_and(|state| state.contains(State::Editable));
         let (showing, offscreen) = state_r
             .as_ref()
             .and_then(|state| state.as_ref().ok())
@@ -3424,6 +3429,7 @@ async fn collect_visited_bounded_opts<'a>(
                 has_editable,
                 has_value,
                 selectable,
+                editable_state,
                 has_component,
                 enabled,
             );
@@ -3570,6 +3576,7 @@ async fn collect_visited_bounded_opts<'a>(
             enabled,
             selected,
             selectable,
+            editable_state,
             showing,
             offscreen,
             collapsed_children,
@@ -4185,9 +4192,13 @@ fn is_enabled_state(state: &StateSet) -> bool {
 /// no Action even though a coordinate click on their bounds is operable. Keep
 /// every such control in the shared index space so physical-input fallbacks can
 /// address it without inventing pixels in the caller. Some GTK4 buttons expose
-/// only Component plus their control role; include those too. Passive
-/// component-backed labels and containers remain outside the index, and so does
-/// a node whose state set could not be read.
+/// only Component plus their control role; include those too. AccessKit text
+/// inputs (`entry` and `password text`) likewise expose Component plus
+/// `State::Editable` without `Interface::EditableText` or `Interface::Action`;
+/// include those while keeping read-only text roles, `State::Editable`
+/// rich-text descendants (such as `paragraph` and `section`), passive
+/// component-backed labels and containers, and nodes whose state set could not
+/// be read outside the index.
 ///
 /// A disabled control is indexed and published with `enabled: false`, as on
 /// macOS: enablement is state the caller needs to read (a form's Save button),
@@ -4206,23 +4217,28 @@ fn is_indexable(v: &Visited) -> bool {
             v.has_editable,
             v.has_value,
             v.selectable,
+            v.editable_state,
             v.has_component,
             v.enabled,
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn is_indexable_capabilities(
     role: &str,
     has_action: bool,
     has_editable: bool,
     has_value: bool,
     has_selectable_state: bool,
+    has_editable_state: bool,
     has_component: bool,
     enabled: Option<bool>,
 ) -> bool {
     let normalized_role = role.trim().to_ascii_lowercase();
-    let pixel_addressable_control =
-        has_component && matches!(normalized_role.as_str(), "button" | "push button");
+    let pixel_addressable_control = has_component
+        && (matches!(normalized_role.as_str(), "button" | "push button")
+            || (has_editable_state
+                && matches!(normalized_role.as_str(), "entry" | "password text")));
     !is_passive_role(&normalized_role)
         && (has_action
             || has_editable
@@ -11639,12 +11655,14 @@ mod coord_tests {
             true,
             false,
             false,
+            false,
             true,
             Some(true)
         ));
         assert!(is_indexable_capabilities(
             "button",
             true,
+            false,
             false,
             false,
             false,
@@ -11657,6 +11675,7 @@ mod coord_tests {
             false,
             true,
             false,
+            false,
             true,
             Some(true)
         ));
@@ -11666,11 +11685,13 @@ mod coord_tests {
             false,
             false,
             true,
+            false,
             true,
             Some(true)
         ));
         assert!(!is_indexable_capabilities(
             "label",
+            false,
             false,
             false,
             false,
@@ -11684,15 +11705,17 @@ mod coord_tests {
             false,
             false,
             false,
+            false,
             true,
             Some(false)
         ));
         assert!(!is_indexable_capabilities(
-            "button", true, false, false, false, true, None
+            "button", true, false, false, false, false, true, None
         ));
         assert!(!is_indexable_capabilities(
             "label",
             true,
+            false,
             false,
             false,
             false,
@@ -11866,6 +11889,7 @@ mod coord_tests {
                 false,
                 false,
                 false,
+                false,
                 true,
                 Some(true)
             ));
@@ -11875,12 +11899,13 @@ mod coord_tests {
     #[test]
     fn component_role_fallback_rejects_unverified_or_passive_nodes() {
         assert!(!is_indexable_capabilities(
-            "button", false, false, false, false, true, None
+            "button", false, false, false, false, false, true, None
         ));
         // A disabled component-only button is indexed so its `enabled: false`
         // can be read.
         assert!(is_indexable_capabilities(
             "button",
+            false,
             false,
             false,
             false,
@@ -11895,6 +11920,7 @@ mod coord_tests {
             false,
             false,
             false,
+            false,
             Some(true)
         ));
         for role in ["label", "application", "panel", "frame", "window"] {
@@ -11904,9 +11930,115 @@ mod coord_tests {
                 false,
                 false,
                 false,
+                false,
                 true,
                 Some(true)
             ));
+        }
+    }
+
+    #[test]
+    fn editable_state_component_text_inputs_are_indexed() {
+        for role in ["entry", "password text", " Entry ", "Password Text"] {
+            assert!(
+                is_indexable_capabilities(role, false, false, false, false, true, true, Some(true)),
+                "{role}"
+            );
+            // Disabled editable text inputs stay indexed so callers can read
+            // `enabled: false`, matching component-only buttons.
+            assert!(
+                is_indexable_capabilities(
+                    role,
+                    false,
+                    false,
+                    false,
+                    false,
+                    true,
+                    true,
+                    Some(false)
+                ),
+                "{role} disabled"
+            );
+        }
+    }
+
+    #[test]
+    fn editable_state_fallback_rejects_readonly_non_input_and_boundless_nodes() {
+        for role in ["entry", "password text"] {
+            // Read-only inputs without State::Editable, EditableText, or Action.
+            assert!(
+                !is_indexable_capabilities(
+                    role,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    true,
+                    Some(true)
+                ),
+                "{role} read-only"
+            );
+            // Without Component, EditableText, or Action, the node has no route.
+            assert!(
+                !is_indexable_capabilities(
+                    role,
+                    false,
+                    false,
+                    false,
+                    false,
+                    true,
+                    false,
+                    Some(true)
+                ),
+                "{role} without component"
+            );
+            // Unreadable state set.
+            assert!(
+                !is_indexable_capabilities(role, false, false, false, false, true, true, None),
+                "{role} missing enabled"
+            );
+        }
+        // Read-only text nodes without State::Editable or EditableText.
+        assert!(!is_indexable_capabilities(
+            "text",
+            false,
+            false,
+            false,
+            false,
+            false,
+            true,
+            Some(true)
+        ));
+        // Passive nodes and rich-text containers stay outside the index even
+        // when they carry Component and inherit State::Editable.
+        for role in [
+            "label",
+            "static",
+            "static text",
+            "separator",
+            "filler",
+            "image",
+            "icon",
+            "paragraph",
+            "section",
+            "panel",
+        ] {
+            for has_editable_state in [false, true] {
+                assert!(
+                    !is_indexable_capabilities(
+                        role,
+                        false,
+                        false,
+                        false,
+                        false,
+                        has_editable_state,
+                        true,
+                        Some(true)
+                    ),
+                    "{role} editable_state={has_editable_state}"
+                );
+            }
         }
     }
 

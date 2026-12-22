@@ -325,7 +325,7 @@ pub(crate) struct DesktopLayout {
 }
 
 /// `major.minor` and the full version from KWin's support report.
-fn reported_version(support: &str) -> Option<((u32, u32), String)> {
+pub(crate) fn reported_version(support: &str) -> Option<((u32, u32), String)> {
     let (_, rest) = support.split_once("KWin version: ")?;
     let end = rest
         .find(|c: char| !c.is_ascii_digit() && c != '.')

@@ -223,7 +223,11 @@ pub fn with_target_foreground<T>(
     if kwin_helper::trusted_window_for_id(pid, window_id).is_some() {
         // A helper token has no activation route; KWin input goes through the
         // window handles of the KWin capture adapter above.
-        policy::delivery(&facts::Fact::Known(false))?;
+        return Err(append_kwin_registration_hint(
+            policy::delivery(&facts::Fact::Known(false))
+                .expect_err("Known(false) delivery always refuses"),
+            true,
+        ));
     }
     if shell_helper::trusted_window_for_id(pid, window_id).is_some() {
         return transaction(
@@ -243,9 +247,25 @@ pub fn with_target_foreground<T>(
             |(), (pid, prior), cleanup| shell_helper::trusted_focus_window(pid, prior, cleanup),
         );
     }
-    anyhow::bail!(
-        "foreground_unavailable: no trusted Wayland compositor adapter can confirm exact target window {window_id} for pid {pid}; no global keyboard input was sent"
-    )
+    Err(append_kwin_registration_hint(
+        anyhow::anyhow!(
+            "foreground_unavailable: no trusted Wayland compositor adapter can confirm exact target window {window_id} for pid {pid}; no global keyboard input was sent"
+        ),
+        crate::wayland::kwin_capture::is_confirmed_session(),
+    ))
+}
+
+fn append_kwin_registration_hint(error: anyhow::Error, confirmed_kwin: bool) -> anyhow::Error {
+    let hint = confirmed_kwin
+        .then(crate::wayland::kwin_access::input_refusal_hint)
+        .flatten();
+    match hint {
+        Some(hint) => anyhow::anyhow!(
+            "{}",
+            crate::kwin_registration::append_hint(&error.to_string(), Some(&hint))
+        ),
+        None => error,
+    }
 }
 
 /// Which previously active KWin window to re-activate after an action on

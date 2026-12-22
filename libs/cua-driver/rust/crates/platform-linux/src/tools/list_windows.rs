@@ -69,12 +69,12 @@ impl Tool for ListWindowsTool {
         use cua_driver_core::tool_args::ArgsExt;
         let filter_pid = args.opt_u64("pid").map(|v| v as u32);
         let on_screen_only = args.bool_or("on_screen_only", false);
-        let mut windows = match tokio::task::spawn_blocking(move || {
-            crate::wayland::list_windows_checked(filter_pid)
+        let (mut windows, kwin_note) = match tokio::task::spawn_blocking(move || {
+            crate::wayland::list_windows_checked_with_note(filter_pid)
         })
         .await
         {
-            Ok(Ok(windows)) => windows,
+            Ok(Ok(result)) => result,
             Ok(Err(error)) => return ToolResult::error(format!("{error:#}")),
             Err(error) => return ToolResult::error(format!("Task error: {error}")),
         };
@@ -112,6 +112,9 @@ impl Tool for ListWindowsTool {
             none_listed,
             filter_pid.and_then(crate::atspi::unlisted_window_note),
         ) {
+            lines.push(note);
+        }
+        if let Some(note) = kwin_note {
             lines.push(note);
         }
         let structured =

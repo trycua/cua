@@ -331,6 +331,8 @@ fn probe_x11_root_read() -> X11RootRead {
     X11RootRead::Unreachable
 }
 
+use crate::kwin_registration::{registration_problem, KwinEntry};
+
 /// The KWin adapter's switch, as the capture dispatch reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum KwinSwitch {
@@ -338,15 +340,6 @@ enum KwinSwitch {
     /// tiers decide.
     Off,
     On(KwinEntry),
-}
-
-/// What the desktop entry KWin 6.7 and older grant from says about this executable.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum KwinEntry {
-    Current,
-    Missing,
-    Other(String),
-    Ungranted(String),
 }
 
 #[cfg(target_os = "linux")]
@@ -364,13 +357,7 @@ fn kwin_switch() -> KwinSwitch {
 
 #[cfg(target_os = "linux")]
 fn kwin_entry(entry: crate::wayland::kwin_access::Entry) -> KwinEntry {
-    use crate::wayland::kwin_access::Entry;
-    match entry {
-        Entry::Current(_) => KwinEntry::Current,
-        Entry::None => KwinEntry::Missing,
-        Entry::Other(path) => KwinEntry::Other(path.display().to_string()),
-        Entry::Ungranted(path) => KwinEntry::Ungranted(path.display().to_string()),
-    }
+    entry.to_registration()
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -387,17 +374,7 @@ fn kwin_capture_first(kwin: &KwinSwitch) -> Option<CheckEntry> {
          through KWin ScreenShot2 first, with no portal request; the native tiers \
          and the Screenshot portal are the fallback."
         .to_owned();
-    let problem = match entry {
-        KwinEntry::Current => None,
-        KwinEntry::Missing => Some("There is no desktop entry for it".to_owned()),
-        KwinEntry::Other(path) => {
-            Some(format!("The desktop entry {path} names another executable"))
-        }
-        KwinEntry::Ungranted(path) => Some(format!(
-            "The desktop entry {path} doesn't grant window management and ScreenShot2"
-        )),
-    };
-    if let Some(problem) = problem {
+    if let Some(problem) = registration_problem(entry) {
         message.push_str(&format!(
             " {problem}, so KWin 6.7 and older refuse this executable and capture \
              falls back; run `cua-driver kwin-capture on` again."
@@ -686,7 +663,7 @@ fn target_activation_available() -> bool {
 
 #[cfg(target_os = "linux")]
 fn compositor_note() -> Option<String> {
-    crate::wayland::niri::health_note()
+    crate::wayland::niri::health_note().or_else(crate::wayland::kwin_access::health_note)
 }
 
 #[cfg(not(target_os = "linux"))]

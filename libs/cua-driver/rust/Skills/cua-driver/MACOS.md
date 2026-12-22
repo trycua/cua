@@ -95,7 +95,10 @@ brings the app to the front. It first makes the requested window the app's key
 window inside the app (in-app key-window records, no raise), as `hotkey` does,
 and leaves it key once the command has run (a refused call hands key back).
 Both the app's focused and main window must then identify the requested window
-before menu lookup and again before dispatch;
+before menu lookup and again before dispatch. While a sheet is open (an Open,
+Save or attach panel) the sheet is focused and the window under it stays main:
+pass the sheet's own `window_id`, since a call aimed at the window under it is
+refused;
 when that cannot be confirmed the call is refused with `window_not_key`, and
 the refusal names the app's key window, when it can be read, as
 `key_window_id`. Retry an app-wide command (View, Window, Help) in the

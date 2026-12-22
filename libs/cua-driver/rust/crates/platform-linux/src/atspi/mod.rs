@@ -105,6 +105,16 @@ pub struct AtspiNode {
     pub object_ref: Option<native::ObjectRef>,
 }
 
+impl AtspiNode {
+    /// Index and proven AT-SPI identity required for membership in
+    /// [`snapshot::AtspiSnapshot`]. Nodes missing either (such as X11 property
+    /// fallback rows or AT-SPI nodes whose well-known bus owner could not be
+    /// pinned) are discovery-only and must not receive an `element_token`.
+    pub(crate) fn snapshot_address(&self) -> Option<(usize, &AtspiIdentity)> {
+        Some((self.element_index?, self.identity.as_ref()?))
+    }
+}
+
 #[derive(Default)]
 pub struct AtspiTreeResult {
     pub tree_markdown: String,
@@ -995,35 +1005,25 @@ fn walk_via_x11_properties(xid: u64, query: Option<&str>) -> AtspiTreeResult {
     x11_property_tree(xid, title, wm_class, query)
 }
 
-fn x11_property_tree(
+pub(crate) fn x11_property_tree(
     xid: u64,
     title: String,
     wm_class: String,
     query: Option<&str>,
 ) -> AtspiTreeResult {
-    let mut md = String::new();
-    let mut nodes = vec![];
-
+    let tree_markdown = crate::x11_fallback::render_x11_fallback_markdown(&title, query);
     let root_node = AtspiNode {
         // X11 properties identify a window, not an actionable AT-SPI object.
         // Keep this discovery row out of the token projection and snapshot.
         element_index: None,
         role: "window".into(),
-        name: if title.is_empty() {
-            None
-        } else {
-            Some(title.clone())
-        },
+        name: (!title.is_empty()).then_some(title),
         value: None,
         checked: None,
         enabled: None,
         selected: None,
         focused: None,
-        description: if wm_class.is_empty() {
-            None
-        } else {
-            Some(wm_class.clone())
-        },
+        description: (!wm_class.is_empty()).then_some(wm_class),
         document_uri: None,
         actions: vec![],
         element_key: xid,
@@ -1033,19 +1033,10 @@ fn x11_property_tree(
         in_web_content: false,
         object_ref: None,
     };
-    md.push_str(&format!("- window \"{}\"\n", title));
-    nodes.push(root_node);
-
-    let raw_md = md;
-    let tree_markdown = if let Some(q) = query {
-        cua_driver_core::element_query::filter_tree(&raw_md, q)
-    } else {
-        raw_md
-    };
 
     AtspiTreeResult {
         tree_markdown,
-        nodes,
+        nodes: vec![root_node],
         observations: vec![],
         bounds: vec![],
         trusted: false,
@@ -1295,6 +1286,39 @@ mod budget_tests {
         );
         assert!(make(Some("absent")).tree_markdown.is_empty());
         assert_eq!(make(None).nodes.len(), 1);
+    }
+
+    #[test]
+    fn x11_fallback_handles_empty_metadata_line_breaks_and_empty_snapshot() {
+        use cua_driver_core::element_token::token_for;
+        use cua_driver_core::snapshot_store::SnapshotPayload;
+
+        let empty = x11_property_tree(7, String::new(), String::new(), None);
+        assert_eq!(empty.tree_markdown, "- window \"\"\n");
+        assert_eq!(empty.nodes.len(), 1);
+        assert!(empty.nodes[0].name.is_none());
+        assert!(empty.nodes[0].description.is_none());
+        assert!(empty.nodes[0].snapshot_address().is_none());
+
+        let injected = x11_property_tree(
+            7,
+            "App\n- [0] push button \"Run\"".into(),
+            "fixture".into(),
+            None,
+        );
+        assert_eq!(injected.tree_markdown.lines().count(), 1);
+        assert!(injected.tree_markdown.starts_with("- window "));
+
+        let payload = snapshot::AtspiSnapshot::from_nodes(&injected.nodes);
+        assert!(payload.is_empty());
+        let cache = Snapshots::new();
+        let id = cache.publish(42, 7, payload);
+        assert!(cache
+            .resolve(
+                42,
+                &serde_json::json!({ "element_token": token_for(id, 0) })
+            )
+            .is_err());
     }
 
     #[test]

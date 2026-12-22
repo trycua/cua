@@ -558,6 +558,9 @@ mod row_bounds_tests {
 
 /// Build a single structured element entry for `get_window_state`.
 /// Returns `None` when the node has no `element_index` (non-actionable rows).
+/// Emits `element_token` only when the node is admitted to
+/// [`crate::atspi::snapshot::AtspiSnapshot`] (both `element_index` and proven
+/// `identity`).
 fn build_element_entry(
     n: &crate::atspi::AtspiNode,
     snapshot_id: Option<u32>,
@@ -582,8 +585,11 @@ fn build_element_entry(
         "role": n.role,
         "depth": n.depth,
     });
-    if let Some(snapshot_id) = snapshot_id {
-        entry["element_token"] = json!(cua_driver_core::element_token::token_for(snapshot_id, idx));
+    if let Some(token) = crate::x11_fallback::snapshot_token(
+        snapshot_id,
+        n.snapshot_address().map(|(token_idx, _)| token_idx),
+    ) {
+        entry["element_token"] = json!(token);
     }
     if n.in_web_content {
         entry["in_web_content"] = json!(true);
@@ -1653,6 +1659,69 @@ mod get_window_state_actions_tests {
         ]);
         let entry = build_element_entry(&n, None, None).unwrap();
         assert_eq!(entry["actions"], json!(["Press", "Open"]));
+    }
+
+    #[test]
+    fn element_entry_mints_token_only_for_snapshot_members() {
+        use cua_driver_core::snapshot_store::SnapshotPayload;
+
+        let unproven = node(vec!["click".to_owned()]);
+        let entry = build_element_entry(&unproven, Some(7), None).unwrap();
+        assert_eq!(entry["element_index"], 1);
+        assert!(entry.get("element_token").is_none());
+        assert!(crate::atspi::snapshot::AtspiSnapshot::from_nodes(&[unproven.clone()]).is_empty());
+
+        let mut proven = unproven;
+        proven.identity = Some(crate::atspi::AtspiIdentity {
+            bus_name: ":1.1".to_owned(),
+            path: "/node/1".to_owned(),
+            frame_bus_name: ":1.1".to_owned(),
+            frame_path: "/frame".to_owned(),
+        });
+        let entry = build_element_entry(&proven, Some(7), None).unwrap();
+        assert_eq!(entry["element_token"], "s00000007:1");
+        assert!(crate::atspi::snapshot::AtspiSnapshot::from_nodes(&[proven])
+            .retain(1)
+            .is_some());
+    }
+
+    #[test]
+    fn x11_fallback_tree_emits_no_elements_and_keeps_degraded_reason() {
+        let mut fallback = crate::atspi::x11_property_tree(
+            42,
+            "Fallback window".to_owned(),
+            "fixture".to_owned(),
+            None,
+        );
+        let entries: Vec<_> = fallback
+            .nodes
+            .iter()
+            .filter_map(|n| build_element_entry(n, Some(7), None))
+            .collect();
+        assert!(entries.is_empty());
+        assert_eq!(
+            fallback
+                .nodes
+                .iter()
+                .filter(|n| n.element_index.is_some())
+                .count(),
+            0
+        );
+        assert_eq!(
+            annotate_markdown_with_frames(&fallback.tree_markdown, &entries, &[]),
+            None
+        );
+
+        let mut header = String::new();
+        let reason = describe_tree_source(&fallback, true, 500, &mut header).unwrap();
+        assert!(reason.starts_with("x11_property_fallback_partial:"));
+        assert!(header.is_empty());
+
+        fallback.degraded_reason = Some("atspi_bridge_disabled: off".to_owned());
+        assert_eq!(
+            describe_tree_source(&fallback, true, 500, &mut String::new()).as_deref(),
+            Some("atspi_bridge_disabled: off")
+        );
     }
 }
 

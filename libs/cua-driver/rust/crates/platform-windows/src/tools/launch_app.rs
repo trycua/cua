@@ -239,8 +239,11 @@ impl Tool for LaunchAppTool {
                 The macOS-specific `webkit_inspector_port`, \
                 `creates_new_application_instance`, and `additional_arguments` fields are \
                 accepted; `additional_arguments` is honored (forwarded as ShellExecuteEx \
-                parameters or as the AUMID activation arguments string). \
-                The remaining macOS-only fields currently no-op on Windows.".into(),
+                parameters or as the AUMID activation arguments string). Packaged-app launches \
+                reuse an already-running instance by default when no `additional_arguments` or \
+                `urls` are supplied and honor `creates_new_application_instance: true` to force a \
+                new activation (while desktop ShellExecuteEx launches always create a new \
+                process). `webkit_inspector_port` currently no-ops on Windows.".into(),
             input_schema: json!({"type":"object","properties":{
                 "bundle_id":{"type":"string","description":"App User Model ID (AUMID) for a packaged app — pattern `{PackageFamilyName}!{ApplicationId}`, e.g. `Microsoft.WindowsNotepad_8wekyb3d8bbwe!App`. Falls back to a `name` alias if no `!` is present. Either bundle_id, name, aumid, path, or launch_path must be provided."},
                 "aumid":{"type":"string","description":"Explicit AUMID for a packaged app. Cleaner alternative to overloading `bundle_id`. Takes precedence over `bundle_id` / `name` when present."},
@@ -250,7 +253,7 @@ impl Tool for LaunchAppTool {
                 "urls":{"type":"array","items":{"type":"string"},"description":"URLs to open in the default browser via ShellExecuteEx (no activation)."},
                 "additional_arguments":{"type":"array","items":{"type":"string"},"description":"Pass one argument per element without adding quotes. Windows quoting preserves spaces and literal quotes. Packaged apps receive the resulting command line as their activation string."},
                 "webkit_inspector_port":{"type":"integer","description":"Accepted for cross-platform parity; no-op on Windows."},
-                "creates_new_application_instance":{"type":"boolean","description":"Accepted for parity; no-op on Windows (ShellExecuteEx always creates a new process)."},
+                "creates_new_application_instance":{"type":"boolean","description":"When true, force a new activation instead of reusing an already-running packaged-app instance (packaged apps reuse a running instance by default when no additional_arguments or urls are given; ShellExecuteEx desktop launches always create a new process)."},
                 "start_minimized":{"type":"boolean","description":"When true, launch the app's window minimized to the taskbar instead of restored-but-not-activated. Use this when the agent wants to drive the app entirely in the background — the user's previously-frontmost window (e.g. terminal) stays visually on top. Desktop launches hold the foreground lock through startup and use SW_SHOWMINNOACTIVE; packaged-app activation remains broker-controlled and receives a best-effort SW_SHOWMINNOACTIVE post-pass. UIA / background dispatch still work on a minimized window; only window screenshots and `delivery_mode:\"foreground\"` need it restored."}
             },"additionalProperties":false}),
             read_only: false, destructive: false, idempotent: true, open_world: true,
@@ -283,6 +286,10 @@ impl Tool for LaunchAppTool {
             .unwrap_or_default();
         let start_minimized = args
             .get("start_minimized")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let creates_new_instance = args
+            .get("creates_new_application_instance")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         // `nShow` for the ShellExecuteEx-based launches. SW_SHOWNOACTIVATE
@@ -355,6 +362,10 @@ impl Tool for LaunchAppTool {
                     .collect()
             })
             .unwrap_or_default();
+        // Record whether the caller supplied explicit arguments before Chromium
+        // anti-throttling flag injection so default packaged-app reuse reflects
+        // the caller's request rather than injected desktop flags.
+        let has_additional_arguments = !extra_args.is_empty();
         if launch_path_opt
             .as_deref()
             .into_iter()
@@ -544,30 +555,44 @@ impl Tool for LaunchAppTool {
             }));
         }
 
-        // Branch: AUMID activation if we resolved one; else legacy
+        // Branch: AUMID reuse-or-activation if we resolved one; else legacy
         // ShellExecuteExW. Both branches still need to handle `urls`
         // (additional URLs always go through ShellExecuteExW since the
         // Start Menu doesn't activate by URL).
+        let mut reused_packaged = None;
         let (pid, pre_launch_explorer_hwnds, pre_launch_packaged_hwnds) = if let Some(aumid) =
             aumid_for_uwp.clone()
         {
+            let reuse_policy = crate::packaged_launch::PackagedReusePolicy {
+                creates_new_instance,
+                has_additional_arguments,
+                has_urls: !urls.is_empty(),
+            };
             let aumid_clone = aumid.clone();
             let args_clone = extra_joined.clone();
             let activation = tokio::task::spawn_blocking(move || {
-                // Capture visible top-level HWNDs before activation so the
-                // packaged window waiter can distinguish a newly opened window
-                // of a brokered or single-instance sibling process from an
-                // existing one.
-                let pre_hwnds: std::collections::HashSet<u64> = crate::win32::list_windows(None)
-                    .into_iter()
-                    .map(|w| w.hwnd)
-                    .collect();
-                let pid = crate::launch_uwp::launch_uwp(&aumid_clone, &args_clone)?;
-                windows::core::Result::Ok((pid, pre_hwnds))
+                // Reuse an already-running, OS-attested same-AUMID instance
+                // when allowed by `reuse_policy` so multi-instance packaged
+                // apps (such as Calculator) do not spawn a new process and
+                // window on every call (#9430). Otherwise capture pre-launch
+                // HWNDs from the same snapshot before activating.
+                crate::win32::launch_or_reuse_packaged_app(&aumid_clone, &args_clone, reuse_policy)
             })
             .await;
             match activation {
-                Ok(Ok((p, pre_hwnds))) => (p, None, std::sync::Arc::new(pre_hwnds)),
+                Ok(Ok(crate::packaged_launch::PackagedActivation::Reused(matched))) => {
+                    let owner_pid = matched.owner_pid;
+                    reused_packaged = Some(matched);
+                    (
+                        owner_pid,
+                        None,
+                        std::sync::Arc::new(std::collections::HashSet::new()),
+                    )
+                }
+                Ok(Ok(crate::packaged_launch::PackagedActivation::Activated {
+                    pid,
+                    pre_launch_hwnds,
+                })) => (pid, None, std::sync::Arc::new(pre_launch_hwnds)),
                 Ok(Err(e)) => {
                     return ToolResult::error(format!(
                         "Failed to activate packaged app {aumid:?}: {e}"
@@ -861,12 +886,21 @@ impl Tool for LaunchAppTool {
         let mut resolved_pid: u32 = pid;
         let mut app_pid: Option<u32> = None;
 
-        // Wait once across hosted frames, directly owned windows, descendants,
-        // and OS-attested same-AUMID siblings (including brokered pid == 0
-        // activations and single-instance redirects). Terminates as soon as a
-        // ready window appears instead of burning the full 3 s budget, and
-        // skips the redundant primary/stub retry loops below (#9740).
-        if let Some(aumid) = aumid_for_uwp.as_deref() {
+        // Reuse the matched pre-existing packaged window without polling when
+        // activation was skipped (#9430). Otherwise wait once across hosted
+        // frames, directly owned windows, descendants, and OS-attested
+        // same-AUMID siblings (including brokered pid == 0 activations and
+        // single-instance redirects). Terminates as soon as a ready window
+        // appears instead of burning the full 3 s budget, and skips the
+        // redundant primary/stub retry loops below (#9740).
+        let reused_existing = reused_packaged.is_some();
+        if let Some(matched) = reused_packaged {
+            windows_json = windows_to_json(&matched.windows);
+            // Window tools require the frame owner's pid. A shared
+            // ApplicationFrameHost also reports the hosted app's pid.
+            resolved_pid = matched.owner_pid;
+            app_pid = matched.app_pid;
+        } else if let Some(aumid) = aumid_for_uwp.as_deref() {
             let aumid_arc: std::sync::Arc<str> = std::sync::Arc::from(aumid);
             let pre_hwnds_arc = std::sync::Arc::clone(&pre_launch_packaged_hwnds);
             let started = std::time::Instant::now();
@@ -1059,7 +1093,9 @@ impl Tool for LaunchAppTool {
         // SW_SHOWMINNOACTIVE preserves the foreground while minimizing. Using
         // SW_MINIMIZE here would itself activate the next z-order window and
         // force a visible restore-after-steal cycle.
-        if start_minimized {
+        // Skip minimizing or polling when reusing an already-running instance
+        // so we do not disturb the existing window or stall on a no-spawn call.
+        if start_minimized && !reused_existing {
             // First, minimize anything already resolved (covers the common
             // single-process path where windows_json was populated).
             let immediate_hwnds: Vec<u64> = windows_json

@@ -31,6 +31,29 @@ pub(crate) trait LaunchWindow: Clone {
     fn hwnd(&self) -> u64;
     fn pid(&self) -> u32;
     fn is_on_screen(&self) -> bool;
+    /// Whether the window is minimized (iconic).
+    fn is_minimized(&self) -> bool;
+}
+
+/// Inputs governing whether a packaged-app launch may reuse an already-running
+/// instance before invoking `IApplicationActivationManager::ActivateApplication`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PackagedReusePolicy {
+    pub creates_new_instance: bool,
+    pub has_additional_arguments: bool,
+    pub has_urls: bool,
+}
+
+/// Outcome of the synchronous packaged-app reuse-or-activate step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PackagedActivation<W> {
+    /// Returned an already-running instance without calling `ActivateApplication`.
+    Reused(PackagedLaunchMatch<W>),
+    /// Called `ActivateApplication`; wait for a window using `pre_launch_hwnds`.
+    Activated {
+        pid: u32,
+        pre_launch_hwnds: HashSet<u64>,
+    },
 }
 
 /// Resolved window ownership for a packaged-app launch.
@@ -92,6 +115,11 @@ pub(crate) trait PackagedPollOps<W> {
     fn process_aumid(&mut self, pid: u32) -> Option<String>;
     /// Return `true` only when `pid` is positively known to have exited.
     fn is_process_exited(&mut self, pid: u32) -> bool;
+    /// Return `true` only when `hwnd` is positively known to be uncloaked by
+    /// DWM. Used to reject cloaked windows (suspended/closed UWP frames or
+    /// windows on another virtual desktop) when checking minimized windows for
+    /// reuse.
+    fn is_window_uncloaked(&mut self, hwnd: u64) -> bool;
 }
 
 /// Whether `class_name` identifies a directly owned top-level window that can
@@ -110,6 +138,7 @@ struct CachedOps<'a, O> {
     hosted: HashMap<(u32, u64), Option<u32>>,
     aumids: HashMap<u32, Option<String>>,
     exited: HashMap<u32, bool>,
+    uncloaked: HashMap<u64, bool>,
 }
 
 impl<'a, O> CachedOps<'a, O> {
@@ -120,6 +149,7 @@ impl<'a, O> CachedOps<'a, O> {
             hosted: HashMap::new(),
             aumids: HashMap::new(),
             exited: HashMap::new(),
+            uncloaked: HashMap::new(),
         }
     }
 
@@ -162,6 +192,16 @@ impl<'a, O> CachedOps<'a, O> {
             .entry(pid)
             .or_insert_with(|| self.ops.is_process_exited(pid))
     }
+
+    fn is_window_uncloaked<W>(&mut self, hwnd: u64) -> bool
+    where
+        O: PackagedPollOps<W>,
+    {
+        *self
+            .uncloaked
+            .entry(hwnd)
+            .or_insert_with(|| self.ops.is_window_uncloaked(hwnd))
+    }
 }
 
 fn hosted_match<W: LaunchWindow>(frame: W, inner_pid: u32) -> PackagedLaunchMatch<W> {
@@ -173,15 +213,19 @@ fn hosted_match<W: LaunchWindow>(frame: W, inner_pid: u32) -> PackagedLaunchMatc
     }
 }
 
-fn sibling_aumid_match<W: LaunchWindow, O: PackagedPollOps<W>>(
+/// Match `window` against `target_aumid` using the OS-attested identity boundary:
+/// `ApplicationFrameWindow` must resolve through trusted `hosted_app_pid`, direct
+/// windows must carry a ready window class, and the resolved PID must carry an
+/// OS-attested AUMID matching `target_aumid` (ASCII case-insensitive).
+///
+/// Returns `(effective_pid, is_hosted)`.
+fn match_window_aumid<W: LaunchWindow, O: PackagedPollOps<W>>(
     cached: &mut CachedOps<'_, O>,
     window: &W,
-    req: &PackagedPollRequest<'_>,
-    descendants: &HashSet<u32>,
+    target_aumid: &str,
+    excluded_pid: u32,
+    excluded_pids: Option<&HashSet<u32>>,
 ) -> Option<(u32, bool)> {
-    if !window.is_on_screen() {
-        return None;
-    }
     let class = cached.window_class(window.hwnd());
     let (effective_pid, is_hosted) = if class == APPLICATION_FRAME_WINDOW_CLASS {
         (cached.hosted_app_pid(window.pid(), window.hwnd())?, true)
@@ -191,15 +235,142 @@ fn sibling_aumid_match<W: LaunchWindow, O: PackagedPollOps<W>>(
         return None;
     };
     if effective_pid == 0
-        || effective_pid == req.activated_pid
-        || descendants.contains(&effective_pid)
+        || effective_pid == excluded_pid
+        || excluded_pids.is_some_and(|pids| pids.contains(&effective_pid))
     {
         return None;
     }
     let matches_aumid = cached
         .process_aumid(effective_pid)
-        .is_some_and(|aumid| aumid.eq_ignore_ascii_case(req.aumid));
+        .is_some_and(|aumid| aumid.eq_ignore_ascii_case(target_aumid));
     matches_aumid.then_some((effective_pid, is_hosted))
+}
+
+fn sibling_aumid_match<W: LaunchWindow, O: PackagedPollOps<W>>(
+    cached: &mut CachedOps<'_, O>,
+    window: &W,
+    req: &PackagedPollRequest<'_>,
+    descendants: &HashSet<u32>,
+) -> Option<(u32, bool)> {
+    if !window.is_on_screen() {
+        return None;
+    }
+    match_window_aumid(
+        cached,
+        window,
+        req.aumid,
+        req.activated_pid,
+        Some(descendants),
+    )
+}
+
+/// Whether a packaged-app `launch_app` call may reuse an already-running
+/// instance instead of calling `IApplicationActivationManager::ActivateApplication`.
+///
+/// Without `creates_new_application_instance`, `additional_arguments`, or `urls`,
+/// an existing OS-attested instance is returned directly so multi-instance Store
+/// apps such as Calculator do not spawn a new process and window on every call
+/// (#9430).
+pub(crate) fn should_reuse_existing_packaged_instance(
+    aumid: &str,
+    policy: PackagedReusePolicy,
+) -> bool {
+    !aumid.is_empty()
+        && !policy.creates_new_instance
+        && !policy.has_additional_arguments
+        && !policy.has_urls
+}
+
+fn existing_packaged_match<W: LaunchWindow, O: PackagedPollOps<W>>(
+    cached: &mut CachedOps<'_, O>,
+    all_windows: &[W],
+    window: &W,
+    aumid: &str,
+) -> Option<PackagedLaunchMatch<W>> {
+    let (effective_pid, is_hosted) = match_window_aumid(cached, window, aumid, 0, None)?;
+    if is_hosted {
+        return Some(hosted_match(window.clone(), effective_pid));
+    }
+    let owner_pid = window.pid();
+    let windows = all_windows
+        .iter()
+        .filter(|w| {
+            w.pid() == owner_pid
+                && is_ready_direct_window_class(cached.window_class(w.hwnd()))
+                && (w.is_on_screen() || (w.is_minimized() && cached.is_window_uncloaked(w.hwnd())))
+        })
+        .cloned()
+        .collect();
+    Some(PackagedLaunchMatch {
+        owner_pid,
+        app_pid: None,
+        windows,
+    })
+}
+
+/// Find an already-running, OS-attested packaged-app instance matching `aumid`
+/// in `all_windows` (front-to-back z-order), preferring an on-screen window and
+/// falling back to a minimized window positively known to be uncloaked.
+///
+/// Returns `None` when `aumid` is empty or no usable matching window exists.
+pub(crate) fn find_existing_packaged_instance<W, O>(
+    aumid: &str,
+    all_windows: &[W],
+    ops: &mut O,
+) -> Option<PackagedLaunchMatch<W>>
+where
+    W: LaunchWindow,
+    O: PackagedPollOps<W>,
+{
+    if aumid.is_empty() || all_windows.is_empty() {
+        return None;
+    }
+    let mut cached = CachedOps::new(ops);
+    for window in all_windows.iter().filter(|w| w.is_on_screen()) {
+        if let Some(matched) = existing_packaged_match(&mut cached, all_windows, window, aumid) {
+            return Some(matched);
+        }
+    }
+    for window in all_windows
+        .iter()
+        .filter(|w| !w.is_on_screen() && w.is_minimized())
+    {
+        if !cached.is_window_uncloaked(window.hwnd()) {
+            continue;
+        }
+        if let Some(matched) = existing_packaged_match(&mut cached, all_windows, window, aumid) {
+            return Some(matched);
+        }
+    }
+    None
+}
+
+/// Reuse an already-running, OS-attested instance of `aumid` when `policy`
+/// allows it; otherwise snapshot pre-launch HWNDs from the same window listing
+/// and invoke `activate`.
+pub(crate) fn reuse_or_activate_packaged<W, O, E, A>(
+    aumid: &str,
+    policy: PackagedReusePolicy,
+    ops: &mut O,
+    activate: A,
+) -> Result<PackagedActivation<W>, E>
+where
+    W: LaunchWindow,
+    O: PackagedPollOps<W>,
+    A: FnOnce() -> Result<u32, E>,
+{
+    let pre_windows = ops.list_all_windows();
+    if should_reuse_existing_packaged_instance(aumid, policy) {
+        if let Some(matched) = find_existing_packaged_instance(aumid, &pre_windows, ops) {
+            return Ok(PackagedActivation::Reused(matched));
+        }
+    }
+    let pre_launch_hwnds = pre_windows.into_iter().map(|w| w.hwnd()).collect();
+    let pid = activate()?;
+    Ok(PackagedActivation::Activated {
+        pid,
+        pre_launch_hwnds,
+    })
 }
 
 /// Evaluate one poll for a packaged-app launch in strict precedence order:
@@ -458,6 +629,7 @@ mod tests {
         hwnd: u64,
         pid: u32,
         is_on_screen: bool,
+        is_minimized: bool,
     }
 
     impl LaunchWindow for TestWindow {
@@ -470,6 +642,9 @@ mod tests {
         fn is_on_screen(&self) -> bool {
             self.is_on_screen
         }
+        fn is_minimized(&self) -> bool {
+            self.is_minimized
+        }
     }
 
     fn win(pid: u32, hwnd: u64) -> TestWindow {
@@ -477,6 +652,7 @@ mod tests {
             hwnd,
             pid,
             is_on_screen: true,
+            is_minimized: false,
         }
     }
 
@@ -485,6 +661,16 @@ mod tests {
             hwnd,
             pid,
             is_on_screen: false,
+            is_minimized: false,
+        }
+    }
+
+    fn minimized(pid: u32, hwnd: u64) -> TestWindow {
+        TestWindow {
+            hwnd,
+            pid,
+            is_on_screen: false,
+            is_minimized: true,
         }
     }
 
@@ -498,6 +684,7 @@ mod tests {
         hosted: HashMap<(u32, u64), u32>,
         aumids: HashMap<u32, String>,
         exited: HashSet<u32>,
+        cloaked: HashSet<u64>,
         list_all_calls: usize,
         descendant_calls: usize,
         aumid_queries: Vec<u32>,
@@ -545,6 +732,10 @@ mod tests {
         fn is_process_exited(&mut self, pid: u32) -> bool {
             self.exited_queries.push(pid);
             self.exited.contains(&pid)
+        }
+
+        fn is_window_uncloaked(&mut self, hwnd: u64) -> bool {
+            !self.cloaked.contains(&hwnd)
         }
     }
 
@@ -1221,5 +1412,380 @@ mod tests {
 
         assert_eq!(matched.map(|m| m.owner_pid), Some(42));
         assert_eq!(clock.get(), Duration::from_millis(12));
+    }
+
+    #[test]
+    fn reuses_existing_hosted_and_direct_packaged_apps_without_activating() {
+        // Hosted UWP app (Calculator): ignore unrelated hosted frame higher in
+        // z-order (Settings), match AUMID ASCII case-insensitively, and return
+        // only the frontmost matching frame (not a second Calculator frame or
+        // Settings sharing ApplicationFrameHost pid 77).
+        let mut hosted_ops = FakeOps {
+            all_windows: vec![win(77, 19), win(77, 20), win(77, 21)],
+            ..Default::default()
+        };
+        for hwnd in [19, 20, 21] {
+            hosted_ops
+                .classes
+                .insert(hwnd, APPLICATION_FRAME_WINDOW_CLASS.to_owned());
+        }
+        hosted_ops.hosted.insert((77, 19), 100);
+        hosted_ops.hosted.insert((77, 20), 101);
+        hosted_ops.hosted.insert((77, 21), 102);
+        hosted_ops.aumids.insert(
+            100,
+            "windows.immersivecontrolpanel_cw5n1h2txyewy!Microsoft.Windows.ImmersiveControlPanel"
+                .to_owned(),
+        );
+        hosted_ops.aumids.insert(101, CALC_AUMID.to_owned());
+        hosted_ops.aumids.insert(102, CALC_AUMID.to_owned());
+
+        let mut activations = 0usize;
+        let outcome = reuse_or_activate_packaged(
+            &CALC_AUMID.to_ascii_lowercase(),
+            PackagedReusePolicy::default(),
+            &mut hosted_ops,
+            || -> Result<u32, &'static str> {
+                activations += 1;
+                Ok(999)
+            },
+        );
+        assert_eq!(
+            outcome,
+            Ok(PackagedActivation::Reused(PackagedLaunchMatch {
+                owner_pid: 77,
+                app_pid: Some(101),
+                windows: vec![win(77, 20)],
+            }))
+        );
+        assert_eq!(activations, 0);
+        assert_eq!(hosted_ops.list_all_calls, 1);
+
+        // Direct-window packaged app (Win11 Notepad): keep all ready windows of
+        // the matched PID in z-order (including minimized ones) while excluding
+        // transient CoreWindow / empty-class stubs.
+        let mut direct_ops = FakeOps {
+            all_windows: vec![
+                win(999, 1),
+                win(200, 10),
+                minimized(200, 11),
+                win(200, 12),
+                win(200, 13),
+            ],
+            ..Default::default()
+        };
+        direct_ops.aumids.insert(200, NOTEPAD_AUMID.to_owned());
+        direct_ops.classes.insert(12, CORE_WINDOW_CLASS.to_owned());
+        direct_ops.classes.insert(13, String::new());
+
+        let outcome = reuse_or_activate_packaged(
+            NOTEPAD_AUMID,
+            PackagedReusePolicy::default(),
+            &mut direct_ops,
+            || -> Result<u32, &'static str> {
+                activations += 1;
+                Ok(888)
+            },
+        );
+        assert_eq!(
+            outcome,
+            Ok(PackagedActivation::Reused(PackagedLaunchMatch {
+                owner_pid: 200,
+                app_pid: None,
+                windows: vec![win(200, 10), minimized(200, 11)],
+            }))
+        );
+        assert_eq!(activations, 0);
+        assert_eq!(direct_ops.list_all_calls, 1);
+    }
+
+    #[test]
+    fn creates_new_instance_bypasses_reuse_and_activates() {
+        let mut ops = FakeOps {
+            all_windows: vec![win(77, 20)],
+            ..Default::default()
+        };
+        ops.classes
+            .insert(20, APPLICATION_FRAME_WINDOW_CLASS.to_owned());
+        ops.hosted.insert((77, 20), 101);
+        ops.aumids.insert(101, CALC_AUMID.to_owned());
+
+        let mut activations = 0usize;
+        let outcome = reuse_or_activate_packaged(
+            CALC_AUMID,
+            PackagedReusePolicy {
+                creates_new_instance: true,
+                ..PackagedReusePolicy::default()
+            },
+            &mut ops,
+            || -> Result<u32, &'static str> {
+                activations += 1;
+                Ok(300)
+            },
+        );
+        assert_eq!(
+            outcome,
+            Ok(PackagedActivation::Activated {
+                pid: 300,
+                pre_launch_hwnds: HashSet::from([20]),
+            })
+        );
+        assert_eq!(activations, 1);
+        assert!(
+            ops.aumid_queries.is_empty(),
+            "bypassing reuse must not probe AUMIDs of pre-existing windows"
+        );
+    }
+
+    #[test]
+    fn additional_arguments_urls_and_empty_aumid_bypass_reuse() {
+        for (aumid, policy, label) in [
+            (
+                NOTEPAD_AUMID,
+                PackagedReusePolicy {
+                    has_additional_arguments: true,
+                    ..PackagedReusePolicy::default()
+                },
+                "additional_arguments",
+            ),
+            (
+                NOTEPAD_AUMID,
+                PackagedReusePolicy {
+                    has_urls: true,
+                    ..PackagedReusePolicy::default()
+                },
+                "urls",
+            ),
+            ("", PackagedReusePolicy::default(), "empty_aumid"),
+        ] {
+            let mut ops = FakeOps {
+                all_windows: vec![win(200, 10)],
+                ..Default::default()
+            };
+            ops.aumids.insert(200, NOTEPAD_AUMID.to_owned());
+            let mut activations = 0usize;
+            let outcome =
+                reuse_or_activate_packaged(aumid, policy, &mut ops, || -> Result<u32, &str> {
+                    activations += 1;
+                    Ok(500)
+                });
+            assert_eq!(
+                outcome,
+                Ok(PackagedActivation::Activated {
+                    pid: 500,
+                    pre_launch_hwnds: HashSet::from([10]),
+                }),
+                "{label}"
+            );
+            assert_eq!(activations, 1, "{label}");
+            assert!(ops.aumid_queries.is_empty(), "{label}");
+        }
+    }
+
+    #[test]
+    fn existing_instance_reuse_rejects_untrusted_wrong_app_id_and_cloaked_windows() {
+        let mut ops = FakeOps {
+            all_windows: vec![
+                win(200, 1),       // unpackaged (no AUMID)
+                win(201, 2),       // same package family, different AppId
+                win(202, 3),       // spoofed ApplicationFrameWindow (hosted_app_pid == None)
+                win(77, 4),        // trusted host frame, wrong AppId
+                win(203, 5),       // standalone CoreWindow
+                win(204, 6),       // unresolved empty window class
+                offscreen(205, 7), // cloaked / zero-area direct window
+                offscreen(77, 8),  // cloaked / zero-area hosted frame
+                minimized(206, 9), // minimized direct window that is DWM-cloaked
+                minimized(77, 10), // minimized hosted frame that is DWM-cloaked
+                win(0, 11),        // zero PID
+            ],
+            ..Default::default()
+        };
+        ops.aumids.insert(
+            201,
+            "Microsoft.WindowsCalculator_8wekyb3d8bbwe!Helper".to_owned(),
+        );
+        ops.classes
+            .insert(3, APPLICATION_FRAME_WINDOW_CLASS.to_owned());
+        ops.aumids.insert(202, CALC_AUMID.to_owned());
+        ops.classes
+            .insert(4, APPLICATION_FRAME_WINDOW_CLASS.to_owned());
+        ops.hosted.insert((77, 4), 201);
+        ops.classes.insert(5, CORE_WINDOW_CLASS.to_owned());
+        ops.aumids.insert(203, CALC_AUMID.to_owned());
+        ops.classes.insert(6, String::new());
+        ops.aumids.insert(204, CALC_AUMID.to_owned());
+        ops.aumids.insert(205, CALC_AUMID.to_owned());
+        ops.classes
+            .insert(8, APPLICATION_FRAME_WINDOW_CLASS.to_owned());
+        ops.hosted.insert((77, 8), 205);
+        ops.aumids.insert(206, CALC_AUMID.to_owned());
+        ops.cloaked.insert(9);
+        ops.classes
+            .insert(10, APPLICATION_FRAME_WINDOW_CLASS.to_owned());
+        ops.hosted.insert((77, 10), 206);
+        ops.cloaked.insert(10);
+
+        let all = ops.all_windows.clone();
+        assert_eq!(
+            find_existing_packaged_instance(CALC_AUMID, &all, &mut ops),
+            None
+        );
+
+        let mut activations = 0usize;
+        let outcome = reuse_or_activate_packaged(
+            CALC_AUMID,
+            PackagedReusePolicy::default(),
+            &mut ops,
+            || -> Result<u32, &'static str> {
+                activations += 1;
+                Ok(777)
+            },
+        );
+        assert_eq!(
+            outcome,
+            Ok(PackagedActivation::Activated {
+                pid: 777,
+                pre_launch_hwnds: (1..=11).collect(),
+            })
+        );
+        assert_eq!(activations, 1);
+    }
+
+    #[test]
+    fn direct_reuse_excludes_cloaked_and_zero_area_windows_of_matched_pid() {
+        let mut ops = FakeOps {
+            all_windows: vec![
+                offscreen(200, 10), // z=0: cloaked / other-desktop / zero-area (non-minimized)
+                minimized(200, 11), // z=1: minimized and DWM-cloaked
+                win(200, 12),       // z=2: usable on-screen window
+                minimized(200, 13), // z=3: usable uncloaked minimized window
+                win(200, 14),       // z=4: transient CoreWindow stub
+            ],
+            ..Default::default()
+        };
+        ops.aumids.insert(200, NOTEPAD_AUMID.to_owned());
+        ops.cloaked.insert(10);
+        ops.cloaked.insert(11);
+        ops.classes.insert(14, CORE_WINDOW_CLASS.to_owned());
+
+        let all = ops.all_windows.clone();
+        assert_eq!(
+            find_existing_packaged_instance(NOTEPAD_AUMID, &all, &mut ops),
+            Some(PackagedLaunchMatch {
+                owner_pid: 200,
+                app_pid: None,
+                windows: vec![win(200, 12), minimized(200, 13)],
+            })
+        );
+
+        // Non-cloaked zero-area/off-screen windows and cloaked minimized
+        // windows above an uncloaked minimized window are also excluded.
+        ops.all_windows = vec![offscreen(200, 20), minimized(200, 21), minimized(200, 22)];
+        ops.cloaked.insert(21);
+        let all_min = ops.all_windows.clone();
+        assert_eq!(
+            find_existing_packaged_instance(NOTEPAD_AUMID, &all_min, &mut ops),
+            Some(PackagedLaunchMatch {
+                owner_pid: 200,
+                app_pid: None,
+                windows: vec![minimized(200, 22)],
+            })
+        );
+    }
+
+    #[test]
+    fn existing_instance_reuse_prefers_on_screen_and_falls_back_to_uncloaked_minimized() {
+        // Minimized Calculator above on-screen Calculator: prefer on-screen.
+        let mut ops = FakeOps {
+            all_windows: vec![minimized(77, 10), win(77, 11)],
+            ..Default::default()
+        };
+        ops.classes
+            .insert(10, APPLICATION_FRAME_WINDOW_CLASS.to_owned());
+        ops.classes
+            .insert(11, APPLICATION_FRAME_WINDOW_CLASS.to_owned());
+        ops.hosted.insert((77, 10), 101);
+        ops.hosted.insert((77, 11), 102);
+        ops.aumids.insert(101, CALC_AUMID.to_owned());
+        ops.aumids.insert(102, CALC_AUMID.to_owned());
+        let all = ops.all_windows.clone();
+        assert_eq!(
+            find_existing_packaged_instance(CALC_AUMID, &all, &mut ops),
+            Some(PackagedLaunchMatch {
+                owner_pid: 77,
+                app_pid: Some(102),
+                windows: vec![win(77, 11)],
+            })
+        );
+
+        // Only minimized frames: skip cloaked frame, reuse uncloaked minimized frame.
+        ops.all_windows = vec![minimized(77, 12), minimized(77, 10)];
+        ops.classes
+            .insert(12, APPLICATION_FRAME_WINDOW_CLASS.to_owned());
+        ops.hosted.insert((77, 12), 103);
+        ops.aumids.insert(103, CALC_AUMID.to_owned());
+        ops.cloaked.insert(12);
+        let outcome = reuse_or_activate_packaged(
+            CALC_AUMID,
+            PackagedReusePolicy::default(),
+            &mut ops,
+            || -> Result<u32, &'static str> { panic!("must reuse minimized uncloaked window") },
+        );
+        assert_eq!(
+            outcome,
+            Ok(PackagedActivation::Reused(PackagedLaunchMatch {
+                owner_pid: 77,
+                app_pid: Some(101),
+                windows: vec![minimized(77, 10)],
+            }))
+        );
+
+        // Minimized uncloaked direct-window packaged app is also reused.
+        let mut direct_ops = FakeOps {
+            all_windows: vec![minimized(200, 30)],
+            ..Default::default()
+        };
+        direct_ops.aumids.insert(200, NOTEPAD_AUMID.to_owned());
+        let all_direct = direct_ops.all_windows.clone();
+        assert_eq!(
+            find_existing_packaged_instance(NOTEPAD_AUMID, &all_direct, &mut direct_ops),
+            Some(PackagedLaunchMatch {
+                owner_pid: 200,
+                app_pid: None,
+                windows: vec![minimized(200, 30)],
+            })
+        );
+    }
+
+    #[test]
+    fn no_running_instance_falls_through_to_activate_and_propagates_error() {
+        let mut empty_ops = FakeOps::default();
+        assert_eq!(
+            reuse_or_activate_packaged(
+                CALC_AUMID,
+                PackagedReusePolicy::default(),
+                &mut empty_ops,
+                || -> Result<u32, &'static str> { Ok(404) },
+            ),
+            Ok(PackagedActivation::Activated {
+                pid: 404,
+                pre_launch_hwnds: HashSet::new(),
+            })
+        );
+
+        let mut other_ops = FakeOps {
+            all_windows: vec![win(555, 42)],
+            ..Default::default()
+        };
+        other_ops.aumids.insert(555, NOTEPAD_AUMID.to_owned());
+        assert_eq!(
+            reuse_or_activate_packaged(
+                CALC_AUMID,
+                PackagedReusePolicy::default(),
+                &mut other_ops,
+                || -> Result<u32, &'static str> { Err("E_INVALIDARG") },
+            ),
+            Err("E_INVALIDARG")
+        );
     }
 }

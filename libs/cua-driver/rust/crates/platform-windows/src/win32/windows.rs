@@ -546,6 +546,10 @@ impl crate::packaged_launch::LaunchWindow for WindowInfo {
     fn is_on_screen(&self) -> bool {
         self.is_on_screen
     }
+
+    fn is_minimized(&self) -> bool {
+        self.minimized
+    }
 }
 
 struct Win32PackagedPollOps;
@@ -582,6 +586,24 @@ impl crate::packaged_launch::PackagedPollOps<WindowInfo> for Win32PackagedPollOp
     fn is_process_exited(&mut self, pid: u32) -> bool {
         super::apps::is_process_exited(pid)
     }
+
+    fn is_window_uncloaked(&mut self, hwnd: u64) -> bool {
+        window_is_cloaked(HWND(hwnd as *mut _)) == Some(false)
+    }
+}
+
+/// Reuse an already-running, OS-attested packaged-app instance matching `aumid`
+/// when `policy` permits it; otherwise snapshot pre-launch top-level HWNDs from
+/// the same listing and invoke `launch_uwp` (#9430).
+pub(crate) fn launch_or_reuse_packaged_app(
+    aumid: &str,
+    args: &str,
+    policy: crate::packaged_launch::PackagedReusePolicy,
+) -> windows::core::Result<crate::packaged_launch::PackagedActivation<WindowInfo>> {
+    let mut ops = Win32PackagedPollOps;
+    crate::packaged_launch::reuse_or_activate_packaged(aumid, policy, &mut ops, || {
+        crate::launch_uwp::launch_uwp(aumid, args)
+    })
 }
 
 /// Run one packaged-app launch poll across hosted frames, directly owned

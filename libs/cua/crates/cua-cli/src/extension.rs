@@ -373,24 +373,14 @@ fn on_path(name: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// The extensions this process registered that the running daemon does not
-/// report (`GetInfoResponse.features`, `extension:<name>`); empty when none
-/// is missing or no daemon answers.
-pub(crate) async fn missing_daemon_extensions() -> Vec<String> {
-    let want: Vec<String> = cua_daemon::extension::registered()
+/// The extensions this process registered that the running daemon (`info`)
+/// does not report (`GetInfoResponse.features`, `extension:<name>`).
+pub(crate) fn missing_daemon_extensions_for(
+    info: &cua_proto::daemon::v1::GetInfoResponse,
+) -> Vec<String> {
+    cua_daemon::extension::registered()
         .iter()
         .map(|e| e.name().to_string())
-        .collect();
-    if want.is_empty() {
-        return want;
-    }
-    let Ok(client) = cua_daemon::client::existing_daemon().await else {
-        return Vec::new();
-    };
-    let Ok(info) = client.info().await else {
-        return Vec::new();
-    };
-    want.into_iter()
         .filter(|name| {
             !info
                 .features
@@ -402,14 +392,10 @@ pub(crate) async fn missing_daemon_extensions() -> Vec<String> {
 
 /// The running daemon's version when it is strictly newer than this
 /// `cua` (so it is never replaced by it), else `None`.
-pub(crate) async fn newer_daemon_version() -> Option<String> {
-    let info = cua_daemon::client::existing_daemon()
-        .await
-        .ok()?
-        .info()
-        .await
-        .ok()?;
-    cua_home::version::is_newer(&info.version, cua_daemon::VERSION).then_some(info.version)
+pub(crate) fn newer_daemon_version_for(
+    info: &cua_proto::daemon::v1::GetInfoResponse,
+) -> Option<String> {
+    cua_home::version::is_newer(&info.version, cua_daemon::VERSION).then(|| info.version.clone())
 }
 
 /// How long [`stop_daemon`] waits for the daemon to go: one with Spaces
@@ -418,11 +404,6 @@ pub(crate) async fn newer_daemon_version() -> Option<String> {
 /// the app updated to 0.7.0 was left without its daemon).
 pub(crate) const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// How long [`stop_daemon`] waits after each signal to a daemon that did
-/// not exit when asked.
-#[cfg(unix)]
-const TERMINATE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
-
 /// Asks the running daemon to stop and waits (bounded by [`STOP_WAIT`])
 /// for it to go; a cua daemon still running then is ended (SIGTERM, then
 /// SIGKILL).
@@ -430,47 +411,20 @@ pub(crate) async fn stop_daemon(discovery: &Path, pid: u32) -> Result<(), CuaErr
     stop_daemon_within(discovery, pid, STOP_WAIT).await
 }
 
-async fn stop_daemon_within(
+pub(crate) async fn stop_daemon_within(
     discovery: &Path,
     pid: u32,
     wait: std::time::Duration,
 ) -> Result<(), CuaError> {
-    if let Ok(client) = cua_daemon::client::existing_daemon().await {
-        let _ = client.shutdown().await;
-    }
-    let tick = std::time::Duration::from_millis(100);
-    for _ in 0..(wait.as_millis() / tick.as_millis()) {
-        let gone = match cua_daemon::Discovery::read(discovery) {
-            Some(d) => d.pid != pid,
-            None => true,
-        };
-        // Removing discovery and closing listeners does not prove process exit.
-        if gone && !cua_daemon::pid_alive(pid) && cua_daemon::client::live_address().is_none() {
-            return Ok(());
-        }
-        tokio::time::sleep(tick).await;
-    }
-    // Asked and waited for, it still runs: after an app update such a
-    // daemon (its listeners closed, its process idle) kept holding the
-    // Keyvault socket (#4950). End it, so this build's daemon replaces it.
-    #[cfg(unix)]
-    if tokio::task::spawn_blocking(move || cua_daemon::terminate_daemon(pid, TERMINATE_WAIT))
-        .await
-        .unwrap_or(false)
-    {
+    let forced = cua_daemon::client::stop_and_confirm_exit(discovery, pid, wait).await?;
+    if forced {
         eprintln!(
             "{}: the running {} daemon (pid {pid}) did not exit when asked; ended it",
             crate::util::cli(),
             crate::util::cli()
         );
-        if cua_daemon::client::live_address().is_none() {
-            return Ok(());
-        }
     }
-    Err(CuaError::Timeout(format!(
-        "the running cua daemon (pid {pid}) did not stop within {} s",
-        wait.as_secs()
-    )))
+    Ok(())
 }
 
 #[cfg(all(test, unix))]
@@ -531,6 +485,32 @@ mod tests {
             .expect("the stuck daemon is ended");
         assert!(!reaper.join().unwrap().success());
         assert!(!cua_daemon::pid_alive(pid));
+    }
+
+    #[tokio::test]
+    async fn stop_waits_for_daemon_lock_release() {
+        let _env = crate::util::test_env::isolated();
+        let home = tempfile::tempdir().unwrap();
+        let discovery = home.path().join("daemon.json");
+        let lock_path = home.path().join("daemon.lock");
+        let lock = cua_daemon::InstanceLock::acquire(&lock_path, Duration::ZERO).unwrap();
+        // Use a dead pid and simulate the lock file still carrying it until dropped.
+        let mut dead = Command::new("true").spawn().unwrap();
+        let dead_pid = dead.id();
+        dead.wait().unwrap();
+        std::fs::write(&lock_path, dead_pid.to_string()).unwrap();
+
+        let held = tokio::time::timeout(
+            Duration::from_millis(250),
+            stop_daemon_within(&discovery, dead_pid, Duration::from_secs(5)),
+        )
+        .await;
+        assert!(held.is_err(), "must wait for daemon.lock to be released");
+
+        drop(lock);
+        stop_daemon_within(&discovery, dead_pid, Duration::from_secs(5))
+            .await
+            .unwrap();
     }
 
     /// UL2: a `cua daemon start` does not hand the daemon to an app's cua

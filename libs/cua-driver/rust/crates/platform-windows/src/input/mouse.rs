@@ -518,11 +518,7 @@ pub fn is_chromium_target_window(hwnd: u64) -> bool {
         return false;
     }
     let class_name = String::from_utf16_lossy(&buf[..n as usize]);
-    // Chromium-family classes. Match by prefix because Chromium suffixes a
-    // 0/1 digit; future Chromium forks may use other suffixes.
-    let is_chromium = class_name.starts_with("Chrome_WidgetWin_")
-        // Electron sometimes uses CefBrowserWindow or similar — be permissive.
-        || class_name.starts_with("CefBrowser");
+    let is_chromium = crate::hybrid_chromium::is_chromium_window_class(&class_name);
     tracing::debug!(
         target: "click",
         "is_chromium_target_window: hwnd=0x{hwnd:x} class={class_name:?} → {is_chromium}"
@@ -552,7 +548,7 @@ pub fn has_chromium_descendant(hwnd: u64) -> bool {
         let n = GetClassNameW(child, &mut buf);
         if n > 0 {
             let class = String::from_utf16_lossy(&buf[..n as usize]);
-            if class.starts_with("Chrome_WidgetWin_") || class.starts_with("CefBrowser") {
+            if crate::hybrid_chromium::is_chromium_window_class(&class) {
                 scan.found = true;
                 return FALSE;
             }

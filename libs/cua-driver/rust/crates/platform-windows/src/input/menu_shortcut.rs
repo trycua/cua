@@ -190,9 +190,11 @@ pub(crate) fn try_post(pid: u32, hwnd: u64, keys: &[String]) -> Option<()> {
     let shortcut = Shortcut::parse(keys.iter().map(String::as_str))?;
     let target = HWND(hwnd as *mut _);
     let menu = window_menu(pid, target)?;
-    if super::is_chromium_target_window(hwnd)
-        || super::has_chromium_descendant(hwnd)
-        || super::has_xaml_descendant_window(hwnd)
+    if crate::hybrid_chromium::chromium_blocks_menu_shortcut(
+        super::is_chromium_target_window(hwnd),
+        || super::has_chromium_descendant(hwnd),
+        || super::keyboard::probe_hybrid_focus(hwnd),
+    ) || super::has_xaml_descendant_window(hwnd)
         || super::delivery::is_wpf_target_window(hwnd)
         || super::delivery::is_tk_target_window(hwnd)
         || super::delivery::is_gtk_target_window(hwnd)

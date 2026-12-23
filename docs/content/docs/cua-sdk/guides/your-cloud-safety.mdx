@@ -265,19 +265,15 @@ to every statement that has a condition.
 
 #### Linked without a key (`--oidc`)
 
-The `cua-spaces` CloudFormation stack you create for
-[a link without a key](/cua-sdk/guides/your-cloud#link-aws-without-a-key) gives
-its role exactly this policy, plus `ce:GetCostAndUsage` (read-only, for the
-spend Cua shows), under a permissions boundary that also denies every
-`iam:*`, `organizations:*` and `account:*` action. A test keeps the stack's
-policy identical to the JSON above.
-The role trusts only tokens from your Cua account's issuer
-(`https://oidc.cua.ai/a/<account>`) with the audience `sts.amazonaws.com` and
-the subject `account:<account>`, so another Cua account's tokens are refused.
-Each session lasts at most 15 minutes and is named
-`cua-<device>-<agent or user>-<purpose>`, which CloudTrail shows. No AWS key
-is stored anywhere. Disconnecting stops new tokens at once, and deleting the
-stack removes the trust.
+Cua's hosted OIDC issuer has been retired. Connect AWS using your local AWS CLI
+credentials instead. The `cua-spaces` CloudFormation template in the repository
+remains for reference: it grants its role exactly the JSON policy above plus
+`ce:GetCostAndUsage` (read-only), under a permissions boundary that denies every
+`iam:*`, `organizations:*` and `account:*` action, and requires an explicit
+`IssuerHost` parameter (`https://<issuer-host>/a/<account>` with audience
+`sts.amazonaws.com` and subject `account:<account>`). If you previously deployed
+the `cua-spaces` stack for Cua's hosted issuer, you can delete it in AWS
+CloudFormation.
 
 ### Google Cloud
 
@@ -308,7 +304,9 @@ the ones that are missing. The same list is in `gcp.rs`
 
 #### Linked without a key (Google Cloud `--oidc`)
 
-The trust script `cua-trust.sh` creates the custom role `cuaSpaces` with
+Cua's hosted OIDC issuer has been retired; connect Google Cloud using your local
+`gcloud` CLI sign-in instead. The reference trust script `cua-trust.sh` creates
+the custom role `cuaSpaces` with
 exactly this list (a test keeps the script equal to it) and binds it to the
 identities of your Cua account only:
 `principalSet://iam.googleapis.com/projects/<number>/locations/global/workloadIdentityPools/cua/attribute.account/account:<account>`.
@@ -321,7 +319,8 @@ service account is created.
 
 ### Azure
 
-Azure is linked only through Cua's sign-in. The `cua-spaces.json` template
+Azure OIDC connections used Cua's hosted issuer, which has been retired, and
+Azure CLI sign-in is not supported yet. The reference `cua-spaces.json` template
 gives the `cua-spaces` managed identity two built-in roles, on the
 connection's resource group only:
 

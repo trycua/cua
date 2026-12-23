@@ -410,28 +410,25 @@ impl Aws {
         }
     }
 
-    /// Gets OIDC connections' tokens from `issuer` instead of the one the
-    /// environment names ([`crate::federation::issuer_url`]).
+    /// Gets OIDC connections' tokens from `issuer` (tests; Cua's hosted
+    /// issuer has been retired).
     pub fn with_issuer(self, issuer: Arc<dyn IssuerClient>) -> Self {
         *self.issuer.lock().expect("aws issuer") = Some(issuer);
         self
     }
 
     fn issuer(&self) -> Result<Arc<dyn IssuerClient>> {
-        let mut slot = self.issuer.lock().expect("aws issuer");
-        if let Some(i) = slot.as_ref() {
-            return Ok(i.clone());
-        }
-        let i: Arc<dyn IssuerClient> =
-            Arc::new(crate::federation::HttpIssuer::from_env().ok_or_else(|| {
-                Error::Cloud(
-                    "aws: this AWS link signs in through Cua, and this device has no Cua \
-                     sign-in yet (run `cua auth login`)"
-                        .into(),
-                )
-            })?);
-        *slot = Some(i.clone());
-        Ok(i)
+        self.issuer
+            .lock()
+            .expect("aws issuer")
+            .clone()
+            .ok_or_else(|| {
+                Error::Cloud(format!(
+                    "aws: {}; reconnect AWS using your local AWS CLI credentials \
+                 (`cua cloud connect aws`)",
+                    crate::federation::RETIRED_MESSAGE
+                ))
+            })
     }
 
     /// The clients of `conn` for `purpose`: the AWS CLI's sign-in, or (an

@@ -3381,7 +3381,6 @@ dependencies = [
  "base64 0.22.1",
  "clap",
  "cua-auth",
- "cua-byoc",
  "cua-cli",
  "cua-cluster",
  "cua-compat",
@@ -3414,7 +3413,6 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
- "zeroize",
 ]
 
 [[package]]

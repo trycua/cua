@@ -39,6 +39,13 @@ jobs:
 
   postgres-and-kms:
     name: Postgres registry, KMS build
+    # Match the spacesd workspace tests on main.
+    env:
+      CARGO_NET_RETRY: "10"
+      CARGO_HTTP_TIMEOUT: "120"
+      CARGO_HTTP_MULTIPLEXING: "false"
+      CARGO_TERM_COLOR: always
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     needs: driver-release
     if: ${{ !failure() && !cancelled() && needs.driver-release.outputs.metadata_only != 'true' }}
     runs-on: ubuntu-latest
@@ -68,6 +75,7 @@ jobs:
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: "libs/cua-spacesd -> target"
+          save-if: "false"
       - name: Test (Postgres registry included)
         env:
           CUA_OIDC_TEST_DATABASE_URL: postgres://cua:cua@127.0.0.1:5432/cua_oidc_test

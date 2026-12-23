@@ -12,10 +12,6 @@ inputs:
     description: "Cargo features of the cua CLI (for example contrib)."
     default: ""
 
-  cache-key:
-    description: "Rust cache key. Parallel builds of one component each pass their own so their caches do not collide."
-    default: "cua-under-test"
-
 outputs:
   cua:
     description: "Path of the cua CLI."
@@ -46,13 +42,42 @@ runs:
         install-deps: "false"
         free-more: "true"
     - uses: dtolnay/rust-toolchain@1.97.1
+    # The doctor matrix seeds one entry per component. Preflight and the
+    # nightly doctor build several on one runner: unpack those entries into
+    # one content-addressed directory, but never save the combined contents.
+    - id: components
+      shell: bash
+      env:
+        COMPONENTS: ${{ inputs.components }}
+      run: |
+        set -eu
+        read -ra names <<< "${COMPONENTS//$'\n'/ }"
+        if (( ${#names[@]} < 1 || ${#names[@]} > 3 )); then
+          echo "::error::Expected one to three components"; exit 1
+        fi
+        for i in "${!names[@]}"; do
+          case "${names[i]}" in
+            cua|cua-spacesd|cua-driver) echo "component$i=${names[i]}" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::unknown component ${names[i]}"; exit 1 ;;
+          esac
+        done
+        echo "components=${names[*]}" >> "$GITHUB_OUTPUT"
     - uses: ./.github/actions/rust-cache
+      if: steps.components.outputs.component2 != ''
       with:
-        workspaces: |
-          libs/cua -> target
-          libs/cua-spacesd -> target
-          libs/cua-driver/rust -> target
-        key: ${{ inputs.cache-key }}
+        shared-key: cua-under-test-${{ steps.components.outputs.component2 }}
+        preload: "true"
+    - uses: ./.github/actions/rust-cache
+      if: steps.components.outputs.component1 != ''
+      with:
+        shared-key: cua-under-test-${{ steps.components.outputs.component1 }}
+        preload: "true"
+    - uses: ./.github/actions/rust-cache
+      id: cache
+      with:
+        shared-key: cua-under-test-${{ steps.components.outputs.component0 }}
+        save-if: ${{ steps.components.outputs.component1 == '' }}
+        save-always: "true"
     - name: Install build dependencies
       uses: ./.github/actions/apt-install
       with:
@@ -62,7 +87,7 @@ runs:
       name: Build
       shell: bash
       env:
-        COMPONENTS: ${{ inputs.components }}
+        COMPONENTS: ${{ steps.components.outputs.components }}
         CUA_FEATURES: ${{ inputs.cua-features }}
         CARGO_BUILD_JOBS: "4"
         # The doctor checks behavior and embedded revisions, not speed: a
@@ -89,6 +114,13 @@ runs:
             cua-driver)
               (cd libs/cua-driver/rust && cargo build --release --locked -p cua-driver)
               echo "cua-driver=$PWD/libs/cua-driver/rust/target/release/cua-driver" >>"$GITHUB_OUTPUT" ;;
-            *) echo "::error::unknown component $c"; exit 1 ;;
           esac
         done
+    # Save while the nested composite still owns the restored directory.
+    - uses: ./.github/actions/rust-cache-save
+      if: steps.cache.outputs.save == 'true' && env.SCCACHE_DIR != ''
+      continue-on-error: true
+      with:
+        key: ${{ steps.cache.outputs.key }}
+        dir: ${{ steps.cache.outputs.dir }}
+        exact-hit: ${{ steps.cache.outputs.exact-hit }}

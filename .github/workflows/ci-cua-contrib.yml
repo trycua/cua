@@ -85,7 +85,7 @@ jobs:
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: libs/cua
-          key: cua-contrib
+          shared-key: libs-cua-contrib
       - name: Format
         run: cargo fmt -p cua-contrib -p cua-sandbox-core -- --check
       - name: Clippy
@@ -179,7 +179,7 @@ jobs:
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: libs/cua
-          key: cua-contrib-e2e
+          shared-key: libs-cua-contrib
       - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
         with:
           python-version: "3.12"

@@ -76,10 +76,11 @@ def compile_tests(lanes):
     args.append("--lib")
     for name in tests:
         args.extend(["--test", name])
-    # Keep debug assertions. PDBs/dSYM and incremental state never travel.
-    env = dict(os.environ, CARGO_PROFILE_TEST_DEBUG="0", CARGO_PROFILE_DEV_DEBUG="0",
-               CARGO_INCREMENTAL="0")
-    output = subprocess.check_output(args, cwd=RUST, env=env)
+    # Keep debug assertions and omit PDBs/dSYM. Profile environment
+    # variables would change sccache keys for every dependency.
+    debug = ["--config", "profile.test.debug=0", "--config", "profile.dev.debug=0"]
+    env = dict(os.environ, CARGO_INCREMENTAL="0")
+    output = subprocess.check_output([*args, *debug], cwd=RUST, env=env)
     paths = test_paths(lanes)
     expected = set(paths) - {"cua-e2e-report"}
     for line in output.splitlines():
@@ -102,7 +103,7 @@ def compile_tests(lanes):
     if expected:
         raise ValueError(f"missing Cargo executables: {sorted(expected)}")
     subprocess.run(["cargo", "build", "--locked", "-p", "cua-driver-testkit",
-                    "--bin", "cua-e2e-report"], cwd=RUST, env=env, check=True)
+                    "--bin", "cua-e2e-report", *debug], cwd=RUST, env=env, check=True)
 
 
 def digest(path):

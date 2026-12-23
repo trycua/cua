@@ -214,9 +214,6 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_INCREMENTAL: "0"
-      # One rustc per core of the 16-core runner (the workflow default of 4 is
-      # for the standard 4-core one).
-      CARGO_BUILD_JOBS: "16"
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - name: Unit-test the shard planner and the runner helpers
@@ -506,6 +503,8 @@ jobs:
 
   live:
     name: nightly (cua-sandbox, qemu)
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     needs: quick
     if: ${{ !failure() && !cancelled() && ((github.event_name != 'pull_request' || !github.event.pull_request.draft) && (github.event_name == 'schedule')) && needs.quick.outputs.skip != 'true' }}
     runs-on: ubuntu-24.04

@@ -39,6 +39,8 @@ concurrency:
 
 env:
   CARGO_NET_RETRY: "10"
+  CARGO_HTTP_TIMEOUT: "120"
+  CARGO_HTTP_MULTIPLEXING: "false"
   CARGO_TERM_COLOR: always
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
   CARGO_INCREMENTAL: "0"
@@ -62,7 +64,7 @@ jobs:
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: libs/cua
-          shared-key: libs-cua-qemu-tests
+          shared-key: libs-cua-qemu-density
       - name: nftables and gVisor
         run: |
           set -euo pipefail
@@ -117,7 +119,7 @@ jobs:
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: libs/cua
-          shared-key: libs-cua-qemu-tests
+          shared-key: libs-cua-qemu-density
       - name: Set up pasta (secure network)
         uses: ./.github/actions/setup-pasta
       - name: QEMU and build tools

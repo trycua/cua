@@ -61,6 +61,13 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
       - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      # Cache compilation only. The probe links the shipping profile in a
+      # fresh target directory with linker diagnostics enabled.
+      - uses: ./.github/actions/rust-cache
+        with:
+          workspaces: "libs/cua-driver/rust -> target"
+          shared-key: macos-swift-linker
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Verify native linker output
         env:
           TMPDIR: ${{ runner.temp }}/

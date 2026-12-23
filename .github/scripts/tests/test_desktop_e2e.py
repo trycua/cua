@@ -126,9 +126,13 @@ def test_cargo_build_uses_only_selected_executables(desktop, monkeypatch, bad):
         assert cwd == desktop.RUST and "--locked" in args and "--release" not in args
         assert args.count("--test") == len(desktop.targets("shared")[0])
         assert "cua-driver-sdk" in args and "--lib" in args
-        assert env["CARGO_PROFILE_TEST_DEBUG"] == "0"
+        assert args[-4:] == ["--config", "profile.test.debug=0", "--config", "profile.dev.debug=0"]
+        assert env["CARGO_INCREMENTAL"] == "0"
+        assert "CARGO_PROFILE_TEST_DEBUG" not in env and "CARGO_PROFILE_DEV_DEBUG" not in env
         return "\n".join(map(json.dumps, events)).encode()
 
+    monkeypatch.delenv("CARGO_PROFILE_TEST_DEBUG", raising=False)
+    monkeypatch.delenv("CARGO_PROFILE_DEV_DEBUG", raising=False)
     monkeypatch.setattr(subprocess, "check_output", cargo)
     monkeypatch.setattr(subprocess, "run", lambda *a, **kw: None)
     if bad:

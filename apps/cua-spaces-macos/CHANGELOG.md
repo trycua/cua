@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.44.7](https://github.com/trycua/cua/compare/cua-spaces-v0.44.6...cua-spaces-v0.44.7) (2026-12-23)
+
+
+### Bug Fixes
+
+* **release:** ship cua-netgw.exe in Windows CLI and Spaces releases ([#10199](https://github.com/trycua/cua/issues/10199)) ([1728ebb](https://github.com/trycua/cua/commit/1728ebb5e6685de18766767e4d0ab2165e6949fb)), closes [#9182](https://github.com/trycua/cua/issues/9182)
+
 ## [0.44.6](https://github.com/trycua/cua/compare/cua-spaces-v0.44.5...cua-spaces-v0.44.6) (2026-12-23)
 
 

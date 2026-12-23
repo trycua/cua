@@ -14,7 +14,27 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / ".github/scripts"))
 import spaces_cua_driver_pin as pin  # noqa: E402
 
-BUMP = yaml.safe_load((ROOT / ".github/workflows/release-spaces-bundle-cua-driver.yml").read_text())
+PIN_PATH = "apps/cua-spaces-macos/cua-driver.release.json"
+CHECKER_PATH = ".github/scripts/spaces_cua_driver_pin.py"
+BUMP_PATH = ".github/workflows/release-spaces-bundle-cua-driver.yml"
+CHECK_PATH = ".github/workflows/ci-cua-spaces-driver-pin.yml"
+BUMP = yaml.safe_load((ROOT / BUMP_PATH).read_text())
+CHECK = yaml.safe_load((ROOT / CHECK_PATH).read_text())
+
+
+def init_repo(root, env):
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=root, env=env, text=True).strip()
+
+    git("init", "-q", "-b", "main")
+    git("config", "user.name", "Test")
+    git("config", "user.email", "test@example.com")
+    path = root / PIN_PATH
+    path.parent.mkdir(parents=True)
+    path.write_text("old pin")
+    git("add", PIN_PATH)
+    git("commit", "-qm", "base")
+    return git
 
 
 class PinFile(unittest.TestCase):
@@ -38,6 +58,54 @@ class Workflows(unittest.TestCase):
     def on(self, wf):
         return wf.get("on") or wf[True]
 
+    def test_offline_pin_test_always_runs_and_only_prs_filter_the_live_check(self):
+        on = self.on(CHECK)
+        self.assertIn("schedule", on)
+        self.assertIn("workflow_dispatch", on)
+        self.assertCountEqual(on["pull_request"]["paths"], [PIN_PATH, CHECKER_PATH, BUMP_PATH, CHECK_PATH])
+        job = CHECK["jobs"]["pin-is-current"]
+        self.assertNotIn("if", job)
+        checkout, offline, scope, live = job["steps"]
+        self.assertEqual(checkout["with"]["fetch-depth"], 2)
+        self.assertEqual(offline["run"], "python3 .github/scripts/tests/test_spaces_cua_driver_pin.py")
+        self.assertNotIn("if", offline)
+        self.assertEqual(scope["id"], "scope")
+        self.assertEqual(scope["if"], "github.event_name == 'pull_request'")
+        self.assertEqual(live["if"], "github.event_name != 'pull_request' || steps.scope.outputs.changed == 'true'")
+        self.assertEqual(live["run"], f"python3 -I {CHECKER_PATH} check --grace-hours 24")
+
+    def test_live_pin_check_uses_the_whole_pr_against_its_base(self):
+        script = next(step["run"] for step in CHECK["jobs"]["pin-is-current"]["steps"] if step.get("id") == "scope")
+        for paths, live in (
+            ([BUMP_PATH], False),
+            ([CHECK_PATH], False),
+            ([BUMP_PATH, CHECK_PATH, "README.md"], False),
+            ([PIN_PATH], True),
+            ([CHECKER_PATH], True),
+            ([PIN_PATH, BUMP_PATH], True),
+            ([CHECKER_PATH, CHECK_PATH], True),
+        ):
+            with self.subTest(paths=paths), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                output = root / "output"
+                output.touch()
+                env = {"PATH": os.environ["PATH"], "HOME": tmp, "GITHUB_OUTPUT": str(output)}
+                git = init_repo(root, env)
+                git("checkout", "-qb", "topic")
+                for path in paths:
+                    (root / path).parent.mkdir(parents=True, exist_ok=True)
+                    (root / path).write_text("changed")
+                    git("add", path)
+                    git("commit", "-qm", path)
+                git("checkout", "-q", "main")
+                if PIN_PATH not in paths:
+                    # A pin change on main while the PR is open is not part of the PR.
+                    (root / PIN_PATH).write_text("new pin on main")
+                    git("commit", "-qam", "advance main")
+                git("merge", "-q", "--no-ff", "-m", "PR merge", "topic")
+                subprocess.run(["bash", "-c", script], cwd=root, env=env, check=True)
+                self.assertEqual(output.read_text(), "changed=true\n" if live else "")
+
     def test_bump_triggers(self):
         on = self.on(BUMP)
         self.assertIn("schedule", on)  # GITHUB_TOKEN-made releases do not fire `release`
@@ -47,7 +115,7 @@ class Workflows(unittest.TestCase):
         self.assertNotIn("prerelease", json.dumps(BUMP["jobs"]["bundle"]["if"]))
 
     def test_bump_uses_app_token_and_queues_automerge(self):
-        text = (ROOT / ".github/workflows/release-spaces-bundle-cua-driver.yml").read_text()
+        text = (ROOT / BUMP_PATH).read_text()
         self.assertIn("create-github-app-token", text)
         self.assertIn("gh pr merge --auto --squash", text)
         self.assertIn("gh pr edit", text)  # updates the open PR, never a second one
@@ -57,20 +125,10 @@ class Workflows(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             env = {"PATH": os.environ["PATH"], "HOME": tmp, "GITHUB_REPOSITORY": "test/repo", "VERSION": "1.2.3"}
-
-            def git(*args):
-                return subprocess.check_output(["git", *args], cwd=root, env=env, text=True).strip()
-
-            git("init", "-q", "-b", "main")
+            git = init_repo(root, env)
             git("init", "-q", "--bare", "remote.git")
             git("remote", "add", "origin", (root / "remote.git").as_uri())
-            git("config", "user.name", "Test")
-            git("config", "user.email", "test@example.com")
-            path = root / "apps/cua-spaces-macos/cua-driver.release.json"
-            path.parent.mkdir(parents=True)
-            path.write_text("old pin")
-            git("add", str(path))
-            git("commit", "-qm", "base")
+            path = root / PIN_PATH
             branch = "chore/spaces-bundle-cua-driver"
             script = BUMP["jobs"]["bundle"]["steps"][-1]["run"]
             stub = """

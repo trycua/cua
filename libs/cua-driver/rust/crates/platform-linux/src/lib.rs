@@ -181,6 +181,12 @@ mod screen_lock;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) mod x11_focus_ready;
 
+// Pure KWin Wayland foreground keyboard readiness, gate-verdict, and
+// focus-guarded read-back state machines; un-gated so unit tests run on every
+// host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod kwin_input_ready;
+
 #[cfg(target_os = "linux")]
 pub mod xauth;
 

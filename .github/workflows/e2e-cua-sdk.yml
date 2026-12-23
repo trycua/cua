@@ -6,16 +6,15 @@ name: "E2E: cua SDK"
 #   pull_request   hermetic (fixtures, daemon) + container (docker + gVisor on
 #                  the locally built reference images) + docs blocks: five
 #                  build jobs in parallel, then 4 test shards (see `jobs:`). A
-#                  docs edit that leaves every fenced code block as it was,
+#                  docs edit that leaves runnable SDK examples unchanged,
 #                  or a change to a crate outside the dependency closure of
 #                  what the suite builds (package graph, ci_graph.py), skips
 #                  the suite (the `changes` job,
 #                  .github/scripts/e2e_cua_sdk_scope.py).
 #   nightly        cua-sandbox and local QEMU (KVM) on the reference disk.
 #                  Cua Cloud has ended, so there is no live Fleet lane.
-#                  The five PR build jobs run too (no test shards): on main
-#                  they save the shipping, Rust test and image caches
-#                  (see "Compiler caches" below).
+#                  Only the two builds with their own compiler caches run
+#                  alongside the live suite. There are no test shards.
 #   dispatch       any lane set.
 #
 # Lume needs a macOS host with nested virtualization, which hosted runners
@@ -52,7 +51,7 @@ on:
       - "tests/e2e/browse/**"
       # Every docs page: tagged blocks run in the docs lane, and any page
       # (reference/**, cua-sdk/index.mdx, how-to-guides/spaces/**, ...) can gain one.
-      # The `changes` job lets through only a change to a fenced code block.
+      # The `changes` job compares runnable blocks and their linked output.
       - "docs/content/docs/**"
       - "docs/code-block-policy.json"
       # gVisor, the toolchain and cache steps, and the scope script the job runs.
@@ -107,10 +106,9 @@ env:
 
 jobs:
   # Pull requests: the paths filter above starts this workflow for any docs
-  # page. The suite reads a page only through its fenced code blocks, so this
-  # job runs the suite when a block changed (or a tagged page came or went) and
-  # skips it for prose. Every other trigger, and any doubt, runs it. When it is
-  # skipped, the run still exists and succeeds, so `ci-gate` counts it as passed.
+  # page. CLI shape is checked in ci-check-docs-links.yml. Prose and skipped
+  # examples do not affect the runnable blocks. Every other trigger, and any
+  # doubt, runs the suite. A skipped suite still reports success to `ci-gate`.
   quick:
     name: quick
     if: (github.event_name == 'pull_request' || github.event_name == 'merge_group')
@@ -158,13 +156,19 @@ jobs:
   # Compiler caches: PRs restore the SDK, CLI and fixture builds that
   # ci-cua-sdk.yml warms on main. Match all its CARGO_* values even for
   # debug builds because sccache hashes release overrides there too.
-  # Other events keep the shipping profile and separate nightly caches.
-  # Rust test binaries, the static daemon and the images always use their
-  # own nightly caches.
+  # The live suite already builds the shipping SDK, CLI and fixtures. Do
+  # not build them twice on a schedule or save three unused shipping caches.
+  # Dispatches and merge groups still build with the shipping profile.
+  #
+  # Only the Rust tests (including static musl) and reference images (release
+  # in Docker, unlike the debug relay builds) need dedicated nightly caches.
+  # The shared cache quota can evict them in hours. In place of the unused
+  # nightly build artifacts (~2.2 GB), keep two days of bounded compiler
+  # seeds (1280 + 704 MiB per night), read only on a cache miss.
   build-sdk:
     name: build / release SDK
     needs: [quick, changes]
-    if: ${{ !failure() && !cancelled() && needs.changes.result == 'success' && ((github.event_name != 'pull_request' || !github.event.pull_request.draft) && (!startsWith(github.head_ref, 'release-please--branches--') && needs.changes.outputs.run != 'false')) && needs.quick.outputs.skip != 'true' }}
+    if: ${{ !failure() && !cancelled() && github.event_name != 'schedule' && needs.changes.result == 'success' && ((github.event_name != 'pull_request' || !github.event.pull_request.draft) && (!startsWith(github.head_ref, 'release-please--branches--') && needs.changes.outputs.run != 'false')) && needs.quick.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 150
     env:
@@ -189,9 +193,11 @@ jobs:
           CARGO_PROFILE_DEV_DEBUG=0
           EOF
       - uses: ./.github/actions/rust-cache
+        if: github.event_name == 'pull_request'
         with:
           workspaces: libs/cua
-          shared-key: ${{ github.event_name == 'pull_request' && 'libs-cua-build-sdk' || 'cua-e2e-sdk' }}
+          shared-key: libs-cua-build-sdk
+          save-if: "false"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
@@ -211,7 +217,7 @@ jobs:
   build-cli:
     name: build / debug CLI, TypeScript, wasm
     needs: [quick, changes]
-    if: ${{ !failure() && !cancelled() && needs.changes.result == 'success' && ((github.event_name != 'pull_request' || !github.event.pull_request.draft) && (!startsWith(github.head_ref, 'release-please--branches--') && needs.changes.outputs.run != 'false')) && needs.quick.outputs.skip != 'true' }}
+    if: ${{ !failure() && !cancelled() && github.event_name != 'schedule' && needs.changes.result == 'success' && ((github.event_name != 'pull_request' || !github.event.pull_request.draft) && (!startsWith(github.head_ref, 'release-please--branches--') && needs.changes.outputs.run != 'false')) && needs.quick.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 150
     env:
@@ -219,7 +225,8 @@ jobs:
       CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-      - name: Unit-test the shard planner and the runner helpers
+      - &test-shard-planner
+        name: Unit-test the shard planner and the runner helpers
         run: python3 -m unittest tests/e2e/cua-sdk/test_sharding.py tests/e2e/cua-sdk/test_run_janitor.py
       - uses: ./.github/actions/linux-rust-prep
       - name: Install protoc
@@ -230,9 +237,11 @@ jobs:
           targets: wasm32-unknown-unknown
       - *pr-sdk-profile
       - uses: ./.github/actions/rust-cache
+        if: github.event_name == 'pull_request'
         with:
           workspaces: libs/cua
-          shared-key: ${{ github.event_name == 'pull_request' && 'libs-cua-build-cli' || 'cua-e2e-cli' }}
+          shared-key: libs-cua-build-cli
+          save-if: "false"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
@@ -254,7 +263,7 @@ jobs:
   build-fixtures:
     name: build / fixtures
     needs: [quick, changes]
-    if: ${{ !failure() && !cancelled() && needs.changes.result == 'success' && ((github.event_name != 'pull_request' || !github.event.pull_request.draft) && (!startsWith(github.head_ref, 'release-please--branches--') && needs.changes.outputs.run != 'false')) && needs.quick.outputs.skip != 'true' }}
+    if: ${{ !failure() && !cancelled() && github.event_name != 'schedule' && needs.changes.result == 'success' && ((github.event_name != 'pull_request' || !github.event.pull_request.draft) && (!startsWith(github.head_ref, 'release-please--branches--') && needs.changes.outputs.run != 'false')) && needs.quick.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 150
     env:
@@ -269,9 +278,11 @@ jobs:
         uses: dtolnay/rust-toolchain@1.97.1
       - *pr-sdk-profile
       - uses: ./.github/actions/rust-cache
+        if: github.event_name == 'pull_request'
         with:
           workspaces: libs/cua
-          shared-key: ${{ github.event_name == 'pull_request' && 'libs-cua-build-fixtures' || 'cua-e2e-fixtures' }}
+          shared-key: libs-cua-build-fixtures
+          save-if: "false"
       - name: Build the test fixtures
         run: tests/e2e/cua-sdk/ci-setup.sh --only fixtures
       - name: Pack
@@ -289,6 +300,9 @@ jobs:
     name: build / Rust test binaries, static cua-spacesd
     needs: [quick, changes]
     if: ${{ !failure() && !cancelled() && needs.changes.result == 'success' && ((github.event_name != 'pull_request' || !github.event.pull_request.draft) && (!startsWith(github.head_ref, 'release-please--branches--') && needs.changes.outputs.run != 'false')) && needs.quick.outputs.skip != 'true' }}
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-latest
     timeout-minutes: 150
     env:
@@ -303,13 +317,15 @@ jobs:
         uses: dtolnay/rust-toolchain@1.97.1
         with:
           targets: x86_64-unknown-linux-musl
-      - uses: ./.github/actions/rust-cache
+      - id: cache
+        uses: ./.github/actions/rust-cache
         with:
           workspaces: |
             tests/e2e/cua-sdk/rust
             libs/cua-spacesd
           shared-key: cua-e2e-rust-tests
-          size: 6G
+          size: 1280M
+          seed-workflow: e2e-cua-sdk.yml
       - uses: ./.github/actions/apt-install
         with:
           packages: musl-tools
@@ -327,9 +343,22 @@ jobs:
       # instead of inside `cargo test` on every shard.
       - name: Build the Rust half's test binaries
         run: tests/e2e/cua-sdk/ci-setup.sh --only rust-tests
+      - &save-nightly-seed
+        name: Back up the compiler cache instead of shipping unused builds
+        if: github.event_name == 'schedule' && github.ref == 'refs/heads/main' && env.SCCACHE_DIR != ''
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ steps.cache.outputs.seed-name }}
+          path: ${{ steps.cache.outputs.dir }}
+          compression-level: 0
+          retention-days: 2
+          overwrite: true
       - name: Pack
+        if: github.event_name != 'schedule'
         run: tests/e2e/cua-sdk/ci-artifacts.sh pack rust-tests "$RUNNER_TEMP/build"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - if: github.event_name != 'schedule'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: cua-e2e-build-rust-tests
           path: ${{ runner.temp }}/build/cua-e2e-build-rust-tests.tar.zst
@@ -342,9 +371,13 @@ jobs:
     name: build / reference images
     needs: [quick, changes]
     if: ${{ !failure() && !cancelled() && needs.changes.result == 'success' && ((github.event_name != 'pull_request' || !github.event.pull_request.draft) && (!startsWith(github.head_ref, 'release-please--branches--') && needs.changes.outputs.run != 'false')) && needs.quick.outputs.skip != 'true' }}
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
       # Optional: an authenticated Docker Hub keeps anonymous pull rate limits
       # from failing the base image pulls.
       DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
@@ -359,15 +392,21 @@ jobs:
       # cua-spacesd builds in a rust container and the three images on top,
       # all in the runner's docker. The container compiles through this
       # job's sccache (scripts/ci/lib/docker-sccache.sh).
-      - uses: ./.github/actions/rust-cache
+      - id: cache
+        uses: ./.github/actions/rust-cache
         with:
           workspaces: "libs/cua-spacesd -> target"
           shared-key: cua-e2e-images
+          size: 704M
+          seed-workflow: e2e-cua-sdk.yml
       - name: Build the reference images
         run: tests/e2e/cua-sdk/ci-setup.sh --images --only images
+      - *save-nightly-seed
       - name: Pack
+        if: github.event_name != 'schedule'
         run: tests/e2e/cua-sdk/ci-artifacts.sh pack images "$RUNNER_TEMP/build"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - if: github.event_name != 'schedule'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: cua-e2e-build-images
           path: ${{ runner.temp }}/build/cua-e2e-build-images.tar.zst
@@ -381,7 +420,7 @@ jobs:
     if: ${{ !failure() && !cancelled() && needs.build-sdk.result == 'success' && needs.build-cli.result == 'success' && needs.build-fixtures.result == 'success' && needs.build-rust-tests.result == 'success' && needs.build-images.result == 'success' && ((github.event_name != 'pull_request' || !github.event.pull_request.draft) && github.event_name != 'schedule') && needs.quick.outputs.skip != 'true' }}
     name: tests (shard ${{ matrix.shard }})
     needs: [quick, build-sdk, build-cli, build-fixtures, build-rust-tests, build-images]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -392,11 +431,15 @@ jobs:
       DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-      # The shared libraries the built binaries link against (the build jobs
-      # installed them with the headers); the disk is not tight here.
+      # Same runner image and apt key as the producers. Install only the
+      # shared libraries for the prebuilt binaries, without headers or tools.
       - uses: ./.github/actions/linux-rust-prep
         with:
           free-disk: "false"
+          runtime-packages: >-
+            libx11-6 libx11-xcb1 libxcb1 libxext6 libxi6 libxtst6 libxrandr2
+            libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libdbus-1-3
+            libudev1 libpipewire-0.3-0t64 libei1
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
@@ -499,12 +542,16 @@ jobs:
     name: nightly (cua-sandbox, qemu)
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    permissions:
+      contents: read
+      actions: read
     needs: quick
     if: ${{ !failure() && !cancelled() && ((github.event_name != 'pull_request' || !github.event.pull_request.draft) && (github.event_name == 'schedule')) && needs.quick.outputs.skip != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - *test-shard-planner
       - uses: ./.github/actions/linux-rust-prep
       # The runner context is not available in job-level env (it made every
       # push of this file a startup failure); set it for the later steps here.
@@ -521,9 +568,10 @@ jobs:
             libs/cua
             tests/e2e/cua-sdk/rust
             libs/cua-spacesd
-          # Restore the nightly CLI cache without replacing its contents
-          # with this job's mix of builds.
-          shared-key: cua-e2e-cli
+          # This job invokes the same Docker image build. Don't save its
+          # mixture of host and container compiles over the dedicated cache.
+          shared-key: cua-e2e-images
+          seed-workflow: e2e-cua-sdk.yml
           save-if: "false"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:

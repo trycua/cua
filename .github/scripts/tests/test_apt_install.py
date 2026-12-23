@@ -1,0 +1,142 @@
+# SPDX-License-Identifier: FSL-1.1-Apache-2.0
+"""Run the actual apt-install shell steps with no root, network or real dpkg."""
+
+import os
+from pathlib import Path
+import subprocess
+
+import pytest
+import yaml
+
+GITHUB = Path(__file__).resolve().parents[2]
+ACTION = yaml.safe_load((GITHUB / "actions/apt-install/action.yml").read_text())
+STEPS = ACTION["runs"]["steps"]
+PLAN = next(s["run"] for s in STEPS if s.get("id") == "plan")
+INSTALL = next(s["run"] for s in STEPS if s.get("name") == "Install packages")
+
+
+def plan(tmp_path, packages, install_only="", os_name="ubuntu26"):
+    out = tmp_path / "output"
+    out.write_text("")
+    env = dict(os.environ, GITHUB_OUTPUT=str(out), RUNNER_ARCH="X64", ImageOS=os_name,
+               ImageVersion="20261214.36.1", PACKAGES=packages, INSTALL_ONLY=install_only)
+    subprocess.run(["bash", "-ec", "sudo() { :; }\n" + PLAN], check=True, env=env)
+    return dict(line.split("=", 1) for line in out.read_text().splitlines())
+
+
+def test_runtime_install_uses_the_build_cache_read_only(tmp_path):
+    prep = yaml.safe_load((GITHUB / "actions/linux-rust-prep/action.yml").read_text())
+    deps = next(s["with"] for s in prep["runs"]["steps"] if s.get("uses") == "./.github/actions/apt-install")
+    assert deps["install-only"] == "${{ inputs.runtime-packages }}"
+    assert prep["inputs"]["runtime-packages"]["default"] == ""
+    jobs = yaml.safe_load((GITHUB / "workflows/e2e-cua-sdk.yml").read_text())["jobs"]
+    for job in ["build-sdk", "build-cli", "build-fixtures", "build-rust-tests"]:
+        assert jobs[job]["runs-on"] == jobs["shard"]["runs-on"]
+        step = next(s for s in jobs[job]["steps"] if s.get("uses") == "./.github/actions/linux-rust-prep")
+        assert "runtime-packages" not in step.get("with", {})
+    shard = next(s["with"] for s in jobs["shard"]["steps"] if s.get("uses") == "./.github/actions/linux-rust-prep")
+    build = plan(tmp_path, deps["packages"])
+    runtime = plan(tmp_path, deps["packages"], shard["runtime-packages"])
+    assert build["key"] == runtime["key"] and build["prefix"] == runtime["prefix"]
+    assert build["key"] != plan(tmp_path, deps["packages"], os_name="ubuntu24")["key"]
+    assert "build-essential" in build["packages"].split()
+    libs = set(runtime["packages"].split())
+    assert {"libx11-6", "libxi6", "libxtst6", "libxkbcommon-x11-0", "libei1", "libpipewire-0.3-0t64"} <= libs
+    assert all(pkg.startswith("lib") and not pkg.endswith("-dev") for pkg in libs)
+    save = next(s for s in STEPS if s.get("uses", "").startswith("actions/cache/save@"))
+    assert "inputs.install-only == ''" in save["if"] and "inputs.save != 'false'" in save["if"]
+
+
+def test_cache_key_stays_compatible_with_sorted_package_lists(tmp_path):
+    build = plan(tmp_path, "  musl-tools\n musl-tools  ")
+    assert build["packages"] == "musl-tools"
+    assert build["prefix"] == "apt-v1-ubuntu26-X64-4574c4bd7428dbdd-"
+    assert build["key"] == build["prefix"] + "20261214.36.1"
+    assert plan(tmp_path, "a b") == plan(tmp_path, "b\n a\t b")
+
+
+# Each named failure fires once. After an interrupted unpack, apt commands
+# stay blocked until dpkg really succeeds, as on the failed shard of #10260.
+STUBS = r"""
+read -ra failures <<< "$FAILURES"
+next=0
+sleep() { :; }
+timeout() {
+  local limit=$1
+  shift
+  "$@"
+}
+sudo() {
+  local phase
+  case "$1 $2" in
+    'apt-get update') phase=update ;;
+    'apt-get install')
+      case " $* " in
+        *' --download-only '*) phase=download ;;
+        *' --no-download '*) phase=unpack ;;
+        *) echo 'unbounded install' >&2; exit 99 ;;
+      esac ;;
+    'dpkg --configure') [[ "$3" == -a ]] || exit 98; phase=repair ;;
+    'apt-get autoclean') echo clean >> trace; return 0 ;;
+    'sed -i') echo mirror >> trace; return 0 ;;
+    'chown '*|'rm '*) return 0 ;;
+    *) echo "unexpected sudo $*" >&2; exit 97 ;;
+  esac
+  echo "$phase $limit $*" >> trace
+  if [[ -f interrupted && "$phase" != repair ]]; then
+    echo "dpkg was interrupted" >&2
+    return 100
+  fi
+  if [[ "$phase" == download ]]; then touch "$DIR/kept.deb"; fi
+  if [[ "$phase" == "${failures[next]:-}" ]]; then
+    next=$((next + 1))
+    if [[ "$phase" == unpack ]]; then touch interrupted; fi
+    return 124
+  fi
+  if [[ "$phase" == repair ]]; then rm -f interrupted; fi
+  if [[ "$phase" == unpack ]]; then [[ -f "$DIR/kept.deb" ]] || exit 96; fi
+  return 0
+}
+"""
+
+
+def install(tmp_path, failures="", success=True):
+    env = dict(os.environ, DIR=str(tmp_path / "archives"), PACKAGES="libei1 libxi6", FAILURES=failures)
+    result = subprocess.run(["bash", "-ec", STUBS + INSTALL], env=env, cwd=tmp_path,
+                            capture_output=True, text=True, timeout=5)
+    assert result.returncode == (0 if success else 1), result.stdout + result.stderr
+    trace = (tmp_path / "trace").read_text().splitlines()
+    for line in trace:
+        if line.startswith(("download ", "unpack ")):
+            assert f"Dir::Cache::Archives={env['DIR']}" in line
+            assert "--no-install-recommends" in line and line.endswith(" libei1 libxi6")
+    return [" ".join(line.split()[:2]) for line in trace], result.stdout
+
+
+def test_download_and_local_unpack_have_separate_deadlines(tmp_path):
+    steps, _ = install(tmp_path)
+    assert steps == ["update 300", "download 300", "unpack 900", "clean"]
+
+
+@pytest.mark.parametrize("failure", ["update", "download"])
+def test_network_timeout_changes_mirror_and_retries_before_unpack(tmp_path, failure):
+    steps, output = install(tmp_path, failure)
+    first = ["update 300"] if failure == "update" else ["update 300", "download 300"]
+    assert steps == first + ["mirror", "repair 900", "update 300", "download 300", "unpack 900", "clean"]
+    assert f"{failure} failed" in output
+
+
+def test_interrupted_unpack_recovers_before_next_apt_command(tmp_path):
+    steps, output = install(tmp_path, "unpack repair")
+    assert steps == ["update 300", "download 300", "unpack 900", "repair 900",
+                     "repair 900", "update 300", "download 300", "unpack 900", "clean"]
+    assert "unpack failed" in output and "dpkg recovery failed" in output
+
+
+@pytest.mark.parametrize("failure", ["update", "download", "unpack"])
+def test_exhaustion_fails_without_cleaning_or_saving(tmp_path, failure):
+    steps, output = install(tmp_path, " ".join([failure] * 3), success=False)
+    assert steps.count("repair 900") == 2
+    assert steps.count("mirror") == (0 if failure == "unpack" else 1)
+    assert "clean" not in steps
+    assert f"::error::apt-install: {failure} failed after 3 attempts" in output

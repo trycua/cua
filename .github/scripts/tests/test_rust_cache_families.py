@@ -134,19 +134,15 @@ def cargo_env(*levels):
             if key.startswith("CARGO_")}
 
 
-def cache_profiles(steps, index, inputs, env, saves):
-    """A PR-only cache arm reads the profile exported before rust-cache, and never writes."""
-    pr = re.fullmatch(r"\$\{\{ github.event_name == 'pull_request' && '([^']+)' \|\| '([^']+)' \}\}",
-                      inputs.get("shared-key", ""))
-    if pr:
-        overrides = {}
+def cache_env(steps, index, env):
+    """A PR-only cache step reads the profile exported on PRs before rust-cache."""
+    if steps[index].get("if") == "github.event_name == 'pull_request'":
+        env = env.copy()
         for step in steps[:index]:
             run = step.get("run", "")
             if step.get("if") == "github.event_name == 'pull_request'" and "$GITHUB_ENV" in run:
-                overrides.update(re.findall(r"^(CARGO_\w+)=(.+)$", run, re.MULTILINE))
-        yield {**inputs, "shared-key": pr[1]}, env | overrides, set()
-        inputs = {**inputs, "shared-key": pr[2]}
-    yield inputs, env, saves
+                env.update(re.findall(r"^(CARGO_\w+)=(.+)$", run, re.MULTILINE))
+    return env
 
 
 def cache_users(steps, env, events, actions, row, params=None):
@@ -191,14 +187,13 @@ def cache_users(steps, env, events, actions, row, params=None):
             inputs["shared-key"] = re.sub(r"\$\{\{.*?\}\}", components[slot], inputs["shared-key"])
             if len(components) > 1:
                 saves.clear()
-        for profile, base, writers in cache_profiles(steps, index, inputs, env, saves):
-            settings = base | cargo_env(step) | {"CARGO_INCREMENTAL": "0"}
-            for build in steps[index + 1:]:
-                if "run" in build:
-                    settings.update(cargo_env(build))
-                    for unset in re.findall(r"-u (CARGO_\w+)", build["run"]):
-                        settings.pop(unset, None)
-            yield step, profile, settings, writers
+        settings = cache_env(steps, index, env) | cargo_env(step) | {"CARGO_INCREMENTAL": "0"}
+        for build in steps[index + 1:]:
+            if "run" in build:
+                settings.update(cargo_env(build))
+                for unset in re.findall(r"-u (CARGO_\w+)", build["run"]):
+                    settings.pop(unset, None)
+        yield step, inputs, settings, saves
 
 
 def workflow_caches(workflow, actions, events):
@@ -259,7 +254,7 @@ def test_rust_cache_families_have_matching_cargo_env_and_main_writers():
     assert not problems, "\n" + "\n".join(problems)
 
 
-def test_sdk_e2e_pr_builds_read_ci_families_and_keep_shipping_caches_separate():
+def test_sdk_e2e_pr_builds_read_ci_families_without_duplicate_nightly_builds():
     ci = yaml.safe_load((GITHUB / "workflows/ci-cua-sdk.yml").read_text())
     e2e = yaml.safe_load((GITHUB / "workflows/e2e-cua-sdk.yml").read_text())
     for part in ("sdk", "cli", "fixtures"):
@@ -268,13 +263,45 @@ def test_sdk_e2e_pr_builds_read_ci_families_and_keep_shipping_caches_separate():
         consumer = e2e["jobs"][job_id]
         family = f"libs-cua-{job_id}"
         assert next(step for step in producer["steps"] if step.get("uses") == CACHE)["with"]["shared-key"] == family
-        profiles = {inputs["shared-key"]: (settings, saves) for _, inputs, settings, saves in
-                    cache_users(consumer["steps"], cargo_env(e2e, consumer), {"pull_request", "schedule"}, {}, {})}
-        assert profiles[family] == (cargo_env(ci, producer) | {"CARGO_INCREMENTAL": "0"}, set())
-        shipping, saves = profiles[f"cua-e2e-{part}"]
-        assert saves == {"schedule"}
+        assert "github.event_name != 'schedule'" in consumer["if"]
+        shipping = cargo_env(e2e, consumer)
+        (step, inputs, settings, saves), = cache_users(consumer["steps"], shipping, {"pull_request", "schedule"}, {}, {})
+        assert step["if"] == "github.event_name == 'pull_request'"
+        assert inputs["shared-key"] == family and inputs["save-if"] == "false"
+        assert (settings, saves) == (cargo_env(ci, producer) | {"CARGO_INCREMENTAL": "0"}, set())
         assert not any(key.startswith("CARGO_PROFILE_RELEASE_") for key in shipping)
         assert shipping["CARGO_PROFILE_DEV_DEBUG"] == "line-tables-only"
+
+
+def test_sdk_nightly_seeds_replace_unused_build_artifacts_within_budget():
+    jobs = yaml.safe_load((GITHUB / "workflows/e2e-cua-sdk.yml").read_text())["jobs"]
+    total_mib = 0
+    for part in ("rust-tests", "images"):
+        job = jobs[f"build-{part}"]
+        assert "github.event_name != 'schedule'" not in job["if"]
+        assert job["permissions"] == {"actions": "read", "contents": "read"}
+        cache, = [s for s in job["steps"] if s.get("uses") == CACHE]
+        assert cache["id"] == "cache" and "if" not in cache
+        inputs = cache["with"]
+        assert inputs["shared-key"] == f"cua-e2e-{part}"
+        assert inputs["seed-workflow"] == "e2e-cua-sdk.yml"
+        assert "pr-save" not in inputs and "save-if" not in inputs
+        total_mib += int(inputs["size"].removesuffix("M"))
+        seed, build = [s for s in job["steps"] if s.get("uses", "").startswith("actions/upload-artifact@")]
+        assert "github.event_name == 'schedule'" in seed["if"] and "github.ref == 'refs/heads/main'" in seed["if"]
+        assert seed["continue-on-error"] and seed["with"]["retention-days"] == 2
+        assert seed["with"]["name"] == "${{ steps.cache.outputs.seed-name }}"
+        assert seed["with"]["path"] == "${{ steps.cache.outputs.dir }}"
+        pack = next(s for s in job["steps"] if "ci-artifacts.sh pack" in s.get("run", ""))
+        assert pack["if"] == build["if"] == "github.event_name != 'schedule'"
+        assert build["with"]["name"] == f"cua-e2e-build-{part}"
+    # The former five, unconsumed nightly artifacts totaled 2.22 GB on Dec 23.
+    assert total_mib * 1024**2 < 2_220_000_000
+    live = jobs["live"]["steps"]
+    assert any("ci-setup.sh --images --disks" in s.get("run", "") for s in live)
+    assert any("test_sharding.py" in s.get("run", "") for s in live)
+    reader = next(s["with"] for s in live if s.get("uses") == CACHE)
+    assert reader["shared-key"] == "cua-e2e-images" and reader["save-if"] == "false"
 
 
 def test_driver_cache_profiles_and_producers():

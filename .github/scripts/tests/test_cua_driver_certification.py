@@ -285,7 +285,8 @@ def test_main_gate_serializes_full_runs_and_only_cancels_superseded_pr_runs():
     workflow = yaml.safe_load((WORKFLOWS / gate.WORKFLOW).read_text())
     assert workflow["concurrency"] == {
         "group": (
-            "e2e-gate-${{ github.ref == 'refs/heads/main' && 'main' || "
+            "e2e-gate-${{ (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && "
+            "github.ref == 'refs/heads/main' && 'main' || "
             "format('{0}-{1}-{2}', github.event_name, github.event.pull_request.number || github.ref, "
             "(github.event.action == 'labeled' || github.event.action == 'unlabeled') && "
             "github.event.label.name != 'e2e-gate' && github.run_id || 'main') }}"

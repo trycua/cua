@@ -12,9 +12,11 @@
 //! `selected` field of the structured `elements` entry.
 //!
 //! Uses IUIAutomation COM interface (available Windows 7+).
-//! Uses IUIAutomationCacheRequest to batch-fetch all properties in one RPC
-//! (avoids per-property cross-process calls that make Chrome's 5000-node tree
-//!  take >4s when reading each property individually).
+//! Uses IUIAutomationCacheRequest to batch-fetch each element's properties in
+//! one RPC (avoids per-property cross-process calls that make Chrome's
+//! 5000-node tree take >4s when reading each property individually). The
+//! walk fetches one element per call, never a cached subtree: the target
+//! builds a cached subtree on its own UI thread and cannot be told to stop.
 
 use cua_driver_core::walk_budget::WalkBudget;
 use windows::core::{Interface, HRESULT};
@@ -25,9 +27,9 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_BSTR};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
-    IUIAutomationElementArray, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
-    IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, ToggleState_Off, ToggleState_On,
-    TreeScope, TreeScope_Children, TreeScope_Element, TreeScope_Subtree,
+    IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
+    IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationTreeWalker,
+    ToggleState_Off, ToggleState_On, TreeScope, TreeScope_Children, TreeScope_Element,
     UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId,
     UIA_ExpandCollapsePatternId, UIA_HelpTextPropertyId, UIA_InvokePatternId,
     UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
@@ -339,9 +341,10 @@ pub fn walk_tree_bounded(
 }
 
 /// [`walk_tree_bounded`] under a caller's [`WalkBudget`], checked per node of
-/// the cached (and MSAA) walk. The bulk `BuildUpdatedCache` fetch before it is
-/// setup the budget does not cover; the caller's backstop bounds it. Read the
-/// outcome from `budget` afterwards.
+/// the UIA (and MSAA) walk. Each UIA node is fetched by its own call, so the
+/// budget also bounds the work the target does; a single slow call is still
+/// bounded only by the caller's backstop. Read the outcome from `budget`
+/// afterwards.
 pub fn walk_tree_budgeted(
     hwnd: u64,
     query: Option<&str>,
@@ -428,7 +431,8 @@ unsafe fn walk_tree_unsafe(
             }
         };
 
-    // Build a cache request that fetches everything we need in ONE bulk RPC.
+    // A cache request that fetches one element's properties and patterns in
+    // one RPC.
     let (cache_req, mut cache_request_complete) = match node_cache_request(&automation) {
         Ok(r) => r,
         Err(e) => {
@@ -440,14 +444,26 @@ unsafe fn walk_tree_unsafe(
         }
     };
 
-    // Fetch entire subtree in one call.
-    cache_request_complete &= cache_req.SetTreeScope(TreeScope_Subtree).is_ok();
-
-    // Apply control-view filter (same as ControlViewWalker).
-    cache_request_complete &= automation
-        .ControlViewCondition()
-        .and_then(|condition| cache_req.SetTreeFilter(&condition))
-        .is_ok();
+    // One element per call. A subtree (or children) scope makes the target
+    // build every descendant inside one call on its UI thread. A provider
+    // whose children never end (the list in Paint's "Edit colours" dialog)
+    // then spins there for good, and the target stays hung after the driver
+    // gives up or exits. Fetched one at a time, the walk budget stops it.
+    cache_request_complete &= cache_req.SetTreeScope(TreeScope_Element).is_ok();
+    let walker = match automation.ControlViewWalker() {
+        Ok(w) => w,
+        Err(e) => {
+            return UiaTreeResult {
+                tree_markdown: format!("ControlViewWalker failed: {e}"),
+                nodes: Vec::new(),
+                elements_complete: false,
+            }
+        }
+    };
+    let nav = CachedNav {
+        walker: &walker,
+        cache_req: &cache_req,
+    };
 
     let hwnd_win = windows::Win32::Foundation::HWND(hwnd as *mut _);
 
@@ -498,10 +514,10 @@ unsafe fn walk_tree_unsafe(
     // A single transient provider error (commonly E_FAIL / 0x80004005 from a
     // control rebuilding its automation subtree mid-walk) must not take down
     // the whole snapshot — the same call usually succeeds a beat later. Retry
-    // the bulk cache build a few times with a short backoff before giving up,
+    // the root's cache build a few times with a short backoff before giving up,
     // so one misbehaving provider doesn't force the agent down to pixel mode.
-    // See #1881. (A per-node partial-tree fallback — returning elements=N for
-    // the subtrees that did resolve — remains a larger follow-up.)
+    // See #1881. A later node that fails is skipped and marks the tree
+    // incomplete.
     let root_elem = {
         const MAX_ATTEMPTS: u32 = 3;
         let mut attempt = 0u32;
@@ -539,6 +555,7 @@ unsafe fn walk_tree_unsafe(
     }
 
     walk_cached_bounded(
+        &nav,
         &root_elem,
         0,
         0,
@@ -570,7 +587,7 @@ unsafe fn walk_tree_unsafe(
             );
             walk_window_roots(
                 &automation,
-                &cache_req,
+                &nav,
                 hwnd_win,
                 &mut fallback_nodes,
                 &mut fallback_lines,
@@ -622,7 +639,7 @@ fn root_belongs_to_window(
 #[allow(clippy::too_many_arguments)]
 unsafe fn walk_window_roots(
     automation: &IUIAutomation,
-    cache_req: &IUIAutomationCacheRequest,
+    nav: &CachedNav<'_>,
     target: HWND,
     nodes: &mut Vec<UiaNode>,
     lines: &mut Vec<(usize, String)>,
@@ -677,7 +694,7 @@ unsafe fn walk_window_roots(
         ) {
             continue;
         }
-        let cached = match elem.BuildUpdatedCache(cache_req) {
+        let cached = match elem.BuildUpdatedCache(nav.cache_req) {
             Ok(e) => e,
             Err(e) => {
                 tracing::debug!(target: "uia", "BuildUpdatedCache on root child {i} failed: {e}");
@@ -686,13 +703,16 @@ unsafe fn walk_window_roots(
             }
         };
         walk_cached_bounded(
-            &cached, 0, 0, None, false, nodes, lines, counter, walk_state,
+            nav, &cached, 0, 0, None, false, nodes, lines, counter, walk_state,
         );
     }
 }
 
+/// Walk `element` and its descendants. Returns `false` when the walk refused
+/// `element` itself (see [`visit_siblings`]).
 #[allow(clippy::too_many_arguments)]
 unsafe fn walk_cached_bounded(
+    nav: &CachedNav<'_>,
     element: &IUIAutomationElement,
     depth: usize,
     logical_depth: usize,
@@ -702,9 +722,9 @@ unsafe fn walk_cached_bounded(
     lines: &mut Vec<(usize, String)>,
     counter: &mut usize,
     walk_state: &mut WalkState<'_>,
-) {
+) -> bool {
     if !walk_state.enter(depth, logical_depth) {
-        return;
+        return false;
     }
 
     let rows_before = lines.len();
@@ -725,51 +745,89 @@ unsafe fn walk_cached_bounded(
     let control_type = emitted.control_type;
     let (child_depth, child_logical_depth) =
         child_depths(depth, logical_depth, emitted.anonymous_wrapper);
+    let child_in_web_content = in_web_content || control_type.eq_ignore_ascii_case("Document");
 
-    let children = match cached_children(element) {
-        Ok(Some(children)) => children,
-        Ok(None) => return,
-        Err(_) => {
-            walk_state.mark_incomplete();
-            return;
-        }
-    };
-    let len = match children.Length() {
-        Ok(len) => len,
-        Err(_) => {
-            walk_state.mark_incomplete();
-            return;
-        }
-    };
-    for i in 0..len {
-        match children.GetElement(i) {
-            Ok(child) => walk_cached_bounded(
-                &child,
+    let walked = visit_siblings(
+        nav.first_child(element),
+        |child| nav.next_sibling(child),
+        |child| {
+            walk_cached_bounded(
+                nav,
+                child,
                 child_depth,
                 child_logical_depth,
                 emitted.parent,
-                in_web_content || control_type.eq_ignore_ascii_case("Document"),
+                child_in_web_content,
                 nodes,
                 lines,
                 counter,
                 walk_state,
-            ),
-            Err(_) => walk_state.mark_incomplete(),
-        }
+            )
+        },
+    );
+    if walked.is_err() {
+        walk_state.mark_incomplete();
     }
+    true
 }
 
-unsafe fn cached_children(
-    element: &IUIAutomationElement,
-) -> windows::core::Result<Option<IUIAutomationElementArray>> {
-    let mut raw = std::ptr::null_mut();
-    let result =
-        (Interface::vtable(element).GetCachedChildren)(Interface::as_raw(element), &mut raw);
-    result.ok()?;
-    if raw.is_null() {
-        Ok(None)
-    } else {
-        Ok(Some(IUIAutomationElementArray::from_raw(raw)))
+/// Visit `first` and each sibling `next` returns after it, in order, and stop
+/// at the first one `visit` refuses. A node refused for depth or budget means
+/// every later sibling would be refused too, so the target is never asked for
+/// a sibling the walk cannot use. That bounds a provider whose children never
+/// end. `Err` means a sibling could not be fetched; the siblings after it are
+/// not reached.
+fn visit_siblings<T, E>(
+    first: Result<Option<T>, E>,
+    mut next: impl FnMut(&T) -> Result<Option<T>, E>,
+    mut visit: impl FnMut(&T) -> bool,
+) -> Result<(), E> {
+    let mut current = first?;
+    while let Some(node) = current {
+        if !visit(&node) {
+            return Ok(());
+        }
+        current = next(&node)?;
+    }
+    Ok(())
+}
+
+/// Fetches control-view elements one call each, with the node properties and
+/// patterns cached on each (see [`node_cache_request`]).
+struct CachedNav<'a> {
+    walker: &'a IUIAutomationTreeWalker,
+    cache_req: &'a IUIAutomationCacheRequest,
+}
+
+impl CachedNav<'_> {
+    unsafe fn first_child(
+        &self,
+        element: &IUIAutomationElement,
+    ) -> windows::core::Result<Option<IUIAutomationElement>> {
+        let mut raw = std::ptr::null_mut();
+        (Interface::vtable(self.walker).GetFirstChildElementBuildCache)(
+            Interface::as_raw(self.walker),
+            Interface::as_raw(element),
+            Interface::as_raw(self.cache_req),
+            &mut raw,
+        )
+        .ok()?;
+        Ok((!raw.is_null()).then(|| IUIAutomationElement::from_raw(raw)))
+    }
+
+    unsafe fn next_sibling(
+        &self,
+        element: &IUIAutomationElement,
+    ) -> windows::core::Result<Option<IUIAutomationElement>> {
+        let mut raw = std::ptr::null_mut();
+        (Interface::vtable(self.walker).GetNextSiblingElementBuildCache)(
+            Interface::as_raw(self.walker),
+            Interface::as_raw(element),
+            Interface::as_raw(self.cache_req),
+            &mut raw,
+        )
+        .ok()?;
+        Ok((!raw.is_null()).then(|| IUIAutomationElement::from_raw(raw)))
     }
 }
 
@@ -1787,6 +1845,77 @@ mod tests {
                 case.name
             );
         }
+    }
+
+    /// Paint's "Edit colours" dialog has a list whose UIA children never
+    /// end. The walk asks the target for one sibling at a time and stops at
+    /// the first sibling the budget refuses, so the target is asked for one
+    /// sibling past the budget and no more.
+    #[test]
+    fn siblings_that_never_end_stop_at_the_budget() {
+        let mut budget = WalkBudget::nodes_only(5);
+        let mut state = WalkState::new(&mut budget, DEFAULT_MAX_DEPTH);
+        let mut fetched = 1;
+        let mut visited = Vec::new();
+
+        let walked = visit_siblings(
+            Ok::<_, ()>(Some(0usize)),
+            |&sibling| {
+                fetched += 1;
+                Ok(Some(sibling + 1))
+            },
+            |&sibling| {
+                let admitted = state.enter(1, 1);
+                if admitted {
+                    visited.push(sibling);
+                }
+                admitted
+            },
+        );
+
+        assert_eq!(walked, Ok(()));
+        assert_eq!(visited, vec![0, 1, 2, 3, 4]);
+        assert_eq!(fetched, 6);
+        assert!(!state.complete);
+        assert_eq!(state.budget.outcome().reason(), Some("node_budget"));
+    }
+
+    #[test]
+    fn siblings_end_where_the_target_says_or_at_a_failed_fetch() {
+        let mut visited = Vec::new();
+        let walked = visit_siblings(
+            Ok::<_, &str>(Some(0usize)),
+            |&sibling| Ok((sibling < 2).then_some(sibling + 1)),
+            |&sibling| {
+                visited.push(sibling);
+                true
+            },
+        );
+        assert_eq!((walked, visited), (Ok(()), vec![0, 1, 2]));
+
+        let mut visited = Vec::new();
+        let walked = visit_siblings(
+            Ok(Some(0usize)),
+            |&sibling| {
+                if sibling == 1 {
+                    Err("E_FAIL")
+                } else {
+                    Ok(Some(sibling + 1))
+                }
+            },
+            |&sibling| {
+                visited.push(sibling);
+                true
+            },
+        );
+        assert_eq!((walked, visited), (Err("E_FAIL"), vec![0, 1]));
+
+        let walked = visit_siblings(
+            Ok::<Option<usize>, &str>(None),
+            |_| unreachable!(),
+            |_| true,
+        );
+        assert_eq!(walked, Ok(()));
     }
 
     #[test]

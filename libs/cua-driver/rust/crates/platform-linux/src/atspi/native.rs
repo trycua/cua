@@ -1714,20 +1714,23 @@ fn resolve_kwin_xwayland_client(
         i32::try_from(window.width).ok()?,
         i32::try_from(window.height).ok()?,
     );
-    let surface = placement()
-        .filter(|placement| placement.pid == pid)
-        .and_then(|placement| placement.surface)
-        .map(|surface| (surface.x, surface.y, surface.w, surface.h));
+    // Asked only when the window's own geometry doesn't settle it.
+    let surface = std::cell::LazyCell::new(|| {
+        placement()
+            .filter(|placement| placement.pid == pid)
+            .and_then(|placement| placement.surface)
+            .map(|surface| (surface.x, surface.y, surface.w, surface.h))
+    });
     // GTK 4 doesn't know its place and always says this.
     let unplaced = (frame.0, frame.1) == (0, 0);
     let fit = |frame: (i32, i32, i32, i32), scale| {
         if unplaced {
-            let origin = xwayland_surface_origin(window, surface, (frame.2, frame.3));
+            let origin = xwayland_surface_origin(window, || *surface, (frame.2, frame.3));
             if let Some(origin) = origin {
                 return Some(KwinOrigin::Surface { origin, scale });
             }
         }
-        xwayland_frame_fits(window, surface, frame).then_some(KwinOrigin::Screen { scale })
+        xwayland_frame_fits(window, || *surface, frame).then_some(KwinOrigin::Screen { scale })
     };
     // As is first: a small logical frame could also fit scaled down, but a
     // physical one is too large to fit as is.
@@ -1743,7 +1746,7 @@ fn resolve_kwin_xwayland_client(
 /// even shadow that falls downwards has to do.
 fn xwayland_frame_fits(
     window: (i32, i32, i32, i32),
-    surface: Option<(i32, i32, i32, i32)>,
+    surface: impl FnOnce() -> Option<(i32, i32, i32, i32)>,
     frame: (i32, i32, i32, i32),
 ) -> bool {
     // How far `frame` is inside each edge. Both sides round under a display
@@ -1765,7 +1768,7 @@ fn xwayland_frame_fits(
         && border.contains(&right)
         && border.contains(&bottom)
         && (-1..=128).contains(&top);
-    let shadowed = || match surface {
+    let shadowed = || match surface() {
         Some(surface) => insets(surface).iter().all(|edge| edge.abs() <= 1),
         None => {
             even && [left, top, right, bottom]
@@ -1782,14 +1785,14 @@ fn xwayland_frame_fits(
 /// GTK 4 leaves out of its frame.
 fn xwayland_surface_origin(
     window: (i32, i32, i32, i32),
-    surface: Option<(i32, i32, i32, i32)>,
+    surface: impl FnOnce() -> Option<(i32, i32, i32, i32)>,
     (width, height): (i32, i32),
 ) -> Option<(i32, i32)> {
     let fits_window = |surface: &(i32, i32, i32, i32)| {
         i64::from(surface.2) <= i64::from(window.2) + 1
             && i64::from(surface.3) <= i64::from(window.3) + 1
     };
-    if let Some(surface) = surface.filter(fits_window) {
+    if let Some(surface) = surface().filter(fits_window) {
         let same = surface.2.abs_diff(width) <= 1 && surface.3.abs_diff(height) <= 1;
         return same.then_some((surface.0, surface.1));
     }
@@ -2244,6 +2247,32 @@ mod kwin_surface_origin_tests {
             ),
             Some((0, 0))
         );
+    }
+
+    #[test]
+    fn a_decorated_xwayland_window_needs_neither_the_helper_nor_the_scale() {
+        let id = 0xE000_0001;
+        let gate = KwinSurfaceGate {
+            allowed: true,
+            is_popup: false,
+            native_wayland: false,
+        };
+        // Electron under KWin's title bar, and Firefox at 100%.
+        for (window, frame) in [
+            ((660, 364, 600, 436), (660, 400, 600, 400)),
+            ((830, 507, 700, 500), (830, 507, 700, 500)),
+        ] {
+            let origin = resolve_kwin_xwayland_client(
+                &[sample_window(id, Some(42), window)],
+                42,
+                id,
+                frame,
+                || panic!("asked the helper"),
+                || panic!("asked for the display scale"),
+                gate,
+            );
+            assert_eq!(origin, Some(KwinOrigin::Screen { scale: None }));
+        }
     }
 
     #[test]

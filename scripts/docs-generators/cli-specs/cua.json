@@ -17611,7 +17611,7 @@
          "aliases": [],
          "default_value": null,
          "env": null,
-         "help": "An extra `key=value` tag on every resource. Repeatable",
+         "help": "An extra `key=value` tag applied only to each EC2 instance and its root EBS volume (not the primary network interface, and not the shared pool security group, VPC, subnets, route table or internet gateway). Repeatable",
          "hidden": false,
          "is_optional": true,
          "multiple_values": false,

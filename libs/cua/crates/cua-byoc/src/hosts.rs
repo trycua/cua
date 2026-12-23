@@ -438,7 +438,8 @@ pub struct HostOptions {
     pub image_parameter: String,
     /// TCP ports hosts of this kind open to each other only.
     pub peer_ports: Option<(u16, u16)>,
-    /// The user's own tags.
+    /// Extra user-supplied tags, merged into [`ProvisionSpec::tags`] for each
+    /// created host (not applied to shared, reused infrastructure).
     pub extra_tags: BTreeMap<String, String>,
     /// Extra `K=V` environment for the host's cua (`CUA_ENV=staging`).
     pub env: Vec<String>,
@@ -1565,5 +1566,39 @@ mod tests {
         };
         assert!(mk(true).contains("qemu-system-x86 qemu-utils ovmf"));
         assert!(!mk(false).contains("qemu-system-x86"));
+    }
+
+    #[test]
+    fn user_tags_parses_valid_entries_and_rejects_reserved_or_malformed() {
+        let parsed = user_tags(&[
+            " team =ml".into(),
+            "expr=a=b".into(),
+            "empty=".into(),
+            "team=infra".into(),
+        ])
+        .unwrap();
+        assert_eq!(parsed.get("team").map(String::as_str), Some("infra"));
+        assert_eq!(parsed.get("expr").map(String::as_str), Some("a=b"));
+        assert_eq!(parsed.get("empty").map(String::as_str), Some(""));
+        assert_eq!(parsed.len(), 3);
+
+        let long_key = format!("{}=v", "k".repeat(129));
+        let long_val = format!("k={}", "v".repeat(257));
+        for bad in [
+            "missing-equals",
+            "=value",
+            "   =value",
+            "cua-managed=false",
+            "cua-custom=1",
+            "aws:cloudformation:stack-name=x",
+            "Name=override",
+            &long_key,
+            &long_val,
+        ] {
+            assert!(
+                user_tags(&[bad.to_string()]).is_err(),
+                "expected {bad:?} to be rejected"
+            );
+        }
     }
 }

@@ -826,6 +826,10 @@ impl Aws {
                     )
                     .build(),
             )
+            // Only the instance and its root EBS volume receive `spec.tags`
+            // (including user `--tag` values): `policy/aws-policy.json` omits
+            // `network-interface/*` from `ec2:CreateTags`, and the pool
+            // security group and VPC resources are shared with Cua-only tags.
             .tag_specifications(spec_for(ResourceType::Instance))
             .tag_specifications(spec_for(ResourceType::Volume))
             .user_data(base64::engine::general_purpose::STANDARD.encode(&spec.user_data));

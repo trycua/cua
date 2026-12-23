@@ -223,6 +223,27 @@ fn def() -> &'static ToolDef {
     })
 }
 
+/// Resolve a desktop-scope `scroll` point into logical screen points.
+///
+/// Refuses with `screenshot_context_missing` when no `get_desktop_state`
+/// capture is recorded for the calling session (unless bypassed by a non-null
+/// `capture_id` or trusted in-process native pixels) so callers cannot
+/// silently calibrate against uncapped physical pixels and then jump to the
+/// downsized `get_desktop_state` image space after their first capture.
+fn resolve_desktop_scroll_point(
+    args: &Value,
+    x: f64,
+    y: f64,
+    scale_factor: impl FnOnce() -> f64,
+) -> Result<(f64, f64), ToolResult> {
+    cua_driver_core::desktop_capture_scale::require_desktop_state("scroll", args)?;
+    Ok(super::desktop_screenshot_point_for_scale(
+        x,
+        y,
+        scale_factor(),
+    ))
+}
+
 #[async_trait]
 impl Tool for ScrollTool {
     fn def(&self) -> &ToolDef {
@@ -254,7 +275,12 @@ impl Tool for ScrollTool {
                 ScrollDirection::Right => (0, -step),
                 ScrollDirection::Left => (0, step),
             };
-            let (x, y) = super::desktop_screenshot_point(x, y);
+            let (x, y) = match resolve_desktop_scroll_point(&args, x, y, || {
+                super::get_screen_size::main_screen_size().map_or(1.0, |(_, _, s)| s)
+            }) {
+                Ok(point) => point,
+                Err(refusal) => return refusal,
+            };
             if let Some(refusal) =
                 super::desktop_pointer_guard::check("scroll", &args, vec![(x, y)]).await
             {
@@ -1548,5 +1574,551 @@ mod tests {
             element_wheel_point([0.0, 50.0, 800.0, 3000.0], None),
             (400.0, 1550.0)
         );
+    }
+
+    #[tokio::test]
+    async fn desktop_scroll_refuses_before_get_desktop_state_without_reading_display_scale() {
+        use cua_driver_core::authorization::PermissionMode;
+        use cua_driver_core::element_token::SESSION_SCOPED_SNAPSHOTS;
+        use cua_driver_core::session::{
+            end_sessions_for_owner, forget_ended_sessions_with_prefix, SessionEndReason,
+        };
+        use cua_driver_core::session_authorization::{
+            SessionAuthorizationRegistry, SessionModeCeiling,
+        };
+        use cua_driver_core::snapshot_store::NATIVE_WINDOW_PIXELS_ARG;
+        use cua_driver_core::tool::{ToolRegistry, TrustedInvocationEvidence};
+        use serde_json::json;
+        use std::time::Duration;
+
+        // Direct helper check without _session_id and without a recorded capture
+        // must fail closed without touching the display-scale callback.
+        let missing_session = resolve_desktop_scroll_point(
+            &json!({"scope": "desktop", "x": 1000, "y": 800}),
+            1000.0,
+            800.0,
+            || panic!("must not query display scale when refused"),
+        )
+        .unwrap_err();
+        assert_eq!(missing_session.is_error, Some(true));
+        let body = missing_session.structured_content.unwrap();
+        assert_eq!(body["code"], "screenshot_context_missing");
+        assert_eq!(body["reason"], "session_missing");
+
+        let direct_sid = format!("macos-scroll-direct-{}", std::process::id());
+        let state = Arc::new(ToolState::new(false, true, None));
+        let tool = ScrollTool::new(state.clone());
+        let direct_refusal = tool
+            .invoke(json!({
+                "_session_id": direct_sid,
+                "scope": "desktop",
+                "x": 1000,
+                "y": 800,
+                "direction": "down",
+                "by": "line",
+                "amount": 3,
+                "delivery_mode": "foreground",
+            }))
+            .await;
+        assert_eq!(direct_refusal.is_error, Some(true));
+        let body = direct_refusal.structured_content.unwrap();
+        assert_eq!(body["code"], "screenshot_context_missing");
+        assert_eq!(body["reason"], "desktop_never_read");
+        assert_eq!(body["pid"], Value::Null);
+        assert_eq!(body["window_id"], Value::Null);
+        assert_eq!(body["hint"], SESSION_SCOPED_SNAPSHOTS);
+
+        // Through ToolRegistry: scope:"desktop", typed desktop target, forged
+        // internal markers, and coordinate_space all refuse before get_desktop_state.
+        let mut registry = ToolRegistry::new();
+        registry.register(Box::new(ScrollTool::new(state)));
+        let ceiling = SessionModeCeiling::for_trusted_sessions(
+            [PermissionMode::Unrestricted],
+            true,
+            Duration::from_secs(60),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        let context = SessionAuthorizationRegistry::with_ceiling(ceiling)
+            .compatibility_context(PermissionMode::Unrestricted, None)
+            .unwrap();
+        let prefix = format!("__cua_runtime_{}:", context.runtime_scope_key());
+
+        let call = |mut args: Value| {
+            let registry = &registry;
+            let context = context.clone();
+            async move {
+                args["_transport_session_id"] = json!("t-macos-scroll-refuse");
+                let evidence = TrustedInvocationEvidence::extract_from_adapter_args(&mut args);
+                registry
+                    .invoke_with_context_and_evidence("scroll", args, context, evidence)
+                    .await
+            }
+        };
+
+        for args in [
+            json!({
+                "session": "fresh",
+                "scope": "desktop",
+                "x": 1000,
+                "y": 800,
+                "direction": "down",
+                "delivery_mode": "foreground",
+            }),
+            json!({
+                "session": "fresh",
+                "target": {"kind": "desktop", "display_id": "primary"},
+                "x": 1000,
+                "y": 800,
+                "direction": "down",
+                "delivery_mode": "foreground",
+            }),
+            json!({
+                "session": "fresh",
+                "scope": "desktop",
+                "x": 1000,
+                "y": 800,
+                "direction": "down",
+                "coordinate_space": {"width": 1512, "height": 982},
+            }),
+            json!({
+                "session": "fresh",
+                "scope": "desktop",
+                "x": 1000,
+                "y": 800,
+                "direction": "down",
+                "_desktop_capture_state": "mapped",
+                NATIVE_WINDOW_PIXELS_ARG: true,
+            }),
+        ] {
+            let res = call(args.clone()).await;
+            assert_eq!(res.is_error, Some(true), "{args}");
+            let body = res.structured_content.expect("structured refusal");
+            assert_eq!(body["code"], "screenshot_context_missing", "{args}: {body}");
+            assert_eq!(body["reason"], "desktop_never_read", "{args}: {body}");
+        }
+
+        // Earlier boundary validations still take precedence.
+        let bg = call(json!({
+            "session": "fresh",
+            "scope": "desktop",
+            "x": 1000,
+            "y": 800,
+            "direction": "down",
+            "delivery_mode": "background",
+        }))
+        .await;
+        assert_eq!(bg.is_error, Some(true));
+        assert_eq!(
+            bg.structured_content.unwrap()["code"],
+            "background_unavailable"
+        );
+
+        let missing_xy = call(json!({
+            "session": "fresh",
+            "scope": "desktop",
+            "direction": "down",
+            "delivery_mode": "foreground",
+        }))
+        .await;
+        assert_eq!(missing_xy.is_error, Some(true));
+        assert_ne!(
+            missing_xy
+                .structured_content
+                .as_ref()
+                .and_then(|v| v.get("code"))
+                .and_then(Value::as_str),
+            Some("screenshot_context_missing")
+        );
+
+        let _ = end_sessions_for_owner(
+            &context.runtime_session_key("t-macos-scroll-refuse"),
+            SessionEndReason::ProcessExit,
+        );
+        forget_ended_sessions_with_prefix(&prefix);
+    }
+
+    #[tokio::test]
+    async fn desktop_scroll_coordinates_follow_get_desktop_state_coordinate_space_and_sessions() {
+        use cua_driver_core::authorization::PermissionMode;
+        use cua_driver_core::session::{
+            end_sessions_for_owner, evict_idle_with_prefix, forget_ended_sessions_with_prefix,
+            SessionEndReason,
+        };
+        use cua_driver_core::session_authorization::{
+            SessionAuthorizationRegistry, SessionModeCeiling,
+        };
+        use cua_driver_core::tool::{ToolRegistry, TrustedInvocationEvidence};
+        use serde_json::json;
+        use std::sync::Mutex as StdMutex;
+        use std::time::Duration;
+
+        struct StubDesktopState {
+            def: ToolDef,
+            next: Arc<StdMutex<Result<Value, String>>>,
+        }
+        #[async_trait]
+        impl Tool for StubDesktopState {
+            fn def(&self) -> &ToolDef {
+                &self.def
+            }
+            async fn invoke(&self, _args: Value) -> ToolResult {
+                match self.next.lock().unwrap().clone() {
+                    Ok(structured) => ToolResult::text("ok").with_structured(structured),
+                    Err(msg) => ToolResult::error(msg),
+                }
+            }
+        }
+
+        struct StubRead {
+            def: ToolDef,
+            structured: Value,
+        }
+        #[async_trait]
+        impl Tool for StubRead {
+            fn def(&self) -> &ToolDef {
+                &self.def
+            }
+            async fn invoke(&self, _args: Value) -> ToolResult {
+                ToolResult::text("ok").with_structured(self.structured.clone())
+            }
+        }
+
+        struct StubDesktopScroll {
+            def: ToolDef,
+            scale_factor: f64,
+            last_point: Arc<StdMutex<Option<(f64, f64)>>>,
+        }
+        #[async_trait]
+        impl Tool for StubDesktopScroll {
+            fn def(&self) -> &ToolDef {
+                &self.def
+            }
+            async fn invoke(&self, args: Value) -> ToolResult {
+                let x = args["x"].as_f64().unwrap();
+                let y = args["y"].as_f64().unwrap();
+                let scale = self.scale_factor;
+                let point = match resolve_desktop_scroll_point(&args, x, y, || scale) {
+                    Ok(point) => point,
+                    Err(refusal) => return refusal,
+                };
+                *self.last_point.lock().unwrap() = Some(point);
+                ToolResult::text("ok")
+            }
+        }
+
+        let approx = |actual: (f64, f64), expected: (f64, f64)| {
+            assert!(
+                (actual.0 - expected.0).abs() < 1e-6 && (actual.1 - expected.1).abs() < 1e-6,
+                "actual={actual:?}, expected={expected:?}"
+            );
+        };
+
+        let next_desktop = Arc::new(StdMutex::new(Err::<Value, String>("timeout".into())));
+        let last_point = Arc::new(StdMutex::new(None));
+        let mut registry = ToolRegistry::new();
+        registry.register(Box::new(StubDesktopState {
+            def: ToolDef {
+                name: "get_desktop_state".into(),
+                description: "stub desktop".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": { "session": { "type": "string" } },
+                }),
+                read_only: true,
+                destructive: false,
+                idempotent: false,
+                open_world: false,
+            },
+            next: next_desktop.clone(),
+        }));
+        registry.register(Box::new(StubRead {
+            def: ToolDef {
+                name: "get_window_state".into(),
+                description: "stub window".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "session": { "type": "string" },
+                        "pid": { "type": "integer" },
+                        "window_id": { "type": "integer" },
+                    },
+                }),
+                read_only: true,
+                destructive: false,
+                idempotent: false,
+                open_world: false,
+            },
+            structured: json!({
+                "pid": 10,
+                "window_id": 20,
+                "screenshot_width": 1280,
+                "screenshot_height": 737,
+            }),
+        }));
+        registry.register(Box::new(StubRead {
+            def: ToolDef {
+                name: "get_screen_size".into(),
+                description: "stub screen".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": { "session": { "type": "string" } },
+                }),
+                read_only: true,
+                destructive: false,
+                idempotent: true,
+                open_world: false,
+            },
+            structured: json!({ "width": 1512, "height": 982, "scale_factor": 2.0 }),
+        }));
+        registry.register(Box::new(StubDesktopScroll {
+            def: def().clone(),
+            scale_factor: 2.0,
+            last_point: last_point.clone(),
+        }));
+        registry.register_session_tools();
+
+        let ceiling = SessionModeCeiling::for_trusted_sessions(
+            [PermissionMode::Unrestricted],
+            true,
+            Duration::from_secs(60),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        let context = SessionAuthorizationRegistry::with_ceiling(ceiling)
+            .compatibility_context(PermissionMode::Unrestricted, None)
+            .unwrap();
+        let prefix = format!("__cua_runtime_{}:", context.runtime_scope_key());
+
+        let call = |transport: &str, tool: &str, mut args: Value| {
+            let registry = &registry;
+            let context = context.clone();
+            let transport = transport.to_owned();
+            let tool = tool.to_owned();
+            async move {
+                args["_transport_session_id"] = json!(transport);
+                let evidence = TrustedInvocationEvidence::extract_from_adapter_args(&mut args);
+                registry
+                    .invoke_with_context_and_evidence(&tool, args, context, evidence)
+                    .await
+            }
+        };
+
+        let retina_shot = |w: u32, h: u32, capped: bool| {
+            let mut s = json!({
+                "platform": "macos",
+                "display": "primary",
+                "screenshot_width": w,
+                "screenshot_height": h,
+                "screen_width": 1512,
+                "screen_height": 982,
+                "scale_factor": 2.0,
+                "screenshot_mime_type": "image/png",
+            });
+            if capped {
+                s["screenshot_original_width"] = json!(3024);
+                s["screenshot_original_height"] = json!(1964);
+            }
+            s
+        };
+
+        let scroll_args = |session: &str, x: f64, y: f64| {
+            json!({
+                "session": session,
+                "scope": "desktop",
+                "x": x,
+                "y": y,
+                "direction": "down",
+                "by": "line",
+                "amount": 3,
+                "delivery_mode": "foreground",
+            })
+        };
+
+        // 1. Fresh session refuses before get_desktop_state, even after
+        // get_window_state, get_screen_size, and a failed get_desktop_state.
+        let r = call("t-a", "scroll", scroll_args("alpha", 1000.0, 800.0)).await;
+        assert_eq!(r.is_error, Some(true));
+        assert_eq!(
+            r.structured_content.unwrap()["code"],
+            "screenshot_context_missing"
+        );
+        let _ = call(
+            "t-a",
+            "get_window_state",
+            json!({"session": "alpha", "pid": 10, "window_id": 20}),
+        )
+        .await;
+        let _ = call("t-a", "get_screen_size", json!({"session": "alpha"})).await;
+        let failed = call("t-a", "get_desktop_state", json!({"session": "alpha"})).await;
+        assert_eq!(failed.is_error, Some(true));
+        let r = call("t-a", "scroll", scroll_args("alpha", 1000.0, 800.0)).await;
+        assert_eq!(r.is_error, Some(true));
+        assert!(last_point.lock().unwrap().is_none());
+
+        // 2. 1280x831 capped capture on 1512x982 @ 2x (native 3024x1964).
+        *next_desktop.lock().unwrap() = Ok(retina_shot(1280, 831, true));
+        assert_ne!(
+            call("t-a", "get_desktop_state", json!({"session": "alpha"}))
+                .await
+                .is_error,
+            Some(true)
+        );
+        assert_ne!(
+            call("t-a", "scroll", scroll_args("alpha", 1000.0, 800.0))
+                .await
+                .is_error,
+            Some(true)
+        );
+        approx(
+            last_point.lock().unwrap().take().unwrap(),
+            (1000.0 * 1512.0 / 1280.0, 800.0 * 982.0 / 831.0),
+        );
+
+        // 3. 800x520 capped capture updates the scale; window/screen reads and a
+        // failed get_desktop_state leave it unchanged.
+        *next_desktop.lock().unwrap() = Ok(retina_shot(800, 520, true));
+        let _ = call("t-a", "get_desktop_state", json!({"session": "alpha"})).await;
+        let _ = call(
+            "t-a",
+            "get_window_state",
+            json!({"session": "alpha", "pid": 10, "window_id": 20}),
+        )
+        .await;
+        let _ = call("t-a", "get_screen_size", json!({"session": "alpha"})).await;
+        *next_desktop.lock().unwrap() = Err("timed out".into());
+        assert_eq!(
+            call("t-a", "get_desktop_state", json!({"session": "alpha"}))
+                .await
+                .is_error,
+            Some(true)
+        );
+        let _ = call("t-a", "scroll", scroll_args("alpha", 1000.0, 800.0)).await;
+        approx(
+            last_point.lock().unwrap().take().unwrap(),
+            (1000.0 * 1512.0 / 800.0, 800.0 * 982.0 / 520.0),
+        );
+
+        // 4. 1512x982 capped capture maps 1:1 into logical points.
+        *next_desktop.lock().unwrap() = Ok(retina_shot(1512, 982, true));
+        let _ = call("t-a", "get_desktop_state", json!({"session": "alpha"})).await;
+        let _ = call("t-a", "scroll", scroll_args("alpha", 1000.0, 800.0)).await;
+        approx(last_point.lock().unwrap().take().unwrap(), (1000.0, 800.0));
+
+        // 5. Uncapped 3024x1964 capture (max_image_dimension: 0) maps native pixels
+        // by 1 / scale_factor without refusing.
+        *next_desktop.lock().unwrap() = Ok(retina_shot(3024, 1964, false));
+        let _ = call("t-a", "get_desktop_state", json!({"session": "alpha"})).await;
+        let _ = call("t-a", "scroll", scroll_args("alpha", 1000.0, 800.0)).await;
+        approx(last_point.lock().unwrap().take().unwrap(), (500.0, 400.0));
+
+        // 6. coordinate_space composes with desktop_capture_scale: passing the
+        // logical grid (1512x982) stays invariant across capped and uncapped sizes,
+        // and a host-halved preview (640x415.5) of 1280x831 lands identically.
+        for shot in [
+            retina_shot(1280, 831, true),
+            retina_shot(800, 520, true),
+            retina_shot(3024, 1964, false),
+        ] {
+            *next_desktop.lock().unwrap() = Ok(shot);
+            let _ = call("t-a", "get_desktop_state", json!({"session": "alpha"})).await;
+            let mut args = scroll_args("alpha", 500.0, 400.0);
+            args["coordinate_space"] = json!({"width": 1512, "height": 982});
+            assert_ne!(call("t-a", "scroll", args).await.is_error, Some(true));
+            approx(last_point.lock().unwrap().take().unwrap(), (500.0, 400.0));
+        }
+
+        *next_desktop.lock().unwrap() = Ok(retina_shot(1280, 831, true));
+        let _ = call("t-a", "get_desktop_state", json!({"session": "alpha"})).await;
+        let mut halved = scroll_args("alpha", 500.0, 400.0);
+        halved["coordinate_space"] = json!({"width": 640.0, "height": 415.5});
+        assert_ne!(call("t-a", "scroll", halved).await.is_error, Some(true));
+        approx(
+            last_point.lock().unwrap().take().unwrap(),
+            (1000.0 * 1512.0 / 1280.0, 800.0 * 982.0 / 831.0),
+        );
+
+        // 7. Session isolation: beta is refused until it takes its own capture,
+        // and its uncapped capture does not alter alpha's capped scale.
+        let r = call("t-b", "scroll", scroll_args("beta", 1000.0, 800.0)).await;
+        assert_eq!(r.is_error, Some(true));
+        assert_eq!(
+            r.structured_content.unwrap()["reason"],
+            "desktop_never_read"
+        );
+        *next_desktop.lock().unwrap() = Ok(retina_shot(3024, 1964, false));
+        let _ = call("t-b", "get_desktop_state", json!({"session": "beta"})).await;
+        assert_ne!(
+            call("t-b", "scroll", scroll_args("beta", 1000.0, 800.0))
+                .await
+                .is_error,
+            Some(true)
+        );
+        approx(last_point.lock().unwrap().take().unwrap(), (500.0, 400.0));
+        assert_ne!(
+            call("t-a", "scroll", scroll_args("alpha", 1000.0, 800.0))
+                .await
+                .is_error,
+            Some(true)
+        );
+        approx(
+            last_point.lock().unwrap().take().unwrap(),
+            (1000.0 * 1512.0 / 1280.0, 800.0 * 982.0 / 831.0),
+        );
+
+        // 8. Ending alpha (and reusing its label) and idle-evicting beta (uncapped)
+        // both require a fresh get_desktop_state.
+        let _ = call("t-a", "end_session", json!({"session": "alpha"})).await;
+        let _ = call("t-a", "start_session", json!({"session": "alpha"})).await;
+        let r = call("t-a", "scroll", scroll_args("alpha", 1000.0, 800.0)).await;
+        assert_eq!(r.is_error, Some(true));
+        assert_eq!(
+            r.structured_content.unwrap()["reason"],
+            "desktop_never_read"
+        );
+
+        let beta_runtime = context.runtime_session_key("beta");
+        let evicted = evict_idle_with_prefix(Duration::ZERO, &prefix);
+        assert!(evicted.contains(&beta_runtime), "{evicted:?}");
+        let r = call("t-b", "scroll", scroll_args("beta", 1000.0, 800.0)).await;
+        assert_eq!(r.is_error, Some(true));
+        assert_eq!(
+            r.structured_content.unwrap()["reason"],
+            "desktop_never_read"
+        );
+
+        // 9. Trusted in-process native pixels bypass the gate before capture and
+        // skip desktop_capture_scale after a capped capture.
+        let native_session = format!("scroll-native-{}", std::process::id());
+        let res = registry
+            .invoke_with_native_window_pixels("scroll", scroll_args(&native_session, 1000.0, 800.0))
+            .await;
+        assert_ne!(res.is_error, Some(true), "{res:?}");
+        approx(last_point.lock().unwrap().take().unwrap(), (500.0, 400.0));
+        *next_desktop.lock().unwrap() = Ok(retina_shot(1280, 831, true));
+        let _ = registry
+            .invoke_with_native_window_pixels(
+                "get_desktop_state",
+                json!({"session": native_session}),
+            )
+            .await;
+        let res = registry
+            .invoke_with_native_window_pixels("scroll", scroll_args(&native_session, 1000.0, 800.0))
+            .await;
+        assert_ne!(res.is_error, Some(true), "{res:?}");
+        approx(last_point.lock().unwrap().take().unwrap(), (500.0, 400.0));
+        let _ = registry
+            .invoke_with_native_window_pixels("end_session", json!({"session": native_session}))
+            .await;
+
+        let _ = end_sessions_for_owner(
+            &context.runtime_session_key("t-a"),
+            SessionEndReason::ProcessExit,
+        );
+        let _ = end_sessions_for_owner(
+            &context.runtime_session_key("t-b"),
+            SessionEndReason::ProcessExit,
+        );
+        forget_ended_sessions_with_prefix(&prefix);
     }
 }

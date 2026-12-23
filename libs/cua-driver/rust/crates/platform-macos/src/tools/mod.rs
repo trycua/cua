@@ -1911,7 +1911,11 @@ pub fn load_driver_config() -> DriverConfig {
 /// Capped coordinates are scaled back by `desktop_capture_scale` at dispatch.
 pub fn desktop_screenshot_point(x: f64, y: f64) -> (f64, f64) {
     let ratio = get_screen_size::main_screen_size().map_or(1.0, |(_, _, s)| s);
-    (x / ratio, y / ratio)
+    desktop_screenshot_point_for_scale(x, y, ratio)
+}
+
+pub(crate) fn desktop_screenshot_point_for_scale(x: f64, y: f64, scale_factor: f64) -> (f64, f64) {
+    (x / scale_factor, y / scale_factor)
 }
 
 /// Persist a single key/value pair to `~/.cua-driver/config.json`.

@@ -2697,13 +2697,18 @@ impl ToolRegistry {
             arguments.remove(crate::coordinate_space::COORDINATE_SPACE_ARG);
         }
         // Map host-rescaled coordinates into the driver's delivered screenshot
-        // space while holding input lanes (and before `map_desktop_args` runs).
+        // space while holding input lanes, then immediately map capped desktop
+        // screenshot pixels back to uncapped native pixels and stamp the
+        // dispatch-time desktop-capture attestation.
         let lane_refusal = lane_refusal.or_else(|| {
             planned_coordinate_space.and_then(|space| {
                 crate::coordinate_space::map_args(name, &mut args, &self.capture_service, space)
                     .err()
             })
         });
+        if lane_refusal.is_none() {
+            crate::desktop_capture_scale::map_desktop_args_for_dispatch(&mut args);
+        }
         let pending_turn = should_record
             .then(|| {
                 // Beginning a turn captures the target's accessibility state:
@@ -2739,9 +2744,6 @@ impl ToolRegistry {
             })
             .flatten();
 
-        // Desktop pixels read off a capped get_desktop_state image are mapped
-        // back to the uncapped capture before any platform interprets them.
-        crate::desktop_capture_scale::map_desktop_args(&mut args);
         // The platform refuses input that would reach an OS security or
         // consent prompt unless the adapter lifts it for this call's mode.
         if has_adapter(crate::security_prompt::ADAPTER_ID) {

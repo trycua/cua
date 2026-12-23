@@ -81,6 +81,7 @@ const pkg = require("./package.json");
 const { electronFuses } = require("./packaging/fuses.cjs");
 const { sign: signMac } = require("./packaging/sign-mac.cjs");
 const { normalizeModes } = require("./packaging/linux-permissions.cjs");
+const { stampLinuxBundlePin } = require("./packaging/linux-bundle-pin.cjs");
 const { packageArchs } = require("./packaging/archs.cjs");
 
 const version = env.CUA_SPACES_VERSION || pkg.version;
@@ -192,10 +193,25 @@ module.exports = {
           `run \`pnpm native -- --target <triple>\` for this arch first (libcua_spaces_ffi: ${libraryFile})`,
       );
     }
-    // Linux: folders 755 and files 755 or 644, whatever the build machine's
-    // umask, so the deb's /opt/Cua Spaces is writable by root alone and the
-    // Keyvault trusts its `cua` (packaging/linux-permissions.cjs).
-    if (context.electronPlatformName === "linux") normalizeModes(context.appOutDir);
+    // Linux: flip fuses before stamping the Keyvault bundle pin into `cua` so
+    // the pinned `cua-spaces-app` SHA-256 matches the final packaged binary
+    // (`doAddElectronFuses` is idempotent when PlatformPackager runs it next).
+    // Then set folders to 755 and files to 755 or 644, whatever the build
+    // machine's umask, so the deb's /opt/Cua Spaces stays writable by root
+    // alone (packaging/linux-permissions.cjs).
+    if (context.electronPlatformName === "linux") {
+      const fusesEnabled = process.env.CUA_SPACES_NO_FUSES !== "1";
+      if (fusesEnabled) {
+        if (typeof context.packager?.doAddElectronFuses !== "function") {
+          throw new Error("electron-builder packager is missing doAddElectronFuses; cannot flip Electron fuses before stamping the Linux Keyvault bundle pin");
+        }
+        await context.packager.doAddElectronFuses(context);
+      }
+      if (!missing.length) {
+        stampLinuxBundlePin(context.appOutDir, `${linuxId}-app`, { checkFuses: fusesEnabled });
+      }
+      normalizeModes(context.appOutDir);
+    }
     // Windows: electron-builder signs the app's executables and app.asar.unpacked,
     // not extraResources. The Keyvault knows Cua by its Authenticode publisher
     // (cua-keyvault `windows_signing`), so the daemon and the libraries beside it
@@ -322,9 +338,11 @@ module.exports = {
   // distros only ship with zlib1g-dev, so it does not start there.
   toolsets: { appimage: "1.0.3" },
   appImage: { artifactName: "Cua-Spaces-${version}-${arch}.AppImage" },
-  // The deb also installs the polkit action the Keyvault's confirmation asks
-  // the desktop for (packaging/ai.cua.spaces.policy; the AppImage cannot, so
-  // there the confirmation is unavailable and the Keyvault stays off).
+  // The deb also installs the polkit action (`ai.cua.spaces.keyvault`) the
+  // Keyvault's confirmation asks the desktop for (packaging/ai.cua.spaces.policy).
+  // FUSE-mounted AppImage peer trust is verified via the stamped bundle pin
+  // (packaging/linux-bundle-pin.cjs), while polkit confirmation for widening
+  // actions still requires the .deb policy action.
   deb: {
     artifactName: "cua-spaces_${version}_${arch}.deb",
     fpm: [

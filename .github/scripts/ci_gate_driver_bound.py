@@ -1,7 +1,7 @@
 """Decide whether ci-gate may accept a CI: Quick run as the sign-off of a pull request.
 
 Every pull request from a branch of this repository needs a `local-ci` commit status, set
-on our Mac runner or with `bin/ci --signoff`. One kind of pull request is opened by a
+on our Mac runner or with `bin/ci --quick --signoff`. One kind of pull request is opened by a
 workflow, not a person: release-please.yml raises cua-sandbox's cua-driver bound on the
 branch `automation/cua-sandbox-driver-bound` (sync_cua_sandbox_driver_bound.py). Nobody
 signs it off on a Mac, so ci-gate accepts a successful CI: Quick run (`bin/ci --quick` in

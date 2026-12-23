@@ -15,9 +15,10 @@ workflow stops running one of them, so the two cannot drift apart unseen.
                          generators), then check again
   bin/ci --list          show the plan without running it
   bin/ci --only ID,...   run only these checks (ids from --list)
-  bin/ci --signoff       after a green run, set the `local-ci` commit status. `bin/ci --quick --signoff` is
-                         the normal sign-off: --quick leaves the build tier to GitHub CI by design, and the
-                         status says so. A check skipped because a tool is missing still blocks a sign-off.
+  bin/ci --quick --signoff
+                         run the quick checks and set the `local-ci` status on a clean, pushed commit.
+                         --quick leaves builds to GitHub CI. A missing tool still blocks sign-off.
+  bin/ci --signoff       reuse the last unfiltered run for this clean commit and base, or run --quick
   bin/ci --install-hook  run bin/ci before every git push (opt-in)
 
 Disk safety: heavy checks (cargo test/clippy/build, cross-target checks) run one
@@ -1383,10 +1384,10 @@ def worktree_clean() -> bool:
     return not git("status", "--porcelain", "--untracked-files=normal").strip()
 
 
-def save_state(results: List[Result], mode: str, seconds: float) -> dict:
+def save_state(results: List[Result], mode: str, seconds: float, *, base: Optional[str] = None) -> dict:
     data = {
         "head": git("rev-parse", "HEAD").strip(), "clean": worktree_clean(), "mode": mode,
-        "seconds": round(seconds, 1),
+        "base": base, "seconds": round(seconds, 1),
         "passed": [r.check.id for r in results if r.status in ("pass", "fixed")],
         "failed": [r.check.id for r in results if r.status == "FAIL"],
         # Skips that mean the run proved less than its mode promises (a missing tool, low disk): they block a sign-off.
@@ -1630,16 +1631,23 @@ def main(argv: Sequence[str]) -> int:
             return 0
         print("bin/ci: checking what this push changes (skip once: CUA_SKIP_LOCAL_CI=1 git push)", flush=True)
 
-    mode = "full" if args.full else ("quick" if args.quick else "affected")
-    if args.signoff and not args.full and not args.quick and not args.only:
+    if args.signoff and args.only:
+        print("bin/ci: --only checks cannot sign off a commit. Run bin/ci --quick --signoff.", file=sys.stderr)
+        return 2
+    base, base_desc = find_base(args.base)
+    if args.signoff and not args.full and not args.quick:
         last = state_dir() / "last-run.json"
         if last.exists():
             state = json.loads(last.read_text())
-            if state.get("head") == git("rev-parse", "HEAD").strip() and state.get("clean") and worktree_clean() and state.get("mode") in ("affected", "full"):
+            if (state.get("base") == base and state.get("head") == git("rev-parse", "HEAD").strip()
+                    and state.get("clean") and worktree_clean() and state.get("mode") in ("quick", "affected", "full")):
                 print(f"bin/ci: reusing the {state['mode']} run of {state['head'][:10]}")
                 return signoff(state)
+        # Signing off without a reusable run should be as cheap as the
+        # documented one-command sign-off, even on a shared host.
+        args.quick = True
 
-    base, base_desc = find_base(args.base)
+    mode = "full" if args.full else ("quick" if args.quick else "affected")
     changes = Changes(base, base_desc, changed_files(base), full=args.full)
     if not changes.files and not args.full:
         print(f"bin/ci: nothing changed against {base[:10]} ({base_desc})")
@@ -1682,7 +1690,8 @@ def main(argv: Sequence[str]) -> int:
     if args.fix and any(r.status == "FAIL" for r in results):
         results = apply_fixes(results, ctx, logdir)
     elapsed = time.monotonic() - started
-    state = save_state(results, mode, elapsed)
+    # A filtered run cannot be reused to sign off all of the affected checks.
+    state = save_state(results, mode, elapsed, base=None if args.only else base)
 
     failed = [r for r in results if r.status == "FAIL"]
     counts = {s: sum(1 for r in results if r.status == s) for s in ("pass", "fixed", "FAIL", "skip", "warn")}

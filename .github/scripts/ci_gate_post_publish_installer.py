@@ -1,7 +1,7 @@
 """Decide whether ci-gate may accept a CI: Quick run as the sign-off of a post-publish installer PR.
 
 Every pull request from a branch of this repository needs a `local-ci` commit status, set
-on our Mac runner or with `bin/ci --signoff`. One automated pull request is opened by
+on our Mac runner or with `bin/ci --quick --signoff`. One automated pull request is opened by
 cd-rust-cua-driver.yml after a signed Cua Driver release and its installers verify:
 `advance-installer-version` updates the baked installer version on a branch named
 `post-publish-installer-<run id>-<attempt>`. Nobody signs it off on a Mac, so ci-gate

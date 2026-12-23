@@ -7,7 +7,7 @@ description: >-
   (cd-cua-spaces.yml), so both compute the same key and a release of a commit
   that main already built restores the slice instead of compiling for 33 to
   60 minutes. The key is the git blob list of the inputs of the build: the
-  Rust workspace without documentation and the non-Rust language packages,
+  Rust workspace without documentation, integration tests or language packages,
   every file outside it that the crates of the build read at compile time
   (found by .github/scripts/spaces_rust_slice_inputs.py from their
   `include_str!` calls and build scripts: the image catalog, the shared
@@ -16,10 +16,9 @@ description: >-
   saves. Signing and verification of the app stay in cd-cua-spaces.yml and
   run on whatever this action leaves in place. Run after actions/checkout.
 
-  With `build: "false"` the action only restores (ci-cua-spaces-macos.yml:
-  a pull request that does not change the Rust inputs takes main's compiled
-  library and skips the 30 to 60 minute build; one that does falls back to
-  its own build). Same key either way, so there is one definition of it.
+  With `build: "false"` the action only restores (a release missing the
+  producer's artifact). The SwiftUI checks use `compile-cache: read` to
+  build changed inputs on top of main's cached crates on a slice miss.
 
 inputs:
   triple:
@@ -171,14 +170,20 @@ runs:
         # (build-release.sh sets the same empty default).
         CUA_DEFAULT_ENV: ""
         TRIPLE: ${{ inputs.triple }}
-        # The producer writes every crate's object without reading one.
-        SCCACHE_RECACHE: ${{ inputs.compile-cache == 'seed' && '1' || '' }}
+        COMPILE_CACHE: ${{ inputs.compile-cache }}
       # sccache puts every CARGO_* variable the process has into a crate's
       # key, so the callers' network tuning (set in the workflow env of the
       # pull request workflow, not in the producer's) made the keys differ and
       # every crate miss. The same settings go in as cargo configuration,
       # which is not hashed, and the variables are removed for this command.
       run: |
+        # sccache checks for the presence of SCCACHE_RECACHE, even when
+        # empty. Only the producer should bypass reads of the restored cache.
+        if [[ "$COMPILE_CACHE" == seed ]]; then
+          export SCCACHE_RECACHE=1
+        else
+          unset SCCACHE_RECACHE
+        fi
         env -u CARGO_NET_RETRY -u CARGO_HTTP_TIMEOUT -u CARGO_HTTP_MULTIPLEXING \
           cargo build --locked --release -p cua-spaces-ffi -p cua-spaces-cli --target "$TRIPLE" \
           --config net.retry=10 --config http.timeout=120 --config http.multiplexing=false

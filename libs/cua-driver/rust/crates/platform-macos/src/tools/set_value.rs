@@ -2284,24 +2284,10 @@ const ACTIVATION_HIDE_GRACE: std::time::Duration = std::time::Duration::from_mil
 /// (not because of the activation) appeared while it was being posted.
 const ACTIVATION_ATTEMPTS: usize = 2;
 
-/// The timing of [`ensure_counts_itself_active`].
-#[derive(Clone, Copy)]
-struct ActivationTiming {
-    settle: std::time::Duration,
-    poll: std::time::Duration,
-    hide_grace: std::time::Duration,
-}
-
-const ACTIVATION_TIMING: ActivationTiming = ActivationTiming {
-    settle: ACTIVATION_SETTLE,
-    poll: ACTIVATION_POLL,
-    hide_grace: ACTIVATION_HIDE_GRACE,
-};
-
 /// Have AppKit count the app as active before anything is typed. An app that
 /// already does needs nothing (`Ok(None)`). Otherwise `activate` posts the
 /// in-app activation and returns its guard, and `is_active` is read until it
-/// is true or `timing.settle` has passed. The guard undoes the activation when
+/// is true or `ACTIVATION_SETTLE` has passed. The guard undoes the activation when
 /// it is dropped, which happens here when the app never reports itself active
 /// or a window it showed has to be undone.
 ///
@@ -2320,7 +2306,8 @@ fn ensure_counts_itself_active<G>(
     mut is_active: impl FnMut() -> bool,
     mut activate: impl FnMut() -> Option<G>,
     mut on_screen: impl FnMut() -> Vec<u32>,
-    timing: ActivationTiming,
+    now: impl Fn() -> std::time::Instant,
+    sleep: impl Fn(std::time::Duration),
 ) -> Result<Option<G>, TypeSelectMiss> {
     if is_active() {
         return Ok(None);
@@ -2330,13 +2317,13 @@ fn ensure_counts_itself_active<G>(
         let Some(guard) = activate() else {
             return Err(TypeSelectMiss::AppNotActive);
         };
-        let deadline = std::time::Instant::now() + timing.settle;
+        let deadline = now() + ACTIVATION_SETTLE;
         while !is_active() {
-            if std::time::Instant::now() >= deadline {
+            if now() >= deadline {
                 drop(guard);
                 return Err(TypeSelectMiss::AppNotActive);
             }
-            std::thread::sleep(timing.poll);
+            sleep(ACTIVATION_POLL);
         }
         let shown: Vec<u32> = on_screen()
             .into_iter()
@@ -2346,7 +2333,7 @@ fn ensure_counts_itself_active<G>(
             return Ok(Some(guard));
         }
         drop(guard);
-        if !shown_while_inactive(&shown, &mut is_active, &mut on_screen, timing) {
+        if !shown_while_inactive(&shown, &mut is_active, &mut on_screen, &now, &sleep) {
             return Err(TypeSelectMiss::ActivationShowedWindows);
         }
         before = on_screen();
@@ -2355,17 +2342,18 @@ fn ensure_counts_itself_active<G>(
 }
 
 /// After the activation was undone: whether every window in `shown` is still
-/// on screen `timing.hide_grace` after the app counts itself inactive again,
+/// on screen `ACTIVATION_HIDE_GRACE` after the app counts itself inactive again,
 /// so the app showed it by itself. `false` as soon as one of them is gone (the
 /// activation showed it), and when the app still counts itself active after
-/// `timing.settle` (it cannot be told).
+/// `ACTIVATION_SETTLE` (it cannot be told).
 fn shown_while_inactive(
     shown: &[u32],
     is_active: &mut impl FnMut() -> bool,
     on_screen: &mut impl FnMut() -> Vec<u32>,
-    timing: ActivationTiming,
+    now: &impl Fn() -> std::time::Instant,
+    sleep: &impl Fn(std::time::Duration),
 ) -> bool {
-    let deadline = std::time::Instant::now() + timing.settle;
+    let deadline = now() + ACTIVATION_SETTLE;
     let mut inactive_since: Option<std::time::Instant> = None;
     loop {
         let now_on_screen = on_screen();
@@ -2374,17 +2362,16 @@ fn shown_while_inactive(
         }
         if is_active() {
             inactive_since = None;
-        } else if inactive_since
-            .get_or_insert_with(std::time::Instant::now)
-            .elapsed()
-            >= timing.hide_grace
-        {
-            return true;
+        } else {
+            let at = now();
+            if at.duration_since(*inactive_since.get_or_insert(at)) >= ACTIVATION_HIDE_GRACE {
+                return true;
+            }
         }
-        if std::time::Instant::now() >= deadline {
+        if now() >= deadline {
             return false;
         }
-        std::thread::sleep(timing.poll);
+        sleep(ACTIVATION_POLL);
     }
 }
 
@@ -2471,7 +2458,8 @@ fn select_appkit_popup_by_type_select(
         || app_counts_itself_active(pid),
         || crate::input::skylight::InAppActivation::enter(pid, window_id),
         on_screen,
-        ACTIVATION_TIMING,
+        std::time::Instant::now,
+        std::thread::sleep,
     )?;
     let popup_address = popup as usize;
     let previous_focus =
@@ -2852,13 +2840,14 @@ mod type_select_tests {
     }
 
     fn choose(popup: &FakePopup, wanted: &str) -> Result<String, TypeSelectMiss> {
+        // FakePopup applies all posted keys on its first read.
         run_type_select(
             wanted,
             &type_select_keys(wanted),
             |key| popup.press(key),
             || popup.read(),
-            Duration::from_millis(30),
-            Duration::from_millis(5),
+            Duration::ZERO,
+            Duration::ZERO,
         )
     }
 
@@ -2943,8 +2932,8 @@ mod type_select_tests {
             &type_select_keys("High"),
             |_| anyhow::bail!("post failed"),
             || popup.read(),
-            Duration::from_millis(30),
-            Duration::from_millis(5),
+            Duration::ZERO,
+            Duration::ZERO,
         );
         assert_eq!(
             result,
@@ -2975,6 +2964,7 @@ mod type_select_tests {
         posted: Cell<u32>,
         undone: Cell<u32>,
         window_reads: Cell<u32>,
+        elapsed: Cell<Duration>,
     }
 
     struct FakeActivation(std::rc::Rc<FakeState>);
@@ -3030,6 +3020,10 @@ mod type_select_tests {
         }
 
         fn ensure(&self) -> Result<Option<FakeActivation>, TypeSelectMiss> {
+            // Advance time only when the activation loop polls. The scheduler
+            // cannot exhaust the deadline between two reads of the fake app.
+            let start = std::time::Instant::now();
+            let elapsed = &self.state.elapsed;
             super::ensure_counts_itself_active(
                 || self.is_active(),
                 || {
@@ -3041,11 +3035,8 @@ mod type_select_tests {
                     Some(FakeActivation(self.state.clone()))
                 },
                 || self.on_screen(),
-                super::ActivationTiming {
-                    settle: Duration::from_millis(40),
-                    poll: Duration::from_millis(2),
-                    hide_grace: Duration::from_millis(6),
-                },
+                || start + elapsed.get(),
+                |poll| elapsed.set(elapsed.get() + poll),
             )
         }
     }
@@ -3063,6 +3054,7 @@ mod type_select_tests {
         let app = FakeApp::new(false, Some(2));
         let guard = app.ensure().expect("activated");
         assert!(guard.is_some());
+        assert_eq!(app.state.elapsed.get(), 2 * super::ACTIVATION_POLL);
         assert_eq!(app.state.posted.get(), 1);
         // Still active while the guard (the typing) lasts.
         assert_eq!(app.state.undone.get(), 0);
@@ -3074,6 +3066,7 @@ mod type_select_tests {
     fn an_app_that_stays_inactive_is_handed_back_and_refused() {
         let app = FakeApp::new(false, None);
         assert!(matches!(app.ensure(), Err(TypeSelectMiss::AppNotActive)));
+        assert_eq!(app.state.elapsed.get(), super::ACTIVATION_SETTLE);
         assert_eq!(app.state.posted.get(), 1);
         assert_eq!(app.state.undone.get(), 1);
     }
@@ -3116,6 +3109,10 @@ mod type_select_tests {
         app.own_after = Some(1);
         let guard = app.ensure().expect("activated on the second try");
         assert!(guard.is_some());
+        assert_eq!(
+            app.state.elapsed.get(),
+            2 * super::ACTIVATION_POLL + super::ACTIVATION_HIDE_GRACE
+        );
         assert_eq!(app.state.posted.get(), 2);
         assert_eq!(app.state.undone.get(), 1);
         assert!(app.state.active.get());

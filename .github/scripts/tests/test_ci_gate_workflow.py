@@ -391,16 +391,20 @@ def test_quick_stage_decides_the_scope_from_the_base_commit_and_fails_closed():
 
 LOCAL_CI_FAST = STEPS['Check the sign-off on the pull request (fail fast)']['run']
 LOCAL_CI_WAIT = STEPS['Require the sign-off on the pull request']['run']
-# The stub answers every sign-off lookup with STATE: a commit status for a branch of this repository,
-# the newest CI: Quick run for a fork or the driver-bound pull request. SOURCE records which one the
+# The stub answers head, parent and CI: Quick lookups separately. SOURCE records which one the
 # gate asked. The pull request is PR_JSON; the driver-bound helper (base/.github/scripts, a real
 # Python process) reads its file listing through the `gh` executable on PATH, which serves FILES_JSON.
 GH_STUB = """
-sleep() { :; }
+sleep() { echo sleep >> "$SOURCE"; }
 gh() {
   case "$*" in
-    *'/statuses'*) echo statuses >> "$SOURCE"; printf '%s\\n' "$STATE" ;;
-    *'/workflows/ci-quick.yml/runs'*) echo quick-run >> "$SOURCE"; printf '%s\\n' "$STATE" ;;
+    *'/git/commits/'*) echo parents >> "$SOURCE"; echo "$PARENTS" ;;
+    *"/$PARENT_SHA/statuses"*) echo parent >> "$SOURCE"; printf '%s\\n' "$PARENT_STATE" ;;
+    *'/statuses'*)
+      echo statuses >> "$SOURCE"
+      if [[ $(grep -c '^statuses$' "$SOURCE") -ge 3 ]]; then printf '%s\\n' "$LATE_STATE"
+      else printf '%s\\n' "$STATE"; fi ;;
+    *'/workflows/ci-quick.yml/runs'*) echo quick-run >> "$SOURCE"; printf '%s\\n' "$QUICK_STATE" ;;
     *'/pulls/'*) printf '%s\\n' "$PR_JSON" ;;
     *) return 1 ;;
   esac
@@ -414,6 +418,7 @@ case "$*" in
 esac
 """
 HEAD_SHA = 'deadbeefcafe' + '0' * 28
+PARENT_SHA = 'a' * 40
 DRIVER_BOUND_REF = 'automation/cua-sandbox-driver-bound'
 POST_PUBLISH_INSTALLER_REF = 'post-publish-installer-50370010127-1'
 
@@ -457,9 +462,10 @@ def post_publish_installer_pr(**changes):
 
 
 def run_local_ci(head_repo='test/repo', state='', require='true', head_ref='feat/x', pr_labels='', pr=None,
-                 files=None, files_fail=False, pr_head_sha=HEAD_SHA, queue_ref='', base=None):
-    """Run the two sign-off steps in order, as the job does: the fast check, then the wait that is
-    the last step. Returns the first failure, or the last result; `.source` is what was asked.
+                 files=None, files_fail=False, pr_head_sha=HEAD_SHA, queue_ref='', base=None,
+                 parents=1, parent_state='', quick_state=None, late_state=''):
+    """Run the initial and final sign-off checks in order, as the job does.
+    Returns the first failure, or the last result; `.source` is what was asked.
     `base` is the directory checked out as base/ (this checkout unless given)."""
     import sys
     import tempfile
@@ -481,6 +487,9 @@ def run_local_ci(head_repo='test/repo', state='', require='true', head_ref='feat
                'PR_JSON': json.dumps(pr), 'FILES_JSON': json.dumps(driver_bound_files() if files is None else files),
                'FILES_FAIL': '1' if files_fail else '',
                'STATE': state, 'SOURCE': source.name,
+               'PARENTS': str(parents), 'PARENT_SHA': PARENT_SHA,
+               'PARENT_STATE': parent_state, 'LATE_STATE': late_state,
+               'QUICK_STATE': state if quick_state is None else quick_state,
                'REQUIRE_LOCAL_CI': require, 'GITHUB_OUTPUT': out.name}
         fast = subprocess.run(['bash', '-e', '-c', GH_STUB + LOCAL_CI_FAST], env=env, cwd=work,
                               capture_output=True, text=True, timeout=30)
@@ -520,6 +529,7 @@ def test_every_pull_request_needs_a_sign_off_whoever_opens_it():
     sparse = STEPS['Check out the selector from the base commit']['with']['sparse-checkout'].split()
     assert {
         '/.github/scripts/ci_gate_driver_bound.py',
+        '/.github/scripts/ci_gate_main_merge.py',
         '/.github/scripts/ci_gate_post_publish_installer.py',
         '/.github/scripts/release_attribution.py',
         '/.github/scripts/sync_cua_sandbox_driver_bound.py',
@@ -548,10 +558,36 @@ def test_release_please_pull_request_is_exempt_from_the_sign_off():
 def test_branch_of_this_repo_needs_a_local_ci_status():
     missing = run_local_ci()
     assert missing.returncode == 1
-    assert 'Run bin/ci --quick and bin/ci --signoff on this head commit.' in missing.stdout
-    assert set(missing.source) == {'statuses'}
+    assert 'Run bin/ci --quick --signoff on this head commit.' in missing.stdout
+    assert 'bin/ci --signoff' not in missing.stdout
+    assert missing.source == ['statuses', 'statuses', 'parents']  # no polling or history fetch
     assert run_local_ci(state='failure').returncode == 1
     assert run_local_ci(state='success').returncode == 0
+    assert run_local_ci(state='failure\nsuccess').returncode == 1
+    assert run_local_ci(state='success\nfailure').returncode == 0
+
+
+def test_only_an_unsigned_pure_merge_with_both_green_results_inherits(tmp_path):
+    helper = tmp_path / '.github/scripts/ci_gate_main_merge.py'
+    helper.parent.mkdir(parents=True)
+    helper.write_text(f'print("{PARENT_SHA}")\n')
+    green = {'base': tmp_path, 'parents': 2, 'quick_state': 'success', 'parent_state': 'success'}
+    ok = run_local_ci(**green)
+    assert ok.returncode == 0 and 'pure main merge' in ok.stdout, ok.stderr
+    assert ok.source == ['statuses', 'statuses', 'parents', 'parent', 'quick-run', 'statuses']
+    for count in (1, 3, ''):
+        assert run_local_ci(**{**green, 'parents': count}).returncode == 1
+    for state in ('pending', 'failure', 'error'):
+        explicit = run_local_ci(state=state, **green)
+        assert explicit.returncode == 1 and set(explicit.source) == {'statuses'}
+        assert run_local_ci(late_state=state, **green).returncode == 1
+    for state in ('', 'failure', 'pending'):
+        for field in ('parent_state', 'quick_state'):
+            assert run_local_ci(**{**green, field: state}).returncode == 1
+    for src in ('raise SystemExit(1)', 'print("not-a-commit")', ''):
+        helper.write_text(src)
+        assert run_local_ci(**green).returncode == 1
+    assert run_local_ci(late_state='success', **green).returncode == 0
 
 
 def test_automated_driver_bound_branch_uses_quick_run_sign_off():
@@ -573,8 +609,8 @@ def needs_local_ci(**kwargs):
     # STATE answers whichever sign-off the gate asks for; empty, so a missing one fails.
     done = run_local_ci(**kwargs)
     assert done.returncode == 1 and done.kind == 'local', (done.stdout, done.stderr)
-    assert set(done.source) == {'statuses'}
-    assert 'Run bin/ci --quick and bin/ci --signoff on this head commit.' in done.stdout
+    assert done.source in (['statuses', 'statuses'], ['statuses', 'statuses', 'parents'])
+    assert 'Run bin/ci --quick --signoff on this head commit.' in done.stdout
     return done
 
 

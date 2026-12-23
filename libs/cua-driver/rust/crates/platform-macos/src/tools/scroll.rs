@@ -4,7 +4,7 @@
 use async_trait::async_trait;
 use core_foundation::base::{CFRelease, CFTypeRef};
 use cua_driver_contract::{ScrollBy, ScrollDirection, ScrollInput};
-use cua_driver_core::desktop_state::{desktop, spawn_blocking, Dispatch};
+use cua_driver_core::desktop_state::{spawn_blocking, Dispatch};
 use cua_driver_core::{
     protocol::ToolResult,
     tool::{Tool, ToolDef},
@@ -30,10 +30,6 @@ const WHEEL_STEP_LINE_PX: i32 = 120;
 const WHEEL_STEP_PAGE_PX: i32 = 600;
 const SCROLL_PRE_FOCUS_SETTLE: std::time::Duration = std::time::Duration::from_millis(30);
 const SCROLL_KEY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
-/// How long a just-raised window may take to appear uncovered in
-/// WindowServer's stacking order (matches `fast_path_guard`).
-const FOREGROUND_RAISE_SETTLE: std::time::Duration = std::time::Duration::from_millis(250);
-const FOREGROUND_RAISE_POLL: std::time::Duration = std::time::Duration::from_millis(15);
 
 fn keyboard_fallback_action() -> cua_driver_core::background_input::BackgroundAction {
     super::window_keyboard_action(cua_driver_core::background_input::BackgroundAction::GenericKey)
@@ -122,285 +118,6 @@ fn send_background_scroll_keystrokes(
     )
 }
 
-/// Transport chosen for a targeted wheel scroll once the native AppKit
-/// `AXTextArea` scrollbar-button shortcut has declined.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ScrollWheelRoute {
-    /// Background scroll on an Electron app, or on a Chrome-family browser
-    /// whose target window is not frontmost: reveal content past the edge of
-    /// the scroll container through accessibility (`AXScrollToVisible`).
-    BackgroundAxReveal,
-    /// Explicit foreground delivery with a concrete `window_id`: prove the
-    /// exact window is active and focused, move the hardware pointer to the
-    /// mapped screen point, and post `PIXEL`-unit wheel events through the
-    /// global HID tap.
-    ForegroundHid,
-    /// Background (or window-less legacy) PID-routed `LINE`-unit wheel events
-    /// via SkyLight + public `post_to_pid`; the hardware pointer is not moved.
-    BackgroundPid,
-}
-
-/// Pure route decision for a targeted wheel scroll, matching `pixel_route` for
-/// clicks: explicit foreground with an exact window always selects the guarded
-/// global HID `PIXEL` path so Chromium/Electron and other surfaces that drop
-/// PID-routed `LINE` wheel events receive real input; foreground without an
-/// exact window cannot use the unaddressed HID tap.
-fn select_scroll_wheel_route(
-    foreground: bool,
-    has_window: bool,
-    is_electron: bool,
-    is_chromium_browser: bool,
-    wheel_reaches_target: bool,
-) -> ScrollWheelRoute {
-    if !foreground && (is_electron || (is_chromium_browser && !wheel_reaches_target)) {
-        return ScrollWheelRoute::BackgroundAxReveal;
-    }
-    if foreground && has_window {
-        ScrollWheelRoute::ForegroundHid
-    } else {
-        ScrollWheelRoute::BackgroundPid
-    }
-}
-
-/// Whether the wheel path should arm reactive focus-steal suppression around
-/// dispatch. Foreground HID delivery owns its temporary activation and
-/// restoration through `with_foreground_hid_activation` (matching `click`,
-/// `double_click`, and `hotkey`).
-fn should_suppress_focus(route: ScrollWheelRoute) -> bool {
-    route != ScrollWheelRoute::ForegroundHid
-}
-
-fn dispatch_targeted_wheel(
-    route: ScrollWheelRoute,
-    wid: Option<u32>,
-    foreground_hid: impl FnOnce(u32) -> anyhow::Result<()>,
-    background_pid: impl FnOnce() -> anyhow::Result<()>,
-) -> anyhow::Result<()> {
-    debug_assert_ne!(route, ScrollWheelRoute::BackgroundAxReveal);
-    match (route, wid) {
-        (ScrollWheelRoute::ForegroundHid, Some(window_id)) => foreground_hid(window_id),
-        _ => background_pid(),
-    }
-}
-
-fn scroll_wheel_path_label(route: ScrollWheelRoute) -> &'static str {
-    match route {
-        ScrollWheelRoute::ForegroundHid => "cgevent_fg",
-        ScrollWheelRoute::BackgroundPid => "cgevent",
-        ScrollWheelRoute::BackgroundAxReveal => "ax",
-    }
-}
-
-fn scroll_wheel_delivery_note(route: ScrollWheelRoute) -> &'static str {
-    match route {
-        ScrollWheelRoute::ForegroundHid => {
-            "foreground: exact window activated, hardware pointer moved to the target, \
-             HID pixel wheel; not driver-verified — confirm via screenshot"
-        }
-        ScrollWheelRoute::BackgroundPid => {
-            "background CGEvent; not driver-verified — confirm via screenshot"
-        }
-        ScrollWheelRoute::BackgroundAxReveal => {
-            "background accessibility; not driver-verified — confirm via screenshot"
-        }
-    }
-}
-
-fn scroll_wheel_error_result(
-    error: &anyhow::Error,
-    route: ScrollWheelRoute,
-    window_id: Option<u32>,
-) -> ToolResult {
-    if let Some(refusal) = crate::security_prompt::tool_result(error) {
-        return refusal;
-    }
-    if let Some(refusal) = crate::fast_path_guard::occluded_result("scroll", error) {
-        return refusal;
-    }
-    if route == ScrollWheelRoute::ForegroundHid {
-        return super::pixel_route::foreground_unavailable(
-            "Scroll",
-            window_id.unwrap_or_default(),
-            &error.to_string(),
-        );
-    }
-    ToolResult::error(format!("Wheel scroll failed: {error}"))
-}
-
-/// Whether a window-local logical point lies inside `bounds` (inclusive of the
-/// frame border, matching `move_cursor`).
-fn local_point_in_bounds(local: (f64, f64), bounds: &crate::windows::WindowBounds) -> bool {
-    let (lx, ly) = local;
-    lx.is_finite()
-        && ly.is_finite()
-        && bounds.width.is_finite()
-        && bounds.height.is_finite()
-        && bounds.width > 0.0
-        && bounds.height > 0.0
-        && lx >= 0.0
-        && ly >= 0.0
-        && lx <= bounds.width
-        && ly <= bounds.height
-}
-
-/// Whether a screen-space logical point lies inside `bounds`'s half-open
-/// WindowServer frame `[x, x + width) × [y, y + height)`.
-fn screen_point_in_bounds(point: (f64, f64), bounds: &crate::windows::WindowBounds) -> bool {
-    let (x, y) = point;
-    x.is_finite()
-        && y.is_finite()
-        && bounds.x.is_finite()
-        && bounds.y.is_finite()
-        && bounds.width.is_finite()
-        && bounds.height.is_finite()
-        && x >= bounds.x
-        && x < bounds.x + bounds.width
-        && y >= bounds.y
-        && y < bounds.y + bounds.height
-}
-
-/// Reason a post-activation foreground HID scroll point cannot be delivered
-/// safely without risking scrolling another window under the hardware pointer.
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum ForegroundPointBlocked {
-    MissingWindow,
-    OutsideBounds,
-    CoveredSamePid { window_id: u32 },
-    CoveredOtherApp { window_id: u32, app_name: String },
-}
-
-impl ForegroundPointBlocked {
-    fn refusal_reason(&self, target_wid: u32, screen: (f64, f64)) -> String {
-        match self {
-            Self::MissingWindow => {
-                format!("window {target_wid} is no longer on screen; nothing was sent")
-            }
-            Self::OutsideBounds => format!(
-                "point ({:.1}, {:.1}) pt is outside window {target_wid}'s live frame; \
-                 nothing was sent",
-                screen.0, screen.1
-            ),
-            Self::CoveredSamePid { window_id } => format!(
-                "another window ({window_id}) covers ({:.1}, {:.1}) pt; nothing was sent",
-                screen.0, screen.1
-            ),
-            Self::CoveredOtherApp {
-                window_id,
-                app_name,
-            } if app_name.is_empty() => format!(
-                "another app's window ({window_id}) covers ({:.1}, {:.1}) pt; nothing was sent",
-                screen.0, screen.1
-            ),
-            Self::CoveredOtherApp {
-                window_id,
-                app_name,
-            } => format!(
-                "another app's window ({app_name}, window {window_id}) covers ({:.1}, {:.1}) pt; \
-                 nothing was sent",
-                screen.0, screen.1
-            ),
-        }
-    }
-}
-
-/// Pure point-guard decision for a foreground HID scroll. Fails closed if the
-/// target window is missing, `screen` lies outside its live half-open frame, or
-/// another interactive window covers `screen`. Only probes `cover` once live
-/// bounds containment passes.
-fn decide_foreground_scroll_point(
-    target_pid: i32,
-    screen: (f64, f64),
-    live_bounds: Option<&crate::windows::WindowBounds>,
-    cover: impl FnOnce() -> crate::windows::WindowCover,
-) -> Result<(), ForegroundPointBlocked> {
-    let Some(bounds) = live_bounds else {
-        return Err(ForegroundPointBlocked::MissingWindow);
-    };
-    if !screen_point_in_bounds(screen, bounds) {
-        return Err(ForegroundPointBlocked::OutsideBounds);
-    }
-    match cover() {
-        crate::windows::WindowCover::Uncovered => Ok(()),
-        crate::windows::WindowCover::TargetMissing => Err(ForegroundPointBlocked::MissingWindow),
-        crate::windows::WindowCover::PointOutsideTarget => {
-            Err(ForegroundPointBlocked::OutsideBounds)
-        }
-        crate::windows::WindowCover::Covered(other) if other.pid == target_pid => {
-            Err(ForegroundPointBlocked::CoveredSamePid {
-                window_id: other.window_id,
-            })
-        }
-        crate::windows::WindowCover::Covered(other) => {
-            Err(ForegroundPointBlocked::CoveredOtherApp {
-                window_id: other.window_id,
-                app_name: other.app_name,
-            })
-        }
-    }
-}
-
-fn wait_for_foreground_scroll_point_with(
-    deadline: std::time::Instant,
-    poll: std::time::Duration,
-    mut check_cancel: impl FnMut() -> anyhow::Result<()>,
-    mut probe: impl FnMut() -> Result<(), ForegroundPointBlocked>,
-    mut wait_until: impl FnMut(std::time::Instant),
-) -> anyhow::Result<Result<(), ForegroundPointBlocked>> {
-    loop {
-        check_cancel()?;
-        match probe() {
-            Ok(()) => return Ok(Ok(())),
-            Err(blocked) => {
-                check_cancel()?;
-                let now = std::time::Instant::now();
-                if now >= deadline {
-                    return Ok(Err(blocked));
-                }
-                wait_until(deadline.min(now + poll));
-            }
-        }
-    }
-}
-
-/// Confirm after `with_foreground_hid_activation` that `window_id` is on
-/// screen, contains `screen`, and is uncovered there before warping or posting
-/// a global HID wheel event.
-///
-/// Global HID `ScrollWheel` events route to whatever window sits under the
-/// hardware pointer (even a background app), so this check is enforced even
-/// when `fast_path` is `off` or `shadow`. When `fast_path` is enforcing, it
-/// delegates to `fast_path_guard::ensure_uncovered` for parity with `click`.
-fn ensure_foreground_scroll_point(
-    pid: i32,
-    window_id: u32,
-    screen: (f64, f64),
-) -> anyhow::Result<()> {
-    if cua_driver_core::fast_path::mode().enforces() {
-        crate::fast_path_guard::ensure_uncovered(pid, window_id, screen)?;
-        return Ok(());
-    }
-    let dispatch = Dispatch::current();
-    let deadline = dispatch.limit(std::time::Instant::now() + FOREGROUND_RAISE_SETTLE);
-    match wait_for_foreground_scroll_point_with(
-        deadline,
-        FOREGROUND_RAISE_POLL,
-        || dispatch.check(),
-        || {
-            let live_bounds = crate::windows::window_bounds_by_id(window_id);
-            decide_foreground_scroll_point(pid, screen, live_bounds.as_ref(), || {
-                crate::windows::window_covering(window_id, screen.0, screen.1)
-            })
-        },
-        |until| {
-            let epoch = desktop().snapshot().epoch;
-            desktop().until(until, |s| (s.epoch != epoch).then_some(()));
-        },
-    )? {
-        Ok(()) => Ok(()),
-        Err(blocked) => anyhow::bail!("{}", blocked.refusal_reason(window_id, screen)),
-    }
-}
-
 /// Resolved pixel-wheel target in screen space, plus optional window-local
 /// stamp + window id for backgrounded delivery.
 struct WheelTarget {
@@ -432,7 +149,7 @@ const AMOUNT_MAX: u64 = 50;
 
 /// Wheel point for an element: the center of its part inside the window, or
 /// the center of the whole element when the window is unknown or they do not
-/// overlap (the window-bounds guard then refuses it as outside the window).
+/// overlap (the background guard then refuses it as outside the window).
 fn element_wheel_point(rect: [f64; 4], window: Option<[f64; 4]>) -> (f64, f64) {
     let [x, y, w, h] = window
         .and_then(|window| crate::ax::reveal_scroll::intersect(rect, window))
@@ -569,17 +286,14 @@ impl Tool for ScrollTool {
             Ok(v) => v,
             Err(e) => return e,
         };
-        // delivery_mode: foreground proves the exact target window is frontmost
-        // and focused, moves the hardware pointer to the target, and posts
-        // PIXEL-unit wheel events through the global HID tap (the explicit last
-        // resort for surfaces such as Electron/Chromium that drop background
-        // PID-routed CGEvents). Only the targeted wheel path honors it; the
+        // delivery_mode: foreground briefly fronts the window before the
+        // pixel-wheel dispatch (the explicit last resort for surfaces that drop
+        // background CGEvents). Only the pixel-wheel path honors it; the
         // keystroke path is background-by-design and untouched.
         let delivery_mode = super::DeliveryMode::parse(args.opt_str("delivery_mode").as_deref());
-        let foreground = delivery_mode.is_foreground();
         // Chrome-family browsers (Chrome, Brave, Edge, Vivaldi, Opera): see
-        // `select_scroll_wheel_route` below, once the window is known.
-        let chromium_browser = !foreground
+        // `use_ax_scroll` below, once the window is known.
+        let chromium_browser = !delivery_mode.is_foreground()
             && super::type_text::is_chromium_identity(
                 &crate::apps::bundle_id_for_pid(pid).unwrap_or_default(),
             );
@@ -606,16 +320,9 @@ impl Tool for ScrollTool {
         // is dropped and used to report "Sent" while the page never moved, but
         // in front the wheel still works and also reaches content the
         // accessibility route cannot reveal (canvas and virtualized pages).
-        let is_electron = !foreground && crate::browser::ElectronJs::is_electron(pid);
-        let wheel_reaches =
-            chromium_browser && !is_electron && wheel_reaches_window(pid, window_id);
-        let use_ax_scroll = select_scroll_wheel_route(
-            foreground,
-            window_id.is_some(),
-            is_electron,
-            chromium_browser,
-            wheel_reaches,
-        ) == ScrollWheelRoute::BackgroundAxReveal;
+        let use_ax_scroll = !delivery_mode.is_foreground()
+            && (crate::browser::ElectronJs::is_electron(pid)
+                || (chromium_browser && !wheel_reaches_window(pid, window_id)));
         let pre_focus_ptr: Option<usize> = pre_focus_guard.as_ref().map(|g| g.as_ptr());
 
         let mut _mutation_lease: Option<super::BackgroundMutationLease> = None;
@@ -653,15 +360,9 @@ impl Tool for ScrollTool {
                 }
                 let direction_for_ax = direction.clone();
                 let by_for_ax = by.clone();
+                let foreground = delivery_mode.is_foreground();
                 let ax_result = spawn_blocking(move || -> anyhow::Result<(bool, bool)> {
                     if foreground {
-                        if !unsafe {
-                            is_native_text_area_scroll_candidate(
-                                element_guard.as_ptr() as AXUIElementRef
-                            )
-                        } {
-                            return Ok((false, false));
-                        }
                         let mut delivered = false;
                         let fronted = crate::input::skylight::with_foreground_assist(
                             pid as libc::pid_t,
@@ -675,9 +376,7 @@ impl Tool for ScrollTool {
                                         amount,
                                     )
                                 };
-                                if delivered {
-                                    std::thread::sleep(std::time::Duration::from_millis(100));
-                                }
+                                std::thread::sleep(std::time::Duration::from_millis(100));
                                 Ok(())
                             },
                         )?;
@@ -895,37 +594,44 @@ impl Tool for ScrollTool {
         }
 
         if let Some(target) = wheel_target {
-            if let Some(wid) = target.wid {
-                if let Some(bounds) = crate::windows::window_bounds_by_id(wid) {
-                    let local = target
-                        .win_local
-                        .unwrap_or((target.screen_x - bounds.x, target.screen_y - bounds.y));
-                    if !local_point_in_bounds(local, &bounds) {
-                        return ToolResult::error(format!(
-                            "scroll: window-local point ({:.1}, {:.1}) pt lies outside window \
-                             {wid}'s {:.0}×{:.0} pt frame. Re-read coordinates from a fresh \
-                             get_window_state screenshot.",
-                            local.0, local.1, bounds.width, bounds.height
-                        ));
-                    }
-                }
-                if !foreground && !use_ax_scroll {
-                    let action = cua_driver_core::background_input::BackgroundAction::WindowPointer;
-                    // The semantic reveal gate does not authorize pointer
-                    // delivery. Revalidate the stricter route immediately
-                    // before proceeding to wheel dispatch.
-                    if let Some(lease) = _mutation_lease.as_ref() {
-                        if let Err(refusal_result) =
-                            lease.gate_again(wid, pre_focus_ptr, action).await
-                        {
-                            return refusal_result;
+            if !delivery_mode.is_foreground() {
+                if let Some(wid) = target.wid {
+                    if let (Some((lx, ly)), Some(bounds)) =
+                        (target.win_local, crate::windows::window_bounds_by_id(wid))
+                    {
+                        if lx < 0.0 || ly < 0.0 || lx > bounds.width || ly > bounds.height {
+                            return ToolResult::error(format!(
+                                "scroll: window-local point ({lx:.1}, {ly:.1}) pt lies outside \
+                                 window {wid}'s {:.0}×{:.0} pt frame; background delivery \
+                                 refused",
+                                bounds.width, bounds.height
+                            ));
                         }
-                    } else {
-                        match super::gate_background_window_action(pid, wid, pre_focus_ptr, action)
+                    }
+                    if !use_ax_scroll {
+                        let action =
+                            cua_driver_core::background_input::BackgroundAction::WindowPointer;
+                        // The semantic reveal gate does not authorize pointer
+                        // delivery. Revalidate the stricter route immediately
+                        // before proceeding to wheel dispatch.
+                        if let Some(lease) = _mutation_lease.as_ref() {
+                            if let Err(refusal_result) =
+                                lease.gate_again(wid, pre_focus_ptr, action).await
+                            {
+                                return refusal_result;
+                            }
+                        } else {
+                            match super::gate_background_window_action(
+                                pid,
+                                wid,
+                                pre_focus_ptr,
+                                action,
+                            )
                             .await
-                        {
-                            Ok(lease) => _mutation_lease = Some(lease),
-                            Err(refusal_result) => return refusal_result,
+                            {
+                                Ok(lease) => _mutation_lease = Some(lease),
+                                Err(refusal_result) => return refusal_result,
+                            }
                         }
                     }
                 }
@@ -954,16 +660,7 @@ impl Tool for ScrollTool {
 
             // The cursor glide takes time; if the owner moved the browser out of
             // the front meanwhile, the wheel would now be dropped.
-            let wheel_reaches =
-                chromium_browser && !is_electron && wheel_reaches_window(pid, target.wid);
-            let route = select_scroll_wheel_route(
-                foreground,
-                target.wid.is_some(),
-                is_electron,
-                chromium_browser,
-                wheel_reaches,
-            );
-            if route == ScrollWheelRoute::BackgroundAxReveal {
+            if use_ax_scroll || (chromium_browser && !wheel_reaches_window(pid, target.wid)) {
                 return background_reveal_scroll(
                     pid,
                     window_id,
@@ -977,13 +674,7 @@ impl Tool for ScrollTool {
             }
 
             let prior_front = apps::frontmost_pid();
-            let suppress_focus = should_suppress_focus(route);
-            let snapshot = if suppress_focus {
-                WindowChangeDetector::snapshot(prior_front)
-            } else {
-                WindowChangeDetector::snapshot_without_suppression(prior_front)
-            };
-            let prompt = cua_driver_core::security_prompt::PromptInput::from_args(&args);
+            let snapshot = WindowChangeDetector::snapshot(prior_front);
 
             let WheelTarget {
                 screen_x,
@@ -993,56 +684,37 @@ impl Tool for ScrollTool {
                 ..
             } = target;
             let amount_ticks = amount;
+            let fg = delivery_mode.is_foreground() && wid.is_some();
             let result = focus_guard::with_focus_suppressed(
-                suppress_focus.then_some(pid),
+                Some(pid),
                 prior_front,
                 "scroll.CGScrollWheel",
                 || async move {
                     spawn_blocking(move || -> anyhow::Result<()> {
-                        // Foreground rung: prove the exact window is focused,
-                        // verify the mapped point still lies inside its live
-                        // uncovered frame (global HID wheel events hit whatever
-                        // window is under the hardware pointer), move the
-                        // hardware pointer to the target, post PIXEL-unit wheel
-                        // events at the HID tap, then restore the prior
-                        // frontmost app.
-                        dispatch_targeted_wheel(
-                            route,
-                            wid,
-                            |w| {
-                                crate::input::skylight::with_foreground_hid_activation(
+                        let do_it = move || -> anyhow::Result<()> {
+                            crate::input::mouse::scroll_wheel_at_xy(
+                                pid,
+                                screen_x,
+                                screen_y,
+                                win_local,
+                                wid,
+                                delta_y,
+                                delta_x,
+                                amount_ticks,
+                            )
+                        };
+                        // Foreground rung: brief front → wheel → restore prior frontmost.
+                        match (fg, wid) {
+                            (true, Some(w)) => {
+                                crate::input::skylight::with_foreground_assist(
                                     pid as libc::pid_t,
                                     w,
-                                    || {
-                                        ensure_foreground_scroll_point(
-                                            pid,
-                                            w,
-                                            (screen_x, screen_y),
-                                        )?;
-                                        crate::input::mouse::scroll_wheel_desktop(
-                                            prompt,
-                                            screen_x,
-                                            screen_y,
-                                            delta_y,
-                                            delta_x,
-                                            amount_ticks,
-                                        )
-                                    },
-                                )
-                            },
-                            || {
-                                crate::input::mouse::scroll_wheel_at_xy(
-                                    pid,
-                                    screen_x,
-                                    screen_y,
-                                    win_local,
-                                    wid,
-                                    delta_y,
-                                    delta_x,
-                                    amount_ticks,
-                                )
-                            },
-                        )
+                                    do_it,
+                                )?;
+                                Ok(())
+                            }
+                            _ => do_it(),
+                        }
                     })
                     .await
                 },
@@ -1050,7 +722,7 @@ impl Tool for ScrollTool {
             .await;
 
             let changes = super::finish_window_observation(snapshot).await;
-            let mode_label = if route == ScrollWheelRoute::ForegroundHid {
+            let mode_label = if fg {
                 " (delivery_mode:foreground)"
             } else {
                 ""
@@ -1058,17 +730,15 @@ impl Tool for ScrollTool {
             return match result {
                 Ok(Ok(())) => ToolResult::text(format!(
                     "✅ Sent {direction} scroll by {by} × {amount} via pixel wheel at \
-                     ({screen_x:.0}, {screen_y:.0}){mode_label} ({}).{}",
-                    scroll_wheel_delivery_note(route),
+                     ({screen_x:.0}, {screen_y:.0}){mode_label} (background CGEvent; not \
+                     driver-verified — confirm via screenshot).{}",
                     changes.result_suffix()
                 ))
                 .with_structured(serde_json::json!({
-                    "path": scroll_wheel_path_label(route),
-                    "verified": false,
-                    "effect": "unverifiable"
+                    "path": if fg { "cgevent_fg" } else { "cgevent" }, "verified": false, "effect": "unverifiable"
                 })),
-                Ok(Err(e)) => scroll_wheel_error_result(&e, route, wid),
-                Err(e) => ToolResult::error(format!("Task error: {e}")),
+                Ok(Err(e)) => ToolResult::error(format!("Wheel scroll failed: {e}")),
+                Err(e)     => ToolResult::error(format!("Task error: {e}")),
             };
         }
 
@@ -1355,48 +1025,19 @@ async fn background_reveal_scroll(
     }
 }
 
-/// Pure role/parent precondition for [`scroll_native_text_area`]: AppKit's
-/// scrollbar-button shortcut only applies to an `AXTextArea` whose direct
-/// parent is an `AXScrollArea`.
-fn should_try_native_text_area_scroll(
-    element_role: Option<&str>,
-    parent_role: Option<&str>,
-) -> bool {
-    element_role == Some("AXTextArea") && parent_role == Some("AXScrollArea")
-}
-
-/// Check the [`scroll_native_text_area`] precondition without fronting the
-/// window, so foreground `element_token` scrolls on non-`AXTextArea` controls
-/// (such as Electron/Chromium views) skip `with_foreground_assist` and front
-/// once via `with_foreground_hid_activation`.
-unsafe fn is_native_text_area_scroll_candidate(element: AXUIElementRef) -> bool {
-    let element_role = copy_string_attr(element, "AXRole");
-    if element_role.as_deref() != Some("AXTextArea") {
-        return false;
-    }
-    let Some(parent) = copy_element_attr(element, "AXParent") else {
-        return false;
-    };
-    let parent_role = copy_string_attr(parent, "AXRole");
-    CFRelease(parent as CFTypeRef);
-    should_try_native_text_area_scroll(element_role.as_deref(), parent_role.as_deref())
-}
-
 unsafe fn scroll_native_text_area(
     element: AXUIElementRef,
     direction: &str,
     by: &str,
     amount: usize,
 ) -> bool {
-    let element_role = copy_string_attr(element, "AXRole");
-    if element_role.as_deref() != Some("AXTextArea") {
+    if copy_string_attr(element, "AXRole").as_deref() != Some("AXTextArea") {
         return false;
     }
     let Some(scroll_area) = copy_element_attr(element, "AXParent") else {
         return false;
     };
-    let parent_role = copy_string_attr(scroll_area, "AXRole");
-    if !should_try_native_text_area_scroll(element_role.as_deref(), parent_role.as_deref()) {
+    if copy_string_attr(scroll_area, "AXRole").as_deref() != Some("AXScrollArea") {
         CFRelease(scroll_area as CFTypeRef);
         return false;
     }
@@ -1907,455 +1548,5 @@ mod tests {
             element_wheel_point([0.0, 50.0, 800.0, 3000.0], None),
             (400.0, 1550.0)
         );
-    }
-
-    #[test]
-    fn scroll_wheel_route_selects_foreground_hid_for_every_window_targeted_app() {
-        for is_electron in [false, true] {
-            for is_chromium in [false, true] {
-                for wheel_reaches in [false, true] {
-                    assert_eq!(
-                        select_scroll_wheel_route(
-                            true,
-                            true,
-                            is_electron,
-                            is_chromium,
-                            wheel_reaches
-                        ),
-                        ScrollWheelRoute::ForegroundHid,
-                        "foreground with exact window must use HID for electron={is_electron}, \
-                         chromium={is_chromium}, wheel_reaches={wheel_reaches}"
-                    );
-                    assert_eq!(
-                        select_scroll_wheel_route(
-                            true,
-                            false,
-                            is_electron,
-                            is_chromium,
-                            wheel_reaches
-                        ),
-                        ScrollWheelRoute::BackgroundPid,
-                        "foreground without an exact window cannot use the unaddressed HID tap"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn scroll_wheel_route_preserves_background_electron_chromium_and_native_routes() {
-        // Electron in background always goes through accessibility reveal.
-        for has_window in [false, true] {
-            for wheel_reaches in [false, true] {
-                assert_eq!(
-                    select_scroll_wheel_route(false, has_window, true, false, wheel_reaches),
-                    ScrollWheelRoute::BackgroundAxReveal
-                );
-            }
-        }
-        // Chrome-family browser in background uses AX reveal unless frontmost.
-        assert_eq!(
-            select_scroll_wheel_route(false, true, false, true, false),
-            ScrollWheelRoute::BackgroundAxReveal
-        );
-        assert_eq!(
-            select_scroll_wheel_route(false, true, false, true, true),
-            ScrollWheelRoute::BackgroundPid
-        );
-        // Native apps in background stay on PID-routed wheel events.
-        for has_window in [false, true] {
-            for wheel_reaches in [false, true] {
-                assert_eq!(
-                    select_scroll_wheel_route(false, has_window, false, false, wheel_reaches),
-                    ScrollWheelRoute::BackgroundPid
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn foreground_hid_scroll_disables_reactive_focus_suppression_and_routes_dispatch() {
-        assert!(!should_suppress_focus(ScrollWheelRoute::ForegroundHid));
-        assert!(should_suppress_focus(ScrollWheelRoute::BackgroundPid));
-        assert!(should_suppress_focus(ScrollWheelRoute::BackgroundAxReveal));
-
-        let mut called_hid = None;
-        let mut called_pid = false;
-        dispatch_targeted_wheel(
-            ScrollWheelRoute::ForegroundHid,
-            Some(77),
-            |wid| {
-                called_hid = Some(wid);
-                Ok(())
-            },
-            || {
-                called_pid = true;
-                Ok(())
-            },
-        )
-        .unwrap();
-        assert_eq!(called_hid, Some(77));
-        assert!(!called_pid);
-
-        for (route, wid) in [
-            (ScrollWheelRoute::BackgroundPid, Some(77)),
-            (ScrollWheelRoute::BackgroundPid, None),
-            (ScrollWheelRoute::ForegroundHid, None),
-        ] {
-            let mut hid = false;
-            let mut pid = false;
-            dispatch_targeted_wheel(
-                route,
-                wid,
-                |_| {
-                    hid = true;
-                    Ok(())
-                },
-                || {
-                    pid = true;
-                    Ok(())
-                },
-            )
-            .unwrap();
-            assert!(!hid, "{route:?} / {wid:?} must not use HID");
-            assert!(pid, "{route:?} / {wid:?} must fall back to PID");
-        }
-    }
-
-    #[test]
-    fn scroll_wheel_route_labels_notes_and_errors_match_actual_transport() {
-        assert_eq!(
-            scroll_wheel_path_label(ScrollWheelRoute::ForegroundHid),
-            "cgevent_fg"
-        );
-        assert_eq!(
-            scroll_wheel_path_label(ScrollWheelRoute::BackgroundPid),
-            "cgevent"
-        );
-        assert_eq!(
-            scroll_wheel_path_label(ScrollWheelRoute::BackgroundAxReveal),
-            "ax"
-        );
-
-        let fg_note = scroll_wheel_delivery_note(ScrollWheelRoute::ForegroundHid);
-        assert!(fg_note.contains("hardware pointer moved"), "{fg_note}");
-        assert!(fg_note.contains("HID pixel wheel"), "{fg_note}");
-        assert!(!fg_note.contains("background CGEvent"), "{fg_note}");
-        assert!(scroll_wheel_delivery_note(ScrollWheelRoute::BackgroundPid)
-            .contains("background CGEvent"));
-
-        let prompt_err = anyhow::Error::new(crate::security_prompt::PromptProtected {
-            owner: "SecurityAgent".into(),
-        });
-        let prompt_res =
-            scroll_wheel_error_result(&prompt_err, ScrollWheelRoute::ForegroundHid, Some(77));
-        let expected_prompt = crate::security_prompt::PromptProtected {
-            owner: "SecurityAgent".into(),
-        }
-        .result();
-        assert_eq!(prompt_res.is_error, Some(true));
-        assert_eq!(
-            prompt_res.structured_content,
-            expected_prompt.structured_content
-        );
-
-        let occluded_err = anyhow::Error::new(crate::fast_path_guard::Occluded::for_test(
-            42,
-            77,
-            "another app's window is at the point",
-            1.5,
-        ));
-        let occluded_res =
-            scroll_wheel_error_result(&occluded_err, ScrollWheelRoute::ForegroundHid, Some(77));
-        assert_eq!(occluded_res.is_error, Some(true));
-        let occluded_body = occluded_res
-            .structured_content
-            .expect("occluded refusal carries structured payload");
-        assert_eq!(occluded_body["code"], "window_changed");
-        assert_eq!(occluded_body["reason"], "occluded");
-        assert_eq!(occluded_body["effect"], "refused");
-
-        let fg_err = scroll_wheel_error_result(
-            &anyhow::anyhow!("exact target window did not become focused"),
-            ScrollWheelRoute::ForegroundHid,
-            Some(77),
-        );
-        assert_eq!(fg_err.is_error, Some(true));
-        assert_eq!(
-            fg_err.structured_content.as_ref().unwrap()["code"],
-            "foreground_unavailable"
-        );
-
-        let bg_err = scroll_wheel_error_result(
-            &anyhow::anyhow!("post failed"),
-            ScrollWheelRoute::BackgroundPid,
-            Some(77),
-        );
-        assert_eq!(bg_err.is_error, Some(true));
-        assert!(bg_err.structured_content.is_none());
-    }
-
-    #[test]
-    fn local_point_in_bounds_rejects_outside_degenerate_and_non_finite_points() {
-        use crate::windows::WindowBounds;
-
-        let bounds = WindowBounds {
-            x: 100.0,
-            y: 50.0,
-            width: 800.0,
-            height: 600.0,
-        };
-        for inside in [(0.0, 0.0), (400.0, 300.0), (800.0, 600.0)] {
-            assert!(local_point_in_bounds(inside, &bounds), "{inside:?}");
-        }
-        for outside in [
-            (-0.1, 300.0),
-            (400.0, -0.1),
-            (800.1, 300.0),
-            (400.0, 600.1),
-            (f64::NAN, 10.0),
-            (10.0, f64::INFINITY),
-            (f64::NEG_INFINITY, 10.0),
-        ] {
-            assert!(!local_point_in_bounds(outside, &bounds), "{outside:?}");
-        }
-        for degenerate in [
-            WindowBounds {
-                width: 0.0,
-                ..bounds.clone()
-            },
-            WindowBounds {
-                height: 0.0,
-                ..bounds.clone()
-            },
-            WindowBounds {
-                width: -10.0,
-                ..bounds.clone()
-            },
-            WindowBounds {
-                height: f64::NAN,
-                ..bounds.clone()
-            },
-        ] {
-            assert!(!local_point_in_bounds((0.0, 0.0), &degenerate));
-        }
-
-        // An element completely outside the window falls back to its own center,
-        // which the shared window-bounds guard then rejects for both background
-        // and foreground targeted wheel scrolls.
-        let (sx, sy) = element_wheel_point(
-            [100.0, 900.0, 200.0, 100.0],
-            Some([bounds.x, bounds.y, bounds.width, bounds.height]),
-        );
-        assert!(!local_point_in_bounds(
-            (sx - bounds.x, sy - bounds.y),
-            &bounds
-        ));
-    }
-
-    #[test]
-    fn foreground_scroll_point_guard_enforces_live_bounds_and_occlusion() {
-        use crate::windows::{WindowBounds, WindowCover, WindowDescription};
-        use std::time::{Duration, Instant};
-
-        let bounds = WindowBounds {
-            x: 100.0,
-            y: 50.0,
-            width: 800.0,
-            height: 600.0,
-        };
-        let other_app = WindowDescription {
-            window_id: 9,
-            pid: 99,
-            app_name: "Other".into(),
-            title: String::new(),
-            bounds: bounds.clone(),
-            layer: 8,
-            is_on_screen: true,
-            alpha: 1.0,
-        };
-        let same_pid = WindowDescription {
-            pid: 42,
-            ..other_app.clone()
-        };
-        let unnamed_other = WindowDescription {
-            app_name: String::new(),
-            ..other_app.clone()
-        };
-
-        // Uncovered points strictly inside the half-open live frame pass.
-        for point in [(100.0, 50.0), (500.0, 350.0), (899.5, 649.5)] {
-            assert_eq!(
-                decide_foreground_scroll_point(42, point, Some(&bounds), || {
-                    WindowCover::Uncovered
-                }),
-                Ok(()),
-                "{point:?}"
-            );
-        }
-
-        // Missing live bounds fail closed without probing occlusion.
-        assert_eq!(
-            decide_foreground_scroll_point(42, (500.0, 350.0), None, || {
-                panic!("missing window must not probe occlusion")
-            }),
-            Err(ForegroundPointBlocked::MissingWindow)
-        );
-        assert_eq!(
-            decide_foreground_scroll_point(42, (500.0, 350.0), Some(&bounds), || {
-                WindowCover::TargetMissing
-            }),
-            Err(ForegroundPointBlocked::MissingWindow)
-        );
-
-        // Out-of-bounds points (including moved/resized frames and the excluded
-        // right/bottom edges) fail closed without probing occlusion.
-        for point in [
-            (99.9, 50.0),
-            (100.0, 49.9),
-            (900.0, 350.0),
-            (500.0, 650.0),
-            (f64::NAN, 350.0),
-        ] {
-            assert_eq!(
-                decide_foreground_scroll_point(42, point, Some(&bounds), || {
-                    panic!("out-of-bounds point must not probe occlusion")
-                }),
-                Err(ForegroundPointBlocked::OutsideBounds),
-                "{point:?}"
-            );
-        }
-        assert_eq!(
-            decide_foreground_scroll_point(42, (500.0, 350.0), Some(&bounds), || {
-                WindowCover::PointOutsideTarget
-            }),
-            Err(ForegroundPointBlocked::OutsideBounds)
-        );
-
-        // Covering windows (same PID or another app) fail closed.
-        assert_eq!(
-            decide_foreground_scroll_point(42, (500.0, 350.0), Some(&bounds), || {
-                WindowCover::Covered(same_pid.clone())
-            }),
-            Err(ForegroundPointBlocked::CoveredSamePid { window_id: 9 })
-        );
-        assert_eq!(
-            decide_foreground_scroll_point(42, (500.0, 350.0), Some(&bounds), || {
-                WindowCover::Covered(other_app.clone())
-            }),
-            Err(ForegroundPointBlocked::CoveredOtherApp {
-                window_id: 9,
-                app_name: "Other".into(),
-            })
-        );
-        assert!(ForegroundPointBlocked::CoveredOtherApp {
-            window_id: 9,
-            app_name: unnamed_other.app_name,
-        }
-        .refusal_reason(77, (500.0, 350.0))
-        .contains("another app's window (9)"));
-
-        // Every blocked reason formats clearly and maps to foreground_unavailable.
-        for (blocked, snippet) in [
-            (ForegroundPointBlocked::MissingWindow, "no longer on screen"),
-            (ForegroundPointBlocked::OutsideBounds, "outside window 77"),
-            (
-                ForegroundPointBlocked::CoveredSamePid { window_id: 9 },
-                "another window (9)",
-            ),
-            (
-                ForegroundPointBlocked::CoveredOtherApp {
-                    window_id: 9,
-                    app_name: "Other".into(),
-                },
-                "Other, window 9",
-            ),
-        ] {
-            let reason = blocked.refusal_reason(77, (500.0, 350.0));
-            assert!(reason.contains(snippet), "{reason}");
-            assert!(reason.contains("nothing was sent"), "{reason}");
-            let result = scroll_wheel_error_result(
-                &anyhow::anyhow!("{reason}"),
-                ScrollWheelRoute::ForegroundHid,
-                Some(77),
-            );
-            assert_eq!(result.is_error, Some(true));
-            assert_eq!(
-                result.structured_content.as_ref().unwrap()["code"],
-                "foreground_unavailable"
-            );
-        }
-
-        // Wait loop retries until uncovered, fails closed at deadline, and stops on cancel.
-        let mut states = [
-            Err(ForegroundPointBlocked::CoveredSamePid { window_id: 9 }),
-            Err(ForegroundPointBlocked::OutsideBounds),
-            Ok(()),
-        ]
-        .into_iter();
-        let mut waits = 0usize;
-        assert_eq!(
-            wait_for_foreground_scroll_point_with(
-                Instant::now() + Duration::from_secs(1),
-                Duration::from_millis(1),
-                || Ok(()),
-                || states.next().unwrap_or(Ok(())),
-                |_| waits += 1,
-            )
-            .unwrap(),
-            Ok(())
-        );
-        assert_eq!(waits, 2);
-
-        assert_eq!(
-            wait_for_foreground_scroll_point_with(
-                Instant::now(),
-                Duration::from_millis(1),
-                || Ok(()),
-                || Err(ForegroundPointBlocked::MissingWindow),
-                |_| panic!("must not wait after deadline"),
-            )
-            .unwrap(),
-            Err(ForegroundPointBlocked::MissingWindow)
-        );
-
-        let mut probes = 0usize;
-        let cancelled = wait_for_foreground_scroll_point_with(
-            Instant::now() + Duration::from_secs(1),
-            Duration::from_millis(1),
-            || anyhow::bail!("cancelled"),
-            || {
-                probes += 1;
-                Err(ForegroundPointBlocked::MissingWindow)
-            },
-            |_| panic!("must not wait when cancelled"),
-        )
-        .unwrap_err();
-        assert_eq!(probes, 0);
-        assert!(cancelled.to_string().contains("cancelled"), "{cancelled}");
-    }
-
-    #[test]
-    fn should_try_native_text_area_scroll_requires_text_area_inside_scroll_area() {
-        assert!(should_try_native_text_area_scroll(
-            Some("AXTextArea"),
-            Some("AXScrollArea")
-        ));
-        for (role, parent) in [
-            (Some("AXTextArea"), None),
-            (Some("AXTextArea"), Some("AXGroup")),
-            (Some("AXTextArea"), Some("AXWebArea")),
-            (Some("AXGroup"), Some("AXScrollArea")),
-            (Some("AXWebArea"), Some("AXScrollArea")),
-            (Some("AXScrollArea"), Some("AXGroup")),
-            (Some("AXList"), Some("AXScrollArea")),
-            (None, Some("AXScrollArea")),
-            (None, None),
-        ] {
-            assert!(
-                !should_try_native_text_area_scroll(role, parent),
-                "unexpectedly tried native AXTextArea scroll for role={role:?}, parent={parent:?}"
-            );
-        }
     }
 }

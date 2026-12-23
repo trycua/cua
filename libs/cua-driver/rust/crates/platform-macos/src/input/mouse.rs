@@ -355,7 +355,6 @@ pub fn move_cursor_desktop(x: f64, y: f64) -> anyhow::Result<()> {
     // move a moment later is harmless when the first one landed.
     for _ in 0..2 {
         std::thread::sleep(std::time::Duration::from_millis(15));
-        Dispatch::current().admit()?;
         post_pointer_moved(point)?;
     }
     Ok(())
@@ -372,11 +371,8 @@ fn post_pointer_moved(point: CGPoint) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Scroll the foreground surface at a logical screen point through the global
-/// HID queue. Backs both desktop-scope `scroll` and foreground window-targeted
-/// `scroll` (once the caller has proven exact-window activation with
-/// [`crate::input::skylight::with_foreground_hid_activation`]), mirroring
-/// foreground clicks and `computer-server`'s `pynput` wheel behavior while
+/// Scroll the foreground desktop surface at a logical screen point through the
+/// global HID queue. Mirrors computer-server's pynput wheel behavior while
 /// preserving cua-driver's explicit direction/amount contract.
 pub fn scroll_wheel_desktop(
     prompt: PromptInput,
@@ -393,12 +389,11 @@ pub fn scroll_wheel_desktop(
     std::thread::sleep(std::time::Duration::from_millis(40));
     for _ in 0..ticks.max(1) {
         Dispatch::current().admit()?;
-        // AppKit and Chromium/Electron do not reliably consume synthetic
-        // LINE-unit events posted through the global HID queue. pynput's proven
-        // macOS desktop path uses PIXEL units, a null source, and scales each
-        // logical wheel notch to ten pixels. Keep that exact controller
-        // convention instead of attaching synthetic source state unrelated to
-        // the physical pointer we warped.
+        // AppKit does not reliably consume synthetic LINE-unit events posted
+        // through the global HID queue. pynput's proven macOS desktop path uses
+        // PIXEL units, a null source, and scales each logical wheel notch to ten
+        // pixels. Keep that exact controller convention instead of attaching
+        // synthetic source state unrelated to the physical pointer we warped.
         let wheel_y = (delta_y_per_tick / 12).clamp(-100, 100);
         let wheel_x = (delta_x_per_tick / 12).clamp(-100, 100);
         let event_ref = unsafe {
@@ -415,7 +410,6 @@ pub fn scroll_wheel_desktop(
             return Err(anyhow::anyhow!("CGEventCreateScrollWheelEvent2 failed"));
         }
         let event = unsafe { CGEvent::from_ptr(event_ref) };
-        unsafe { CGEventSetLocation(event.as_ptr() as *mut std::ffi::c_void, x, y) };
         super::source::stamp_agent_event(&event);
         dispatch_mouse_event(PostRoute::Hid, 0, &event);
         std::thread::sleep(std::time::Duration::from_millis(30));
@@ -2180,7 +2174,8 @@ pub fn scroll_wheel_at_xy(
 
         // Belt+suspenders post: SkyLight reaches backgrounded Chromium/Catalyst;
         // the public path lands on AppKit/WKWebView. Mouse-class → no auth envelope.
-        dispatch_mouse_event(PostRoute::SkyLightAndPublic, pid, &event);
+        crate::input::skylight::post_to_pid(pid as libc::pid_t, event_ptr, false);
+        event.post_to_pid(pid as libc::pid_t);
 
         std::thread::sleep(std::time::Duration::from_millis(30));
     }
@@ -2256,28 +2251,15 @@ mod post_sink {
         }
     }
 
-    /// Scroll-wheel and source-tag fields captured alongside each posted event.
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub(super) struct ScrollFields {
-        pub is_continuous: i64,
-        pub delta_y: i64,
-        pub delta_x: i64,
-        pub point_delta_y: i64,
-        pub point_delta_x: i64,
-        pub target_pid: i64,
-        pub user_data: i64,
-    }
-
     struct State {
         skylight_available: bool,
         posted: Vec<Posted>,
         /// Hardware cursor warps, which a capture also swallows.
-        warp_points: Vec<(f64, f64)>,
+        warps: usize,
         /// Modifier flags carried by each posted event, parallel to `posted`.
         modifiers: Vec<u64>,
         window_routing: Vec<[i64; 4]>,
         locations: Vec<(f64, f64)>,
-        scroll_fields: Vec<ScrollFields>,
     }
 
     thread_local! {
@@ -2294,11 +2276,10 @@ mod post_sink {
                 *state.borrow_mut() = Some(State {
                     skylight_available,
                     posted: Vec::new(),
-                    warp_points: Vec::new(),
+                    warps: 0,
                     modifiers: Vec::new(),
                     window_routing: Vec::new(),
                     locations: Vec::new(),
-                    scroll_fields: Vec::new(),
                 });
             });
             Self
@@ -2335,11 +2316,6 @@ mod post_sink {
         pub(super) fn locations(&self) -> Vec<(f64, f64)> {
             STATE.with(|state| state.borrow().as_ref().unwrap().locations.clone())
         }
-
-        /// Scroll-wheel fields for each posted event, parallel to `posted`.
-        pub(super) fn scroll_fields(&self) -> Vec<ScrollFields> {
-            STATE.with(|state| state.borrow().as_ref().unwrap().scroll_fields.clone())
-        }
     }
 
     impl Drop for Capture {
@@ -2349,29 +2325,20 @@ mod post_sink {
     }
 
     /// Record a cursor warp when a capture is active; returns whether it did.
-    pub(super) fn record_warp(point: core_graphics::geometry::CGPoint) -> bool {
+    pub(super) fn record_warp(_point: core_graphics::geometry::CGPoint) -> bool {
         STATE.with(|state| {
             let mut state = state.borrow_mut();
             let Some(state) = state.as_mut() else {
                 return false;
             };
-            state.warp_points.push((point.x, point.y));
+            state.warps += 1;
             true
         })
     }
 
     impl Capture {
         pub(super) fn warps(&self) -> usize {
-            STATE.with(|state| {
-                state
-                    .borrow()
-                    .as_ref()
-                    .map_or(0, |state| state.warp_points.len())
-            })
-        }
-
-        pub(super) fn warp_points(&self) -> Vec<(f64, f64)> {
-            STATE.with(|state| state.borrow().as_ref().unwrap().warp_points.clone())
+            STATE.with(|state| state.borrow().as_ref().map_or(0, |state| state.warps))
         }
     }
 
@@ -2404,18 +2371,6 @@ mod post_sink {
                 .push([51, 91, 92, 58].map(|field| event.get_integer_value_field(field)));
             let location = event.location();
             state.locations.push((location.x, location.y));
-            state.scroll_fields.push(ScrollFields {
-                is_continuous: event
-                    .get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_IS_CONTINUOUS),
-                delta_y: event.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_1),
-                delta_x: event.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_2),
-                point_delta_y: event
-                    .get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_1),
-                point_delta_x: event
-                    .get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_2),
-                target_pid: event.get_integer_value_field(40),
-                user_data: event.get_integer_value_field(EventField::EVENT_SOURCE_USER_DATA),
-            });
             true
         })
     }
@@ -3321,89 +3276,5 @@ mod tests {
         assert!(!cursor_at(CGPoint::new(101.0, 200.75), target));
         assert!(!cursor_at(CGPoint::new(100.25, 199.0), target));
         assert!(!cursor_at(CGPoint::new(0.0, 0.0), target));
-    }
-
-    #[test]
-    fn hid_scroll_warps_cursor_and_posts_pixel_unit_events_without_pid_routing() {
-        let capture = Capture::start(true);
-        scroll_wheel_desktop(PromptInput::Allow, 240.0, 320.0, -120, 0, 2).unwrap();
-        assert_eq!(capture.warp_points(), [(240.0, 320.0)]);
-        assert_eq!(
-            capture.posted(),
-            [
-                Posted::new("MouseMoved", PostRoute::Hid, 0),
-                Posted::new("MouseMoved", PostRoute::Hid, 0),
-                Posted::new("ScrollWheel", PostRoute::Hid, 0),
-                Posted::new("ScrollWheel", PostRoute::Hid, 0),
-            ]
-        );
-        assert_eq!(capture.locations(), [(240.0, 320.0); 4]);
-        let fields = capture.scroll_fields();
-        let routing = capture.window_routing();
-        for index in 2..4 {
-            assert_eq!(
-                fields[index].is_continuous, 1,
-                "HID foreground scroll must use PIXEL units (continuous)"
-            );
-            assert_eq!(fields[index].point_delta_y, -10);
-            assert_eq!(fields[index].point_delta_x, 0);
-            assert_eq!(fields[index].target_pid, 0);
-            assert_eq!(
-                fields[index].user_data,
-                crate::input::AGENT_EVENT_SOURCE_USER_DATA
-            );
-            assert_eq!(routing[index], [0, 0, 0, 0]);
-        }
-
-        drop(capture);
-        let horizontal = Capture::start(true);
-        scroll_wheel_desktop(PromptInput::Allow, 100.0, 150.0, 600, -12000, 0).unwrap();
-        assert_eq!(
-            horizontal.posted().len(),
-            3,
-            "zero ticks posts one wheel event"
-        );
-        let last = horizontal.scroll_fields()[2];
-        assert_eq!(last.is_continuous, 1);
-        assert_eq!(last.point_delta_y, 50);
-        assert_eq!(
-            last.point_delta_x, -100,
-            "pixel deltas stay clamped to [-100, 100]"
-        );
-    }
-
-    #[test]
-    fn background_scroll_never_warps_cursor_and_posts_line_unit_events_to_pid() {
-        let capture = Capture::start(true);
-        scroll_wheel_at_xy(42, 240.0, 320.0, Some((40.0, 20.0)), Some(77), -120, 600, 2).unwrap();
-        assert_eq!(capture.warps(), 0);
-        assert_eq!(
-            capture.posted(),
-            [
-                Posted::new("MouseMoved", PostRoute::SkyLightAndPublic, 0),
-                Posted::new("ScrollWheel", PostRoute::SkyLightAndPublic, 0),
-                Posted::new("ScrollWheel", PostRoute::SkyLightAndPublic, 0),
-            ]
-        );
-        assert_eq!(capture.locations(), [(240.0, 320.0); 3]);
-        let fields = capture.scroll_fields();
-        let routing = capture.window_routing();
-        assert_eq!(&routing[0][..3], &[77, 77, 77]);
-        for index in 1..3 {
-            assert_eq!(
-                fields[index].is_continuous, 0,
-                "background PID scroll must keep LINE units (discrete)"
-            );
-            assert_eq!(fields[index].delta_y, -1);
-            assert_eq!(fields[index].delta_x, 5);
-            assert_eq!(fields[index].target_pid, 42);
-            assert_eq!(
-                fields[index].user_data,
-                crate::input::AGENT_EVENT_SOURCE_USER_DATA
-            );
-            // CoreGraphics keeps field 51 (windowNumber) on ScrollWheel events;
-            // fields 91/92 are mouse-event-only window-under-pointer fields.
-            assert_eq!(routing[index][0], 77);
-        }
     }
 }

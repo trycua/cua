@@ -498,7 +498,13 @@ pub async fn bind(path: &Path) -> Result<tokio::net::UnixListener> {
     // (red-team F16).
     crate::validate_socket_dir(parent)?;
     if path.exists() {
-        if tokio::net::UnixStream::connect(path).await.is_ok() {
+        // `WouldBlock` on a non-blocking Unix connect indicates a full listen
+        // backlog on a live (possibly stopped) listener, never a stale socket.
+        let busy = match tokio::net::UnixStream::connect(path).await {
+            Ok(_) => true,
+            Err(e) => e.kind() == std::io::ErrorKind::WouldBlock,
+        };
+        if busy {
             return Err(Error::Invalid(format!(
                 "another Keyvault is already listening at {}",
                 path.display()

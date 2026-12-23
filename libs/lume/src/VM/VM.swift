@@ -203,7 +203,8 @@ class VM {
             macAddress: macAddress,
             savedState: vmDirContext.dir.hasSavedState(),
             vsock: vsockSession.map { _ in true },
-            forwards: vsockSession.flatMap { $0.agent ? $0.forwards : nil }
+            forwards: vsockSession.flatMap { $0.agent ? $0.forwards : nil },
+            createdAt: vmDirContext.dir.creationTimestamp()
         )
     }
 

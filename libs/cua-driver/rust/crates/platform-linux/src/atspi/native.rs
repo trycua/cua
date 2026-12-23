@@ -7570,6 +7570,14 @@ pub fn element_bounds_ref(
                 Some(Err(e)) => return Err(anyhow!("getExtents failed: {e}")),
                 None => return Err(anyhow!("getExtents did not answer in time")),
             };
+            if coord == CoordType::Screen {
+                if let Some(bounds) =
+                    recover_collapsed_x11_screen_extents_for_window(&component, pid, xid, extents)
+                        .await
+                {
+                    return Ok(bounds);
+                }
+            }
             project_screen_extents(extents, offset.unwrap_or((0, 0)), None)
                 .ok_or_else(|| anyhow!("cached element reports no on-screen extents"))
         },
@@ -10164,13 +10172,18 @@ fn element_bounds_by_walk(pid: u32, xid: u64, idx: usize) -> Result<(i32, i32, u
                         .get_extents(CoordType::Screen)
                         .await
                         .map_err(|e| anyhow!("getExtents failed: {e}"))?;
-                    walk_bounds_usable(project_screen_extents(raw, (0, 0), None), display)
-                        .ok_or_else(|| {
-                            anyhow!(
-                                "element {idx} ({}) reports no usable on-screen extents                                  (raw screen extents {raw:?})",
-                                target.role
-                            )
-                        })
+                    let projected = if !target.in_web_doc {
+                        recover_collapsed_x11_screen_extents_for_window(&comp, pid, xid, raw).await
+                    } else {
+                        None
+                    }
+                    .or_else(|| project_screen_extents(raw, (0, 0), None));
+                    walk_bounds_usable(projected, display).ok_or_else(|| {
+                        anyhow!(
+                            "element {idx} ({}) reports no usable on-screen extents                                  (raw screen extents {raw:?})",
+                            target.role
+                        )
+                    })
                 }
             }
         },
@@ -10456,15 +10469,7 @@ fn window_to_screen_offset(pid: u32, xid: u64, title: Option<&str>) -> Option<(i
             crate::wayland::shell_helper::available,
         );
     }
-    // Resolve a usable window xid. `xid == 0` means "no hint" (get_element_bounds
-    // has no window context); fall back to this pid's first window — the same
-    // convention resolve_element_local_coords uses. Guard the 0 case explicitly:
-    // x11_window_origin(0) would resolve the *root* window to (0,0), not None.
-    let win_xid = if xid != 0 {
-        xid
-    } else {
-        crate::x11::list_windows(Some(pid)).first().map(|w| w.xid)?
-    };
+    let win_xid = x11_bounds_window(pid, xid)?;
     // `?` here is the GTK gate: no _GTK_FRAME_EXTENTS → non-GTK toolkit → keep
     // the legacy Screen path (which those toolkits report correctly).
     let (fl, ft) = gtk_frame_extents(win_xid)?;
@@ -10707,23 +10712,76 @@ fn screen_extent_rebase(
     }
 }
 
-fn rebase_renderer_window_offset(
-    mut offset: (i32, i32),
-    frame_origin: Option<(i32, i32)>,
-) -> (i32, i32) {
-    if let Some((frame_x, frame_y)) = frame_origin {
-        // Chromium may expose a negative renderer-local frame origin. Rebase
-        // that shape, but keep positive content insets: its descendants are
-        // already relative to the content origin and subtracting the inset
-        // moves first-row controls above the captured Wayland window.
-        if frame_x < 0 {
-            offset.0 = offset.0.saturating_sub(frame_x);
-        }
-        if frame_y < 0 {
-            offset.1 = offset.1.saturating_sub(frame_y);
-        }
+use crate::atspi_bounds::{
+    collapsed_x11_window_origin, is_collapsed_screen_origin, rebase_renderer_window_offset,
+    resolve_collapsed_x11_screen_extents, X11WindowFallback,
+};
+
+fn top_level_component_node<'a, 'b>(
+    visited: &'a [Visited<'b>],
+    scoped_frame: Option<usize>,
+) -> Option<&'a Visited<'b>> {
+    visited.iter().find(|node| {
+        scoped_frame.is_none_or(|scope| node.frame_ordinal == scope)
+            && node.has_component
+            && matches!(
+                node.role.to_ascii_lowercase().as_str(),
+                "frame" | "window" | "dialog" | "alert" | "file chooser"
+            )
+    })
+}
+
+fn x11_bounds_window(pid: u32, xid: u64) -> Option<u64> {
+    // Guard `xid == 0`: `x11_window_origin(0)` would resolve the root window to
+    // `(0, 0)` instead of `None`. Fall back to the pid's first window.
+    if xid != 0 {
+        Some(xid)
+    } else {
+        crate::x11::list_windows(Some(pid)).first().map(|w| w.xid)
     }
-    offset
+}
+
+fn x11_collapsed_screen_fallback(pid: u32, xid: u64) -> Option<X11WindowFallback> {
+    let win_xid = x11_bounds_window(pid, xid)?;
+    let client_origin = x11_window_origin(win_xid)?;
+    let top_level_origin = x11_top_level_geometry(win_xid).map(|(x, y, _, _)| (x, y));
+    Some(X11WindowFallback {
+        client_origin,
+        top_level_origin,
+        window_frame_origin: None,
+        frame_screen_collapsed: false,
+    })
+}
+
+/// Recover screen bounds from `CoordType::Window` on X11 when `raw_screen`
+/// collapsed onto `(0, 0, w, h)` (for example GTK4 under a WM without
+/// `_GTK_FRAME_EXTENTS` such as Openbox).
+async fn recover_collapsed_x11_screen_extents(
+    component: &atspi::proxy::component::ComponentProxy<'_>,
+    raw_screen: (i32, i32, i32, i32),
+    fallback: Option<X11WindowFallback>,
+) -> Option<(i32, i32, u32, u32)> {
+    let fallback = fallback?;
+    if !is_collapsed_screen_origin(raw_screen) {
+        return None;
+    }
+    let raw_window = call(component.get_extents(CoordType::Window)).await?.ok()?;
+    resolve_collapsed_x11_screen_extents(raw_screen, raw_window, fallback)
+}
+
+async fn recover_collapsed_x11_screen_extents_for_window(
+    component: &atspi::proxy::component::ComponentProxy<'_>,
+    pid: u32,
+    xid: u64,
+    raw_screen: (i32, i32, i32, i32),
+) -> Option<(i32, i32, u32, u32)> {
+    if crate::wayland::is_wayland() || !is_collapsed_screen_origin(raw_screen) {
+        return None;
+    }
+    let fallback = bounded_blocking(move || x11_collapsed_screen_fallback(pid, xid))
+        .await
+        .flatten();
+    recover_collapsed_x11_screen_extents(component, raw_screen, fallback).await
 }
 
 /// Maximum display scale accepted when inferring Chromium/Electron web-content
@@ -11396,75 +11454,70 @@ async fn element_and_display_bounds(
     // produce a zero delta; Chromium's local (0,0) frame produces the
     // required window-origin delta. GTK's explicit Window-coordinate
     // path above remains authoritative when available.
-    let screen_rebase = if offset.is_none() && !crate::wayland::is_wayland() && xid != 0 {
-        let x11_window = bounded_blocking(move || x11_window_geometry(xid))
-            .await
-            .flatten();
-        let top_level = bounded_blocking(move || x11_top_level_geometry(xid))
-            .await
-            .flatten();
-        let frame = visited.iter().find(|node| {
-            scoped_frame.is_none_or(|scope| node.frame_ordinal == scope)
-                && node.has_component
-                && matches!(
-                    node.role.to_ascii_lowercase().as_str(),
-                    "frame" | "window" | "dialog" | "alert" | "file chooser"
-                )
-        });
-        if let (Some(window), Some(frame)) = (x11_window, frame) {
-            let accessible_frame = match call(frame.acc.proxies()).await {
-                Some(Ok(proxies)) => match call(proxies.component()).await {
-                    Some(Ok(component)) => {
-                        match call(component.get_extents(CoordType::Screen)).await {
-                            Some(Ok(extents)) => Some(extents),
-                            _ => None,
-                        }
-                    }
+    let top_level_frame = top_level_component_node(visited, scoped_frame);
+    let (x11_window, top_level, accessible_frame, screen_rebase) =
+        if offset.is_none() && !crate::wayland::is_wayland() && xid != 0 {
+            let x11_window = bounded_blocking(move || x11_window_geometry(xid))
+                .await
+                .flatten();
+            let top_level = bounded_blocking(move || x11_top_level_geometry(xid))
+                .await
+                .flatten();
+            let accessible_frame = match (x11_window, top_level_frame) {
+                (Some(_), Some(frame)) => match call(frame.acc.proxies()).await {
+                    Some(Ok(proxies)) => match call(proxies.component()).await {
+                        Some(Ok(component)) => call(component.get_extents(CoordType::Screen))
+                            .await
+                            .and_then(std::result::Result::ok),
+                        _ => None,
+                    },
                     _ => None,
                 },
                 _ => None,
             };
-            accessible_frame.and_then(|frame| screen_extent_rebase(window, frame, top_level))
+            let screen_rebase = match (x11_window, accessible_frame) {
+                (Some(window), Some(frame)) => screen_extent_rebase(window, frame, top_level),
+                _ => None,
+            };
+            (x11_window, top_level, accessible_frame, screen_rebase)
         } else {
-            None
-        }
-    } else {
-        None
-    };
+            (None, None, None, None)
+        };
     // Renderer bridges can expose Window coordinates relative to an internal
     // frame whose origin is not (0,0) (Chromium commonly reports a negative
     // title-bar offset). Normalize that frame to the compositor window origin
     // before adding the screen offset. Native GTK reports (0,0), so this is a
     // no-op there.
     let window_frame_extents = if offset.is_some() {
-        let frame = visited.iter().find(|node| {
-            scoped_frame.is_none_or(|scope| node.frame_ordinal == scope)
-                && node.has_component
-                && matches!(
-                    node.role.to_ascii_lowercase().as_str(),
-                    "frame" | "window" | "dialog" | "alert" | "file chooser"
-                )
-        });
-        if let Some(frame) = frame {
-            match call(frame.acc.proxies()).await {
-                Some(Ok(proxies)) => match call(proxies.component()).await {
-                    Some(Ok(component)) => {
-                        match call(component.get_extents(CoordType::Window)).await {
-                            Some(Ok(extents)) => Some(extents),
-                            _ => None,
-                        }
-                    }
-                    _ => None,
-                },
-                _ => None,
-            }
-        } else {
-            None
+        match top_level_frame {
+            Some(frame) => window_extents(&frame.acc).await,
+            None => None,
         }
     } else {
         None
     };
     let window_frame_origin = window_frame_extents.map(|(x, y, _, _)| (x, y));
+    // GTK4 on X11 without `_GTK_FRAME_EXTENTS` (for example under Openbox, which
+    // does not advertise that hint) stays on `CoordType::Screen` even though
+    // `GetExtents(Screen)` returns `(0, 0, w, h)` for every widget. Recover
+    // those elements from `CoordType::Window` plus the verified client origin
+    // instead of shifting every control onto `(window_x, window_y)`.
+    let collapsed_x11_fallback =
+        match x11_window.and_then(|window| collapsed_x11_window_origin(window, accessible_frame)) {
+            Some((client_origin, frame_screen_collapsed)) => {
+                let collapsed_frame_origin = match top_level_frame {
+                    Some(frame) => window_extents(&frame.acc).await.map(|(x, y, _, _)| (x, y)),
+                    None => None,
+                };
+                Some(X11WindowFallback {
+                    client_origin,
+                    top_level_origin: top_level.map(|(x, y, _, _)| (x, y)),
+                    window_frame_origin: collapsed_frame_origin,
+                    frame_screen_collapsed,
+                })
+            }
+            None => None,
+        };
     // niri's origin is its window geometry. A toolkit's Window extents start
     // there only when its frame is that size: GTK 3 measures from its
     // client-side shadow, Chromium from its resize margins, and where the
@@ -11571,6 +11624,13 @@ async fn element_and_display_bounds(
             }
         }
         if let Some(Ok(raw)) = call(comp.get_extents(coord)).await {
+            if coord == CoordType::Screen && !node.in_web_doc && scale.is_none() {
+                if let Some(bounds) =
+                    recover_collapsed_x11_screen_extents(&comp, raw, collapsed_x11_fallback).await
+                {
+                    return Some((idx, bounds));
+                }
+            }
             let document_origin = if node.in_web_doc {
                 web_document_origin
             } else {

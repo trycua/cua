@@ -1,24 +1,24 @@
-# Hyprland plugin requalification, 2026-12-23T10:49:49Z
+# Hyprland plugin requalification, 2026-12-23T14:49:50Z
 
 CI requalification of the Cua Hyprland plugin per Hyprland build. Not native certification and not a package: the reviewed kit/profile process stays the release gate.
 
 | Channel | Hyprland | ABI key | Plugin (refs) | Build | CTest | Load | Input smoke | Status |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| arch | 0.57.2-5 | `7060960c88d1df56` | main (`ca39875535ea`) | pass | **FAIL** (26/27) | pass | pass | **FAIL** |
+| arch | 0.57.2-5 | `7060960c88d1df56` | main, cua-driver-rs-v0.85.0 (`ca39875535ea`) | pass | **FAIL** (26/27) | pass | pass | **FAIL** |
 | arch | 0.57.2-5 | `7060960c88d1df56` | main (`eadabaf0e24a`) | pass | pass (25/25) | pass | pass | pass |
 | arch | 0.57.2-5 | `7060960c88d1df56` | main (`5582d5d5f7cf`) | pass | pass (24/24) | pass | pass | pass |
 | arch | 0.57.2-5 | `7060960c88d1df56` | cua-driver-rs-v0.47.8 (`99899b60460b`) | pass | pass (21/21) | pass | pass | pass |
 | arch | 0.57.2-5 | `7060960c88d1df56` | main, cua-driver-rs-v0.81.0 (`4a18eda833e0`) | pass | pass (24/24) | pass | pass | pass |
-| omarchy-edge | 0.57.2-27 | `d3e04b2ef2e6e89e` | main (`ca39875535ea`) | pass | **FAIL** (26/27) | pass | pass | **FAIL** |
+| omarchy-edge | 0.57.2-27 | `d3e04b2ef2e6e89e` | main, cua-driver-rs-v0.85.0 (`ca39875535ea`) | pass | **FAIL** (26/27) | pass | pass | **FAIL** |
 | omarchy-edge | 0.57.2-27 | `d3e04b2ef2e6e89e` | cua-driver-rs-v0.84.1 (`eadabaf0e24a`) | pass | pass (25/25) | pass | pass | pass |
 | omarchy-edge | 0.57.2-27 | `d3e04b2ef2e6e89e` | cua-driver-rs-v0.47.8 (`99899b60460b`) | pass | pass (21/21) | pass | pass | pass |
-| omarchy-rc | 0.57.2-12.1 | `22c5514103f552f2` | main (`ca39875535ea`) | pass | **FAIL** (26/27) | pass | pass | **FAIL** |
+| omarchy-rc | 0.57.2-12.1 | `22c5514103f552f2` | main, cua-driver-rs-v0.85.0 (`ca39875535ea`) | pass | **FAIL** (26/27) | pass | pass | **FAIL** |
 | omarchy-rc | 0.57.2-12.1 | `22c5514103f552f2` | main (`eadabaf0e24a`) | pass | pass (25/25) | pass | pass | pass |
 | omarchy-rc | 0.57.2-12.1 | `22c5514103f552f2` | main (`5582d5d5f7cf`) | pass | pass (24/24) | pass | pass | pass |
 | omarchy-rc | 0.57.2-12.1 | `22c5514103f552f2` | main (`4a18eda833e0`) | pass | pass (24/24) | pass | pass | pass |
 | omarchy-rc | 0.57.2-12.1 | `22c5514103f552f2` | cua-driver-rs-v0.47.8 (`99899b60460b`) | pass | pass (21/21) | pass | pass | pass |
 | omarchy-rc | 0.57.2-12.1 | `22c5514103f552f2` | main, cua-driver-rs-v0.74.6 (`135325af5f0d`) | pass | pass (24/24) | pass | pass | pass |
-| omarchy-stable | 0.57.2-12.1 | `22c5514103f552f2` | main (`ca39875535ea`) | pass | **FAIL** (26/27) | pass | pass | **FAIL** |
+| omarchy-stable | 0.57.2-12.1 | `22c5514103f552f2` | main, cua-driver-rs-v0.85.0 (`ca39875535ea`) | pass | **FAIL** (26/27) | pass | pass | **FAIL** |
 | omarchy-stable | 0.57.2-12.1 | `22c5514103f552f2` | main (`eadabaf0e24a`) | pass | pass (25/25) | pass | pass | pass |
 | omarchy-stable | 0.57.2-12.1 | `22c5514103f552f2` | main (`5582d5d5f7cf`) | pass | pass (24/24) | pass | pass | pass |
 | omarchy-stable | 0.57.2-12.1 | `22c5514103f552f2` | main (`4a18eda833e0`) | pass | pass (24/24) | pass | pass | pass |

@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.34.6](https://github.com/trycua/cua/compare/cua-sdk-v0.34.5...cua-sdk-v0.34.6) (2026-12-23)
+
+
+### Bug Fixes
+
+* **sandbox:** scope create rollback to the attempt that created the sandbox ([#10221](https://github.com/trycua/cua/issues/10221)) ([5919731](https://github.com/trycua/cua/commit/591973179e89b1bf324fe1e8a17e463b256cfea0)), closes [#10086](https://github.com/trycua/cua/issues/10086)
+* **spaces,cluster:** resolve locally provided durable Spaces and recover single-host pending state ([#10224](https://github.com/trycua/cua/issues/10224)) ([0ae900d](https://github.com/trycua/cua/commit/0ae900d3151c3d6248b48ae99bb28958e2d772c7)), closes [#6257](https://github.com/trycua/cua/issues/6257)
+
 ## [0.34.5](https://github.com/trycua/cua/compare/cua-sdk-v0.34.4...cua-sdk-v0.34.5) (2026-12-23)
 
 

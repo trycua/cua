@@ -35,7 +35,6 @@ ALLOWED = {
     ".github/workflows/ci-installers.yml": (2, "runs inside distro containers"),
     ".github/workflows/ci-vm-density.yml": (1, "step also runs other commands; split the step and use the action (follow-up)"),
     ".github/workflows/e2b-core-nightly.yml": (1, "step also runs other commands; split the step and use the action (follow-up)"),
-    ".github/workflows/e2e-cua-sdk.yml": (1, "step also runs other commands; split the step and use the action (follow-up)"),
     ".github/workflows/nightly-build.yml": (1, "step also runs other commands; split the step and use the action (follow-up)"),
     ".github/workflows/nightly-e2b-rollouts.yml": (1, "step also runs other commands; split the step and use the action (follow-up)"),
     ".github/workflows/nightly-hyprland-plugin-requalify.yml": (1, "kernel-version package, best effort"),

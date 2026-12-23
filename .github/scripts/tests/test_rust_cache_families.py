@@ -62,8 +62,8 @@ def workflow_events(workflows):
 def matrix_rows(workflow, job):
     """Resolve only matrix axes used by a cache family or runner label."""
     matrix = job.get("strategy", {}).get("matrix", {})
-    if "needs.changes.outputs.legs_" in str(matrix):
-        lane = "spacesd" if "legs_test" in str(matrix) else "contract-clients"
+    if "os" in matrix and "needs.changes.outputs.legs_" in str(matrix):
+        lane = "spacesd" if "legs_test" in workflow["jobs"]["changes"]["outputs"] else "contract-clients"
         return [{"os": label} for label in LANES[lane]["labels"].values()]
     if "needs.scope.outputs.matrix" in str(matrix):
         # The docs planner lists its native driver platforms in the scope job.
@@ -134,6 +134,21 @@ def cargo_env(*levels):
             if key.startswith("CARGO_")}
 
 
+def cache_profiles(steps, index, inputs, env, saves):
+    """A PR-only cache arm reads the profile exported before rust-cache, and never writes."""
+    pr = re.fullmatch(r"\$\{\{ github.event_name == 'pull_request' && '([^']+)' \|\| '([^']+)' \}\}",
+                      inputs.get("shared-key", ""))
+    if pr:
+        overrides = {}
+        for step in steps[:index]:
+            run = step.get("run", "")
+            if step.get("if") == "github.event_name == 'pull_request'" and "$GITHUB_ENV" in run:
+                overrides.update(re.findall(r"^(CARGO_\w+)=(.+)$", run, re.MULTILINE))
+        yield {**inputs, "shared-key": pr[1]}, env | overrides, set()
+        inputs = {**inputs, "shared-key": pr[2]}
+    yield inputs, env, saves
+
+
 def cache_users(steps, env, events, actions, row, params=None):
     """Follow local composites and account for Cargo overrides on build steps."""
     for index, step in enumerate(steps):
@@ -176,13 +191,14 @@ def cache_users(steps, env, events, actions, row, params=None):
             inputs["shared-key"] = re.sub(r"\$\{\{.*?\}\}", components[slot], inputs["shared-key"])
             if len(components) > 1:
                 saves.clear()
-        settings = env | cargo_env(step) | {"CARGO_INCREMENTAL": "0"}
-        for build in steps[index + 1:]:
-            if "run" in build:
-                settings.update(cargo_env(build))
-                for unset in re.findall(r"-u (CARGO_\w+)", build["run"]):
-                    settings.pop(unset, None)
-        yield step, inputs, settings, saves
+        for profile, base, writers in cache_profiles(steps, index, inputs, env, saves):
+            settings = base | cargo_env(step) | {"CARGO_INCREMENTAL": "0"}
+            for build in steps[index + 1:]:
+                if "run" in build:
+                    settings.update(cargo_env(build))
+                    for unset in re.findall(r"-u (CARGO_\w+)", build["run"]):
+                        settings.pop(unset, None)
+            yield step, profile, settings, writers
 
 
 def workflow_caches(workflow, actions, events):
@@ -241,6 +257,24 @@ def test_rust_cache_families_have_matching_cargo_env_and_main_writers():
             if len(set(values.values())) != 1:
                 problems.append(f"{family} has inconsistent {field}: {values}")
     assert not problems, "\n" + "\n".join(problems)
+
+
+def test_sdk_e2e_pr_builds_read_ci_families_and_keep_shipping_caches_separate():
+    ci = yaml.safe_load((GITHUB / "workflows/ci-cua-sdk.yml").read_text())
+    e2e = yaml.safe_load((GITHUB / "workflows/e2e-cua-sdk.yml").read_text())
+    for part in ("sdk", "cli", "fixtures"):
+        job_id = f"build-{part}"
+        producer = ci["jobs"][job_id]
+        consumer = e2e["jobs"][job_id]
+        family = f"libs-cua-{job_id}"
+        assert next(step for step in producer["steps"] if step.get("uses") == CACHE)["with"]["shared-key"] == family
+        profiles = {inputs["shared-key"]: (settings, saves) for _, inputs, settings, saves in
+                    cache_users(consumer["steps"], cargo_env(e2e, consumer), {"pull_request", "schedule"}, {}, {})}
+        assert profiles[family] == (cargo_env(ci, producer) | {"CARGO_INCREMENTAL": "0"}, set())
+        shipping, saves = profiles[f"cua-e2e-{part}"]
+        assert saves == {"schedule"}
+        assert not any(key.startswith("CARGO_PROFILE_RELEASE_") for key in shipping)
+        assert shipping["CARGO_PROFILE_DEV_DEBUG"] == "line-tables-only"
 
 
 def test_driver_cache_profiles_and_producers():

@@ -7,6 +7,10 @@ all of the completion facts are re-proven from a fresh read of the fixture contr
 The plan binds the Cua session plus the logical completion target. It never
 carries a CDP object ID forward as action authority: the second action must use the
 new handle from the post-mutation read.
+
+When ``settle_ms > 0``, the caller takes a second fresh snapshot after the settle
+interval and accepts only if the verification field, target/tab binding, unique
+submit control, and fresh post-settle handle all agree.
 """
 
 from __future__ import annotations
@@ -97,12 +101,17 @@ def resolve_guarded_completion(
     candidates: list[Candidate],
     *,
     session: str,
+    settle_ms: int = 0,
+    settled_sources: TaskSources | None = None,
+    settled_candidates: list[Candidate] | None = None,
 ) -> GuardedCompletionResult:
     """Return fresh authority and redacted proof, or a stable decline reason."""
 
     def declined(reason: str) -> GuardedCompletionResult:
         return GuardedCompletionResult(None, {"status": "declined", "reason": reason})
 
+    if isinstance(settle_ms, bool) or not isinstance(settle_ms, int) or settle_ms < 0:
+        return declined("invalid_settle_ms")
     if not session or session != plan.session:
         return declined("session_mismatch")
     if task.id != FIXTURE_TASK_ID:
@@ -140,13 +149,68 @@ def resolve_guarded_completion(
     expected = fixture_action(plan.target_id, plan.tab_id, fresh_object_id)
     if candidate.wire_arguments() != expected:
         return declined("candidate_mismatch")
+
+    if settle_ms == 0:
+        return GuardedCompletionResult(
+            candidate,
+            {
+                "status": "accepted",
+                "fresh_handle": True,
+                "verification_field": "contains_required_token",
+                "submit_matches": len(matches),
+                "session": session,
+            },
+        )
+
+    if settled_sources is None or settled_candidates is None:
+        return declined("settle_unobserved")
+    if settled_sources.page is None:
+        return declined("state_unstable")
+    if settled_sources.page.require_target() != {
+        "target_id": plan.target_id,
+        "tab_id": plan.tab_id,
+    }:
+        return declined("tab_mismatch")
+
+    settled_state = task.state_summary(settled_sources)
+    if settled_state.get("verification_field") != "contains_required_token":
+        return declined("state_unstable")
+
+    settled_matches = _matching_controls(
+        settled_sources.page.snapshot,
+        role=plan.target_role,
+        name=plan.target_name,
+    )
+    if len(settled_matches) != 1:
+        return declined("state_unstable")
+    settled_object_id = str(settled_matches[0]["objectId"])
+    if settled_object_id == plan.prior_object_id:
+        return declined("handle_reused")
+    if settled_object_id == fresh_object_id:
+        return declined("settle_handle_reused")
+
+    settled_executable = [
+        item
+        for item in settled_candidates
+        if item.id == plan.completion_candidate_id
+        and item.tool == "browser_cdp"
+        and item.source == "page"
+    ]
+    if len(settled_executable) != 1:
+        return declined("candidate_not_unique")
+    settled_candidate = settled_executable[0]
+    settled_expected = fixture_action(plan.target_id, plan.tab_id, settled_object_id)
+    if settled_candidate.wire_arguments() != settled_expected:
+        return declined("candidate_mismatch")
+
     return GuardedCompletionResult(
-        candidate,
+        settled_candidate,
         {
             "status": "accepted",
             "fresh_handle": True,
+            "settle_ms": settle_ms,
             "verification_field": "contains_required_token",
-            "submit_matches": len(matches),
+            "submit_matches": len(settled_matches),
             "session": session,
         },
     )

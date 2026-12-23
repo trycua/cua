@@ -173,6 +173,12 @@ files, not the process or its open pages. Attachments to an existing profile
 or endpoint the driver did not launch, and sessions already ending, have no
 `lifecycle`.
 
+Sessions and isolated browsers default to a 300-second (5-minute) idle TTL.
+Pass `--session-idle-ttl-secs <seconds>` (1..=28800, up to 8 hours) to
+`cua-driver serve` or `cua-driver mcp --direct`, or set
+`CUA_DRIVER_SESSION_IDLE_TTL_SECS`, to change the limit for a runtime. A
+capability manifest's `idle_timeout` can only narrow this limit.
+
 ## Attach to a logged-in profile
 
 Use an existing Chrome, Edge or Brave profile only when the task needs its signed-in

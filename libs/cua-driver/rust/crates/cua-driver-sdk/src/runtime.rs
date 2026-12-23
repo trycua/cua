@@ -28,8 +28,8 @@ use std::sync::{
 };
 
 const RECORDING_IDLE_TTL_SECS_DEFAULT: u64 = 300;
-const SESSION_IDLE_TTL_SECS_DEFAULT: u64 = 300;
-const LIFECYCLE_MAINTENANCE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+const MAX_LIFECYCLE_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+const MIN_LIFECYCLE_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
 #[cfg(test)]
 // A tokio mutex: the async tests hold it across awaits to serialize runtime
 // ownership, and it does not poison the remaining tests when one fails.
@@ -224,6 +224,8 @@ impl DriverRuntime {
                 "Cua Driver requires an interactive Windows user session: {reason}{hint}"
             )));
         }
+        let session_idle_ttl = cua_driver_core::session::configured_session_idle_ttl()
+            .map_err(RuntimeCreateError::Authorization)?;
         let authorization_registry = Arc::new(match options.authorization_ceiling.clone() {
             Some(ceiling) => SessionAuthorizationRegistry::with_ceiling(ceiling),
             None => SessionAuthorizationRegistry::process()
@@ -254,7 +256,7 @@ impl DriverRuntime {
             activity_observer: options.activity_observer.clone(),
         });
         *runtime.lifecycle_maintenance.lock().unwrap() =
-            Some(spawn_lifecycle_maintenance(&runtime));
+            Some(spawn_lifecycle_maintenance(&runtime, session_idle_ttl));
         Ok(runtime)
     }
 
@@ -601,21 +603,23 @@ fn now_unix_secs() -> u64 {
         .as_secs()
 }
 
-fn spawn_lifecycle_maintenance(runtime: &Arc<DriverRuntime>) -> LifecycleMaintenance {
+fn lifecycle_sweep_interval(effective_session_ttl: std::time::Duration) -> std::time::Duration {
+    (effective_session_ttl / 2).clamp(MIN_LIFECYCLE_SWEEP_INTERVAL, MAX_LIFECYCLE_SWEEP_INTERVAL)
+}
+
+fn spawn_lifecycle_maintenance(
+    runtime: &Arc<DriverRuntime>,
+    session_ttl: std::time::Duration,
+) -> LifecycleMaintenance {
+    let effective_ttl = runtime
+        .compatibility_context
+        .effective_lifecycle_idle_ttl(session_ttl);
+    let sweep_interval = lifecycle_sweep_interval(effective_ttl);
     let recording_ttl = configured_ttl(
         "CUA_DRIVER_RS_RECORDING_IDLE_TTL_SECS",
         RECORDING_IDLE_TTL_SECS_DEFAULT,
     );
-    let session_ttl = std::time::Duration::from_secs(configured_ttl(
-        "CUA_DRIVER_RS_SESSION_IDLE_TTL_SECS",
-        SESSION_IDLE_TTL_SECS_DEFAULT,
-    ));
-    spawn_lifecycle_maintenance_with_intervals(
-        runtime,
-        LIFECYCLE_MAINTENANCE_POLL_INTERVAL,
-        session_ttl,
-        recording_ttl,
-    )
+    spawn_lifecycle_maintenance_with_intervals(runtime, sweep_interval, session_ttl, recording_ttl)
 }
 
 fn spawn_lifecycle_maintenance_with_intervals(
@@ -1155,5 +1159,21 @@ mod tests {
     #[tokio::test]
     async fn lifecycle_maintenance_runs_async_cleanup_when_created_outside_runtime() {
         assert_idle_eviction_runs_async_cleanup("idle-async-created-outside", true).await;
+    }
+
+    #[test]
+    fn lifecycle_sweep_interval_clamps_to_bounds() {
+        assert_eq!(
+            lifecycle_sweep_interval(Duration::from_millis(100)),
+            MIN_LIFECYCLE_SWEEP_INTERVAL
+        );
+        assert_eq!(
+            lifecycle_sweep_interval(Duration::from_secs(1)),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            lifecycle_sweep_interval(Duration::from_secs(300)),
+            MAX_LIFECYCLE_SWEEP_INTERVAL
+        );
     }
 }

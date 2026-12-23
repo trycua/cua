@@ -211,6 +211,32 @@ fn get_config_and_check_permissions() {
             sc["elevated"].is_boolean(),
             "elevated should be a boolean: {sc:?}"
         );
+        let source = &sc["source"];
+        assert!(
+            matches!(
+                source["attribution"].as_str(),
+                Some("driver-daemon" | "host")
+            ),
+            "source.attribution should identify the answering process: {sc:?}"
+        );
+        assert!(
+            source["pid"].as_u64().is_some_and(|pid| pid > 0),
+            "source.pid should be a positive process id: {sc:?}"
+        );
+        assert!(
+            source["embedded"].is_boolean() && source["direct_runtime"].is_boolean(),
+            "source should report embedded and direct_runtime flags: {sc:?}"
+        );
+        assert!(
+            source["executable"]
+                .as_str()
+                .is_some_and(|exe| !exe.is_empty()),
+            "source.executable should be non-empty: {sc:?}"
+        );
+        assert!(
+            source["note"].as_str().is_some_and(|note| !note.is_empty()),
+            "source.note should explain the attribution: {sc:?}"
+        );
     } else {
         // Returns structured content with accessibility and screen_recording booleans.
         assert!(resp["result"]["structuredContent"]["accessibility"].is_boolean());

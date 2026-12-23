@@ -485,6 +485,9 @@ mod tests {
         assert!(permissions.contains("Ask the user first"));
         assert!(permissions.contains("`integrity_level: \"High\"`"));
         assert!(permissions.contains("`background_uipi_blocked`"));
+        assert!(permissions.contains("RunLevel=Highest"));
+        assert!(permissions.contains("`--socket \\\\.\\pipe\\cua-driver`"));
+        assert!(permissions.contains("`source`"));
         let mapping = section(
             embedded_file("WINDOWS.md").unwrap(),
             "Intent → tool mapping",

@@ -52,8 +52,10 @@ pub(crate) enum RuntimeCreateError {
 #[derive(Clone)]
 pub(crate) struct RuntimeOptions {
     pub cursor: CursorConfig,
-    /// Whether the importing/embedding host owns macOS permission UX. Such a
-    /// runtime may inspect TCC state but must never raise Cua-owned prompts.
+    /// Whether the importing/embedding host owns the runtime (so macOS
+    /// permission checks stay status-only without Cua-owned prompts, and
+    /// Windows `check_permissions.source` attributes the reply to `host`
+    /// rather than the standalone `cua-driver serve` daemon).
     pub host_owns_permission_ux: bool,
     pub host_bundle_id: Option<String>,
     #[cfg_attr(
@@ -702,6 +704,8 @@ fn build_registry(options: &RuntimeOptions) -> ToolRegistry {
         platform_windows::register_tools_with_cursor_and_provider(
             options.authorization_host.clone(),
             options.cursor.clone(),
+            options.host_owns_permission_ux,
+            options.host_bundle_id.clone(),
         )
     };
 

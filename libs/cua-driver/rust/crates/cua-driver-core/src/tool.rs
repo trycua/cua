@@ -917,6 +917,13 @@ pub(crate) fn advertised_runtime_input_schema(tool_name: &str, schema: &Value) -
             .entry(crate::ui_tree_revision::UI_TREE_REVISION_ARG)
             .or_insert_with(crate::ui_tree_revision::schema);
     }
+    // Dispatch maps host-rescaled coordinates back into the driver's returned
+    // screenshot space before delivery (see `crate::coordinate_space`).
+    if crate::coordinate_space::accepts(tool_name) {
+        properties
+            .entry(crate::coordinate_space::COORDINATE_SPACE_ARG)
+            .or_insert_with(crate::coordinate_space::schema);
+    }
     if !crate::action_target::supports_typed_target(tool_name) {
         return schema;
     }
@@ -1492,6 +1499,7 @@ impl ToolRegistry {
             crate::session::register_scoped_session_end_hook(move |session_id| {
                 crate::agent_cursor::forget_input_origin(session_id);
                 crate::desktop_capture_scale::forget_session(session_id);
+                crate::coordinate_space::forget_session(session_id);
                 // An idle sweep only pauses a session: the same label can be
                 // started again and still owns what it launched. A later
                 // terminal end reruns this hook and drops it.
@@ -2389,6 +2397,18 @@ impl ToolRegistry {
         } else {
             None
         };
+        let planned_coordinate_space = if crate::coordinate_space::accepts(name) {
+            let space = match crate::coordinate_space::parse(name, &args) {
+                Ok(space) => space,
+                Err(refusal) => return refusal,
+            };
+            if let Some(arguments) = args.as_object_mut() {
+                arguments.remove(crate::coordinate_space::COORDINATE_SPACE_ARG);
+            }
+            space
+        } else {
+            None
+        };
 
         // Admit the call into its session before any resource adapter can ask
         // a person, so a call waiting on consent counts as in flight: neither
@@ -2672,6 +2692,18 @@ impl ToolRegistry {
             planned_revision
                 .and_then(|expected| crate::ui_tree_revision::check(name, expected, &args).err())
         });
+        // Strip again in case `file_transfer_and_output` restored `public_args`.
+        if let Some(arguments) = args.as_object_mut() {
+            arguments.remove(crate::coordinate_space::COORDINATE_SPACE_ARG);
+        }
+        // Map host-rescaled coordinates into the driver's delivered screenshot
+        // space while holding input lanes (and before `map_desktop_args` runs).
+        let lane_refusal = lane_refusal.or_else(|| {
+            planned_coordinate_space.and_then(|space| {
+                crate::coordinate_space::map_args(name, &mut args, &self.capture_service, space)
+                    .err()
+            })
+        });
         let pending_turn = should_record
             .then(|| {
                 // Beginning a turn captures the target's accessibility state:
@@ -2749,8 +2781,15 @@ impl ToolRegistry {
                 }
             })
             .await;
-        if name == "get_desktop_state" && result.is_error != Some(true) {
-            crate::desktop_capture_scale::record_desktop_state(
+        if result.is_error != Some(true) {
+            if name == "get_desktop_state" {
+                crate::desktop_capture_scale::record_desktop_state(
+                    &args,
+                    result.structured_content.as_ref(),
+                );
+            }
+            crate::coordinate_space::record_tool_result(
+                name,
                 &args,
                 result.structured_content.as_ref(),
             );
@@ -8736,7 +8775,7 @@ mod argument_shape_tests {
         .unwrap();
         assert_eq!(
             detail,
-            "arguments height, width; accepted: pid, window_id, x1, x2, y1, y2"
+            "arguments height, width; accepted: coordinate_space, pid, window_id, x1, x2, y1, y2"
         );
         let detail = unknown_argument(&zoom_def(), &json!({"window_id": 1, "height": 2})).unwrap();
         assert!(

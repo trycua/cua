@@ -595,9 +595,15 @@ impl Tool for GetWindowStateTool {
             Ok((screenshot_opt, screenshot_err, composited, frame)) => {
                 let mut content = Vec::new();
                 let mut structured = json!({ "window_id": hwnd, "pid": pid });
-                let screenshot_scale = screenshot_opt
-                    .as_ref()
-                    .map(|(_, _, w, _, native_w, _, _)| *native_w as f64 / *w as f64);
+                let screenshot_scale =
+                    screenshot_opt
+                        .as_ref()
+                        .map(|(_, _, w, h, native_w, native_h, _)| {
+                            cua_driver_core::element_frame::capture_scale(
+                                (*w, *h),
+                                (*native_w, *native_h),
+                            )
+                        });
                 let mut published_snapshot = false;
                 let mut invalidated = Vec::new();
 
@@ -666,11 +672,14 @@ impl Tool for GetWindowStateTool {
                     // bitmap origin (the inverse of the pixel tools'
                     // `bitmap_to_screen`), downsized by delivered/native.
                     let elements = match (screenshot_opt.as_ref(), frame) {
-                        (Some((_, _, w, _, native_w, _, _)), Some(crop)) => {
+                        (Some((_, _, w, h, native_w, native_h, _)), Some(crop)) => {
                             cua_driver_core::element_frame::with_screenshot_frames(
                                 elements,
                                 (f64::from(crop.left), f64::from(crop.top)),
-                                f64::from(*w) / f64::from(*native_w),
+                                cua_driver_core::element_frame::delivered_scale(
+                                    (*w, *h),
+                                    (*native_w, *native_h),
+                                ),
                             )
                         }
                         _ => elements,
@@ -842,11 +851,18 @@ impl Tool for GetWindowStateTool {
                     structured["screenshot_width"] = json!(w);
                     structured["screenshot_height"] = json!(h);
                     structured["screenshot_frame_valid"] = json!(frame.is_some());
-                    cua_driver_core::element_frame::publish_frame_scale(
+                    cua_driver_core::element_frame::publish_frame_dimensions(
                         &mut structured,
-                        w,
-                        native_w,
+                        (w, h),
+                        (native_w, native_h),
                     );
+                    if !observation_only {
+                        cua_driver_core::element_frame::publish_coordinate_space(
+                            &mut structured,
+                            w,
+                            h,
+                        );
+                    }
                     // Surface 7: mirror the MCP image part's `mimeType` onto
                     // the structured payload so consumers don't have to sniff
                     // magic bytes off the base64 to know the format.

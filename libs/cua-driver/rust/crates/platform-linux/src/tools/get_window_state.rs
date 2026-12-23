@@ -1061,7 +1061,7 @@ impl Tool for GetWindowStateTool {
                             None => png,
                         };
                         let (w, h) = crate::capture::png_dimensions_pub(&png)?;
-                        let original_w = if w < orig_w { Some(orig_w) } else { None };
+                        let original_size = (w < orig_w || h < orig_h).then_some((orig_w, orig_h));
                         // Publish before writing `screenshot_out_file` so a
                         // concurrent lock transition never writes a stale PNG
                         // to disk and keeps the AT-SPI tree intact.
@@ -1092,7 +1092,7 @@ impl Tool for GetWindowStateTool {
                                     };
                                     (Some(B64.encode(&png)), None)
                                 };
-                                Some((b64, file_path, w, h, original_w, capture_id))
+                                Some((b64, file_path, w, h, original_size, capture_id))
                             }
                             crate::screen_lock::ScreenshotPublish::WithheldLocked(error) => {
                                 screenshot_error = Some(error);
@@ -1150,8 +1150,10 @@ impl Tool for GetWindowStateTool {
             ))) => {
                 let mut content = Vec::new();
                 let mut structured = json!({ "window_id": xid, "pid": pid });
-                let screenshot_scale = shot_opt.as_ref().map(|(_, _, w, _, original_w, _)| {
-                    original_w.map_or(1.0, |ow| ow as f64 / *w as f64)
+                let screenshot_scale = shot_opt.as_ref().map(|(_, _, w, h, original_size, _)| {
+                    original_size.map_or(1.0, |orig| {
+                        cua_driver_core::element_frame::capture_scale((*w, *h), orig)
+                    })
                 });
                 let mut published_snapshot = false;
                 let mut invalidated = Vec::new();
@@ -1313,12 +1315,16 @@ impl Tool for GetWindowStateTool {
                     // Screenshot pixels: the capture is the window's own X11
                     // drawable (screen pixels), downsized by delivered/native.
                     let elements = match (x11_window, &popup_meta, shot_opt.as_ref()) {
-                        (Some(window), _, Some((_, _, w, h, orig_w, _))) => {
-                            let scale = orig_w.map_or(1.0, |ow| *w as f64 / ow as f64);
+                        (Some(window), _, Some((_, _, w, h, orig_size, _))) => {
+                            let scale = orig_size.map_or(1.0, |orig| {
+                                cua_driver_core::element_frame::delivered_scale((*w, *h), orig)
+                            });
                             with_x11_screenshot_frames(window, elements, (*w, *h), scale)
                         }
-                        (None, Some(popup), Some((_, _, w, _, orig_w, _))) => {
-                            let scale = orig_w.map_or(1.0, |ow| *w as f64 / ow as f64);
+                        (None, Some(popup), Some((_, _, w, h, orig_size, _))) => {
+                            let scale = orig_size.map_or(1.0, |orig| {
+                                cua_driver_core::element_frame::delivered_scale((*w, *h), orig)
+                            });
                             cua_driver_core::element_frame::with_screenshot_frames(
                                 elements,
                                 (f64::from(popup.x), f64::from(popup.y)),
@@ -1352,10 +1358,12 @@ impl Tool for GetWindowStateTool {
                     // DIPs (then the rows stay unannotated).
                     let display_frames: Vec<Option<(i64, i64, i64, i64)>> =
                         match (x11_window, shot_opt.as_ref(), query.as_deref()) {
-                            (Some(window), Some((_, _, w, _, orig_w, _)), None)
+                            (Some(window), Some((_, _, w, h, orig_size, _)), None)
                                 if dip_window_frame(window, &elements).is_none() =>
                             {
-                                let scale = orig_w.map_or(1.0, |ow| *w as f64 / ow as f64);
+                                let scale = orig_size.map_or(1.0, |orig| {
+                                    cua_driver_core::element_frame::delivered_scale((*w, *h), orig)
+                                });
                                 tr.observations
                                     .iter()
                                     .map(|row| {
@@ -1500,7 +1508,7 @@ impl Tool for GetWindowStateTool {
                 }
 
                 let has_screenshot = shot_opt.is_some();
-                if let Some((b64_opt, file_path, w, h, orig_w, capture_id)) = shot_opt {
+                if let Some((b64_opt, file_path, w, h, orig_size, capture_id)) = shot_opt {
                     // ax mode + screenshot_out_file writes the PNG to disk and
                     // returns b64=None — never embed the image bytes in that case.
                     // Keep a text content part when the image went to disk so the
@@ -1516,8 +1524,19 @@ impl Tool for GetWindowStateTool {
                     structured["screenshot_width"] = json!(w);
                     structured["screenshot_height"] = json!(h);
                     structured["screenshot_frame_valid"] = json!(true);
-                    if let Some(ow) = orig_w {
-                        cua_driver_core::element_frame::publish_frame_scale(&mut structured, w, ow);
+                    if let Some(orig) = orig_size {
+                        cua_driver_core::element_frame::publish_frame_dimensions(
+                            &mut structured,
+                            (w, h),
+                            orig,
+                        );
+                    }
+                    if !observation_only {
+                        cua_driver_core::element_frame::publish_coordinate_space(
+                            &mut structured,
+                            w,
+                            h,
+                        );
                     }
                     // Surface 7: mirror the MCP image part's `mimeType` onto
                     // the structured payload so consumers don't have to sniff

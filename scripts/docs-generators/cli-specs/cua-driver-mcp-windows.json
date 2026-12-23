@@ -545,6 +545,27 @@
       "minLength": 1,
       "type": "string"
      },
+     "coordinate_space": {
+      "additionalProperties": false,
+      "description": "Pixel dimensions of the screenshot image your coordinates were read from, when a host or model client rescaled the image returned by get_window_state or get_desktop_state. Omit when coordinates are already in the returned screenshot's screenshot_width x screenshot_height space. The driver scales each axis from this space into the returned screenshot before applying its own capture scale, preventing drift from host-side resizing.",
+      "properties": {
+       "height": {
+        "description": "Positive height of the rescaled screenshot (or coordinate grid) in which y coordinates are measured.",
+        "minimum": 0,
+        "type": "number"
+       },
+       "width": {
+        "description": "Positive width of the rescaled screenshot (or coordinate grid) in which x coordinates are measured.",
+        "minimum": 0,
+        "type": "number"
+       }
+      },
+      "required": [
+       "width",
+       "height"
+      ],
+      "type": "object"
+     },
      "count": {
       "description": "Click count — 1 (single), 2 (double), 3 (triple). Default 1.",
       "maximum": 3,
@@ -650,6 +671,27 @@
    "input_schema": {
     "additionalProperties": false,
     "properties": {
+     "coordinate_space": {
+      "additionalProperties": false,
+      "description": "Pixel dimensions of the screenshot image your coordinates were read from, when a host or model client rescaled the image returned by get_window_state or get_desktop_state. Omit when coordinates are already in the returned screenshot's screenshot_width x screenshot_height space. The driver scales each axis from this space into the returned screenshot before applying its own capture scale, preventing drift from host-side resizing.",
+      "properties": {
+       "height": {
+        "description": "Positive height of the rescaled screenshot (or coordinate grid) in which y coordinates are measured.",
+        "minimum": 0,
+        "type": "number"
+       },
+       "width": {
+        "description": "Positive width of the rescaled screenshot (or coordinate grid) in which x coordinates are measured.",
+        "minimum": 0,
+        "type": "number"
+       }
+      },
+      "required": [
+       "width",
+       "height"
+      ],
+      "type": "object"
+     },
      "delivery_mode": {
       "description": "Always try background first (default). UIA Invoke or PostMessage keeps the user's window in front. Only retry with foreground after background_unavailable or a verified no-op. Never infer this from the app type. Foreground activates the target for SendInput, then attempts to restore prior focus.",
       "enum": [
@@ -713,6 +755,27 @@
    "input_schema": {
     "additionalProperties": false,
     "properties": {
+     "coordinate_space": {
+      "additionalProperties": false,
+      "description": "Pixel dimensions of the screenshot image your coordinates were read from, when a host or model client rescaled the image returned by get_window_state or get_desktop_state. Omit when coordinates are already in the returned screenshot's screenshot_width x screenshot_height space. The driver scales each axis from this space into the returned screenshot before applying its own capture scale, preventing drift from host-side resizing.",
+      "properties": {
+       "height": {
+        "description": "Positive height of the rescaled screenshot (or coordinate grid) in which y coordinates are measured.",
+        "minimum": 0,
+        "type": "number"
+       },
+       "width": {
+        "description": "Positive width of the rescaled screenshot (or coordinate grid) in which x coordinates are measured.",
+        "minimum": 0,
+        "type": "number"
+       }
+      },
+      "required": [
+       "width",
+       "height"
+      ],
+      "type": "object"
+     },
      "delivery_mode": {
       "description": "Always try background first (default). UIA Invoke or PostMessage keeps the user's window in front. Only retry with foreground after background_unavailable or a verified no-op. Never infer this from the app type. Foreground activates the target for SendInput, then attempts to restore prior focus.",
       "enum": [
@@ -784,6 +847,27 @@
        "middle"
       ],
       "type": "string"
+     },
+     "coordinate_space": {
+      "additionalProperties": false,
+      "description": "Pixel dimensions of the screenshot image your coordinates were read from, when a host or model client rescaled the image returned by get_window_state or get_desktop_state. Omit when coordinates are already in the returned screenshot's screenshot_width x screenshot_height space. The driver scales each axis from this space into the returned screenshot before applying its own capture scale, preventing drift from host-side resizing.",
+      "properties": {
+       "height": {
+        "description": "Positive height of the rescaled screenshot (or coordinate grid) in which y coordinates are measured.",
+        "minimum": 0,
+        "type": "number"
+       },
+       "width": {
+        "description": "Positive width of the rescaled screenshot (or coordinate grid) in which x coordinates are measured.",
+        "minimum": 0,
+        "type": "number"
+       }
+      },
+      "required": [
+       "width",
+       "height"
+      ],
+      "type": "object"
      },
      "delivery_mode": {
       "description": "Always try background first (default). UIA Invoke or PostMessage keeps the user's window in front. Only retry with foreground after background_unavailable or a verified no-op. Never infer this from the app type. Foreground activates the target for SendInput, then attempts to restore prior focus.",
@@ -904,6 +988,27 @@
    "input_schema": {
     "additionalProperties": false,
     "properties": {
+     "coordinate_space": {
+      "additionalProperties": false,
+      "description": "Pixel dimensions of the screenshot image your coordinates were read from, when a host or model client rescaled the image returned by get_window_state or get_desktop_state. Omit when coordinates are already in the returned screenshot's screenshot_width x screenshot_height space. The driver scales each axis from this space into the returned screenshot before applying its own capture scale, preventing drift from host-side resizing.",
+      "properties": {
+       "height": {
+        "description": "Positive height of the rescaled screenshot (or coordinate grid) in which y coordinates are measured.",
+        "minimum": 0,
+        "type": "number"
+       },
+       "width": {
+        "description": "Positive width of the rescaled screenshot (or coordinate grid) in which x coordinates are measured.",
+        "minimum": 0,
+        "type": "number"
+       }
+      },
+      "required": [
+       "width",
+       "height"
+      ],
+      "type": "object"
+     },
      "delay_ms": {
       "description": "Milliseconds between characters. Default 0 sends batched key events; a positive value sends one key per character with this pause.",
       "maximum": 200,
@@ -1008,6 +1113,27 @@
    "input_schema": {
     "additionalProperties": false,
     "properties": {
+     "coordinate_space": {
+      "additionalProperties": false,
+      "description": "Pixel dimensions of the screenshot image your coordinates were read from, when a host or model client rescaled the image returned by get_window_state or get_desktop_state. Omit when coordinates are already in the returned screenshot's screenshot_width x screenshot_height space. The driver scales each axis from this space into the returned screenshot before applying its own capture scale, preventing drift from host-side resizing.",
+      "properties": {
+       "height": {
+        "description": "Positive height of the rescaled screenshot (or coordinate grid) in which y coordinates are measured.",
+        "minimum": 0,
+        "type": "number"
+       },
+       "width": {
+        "description": "Positive width of the rescaled screenshot (or coordinate grid) in which x coordinates are measured.",
+        "minimum": 0,
+        "type": "number"
+       }
+      },
+      "required": [
+       "width",
+       "height"
+      ],
+      "type": "object"
+     },
      "delivery_mode": {
       "description": "Always try background first (default). UIA Invoke or PostMessage keeps the user's window in front. Only retry with foreground after background_unavailable or a verified no-op. Never infer this from the app type. Foreground activates the target for SendInput, then attempts to restore prior focus.",
       "enum": [
@@ -1109,6 +1235,27 @@
    "input_schema": {
     "additionalProperties": false,
     "properties": {
+     "coordinate_space": {
+      "additionalProperties": false,
+      "description": "Pixel dimensions of the screenshot image your coordinates were read from, when a host or model client rescaled the image returned by get_window_state or get_desktop_state. Omit when coordinates are already in the returned screenshot's screenshot_width x screenshot_height space. The driver scales each axis from this space into the returned screenshot before applying its own capture scale, preventing drift from host-side resizing.",
+      "properties": {
+       "height": {
+        "description": "Positive height of the rescaled screenshot (or coordinate grid) in which y coordinates are measured.",
+        "minimum": 0,
+        "type": "number"
+       },
+       "width": {
+        "description": "Positive width of the rescaled screenshot (or coordinate grid) in which x coordinates are measured.",
+        "minimum": 0,
+        "type": "number"
+       }
+      },
+      "required": [
+       "width",
+       "height"
+      ],
+      "type": "object"
+     },
      "delivery_mode": {
       "description": "Always try background first (default). UIA Invoke or PostMessage keeps the user's window in front. Only retry with foreground after background_unavailable or a verified no-op. Never infer this from the app type. Foreground activates the target for SendInput, then attempts to restore prior focus.",
       "enum": [
@@ -1270,6 +1417,27 @@
        "page"
       ],
       "type": "string"
+     },
+     "coordinate_space": {
+      "additionalProperties": false,
+      "description": "Pixel dimensions of the screenshot image your coordinates were read from, when a host or model client rescaled the image returned by get_window_state or get_desktop_state. Omit when coordinates are already in the returned screenshot's screenshot_width x screenshot_height space. The driver scales each axis from this space into the returned screenshot before applying its own capture scale, preventing drift from host-side resizing.",
+      "properties": {
+       "height": {
+        "description": "Positive height of the rescaled screenshot (or coordinate grid) in which y coordinates are measured.",
+        "minimum": 0,
+        "type": "number"
+       },
+       "width": {
+        "description": "Positive width of the rescaled screenshot (or coordinate grid) in which x coordinates are measured.",
+        "minimum": 0,
+        "type": "number"
+       }
+      },
+      "required": [
+       "width",
+       "height"
+      ],
+      "type": "object"
      },
      "delivery_mode": {
       "description": "Always try background first (default). UIA Invoke or PostMessage keeps the user's window in front. Only retry with foreground after background_unavailable or a verified no-op. Never infer this from the app type. Foreground activates the target for SendInput, then attempts to restore prior focus.",
@@ -1485,6 +1653,27 @@
    "input_schema": {
     "additionalProperties": false,
     "properties": {
+     "coordinate_space": {
+      "additionalProperties": false,
+      "description": "Pixel dimensions of the screenshot image your coordinates were read from, when a host or model client rescaled the image returned by get_window_state or get_desktop_state. Omit when coordinates are already in the returned screenshot's screenshot_width x screenshot_height space. The driver scales each axis from this space into the returned screenshot before applying its own capture scale, preventing drift from host-side resizing.",
+      "properties": {
+       "height": {
+        "description": "Positive height of the rescaled screenshot (or coordinate grid) in which y coordinates are measured.",
+        "minimum": 0,
+        "type": "number"
+       },
+       "width": {
+        "description": "Positive width of the rescaled screenshot (or coordinate grid) in which x coordinates are measured.",
+        "minimum": 0,
+        "type": "number"
+       }
+      },
+      "required": [
+       "width",
+       "height"
+      ],
+      "type": "object"
+     },
      "cursor_id": {
       "description": "Cursor instance to move. Default: 'default'.",
       "type": "string"
@@ -2029,6 +2218,27 @@
    "input_schema": {
     "additionalProperties": false,
     "properties": {
+     "coordinate_space": {
+      "additionalProperties": false,
+      "description": "Pixel dimensions of the screenshot image your coordinates were read from, when a host or model client rescaled the image returned by get_window_state or get_desktop_state. Omit when coordinates are already in the returned screenshot's screenshot_width x screenshot_height space. The driver scales each axis from this space into the returned screenshot before applying its own capture scale, preventing drift from host-side resizing.",
+      "properties": {
+       "height": {
+        "description": "Positive height of the rescaled screenshot (or coordinate grid) in which y coordinates are measured.",
+        "minimum": 0,
+        "type": "number"
+       },
+       "width": {
+        "description": "Positive width of the rescaled screenshot (or coordinate grid) in which x coordinates are measured.",
+        "minimum": 0,
+        "type": "number"
+       }
+      },
+      "required": [
+       "width",
+       "height"
+      ],
+      "type": "object"
+     },
      "pid": {
       "description": "Optional target process ID. When omitted, the unique current snapshot for this session and HWND is used.",
       "type": "integer"

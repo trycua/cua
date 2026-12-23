@@ -489,3 +489,48 @@ async fn restart_of_stopped_space_reattaches_and_plain_sandbox_skips_extensions(
     f.daemon.restart("local:plain").await.unwrap();
     assert_eq!(*f.events.lock().unwrap(), vec!["stop", "resume"]);
 }
+
+#[tokio::test]
+async fn direct_sandbox_survives_unsupported_resize() {
+    let f = fixture();
+    let srv = MockServer::start(MockAuth::default()).await;
+    let url = format!("http://{}", srv.addr);
+    let rec = f
+        .daemon
+        .create(cua_daemon::CreateRequest {
+            provider: Some(cua_sandbox_core::ProviderKind::Direct),
+            name: Some("py-direct".into()),
+            url: Some(url),
+            token: Some("direct-token".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(rec.id.starts_with("direct:"));
+
+    let err = f
+        .daemon
+        .resize(
+            &rec.id,
+            &Resize {
+                cpus: Some(2),
+                memory_mb: Some(2048),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().to_lowercase().contains("unsupported")
+            || matches!(err, cua_daemon::Error::Unsupported(_)),
+        "expected Unsupported error, got: {err:?}"
+    );
+
+    let listed = f.daemon.list(None).await.unwrap();
+    assert!(
+        listed
+            .iter()
+            .any(|s| s.name == "py-direct" && s.location == "direct"),
+        "direct sandbox must stay listed after unsupported resize; got: {listed:?}"
+    );
+}

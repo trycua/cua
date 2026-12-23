@@ -1646,6 +1646,12 @@ impl Runtime {
     /// or microVM picks them on every boot): point its cached handle and env
     /// connection at the endpoints its record now holds.
     async fn refresh_handle(&self, key: &str) {
+        // Direct handles keep their bearer token only in memory (the state file
+        // records only the URL) and never have local container/VM ports to
+        // re-read; never replace or evict them here.
+        if key.starts_with("direct:") {
+            return;
+        }
         self.inner.envs.lock().await.remove(key);
         // The Space of this sandbox caches its own connection (what the
         // Space env passthrough, and so an SDK's `Space.spacesd()`, goes
@@ -1672,12 +1678,13 @@ impl Runtime {
                 }
             }
             None => {
-                // Drop a stale persisted handle so a failed reconnect after a
-                // partial restart cannot keep dialing the old port; keep
-                // ephemeral/direct handles that have no state file to re-read.
-                if handles
-                    .get(key)
-                    .is_some_and(|h| matches!(h.incarnation, Incarnation::Is(_)))
+                // Drop a stale local persisted handle so a failed reconnect
+                // after a partial restart cannot keep dialing the old port;
+                // non-local handles can keep their existing handle intact.
+                if key.starts_with("local:")
+                    && handles
+                        .get(key)
+                        .is_some_and(|h| matches!(h.incarnation, Incarnation::Is(_)))
                 {
                     handles.remove(key);
                 }

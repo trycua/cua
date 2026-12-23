@@ -462,3 +462,32 @@ def test_desktop_installer_accepts_only_exact_hosted_release_builds(host, signin
         assert res.returncode == 0 and res.stdout.endswith("/desktop_e2e.py restore driver\n")
     else:
         assert res.returncode == 1 and "Desktop build transfer requires" in res.stderr
+
+
+@pytest.mark.skipif(not shutil.which("zstd"), reason="requires hosted image compression tool")
+def test_windows_fast_driver_only_rewraps_the_selected_pr_binary(desktop, monkeypatch):
+    monkeypatch.setattr(desktop, "HOST", "win32")
+    monkeypatch.setattr(desktop, "EXE", ".exe")
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: "a" * 40)
+    binary = desktop.TARGET / "release/cua-driver.exe"
+    binary.parent.mkdir(parents=True)
+    binary.write_bytes(b"verified")
+    for event, sha, path in [("push", "a", binary), ("merge_group", "a", binary),
+                             ("pull_request", "b", binary), ("pull_request", "a", binary.with_suffix(".other"))]:
+        monkeypatch.setenv("GITHUB_EVENT_NAME", event)
+        monkeypatch.setenv("GITHUB_SHA", sha * 40)
+        monkeypatch.setenv("CUA_E2E_PR_DRIVER", str(path))
+        with pytest.raises(ValueError, match="prebuilt PR driver"):
+            desktop.transfer("build", "driver", "queue")
+    monkeypatch.setenv("CUA_E2E_PR_DRIVER", str(binary))
+    real_run = subprocess.run
+
+    def compress(args, **kwargs):
+        assert args[0] == "zstd"
+        return real_run(args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", compress)
+    desktop.transfer("build", "driver", "queue")
+    binary.unlink()
+    desktop.transfer("restore", "driver", "queue")
+    assert binary.read_bytes() == b"verified"

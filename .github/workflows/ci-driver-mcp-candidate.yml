@@ -63,7 +63,8 @@ jobs:
         with:
           workspaces: "libs/cua-driver/rust -> target"
           dev-debug: "0"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: ${{ runner.os == 'Windows' && 'cua-driver-e2e-shared' || '' }}
+          save-if: ${{ runner.os != 'Windows' && github.ref == 'refs/heads/main' }}
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         uses: ./.github/actions/apt-install

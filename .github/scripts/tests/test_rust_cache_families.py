@@ -155,6 +155,9 @@ def cache_users(steps, env, events, actions, row, params=None):
         uses = step.get("uses")
         if uses != CACHE and uses not in actions:
             continue
+        part = re.match(r"matrix.part == '([^']+)'", step.get("if", ""))
+        if part and row["part"] != part[1]:
+            continue
         possible = eligible(events, step.get("if"))
         inputs = dict(step.get("with", {}))
         for key, value in inputs.items():
@@ -212,6 +215,8 @@ def workflow_caches(workflow, actions, events):
             for cache, inputs, settings, saves in cache_users(steps, env, possible, actions, row):
                 for os, arch in platforms(workflow, job, row, cache):
                     for family, on_main in families(inputs, os, row):
+                        if f"runner.os != '{os}'" in str(inputs.get("save-if", "")):
+                            on_main = False
                         if saves and on_main:
                             fast = str(inputs.get("fast-link")).lower() == "true"
                             assert fast == family.endswith("-fast"), (job_id, family)
@@ -258,6 +263,22 @@ def test_rust_cache_families_have_matching_cargo_env_and_main_writers():
                 problems.append(f"{family} has inconsistent {field}: {values}")
     assert not problems, "\n" + "\n".join(problems)
 
+    # The first writer wins the immutable daily key. Matching CARGO_*
+    # variables alone cannot distinguish test, fast-link and shipping units.
+    windows = {key[2]: jobs for key, jobs in readers.items() if key[:2] == ("Windows", "X64")}
+    assert "libs-cua-driver-rust" not in windows  # retire the mixed archive
+    assert "ci-cua-driver-contract-clients.yml/runtime-parity" in windows["windows-unit"]
+    assert "ci-driver-mcp-candidate.yml/candidate" in windows["cua-driver-e2e-shared"]
+    assert windows["cua-driver-e2e-browser"] == {
+        "e2e-rust-standalone-browser-build.yml/build",
+        "e2e-rust-windows.yml/desktop-build",
+        "e2e-rust-windows.yml/installer",
+    }
+    browser = workflows["e2e-rust-standalone-browser-build.yml"]["jobs"]["build"]
+    seed = next(s["with"] for s in browser["steps"] if s.get("uses") == CACHE)
+    assert "!inputs.driver_from_cd" in seed["save-if"]
+    assert "steps.source.outputs.commit == github.sha" in seed["save-if"]
+
 
 def test_sdk_e2e_pr_builds_read_ci_families_and_keep_shipping_caches_separate():
     ci = yaml.safe_load((GITHUB / "workflows/ci-cua-sdk.yml").read_text())
@@ -282,7 +303,11 @@ def test_driver_cache_profiles_and_producers():
         return yaml.safe_load((GITHUB / f"workflows/{workflow}.yml").read_text())["jobs"][name]
 
     def cache(job):
-        return next(step["with"] for step in job["steps"] if step.get("uses") == CACHE)
+        steps = job["steps"]
+        if not any(s.get("uses") == CACHE for s in steps):
+            assert any(s.get("uses") == "./.github/actions/windows-fast-driver" for s in steps)
+            steps = yaml.safe_load((GITHUB / "actions/windows-fast-driver/action.yml").read_text())["runs"]["steps"]
+        return next(step["with"] for step in steps if step.get("uses") == CACHE)
 
     discovery = job("ci-cua-driver-contract-clients", "mcp-client-discovery")
     assert "legs_discovery" in discovery["strategy"]["matrix"]["os"]

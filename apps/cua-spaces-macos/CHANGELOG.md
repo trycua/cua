@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.44.10](https://github.com/trycua/cua/compare/cua-spaces-v0.44.9...cua-spaces-v0.44.10) (2026-12-23)
+
+
+### Bug Fixes
+
+* **spaces,cluster:** resolve locally provided durable Spaces and recover single-host pending state ([#10224](https://github.com/trycua/cua/issues/10224)) ([0ae900d](https://github.com/trycua/cua/commit/0ae900d3151c3d6248b48ae99bb28958e2d772c7)), closes [#6257](https://github.com/trycua/cua/issues/6257)
+
 ## [0.44.9](https://github.com/trycua/cua/compare/cua-spaces-v0.44.8...cua-spaces-v0.44.9) (2026-12-23)
 
 

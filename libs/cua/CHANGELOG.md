@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.34.5](https://github.com/trycua/cua/compare/cua-sdk-v0.34.4...cua-sdk-v0.34.5) (2026-12-23)
+
+
+### Bug Fixes
+
+* **cua-cli:** exit 4 from cua auth whoami when no session is stored ([#10210](https://github.com/trycua/cua/issues/10210)) ([5ab5050](https://github.com/trycua/cua/commit/5ab5050fec5b831f5b076e9bf8fa5278f8c58bac)), closes [#4705](https://github.com/trycua/cua/issues/4705)
+* **spaces:** classify direct hosts as computers and surface host lookup errors ([#10201](https://github.com/trycua/cua/issues/10201)) ([97b11b7](https://github.com/trycua/cua/commit/97b11b76e16bea3952639aefbeb81e6a089504ae))
+
 ## [0.34.4](https://github.com/trycua/cua/compare/cua-sdk-v0.34.3...cua-sdk-v0.34.4) (2026-12-23)
 
 

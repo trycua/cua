@@ -1278,15 +1278,15 @@ impl Spaces {
     pub async fn find(&self, space: &str) -> Result<SpaceInfo> {
         let id = self.resolve(space)?;
         let key = id.to_string();
+        let local = self.registered_provided_local_id(&key);
         if let SpaceId::Relay { machine_id } = &id
+            && local.is_none()
             && self.relay_account().is_some()
             && self.inner.registry.get(&key)?.is_none()
         {
             self.relay_directory(Some(machine_id)).await?;
         }
-        self.list()?
-            .into_iter()
-            .find(|i| i.id == key)
+        Self::pick_listed(self.list()?, &key, local.as_deref())
             .ok_or_else(|| Error::NotFound(format!("Space {key}")))
     }
 
@@ -1305,10 +1305,13 @@ impl Spaces {
             return Ok(id);
         }
         // A durable Space's name is the Space it is now, wherever it is.
-        if let Some((_, now)) = self.durable_of(space)
-            && let Ok(id) = SpaceId::parse(&now)
-        {
-            return Ok(id);
+        // When this host provides it locally, resolve to its local id so it
+        // matches the deduplicated listing and avoids a relay hairpin.
+        if let Some((_, now)) = self.durable_of(space) {
+            let target = self.registered_provided_local_id(&now).unwrap_or(now);
+            if let Ok(id) = SpaceId::parse(&target) {
+                return Ok(id);
+            }
         }
         let records = self.inner.registry.list()?;
         let mut matches: Vec<SpaceId> = records
@@ -3474,13 +3477,16 @@ impl Spaces {
         // cancel removes what it made. Only a name nothing used before is
         // this create's to delete.
         let fresh = !self.inner.sandboxes.local_name_in_use(&name).await;
+        let create_token = fresh.then(|| format!("{:032x}", rand::random::<u128>()));
         crate::creating::set_token(&token);
         crate::creating::record(crate::creating::Made::LocalSandbox {
             name: name.clone(),
             fresh,
+            create_id: create_token.clone(),
         });
         let timeout = opts.timeout.unwrap_or(Duration::from_secs(600));
         let mut create = CreateOptions::new(ProviderKind::Local, &image).name(&name);
+        create.create_id = create_token.clone();
         create.kind = opts.kind;
         create.runtime = opts.runtime.clone();
         // The catalog knows the guest OS of its images. A Windows disk built
@@ -3568,9 +3574,18 @@ impl Spaces {
             // `fresh` says the name had nothing before this create, so
             // whatever is under it is this attempt's: delete it, whoever
             // chose the name.
-            if fresh {
-                match self.inner.sandboxes.delete(&name).await {
-                    Ok(()) | Err(cua_sandbox_core::Error::NotFound(_)) => {}
+            if let Some(cid) = create_token.as_deref() {
+                match self
+                    .inner
+                    .sandboxes
+                    .delete_local_instance_owned(&name, cid)
+                    .await
+                {
+                    Ok(cua_sandbox_core::DeleteOwned::Deleted)
+                    | Ok(cua_sandbox_core::DeleteOwned::NotFound) => {}
+                    Ok(cua_sandbox_core::DeleteOwned::NotOwned) => {
+                        tracing::warn!(sandbox = %name, "start failed; sandbox belongs to another create and was retained");
+                    }
                     Err(d) => {
                         tracing::warn!(sandbox = %name, error = %d, "could not delete a Space that failed to start")
                     }
@@ -3602,8 +3617,12 @@ impl Spaces {
         {
             Ok(s) => s,
             Err(e) => {
-                if fresh && let Ok(sb) = self.inner.sandboxes.connect(&name).await {
-                    let _ = sb.delete().await;
+                if let Some(cid) = create_token.as_deref() {
+                    let _ = self
+                        .inner
+                        .sandboxes
+                        .delete_local_instance_owned(&name, cid)
+                        .await;
                 }
                 return Err(e);
             }

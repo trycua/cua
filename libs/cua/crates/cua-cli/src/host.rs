@@ -2006,12 +2006,12 @@ pub async fn run_spaces_sdk(
             // A durable Space goes for good, through the daemon that keeps
             // it (deleting only its current copy would have it created
             // again).
-            let durable = durable_spaces().await.into_iter().find(|d| {
-                d["name"].as_str() == Some(space.as_str())
-                    || d["space"].as_str() == Some(space.as_str())
-            });
-            let message = match durable.as_ref().and_then(|d| d["name"].as_str()) {
-                Some(name) if cua.mode() == cua_sdk::CuaMode::Embedded => {
+            let durable = durable_spaces().await;
+            let name = (cua.mode() == cua_sdk::CuaMode::Embedded)
+                .then(|| durable_name_for_delete(&durable, &space, &crate::util::cua_home()))
+                .flatten();
+            let message = match name {
+                Some(name) => {
                     crate::runs::request(
                         "pool",
                         "durable_delete",
@@ -2020,7 +2020,7 @@ pub async fn run_spaces_sdk(
                     .await?;
                     format!("Deleted the durable Space {name} (it is not created again).")
                 }
-                _ => spaces.delete_tree(space.clone(), keep_children).await?,
+                None => spaces.delete_tree(space.clone(), keep_children).await?,
             };
             if json {
                 line(
@@ -4425,16 +4425,7 @@ pub async fn run_spaces(
     // Durable Spaces, from the coordinator of your machines (through the
     // daemon, when one runs): marked, and the ones waiting for a machine.
     let durable = durable_spaces().await;
-    for d in &durable {
-        if let Some(s) = list
-            .iter_mut()
-            .find(|s| Some(s.id.as_str()) == d["space"].as_str())
-        {
-            s.durable = d["name"].as_str().unwrap_or_default().to_string();
-            // Shown by its durable name, whichever copy it is now.
-            s.name = s.durable.clone();
-        }
-    }
+    mark_listed_durable(&mut list, &durable, |space| spaces.provided_local_id(space));
     // Your machines that provide Spaces, with how loaded they are (each asked
     // at once, bounded).
     let hosts = tokio::time::timeout(std::time::Duration::from_secs(8), spaces.hosts())
@@ -4558,6 +4549,74 @@ fn hidden_notes(list: &[cua_spaces::SpaceInfo]) -> Vec<String> {
         .into_iter()
         .map(|(note, names)| format!("({note}: {})", names.join(", ")))
         .collect()
+}
+
+/// Marks durable Spaces in `list`, matching either the coordinator's reported
+/// Space id (`relay:...` / `direct:...`) or its deduplicated `local:` id when
+/// this host provides it.
+fn mark_listed_durable(
+    list: &mut [cua_spaces::SpaceInfo],
+    durable: &[serde_json::Value],
+    local_of: impl Fn(&str) -> Option<String>,
+) {
+    for d in durable {
+        let Some(target) = d["space"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let local = local_of(target);
+        if let Some(s) = list
+            .iter_mut()
+            .find(|s| s.id == target || local.as_deref() == Some(s.id.as_str()))
+        {
+            s.durable = d["name"].as_str().unwrap_or_default().to_string();
+            // Shown by its durable name, whichever copy it is now.
+            s.name = s.durable.clone();
+        }
+    }
+}
+
+/// The durable Space name `space` refers to on delete (its durable name, its
+/// coordinator Space id, or its local provided Space id or bare name on the
+/// host running it).
+fn durable_name_for_delete<'a>(
+    durable: &'a [serde_json::Value],
+    space: &str,
+    home: &Path,
+) -> Option<&'a str> {
+    if space.is_empty() {
+        return None;
+    }
+    if let Some(name) = durable
+        .iter()
+        .find(|d| d["name"].as_str() == Some(space) || d["space"].as_str() == Some(space))
+        .and_then(|d| d["name"].as_str())
+    {
+        return Some(name);
+    }
+    let bare = !space.starts_with("local:");
+    let local_space = if !bare {
+        space.to_string()
+    } else if !space.contains(':') && !space.contains('/') {
+        format!("local:{space}")
+    } else {
+        return None;
+    };
+    let dir = cua_host::Host::new(home).paths().dir.clone();
+    let relay_alias = cua_host::provided::load_provided(&dir)
+        .ok()
+        .and_then(|all| {
+            all.into_iter()
+                .rev()
+                .find(|p| {
+                    !p.relay_machine.is_empty()
+                        && (p.local_space == local_space || (bare && p.name == space))
+                })
+                .map(|p| format!("relay:{}", p.relay_machine))
+        })?;
+    durable
+        .iter()
+        .find(|d| d["space"].as_str() == Some(relay_alias.as_str()))
+        .and_then(|d| d["name"].as_str())
 }
 
 /// The durable Spaces the coordinator of your machines keeps, when a cua
@@ -5281,6 +5340,115 @@ mod tests {
             assert!(cmd.runs_through_sdk(), "{args:?}");
         }
         assert!(!parse_spaces(&["ls"]).unwrap().runs_through_sdk());
+    }
+
+    #[test]
+    fn durable_list_and_delete_match_locally_provided_copy() {
+        let home = tempfile::tempdir().unwrap();
+        let spaces = cua_spaces::Spaces::builder().home(home.path()).build();
+        spaces
+            .registry()
+            .upsert(
+                cua_proto::daemon::v1::Space {
+                    id: "local:fmcheck-1a2b".into(),
+                    name: "fmcheck-1a2b".into(),
+                    ..Default::default()
+                },
+                Default::default(),
+            )
+            .unwrap();
+        let host_dir = cua_host::Host::new(home.path()).paths().dir.clone();
+        std::fs::create_dir_all(&host_dir).unwrap();
+        cua_host::provided::update_provided(&host_dir, |all| {
+            all.push(cua_host::provided::ProvidedSpace {
+                relay_machine: "space-ebce253338e56802".into(),
+                local_space: "local:fmcheck-1a2b".into(),
+                name: "fmcheck-1a2b".into(),
+                ..Default::default()
+            });
+        })
+        .unwrap();
+        let durable = vec![serde_json::json!({
+            "name": "fmcheck",
+            "space": "relay:space-ebce253338e56802",
+        })];
+        let mut list = spaces.list().unwrap();
+        mark_listed_durable(&mut list, &durable, |space| spaces.provided_local_id(space));
+        assert_eq!(list[0].durable, "fmcheck");
+        assert_eq!(list[0].name, "fmcheck");
+        assert_eq!(
+            durable_name_for_delete(&durable, "fmcheck", home.path()),
+            Some("fmcheck")
+        );
+        assert_eq!(
+            durable_name_for_delete(&durable, "relay:space-ebce253338e56802", home.path()),
+            Some("fmcheck")
+        );
+        assert_eq!(
+            durable_name_for_delete(&durable, "local:fmcheck-1a2b", home.path()),
+            Some("fmcheck")
+        );
+        assert_eq!(
+            durable_name_for_delete(&durable, "fmcheck-1a2b", home.path()),
+            Some("fmcheck")
+        );
+        assert_eq!(
+            durable_name_for_delete(&durable, "local:other", home.path()),
+            None
+        );
+        assert_eq!(
+            durable_name_for_delete(&durable, "other", home.path()),
+            None
+        );
+        assert_eq!(
+            durable_name_for_delete(&durable, "cloud:fmcheck-1a2b", home.path()),
+            None
+        );
+        assert_eq!(durable_name_for_delete(&durable, "", home.path()), None);
+
+        // Newest provided entry wins when the same local copy id appears twice,
+        // and bare display names match entries whose local id was sanitized.
+        cua_host::provided::update_provided(&host_dir, |all| {
+            all.push(cua_host::provided::ProvidedSpace {
+                relay_machine: "space-newer".into(),
+                local_space: "local:fmcheck-1a2b".into(),
+                name: "fmcheck-1a2b".into(),
+                ..Default::default()
+            });
+            all.push(cua_host::provided::ProvidedSpace {
+                relay_machine: "space-dotted".into(),
+                local_space: "local:build-01-mac-1a2b".into(),
+                name: "build-01.mac-1a2b".into(),
+                ..Default::default()
+            });
+        })
+        .unwrap();
+        let durable_multi = vec![
+            serde_json::json!({
+                "name": "fmcheck",
+                "space": "relay:space-ebce253338e56802",
+            }),
+            serde_json::json!({
+                "name": "fmcheck-v2",
+                "space": "relay:space-newer",
+            }),
+            serde_json::json!({
+                "name": "build-01.mac",
+                "space": "relay:space-dotted",
+            }),
+        ];
+        assert_eq!(
+            durable_name_for_delete(&durable_multi, "local:fmcheck-1a2b", home.path()),
+            Some("fmcheck-v2")
+        );
+        assert_eq!(
+            durable_name_for_delete(&durable_multi, "fmcheck-1a2b", home.path()),
+            Some("fmcheck-v2")
+        );
+        assert_eq!(
+            durable_name_for_delete(&durable_multi, "build-01.mac-1a2b", home.path()),
+            Some("build-01.mac")
+        );
     }
 
     #[test]

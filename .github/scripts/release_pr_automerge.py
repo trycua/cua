@@ -18,8 +18,8 @@ merged body; text above the version heading makes it tag every component (#6350,
 v0.20.0 releases). A body that fails is repaired when the fix is only moving the heading
 back to the top; otherwise auto-merge is switched off and the run fails.
 
-Auto-merge is also held back while main has commits touching the component that the
-release branch lacks (staleness above), and the workflow sweeps on every main push.
+Other components wait for stale release branches to catch up with main. Driver
+commits after the certified parent are intentionally left for the next release.
 
 --alert posts one ReleasePRStuck alert to Alertmanager (same path as
 workflow_alerts.py) for each release PR that has been eligible and green for more
@@ -49,7 +49,7 @@ DRIVER_HOUR_UTC = 16
 READY_LABEL = "release-ready"
 # `release-hold` is the documented label; `hold` is the older name and still works.
 # Keep this list in step with the label check in ci-gate.yml.
-HOLD_LABELS = ("release-hold", "hold")
+HOLD_LABELS = release.HOLD_LABELS
 GATE_CHECK = "ci-gate"
 ALERTNAME = "ReleasePRStuck"
 
@@ -147,6 +147,8 @@ def gh(*args: str, gate: bool = False) -> str:
     env = dict(os.environ, GH_TOKEN=os.environ["GATE_TOKEN"]) if gate and os.getenv("GATE_TOKEN") else None
     done = subprocess.run(["gh", *args], capture_output=True, text=True, env=env, timeout=30 if gate else None)
     if done.returncode != 0:
+        if gate and args[0] == "api" and "HTTP 404" in done.stderr:
+            raise release.NotFound(f"GitHub API could not find {args[1]}")
         raise SystemExit("gh %s failed: %s" % (" ".join(args[:3]), done.stderr.strip()))
     return done.stdout
 
@@ -175,7 +177,7 @@ def body_guard(pr: dict, repo: str, guard: str) -> str | None:
     return None
 
 
-FIELDS = "number,title,headRefName,headRepositoryOwner,isDraft,labels,autoMergeRequest,headRefOid,baseRefOid"
+FIELDS = "number,title,headRefName,headRepositoryOwner,isDraft,labels,autoMergeRequest,headRefOid,mergeable"
 
 
 def open_release_prs(repo: str, only: int | None) -> list[dict]:
@@ -203,13 +205,23 @@ def driver_certification(pr: dict, repo: str, now: dt.datetime) -> str | None:
             live = dict(pr, labels=body["labels"])
             if on_hold(live) or waits_for_window(live) != waits_for_window(pr):
                 raise release.Refuse("release labels changed during the sweep")
+            if body.get("mergeable") is False:
+                raise release.Refuse("driver release conflicts with main")
         return body
 
-    base = release.commit_sha(pr["baseRefOid"])
+    head = release.commit_sha(pr["headRefOid"])
     release.decide(dict(EVENT="pull_request", REPO=repo, PR_NUMBER=str(pr["number"]),
-                        PR_HEAD_SHA=release.commit_sha(pr["headRefOid"]), PR_BASE_SHA=base), api)
-    evidence = certification.find(api, repo, base, now)
-    certification.require_main(api, repo, base)
+                        PR_HEAD_SHA=head), api)
+    main = certification.main_head(api, repo)
+    parent = certification.pinned_parent(api, repo, head, main)
+    evidence = certification.find(api, repo, parent, now)
+    if not evidence:
+        # An expired PR needs a refresh. Don't start another matrix when a
+        # usable pin already exists or a newer gate is pending or failed.
+        if certification.newest_certified(api, repo, main, now) or (
+            parent != main and certification.find(api, repo, main, now)
+        ):
+            raise release.Refuse("waiting for Release Please to refresh the certified pin")
     return evidence
 
 
@@ -227,7 +239,9 @@ def reconcile(pr: dict, repo: str, guard: str | None = None, config: dict | None
         return f"#{n}: hold label, auto-merge off"
     now = now or dt.datetime.now(dt.timezone.utc)
     try:
-        reason = staleness(pr, repo, config) if config is not None else None
+        if driver and pr.get("mergeable") == "CONFLICTING":
+            raise release.Refuse("driver release conflicts with main")
+        reason = staleness(pr, repo, config) if not driver and config is not None else None
         if reason:
             raise release.Refuse(f"stale ({reason}), waiting for Release Please to refresh")
         problem = body_guard(pr, repo, guard) if guard else None
@@ -293,8 +307,7 @@ def staleness(pr: dict, repo: str, config: dict) -> str | None:
     paths, excluded = relevant_paths(config, pr["headRefName"])
     if not paths:
         return None
-    base = pr["baseRefOid"] if pr["headRefName"] == DRIVER_BRANCH else "main"
-    compare = json.loads(gh("api", "repos/%s/compare/%s...%s" % (repo, pr["headRefOid"], base)))
+    compare = json.loads(gh("api", "repos/%s/compare/%s...main" % (repo, pr["headRefOid"])))
     entries = compare["files"]
     if compare["ahead_by"] and not entries:
         return "cannot verify the files changed on main"

@@ -651,7 +651,7 @@ impl NodeLink for SpacesLink {
                 .map(|s| s.local_space),
             Err(_) => None,
         }
-        .unwrap_or_else(|| format!("local:{}", req.name));
+        .unwrap_or_else(|| format!("local:{}", cua_spaces::sanitize_label(&req.name)));
         Ok(cua_proto::env::v1::HostSpace {
             relay_machine,
             local_space,

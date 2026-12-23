@@ -84,6 +84,32 @@ fn semantic_cursor_showcase_records_session_and_action_states() {
                 "session": SESSION
             }),
         );
+        #[cfg(target_os = "macos")]
+        let desktop_shot = {
+            let shot = driver.call(
+                "get_desktop_state",
+                serde_json::json!({
+                    "session": SESSION
+                }),
+            );
+            assert!(
+                !shot.is_error(),
+                "get_desktop_state failed: {}",
+                shot.text()
+            );
+            let structured = shot.structured();
+            let shot_w = structured["screenshot_width"]
+                .as_f64()
+                .expect("get_desktop_state missing screenshot_width");
+            let shot_h = structured["screenshot_height"]
+                .as_f64()
+                .expect("get_desktop_state missing screenshot_height");
+            assert!(
+                shot_w > 0.0 && shot_h > 0.0,
+                "get_desktop_state returned invalid screenshot size: {structured}"
+            );
+            (shot_w, shot_h)
+        };
 
         call_ok(
             &mut driver,
@@ -168,14 +194,23 @@ fn semantic_cursor_showcase_records_session_and_action_states() {
             height,
         );
 
+        // On macOS, desktop-scope pointer actions take coordinates in the
+        // session's latest `get_desktop_state` screenshot pixel frame.
+        #[cfg(target_os = "macos")]
+        let desktop_point =
+            |x: f64, y: f64| (x * desktop_shot.0 / width, y * desktop_shot.1 / height);
+        #[cfg(not(target_os = "macos"))]
+        let desktop_point = |x: f64, y: f64| (x, y);
+        let (desktop_center_x, desktop_center_y) = desktop_point(center_x, center_y);
+
         call_ok(
             &mut driver,
             "click",
             serde_json::json!({
                 "session": SESSION,
                 "target": {"kind": "desktop", "display_id": "primary"},
-                "x": center_x,
-                "y": center_y,
+                "x": desktop_center_x,
+                "y": desktop_center_y,
                 "delivery_mode": "foreground"
             }),
         );
@@ -225,8 +260,8 @@ fn semantic_cursor_showcase_records_session_and_action_states() {
             serde_json::json!({
                 "session": SESSION,
                 "target": {"kind": "desktop", "display_id": "primary"},
-                "x": center_x,
-                "y": center_y,
+                "x": desktop_center_x,
+                "y": desktop_center_y,
                 "direction": "down",
                 "amount": 4,
                 "delivery_mode": "foreground"
@@ -234,16 +269,18 @@ fn semantic_cursor_showcase_records_session_and_action_states() {
         );
         settle(900);
 
+        let (drag_from_x, drag_from_y) = desktop_point(center_x - 90.0, center_y + 80.0);
+        let (drag_to_x, drag_to_y) = desktop_point(center_x + 120.0, center_y + 20.0);
         call_ok(
             &mut driver,
             "drag",
             serde_json::json!({
                 "session": SESSION,
                 "target": {"kind": "desktop", "display_id": "primary"},
-                "from_x": center_x - 90.0,
-                "from_y": center_y + 80.0,
-                "to_x": center_x + 120.0,
-                "to_y": center_y + 20.0,
+                "from_x": drag_from_x,
+                "from_y": drag_from_y,
+                "to_x": drag_to_x,
+                "to_y": drag_to_y,
                 "duration_ms": 700,
                 "steps": 28,
                 "delivery_mode": "foreground"

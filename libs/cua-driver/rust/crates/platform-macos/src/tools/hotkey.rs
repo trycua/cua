@@ -732,7 +732,7 @@ impl Tool for HotkeyTool {
         )
         .await;
 
-        let changes = super::finish_window_observation(snapshot).await;
+        let changes = snapshot.detect_async().await;
 
         match result {
             Ok(Ok(())) => {
@@ -751,12 +751,13 @@ impl Tool for HotkeyTool {
                 } else {
                     String::new()
                 };
-                ToolResult::text(format!(
-                    "Pressed {key_display} on pid {pid}{label}. Read the window before \
-                     sending it again.{note}{}",
-                    changes.result_suffix()
-                ))
-                .with_structured(structured)
+                changes.result(
+                    format!(
+                        "Pressed {key_display} on pid {pid}{label}. Read the window before \
+                     sending it again.{note}"
+                    ),
+                    structured,
+                )
             }
             Ok(Err(e)) => crate::security_prompt::tool_result(&e)
                 .unwrap_or_else(|| ToolResult::error(format!("hotkey failed: {e}"))),

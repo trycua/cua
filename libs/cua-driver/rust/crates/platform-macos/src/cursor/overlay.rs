@@ -739,7 +739,7 @@ fn seed_start_if_unplaced(key: &CursorKey, target_x: f64, target_y: f64) -> bool
 /// in (it previously snapped silently via `ClickPulse`, invisible on a pure-AX
 /// run).
 pub async fn animate_cursor_to(key: CursorKey, x: f64, y: f64) {
-    animate_cursor_to_target(key, x, y, None).await;
+    animate_cursor_to_target(key, x, y, None);
 }
 
 /// Enqueue a cursor glide toward `(x, y)` without stalling the calling action.
@@ -747,7 +747,7 @@ pub async fn animate_cursor_to(key: CursorKey, x: f64, y: f64) {
 /// The overlay render loop glides and smoothly retargets the cursor trajectory
 /// concurrently, adapting duration to rapid interaction cadences so input
 /// dispatch never waits on visual arrival.
-pub async fn animate_cursor_to_target(key: CursorKey, x: f64, y: f64, target: Option<[f64; 4]>) {
+pub fn animate_cursor_to_target(key: CursorKey, x: f64, y: f64, target: Option<[f64; 4]>) {
     // Empty key is the explicit no-cursor sentinel → nothing to animate.
     if key.is_empty() {
         return;

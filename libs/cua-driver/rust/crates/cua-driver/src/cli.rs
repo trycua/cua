@@ -16,7 +16,8 @@
 //! Cursor-overlay flags (--cursor-theme, --no-overlay, etc.) are consumed by
 //! `CursorConfig::from_args()` and are ignored here.
 
-use std::process;
+use std::sync::Mutex;
+use std::time::Instant;
 
 /// Which CLI command was requested.
 pub enum Command {
@@ -300,12 +301,71 @@ fn serve_only_authorization_flag(args: &[String]) -> Option<&'static str> {
     })
 }
 
-/// Classify the requested finite command without parsing its arguments. The
-/// parent process uses this before `parse_command` so invalid JSON and other
-/// parser exits are still observed as completed failures.
-pub fn finite_command_name_from_argv() -> Option<&'static str> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    finite_command_name_from_args(&args)
+// Arm before parsing so validation failures and early exits have the same
+// completion path as a normal return. Never keep the command's JSON here.
+struct FiniteCommand {
+    name: &'static str,
+    tool: Option<String>,
+    computer_action: bool,
+    operation: &'static str,
+    client: &'static str,
+    started: Instant,
+}
+
+impl FiniteCommand {
+    fn from_args(args: &[String]) -> Option<Self> {
+        if prints_help_or_version(args) {
+            return None;
+        }
+        let positionals = positional_args(args);
+        let verb = *positionals.first()?;
+        let name = finite_command_name(verb)?;
+        let subcommand = positionals.get(1).copied();
+        let tool = match (name, verb) {
+            ("call", "call") => subcommand.map(crate::telemetry::fixed_tool_name),
+            ("call", "cursor") => Some(<cua_driver_contract::SetAgentCursorMotionInput as cua_driver_contract::ToolInput>::TOOL_NAME.to_owned()),
+            ("call", tool) => Some(crate::telemetry::fixed_tool_name(tool)),
+            _ => None,
+        };
+        Some(Self {
+            name,
+            computer_action: tool
+                .as_deref()
+                .is_some_and(cua_driver_core::server::is_computer_action),
+            tool,
+            operation: finite_operation(name, subcommand, args),
+            client: if name == "mcp_config" {
+                finite_client_kind(args)
+            } else {
+                "not_applicable"
+            },
+            started: Instant::now(),
+        })
+    }
+}
+
+static FINITE: Mutex<Option<FiniteCommand>> = Mutex::new(None);
+
+/// Consume the observation once, including when a closed pipe ends a command.
+pub fn complete(code: i32) -> bool {
+    let command = FINITE.lock().unwrap_or_else(|p| p.into_inner()).take();
+    let Some(command) = command else { return false };
+    crate::telemetry::spawn_cli_completion_worker(
+        command.name,
+        command.tool.as_deref(),
+        command.computer_action,
+        command.operation,
+        command.client,
+        code,
+        command.started.elapsed(),
+    );
+    true
+}
+
+/// Early exits do not unwind the stack or return to main.
+pub fn exit(code: i32) -> ! {
+    complete(code);
+    std::process::exit(code)
 }
 
 fn positional_args(args: &[String]) -> Vec<&str> {
@@ -325,14 +385,16 @@ fn positional_args(args: &[String]) -> Vec<&str> {
     positionals
 }
 
+fn prints_help_or_version(args: &[String]) -> bool {
+    args.iter()
+        .any(|arg| matches!(arg.as_str(), "--help" | "-h" | "--version" | "-V"))
+}
+
 /// True when argv runs a long-lived transport rather than a finite command:
 /// `mcp`, `serve`, or a bare invocation (which runs MCP). `--help` and
 /// `--version` always print and exit, so they are finite.
 pub fn is_long_lived_transport_command(args: &[String]) -> bool {
-    if args
-        .iter()
-        .any(|arg| matches!(arg.as_str(), "--help" | "-h" | "--version" | "-V"))
-    {
+    if prints_help_or_version(args) {
         return false;
     }
     if args.first().is_some_and(|arg| arg == "live") {
@@ -344,162 +406,66 @@ pub fn is_long_lived_transport_command(args: &[String]) -> bool {
     )
 }
 
-fn finite_command_name_from_args(args: &[String]) -> Option<&'static str> {
-    if args
-        .iter()
-        .any(|arg| matches!(arg.as_str(), "--help" | "-h" | "--version" | "-V"))
-    {
-        return None;
-    }
-    let positionals = positional_args(args);
-    match positionals.first().copied() {
-        None | Some("mcp" | "serve" | "telemetry") => None,
-        Some("list-tools") => Some("list_tools"),
-        Some("describe") => Some("describe"),
-        Some("mcp-config") => Some("mcp_config"),
-        Some("connect") => Some("connect"),
-        Some("manifest") => Some("manifest"),
-        Some("call") => Some("call"),
-        Some("stop") => Some("stop"),
-        Some("revoke") => Some("revoke"),
-        Some("status") => Some("status"),
-        Some("sessions") => Some("sessions"),
-        Some("recording") => Some("recording"),
-        Some("dump-docs") => Some("dump_docs"),
-        Some("update") => Some("update"),
-        Some("check-update") => Some("check_update"),
-        Some("channel") => Some("channel"),
-        Some("doctor") => Some("doctor"),
-        Some("diagnose") => Some("diagnose"),
-        Some("test") => Some("test"),
-        Some("permissions") => Some("permissions"),
-        Some("autostart") => Some("autostart"),
-        Some("kwin-capture") => Some("kwin_capture"),
-        Some("skills") => Some("skills"),
-        Some("extension") => Some("extension"),
-        Some("perception") => Some("perception"),
-        Some("cursor-theme") => Some("cursor_theme"),
-        Some("cursor") => Some("call"),
-        Some("live") => None,
-        Some("config") => Some("config"),
-        Some(_) => Some("call"),
-    }
-}
-
-/// Return the candidate tool for a finite `call` command. The telemetry layer
-/// maps this through its fixed registry allowlist before anything is emitted.
-pub fn finite_tool_name_from_argv() -> Option<String> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    finite_tool_name_from_args(&args)
-}
-
-/// Return whether a finite `call` targets a fixed computer-action category.
-/// JSON is inspected only long enough to classify the closed `page.action`
-/// vocabulary and is never retained or passed to telemetry.
-pub fn finite_computer_action_from_argv() -> bool {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    finite_computer_action_from_args(&args)
-}
-
-fn finite_computer_action_from_args(args: &[String]) -> bool {
-    finite_tool_name_from_args(args)
-        .as_deref()
-        .is_some_and(cua_driver_core::server::is_computer_action)
+fn finite_command_name(verb: &str) -> Option<&'static str> {
+    Some(match verb {
+        "mcp" | "serve" | "telemetry" | "live" => return None,
+        "list-tools" => "list_tools",
+        "describe" => "describe",
+        "mcp-config" => "mcp_config",
+        "connect" => "connect",
+        "manifest" => "manifest",
+        "stop" => "stop",
+        "revoke" => "revoke",
+        "status" => "status",
+        "sessions" => "sessions",
+        "recording" => "recording",
+        "dump-docs" => "dump_docs",
+        "update" => "update",
+        "check-update" => "check_update",
+        "channel" => "channel",
+        "doctor" => "doctor",
+        "diagnose" => "diagnose",
+        "test" => "test",
+        "permissions" => "permissions",
+        "autostart" => "autostart",
+        "kwin-capture" => "kwin_capture",
+        "skills" => "skills",
+        "extension" => "extension",
+        "perception" => "perception",
+        "cursor-theme" => "cursor_theme",
+        "config" => "config",
+        _ => "call",
+    })
 }
 
 /// Return the bounded sub-operation for a finite command. This classifier
 /// reads only the command verb, a reviewed subcommand, and the presence of
 /// `--apply`; arbitrary values never leave this function.
-pub fn finite_operation_from_argv() -> &'static str {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    finite_operation_from_args(&args)
-}
-
-fn finite_operation_from_args(args: &[String]) -> &'static str {
-    let command = finite_command_name_from_args(args);
-    let positionals = positional_args(args);
-    let subcommand = positionals.get(1).copied();
-    match command {
-        Some("recording") => match subcommand.unwrap_or("status") {
-            "start" => "start",
-            "stop" => "stop",
-            "status" => "status",
-            "render" => "render",
-            _ => "other",
-        },
-        Some("permissions") => match subcommand.unwrap_or("status") {
-            "status" => "status",
-            "grant" => "grant",
-            "vnc" => "vnc",
-            _ => "other",
-        },
-        Some("config") => match subcommand.unwrap_or("show") {
-            "show" => "show",
-            "get" => "get",
-            "set" => "set",
-            "reset" => "reset",
-            _ => "other",
-        },
-        Some("sessions") => match subcommand.unwrap_or("list") {
-            "list" => "list",
-            _ => "other",
-        },
-        Some("autostart") => match subcommand.unwrap_or("") {
-            "enable" => "enable",
-            "disable" => "disable",
-            "status" => "status",
-            "kick" => "kick",
-            _ => "other",
-        },
-        Some("kwin-capture") => match subcommand.unwrap_or("status") {
-            "status" => "status",
-            "on" => "on",
-            "off" => "off",
-            _ => "other",
-        },
-        Some("skills") => match subcommand.unwrap_or("status") {
-            "install" => "install",
-            "update" => "update",
-            "uninstall" => "uninstall",
-            "status" => "status",
-            "path" => "path",
-            _ => "other",
-        },
-        Some("extension") => match subcommand.unwrap_or("list") {
-            "list" => "list",
-            "info" => "info",
-            "status" => "status",
-            "install" => "install",
-            "update" => "update",
-            "path" => "path",
-            _ => "other",
-        },
-        Some("perception") => match subcommand.unwrap_or("") {
-            "parse" => "parse",
-            _ => "other",
-        },
-        Some("update") if args.iter().any(|arg| arg == "--apply") => "apply",
-        Some("update") => "check_only",
-        Some("channel") => match subcommand.unwrap_or("status") {
-            "status" => "status",
-            "set" => "set",
-            _ => "other",
-        },
-        _ => "not_applicable",
+fn finite_operation(command: &str, subcommand: Option<&str>, args: &[String]) -> &'static str {
+    let value = match command {
+        "update" if args.iter().any(|arg| arg == "--apply") => "apply",
+        "update" => "check_only",
+        "config" => subcommand.unwrap_or("show"),
+        "extension" | "sessions" => subcommand.unwrap_or("list"),
+        "recording" | "permissions" | "skills" | "kwin_capture" | "channel" => {
+            subcommand.unwrap_or("status")
+        }
+        _ => subcommand.unwrap_or(""),
+    };
+    // Use the same closed vocabulary on both sides of the worker handoff.
+    match (command, value) {
+        ("sessions", "list") => "list",
+        ("channel", "status") => "status",
+        ("channel", "set") => "set",
+        ("perception", "parse") => "parse",
+        ("sessions" | "channel" | "perception", _) => "other",
+        _ => crate::telemetry::fixed_cli_operation(command, value),
     }
 }
 
 /// Return the configured MCP client as a closed category. Raw `--client`
 /// values are mapped to `other` before the detached worker is spawned.
-pub fn finite_client_kind_from_argv() -> &'static str {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    finite_client_kind_from_args(&args)
-}
-
-fn finite_client_kind_from_args(args: &[String]) -> &'static str {
-    if finite_command_name_from_args(args) != Some("mcp_config") {
-        return "not_applicable";
-    }
+fn finite_client_kind(args: &[String]) -> &'static str {
     let value = args
         .iter()
         .position(|arg| arg == "--client")
@@ -522,19 +488,6 @@ fn finite_client_kind_from_args(args: &[String]) -> &'static str {
         "zcode" => "zcode",
         "deepseek-harness" => "deepseek_harness",
         _ => "other",
-    }
-}
-
-fn finite_tool_name_from_args(args: &[String]) -> Option<String> {
-    if finite_command_name_from_args(args) != Some("call") {
-        return None;
-    }
-    let positionals = positional_args(args);
-    match positionals.as_slice() {
-        ["call", tool, ..] => Some((*tool).to_owned()),
-        ["cursor", ..] => Some(<cua_driver_contract::SetAgentCursorMotionInput as cua_driver_contract::ToolInput>::TOOL_NAME.to_owned()),
-        [tool, ..] => Some((*tool).to_owned()),
-        _ => None,
     }
 }
 
@@ -637,6 +590,13 @@ fn mcp_command(
 pub fn parse_command() -> Command {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
+    crate::broken_pipe::install_for_finite_command(&args);
+    if !crate::telemetry::is_wrapped_cli_child() {
+        if let Some(command) = FiniteCommand::from_args(&args) {
+            crate::telemetry::spawn_first_run_registration_worker();
+            *FINITE.lock().unwrap_or_else(|p| p.into_inner()) = Some(command);
+        }
+    }
     if let Some(live) = parse_live(&args) {
         match live {
             Ok(grant) => {
@@ -651,11 +611,11 @@ pub fn parse_command() -> Command {
             }
             Err(None) => {
                 println!("{LIVE_USAGE}");
-                process::exit(0);
+                exit(0);
             }
             Err(Some(error)) => {
                 eprintln!("cua-driver mcp --pid: {error}\n{LIVE_USAGE}");
-                process::exit(64);
+                exit(64);
             }
         }
     }
@@ -663,12 +623,12 @@ pub fn parse_command() -> Command {
     // silently stripped as "bare flags" and swallowed by MCP mode.
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("cua-driver {}", env!("CARGO_PKG_VERSION"));
-        std::process::exit(0);
+        exit(0);
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         if let Some(help) = command_help(&args) {
             print!("{help}");
-            std::process::exit(0);
+            exit(0);
         }
         println!(
             "cua-driver {} — cross-platform computer-use automation driver",
@@ -863,7 +823,7 @@ pub fn parse_command() -> Command {
         println!();
         println!("doctor options:");
         println!("  --json                  Emit the probe report as JSON for scripting.");
-        std::process::exit(0);
+        exit(0);
     }
 
     // Collect named flag values we care about.
@@ -916,13 +876,13 @@ pub fn parse_command() -> Command {
             }
             eprintln!("For direct MCP authorization, use CUA_DRIVER_PERMISSION_MODE and the related CUA_DRIVER_* environment variables.");
             eprintln!("Otherwise start a configured daemon and connect with `cua-driver mcp --socket <path>`." );
-            process::exit(64);
+            exit(64);
         }
     }
 
     if let Err(error) = check_options(&args, &positionals) {
         eprintln!("{error}");
-        process::exit(64);
+        exit(64);
     }
 
     let mut pos = positionals.into_iter();
@@ -949,16 +909,16 @@ pub fn parse_command() -> Command {
                 eprintln!();
                 eprintln!("To run the MCP server explicitly (and pipe JSON-RPC by hand):");
                 eprintln!("  cua-driver mcp");
-                std::process::exit(0);
+                exit(0);
             }
             mcp_command(&args, socket.clone(), grants.clone()).unwrap_or_else(|error| {
                 eprintln!("cua-driver mcp: {error}");
-                process::exit(64);
+                exit(64);
             })
         }
         Some("mcp") => mcp_command(&args, socket.clone(), grants.clone()).unwrap_or_else(|error| {
             eprintln!("cua-driver mcp: {error}");
-            process::exit(64);
+            exit(64);
         }),
         Some("list-tools") => Command::ListTools,
         Some("connect") => Command::Connect {
@@ -993,7 +953,7 @@ pub fn parse_command() -> Command {
             let all = args.iter().any(|a| a == "--all");
             if all == approval_session.is_some() {
                 eprintln!("revoke requires exactly one of --session <id> or --all");
-                process::exit(64);
+                exit(64);
             }
             Command::Revoke {
                 socket,
@@ -1009,7 +969,7 @@ pub fn parse_command() -> Command {
             let subcommand = pos.next().unwrap_or("list");
             if subcommand != "list" {
                 eprintln!("Unknown sessions subcommand '{subcommand}'. Valid: list");
-                process::exit(64);
+                exit(64);
             }
             Command::Sessions {
                 json: args.iter().any(|arg| arg == "--json"),
@@ -1052,11 +1012,11 @@ pub fn parse_command() -> Command {
             let value = pos.next().map(str::to_owned);
             if !matches!(subcommand.as_str(), "status" | "set") {
                 eprintln!("Unknown channel subcommand '{subcommand}'. Valid: status, set");
-                process::exit(64);
+                exit(64);
             }
             if subcommand == "set" && value.is_none() {
                 eprintln!("Usage: cua-driver channel set <stable|nightly>");
-                process::exit(64);
+                exit(64);
             }
             Command::Channel {
                 subcommand,
@@ -1135,7 +1095,7 @@ pub fn parse_command() -> Command {
                         );
                         eprintln!();
                         eprintln!("      Or use PowerShell 7+ (pwsh) which preserves the quotes.");
-                        process::exit(2);
+                        exit(2);
                     }
                 },
                 None => read_stdin_json(),
@@ -1160,13 +1120,13 @@ pub fn parse_command() -> Command {
                 let event = pos.next().unwrap_or("").to_owned();
                 if event.is_empty() {
                     eprintln!("Usage: cua-driver telemetry inspect <event> --json");
-                    process::exit(64);
+                    exit(64);
                 }
                 Command::Telemetry(TelemetryCommand::Inspect { event })
             }
             _ => {
                 eprintln!("Usage: cua-driver telemetry {{enable|disable|status [--json]|reset-id|inspect <event> --json}}");
-                process::exit(64);
+                exit(64);
             }
         },
         Some("autostart") => {
@@ -1176,7 +1136,7 @@ pub fn parse_command() -> Command {
             let subcommand = pos.next().unwrap_or("").to_string();
             if subcommand.is_empty() {
                 eprintln!("Usage: cua-driver autostart {{enable|disable|status|kick}}");
-                process::exit(64);
+                exit(64);
             }
             Command::Autostart { subcommand }
         }
@@ -1186,7 +1146,7 @@ pub fn parse_command() -> Command {
                 eprintln!(
                     "Usage: cua-driver kwin-capture {{status|on [--override-portal-deny]|off}}"
                 );
-                process::exit(64);
+                exit(64);
             }
             Command::KwinCapture {
                 subcommand,
@@ -1248,12 +1208,12 @@ pub fn parse_command() -> Command {
                 Err(message) => {
                     eprintln!("error: {message}");
                     eprintln!("{CURSOR_MOTION_USAGE}");
-                    process::exit(64);
+                    exit(64);
                 }
             },
             _ => {
                 eprintln!("{CURSOR_MOTION_USAGE}");
-                process::exit(64);
+                exit(64);
             }
         },
         Some(first) => {
@@ -1277,7 +1237,7 @@ pub fn parse_command() -> Command {
                         );
                         eprintln!();
                         eprintln!("      Or use PowerShell 7+ (pwsh) which preserves the quotes.");
-                        process::exit(2);
+                        exit(2);
                     }
                 },
                 None => read_stdin_json(),
@@ -1504,13 +1464,13 @@ fn parse_expected_stop_pid(args: &[String], command: Option<&str>) -> Option<u32
     let raw = flag_value(args, "--expected-pid")?;
     if command != Some("stop") {
         eprintln!("--expected-pid is valid only with `cua-driver stop`");
-        process::exit(64);
+        exit(64);
     }
     match raw.parse::<u32>() {
         Ok(pid) if pid != 0 => Some(pid),
         _ => {
             eprintln!("--expected-pid requires a positive integer PID");
-            process::exit(64);
+            exit(64);
         }
     }
 }
@@ -1609,7 +1569,7 @@ pub fn run_describe(tools_list: &serde_json::Value, name: &str) {
             for n in names {
                 eprintln!("  {n}");
             }
-            process::exit(64);
+            exit(64);
         }
         Some(tool) => {
             let description = tool
@@ -2716,7 +2676,7 @@ pub fn run_mcp_config(client: Option<&str>, no_skills: bool) {
         }
         Some(other) => {
             eprintln!("Unknown client '{other}'. Valid: claude, codex, cursor, antigravity, openclaw, opencode, hermes, pi, prime-agent, qwen, droid, zcode, deepseek-harness.");
-            process::exit(2);
+            exit(2);
         }
     }
 
@@ -2753,7 +2713,7 @@ fn ensure_compatible_daemon(socket_path: &str) -> Result<(), String> {
 fn require_compatible_daemon(socket_path: &str) {
     if let Err(error) = ensure_compatible_daemon(socket_path) {
         eprintln!("Cua Driver daemon on {socket_path} is incompatible: {error}");
-        process::exit(1);
+        exit(1);
     }
 }
 
@@ -2961,7 +2921,7 @@ pub fn run_call(
              `call` does not start it automatically.\n{}",
             daemon_start_hint(&socket_path)
         );
-        process::exit(1);
+        exit(1);
     }
     require_compatible_daemon(&socket_path);
 
@@ -3029,7 +2989,7 @@ pub fn run_call(
                             println!("{out}");
                         }
                         if is_error {
-                            process::exit(1);
+                            exit(1);
                         }
                     }
                 } else {
@@ -3037,12 +2997,12 @@ pub fn run_call(
                         eprintln!("{err}");
                     }
                     let exit_code = resp.exit_code.unwrap_or(1);
-                    process::exit(exit_code);
+                    exit(exit_code);
                 }
             }
             Err(e) => {
                 eprintln!("Cua Driver daemon request on {socket_path} failed: {e}");
-                process::exit(1);
+                exit(1);
             }
         }
     }
@@ -3130,7 +3090,7 @@ pub fn run_recording_cmd(subcommand: &str, args: &[String], socket: Option<&str>
             "Cua Driver daemon is not running.\n{}",
             daemon_start_hint(&socket_path)
         );
-        process::exit(1);
+        exit(1);
     }
     require_compatible_daemon(&socket_path);
 
@@ -3152,14 +3112,14 @@ pub fn run_recording_cmd(subcommand: &str, args: &[String], socket: Option<&str>
                 }
                 None => {
                     eprintln!("Usage: cua-driver recording start <output-dir> [--video]");
-                    process::exit(64);
+                    exit(64);
                 }
             };
 
             // Create the directory if it doesn't exist.
             if let Err(e) = std::fs::create_dir_all(&output_dir) {
                 eprintln!("Failed to create output directory {output_dir}: {e}");
-                process::exit(1);
+                exit(1);
             }
 
             let req = crate::serve::DaemonRequest {
@@ -3213,11 +3173,11 @@ pub fn run_recording_cmd(subcommand: &str, args: &[String], socket: Option<&str>
                     if let Some(e) = resp.error {
                         eprintln!("{e}");
                     }
-                    process::exit(1);
+                    exit(1);
                 }
                 Err(e) => {
                     eprintln!("recording start: {e}");
-                    process::exit(1);
+                    exit(1);
                 }
             }
         }
@@ -3237,11 +3197,11 @@ pub fn run_recording_cmd(subcommand: &str, args: &[String], socket: Option<&str>
                     if let Some(e) = resp.error {
                         eprintln!("{e}");
                     }
-                    process::exit(1);
+                    exit(1);
                 }
                 Err(e) => {
                     eprintln!("recording stop: {e}");
-                    process::exit(1);
+                    exit(1);
                 }
             }
         }
@@ -3283,18 +3243,18 @@ pub fn run_recording_cmd(subcommand: &str, args: &[String], socket: Option<&str>
                     if let Some(e) = resp.error {
                         eprintln!("{e}");
                     }
-                    process::exit(1);
+                    exit(1);
                 }
                 Err(e) => {
                     eprintln!("recording status: {e}");
-                    process::exit(1);
+                    exit(1);
                 }
             }
         }
 
         other => {
             eprintln!("Unknown recording subcommand '{other}'. Valid: start <dir> [--video], stop, status, render <input-dir> <out.mp4> [--no-zoom] [--scale N] [--fast-forward]");
-            process::exit(64);
+            exit(64);
         }
     }
 }
@@ -3475,7 +3435,7 @@ fn run_recording_render(args: &[String]) {
             eprintln!(
                 "Usage: cua-driver recording render <input-dir> <out.mp4> [--no-zoom] [--scale N] [--fast-forward]"
             );
-            process::exit(64);
+            exit(64);
         }
     };
     let output_path = match positionals.get(1) {
@@ -3485,7 +3445,7 @@ fn run_recording_render(args: &[String]) {
                 "Usage: cua-driver recording render <input-dir> <out.mp4> [--no-zoom] [--scale N] [--fast-forward]"
             );
             eprintln!("(second positional argument is the output path)");
-            process::exit(64);
+            exit(64);
         }
     };
 
@@ -3521,7 +3481,7 @@ fn run_recording_render(args: &[String]) {
         }
         Err(e) => {
             eprintln!("Render failed: {e}");
-            process::exit(1);
+            exit(1);
         }
     }
 }
@@ -3546,7 +3506,7 @@ pub fn run_update_cmd(apply: bool, json: bool) {
             "cua-driver-local is managed by scripts/install-local.sh (or install-local.ps1); \
              refusing to run the release installer from the local product."
         );
-        process::exit(2);
+        exit(2);
     }
     let apply_started_at = std::time::Instant::now();
     let daemon_was_running = apply && crate::updater::daemon_is_running();
@@ -3577,7 +3537,7 @@ pub fn run_update_cmd(apply: bool, json: bool) {
         eprintln!(
             "Repair it with `cua-driver channel set stable` or `cua-driver channel set nightly`."
         );
-        process::exit(1);
+        exit(1);
     });
     let current_channel = crate::release_channel::ReleaseChannel::from_version(current);
     if !json {
@@ -3613,7 +3573,7 @@ pub fn run_update_cmd(apply: bool, json: bool) {
             if !json {
                 println!("Could not check for updates: {e}");
             }
-            process::exit(1);
+            exit(1);
         }
         Ok(v)
             if !crate::version_check::update_is_available(
@@ -3708,7 +3668,7 @@ pub fn run_update_cmd(apply: bool, json: bool) {
                         s.code().unwrap_or(1)
                     );
                     eprintln!("  {}", crate::updater::manual_install_one_liner());
-                    process::exit(s.code().unwrap_or(1));
+                    exit(s.code().unwrap_or(1));
                 }
                 Err(e) => {
                     crate::telemetry::capture_update_apply_completed(
@@ -3723,7 +3683,7 @@ pub fn run_update_cmd(apply: bool, json: bool) {
                     eprintln!("  (is powershell.exe on PATH?)");
                     #[cfg(not(windows))]
                     eprintln!("  (is bash + curl on PATH?)");
-                    process::exit(1);
+                    exit(1);
                 }
             }
         }
@@ -3737,7 +3697,7 @@ pub fn run_permissions_cmd(subcommand: &str, json: bool) {
         "grant" => run_permissions_grant(),
         other => {
             eprintln!("unknown permissions subcommand '{other}'. Valid: status, grant, vnc.");
-            process::exit(64);
+            exit(64);
         }
     }
 }
@@ -4280,7 +4240,7 @@ fn run_permissions_grant() {
                     "Turn on Cua Driver under Accessibility and Screen Recording in \
                      System Settings → Privacy & Security, then run `{cli_name} permissions grant` again."
                 );
-                process::exit(1);
+                exit(1);
             }
         }
         // Since #1761 the daemon binds its socket IMMEDIATELY — before the
@@ -4359,7 +4319,7 @@ fn run_permissions_grant() {
                 "Nobody at this Mac? With Screen Sharing on, `{cli_name} permissions vnc` \
                  can approve the prompts from here or another computer."
             );
-            process::exit(1);
+            exit(1);
         }
 
         println!("\nAccessibility and Screen Recording are on.");
@@ -4387,7 +4347,7 @@ fn run_permissions_grant() {
                     "\n❌ Direct capture failed, and the previous verification could not be cleared: {error}"
                 );
             }
-            process::exit(1);
+            exit(1);
         }
 
         if direct_status
@@ -4420,12 +4380,12 @@ fn run_permissions_grant() {
         eprintln!("  tccutil reset ScreenCapture {bundle_id}");
         eprintln!("  {cli_name} stop");
         eprintln!("  {cli_name} permissions grant");
-        process::exit(1);
+        exit(1);
     }
     #[cfg(not(target_os = "macos"))]
     {
         eprintln!("`cua-driver permissions grant` is macOS-only.");
-        process::exit(1);
+        exit(1);
     }
 }
 
@@ -4485,7 +4445,7 @@ fn print_check_update_state(state: crate::version_check::UpdateState, json: bool
     }
 
     if state.error.is_some() && state.latest_version.is_none() {
-        process::exit(1);
+        exit(1);
     }
 }
 
@@ -4503,7 +4463,7 @@ pub fn run_kwin_capture_cmd(subcommand: &str, override_portal_deny: bool) {
         if let Some(setting) = setting {
             if let Err(error) = save(setting) {
                 eprintln!("kwin-capture: {error:#}");
-                process::exit(1);
+                exit(1);
             }
         }
         print!("{}", report());
@@ -4512,7 +4472,7 @@ pub fn run_kwin_capture_cmd(subcommand: &str, override_portal_deny: bool) {
     {
         let _ = (subcommand, override_portal_deny);
         eprintln!("kwin-capture applies to KDE Plasma on Linux only.");
-        process::exit(1);
+        exit(1);
     }
 }
 
@@ -4535,7 +4495,7 @@ pub fn run_channel_cmd(subcommand: &str, value: Option<&str>, json: bool) {
         } else {
             eprintln!("{}", owner.guidance());
         }
-        process::exit(1);
+        exit(1);
     }
     let result = match subcommand {
         "status" => crate::release_channel::selected(),
@@ -4545,11 +4505,11 @@ pub fn run_channel_cmd(subcommand: &str, value: Option<&str>, json: bool) {
                 .parse::<crate::release_channel::ReleaseChannel>()
                 .unwrap_or_else(|error| {
                     eprintln!("{error}");
-                    process::exit(64);
+                    exit(64);
                 });
             if let Err(error) = crate::release_channel::set(channel) {
                 eprintln!("Failed to save release channel: {error}");
-                process::exit(1);
+                exit(1);
             }
             Ok(channel)
         }
@@ -4561,7 +4521,7 @@ pub fn run_channel_cmd(subcommand: &str, value: Option<&str>, json: bool) {
         eprintln!(
             "Repair it with `cua-driver channel set stable` or `cua-driver channel set nightly`."
         );
-        process::exit(1);
+        exit(1);
     });
     let current = crate::release_channel::ReleaseChannel::from_version(env!("CARGO_PKG_VERSION"));
 
@@ -5750,7 +5710,7 @@ fn exit_on_tool_error(result: &serde_json::Value) {
         })
         .unwrap_or("set_config failed");
     eprintln!("{message}");
-    process::exit(1);
+    exit(1);
 }
 
 /// `cua-driver config [show|get|set|reset] [key] [value]`
@@ -5771,7 +5731,7 @@ pub fn run_config_cmd(
             "Cua Driver daemon is not running on {socket_path}.\n{}",
             daemon_start_hint(&socket_path)
         );
-        process::exit(1);
+        exit(1);
     }
     require_compatible_daemon(&socket_path);
 
@@ -5786,7 +5746,7 @@ pub fn run_config_cmd(
         };
         let response = crate::serve::send_request(&socket_path, &req).unwrap_or_else(|error| {
             eprintln!("Cua Driver daemon request on {socket_path} failed: {error}");
-            process::exit(1);
+            exit(1);
         });
         if !response.ok {
             eprintln!(
@@ -5795,11 +5755,11 @@ pub fn run_config_cmd(
                     .error
                     .unwrap_or_else(|| format!("daemon rejected {tool}"))
             );
-            process::exit(response.exit_code.unwrap_or(1));
+            exit(response.exit_code.unwrap_or(1));
         }
         response.result.unwrap_or_else(|| {
             eprintln!("{tool}: daemon returned no result");
-            process::exit(1);
+            exit(1);
         })
     };
 
@@ -5807,7 +5767,7 @@ pub fn run_config_cmd(
         let result = call("get_config", serde_json::json!({}));
         result.get("structuredContent").cloned().unwrap_or_else(|| {
             eprintln!("get_config: no structured content returned");
-            process::exit(1);
+            exit(1);
         })
     };
 
@@ -5826,7 +5786,7 @@ pub fn run_config_cmd(
                 None => {
                     eprintln!("Usage: cua-driver config get <key>");
                     eprintln!("Keys: max_image_dimension, version, platform, get_window_state.max_elements, get_window_state.max_depth, get_window_state.timeout_ms, cursor.motion.style, cursor.motion.timing, cursor.badges, cursor.float, cursor.halo, cursor.rotate");
-                    process::exit(64);
+                    exit(64);
                 }
             };
             let config = get_config();
@@ -5849,7 +5809,7 @@ pub fn run_config_cmd(
             } else {
                 eprintln!("Unknown config key: {key}");
                 eprintln!("Available keys: max_image_dimension, version, platform, get_window_state.max_elements, get_window_state.max_depth, get_window_state.timeout_ms, agent_cursor.enabled, cursor.motion.style, cursor.motion.timing, cursor.motion.effects, cursor.badges, cursor.float, cursor.halo, cursor.rotate");
-                process::exit(64);
+                exit(64);
             }
         }
 
@@ -5858,14 +5818,14 @@ pub fn run_config_cmd(
                 Some(k) => k,
                 None => {
                     eprintln!("Usage: cua-driver config set <key> <value>");
-                    process::exit(64);
+                    exit(64);
                 }
             };
             let value = match value {
                 Some(v) => v,
                 None => {
                     eprintln!("Usage: cua-driver config set {key} <value>");
-                    process::exit(64);
+                    exit(64);
                 }
             };
             // Parse value: try JSON, fall back to string.
@@ -5914,7 +5874,7 @@ pub fn run_config_cmd(
 
         other => {
             eprintln!("Unknown config subcommand '{other}'. Valid: show, get <key>, set <key> <value>, reset");
-            process::exit(64);
+            exit(64);
         }
     }
 }
@@ -5941,7 +5901,7 @@ pub fn run_doctor_cmd(json: bool, fix: bool) {
     }
 
     if report.has_errors() {
-        process::exit(1);
+        exit(1);
     }
 }
 
@@ -6328,7 +6288,7 @@ mod tests {
         for name in &help {
             let args = vec![name.clone()];
             assert!(
-                super::finite_command_name_from_args(&args).is_some()
+                super::FiniteCommand::from_args(&args).is_some()
                     || matches!(name.as_str(), "mcp" | "serve" | "telemetry"),
                 "{name} is not dispatched"
             );
@@ -6367,11 +6327,9 @@ mod tests {
                 "glide_duration_ms": 900.0
             })
         );
-        assert_eq!(finite_command_name_from_args(&argv), Some("call"));
-        assert_eq!(
-            finite_tool_name_from_args(&argv).as_deref(),
-            Some("set_agent_cursor_motion")
-        );
+        let command = FiniteCommand::from_args(&argv).unwrap();
+        assert_eq!(command.name, "call");
+        assert_eq!(command.tool.as_deref(), Some("set_agent_cursor_motion"));
         let parsed: cua_driver_contract::SetAgentCursorMotionInput =
             serde_json::from_value(cursor_motion_args(&argv).unwrap()).unwrap();
         assert_eq!(
@@ -7007,11 +6965,15 @@ mod tests {
     #[test]
     fn finite_call_tool_extraction_supports_subcommand_and_legacy_forms() {
         assert_eq!(
-            finite_tool_name_from_args(&args(&["call", "click", r#"{\"x\":1}"#])),
+            FiniteCommand::from_args(&args(&["call", "click", r#"{\"x\":1}"#]))
+                .unwrap()
+                .tool,
             Some("click".into())
         );
         assert_eq!(
-            finite_tool_name_from_args(&args(&["--socket", "/tmp/test", "click", "{}"])),
+            FiniteCommand::from_args(&args(&["--socket", "/tmp/test", "click", "{}"]))
+                .unwrap()
+                .tool,
             Some("click".into())
         );
     }
@@ -7019,70 +6981,69 @@ mod tests {
     #[test]
     fn finite_call_tool_extraction_ignores_non_call_commands() {
         assert_eq!(
-            finite_tool_name_from_args(&args(&["describe", "click"])),
+            FiniteCommand::from_args(&args(&["describe", "click"]))
+                .unwrap()
+                .tool,
             None
         );
-        assert_eq!(finite_tool_name_from_args(&args(&["mcp"])), None);
+        for command in ["mcp", "serve", "live", "--help", "--version", "telemetry"] {
+            assert!(FiniteCommand::from_args(&args(&[command])).is_none());
+        }
     }
 
     #[test]
     fn finite_computer_action_discards_arguments_after_fixed_classification() {
-        assert!(finite_computer_action_from_args(&args(&[
+        let computer_action =
+            |argv: &[String]| FiniteCommand::from_args(argv).unwrap().computer_action;
+        let unknown = FiniteCommand::from_args(&args(&["call", "private input"])).unwrap();
+        assert_eq!(unknown.tool.as_deref(), Some("other"));
+        assert!(!unknown.computer_action);
+        assert!(computer_action(&args(&[
             "call",
             "click",
             r#"{"x":1,"private":"discarded"}"#,
         ])));
-        assert!(finite_computer_action_from_args(&args(&[
+        assert!(computer_action(&args(&[
             "call",
             "browser_cdp",
             r#"{"method":"Input.insertText","params":{"text":"private"}}"#,
         ])));
-        assert!(!finite_computer_action_from_args(&args(&[
+        assert!(!computer_action(&args(&[
             "call",
             "page",
             r#"{"action":"query_dom","selector":"private"}"#,
         ])));
-        assert!(!finite_computer_action_from_args(&args(&[
-            "call", "page", "not-json",
-        ])));
+        assert!(!computer_action(&args(&["call", "page", "not-json",])));
     }
 
     #[test]
     fn finite_operations_are_closed_and_ignore_values() {
+        let operation = |argv: &[String]| FiniteCommand::from_args(argv).unwrap().operation;
         assert_eq!(
-            finite_operation_from_args(&args(&["recording", "start", "/private/path"])),
+            operation(&args(&["recording", "start", "/private/path"])),
             "start"
         );
         assert_eq!(
-            finite_operation_from_args(&args(&["config", "set", "private.key", "private-value"])),
+            operation(&args(&["config", "set", "private.key", "private-value"])),
             "set"
         );
-        assert_eq!(finite_operation_from_args(&args(&["skills"])), "status");
-        assert_eq!(finite_operation_from_args(&args(&["sessions"])), "list");
+        assert_eq!(operation(&args(&["skills"])), "status");
+        assert_eq!(operation(&args(&["sessions"])), "list");
+        assert_eq!(operation(&args(&["sessions", "private-value"])), "other");
+        assert_eq!(operation(&args(&["update", "--apply"])), "apply");
+        assert_eq!(operation(&args(&["update"])), "check_only");
+        assert_eq!(operation(&args(&["channel"])), "status");
         assert_eq!(
-            finite_operation_from_args(&args(&["sessions", "private-value"])),
-            "other"
-        );
-        assert_eq!(
-            finite_operation_from_args(&args(&["update", "--apply"])),
-            "apply"
-        );
-        assert_eq!(finite_operation_from_args(&args(&["update"])), "check_only");
-        assert_eq!(finite_operation_from_args(&args(&["channel"])), "status");
-        assert_eq!(
-            finite_operation_from_args(&args(&["channel", "set", "private-value"])),
+            operation(&args(&["channel", "set", "private-value"])),
             "set"
         );
         assert_eq!(
-            finite_operation_from_args(&args(&["doctor", "private-value"])),
+            operation(&args(&["doctor", "private-value"])),
             "not_applicable"
         );
+        assert_eq!(operation(&args(&["recording", "private-value"])), "other");
         assert_eq!(
-            finite_operation_from_args(&args(&["recording", "private-value"])),
-            "other"
-        );
-        assert_eq!(
-            finite_operation_from_args(&args(&[
+            operation(&args(&[
                 "permissions",
                 "vnc",
                 "click",
@@ -7097,32 +7058,30 @@ mod tests {
 
     #[test]
     fn finite_mcp_config_clients_are_closed_before_worker_handoff() {
+        let client = |argv: &[String]| FiniteCommand::from_args(argv).unwrap().client;
+        assert_eq!(client(&args(&["mcp-config"])), "generic");
         assert_eq!(
-            finite_client_kind_from_args(&args(&["mcp-config"])),
-            "generic"
-        );
-        assert_eq!(
-            finite_client_kind_from_args(&args(&["mcp-config", "--client", "claude-code"])),
+            client(&args(&["mcp-config", "--client", "claude-code"])),
             "claude_code"
         );
         assert_eq!(
-            finite_client_kind_from_args(&args(&["mcp-config", "--client", "antigravity"])),
+            client(&args(&["mcp-config", "--client", "antigravity"])),
             "antigravity"
         );
         assert_eq!(
-            finite_client_kind_from_args(&args(&["mcp-config", "--client", "prime-agent"])),
+            client(&args(&["mcp-config", "--client", "prime-agent"])),
             "prime_agent"
         );
         assert_eq!(
-            finite_client_kind_from_args(&args(&["mcp-config", "--client", "deepseek-harness"])),
+            client(&args(&["mcp-config", "--client", "deepseek-harness"])),
             "deepseek_harness"
         );
         assert_eq!(
-            finite_client_kind_from_args(&args(&["mcp-config", "--client", "/private/client"])),
+            client(&args(&["mcp-config", "--client", "/private/client"])),
             "other"
         );
         assert_eq!(
-            finite_client_kind_from_args(&args(&["doctor", "--client", "claude"])),
+            client(&args(&["doctor", "--client", "claude"])),
             "not_applicable"
         );
     }

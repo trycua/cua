@@ -2,8 +2,7 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 //! Micro-benchmark: how long one step of a batch is held up by the agent
-//! cursor's glide and by the post-action window watch, before and after the
-//! batch pacing in `cua_driver_core::step_pacing`.
+//! cursor's glide and by the post-action window watch on the dispatch path.
 //!
 //! It runs the driver's own waits with no accessibility or screen-recording
 //! permission and no window: the glide time comes from the cursor planner with
@@ -20,17 +19,15 @@
 //! Each row is one JSON line (`distance_px`, `glide_ms`, `direct_ms`,
 //! `batched_ms`), followed by the totals for a typical pointer step and for a
 //! key step. It measures only the two waits. It does not time the action
-//! itself (an AX press takes about 80 ms) or a real glide on a live overlay.
+//! itself or a real glide on a live overlay.
 
 use std::time::{Duration, Instant};
 
 use cua_cursor_motion::{plan_move, MotionParams, MoveRequest, Pt};
-use cua_driver_core::step_pacing::{
-    report_window, scope, StepPacing, BATCH_GLIDE_WAIT, BATCH_REPORT_WINDOW,
-};
+use cua_driver_core::step_pacing::{scope, StepPacing};
 
 use crate::cursor::overlay::await_arrival;
-use crate::window_change_detector::{observe_quiet_window_list, DIRECT_REPORT_WINDOW};
+use crate::window_change_detector::observe_quiet_window_list;
 
 const DISTANCES_PX: [f64; 4] = [120.0, 320.0, 640.0, 1100.0];
 const RUNS: usize = 5;
@@ -79,22 +76,16 @@ fn watch_hold_up(pacing: StepPacing) -> Duration {
         .enable_all()
         .build()
         .unwrap();
-    let report = runtime.block_on(scope(pacing, async { report_window(DIRECT_REPORT_WINDOW) }));
-    let started = Instant::now();
-    observe_quiet_window_list(Duration::from_secs(1), report);
-    started.elapsed()
+    runtime.block_on(scope(pacing, async {
+        let started = Instant::now();
+        observe_quiet_window_list();
+        started.elapsed()
+    }))
 }
 
 #[test]
 #[ignore = "benchmark: run with --ignored --nocapture"]
-fn batched_steps_are_held_up_less_by_the_glide_and_the_window_watch() {
-    println!(
-        "step pacing: batch glide cap {} ms, batch report window {} ms, direct report window {} ms",
-        BATCH_GLIDE_WAIT.as_millis(),
-        BATCH_REPORT_WINDOW.as_millis(),
-        DIRECT_REPORT_WINDOW.as_millis()
-    );
-
+fn quiet_direct_and_batched_steps_have_no_timer_floor() {
     let mut glide_direct_total = 0.0;
     let mut glide_batched_total = 0.0;
     for distance in DISTANCES_PX {
@@ -116,9 +107,9 @@ fn batched_steps_are_held_up_less_by_the_glide_and_the_window_watch() {
     let watch_direct = median_ms(|| watch_hold_up(StepPacing::Single));
     let watch_batched = median_ms(|| watch_hold_up(StepPacing::Batched));
     println!(
-        "{{\"wait\":\"window_watch\",\"direct_ms\":{watch_direct:.0},\"batched_ms\":{watch_batched:.0}}}"
+        "{{\"wait\":\"window_watch\",\"direct_ms\":{watch_direct:.3},\"batched_ms\":{watch_batched:.3}}}"
     );
-    assert!(watch_batched < watch_direct);
+    assert!(watch_direct < 20.0 && watch_batched < 20.0);
 
     let pointer_direct = glide_direct + watch_direct;
     let pointer_batched = glide_batched + watch_batched;
@@ -128,8 +119,8 @@ fn batched_steps_are_held_up_less_by_the_glide_and_the_window_watch() {
         pointer_direct - pointer_batched
     );
     println!(
-        "{{\"step\":\"key (press_key, hotkey)\",\"direct_ms\":{watch_direct:.0},\
-         \"batched_ms\":{watch_batched:.0},\"saved_ms\":{:.0}}}",
+        "{{\"step\":\"key (press_key, hotkey)\",\"direct_ms\":{watch_direct:.3},\
+         \"batched_ms\":{watch_batched:.3},\"saved_ms\":{:.0}}}",
         watch_direct - watch_batched
     );
 }

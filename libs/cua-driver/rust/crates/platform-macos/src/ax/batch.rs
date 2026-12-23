@@ -43,16 +43,17 @@ const AX_ERROR_CANNOT_COMPLETE: AXError = -25204;
 pub(crate) enum NodeAttr {
     Role,
     Title,
+    Description,
+    Identifier,
+    TitleUIElement,
+    Position,
+    Size,
     Value,
     PlaceholderValue,
     Subrole,
-    Description,
-    Identifier,
     Help,
     Enabled,
     Selected,
-    Position,
-    Size,
     ValueDescription,
     MinValue,
     MaxValue,
@@ -61,19 +62,20 @@ pub(crate) enum NodeAttr {
 }
 
 impl NodeAttr {
-    const ALL: [NodeAttr; 17] = [
+    const ALL: [NodeAttr; 18] = [
         NodeAttr::Role,
         NodeAttr::Title,
+        NodeAttr::Description,
+        NodeAttr::Identifier,
+        NodeAttr::TitleUIElement,
+        NodeAttr::Position,
+        NodeAttr::Size,
         NodeAttr::Value,
         NodeAttr::PlaceholderValue,
         NodeAttr::Subrole,
-        NodeAttr::Description,
-        NodeAttr::Identifier,
         NodeAttr::Help,
         NodeAttr::Enabled,
         NodeAttr::Selected,
-        NodeAttr::Position,
-        NodeAttr::Size,
         NodeAttr::ValueDescription,
         NodeAttr::MinValue,
         NodeAttr::MaxValue,
@@ -99,15 +101,13 @@ impl NodeAttr {
             NodeAttr::MinValue => "AXMinValue",
             NodeAttr::MaxValue => "AXMaxValue",
             NodeAttr::Url => "AXURL",
+            NodeAttr::TitleUIElement => "AXTitleUIElement",
             NodeAttr::Children => "AXChildren",
         }
     }
 
     fn index(self) -> isize {
-        NodeAttr::ALL
-            .iter()
-            .position(|attr| *attr == self)
-            .expect("every NodeAttr is listed in ALL") as isize
+        self as isize
     }
 }
 
@@ -115,22 +115,18 @@ thread_local! {
     static ATTRIBUTE_NAMES: CFArray<CFString> = CFArray::from_CFTypes(
         &NodeAttr::ALL.map(|attr| CFString::new(attr.name())),
     );
-    /// [`ATTRIBUTE_NAMES`] without `AXChildren`: built by explicit filter so
-    /// the correctness does not depend on `Children` staying last in
-    /// [`NodeAttr::ALL`]. Every other attribute keeps its slot index.
-    static ATTRIBUTE_NAMES_WITHOUT_CHILDREN: CFArray<CFString> = {
-        debug_assert!(
-            NodeAttr::ALL.last() == Some(&NodeAttr::Children),
-            "NodeAttr::Children must be the last element for slot indices to stay stable"
-        );
-        CFArray::from_CFTypes(
-            &NodeAttr::ALL
-                .iter()
-                .filter(|attr| **attr != NodeAttr::Children)
-                .map(|attr| CFString::new(attr.name()))
-                .collect::<Vec<_>>(),
-        )
-    };
+    // These requests are prefixes, so each reply uses the same typed slots.
+    static ATTRIBUTE_NAMES_WITHOUT_CHILDREN: CFArray<CFString> = names_through(NodeAttr::Url);
+    static CLICK_ATTRIBUTES: CFArray<CFString> = names_through(NodeAttr::Size);
+}
+
+fn names_through(last: NodeAttr) -> CFArray<CFString> {
+    CFArray::from_CFTypes(
+        &NodeAttr::ALL[..=last.index() as usize]
+            .iter()
+            .map(|attr| CFString::new(attr.name()))
+            .collect::<Vec<_>>(),
+    )
 }
 
 /// Whether a node's batched read asks for its `AXChildren` too.
@@ -198,6 +194,19 @@ impl NodeAttributes {
                 ATTRIBUTE_NAMES_WITHOUT_CHILDREN.with(|names| copy_multiple(element, names))
             }
         };
+        Self::from_reply(element, reply)
+    }
+
+    /// Live identity and geometry only. Never reads children (which can
+    /// open a menu), values, or unrelated control state during admission.
+    pub(crate) unsafe fn for_click(element: AXUIElementRef) -> Self {
+        Self::from_reply(
+            element,
+            CLICK_ATTRIBUTES.with(|names| copy_multiple(element, names)),
+        )
+    }
+
+    fn from_reply(element: AXUIElementRef, reply: Reply) -> Self {
         match reply {
             Reply::Values(values) => NodeAttributes::Batch(values),
             Reply::Refused => NodeAttributes::Single {
@@ -391,6 +400,33 @@ impl NodeAttributes {
             }),
             NodeAttributes::Unanswered(_) => None,
             NodeAttributes::Batch(_) => url_value(self.raw(attr)?),
+        }
+    }
+
+    /// A retained label, like `copy_element_attr`. Only unnamed controls
+    /// need its text. A refused batch still uses the single-read breaker.
+    pub(crate) unsafe fn title_element(&self) -> Option<AXUIElementRef> {
+        match self {
+            Self::Batch(_) => {
+                let label = self.raw(NodeAttr::TitleUIElement)?;
+                (CFGetTypeID(label) == AXUIElementGetTypeID())
+                    .then(|| CFRetain(label) as AXUIElementRef)
+            }
+            Self::Single {
+                element,
+                circuit_broken,
+            } => Self::single_read(*element, circuit_broken, |el| {
+                let label = copy_attribute_value_checked(el, "AXTitleUIElement")?;
+                if label.is_null() {
+                    return Ok(None);
+                }
+                if CFGetTypeID(label) != AXUIElementGetTypeID() {
+                    CFRelease(label);
+                    return Ok(None);
+                }
+                Ok(Some(label as AXUIElementRef))
+            }),
+            Self::Unanswered(_) => None,
         }
     }
 
@@ -742,6 +778,40 @@ mod tests {
             Some("file:///docs/guide?page=2")
         );
         assert_eq!(unsafe { super::url_value(text.as_CFTypeRef()) }, None);
+    }
+
+    #[test]
+    fn click_batch_excludes_children_and_retains_only_a_real_title_element() {
+        use super::super::bindings::{AXUIElementCreateApplication, AXUIElementGetTypeID};
+        use core_foundation::{
+            array::CFArray,
+            base::{CFGetTypeID, CFRelease, CFType, CFTypeRef, TCFType},
+            string::CFString,
+        };
+        let count = super::CLICK_ATTRIBUTES.with(|names| names.len() as usize);
+        assert_eq!(count, NodeAttr::Size.index() as usize + 1);
+        let batch = |slots: &[CFType]| {
+            let array = CFArray::from_CFTypes(slots);
+            let raw = array.as_concrete_TypeRef();
+            std::mem::forget(array);
+            super::NodeAttributes::Batch(raw)
+        };
+        let mut slots = vec![CFString::new("").as_CFType(); count];
+        let missing = batch(&slots);
+        assert!(unsafe { missing.title_element() }.is_none());
+        assert!(unsafe { missing.raw(NodeAttr::Children) }.is_none());
+
+        // A local proxy needs no Accessibility privileges or live target.
+        let label = unsafe { AXUIElementCreateApplication(std::process::id() as i32) };
+        assert!(!label.is_null());
+        slots[NodeAttr::TitleUIElement.index() as usize] =
+            unsafe { CFType::wrap_under_create_rule(label as CFTypeRef) };
+        let retained = unsafe { batch(&slots).title_element().unwrap() };
+        drop(slots);
+        unsafe {
+            assert_eq!(CFGetTypeID(retained as CFTypeRef), AXUIElementGetTypeID());
+            CFRelease(retained as CFTypeRef);
+        }
     }
 
     #[test]

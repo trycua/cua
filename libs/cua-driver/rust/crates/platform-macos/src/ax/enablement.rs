@@ -429,7 +429,7 @@ pub fn web_content_pending(pid: i32) -> bool {
 
 /// Whether this process lifetime accepted the Chromium accessibility opt-in,
 /// i.e. its windows hold Chromium web content.
-fn chromium_web_process(pid: i32) -> bool {
+pub(super) fn chromium_web_process(pid: i32) -> bool {
     let cached = ENABLEMENT_STATE
         .lock()
         .ok()

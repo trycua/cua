@@ -89,13 +89,14 @@ broken.
 ## Unified pacing and observation
 
 Cursor overlay motion runs asynchronously and never stalls input dispatch.
-Post-action window-change observation shares one policy across direct calls,
-`run_steps` / `run_script` batches, and live `computer` sessions: direct calls
-and the final step of a batch wait for the full synchronous report window
-(`800 ms` on Linux X11 foreground, `300 ms` on macOS), while intermediate
-batch/script steps and active live sessions cap the synchronous report (`100 ms`
-on Linux X11, `100 ms` or immediate `0 ms` on detachable macOS tools) and let
-the remainder of the watch run detached without dropping focus or grab checks.
+On macOS a direct, batch or script action compares the windows once
+and returns without waiting for a later window to open. Live `computer`
+sessions already observe the desktop and skip the comparison. A quiet
+action can still suppress delayed focus changes. On Linux X11 foreground
+delivery, clients that acknowledge input get an immediate comparison.
+Otherwise the default report wait is up to 100 ms for direct calls and
+final steps, or 65 ms for intermediate steps, scripts and live sessions.
+Focus and grab checks run independently.
 See [Use the SDK](/cua-driver/guides/use-the-sdk#expose-mcp-from-a-desktop-app)
 for the `CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS` and `CUA_DRIVER_BATCH_PACING`
 overrides.

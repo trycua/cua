@@ -222,15 +222,15 @@ CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS=200 \
 
 ### Steps inside `run_steps`, `run_script` and live sessions
 
-These are ceilings for the synchronous window report with default pacing.
-The host timeout can shorten them. They exclude native input, focus
-confirmation and menu protection.
+The table shows what the driver waits for with default pacing. The host
+timeout caps these waits. Native input, focus confirmation and menu
+protection have separate deadlines.
 
 | Action | X11 foreground when the client does not acknowledge | macOS |
 | --- | --- | --- |
-| Direct call or final `run_steps` step | 100 ms | 95 ms |
-| Intermediate step or script action | 65 ms | 65 ms |
-| Active live observer | 65 ms | Immediate on tools supporting `post_action_wait`, otherwise up to 65 ms |
+| Direct call or final `run_steps` step | 100 ms | Compare once immediately |
+| Intermediate step or script action | 65 ms | Compare once immediately |
+| Active live observer | 65 ms | Skip the comparison |
 
 - On X11 the driver first allows up to 60 ms for a supporting client to
   process a `_NET_WM_PING` behind the input. On acknowledgement it compares
@@ -238,25 +238,30 @@ confirmation and menu protection.
   window evidence. An application can still open a delayed dialog after
   the report closes. A timeout of `0` disables window evidence and late
   attribution. Input ownership, grab and restoration checks still apply.
-- On macOS the focus-steal lease can outlast a quiet report up to the host
-  deadline. The next action or driver activation ends that lease. With `0`,
-  the driver skips the report and releases this lease immediately. The
+- On macOS a quiet comparison returns without waiting for a notification.
+  An open or dialog reported later by AX can appear in `earlier_new_windows`
+  on the next action if its caller, process and visible window still match.
+  The focus-steal lease can outlast the response up to the host deadline.
+  The next action or driver activation ends that lease. With `0`, the
+  driver skips the report and releases this lease immediately. The
   separate target-process guard still covers the action and a 50 ms
   grace period for background targets.
 - Windows uses desktop notifications for invalidation. It has no
   synchronous window-change report.
 
-Set `CUA_DRIVER_BATCH_PACING=full` to request the host window deadline on
-X11 even after acknowledgement, or the direct report budget on macOS for
-all steps. Borrowed focus still expires at its own deadline.
+Set `CUA_DRIVER_BATCH_PACING=full` to wait for a macOS window change for up
+to 95 ms on any step, including a direct or live call. Notifications wake
+this wait, and a final comparison runs at the deadline. On X11 the same
+setting requests the host deadline even after acknowledgement. Borrowed
+focus still expires at its own deadline.
 
 ### Skipping the report wait per call (macOS)
 
 `click`, `double_click`, `right_click`, `drag`, `scroll`, `type_text`,
 `press_key`, `hotkey` and `set_value` accept `post_action_wait`.
 Omitting it or passing `"default"` keeps the behavior above. Passing
-`"none"` skips the synchronous report. The result identifies the skipped
-observation with `Window changes not observed: post_action_wait "none"
+`"none"` skips the comparison even with full pacing. The result identifies
+the skipped observation with `Window changes not observed: post_action_wait "none"
 returned without waiting.` The focus-steal lease can still protect the
 remaining interval without blocking admission of the next desktop action.
 Linux and Windows reject this argument with `invalid_arguments`.

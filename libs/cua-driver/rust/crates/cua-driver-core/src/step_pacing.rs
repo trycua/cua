@@ -19,9 +19,7 @@ use crate::desktop_state::Dispatch;
 use std::future::Future;
 use std::time::Duration;
 
-/// Daemon environment switch. `full` keeps the full window-change report
-/// window for every step of a batch, as for a direct call. Any other value, or
-/// none, applies the batch pacing.
+/// Host opt-in to synchronous macOS reports and full X11 waits, including in batches.
 pub const BATCH_PACING_ENV: &str = "CUA_DRIVER_BATCH_PACING";
 
 /// Cursor motion never stalls an interaction; retained as zero for callers
@@ -29,13 +27,13 @@ pub const BATCH_PACING_ENV: &str = "CUA_DRIVER_BATCH_PACING";
 pub const BATCH_GLIDE_WAIT: Duration = Duration::ZERO;
 
 /// Upper bound for reporting a window change during a batched step.
-/// AppKit can post a menu on a later run-loop turn.
+/// Applies to clients that have not acknowledged X11 input.
 pub const BATCH_REPORT_WINDOW: Duration = Duration::from_millis(65);
 
 /// The role of the action being dispatched within the current tool call.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StepPacing {
-    /// A direct call, or the last step of a batch: full waits.
+    /// A direct call, or the last step of a batch.
     #[default]
     Single,
     /// A step that another step follows: shortened waits.
@@ -73,10 +71,15 @@ pub fn current() -> StepPacing {
 /// Apply the operator switch to a step's pacing. Pure, so tests do not touch
 /// the process environment.
 pub(crate) fn resolve(pacing: StepPacing, env: Option<&str>) -> StepPacing {
-    match env {
-        Some(value) if value.trim().eq_ignore_ascii_case("full") => StepPacing::Single,
-        _ => pacing,
+    if full(env) {
+        StepPacing::Single
+    } else {
+        pacing
     }
+}
+
+pub(crate) fn full(env: Option<&str>) -> bool {
+    env.is_some_and(|value| value.trim().eq_ignore_ascii_case("full"))
 }
 
 /// Cursor motion never stalls an interaction: both direct and batched actions

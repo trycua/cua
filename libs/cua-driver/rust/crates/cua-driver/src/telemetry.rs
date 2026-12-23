@@ -1821,12 +1821,9 @@ pub(crate) fn capture_cli_completed(
     }
 }
 
+// An older launcher can still own this invocation's completion.
 pub(crate) fn is_wrapped_cli_child() -> bool {
     parse_env_bool(ENV_CLI_WRAPPED_CHILD).unwrap_or(false)
-}
-
-pub(crate) fn cli_wrapped_child_env() -> &'static str {
-    ENV_CLI_WRAPPED_CHILD
 }
 
 /// Run the hidden delivery worker before CLI parsing. The foreground parent
@@ -1961,7 +1958,7 @@ fn fixed_cli_command(command: &str) -> &'static str {
     }
 }
 
-fn fixed_tool_name(tool_name: &str) -> String {
+pub(crate) fn fixed_tool_name(tool_name: &str) -> String {
     if cua_driver_core::tool::default_capabilities_for(tool_name).is_empty() {
         "other".into()
     } else {
@@ -1973,7 +1970,7 @@ fn fixed_tool_name(tool_name: &str) -> String {
     }
 }
 
-fn fixed_cli_operation(command: &str, operation: &str) -> &'static str {
+pub(crate) fn fixed_cli_operation(command: &str, operation: &str) -> &'static str {
     match command {
         "recording" => match operation {
             "start" => "start",

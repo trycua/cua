@@ -49,7 +49,9 @@ events carrying only the target window id. These exercise existing states
 through additional transitions. A cleared selection invalidates a proof.
 A menu or modal on the guarded window latches an interruption.
 The idle clock revision pauses idle time while a worker is busy and
-restarts it when the worker ends. Only TLC checked that revision.
+restarts it when the worker ends. The [observation checks](observation.md#verification)
+re-ran the current focus, subscription and handback models and all 58
+controls under both engines, including the idle clock revision.
 
 | Model | Generated | Distinct | Depth | Invariants | Mutations |
 | --- | ---: | ---: | ---: | ---: | ---: |

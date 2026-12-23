@@ -59,10 +59,11 @@ loops:
   appears or the target changes.
 - **Non-blocking cursor motion.** The agent cursor glides and retargets
   asynchronously on its render thread and never stalls input dispatch.
-- **Bounded post-action observation.** Under an active live observer,
-  post-action window-change reporting caps at `100 ms` on Linux X11 foreground
-  and returns immediately (`0 ms`) on detachable macOS tools, while the rest of
-  the watch runs detached and focus and grab checks stay synchronous. See
+- **Bounded post-action observation.** With default pacing, a live macOS
+  action skips the window comparison and can retain focus protection
+  after returning. Linux X11 foreground delivery compares immediately
+  after a client acknowledgement or waits up to 65 ms for a window
+  change. Focus and grab checks stay synchronous. See
   [Use the SDK](/cua-driver/guides/use-the-sdk#expose-mcp-from-a-desktop-app)
   for `CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS` and `CUA_DRIVER_BATCH_PACING`.
 

@@ -141,46 +141,6 @@ fn configure_startup_permission_mode(
     Ok(())
 }
 
-/// Execute finite commands in a child so the parent can observe every exit,
-/// including validation failures and legacy `process::exit` paths. Delivery is
-/// delegated to a detached, no-output worker after the child exits, so network
-/// latency is never added to the foreground command.
-fn maybe_wrap_finite_command() {
-    if telemetry::is_wrapped_cli_child() {
-        return;
-    }
-    let Some(command_name) = cli::finite_command_name_from_argv() else {
-        return;
-    };
-    let tool_name = cli::finite_tool_name_from_argv();
-    let computer_action = cli::finite_computer_action_from_argv();
-    let operation = cli::finite_operation_from_argv();
-    let client_kind = cli::finite_client_kind_from_argv();
-    telemetry::spawn_first_run_registration_worker();
-    let Ok(executable) = std::env::current_exe() else {
-        return;
-    };
-    let started_at = std::time::Instant::now();
-    let status = std::process::Command::new(executable)
-        .args(std::env::args_os().skip(1))
-        .env(telemetry::cli_wrapped_child_env(), "1")
-        .status();
-    let Ok(status) = status else {
-        return;
-    };
-    let exit_code = broken_pipe::shell_exit_code(status);
-    telemetry::spawn_cli_completion_worker(
-        command_name,
-        tool_name.as_deref(),
-        computer_action,
-        operation,
-        client_kind,
-        exit_code,
-        started_at.elapsed(),
-    );
-    std::process::exit(exit_code);
-}
-
 fn run_telemetry_command(command: cli::TelemetryCommand) {
     match command {
         cli::TelemetryCommand::InstallEvent => telemetry::capture_install(),
@@ -188,14 +148,14 @@ fn run_telemetry_command(command: cli::TelemetryCommand) {
             Ok(()) => println!("Telemetry enabled. The retained installation ID will be reused."),
             Err(error) => {
                 eprintln!("cua-driver: failed to enable telemetry: {error}");
-                std::process::exit(1);
+                cli::exit(1);
             }
         },
         cli::TelemetryCommand::Disable => match telemetry::set_enabled(false) {
             Ok(()) => println!("Telemetry disabled. The local installation ID was retained; run `cua-driver telemetry reset-id` to erase it."),
             Err(error) => {
                 eprintln!("cua-driver: failed to disable telemetry: {error}");
-                std::process::exit(1);
+                cli::exit(1);
             }
         },
         cli::TelemetryCommand::Status { json } => {
@@ -213,14 +173,14 @@ fn run_telemetry_command(command: cli::TelemetryCommand) {
             Ok(()) => println!("Telemetry installation ID and event markers erased. The enable/disable preference was retained."),
             Err(error) => {
                 eprintln!("cua-driver: failed to reset telemetry ID: {error}");
-                std::process::exit(1);
+                cli::exit(1);
             }
         },
         cli::TelemetryCommand::Inspect { event } => match telemetry::inspect_event(&event) {
             Ok(payload) => println!("{}", serde_json::to_string_pretty(&payload).expect("serialize telemetry payload")),
             Err(error) => {
                 eprintln!("cua-driver: {error}");
-                std::process::exit(64);
+                cli::exit(64);
             }
         },
     }
@@ -231,7 +191,7 @@ fn run_cursor_theme_command(args: &[String]) -> ! {
         Ok(path) => path,
         Err(error) => {
             eprintln!("cua-driver: cannot locate cursor-theme compiler: {error}");
-            std::process::exit(1);
+            cli::exit(1);
         }
     };
     // On macOS, current_exe can retain the launch symlink. Find the compiler
@@ -254,10 +214,10 @@ fn run_cursor_theme_command(args: &[String]) -> ! {
                 sidecar.display()
             );
             eprintln!("Reinstall Cua Driver so the matching authoring sidecar is present.");
-            std::process::exit(1);
+            cli::exit(1);
         }
     };
-    std::process::exit(status.code().unwrap_or(1));
+    cli::exit(status.code().unwrap_or(1));
 }
 
 // ── Public SDK runtime host ──────────────────────────────────────────────
@@ -525,6 +485,7 @@ fn main() -> std::process::ExitCode {
     );
     init_logging();
     let code = dispatch();
+    cli::complete(code);
     // The one flush point: every command that returns here gives
     // already-enqueued telemetry a bounded chance to finish.
     telemetry::flush_pending(std::time::Duration::from_millis(750));
@@ -545,15 +506,16 @@ fn dispatch() -> i32 {
     {
         return 0;
     }
-    broken_pipe::install_for_finite_command_from_argv();
-    maybe_wrap_finite_command();
 
     // Finite commands run on the main thread and never reach
     // `run_long_lived`, so `list-tools` / `describe` / `call` exit cleanly
     // without starting the overlay or NSApplication. They create their own
     // tokio runtimes, so none of this runs inside one.
     let command = cli::parse_command();
-    if !telemetry::is_wrapped_cli_child() && !matches!(&command, cli::Command::Telemetry(_)) {
+    if matches!(
+        &command,
+        cli::Command::Serve { .. } | cli::Command::Mcp { .. }
+    ) {
         telemetry::spawn_first_run_registration_worker();
     }
     match command {

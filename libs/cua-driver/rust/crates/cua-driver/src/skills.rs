@@ -396,7 +396,7 @@ pub fn run(subcommand: &str, flags: &[String]) {
         other => {
             eprintln!("Unknown skills subcommand: {other:?}");
             eprintln!("Usage: cua-driver skills {{install|update|uninstall|status|path}}");
-            std::process::exit(64);
+            crate::cli::exit(64);
         }
     };
     match result {
@@ -406,7 +406,7 @@ pub fn run(subcommand: &str, flags: &[String]) {
             // context. Use alternate Display so failures include the source
             // URL and the underlying HTTP, extraction, or filesystem error.
             eprintln!("cua-driver skills {subcommand}: {e:#}");
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }

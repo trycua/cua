@@ -77,8 +77,11 @@ async fn ownership_watchdog_fires_on_discovery_socket_or_lock_takeover() {
         .unwrap();
     assert!(*tx.borrow());
 
-    // 2. Socket inode replaced.
+    // 2. Socket inode replaced. Hold an open handle to the old file (matching a
+    // live daemon's listener fd) so Linux filesystems do not immediately recycle
+    // the unlinked inode number for the replacement file.
     write_disc(100, "a");
+    let _old_sock = std::fs::File::open(&sock).unwrap();
     let (tx, rx) = tokio::sync::watch::channel(false);
     let task = tokio::spawn(server::ownership_watchdog(
         base.clone(),
@@ -88,24 +91,34 @@ async fn ownership_watchdog_fires_on_discovery_socket_or_lock_takeover() {
     ));
     std::fs::remove_file(&sock).unwrap();
     std::fs::write(&sock, b"new").unwrap();
+    assert_ne!(
+        cua_daemon::file_id(&sock).unwrap(),
+        base.socket.as_ref().unwrap().1
+    );
     tokio::time::timeout(Duration::from_secs(5), task)
         .await
         .unwrap()
         .unwrap();
     assert!(*tx.borrow());
 
-    // 3. Lock inode removed/replaced.
+    // 3. Lock inode removed/replaced. Hold the old lock fd open just as
+    // InstanceLock does so the new lock file gets a distinct inode on Linux.
     let mut lock_case = base;
     lock_case.socket = Some((sock.clone(), cua_daemon::file_id(&sock).unwrap()));
+    let _old_lock = std::fs::File::open(&lock).unwrap();
     let (tx, rx) = tokio::sync::watch::channel(false);
     let task = tokio::spawn(server::ownership_watchdog(
-        lock_case,
+        lock_case.clone(),
         Duration::from_millis(10),
         tx.clone(),
         rx,
     ));
     std::fs::remove_file(&lock).unwrap();
     std::fs::write(&lock, b"200").unwrap();
+    assert_ne!(
+        cua_daemon::target_file_id(&lock).unwrap(),
+        lock_case.lock.as_ref().unwrap().1
+    );
     tokio::time::timeout(Duration::from_secs(5), task)
         .await
         .unwrap()

@@ -154,6 +154,13 @@ impl<'a> WalkState<'a> {
     fn mark_incomplete(&mut self) {
         self.complete = false;
     }
+
+    /// Whether the budget has refused a node, so it will refuse every later
+    /// one at any depth. A node refused for depth alone does not count: its
+    /// parent's siblings may still be walked.
+    fn exhausted(&self) -> bool {
+        self.budget.outcome().truncated()
+    }
 }
 
 /// A generic container UIA reports with nothing of its own: no name, value,
@@ -708,8 +715,9 @@ unsafe fn walk_window_roots(
     }
 }
 
-/// Walk `element` and its descendants. Returns `false` when the walk refused
-/// `element` itself (see [`visit_siblings`]).
+/// Walk `element` and its descendants. Returns `false` when no sibling after
+/// `element` can be visited (see [`visit_siblings`]): the walk refused
+/// `element` itself, or the budget ran out below it.
 #[allow(clippy::too_many_arguments)]
 unsafe fn walk_cached_bounded(
     nav: &CachedNav<'_>,
@@ -768,13 +776,13 @@ unsafe fn walk_cached_bounded(
     if walked.is_err() {
         walk_state.mark_incomplete();
     }
-    true
+    !walk_state.exhausted()
 }
 
 /// Visit `first` and each sibling `next` returns after it, in order, and stop
-/// at the first one `visit` refuses. A node refused for depth or budget means
-/// every later sibling would be refused too, so the target is never asked for
-/// a sibling the walk cannot use. That bounds a provider whose children never
+/// at the first one for which `visit` returns `false`. A node refused for
+/// depth or budget means every later sibling would be refused too, so the
+/// target is never asked for a sibling the walk cannot use. That bounds a provider whose children never
 /// end. `Err` means a sibling could not be fetched; the siblings after it are
 /// not reached.
 fn visit_siblings<T, E>(
@@ -871,12 +879,11 @@ unsafe fn node_cache_request(
 
 /// Walk only a window's native (non-renderer) accessibility tree.
 ///
-/// [`walk_tree`] fetches the whole subtree in one `BuildUpdatedCache` call,
-/// which includes the active tab's web document. When a Chromium renderer
-/// stops answering UIA, that one call times out and the walk returns no
-/// nodes at all, even though the browser's own tab strip, toolbar and
-/// omnibox are still live (#4121: Edge 153 after a CDP session, about 10 s
-/// per walk). This walker fetches one level per call and never descends
+/// [`walk_tree`] descends into the active tab's web document. When a Chromium
+/// renderer stops answering UIA, a call into that document blocks until it
+/// times out, even though the browser's own tab strip, toolbar and omnibox
+/// are still live (#4121: Edge 153 after a CDP session, about 10 s per
+/// walk). This walker fetches one level per call and never descends
 /// below a `Document`, so browser chrome stays observable. The `Document`
 /// node itself is still reported, so callers can prove which page is
 /// committed without trusting any renderer-owned descendant.
@@ -1878,6 +1885,46 @@ mod tests {
         assert_eq!(fetched, 6);
         assert!(!state.complete);
         assert_eq!(state.budget.outcome().reason(), Some("node_budget"));
+    }
+
+    /// Once the budget runs out deep in the tree, no ancestor asks the target
+    /// for another sibling. A depth refusal ends only its own level.
+    #[test]
+    fn a_spent_budget_stops_every_level_and_a_depth_refusal_only_its_own() {
+        fn walk(depth: usize, state: &mut WalkState<'_>, fetched: &mut usize) -> bool {
+            if !state.enter(depth, depth) {
+                return false;
+            }
+            let fetches = std::cell::Cell::new(0);
+            let walked = visit_siblings(
+                Ok::<_, ()>(Some(0usize)),
+                |&sibling| {
+                    fetches.set(fetches.get() + 1);
+                    Ok((sibling < 2).then_some(sibling + 1))
+                },
+                |_| walk(depth + 1, state, fetched),
+            );
+            *fetched += fetches.get();
+            assert_eq!(walked, Ok(()));
+            !state.exhausted()
+        }
+
+        // Depths 0 to 3 use up the budget, and the node at depth 4 is refused.
+        let mut budget = WalkBudget::nodes_only(4);
+        let mut state = WalkState::new(&mut budget, DEFAULT_MAX_DEPTH);
+        let mut fetched = 0;
+        assert!(!walk(0, &mut state, &mut fetched));
+        assert_eq!(fetched, 0);
+        assert_eq!(budget.outcome().nodes_pending, 1);
+
+        // Nodes at depth 2 are refused, and all three at depth 1 are walked.
+        let mut budget = WalkBudget::nodes_only(100);
+        let mut state = WalkState::new(&mut budget, 1);
+        let mut fetched = 0;
+        assert!(walk(0, &mut state, &mut fetched));
+        assert_eq!(fetched, 3);
+        assert_eq!(budget.outcome().nodes_visited, 4);
+        assert!(!budget.outcome().truncated());
     }
 
     #[test]

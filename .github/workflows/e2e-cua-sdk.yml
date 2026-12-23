@@ -14,8 +14,8 @@ name: "E2E: cua SDK"
 #   nightly        cua-sandbox and local QEMU (KVM) on the reference disk.
 #                  Cua Cloud has ended, so there is no live Fleet lane.
 #                  The five PR build jobs run too (no test shards): on main
-#                  they save their compiler caches, which every pull request
-#                  restores (see "Compiler caches" below).
+#                  they save the shipping, Rust test and image caches
+#                  (see "Compiler caches" below).
 #   dispatch       any lane set.
 #
 # Lume needs a macOS host with nested virtualization, which hosted runners
@@ -143,8 +143,8 @@ jobs:
   #
   #   build-sdk, build-cli, build-fixtures, build-rust-tests and build-images
   #   run side by side on their own runners (the release SDK; the debug CLI
-  #   with the TypeScript and wasm builds; the fixtures and the static
-  #   cua-spacesd; the Rust test binaries; the reference images) and upload
+  #   with the TypeScript and wasm builds; the fixtures; the Rust test
+  #   binaries and static cua-spacesd; the reference images) and upload
   #   what they built (ci-artifacts.sh).
   #   shard 1..E2E_SHARDS download all of it and each runs its slice of the
   #   suite. The slices are cut from measured test times (sharding.py,
@@ -155,14 +155,12 @@ jobs:
   # Before this, one job built everything in series (about 46 minutes of
   # builds) and then ran the three language halves in series (about 15).
   #
-  # Compiler caches: each build job has its own sccache family (shared-key),
-  # because they compile different unit kinds (release SDK, debug CLI and
-  # wasm, static musl daemon plus fixtures, test binaries, the daemon inside
-  # the image builder's container). They used to share `libs-cua` with
-  # ci-cua-sdk.yml, whose entry held none of these units: 0 to 4% hits on
-  # three of the four jobs. This workflow does not run on main pushes, so the
-  # nightly runs the build jobs on main and saves the families; pull requests
-  # restore them (and never save).
+  # Compiler caches: PRs restore the SDK, CLI and fixture builds that
+  # ci-cua-sdk.yml warms on main. Match all its CARGO_* values even for
+  # debug builds because sccache hashes release overrides there too.
+  # Other events keep the shipping profile and separate nightly caches.
+  # Rust test binaries, the static daemon and the images always use their
+  # own nightly caches.
   build-sdk:
     name: build / release SDK
     needs: [quick, changes]
@@ -172,9 +170,6 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_INCREMENTAL: "0"
-      # One rustc per core of the 16-core runner (the workflow default of 4 is
-      # for the standard 4-core one).
-      CARGO_BUILD_JOBS: "16"
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - uses: ./.github/actions/linux-rust-prep
@@ -182,13 +177,21 @@ jobs:
         uses: ./.github/actions/setup-protoc
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@1.97.1
+      - &pr-sdk-profile
+        name: Match the CI SDK profile on pull requests
+        if: github.event_name == 'pull_request'
+        run: |
+          cat >> "$GITHUB_ENV" <<'EOF'
+          CARGO_PROFILE_RELEASE_OPT_LEVEL=1
+          CARGO_PROFILE_RELEASE_DEBUG=0
+          CARGO_PROFILE_RELEASE_LTO=off
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+          CARGO_PROFILE_DEV_DEBUG=0
+          EOF
       - uses: ./.github/actions/rust-cache
         with:
-          workspaces: |
-            libs/cua
-            tests/e2e/cua-sdk/rust
-            libs/cua-spacesd
-          shared-key: cua-e2e-sdk
+          workspaces: libs/cua
+          shared-key: ${{ github.event_name == 'pull_request' && 'libs-cua-build-sdk' || 'cua-e2e-sdk' }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
@@ -225,13 +228,11 @@ jobs:
         uses: dtolnay/rust-toolchain@1.97.1
         with:
           targets: wasm32-unknown-unknown
+      - *pr-sdk-profile
       - uses: ./.github/actions/rust-cache
         with:
-          workspaces: |
-            libs/cua
-            tests/e2e/cua-sdk/rust
-            libs/cua-spacesd
-          shared-key: cua-e2e-cli
+          workspaces: libs/cua
+          shared-key: ${{ github.event_name == 'pull_request' && 'libs-cua-build-cli' || 'cua-e2e-cli' }}
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
@@ -251,7 +252,7 @@ jobs:
           if-no-files-found: error
 
   build-fixtures:
-    name: build / fixtures, static cua-spacesd
+    name: build / fixtures
     needs: [quick, changes]
     if: ${{ !failure() && !cancelled() && needs.changes.result == 'success' && ((github.event_name != 'pull_request' || !github.event.pull_request.draft) && (!startsWith(github.head_ref, 'release-please--branches--') && needs.changes.outputs.run != 'false')) && needs.quick.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
@@ -259,9 +260,6 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_INCREMENTAL: "0"
-      # One rustc per core of the 16-core runner (the workflow default of 4 is
-      # for the standard 4-core one).
-      CARGO_BUILD_JOBS: "16"
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - uses: ./.github/actions/linux-rust-prep
@@ -269,27 +267,11 @@ jobs:
         uses: ./.github/actions/setup-protoc
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@1.97.1
-        with:
-          targets: x86_64-unknown-linux-musl
+      - *pr-sdk-profile
       - uses: ./.github/actions/rust-cache
         with:
-          workspaces: |
-            libs/cua
-            tests/e2e/cua-sdk/rust
-            libs/cua-spacesd
-          shared-key: cua-e2e-fixtures
-          size: 6G
-      # An image without cua-spacesd gets the static musl build injected, so
-      # the suite tests this tree's daemon (same build as ci-cua-oci-spacesd).
-      # The shards point CUA_SPACESD_STATIC at this file in their checkout.
-      - name: Build the static cua-spacesd
-        working-directory: libs/cua-spacesd
-        run: |
-          set -euo pipefail
-          sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
-          cargo build --locked --profile static --target x86_64-unknown-linux-musl -p cua-spacesd --bin cua-spacesd
-          bash packaging/release/check-static-binary.sh target/x86_64-unknown-linux-musl/static/cua-spacesd
-          chmod +x target/x86_64-unknown-linux-musl/static/cua-spacesd
+          workspaces: libs/cua
+          shared-key: ${{ github.event_name == 'pull_request' && 'libs-cua-build-fixtures' || 'cua-e2e-fixtures' }}
       - name: Build the test fixtures
         run: tests/e2e/cua-sdk/ci-setup.sh --only fixtures
       - name: Pack
@@ -304,7 +286,7 @@ jobs:
           if-no-files-found: error
 
   build-rust-tests:
-    name: build / Rust test binaries
+    name: build / Rust test binaries, static cua-spacesd
     needs: [quick, changes]
     if: ${{ !failure() && !cancelled() && needs.changes.result == 'success' && ((github.event_name != 'pull_request' || !github.event.pull_request.draft) && (!startsWith(github.head_ref, 'release-please--branches--') && needs.changes.outputs.run != 'false')) && needs.quick.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
@@ -312,9 +294,6 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_INCREMENTAL: "0"
-      # One rustc per core of the 16-core runner (the workflow default of 4 is
-      # for the standard 4-core one).
-      CARGO_BUILD_JOBS: "16"
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - uses: ./.github/actions/linux-rust-prep
@@ -322,13 +301,28 @@ jobs:
         uses: ./.github/actions/setup-protoc
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          targets: x86_64-unknown-linux-musl
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: |
-            libs/cua
             tests/e2e/cua-sdk/rust
             libs/cua-spacesd
           shared-key: cua-e2e-rust-tests
+          size: 6G
+      - uses: ./.github/actions/apt-install
+        with:
+          packages: musl-tools
+      # An image without cua-spacesd gets the static musl build injected, so
+      # the suite tests this tree's daemon (same build as ci-cua-oci-spacesd).
+      # The shards point CUA_SPACESD_STATIC at this file in their checkout.
+      - name: Build the static cua-spacesd
+        working-directory: libs/cua-spacesd
+        run: |
+          set -euo pipefail
+          cargo build --locked --profile static --target x86_64-unknown-linux-musl -p cua-spacesd --bin cua-spacesd
+          bash packaging/release/check-static-binary.sh target/x86_64-unknown-linux-musl/static/cua-spacesd
+          chmod +x target/x86_64-unknown-linux-musl/static/cua-spacesd
       # The Rust half's own build (its own target directory), done once here
       # instead of inside `cargo test` on every shard.
       - name: Build the Rust half's test binaries
@@ -427,7 +421,7 @@ jobs:
           CUA_E2E_PLAYWRIGHT_DIR: ${{ runner.temp }}/pw
           CUA_E2E_RUST_THREADS: ${{ github.event_name == 'workflow_dispatch' && inputs.rust_threads || '2' }}
           CUA_E2E_TS_CONCURRENCY: ${{ github.event_name == 'workflow_dispatch' && inputs.ts_concurrency || '1' }}
-          # The static cua-spacesd the build-fixtures job made, in this checkout.
+          # The static cua-spacesd the build-rust-tests job made, in this checkout.
           CUA_SPACESD_STATIC: ${{ github.workspace }}/libs/cua-spacesd/target/x86_64-unknown-linux-musl/static/cua-spacesd
           # cua keeps 5 GiB free by default. On this disposable runner that
           # refused the suite's 4 GiB image builds with 7.5 GiB still free.
@@ -527,8 +521,8 @@ jobs:
             libs/cua
             tests/e2e/cua-sdk/rust
             libs/cua-spacesd
-          # Restores the CLI build family; never saves, so it cannot replace
-          # the entry the PR build job needs with its own mix.
+          # Restore the nightly CLI cache without replacing its contents
+          # with this job's mix of builds.
           shared-key: cua-e2e-cli
           save-if: "false"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4

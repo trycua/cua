@@ -208,9 +208,9 @@ Rules, in order:
    still requires it. For example, a change to `cua-spaces-app-core` runs the Rust, web and app lanes that build
    it or its dependents, but not `CI: Test Python` (which builds only `cua-sdk`) or the openkoalabot examples.
 
-`ci-gate` is the only required check, so nothing else needs a placeholder status. Main pushes, nightly and
-manual runs are not scoped: `quick` is skipped there, so each workflow runs in full on its own `push` and
-`schedule` triggers.
+Branch protection requires `ci-gate`, `contributor-attribution`, `validate` and
+`E2E gate / result`. Main pushes, nightly and manual runs skip `quick` and use each
+workflow's own triggers.
 
 **A pull request cannot narrow its own gate.** The gate checks out the map and both scripts from the base
 commit, not from the pull request. It reads the pull request's manifests only to add the dependency edges the
@@ -221,9 +221,9 @@ If the scope step fails for any reason, the gate fails. It never skips on error.
 
 ### Cua Driver pull requests
 
-The desktop gate reports `E2E gate / result` immediately by default. Add
-`e2e-gate` to any pull request, including a draft, to run the quick desktop
-lanes before entering the queue. See the [desktop test matrix](../../scripts/ci/README.md#cua-driver-desktop-e2e).
+Ready pull requests run affected Linux and Windows desktop checks alongside
+other CI. Add `e2e-gate` for extra coverage or to request quick checks on a
+draft. See the [desktop test matrix](../../scripts/ci/README.md#cua-driver-desktop-e2e).
 
 A [verified driver release](../../.github/scripts/cua_driver_release_pr_skip.py)
 can skip the reference builds, OCI images, OIDC, Linux portability and focused
@@ -243,14 +243,18 @@ results for the other workflows.
 
 | Workflow | Runs in the queue | Waits for the run after merge |
 | --- | --- | --- |
-| `E2E: Cua Driver release gate` (gated paths) | Linux lanes and Windows native, capture and installer checks on the affected platforms, plus the applicable Linux verification proof | Windows shared Electron and Tauri, hosted macOS, standalone browsers |
+| `E2E: Cua Driver release gate` (gated paths) | Verify successful desktop coverage for the exact PR head. Run affected checks for batches or missing coverage on a green PR | Windows shared Electron and Tauri, hosted macOS, standalone browsers |
 
 `CI: cua SDK` is not in the list: its Windows rust leg takes longer than the queue's timeout (its long test step
 compiles for 26 to 31 minutes and runs for about 17), so it runs after merge.
 
-The gate judges each queue run in addition to the pull request's run, never instead of it, so a queue run whose
-jobs were all skipped cannot hide a failing pull request run. The repository variable `CI_QUEUE_RUNS` set to
-`true` runs every workflow the change reaches instead of only the `queue` list.
+`ci-gate` waits at least 30 seconds for the queue runs to appear and requires
+every in-scope workflow triggered by `merge_group` to report. It waits for
+two identical listings of completed runs. Pull requests retain a 120-second
+minimum because path filters can suppress entire workflows. The gate judges
+PR and queue runs separately. Skipped queue jobs cannot hide a failing PR run.
+Set the repository variable `CI_QUEUE_RUNS` to `true` to run every workflow
+the change reaches.
 
 ### When a rerun turns green
 

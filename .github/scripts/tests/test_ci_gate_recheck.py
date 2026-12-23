@@ -13,12 +13,13 @@ import ci_gate_recheck as recheck  # noqa: E402
 
 RECHECK = yaml.safe_load((WORKFLOWS / 'ci-gate-recheck.yml').read_text())
 GATE_TEXT = (WORKFLOWS / 'ci-gate.yml').read_text()
+# The same jq predicate now filters the run list and the queue inventory.
+GATE_EXCLUSIONS = re.compile(re.search(r'scope_jq=.*?test\("([^"]+)"\)', GATE_TEXT).group(1))
 
 
 def gate_waits_on(path: Path) -> bool:
     """Mirror the gate's run filter: pull_request runs, minus the workflows it skips."""
-    skip = re.search(r'test\(\\"(claude-auto-fix[^"]*)\\"\)', GATE_TEXT).group(1).replace('\\\\', '\\')
-    if path.name in ('ci-gate.yml', 'ci-gate-recheck.yml') or re.search(skip, '/' + path.name):
+    if path.name in ('ci-gate.yml', 'ci-gate-recheck.yml') or GATE_EXCLUSIONS.search('/' + path.name):
         return False
     on = yaml.safe_load(path.read_text()).get(True) or {}
     keys = [on] if isinstance(on, str) else list(on)

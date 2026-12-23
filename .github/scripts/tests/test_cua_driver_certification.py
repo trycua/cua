@@ -198,7 +198,8 @@ def test_only_complete_forward_ungated_diff_can_reuse_an_ancestor():
     "libs/cua-driver/rust/crates/mac/src/lib.rs", "libs/cua-driver/rust/Cargo.lock",
     "libs/cua-driver/rust/Cargo.toml", "libs/cua-driver/scripts/install-local.sh",
     "scripts/ci/macos/run-hosted-rust-e2e.sh", ".github/actions/rust-cache/action.yml",
-    ".github/scripts/cua_driver_certification.py", ".github/workflows/e2e-rust-macos.yml",
+    ".github/scripts/cua_driver_certification.py", ".github/scripts/cua_driver_pr_gate.py",
+    ".github/workflows/e2e-rust-macos.yml",
 ])
 def test_stop_at_a_changed_gate_input(path):
     assert find_ancestor(comparison(path)) is None
@@ -218,7 +219,11 @@ def test_gate_marker_and_queue_checks_are_on_existing_trusted_jobs():
     jobs = yaml.safe_load((WORKFLOWS / gate.WORKFLOW).read_text())["jobs"]
     result_job = jobs["result"]
     assert result_job["name"] == "E2E gate / result"
-    evaluate, marker = result_job["steps"]
+    evaluate, pr_marker, marker = result_job["steps"]
+    assert "PR #${{ github.event.pull_request.number }} desktop checks:" in pr_marker["name"]
+    assert "github.event_name == 'pull_request'" in pr_marker["if"]
+    assert "github.event.pull_request.draft == false" in pr_marker["if"]
+    assert "needs.decide.outputs.run == 'true'" in pr_marker["if"]
     assert evaluate["name"] == "Evaluate lanes" and not evaluate.get("continue-on-error")
     assert "required=(linux windows macos browsers)" in evaluate["run"]
     assert marker["name"] == gate.FULL_STEP and not marker.get("continue-on-error")
@@ -441,3 +446,63 @@ def test_unverified_stable_candidates_fall_back_to_all_lanes(checkout, problem):
     else:
         pytest.fail(problem)
     preflight(checkout, False, problem.startswith("rebuild-"))
+
+
+def test_push_looks_past_replaced_pending_and_green_noop_runs_to_full_main():
+    from .test_cua_driver_e2e_quick_lane import run_decide
+
+    current = run(HEAD, number=130, status="in_progress", conclusion=None)
+    replaced = run(BASE, number=129, conclusion="cancelled")
+    noop = run(BASE, number=128)
+    certified = run(OTHER, number=127, event="schedule")
+    data = answers(current, replaced, noop, certified)
+    data[jobs_path(noop)]["jobs"][0]["steps"][1]["conclusion"] = "skipped"
+    env = dict(REPO=REPO, GITHUB_REPOSITORY=REPO, GITHUB_RUN_ID="130", PUSH_BEFORE=BASE, PUSH_AFTER=HEAD)
+    # Only the pending push that was replaced contained the driver edit.
+    data[f"repos/{REPO}/compare/{BASE}...{HEAD}"] = comparison("docs/a.md", base=BASE, head=HEAD)
+    delta = comparison("docs/a.md", "libs/cua-driver/rust/crates/cua-driver/src/main.rs", base=OTHER, head=HEAD)
+    delta.update(commits=[{"sha": BASE}, {"sha": HEAD}], total_commits=2, ahead_by=2)
+    data[f"repos/{REPO}/compare/{OTHER}...{HEAD}"] = delta
+    assert run_decide("push", data, **env)["run"] == "true"
+    delta["files"].pop()
+    out = run_decide("push", data, **env)
+    assert out["run"] == "false" and OTHER in out["reason"]
+    # A green no-op or cancelled run cannot authorize a release either.
+    with pytest.raises(gate.Refuse):
+        gate.find(data.__getitem__, REPO, HEAD, NOW)
+
+
+def test_metadata_skip_cannot_cover_an_uncertified_change_before_the_push():
+    from .test_cua_driver_e2e_quick_lane import run_decide
+
+    env = dict(REPO=REPO, GITHUB_REPOSITORY=REPO, GITHUB_RUN_ID="126", PUSH_BEFORE=BASE, PUSH_AFTER=HEAD)
+    data = answers(run(OTHER), run(BASE, number=124, conclusion="cancelled"))
+    data[f"repos/{REPO}/compare/{BASE}...{HEAD}"] = comparison(release.VERSION_FILE, base=BASE, head=HEAD)
+    data[f"repos/{REPO}/compare/{OTHER}...{HEAD}"] = comparison(release.VERSION_FILE, base=OTHER, head=HEAD)
+    data[f"repos/{REPO}/commits/{HEAD}/pulls"] = [{"number": 42}]
+    data[f"repos/{REPO}/pulls/42"] = dict(release_pr(), merged=True, state="closed", merge_commit_sha=HEAD)
+    data[f"repos/{REPO}/compare/{OTHER}...{BASE}"] = comparison("libs/cua-driver/rust/Cargo.toml")
+    assert run_decide("push", data, **env)["run"] == "true"
+    data[f"repos/{REPO}/compare/{OTHER}...{BASE}"] = comparison("docs/notes.md")
+    out = run_decide("push", data, **env)
+    assert out["run"] == "false" and "#42" in out["reason"]
+
+
+def test_push_preserves_narrow_selection_without_weakening_tag_certification():
+    data = answers(run(OTHER))
+    data[f"repos/{REPO}/compare/{OTHER}...{BASE}"] = comparison("libs/cua-driver/rust/README.md", "scripts/ci/README.md")
+    env = dict(GITHUB_RUN_ID="124", PUSH_BEFORE=OTHER, PUSH_AFTER=BASE)
+    assert OTHER in gate.push_skip(data.__getitem__, REPO, env, NOW)
+    assert find(data) is None
+
+
+@pytest.mark.parametrize("change", [
+    {"status": "in_progress", "conclusion": None}, {"conclusion": "failure"},
+    {"event": "pull_request"}, {"event": "merge_group"}, {"head_branch": "feature"},
+    {"created_at": (NOW - gate.MAX_AGE).isoformat()},
+])
+def test_no_valid_push_baseline_means_full_desktop_checks(change):
+    data = answers(run(OTHER, **change))
+    env = dict(GITHUB_RUN_ID="124", PUSH_BEFORE=OTHER, PUSH_AFTER=BASE)
+    with pytest.raises(gate.Refuse):
+        gate.push_skip(data.__getitem__, REPO, env, NOW)

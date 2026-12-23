@@ -9,6 +9,7 @@ desktop job and still pass. No artifact or mutable status is used as proof.
 from __future__ import annotations
 
 import datetime as dt
+from collections.abc import Iterator
 import os
 from pathlib import Path
 import re
@@ -33,8 +34,8 @@ def require_main(api: Api, repo: str, base: str) -> None:
         raise Refuse("main moved during certification")
 
 
-def compare_inputs(api: Api, repo: str, tested: str, base: str) -> str:
-    """Only cross an unambiguous, complete, forward diff outside the driver and its gate."""
+def compare_inputs(api: Api, repo: str, tested: str, base: str, *, for_push: bool = False) -> str:
+    """Check a complete forward diff. Release reuse is stricter than push selection."""
     if tested == base:
         return "same"
     diff = api(f"repos/{repo}/compare/{tested}...{base}")
@@ -56,13 +57,17 @@ def compare_inputs(api: Api, repo: str, tested: str, base: str) -> str:
         if entry["status"] not in ("added", "modified", "removed") or entry.get("previous_filename"):
             return "changed"
         path = entry["filename"]
-        if not path or gated(path) or path.startswith(("libs/cua-driver/", "scripts/ci/", ".github/actions/")):
+        if not path or gated(path) or path == release.VERSION_FILE:
+            return "changed"
+        # The push trigger includes documentation and other unrelated files.
+        # Preserve its narrow selection without weakening release certification.
+        if not for_push and path.startswith(("libs/cua-driver/", "scripts/ci/", ".github/actions/")):
             return "changed"
     return "same"
 
 
-def full_matrix(api: Api, repo: str, run: dict) -> bool:
-    """Require this attempt's successful result and its explicit full-run step."""
+def result_steps(api: Api, repo: str, run: dict) -> list[dict]:
+    """Read the unique successful result of this run attempt, including on a PR."""
     jobs = api(f"repos/{repo}/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100")
     if (not isinstance(jobs["jobs"], list) or type(jobs["total_count"]) is not int
             or jobs["total_count"] != len(jobs["jobs"])):
@@ -74,10 +79,22 @@ def full_matrix(api: Api, repo: str, run: dict) -> bool:
         raise Refuse("missing or ambiguous gate result")
     result = results[0]
     if (result["run_id"] != run["id"] or result["run_attempt"] != run["run_attempt"]
-            or result["head_sha"] != run["head_sha"] or result["head_branch"] != "main"
+            or result["head_sha"] != run["head_sha"] or result["head_branch"] != run["head_branch"]
             or result["status"] != "completed" or result["conclusion"] != "success"):
         raise Refuse("gate result does not certify this run attempt")
-    steps = [s for s in result["steps"] if s["name"] in ("Evaluate lanes", FULL_STEP)]
+    # A rerun can start between the workflow list and the attempt-specific
+    # job request. The old attempt's successful jobs remain readable.
+    current = api(f"repos/{repo}/actions/runs/{run['id']}")
+    if any(current[k] != run[k] for k in ("id", "head_sha", "run_attempt", "status", "conclusion")):
+        raise Refuse("gate changed while verifying the run attempt")
+    return result["steps"]
+
+
+def full_matrix(api: Api, repo: str, run: dict) -> bool:
+    """A successful, explicitly certified main matrix is the only release evidence."""
+    if run["event"] not in ("push", "schedule", "workflow_dispatch") or run["head_branch"] != "main":
+        raise Refuse("not a main gate run")
+    steps = [s for s in result_steps(api, repo, run) if s["name"] in ("Evaluate lanes", FULL_STEP)]
     if ([s["name"] for s in steps] != ["Evaluate lanes", FULL_STEP]
             or any(s["status"] != "completed" for s in steps) or steps[0]["conclusion"] != "success"):
         raise Refuse("missing full-matrix verdict")
@@ -85,18 +102,11 @@ def full_matrix(api: Api, repo: str, run: dict) -> bool:
         return False
     if steps[1]["conclusion"] != "success":
         raise Refuse("full matrix did not succeed")
-    # A rerun can start between the workflow list and the attempt-specific
-    # job request. The old attempt's successful jobs remain readable.
-    current = api(f"repos/{repo}/actions/runs/{run['id']}")
-    if any(current[k] != run[k] for k in ("id", "head_sha", "run_attempt", "status", "conclusion")):
-        raise Refuse("gate changed while verifying the run attempt")
     return True
 
 
-def find(api: Api, repo: str, base: str, now: dt.datetime) -> str | None:
-    """Return a citation, None if a run is needed, or refuse on red, pending or uncertain evidence."""
-    commit_sha(base)
-    page = api(f"repos/{repo}/actions/workflows/{WORKFLOW}/runs?branch=main&per_page=100")
+def gate_runs(api: Api, repo: str, query: str) -> list[dict]:
+    page = api(f"repos/{repo}/actions/workflows/{WORKFLOW}/runs?{query}&per_page=100")
     runs = page["workflow_runs"]
     if (not isinstance(runs, list) or type(page["total_count"]) is not int
             or len(runs) != min(100, page["total_count"])):
@@ -104,8 +114,11 @@ def find(api: Api, repo: str, base: str, now: dt.datetime) -> str | None:
     if (any(type(run["id"]) is not int or run["id"] <= 0 for run in runs)
             or len({run["id"] for run in runs}) != len(runs)):
         raise Refuse("ambiguous release gate run IDs")
-    # Don't cherry-pick an older green over a failure or a rerun in progress.
-    for run in sorted(runs, key=lambda r: r["id"], reverse=True):
+    return sorted(runs, key=lambda r: r["id"], reverse=True)
+
+
+def main_runs(api: Api, repo: str, now: dt.datetime) -> Iterator[dict]:
+    for run in gate_runs(api, repo, "branch=main"):
         if run["event"] not in ("push", "schedule", "workflow_dispatch"):
             continue
         if (run["path"] != f".github/workflows/{WORKFLOW}" or run["head_branch"] != "main"
@@ -117,7 +130,45 @@ def find(api: Api, repo: str, base: str, now: dt.datetime) -> str | None:
             raise Refuse("gate run is in the future")
         if now - created >= MAX_AGE:
             break
-        tested = commit_sha(run["head_sha"])
+        commit_sha(run["head_sha"])
+        if run["html_url"] != f"https://github.com/{repo}/actions/runs/{run['id']}":
+            raise Refuse("unexpected gate URL")
+        yield run
+
+
+def push_skip(api: Api, repo: str, env: dict, now: dt.datetime) -> str:
+    """Only plan work here. Never use this lookback to authorize a release."""
+    before = commit_sha(env["PUSH_BEFORE"])
+    after = commit_sha(env["PUSH_AFTER"])
+    run_id = int(env["GITHUB_RUN_ID"])
+    for run in main_runs(api, repo, now):
+        # Pending pushes can supersede each other. Neither a cancelled push
+        # nor a green no-op advances the last tested point on main.
+        if run["id"] >= run_id or run["status"] != "completed" or run["conclusion"] != "success":
+            continue
+        if not full_matrix(api, repo, run):
+            continue
+        tested = run["head_sha"]
+        inputs = compare_inputs(api, repo, tested, after, for_push=True)
+        if inputs == "newer":
+            raise Refuse("full gate is ahead of this push")
+        if inputs == "same":
+            return f"no changed desktop inputs since full gate {run['id']} on {tested}"
+        # Only the last verified metadata commit can be excluded. An
+        # untested driver change leading up to it still needs a full run.
+        reason = release.decide(env, api)
+        if compare_inputs(api, repo, tested, before, for_push=True) == "same":
+            return reason
+        raise Refuse("uncertified changes before the release commit")
+    raise Refuse("no recent full main certification")
+
+
+def find(api: Api, repo: str, base: str, now: dt.datetime) -> str | None:
+    """Return a citation, None if a run is needed, or refuse on red, pending or uncertain evidence."""
+    commit_sha(base)
+    # Don't cherry-pick an older green over a failure or a rerun in progress.
+    for run in main_runs(api, repo, now):
+        tested = run["head_sha"]
         inputs = compare_inputs(api, repo, tested, base)
         if inputs == "newer":
             continue
@@ -125,9 +176,7 @@ def find(api: Api, repo: str, base: str, now: dt.datetime) -> str | None:
             # This run predates a change to the gated tree. Stop here rather
             # than walking every older (and equally stale) run on main.
             return None
-        url = f"https://github.com/{repo}/actions/runs/{run['id']}"
-        if run["html_url"] != url:
-            raise Refuse("unexpected gate URL")
+        url = run["html_url"]
         if run["status"] != "completed" or run["conclusion"] != "success":
             raise Refuse(f"full gate {run['conclusion'] or run['status']} at {url}")
         if full_matrix(api, repo, run):
@@ -176,6 +225,9 @@ def main(mode: str) -> None:
     env = dict(os.environ)
     repo = env["GITHUB_REPOSITORY"]
     api = release.gh_api
+    if mode == "push":
+        print(push_skip(api, repo, env, dt.datetime.now(dt.timezone.utc)))
+        return
     if mode == "queue":
         release.decide(dict(env, EVENT="merge_group", REPO=repo), api)
         base = commit_sha(env["QUEUE_BASE"])

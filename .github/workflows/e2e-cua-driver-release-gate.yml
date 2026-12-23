@@ -1,33 +1,17 @@
 name: "E2E: Cua Driver release gate"
 
-# Desktop E2E for stable releases (Linux, Windows, hosted macOS and standalone
-# browsers). This workflow never publishes. Three sizes:
+# Ready PRs run the affected Linux and Windows checks on the PR merge
+# commit. The queue verifies the run for the exact PR head. Batches and
+# older PRs without coverage records still test the merged tree.
 #
-#   full   Linux, Windows and macOS full matrices and the standalone browser
-#          lanes (26 to 47 min per lane). Runs after merge and at release:
-#            - nightly 06:00 UTC against main's HEAD,
-#            - every push to main that touches the gated paths (runs queue, a
-#              burst of merges is one pending run for the newest commit),
-#            - a manual dispatch,
-#            - and in CD when the tag cannot reuse a full main certification.
-#   quick  Opt in on any PR (including a draft) with e2e-gate. Runs
-#          the shared Windows lane, the shared Linux lane and the hosted macOS
-#          shared lane (click, type, scroll, drag, focus and background input)
-#          plus its native lane (launch_app, focus, installed apps),
-#          plus the Linux verification-skill proof. Windows-only PRs also run Tauri. WebView2, WPF, WinUI3
-#          and GTK harnesses, the capture and installer lanes and the standalone
-#          browser lanes wait for the full run after merge.
+# The e2e-gate label opts drafts and unrelated changes into quick checks.
+# On a gated PR it adds shared Windows checks, the Linux proof and hosted
+# macOS (same-repo only) without replacing the required desktop matrix.
 #
-#   queue  Linux and Windows on the merged tree. A single-platform Rust change
-#          runs that platform. Hosted macOS cannot fit in the queue, so macOS
-#          changes retain the normal queue checks. The Linux verification
-#          proof also runs here instead of in a separate PR workflow.
-#
-# By default PRs defer desktop E2E to the merge queue. Gated paths come
-# from the base selector (.github/scripts/cua_driver_e2e_gate_paths.py).
-# Only verified cua-driver-rs release metadata skips the queue and push
-# lanes. The queue requires a full green main run. CD independently verifies
-# that evidence against the tag's parent before reusing it.
+# Only full runs on main can certify a release. Pushes compare with the
+# last full success so a newer pending push can safely replace an older
+# one. Nightly and manual runs always run the full matrix. CD rechecks
+# the tag and its parent independently or runs the full matrix on the tag.
 #
 # A full run that fails on main alerts (workflow-failure-alerts.yml, Alertmanager)
 # and opens or updates ONE tracking issue (the nightly-report job). The break is
@@ -49,7 +33,7 @@ name: "E2E: Cua Driver release gate"
 on:
   schedule:
     - cron: "0 6 * * *"
-  # After merge: the full suite for a change to the driver, its tests or this gate.
+  # A push may also cover earlier changes whose pending runs were replaced.
   push:
     branches: [main]
     paths:
@@ -57,6 +41,7 @@ on:
       - "scripts/ci/**"
       - ".github/scripts/cua_driver_e2e_gate_paths.py"
       - ".github/scripts/cua_driver_certification.py"
+      - ".github/scripts/cua_driver_pr_gate.py"
       - ".github/scripts/cua_driver_release_pr_skip.py"
       - ".github/workflows/e2e-rust-*.yml"
       - ".github/workflows/e2e-cua-driver-release-gate.yml"
@@ -82,16 +67,20 @@ concurrency:
 jobs:
   quick:
     name: quick
-    # CI: Quick runs independently on each PR. Only repeat its preflight
-    # here when the gate can actually start desktop jobs.
+    # Skip unrelated label events completely. Otherwise the labeled event
+    # fired alongside opened can start a second matrix or hide a red run.
     if: >-
       github.event_name == 'merge_group' ||
-      (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'e2e-gate'))
+      (github.event_name == 'pull_request' &&
+      (github.event.pull_request.draft == false || contains(github.event.pull_request.labels.*.name, 'e2e-gate')) &&
+      ((github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'e2e-gate'))
     uses: ./.github/workflows/ci-quick.yml
 
   decide:
     needs: quick
-    if: ${{ !failure() && !cancelled() && needs.quick.outputs.skip != 'true' }}
+    if: >-
+      !failure() && !cancelled() && needs.quick.outputs.skip != 'true' &&
+      ((github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'e2e-gate')
     name: "E2E gate / decide"
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -103,10 +92,13 @@ jobs:
       platform: ${{ steps.decide.outputs.platform }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-        if: github.event_name == 'push' || github.event_name == 'merge_group'
+        if: >-
+          github.event_name == 'push' || github.event_name == 'merge_group' ||
+          github.event.pull_request.head.ref == 'release-please--branches--main--components--cua-driver-rs'
         with:
-          # The decision script comes from the base branch; never run PR code here.
-          ref: ${{ github.event.repository.default_branch }}
+          # Always read trusted decision code, never from a PR or queue tree.
+          ref: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.sha }}
+          persist-credentials: false
           sparse-checkout: .github/scripts
       - id: decide
         name: Decide whether the gate lanes apply
@@ -116,6 +108,9 @@ jobs:
           PLATFORM: ${{ needs.quick.outputs.driver_platform }}
           DRIVER_GATED: ${{ needs.quick.outputs.driver_gated }}
           DRIVER_PROOF: ${{ needs.quick.outputs.driver_proof }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
           PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
           PUSH_BEFORE: ${{ github.event.before }}
           PUSH_AFTER: ${{ github.sha }}
@@ -125,84 +120,76 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          # Labeled PRs get quick. The queue runs its matrix or just the Linux
-          # verification proof. Push, schedule and manual runs get full.
           emit() {
-            { echo "run=$1"; echo "mode=$2"; echo "reason=$3"; echo "lanes=${4:-full}"; } >> "$GITHUB_OUTPUT"
+            { echo "run=$1"; echo "mode=$2"; echo "reason=$3"; echo "lanes=${4:-none}"; } >> "$GITHUB_OUTPUT"
             echo "platform=${5:-all}" >> "$GITHUB_OUTPUT"
-            echo "gate: run=$1 mode=$2 lanes=${4:-full} platform=${5:-all} ($3)"
+            echo "gate: run=$1 mode=$2 lanes=${4:-none} platform=${5:-all} ($3)"
           }
-          # The files two commits differ in, or nothing when that cannot be read in full: an API error on
-          # any page, or 300 files, where the compare API stops listing them.
-          compare_files() {
-            local out
-            out=$(gh api --paginate "repos/$REPO/compare/$1...$2" --jq '.files[] | .filename, (.previous_filename // empty)' 2>/dev/null) || return 0
-            (( $(grep -c . <<< "$out") < 300 )) || return 0
-            printf '%s\n' "$out"
-          }
-          # The required ci-gate checks the full certification on the release queue base. The helper
-          # prints `skip: <reason>` only after checking the PR's author, branch, base, labels and its full
-          # changed-file list (see the script); every other answer, a missing script included, runs the lanes.
           release_skip() {
-            local verdict=""
-            if [[ -f .github/scripts/cua_driver_release_pr_skip.py ]]; then
-              verdict=$(python3 .github/scripts/cua_driver_release_pr_skip.py) || verdict=""
-            fi
-            echo "release check: ${verdict:-not available}" >&2
+            local verdict
+            [[ -f .github/scripts/cua_driver_release_pr_skip.py ]] || return 1
+            verdict=$(python3 .github/scripts/cua_driver_release_pr_skip.py) || return 1
             [[ "$verdict" == "skip: "* && "$verdict" != *$'\n'* ]] || return 1
             printf '%s' "${verdict#skip: }"
           }
           if [[ "$EVENT" == push ]]; then
-            # Post-merge: the full suite when the pushed commits touch a gated path. The paths
-            # filter of the trigger is broad (all of libs/cua-driver); this narrows it to the
-            # globs the queue uses. Anything we cannot read runs the suite.
-            if reason=$(release_skip); then
-              emit false post-merge "$reason"; exit 0
-            fi
-            files=$(compare_files "$PUSH_BEFORE" "$PUSH_AFTER")
-            if [[ -z "$files" || "$PUSH_BEFORE" =~ ^0+$ ]]; then
-              emit true post-merge "push to ${GITHUB_REF_NAME}, changed files unreadable"; exit 0
-            fi
-            if [[ ! -f .github/scripts/cua_driver_e2e_gate_paths.py ]]; then
-              emit true post-merge "push to ${GITHUB_REF_NAME}, path script missing"; exit 0
-            fi
-            matched=$(python3 .github/scripts/cua_driver_e2e_gate_paths.py <<< "$files" | head -n 5)
-            if [[ -n "$matched" ]]; then
-              emit true post-merge "push touching gated paths, e.g. $(head -n 1 <<< "$matched")"
+            if reason=$(python3 .github/scripts/cua_driver_certification.py push) && [[ -n "$reason" ]]; then
+              emit false post-merge "$reason"
             else
-              emit false post-merge "push without gated paths"
+              emit true post-merge "changed or uncertified desktop inputs on main" full
             fi
             exit 0
           fi
-          if [[ "$EVENT" == merge_group ]]; then
-            # The merged result of the queued pull requests, when they touch a gated path. Anything we
-            # cannot read runs the lanes.
-            if reason=$(release_skip); then
-              emit false queue "$reason"; exit 0
+          if [[ "$EVENT" != pull_request && "$EVENT" != merge_group ]]; then
+            emit true "$([[ $EVENT == schedule ]] && echo nightly || echo manual)" "$EVENT on ${GITHUB_REF_NAME}" full
+            exit 0
+          fi
+          opt_in=false
+          mode=queue
+          if [[ "$EVENT" == pull_request ]]; then
+            mode=pr
+            if jq -e 'index("e2e-gate")' <<< "$PR_LABELS" >/dev/null; then opt_in=true; fi
+            if [[ "$PR_DRAFT" == true ]]; then
+              emit "$opt_in" pr "draft PR" quick
+              exit 0
             fi
-            # The base selector saw the complete --no-renames diff of this exact merge.
-            case "${PLATFORM:-}" in
-              linux|windows) emit true queue "platform source" queue "$PLATFORM"; exit 0 ;;
-            esac
-            if [[ "${DRIVER_GATED:-}" == false ]]; then
-              if [[ "${DRIVER_PROOF:-}" == true ]]; then
-                emit true queue "Linux verification proof only" verify linux
-              else
-                emit false queue "merge queue without gated paths"
-              fi
+          fi
+          # Metadata alone can skip. ci-gate independently requires a full
+          # main certification at the exact driver release queue base.
+          if reason=$(release_skip); then
+            emit false "$mode" "$reason" release
+            exit 0
+          fi
+          lanes=desktop
+          platform=all
+          # The trusted selector sees both sides of moves. An unknown scope
+          # and macOS-only changes retain both Linux and Windows.
+          if [[ "$PLATFORM" == linux || "$PLATFORM" == windows ]]; then
+            platform=$PLATFORM
+          elif [[ "$DRIVER_GATED" == false ]]; then
+            if [[ "$opt_in" == true ]]; then
+              emit true pr "label e2e-gate" quick; exit 0
+            elif [[ "$DRIVER_PROOF" == true ]]; then
+              lanes=verify
+              platform=linux
             else
-              emit true queue "merge queue touching gated paths or unknown scope" queue
+              emit false "$mode" "no gated paths"; exit 0
             fi
-            exit 0
           fi
-          if [[ "$EVENT" != pull_request ]]; then
-            emit true "$([[ $EVENT == schedule ]] && echo nightly || echo manual)" "$EVENT on ${GITHUB_REF_NAME}"
-            exit 0
+          if [[ "$opt_in" == true ]]; then
+            emit true pr "desktop checks plus label e2e-gate" expanded; exit 0
           fi
-          if jq -e 'index("e2e-gate")' <<< "$PR_LABELS" >/dev/null; then
-            emit true pr "label e2e-gate" quick; exit 0
+          # A base predating the verifier (including the rollout PR) runs the
+          # old queue lanes. Only an explicit fallback may bypass a refusal.
+          if [[ "$EVENT" == merge_group && -f .github/scripts/cua_driver_pr_gate.py ]]; then
+            if reason=$(python3 .github/scripts/cua_driver_pr_gate.py "$lanes" "$platform"); then
+              [[ -n "$reason" ]] || exit 1
+              emit false queue "$reason" reused; exit 0
+            else
+              [[ $? == 2 ]] || exit 1
+            fi
           fi
-          emit false pr "deferred to merge queue (add e2e-gate label to run on PR)"
+          emit true "$mode" "desktop checks required" "$lanes" "$platform"
 
   linux:
     name: "gate / Linux E2E"
@@ -214,9 +201,7 @@ jobs:
     uses: ./.github/workflows/e2e-rust-linux.yml
     with:
       ref: ${{ github.sha }}
-      # The opt-in always includes the proof. The queue runs it once on
-      # changes the separate Linux PR workflow used to cover.
-      verify_skill: ${{ needs.decide.outputs.lanes == 'quick' || (needs.decide.outputs.lanes == 'queue' && needs.quick.outputs.driver_proof == 'true') }}
+      verify_skill: ${{ needs.decide.outputs.lanes == 'quick' || needs.decide.outputs.lanes == 'expanded' || (needs.decide.outputs.lanes == 'desktop' && needs.quick.outputs.driver_proof == 'true') }}
       lane: ${{ needs.decide.outputs.lanes == 'quick' && 'shared' || needs.decide.outputs.lanes == 'verify' && 'verify' || 'all' }}
       harness_filter: ${{ needs.decide.outputs.lanes == 'quick' && 'electron' || '' }}
 
@@ -232,8 +217,8 @@ jobs:
       ref: ${{ github.sha }}
       # Keep Tauri even if a label broadens the selected platforms. The full matrix
       # keeps separate shards and includes the embedded WebView2 route.
-      lane: ${{ needs.decide.outputs.lanes == 'quick' && 'shared' || needs.decide.outputs.lanes == 'queue' && 'native,capture,installer' || 'all' }}
-      harness_filter: ${{ needs.decide.outputs.lanes == 'quick' && (needs.quick.outputs.driver_platform == 'windows' && 'electron,tauri' || 'electron') || '' }}
+      lane: ${{ needs.decide.outputs.lanes == 'quick' && 'shared' || needs.decide.outputs.lanes == 'desktop' && 'native,capture,installer' || 'all' }}
+      harness_filter: ${{ (needs.decide.outputs.lanes == 'quick' || needs.decide.outputs.lanes == 'expanded') && (needs.quick.outputs.driver_platform == 'windows' && 'electron,tauri' || 'electron') || '' }}
 
   # Hosted macOS seeds TCC state, so it never runs on pull_request events
   # (the probe rejects them). PRs use `macos-pr` below instead.
@@ -256,7 +241,7 @@ jobs:
   macos-pr:
     name: "gate / macOS hosted E2E (dispatched)"
     needs: [quick, decide]
-    if: ${{ !failure() && !cancelled() && needs.decide.outputs.run == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && needs.quick.outputs.skip != 'true' && (needs.decide.outputs.platform == 'all' || needs.decide.outputs.platform == 'macos') }}
+    if: ${{ !failure() && !cancelled() && needs.decide.outputs.run == 'true' && github.event_name == 'pull_request' && (needs.decide.outputs.lanes == 'quick' || needs.decide.outputs.lanes == 'expanded') && github.event.pull_request.head.repo.full_name == github.repository && needs.quick.outputs.skip != 'true' && (needs.decide.outputs.platform == 'all' || needs.decide.outputs.platform == 'macos') }}
     runs-on: ubuntu-latest
     # Hosted macOS runners queue for an hour or more under load, and the queue
     # time sits inside the dispatched run, so it counts against the wait below.
@@ -345,12 +330,12 @@ jobs:
     with:
       ref: ${{ github.sha }}
 
-  # The single check to require in branch protection. Skipped lanes pass
-  # when deferred. Labeled PRs need every requested lane green.
-  # quick runs only for labeled PRs and merge groups.
+  # The required result rejects missing lanes and failed PR evidence checks.
   result:
     name: "E2E gate / result"
-    if: ${{ always() && needs.quick.outputs.skip != 'true' }}
+    if: >-
+      always() && needs.quick.outputs.skip != 'true' &&
+      ((github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'e2e-gate')
     needs: [quick, decide, linux, windows, macos, macos-pr, browsers]
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -358,6 +343,7 @@ jobs:
       - name: Evaluate lanes
         env:
           RUN: ${{ needs.decide.outputs.run }}
+          REASON: ${{ needs.decide.outputs.reason }}
           LANES_SIZE: ${{ needs.decide.outputs.lanes }}
           PLATFORM: ${{ needs.decide.outputs.platform }}
           SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
@@ -370,17 +356,21 @@ jobs:
             echo "::error::gate decision job ${DECIDE}"; exit 1
           fi
           if [[ "$RUN" == false ]]; then
-            echo "Release-gate lanes not required for this change." | tee -a "$GITHUB_STEP_SUMMARY"
+            if [[ "$EVENT" == merge_group && ! "$LANES_SIZE" =~ ^(none|release|reused)$ ]]; then
+              echo "::error::missing queue verdict"; exit 1
+            fi
+            echo "Release-gate lanes not required: $REASON" | tee -a "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           [[ "$RUN" == true ]] || { echo "::error::missing run decision"; exit 1; }
           # A missing selector, an unexpected skip or any failed job fails the gate.
           case "$EVENT/$LANES_SIZE/$PLATFORM" in
-            pull_request/quick/all)
+            pull_request/quick/all|pull_request/expanded/all)
               required=(quick linux windows)
               if [[ "$SAME_REPO" == true ]]; then required+=(macos-pr); fi ;;
-            merge_group/queue/all) required=(quick linux windows) ;;
-            merge_group/verify/linux|merge_group/queue/linux|merge_group/queue/windows)
+            pull_request/desktop/all|merge_group/desktop/all) required=(quick linux windows) ;;
+            pull_request/verify/linux|pull_request/desktop/linux|pull_request/desktop/windows|\
+            merge_group/verify/linux|merge_group/desktop/linux|merge_group/desktop/windows)
               required=(quick "$PLATFORM") ;;
             push/full/all|schedule/full/all|workflow_dispatch/full/all)
               required=(linux windows macos browsers) ;;
@@ -394,6 +384,13 @@ jobs:
           done
           jq -e 'all(.[]; .result == "success" or .result == "skipped")' <<< "$LANES" >/dev/null
           echo "All release-gate lanes passed." | tee -a "$GITHUB_STEP_SUMMARY"
+      # A green draft, skipped gate or legacy opt-in is not desktop evidence.
+      # The queue verifies this step on the successful PR run attempt.
+      - name: "PR #${{ github.event.pull_request.number }} desktop checks: ${{ needs.decide.outputs.lanes }}/${{ needs.decide.outputs.platform }}/proof=${{ needs.quick.outputs.driver_proof }}"
+        if: >-
+          success() && github.event_name == 'pull_request' &&
+          github.event.pull_request.draft == false && needs.decide.outputs.run == 'true'
+        run: echo "PR desktop checks passed for $GITHUB_SHA." >> "$GITHUB_STEP_SUMMARY"
       # This step's success on this attempt is the evidence read through
       # Actions by cua_driver_certification.py. A no-op push has a green
       # result too, but skips this step. Evaluate lanes must pass first.

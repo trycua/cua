@@ -17,7 +17,7 @@ exclusive: a change that touches two areas runs both.
 | `libs/cua/**` (Rust core: SDK, daemon, CLI, spaces crates) | CI: cua SDK (rust lint, rust test, spaces e2e, bindings drift, python/node/browser smoke, kotlin; macOS and Windows legs with the `ci:full` label), CI: Cua Spaces (frontend + Rust tests; installer bundles only with the `ci:full` label), CI: Test Python, CI: openkoalabot-example (TypeScript and Tauri; its Swift job only for the rows below), CI: cua contrib providers, CI: cua your-cloud providers, CI: Check Docs |
 | `libs/cua/swift/**`, `libs/spaces-sdk-swift/**`, `libs/spaces-app-swift/**`, `libs/cua/crates/cua-sdk/**`, `libs/cua/crates/cua-sdk-native/**`, `libs/cua/proto/**`, the Rust workspace manifest, lockfile and toolchain pin, `.github/actions/setup-protoc/**`, `.github/actions/rust-cache/**`, or the Swift samples (`examples/infinite-canvas-swift/**`, `examples/openkoalabot-example-swift/**` and the files its tests read) | CI: infinite-canvas (Swift) and the Swift job of CI: openkoalabot-example, each 28 to 33 macOS minutes. The full list is in `.github/scripts/ci_swift_samples_scope.py`. Other `libs/cua/**` changes skip them. Both workflows scope pull requests and pushes to main by changed paths. The nightly schedule, manual runs, `ci:full` label and incomplete comparisons run the full builds. Release-please branches skip them as before |
 | `libs/cua-spacesd/**` | CI: cua-spacesd (3 OS + relay e2e), CI: Image doctor, CD: Image linux (build and gates only; amd64 slim only on a PR that leaves the image definitions and build scripts alone), CI: Images on the current cua-spacesd, openkoalabot (Tauri) |
-| `libs/cua-driver/**` | CI: Rust Linux / macOS / Windows unit, CI: Nix Linux Rust source, CI: cua-driver contract clients, driver quick feedback, Image doctor, CI: cua-spacesd. Add `e2e-gate` to run the [quick desktop lanes](../../scripts/ci/README.md#cua-driver-desktop-e2e) before the merge queue. |
+| `libs/cua-driver/**` | CI: Rust Linux / macOS / Windows unit, CI: Nix Linux Rust source, CI: cua-driver contract clients, driver quick feedback, Image doctor, CI: cua-spacesd. Ready PRs run the [affected desktop lanes](../../scripts/ci/README.md#cua-driver-desktop-e2e) alongside CI. Add `e2e-gate` for extra coverage or quick checks on drafts. |
 | `apps/cua-spaces/src/**` (web frontend only) | CI: Cua Spaces: vitest + typecheck and the Rust command-layer tests. The installer bundles (a Tauri app that does not ship) are not built on pull requests; add the `ci:full` label to build them, and then the Windows and macOS bundles run only when something other than `src/`, `public/`, `e2e/`, `tests/`, `docs/` or markdown changed |
 | `apps/cua-spaces/src-tauri/**` or anything native | CI: Cua Spaces (Rust command-layer tests compile and test the Tauri crate; all three bundles with the `ci:full` label) |
 | `apps/cua-spaces-macos/**` | CI: Cua Spaces for macOS (SwiftUI) |
@@ -35,8 +35,8 @@ Tauri installer bundles build on main pushes, manual runs and `ci:full` pull req
 ## Required checks
 
 Staging has no required status checks. trycua/cua requires `ci-gate`,
-`contributor-attribution` and `validate`; none of those are renamed or removed
-here. `contributor-attribution` is informational: it always passes and reports
+`contributor-attribution`, `validate` and `E2E gate / result`.
+`contributor-attribution` always passes and reports
 unresolved attribution as a warning. A workflow skipped by `paths:` never reports, so do not add a path-gated
 check to the required list without a gate job that always runs.
 

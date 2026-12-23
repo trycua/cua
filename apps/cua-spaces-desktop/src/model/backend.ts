@@ -212,6 +212,7 @@ export interface SpacesBackend {
   create(args: AppCreateSpaceArgs, createId: string, progress: (p: SpaceCreateProgress) => void): Promise<string>;
   cancelCreate(createId: string): Promise<void>;
   gpuChoices(): Promise<AppGpuChoice[] | null>;
+  /** Your machines that provide Spaces (`Spaces.hosts()`). Throws on errors or timeout. */
   hosts(): Promise<AppSpaceHost[]>;
   /** The hostname a reachable Space's cua-spacesd reported at the last `rows()`. */
   reportedHostname(id: string): string | null;
@@ -642,8 +643,9 @@ export class LiveSpacesBackend implements SpacesBackend {
   }
 
   async hosts(): Promise<AppSpaceHost[]> {
-    const hosts = await bounded(PROBE_SECONDS, () => this.cua.spaces().hosts());
-    return (hosts ?? []).map((h) => this.native.appSpaceHost(h));
+    const result = await withTimeout(PROBE_SECONDS, () => this.cua.spaces().hosts());
+    if (!result.ok) throw result.error;
+    return result.value.map((h) => this.native.appSpaceHost(h));
   }
 
   async add(url: string, token: string | null, name: string | null): Promise<void> {

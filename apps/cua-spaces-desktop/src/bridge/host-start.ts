@@ -24,8 +24,13 @@ import { hostParts } from "./host-parts";
  * (`isMachineDesktop` in the web UI), so the menu's count leaves them out
  * too (it said "4 Spaces" with 2 Spaces).
  */
-export function isMachineDesktop(space: Pick<AppSpace, "id" | "status" | "provider" | "host">): boolean {
+export function isMachineDesktop(
+  space: Pick<AppSpace, "id" | "status" | "provider" | "host"> & { sdk?: Pick<NonNullable<AppSpace["sdk"]>, "features"> | null },
+): boolean {
   if (space.status === "local" || space.id === "this-mac") return true;
+  if (space.provider === "direct" && !space.host && space.id.startsWith("direct:") && space.id.length > "direct:".length) {
+    return space.sdk?.features.includes("host_spaces") === true;
+  }
   if (space.provider !== "relay" || space.host || !space.id.startsWith("relay:")) return false;
   const own = space.id.slice("relay:".length);
   return own.length > 0 && !own.includes("/") && !own.startsWith("space-");

@@ -4571,6 +4571,12 @@
         },
         "pending": {
           "type": "boolean"
+        },
+        "hostsError": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -7625,6 +7631,12 @@
         },
         "pending": {
           "type": "boolean"
+        },
+        "hostsError": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [

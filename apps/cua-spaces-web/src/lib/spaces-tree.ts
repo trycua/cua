@@ -278,11 +278,17 @@ export function buildSpacesTree({
 
   const roots: TreeNode[] = [];
   for (const m of ordered) {
-    const own = m.current ? (spaces.find((s) => s.id === "this-mac") ?? null) : (spaces.find((s) => s.id === `relay:${m.id}`) ?? null);
+    const own = m.current
+      ? (spaces.find((s) => s.id === "this-mac") ?? null)
+      : m.via === "direct"
+        ? (spaces.find((s) => isMachineDesktop(s) && s.provider === "direct" && (s.name.trim() === m.id || s.id === `direct:${m.id}` || s.id === m.id)) ?? null)
+        : (spaces.find((s) => s.id === `relay:${m.id}`) ?? null);
     const id = computerSpaceId(m);
     const key = id ?? (m.current ? "this-mac" : `machine:${m.id}`);
     const kids = listed.filter(
-      (s) => !placed.has(s.id) && (m.current ? s.provider === "local" || (m.relayId !== undefined && s.host === m.relayId) : s.host === m.id),
+      (s) =>
+        !placed.has(s.id) &&
+        (m.current ? s.provider === "local" || (m.relayId !== undefined && s.host === m.relayId) : s.host === m.id || (own !== null && s.host === own.id)),
     );
     // This Mac before it is shared, with no Space on it: not a Space yet (the empty state offers "Add this Mac").
     if (m.current && !id && !m.connection && kids.length === 0) continue;

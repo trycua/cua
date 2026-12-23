@@ -7733,4 +7733,72 @@ mod tests {
         assert_eq!(fb.needs, &[Cap::LinuxSpace]);
         assert!(!fb.text.ends_with(": "));
     }
+
+    #[test]
+    fn direct_host_is_selectable_without_relay_or_clouds() {
+        let direct_only = WizardEnv {
+            default_location: Location::Local,
+            local_available: true,
+            local_reason: None,
+            local_backends: Some(vec!["container".into()]),
+            local_details: None,
+            max_cpus: 8,
+            host_arch: Some("arm64".into()),
+            lume_source: None,
+            linux_source: None,
+            storage: None,
+            clouds: vec![],
+            hosts: vec![SpaceHost {
+                id: "example-linux-host".into(),
+                name: "example-linux-host".into(),
+                via: "direct".into(),
+                online: true,
+                os: "linux".into(),
+                limits: vec![],
+                load: None,
+            }],
+            experiments: crate::experiments::Experiments::default(),
+            gpus: None,
+            name_seed: Some(1),
+        };
+        let state = initial(&direct_only);
+        let linux_state = reduce(
+            &state,
+            &WizardAction::ChooseOs { os: SpaceOs::Linux },
+            &direct_only,
+        );
+        let options = placement_options(&linux_state, &direct_only);
+        let entry = options
+            .iter()
+            .find(|o| o.id == "host:example-linux-host")
+            .expect("direct host offered for Linux without relay or clouds");
+        assert!(entry.enabled);
+        assert_eq!(entry.label, "example-linux-host");
+        assert_eq!(entry.detail, "Over Tailscale or your network");
+
+        let chosen = reduce(
+            &linux_state,
+            &WizardAction::ChoosePlacement {
+                on: "host:example-linux-host".into(),
+            },
+            &direct_only,
+        );
+        let v = view(&chosen, &direct_only);
+        assert!(v.can_continue);
+        assert_eq!(v.placement_id, "host:example-linux-host");
+        assert_eq!(create_args(&v.plan).on, "host:example-linux-host");
+
+        // On a Linux direct host, macOS is listed as disabled ("not a Mac").
+        let mac_state = reduce(
+            &state,
+            &WizardAction::ChooseOs { os: SpaceOs::Macos },
+            &direct_only,
+        );
+        let mac_entry = placement_options(&mac_state, &direct_only)
+            .into_iter()
+            .find(|o| o.id == "host:example-linux-host")
+            .unwrap();
+        assert!(!mac_entry.enabled);
+        assert!(mac_entry.label.contains("not a Mac"));
+    }
 }

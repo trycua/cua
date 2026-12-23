@@ -169,7 +169,7 @@ export interface MachinePageRow {
   online: boolean;
   /** `macos`, `linux`, `windows`, or empty when unknown. */
   os: string;
-  via: "local" | "relay";
+  via: "local" | "relay" | "direct";
   current: boolean;
   /** The device listed in this row. */
   device: string | null;

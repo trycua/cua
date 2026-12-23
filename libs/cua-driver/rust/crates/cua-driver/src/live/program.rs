@@ -293,17 +293,19 @@ impl Action {
         }
     }
 
+    pub fn static_point(&self) -> Option<[u32; 2]> {
+        match self {
+            Self::Click(Control::Pixel(p))
+            | Self::DoubleClick(Control::Pixel(p))
+            | Self::RightClick(Control::Pixel(p))
+            | Self::Type((Control::Pixel(p), _))
+            | Self::Hover(p) => Some(*p),
+            _ => None,
+        }
+    }
+
     pub fn uses_pixels(&self) -> bool {
-        matches!(
-            self,
-            Self::Click(Control::Pixel(_))
-                | Self::DoubleClick(Control::Pixel(_))
-                | Self::RightClick(Control::Pixel(_))
-                | Self::Scroll(_)
-                | Self::Type((Control::Pixel(_), _))
-                | Self::Hover(_)
-                | Self::Drag(_)
-        )
+        self.static_point().is_some() || matches!(self, Self::Drag(_) | Self::Scroll(_))
     }
 }
 

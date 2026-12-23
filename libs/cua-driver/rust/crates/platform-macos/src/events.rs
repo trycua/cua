@@ -426,6 +426,65 @@ fn filter_state() -> &'static Mutex<FilterState> {
     STATE.get_or_init(|| Mutex::new(FilterState::default()))
 }
 
+/// Recheck the same facts for window lists as for AXWindowCreated. A popup
+/// can predate the event subscription or gain focus while it is open, so
+/// neither a cached id nor an empty WindowServer title is sufficient.
+pub(crate) fn passive_popup_ids(windows: &[crate::windows::WindowInfo]) -> HashSet<u32> {
+    let mut candidates = HashMap::<i32, HashMap<u32, &crate::windows::WindowInfo>>::new();
+    for w in windows {
+        if w.is_on_screen
+            && has_passive_popup_window_info(w.window_id, w.pid, w.pid, w.layer, &w.title)
+            && windows.iter().any(|other| {
+                other.is_on_screen && other.pid == w.pid && other.window_id != w.window_id
+            })
+        {
+            candidates.entry(w.pid).or_default().insert(w.window_id, w);
+        }
+    }
+    let mut ids = HashSet::new();
+    for (pid, candidates) in candidates {
+        // SAFETY: the application and each returned AX window are retained
+        // for the duration of their reads and released exactly once below.
+        unsafe {
+            if !bindings::AXIsProcessTrusted() {
+                break;
+            }
+            let app = bindings::AXUIElementCreateApplication(pid);
+            if app.is_null() {
+                continue;
+            }
+            let _ = bindings::AXUIElementSetMessagingTimeout(app, AX_READ_TIMEOUT_SECONDS);
+            // Some apps expose a window only through AXChildren. Reuse the
+            // exact-target lookup, without probing for off-Space windows.
+            let (elements, _) = bindings::copy_ax_window_union(app, pid, None);
+            CFRelease(app.cast());
+            for element in elements {
+                let _ = bindings::AXUIElementSetMessagingTimeout(element, AX_READ_TIMEOUT_SECONDS);
+                if let Some(w) =
+                    bindings::ax_get_window_id(element).and_then(|id| candidates.get(&id))
+                {
+                    let candidate = WindowCandidate {
+                        id: w.window_id,
+                        pid,
+                        owner_pid: w.pid,
+                        layer: w.layer,
+                        cg_title: &w.title,
+                        ax_modal: bindings::copy_bool_attr(element, "AXModal"),
+                    };
+                    if classify_passive_auxiliary_popup(
+                        candidate,
+                        &mut LivePopupProbes { element, pid },
+                    ) {
+                        ids.insert(w.window_id);
+                    }
+                }
+                CFRelease(element.cast());
+            }
+        }
+    }
+    ids
+}
+
 fn rounded_bounds(info: &crate::windows::WindowDescription) -> Option<RoundedBounds> {
     if !info.is_on_screen {
         return None;

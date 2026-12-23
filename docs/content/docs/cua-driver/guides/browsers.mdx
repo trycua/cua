@@ -7,9 +7,23 @@ import { Callout } from 'fumadocs-ui/components/callout';
 
 ## Use the default MCP browser
 
-Call `browser` with `{}` to observe the selected or frontmost supported browser.
-To choose another browser process, select its PID with `apps`. The host
-must authorize access to the profile. Each turn returns the tabs, the page
+Call `apps` with `{}` first. Check `browser.cdp` for the app's front window.
+Discovery checks access without connecting to a debugging endpoint.
+
+| Status | Next step |
+| --- | --- |
+| `grant_required` | Select the PID with `apps` and use `computer`. By default, `cua-driver serve` starts in standard mode without `--grant existing-profile`. Only the host can supply that grant at startup. |
+| `available` | The host allows attachment and the driver has a setup path for this product. Call `browser` with `{}` to verify the window and connect. The browser may still require user consent. |
+| `attached` | Use `browser` to continue on the bound window. |
+| `endpoint_required` | The driver cannot enable remote debugging for this product. Use `browser` only if the browser or embedded app already exposes a DevTools endpoint. Otherwise use `computer`. |
+| `unavailable` | Use `computer`. The engine, window selection or host policy prevents attachment. |
+
+In bounded mode, the approved manifest must cover the profile and tools.
+The packed `browser` tool only attaches to an existing window. For an
+[isolated launch](#use-an-isolated-browser), use the full registry.
+
+`browser` uses the selected or frontmost supported browser. To choose
+another process, select its PID with `apps`. Each turn returns the tabs, the page
 address and title, controls with viewport coordinates and text. Later turns
 on the same page can show just the changes.
 
@@ -270,9 +284,11 @@ English UI labels only. On Windows, setup does not depend on the UI language. On
 Linux, setup accepts a localized browser, but the browser's internal setup page
 must show its English heading and checkbox.
 
-Helium on Linux and macOS attaches only when its profile already has a
-DevToolsActivePort endpoint owned by the approved process; the driver does not
-run setup for it. Its default profile is `~/.config/net.imput.helium` on Linux
+For Helium on Linux and macOS, the user can enable remote debugging at
+`helium://inspect/#remote-debugging`. With the grant, `apps` reports
+`endpoint_required` until attachment. Only `browser` checks that the profile's
+`DevToolsActivePort` endpoint belongs to the approved process.
+The default profile is `~/.config/net.imput.helium` on Linux
 and `~/Library/Application Support/net.imput.helium` on macOS. Windows Helium is
 not recognized.
 

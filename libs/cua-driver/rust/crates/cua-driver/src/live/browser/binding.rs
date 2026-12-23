@@ -135,13 +135,51 @@ pub(super) fn error_code(error: &anyhow::Error) -> Option<&str> {
     error.downcast_ref::<Refusal>().map(|e| e.code.as_str())
 }
 
+// The full registry can suggest launching an isolated copy of an Electron
+// app. The packed tool only attaches to the window the actor selected.
+fn needs_profile_setup(data: &Value) -> bool {
+    let refusal = &data["refusal"];
+    matches!(
+        refusal["code"].as_str(),
+        Some("browser_requires_setup" | "browser_consent_required")
+    ) && refusal["detail"]["reason"] != "embedded_application_endpoint_closed"
+}
+
+// Full-registry refusals may recommend tools and arguments that the packed
+// surface doesn't expose. Preserve all other messages and refusal codes.
+fn packed_advice(refusal: &Value) -> Option<&'static str> {
+    let detail = &refusal["detail"];
+    match detail["reason"].as_str() {
+        Some("embedded_application_endpoint_closed") => Some(
+            "This Electron app has no DevTools endpoint. Use computer, or ask the user \
+             to restart the app with --remote-debugging-port=0 before retrying.",
+        ),
+        Some("launch_grant_required") if detail["launch_grant"] == "existing-profile" => Some(
+            "Use apps to select this browser and control it with computer. To allow profile \
+             attachment, the host must restart the driver with --grant existing-profile.",
+        ),
+        _ if refusal["code"] == "background_unavailable"
+            && detail["background_attach_requires"] == "browser_window_on_another_space" =>
+        {
+            Some(
+                "Connecting may bring the browser forward for a consent prompt. Use computer, \
+                 or ask the user to bring the browser to the front before retrying.",
+            )
+        }
+        _ => None,
+    }
+}
+
 fn accepted(reply: &ToolResult, data: &Value) -> Result<()> {
     if reply.is_error
         || matches!(data["status"].as_str(), Some("refused" | "partial"))
         || !data["refusal"].is_null()
     {
-        let reason = data["refusal"]["message"].as_str().unwrap_or(&reply.text);
-        let code = data["refusal"]["code"]
+        let refusal = &data["refusal"];
+        let reason = packed_advice(refusal)
+            .or_else(|| refusal["message"].as_str())
+            .unwrap_or(&reply.text);
+        let code = refusal["code"]
             .as_str()
             .or_else(|| data["code"].as_str())
             .unwrap_or("command_failed");
@@ -234,13 +272,8 @@ impl Host<'_> {
         let (mut data, mut reply) = self
             .send(&driver, "get_browser_state", anchor.clone())
             .await?;
-        if matches!(
-            data["refusal"]["code"].as_str(),
-            Some("browser_requires_setup" | "browser_consent_required")
-        ) {
-            let mut setup = anchor.clone();
-            setup["strategy"] = json!({"kind":"existing_profile"});
-            setup["delivery_mode"] = json!(self.delivery());
+        if needs_profile_setup(&data) {
+            let setup = super::profile_args(anchor.clone(), self.live.driver.foreground);
             let (prep, receipt) = self.send(&driver, "browser_prepare", setup).await?;
             accepted(&receipt, &prep)?;
             ensure!(
@@ -341,6 +374,32 @@ mod tests {
             url: String::new(),
             active: Some(active),
         }
+    }
+
+    #[test]
+    fn an_embedded_app_without_an_endpoint_cannot_use_existing_profile_setup() {
+        let mut data = json!({"refusal":{
+            "code":"browser_requires_setup",
+            "detail":{"reason":"embedded_application_endpoint_closed"}
+        }});
+        assert!(!needs_profile_setup(&data));
+        assert!(packed_advice(&data["refusal"])
+            .unwrap()
+            .contains("--remote-debugging-port=0"));
+        data["refusal"]["detail"] = json!({"attachment":"needs_setup"});
+        assert!(needs_profile_setup(&data));
+        data["refusal"]["code"] = json!("browser_consent_required");
+        assert!(needs_profile_setup(&data));
+    }
+
+    #[test]
+    fn only_an_attach_foreground_refusal_suggests_bringing_the_browser_forward() {
+        let mut refusal = json!({"code":"background_unavailable"});
+        assert_eq!(packed_advice(&refusal), None);
+        refusal["detail"] = json!({"background_attach_requires":"browser_window_on_another_space"});
+        assert!(packed_advice(&refusal).unwrap().contains("computer"));
+        refusal["code"] = json!("browser_requires_setup");
+        assert_eq!(packed_advice(&refusal), None);
     }
 
     #[test]

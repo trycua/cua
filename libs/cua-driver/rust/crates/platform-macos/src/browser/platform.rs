@@ -1232,9 +1232,8 @@ impl BrowserPlatform for MacOsBrowserPlatform {
         // also activates it: its New Tab action does, and its address bar
         // only navigates on real keystrokes.
         Some(
-            "Chrome brings itself to the front to show its \"Allow remote debugging?\" prompt \
-             whenever a new DevTools connection opens (sessions then share that one connection), \
-             and turning remote debugging on needs Chrome in front",
+            "The browser can bring itself to the front to show its \"Allow remote debugging?\" \
+             prompt when a new DevTools connection opens",
         )
     }
 

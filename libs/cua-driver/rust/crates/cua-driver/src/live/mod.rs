@@ -194,16 +194,21 @@ struct Live {
     push: bool,
 }
 
-// macOS can attribute the system sharing indicator to the captured app.
-// It is not an app window and must never become a dialog or input target.
+// macOS can attribute the capture indicator and passive autocomplete
+// popups to the app. Only skip positively classified auxiliary surfaces.
+fn auxiliary_window(w: &Value) -> bool {
+    use cua_driver_contract::{WINDOW_KIND_PASSIVE_POPUP, WINDOW_KIND_SHARING_INDICATOR};
+    matches!(
+        w["kind"].as_str(),
+        Some(WINDOW_KIND_SHARING_INDICATOR | WINDOW_KIND_PASSIVE_POPUP)
+    )
+}
+
 fn authorized_windows(data: &Value, pid: u32) -> Result<(Windows, Option<u64>)> {
     let mut windows = Windows::new();
     let mut stack = BTreeMap::new();
     for w in data["windows"].as_array().context("invalid window list")? {
-        if w["pid"] != pid
-            || w["is_on_screen"] == false
-            || w["kind"] == cua_driver_contract::WINDOW_KIND_SHARING_INDICATOR
-        {
+        if w["pid"] != pid || w["is_on_screen"] == false || auxiliary_window(w) {
             continue;
         }
         if let Some(id) = w["window_id"].as_u64().filter(|id| *id != 0) {
@@ -385,7 +390,15 @@ fn frame_check(actions: &[program::Action], i: usize) -> Option<FrameCheck> {
         && actions[..i].iter().all(|a| matches!(a, Action::Expect(_)))
         && actions.iter().any(Action::uses_pixels)
     {
-        Some(FrameCheck::Anchor)
+        // A scroll needs the same surface and dimensions, but content can
+        // move under the pointer. Check every static target even if the plan
+        // starts with a scroll. Drags and mixed plans need the full frame.
+        let points = actions
+            .iter()
+            .filter(|a| !matches!(a, Action::Expect(_) | Action::Scroll(_)))
+            .map(Action::static_point)
+            .collect::<Option<Vec<_>>>();
+        Some(points.map_or(FrameCheck::Anchor, FrameCheck::Points))
     } else if action.uses_pixels() || action.is_text_block() {
         Some(FrameCheck::Surface)
     } else {
@@ -941,7 +954,10 @@ impl Live {
             #[cfg(feature = "experimental-realtime")]
             let check = if self.push {
                 Some(match check {
-                    Some(FrameCheck::Anchor) => FrameCheck::WaitForAnchor,
+                    Some(FrameCheck::Points(points)) if points.is_empty() => {
+                        FrameCheck::Points(points)
+                    }
+                    Some(FrameCheck::Anchor | FrameCheck::Points(_)) => FrameCheck::WaitForAnchor,
                     _ => FrameCheck::Surface,
                 })
             } else {
@@ -954,7 +970,7 @@ impl Live {
                         break 'checks Some(reason.to_string());
                     }
                 }
-                if let Some(check) = check {
+                if let Some(check) = &check {
                     if let Err(reason) = camera.verify_pixels(check).await {
                         break 'checks Some(reason.to_string());
                     }
@@ -1110,7 +1126,7 @@ impl Live {
             "Action {n}: activated window {} for hover.",
             view.window
         ));
-        camera.verify_pixels(FrameCheck::Surface).await?;
+        camera.verify_pixels(&FrameCheck::Surface).await?;
         ensure!(
             stable(&self.windows, &self.windows(log).await?, view.window)
                 && Instant::now() < deadline
@@ -1543,8 +1559,38 @@ mod tests {
                 Some(Surface)
             ]
         );
-        assert_eq!(checks(&turn.actions[2..4]), [Some(Anchor), Some(Surface)]);
+        assert_eq!(
+            checks(&turn.actions[2..4]),
+            [
+                Some(FrameCheck::Points(vec![[8, 9], [10, 20]])),
+                Some(Surface)
+            ]
+        );
         assert_eq!(checks(&turn.actions[..2]), [None, None]);
+    }
+
+    #[test]
+    fn only_point_inputs_can_ignore_unrelated_repaints() {
+        let turn: Turn = serde_json::from_value(json!({"actions":[
+            {"expect":"Ready"}, {"right_click":[1,2]}, {"double_click":{"point":[3,4]}},
+            {"scroll":{"x":5,"y":6,"direction":"up","amount":1}}, {"hover":[7,8]},
+            {"drag":[1,2,3,4]}
+        ]}))
+        .unwrap();
+        assert_eq!(
+            frame_check(&turn.actions[..5], 1),
+            Some(FrameCheck::Points(vec![[1, 2], [3, 4], [7, 8]]))
+        );
+        assert_eq!(
+            frame_check(&turn.actions[3..4], 0),
+            Some(FrameCheck::Points(vec![]))
+        );
+        assert_eq!(
+            frame_check(&turn.actions[3..5], 0),
+            Some(FrameCheck::Points(vec![[7, 8]]))
+        );
+        assert_eq!(frame_check(&turn.actions, 1), Some(FrameCheck::Anchor));
+        assert_eq!(frame_check(&turn.actions[5..], 0), Some(FrameCheck::Anchor));
     }
 
     #[test]
@@ -1765,6 +1811,29 @@ mod tests {
                 .collect::<Vec<_>>(),
             [1]
         );
+    }
+
+    #[test]
+    fn passive_autocomplete_keeps_enter_on_the_original_window() {
+        let mut data = json!({"windows":[
+            {"pid":5,"window_id":1,"title":"Home","z_index":1}
+        ]});
+        let (before, _) = authorized_windows(&data, 5).unwrap();
+        data["windows"].as_array_mut().unwrap().push(json!({
+            "pid":5, "window_id":57919, "title":"", "layer":0, "z_index":2,
+            "kind":"passive_popup"
+        }));
+        let (typing, front) = authorized_windows(&data, 5).unwrap();
+        assert!(stable(&before, &typing, 1));
+        assert_eq!(front, Some(1));
+        assert_eq!(select(&before, &typing, Some(1)), Some(1));
+        assert!(stable(&typing, &before, 1));
+        // Identical geometry and title without a fresh AX proof could be
+        // a real dialog. Stop the plan and show that new window.
+        data["windows"][1]["kind"] = Value::Null;
+        let (dialog, _) = authorized_windows(&data, 5).unwrap();
+        assert!(!stable(&before, &dialog, 1));
+        assert_eq!(select(&before, &dialog, Some(1)), Some(57919));
     }
 
     #[test]

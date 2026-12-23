@@ -865,7 +865,6 @@ impl Relay {
                 return Some((role, Vec::new()));
             }
         }
-        let host = record.host.as_deref().and_then(|h| self.directory.get(h));
         let teams: Vec<String> = if self.org.source() == crate::org_access::TeamsSource::Org {
             // Organizations: what the Spaces API last answered (asked on
             // every open; dropped by a membership push), only while the
@@ -884,7 +883,7 @@ impl Relay {
             orgs.into_iter().map(|(o, _)| o).collect()
         } else {
             self.teams
-                .access(record, host.as_ref(), &who.account)
+                .access(record, None, &who.account)
                 .into_iter()
                 .map(|(t, _)| t)
                 .collect()

@@ -26,7 +26,7 @@
 //! organization path is evaluated beside it and every disagreement is
 //! logged), or `org` (this module only; `/v1/teams/*` answers 410).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -337,6 +337,83 @@ pub struct OrgCounters {
     pub token_refused: AtomicU64,
     /// Calls to the Spaces API repeated after a connect-phase error.
     pub connect_retries: AtomicU64,
+}
+
+type NestedSets = HashMap<String, HashMap<String, HashSet<String>>>;
+type MachineUserRoles = HashMap<String, HashMap<String, BTreeMap<String, bool>>>;
+
+/// Point-in-time indexed view of cached organization access entries for one
+/// mesh map recomputation pass.
+#[derive(Default)]
+pub(crate) struct OrgSnapshot {
+    /// `machine -> owner -> { org }` for `device == ""` entries with `member`.
+    owner_members: NestedSets,
+    /// `machine -> sub -> { org -> viewer_only }` for `member && machine_in_org`.
+    roles: MachineUserRoles,
+    /// `sub -> [machine]` (each machine once per sub).
+    machines_by_sub: HashMap<String, Vec<String>>,
+    /// `sub -> device -> { org }` for entries with `device_approved`.
+    approved_devices: NestedSets,
+    /// `owner -> person_lower -> allowed`.
+    shares: HashMap<String, HashMap<String, bool>>,
+}
+
+impl OrgSnapshot {
+    pub(crate) fn org_roles(&self, sub: &str, owner: &str, machine: &str) -> Vec<(&str, bool)> {
+        let Some(orgs) = self.roles.get(machine).and_then(|by_sub| by_sub.get(sub)) else {
+            return Vec::new();
+        };
+        let Some(owner_orgs) = self
+            .owner_members
+            .get(machine)
+            .and_then(|by_owner| by_owner.get(owner))
+        else {
+            return Vec::new();
+        };
+        orgs.iter()
+            .filter(|(org, _)| owner_orgs.contains(org.as_str()))
+            .map(|(org, viewer)| (org.as_str(), *viewer))
+            .collect()
+    }
+
+    pub(crate) fn subs_for_machine(&self, machine: &str) -> impl Iterator<Item = &str> {
+        self.roles
+            .get(machine)
+            .into_iter()
+            .flat_map(|by_sub| by_sub.keys().map(String::as_str))
+    }
+
+    pub(crate) fn machines_for_sub(&self, sub: &str) -> impl Iterator<Item = &str> {
+        self.machines_by_sub
+            .get(sub)
+            .into_iter()
+            .flat_map(|machines| machines.iter().map(String::as_str))
+    }
+
+    pub(crate) fn device_approved(&self, sub: &str, orgs: &[(&str, bool)], device: &str) -> bool {
+        let Some(approved) = self
+            .approved_devices
+            .get(sub)
+            .and_then(|by_device| by_device.get(device))
+        else {
+            return false;
+        };
+        orgs.iter().any(|(org, _)| approved.contains(*org))
+    }
+
+    pub(crate) fn share_allowed(&self, owner: &str, who_keys: &[String]) -> Option<bool> {
+        let by_owner = self.shares.get(owner)?;
+        let mut seen = false;
+        for w in who_keys {
+            if let Some(&allowed) = by_owner.get(&w.to_ascii_lowercase()) {
+                if allowed {
+                    return Some(true);
+                }
+                seen = true;
+            }
+        }
+        seen.then_some(false)
+    }
 }
 
 /// The organization access path: API client plus caches.
@@ -1322,6 +1399,108 @@ impl OrgAccess {
         entries.iter().any(|(k, e)| {
             k.sub == sub && k.device == device && orgs.contains(&k.org) && e.answer.device_approved
         })
+    }
+
+    /// Indexed snapshot of the cached organization access and share tables for
+    /// one mesh map recomputation pass (at most one lock per table, avoiding
+    /// per-pair scans during [`crate::mesh`]).
+    pub(crate) fn mesh_snapshot(
+        &self,
+        include_orgs: bool,
+        include_shares: bool,
+        has_machine: impl Fn(&str) -> bool,
+        has_user: impl Fn(&str) -> bool,
+    ) -> OrgSnapshot {
+        let mut snap = OrgSnapshot::default();
+        if include_orgs {
+            let entries = self.entries.lock().expect("org entries");
+            for (k, e) in entries.iter() {
+                if e.answer.member && k.device.is_empty() && has_machine(&k.machine) {
+                    snap.owner_members
+                        .entry(k.machine.clone())
+                        .or_default()
+                        .entry(k.sub.clone())
+                        .or_default()
+                        .insert(k.org.clone());
+                }
+                if e.answer.member
+                    && e.answer.machine_in_org
+                    && has_machine(&k.machine)
+                    && has_user(&k.sub)
+                {
+                    snap.roles
+                        .entry(k.machine.clone())
+                        .or_default()
+                        .entry(k.sub.clone())
+                        .or_default()
+                        .insert(k.org.clone(), e.answer.viewer_only());
+                }
+                if e.answer.device_approved && has_user(&k.sub) {
+                    snap.approved_devices
+                        .entry(k.sub.clone())
+                        .or_default()
+                        .entry(k.device.clone())
+                        .or_default()
+                        .insert(k.org.clone());
+                }
+            }
+            drop(entries);
+            for (machine, by_sub) in &snap.roles {
+                for sub in by_sub.keys() {
+                    snap.machines_by_sub
+                        .entry(sub.clone())
+                        .or_default()
+                        .push(machine.clone());
+                }
+            }
+        }
+        if include_shares {
+            let shares = self.shares.lock().expect("share entries");
+            for ((owner, person), e) in shares.iter() {
+                snap.shares
+                    .entry(owner.clone())
+                    .or_default()
+                    .insert(person.clone(), e.allowed);
+            }
+        }
+        snap
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_cached_for_test(
+        &self,
+        sub: &str,
+        org: &str,
+        machine: &str,
+        device: &str,
+        answer: AccessAnswer,
+    ) {
+        self.entries.lock().expect("org entries").insert(
+            Key {
+                sub: sub.to_owned(),
+                org: org.to_owned(),
+                machine: machine.to_owned(),
+                device: device.to_owned(),
+            },
+            Entry {
+                answer,
+                at: self.config.clock.now(),
+                ttl: self.ttl(),
+            },
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_share_for_test(&self, owner: &str, person: &str, allowed: bool) {
+        self.shares.lock().expect("share entries").insert(
+            (owner.to_owned(), person.to_ascii_lowercase()),
+            ShareEntry {
+                allowed,
+                no_team: false,
+                at: Instant::now(),
+                ttl: self.ttl(),
+            },
+        );
     }
 
     /// The machines of organization `org` (ETag-revalidated once the

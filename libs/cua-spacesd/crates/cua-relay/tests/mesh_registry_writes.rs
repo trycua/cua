@@ -125,3 +125,74 @@ async fn reconnects_that_change_nothing_do_not_rewrite_the_registry() {
         "last_seen written at shutdown"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ephemeral_and_unpaired_static_clients_do_not_rewrite_the_registry() {
+    let dir = tempfile::tempdir().unwrap();
+    let relay = Relay::new(RelayConfig {
+        tokens: vec!["reg".into()],
+        admin_token: Some("admin".into()),
+        state_file: Some(dir.path().join("state.json")),
+        ..RelayConfig::default()
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let serving = relay.clone();
+    let server = tokio::spawn(async move {
+        let _ = serving
+            .serve(listener, async {
+                let _ = stopped.await;
+            })
+            .await;
+    });
+
+    // Seed the registry with one persistent machine so mesh write counter is present.
+    let machine = Mesh::start(MeshConfig::new(
+        url.clone(),
+        NodeKind::Machine,
+        Some(dir.path().join("m.json")),
+        cua_mesh::static_auth(vec![
+            ("authorization".into(), "Bearer reg".into()),
+            ("x-cua-machine-id".into(), "machine-0001".into()),
+        ]),
+    ))
+    .await
+    .unwrap();
+    machine.wait_ready(Duration::from_secs(10)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let baseline = mesh_writes(&url).await;
+
+    // Fresh ephemeral clients (no identity path) and unpaired persistent static
+    // clients are omitted from `encode()` and must receive their initial empty
+    // netmap without rewriting the registry.
+    for i in 0..3 {
+        let identity = if i == 2 {
+            Some(dir.path().join("unpaired-client.json"))
+        } else {
+            None
+        };
+        let client = Mesh::start(MeshConfig::new(
+            url.clone(),
+            NodeKind::Client,
+            identity,
+            cua_mesh::static_auth(Vec::new()),
+        ))
+        .await
+        .unwrap();
+        client.wait_ready(Duration::from_secs(10)).await.unwrap();
+        assert!(client.peers().is_empty());
+        client.shutdown();
+    }
+    connected(&url, 1).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(
+        mesh_writes(&url).await - baseline,
+        0,
+        "ephemeral and unpaired static clients must not trigger registry writes"
+    );
+
+    machine.shutdown();
+    let _ = stop.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(10), server).await;
+}

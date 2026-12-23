@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.34.4](https://github.com/trycua/cua/compare/cua-sdk-v0.34.3...cua-sdk-v0.34.4) (2026-12-23)
+
+
+### Bug Fixes
+
+* **daemon:** enforce single-instance takeover and stop concurrent launches ([#10196](https://github.com/trycua/cua/issues/10196)) ([be9186d](https://github.com/trycua/cua/commit/be9186dced1c6c61cc287adf025a77daef66e62b))
+
 ## [0.34.3](https://github.com/trycua/cua/compare/cua-sdk-v0.34.2...cua-sdk-v0.34.3) (2026-12-23)
 
 

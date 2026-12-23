@@ -1,14 +1,10 @@
 #!/usr/bin/env python3
 """Check a release commit's changelog against the PRs it carries, before it merges.
 
-Release Please builds a release PR from main at one moment. A pull request that
-merges after that, and before the release PR does, is in the tagged commit but
-not in the immutable changelog, and the release workflow's attribution preflight
-then fails after the tag exists (cua-driver-rs 0.47.20 and 0.41.5). This runs
-the same `release_attribution.py collect` on a commit that has main's newest
-state and the release PR's changes: the pull request head on a PR, and the merge
-queue commit in the queue, where it fails the required ci-gate and ejects the
-release PR. Release Please then rebuilds it with the missing entry.
+Both validation and the merge queue pass the original Driver PR head R.
+The range previous_tag..R excludes changes on main after R's tested parent.
+Other releases use the PR head during validation and the queue commit in
+the queue, so a changelog missing intervening changes blocks the merge.
 """
 
 from __future__ import annotations
@@ -117,6 +113,14 @@ def run(argv: list[str] | None = None) -> int:
     args.output_dir.mkdir(parents=True, exist_ok=True)
     failed = False
     for version_file in version_files:
+        if PRODUCTS[version_file][0] == "cua-driver-rs":
+            # collect reads the changelog from disk but enumerates commits
+            # from --ref. Never mix a queue checkout with the tagged PR head.
+            checked_out = subprocess.check_output(
+                ["git", "-C", str(args.repo_root), "rev-parse", "HEAD"], text=True,
+            ).strip()
+            if checked_out != args.head_sha:
+                raise ValueError("Driver attribution must run in the release head checkout")
         version = (args.repo_root / version_file).read_text().strip()
         output = args.output_dir / f"{PRODUCTS[version_file][0]}-release-manifest.json"
         command = [

@@ -179,13 +179,20 @@ subsequent change in the PR review record.
 ### Automatic release gate
 
 Stable releases require a full green Linux, Windows, hosted macOS and
-standalone-browser gate on `main` before auto-merge. The required merge
-queue check repeats that decision on the queued tree. The
+standalone-browser gate on `main` before auto-merge. Release Please puts
+one metadata commit on the latest certified commit that contains the
+previous release's version sync and the pinned release tooling. The
 [certification check](../../.github/scripts/cua_driver_certification.py)
-accepts the newest applicable full gate from the past 14 days. It checks
-the successful run attempt's full-matrix step. A green no-op push cannot
-certify a release. Unrelated changes on `main` can carry evidence forward
-only across a complete comparison that leaves driver and gate inputs intact.
+requires a successful full-matrix step on that exact parent within 14 days.
+A newer failure on identical inputs invalidates the pass. Later driver
+changes on `main` can fail their own gate without blocking this release.
+The queue checks both the merge delta and the PR head, then verifies
+attribution from the previous tag through the PR head.
+
+The squash merge updates versions, lockfiles and the changelog on `main`.
+The [tagger](../../.github/scripts/tag_driver_release.py) rechecks the merged
+PR and tags its original head. The next changelog starts at the merge base
+of that tag and `main`, so it includes changes between the pin and the squash.
 
 For a stable tag or `rebuild_tag`, CD verifies the bot's merged release PR,
 the tag, the checked-out commit and the complete first-parent diff. Only the
@@ -416,7 +423,7 @@ The canonical installers (`https://cua.ai/driver/install.sh` and `install.ps1`) 
 
 A stable release has exactly one path to users, and nobody dispatches anything along it:
 
-1. After full desktop certification on `main`, merging the Release Please pull request creates the `cua-driver-rs-v*` tag and a draft release.
+1. After the Release Please PR merges, the release App creates the `cua-driver-rs-v*` tag and a draft release at the PR head on its certified parent.
 2. The tag push runs `.github/workflows/cd-rust-cua-driver.yml`. It builds every artifact, verifies the [desktop evidence](#automatic-release-gate) or runs all suites on the tag, and verifies the candidate signatures.
 3. `release` publishes the draft only after all of those pass.
 4. The published assets are verified again. Only then does `advance-installer-version` bake the new version into the installers on `main`.
@@ -524,11 +531,13 @@ delaying the next test or mixing output with a retry.
 
 The [release metadata check](../../.github/scripts/cua_driver_release_pr_skip.py)
 can skip the PR and queue lanes for a verified `cua-driver-rs` Release Please
-change. A push can skip that commit only when earlier changes are covered. The required queue and tag checks still verify certification. An incomplete diff,
+change. A push can skip the squash commit only when earlier changes are
+covered. The queue and tag checks still verify the PR parent's certification.
+An incomplete diff,
 an unexpected file, a different author or branch, an API error or `e2e-gate`
 keeps the normal checks. See [release timing and holds](../../docs/release-hold.md).
 
-A failed scheduled or post-merge full run opens or updates one issue, "Cua Driver release gate failing on main (nightly)". The failed run also posts to #releases through the GitHub Slack app workflow-run subscription. Rerun a flake or fix the break on `main` while the release PR waits.
+A failed scheduled or post-merge full run opens or updates one issue, "Cua Driver release gate failing on main (nightly)". The failed run also posts to #releases through the GitHub Slack app workflow-run subscription. Rerun a flake or fix the break on `main` before shipping the affected changes.
 
 **Retry once.** In lanes with retry enabled a failed case is rerun once (`lib/e2e-retry-once.sh`, and `Invoke-CargoTest` in the Windows runner). A pass on the retry is flaky: it is listed under "Flaky cases" in the job summary and in the tracking issue, and does not fail the gate. Two failures are a real failure. The first attempt's rows, trajectory and log are kept under `retried-attempts/` in the lane artifact. Windows standalone browser failures remain fatal. This lane records video on a GitHub rerun of the job and schedules no extra tests.
 

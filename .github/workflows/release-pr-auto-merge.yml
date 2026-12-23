@@ -20,8 +20,8 @@ on:
     branches: [main]
   push:
     branches: [main]
-  # Wake the sweep promptly. The script independently verifies the full matrix
-  # against live main, including when a green push skipped the desktop jobs.
+  # Wake the sweep promptly. The script verifies the full matrix on the
+  # Driver PR's exact parent, which can be behind the current tip of main.
   workflow_run:
     workflows: ["E2E: Cua Driver release gate"]
     types: [completed]

@@ -10,12 +10,13 @@ name: "E2E: Cua Driver release gate"
 #
 # Only full runs on main can certify a release. Pushes compare with the
 # last full success so a newer pending push can safely replace an older
-# one. Nightly and manual runs always run the full matrix. CD rechecks
-# the tag and its parent independently or runs the full matrix on the tag.
+# one. Nightly and manual runs always run the full matrix. Driver releases
+# pin the PR's parent to a full pass. CD independently verifies the tagged
+# PR head and its parent or runs the full matrix on the tag.
 #
 # A full run that fails on main alerts (workflow-failure-alerts.yml, Alertmanager)
 # and opens or updates ONE tracking issue (the nightly-report job). The break is
-# already on main. Fix it forward while the release PR waits for green.
+# already on main. A newer failure blocks pins with identical inputs.
 #
 # macOS    hosted macOS seeds TCC state, so e2e-rust-macos.yml refuses
 #          pull_request events. On labeled PRs (same-repo only) the `macos-pr`
@@ -160,7 +161,7 @@ jobs:
             fi
           fi
           # Metadata alone can skip. ci-gate independently requires a full
-          # main certification at the exact driver release queue base.
+          # main certification at the Driver release PR's exact parent.
           if reason=$(release_skip); then
             emit false "$mode" "$reason" release
             exit 0
@@ -456,7 +457,7 @@ jobs:
           if [[ -n "$failed" ]]; then status="FAILING"; else status="passing, with flaky cases"; fi
           body="Cua Driver release gate (${MODE:-nightly} full run) on main @ \`${SHA:0:12}\` is **${status}** ($(date -u +%FT%TZ), [run]($RUN_URL))."$'\n\n'
           if [[ -n "$failed" ]]; then
-            body+="### Failed lanes"$'\n\n'"$failed"$'\n\n'"A case counts as failed only after a retry also failed. The driver release PR waits for a green full gate on main before tagging. Rerun a flake or fix the break on main."$'\n\n'
+            body+="### Failed lanes"$'\n\n'"$failed"$'\n\n'"A case counts as failed only after a retry also failed. This failure blocks releases with the same inputs. Rerun a flake or fix the break on main."$'\n\n'
           fi
           [[ -z "$flaky" ]] || body+="$flaky"$'\n\n'
           body+="This issue is updated by \`.github/workflows/e2e-cua-driver-release-gate.yml\` and closes itself on the first fully clean full run."

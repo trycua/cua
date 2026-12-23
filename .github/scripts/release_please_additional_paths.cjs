@@ -1,11 +1,12 @@
-// Give the pinned Release Please engine the `additional-paths` package option.
+// Extend the pinned Release Please engine with additional paths and a
+// bounded history for Driver's certified release PR.
 //
 // Release Please 17.3.0 (and every later 17.x) has no `additional-paths`: the
 // key is dropped while the config is parsed, so each commit counts only for
 // the package whose path holds its files. Cua Spaces ships libs/cua, the web
 // UI and the Electron app, yet only apps/cua-spaces-macos commits opened a
 // release PR (#7056, #7062). Upstream proposes the same option in
-// googleapis/release-please#2534; delete this file once the pinned engine has it.
+// googleapis/release-please#2534. Retire the CommitSplit patch once supported.
 //
 // release_please.sh preloads it (`node --require`). A commit that touches a
 // package's additional path is then also counted for that package, in history
@@ -42,7 +43,33 @@ let additional = additionalPaths(
 const fromManifest = Manifest.fromManifest;
 Manifest.fromManifest = async function fromManifestWithAdditionalPaths(github, targetBranch, configFile, ...rest) {
   additional = additionalPaths(await github.getFileJson(configFile || DEFAULT_RELEASE_PLEASE_CONFIG, targetBranch));
-  return fromManifest.call(this, github, targetBranch, configFile, ...rest);
+  const manifest = await fromManifest.call(this, github, targetBranch, configFile, ...rest);
+  const { RELEASE_PLEASE_EXCLUDE_PATH: exclude, RELEASE_PLEASE_FROM: from, RELEASE_PLEASE_TO: to } = process.env;
+  if (exclude) {
+    if (!Object.hasOwn(manifest.repositoryConfig, exclude)) throw new Error(`Unknown release path: ${exclude}`);
+    delete manifest.repositoryConfig[exclude];
+  }
+  // Driver tags point one commit off main. Stop at the tag's merge base,
+  // including changes between that base and the release's squash merge.
+  if (from) manifest.lastReleaseSha = from;
+  if (to) {
+    // A new pin may have exactly the same release notes as the previous pin.
+    // The workflow checks for unchanged/armed PRs before invoking this run.
+    manifest.alwaysUpdate = true;
+    const iterate = github.mergeCommitIterator.bind(github);
+    github.mergeCommitIterator = async function* boundedHistory(...args) {
+      let found = false;
+      for await (const commit of iterate(...args)) {
+        if (commit.sha === to) found = true;
+        if (!found) continue;
+        yield commit;
+        if (commit.sha === from) return;
+      }
+      if (!found) throw new Error(`RELEASE_PLEASE_TO ${to} not found on ${targetBranch}`);
+      if (from) throw new Error(`RELEASE_PLEASE_FROM ${from} not found at or before ${to}`);
+    };
+  }
+  return manifest;
 };
 
 const split = CommitSplit.prototype.split;

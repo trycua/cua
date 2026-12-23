@@ -28,7 +28,7 @@ def pr(number=1, ref="release-please--branches--main--components--cua-sdk", owne
         "labels": [{"name": name} for name in labels],
         "autoMergeRequest": auto,
         "headRefOid": "a" * 40,
-        "baseRefOid": "b" * 40,
+        "mergeable": "MERGEABLE",
     }
 
 
@@ -196,6 +196,7 @@ CONFIG = {
     }
 }
 DRIVER = "release-please--branches--main--components--cua-driver-rs"
+LUME = "release-please--branches--main--components--lume"
 WINDOW = NOW.replace(hour=16)
 
 
@@ -209,41 +210,46 @@ class StaleReleaseBranch(unittest.TestCase):
     def setUp(self):
         self.enterContext(mock.patch.object(rp, "driver_certification", return_value="full gate"))
 
-    def test_new_component_commit_on_main_holds_auto_merge_off(self):
-        with mock.patch.object(rp, "gh", return_value=compare("libs/cua-driver/rust/crates/x.rs")) as gh:
-            out = rp.reconcile(pr(9, ref=DRIVER, auto={"mergeMethod": "SQUASH"}), "trycua/cua", config=CONFIG, now=WINDOW)
+    def test_other_component_still_waits_for_its_commits(self):
+        with mock.patch.object(rp, "gh", return_value=compare("libs/lume/a.swift")) as gh:
+            out = rp.reconcile(pr(9, ref=LUME, auto={"mergeMethod": "SQUASH"}), "trycua/cua", config=CONFIG, now=WINDOW)
         self.assertIn("stale", out)
         gh.assert_called_with("pr", "merge", "9", "--repo", "trycua/cua", "--disable-auto")
 
-    def test_stale_pr_never_gets_auto_merge_enabled(self):
-        with mock.patch.object(rp, "gh", return_value=compare("libs/cua-driver/rust/a.rs")) as gh:
+    def test_driver_never_compares_newer_main_files_and_can_stay_armed(self):
+        with mock.patch.object(rp, "gh") as gh:
             rp.reconcile(pr(9, ref=DRIVER), "trycua/cua", config=CONFIG, now=WINDOW)
-        for call in gh.call_args_list:
-            self.assertNotIn("--auto", call.args)
+            gh.assert_called_once_with("pr", "merge", "9", "--repo", "trycua/cua", "--auto", "--squash",
+                                       "--match-head-commit", "a" * 40)
+            gh.reset_mock()
+            rp.reconcile(pr(9, ref=DRIVER, auto={"mergeMethod": "SQUASH"}), "trycua/cua", config=CONFIG, now=WINDOW)
+            gh.assert_not_called()
+
+    def test_driver_merge_conflict_blocks_enabling(self):
+        with mock.patch.object(rp, "gh") as gh:
+            out = rp.reconcile(dict(pr(ref=DRIVER), mergeable="CONFLICTING"), "trycua/cua", now=WINDOW)
+            self.assertIn("conflicts", out)
+            gh.assert_not_called()
 
     def test_other_component_and_excluded_paths_do_not_count(self):
-        with mock.patch.object(rp, "gh", side_effect=[compare("libs/lume/a.swift", "libs/cua-driver/docs/a.md", "libs/cua-driver/python/b.py"), ""]) as gh:
-            out = rp.reconcile(pr(9, ref=DRIVER), "trycua/cua", config=CONFIG, now=WINDOW)
-        self.assertIn("auto-merge", out)
-        gh.assert_called_with("pr", "merge", "9", "--repo", "trycua/cua", "--auto", "--squash",
-                              "--match-head-commit", "a" * 40)
+        self.assertEqual(rp.stale_files(["libs/lume/a.swift", "libs/cua-driver/docs/a.md", "libs/cua-driver/python/b.py"],
+                                        *rp.relevant_paths(CONFIG, DRIVER)), [])
 
     def test_release_tooling_change_counts(self):
-        self.assertEqual(rp.stale_files([".github/scripts/release_attribution.py"], ["libs/cua-driver"], []), [".github/scripts/release_attribution.py"])
+        self.assertEqual(rp.stale_files([".github/scripts/release_attribution.py"], ["libs/lume"], []), [".github/scripts/release_attribution.py"])
 
-    def test_compare_is_pinned_and_renames_and_missing_diffs_cannot_pass(self):
-        moved = {"filename": "notes.md", "previous_filename": "libs/cua-driver/rust/a.rs"}
+    def test_renames_and_missing_diffs_cannot_pass_for_other_components(self):
+        moved = {"filename": "notes.md", "previous_filename": "libs/lume/a.swift"}
         for entries in ([], [moved]):
             with mock.patch.object(rp, "gh", return_value=json.dumps({"ahead_by": 1, "files": entries})) as gh:
-                out = rp.reconcile(pr(ref=DRIVER), "trycua/cua", config=CONFIG, now=WINDOW)
+                out = rp.reconcile(pr(ref=LUME), "trycua/cua", config=CONFIG, now=WINDOW)
                 self.assertIn("stale", out)
-                gh.assert_called_once_with("api", "repos/trycua/cua/compare/" + "a" * 40 + "..." + "b" * 40)
+                gh.assert_called_once_with("api", "repos/trycua/cua/compare/" + "a" * 40 + "...main")
 
     def test_up_to_date_branch_is_enabled(self):
         with mock.patch.object(rp, "gh", side_effect=[compare(), ""]) as gh:
-            rp.reconcile(pr(9, ref=DRIVER), "trycua/cua", config=CONFIG, now=WINDOW)
-        gh.assert_called_with("pr", "merge", "9", "--repo", "trycua/cua", "--auto", "--squash",
-                              "--match-head-commit", "a" * 40)
+            rp.reconcile(pr(9, ref=LUME), "trycua/cua", config=CONFIG, now=WINDOW)
+        gh.assert_called_with("pr", "merge", "9", "--repo", "trycua/cua", "--auto", "--squash")
 
     def test_workflow_sweeps_on_every_main_push(self):
         flow = (ROOT / ".github/workflows/release-pr-auto-merge.yml").read_text()
@@ -307,14 +313,14 @@ class DriverCadence(unittest.TestCase):
                              now=WINDOW + dt.timedelta(minutes=offset))
             gh.assert_not_called()
 
-    def test_hold_staleness_and_guard_survive_both_kinds_of_enable(self):
+    def test_hold_conflict_and_guard_survive_both_kinds_of_enable(self):
         for now, labels in ((WINDOW, []), (NOW, ["release-ready"]), (NOW, [])):
             for hold in rp.HOLD_LABELS:
                 with mock.patch.object(rp, "gh") as gh:
                     rp.reconcile(pr(ref=DRIVER, labels=[*labels, hold], auto=self.armed), "trycua/cua", now=now)
                     gh.assert_called_once_with("pr", "merge", "1", "--repo", "trycua/cua", "--disable-auto")
             driver = pr(ref=DRIVER, auto=self.armed, labels=labels)
-            with mock.patch.object(rp, "gh") as gh, mock.patch.object(rp, "staleness", return_value="main moved"):
+            with mock.patch.object(rp, "gh") as gh, mock.patch.dict(driver, mergeable="CONFLICTING"):
                 rp.reconcile(driver, "trycua/cua", config=CONFIG, now=now)
                 gh.assert_called_once_with("pr", "merge", "1", "--repo", "trycua/cua", "--disable-auto")
             with mock.patch.object(rp, "gh") as gh, mock.patch.object(rp, "body_guard", return_value="bad body"):
@@ -384,12 +390,23 @@ class DriverCertification(unittest.TestCase):
         }
         self.files = [{"filename": rp.release.VERSION_FILE}]
         self.main = {"ref": "refs/heads/main", "object": {"type": "commit", "sha": "b" * 40}}
+        self.head = {"sha": "a" * 40, "parents": [{"sha": "b" * 40}], "files": self.files}
+        self.ancestry = {
+            "status": "ahead", "ahead_by": 3, "behind_by": 0,
+            "base_commit": {"sha": "b" * 40}, "merge_base_commit": {"sha": "b" * 40},
+            "files": [{"filename": "libs/cua-driver/rust/crates/driver/src/lib.rs"}],
+        }
         self.commands = []
 
         def gh(*args, gate=False):
             if args[0] == "api":
                 self.assertTrue(gate)
+                if "/contents/" in args[1]:
+                    path = args[1].split("/contents/")[1].split("?")[0]
+                    return json.dumps({"path": path, "type": "file", "sha": "d" * 40})
                 return json.dumps({
+                    "repos/trycua/cua/commits/" + "a" * 40: self.head,
+                    "repos/trycua/cua/compare/" + "b" * 40 + "..." + "c" * 40: self.ancestry,
                     "repos/trycua/cua/pulls/1": self.live,
                     "repos/trycua/cua/pulls/1/files?per_page=100&page=1": self.files,
                     "repos/trycua/cua/git/ref/heads/main": self.main,
@@ -398,6 +415,7 @@ class DriverCertification(unittest.TestCase):
 
         self.enterContext(mock.patch.object(rp, "gh", side_effect=gh))
         self.find = self.enterContext(mock.patch.object(rp.certification, "find", return_value="green"))
+        self.newest = self.enterContext(mock.patch.object(rp.certification, "newest_certified", return_value=None))
 
     def test_a_missing_run_is_dispatched_once_then_a_later_sweep_arms_the_same_version(self):
         self.find.side_effect = [None, rp.release.Refuse("queued"), "green"]
@@ -426,11 +444,12 @@ class DriverCertification(unittest.TestCase):
                         rp.reconcile(driver, self.repo, now=NOW)
                 self.assertEqual(self.commands, [(("pr", "merge", "1", "--repo", self.repo, "--disable-auto"), False)])
 
-    def test_a_changed_release_or_moving_main_cannot_dispatch_or_enable(self):
+    def test_changed_or_untrusted_release_cannot_dispatch_or_enable(self):
         for field, value in (
             ("user", {"login": "someone"}),
             ("head", {**self.live["head"], "sha": "c" * 40}),
-            ("base", {"ref": "main", "sha": "c" * 40}),
+            ("base", {"ref": "other", "sha": "c" * 40}),
+            ("mergeable", False),
             ("labels", [{"name": "autorelease: pending"}]),
             ("labels", [*self.live["labels"], {"name": "release-hold"}]),
             ("changed_files", 2),
@@ -442,10 +461,41 @@ class DriverCertification(unittest.TestCase):
             rp.reconcile(self.driver, self.repo, now=NOW)
         self.find.assert_not_called()
         self.files.pop()
+        self.assertEqual(self.commands, [])
+
+    def test_moving_main_allows_a_certified_parent_and_never_dispatches_an_extra_gate(self):
         self.main["object"]["sha"] = "c" * 40
-        for evidence in (None, "green"):
-            self.find.return_value = evidence
-            rp.reconcile(self.driver, self.repo, now=NOW)
+        self.live["base"]["sha"] = "e" * 40
+        rp.reconcile(self.driver, self.repo, config=CONFIG, now=NOW)
+        self.assertEqual(self.find.call_args.args[1:], (self.repo, "b" * 40, NOW))
+        self.assertEqual(self.commands, [
+            (("pr", "merge", "1", "--repo", self.repo, "--auto", "--squash", "--match-head-commit", "a" * 40), False),
+        ])
+
+    def test_malformed_head_or_non_main_parent_cannot_dispatch_or_enable(self):
+        self.main["object"]["sha"] = "c" * 40
+        for field, replacement in (("parents", []), ("parents", [{"sha": "b" * 40}] * 2),
+                                   ("files", [*self.files, {"filename": "driver.rs"}])):
+            with mock.patch.dict(self.head, {field: replacement}):
+                rp.reconcile(self.driver, self.repo, now=NOW)
+        self.ancestry["status"] = "diverged"
+        rp.reconcile(self.driver, self.repo, now=NOW)
+        self.find.assert_not_called()
+        self.assertEqual(self.commands, [])
+
+    def test_expired_parent_waits_for_an_existing_newer_certified_pin(self):
+        self.main["object"]["sha"] = "c" * 40
+        self.find.return_value = None
+        self.newest.return_value = "c" * 40
+        out = rp.reconcile(self.driver, self.repo, now=NOW)
+        self.assertIn("refresh", out)
+        self.assertEqual(self.commands, [])
+
+    def test_a_pr_built_on_uncertified_main_does_not_dispatch_when_an_older_pin_is_usable(self):
+        self.find.return_value = None
+        self.newest.return_value = "d" * 40
+        out = rp.reconcile(self.driver, self.repo, now=NOW)
+        self.assertIn("refresh", out)
         self.assertEqual(self.commands, [])
 
     def test_dispatch_permissions_and_serialization(self):

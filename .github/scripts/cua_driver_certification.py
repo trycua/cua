@@ -9,7 +9,7 @@ desktop job and still pass. No artifact or mutable status is used as proof.
 from __future__ import annotations
 
 import datetime as dt
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 import os
 from pathlib import Path
 import re
@@ -31,24 +31,54 @@ DESKTOP_ACTIONS = (
 )
 MAX_AGE = dt.timedelta(days=14)  # lifetime of the hosted desktop evidence
 STABLE = re.compile(r"refs/tags/cua-driver-rs-v([0-9]+\.[0-9]+\.[0-9]+)")
+PIN_MARKER = ".github/scripts/tag_driver_release.py"
 
 
-def require_main(api: Api, repo: str, base: str) -> None:
+def main_head(api: Api, repo: str) -> str:
     ref = api(f"repos/{repo}/git/ref/heads/main")
     if ref["ref"] != "refs/heads/main" or ref["object"]["type"] != "commit":
         raise Refuse("cannot verify main")
-    if ref["object"]["sha"] != commit_sha(base):
-        raise Refuse("main moved during certification")
+    return commit_sha(ref["object"]["sha"])
+
+
+def usable_pin(api: Api, repo: str, parent: str, target: str) -> bool:
+    """The tested commit must be on main and include the last sync and pinned CD tooling."""
+    commit_sha(parent)
+    commit_sha(target)
+    if parent != target:
+        diff = api(f"repos/{repo}/compare/{parent}...{target}")
+        if (diff["status"] != "ahead" or diff["behind_by"] != 0 or diff["ahead_by"] <= 0
+                or diff["base_commit"]["sha"] != parent or diff["merge_base_commit"]["sha"] != parent):
+            return False
+
+    def blob(path: str, sha: str) -> str:
+        file = api(f"repos/{repo}/contents/{path}?ref={sha}")
+        if file["type"] != "file" or file["path"] != path:
+            raise Refuse(f"cannot verify {path} on {sha}")
+        return commit_sha(file["sha"])
+
+    try:
+        blob(PIN_MARKER, parent)
+    except release.NotFound:
+        return False
+    return parent == target or blob(release.VERSION_FILE, parent) == blob(release.VERSION_FILE, target)
+
+
+def pinned_parent(api: Api, repo: str, head: str, target: str) -> str:
+    parent = release.metadata_parent(api, repo, head)
+    if not usable_pin(api, repo, parent, target):
+        raise Refuse("release parent is not a usable pin on main")
+    return parent
 
 
 def compare_inputs(api: Api, repo: str, tested: str, base: str, *, for_push: bool = False) -> str:
-    """Check a complete forward diff. Release reuse is stricter than push selection."""
+    """Check a complete forward diff for push selection or conflicting gate evidence."""
     if tested == base:
         return "same"
     diff = api(f"repos/{repo}/compare/{tested}...{base}")
     if (diff["status"] == "behind" and diff["merge_base_commit"]["sha"] == base
             and diff["base_commit"]["sha"] == tested and diff["behind_by"] > 0 and diff["ahead_by"] == 0):
-        return "newer"  # never use a run *after* a rebuilt tag
+        return "newer"
     if (diff["status"] != "ahead" or diff["base_commit"]["sha"] != tested
             or diff["merge_base_commit"]["sha"] != tested
             or not diff["commits"] or diff["commits"][-1]["sha"] != base or diff["behind_by"] != 0
@@ -58,17 +88,27 @@ def compare_inputs(api: Api, repo: str, tested: str, base: str, *, for_push: boo
     files = diff["files"]
     if not isinstance(files, list) or not 0 < len(files) < release.MAX_FILES:
         raise Refuse("incomplete main comparison")
+    paths = []
     for entry in files:
+        # An unreadable diff cannot establish that a newer failure was
+        # unrelated. A rename outside the inputs leaves them identical.
+        if entry.get("status") == "renamed":
+            if for_push:
+                return "changed"  # keep the existing conservative push selection
+            paths.append(entry.get("previous_filename"))
+        elif entry.get("status") not in ("added", "modified", "removed") or entry.get("previous_filename"):
+            raise Refuse("unverified file change on main")
+        paths.append(entry.get("filename"))
+    if not all(isinstance(path, str) and path for path in paths):
+        raise Refuse("missing filename in main comparison")
+    for path in paths:
         # Never ignore an arbitrary Cargo.lock or Cargo.toml change on main.
         # RELEASE_FILES is an exception only for the verified release delta.
-        if entry["status"] not in ("added", "modified", "removed") or entry.get("previous_filename"):
+        if gated(path) or path == release.VERSION_FILE or path.startswith(DESKTOP_ACTIONS):
             return "changed"
-        path = entry["filename"]
-        if not path or gated(path) or path == release.VERSION_FILE or path.startswith(DESKTOP_ACTIONS):
-            return "changed"
-        # The push trigger includes documentation and other unrelated files.
-        # Preserve its narrow selection without weakening release certification.
-        if not for_push and path.startswith(("libs/cua-driver/", "scripts/ci/")):
+        # Compare the broader Driver and CI trees for conflicting evidence.
+        if (not for_push and path.startswith(("libs/cua-driver/", "scripts/ci/"))
+                and not path.endswith((".md", ".mdx", "/CHANGELOG"))):
             return "changed"
     return "same"
 
@@ -183,40 +223,77 @@ def pending_or_cancelled(run: dict) -> bool:
     return run["status"] in ("requested", "queued", "pending", "waiting", "in_progress") and run["conclusion"] is None
 
 
-def find(api: Api, repo: str, base: str, now: dt.datetime) -> str | None:
-    """Cite a verified pass, return None to request a missing gate, or refuse to proceed."""
-    commit_sha(base)
-    deferred = []
-    for run in main_runs(api, repo, now):
-        tested = run["head_sha"]
+def same_inputs(api: Api, repo: str, base: str, tested: str) -> bool:
+    # A failed run can be on either side of the pin (e.g. a manual rerun).
+    # GitHub only returns the file delta for the forward comparison.
+    inputs = compare_inputs(api, repo, base, tested)
+    if inputs == "newer":
         inputs = compare_inputs(api, repo, tested, base)
         if inputs == "newer":
-            continue
-        if inputs != "same":
-            # This run predates a change to the gated tree. Stop here rather
-            # than walking every older (and equally stale) run on main.
-            break
-        url = run["html_url"]
-        if pending_or_cancelled(run):
-            deferred.append(run)
-            continue
+            raise Refuse("inconsistent gate history")
+    return inputs == "same"
+
+
+def certified_run(api: Api, repo: str, now: dt.datetime, *, pin: str | None = None,
+                  eligible: Callable[[str], bool] | None = None) -> dict | None:
+    """Select a full pass on the exact pin, or the newest usable pin for a new PR."""
+    newer = []
+    for run in main_runs(api, repo, now):
+        tested = run["head_sha"]
         if run["status"] != "completed" or run["conclusion"] != "success":
-            raise Refuse(f"full gate {run['conclusion'] or run['status']} at {url}")
-        if full_matrix(api, repo, run):
-            # A pending run may have turned red while we checked the older pass.
-            for newer in deferred:
-                if not pending_or_cancelled(current_attempt(api, repo, newer)):
-                    raise Refuse(f"gate changed while verifying earlier evidence at {newer['html_url']}")
-            return f"[Full gate {run['id']}]({url}) attempt {run['run_attempt']} on `{tested}` covers main `{base}`."
-    if deferred:
+            if pin is None or same_inputs(api, repo, pin, tested):
+                if pin is not None and not pending_or_cancelled(run):
+                    raise Refuse(f"full gate {run['conclusion'] or run['status']} at {run['html_url']}")
+                newer.append(run)
+            continue
+        if (pin is not None and tested != pin) or (eligible and not eligible(tested)):
+            continue
+        if not full_matrix(api, repo, run):
+            continue
+        # Only a failure on identical inputs invalidates this pass. A later
+        # driver change stays on main for the next release, even if it is red.
+        relevant = [r for r in newer if pin is not None or same_inputs(api, repo, tested, r["head_sha"])]
+        if any(not pending_or_cancelled(r) for r in relevant):
+            continue
+        for pending in relevant:
+            if not pending_or_cancelled(current_attempt(api, repo, pending)):
+                raise Refuse(f"gate changed while verifying earlier evidence at {pending['html_url']}")
+        return run
+    if pin is not None and newer:
         # Returning None would tell auto-merge to dispatch another run.
-        newest = deferred[0]
-        raise Refuse(f"full gate {newest['conclusion'] or newest['status']} at {newest['html_url']}")
+        latest = newer[0]
+        raise Refuse(f"full gate {latest['conclusion'] or latest['status']} at {latest['html_url']}")
     return None
 
 
+def newest_certified(api: Api, repo: str, target: str, now: dt.datetime, *, checkout: bool = False) -> str | None:
+    commit_sha(target)
+
+    def eligible(sha: str) -> bool:
+        if not checkout:
+            return usable_pin(api, repo, sha, target)
+        # Preparation has full history. Filter old versions and pre-rollout
+        # runs locally before spending API calls on their job lists.
+        return all(subprocess.run(["git", *args], capture_output=True).returncode == 0 for args in (
+            ("merge-base", "--is-ancestor", sha, target),
+            ("cat-file", "-e", f"{sha}:{PIN_MARKER}"),
+            ("diff", "--quiet", sha, target, "--", release.VERSION_FILE),
+        ))
+
+    run = certified_run(api, repo, now, eligible=eligible)
+    return run["head_sha"] if run else None
+
+
+def find(api: Api, repo: str, base: str, now: dt.datetime) -> str | None:
+    """Cite a verified pass on C itself. An earlier ancestor cannot stand in for C."""
+    run = certified_run(api, repo, now, pin=commit_sha(base))
+    if run is None:
+        return None
+    return f"[Full gate {run['id']}]({run['html_url']}) attempt {run['run_attempt']} on main `{base}`."
+
+
 def release_parent(api: Api, repo: str, env: dict) -> str:
-    """Check the actual tagged squash commit, independently of auto-merge and the queue."""
+    """Check the actual tagged PR head, independently of auto-merge and the queue."""
     ref = env["RELEASE_REF"]
     match = STABLE.fullmatch(ref)
     if not match:
@@ -243,12 +320,8 @@ def release_parent(api: Api, repo: str, env: dict) -> str:
         raise Refuse("tag or checkout differs from the candidate")
     if git("show", f"{head}:{release.VERSION_FILE}").strip() != match[1]:
         raise Refuse("tag does not match the released version")
-    commit, parent = git("rev-list", "--parents", "-n", "1", head).split()
-    if commit != head:
-        raise Refuse("unexpected release commit")
-    files = git("diff", "--no-renames", "--name-only", "-z", commit_sha(parent), head)
-    release.check_scope(files.removesuffix("\0").split("\0"))
-    release.merged_release_pr(api, repo, head)
+    parent = release.local_metadata_parent(head, "origin/main")
+    release.merged_release_head(api, repo, head)
     return parent
 
 
@@ -259,9 +332,14 @@ def main(mode: str) -> None:
     if mode == "push":
         print(push_skip(api, repo, env, dt.datetime.now(dt.timezone.utc)))
         return
+    if mode == "newest":
+        pin = newest_certified(api, repo, env["MAIN_SHA"], dt.datetime.now(dt.timezone.utc), checkout=True)
+        print(pin or "")
+        return
     if mode == "queue":
-        release.decide(dict(env, EVENT="merge_group", REPO=repo), api)
-        base = commit_sha(env["QUEUE_BASE"])
+        pr = release.queued_release_pr(env, api, repo)
+        head = commit_sha(pr["head"]["sha"])
+        base = pinned_parent(api, repo, head, env["QUEUE_BASE"])
     elif mode == "tag":
         base = release_parent(api, repo, env)
     else:
@@ -270,7 +348,9 @@ def main(mode: str) -> None:
     if not evidence:
         raise Refuse("no current full main certification")
     if mode == "queue":
-        require_main(api, repo, base)
+        # The changelog preflight must use this same immutable PR head.
+        with Path(env["GITHUB_OUTPUT"]).open("a") as output:
+            print(f"release_head={head}", file=output)
     else:
         evidence = f"Reusing desktop evidence for `{env['RELEASE_REF']}` at `{env['CERTIFIED_SHA']}`. {evidence}"
     print(evidence)

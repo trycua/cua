@@ -1740,6 +1740,12 @@ const POPUP_OPEN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis
 const POPUP_STABLE_POLLS: u32 = 3;
 /// How long a dismissed menu may take to close before Escape is sent.
 const POPUP_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(300);
+/// How long to wait for a popup's menu to finish closing after an option
+/// accepts `AXPress`. AppKit returns from both the opening `AXPress` and the
+/// menu item's `AXPress` before the selection highlight and fade-out animation
+/// finish, and only dispatches `NSPopUpButton`'s target-action once the menu
+/// closes.
+const POPUP_SELECT_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
 const POPUP_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
 /// AX messaging timeout while opening the menu. The target app enters its
 /// menu-tracking loop inside the AXPress, so the call would otherwise block
@@ -1870,6 +1876,158 @@ fn dismiss_popup_menu(popup: AXUIElementRef, pid: i32) {
             return;
         }
         std::thread::sleep(POPUP_POLL_INTERVAL);
+    }
+}
+
+/// Which WindowServer menu windows must disappear before a popup selection is
+/// considered dismissed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MenuWindowWatch {
+    /// Menu was closed before this call; wait for any menu windows not in
+    /// `before` to disappear.
+    OpenedSince(Vec<u32>),
+    /// Menu was already open before this call; wait for the tracked menu window
+    /// IDs to disappear.
+    AlreadyOpen(Vec<u32>),
+}
+
+impl MenuWindowWatch {
+    /// Build a watch for a menu that was already open before `AXPress`.
+    /// An empty snapshot means the popup renders outside the menu layer (for
+    /// example a custom popup) and needs no window-layer wait. An unreadable
+    /// snapshot (`None`) falls back to tracking every menu window of the
+    /// process, matching the closed-popup open path so dismissal is never
+    /// claimed falsely.
+    fn for_already_open(snapshot: Option<Vec<u32>>) -> Option<Self> {
+        match snapshot {
+            Some(ids) if ids.is_empty() => None,
+            Some(ids) => Some(Self::AlreadyOpen(ids)),
+            None => Some(Self::OpenedSince(Vec::new())),
+        }
+    }
+
+    /// Count tracked menu windows still present in `current`, or `None` when
+    /// WindowServer's window list could not be read.
+    fn remaining(&self, current: Option<&[u32]>) -> Option<usize> {
+        let current = current?;
+        Some(match self {
+            Self::OpenedSince(before) => current.iter().filter(|id| !before.contains(id)).count(),
+            Self::AlreadyOpen(tracked) => tracked.iter().filter(|id| current.contains(id)).count(),
+        })
+    }
+}
+
+/// Observed dismissal state of a popup's menu after an option accepts `AXPress`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PopupCloseState {
+    /// The popup's `AXMenu` still lists items, or a tracked menu window is
+    /// still on screen.
+    Open,
+    /// When tracked, no tracked menu window remains on screen, and no open
+    /// `AXMenu` child remains.
+    Closed,
+    /// No open `AXMenu` child remains, but WindowServer's window list could not
+    /// be read to confirm tracked menu windows left the screen.
+    Unknown,
+}
+
+/// Classify popup dismissal from the AX child probe and the optional tracked
+/// remaining menu window count (`None` when no menu window is tracked;
+/// `Some(None)` when WindowServer's window list could not be read).
+fn classify_popup_close(
+    ax_open: bool,
+    remaining_menu_windows: Option<Option<usize>>,
+) -> PopupCloseState {
+    if ax_open {
+        return PopupCloseState::Open;
+    }
+    match remaining_menu_windows {
+        None | Some(Some(0)) => PopupCloseState::Closed,
+        Some(Some(_)) => PopupCloseState::Open,
+        Some(None) => PopupCloseState::Unknown,
+    }
+}
+
+/// Single dismissal probe: check tracked WindowServer menu windows first so a
+/// fading menu window short-circuits as [`PopupCloseState::Open`] without
+/// unnecessary AX IPC, and so `ax_is_open` acts as a synchronous main-thread
+/// round-trip barrier in the target app after `[menuWindow orderOut:]`.
+fn probe_popup_close(
+    watch: Option<&MenuWindowWatch>,
+    read_menu_windows: impl FnOnce() -> Option<Vec<u32>>,
+    ax_is_open: impl FnOnce() -> bool,
+) -> PopupCloseState {
+    let remaining_menus = watch.map(|w| w.remaining(read_menu_windows().as_deref()));
+    if matches!(remaining_menus, Some(Some(n)) if n > 0) {
+        return PopupCloseState::Open;
+    }
+    classify_popup_close(ax_is_open(), remaining_menus)
+}
+
+/// Wait until `probe` stops reporting [`PopupCloseState::Open`] or `deadline`
+/// elapses. Snapshots `state`'s structural `epoch` before each probe so an
+/// `AXMenuClosed` notice racing the probe wakes immediately without sleeping
+/// out `poll`, while capping each wait to `poll` (and `deadline`) so missing or
+/// coalesced notifications still finish promptly.
+fn wait_until_popup_closed(
+    state: &cua_driver_core::desktop_state::DesktopState,
+    deadline: std::time::Instant,
+    poll: std::time::Duration,
+    mut probe: impl FnMut() -> PopupCloseState,
+) -> PopupCloseState {
+    loop {
+        let before = state.snapshot().epoch;
+        let close_state = probe();
+        if close_state != PopupCloseState::Open {
+            return close_state;
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return PopupCloseState::Open;
+        }
+        state.until(deadline.min(now + poll), |snapshot| {
+            (snapshot.epoch != before).then_some(())
+        });
+    }
+}
+
+/// Wait for a popup's menu to finish closing after an item accepts `AXPress`.
+/// Does not send `AXCancel` or Escape on timeout, because doing so would risk
+/// cancelling an in-flight selection on a slow host.
+fn wait_for_popup_menu_closed(
+    popup: AXUIElementRef,
+    pid: i32,
+    menu_watch: Option<&MenuWindowWatch>,
+    deadline: std::time::Instant,
+) -> PopupCloseState {
+    wait_until_popup_closed(
+        cua_driver_core::desktop_state::desktop(),
+        deadline,
+        POPUP_POLL_INTERVAL,
+        || {
+            probe_popup_close(
+                menu_watch,
+                || crate::windows::menu_window_ids(pid),
+                || popup_menu_is_open(popup),
+            )
+        },
+    )
+}
+
+fn popup_selection_suffix(opened_menu: bool, close_state: PopupCloseState) -> &'static str {
+    if !opened_menu {
+        return "";
+    }
+    match close_state {
+        PopupCloseState::Closed => {
+            " (the popup's menu was opened for the selection and closed again)"
+        }
+        PopupCloseState::Open => {
+            " (the popup's menu was opened for the selection; it was still closing when the wait timed out)"
+        }
+        PopupCloseState::Unknown => {
+            " (the popup's menu was opened for the selection; could not confirm whether its menu window closed)"
+        }
     }
 }
 
@@ -2532,6 +2690,7 @@ fn select_popup_option(
     }
     let mut options = popup_options(element);
     let mut opened_menu = false;
+    let mut menu_watch = None;
     let mut press_thread = None;
 
     if matching_option(&option_pairs(&options), value).is_none() {
@@ -2596,10 +2755,15 @@ fn select_popup_option(
             option_pairs(&options)
         };
         release_options(&options);
-        opened_menu = true;
+        opened_menu = !already_open;
         // A menu left open by an earlier click is already showing its items;
         // pressing again would close it.
         if !already_open {
+            // Unreadable now counts every later menu window as this call's, so
+            // dismissal is never claimed while a menu window stays on screen.
+            menu_watch = Some(MenuWindowWatch::OpenedSince(
+                crate::windows::menu_window_ids(pid).unwrap_or_default(),
+            ));
             let popup_address = element as usize;
             press_thread = Some(std::thread::spawn(move || unsafe {
                 let popup = popup_address as AXUIElementRef;
@@ -2640,7 +2804,9 @@ fn select_popup_option(
             std::thread::sleep(POPUP_POLL_INTERVAL);
         }
         if options.is_empty() {
-            dismiss_popup_menu(element, pid);
+            if opened_menu {
+                dismiss_popup_menu(element, pid);
+            }
             if let Some(press) = press_thread.take() {
                 let _ = press.join();
             }
@@ -2655,6 +2821,10 @@ fn select_popup_option(
     let result = match matching_option(&option_pairs(&options), value) {
         Some(i) => {
             let option = &options[i];
+            if menu_watch.is_none() && popup_menu_is_open(element) {
+                menu_watch =
+                    MenuWindowWatch::for_already_open(crate::windows::menu_window_ids(pid));
+            }
             let err = unsafe { perform_action(option.element, "AXPress") };
             if err == kAXErrorSuccess {
                 let label = if option.title.is_empty() {
@@ -2662,14 +2832,22 @@ fn select_popup_option(
                 } else {
                     &option.title
                 };
+                let pressed_at = std::time::Instant::now();
+                // Wait for the opening AXPress (and its timeout reset) before
+                // probing the popup for dismissal.
+                if let Some(press) = press_thread.take() {
+                    let _ = press.join();
+                }
+                let close_state = wait_for_popup_menu_closed(
+                    element,
+                    pid,
+                    menu_watch.as_ref(),
+                    pressed_at + POPUP_SELECT_CLOSE_TIMEOUT,
+                );
                 Ok(PopupChoice::sent(format!(
                     "✅ Selected '{label}' in AXPopUpButton [{element_index}] \
                      \"{element_title}\" via AX menu item AXPress{}.",
-                    if opened_menu {
-                        " (the popup's menu was opened for the selection and closed again)"
-                    } else {
-                        ""
-                    }
+                    popup_selection_suffix(opened_menu, close_state)
                 )))
             } else {
                 if opened_menu {
@@ -3303,6 +3481,317 @@ mod tests {
             super::popup_probe_timeout_seconds(now + Duration::from_nanos(1), now),
             Some(super::MIN_POPUP_CHILD_READ_TIMEOUT_SECONDS)
         );
+    }
+
+    #[test]
+    fn popup_close_classification_requires_both_ax_and_menu_window_dismissal() {
+        use super::{classify_popup_close, PopupCloseState};
+        for tracked in [None, Some(Some(0)), Some(Some(2)), Some(None)] {
+            assert_eq!(classify_popup_close(true, tracked), PopupCloseState::Open);
+        }
+        assert_eq!(
+            classify_popup_close(false, Some(Some(1))),
+            PopupCloseState::Open
+        );
+        assert_eq!(
+            classify_popup_close(false, Some(Some(0))),
+            PopupCloseState::Closed
+        );
+        assert_eq!(classify_popup_close(false, None), PopupCloseState::Closed);
+        assert_eq!(
+            classify_popup_close(false, Some(None)),
+            PopupCloseState::Unknown
+        );
+    }
+
+    #[test]
+    fn menu_window_watch_counts_remaining_windows_for_opened_and_already_open() {
+        use super::MenuWindowWatch;
+
+        let opened = MenuWindowWatch::OpenedSince(vec![10, 20]);
+        assert_eq!(opened.remaining(Some(&[10, 20])), Some(0));
+        assert_eq!(opened.remaining(Some(&[10])), Some(0));
+        assert_eq!(opened.remaining(Some(&[10, 20, 30, 40])), Some(2));
+        assert_eq!(opened.remaining(Some(&[30])), Some(1));
+        assert_eq!(opened.remaining(None), None);
+
+        let already = MenuWindowWatch::AlreadyOpen(vec![20, 30]);
+        assert_eq!(already.remaining(Some(&[20, 30])), Some(2));
+        assert_eq!(already.remaining(Some(&[20, 99])), Some(1));
+        assert_eq!(already.remaining(Some(&[99])), Some(0));
+        assert_eq!(already.remaining(Some(&[])), Some(0));
+        assert_eq!(already.remaining(None), None);
+
+        assert_eq!(MenuWindowWatch::for_already_open(Some(vec![])), None);
+        assert_eq!(
+            MenuWindowWatch::for_already_open(Some(vec![7, 8])),
+            Some(MenuWindowWatch::AlreadyOpen(vec![7, 8]))
+        );
+        let unreadable = MenuWindowWatch::for_already_open(None);
+        assert_eq!(unreadable, Some(MenuWindowWatch::OpenedSince(vec![])));
+        let unreadable = unreadable.unwrap();
+        assert_eq!(unreadable.remaining(Some(&[7])), Some(1));
+        assert_eq!(unreadable.remaining(Some(&[])), Some(0));
+        assert_eq!(unreadable.remaining(None), None);
+    }
+
+    #[test]
+    fn popup_close_probe_checks_menu_windows_before_ax_and_short_circuits() {
+        use super::{probe_popup_close, MenuWindowWatch, PopupCloseState};
+        use std::cell::RefCell;
+
+        let opened = MenuWindowWatch::OpenedSince(vec![10]);
+        let already = MenuWindowWatch::AlreadyOpen(vec![20]);
+
+        for (watch, windows) in [(&opened, vec![10, 20]), (&already, vec![20])] {
+            let order = RefCell::new(Vec::new());
+            let got = probe_popup_close(
+                Some(watch),
+                || {
+                    order.borrow_mut().push("windows");
+                    Some(windows.clone())
+                },
+                || {
+                    order.borrow_mut().push("ax");
+                    false
+                },
+            );
+            assert_eq!(got, PopupCloseState::Open);
+            assert_eq!(*order.borrow(), vec!["windows"]);
+        }
+
+        for (watch, windows, ax_open, expected) in [
+            (
+                Some(&opened),
+                Some(vec![10]),
+                false,
+                PopupCloseState::Closed,
+            ),
+            (Some(&opened), Some(vec![10]), true, PopupCloseState::Open),
+            (
+                Some(&already),
+                Some(vec![99]),
+                false,
+                PopupCloseState::Closed,
+            ),
+            (Some(&already), Some(vec![99]), true, PopupCloseState::Open),
+            (Some(&opened), None, false, PopupCloseState::Unknown),
+            (Some(&opened), None, true, PopupCloseState::Open),
+            (Some(&already), None, false, PopupCloseState::Unknown),
+            (Some(&already), None, true, PopupCloseState::Open),
+        ] {
+            let order = RefCell::new(Vec::new());
+            let got = probe_popup_close(
+                watch,
+                || {
+                    order.borrow_mut().push("windows");
+                    windows.clone()
+                },
+                || {
+                    order.borrow_mut().push("ax");
+                    ax_open
+                },
+            );
+            assert_eq!(got, expected);
+            assert_eq!(*order.borrow(), vec!["windows", "ax"]);
+        }
+
+        for (ax_open, expected) in [
+            (false, PopupCloseState::Closed),
+            (true, PopupCloseState::Open),
+        ] {
+            let order = RefCell::new(Vec::new());
+            let got = probe_popup_close(
+                None,
+                || {
+                    order.borrow_mut().push("windows");
+                    Some(vec![20])
+                },
+                || {
+                    order.borrow_mut().push("ax");
+                    ax_open
+                },
+            );
+            assert_eq!(got, expected);
+            assert_eq!(*order.borrow(), vec!["ax"]);
+        }
+    }
+
+    #[test]
+    fn popup_selection_suffix_reports_actual_dismissal_state() {
+        use super::{popup_selection_suffix, PopupCloseState};
+        for state in [
+            PopupCloseState::Closed,
+            PopupCloseState::Open,
+            PopupCloseState::Unknown,
+        ] {
+            assert_eq!(popup_selection_suffix(false, state), "");
+        }
+        assert_eq!(
+            popup_selection_suffix(true, PopupCloseState::Closed),
+            " (the popup's menu was opened for the selection and closed again)"
+        );
+        let timed_out = popup_selection_suffix(true, PopupCloseState::Open);
+        assert!(!timed_out.contains("and closed again"), "{timed_out}");
+        assert!(timed_out.contains("timed out"), "{timed_out}");
+        let unknown = popup_selection_suffix(true, PopupCloseState::Unknown);
+        assert!(!unknown.contains("and closed again"), "{unknown}");
+        assert!(unknown.contains("could not confirm"), "{unknown}");
+    }
+
+    #[test]
+    fn popup_close_wait_returns_immediately_when_closed_or_unknown() {
+        use super::{wait_until_popup_closed, PopupCloseState};
+        use cua_driver_core::desktop_state::DesktopState;
+        use std::time::{Duration, Instant};
+
+        let state = DesktopState::default();
+        let expired = Instant::now() - Duration::from_millis(1);
+        for expected in [PopupCloseState::Closed, PopupCloseState::Unknown] {
+            let mut probes = 0;
+            let got = wait_until_popup_closed(&state, expired, Duration::from_secs(5), || {
+                probes += 1;
+                expected
+            });
+            assert_eq!(got, expected);
+            assert_eq!(probes, 1);
+        }
+    }
+
+    #[test]
+    fn popup_close_wait_wakes_immediately_on_menu_closed_event() {
+        use super::{wait_until_popup_closed, PopupCloseState};
+        use cua_driver_core::desktop_state::{DesktopState, Event, Window};
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        use std::time::{Duration, Instant};
+
+        let state = Arc::new(DesktopState::default());
+        let closed = Arc::new(AtomicBool::new(false));
+        let notifier_state = Arc::clone(&state);
+        let notifier_closed = Arc::clone(&closed);
+        let notifier = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            notifier_closed.store(true, Ordering::Release);
+            notifier_state.publish(Event::Menu(Window { pid: 42, id: 7 }, false));
+        });
+
+        let started = Instant::now();
+        let poll = Duration::from_secs(5);
+        let got = wait_until_popup_closed(&state, started + poll, poll, || {
+            if closed.load(Ordering::Acquire) {
+                PopupCloseState::Closed
+            } else {
+                PopupCloseState::Open
+            }
+        });
+        notifier.join().unwrap();
+        assert_eq!(got, PopupCloseState::Closed);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "waited {:?} instead of waking on AXMenuClosed",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn popup_close_wait_catches_menu_closed_event_racing_a_probe() {
+        use super::{wait_until_popup_closed, PopupCloseState};
+        use cua_driver_core::desktop_state::{DesktopState, Event, Window};
+        use std::time::{Duration, Instant};
+
+        let state = DesktopState::default();
+        let started = Instant::now();
+        let poll = Duration::from_secs(5);
+        let mut probes = 0;
+        let got = wait_until_popup_closed(&state, started + poll, poll, || {
+            probes += 1;
+            if probes == 1 {
+                state.publish(Event::Menu(Window { pid: 42, id: 7 }, false));
+                PopupCloseState::Open
+            } else {
+                PopupCloseState::Closed
+            }
+        });
+        assert_eq!(got, PopupCloseState::Closed);
+        assert_eq!(probes, 2);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "lost racing AXMenuClosed wakeup and waited {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn popup_close_wait_ignores_paint_and_cursor_events_and_falls_back_to_polling() {
+        use super::{wait_until_popup_closed, PopupCloseState};
+        use cua_driver_core::desktop_state::{DesktopState, Event};
+        use std::time::{Duration, Instant};
+
+        let state = DesktopState::default();
+        let started = Instant::now();
+        let poll = Duration::from_millis(20);
+        let mut probes = 0;
+        let got = wait_until_popup_closed(&state, started + Duration::from_secs(2), poll, || {
+            probes += 1;
+            if probes == 1 {
+                state.publish(Event::Paint(7));
+                state.publish(Event::Cursor);
+            }
+            if probes >= 3 {
+                PopupCloseState::Closed
+            } else {
+                PopupCloseState::Open
+            }
+        });
+        assert_eq!(got, PopupCloseState::Closed);
+        assert_eq!(probes, 3);
+        assert!(
+            started.elapsed() >= poll * 2,
+            "non-structural event woke popup close wait early: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn popup_close_wait_returns_open_at_deadline_and_leaves_room_after_open_press_timeout() {
+        use super::{
+            wait_until_popup_closed, PopupCloseState, POPUP_PRESS_TIMEOUT_SECONDS,
+            POPUP_SELECT_CLOSE_TIMEOUT,
+        };
+        use cua_driver_core::desktop_state::DesktopState;
+        use std::time::{Duration, Instant};
+
+        assert!(POPUP_SELECT_CLOSE_TIMEOUT > Duration::from_secs_f32(POPUP_PRESS_TIMEOUT_SECONDS));
+
+        let state = DesktopState::default();
+        let mut probes = 0;
+        let got = wait_until_popup_closed(
+            &state,
+            Instant::now() + Duration::from_millis(25),
+            Duration::from_millis(10),
+            || {
+                probes += 1;
+                PopupCloseState::Open
+            },
+        );
+        assert_eq!(got, PopupCloseState::Open);
+        assert!(probes >= 2, "expected re-probe before timing out: {probes}");
+
+        let mut expired_probes = 0;
+        let got = wait_until_popup_closed(
+            &state,
+            Instant::now() - Duration::from_millis(1),
+            Duration::from_secs(5),
+            || {
+                expired_probes += 1;
+                PopupCloseState::Open
+            },
+        );
+        assert_eq!(got, PopupCloseState::Open);
+        assert_eq!(expired_probes, 1);
     }
 
     use super::{

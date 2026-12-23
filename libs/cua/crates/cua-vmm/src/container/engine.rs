@@ -35,6 +35,52 @@ pub struct EngineEndpoint {
     pub kind: EngineKind,
 }
 
+/// If `version` (from `GET /version`) is Podman's Docker-compatible API,
+/// returns its `major.minor.patch` libpod API version (defaulting to `"4.0.0"`
+/// when no numeric prefix is present). Podman identifies itself in
+/// `Components` as `"Podman Engine"` even when serving `/var/run/docker.sock`.
+pub fn podman_api_version(version: &bollard::models::SystemVersion) -> Option<String> {
+    let component = version.components.as_ref().and_then(|cs| {
+        cs.iter()
+            .find(|c| c.name.to_ascii_lowercase().contains("podman"))
+    });
+    let platform_is_podman = version
+        .platform
+        .as_ref()
+        .is_some_and(|p| p.name.to_ascii_lowercase().contains("podman"));
+    if component.is_none() && !platform_is_podman {
+        return None;
+    }
+    let raw = component
+        .map(|c| c.version.as_str())
+        .filter(|v| !v.trim().is_empty())
+        .or(version.version.as_deref())
+        .unwrap_or_default();
+    Some(normalize_libpod_version(raw).unwrap_or_else(|| "4.0.0".to_string()))
+}
+
+fn normalize_libpod_version(raw: &str) -> Option<String> {
+    let core = raw
+        .trim()
+        .trim_start_matches('v')
+        .split(['-', '+'])
+        .next()?;
+    let parts: Vec<&str> = core.split('.').collect();
+    if !(1..=3).contains(&parts.len())
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || !p.chars().all(|c| c.is_ascii_digit()))
+    {
+        return None;
+    }
+    Some(match parts.as_slice() {
+        [maj] => format!("{maj}.0.0"),
+        [maj, min] => format!("{maj}.{min}.0"),
+        [maj, min, pat] => format!("{maj}.{min}.{pat}"),
+        _ => return None,
+    })
+}
+
 /// Classify an engine from its socket path/URI.
 pub fn classify(uri: &str) -> EngineKind {
     let path = uri.trim_start_matches("unix://");
@@ -461,6 +507,39 @@ mod tests {
             classify("unix:///run/user/1000/podman/podman.sock"),
             EngineKind::Podman
         );
+    }
+
+    #[test]
+    fn detects_podman_from_version_response() {
+        let podman: bollard::models::SystemVersion = serde_json::from_value(serde_json::json!({
+            "Platform": { "Name": "linux/amd64/nixos-26.11" },
+            "Components": [{ "Name": "Podman Engine", "Version": "6.2.1-dev" }],
+            "Version": "6.2.1-dev"
+        }))
+        .unwrap();
+        assert_eq!(podman_api_version(&podman).as_deref(), Some("6.2.1"));
+
+        let short: bollard::models::SystemVersion = serde_json::from_value(serde_json::json!({
+            "Platform": { "Name": "Podman" },
+            "Version": "v5.8"
+        }))
+        .unwrap();
+        assert_eq!(podman_api_version(&short).as_deref(), Some("5.8.0"));
+
+        let unversioned: bollard::models::SystemVersion =
+            serde_json::from_value(serde_json::json!({
+                "Components": [{ "Name": "Podman Engine", "Version": "" }]
+            }))
+            .unwrap();
+        assert_eq!(podman_api_version(&unversioned).as_deref(), Some("4.0.0"));
+
+        let docker: bollard::models::SystemVersion = serde_json::from_value(serde_json::json!({
+            "Platform": { "Name": "Docker Engine - Community" },
+            "Components": [{ "Name": "Engine", "Version": "29.9.0" }],
+            "Version": "29.9.0"
+        }))
+        .unwrap();
+        assert_eq!(podman_api_version(&docker), None);
     }
 
     #[cfg(unix)]

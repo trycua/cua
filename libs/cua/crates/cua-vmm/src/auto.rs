@@ -442,6 +442,26 @@ fn note_gateway(status: &mut BackendStatus, required: bool, present: bool) {
     }
 }
 
+/// Records a read-only bridge-lookup failure (for example Podman behind a proxy
+/// or transport where `/libpod/` cannot be queried) on the container backend's
+/// doctor row. Under the open default (`!secure`), sandboxes share the default
+/// `bridge` network and cannot be policed without reading its interface, so the
+/// backend is marked not ready; under the secure default (`secure`), newly
+/// created tree networks carry `com.docker.network.bridge.name` and
+/// `ai.cua.bridge`, so `ready` stays set and the detail warns about the gap.
+#[cfg(feature = "container")]
+fn note_container_bridge_issue(status: &mut BackendStatus, secure: bool, reason: &str) {
+    if !secure {
+        status.ready = false;
+        status
+            .missing
+            .push("libpod network inspect access (Podman bridge interface lookup failed)".into());
+    }
+    status.detail.push_str(&format!(
+        "; warning: could not resolve default bridge interface ({reason})"
+    ));
+}
+
 /// Folds [`secure_net_missing`] into QEMU's doctor row: not ready, with each
 /// missing piece named. A missing passt is something setup installs when the
 /// package manager can run without a password (`installer` is its plan).
@@ -678,8 +698,9 @@ pub async fn doctor() -> DoctorReport {
         if let Some(ep) = engine::discover() {
             container.endpoint = Some(ep.uri.clone());
             container.endpoint_source = Some(ep.source.clone());
-            container.engine = Some(format!("{:?}", ep.kind));
-            let plan = gvisor::install_plan(&ep.kind);
+            let mut kind = ep.kind.clone();
+            container.engine = Some(format!("{kind:?}"));
+            let mut plan = gvisor::install_plan(&kind);
             container.gvisor_provisioning = Some(match &plan {
                 Ok(p) => p.description.clone(),
                 Err(h) => h.clone(),
@@ -691,6 +712,15 @@ pub async fn doctor() -> DoctorReport {
             .await
             {
                 Ok(rt) => {
+                    if kind != engine::EngineKind::Podman && rt.is_podman().await {
+                        kind = engine::EngineKind::Podman;
+                        container.engine = Some(format!("{kind:?}"));
+                        plan = gvisor::install_plan(&kind);
+                        container.gvisor_provisioning = Some(match &plan {
+                            Ok(p) => p.description.clone(),
+                            Err(h) => h.clone(),
+                        });
+                    }
                     container.reachable = true;
                     container.runtimes = rt.runtimes().await.unwrap_or_default();
                     container.gvisor = container.runtimes.iter().any(|r| r == "runsc");
@@ -718,6 +748,11 @@ pub async fn doctor() -> DoctorReport {
                             container_status.provisionable = true;
                             container_status.provisioning.push(p.description);
                         }
+                    }
+                    if kind == engine::EngineKind::Podman
+                        && let Some(why) = rt.bridge_diagnostic().await
+                    {
+                        note_container_bridge_issue(&mut container_status, secure, &why);
                     }
                 }
                 Err(e) => {
@@ -1889,6 +1924,30 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("cua-netgw"), "{err}");
+    }
+
+    #[cfg(feature = "container")]
+    #[test]
+    fn podman_bridge_lookup_issue_warns_or_blocks_by_mode() {
+        let base = |detail: &str| BackendStatus {
+            backend: BackendKind::Container,
+            ready: true,
+            provisionable: false,
+            detail: detail.into(),
+            missing: vec![],
+            provisioning: vec![],
+        };
+        let mut row = base("unix:///var/run/docker.sock with gVisor (runsc)");
+        note_container_bridge_issue(&mut row, true, "libpod returned HTTP 404");
+        assert!(row.ready, "secure default pins bridge names on new trees");
+        assert!(row.missing.is_empty());
+        assert!(row.detail.contains("libpod returned HTTP 404"));
+
+        let mut open = base("unix:///var/run/docker.sock");
+        note_container_bridge_issue(&mut open, false, "libpod returned HTTP 404");
+        assert!(!open.ready);
+        assert!(!open.missing.is_empty());
+        assert!(open.detail.contains("libpod returned HTTP 404"));
     }
 
     #[cfg(all(unix, feature = "qemu"))]

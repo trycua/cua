@@ -35,10 +35,31 @@ def test_gate_wiring():
         'opened', 'synchronize', 'reopened', 'ready_for_review',
         'edited', 'labeled', 'unlabeled',
     ]
-    assert 'concurrency' not in GATE
+    assert GATE['jobs']['ci-gate']['name'] == 'ci-gate'
+    assert 'if' not in GATE['jobs']['ci-gate']
     # A wedged gate must not hold a required check for six hours. Three hours
     # still leaves headroom over the longest gate run observed on main.
     assert GATE['jobs']['ci-gate']['timeout-minutes'] == 180
+
+
+def test_only_new_pushes_supersede_the_gate_for_the_previous_pr_head():
+    concurrency = GATE['concurrency']
+    assert concurrency['group'] == (
+        "ci-gate-${{ github.event_name == 'pull_request' && github.run_attempt == 1 && "
+        "(github.event.action == 'opened' || github.event.action == 'synchronize') && github.ref || github.run_id }}"
+    )
+    assert concurrency['cancel-in-progress'] == (
+        "${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' }}"
+    )
+
+
+def test_spacesd_pushes_share_a_group_without_cancelling_the_running_build():
+    workflow = yaml.safe_load((WORKFLOWS / 'ci-cua-spacesd.yml').read_text())
+    assert workflow[True]['push']['branches'] == ['main']
+    assert workflow['concurrency'] == {
+        'group': 'ci-cua-spacesd-${{ github.workflow }}-${{ github.ref }}',
+        'cancel-in-progress': "${{ github.event_name != 'push' }}",
+    }
 
 
 def filtered_runs(ignore_re):
@@ -623,6 +644,12 @@ def test_lookalike_driver_bound_branches_need_the_local_ci_status(ref):
 def test_a_driver_bound_title_on_a_normal_branch_needs_the_local_ci_status():
     needs_local_ci(pr=pr_payload(title='fix(cua-sandbox): accept cua-driver 0.77'))
     needs_local_ci(pr=driver_bound_pr(head_ref='feat/x'))
+
+
+def test_spaces_driver_bundle_still_needs_local_ci():
+    pr = pr_payload(head_ref='chore/spaces-bundle-cua-driver', login='cua-release-bot[bot]',
+                    user_type='Bot', changed_files=1, title='fix(spaces-macos): bundle Cua Driver 1.2.3 in Cua Spaces')
+    needs_local_ci(pr=pr, files=[{'filename': 'apps/cua-spaces-macos/cua-driver.release.json', 'status': 'modified'}])
 
 
 @pytest.mark.parametrize('login, user_type', [('someone', 'User'), ('cua-agents[bot]', 'Bot'), ('', 'Bot')])

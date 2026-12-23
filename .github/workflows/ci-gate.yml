@@ -16,6 +16,15 @@ permissions:
   pull-requests: read
   statuses: read
 
+concurrency:
+  # A push supersedes the gate for the previous head of this PR. Keep queue
+  # entries, metadata changes on the same head and reruns of old heads separate
+  # so they cannot cancel a required check for the current head.
+  group: >-
+    ci-gate-${{ github.event_name == 'pull_request' && github.run_attempt == 1 &&
+    (github.event.action == 'opened' || github.event.action == 'synchronize') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' }}
+
 jobs:
   ci-gate:
     name: ci-gate

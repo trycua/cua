@@ -151,18 +151,16 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout: |
+            .github/actions/apt-install
             .github/release-state
             libs/cua-driver/scripts
 
       - name: Install Linux runtime libraries
         if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          # libpipewire-0.3-0 is left out on purpose: cua-driver loads it only
-          # when a portal ScreenCast recording starts, so the install and
-          # --version must work without it.
-          sudo apt-get install -y --no-install-recommends \
-            libx11-6 libxi6 libxtst6 libxext6 libwayland-client0 libxkbcommon0
+        uses: ./.github/actions/apt-install
+        with:
+          # The installer and --version must still work without libpipewire-0.3-0.
+          packages: libx11-6 libxi6 libxtst6 libxext6 libwayland-client0 libxkbcommon0
 
       - name: Run the canonical macOS/Linux installer with default resolution
         if: runner.os != 'Windows'

@@ -4,8 +4,8 @@ name: "CI: Cua Spaces driver pin is current"
 # bundle the latest Cua Driver; this fails when the pin in
 # apps/cua-spaces-macos/cua-driver.release.json is older than the latest stable
 # cua-driver-rs release by more than 24 hours, so a bump workflow that silently
-# stopped does not go unnoticed. It runs on a schedule rather than on every PR
-# so a new driver release does not block unrelated PRs.
+# stopped does not go unnoticed. Always test the automation offline. A stale
+# pin must not block a PR repairing the workflows that keep it up to date.
 
 on:
   schedule:
@@ -32,9 +32,25 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The PR merge commit's first parent is the base branch.
+          fetch-depth: 2
+          persist-credentials: false
       - name: Pin test (offline)
         run: python3 .github/scripts/tests/test_spaces_cua_driver_pin.py
+      - name: Check whether the PR changes the pin or its checker
+        id: scope
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          changed=$(git diff --name-only --no-renames HEAD^1 HEAD -- \
+            apps/cua-spaces-macos/cua-driver.release.json \
+            .github/scripts/spaces_cua_driver_pin.py)
+          if [[ -n "$changed" ]]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
       - name: The pin is at most 24h behind the latest stable release
+        if: github.event_name != 'pull_request' || steps.scope.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 -I .github/scripts/spaces_cua_driver_pin.py check --grace-hours 24

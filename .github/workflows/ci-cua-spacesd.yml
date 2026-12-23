@@ -71,7 +71,8 @@ permissions:
 
 concurrency:
   group: ci-cua-spacesd-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Let the running main build finish and save its cache as newer pushes queue.
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 env:
   CARGO_NET_RETRY: "10"

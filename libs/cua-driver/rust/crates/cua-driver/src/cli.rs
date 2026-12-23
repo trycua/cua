@@ -326,7 +326,7 @@ impl FiniteCommand {
         let subcommand = positionals.get(1).copied();
         let tool = match (name, verb) {
             ("call", "call") => subcommand.map(crate::telemetry::fixed_tool_name),
-            ("call", "cursor") => Some(<cua_driver_contract::SetAgentCursorMotionInput as cua_driver_contract::ToolInput>::TOOL_NAME.to_owned()),
+            ("call", "cursor") => Some(<cua_driver_contract::SetAgentCursorInput as cua_driver_contract::ToolInput>::TOOL_NAME.to_owned()),
             ("call", tool) => Some(crate::telemetry::fixed_tool_name(tool)),
             _ => None,
         };
@@ -833,7 +833,7 @@ pub fn parse_command() -> Command {
         println!(
             "  action snaps the cursor with a brief pulse on its first action instead of a long"
         );
-        println!("  glide, so it can be easy to miss — do a pixel click or move_cursor first");
+        println!("  glide, so it can be easy to miss — do a pixel click or hover with click --button none first");
         println!("  for a visibly gliding demo. These flags tune the overlay on `serve`/`mcp`:");
         println!("  --no-overlay            Disable the cursor overlay entirely for this daemon.");
         println!("  --cursor-theme <id>     Select an installed theme (default: cua.default).");
@@ -852,7 +852,7 @@ pub fn parse_command() -> Command {
         println!("  cua-driver cursor-theme uninstall <theme-id>");
         println!("                                  Theme installation is local-only and is never an agent tool.");
         println!();
-        println!("cursor options (forwards to set_agent_cursor_motion on the daemon):");
+        println!("cursor options (forwards to set_agent_cursor on the daemon):");
         println!(
             "  cua-driver cursor motion --session <label> [--style <name>] [--timing <timing>]"
         );
@@ -1254,7 +1254,7 @@ pub fn parse_command() -> Command {
         Some("cursor") => match pos.next() {
             Some("motion") => match cursor_motion_args(&args) {
                 Ok(json_args) => Command::Call {
-                    tool: "set_agent_cursor_motion".to_owned(),
+                    tool: "set_agent_cursor".to_owned(),
                     json_args: Some(json_args),
                     screenshot_out_file,
                     text: text_output,
@@ -1310,14 +1310,13 @@ pub fn parse_command() -> Command {
 
 const CURSOR_MOTION_USAGE: &str = "Usage: cua-driver cursor motion --session <label> [--style <name>] [--timing native|fitts|fixed|relaxed|steady|calm|deliberate] [--effects trail=on,glow=off,...] [--glide-ms <ms>]";
 
-/// Build `set_agent_cursor_motion` arguments from `cua-driver cursor motion`
+/// Build `set_agent_cursor` arguments from `cua-driver cursor motion`
 /// flags. Effects take `on`, `off` or `default` (the style's own choice).
 fn cursor_motion_args(args: &[String]) -> Result<serde_json::Value, String> {
     let mut out = serde_json::Map::new();
     let session = flag_value(args, "--session")
         .filter(|value| !value.is_empty())
         .ok_or("cursor motion needs --session <label>")?;
-    out.insert("session".into(), session.into());
     if let Some(style) = flag_value(args, "--style") {
         let parsed: cua_driver_contract::CursorMotionStyle =
             serde_json::from_value(style.clone().into()).map_err(|_| {
@@ -1374,7 +1373,7 @@ fn cursor_motion_args(args: &[String]) -> Result<serde_json::Value, String> {
             .map_err(|_| format!("--glide-ms takes a number of milliseconds, got `{ms}`"))?;
         out.insert("glide_duration_ms".into(), ms.into());
     }
-    Ok(out.into())
+    Ok(serde_json::json!({"session":session,"motion":out}))
 }
 
 /// Commands that parse their own arguments and reject unknown options there.
@@ -2422,7 +2421,7 @@ pub fn build_manifest() -> serde_json::Value {
                   { "name": "--json", "type": "flag", "description": "Emit machine-readable JSON (inspect, list)." }
               ] },
             { "name": "cursor",
-              "description": "Set a session cursor's motion style, timing and effects through set_agent_cursor_motion.",
+              "description": "Set a session cursor's motion style, timing and effects through set_agent_cursor.",
               "args": [
                   { "name": "subcommand", "type": "positional-string", "description": "motion" },
                   { "name": "--session", "type": "string", "description": "Public label of the session that owns the cursor (required)." },
@@ -2812,42 +2811,6 @@ mod daemon_compatibility_tests {
     }
 }
 
-/// `page` reads (`get_text`, `query_dom`) return the page text as a text
-/// block next to structured metadata, so `call` prints both by default.
-fn call_keeps_text(tool: &str, args: Option<&serde_json::Value>) -> bool {
-    tool == "page"
-        && matches!(
-            args.and_then(|a| a["action"].as_str()),
-            Some("get_text" | "query_dom")
-        )
-}
-
-#[cfg(test)]
-mod call_tests {
-    use super::{call_keeps_text, render_call_stdout};
-
-    #[test]
-    fn call_page_read_preserves_text_with_structured_content() {
-        let result = serde_json::json!({
-            "content": [{"type": "text", "text": "Page body"}],
-            "structuredContent": {"source": "ax"}
-        });
-        for action in ["get_text", "query_dom"] {
-            let args = serde_json::json!({"action": action});
-            let with_text = call_keeps_text("page", Some(&args));
-            let out = render_call_stdout(&result, None, false, with_text).unwrap();
-            assert!(out.ends_with("\nPage body"), "{out}");
-        }
-        assert!(!call_keeps_text("other", None));
-        assert!(!call_keeps_text(
-            "page",
-            Some(&serde_json::json!({"action": "click"}))
-        ));
-        let out = render_call_stdout(&result, None, false, false).unwrap();
-        assert!(!out.contains("Page body"), "{out}");
-    }
-}
-
 /// The command that starts a daemon on `socket_path` when a daemon-only
 /// command finds none (#4802).
 ///
@@ -3040,10 +3003,7 @@ pub fn run_call(
                                 }
                             }
                         }
-                        let with_text = call_keeps_text(tool, json_args.as_ref());
-                        if let Some(out) =
-                            render_call_stdout(&result, image_b64, text_only, with_text)
-                        {
+                        if let Some(out) = render_call_stdout(&result, image_b64, text_only) {
                             println!("{out}");
                         }
                         if is_error {
@@ -3073,13 +3033,11 @@ pub fn run_call(
 /// the text only restates the structured data. Tools whose output is prose,
 /// such as `get_guide` (which also carries the guide as structured `text`),
 /// read better as plain text. `text_only` (`--text`) prints the text blocks instead; a result
-/// with no text blocks falls back to the default output. `with_text` prints
-/// the text blocks after the JSON, for the `page` reads in `call_keeps_text`.
+/// with no text blocks falls back to the default output.
 fn render_call_stdout(
     result: &serde_json::Value,
     image: Option<(String, String)>,
     text_only: bool,
-    with_text: bool,
 ) -> Option<String> {
     let text_blocks: Vec<&str> = result
         .get("content")
@@ -3110,12 +3068,7 @@ fn render_call_stdout(
                 );
             }
         }
-        let mut out = serde_json::to_string_pretty(&obj).unwrap_or_else(|_| obj.to_string());
-        if with_text && !text_blocks.is_empty() {
-            out.push('\n');
-            out.push_str(&text_blocks.join("\n"));
-        }
-        return Some(out);
+        return Some(serde_json::to_string_pretty(&obj).unwrap_or_else(|_| obj.to_string()));
     }
     if text_blocks.is_empty() {
         None
@@ -4814,7 +4767,7 @@ fn cli_docs_literal() -> serde_json::Value {
             {
                 "name": "mcp",
                 "abstract": "Run the stdio MCP server.",
-                "discussion": "Use apps to select a desktop app and computer to observe and act on it. When policy permits, browser attaches to the selected or front browser and returns tabs and page changes. Pass pid or app on browser to select a process in the same call. Use query to search the page, image for a screenshot, or steps to batch page JavaScript, CDP commands, tab changes and waits. The recording tool records the session. --pid PID serves only computer, locked to that process. On Windows and Linux, bare cua-driver mcp owns the runtime until stdin closes. On macOS it connects to CuaDriver.app to retain the app identity for desktop permissions. Pass --direct for a process-owned runtime and TCC attribution. --legacy-mcp, --socket, --text-only and embedded hosts serve the full registry.",
+                "discussion": "Use apps to select a desktop app and computer to observe and act on it. When policy permits, browser attaches to the selected or front browser and returns tabs and page changes. Pass pid or app on browser to select a process in the same call. Use query to search the page, image for a screenshot, or steps to batch page JavaScript, CDP commands, tab changes and waits. For trajectory recording, use cua-driver recording or the individual tools listed by --legacy-mcp. --pid PID serves only computer, locked to that process. On Windows and Linux, bare cua-driver mcp owns the runtime until stdin closes. On macOS it connects to CuaDriver.app to retain the app identity for desktop permissions. Pass --direct for a process-owned runtime and TCC attribution. --legacy-mcp, --socket, --text-only and embedded hosts serve the full registry.",
                 "arguments": no_args,
                 "options": [
                     {"name":"socket","short_name":null,"help":"Select an explicit daemon socket or named-pipe endpoint.","type":"String","default_value":null,"is_optional":true},
@@ -5043,7 +4996,7 @@ fn cli_docs_literal() -> serde_json::Value {
                 "subcommands": [
                     {"name":"show","abstract":"Print the full config.","discussion":"","arguments":[],"options":[],"flags":[],"subcommands":[]},
                     {"name":"get","abstract":"Print one config key.","discussion":"","arguments":[{"name":"key","help":"Config key to read.","type":"String","is_optional":false}],"options":[],"flags":[],"subcommands":[]},
-                    {"name":"set","abstract":"Set one config key.","discussion":"New packed MCP sessions use image.format (png or jpeg) and image.quality (1 to 95) for screenshots. Use default to restore png or JPEG quality 85. Session flags override saved settings and explicit tool arguments take precedence. Cursor motion defaults are saved keys that apply to sessions started afterwards: cursor.motion.style (signature_arc, spring_settle, magnetic, comet_swoop, adaptive, classic), cursor.motion.timing (native, fitts, fixed) and cursor.motion.effects.<trail|glow|magnet|ripple|squish> (on, off, default). Use default for a key to clear it, or cursor.motion default to clear all. A start_session cursor_motion or a set_agent_cursor_motion call overrides the saved default. cursor.badges (minimal, verbose, off) sets the agent cursor badge for every cursor at once; minimal is the default. cursor.float (float at rest and while moving) and cursor.halo (soft glow) are on, off or default and on by default; cursor.rotate is heading (default), lean, off or default. All apply to every cursor at once. get_window_state.max_elements and get_window_state.max_depth save the node budget and depth cap for get_window_state reads that omit them and pass no query or full_output; each is bounded by the platform walk cap (max_elements 2000 on macOS, 5000 on Windows and Linux; max_depth 25 on macOS and Windows, uncapped on Linux), and 0 or default clears it. get_window_state.timeout_ms saves the tree walk budget (100 to 120000 ms) for every read that omits timeout_ms, including run_steps observe and run_script getState. Use 0 or default to restore 1000 ms (2000 on the first Linux read, 4000 for Chromium/Electron). A value passed on the call always wins.","arguments":[{"name":"key","help":"Config key to write.","type":"String","is_optional":false},{"name":"value","help":"Value to store.","type":"String","is_optional":false}],"options":[],"flags":[],"subcommands":[]},
+                    {"name":"set","abstract":"Set one config key.","discussion":"New packed MCP sessions use image.format (png or jpeg) and image.quality (1 to 95) for screenshots. Use default to restore png or JPEG quality 85. Session flags override saved settings and explicit tool arguments take precedence. Cursor motion defaults are saved keys that apply to sessions started afterwards: cursor.motion.style (signature_arc, spring_settle, magnetic, comet_swoop, adaptive, classic), cursor.motion.timing (native, fitts, fixed) and cursor.motion.effects.<trail|glow|magnet|ripple|squish> (on, off, default). Use default for a key to clear it, or cursor.motion default to clear all. A start_session cursor_motion or a set_agent_cursor call overrides the saved default. cursor.badges (minimal, verbose, off) sets the agent cursor badge for every cursor at once; minimal is the default. cursor.float (float at rest and while moving) and cursor.halo (soft glow) are on, off or default and on by default; cursor.rotate is heading (default), lean, off or default. All apply to every cursor at once. get_window_state.max_elements and get_window_state.max_depth save the node budget and depth cap for get_window_state reads that omit them and pass no query or full_output; each is bounded by the platform walk cap (max_elements 2000 on macOS, 5000 on Windows and Linux; max_depth 25 on macOS and Windows, uncapped on Linux), and 0 or default clears it. get_window_state.timeout_ms saves the tree walk budget (100 to 120000 ms) for every read that omits timeout_ms, including run_steps observe and run_script getState. Use 0 or default to restore 1000 ms (2000 on the first Linux read, 4000 for Chromium/Electron). A value passed on the call always wins.","arguments":[{"name":"key","help":"Config key to write.","type":"String","is_optional":false},{"name":"value","help":"Value to store.","type":"String","is_optional":false}],"options":[],"flags":[],"subcommands":[]},
                     {"name":"reset","abstract":"Reset config to defaults.","discussion":"","arguments":[],"options":[],"flags":[],"subcommands":[]}
                 ]
             },
@@ -5225,7 +5178,7 @@ fn cli_docs_literal() -> serde_json::Value {
             {
                 "name": "cursor",
                 "abstract": "Configure a session's agent cursor from the command line.",
-                "discussion": "Forwards to the set_agent_cursor_motion tool on the running daemon. Fields you leave out keep their current value.",
+                "discussion": "Forwards to the set_agent_cursor tool on the running daemon. Fields you leave out keep their current value.",
                 "arguments": no_args,
                 "options": no_options,
                 "flags": no_flags,
@@ -6094,7 +6047,7 @@ mod tests {
 
     #[test]
     fn call_output_defaults_to_structured_json_and_leaves_text_out() {
-        let out = super::render_call_stdout(&guide_shaped_result(), None, false, false).unwrap();
+        let out = super::render_call_stdout(&guide_shaped_result(), None, false).unwrap();
         let printed: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(printed["topic"], "drag");
         assert!(!out.contains("Press, move, release."));
@@ -6102,7 +6055,7 @@ mod tests {
 
     #[test]
     fn call_text_flag_prints_the_text_blocks_instead_of_structured_json() {
-        let out = super::render_call_stdout(&guide_shaped_result(), None, true, false).unwrap();
+        let out = super::render_call_stdout(&guide_shaped_result(), None, true).unwrap();
         assert_eq!(out, "# Drag\nPress, move, release.");
     }
 
@@ -6116,14 +6069,14 @@ mod tests {
             ],
             "structuredContent": {"ok": true}
         });
-        let out = super::render_call_stdout(&result, None, true, false).unwrap();
+        let out = super::render_call_stdout(&result, None, true).unwrap();
         assert_eq!(out, "first\nsecond");
     }
 
     #[test]
     fn call_text_flag_falls_back_to_structured_json_when_there_is_no_text() {
         let result = serde_json::json!({"structuredContent": {"x": 1, "y": 2}});
-        let out = super::render_call_stdout(&result, None, true, false).unwrap();
+        let out = super::render_call_stdout(&result, None, true).unwrap();
         let printed: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(printed, serde_json::json!({"x": 1, "y": 2}));
     }
@@ -6134,7 +6087,7 @@ mod tests {
             "content": [{"type": "text", "text": "one"}, {"type": "text", "text": "two"}]
         });
         assert_eq!(
-            super::render_call_stdout(&result, None, false, false).unwrap(),
+            super::render_call_stdout(&result, None, false).unwrap(),
             "one\ntwo"
         );
     }
@@ -6142,15 +6095,15 @@ mod tests {
     #[test]
     fn call_output_with_nothing_printable_prints_nothing() {
         let result = serde_json::json!({"content": []});
-        assert!(super::render_call_stdout(&result, None, false, false).is_none());
-        assert!(super::render_call_stdout(&result, None, true, false).is_none());
+        assert!(super::render_call_stdout(&result, None, false).is_none());
+        assert!(super::render_call_stdout(&result, None, true).is_none());
     }
 
     #[test]
     fn call_output_still_merges_the_image_into_structured_json() {
         let result = serde_json::json!({"structuredContent": {"snapshot_id": "s1"}});
         let image = Some(("QUJD".to_owned(), "image/png".to_owned()));
-        let out = super::render_call_stdout(&result, image, false, false).unwrap();
+        let out = super::render_call_stdout(&result, image, false).unwrap();
         let printed: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(printed["snapshot_id"], "s1");
         assert_eq!(printed["screenshot_png_b64"], "QUJD");
@@ -6368,7 +6321,7 @@ mod tests {
     }
 
     #[test]
-    fn cursor_motion_builds_set_agent_cursor_motion_args() {
+    fn cursor_motion_builds_set_agent_cursor_args() {
         let argv = args(&[
             "cursor",
             "motion",
@@ -6387,19 +6340,21 @@ mod tests {
             cursor_motion_args(&argv).unwrap(),
             serde_json::json!({
                 "session": "demo",
+                "motion": {
                 "style": "classic",
                 "timing": "fixed",
                 "effects": {"trail": true, "ripple": null},
                 "glide_duration_ms": 900.0
+                }
             })
         );
         let command = FiniteCommand::from_args(&argv).unwrap();
         assert_eq!(command.name, "call");
-        assert_eq!(command.tool.as_deref(), Some("set_agent_cursor_motion"));
-        let parsed: cua_driver_contract::SetAgentCursorMotionInput =
+        assert_eq!(command.tool.as_deref(), Some("set_agent_cursor"));
+        let parsed: cua_driver_contract::SetAgentCursorInput =
             serde_json::from_value(cursor_motion_args(&argv).unwrap()).unwrap();
         assert_eq!(
-            parsed.style,
+            parsed.motion.unwrap().style,
             Some(cua_driver_contract::CursorMotionStyle::Classic)
         );
     }
@@ -7136,10 +7091,9 @@ mod tests {
         ])));
         assert!(!computer_action(&args(&[
             "call",
-            "page",
-            r#"{"action":"query_dom","selector":"private"}"#,
+            "get_window_state",
+            "not-json"
         ])));
-        assert!(!computer_action(&args(&["call", "page", "not-json",])));
     }
 
     #[test]

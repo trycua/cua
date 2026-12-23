@@ -478,9 +478,15 @@ impl View {
                     ensure!(!text.trim().is_empty(), "empty expectation");
                     json!({"expect":{"text":text,"timeout_ms":1500}})
                 }
-                Action::Click(c) => json!({"click":self.target(c)?}),
-                Action::DoubleClick(c) => json!({"double_click":self.target(c)?}),
-                Action::RightClick(c) => json!({"right_click":self.target(c)?}),
+                Action::Click(c) | Action::DoubleClick(c) | Action::RightClick(c) => {
+                    let mut args = self.target(c)?;
+                    match action {
+                        Action::DoubleClick(_) => args["count"] = json!(2),
+                        Action::RightClick(_) => args["button"] = json!("right"),
+                        _ => {}
+                    }
+                    json!({"click":args})
+                }
                 Action::Menu(path) => {
                     ensure!(menus, "native menu delivery unavailable in this session");
                     ensure!(
@@ -532,7 +538,11 @@ impl View {
                     args["text"] = json!(text);
                     json!({"type_text":args})
                 }
-                Action::Hover(p) => json!({"move_cursor":self.hover(*p, desktop)?}),
+                Action::Hover(p) => {
+                    let mut args = self.hover(*p, desktop)?;
+                    args["button"] = json!("none");
+                    json!({"click":args})
+                }
                 Action::Drag([x, y, u, v]) => {
                     self.point([*x, *y])?;
                     self.point([*u, *v])?;
@@ -1099,10 +1109,10 @@ mod tests {
         .unwrap();
         let steps = current.compile(&turn, false, Some(&desktop)).unwrap();
         let scale = if cfg!(target_os = "macos") { 2 } else { 1 };
-        assert_eq!(steps[0]["move_cursor"]["x"], 160 * scale);
-        assert_eq!(steps[0]["move_cursor"]["y"], 80 * scale);
+        assert_eq!(steps[0]["click"]["x"], 160 * scale);
+        assert_eq!(steps[0]["click"]["y"], 80 * scale);
         assert_eq!(
-            steps[0]["move_cursor"]["target"],
+            steps[0]["click"]["target"],
             json!({"kind":"desktop","display_id":"primary"})
         );
     }
@@ -1156,7 +1166,7 @@ mod tests {
         } else {
             assert_eq!(
                 result.unwrap()[1],
-                json!({"move_cursor":{"x":4,"y":5,"target":{"kind":"window","pid":42,"window_id":9}}})
+                json!({"click":{"button":"none","x":4,"y":5,"target":{"kind":"window","pid":42,"window_id":9}}})
             );
         }
     }
@@ -1174,8 +1184,8 @@ mod tests {
             vec![
                 json!({"press_key":{"key":"down"}}),
                 json!({"scroll":{"x":24,"y":52,"direction":"up","amount":2}}),
-                json!({"double_click":{"x":30,"y":1}}),
-                json!({"right_click":{"element_token":"s00000003:0"}}),
+                json!({"click":{"x":30,"y":1,"count":2}}),
+                json!({"click":{"element_token":"s00000003:0","button":"right"}}),
             ]
         );
         assert_eq!(

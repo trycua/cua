@@ -210,7 +210,7 @@ fn live_action_dimensions(target: &CaptureTarget) -> Result<NativeActionDimensio
         }
         CaptureTarget::PrimaryDesktop => {
             let (width, height, _) =
-                super::get_screen_size::main_screen_size().ok_or_else(|| {
+                super::get_desktop_state::main_screen_size().ok_or_else(|| {
                     capture_error("capture_target_mismatch", "primary display is unavailable")
                 })?;
             (

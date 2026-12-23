@@ -254,7 +254,7 @@ resources: {}
 allow:
   tools: [start_session, get_session, end_session]
 deny:
-  tools: [page]
+  tools: [browser_cdp]
 "#,
     )
     .unwrap();

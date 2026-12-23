@@ -1863,13 +1863,6 @@ pub fn write_crosshair_png(png_bytes: &[u8], cx: f64, cy: f64, path: &str) -> an
     cua_driver_core::image_utils::write_crosshair_png(png_bytes, cx, cy, path)
 }
 
-/// Draw a red crosshair at pixel (cx, cy) on a PNG image and return the
-/// modified PNG bytes. Used by recording's click-marker callback to
-/// produce click.png.
-pub fn crosshair_png_bytes(png_bytes: &[u8], cx: f64, cy: f64) -> anyhow::Result<Vec<u8>> {
-    cua_driver_core::image_utils::crosshair_png_bytes(png_bytes, cx, cy)
-}
-
 /// Parse width and height from a PNG file's IHDR chunk.
 pub fn png_dimensions(data: &[u8]) -> anyhow::Result<(u32, u32)> {
     cua_driver_core::image_utils::png_dimensions(data)

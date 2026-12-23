@@ -7,7 +7,7 @@
 //! equivalents (see `input::keyboard::press_key_no_auth`). A background
 //! `cmd+s` to TextEdit was reported as "Pressed" and saved nothing, and a
 //! background `press_key` with `cmd+a` was silently dropped (#7892). When a
-//! combo is a menu item's key equivalent, `hotkey` and `press_key` act on that
+//! combo is a menu item's key equivalent, `press_key` acts on that
 //! menu item through accessibility instead, or refuse when macOS keeps the item
 //! disabled in the background.
 
@@ -439,8 +439,7 @@ where
     let pid = target.pid;
     let wid = target.window_id;
     let menu_item = tokio::task::spawn_blocking(move || {
-        let native = !super::type_text::is_browser_pid(pid)
-            && !crate::browser::electron_js::ElectronJs::is_electron(pid);
+        let native = !super::type_text::is_browser_pid(pid) && !crate::browser::is_electron(pid);
         let in_front = apps::frontmost_pid() == Some(pid);
         if !native || in_front {
             return None;
@@ -508,11 +507,7 @@ where
             Ok(lease) => lease,
             Err(refusal) => return BackgroundMenuDispatch::Handled(refusal),
         };
-        let from_zoom = target
-            .args
-            .get("from_zoom")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+
         let focus_result = match target.element_guard.as_ref().filter(|_| native_pixels) {
             Some(element) => super::focus_element_with_pixel_fallback(
                 target.state,
@@ -524,7 +519,6 @@ where
                 false,
                 target.args.opt_str("session"),
                 target.args.opt_str("_session_id"),
-                from_zoom,
                 true,
                 Some(&lease),
             )
@@ -540,7 +534,6 @@ where
                     false,
                     target.args.opt_str("session"),
                     target.args.opt_str("_session_id"),
-                    from_zoom,
                     native_pixels,
                     Some(&lease),
                 )

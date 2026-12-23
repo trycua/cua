@@ -90,7 +90,7 @@ pub(crate) fn active_layout(generation: u64) -> Result<DisplayLayout, i32> {
             if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
                 return None;
             }
-            let scale = crate::tools::get_screen_size::get_backing_scale(id);
+            let scale = crate::tools::get_desktop_state::get_backing_scale(id);
             Some(DisplayGeometry {
                 id,
                 x: bounds.origin.x,

@@ -387,36 +387,6 @@ fn response_fits(value: &impl serde::Serialize) -> bool {
     serde_json::to_writer(Budget(MAX_RESPONSE), value).is_ok()
 }
 
-// The remote desktop subset cua-driver's receiver accepts (its private
-// `remote_tool`): the inventory advertises only these.
-fn remote_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "get_desktop_state"
-            | "list_windows"
-            | "get_window_state"
-            | "get_screen_size"
-            | "get_cursor_position"
-            | "click"
-            | "scroll"
-            | "drag"
-            | "move_cursor"
-            | "type_text"
-            | "press_key"
-            | "hotkey"
-            | "invoke_menu"
-            | "set_window_frame"
-            | "clipboard_read"
-            | "clipboard_write"
-            | "verify_state"
-            | "get_agent_cursor_state"
-            | "set_agent_cursor_enabled"
-            | "set_agent_cursor_motion"
-            | "set_agent_cursor_theme"
-            | "set_agent_cursor_badge"
-    )
-}
-
 /// Dispatches receiver operations through this endpoint's MCP handler.
 struct ToolExecutor {
     tools: Arc<dyn ToolProvider>,
@@ -492,7 +462,7 @@ impl DriverEnvelopeExecutor for ToolExecutor {
             tools.retain(|tool| {
                 tool.get("name")
                     .and_then(Value::as_str)
-                    .is_some_and(remote_tool)
+                    .is_some_and(cua_driver_contract::remote_tool)
             });
         }
         Ok(inventory)

@@ -7,8 +7,8 @@
 //! input. See cua-driver/models/desktop_state.tla.
 
 use crate::desktop_state::{desktop, DesktopState, Dispatch, Event};
+use crate::pacing::{self, StepPacing, BATCH_PACING_ENV};
 use crate::post_action_wait::{self, PostActionWait};
-use crate::step_pacing::{self, StepPacing, BATCH_PACING_ENV};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -41,7 +41,7 @@ impl Dispatch {
         } else {
             self.step.unwrap_or_default()
         };
-        step_pacing::resolve(role, env)
+        pacing::resolve(role, env)
     }
 
     /// Parse the existing per-call option only on platforms and tools
@@ -84,7 +84,7 @@ impl Dispatch {
             MacReport::Disabled
         } else if self.wait == PostActionWait::None {
             MacReport::Deferred
-        } else if step_pacing::full(env) {
+        } else if pacing::full(env) {
             MacReport::Wait(timeout.min(Duration::from_millis(95)))
         } else if self.observer {
             MacReport::Deferred
@@ -304,7 +304,7 @@ mod tests {
             context.wait_for("click", PostActionWait::Default, Some(" FULL ")),
             PostActionWait::Default
         );
-        for tool in ["expect", "move_cursor"] {
+        for tool in ["expect", "get_window_state"] {
             assert_eq!(
                 context.wait_for(tool, PostActionWait::Default, None),
                 PostActionWait::Default
@@ -328,7 +328,7 @@ mod tests {
                         assert_eq!(
                             plan,
                             if short {
-                                normal.min(step_pacing::BATCH_REPORT_WINDOW)
+                                normal.min(pacing::BATCH_REPORT_WINDOW)
                             } else {
                                 normal
                             }

@@ -458,7 +458,12 @@ impl Live {
                 .iter()
                 .any(|a| matches!(a, program::Action::Hover(_)))
         {
-            let screen = call(&self.driver, "get_screen_size", json!({})).await?;
+            let screen = call(
+                &self.driver,
+                "get_desktop_state",
+                json!({"metadata_only":"display"}),
+            )
+            .await?;
             ensure!(!screen.is_error, "desktop geometry unavailable");
             Some(
                 serde_json::from_value(structured(&screen)?)
@@ -1272,8 +1277,8 @@ fn new_session(driver: Driver, scoped: bool) -> (Live, preview::Viewer) {
 }
 
 async fn session(mut driver: Driver, scoped: bool) -> Result<()> {
-    // The desktop surface also routes browser, recording and the unlisted
-    // legacy tools through the canonical registry of this runtime.
+    // The desktop surface routes browser and unlisted registry calls
+    // through the same transport session.
     let desktop = if scoped {
         None
     } else {

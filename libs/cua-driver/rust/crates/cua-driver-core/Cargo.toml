@@ -37,9 +37,7 @@ image = { workspace = true }
 # resolve the incompatible zune-core 0.5.2 release.
 zune-core = { workspace = true }
 # Used by the `browser` module's pooled CDP browser-endpoint WebSocket.
-# Same versions platform-macos already depends on, to avoid duplicate
-# crate versions in the workspace graph. No TLS features: the endpoint
-# contract is loopback ws:// only.
+# The endpoint contract is loopback ws:// only.
 tokio-tungstenite = "0.24"
 futures-util = "0.3"
 uuid = { workspace = true }

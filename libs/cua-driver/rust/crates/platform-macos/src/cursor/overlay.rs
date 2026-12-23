@@ -748,9 +748,8 @@ pub fn revive_cursor(key: CursorKey) {
     }
 }
 
-/// Return a snapshot of a cursor's current motion config (for use by
-/// set_agent_cursor_motion to apply partial overrides without losing other
-/// knobs). Reads the motion of the cursor `key`, falling back to the
+/// Snapshot motion for partial changes through `set_agent_cursor`.
+/// Read the motion of the cursor `key`, falling back to the
 /// `"default"` cursor's motion when that key has no own entry yet (e.g. a
 /// session whose first motion call precedes any move/enable).
 pub fn current_motion(key: &str) -> MotionConfig {
@@ -877,7 +876,7 @@ pub(crate) async fn await_arrival(
     mut rx: tokio::sync::oneshot::Receiver<()>,
     render_loop_running: bool,
 ) -> bool {
-    let limit = cua_driver_core::step_pacing::glide_wait_limit(ARRIVAL_TIMEOUT);
+    let limit = cua_driver_core::pacing::glide_wait_limit(ARRIVAL_TIMEOUT);
     if limit.is_zero() {
         return render_loop_running && rx.try_recv().is_ok();
     }
@@ -2064,7 +2063,7 @@ fn render_loop(
                 may_be_ordered_in = true;
                 repin_frames = 0;
             } else if raise_unpinned || show_pending {
-                // A direct move_cursor has no target window to pin against.
+                // A desktop hover has no target window to pin against.
                 // Raise the normal-level, click-through overlay without
                 // activating the driver so a later foreground application
                 // cannot cover a standalone session cursor.
@@ -2673,7 +2672,7 @@ mod tests {
 
     #[test]
     fn neither_direct_nor_batched_steps_stall_on_cursor_glide() {
-        use cua_driver_core::step_pacing::{glide_wait_limit, scope, StepPacing};
+        use cua_driver_core::pacing::{glide_wait_limit, scope, StepPacing};
         let rt = runtime();
         // The sender stays alive and never fires: await_arrival returns immediately.
         let (_tx, rx) = tokio::sync::oneshot::channel::<()>();

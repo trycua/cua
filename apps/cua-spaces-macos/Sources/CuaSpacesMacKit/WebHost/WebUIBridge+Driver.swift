@@ -25,6 +25,9 @@ final class DriverPageState {
 /// The coding agents Set up connects.
 private let driverAgents = ["claude-code", "codex"]
 
+// The visibility switch, its readback and the live test use the same cursor.
+private let setupCursorSession = "cua-spaces-setup-test"
+
 extension WebUIBridge {
     func routeDriver(_ method: String, _ args: [String: Any]) async throws -> Any? {
         guard method.hasPrefix("driver.") else { return nil }
@@ -43,16 +46,16 @@ extension WebUIBridge {
             return [["machineId": s["machineId"] ?? "", "name": s["machineName"] ?? "", "os": "macos", "thisMachine": true,
                      "state": s["state"] ?? "stopped", "version": orNull(s["version"]), "update": NSNull()]]
         case "driver.config":
-            return try await driverCall(try needDriver(), "get_config")
+            return try await driverCall(try needDriver(), "get_config", ["session": setupCursorSession])
         case "driver.setConfig":
             let driver = try needDriver()
             guard var changes = args["changes"] as? [String: Any] else { throw Failure.badArgs("changes: {key: value}") }
             // The one key that isn't set_config's.
             if let show = changes.removeValue(forKey: "agent_cursor.enabled") as? Bool {
-                _ = try await driverCall(driver, "set_agent_cursor_enabled", ["enabled": show])
+                _ = try await driverCall(driver, "set_agent_cursor", ["session": setupCursorSession, "enabled": show])
             }
             if !changes.isEmpty { _ = try await driverCall(driver, "set_config", changes) }
-            return try await driverCall(driver, "get_config")
+            return try await driverCall(driver, "get_config", ["session": setupCursorSession])
         case "driver.test":
             return await driverLiveTest(try needDriver())
         case "driver.pause":
@@ -188,8 +191,8 @@ extension WebUIBridge {
                 for (key, name) in [("accessibility", "Accessibility"), ("screen_recording", "Screen Recording")] where !Self.granted(p, key) {
                     return "\(name) is off for Cua Spaces"
                 }
-                _ = try driver.call("get_screen_size")
-                _ = try driver.call("move_cursor", ["x": 200, "y": 200, "cursor_id": "cua-spaces-setup-test", "session": "cua-spaces-setup-test"])
+                _ = try driver.call("get_desktop_state", ["metadata_only": "display"])
+                _ = try driver.call("click", ["button": "none", "x": 200, "y": 200, "session": setupCursorSession])
                 return nil
             } catch let error as EmbeddedDriver.CallError where error.message == "Cua Driver isn't running" {
                 return Self.notRunningReason(driver).map { "Cua Driver isn't running. \($0)" } ?? error.message

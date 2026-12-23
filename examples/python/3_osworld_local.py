@@ -107,7 +107,7 @@ async def main() -> None:
         tools = [t["name"] for t in (await mcp.call("tools/list"))["tools"]]
         print(f"mcp tools: {len(tools)} e.g. {tools[:8]}")
         await mcp.tool("start_session", session="osworld-tutorial")
-        print("screen size via MCP:", await mcp.tool("get_screen_size"))
+        print("screen size via MCP:", await mcp.tool("get_desktop_state", metadata_only="display"))
         print("apps via MCP:", (await mcp.tool("list_apps"))[:300])
         launched = await mcp.tool("launch_app", name="gnome-calculator", session="osworld-tutorial")
         print("launch_app:", launched[:300])

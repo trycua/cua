@@ -22,8 +22,8 @@ fixture window (GTK3 on Linux, WinForms on Windows) and checks:
     preview, interrupt a batch, revoke access and hover with the
     appropriate pointer. Bare `cua-driver mcp` switches `computer` between
     two more fixtures with `apps`; a view of one never acts on the other,
-    and a recording started through its `recording` tool keeps `computer`'s
-    clicks.
+    and the individual recording controls on that connection capture
+    `computer`'s clicks.
 
 Also checked: an element_token alone (no pid) acts and a stale one is
 refused as `stale_element_token`. Those are required: each is `pass` or
@@ -434,8 +434,7 @@ def run_checks(smoke):
     display_only_check(smoke)
 
     # 7b. Lean-read ergonomics from the v035 bench: since:"latest", a bare row
-    # number as element_token (one read only), run_steps observe:true,
-    # zoom x/y/width/height.
+    # number as element_token (one read only), run_steps observe:true.
     lean_read_ergonomics_check(smoke)
 
     # 7c. run_script is on by default: listed, runs a loop, has no I/O.
@@ -592,7 +591,7 @@ def live_desktop_check(smoke, log):
             raise RuntimeError(f"fixture counts never appeared: {before}")
         desktop = smoke.open_session(desktop=True)
         tools = [tool["name"] for tool in desktop.request("tools/list", {})["result"]["tools"]]
-        if tools[:2] != ["apps", "computer"]:
+        if sorted(tools) != ["apps", "browser", "computer"]:
             raise RuntimeError(f"the desktop surface lists {tools}")
         computer(desktop, {}, refusal="No app selected. Use apps to select an app.")
         listed = tool_text(desktop, "apps", {})
@@ -614,13 +613,14 @@ def live_desktop_check(smoke, log):
         if refused != [0, 0]:
             raise RuntimeError(f"a view of A dispatched input after the switch: {refused}")
         recording = (smoke.out / "desktop-recording").resolve()
-        start = {"action": "start_recording", "arguments": {"output_dir": str(recording)}}
-        tool_text(desktop, "recording", start)
+        # The packed host forwards individual registry calls without listing
+        # them. Keep the recording and computer actions on the same connection.
+        tool_text(desktop, "start_recording", {"output_dir": str(recording)})
         view = computer(desktop, {"window": wb})
         plan = {"view": view["view"], "actions": [{"click": "Increment"}, {"expect": f"Count: {before[1] + 1}"}]}
         if computer(desktop, plan)["completed"] != 2:
             raise RuntimeError("missing click or expectation receipt on B")
-        tool_text(desktop, "recording", {"action": "stop_recording", "arguments": {}})
+        tool_text(desktop, "stop_recording", {})
         recorded = [
             json.loads((turn / "action.json").read_text(encoding="utf-8")).get("tool")
             for turn in sorted(recording.glob("turn-*"))
@@ -658,12 +658,12 @@ def live_hover_check(smoke, *, foreground):
         # Use the window margin for the background probe. Leaving a button
         # can animate its style as the next session takes its first image.
         point = [frame["x"] + frame["w"] // 2, frame["y"] + frame["h"] // 2] if foreground else [1, 1]
-        before = smoke.call("get_cursor_position", {}).structured
+        before = smoke.call("get_desktop_state", {"metadata_only": "pointer"}).structured
         view = computer(live, {"window": smoke.window_id})
         result = computer(live, {"view": view["view"], "actions": [{"hover": point}]})
         if result["completed"] != 1 or result["window"] != smoke.window_id or not result["view"]:
             raise RuntimeError("missing hover receipt or window view")
-        pos = smoke.call("get_cursor_position", {}).structured
+        pos = smoke.call("get_desktop_state", {"metadata_only": "pointer"}).structured
         rect = button["frame"]
         if not foreground:
             if (pos["x"], pos["y"]) != (before["x"], before["y"]):
@@ -829,7 +829,7 @@ def bare_row_problems(smoke):
 
 
 def lean_read_ergonomics_check(smoke):
-    check = "since:latest, bare row token, run_steps observe:true, zoom x/y/width/height, scroll dy"
+    check = "since:latest, bare row token, run_steps observe:true, scroll dy"
     problems = bare_row_problems(smoke)
     smoke.read()
     latest = smoke.read(since="latest")
@@ -862,10 +862,6 @@ def lean_read_ergonomics_check(smoke):
         )
 
     smoke.read()
-    zoom = smoke.call("zoom", {"pid": smoke.pid, "window_id": smoke.window_id,
-                               "x": "0", "y": "0", "width": "120", "height": "60"})
-    if zoom.is_error and "unknown argument" in zoom.text:
-        problems.append(f"zoom x/y/width/height -> {zoom.first_line()}")
     scrolled = smoke.call("scroll", {"pid": smoke.pid, "window_id": smoke.window_id,
                                      "x": 40, "y": 40, "dy": "3"})
     if scrolled.is_error and ("unknown argument" in scrolled.text or "dx/dy" in scrolled.text):
@@ -878,8 +874,7 @@ def lean_read_ergonomics_check(smoke):
         f"since=latest -> {latest.structured.get('since_status')}; click element_token "
         f"{row_args['element_token']!r} + window_id -> Count moved; a bare row lands after one "
         f"read and is refused as stale_bare_row after a re-read; observe:true -> "
-        f"{observed.get('since_status')}; zoom x/y/width/height -> "
-        f"{'ok' if not zoom.is_error else zoom.first_line()}",
+        f"{observed.get('since_status')}",
     )
 
 

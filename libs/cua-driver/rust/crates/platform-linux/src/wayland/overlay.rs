@@ -14,7 +14,7 @@
 //! either fall through to the X11 path (XWayland) or the nested-compositor
 //! mode that spawns labwc internally.
 //!
-//! Architecture mirrors the existing `wayland/persistent_vptr.rs`: one
+//! One
 //! owner thread (`cua-overlay-wl`) holds the wayland Connection +
 //! EventQueue + layer surface; commands flow in over a `crossbeam-channel`.
 //! The render core wakes at frame cadence only while pixels can change;

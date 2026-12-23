@@ -822,7 +822,7 @@ mod tests {
         assert_eq!(structured["refusal"]["reason"], "no_display");
         assert_eq!(structured["refusal"]["message"], "no active display");
         assert!(cua_driver_contract::is_refusal_envelope(structured));
-        for tool in ["set_agent_cursor_enabled", "get_agent_cursor_state"] {
+        for tool in ["set_agent_cursor", "get_agent_cursor_state"] {
             let wire = serde_json::to_value(&result).unwrap();
             let checked = crate::mcp_result::conforming_tool_result(tool, wire);
             assert_eq!(checked["isError"], true);

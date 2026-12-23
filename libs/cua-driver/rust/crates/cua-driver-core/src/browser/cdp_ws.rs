@@ -663,8 +663,8 @@ fn loopback_port(url: &str) -> Option<u16> {
 }
 
 /// Whether an existing-profile grant owns the DevTools listener used by this
-/// URL. The legacy page route consults this before opening its own page socket.
-pub fn endpoint_port_is_grant_owned(url: &str) -> bool {
+/// URL. Ordinary dials must not open a second socket to a claimed listener.
+pub(super) fn endpoint_port_is_grant_owned(url: &str) -> bool {
     loopback_port(url).is_some_and(|port| claimed_ports().lock().unwrap().contains_key(&port))
 }
 

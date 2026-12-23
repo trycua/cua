@@ -3975,8 +3975,7 @@ fn sibling_ordinal(
 }
 
 /// Render visited nodes into the markdown + node list `walk_tree` returns.
-/// Format matches the historical pyatspi output exactly so downstream parsing
-/// (`extract_text_from_markdown`, `query_dom`) is unaffected.
+/// Preserve the historical pyatspi output format for downstream readers.
 ///
 /// `parent_at_depth` tracks the most recently emitted actionable index at
 /// each depth, so descendants can look up their parent_element_index without

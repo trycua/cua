@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Cua AI, Inc.
 #
-# Stress press_key and hotkey against a fresh Cua Driver daemon on macOS,
+# Stress press_key with modifiers against a fresh Cua Driver daemon on macOS,
 # with optional keyboard-layout switches, and report whether the daemon
 # survived (CUA-3763: Text Input Sources called off the main thread aborted
 # or trapped the daemon).
@@ -71,7 +71,7 @@ call() {
   if [ $((i % 2)) -eq 0 ]; then
     "$BIN" call --socket "$SOCK" press_key "{\"pid\":$TARGET,\"window_id\":$WINDOW,\"key\":\"a\",\"modifiers\":[\"cmd\"],\"delivery_mode\":\"$MODE\"}"
   else
-    "$BIN" call --socket "$SOCK" hotkey "{\"pid\":$TARGET,\"window_id\":$WINDOW,\"keys\":[\"ctrl\",\"e\"],\"delivery_mode\":\"$MODE\"}"
+    "$BIN" call --socket "$SOCK" press_key "{\"pid\":$TARGET,\"window_id\":$WINDOW,\"key\":\"e\",\"modifiers\":[\"ctrl\"],\"delivery_mode\":\"$MODE\"}"
   fi >"$WORK/call-$i.log" 2>&1 && echo ok || echo err
 }
 export -f call

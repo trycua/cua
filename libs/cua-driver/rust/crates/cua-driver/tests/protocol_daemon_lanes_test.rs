@@ -133,12 +133,12 @@ async fn a_native_client_cannot_widen_the_daemon_policy_or_manifest() {
     let manifest = directory.path().join("capabilities.yaml");
     std::fs::write(
         &policy,
-        "allow:\n  tools: [get_config, get_screen_size]\ndeny:\n  tools: [list_apps]\n",
+        "allow:\n  tools: [get_config, list_windows]\ndeny:\n  tools: [list_apps]\n",
     )
     .unwrap();
     std::fs::write(
         &manifest,
-        "version: 3\nallow:\n  tools: [get_config, list_apps]\ndeny:\n  tools: [get_screen_size]\n",
+        "version: 3\nallow:\n  tools: [get_config, list_apps]\ndeny:\n  tools: [list_windows]\n",
     )
     .unwrap();
     let driver = CliDriver::with_daemon_env(&[
@@ -188,7 +188,7 @@ async fn a_native_client_cannot_widen_the_daemon_policy_or_manifest() {
         for (id, name) in [
             (3, "get_config"),
             (4, "list_apps"),
-            (5, "get_screen_size"),
+            (5, "list_windows"),
             (6, "get_config"),
         ] {
             let mut command = request(id, "tools/call");

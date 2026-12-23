@@ -524,12 +524,14 @@ fn unknown_argument(def: &ToolDef, args: &Value) -> Option<String> {
 /// validation, so a batch step accepts what a direct call accepts. `Err` is a
 /// refusal detail for an alias that cannot be translated.
 pub(crate) fn normalize_argument_aliases(tool_name: &str, args: &mut Value) -> Result<(), String> {
+    if tool_name == "drag" && args.get("button").and_then(Value::as_str) == Some("none") {
+        return Err("drag requires a mouse button".into());
+    }
     if cfg!(target_os = "linux") && tool_name == "set_value" {
         if let Some(value @ Value::Number(_)) = args.get_mut("value") {
             *value = Value::String(value.to_string());
         }
     }
-    normalize_zoom_args(tool_name, args);
     normalize_key_args(tool_name, args);
     normalize_menu_args(tool_name, args);
     normalize_scroll_args(tool_name, args)?;
@@ -708,69 +710,44 @@ fn canonical_key_name(key: &str) -> Option<&'static str> {
     })
 }
 
-/// `press_key` takes one key plus `modifiers`, `hotkey` a list of keys.
-/// Rewrite the shapes models send instead: a combination in `key`
-/// ("shift+Right" becomes key "Right" with modifiers ["shift"]), `hotkey`
-/// keys as one "cmd+s" string, and spellings such as "Page_Down".
+/// Split combinations such as "shift+Right" and canonicalize key names.
 fn normalize_key_args(tool_name: &str, args: &mut Value) {
     let Some(arguments) = args.as_object_mut() else {
         return;
     };
-    match tool_name {
-        "press_key" => {
-            let Some(key) = arguments
-                .get("key")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-            else {
-                return;
-            };
-            let mut key = key.trim().to_owned();
-            if key.chars().count() > 1 && key.contains('+') && !key.ends_with('+') {
-                let parts: Vec<String> =
-                    key.split('+').map(|part| part.trim().to_owned()).collect();
-                if parts.iter().all(|part| !part.is_empty()) {
-                    let (modifiers, last) = parts.split_at(parts.len() - 1);
-                    let existing = arguments
-                        .get("modifiers")
-                        .and_then(Value::as_array)
-                        .cloned()
-                        .unwrap_or_default();
-                    let mut merged: Vec<Value> = existing;
-                    for modifier in modifiers {
-                        let modifier = Value::String(modifier.to_lowercase());
-                        if !merged.contains(&modifier) {
-                            merged.push(modifier);
-                        }
-                    }
-                    arguments.insert("modifiers".to_owned(), Value::Array(merged));
-                    key = last[0].clone();
-                }
-            }
-            if let Some(canonical) = canonical_key_name(&key) {
-                key = canonical.to_owned();
-            }
-            arguments.insert("key".to_owned(), Value::String(key));
-        }
-        "hotkey" => {
-            if let Some(Value::String(combo)) = arguments.get("keys") {
-                let keys: Vec<Value> = combo
-                    .split('+')
-                    .map(str::trim)
-                    .filter(|part| !part.is_empty())
-                    .map(|part| Value::String(part.to_owned()))
-                    .collect();
-                arguments.insert("keys".to_owned(), Value::Array(keys));
-            }
-            if let Some(Value::Array(keys)) = arguments.get_mut("keys") {
-                for key in keys.iter_mut() {
-                    if let Some(canonical) = key.as_str().and_then(canonical_key_name) {
-                        *key = Value::String(canonical.to_owned());
+    if tool_name == "press_key" {
+        let Some(key) = arguments
+            .get("key")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        let mut key = key.trim().to_owned();
+        if key.chars().count() > 1 && key.contains('+') && !key.ends_with('+') {
+            let parts: Vec<String> = key.split('+').map(|part| part.trim().to_owned()).collect();
+            if parts.iter().all(|part| !part.is_empty()) {
+                let (modifiers, last) = parts.split_at(parts.len() - 1);
+                let existing = arguments
+                    .get("modifiers")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut merged: Vec<Value> = existing;
+                for modifier in modifiers {
+                    let modifier = Value::String(modifier.to_lowercase());
+                    if !merged.contains(&modifier) {
+                        merged.push(modifier);
                     }
                 }
+                arguments.insert("modifiers".to_owned(), Value::Array(merged));
+                key = last[0].clone();
             }
         }
-        _ => {}
+        if let Some(canonical) = canonical_key_name(&key) {
+            key = canonical.to_owned();
+        }
+        arguments.insert("key".to_owned(), Value::String(key));
     }
 }
 
@@ -822,7 +799,7 @@ fn normalize_scroll_args(tool_name: &str, args: &mut Value) -> Result<(), String
             return Err(
                 "dx and dy are both 0, so there is nothing to scroll. Pass direction \
                  (up, down, left or right) and amount (wheel notches). To hover without \
-                 scrolling, use move_cursor."
+                 scrolling, use click with button=none."
                     .to_owned(),
             )
         }
@@ -841,51 +818,6 @@ fn normalize_scroll_args(tool_name: &str, args: &mut Value) -> Result<(), String
         .entry("amount")
         .or_insert_with(|| serde_json::json!(notches));
     Ok(())
-}
-
-/// `zoom` takes a region as two corners (`x1,y1`-`x2,y2`). Models reach for
-/// `x, y, width, height` (and pass numbers as strings), so rewrite that shape
-/// into corners before the closed schema is checked. Explicit corners win.
-fn normalize_zoom_args(tool_name: &str, args: &mut Value) {
-    if tool_name != "zoom" {
-        return;
-    }
-    let Some(arguments) = args.as_object_mut() else {
-        return;
-    };
-    for key in [
-        "x1", "y1", "x2", "y2", "x", "y", "width", "height", "w", "h",
-    ] {
-        if let Some(number) = arguments
-            .get(key)
-            .and_then(Value::as_str)
-            .and_then(|text| text.trim().parse::<f64>().ok())
-        {
-            arguments.insert(key.to_owned(), serde_json::json!(number));
-        }
-    }
-    for (short, long) in [("w", "width"), ("h", "height")] {
-        if !arguments.contains_key(long) {
-            if let Some(value) = arguments.remove(short) {
-                arguments.insert(long.to_owned(), value);
-            }
-        }
-    }
-    let num = |arguments: &serde_json::Map<String, Value>, key: &str| {
-        arguments.get(key).and_then(Value::as_f64)
-    };
-    for (origin, extent, first, second) in [("x", "width", "x1", "x2"), ("y", "height", "y1", "y2")]
-    {
-        if arguments.contains_key(first) || arguments.contains_key(second) {
-            continue;
-        }
-        if let (Some(start), Some(size)) = (num(arguments, origin), num(arguments, extent)) {
-            arguments.remove(origin);
-            arguments.remove(extent);
-            arguments.insert(first.to_owned(), serde_json::json!(start));
-            arguments.insert(second.to_owned(), serde_json::json!(start + size));
-        }
-    }
 }
 
 pub(crate) fn advertised_runtime_input_schema(tool_name: &str, schema: &Value) -> Value {
@@ -960,7 +892,7 @@ pub const LEGACY_CONFIG_KEY: &str = "experimental_script";
 /// - `input.pointer.click`, `input.pointer.click.left`,
 ///   `input.pointer.click.right`, `input.pointer.click.double`,
 ///   `input.pointer.drag`, `input.pointer.scroll`,
-///   `input.pointer.move`, `input.pointer.button` (raw down/up)
+///   `input.pointer.move`
 /// - `input.scroll.coordinates` (the live scroll schema accepts numeric x/y;
 ///   does not imply focus-free background delivery)
 /// - `input.keyboard.type`, `input.keyboard.hotkey`,
@@ -968,7 +900,7 @@ pub const LEGACY_CONFIG_KEY: &str = "experimental_script";
 /// - `input.delivery_mode` (the live tool schema accepts the shared
 ///   `background` / `foreground` delivery ladder)
 /// - `screen.capture`, `screen.capture.window`,
-///   `screen.capture.region`, `screen.dimensions`,
+///   `screen.dimensions`,
 ///   `screen.cursor.position`
 /// - `accessibility.tree`, `accessibility.tree.structured`,
 ///   `accessibility.tree.bounded`, `accessibility.window_state`,
@@ -986,7 +918,6 @@ pub const LEGACY_CONFIG_KEY: &str = "experimental_script";
 ///   `agent_cursor.set_motion`, `agent_cursor.set_theme`,
 ///   `agent_cursor.set_badge`, `agent_cursor.state`
 /// - `recording.start`, `recording.stop`, `recording.state`
-/// - `page.action`
 /// - `browser.state`, `browser.prepare`, `browser.cdp`
 /// - `driver.update_check`, `driver.guide`, `driver.probe`
 ///
@@ -1003,21 +934,7 @@ pub fn default_capabilities_for(tool_name: &str) -> Vec<String> {
         // claim the `accessibility.element_tokens` token so consumers can branch
         // on its presence — Hermes' wrapper currently does this by name
         // for each tool; the capability token removes that coupling.
-        "double_click" => &[
-            "input.pointer.click",
-            "input.pointer.click.left",
-            "input.pointer.click.double",
-            "accessibility.element_tokens",
-        ],
-        "right_click" => &[
-            "input.pointer.click",
-            "input.pointer.click.right",
-            "accessibility.element_tokens",
-        ],
-        "mouse_drag" => &["input.pointer.drag"],
         "parallel_mouse_drag" => &["input.pointer.drag"],
-        "mouse_button_down" => &["input.pointer.button"],
-        "mouse_button_up" => &["input.pointer.button"],
         // ── input.keyboard ───────────────────────────────────────────
         "set_value" => &[
             // Bulk-set an editable field's value — semantically a
@@ -1027,13 +944,6 @@ pub fn default_capabilities_for(tool_name: &str) -> Vec<String> {
             "accessibility.element_tokens",
         ],
 
-        // ── screen / capture ─────────────────────────────────────────
-        // `zoom` returns a JPEG of a window region.
-        "zoom" => &[
-            "screen.capture",
-            "screen.capture.window",
-            "screen.capture.region",
-        ],
         // ── accessibility / window state ─────────────────────────────
         "get_window_state" => &[
             "accessibility.window_state",
@@ -1073,13 +983,6 @@ pub fn default_capabilities_for(tool_name: &str) -> Vec<String> {
         "get_config" => &["system.config.read"],
         "set_config" => &["system.config.write"],
 
-        // ── agent cursor ─────────────────────────────────────────────
-        "set_agent_cursor_enabled" => &["agent_cursor.set_enabled"],
-        "set_agent_cursor_motion" => &["agent_cursor.set_motion"],
-        "set_agent_cursor_theme" => &["agent_cursor.set_theme"],
-        "set_agent_cursor_badge" => &["agent_cursor.set_badge"],
-        "get_agent_cursor_state" => &["agent_cursor.state"],
-
         // ── recording ───────────────────────────────────────
         "start_recording" => &["recording.start"],
         "stop_recording" => &["recording.stop"],
@@ -1087,9 +990,6 @@ pub fn default_capabilities_for(tool_name: &str) -> Vec<String> {
         "run_steps" => &["input.batch"],
         "run_script" => &["input.script"],
         "install_extension" => &["extension.install"],
-
-        // ── cross-platform page ──────────────────────────────────────
-        "page" => &["page.action"],
 
         // ── browser-tool v1 (exact-or-refused CDP surface) ───────────
         // Additive tokens; see `crate::browser` for semantics. The
@@ -1738,6 +1638,34 @@ impl ToolRegistry {
         crate::authorization::status_json_with_provider(self.approval_broker.provider_id())
     }
 
+    /// Register a shared handler without defining a tool type on each platform.
+    pub fn register_handler<Fut>(
+        &mut self,
+        def: ToolDef,
+        handler: impl Fn(Value) -> Fut + Send + Sync + 'static,
+    ) where
+        Fut: std::future::Future<Output = ToolResult> + Send,
+    {
+        struct Handler<F>(ToolDef, F);
+
+        #[async_trait]
+        impl<F, Fut> Tool for Handler<F>
+        where
+            F: Fn(Value) -> Fut + Send + Sync,
+            Fut: std::future::Future<Output = ToolResult> + Send,
+        {
+            fn def(&self) -> &ToolDef {
+                &self.0
+            }
+
+            async fn invoke(&self, args: Value) -> ToolResult {
+                (self.1)(args).await
+            }
+        }
+
+        self.register(Box::new(Handler(def, handler)));
+    }
+
     pub fn register(&mut self, tool: Box<dyn Tool>) {
         let name = tool.def().name.clone();
         self.order.push(name.clone());
@@ -2129,7 +2057,7 @@ impl ToolRegistry {
             .get("session")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        let in_batch = crate::step_pacing::in_batch();
+        let in_batch = crate::pacing::in_batch();
         let wait = crate::desktop_state::Dispatch::current().action_wait(name, &args);
         let delta_target = (!in_batch && crate::fast_path::wire::returns_delta(name))
             .then(|| crate::fast_path::wire::delta_target(&args, &self.guard_store))
@@ -2338,19 +2266,6 @@ impl ToolRegistry {
                 args["_protected_process_fingerprint"] =
                     serde_json::to_value(fingerprint).unwrap_or(Value::Null);
             }
-        }
-
-        // Raw/legacy page mutations have no exact browser binding. They are
-        // not grantable through a model-time confirmation: only a trusted
-        // host's unrestricted launch acknowledgement admits them, and the
-        // legacy feature flag still applies downstream.
-        if has_adapter("browser_unbounded_script")
-            && context.mode() != crate::authorization::PermissionMode::Unrestricted
-        {
-            return protected_refusal(
-                "unbounded_operation_requires_unrestricted",
-                "legacy page mutation is unbounded and requires unrestricted mode with trusted launch-time risk acceptance",
-            );
         }
 
         // Cua may report OS permission state, but an agent tool call never
@@ -2728,10 +2643,9 @@ impl ToolRegistry {
                         // expired, or superseded is refused by every platform
                         // adapter before dispatch. Do not walk the application for
                         // evidence of an action that cannot happen.
-                        let predicted_refusal =
-                            matches!(name, "click" | "double_click" | "right_click")
-                                .then(|| self.capture_service.predict_action_refusal(&args))
-                                .flatten();
+                        let predicted_refusal = (name == "click")
+                            .then(|| self.capture_service.predict_action_refusal(&args))
+                            .flatten();
                         self.recording.begin_turn_with_refusal_hint(
                             name,
                             &recording_args,
@@ -2783,7 +2697,7 @@ impl ToolRegistry {
                 }
             })
             .await;
-        if result.is_error != Some(true) {
+        if result.is_error != Some(true) && !crate::authorization::desktop_metadata(name, &args) {
             if name == "get_desktop_state" {
                 crate::desktop_capture_scale::record_desktop_state(
                     &args,
@@ -2903,6 +2817,27 @@ impl ToolRegistry {
         result
     }
 
+    /// Read geometry directly for a display-scoped grant, without capturing
+    /// user content or recursively authorizing another observation.
+    async fn display_geometry(&self) -> Result<Value, crate::consent::ConsentError> {
+        use crate::consent::ConsentError;
+        let display = self
+            .tools
+            .get("get_desktop_state")
+            .ok_or_else(|| ConsentError::Provider("display identity is unavailable".to_owned()))?
+            .invoke(serde_json::json!({"metadata_only":"display"}))
+            .await;
+        if display.is_error == Some(true) {
+            return Err(ConsentError::Provider(
+                "display identity could not be read".to_owned(),
+            ));
+        }
+        display
+            .structured_content
+            .filter(|value| value["width"].is_number() && value["height"].is_number())
+            .ok_or_else(|| ConsentError::Provider("display identity was not returned".to_owned()))
+    }
+
     async fn authorize_private_observation(
         &self,
         tool: &dyn Tool,
@@ -2970,31 +2905,8 @@ impl ToolRegistry {
                 "Allow Cua to record separately authorized actions in this session".to_owned(),
             )
         } else {
-            // Whole-desktop and unfiltered listing calls are scoped to the
-            // current display geometry. Reading get_screen_size is R0 and
-            // content-free; calling its platform implementation directly
-            // avoids recursive authorization while making a display topology
-            // change produce a different grant digest.
-            let display = self
-                .tools
-                .get("get_screen_size")
-                .ok_or_else(|| {
-                    crate::consent::ConsentError::Provider(
-                        "display identity is unavailable".to_owned(),
-                    )
-                })?
-                .invoke(serde_json::json!({}))
-                .await;
-            if display.is_error == Some(true) {
-                return Err(crate::consent::ConsentError::Provider(
-                    "display identity could not be read".to_owned(),
-                ));
-            }
-            let display = display.structured_content.ok_or_else(|| {
-                crate::consent::ConsentError::Provider(
-                    "display identity was not returned".to_owned(),
-                )
-            })?;
+            // A topology change must produce a different grant digest.
+            let display = self.display_geometry().await?;
             (
                 serde_json::json!({
                     "kind": "display",
@@ -3078,26 +2990,7 @@ impl ToolRegistry {
                 format!("Allow Cua to control process {pid} in {delivery_mode} mode"),
             )
         } else {
-            let display = self
-                .tools
-                .get("get_screen_size")
-                .ok_or_else(|| {
-                    crate::consent::ConsentError::Provider(
-                        "display identity is unavailable".to_owned(),
-                    )
-                })?
-                .invoke(serde_json::json!({}))
-                .await;
-            if display.is_error == Some(true) {
-                return Err(crate::consent::ConsentError::Provider(
-                    "display identity could not be read".to_owned(),
-                ));
-            }
-            let display = display.structured_content.ok_or_else(|| {
-                crate::consent::ConsentError::Provider(
-                    "display identity was not returned".to_owned(),
-                )
-            })?;
+            let display = self.display_geometry().await?;
             (
                 serde_json::json!({
                     "kind": "display_input",
@@ -4020,8 +3913,8 @@ mod runtime_isolation_tests {
             self.hits.fetch_add(1, Ordering::SeqCst);
             self.last_args.lock().unwrap().replace(args.clone());
             let result = crate::protocol::ToolResult::text("operation ran");
-            // Like the real producers, a move_cursor attaches its own record.
-            if self.def.name == "move_cursor" {
+            // Hover producers attach their own record.
+            if self.def.name == "click" && args["button"] == "none" {
                 return result.with_action_record(
                     crate::action_record::ActionExecutionRecord::cursor_move(
                         crate::action_record::ActionTransport::MacosCgEventHid,
@@ -4258,7 +4151,7 @@ mod runtime_isolation_tests {
                 read_only: false,
                 destructive: false,
                 idempotent: false,
-                open_world: name == "page",
+                open_world: false,
             },
         }));
         Arc::new(registry)
@@ -5142,7 +5035,7 @@ resources:
         assert_ne!(
             display_wide.is_error,
             Some(true),
-            "standard display-wide observation must not require get_screen_size"
+            "standard display-wide observation must not require display discovery"
         );
 
         assert_eq!(hits.load(Ordering::SeqCst), 4);
@@ -5225,7 +5118,7 @@ resources:
         assert_ne!(
             display_wide.is_error,
             Some(true),
-            "standard display-wide input must not require get_screen_size"
+            "standard display-wide input must not require display discovery"
         );
 
         let hits = Arc::new(AtomicUsize::new(0));
@@ -5946,50 +5839,6 @@ resources:
         );
     }
 
-    #[tokio::test]
-    async fn legacy_page_mutations_require_trusted_unrestricted_launch_acceptance() {
-        let hits = Arc::new(AtomicUsize::new(0));
-        let registry = argument_registry("page", None, hits.clone());
-        let denied = registry
-            .invoke_with_context(
-                "page",
-                serde_json::json!({
-                    "action": "execute_javascript",
-                    "pid": 42,
-                    "window_id": 7,
-                    "javascript": "1 + 1",
-                    "session": "legacy"
-                }),
-                standard_context(),
-            )
-            .await;
-        assert_eq!(hits.load(Ordering::SeqCst), 0);
-        assert_eq!(
-            denied
-                .structured_content
-                .as_ref()
-                .and_then(|value| value.pointer("/refusal/code"))
-                .and_then(serde_json::Value::as_str),
-            Some("unbounded_operation_requires_unrestricted")
-        );
-
-        let allowed = registry
-            .invoke_with_context(
-                "page",
-                serde_json::json!({
-                    "action": "execute_javascript",
-                    "pid": 42,
-                    "window_id": 7,
-                    "javascript": "1 + 1",
-                    "session": "legacy"
-                }),
-                unrestricted_context(),
-            )
-            .await;
-        assert_ne!(allowed.is_error, Some(true));
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
-    }
-
     /// The platform lets input reach an OS security or consent prompt only
     /// when the dispatch boundary stamped the call. Only unrestricted mode
     /// stamps it, and a caller cannot forge the stamp.
@@ -5999,7 +5848,7 @@ resources:
         let hits = Arc::new(AtomicUsize::new(0));
         let last_args = Arc::new(Mutex::new(None));
         let mut registry = super::ToolRegistry::new();
-        for name in ["click", "move_cursor"] {
+        for name in ["click", "bring_to_front"] {
             registry.register(Box::new(ArgumentProbe {
                 hits: hits.clone(),
                 last_args: last_args.clone(),
@@ -6041,7 +5890,7 @@ resources:
             PromptInput::Allow
         );
         assert_eq!(
-            received("move_cursor", unrestricted_context()).await,
+            received("bring_to_front", unrestricted_context()).await,
             PromptInput::Refuse,
             "only tools the adapter covers are stamped"
         );
@@ -7923,25 +7772,15 @@ mod capability_tests {
     const TOOLS_REQUIRING_CAPABILITIES: &[&str] = &[
         // pointer
         "click",
-        "double_click",
-        "right_click",
         "drag",
         "scroll",
-        "move_cursor",
-        "mouse_button_down",
-        "mouse_button_up",
-        "mouse_drag",
         "parallel_mouse_drag",
         // keyboard
         "type_text",
         "press_key",
-        "hotkey",
         "set_value",
         // screen
-        "zoom",
-        "get_screen_size",
         "get_desktop_state",
-        "get_cursor_position",
         // accessibility
         "get_window_state",
         // app / window
@@ -7962,10 +7801,7 @@ mod capability_tests {
         "list_sessions",
         "end_session",
         // agent cursor
-        "set_agent_cursor_enabled",
-        "set_agent_cursor_motion",
-        "set_agent_cursor_theme",
-        "set_agent_cursor_badge",
+        "set_agent_cursor",
         "get_agent_cursor_state",
         // recording
         "start_recording",
@@ -7973,7 +7809,6 @@ mod capability_tests {
         "get_recording_state",
         "install_extension",
         // misc
-        "page",
         "check_for_update",
         "get_guide",
         "probe",
@@ -7999,7 +7834,6 @@ mod capability_tests {
         "input.pointer.scroll",
         "input.scroll.coordinates",
         "input.pointer.move",
-        "input.pointer.button",
         // keyboard
         "input.keyboard.type",
         "input.keyboard.type.terminal_safe",
@@ -8009,7 +7843,6 @@ mod capability_tests {
         // screen
         "screen.capture",
         "screen.capture.window",
-        "screen.capture.region",
         "screen.capture.registry.read",
         "screen.dimensions",
         "screen.cursor.position",
@@ -8056,8 +7889,6 @@ mod capability_tests {
         "recording.state",
         "extension.install",
         "visual.regions.parse",
-        // page
-        "page.action",
         // Browser binding and CDP
         "browser.state",
         "browser.prepare",
@@ -8180,8 +8011,6 @@ mod capability_tests {
     fn every_token_accepting_tool_claims_element_tokens_capability() {
         const TOKEN_TOOLS: &[&str] = &[
             "click",
-            "double_click",
-            "right_click",
             "scroll",
             "type_text",
             "press_key",
@@ -8469,10 +8298,7 @@ mod capability_tests {
 
 #[cfg(test)]
 mod argument_shape_tests {
-    use super::{
-        coerce_string_scalars, normalize_argument_aliases, normalize_zoom_args, unknown_argument,
-        ToolDef,
-    };
+    use super::{coerce_string_scalars, normalize_argument_aliases, unknown_argument, ToolDef};
     use serde_json::json;
 
     #[test]
@@ -8588,25 +8414,18 @@ mod argument_shape_tests {
         assert_eq!(press(json!({"key": "+"})), json!({"key": "+"}));
         assert_eq!(press(json!({"key": "Return"})), json!({"key": "Return"}));
         assert_eq!(press(json!({"key": "delete"})), json!({"key": "delete"}));
-
-        let mut hotkey = json!({"keys": ["ctrl", "Page_Down"]});
-        normalize_argument_aliases("hotkey", &mut hotkey).unwrap();
-        assert_eq!(hotkey, json!({"keys": ["ctrl", "pagedown"]}));
-        let mut combo = json!({"keys": "cmd+s"});
-        normalize_argument_aliases("hotkey", &mut combo).unwrap();
-        assert_eq!(combo, json!({"keys": ["cmd", "s"]}));
     }
 
-    fn zoom_def() -> ToolDef {
+    fn drag_def() -> ToolDef {
         ToolDef {
-            name: "zoom".into(),
+            name: "drag".into(),
             description: String::new(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "window_id": {"type": "integer"}, "pid": {"type": "integer"},
-                    "x1": {"type": "number"}, "y1": {"type": "number"},
-                    "x2": {"type": "number"}, "y2": {"type": "number"}
+                    "from_x": {"type": "number"}, "from_y": {"type": "number"},
+                    "to_x": {"type": "number"}, "to_y": {"type": "number"}
                 },
                 "additionalProperties": false
             }),
@@ -8615,36 +8434,6 @@ mod argument_shape_tests {
             idempotent: true,
             open_world: false,
         }
-    }
-
-    #[test]
-    fn zoom_accepts_origin_and_size_as_corners() {
-        // The exact shape models sent in the v035 bench (numbers as strings).
-        let mut args = json!({"pid": 1, "window_id": 928, "x": "0", "y": "100", "width": "1180", "height": "640"});
-        normalize_zoom_args("zoom", &mut args);
-        assert_eq!(
-            args,
-            json!({"pid": 1, "window_id": 928, "x1": 0.0, "y1": 100.0, "x2": 1180.0, "y2": 740.0})
-        );
-        assert_eq!(unknown_argument(&zoom_def(), &args), None);
-
-        let mut short = json!({"window_id": 1, "x": 10, "y": 20, "w": 5, "h": 6});
-        normalize_zoom_args("zoom", &mut short);
-        assert_eq!(
-            short,
-            json!({"window_id": 1, "x1": 10.0, "y1": 20.0, "x2": 15.0, "y2": 26.0})
-        );
-
-        let mut corners = json!({"window_id": 1, "x1": "1", "y1": 2, "x2": 3, "y2": 4});
-        normalize_zoom_args("zoom", &mut corners);
-        assert_eq!(
-            corners,
-            json!({"window_id": 1, "x1": 1.0, "y1": 2, "x2": 3, "y2": 4})
-        );
-
-        let mut other_tool = json!({"x": 1, "width": 2});
-        normalize_zoom_args("click", &mut other_tool);
-        assert_eq!(other_tool, json!({"x": 1, "width": 2}));
     }
 
     fn scroll(args: serde_json::Value) -> Result<serde_json::Value, String> {
@@ -8771,15 +8560,20 @@ mod argument_shape_tests {
     #[test]
     fn unknown_arguments_are_all_named_with_the_accepted_ones() {
         let detail = unknown_argument(
-            &zoom_def(),
+            &drag_def(),
             &json!({"window_id": 1, "height": 2, "width": 3}),
         )
         .unwrap();
+        let wait = if crate::post_action_wait::accepts("drag") {
+            "post_action_wait, "
+        } else {
+            ""
+        };
         assert_eq!(
             detail,
-            "arguments height, width; accepted: coordinate_space, pid, window_id, x1, x2, y1, y2"
+            format!("arguments height, width; accepted: coordinate_space, from_x, from_y, pid, {wait}target, to_x, to_y, ui_tree_revision, window_id")
         );
-        let detail = unknown_argument(&zoom_def(), &json!({"window_id": 1, "height": 2})).unwrap();
+        let detail = unknown_argument(&drag_def(), &json!({"window_id": 1, "height": 2})).unwrap();
         assert!(
             detail.starts_with("argument height; accepted: "),
             "{detail}"

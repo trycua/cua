@@ -18,8 +18,8 @@ import { Tab, Tabs } from 'fumadocs-ui/components/tabs';
 | [`start_recording`](#start_recording) | Record actions in this session to output_dir. | macOS, Linux, Windows |
 | [`stop_recording`](#stop_recording) | Stop trajectory recording. | macOS, Linux, Windows |
 | [`get_recording_state`](#get_recording_state) | Report the current trajectory recorder state: whether recording is enabled, the output directory (when enabled), and the 1-based counter for the next turn folder that will be written. | macOS, Linux, Windows |
-| [`get_config`](#get_config) | Return the current cua-driver-rs configuration. | macOS, Linux, Windows |
-| [`set_config`](#set_config) | Update cua-driver-rs configuration. | macOS, Linux, Windows |
+| [`get_config`](#get_config) | Return the current driver configuration. | macOS, Linux, Windows |
+| [`set_config`](#set_config) | Update driver configuration. | macOS, Linux, Windows |
 | [`check_permissions`](#check_permissions) | Report TCC permission status and Secure Event Input state. | macOS, Linux, Windows |
 | [`health_report`](#health_report) | Single-call end-to-end driver diagnostics. | macOS, Linux, Windows |
 | [`check_for_update`](#check_for_update) | Check the saved stable/nightly Cua Driver channel for a release on GitHub. | macOS, Linux, Windows |
@@ -46,7 +46,7 @@ change it.
 
 ### `run_steps`
 
-Batch up to 64 known actions or checks in order (60 s total). Each action uses the same arguments and safeguards as a direct call. Results list each step and stop at the first failed lookup, action or check. Add `observe:{}` for a final window diff, even with one action. A blocking dialog may be read on failure. Intermediate reads are skipped. A final get_window_state becomes the observation and a final zoom runs after it.
+Batch up to 64 known actions or checks in order (60 s total). Each action uses the same arguments and safeguards as a direct call. Results list each step and stop at the first failed lookup, action or check. Add `observe:{}` for a final window diff, even with one action. A blocking dialog may be read on failure. Intermediate reads are skipped. A final get_window_state becomes the observation.
 
 Use tokens from the preceding read before the UI changes. A stale token can be retried once on a unique role and label match. For controls revealed by earlier steps, use `role` and/or `name` for a fresh lookup. Names match case-insensitively, exact before substring. Ambiguous matches list candidates. Narrow the name or set `nth` (zero-based). Steps inherit the window. With `app` alone the frontmost window is used.
 
@@ -80,7 +80,7 @@ Run an async JavaScript function body for loops, branches or checks between acti
 
 `cua.getApp(nameOrBundleId | {pid,windowId})` follows the frontmost window unless pinned. Also available are launch(nameOrBundleId), listApps(), listWindows(&#123;pid?&#125;), sleep(ms) and computer.target.
 `app.getState(opts?)` accepts get_window_state options. `app.query({role?,name?,text?})` returns matching elements across windows then display-only text rows. Use waitFor(&#123;role?,name?,text?,gone?,value?,timeout_ms?&#125;) or verify(predicate | predicates) for checks.
-Use app.click(t), doubleClick(t), rightClick(t), typeText(text,t?), pressKey(key,t?), hotkey(keys), scroll(t,direction,amount?), setValue(t,value), drag([x,y],[x,y]) or zoom([x1,y1,x2,y2]). Target `t` can be &#123;role,name,nth?&#125; (fresh lookup, 3 s), an element token, a row from app.getState() or window pixels [x,y]. `cua.call(tool,args)` runs allowed driver tools.
+Use app.click(t), doubleClick(t), rightClick(t), typeText(text,t?), pressKey(key,t?), hotkey(keys), scroll(t,direction,amount?), setValue(t,value), drag([x,y],[x,y]). Target `t` can be &#123;role,name,nth?&#125; (fresh lookup, 3 s), an element token, a row from app.getState() or window pixels [x,y]. `cua.call(tool,args)` runs allowed driver tools.
 
 Returns the value, console output and call log. Errors include the line, call and reason. Heap limit 32 MiB.
 const app = await cua.getApp(&#123;pid:42,windowId:7&#125;);
@@ -163,40 +163,9 @@ Configuration, permissions, health, updates, extensions and on-demand guides.
 
 ### `get_config`
 
+Return the current driver configuration.
+
 Effect: read-only, idempotent. Platforms: macOS, Linux, Windows.
-
-<Tabs items={['macOS', 'Linux', 'Windows']} groupId="platform" persist>
-<Tab value="macOS">
-
-Return the current cua-driver-rs configuration.
-
-</Tab>
-<Tab value="Linux">
-
-Return current cua-driver-rs configuration.
-
-</Tab>
-<Tab value="Windows">
-
-Report the current persistent driver config.
-
-Pure read-only. Returns defaults when the underlying state is unset: same fallback the daemon uses at startup. Sibling to `set_config`.
-
-Current schema (Windows):
-
-  &#123;
-    "schema_version": 1,
-    "version": "&lt;crate version&gt;",
-    "source_sha": "&lt;maintainer build commit or null&gt;",
-    "platform": "windows",
-    "max_image_dimension": 0,
-    "get_window_state": &#123;"max_elements": 250, "max_depth": 25, "saved": &#123;"max_elements": null, "max_depth": null&#125;&#125;
-  &#125;.
-
-</Tab>
-</Tabs>
-
-**Parameters on every platform**
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -209,15 +178,17 @@ Effect: mutating, idempotent. Platforms: macOS, Linux, Windows.
 <Tabs items={['macOS', 'Linux', 'Windows']} groupId="platform" persist>
 <Tab value="macOS">
 
-Update cua-driver-rs configuration. Changes to max_image_dimension take effect immediately.
+Update driver configuration. Changes to max_image_dimension take effect immediately.
 
-Cursor motion defaults: cursor.motion.style, cursor.motion.timing and cursor.motion.effects.&lt;trail|glow|magnet|ripple|squish&gt; are saved to ~/.cua-driver/config.json and seed sessions started afterwards. start_session cursor_motion and set_agent_cursor_motion override them; reduced motion always wins.
+Pass each setting as its own field, e.g. `{"max_image_dimension": 0}`.
 
-Agent cursor badge: cursor.badges is minimal (default), verbose or off, saved to ~/.cua-driver/config.json and applied to every cursor at once.
+`cursor.motion.style`, `cursor.motion.timing` and `cursor.motion.effects.<name>` (`on`, `off`, or `default`) save the default cursor motion for sessions started afterwards. `cursor.motion: "default"` clears every saved cursor motion default.
 
-Agent cursor extras: cursor.float (float at rest and while moving) and cursor.halo (soft glow) are on (default), off or default; cursor.rotate is heading (default), lean, off or default. All are saved to ~/.cua-driver/config.json and applied to every cursor at once.
+`cursor.badges` (`minimal` default, `verbose`, or `off`) sets the agent cursor badge for every cursor at once.
 
-get_window_state walk defaults: get_window_state.max_elements (1 to 2000) and get_window_state.max_depth (1 to 25) replace the built-in 250 nodes and 25 levels on reads that omit the argument and pass no query or full_output; 0 clears them. A per-call argument always wins. Saved to ~/.cua-driver/config.json and applied to every session at once.
+`cursor.float` (float at rest and while moving) and `cursor.halo` (soft glow) are `on` (default), `off` or `default`; `cursor.rotate` is `heading` (default), `lean`, `off` or `default`. All apply to every cursor at once.
+
+`get_window_state.max_elements` (1 to 5000) and `get_window_state.max_depth` (1 or more), or `0` to clear, are saved defaults for `get_window_state` reads that omit the argument and pass no `query` or `full_output`. A per-call argument always wins. They apply to every session at once.
 
 **macOS parameters**
 
@@ -229,7 +200,7 @@ get_window_state walk defaults: get_window_state.max_elements (1 to 2000) and ge
 </Tab>
 <Tab value="Linux">
 
-Update cua-driver-rs configuration. Changes to max_image_dimension take effect immediately.
+Update driver configuration. Changes to max_image_dimension take effect immediately.
 
 Pass each setting as its own field, e.g. `{"max_image_dimension": 0}`.
 
@@ -251,16 +222,17 @@ Pass each setting as its own field, e.g. `{"max_image_dimension": 0}`.
 </Tab>
 <Tab value="Windows">
 
-Write a setting into the persistent driver config. Values take effect immediately. Pass each setting as its own field.
+Update driver configuration. Changes to max_image_dimension take effect immediately.
 
-Known keys:
-- `max_image_dimension` (integer)
-- `cursor.motion.style`, `cursor.motion.timing`, `cursor.motion.effects.<name>` (`on`, `off`, or `default`): saved default cursor motion for sessions started afterwards. `cursor.motion: "default"` clears every saved cursor motion default.
-- `cursor.badges` (`minimal` default, `verbose`, or `off`): agent cursor badge; applies to every cursor at once.
-- `cursor.float` (float at rest and while moving), `cursor.halo` (soft glow): `on` (default), `off`, or `default`. `cursor.rotate`: `heading` (default), `lean`, `off`, or `default`. All apply to every cursor at once.
-- `get_window_state.max_elements` (1 to 5000) and `get_window_state.max_depth` (1 to 25), or `0` to clear: saved defaults for `get_window_state` reads that omit the argument and pass no `query` or `full_output`. A per-call argument always wins. Applies to every session at once.
+Pass each setting as its own field, e.g. `{"max_image_dimension": 0}`.
 
-Returns the full updated config in the same shape as `get_config`.
+`cursor.motion.style`, `cursor.motion.timing` and `cursor.motion.effects.<name>` (`on`, `off`, or `default`) save the default cursor motion for sessions started afterwards. `cursor.motion: "default"` clears every saved cursor motion default.
+
+`cursor.badges` (`minimal` default, `verbose`, or `off`) sets the agent cursor badge for every cursor at once.
+
+`cursor.float` (float at rest and while moving) and `cursor.halo` (soft glow) are `on` (default), `off` or `default`; `cursor.rotate` is `heading` (default), `lean`, `off` or `default`. All apply to every cursor at once.
+
+`get_window_state.max_elements` (1 to 5000) and `get_window_state.max_depth` (1 or more), or `0` to clear, are saved defaults for `get_window_state` reads that omit the argument and pass no `query` or `full_output`. A per-call argument always wins. They apply to every session at once.
 
 **Windows parameters**
 
@@ -285,14 +257,14 @@ Returns the full updated config in the same shape as `get_config`.
 | <span id="set_config--cursor-motion-effects-ripple"></span>`cursor.motion.effects.ripple` | `"on" \| "off" \| "default"` |  | Saved default for the `ripple` cursor effect: on, off, or default (the style's own). Omit the key to leave it unchanged. |
 | <span id="set_config--cursor-motion-effects-squish"></span>`cursor.motion.effects.squish` | `"on" \| "off" \| "default"` |  | Saved default for the `squish` cursor effect: on, off, or default (the style's own). Omit the key to leave it unchanged. |
 | <span id="set_config--cursor-motion-effects-trail"></span>`cursor.motion.effects.trail` | `"on" \| "off" \| "default"` |  | Saved default for the `trail` cursor effect: on, off, or default (the style's own). Omit the key to leave it unchanged. |
-| <span id="set_config--cursor-motion-style"></span>`cursor.motion.style` | `"signature_arc" \| "spring_settle" \| "magnetic" \| "comet_swoop" \| "adaptive" \| "classic"` |  | Saved default cursor motion style for new sessions. Overridden by start_session cursor_motion and set_agent_cursor_motion; reduced motion always wins. Built-in default: signature_arc. |
+| <span id="set_config--cursor-motion-style"></span>`cursor.motion.style` | `"signature_arc" \| "spring_settle" \| "magnetic" \| "comet_swoop" \| "adaptive" \| "classic"` |  | Saved default cursor motion style for new sessions. Overridden by start_session cursor_motion and set_agent_cursor; reduced motion always wins. Built-in default: signature_arc. |
 | <span id="set_config--cursor-motion-timing"></span>`cursor.motion.timing` | `"native" \| "fitts" \| "fixed" \| "relaxed" \| "steady" \| "calm" \| "deliberate"` |  | Saved default cursor move timing for new sessions. Built-in default: steady (a 600 ms floor on every move). |
 | <span id="set_config--cursor-rotate"></span>`cursor.rotate` | `"off" \| "lean" \| "heading" \| "on" \| "default"` |  | Agent cursor rotation while it moves: heading (default) points the tip along the path; lean tilts the arrow at most 30 degrees toward where it is going (on is the same as heading). Both return upright before arrival, so clicks, typing and scrolling stay upright. off: the arrow always stays upright. Applies immediately to every cursor. |
 | <span id="set_config--fast_path"></span>`fast_path` | `"off" \| "shadow" \| "guard" \| "on"` |  | Experimental fast path (default off). shadow: check cached targets at act time and report would-refuse verdicts; guard: refuse an action whose target changed since it was read (target_changed); on: guard, plus a small delta in each action result and tree-only re-reads. Runtime only, not saved; env CUA_DRIVER_FAST_PATH seeds it at start. |
 | <span id="set_config--get_window_state-timeout_ms"></span>`get_window_state.timeout_ms` | `integer` |  | Save the tree walk budget in milliseconds (100 to 120000, or 0 to clear). Applies immediately to every get_window_state read that omits timeout_ms, including the first read, run_steps observe and run_script getState. An explicit timeout_ms wins. Range: 0 to 120000. |
 | <span id="set_config--image-format"></span>`image.format` | `"png" \| "jpeg" \| "default"` |  | Screenshot format for new packed MCP sessions. Default png. |
 | <span id="set_config--image-quality"></span>`image.quality` | `integer` |  | JPEG quality for new packed MCP sessions. Default 85. Range: 1 to 95. |
-| <span id="set_config--max_image_dimension"></span>`max_image_dimension` | `integer` |  | Max dimension for screenshot resizing (0 = no limit). |
+| <span id="set_config--max_image_dimension"></span>`max_image_dimension` | `integer` |  | Max dimension for screenshot resizing (0 = no limit). Range: 0 to 4294967295. |
 | <span id="set_config--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. |
 
 ### `check_permissions`

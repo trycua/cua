@@ -316,14 +316,14 @@ RADIOS = ["Low", "Medium", "High"]
 def a_double_click(c: Ctx):
     x, y = c.px(RADIOS[c.k % 3])
     return c.call(
-        "double_click", {"pid": c.win["pid"], "window_id": c.win["window_id"], "x": x, "y": y}
+        "click", {"count": 2, "pid": c.win["pid"], "window_id": c.win["window_id"], "x": x, "y": y}
     )
 
 
 def a_right_click(c: Ctx):
     x, y = c.px("Notes")
     return c.call(
-        "right_click", {"pid": c.win["pid"], "window_id": c.win["window_id"], "x": x, "y": y}
+        "click", {"button": "right", "pid": c.win["pid"], "window_id": c.win["window_id"], "x": x, "y": y}
     )
 
 
@@ -381,7 +381,7 @@ def a_press_key(c: Ctx):
 
 def a_hotkey(c: Ctx):
     return c.call(
-        "hotkey", {"pid": c.win["pid"], "window_id": c.win["window_id"], "keys": ["cmd", "a"]}
+        "press_key", {"pid": c.win["pid"], "window_id": c.win["window_id"], "key": "a", "modifiers": ["cmd"]}
     )
 
 
@@ -394,8 +394,9 @@ def a_set_value(c: Ctx):
 def a_hover(c: Ctx):
     x, y = c.px("Notify me")
     return c.call(
-        "move_cursor",
+        "click",
         {
+            "button": "none",
             "target": {"kind": "window", "pid": c.win["pid"], "window_id": c.win["window_id"]},
             "x": x,
             "y": y,

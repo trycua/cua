@@ -55,9 +55,7 @@ an unconfirmed action.
 
 The action-result tools are:
 
-`click`, `double_click`, `right_click`, `scroll`, `drag`, `mouse_drag`,
-`parallel_mouse_drag`, `move_cursor`, `mouse_button_down`, `mouse_button_up`,
-`type_text`, `press_key`, `hotkey`, `set_value`,
+`click`, `scroll`, `drag`, `parallel_mouse_drag`, `type_text`, `press_key`, `set_value`,
 `set_window_frame` and `invoke_menu`.
 
 Application launch, window activation and browser commands have their own
@@ -79,9 +77,9 @@ P1 items now resolve as follows:
 | Tool | Outcome |
 | --- | --- |
 | `type_text`, `click`, `drag`, `scroll` (P0) | shipped: action-result tools |
-| `set_value`, `right_click`, `double_click`, `press_key`, `hotkey` | shipped: action-result tools |
-| `get_window_state`, `get_desktop_state`, `zoom` | not applicable: read-only |
-| `page`, `launch_app` | not applicable: their own typed results, not input rungs |
+| `set_value`, `press_key` | shipped: action-result tools |
+| `get_window_state`, `get_desktop_state` | not applicable: read-only |
+| `browser_cdp`, `launch_app` | not applicable: their own typed results, not input rungs |
 
 The fix is the shared dispatch seam (`ToolRegistry::invoke_with_context`), not
 per-tool code. It turns any platform payload into an `ActionResult`, reports
@@ -265,8 +263,8 @@ actuator details.
   `MoveCursorOutput` types with `ActionResult`.
 - Do not read coordinates, `scope`, `path`, `transport`, or request targets from
   an action response; retain request context in the caller if it is needed.
-- `move_cursor` no longer echoes `x`/`y`; call `get_cursor_position` when the
-  observed pointer location is needed.
+- To hover, use `click` with `button: "none"`. Read the OS pointer position with
+  `get_desktop_state` and `metadata_only: "pointer"`.
 - Treat `unverifiable` as unknown action effect, not failure and not success.
 - Treat MCP `isError` as transport/tool failure; inspect a successful
   `ActionResult` separately.

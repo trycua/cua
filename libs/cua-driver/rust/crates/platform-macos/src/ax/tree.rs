@@ -1080,7 +1080,7 @@ unsafe fn read_row(
     // A disabled control is still indexed and published with `enabled: false`:
     // enablement is state the caller needs to read (a form's Save button, a
     // toolbar item in a window that is not key), not a reason to hide the row.
-    // click, right_click, double_click, set_value and type_text re-read
+    // click, set_value and type_text re-read
     // AXEnabled before dispatch and refuse a disabled token target with
     // `element_disabled` (`tools::refuse_if_disabled`). Native (non-web)
     // actionless `AXLink` nodes skip this read so SwiftUI's `AXEnabled=false`

@@ -11,7 +11,7 @@ Click activates the intended app control without changing an unrelated app or st
 
 ## How to get to it (user POV)
 
-Call MCP `click`, `right_click` or `double_click`; use the CLI `cua-driver call` surface or typed SDK `click` for the same native-window operation. Select the app window first and explicitly choose `background` or `foreground` delivery.
+Use `click` with `button: "right"` for a context menu or `count: 2` for a double-click. Use the CLI `cua-driver call` surface or typed SDK `click` for the same native-window operation. Select the app window first and explicitly choose `background` or `foreground` delivery.
 
 ## Driving it with MCP/testkit
 

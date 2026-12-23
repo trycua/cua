@@ -539,9 +539,9 @@ function renderExport() {
       d.cursorMotion,
       '',
       d.callOnly.length
-        ? `# set_agent_cursor_motion (${d.callOnly.join(', ')} only travel this way)`
-        : '# set_agent_cursor_motion',
-      `cua-driver set_agent_cursor_motion '${JSON.stringify(d.setAgentCursorMotion)}'`,
+        ? `# set_agent_cursor (${d.callOnly.join(', ')} only travel this way)`
+        : '# set_agent_cursor',
+      `cua-driver call set_agent_cursor '${JSON.stringify(d.setAgentCursor)}'`,
     ].join('\n');
   }
   $('snippet').textContent = text;

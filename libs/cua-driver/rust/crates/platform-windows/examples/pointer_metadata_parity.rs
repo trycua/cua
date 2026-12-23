@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Parity check for the `get_cursor_position` MCP tool.
+//! Parity check for the `get_desktop_state (pointer)` MCP tool.
 //!
 //! Drives the live daemon via the named pipe.  Asserts the text response
 //! matches Swift's format exactly: `"✅ Cursor at (X, Y)"` with integer
@@ -47,7 +47,7 @@ fn main() {
 
     let resp = req(
         &mut pipe,
-        r#"{"method":"call","name":"get_cursor_position","args":{}}"#,
+        r#"{"method":"call","name":"get_desktop_state","args":{"metadata_only":"pointer"}}"#,
     );
     let v: serde_json::Value = serde_json::from_str(resp.trim()).expect("parse JSON");
 
@@ -100,7 +100,7 @@ fn main() {
     );
     assert!(
         dx <= 5 && dy <= 5,
-        "get_cursor_position reports ({sx},{sy}) but native GetCursorPos says ({}, {})",
+        "get_desktop_state (pointer) reports ({sx},{sy}) but native GetCursorPos says ({}, {})",
         pt.x,
         pt.y
     );

@@ -377,7 +377,7 @@ pub(crate) fn desktop_layout() -> anyhow::Result<Option<DesktopLayout>> {
     }))
 }
 
-/// The frame plus the monitor list `get_screen_size` reports, both from one
+/// The frame plus the monitor list `get_desktop_state` reports, both from one
 /// read of the layout, in the shape the Hyprland and niri adapters publish.
 pub(crate) fn screen_report() -> anyhow::Result<Option<(DesktopFrame, serde_json::Value)>> {
     let Some((compositor, outputs)) = query()? else {

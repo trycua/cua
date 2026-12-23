@@ -26,11 +26,11 @@ const SHIFT_KEY_CODE: u16 = 56;
 pub(crate) const DEFAULT_KEY_GAP: std::time::Duration = std::time::Duration::from_millis(8);
 
 /// Key down→up gap and inter-key pacing: `DEFAULT_KEY_GAP`, or the
-/// host's `CUA_DRIVER_KEY_GAP_MS` clamped by `cua_driver_core::key_pacing`.
+/// host's `CUA_DRIVER_KEY_GAP_MS` clamped by `cua_driver_core::pacing`.
 /// Read once: pacing is a launch-time knob, not a per-call one.
 fn key_gap() -> std::time::Duration {
     static GAP: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
-    *GAP.get_or_init(|| cua_driver_core::key_pacing::key_gap_from_env(DEFAULT_KEY_GAP))
+    *GAP.get_or_init(|| cua_driver_core::pacing::key_gap_from_env(DEFAULT_KEY_GAP))
 }
 
 fn key_gap_sleep() {
@@ -1308,7 +1308,7 @@ fn target_key_code(
 }
 
 /// The virtual key `key` with `modifiers` presses on the current keyboard
-/// layout, as `press_key` and `hotkey` resolve it for a local app.
+/// layout, as `press_key` resolves it for a local app.
 pub fn layout_key_code(key: &str, modifiers: &[&str]) -> anyhow::Result<u16> {
     target_key_code(None, key, modifiers)
 }

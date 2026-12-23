@@ -266,7 +266,7 @@ fn click_at_xy_desktop_inner(
     // so the press goes ahead on the first read at the target. A display that
     // updates the location later is polled up to the old 40 ms bound.
     let started = std::time::Instant::now();
-    let _ = cua_driver_core::input_pacing::wait_until_stable(
+    let _ = cua_driver_core::pacing::wait_until_stable(
         WARP_SETTLE_CAP,
         WARP_POLL,
         std::time::Duration::ZERO,
@@ -292,7 +292,7 @@ fn click_at_xy_desktop_inner(
         moved.set_flags(flags);
         Dispatch::current().admit()?;
         dispatch_mouse_event(PostRoute::Hid, 0, &moved);
-        std::thread::sleep(cua_driver_core::input_pacing::mouse_primer_settle());
+        std::thread::sleep(cua_driver_core::pacing::mouse_primer_settle());
 
         before_down()?;
 
@@ -313,10 +313,10 @@ fn click_at_xy_desktop_inner(
             );
             Dispatch::current().admit()?;
             dispatch_mouse_event(PostRoute::Hid, 0, &down);
-            std::thread::sleep(cua_driver_core::input_pacing::click_gap());
+            std::thread::sleep(cua_driver_core::pacing::click_gap());
             dispatch_mouse_event(PostRoute::Hid, 0, &up);
             if pair_index + 1 < count {
-                std::thread::sleep(cua_driver_core::input_pacing::multi_click_gap());
+                std::thread::sleep(cua_driver_core::pacing::multi_click_gap());
             }
         }
         Ok(())
@@ -593,7 +593,7 @@ fn click_at_xy_inner_if(
             3,
             post_mode,
         );
-        std::thread::sleep(cua_driver_core::input_pacing::mouse_primer_settle());
+        std::thread::sleep(cua_driver_core::pacing::mouse_primer_settle());
         if !still_target() {
             return Ok(false);
         }
@@ -625,7 +625,7 @@ fn click_at_xy_inner_if(
             // 28 ms down→up gap: an NSButton's mouseDown enters a modal
             // tracking loop that polls for the matching mouseUp; too tight a
             // gap can race the loop's first poll and the click is dropped.
-            std::thread::sleep(cua_driver_core::input_pacing::click_gap());
+            std::thread::sleep(cua_driver_core::pacing::click_gap());
 
             let up = CGEvent::new_mouse_event(
                 source.clone(),
@@ -649,7 +649,7 @@ fn click_at_xy_inner_if(
             );
 
             if pair_index + 1 < count {
-                std::thread::sleep(cua_driver_core::input_pacing::multi_click_gap());
+                std::thread::sleep(cua_driver_core::pacing::multi_click_gap());
             }
         }
         Ok(true)
@@ -908,9 +908,9 @@ pub fn click_at_xy_native_mouse(
     count: usize,
     modifiers: &[&str],
 ) -> anyhow::Result<()> {
-    let primer_ms = cua_driver_core::input_pacing::mouse_primer_settle().as_millis() as u64;
-    let hold_ms = cua_driver_core::input_pacing::click_gap().as_millis() as u64;
-    let multi_ms = cua_driver_core::input_pacing::multi_click_gap().as_millis() as u64;
+    let primer_ms = cua_driver_core::pacing::mouse_primer_settle().as_millis() as u64;
+    let hold_ms = cua_driver_core::pacing::click_gap().as_millis() as u64;
+    let multi_ms = cua_driver_core::pacing::multi_click_gap().as_millis() as u64;
     let route_plan = native_mouse_click_route_plan(
         (screen_x, screen_y),
         (win_local_x, win_local_y),
@@ -1562,7 +1562,7 @@ where
             },
             |spec| match spec.kind {
                 ForegroundDragEventKind::Move => {
-                    std::thread::sleep(cua_driver_core::input_pacing::mouse_primer_settle());
+                    std::thread::sleep(cua_driver_core::pacing::mouse_primer_settle());
                 }
                 ForegroundDragEventKind::Down => {
                     observe(spec.point.x, spec.point.y);
@@ -1913,7 +1913,7 @@ fn right_click_at_xy_inner(
         subtype,
         MousePostMode::SkyLightPreferred,
     );
-    std::thread::sleep(cua_driver_core::input_pacing::mouse_primer_settle());
+    std::thread::sleep(cua_driver_core::pacing::mouse_primer_settle());
 
     let down = CGEvent::new_mouse_event(source.clone(), down_type, point, button)
         .map_err(|_| anyhow::anyhow!("mouse down failed"))?;
@@ -1930,7 +1930,7 @@ fn right_click_at_xy_inner(
         subtype,
         MousePostMode::SkyLightPreferred,
     );
-    std::thread::sleep(cua_driver_core::input_pacing::click_gap());
+    std::thread::sleep(cua_driver_core::pacing::click_gap());
 
     let up = CGEvent::new_mouse_event(source, up_type, point, button)
         .map_err(|_| anyhow::anyhow!("mouse up failed"))?;
@@ -2147,7 +2147,7 @@ pub fn scroll_wheel_at_xy(
         3,
         MousePostMode::Both,
     );
-    std::thread::sleep(cua_driver_core::input_pacing::mouse_primer_settle());
+    std::thread::sleep(cua_driver_core::pacing::mouse_primer_settle());
 
     for tick in 0..ticks.max(1) {
         if tick != 0 {

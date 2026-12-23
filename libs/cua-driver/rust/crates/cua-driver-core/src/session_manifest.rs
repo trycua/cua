@@ -1063,21 +1063,14 @@ pub fn load_manifest(path: &Path) -> Result<SessionManifest, String> {
         }
         if !browser_origins.is_empty() {
             const ORIGIN_BYPASS_TOOLS: &[&str] = &[
-                "page",
                 "click",
-                "double_click",
-                "right_click",
                 "drag",
                 "scroll",
                 "type_text",
                 "press_key",
-                "hotkey",
                 "set_value",
                 "run_steps",
                 "run_script",
-                "mouse_button_down",
-                "mouse_button_up",
-                "mouse_drag",
                 "parallel_mouse_drag",
                 "get_window_state",
                 "verify_state",
@@ -1578,14 +1571,14 @@ resources: {}
 allow:
   tools: [start_session, get_browser_state]
 deny:
-  tools: [page]
+  tools: [kill_app]
 ask:
   tools: [start_recording]
 "#,
         )
         .unwrap();
         assert_eq!(loaded.decision("start_session"), ManifestDecision::Allow);
-        assert_eq!(loaded.decision("page"), ManifestDecision::Deny);
+        assert_eq!(loaded.decision("kill_app"), ManifestDecision::Deny);
         assert_eq!(loaded.decision("start_recording"), ManifestDecision::Deny);
         assert_eq!(loaded.decision("click"), ManifestDecision::Undeclared);
     }
@@ -1594,7 +1587,7 @@ ask:
     #[test]
     fn version_three_removes_mode_and_ask_and_allows_optional_lifetimes() {
         let loaded =
-            manifest("version: 3\nallow:\n  tools: [get_config]\ndeny:\n  tools: [page]\n")
+            manifest("version: 3\nallow:\n  tools: [get_config]\ndeny:\n  tools: [kill_app]\n")
                 .unwrap();
         assert_eq!(loaded.version(), 3);
         assert_eq!(loaded.expires_unix_ms(), None);
@@ -1615,7 +1608,7 @@ ask:
                 .contains("must not declare mode")
         );
         assert!(
-            manifest("version: 3\nallow:\n  tools: [get_config]\nask:\n  tools: [page]\n")
+            manifest("version: 3\nallow:\n  tools: [get_config]\nask:\n  tools: [kill_app]\n")
                 .unwrap_err()
                 .contains("does not support ask.tools")
         );
@@ -2368,7 +2361,7 @@ allow:
     #[cfg(feature = "yaml")]
     #[test]
     fn origin_scoped_manifests_reject_origin_bypass_tools() {
-        for bypass_tool in ["page", "verify_state"] {
+        for bypass_tool in ["click", "verify_state"] {
             let policy = format!(
                 r#"
 version: 1

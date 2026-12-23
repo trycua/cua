@@ -405,7 +405,6 @@ impl Tool for PressKeyTool {
 
         let px_target = {
             if let (Some(cx), Some(cy)) = (px, py) {
-                let from_zoom = args.bool_or("from_zoom", false);
                 if let Err(e) = focus_by_pixel(
                     &self.state,
                     pid,
@@ -413,7 +412,6 @@ impl Tool for PressKeyTool {
                     (cx, cy),
                     delivery.is_foreground(),
                     &args,
-                    from_zoom,
                 )
                 .await
                 {
@@ -468,7 +466,7 @@ impl Tool for PressKeyTool {
         }
 
         // Foreground: GrabFocus the addressed element before the activation
-        // transaction, as hotkey does. GTK presents the toplevel on GrabFocus,
+        // transaction. GTK presents the toplevel on GrabFocus,
         // and that restack inside the transaction would revoke its own proof.
         if let Some(element) = token.as_ref().filter(|_| delivery.is_foreground()).cloned() {
             let element_index = element.index;

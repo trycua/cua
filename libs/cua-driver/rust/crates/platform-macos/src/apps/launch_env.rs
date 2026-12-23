@@ -146,15 +146,6 @@ pub(crate) fn isolate_command(command: &mut std::process::Command) -> &mut std::
         .envs(current_user_launch_environment(&HashMap::new()))
 }
 
-/// [`isolate_command`] for a tokio command.
-pub(crate) fn isolate_async_command(
-    command: &mut tokio::process::Command,
-) -> &mut tokio::process::Command {
-    command
-        .env_clear()
-        .envs(current_user_launch_environment(&HashMap::new()))
-}
-
 fn is_valid_name(name: &str) -> bool {
     !name.is_empty() && !name.contains('=') && !name.contains('\0')
 }

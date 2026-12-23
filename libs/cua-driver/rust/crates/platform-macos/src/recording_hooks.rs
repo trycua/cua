@@ -27,9 +27,6 @@ pub(crate) fn install() {
             crate::capture::screenshot_display_bytes().ok()
         }
     });
-    cua_driver_core::recording::set_click_marker_fn(|png_bytes, x, y| {
-        crate::capture::crosshair_png_bytes(png_bytes, x, y).ok()
-    });
     cua_driver_core::recording::set_budgeted_ax_snapshot_fn(app_state_json_for);
     cua_driver_core::recording::set_element_bounds_fn(element_window_local_xy);
     cua_driver_core::video::set_video_backend_factory(Box::new(
@@ -67,14 +64,13 @@ pub fn app_state_json_for(
         .iter()
         .filter(|node| node.element_index.is_some())
         .count();
-    let mut payload = serde_json::json!({
-        "pid": pid,
-        "window_id": resolved_wid,
-        "element_count": element_count,
-        "tree_markdown": result.tree_markdown,
-    });
-    result.walk.apply(&mut payload);
-    serde_json::to_vec_pretty(&payload).ok()
+    cua_driver_core::recording::app_state_json(
+        i64::from(pid),
+        u64::from(resolved_wid),
+        element_count,
+        &result.tree_markdown,
+        &result.walk,
+    )
 }
 
 pub fn element_window_local_xy(

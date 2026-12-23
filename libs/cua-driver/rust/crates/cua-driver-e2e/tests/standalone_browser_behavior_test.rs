@@ -1963,13 +1963,13 @@ fn run_native_omnibox_select_all(spec: &BrowserSpec) {
         fixture.driver.start_behavior_recording();
 
         let selected = fixture.driver.call(
-            "hotkey",
+            "press_key",
             serde_json::json!({
                 "pid": fixture.pid as i64,
                 "window_id": fixture.window_id,
                 "x": x,
                 "y": y,
-                "keys": ["cmd", "a"],
+                "key": "a", "modifiers": ["cmd"],
                 "delivery_mode": "foreground",
             }),
         );

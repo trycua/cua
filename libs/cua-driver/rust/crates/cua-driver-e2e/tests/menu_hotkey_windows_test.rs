@@ -154,10 +154,10 @@ fn assert_posts_only(action: &str, key: &str, command: usize) {
         &[(WM_COMMAND, command, 0)],
         |driver, window_id, oracles| {
             let response = driver.call(
-                "hotkey",
+                "press_key",
                 json!({
                     "pid": std::process::id(), "window_id": window_id,
-                    "keys": ["ctrl", key], "delivery_mode": "background"
+                    "key": key, "modifiers": ["ctrl"], "delivery_mode": "background"
                 }),
             );
             assert!(
@@ -195,10 +195,10 @@ fn unavailable_menu_shortcuts_refuse_without_a_command_or_bare_key() {
         // Ctrl+T comes first: a later refresh would gray it before its own call.
         for key in ["t", "d", "b", "f", "r", "p", "z"] {
             let response = driver.call(
-                "hotkey",
+                "press_key",
                 json!({
                     "pid": std::process::id(), "window_id": window_id,
-                    "keys": ["ctrl", key], "delivery_mode": "background"
+                    "key": key, "modifiers": ["ctrl"], "delivery_mode": "background"
                 }),
             );
             assert!(response.is_error(), "Ctrl+{key}: {}", response.text());

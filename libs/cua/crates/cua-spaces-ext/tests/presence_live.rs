@@ -541,15 +541,11 @@ async fn live_no_stale_cursors_after_a_run_ends() {
     let moved = call(
         2,
         "tools/call",
-        json!({"name": "move_cursor", "arguments": {"x": 300, "y": 600}}),
+        json!({"name": "click", "arguments": {"button": "none", "x": 300, "y": 600}}),
     )
     .await
     .unwrap();
-    assert!(
-        moved.status().is_success(),
-        "move_cursor: {}",
-        moved.status()
-    );
+    assert!(moved.status().is_success(), "hover: {}", moved.status());
     let _ = moved.text().await;
     // The observer sees the run's agent cursor.
     let started = Instant::now();

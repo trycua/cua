@@ -4,8 +4,8 @@
 //! macOS window-scoped background pixel clicks on Java AWT/Swing (`libawt_lwawt.dylib`).
 //!
 //! Java AWT reads delivered `NSEvent` window-local coordinates rather than the
-//! global hardware pointer, so PID-routed background `click`, `right_click`,
-//! and `double_click` should land at the exact canvas point without moving the
+//! global hardware pointer, so PID-routed background `click`, right clicks,
+//! and double clicks should land at the exact canvas point without moving the
 //! hardware pointer, stealing focus, or sending Chromium's off-screen
 //! `(-1, -1)` activation primer and 1 ms tap hold.
 //!
@@ -335,8 +335,10 @@ fn canvas_screenshot_point(fixture: &mut JavaFixture) -> (f64, f64) {
 }
 
 fn pointer(fixture: &mut JavaFixture) -> (f64, f64) {
-    let pos = fixture.driver.call("get_cursor_position", json!({}));
-    assert!(!pos.is_error(), "get_cursor_position: {}", pos.text());
+    let pos = fixture
+        .driver
+        .call("get_desktop_state", json!({"metadata_only":"pointer"}));
+    assert!(!pos.is_error(), "pointer metadata: {}", pos.text());
     (
         pos.structured()["x"].as_f64().expect("cursor x"),
         pos.structured()["y"].as_f64().expect("cursor y"),
@@ -357,12 +359,8 @@ fn java_awt_canvas_background_click_right_click_and_double_click_deliver_without
     let cursor_before = pointer(&mut fixture);
 
     let mut prior = 0;
-    for (tool, button, pairs) in [
-        ("click", 1, 1),
-        ("right_click", 3, 1),
-        ("double_click", 1, 2),
-        ("click", 3, 1),
-    ] {
+    for (button, pairs) in [(1, 1), (3, 1), (1, 2)] {
+        let tool = "click";
         let mut args = json!({
             "session": fixture.session,
             "pid": fixture.pid,
@@ -371,7 +369,8 @@ fn java_awt_canvas_background_click_right_click_and_double_click_deliver_without
             "y": sy,
             "delivery_mode": "background",
         });
-        if tool == "click" && button == 3 {
+        args["count"] = json!(pairs);
+        if button == 3 {
             args["button"] = json!("right");
         }
         let result = fixture.driver.call(tool, args);

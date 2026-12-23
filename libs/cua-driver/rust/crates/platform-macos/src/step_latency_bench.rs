@@ -24,7 +24,7 @@
 use std::time::{Duration, Instant};
 
 use cua_cursor_motion::{plan_move, MotionParams, MoveRequest, Pt};
-use cua_driver_core::step_pacing::{scope, StepPacing};
+use cua_driver_core::pacing::{scope, StepPacing};
 
 use crate::cursor::overlay::await_arrival;
 use crate::window_change_detector::observe_quiet_window_list;
@@ -119,7 +119,7 @@ fn quiet_direct_and_batched_steps_have_no_timer_floor() {
         pointer_direct - pointer_batched
     );
     println!(
-        "{{\"step\":\"key (press_key, hotkey)\",\"direct_ms\":{watch_direct:.3},\
+        "{{\"step\":\"key (press_key)\",\"direct_ms\":{watch_direct:.3},\
          \"batched_ms\":{watch_batched:.3},\"saved_ms\":{:.0}}}",
         watch_direct - watch_batched
     );

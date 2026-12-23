@@ -747,7 +747,7 @@ const ARRIVAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 
 #[cfg(test)]
 async fn await_arrival(mut rx: tokio::sync::oneshot::Receiver<()>) -> bool {
-    let limit = cua_driver_core::step_pacing::glide_wait_limit(ARRIVAL_TIMEOUT);
+    let limit = cua_driver_core::pacing::glide_wait_limit(ARRIVAL_TIMEOUT);
     if limit.is_zero() {
         return rx.try_recv().is_ok();
     }
@@ -2319,7 +2319,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn direct_and_batched_glides_never_stall_waiting_for_arrival() {
-        use cua_driver_core::step_pacing::{scope, StepPacing};
+        use cua_driver_core::pacing::{scope, StepPacing};
         // The sender stays alive and never fires; cursor motion never blocks.
         let (_tx, rx) = tokio::sync::oneshot::channel::<()>();
         let started = tokio::time::Instant::now();

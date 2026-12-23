@@ -1761,7 +1761,6 @@ dependencies = [
  "cua-driver-contract",
  "cua-driver-core",
  "fontdue",
- "image",
  "indexmap",
  "postcard",
  "serde",
@@ -4399,7 +4398,6 @@ dependencies = [
  "cua-driver-core",
  "cursor-overlay",
  "foreign-types 0.5.0",
- "futures-util",
  "image",
  "libc",
  "objc2 0.5.2",
@@ -4415,7 +4413,6 @@ dependencies = [
  "time",
  "tiny-skia",
  "tokio",
- "tokio-tungstenite 0.24.0",
  "tracing",
  "uuid",
 ]

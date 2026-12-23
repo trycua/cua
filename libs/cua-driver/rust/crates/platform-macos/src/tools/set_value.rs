@@ -369,7 +369,7 @@ impl Tool for SetValueTool {
                     structured["escalation"] = serde_json::json!({
                         "recommended": "px",
                         "reason": "AXValue read-back is not trusted for web content. Verify \
-                                   through the renderer; use browser page tools for a tab or \
+                                   through the renderer; use browser tools for a tab or \
                                    manipulate the control through its pixel action."
                     });
                 }
@@ -724,7 +724,7 @@ fn finder_rename_result(
 const LIST_RENAME_ROUTE: &str = "This is a file's name as the list shows it. Writing its AXValue \
     changes only what the list shows, never the file, so nothing was written. To rename the \
     file: click this element to select the item, then with Finder frontmost send press_key \
-    return, hotkey cmd+a (Finder selects the name without its extension), type_text the full \
+    return, press_key cmd+a (Finder selects the name without its extension), type_text the full \
     new name, and press_key return, each with scope:\"desktop\". Then check the new name in a \
     fresh get_window_state.";
 
@@ -732,7 +732,7 @@ const GET_INFO_RENAME_ROUTE: &str = "This is the Name & Extension field of Finde
     window. Writing its AXValue changes only what the field shows, never the file, so nothing \
     was written. To rename the file in the background, call set_value with the new name on the \
     file's name cell in a Finder window that lists it. Otherwise take a fresh get_window_state \
-    of this window and click the field's centre in its screenshot pixels (pass its capture_id), then hotkey cmd+a, type_text \
+    of this window and click the field's centre in its screenshot pixels (pass its capture_id), then press_key cmd+a, type_text \
     the full new name with its extension, and press_key return, each with \
     delivery_mode:\"foreground\" on this window. A changed extension makes Finder ask for \
     confirmation in a dialog first. Then check the new name in a fresh listing of the folder; \
@@ -1212,7 +1212,7 @@ fn apply_surface_trust(outcome: &mut SetValueOutcome, ax_echo_surface: bool) {
         outcome.changed = None;
         outcome.detail.push_str(
             " AXValue read-back is not trusted for web content; verify the \
-             renderer via screenshot or use the browser page tools.",
+             renderer via screenshot or use the browser tools.",
         );
     }
 }
@@ -1489,7 +1489,7 @@ fn not_applied_result(element_index: usize, vcl: bool) -> ToolResult {
     let route = if vcl {
         "LibreOffice ignores accessibility value writes and background pointer input, \
          but takes keys posted to its window: pass window_id, go to the cell with the \
-         Name Box (hotkey cmd+shift+f5, then the address and return), then type_text the \
+         Name Box (press_key cmd+shift+f5, then the address and return), then type_text the \
          value and return."
     } else {
         "Try the control's own input route instead: click it, then type_text, or use a \

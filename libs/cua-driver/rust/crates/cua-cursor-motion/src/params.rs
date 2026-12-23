@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 //! The tunable knobs of the built-in styles (Cua Driver's
-//! `set_agent_cursor_motion` fields that shape motion).
+//! `set_agent_cursor` fields that shape motion).
 
 use crate::style::{MotionEffects, MotionStyle, MotionTiming, ResolvedEffects};
 

@@ -146,7 +146,13 @@ connections. Where it lives depends on how you connect:
 The daemon exists for identity. On macOS, Accessibility and Screen Recording
 grants belong to `CuaDriver.app` (`com.trycua.driver`), not to whatever
 terminal spawned a `cua-driver` process. On Windows, an SSH process in Session
-0 cannot see the desktop, so a daemon in the user's session does the work.
+0 cannot see the desktop, so a daemon in the user's session does the work. The
+autostart daemon also runs at `RunLevel: Highest` (High integrity on
+administrator accounts), whereas bare `cua-driver mcp` in an interactive session
+inherits the launching shell or client's token without dropping privileges. Pass
+`--socket \\.\pipe\cua-driver` when an MCP session should share the daemon's
+token (or launch the MCP host elevated), and inspect `check_permissions`'s
+`source` field to see which process answered.
 
 Each MCP connection or SDK runtime gets one implicit session, reused by
 unnamed calls and cleaned up when the connection closes, on `end_session`, or

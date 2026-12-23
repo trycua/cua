@@ -242,18 +242,20 @@ pub fn register_tools() -> ToolRegistry {
 }
 
 pub fn register_tools_with_cursor(cfg: cursor_overlay::CursorConfig) -> ToolRegistry {
-    register_tools_with_cursor_and_provider(None, cfg)
+    register_tools_with_cursor_and_provider(None, cfg, false, None)
 }
 
 pub fn register_tools_with_cursor_and_provider(
     provider: Option<std::sync::Arc<dyn cua_driver_core::consent::ProtectedConsentProvider>>,
     cfg: cursor_overlay::CursorConfig,
+    host_owns_permission_ux: bool,
+    host_bundle_id: Option<String>,
 ) -> ToolRegistry {
     if cfg.enabled {
         overlay::init(cfg.clone());
         overlay::run_on_thread();
     }
-    tools::build_registry_with_provider(provider)
+    tools::build_registry_with_provider(provider, host_owns_permission_ux, host_bundle_id)
 }
 
 #[cfg(test)]

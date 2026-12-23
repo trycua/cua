@@ -504,6 +504,35 @@ The Driver cannot start such a program for you. The route is:
    `background_uipi_blocked`) and may not be able to read it either. Tell
    the user instead of retrying.
 
+### Elevation across `call`, `mcp`, and the daemon
+
+`cua-driver.exe` does not drop privileges (`requestedExecutionLevel` is
+`asInvoker`). It runs at the integrity level of whichever process owns the
+runtime:
+
+- **`cua-driver call` and `cua-driver mcp --socket <pipe>`** execute inside
+  the running `cua-driver serve` daemon (default `\\.\pipe\cua-driver`). The
+  autostart task (`cua-driver autostart enable`) registers that daemon with
+  `RunLevel=Highest`, so on an administrator account it runs at High
+  integrity (`0x3000`). A daemon started manually with `cua-driver serve`
+  inherits the launching shell's token instead.
+- **Bare `cua-driver mcp` (and `--direct`) in an interactive session** owns
+  a direct in-process runtime and inherits the integrity level of the shell
+  or MCP client that spawned it (typically Medium, `0x2000`, from a standard
+  terminal or IDE). From Session 0 (such as SSH), bare `cua-driver mcp`
+  auto-proxies to the default daemon when one is listening.
+
+Because `call` and bare interactive `mcp` run in different processes,
+`check_permissions` can legitimately report different integrity levels across
+the two surfaces (for example High via `call` against the autostart daemon
+and Medium via bare `mcp` from a non-elevated client). Read the `source`
+object (`attribution`, `direct_runtime`, `embedded`, `pid`, `parent_pid`,
+`session_id`, `executable`, `note`) to see which process answered. To run an
+elevated MCP session, either connect MCP to the elevated daemon with
+`--socket \\.\pipe\cua-driver` (which uses the daemon's permission mode and
+serves the full legacy tool list) or launch the MCP client or host elevated
+so its direct runtime inherits High integrity.
+
 ## Using cua-driver from the shell
 
 Tool names are `snake_case`, management subcommands are

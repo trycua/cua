@@ -93,7 +93,8 @@ cua-driver autostart status
 ```
 
 `enable` registers the `cua-driver-serve` Scheduled Task with
-`LogonType: Interactive`, so the daemon lives in your desktop session. It is
+`LogonType: Interactive` and `RunLevel: Highest`, so the daemon lives in your
+desktop session and runs elevated on administrator accounts. It is
 idempotent and survives RDP disconnects. Only `not-registered` from `status`
 means the task is absent. Remove it with `cua-driver autostart disable`.
 

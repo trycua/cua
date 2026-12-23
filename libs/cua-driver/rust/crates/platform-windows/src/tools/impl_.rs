@@ -1381,6 +1381,8 @@ pub(crate) fn physical_screen_size() -> (i32, i32) {
 
 pub fn build_registry_with_provider(
     provider: Option<std::sync::Arc<dyn cua_driver_core::consent::ProtectedConsentProvider>>,
+    host_owns_permission_ux: bool,
+    host_bundle_id: Option<String>,
 ) -> ToolRegistry {
     crate::pin_mta_or_warn();
     let mut r = ToolRegistry::new_with_protected_consent_provider(provider);
@@ -1596,7 +1598,10 @@ pub fn build_registry_with_provider(
         state: state.clone(),
     }));
     r.register(Box::new(SetAgentCursorBadgeTool));
-    r.register(Box::new(CheckPermissionsTool));
+    r.register(Box::new(CheckPermissionsTool::new(
+        host_owns_permission_ux,
+        host_bundle_id,
+    )));
     // `health_report` — single-call cross-platform driver diagnostics.
     // Stable schema_version="1" contract for downstream consumers. Windows skips
     // tcc_* and bundle_identity with "not applicable on Windows".

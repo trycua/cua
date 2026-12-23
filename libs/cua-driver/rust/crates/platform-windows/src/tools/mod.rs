@@ -11,7 +11,7 @@ use cua_driver_core::tool::ToolRegistry;
 
 #[cfg(target_os = "windows")]
 mod bring_to_front;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 mod check_permissions;
 #[cfg(target_os = "windows")]
 mod click;
@@ -71,21 +71,23 @@ mod type_text;
 mod zoom;
 
 pub fn build_registry() -> ToolRegistry {
-    build_registry_with_provider(None)
+    build_registry_with_provider(None, false, None)
 }
 
 pub fn build_registry_with_provider(
     provider: Option<std::sync::Arc<dyn cua_driver_core::consent::ProtectedConsentProvider>>,
+    host_owns_permission_ux: bool,
+    host_bundle_id: Option<String>,
 ) -> ToolRegistry {
     #[cfg(target_os = "windows")]
     {
         cua_driver_core::desktop_state::desktop().install(crate::events::watch);
-        impl_::build_registry_with_provider(provider)
+        impl_::build_registry_with_provider(provider, host_owns_permission_ux, host_bundle_id)
     }
 
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = provider;
+        let _ = (provider, host_owns_permission_ux, host_bundle_id);
         cua_driver_core::unsupported_platform::registry(
             cua_driver_contract::Platform::Windows,
             "Windows",

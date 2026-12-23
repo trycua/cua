@@ -114,8 +114,8 @@ pub(crate) fn capture_dispatch_click_target(window_id: u64, pid: u32, x: i32, y:
 #[cfg(target_os = "windows")]
 /// Per-turn application state for trajectory recording, walked under the
 /// shared `get_window_state` budget. The walk reports the shared walk fields so
-/// the turn evidence says when the tree is partial. UIA's bulk cache fetch is
-/// not interruptible per node; the recorder's backstop bounds it.
+/// the turn evidence says when the tree is partial. A single
+/// UIA call is not interruptible; the recorder's backstop bounds it.
 pub fn app_state_json_for(
     window_id: Option<u64>,
     pid: Option<i64>,

@@ -463,9 +463,10 @@ impl Tool for GetWindowStateTool {
         let state = self.state.clone();
         let q = query.clone();
         let out_file = screenshot_out_file.clone();
-        // The tree walk runs under `timeout_ms`. UIA's bulk BuildUpdatedCache
-        // cannot be interrupted (Chrome's provider can block indefinitely on
-        // property reads), so when the walk task itself outlives the budget
+        // The tree walk runs under `timeout_ms`, checked before each element. A
+        // single UIA call cannot be interrupted (Chrome's provider can block
+        // indefinitely on property reads), so when the walk task itself outlives
+        // the budget
         // the response carries an empty tree flagged `truncated` instead of an
         // error, and the screenshot below still comes back.
         let walk = async move {

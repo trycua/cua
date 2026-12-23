@@ -4215,6 +4215,7 @@ fn run_cdp_modal(spec: &BrowserSpec) {
         *evidence = recording_evidence(fixture.driver.recording_dir());
         let session = format!("standalone-modal-{}", fixture.pid);
         let (target, tab) = bind(&mut fixture, &session);
+        fixture.driver.start_behavior_recording();
         for accept in [true, false] {
             let blocked = fixture.driver.call(
                 "browser_cdp",

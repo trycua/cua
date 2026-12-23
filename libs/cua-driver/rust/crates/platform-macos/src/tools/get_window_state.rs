@@ -2163,6 +2163,56 @@ mod tests {
     }
 
     #[test]
+    fn actionless_axlink_publishes_token_and_metadata_without_enabled_false() {
+        let mut inline_link = node(
+            Some(0),
+            "AXLink",
+            Some("Manage Hide My Email..."),
+            2,
+            None,
+            Some([100.0, 200.0, 160.0, 16.0]),
+            vec![],
+        );
+        inline_link.description = Some("Opens Hide My Email".into());
+        inline_link.url =
+            Some("x-apple.systempreferences:com.apple.preferences.AppleIDPrefPane".into());
+        inline_link.enabled = None;
+
+        let mut disabled_link = node(
+            Some(1),
+            "AXLink",
+            Some("Disabled Link"),
+            2,
+            None,
+            Some([100.0, 230.0, 120.0, 16.0]),
+            vec!["AXPress".into()],
+        );
+        disabled_link.enabled = Some(false);
+
+        let zero_size_link = node(None, "AXLink", Some("Hidden Link"), 2, None, None, vec![]);
+
+        let nodes = vec![inline_link, disabled_link, zero_size_link];
+        let elements = build_elements_array_with_token(&nodes, Some(5));
+        assert_eq!(elements.len(), 2);
+        assert!(elements[0]["element_token"].as_str().is_some());
+        assert_eq!(elements[0]["role"], "AXLink");
+        assert_eq!(elements[0]["title"], "Manage Hide My Email...");
+        assert_eq!(elements[0]["description"], "Opens Hide My Email");
+        assert_eq!(elements[0]["label"], "Manage Hide My Email...");
+        assert_eq!(
+            elements[0]["url"],
+            "x-apple.systempreferences:com.apple.preferences.AppleIDPrefPane"
+        );
+        assert!(elements[0].get("enabled").is_none());
+        assert_eq!(elements[1]["enabled"], false);
+        assert_eq!(elements[1]["actions"], serde_json::json!(["AXPress"]));
+
+        let observations = build_observations(&nodes);
+        assert_eq!(observations.len(), 1);
+        assert_eq!(observations[0].label.as_deref(), Some("Hidden Link"));
+    }
+
+    #[test]
     fn rows_carry_their_ax_identifier_as_automation_id() {
         // Two labels that read alike apart from their text: the identifier
         // tells a caller which one is the staff id.

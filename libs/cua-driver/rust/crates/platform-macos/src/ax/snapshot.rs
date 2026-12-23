@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use super::batch::{NodeAttr, NodeAttributes};
-use super::bindings::{copy_action_names, AXUIElementRef};
+use super::bindings::{copy_action_names_checked, AXUIElementRef};
 use super::tree::{AXNode, AX_MESSAGING_TIMEOUT_SECONDS};
 use core_foundation::base::{CFRelease, CFRetain, CFTypeRef};
 use cua_driver_core::snapshot_store::{SnapshotPayload, SnapshotStore};
@@ -60,6 +60,10 @@ pub(crate) struct ClickTarget<'a> {
     pub identity: &'a ObservedIdentity,
     pub frame: Option<[f64; 4]>,
     pub actions: Vec<String>,
+    /// Whether `actions` came from a confirmed action-names read (including an
+    /// empty or unsupported action list), rather than an IPC failure such as a
+    /// timeout or stale handle.
+    pub actions_confirmed: bool,
     pub epoch: u64,
 }
 
@@ -78,10 +82,14 @@ impl RetainedElement {
     pub(crate) fn click_target(&self) -> Option<ClickTarget<'_>> {
         let epoch = cua_driver_core::desktop_state::desktop().snapshot().epoch;
         let attrs = self.checked_attributes()?;
+        let raw_actions = unsafe { copy_action_names_checked(self.0 as AXUIElementRef) };
+        let actions_confirmed =
+            super::actions::read_is_confirmed(raw_actions.as_deref().map_err(|&error| error));
         Some(ClickTarget {
             identity: self.1.as_ref()?,
             frame: unsafe { attrs.screen_rect() },
-            actions: unsafe { copy_action_names(self.0 as AXUIElementRef) },
+            actions: raw_actions.unwrap_or_default(),
+            actions_confirmed,
             epoch,
         })
     }

@@ -113,6 +113,33 @@ fn sheet_refusal() -> ToolResult {
     }))
 }
 
+fn element_dispatch_refusal(
+    pid: i32,
+    wid: u32,
+    foreground: bool,
+    error: &anyhow::Error,
+) -> Option<ToolResult> {
+    if error.chain().any(|cause| cause.is::<SheetBlockedTarget>()) {
+        return Some(sheet_refusal());
+    }
+    if error
+        .chain()
+        .any(|cause| cause.is::<ObservedIdentityChanged>())
+    {
+        return Some(identity_refusal());
+    }
+    if let Some(refusal) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<LinkPointRefusal>())
+    {
+        return Some(refusal.to_tool_result());
+    }
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<crate::input::ax_actions::ElementDisabled>())
+        .map(|disabled| super::element_disabled_result(pid, wid, disabled, foreground))
+}
+
 fn identity_refusal() -> ToolResult {
     let message = cua_driver_core::element_token::STALE_TOKEN_ERROR;
     ToolResult::error(message).with_structured(serde_json::json!({
@@ -161,6 +188,378 @@ fn selection_pixel_target(
         screen_y: screen_center.1,
         window_x: screen_center.0 - window_origin.0,
         window_y: screen_center.1 - window_origin.1,
+    }
+}
+
+/// Rewrite a right-button token press (including aliases like `click` and
+/// `AXPress`) to `show_menu` so it never dispatches as a left press or routes
+/// to a left pixel click.
+fn resolve_element_click_action(button: &str, action: String) -> String {
+    if button == "right" && crate::input::ax_actions::map_action(&action).ok() == Some("AXPress") {
+        "show_menu".into()
+    } else {
+        action
+    }
+}
+
+/// Whether a token click targets an `AXLink` whose action list is confirmed and
+/// omits `AXPress`, so it should delegate to the coordinate-click path at the
+/// link's center. Inline SwiftUI links expose no AX actions and fail `AXPress`
+/// with `-25200` (`kAXErrorFailure`), while a real click at the link's center
+/// opens them. Links that advertise `AXPress` stay on the semantic AX path, and
+/// unreadable action reads fail closed.
+fn should_route_link_click_to_pixel(
+    action: &str,
+    button: &str,
+    role: &str,
+    advertised: &[String],
+    actions_confirmed: bool,
+) -> bool {
+    button == "left"
+        && role == "AXLink"
+        && actions_confirmed
+        && crate::input::ax_actions::map_action(action).ok() == Some("AXPress")
+        && !advertised.iter().any(|name| name == "AXPress")
+}
+
+/// Whether the background pixel path may probe `AXUIElementCopyElementAtPosition`
+/// and satisfy the click with `AXPress` instead of posting a routed pointer
+/// event. Element-originated link clicks skip the hit-test because we already
+/// addressed a link without `AXPress`, and a SwiftUI hit-test can return an
+/// enclosing `AXStaticText` or pressable row container instead of the link.
+fn should_run_px_hit_test(
+    from_element: bool,
+    foreground: bool,
+    button: &str,
+    count: usize,
+    modifiers: &[String],
+) -> bool {
+    !from_element && !foreground && button == "left" && count == 1 && modifiers.is_empty()
+}
+
+/// The window id to stamp and focus for a coordinate click at an element's
+/// center. When a snapshot of a parent window indexed a control inside an
+/// attached sheet, `element_window.own` is the sheet's own `CGWindowID` and
+/// `is(requested_wid)` holds; targeting `own` computes sheet-local coordinates
+/// and routes events to the sheet rather than the parent window behind it.
+fn pixel_target_window_id(
+    requested_wid: u32,
+    element_window: Option<crate::ax::exact_target::AxWindowId>,
+) -> u32 {
+    element_window
+        .filter(|window| window.own != 0 && window.is(requested_wid))
+        .map_or(requested_wid, |window| window.own)
+}
+
+fn window_local_in_bounds(lx: f64, ly: f64, bounds: &crate::windows::WindowBounds) -> bool {
+    bounds.width.is_finite()
+        && bounds.height.is_finite()
+        && bounds.width > 0.0
+        && bounds.height > 0.0
+        && (0.0..=bounds.width).contains(&lx)
+        && (0.0..=bounds.height).contains(&ly)
+}
+
+/// Convert an element's logical screen-point center into window-local logical
+/// points, rejecting non-finite bounds or points outside the live window frame.
+fn resolve_link_window_local(
+    center: (f64, f64),
+    bounds: &crate::windows::WindowBounds,
+) -> Option<(f64, f64)> {
+    if !bounds.x.is_finite() || !bounds.y.is_finite() {
+        return None;
+    }
+    let lx = center.0 - bounds.x;
+    let ly = center.1 - bounds.y;
+    window_local_in_bounds(lx, ly, bounds).then_some((lx, ly))
+}
+
+const MAX_SCROLL_VIEWPORT_ANCESTORS: usize = 40;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ResolvedPixelPoint {
+    screen_x: f64,
+    screen_y: f64,
+    win_local_x: f64,
+    win_local_y: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ClippedByViewport {
+    role: String,
+    viewport: [f64; 4],
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum LinkPointRefusal {
+    MissingCenter {
+        label: String,
+    },
+    WindowNotFound {
+        window_id: u32,
+    },
+    OutsideWindow {
+        label: String,
+        window_id: u32,
+        local_x: f64,
+        local_y: f64,
+        width: f64,
+        height: f64,
+    },
+    ClippedByViewport {
+        label: String,
+        viewport_role: String,
+        local_x: f64,
+        local_y: f64,
+        width: f64,
+        height: f64,
+    },
+}
+
+impl std::fmt::Display for LinkPointRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingCenter { label } => write!(
+                f,
+                "click: {label} advertises no AXPress and has no resolvable on-screen center for \
+                 a coordinate click. Scroll it into view or pass x, y from a fresh \
+                 get_window_state screenshot."
+            ),
+            Self::WindowNotFound { window_id } => {
+                write!(
+                    f,
+                    "click: window {window_id} has no live frame to click in."
+                )
+            }
+            Self::OutsideWindow {
+                label,
+                window_id,
+                local_x,
+                local_y,
+                width,
+                height,
+            } => write!(
+                f,
+                "click: {label} center ({local_x:.1}, {local_y:.1}) pt lies outside window \
+                 {window_id}'s {width:.0}×{height:.0} pt frame; coordinate click refused. Scroll \
+                 it into view or re-snapshot with get_window_state."
+            ),
+            Self::ClippedByViewport {
+                label,
+                viewport_role,
+                local_x,
+                local_y,
+                width,
+                height,
+            } => write!(
+                f,
+                "click: {label} center ({local_x:.1}, {local_y:.1}) pt lies outside enclosing \
+                 {viewport_role}'s {width:.0}×{height:.0} pt viewport; coordinate click refused. \
+                 Scroll it into view or re-snapshot with get_window_state."
+            ),
+        }
+    }
+}
+
+impl std::error::Error for LinkPointRefusal {}
+
+impl LinkPointRefusal {
+    fn to_tool_result(&self) -> ToolResult {
+        match self {
+            Self::WindowNotFound { window_id } => {
+                super::px_frame::refusal(&super::px_frame::PxFrameError::WindowNotFound {
+                    window_id: *window_id,
+                })
+            }
+            Self::MissingCenter { .. }
+            | Self::OutsideWindow { .. }
+            | Self::ClippedByViewport { .. } => ToolResult::error(self.to_string()),
+        }
+    }
+}
+
+fn is_scroll_viewport_role(role: &str) -> bool {
+    matches!(role, "AXScrollArea" | "AXWebArea")
+}
+
+fn point_in_viewport((x, y): (f64, f64), [rx, ry, rw, rh]: [f64; 4]) -> bool {
+    x.is_finite()
+        && y.is_finite()
+        && rx.is_finite()
+        && ry.is_finite()
+        && rw.is_finite()
+        && rh.is_finite()
+        && rw > 0.0
+        && rh > 0.0
+        && x >= rx
+        && x < rx + rw
+        && y >= ry
+        && y < ry + rh
+}
+
+/// Walk `AXParent` up to `AXWindow`/`AXSheet`/`AXApplication` (bounded) and
+/// return the first enclosing `AXScrollArea` or `AXWebArea` with a valid frame
+/// that does not contain `point`.
+fn find_clipping_viewport<E>(
+    start: &E,
+    point: (f64, f64),
+    mut parent: impl FnMut(&E) -> Option<E>,
+    mut role: impl FnMut(&E) -> Option<String>,
+    mut rect: impl FnMut(&E) -> Option<[f64; 4]>,
+    mut same: impl FnMut(&E, &E) -> bool,
+) -> Option<ClippedByViewport> {
+    let mut visited: Vec<E> = Vec::new();
+    let mut next = parent(start);
+    for _ in 0..MAX_SCROLL_VIEWPORT_ANCESTORS {
+        let current = next?;
+        if same(start, &current) || visited.iter().any(|seen| same(seen, &current)) {
+            break;
+        }
+        let current_role = role(&current)?;
+        if matches!(
+            current_role.as_str(),
+            "AXWindow" | "AXSheet" | "AXApplication"
+        ) {
+            break;
+        }
+        if is_scroll_viewport_role(&current_role) {
+            if let Some(viewport) = rect(&current) {
+                if !point_in_viewport(point, viewport) {
+                    return Some(ClippedByViewport {
+                        role: current_role,
+                        viewport,
+                    });
+                }
+            }
+        }
+        next = parent(&current);
+        visited.push(current);
+    }
+    None
+}
+
+unsafe fn element_clipping_viewport(
+    element: AXUIElementRef,
+    point: (f64, f64),
+) -> Option<ClippedByViewport> {
+    struct AxRef {
+        ptr: AXUIElementRef,
+        owned: bool,
+    }
+    impl Drop for AxRef {
+        fn drop(&mut self) {
+            if self.owned && !self.ptr.is_null() {
+                unsafe { CFRelease(self.ptr as CFTypeRef) };
+            }
+        }
+    }
+    let start = AxRef {
+        ptr: element,
+        owned: false,
+    };
+    find_clipping_viewport(
+        &start,
+        point,
+        |node| copy_element_attr(node.ptr, "AXParent").map(|ptr| AxRef { ptr, owned: true }),
+        |node| copy_string_attr(node.ptr, "AXRole"),
+        |node| crate::ax::bindings::element_screen_rect(node.ptr),
+        |a, b| CFEqual(a.ptr as CFTypeRef, b.ptr as CFTypeRef) != 0,
+    )
+}
+
+fn resolve_link_point_with(
+    label: &str,
+    window_id: u32,
+    center: Option<(f64, f64)>,
+    bounds: Option<crate::windows::WindowBounds>,
+    clipping_viewport: impl FnOnce((f64, f64)) -> Option<ClippedByViewport>,
+) -> Result<ResolvedPixelPoint, LinkPointRefusal> {
+    let Some((screen_x, screen_y)) = center.filter(|(x, y)| x.is_finite() && y.is_finite()) else {
+        return Err(LinkPointRefusal::MissingCenter {
+            label: label.to_owned(),
+        });
+    };
+    let Some(bounds) = bounds.filter(|bounds| {
+        bounds.x.is_finite()
+            && bounds.y.is_finite()
+            && bounds.width.is_finite()
+            && bounds.height.is_finite()
+            && bounds.width > 0.0
+            && bounds.height > 0.0
+    }) else {
+        return Err(LinkPointRefusal::WindowNotFound { window_id });
+    };
+    let Some((win_local_x, win_local_y)) = resolve_link_window_local((screen_x, screen_y), &bounds)
+    else {
+        return Err(LinkPointRefusal::OutsideWindow {
+            label: label.to_owned(),
+            window_id,
+            local_x: screen_x - bounds.x,
+            local_y: screen_y - bounds.y,
+            width: bounds.width,
+            height: bounds.height,
+        });
+    };
+    if let Some(clipped) = clipping_viewport((screen_x, screen_y)) {
+        return Err(LinkPointRefusal::ClippedByViewport {
+            label: label.to_owned(),
+            viewport_role: clipped.role,
+            local_x: screen_x - clipped.viewport[0],
+            local_y: screen_y - clipped.viewport[1],
+            width: clipped.viewport[2],
+            height: clipped.viewport[3],
+        });
+    }
+    Ok(ResolvedPixelPoint {
+        screen_x,
+        screen_y,
+        win_local_x,
+        win_local_y,
+    })
+}
+
+unsafe fn resolve_live_link_point(
+    element: AXUIElementRef,
+    label: &str,
+    window_id: u32,
+    center: Option<(f64, f64)>,
+) -> Result<ResolvedPixelPoint, LinkPointRefusal> {
+    let bounds = crate::windows::window_bounds_by_id(window_id);
+    resolve_link_point_with(label, window_id, center, bounds, |point| {
+        element_clipping_viewport(element, point)
+    })
+}
+
+fn format_element_origin_label(
+    idx: usize,
+    role: &str,
+    title: Option<&str>,
+    description: Option<&str>,
+) -> String {
+    let display = title
+        .filter(|text| !text.is_empty())
+        .or_else(|| description.filter(|text| !text.is_empty()))
+        .unwrap_or_default();
+    if display.is_empty() {
+        format!("[{idx}] {role}")
+    } else {
+        format!("[{idx}] {role} \"{display}\"")
+    }
+}
+
+fn format_pixel_click_message(
+    button_label: &str,
+    target: &str,
+    origin_label: Option<&str>,
+    route: PixelClickRoute,
+) -> String {
+    let note = super::pixel_route::delivery_note(route);
+    match origin_label {
+        Some(label) => format!(
+            "✅ Posted {button_label} {target} at {label} center \
+             ({note}; element advertises no AXPress)."
+        ),
+        None => format!("✅ Posted {button_label} {target} ({note})."),
     }
 }
 
@@ -944,36 +1343,66 @@ impl ClickTool {
             } else {
                 Some(super::acquire_background_mutation(pid).await)
             };
+            let prompt = PromptInput::from_args(&args);
             let click = ElementClick {
                 pid,
                 wid,
                 idx,
                 element: element_guard,
                 foreground,
-                action: if button_str == "right" && action == "press" {
-                    "show_menu".into()
-                } else {
-                    action
-                },
-                middle: button_str == "middle",
-                modifiers,
-                cursor_key,
-                prompt: PromptInput::from_args(&args),
+                action: resolve_element_click_action(&button_str, action),
+                button: button_str,
+                modifiers: modifiers.clone(),
+                cursor_key: cursor_key.clone(),
+                prompt,
             };
             let state = self.state.clone();
             // Keep the lease and retained element on the worker through
-            // dispatch and handback, even if the async caller goes away.
+            // dispatch and handback, even if the async caller goes away. If the
+            // target is an AXLink without AXPress, hand the lease right back so
+            // ownership stays unbroken across the pixel-click handoff.
             match spawn_blocking(move || {
-                let _lease = lease;
                 let mut summary = None;
-                let result = click.run(&state, &args, &mut summary);
-                (result, summary)
+                let outcome = click.run(&state, &args, &mut summary);
+                match outcome {
+                    ElementClickOutcome::Done(result) => {
+                        drop(lease);
+                        (ElementClickOutcome::Done(result), summary, None)
+                    }
+                    ElementClickOutcome::ClickAtCenter(pixel) => {
+                        (ElementClickOutcome::ClickAtCenter(pixel), summary, lease)
+                    }
+                }
             })
             .await
             {
-                Ok((result, summary)) => {
+                Ok((ElementClickOutcome::Done(result), summary, _)) => {
                     *fast_path = summary;
                     result
+                }
+                Ok((ElementClickOutcome::ClickAtCenter(pixel), summary, lease)) => {
+                    *fast_path = summary;
+                    self.dispatch_pixel_click(
+                        PixelClickRequest {
+                            pid,
+                            window_id: Some(pixel.window_id),
+                            screen_x: pixel.screen_x,
+                            screen_y: pixel.screen_y,
+                            win_local_x: pixel.win_local_x,
+                            win_local_y: pixel.win_local_y,
+                            action: "press".into(),
+                            button: "left".into(),
+                            count: 1,
+                            modifiers,
+                            delivery_mode,
+                            cursor_key,
+                            prompt,
+                            element: Some(pixel.origin),
+                        },
+                        lease,
+                        fast_path,
+                    )
+                    .await
                 }
                 Err(e) => ToolResult::error(format!("Task error: {e}")),
             }
@@ -1123,7 +1552,7 @@ impl ClickTool {
             // BEFORE the AX hit-test backend and any cursor/dispatch work.
             // delivery_mode:"foreground" stays the explicit last resort.
             let mutation_lease_held = crate::background_mutation::held_by_current_task(pid);
-            let _mutation_lease = if !delivery_mode.is_foreground() && !mutation_lease_held {
+            let mutation_lease = if !delivery_mode.is_foreground() && !mutation_lease_held {
                 if let Some(wid) = window_id {
                     match super::gate_background_window_action(
                         pid,
@@ -1176,233 +1605,291 @@ impl ClickTool {
                 (screen_x, screen_y, win_local_x, win_local_y)
             };
 
-            // Pin the overlay above the target window BEFORE animating so
-            // the cursor is already sandwiched correctly while it glides in.
-            // Both PX deliveries below (AX hit-test and routed events) share
-            // this glide, so the cursor shows whichever one lands the click.
-            if let Some(wid) = window_id {
-                crate::cursor::overlay::send_command(
-                    cursor_key.clone(),
-                    cursor_overlay::OverlayCommand::PinAbove(wid as u64),
-                );
-            }
-            // Animate the visual cursor to the click point and wait for it to
-            // arrive — mirrors Swift's `AgentCursor.shared.animateAndWait(to:)`.
-            // A background pixel click that opens a popup's menu or a context
-            // menu raises its window (see the element path above).
-            if let Some(select_wid) = window_id.filter(|_| !delivery_mode.is_foreground()) {
-                let context = button_str == "right";
-                let refusal = spawn_blocking(move || unsafe {
-                    let element = element_at_screen_position(pid, screen_x, screen_y)?;
-                    let refusal = crate::ax::exact_target::element_window_id(element)
-                        .is_some_and(|window| window.is(select_wid))
-                        .then(|| {
-                            super::menu_raise::background_menu_refusal(
-                                pid, select_wid, None, element, context,
-                            )
-                        })
-                        .flatten();
-                    CFRelease(element as _);
-                    refusal
-                })
-                .await
-                .ok()
-                .flatten();
-                if let Some(refusal) = refusal {
-                    return refusal;
-                }
-            }
-            crate::cursor::overlay::animate_cursor_to(cursor_key.clone(), screen_x, screen_y).await;
-            // Keep the registry in sync with the overlay (see AX path above).
-            self.state
-                .cursor_registry
-                .update_position(&cursor_key, screen_x, screen_y);
-            self.state
-                .cursor_registry
-                .note_press(&cursor_key, screen_x, screen_y);
+            self.dispatch_pixel_click(
+                PixelClickRequest {
+                    pid,
+                    window_id,
+                    screen_x,
+                    screen_y,
+                    win_local_x,
+                    win_local_y,
+                    action,
+                    button: button_str,
+                    count,
+                    modifiers,
+                    delivery_mode,
+                    cursor_key,
+                    prompt: PromptInput::from_args(&args),
+                    element: None,
+                },
+                mutation_lease,
+                fast_path,
+            )
+            .await
+        } else {
+            ToolResult::error("Provide either element_token or (x + y). pid is required for x,y clicks; an element_token carries its own pid.")
+        }
+    }
 
-            // A background PX action can still use an accessibility delivery
-            // backend after resolving the requested screen point. This keeps
-            // targeting (PX) orthogonal to delivery (AX) and avoids making an
-            // AppKit window key merely to satisfy first-mouse rules. Web
-            // content takes the routed pixel path instead (see
-            // `hit_test_acts_on`).
-            let mut hit_test_prior_front = None;
-            if let Some(hit_test_wid) = window_id.filter(|_| {
-                !delivery_mode.is_foreground()
-                    && button_str == "left"
-                    && count == 1
-                    && modifiers.is_empty()
-            }) {
-                let focus_only = action == "focus";
-                let target = spawn_blocking(move || {
-                    resolve_hit_test_target(pid, hit_test_wid, screen_x, screen_y, focus_only)
-                })
-                .await;
-                match target {
-                    Ok(Some(target)) => {
-                        // Match the element-token AX path: an AXPress or
-                        // AXFocused write can cause a background app to
-                        // self-activate or open a window. Arm suppression and
-                        // window observation only after resolving an
-                        // actionable target so hit-test misses fall through to
-                        // the raw pixel path without double-suppression or an
-                        // observation wait.
-                        let prior_front = apps::frontmost_pid();
-                        hit_test_prior_front = prior_front;
-                        let snapshot = WindowChangeDetector::snapshot(prior_front);
-                        let watch_page = watches_page_after_press();
-                        let dispatched = focus_guard::with_focus_suppressed(
-                            Some(pid),
-                            prior_front,
-                            "click.px_hit_test",
-                            || async move {
-                                spawn_blocking(move || {
-                                    dispatch_hit_test_target(pid, target, focus_only, watch_page)
-                                })
-                                .await
-                            },
+    /// Execute a resolved window- or screen-point click after coordinate
+    /// translation, exact-target gating, and pre-cursor fast-path guards.
+    /// Shared by `x, y` pixel clicks and token clicks on `AXLink` nodes that
+    /// advertise no `AXPress`, so both paths use the same background
+    /// focus-without-raise prologue, popup/occlusion refusals, foreground HID
+    /// escalation, focus restoration, and honest unverifiable result contract.
+    async fn dispatch_pixel_click(
+        &self,
+        req: PixelClickRequest,
+        mutation_lease: Option<super::BackgroundMutationLease>,
+        fast_path: &mut Option<Value>,
+    ) -> ToolResult {
+        let _mutation_lease = mutation_lease;
+        let PixelClickRequest {
+            pid,
+            window_id,
+            screen_x,
+            screen_y,
+            win_local_x,
+            win_local_y,
+            action,
+            button: button_str,
+            count,
+            modifiers,
+            delivery_mode,
+            cursor_key,
+            prompt,
+            element: origin,
+        } = req;
+        let (origin_element, origin_label) = match origin {
+            Some(origin) => (Some(origin.element), Some(origin.label)),
+            None => (None, None),
+        };
+
+        // Pin the overlay above the target window BEFORE animating so
+        // the cursor is already sandwiched correctly while it glides in.
+        // Both PX deliveries below (AX hit-test and routed events) share
+        // this glide, so the cursor shows whichever one lands the click.
+        if let Some(wid) = window_id {
+            crate::cursor::overlay::send_command(
+                cursor_key.clone(),
+                cursor_overlay::OverlayCommand::PinAbove(wid as u64),
+            );
+        }
+        // Animate the visual cursor to the click point and wait for it to
+        // arrive — mirrors Swift's `AgentCursor.shared.animateAndWait(to:)`.
+        // A background pixel click that opens a popup's menu or a context
+        // menu raises its window (see the element path above).
+        if let Some(select_wid) = window_id.filter(|_| !delivery_mode.is_foreground()) {
+            let context = button_str == "right";
+            let refusal = spawn_blocking(move || unsafe {
+                let element = element_at_screen_position(pid, screen_x, screen_y)?;
+                let refusal = crate::ax::exact_target::element_window_id(element)
+                    .is_some_and(|window| window.is(select_wid))
+                    .then(|| {
+                        super::menu_raise::background_menu_refusal(
+                            pid, select_wid, None, element, context,
                         )
-                        .await;
-                        let changes = snapshot.detect_async().await;
-                        match dispatched {
-                            Ok(outcome) => {
-                                if let Some(result) =
-                                    hit_test_press_result(&outcome, focus_only, &changes)
-                                {
-                                    crate::cursor::overlay::send_command(
-                                        cursor_key.clone(),
-                                        cursor_overlay::OverlayCommand::ClickPulse {
-                                            x: screen_x,
-                                            y: screen_y,
-                                        },
-                                    );
-                                    return result;
-                                }
-                                if focus_only {
-                                    return ToolResult::error(
-                                        "Background PX focus is unavailable at the requested point."
-                                            .to_owned(),
-                                    )
-                                    .with_structured(serde_json::json!({
-                                        "code": "background_unavailable"
-                                    }));
-                                }
+                    })
+                    .flatten();
+                CFRelease(element as _);
+                refusal
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(refusal) = refusal {
+                return refusal;
+            }
+        }
+        crate::cursor::overlay::animate_cursor_to(cursor_key.clone(), screen_x, screen_y).await;
+        // Keep the registry in sync with the overlay (see AX path above).
+        self.state
+            .cursor_registry
+            .update_position(&cursor_key, screen_x, screen_y);
+        self.state
+            .cursor_registry
+            .note_press(&cursor_key, screen_x, screen_y);
+
+        // A background PX action can still use an accessibility delivery
+        // backend after resolving the requested screen point. This keeps
+        // targeting (PX) orthogonal to delivery (AX) and avoids making an
+        // AppKit window key merely to satisfy first-mouse rules. Web
+        // content takes the routed pixel path instead (see
+        // `hit_test_acts_on`).
+        let mut hit_test_prior_front = None;
+        if let Some(hit_test_wid) = window_id.filter(|_| {
+            should_run_px_hit_test(
+                origin_element.is_some(),
+                delivery_mode.is_foreground(),
+                &button_str,
+                count,
+                &modifiers,
+            )
+        }) {
+            let focus_only = action == "focus";
+            let target = spawn_blocking(move || {
+                resolve_hit_test_target(pid, hit_test_wid, screen_x, screen_y, focus_only)
+            })
+            .await;
+            match target {
+                Ok(Some(target)) => {
+                    // Match the element-token AX path: an AXPress or
+                    // AXFocused write can cause a background app to
+                    // self-activate or open a window. Arm suppression and
+                    // window observation only after resolving an
+                    // actionable target so hit-test misses fall through to
+                    // the raw pixel path without double-suppression or an
+                    // observation wait.
+                    let prior_front = apps::frontmost_pid();
+                    hit_test_prior_front = prior_front;
+                    let snapshot = WindowChangeDetector::snapshot(prior_front);
+                    let watch_page = watches_page_after_press();
+                    let dispatched = focus_guard::with_focus_suppressed(
+                        Some(pid),
+                        prior_front,
+                        "click.px_hit_test",
+                        || async move {
+                            spawn_blocking(move || {
+                                dispatch_hit_test_target(pid, target, focus_only, watch_page)
+                            })
+                            .await
+                        },
+                    )
+                    .await;
+                    let changes = snapshot.detect_async().await;
+                    match dispatched {
+                        Ok(outcome) => {
+                            if let Some(result) =
+                                hit_test_press_result(&outcome, focus_only, &changes)
+                            {
+                                crate::cursor::overlay::send_command(
+                                    cursor_key.clone(),
+                                    cursor_overlay::OverlayCommand::ClickPulse {
+                                        x: screen_x,
+                                        y: screen_y,
+                                    },
+                                );
+                                return result;
                             }
-                            Err(error) if focus_only => {
-                                return ToolResult::error(format!(
-                                    "Background PX focus failed: {error}"
-                                ))
+                            if focus_only {
+                                return ToolResult::error(
+                                    "Background PX focus is unavailable at the requested point."
+                                        .to_owned(),
+                                )
                                 .with_structured(
                                     serde_json::json!({
                                         "code": "background_unavailable"
                                     }),
                                 );
                             }
-                            Err(_) => {}
                         }
-                    }
-                    Ok(None) if focus_only => {
-                        return ToolResult::error(
-                            "Background PX focus is unavailable at the requested point.".to_owned(),
-                        )
-                        .with_structured(serde_json::json!({
-                            "code": "background_unavailable"
-                        }));
-                    }
-                    Err(error) if focus_only => {
-                        return ToolResult::error(format!("Background PX focus failed: {error}"))
+                        Err(error) if focus_only => {
+                            return ToolResult::error(format!(
+                                "Background PX focus failed: {error}"
+                            ))
                             .with_structured(serde_json::json!({
                                 "code": "background_unavailable"
                             }));
+                        }
+                        Err(_) => {}
                     }
-                    Ok(None) | Err(_) => {}
                 }
+                Ok(None) if focus_only => {
+                    return ToolResult::error(
+                        "Background PX focus is unavailable at the requested point.".to_owned(),
+                    )
+                    .with_structured(serde_json::json!({
+                        "code": "background_unavailable"
+                    }));
+                }
+                Err(error) if focus_only => {
+                    return ToolResult::error(format!("Background PX focus failed: {error}"))
+                        .with_structured(serde_json::json!({
+                            "code": "background_unavailable"
+                        }));
+                }
+                Ok(None) | Err(_) => {}
             }
+        }
 
-            // Resolve the effective delivery posture before observation. A
-            // requested foreground click without a window id still degrades to
-            // background, matching the existing contract and result label.
-            let fg = delivery_mode.is_foreground() && window_id.is_some();
-            // The AX hit-test above presses a popup's own element when AX puts
-            // it in this window (Chrome's omnibox rows). A routed event cannot.
-            if let Some(wid) = window_id.filter(|_| !fg) {
-                if let Err(refusal) =
-                    super::refuse_point_under_own_popup(pid, wid, screen_x, screen_y).await
-                {
-                    return refusal;
-                }
+        // Resolve the effective delivery posture before observation. A
+        // requested foreground click without a window id still degrades to
+        // background, matching the existing contract and result label.
+        let fg = delivery_mode.is_foreground() && window_id.is_some();
+        // The AX hit-test above presses a popup's own element when AX puts
+        // it in this window (Chrome's omnibox rows). A routed event cannot.
+        if let Some(wid) = window_id.filter(|_| !fg) {
+            if let Err(refusal) =
+                super::refuse_point_under_own_popup(pid, wid, screen_x, screen_y).await
+            {
+                return refusal;
             }
-            // Background delivery cannot satisfy a toolkit that reads the
-            // hardware pointer; refuse before any activation or dispatch.
-            let gesture = if button_str == "left" && modifiers.is_empty() {
-                super::pixel_route::PointerGesture::LeftClick
-            } else {
-                super::pixel_route::PointerGesture::Other
+        }
+        // Background delivery cannot satisfy a toolkit that reads the
+        // hardware pointer; refuse before any activation or dispatch.
+        let gesture = if button_str == "left" && modifiers.is_empty() {
+            super::pixel_route::PointerGesture::LeftClick
+        } else {
+            super::pixel_route::PointerGesture::Other
+        };
+        let route =
+            match super::pixel_route::resolve(pid, fg, window_id, "mouse_click", gesture).await {
+                Ok(route) => route,
+                Err(refusal) => return refusal,
             };
-            let route =
-                match super::pixel_route::resolve(pid, fg, window_id, "mouse_click", gesture).await
-                {
-                    Ok(route) => route,
-                    Err(refusal) => return refusal,
-                };
-            let activation_policy =
-                pixel_activation_policy(&button_str, fg, window_id.is_some(), route);
+        let activation_policy =
+            pixel_activation_policy(&button_str, fg, window_id.is_some(), route);
 
-            // ── Focus-suppression wrap (Swift WindowChangeDetector + FocusGuard) ──
-            // A pixel click can land on a "Sign In" button that opens a sheet
-            // or a Safari link that activates a new tab — same side-effect
-            // shape as the AX path, so we wrap identically.
-            let prior_front =
-                effective_prior_front(hit_test_prior_front, apps::frontmost_pid(), pid);
-            let undo = crate::focus_arbiter::UndoWatch::arm();
-            let snapshot = match activation_policy {
-                PixelActivationPolicy::SuppressTarget => {
-                    WindowChangeDetector::snapshot(prior_front)
-                }
-                PixelActivationPolicy::AllowTargetWithoutRaise => {
-                    WindowChangeDetector::snapshot_allowing_activation(prior_front, pid)
-                }
-                PixelActivationPolicy::ForegroundAssist => {
-                    WindowChangeDetector::snapshot_without_suppression(prior_front)
-                }
-            };
+        // ── Focus-suppression wrap (Swift WindowChangeDetector + FocusGuard) ──
+        // A pixel click can land on a "Sign In" button that opens a sheet
+        // or a Safari link that activates a new tab — same side-effect
+        // shape as the AX path, so we wrap identically.
+        let prior_front = effective_prior_front(hit_test_prior_front, apps::frontmost_pid(), pid);
+        let undo = crate::focus_arbiter::UndoWatch::arm();
+        let snapshot = match activation_policy {
+            PixelActivationPolicy::SuppressTarget => WindowChangeDetector::snapshot(prior_front),
+            PixelActivationPolicy::AllowTargetWithoutRaise => {
+                WindowChangeDetector::snapshot_allowing_activation(prior_front, pid)
+            }
+            PixelActivationPolicy::ForegroundAssist => {
+                WindowChangeDetector::snapshot_without_suppression(prior_front)
+            }
+        };
 
-            // A raw click can open a menu (a popup drawn without AX, a canvas
-            // context menu); keep the user's key focus if it does.
-            let _key_focus = if fg {
-                None
-            } else {
-                spawn_blocking(move || crate::key_focus_guard::protect(pid))
+        // A raw click can open a menu (a popup drawn without AX, a canvas
+        // context menu); keep the user's key focus if it does.
+        let _key_focus = if fg {
+            None
+        } else {
+            spawn_blocking(move || crate::key_focus_guard::protect(pid))
+                .await
+                .ok()
+                .flatten()
+        };
+
+        // The user's key window, read before the click, so the restore
+        // below hands key status back to exactly that window.
+        let prior_key_wid = match prior_front {
+            Some(prior)
+                if activation_policy == PixelActivationPolicy::AllowTargetWithoutRaise
+                    && prior != pid =>
+            {
+                spawn_blocking(move || crate::input::skylight::key_window_of_pid(prior))
                     .await
                     .ok()
                     .flatten()
-            };
+            }
+            _ => None,
+        };
 
-            // The user's key window, read before the click, so the restore
-            // below hands key status back to exactly that window.
-            let prior_key_wid = match prior_front {
-                Some(prior)
-                    if activation_policy == PixelActivationPolicy::AllowTargetWithoutRaise
-                        && prior != pid =>
-                {
-                    spawn_blocking(move || crate::input::skylight::key_window_of_pid(prior))
-                        .await
-                        .ok()
-                        .flatten()
-                }
-                _ => None,
-            };
-
-            // Restore the Swift background-click prologue that was left
-            // disconnected in the original Rust port. It makes an opaque
-            // target AppKit-active without raising/restacking its window, which
-            // is required by Chromium gates and remote-HID proxies such as
-            // iPhone Mirroring. Re-pin after the focus record because changing
-            // AppKit active state can disturb overlay ordering.
-            let focus_without_raise = if activation_policy
-                == PixelActivationPolicy::AllowTargetWithoutRaise
-            {
+        // Restore the Swift background-click prologue that was left
+        // disconnected in the original Rust port. It makes an opaque
+        // target AppKit-active without raising/restacking its window, which
+        // is required by Chromium gates and remote-HID proxies such as
+        // iPhone Mirroring. Re-pin after the focus record because changing
+        // AppKit active state can disturb overlay ordering.
+        let focus_without_raise =
+            if activation_policy == PixelActivationPolicy::AllowTargetWithoutRaise {
                 let wid = window_id.expect("activation policy requires window_id");
                 match spawn_blocking(move || {
                     crate::input::mouse::prepare_background_pixel_click(pid, wid)
@@ -1429,25 +1916,25 @@ impl ClickTool {
                 false
             };
 
-            // Pulse only after the activation settle so it visually coincides
-            // with the real target click rather than the private focus prelude.
-            crate::cursor::overlay::send_command(
-                cursor_key.clone(),
-                cursor_overlay::OverlayCommand::ClickPulse {
-                    x: screen_x,
-                    y: screen_y,
-                },
-            );
+        // Pulse only after the activation settle so it visually coincides
+        // with the real target click rather than the private focus prelude.
+        crate::cursor::overlay::send_command(
+            cursor_key.clone(),
+            cursor_overlay::OverlayCommand::ClickPulse {
+                x: screen_x,
+                y: screen_y,
+            },
+        );
 
-            let mods_owned = modifiers.clone();
-            let prompt = PromptInput::from_args(&args);
-            // Surface 5: route to the right/middle CGEvent primitives when
-            // button != left. Left-button path stays on the existing Chromium-
-            // routed `click_at_xy_with_window_local` for back-compat.
-            let button_kind = button_str.clone();
-            let shadow_occlusion = std::sync::Arc::new(std::sync::Mutex::new(None));
-            let shadow_occlusion_slot = std::sync::Arc::clone(&shadow_occlusion);
-            let result = focus_guard::with_focus_suppressed(
+        let mods_owned = modifiers.clone();
+        // Surface 5: route to the right/middle CGEvent primitives when
+        // button != left. Left-button path stays on the existing Chromium-
+        // routed `click_at_xy_with_window_local` for back-compat.
+        let button_kind = button_str.clone();
+        let origin_label_for_prepare = origin_label.clone();
+        let shadow_occlusion = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let shadow_occlusion_slot = std::sync::Arc::clone(&shadow_occlusion);
+        let result = focus_guard::with_focus_suppressed(
                 if activation_policy == PixelActivationPolicy::SuppressTarget {
                     Some(pid)
                 } else {
@@ -1456,8 +1943,20 @@ impl ClickTool {
                 prior_front,
                 "click.pixel",
                 || async move {
-                    spawn_blocking(move || {
-                        let do_click = move || -> anyhow::Result<()> {
+                    spawn_blocking(move || -> anyhow::Result<ResolvedPixelPoint> {
+                        let initial_point = ResolvedPixelPoint {
+                            screen_x,
+                            screen_y,
+                            win_local_x,
+                            win_local_y,
+                        };
+                        let do_click = move |point: ResolvedPixelPoint| -> anyhow::Result<()> {
+                            let ResolvedPixelPoint {
+                                screen_x,
+                                screen_y,
+                                win_local_x,
+                                win_local_y,
+                            } = point;
                             let m: Vec<&str> = mods_owned.iter().map(String::as_str).collect();
                             if let (PixelClickRoute::BackgroundAppKitActivated, Some(wid)) =
                                 (route, window_id)
@@ -1548,19 +2047,71 @@ impl ClickTool {
                                 }
                             }
                         };
+                        let prepare_element =
+                            |after_activation: bool| -> anyhow::Result<ResolvedPixelPoint> {
+                                let Some(ref element) = origin_element else {
+                                    return Ok(initial_point);
+                                };
+                                Dispatch::current().check()?;
+                                ensure_observed_identity(element)?;
+                                ensure_sheet_target(element)?;
+                                if after_activation {
+                                    crate::input::ax_actions::ensure_ax_action_enabled_after_activation(
+                                        element.as_ptr(),
+                                        "AXPress",
+                                    )?;
+                                } else {
+                                    crate::input::ax_actions::ensure_ax_action_enabled(
+                                        element.as_ptr(),
+                                        "AXPress",
+                                    )?;
+                                }
+                                let target_wid =
+                                    window_id.ok_or(LinkPointRefusal::WindowNotFound {
+                                        window_id: 0,
+                                    })?;
+                                let raw = element.as_ptr() as AXUIElementRef;
+                                let live_center =
+                                    unsafe { crate::ax::bindings::element_screen_center(raw) };
+                                let label = origin_label_for_prepare.as_deref().unwrap_or("AXLink");
+                                unsafe {
+                                    resolve_live_link_point(raw, label, target_wid, live_center)
+                                }
+                                .map_err(Into::into)
+                            };
                         // Foreground rung: front the exact window → HID click →
                         // restore the prior front process. The HID tap has no
                         // pid addressing, so activation must be proven (the
                         // window is AX-focused) or no input is sent.
+                        let prepared_point = std::cell::Cell::new(initial_point);
                         match (route, window_id) {
+                            (PixelClickRoute::ForegroundHid, Some(wid))
+                                if origin_element.is_some() =>
+                            {
+                                crate::input::skylight::with_foreground_hid_activation_prepared(
+                                    pid as libc::pid_t,
+                                    wid,
+                                    || {
+                                        prepared_point.set(prepare_element(true)?);
+                                        Ok(())
+                                    },
+                                    || do_click(prepared_point.get()),
+                                )?;
+                                Ok(prepared_point.get())
+                            }
                             (PixelClickRoute::ForegroundHid, Some(wid)) => {
                                 crate::input::skylight::with_foreground_hid_activation(
                                     pid as libc::pid_t,
                                     wid,
-                                    do_click,
-                                )
+                                    || do_click(initial_point),
+                                )?;
+                                Ok(initial_point)
                             }
-                            _ => do_click(),
+                            _ => {
+                                let fresh = prepare_element(false)?;
+                                do_click(fresh)?;
+                                Ok(fresh)
+                            }
                         }
                     })
                     .await
@@ -1568,64 +2119,114 @@ impl ClickTool {
             )
             .await;
 
-            if activation_policy == PixelActivationPolicy::AllowTargetWithoutRaise {
-                restore_user_focus_after_background_pixel(
-                    undo,
-                    pid,
-                    prior_front,
-                    prior_key_wid,
-                    window_id,
-                    focus_without_raise,
-                )
-                .await;
-            }
+        if activation_policy == PixelActivationPolicy::AllowTargetWithoutRaise {
+            restore_user_focus_after_background_pixel(
+                undo,
+                pid,
+                prior_front,
+                prior_key_wid,
+                window_id,
+                focus_without_raise,
+            )
+            .await;
+        }
 
-            let changes = snapshot.detect_async().await;
+        let changes = snapshot.detect_async().await;
 
-            if let Some(summary) = shadow_occlusion
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take()
-            {
-                apply_shadow_occlusion(fast_path, summary);
-            }
+        if let Some(summary) = shadow_occlusion
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            apply_shadow_occlusion(fast_path, summary);
+        }
 
-            let button_label = match (button_str.as_str(), count) {
-                ("right", _) => "right-click",
-                ("middle", _) => "middle-click",
-                (_, 2) => "double-click",
-                _ => "click",
-            };
-            match result {
-                Ok(Ok(())) => {
-                    let target = if route == PixelClickRoute::ForegroundHid {
-                        format!("at screen-point ({screen_x:.0},{screen_y:.0}) for pid {pid}")
-                    } else {
-                        format!("to pid {pid}")
-                    };
-                    let structured = serde_json::json!({
-                        "path": super::pixel_route::path_label(route),
-                        "verified": false,
-                        "effect": "unverifiable",
-                        "focus_without_raise": focus_without_raise
-                    });
-                    changes.result(
-                        format!(
-                            "✅ Posted {button_label} {target} ({}).",
-                            super::pixel_route::delivery_note(route)
-                        ),
-                        structured,
+        let button_label = match (button_str.as_str(), count) {
+            ("right", _) => "right-click",
+            ("middle", _) => "middle-click",
+            (_, 2) => "double-click",
+            _ => "click",
+        };
+        match result {
+            Ok(Ok(clicked)) => {
+                if (clicked.screen_x, clicked.screen_y) != (screen_x, screen_y) {
+                    self.state.cursor_registry.update_position(
+                        &cursor_key,
+                        clicked.screen_x,
+                        clicked.screen_y,
+                    );
+                }
+                let target = if route == PixelClickRoute::ForegroundHid {
+                    format!(
+                        "at screen-point ({:.0},{:.0}) for pid {pid}",
+                        clicked.screen_x, clicked.screen_y
                     )
-                }
-                Ok(Err(e)) => {
-                    pixel_delivery_error_result(&e, route, button_label, window_id, fast_path)
-                }
-                Err(e) => ToolResult::error(format!("Task error: {e}")),
+                } else {
+                    format!("to pid {pid}")
+                };
+                let structured = serde_json::json!({
+                    "path": super::pixel_route::path_label(route),
+                    "verified": false,
+                    "effect": "unverifiable",
+                    "focus_without_raise": focus_without_raise
+                });
+                changes.result(
+                    format_pixel_click_message(
+                        button_label,
+                        &target,
+                        origin_label.as_deref(),
+                        route,
+                    ),
+                    structured,
+                )
             }
-        } else {
-            ToolResult::error("Provide either element_token or (x + y). pid is required for x,y clicks; an element_token carries its own pid.")
+            Ok(Err(e)) => {
+                if let Some(refusal) =
+                    element_dispatch_refusal(pid, window_id.unwrap_or_default(), fg, &e)
+                {
+                    return refusal;
+                }
+                pixel_delivery_error_result(&e, route, button_label, window_id, fast_path)
+            }
+            Err(e) => ToolResult::error(format!("Task error: {e}")),
         }
     }
+}
+
+struct PixelElementOrigin {
+    element: RetainedElement,
+    label: String,
+}
+
+struct PixelClickRequest {
+    pid: i32,
+    window_id: Option<u32>,
+    screen_x: f64,
+    screen_y: f64,
+    win_local_x: f64,
+    win_local_y: f64,
+    action: String,
+    button: String,
+    count: usize,
+    modifiers: Vec<String>,
+    delivery_mode: super::DeliveryMode,
+    cursor_key: String,
+    prompt: PromptInput,
+    element: Option<PixelElementOrigin>,
+}
+
+struct PixelClickTarget {
+    window_id: u32,
+    screen_x: f64,
+    screen_y: f64,
+    win_local_x: f64,
+    win_local_y: f64,
+    origin: PixelElementOrigin,
+}
+
+enum ElementClickOutcome {
+    Done(ToolResult),
+    ClickAtCenter(PixelClickTarget),
 }
 
 /// Record a shadow-mode post-activation occlusion verdict without discarding an
@@ -1856,20 +2457,26 @@ struct ElementClick {
     idx: usize,
     element: RetainedElement,
     action: String,
+    button: String,
     foreground: bool,
-    middle: bool,
     prompt: PromptInput,
     modifiers: Vec<String>,
     cursor_key: String,
 }
 
 impl ElementClick {
-    fn run(&self, state: &ToolState, args: &Value, fast_path: &mut Option<Value>) -> ToolResult {
+    fn run(
+        &self,
+        state: &ToolState,
+        args: &Value,
+        fast_path: &mut Option<Value>,
+    ) -> ElementClickOutcome {
         let (pid, wid, idx) = (self.pid, self.wid, self.idx);
+        let middle = self.button == "middle";
         let ptr = self.element.as_ptr();
         let element = ptr as AXUIElementRef;
         if !self.foreground {
-            let action = if self.middle {
+            let action = if middle {
                 BackgroundAction::WindowPointer
             } else {
                 BackgroundAction::AxSemantic
@@ -1877,19 +2484,26 @@ impl ElementClick {
             if let Err(refusal) =
                 super::decide_background_window_action_blocking(pid, wid, Some(ptr), action, false)
             {
-                return refusal;
+                return ElementClickOutcome::Done(refusal);
             }
         }
 
         let Some(target) = self.element.click_target() else {
-            return identity_refusal();
+            return ElementClickOutcome::Done(identity_refusal());
         };
         let center = target
             .frame
             .and_then(crate::ax::bindings::finite_screen_center);
         if let Err(error) = validate_click_action(&self.action, Some(&target.actions)) {
-            return ToolResult::error(format!("click: {error}"));
+            return ElementClickOutcome::Done(ToolResult::error(format!("click: {error}")));
         }
+        let route_link_to_pixel = should_route_link_click_to_pixel(
+            &self.action,
+            &self.button,
+            &target.identity.role,
+            &target.actions,
+            target.actions_confirmed,
+        );
         match crate::fast_path_guard::guard_element(
             &state.guard_store,
             pid,
@@ -1897,16 +2511,24 @@ impl ElementClick {
             args,
             ptr,
             &target,
-            self.middle,
+            middle || route_link_to_pixel,
         ) {
-            crate::fast_path_guard::Outcome::Refuse(refusal) => return refusal,
+            crate::fast_path_guard::Outcome::Refuse(refusal) => {
+                return ElementClickOutcome::Done(refusal);
+            }
             crate::fast_path_guard::Outcome::Proceed { summary, .. } => *fast_path = summary,
         }
-        // Foreground activation is itself a side effect. Other routes
-        // check for a sheet at the first actual write.
-        if self.foreground && ensure_sheet_target(&self.element).is_err() {
-            return sheet_refusal();
-        }
+        // Foreground activation is itself a side effect, and pixel-routed link
+        // clicks bypass `perform_ax_click`'s write-time sheet check. Other
+        // routes check for a sheet at the first actual write.
+        let in_web_content = if self.foreground || route_link_to_pixel {
+            match ensure_sheet_target(&self.element) {
+                Ok(web_window) => web_window.is_some(),
+                Err(_) => return ElementClickOutcome::Done(sheet_refusal()),
+            }
+        } else {
+            false
+        };
         if !self.foreground && matches!(self.action.as_str(), "press" | "show_menu") {
             if let Some(refusal) = super::menu_raise::background_menu_refusal_for_role(
                 pid,
@@ -1916,17 +2538,79 @@ impl ElementClick {
                 &target.identity.role,
                 self.action == "show_menu",
             ) {
-                return refusal;
+                return ElementClickOutcome::Done(refusal);
             }
         }
-        if self.middle && self.foreground && apps::frontmost_pid() == Some(pid) {
+        if route_link_to_pixel {
+            let origin_label = format_element_origin_label(
+                idx,
+                &target.identity.role,
+                target.identity.title.as_deref(),
+                target.identity.description.as_deref(),
+            );
+            let Some((screen_x, screen_y)) = center else {
+                return ElementClickOutcome::Done(
+                    LinkPointRefusal::MissingCenter {
+                        label: origin_label,
+                    }
+                    .to_tool_result(),
+                );
+            };
+            let target_wid = pixel_target_window_id(wid, unsafe {
+                crate::ax::exact_target::element_window_id(element)
+            });
+            if !self.foreground {
+                if let Err(refusal) = super::decide_background_window_action_blocking(
+                    pid,
+                    target_wid,
+                    Some(ptr),
+                    BackgroundAction::WindowPointer,
+                    false,
+                ) {
+                    return ElementClickOutcome::Done(refusal);
+                }
+            }
+            if (!self.foreground || apps::frontmost_pid() == Some(pid))
+                && (crate::ax::actions::has_any(&target.actions) || in_web_content)
+            {
+                if let Err(error) =
+                    crate::input::ax_actions::ensure_ax_action_enabled(ptr, "AXPress")
+                {
+                    return ElementClickOutcome::Done(self.error(error, "AX action"));
+                }
+            }
+            if let Err(error) = Dispatch::current().check() {
+                return ElementClickOutcome::Done(self.error(error, "AX action"));
+            }
+            let resolved = match unsafe {
+                resolve_live_link_point(
+                    element,
+                    &origin_label,
+                    target_wid,
+                    Some((screen_x, screen_y)),
+                )
+            } {
+                Ok(resolved) => resolved,
+                Err(refusal) => return ElementClickOutcome::Done(refusal.to_tool_result()),
+            };
+            return ElementClickOutcome::ClickAtCenter(PixelClickTarget {
+                window_id: target_wid,
+                screen_x: resolved.screen_x,
+                screen_y: resolved.screen_y,
+                win_local_x: resolved.win_local_x,
+                win_local_y: resolved.win_local_y,
+                origin: PixelElementOrigin {
+                    element: self.element.clone(),
+                    label: origin_label,
+                },
+            });
+        }
+        if middle && self.foreground && apps::frontmost_pid() == Some(pid) {
             if let Err(error) =
                 crate::input::ax_actions::ensure_ax_action_enabled(ptr, "middle_click")
             {
-                if let Some(refusal) =
-                    super::element_disabled_error(pid, wid, &error, self.foreground)
-                {
-                    return refusal;
+                if let Some(refusal) = element_dispatch_refusal(pid, wid, self.foreground, &error) {
+                    return ElementClickOutcome::Done(refusal);
                 }
             }
         }
@@ -1941,14 +2625,14 @@ impl ElementClick {
             state.cursor_registry.update_position(key, cx, cy);
             state.cursor_registry.note_press(key, cx, cy);
         }
-        if self.middle {
+        if middle {
             let Some((x, y)) = center else {
-                return ToolResult::error("click(button=middle) on element_token: could not resolve element center for the pixel-middle-click fallback. Pass x, y directly.");
+                return ElementClickOutcome::Done(ToolResult::error("click(button=middle) on element_token: could not resolve element center for the pixel-middle-click fallback. Pass x, y directly."));
             };
-            return match self.middle_click(x, y) {
+            return ElementClickOutcome::Done(match self.middle_click(x, y) {
                 Ok(delivery) => middle_click_result(pid, idx, delivery),
                 Err(e) => self.error(e, "Middle-click"),
-            };
+            });
         }
 
         let prior = apps::frontmost_pid();
@@ -1968,7 +2652,7 @@ impl ElementClick {
         }
         let acted_at = std::time::Instant::now();
         let changes = snapshot.detect();
-        match result {
+        let result = match result {
             Ok((
                 AxClickOutcome {
                     summary: mut msg,
@@ -2013,17 +2697,12 @@ impl ElementClick {
             }
 
             Err(e) => self.error(e, "AX action"),
-        }
+        };
+        ElementClickOutcome::Done(result)
     }
 
     fn error(&self, error: anyhow::Error, action: &str) -> ToolResult {
-        if error.is::<SheetBlockedTarget>() {
-            return sheet_refusal();
-        }
-        if error.is::<ObservedIdentityChanged>() {
-            return identity_refusal();
-        }
-        super::element_disabled_error(self.pid, self.wid, &error, self.foreground)
+        element_dispatch_refusal(self.pid, self.wid, self.foreground, &error)
             .or_else(|| crate::security_prompt::tool_result(&error))
             .unwrap_or_else(|| ToolResult::error(format!("{action} failed: {error}")))
     }
@@ -3964,5 +4643,476 @@ mod tests {
         assert_eq!(effective_prior_front(Some(42), Some(42), 42), Some(42));
         assert_eq!(effective_prior_front(None, Some(42), 42), Some(42));
         assert_eq!(effective_prior_front(Some(10), None, 42), None);
+    }
+
+    #[test]
+    fn link_click_routes_to_pixel_only_for_confirmed_press_without_axpress() {
+        let empty: Vec<String> = vec![];
+        let menu_only = vec!["AXShowMenu".to_owned()];
+        let press = vec!["AXPress".to_owned()];
+        let press_and_menu = vec!["AXShowMenu".to_owned(), "AXPress".to_owned()];
+        let custom = vec!["Name:Open\nTarget:0x0\nSelector:(null)".to_owned()];
+
+        for action in ["press", "click", "AXPress"] {
+            assert!(
+                should_route_link_click_to_pixel(action, "left", "AXLink", &empty, true),
+                "{action} on actionless AXLink"
+            );
+            assert!(
+                should_route_link_click_to_pixel(action, "left", "AXLink", &menu_only, true),
+                "{action} on menu-only AXLink"
+            );
+            assert!(
+                should_route_link_click_to_pixel(action, "left", "AXLink", &custom, true),
+                "{action} on custom-only AXLink"
+            );
+            assert!(
+                !should_route_link_click_to_pixel(action, "left", "AXLink", &press, true),
+                "{action} on pressable AXLink stays on AXPress"
+            );
+            assert!(!should_route_link_click_to_pixel(
+                action,
+                "left",
+                "AXLink",
+                &press_and_menu,
+                true
+            ));
+            assert!(
+                !should_route_link_click_to_pixel(action, "left", "AXLink", &empty, false),
+                "{action} with unconfirmed action read fails closed"
+            );
+            // Right-button press aliases rewrite to show_menu and never route to a left pixel click.
+            let rewritten = resolve_element_click_action("right", action.to_owned());
+            assert_eq!(rewritten, "show_menu", "right + {action}");
+            assert!(!should_route_link_click_to_pixel(
+                &rewritten, "right", "AXLink", &empty, true
+            ));
+            assert!(!should_route_link_click_to_pixel(
+                action, "right", "AXLink", &empty, true
+            ));
+            assert_eq!(
+                resolve_element_click_action("left", action.to_owned()),
+                action
+            );
+        }
+        assert_eq!(resolve_element_click_action("right", "open".into()), "open");
+        assert_eq!(
+            resolve_element_click_action("right", "show_menu".into()),
+            "show_menu"
+        );
+
+        // Middle-click, non-left buttons, non-press actions, and other roles stay on their own paths.
+        for button in ["right", "middle", ""] {
+            assert!(
+                !should_route_link_click_to_pixel("press", button, "AXLink", &empty, true),
+                "button={button} must not reroute to left pixel click"
+            );
+        }
+        for action in ["show_menu", "right_click", "open", "confirm", "pick"] {
+            assert!(
+                !should_route_link_click_to_pixel(action, "left", "AXLink", &empty, true),
+                "{action} must not reroute to left pixel click"
+            );
+        }
+        for role in ["AXButton", "AXStaticText", "AXTextField", "AXGroup"] {
+            assert!(
+                !should_route_link_click_to_pixel("press", "left", role, &empty, true),
+                "{role}"
+            );
+        }
+    }
+
+    #[test]
+    fn element_originated_pixel_clicks_skip_background_ax_hit_test() {
+        let none: Vec<String> = vec![];
+        let cmd = vec!["cmd".to_owned()];
+        assert!(should_run_px_hit_test(false, false, "left", 1, &none));
+        assert!(!should_run_px_hit_test(true, false, "left", 1, &none));
+        assert!(!should_run_px_hit_test(false, true, "left", 1, &none));
+        assert!(!should_run_px_hit_test(false, false, "right", 1, &none));
+        assert!(!should_run_px_hit_test(false, false, "left", 2, &none));
+        assert!(!should_run_px_hit_test(false, false, "left", 1, &cmd));
+    }
+
+    #[test]
+    fn pixel_target_window_prefers_covering_sheet_own_id() {
+        use crate::ax::exact_target::AxWindowId;
+        assert_eq!(pixel_target_window_id(10, None), 10);
+        assert_eq!(pixel_target_window_id(10, Some(AxWindowId::window(10))), 10);
+        // Token read from parent window 10 targeting a link inside attached sheet 20.
+        assert_eq!(
+            pixel_target_window_id(10, Some(AxWindowId::sheet(20, 10))),
+            20
+        );
+        // Token read directly from sheet 20 stays on sheet 20.
+        assert_eq!(
+            pixel_target_window_id(20, Some(AxWindowId::sheet(20, 10))),
+            20
+        );
+        // Nested sheet 30 inside sheet 20 inside window 10.
+        assert_eq!(
+            pixel_target_window_id(10, Some(AxWindowId::nested_sheet(30, 20, 10))),
+            30
+        );
+        assert_eq!(
+            pixel_target_window_id(20, Some(AxWindowId::nested_sheet(30, 20, 10))),
+            30
+        );
+        // Unrelated window or zero id never overrides requested window.
+        assert_eq!(pixel_target_window_id(10, Some(AxWindowId::window(99))), 10);
+        assert_eq!(
+            pixel_target_window_id(10, Some(AxWindowId::sheet(0, 10))),
+            10
+        );
+    }
+
+    #[test]
+    fn resolve_link_window_local_translates_and_rejects_outside_or_invalid_bounds() {
+        let bounds = crate::windows::WindowBounds {
+            x: 200.0,
+            y: 120.0,
+            width: 440.0,
+            height: 172.0,
+        };
+        assert_eq!(
+            resolve_link_window_local((350.0, 200.0), &bounds),
+            Some((150.0, 80.0))
+        );
+        // Exact edges are accepted.
+        assert_eq!(
+            resolve_link_window_local((200.0, 120.0), &bounds),
+            Some((0.0, 0.0))
+        );
+        assert_eq!(
+            resolve_link_window_local((640.0, 292.0), &bounds),
+            Some((440.0, 172.0))
+        );
+        // Negative origin on a secondary display.
+        let left_display = crate::windows::WindowBounds {
+            x: -1000.0,
+            y: -200.0,
+            width: 400.0,
+            height: 300.0,
+        };
+        assert_eq!(
+            resolve_link_window_local((-900.0, -50.0), &left_display),
+            Some((100.0, 150.0))
+        );
+        // Outside frame or non-finite values are refused.
+        for outside in [
+            (199.9, 200.0),
+            (640.1, 200.0),
+            (350.0, 119.9),
+            (350.0, 292.1),
+            (f64::NAN, 200.0),
+            (350.0, f64::INFINITY),
+        ] {
+            assert_eq!(
+                resolve_link_window_local(outside, &bounds),
+                None,
+                "{outside:?}"
+            );
+        }
+        let nan_origin = crate::windows::WindowBounds {
+            x: f64::NAN,
+            ..bounds
+        };
+        assert_eq!(resolve_link_window_local((350.0, 200.0), &nan_origin), None);
+        let zero_size = crate::windows::WindowBounds {
+            width: 0.0,
+            ..bounds
+        };
+        assert_eq!(resolve_link_window_local((200.0, 200.0), &zero_size), None);
+    }
+
+    #[test]
+    fn pixel_click_origin_label_message_and_element_refusals_preserve_contracts() {
+        assert_eq!(
+            format_element_origin_label(3, "AXLink", Some("Manage Hide My Email..."), None),
+            "[3] AXLink \"Manage Hide My Email...\""
+        );
+        assert_eq!(
+            format_element_origin_label(3, "AXLink", None, Some("Opens settings")),
+            "[3] AXLink \"Opens settings\""
+        );
+        assert_eq!(
+            format_element_origin_label(3, "AXLink", Some(""), None),
+            "[3] AXLink"
+        );
+
+        let msg = format_pixel_click_message(
+            "click",
+            "to pid 42",
+            Some("[3] AXLink \"Manage Hide My Email...\""),
+            PixelClickRoute::BackgroundPid,
+        );
+        assert!(msg.contains("at [3] AXLink \"Manage Hide My Email...\" center"));
+        assert!(msg.contains("element advertises no AXPress"));
+        assert!(msg.contains("not driver-verified"));
+
+        let raw_msg =
+            format_pixel_click_message("click", "to pid 42", None, PixelClickRoute::BackgroundPid);
+        assert!(!raw_msg.contains("element advertises no AXPress"));
+
+        let sheet_err = anyhow::Error::new(SheetBlockedTarget).context("wrapped");
+        let sheet = element_dispatch_refusal(42, 7, true, &sheet_err).expect("sheet refusal");
+        assert_eq!(
+            sheet.structured_content.unwrap()["refusal"]["code"],
+            "stale_element_token"
+        );
+
+        let id_err = anyhow::Error::new(ObservedIdentityChanged).context("wrapped");
+        let id = element_dispatch_refusal(42, 7, false, &id_err).expect("identity refusal");
+        assert_eq!(
+            id.structured_content.unwrap()["refusal"]["code"],
+            "stale_element_token"
+        );
+
+        let disabled_err = anyhow::Error::new(crate::input::ax_actions::ElementDisabled {
+            action: "AXPress".into(),
+        })
+        .context("wrapped");
+        let disabled =
+            element_dispatch_refusal(42, 7, true, &disabled_err).expect("disabled refusal");
+        assert_eq!(
+            disabled.structured_content.unwrap()["code"],
+            "element_disabled"
+        );
+
+        let text = |result: &ToolResult| match &result.content[0] {
+            cua_driver_core::protocol::Content::Text { text, .. } => text.clone(),
+            _ => panic!("expected text ToolResult"),
+        };
+
+        let clipped_err = anyhow::Error::new(LinkPointRefusal::ClippedByViewport {
+            label: "[3] AXLink \"Manage\"".into(),
+            viewport_role: "AXScrollArea".into(),
+            local_x: 50.0,
+            local_y: -20.0,
+            width: 300.0,
+            height: 200.0,
+        })
+        .context("wrapped");
+        let clipped = element_dispatch_refusal(42, 7, true, &clipped_err).expect("clipped refusal");
+        assert_eq!(clipped.is_error, Some(true));
+        let clipped_text = text(&clipped);
+        assert!(clipped_text.contains("AXScrollArea"), "{clipped_text}");
+        assert!(
+            clipped_text.contains("Scroll it into view"),
+            "{clipped_text}"
+        );
+
+        let missing_win_err = anyhow::Error::new(LinkPointRefusal::WindowNotFound { window_id: 7 });
+        assert!(element_dispatch_refusal(42, 7, true, &missing_win_err).is_some());
+
+        let missing_center_err = anyhow::Error::new(LinkPointRefusal::MissingCenter {
+            label: "[3] AXLink".into(),
+        });
+        let missing_center = element_dispatch_refusal(42, 7, false, &missing_center_err)
+            .expect("missing center refusal");
+        assert!(text(&missing_center).contains("Scroll it into view"));
+
+        let outside_win_err = anyhow::Error::new(LinkPointRefusal::OutsideWindow {
+            label: "[3] AXLink".into(),
+            window_id: 7,
+            local_x: -5.0,
+            local_y: 10.0,
+            width: 300.0,
+            height: 200.0,
+        });
+        let outside_win = element_dispatch_refusal(42, 7, true, &outside_win_err)
+            .expect("outside window refusal");
+        assert!(text(&outside_win).contains("outside window 7"));
+
+        assert!(element_dispatch_refusal(42, 7, false, &anyhow::anyhow!("other")).is_none());
+    }
+
+    #[test]
+    fn resolve_link_point_enforces_scroll_viewport_inside_window_bounds() {
+        #[derive(Clone, Copy)]
+        struct Node {
+            parent: Option<usize>,
+            role: Option<&'static str>,
+            rect: Option<[f64; 4]>,
+        }
+        // Window is [100, 100, 400, 400] (screen x: 100..500, y: 100..500).
+        // Toolbar occupies y: 100..160, footer occupies y: 440..500.
+        // Outer scroll area: [100, 160, 400, 280] (y: 160..440).
+        // Inner scroll area: [120, 200, 200, 180] (x: 120..320, y: 200..380).
+        // WebArea: [100, 160, 400, 240] (y: 160..400).
+        let window_bounds = crate::windows::WindowBounds {
+            x: 100.0,
+            y: 100.0,
+            width: 400.0,
+            height: 400.0,
+        };
+        let tree = [
+            // 0: AXWindow
+            Node {
+                parent: None,
+                role: Some("AXWindow"),
+                rect: Some([100.0, 100.0, 400.0, 400.0]),
+            },
+            // 1: AXScrollArea (outer)
+            Node {
+                parent: Some(0),
+                role: Some("AXScrollArea"),
+                rect: Some([100.0, 160.0, 400.0, 280.0]),
+            },
+            // 2: AXGroup with small rect (must NOT clip — not a scroll/web area)
+            Node {
+                parent: Some(1),
+                role: Some("AXGroup"),
+                rect: Some([100.0, 160.0, 10.0, 10.0]),
+            },
+            // 3: AXStaticText
+            Node {
+                parent: Some(2),
+                role: Some("AXStaticText"),
+                rect: None,
+            },
+            // 4: AXLink under single scroll area
+            Node {
+                parent: Some(3),
+                role: Some("AXLink"),
+                rect: None,
+            },
+            // 5: AXScrollArea (inner)
+            Node {
+                parent: Some(1),
+                role: Some("AXScrollArea"),
+                rect: Some([120.0, 200.0, 200.0, 180.0]),
+            },
+            // 6: AXLink under nested scroll areas
+            Node {
+                parent: Some(5),
+                role: Some("AXLink"),
+                rect: None,
+            },
+            // 7: AXScrollArea without a frame (must be skipped)
+            Node {
+                parent: Some(0),
+                role: Some("AXScrollArea"),
+                rect: None,
+            },
+            // 8: AXLink under frameless scroll area
+            Node {
+                parent: Some(7),
+                role: Some("AXLink"),
+                rect: None,
+            },
+            // 9: AXWebArea
+            Node {
+                parent: Some(0),
+                role: Some("AXWebArea"),
+                rect: Some([100.0, 160.0, 400.0, 240.0]),
+            },
+            // 10: AXLink under AXWebArea
+            Node {
+                parent: Some(9),
+                role: Some("AXLink"),
+                rect: None,
+            },
+            // 11: AXSheet inside outer AXScrollArea (walk must stop at AXSheet)
+            Node {
+                parent: Some(1),
+                role: Some("AXSheet"),
+                rect: None,
+            },
+            // 12: AXLink inside AXSheet
+            Node {
+                parent: Some(11),
+                role: Some("AXLink"),
+                rect: None,
+            },
+            // 13: AXScrollArea that extends beyond outer scroll area (y: 120..460)
+            Node {
+                parent: Some(1),
+                role: Some("AXScrollArea"),
+                rect: Some([100.0, 120.0, 400.0, 340.0]),
+            },
+            // 14: AXLink under inner-wider scroll area (outer clips y=140 and y=450)
+            Node {
+                parent: Some(13),
+                role: Some("AXLink"),
+                rect: None,
+            },
+        ];
+        let resolve = |link: usize, center: Option<(f64, f64)>| {
+            resolve_link_point_with(
+                "[1] AXLink \"Docs\"",
+                7,
+                center,
+                Some(window_bounds.clone()),
+                |pt| {
+                    find_clipping_viewport(
+                        &link,
+                        pt,
+                        |&id| tree[id].parent,
+                        |&id| tree[id].role.map(str::to_owned),
+                        |&id| tree[id].rect,
+                        |a, b| a == b,
+                    )
+                },
+            )
+        };
+
+        // Visible inside scroll area succeeds and returns both screen and window-local coords.
+        assert_eq!(
+            resolve(4, Some((250.0, 250.0))),
+            Ok(ResolvedPixelPoint {
+                screen_x: 250.0,
+                screen_y: 250.0,
+                win_local_x: 150.0,
+                win_local_y: 150.0,
+            })
+        );
+        // Scrolled behind toolbar (y=130) or footer (y=460) — still inside WindowBounds,
+        // but clipped by enclosing AXScrollArea.
+        for scrolled_out in [
+            (250.0, 130.0),
+            (250.0, 159.9),
+            (250.0, 440.0),
+            (250.0, 460.0),
+        ] {
+            let err = resolve(4, Some(scrolled_out)).expect_err("must refuse clipped link");
+            assert!(
+                matches!(err, LinkPointRefusal::ClippedByViewport { ref viewport_role, .. } if viewport_role == "AXScrollArea"),
+                "{scrolled_out:?}: {err:?}"
+            );
+            assert!(err.to_string().contains("Scroll it into view"), "{err}");
+        }
+        // Nested scroll areas: visible in both succeeds; outside inner fails; outside outer fails.
+        assert!(resolve(6, Some((200.0, 300.0))).is_ok());
+        assert!(resolve(6, Some((350.0, 300.0))).is_err());
+        assert!(resolve(14, Some((200.0, 140.0))).is_err());
+        assert!(resolve(14, Some((200.0, 450.0))).is_err());
+        // Frameless scroll area is skipped.
+        assert!(resolve(8, Some((250.0, 130.0))).is_ok());
+        // AXWebArea clips scrolled-out links.
+        assert!(resolve(10, Some((250.0, 300.0))).is_ok());
+        assert!(matches!(
+            resolve(10, Some((250.0, 420.0))),
+            Err(LinkPointRefusal::ClippedByViewport { ref viewport_role, .. }) if viewport_role == "AXWebArea"
+        ));
+        // Walk stops at AXSheet boundary.
+        assert!(resolve(12, Some((250.0, 130.0))).is_ok());
+        // Missing center, missing window, and outside window bounds refuse cleanly.
+        assert!(matches!(
+            resolve(4, None),
+            Err(LinkPointRefusal::MissingCenter { .. })
+        ));
+        assert!(matches!(
+            resolve(4, Some((f64::NAN, 250.0))),
+            Err(LinkPointRefusal::MissingCenter { .. })
+        ));
+        assert!(matches!(
+            resolve_link_point_with("[1] AXLink", 7, Some((250.0, 250.0)), None, |_| None),
+            Err(LinkPointRefusal::WindowNotFound { window_id: 7 })
+        ));
+        assert!(matches!(
+            resolve(4, Some((50.0, 250.0))),
+            Err(LinkPointRefusal::OutsideWindow { window_id: 7, .. })
+        ));
     }
 }

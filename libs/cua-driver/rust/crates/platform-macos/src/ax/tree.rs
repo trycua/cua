@@ -8,8 +8,9 @@
 //!   `INDENT- AXStaticText = "value"`  (non-indexed)
 //!
 //! Rules (from cua-driver reference):
-//! - An element is addressable (gets an index) when it has ≥1 action name or
-//!   exposes a writable AXValue control surface.
+//! - An element is addressable (gets an index) when it has ≥1 action name,
+//!   exposes a writable AXValue control surface, or is a native (non-web)
+//!   `AXLink` with a usable on-screen frame.
 //! - Non-actionable leaf nodes with a value are rendered as `AXRole = "value"`.
 //! - AXStaticText with no title/value is omitted.
 //! - Tree is walked depth-first; element_index is assigned in DFS order.
@@ -218,8 +219,39 @@ fn role_supports_value_addressing(role: &str) -> bool {
     )
 }
 
-fn is_addressable(actions_present: bool, value_settable: bool) -> bool {
-    actions_present || value_settable
+/// Whether `AXEnabled` should be read and published for an addressable node.
+///
+/// Native (non-web) inline SwiftUI `AXLink` nodes without advertised actions
+/// report `AXEnabled=false` even though clicking them opens the link, so
+/// enablement is skipped for them. Inside web content (`AXWebArea`), the
+/// exemption does not apply so disabled ARIA links never lose `AXEnabled`.
+fn should_read_enabled(actions_present: bool, value_settable: bool, in_web_content: bool) -> bool {
+    actions_present || value_settable || in_web_content
+}
+
+/// Whether a screen rect is at least 1×1 pt with finite coordinates and a
+/// finite center point suitable for coordinate-click dispatch.
+fn has_clickable_frame(frame: Option<[f64; 4]>) -> bool {
+    frame
+        .and_then(|[x, y, w, h]| finite_screen_rect(x, y, w, h))
+        .and_then(finite_screen_center)
+        .is_some()
+}
+
+fn is_addressable(
+    role: &str,
+    actions_present: bool,
+    actions_confirmed_empty: bool,
+    value_settable: bool,
+    in_web_content: bool,
+    read_frame: impl FnOnce() -> Option<[f64; 4]>,
+) -> bool {
+    if actions_present || value_settable {
+        return true;
+    }
+    !in_web_content
+        && super::actions::is_actionless_link(role, actions_confirmed_empty)
+        && has_clickable_frame(read_frame())
 }
 
 /// The hint an empty field shows: AXPlaceholderValue, trimmed, only while
@@ -1010,7 +1042,10 @@ unsafe fn read_row(
 
     // AX action names have a separate API. Even an unnamed group can
     // advertise a custom action. Share this one result with the kept row.
-    let advertised = super::actions::split(copy_action_names(element));
+    let raw_actions = copy_action_names_checked(element);
+    let actions_confirmed_empty =
+        super::actions::confirmed_empty(raw_actions.as_deref().map_err(|&error| error));
+    let advertised = super::actions::split(raw_actions.unwrap_or_default());
     if collapse_layout_container(
         role,
         title.as_deref(),
@@ -1032,18 +1067,30 @@ unsafe fn read_row(
     let value_settable = advertised.is_empty()
         && role_supports_value_addressing(role)
         && is_attribute_settable(element, "AXValue");
+    let actions_present = !advertised.is_empty();
+    let mut frame_cache: Option<Option<[f64; 4]>> = None;
+    let is_actionable = is_addressable(
+        role,
+        actions_present,
+        actions_confirmed_empty,
+        value_settable,
+        in_web_content,
+        || *frame_cache.get_or_insert_with(|| attrs.screen_rect()),
+    );
     // A disabled control is still indexed and published with `enabled: false`:
     // enablement is state the caller needs to read (a form's Save button, a
     // toolbar item in a window that is not key), not a reason to hide the row.
     // click, right_click, double_click, set_value and type_text re-read
     // AXEnabled before dispatch and refuse a disabled token target with
-    // `element_disabled` (`tools::refuse_if_disabled`).
-    let enabled = if !advertised.is_empty() || value_settable {
-        attrs.bool(NodeAttr::Enabled)
-    } else {
-        None
-    };
-    let is_actionable = is_addressable(!advertised.is_empty(), value_settable);
+    // `element_disabled` (`tools::refuse_if_disabled`). Native (non-web)
+    // actionless `AXLink` nodes skip this read so SwiftUI's `AXEnabled=false`
+    // on clickable inline links is not published as disabled (#9254).
+    let enabled =
+        if is_actionable && should_read_enabled(actions_present, value_settable, in_web_content) {
+            attrs.bool(NodeAttr::Enabled)
+        } else {
+            None
+        };
     let title = if is_actionable {
         title_or_title_element(title.as_deref(), description.as_deref(), || {
             title_element_text(attrs.title_element()?, AX_MESSAGING_TIMEOUT_SECONDS)
@@ -1074,7 +1121,7 @@ unsafe fn read_row(
     }
 
     let element_ptr = element as usize;
-    let frame = attrs.screen_rect();
+    let frame = frame_cache.unwrap_or_else(|| attrs.screen_rect());
     // Structured `elements` only contains actionable nodes. Keep all new AX
     // round-trips behind that same gate so display-only rows pay no cost.
     let control_state = read_control_state_if_actionable(is_actionable, || ControlState {
@@ -1553,7 +1600,14 @@ mod tests {
             assert_eq!(kept.custom[0].raw, archive);
             assert!(keeps_row(
                 role,
-                is_addressable(!kept.is_empty(), false),
+                is_addressable(
+                    role,
+                    !kept.is_empty(),
+                    kept.is_empty(),
+                    false,
+                    false,
+                    || { panic!("frame must not be probed when actions are present") }
+                ),
                 false,
                 false
             ));
@@ -1721,9 +1775,29 @@ mod tests {
 
     #[test]
     fn writable_value_controls_are_addressable_without_actions() {
-        assert!(is_addressable(false, true));
-        assert!(is_addressable(true, false));
-        assert!(!is_addressable(false, false));
+        let unread = || -> Option<[f64; 4]> { panic!("frame must not be probed") };
+        assert!(is_addressable(
+            "AXTextField",
+            false,
+            true,
+            true,
+            false,
+            unread
+        ));
+        assert!(is_addressable(
+            "AXButton", true, false, false, false, unread
+        ));
+        assert!(!is_addressable(
+            "AXButton", false, true, false, false, unread
+        ));
+        assert!(!is_addressable(
+            "AXStaticText",
+            false,
+            true,
+            false,
+            false,
+            unread
+        ));
 
         for role in [
             "AXTextField",
@@ -1736,9 +1810,108 @@ mod tests {
         ] {
             assert!(role_supports_value_addressing(role), "{role}");
         }
-        for role in ["AXStaticText", "AXImage", "AXWindow", "AXGroup"] {
+        for role in ["AXStaticText", "AXImage", "AXWindow", "AXGroup", "AXLink"] {
             assert!(!role_supports_value_addressing(role), "{role}");
         }
+    }
+
+    #[test]
+    fn actionless_axlink_with_usable_frame_is_addressable_without_reading_enabled() {
+        let valid_frame = Some([120.0, 240.0, 160.0, 16.0]);
+        let secondary_display = Some([-1200.0, 80.0, 140.0, 16.0]);
+        let unread = || -> Option<[f64; 4]> { panic!("frame must not be probed") };
+
+        // Native inline SwiftUI AXLink: no actions, valid frame -> addressable, enabled skipped.
+        assert!(is_addressable("AXLink", false, true, false, false, || {
+            valid_frame
+        }));
+        assert!(is_addressable("AXLink", false, true, false, false, || {
+            secondary_display
+        }));
+        assert!(!should_read_enabled(false, false, false));
+
+        // Inside web content (AXWebArea), actionless AXLink stays unindexed (e.g.
+        // aria-disabled="true" links) and never skips AXEnabled reads.
+        assert!(!is_addressable("AXLink", false, true, false, true, unread));
+        assert!(should_read_enabled(false, false, true));
+
+        // AXLink with advertised actions stays addressable without reading frame,
+        // and still reads AXEnabled so genuinely disabled links report enabled=false.
+        assert!(is_addressable("AXLink", true, false, false, false, unread));
+        assert!(is_addressable("AXLink", true, false, false, true, unread));
+        assert!(should_read_enabled(true, false, false));
+        assert!(should_read_enabled(true, false, true));
+        assert!(should_read_enabled(false, true, false));
+
+        // Unconfirmed action read (IPC timeout/failure) fails closed.
+        assert!(!is_addressable(
+            "AXLink", false, false, false, false, unread
+        ));
+
+        // Missing, zero-size, sub-point, non-finite, or overflowing frames stay unindexed.
+        for bad in [
+            None,
+            Some([10.0, 20.0, 0.0, 16.0]),
+            Some([10.0, 20.0, 100.0, 0.0]),
+            Some([10.0, 20.0, 0.5, 16.0]),
+            Some([10.0, 20.0, 100.0, 0.9]),
+            Some([10.0, 20.0, -10.0, 16.0]),
+            Some([f64::NAN, 20.0, 100.0, 16.0]),
+            Some([f64::INFINITY, 20.0, 100.0, 16.0]),
+            Some([f64::MAX, 0.0, f64::MAX, 10.0]),
+        ] {
+            assert!(!has_clickable_frame(bad), "expected unusable frame {bad:?}");
+            assert!(!is_addressable("AXLink", false, true, false, false, || bad));
+        }
+
+        // Zero-size actionless link stays an unindexed display row when it has
+        // visible text, and is dropped when it has no content.
+        assert!(keeps_row("AXLink", false, true, false));
+        assert!(!keeps_row("AXLink", false, false, false));
+
+        // Indexed actionless AXLink omits enabled=false from tree markdown while
+        // a disabled link with AXPress still renders it.
+        let inline_link = AXNode {
+            element_index: Some(2),
+            role: "AXLink".into(),
+            title: Some("Manage Hide My Email...".into()),
+            value: None,
+            description: Some("Opens Hide My Email".into()),
+            placeholder: None,
+            subrole: None,
+            identifier: None,
+            help: None,
+            actions: vec![],
+            custom_actions: vec![],
+            element_ptr: 0,
+            depth: 2,
+            parent_element_index: None,
+            frame: valid_frame,
+            value_state: None,
+            value_description: None,
+            min_value: None,
+            max_value: None,
+            enabled: None,
+            selected: None,
+            url: Some("x-apple.systempreferences:com.apple.preferences.AppleIDPrefPane".into()),
+            in_web_content: false,
+        };
+        assert_eq!(
+            format_node_line(&inline_link),
+            "- [2] AXLink \"Manage Hide My Email...\" (Opens Hide My Email)"
+        );
+        let disabled_link = AXNode {
+            element_index: Some(3),
+            actions: vec!["AXPress".into()],
+            enabled: Some(false),
+            description: None,
+            title: Some("Unavailable".into()),
+            ..inline_link
+        };
+        assert_eq!(
+            format_node_line(&disabled_link),
+            "- [3] AXLink \"Unavailable\" [enabled=false actions=[press]]"
+        );
     }
 
     fn text_field(value: Option<&str>, placeholder: Option<&str>) -> AXNode {

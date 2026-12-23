@@ -187,13 +187,17 @@ async fn relay_setup_registers_writes_policy_and_installs_the_service() {
         vec!["user-3".to_string()]
     );
 
-    // Re-running setup keeps the machine id and rotates the token.
+    // Re-running setup keeps the machine id, keeps the renamed display name
+    // when no name is passed, and rotates the token.
     let old_token = relay.machine_token(&id).unwrap();
+    let mut rerun_opts = f.relay_opts(&relay.url);
+    rerun_opts.name = None;
     let again = host
-        .setup(f.relay_opts(&relay.url), &StaticToken("acct-token".into()))
+        .setup(rerun_opts, &StaticToken("acct-token".into()))
         .await
         .unwrap();
     assert_eq!(again.machine_id.as_deref(), Some(id.as_str()));
+    assert_eq!(again.name.as_deref(), Some("studio"));
     assert_ne!(relay.machine_token(&id).unwrap(), old_token);
 
     // Remove: relay forgets it, service uninstalled, host dir gone, id kept.

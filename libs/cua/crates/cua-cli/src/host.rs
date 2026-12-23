@@ -50,7 +50,8 @@ pub enum HostCmd {
     /// here, within its limits). `--share` picks what it shares: `desktop`,
     /// `spaces` (its own desktop stays private), `both` or `none`;
     /// `cua host config` changes it later. A computer set up before keeps
-    /// what it provides. Running it again with the same options changes
+    /// its name and what it provides (pass `--name` with `--rename` to
+    /// change its name). Running it again with the same options changes
     /// nothing (a stopped service starts again).
     #[command(after_help = "Examples:
   # Join the cua.ai relay as your account (shares this desktop and
@@ -58,8 +59,10 @@ pub enum HostCmd {
   cua host setup
   # Share this desktop only
   cua host setup --share desktop
-  # A spare computer: do not share its desktop, run Spaces for your devices
+  # A spare computer: run on that computer; do not share its desktop, run Spaces
   cua host setup --share spaces --name \"Mac mini (spare)\"
+  # Rename this computer after it is already set up
+  cua host setup --name \"Mac mini (lab)\" --rename
   # Add this computer with a one-time code from the Cua Spaces app
   # (Add a computer) or `cua host pair`: no sign-in needed here
   cua host setup --pair K7QM-4XPB-2RHD
@@ -83,9 +86,18 @@ pub enum HostCmd {
         /// port-forwarded) instead of joining a relay.
         #[arg(long, hide = true)]
         direct: Option<String>,
-        /// Display name (default: the host name).
+        /// Display name for this computer in Cua Spaces (default: this
+        /// computer's name, or its current name when already set up). Sets
+        /// this machine's own identity on the relay, not a remote computer
+        /// or a Space created elsewhere.
         #[arg(long)]
         name: Option<String>,
+        /// Allow `--name` to rename this computer when it is already set up
+        /// with a different display name. Without it, `cua host setup`
+        /// refuses to change an existing host's name so running setup on the
+        /// wrong machine does not rename it.
+        #[arg(long, requires = "name")]
+        rename: bool,
         /// Also allow this account (id or email). Repeatable.
         #[arg(long = "allow")]
         allow: Vec<String>,
@@ -3001,6 +3013,7 @@ pub async fn run_host_to(
             remote: _, // Selected by the command's SetupTokens.
             direct,
             name,
+            rename,
             allow,
             driver_bin,
             runner,
@@ -3045,7 +3058,8 @@ pub async fn run_host_to(
             // The code is single use: install the driver first, so a failed
             // download does not spend it.
             opts.download_first = pair.is_some();
-            opts.name = name;
+            opts.name = name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+            opts.allow_rename = rename;
             opts.allow = allow;
             opts.driver_bin = driver_bin;
             opts.runner = RunnerKind::parse(&runner).map_err(host_err)?;
@@ -3074,6 +3088,14 @@ pub async fn run_host_to(
             opts.max_spaces = max_spaces;
             opts.allow_any_address = allow_any_address;
             opts.dedicated = dedicated;
+            // Refuse before redeeming a pairing code or querying the relay, so
+            // a wrong-machine `--name` neither renames this computer nor spends
+            // a single-use code.
+            host.check_rename(opts.name.as_deref(), opts.allow_rename)
+                .map_err(|e| {
+                    let message = format!("host setup failed at preflight: {e}");
+                    host_error(e, message)
+                })?;
             // A computer paused because it was set up for another account
             // (the app's "Use a code from another computer"): the code
             // moves it to the code's account, keeping its setup. A plain
@@ -7113,6 +7135,198 @@ mod tests {
         run(home.clone(), manager.clone(), &["--no-provide-spaces"]).await;
         run(home.clone(), manager.clone(), &["--provide-spaces"]).await;
         assert_eq!(seen(&home, &manager), ((true, true), (true, true), false));
+    }
+
+    #[test]
+    fn setup_rename_flag_requires_name_and_is_documented() {
+        let e = try_parse(&["setup", "--rename"]).unwrap_err();
+        assert_eq!(e.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+        let help = <HostCmd as clap::Subcommand>::augment_subcommands(clap::Command::new("host"))
+            .find_subcommand_mut("setup")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        assert!(help.contains("--rename"), "{help}");
+        assert!(
+            help.contains("this computer") && help.contains("not a remote computer"),
+            "{help}"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn setup_refuses_to_rename_existing_host_without_rename_flag() {
+        let _env = crate::util::test_env::isolated();
+        let relay = FakeRelay::start().await;
+        relay.add_account("acct", "user-1", None);
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join(".cua");
+        let driver = fixture_driver(dir.path());
+        // SAFETY: test_env::isolated holds the environment lock.
+        unsafe { std::env::set_var("CUA_SPACESD_BIN", &driver) };
+        let manager = Arc::new(FakeServiceManager::default());
+
+        // Fresh setup with --name succeeds.
+        setup_run(
+            &home,
+            &manager,
+            &["setup", "--relay", &relay.url, "--name", "laptop"],
+            true,
+        )
+        .await
+        .unwrap();
+        let id = Host::new(&home)
+            .config()
+            .unwrap()
+            .unwrap()
+            .machine_id
+            .unwrap();
+        assert_eq!(relay.register_calls(), 1);
+        assert_eq!(relay.machine(&id).unwrap().name, "laptop");
+
+        // Idempotent re-run with the same name (exact or with whitespace) succeeds.
+        for same in ["laptop", "  laptop  "] {
+            let out = setup_run(
+                &home,
+                &manager,
+                &["setup", "--relay", &relay.url, "--name", same],
+                true,
+            )
+            .await
+            .unwrap();
+            assert!(out.contains("\"changed\":false"), "{same}: {out}");
+        }
+        assert_eq!(relay.register_calls(), 1);
+
+        // Changing the name without --rename is refused at preflight without
+        // touching the relay or config.
+        let err = setup_run(
+            &home,
+            &manager,
+            &["setup", "--relay", &relay.url, "--name", "worker-bot-1"],
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, CuaError::InvalidArgument(_)), "{err:?}");
+        assert_eq!(crate::exit_code(&err), 2);
+        let msg = err.to_string();
+        assert!(msg.contains("host setup failed at preflight:"), "{msg}");
+        assert!(
+            msg.contains("laptop") && msg.contains("worker-bot-1"),
+            "{msg}"
+        );
+        assert!(msg.contains("--rename"), "{msg}");
+        assert_eq!(relay.register_calls(), 1);
+        assert_eq!(Host::new(&home).config().unwrap().unwrap().name, "laptop");
+        assert_eq!(relay.machine(&id).unwrap().name, "laptop");
+
+        // Even with a pairing code (including on a paused host), a different
+        // --name without --rename is refused before spending the code.
+        let code = RelayClient::new(&relay.url)
+            .unwrap()
+            .create_pairing_code(
+                "acct",
+                &cua_host::PairingCodeRequest {
+                    name: Some("worker-bot-1".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .code
+            .unwrap();
+        let err = setup_run(
+            &home,
+            &manager,
+            &[
+                "setup",
+                "--relay",
+                &relay.url,
+                "--pair",
+                &code,
+                "--name",
+                "worker-bot-1",
+            ],
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(crate::exit_code(&err), 2);
+        assert_eq!(relay.register_calls(), 1);
+        let codes = RelayClient::new(&relay.url)
+            .unwrap()
+            .pairing_codes("acct")
+            .await
+            .unwrap();
+        assert_eq!(codes[0].state, "active", "pairing code was not spent");
+
+        // A paused host also refuses `--pair` with a different `--name` before
+        // `rejoin_with_code` can spend the code or switch accounts.
+        Host::new(&home)
+            .with_service_manager(manager.clone())
+            .pause_signed_out()
+            .await
+            .unwrap();
+        let err = setup_run(
+            &home,
+            &manager,
+            &[
+                "setup",
+                "--relay",
+                &relay.url,
+                "--pair",
+                &code,
+                "--name",
+                "worker-bot-1",
+            ],
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(crate::exit_code(&err), 2);
+        assert_eq!(relay.register_calls(), 1);
+        let codes = RelayClient::new(&relay.url)
+            .unwrap()
+            .pairing_codes("acct")
+            .await
+            .unwrap();
+        assert_eq!(
+            codes[0].state, "active",
+            "pairing code not spent on paused host"
+        );
+        Host::new(&home)
+            .with_service_manager(manager.clone())
+            .resume_signed_in("user-1")
+            .await
+            .unwrap();
+
+        // Changing another flag without --name keeps the existing name.
+        setup_run(
+            &home,
+            &manager,
+            &["setup", "--relay", &relay.url, "--share", "desktop"],
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(Host::new(&home).config().unwrap().unwrap().name, "laptop");
+        assert_eq!(relay.machine(&id).unwrap().name, "laptop");
+
+        // Explicit --rename updates both local config and the relay.
+        let out = setup_run(
+            &home,
+            &manager,
+            &[
+                "setup", "--relay", &relay.url, "--name", "studio", "--rename",
+            ],
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(out.contains("\"name\":\"studio\""), "{out}");
+        assert_eq!(Host::new(&home).config().unwrap().unwrap().name, "studio");
+        assert_eq!(relay.machine(&id).unwrap().name, "studio");
     }
 }
 

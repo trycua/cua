@@ -405,10 +405,7 @@ fn ui_automation_probe_from(result: Result<(), String>, degraded: bool) -> Probe
     match result {
         Ok(()) => Probe::ok("UI Automation", "CoCreateInstance(CUIAutomation) succeeded"),
         Err(e) if degraded => Probe::warn("UI Automation", e),
-        Err(e) => Probe::err(
-            "UI Automation",
-            format!("CoCreateInstance(CUIAutomation) failed: {e}"),
-        ),
+        Err(e) => Probe::err("UI Automation", e),
     }
 }
 
@@ -1330,10 +1327,14 @@ mod tests {
 
     #[test]
     fn degraded_ui_automation_does_not_fail_doctor() {
+        let ok = ui_automation_probe_from(Ok(()), false);
+        assert_eq!(ok.status, Status::Ok);
+        assert_eq!(ok.message, "CoCreateInstance(CUIAutomation) succeeded");
+
         let mut report = Report::default();
         for error in [
-            "UI Automation desktop enumeration exceeded 4000ms; a UIA provider may be hung.",
-            "UI Automation is busy with an earlier timed-out provider call; window tools are temporarily using Win32-only enumeration.",
+            "UI Automation health probe exceeded 4000ms; UI Automation did not answer in time. Window listing still uses Win32, and targeted UIA tools remain unaffected while this probe is running.",
+            "UI Automation is busy with an earlier timed-out health probe; window listing still uses Win32.",
         ] {
             let probe = ui_automation_probe_from(Err(error.to_owned()), true);
             assert_eq!(probe.status, Status::Warn);
@@ -1346,14 +1347,15 @@ mod tests {
 
     #[test]
     fn genuine_ui_automation_failures_still_fail_doctor() {
-        let probe = ui_automation_probe_from(
-            Err("CoCreateInstance(CUIAutomation) failed".to_owned()),
-            false,
-        );
-        assert_eq!(probe.status, Status::Err);
-        assert!(probe
-            .message
-            .contains("CoCreateInstance(CUIAutomation) failed"));
+        for error in [
+            "CoCreateInstance(CUIAutomation) failed: Class not registered (0x80040154)",
+            "GetRootElementBuildCache: 0x80004005",
+            "UI Automation health worker is unavailable",
+        ] {
+            let probe = ui_automation_probe_from(Err(error.to_owned()), false);
+            assert_eq!(probe.status, Status::Err);
+            assert_eq!(probe.message, error);
+        }
     }
 
     #[test]

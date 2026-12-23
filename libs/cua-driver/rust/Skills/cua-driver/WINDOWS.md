@@ -819,7 +819,7 @@ accept the structured refusal. Use native tools for Firefox.
 - Daemon version and install paths
 - Current session ID (must be ≥1)
 - COM apartment status (STA / MTA / uninitialized)
-- UIA reachability (can we create `CUIAutomation` and enumerate desktop children?)
+- UIA reachability (can we create `CUIAutomation` and read the cached desktop root element?)
 - AppX broker reachability (for packaged-app activation)
 - PATH state (is `cua-driver` actually on PATH?)
 - Autostart Scheduled Task status

@@ -92,6 +92,7 @@ pub mod element_token;
 pub mod expectation;
 pub mod fast_path;
 pub mod health_report;
+pub mod image_defaults;
 pub mod image_utils;
 pub mod input_pacing;
 pub mod interactive_input;

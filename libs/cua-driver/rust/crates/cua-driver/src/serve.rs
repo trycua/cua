@@ -863,10 +863,7 @@ async fn authenticated_connection(
                     req.args.unwrap_or_else(|| serde_json::json!({})),
                 ) {
                     Ok(grant) => {
-                        let surface = lanes::Surface::Live {
-                            pid: grant.pid,
-                            foreground: grant.foreground,
-                        };
+                        let surface = lanes::Surface::Live(grant);
                         let _ =
                             crate::live::accept(reg, surface, lines.into_inner(), writer, false)
                                 .await;

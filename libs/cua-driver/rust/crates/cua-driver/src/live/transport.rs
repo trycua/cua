@@ -16,6 +16,7 @@ use super::{apps, browser, preview, program, text, Journal, Live};
 use crate::proxy::Registry;
 use anyhow::Result;
 use cua_driver_core::{
+    image_defaults::ImageDefaults,
     ipc::lanes::{
         Admitted, Commands, Dispatch, FrameWriter, Lines, Message as Event, TargetEpoch,
         MAX_COMMAND,
@@ -49,7 +50,7 @@ struct Recording {
 pub struct Desktop {
     direct: Arc<crate::proxy::DirectTransport>,
     recording: Option<Recording>,
-    browser: Option<browser::Access>,
+    pub(super) browser: Option<browser::Access>,
     // Some for the full registry. Packed sessions are the only ones
     // that expose the live actor, preview and selection tools.
     registry: Option<Registry>,
@@ -231,25 +232,18 @@ fn recording_tool(members: &[&Value]) -> Value {
     })
 }
 
-fn tools(live: &Live, desktop: Option<&Desktop>) -> Value {
+fn tools(desktop: Option<&Desktop>) -> Value {
     if desktop.is_some_and(|d| d.registry.is_some()) {
         return Value::Null; // Borrow the SDK inventory on demand.
     }
-    let mut tools = program::inventory(
-        live.delivery_notice(),
-        live.menus(),
-        live.driver.foreground,
-        desktop.is_some(),
-    );
+    // Advertise the platform surface independently of the connection's
+    // foreground grant. Check that grant again at dispatch.
+    let mut tools = program::inventory(super::os::menus(true), desktop.is_some());
     if let Some(desktop) = desktop {
         let list = tools["tools"].as_array_mut().expect("tool list");
         list.insert(
             0,
-            apps::tool(
-                desktop.lists("launch_app"),
-                live.driver.foreground && desktop.lists("bring_to_front"),
-                desktop.browser.is_some(),
-            ),
+            apps::tool(desktop.lists("launch_app"), desktop.browser.is_some()),
         );
         if desktop.browser.is_some() {
             list.push(browser::tool());
@@ -261,7 +255,11 @@ fn tools(live: &Live, desktop: Option<&Desktop>) -> Value {
     tools
 }
 
-fn parse_call(req: &Request, desktop: Option<&Desktop>) -> Result<Call, String> {
+fn parse_call(
+    req: &Request,
+    desktop: Option<&Desktop>,
+    image: ImageDefaults,
+) -> Result<Call, String> {
     let call = req.tool_call().map_err(|_| "missing tool")?;
     match (call.name.as_str(), desktop) {
         ("computer", _) => serde_json::from_value(call.args)
@@ -270,7 +268,7 @@ fn parse_call(req: &Request, desktop: Option<&Desktop>) -> Result<Call, String> 
         ("apps", Some(_)) => serde_json::from_value(call.args)
             .map(Call::Apps)
             .map_err(|e| format!("Invalid apps request, nothing sent: {e}")),
-        ("browser", Some(d)) if d.browser.is_some() => browser::Request::parse(&call.args)
+        ("browser", Some(d)) if d.browser.is_some() => browser::Request::parse(&call.args, image)
             .map(Call::Browser)
             .map_err(|e| format!("Invalid browser request, nothing sent: {e}")),
         (name, Some(desktop)) => desktop.route(req, name, call.args),
@@ -493,19 +491,12 @@ async fn run(
 ) -> Option<Response> {
     match call {
         Call::Turn(turn) => live.turn(turn, log).await,
-        Call::Apps(request)
-            if request.focus
-                && live.driver.foreground
-                && !desktop.is_some_and(|d| d.lists("bring_to_front")) =>
-        {
-            log.fail("focus is not enabled by the host")
-        }
         Call::Browser(request) => {
             let desktop = desktop.expect("browser requires desktop surface");
             Box::pin(browser::run(live, desktop, request, log)).await;
         }
         Call::Apps(request) => match live
-            .apps(request, desktop.and_then(|d| d.browser.as_ref()))
+            .apps(request, desktop.expect("apps requires desktop surface"))
             .await
         {
             Ok(message) => log.push(message),
@@ -530,7 +521,7 @@ async fn requests(
     desktop: Option<&Desktop>,
     mut rx: mpsc::Receiver<Message>,
 ) -> Result<()> {
-    let tools = tools(live, desktop);
+    let tools = tools(desktop);
     let mut protocol = Commands::default();
     let registry = desktop.filter(|d| d.registry.is_some());
     let mut observed =
@@ -640,7 +631,7 @@ async fn requests(
             }
             Call::Forward(req)
         } else {
-            match parse_call(&req, desktop) {
+            match parse_call(&req, desktop, live.driver.image) {
                 Ok(call) => call,
                 Err(message) => {
                     let reply = Response::error(id, -32602, message);

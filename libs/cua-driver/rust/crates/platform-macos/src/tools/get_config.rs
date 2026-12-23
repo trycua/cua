@@ -79,6 +79,7 @@ impl Tool for GetConfigTool {
                 "enabled": cursor_enabled,
             },
             "cursor": cursor_overlay::cursor_options::saved_config_json(),
+            "image": cua_driver_core::image_defaults::config_json(),
             "get_window_state": cua_driver_core::walk_defaults::config_json(
                 super::get_window_state::WALK_LIMITS,
             ),

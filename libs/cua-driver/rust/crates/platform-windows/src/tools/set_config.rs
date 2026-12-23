@@ -18,6 +18,7 @@ fn with_cursor_motion_config_properties(mut schema: Value) -> Value {
         properties.extend(cursor_overlay::motion_defaults::config_schema_properties());
         properties.extend(cursor_overlay::badge_mode::config_schema_properties());
         properties.extend(cursor_overlay::cursor_options::config_schema_properties());
+        properties.extend(cua_driver_core::image_defaults::config_schema_properties());
         properties.extend(cua_driver_core::walk_defaults::config_schema_properties(
             super::get_window_state::WALK_LIMITS,
         ));
@@ -58,6 +59,9 @@ impl Tool for SetConfigTool {
         ) {
             return ToolResult::error(message);
         }
+        if let Err(message) = cua_driver_core::image_defaults::check_config_args(&args) {
+            return ToolResult::error(message);
+        }
         let motion_keys = match cursor_overlay::motion_defaults::apply_config_args(&args) {
             Ok(keys) => keys,
             Err(message) => return ToolResult::error(message),
@@ -71,6 +75,10 @@ impl Tool for SetConfigTool {
             Ok(keys) => keys,
             Err(message) => return ToolResult::error(message),
         };
+        let image_keys = match cua_driver_core::image_defaults::apply_config_args(&args) {
+            Ok(keys) => keys,
+            Err(message) => return ToolResult::error(message),
+        };
         let walk_keys = match cua_driver_core::walk_defaults::apply_config_args(
             &args,
             super::get_window_state::WALK_LIMITS,
@@ -79,6 +87,7 @@ impl Tool for SetConfigTool {
             Err(message) => return ToolResult::error(message),
         };
         let mut applied = !motion_keys.is_empty()
+            || !image_keys.is_empty()
             || badge_key.is_some()
             || !option_keys.is_empty()
             || !walk_keys.is_empty();
@@ -115,6 +124,7 @@ impl Tool for SetConfigTool {
             "source_sha":          option_env!("CUA_DRIVER_SOURCE_SHA"),
             "platform":            "windows",
             "max_image_dimension": cfg.max_image_dimension,
+            "image": cua_driver_core::image_defaults::config_json(),
             "get_window_state":    cua_driver_core::walk_defaults::config_json(super::get_window_state::WALK_LIMITS),
             "agent_cursor":        { "enabled": cursor_enabled },
             "fast_path":           cua_driver_core::fast_path::wire::config_value(),

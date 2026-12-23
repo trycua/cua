@@ -2577,6 +2577,21 @@
       "minimum": 0,
       "type": "integer"
      },
+     "image.format": {
+      "description": "Screenshot format for new packed MCP sessions. Default png.",
+      "enum": [
+       "png",
+       "jpeg",
+       "default"
+      ],
+      "type": "string"
+     },
+     "image.quality": {
+      "description": "JPEG quality for new packed MCP sessions. Default 85.",
+      "maximum": 95,
+      "minimum": 1,
+      "type": "integer"
+     },
      "max_image_dimension": {
       "description": "Max dimension for screenshot resizing (0 = no limit).",
       "type": "integer"

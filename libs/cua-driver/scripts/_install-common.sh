@@ -53,7 +53,7 @@ CUA_DRIVER_VALUE_FLAGS=" --cursor-theme --cursor-reduced-motion --glide-ms --dwe
 --permission-mode --grant --capability-manifest \
 --pid-file --expected-pid --type --host-bundle-id --pid --strategy \
 --window-id --session --profile-mode --profile-name --archive \
---image --capture --style --timing \
+--image --image-format --image-quality --capture --style --timing \
 --effects --server --label "
 
 # Value flags the CLI has since removed. A daemon an older release started

@@ -16,6 +16,7 @@
 //! Cursor-overlay flags (--cursor-theme, --no-overlay, etc.) are consumed by
 //! `CursorConfig::from_args()` and are ignored here.
 
+use cua_driver_core::image_defaults::{ImageDefaults, ImageFormat};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -266,6 +267,8 @@ const VALUE_FLAGS: &[&str] = &[
     "--profile-name",
     "--archive",
     "--image",
+    "--image-format",
+    "--image-quality",
     "--capture",
     // `cursor motion` options.
     "--style",
@@ -491,7 +494,7 @@ fn finite_client_kind(args: &[String]) -> &'static str {
     }
 }
 
-const LIVE_USAGE: &str = "Usage: cua-driver mcp --pid PID [--foreground]\n       cua-driver live --pid PID [--foreground]\nLive MCP for one authorized process: a single computer tool. Authorizes observation of all visible windows of this process and allows window actions subject to Driver policy. Default delivery is background. --foreground permits focus changes, real pointer movement and screen crops that can include content over the window.";
+const LIVE_USAGE: &str = "Usage: cua-driver mcp --pid PID [--foreground] [--image-format png|jpeg] [--image-quality 1..95]\n       cua-driver live --pid PID [--foreground] [--image-format png|jpeg] [--image-quality 1..95]\nLive MCP for one authorized process: a single computer tool. Authorizes observation of all visible windows of this process and allows window actions subject to Driver policy. Default delivery is background. --foreground permits focus changes, real pointer movement and screen crops that can include content over the window.";
 
 // Each of these would silently change what the live engine authorizes or
 // returns, so it is refused rather than ignored.
@@ -501,6 +504,29 @@ fn live_refusal(flag: &str) -> String {
         "--text-only" => "--text-only is unavailable: live mode returns window images".into(),
         other => format!("{other} is not a live option"),
     }
+}
+
+fn image_options(args: &[String]) -> Result<ImageDefaults, String> {
+    let option = |name: &str| {
+        let mut values = flag_values(args, name);
+        if values.len() > 1 {
+            return Err(format!("{name} given twice"));
+        }
+        Ok(values.pop())
+    };
+    let format = option("--image-format")?
+        .map(|value| ImageFormat::try_from(value).map_err(|_| "--image-format must be png or jpeg"))
+        .transpose()?;
+    let quality = option("--image-quality")?
+        .map(|value| {
+            value
+                .parse::<u8>()
+                .ok()
+                .filter(|v| (1..=cua_driver_core::image_utils::MAX_JPEG_QUALITY).contains(v))
+                .ok_or("--image-quality must be an integer from 1 to 95")
+        })
+        .transpose()?;
+    Ok(ImageDefaults { format, quality })
 }
 
 /// `cua-driver mcp --pid PID [--foreground] [--direct]`, or the earlier
@@ -531,6 +557,12 @@ fn parse_live(args: &[String]) -> Option<Result<crate::live::Grant, Option<Strin
             "-h" | "--help" => return Some(Err(None)),
             "--live" | "--direct" if mcp => {}
             "--foreground" => foreground = true,
+            "--image-format" | "--image-quality" => {
+                if words.next().is_none() {
+                    return fail(format!("{word} needs a value"));
+                }
+            }
+            _ if word.starts_with("--image-format=") || word.starts_with("--image-quality=") => {}
             "--pid" => match words.next().map(str::parse::<i32>) {
                 Some(Ok(value @ 1..)) => pid = Some(value as u32),
                 _ => return fail("--pid needs a process id from 1 to 2147483647".into()),
@@ -539,18 +571,24 @@ fn parse_live(args: &[String]) -> Option<Result<crate::live::Grant, Option<Strin
         }
     }
     match pid {
-        Some(pid) => Some(Ok(crate::live::Grant {
-            pid: Some(pid),
-            foreground,
-        })),
+        Some(pid) => Some(
+            image_options(args)
+                .map(|image| crate::live::Grant {
+                    pid: Some(pid),
+                    foreground,
+                    image,
+                    ..Default::default()
+                })
+                .map_err(Some),
+        ),
         None => fail("--pid PID is required".into()),
     }
 }
 
 /// `cua-driver mcp` without `--pid`. A direct runtime serves the packed
 /// desktop surface unless `--legacy-mcp`, `--text-only` or MCP envelopes ask
-/// for the legacy one. `--live` and `--foreground` require the packed
-/// surface, so they refuse anything that would select the legacy one.
+/// for the legacy one. Explicit live permissions and image preferences
+/// require the packed surface.
 fn mcp_command(
     args: &[String],
     socket: Option<String>,
@@ -562,9 +600,21 @@ fn mcp_command(
         return Err("--pid belongs after the mcp subcommand: cua-driver mcp --pid PID".into());
     }
     let foreground = has("--foreground");
-    let explicit = has("--live") || foreground;
+    // Keep the historical direct runtime for --foreground and --live.
+    // Session preferences alone retain the normal daemon path on macOS.
+    let direct = has("--live") || foreground || has("--direct");
+    let allow_foreground = has("--allow-foreground");
+    let image = image_options(args)?;
+    let explicit = has("--live") || foreground || allow_foreground || !image.is_empty();
     if explicit {
-        if let Some(flag) = ["--legacy-mcp", "--socket", "--text-only", "--embedded"]
+        if socket.is_some() {
+            return Err(if direct {
+                live_refusal("--socket")
+            } else {
+                "--socket selects the legacy tool surface and cannot be used with packed MCP options".into()
+            });
+        }
+        if let Some(flag) = ["--legacy-mcp", "--text-only", "--embedded"]
             .into_iter()
             .find(|flag| has(flag))
         {
@@ -573,12 +623,14 @@ fn mcp_command(
     }
     Ok(Command::Mcp {
         socket,
-        direct: explicit || has("--direct"),
+        direct,
         grants,
         text_only: has("--text-only"),
         live: explicit.then_some(crate::live::Grant {
             pid: None,
             foreground,
+            allow_foreground,
+            image,
         }),
         legacy: has("--legacy-mcp"),
     })
@@ -751,7 +803,10 @@ pub fn parse_command() -> Command {
         println!("  to the selected or front browser and returns page changes after each batch.");
         println!("  Use recording to record the session when available.");
         println!("  --pid <pid>             Serve only computer, locked to this process.");
+        println!("  --allow-foreground      Allow app focus and browser activation, keeping background input.");
         println!("  --foreground            Allow focus changes and real pointer movement.");
+        println!("  --image-format <fmt>    Default screenshot format for computer and browser (png or jpeg).");
+        println!("  --image-quality <n>     Default JPEG quality (1 to 95).");
         println!("  --legacy-mcp            Serve the full legacy tool surface.");
         println!("  --direct                Own the runtime in this MCP process. On macOS this");
         println!("                          deliberately attributes TCC to the invoking host.");
@@ -2217,6 +2272,9 @@ pub fn build_manifest() -> serde_json::Value {
                   { "name": "--host-bundle-id", "type": "string", "description": "Advisory host bundle id label echoed in check_permissions output." },
                   { "name": "--grant", "type": "repeatable-string", "description": "Pre-authorize a residual standard-mode boundary for a newly launched runtime. Supported value: existing-profile." },
                   { "name": "--pid", "type": "string", "description": "Serve only the live computer tool, locked to this process." },
+                  { "name": "--allow-foreground", "type": "flag", "description": "Allow app focus and browser activation while keeping background input." },
+                  { "name": "--image-format", "type": "string", "description": "Default packed MCP screenshot format (png or jpeg)." },
+                  { "name": "--image-quality", "type": "number", "description": "Default packed MCP JPEG quality (1 to 95)." },
                   { "name": "--foreground", "type": "flag", "description": "Allow explicit app focus, foreground input and screen crops." },
                   { "name": "--legacy-mcp", "type": "flag", "description": "List the full registry, including the individual browser tools." }
               ] },
@@ -4756,7 +4814,7 @@ fn cli_docs_literal() -> serde_json::Value {
             {
                 "name": "mcp",
                 "abstract": "Run the stdio MCP server.",
-                "discussion": "Use apps to select a desktop app and computer to observe and act on it. When policy permits, browser attaches to the selected or front browser and returns tabs and page changes. Use query to search the page, image for a screenshot, or steps to batch page JavaScript, CDP commands, tab changes and waits. The recording tool records the session. --pid PID serves only computer, locked to that process. On Windows and Linux, bare cua-driver mcp owns the runtime until stdin closes. On macOS it connects to CuaDriver.app to retain the app identity for desktop permissions. Pass --direct for a process-owned runtime and TCC attribution. --legacy-mcp, --socket, --text-only and embedded hosts serve the full registry.",
+                "discussion": "Use apps to select a desktop app and computer to observe and act on it. When policy permits, browser attaches to the selected or front browser and returns tabs and page changes. Pass pid or app on browser to select a process in the same call. Use query to search the page, image for a screenshot, or steps to batch page JavaScript, CDP commands, tab changes and waits. The recording tool records the session. --pid PID serves only computer, locked to that process. On Windows and Linux, bare cua-driver mcp owns the runtime until stdin closes. On macOS it connects to CuaDriver.app to retain the app identity for desktop permissions. Pass --direct for a process-owned runtime and TCC attribution. --legacy-mcp, --socket, --text-only and embedded hosts serve the full registry.",
                 "arguments": no_args,
                 "options": [
                     {"name":"socket","short_name":null,"help":"Select an explicit daemon socket or named-pipe endpoint.","type":"String","default_value":null,"is_optional":true},
@@ -4764,12 +4822,15 @@ fn cli_docs_literal() -> serde_json::Value {
                     {"name":"cursor-theme","short_name":null,"help":"Select an installed cursor theme id.","type":"String","default_value":"cua.default","is_optional":true},
                     {"name":"cursor-reduced-motion","short_name":null,"help":"Follow the OS setting, force still frames, or allow animation: auto, on, or off.","type":"String","default_value":"auto","is_optional":true},
                     {"name":"grant","short_name":null,"help":"Pre-authorize a residual standard-mode boundary for a newly launched runtime. Repeatable; supported value: existing-profile.","type":"String","default_value":null,"is_optional":true,"is_repeatable":true},
+                    {"name":"image-format","short_name":null,"help":"Default screenshot format for computer and browser (png or jpeg). Overrides image.format for this connection.","type":"String","default_value":null,"is_optional":true},
+                    {"name":"image-quality","short_name":null,"help":"Default JPEG quality (1 to 95). Overrides image.quality for this connection.","type":"Number","default_value":null,"is_optional":true},
                     {"name":"pid","short_name":null,"help":"Serve only the live computer tool, locked to this process. Owns its runtime on every platform.","type":"Number","default_value":null,"is_optional":true}
                 ],
                 "flags": [
                     {"name":"direct","short_name":null,"help":"Own the runtime in this MCP process; mutually exclusive with --socket.","default_value":false},
                     {"name":"embedded","short_name":null,"help":"Declare embedding-host mode. Without --direct, require the host's private service through --socket instead of auto-launching the standalone app.","default_value":false},
                     {"name":"text-only","short_name":null,"help":"Never send image content to this MCP client: request tools without screenshots and replace any remaining image block with a text note.","default_value":false},
+                    {"name":"allow-foreground","short_name":null,"help":"Allow apps focus, browser targeting and DevTools setup to bring windows forward. Computer input stays in the background.","default_value":false},
                     {"name":"foreground","short_name":null,"help":"Allow explicit app focus, foreground input and screen crops. Default delivery is background.","default_value":false},
                     {"name":"legacy-mcp","short_name":null,"help":"List the full registry, including the individual browser tools.","default_value":false}
                 ],
@@ -4982,7 +5043,7 @@ fn cli_docs_literal() -> serde_json::Value {
                 "subcommands": [
                     {"name":"show","abstract":"Print the full config.","discussion":"","arguments":[],"options":[],"flags":[],"subcommands":[]},
                     {"name":"get","abstract":"Print one config key.","discussion":"","arguments":[{"name":"key","help":"Config key to read.","type":"String","is_optional":false}],"options":[],"flags":[],"subcommands":[]},
-                    {"name":"set","abstract":"Set one config key.","discussion":"Cursor motion defaults are saved keys that apply to sessions started afterwards: cursor.motion.style (signature_arc, spring_settle, magnetic, comet_swoop, adaptive, classic), cursor.motion.timing (native, fitts, fixed) and cursor.motion.effects.<trail|glow|magnet|ripple|squish> (on, off, default). Use default for a key to clear it, or cursor.motion default to clear all. A start_session cursor_motion or a set_agent_cursor_motion call overrides the saved default. cursor.badges (minimal, verbose, off) sets the agent cursor badge for every cursor at once; minimal is the default. cursor.float (float at rest and while moving) and cursor.halo (soft glow) are on, off or default and on by default; cursor.rotate is heading (default), lean, off or default. All apply to every cursor at once. get_window_state.max_elements and get_window_state.max_depth save the node budget and depth cap for get_window_state reads that omit them and pass no query or full_output; each is bounded by the platform walk cap (max_elements 2000 on macOS, 5000 on Windows and Linux; max_depth 25 on macOS and Windows, uncapped on Linux), and 0 or default clears it. get_window_state.timeout_ms saves the tree walk budget (100 to 120000 ms) for every read that omits timeout_ms, including run_steps observe and run_script getState. Use 0 or default to restore 1000 ms (2000 on the first Linux read, 4000 for Chromium/Electron). A value passed on the call always wins.","arguments":[{"name":"key","help":"Config key to write.","type":"String","is_optional":false},{"name":"value","help":"Value to store.","type":"String","is_optional":false}],"options":[],"flags":[],"subcommands":[]},
+                    {"name":"set","abstract":"Set one config key.","discussion":"New packed MCP sessions use image.format (png or jpeg) and image.quality (1 to 95) for screenshots. Use default to restore png or JPEG quality 85. Session flags override saved settings and explicit tool arguments take precedence. Cursor motion defaults are saved keys that apply to sessions started afterwards: cursor.motion.style (signature_arc, spring_settle, magnetic, comet_swoop, adaptive, classic), cursor.motion.timing (native, fitts, fixed) and cursor.motion.effects.<trail|glow|magnet|ripple|squish> (on, off, default). Use default for a key to clear it, or cursor.motion default to clear all. A start_session cursor_motion or a set_agent_cursor_motion call overrides the saved default. cursor.badges (minimal, verbose, off) sets the agent cursor badge for every cursor at once; minimal is the default. cursor.float (float at rest and while moving) and cursor.halo (soft glow) are on, off or default and on by default; cursor.rotate is heading (default), lean, off or default. All apply to every cursor at once. get_window_state.max_elements and get_window_state.max_depth save the node budget and depth cap for get_window_state reads that omit them and pass no query or full_output; each is bounded by the platform walk cap (max_elements 2000 on macOS, 5000 on Windows and Linux; max_depth 25 on macOS and Windows, uncapped on Linux), and 0 or default clears it. get_window_state.timeout_ms saves the tree walk budget (100 to 120000 ms) for every read that omits timeout_ms, including run_steps observe and run_script getState. Use 0 or default to restore 1000 ms (2000 on the first Linux read, 4000 for Chromium/Electron). A value passed on the call always wins.","arguments":[{"name":"key","help":"Config key to write.","type":"String","is_optional":false},{"name":"value","help":"Value to store.","type":"String","is_optional":false}],"options":[],"flags":[],"subcommands":[]},
                     {"name":"reset","abstract":"Reset config to defaults.","discussion":"","arguments":[],"options":[],"flags":[],"subcommands":[]}
                 ]
             },
@@ -5190,6 +5251,7 @@ fn cli_docs_literal() -> serde_json::Value {
 const CLI_EXAMPLES: &[(&str, &[(&str, &str)])] = &[
     ("mcp", &[
         ("cua-driver mcp", "Run the stdio MCP server (what MCP clients launch)"),
+        ("cua-driver mcp --allow-foreground --image-format jpeg --image-quality 75", "Allow window activation and default to JPEG screenshots"),
         ("cua-driver mcp --socket /tmp/cua-driver.sock", "Connect to a daemon on an explicit socket"),
     ]),
     ("list-tools", &[("cua-driver list-tools", "List every tool with a one-line description")]),
@@ -5245,6 +5307,8 @@ const CLI_EXAMPLES: &[(&str, &[(&str, &str)])] = &[
     ("config show", &[("cua-driver config show", "Print the full config")]),
     ("config get", &[("cua-driver config get max_image_dimension", "Print one key")]),
     ("config set", &[
+        ("cua-driver config set image.format jpeg", "Default to JPEG screenshots in new packed MCP sessions"),
+        ("cua-driver config set image.quality 75", "Set the default JPEG quality"),
         ("cua-driver config set max_image_dimension 1568", "Downscale screenshots to at most 1568 px"),
         ("cua-driver config set cursor.motion.style magnetic", "Make magnetic the default cursor motion for new sessions"),
         ("cua-driver config set cursor.motion.timing fitts", "Scale cursor move time with distance and target size"),
@@ -5785,7 +5849,7 @@ pub fn run_config_cmd(
                 Some(k) => k,
                 None => {
                     eprintln!("Usage: cua-driver config get <key>");
-                    eprintln!("Keys: max_image_dimension, version, platform, get_window_state.max_elements, get_window_state.max_depth, get_window_state.timeout_ms, cursor.motion.style, cursor.motion.timing, cursor.badges, cursor.float, cursor.halo, cursor.rotate");
+                    eprintln!("Keys: max_image_dimension, image.format, image.quality, version, platform, get_window_state.max_elements, get_window_state.max_depth, get_window_state.timeout_ms, cursor.motion.style, cursor.motion.timing, cursor.badges, cursor.float, cursor.halo, cursor.rotate");
                     exit(64);
                 }
             };
@@ -5808,7 +5872,7 @@ pub fn run_config_cmd(
                 );
             } else {
                 eprintln!("Unknown config key: {key}");
-                eprintln!("Available keys: max_image_dimension, version, platform, get_window_state.max_elements, get_window_state.max_depth, get_window_state.timeout_ms, agent_cursor.enabled, cursor.motion.style, cursor.motion.timing, cursor.motion.effects, cursor.badges, cursor.float, cursor.halo, cursor.rotate");
+                eprintln!("Available keys: max_image_dimension, image.format, image.quality, version, platform, get_window_state.max_elements, get_window_state.max_depth, get_window_state.timeout_ms, agent_cursor.enabled, cursor.motion.style, cursor.motion.timing, cursor.motion.effects, cursor.badges, cursor.float, cursor.halo, cursor.rotate");
                 exit(64);
             }
         }
@@ -5850,10 +5914,12 @@ pub fn run_config_cmd(
             });
             exit_on_tool_error(&call("set_config", defaults));
             // Also clear the saved cursor motion defaults, badge mode,
-            // opt-in cursor extras and get_window_state walk defaults.
+            // opt-in cursor extras, image and get_window_state walk defaults.
             exit_on_tool_error(&call(
                 "set_config",
                 serde_json::json!({
+                    "image.format": "default",
+                    "image.quality": "default",
                     "cursor.motion": "default",
                     "cursor.badges": "default",
                     "cursor.float": "default",
@@ -6433,6 +6499,7 @@ mod tests {
             let grant = Grant {
                 pid: Some(pid),
                 foreground,
+                ..Default::default()
             };
             assert_eq!(parse_live(&args(argv)), Some(Ok(grant)), "{argv:?}");
             assert!(is_long_lived_transport_command(&args(argv)), "{argv:?}");
@@ -6479,6 +6546,73 @@ mod tests {
     }
 
     #[test]
+    fn packed_session_preferences_keep_default_runtime_and_validate_values() {
+        let parse = |argv: &[&str]| {
+            let argv = args(argv);
+            mcp_command(&argv, flag_value(&argv, "--socket"), Vec::new())
+        };
+        let options = [
+            "mcp",
+            "--allow-foreground",
+            "--image-format",
+            "jpeg",
+            "--image-quality=75",
+        ];
+        assert_eq!(options_error(&options), None);
+        let Command::Mcp {
+            live: Some(grant),
+            direct,
+            ..
+        } = parse(&options).unwrap()
+        else {
+            panic!("expected packed MCP");
+        };
+        assert!(!direct && grant.allow_foreground && !grant.foreground);
+        assert_eq!(
+            grant.image,
+            ImageDefaults {
+                format: Some(ImageFormat::Jpeg),
+                quality: Some(75)
+            }
+        );
+        let locked = parse_live(&args(&[
+            "mcp",
+            "--pid",
+            "11",
+            "--image-format=jpeg",
+            "--image-quality",
+            "75",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(locked.pid, Some(11));
+        assert_eq!(locked.image, grant.image);
+        for (flag, value) in [
+            ("--image-format", "jpg"),
+            ("--image-format", ""),
+            ("--image-quality", "0"),
+            ("--image-quality", "96"),
+            ("--image-quality", "-1"),
+            ("--image-quality", "1.5"),
+        ] {
+            assert!(parse(&["mcp", flag, value]).err().unwrap().contains(flag));
+            assert!(parse_live(&args(&["mcp", "--pid", "11", flag, value]))
+                .unwrap()
+                .is_err());
+        }
+        for flag in [
+            "--legacy-mcp",
+            "--text-only",
+            "--embedded",
+            "--socket=/tmp/s",
+        ] {
+            assert!(parse(&["mcp", flag, "--image-format", "jpeg"]).is_err());
+            assert!(parse(&["mcp", flag, "--allow-foreground"]).is_err());
+        }
+        assert!(parse(&["mcp", "--image-quality=1", "--image-quality", "95"]).is_err());
+    }
+
+    #[test]
     fn unscoped_mcp_flags_choose_the_packed_or_legacy_surface() {
         use crate::live::Grant;
         let parse = |argv: &[&str]| {
@@ -6490,20 +6624,12 @@ mod tests {
             (&["mcp", "--direct"], None, false, true),
             (&["mcp", "--legacy-mcp"], None, true, false),
             (&["mcp", "--direct", "--legacy-mcp"], None, true, true),
-            (
-                &["mcp", "--live"],
-                Some(Grant {
-                    pid: None,
-                    foreground: false,
-                }),
-                false,
-                true,
-            ),
+            (&["mcp", "--live"], Some(Grant::default()), false, true),
             (
                 &["mcp", "--foreground", "--grant", "existing-profile"],
                 Some(Grant {
-                    pid: None,
                     foreground: true,
+                    ..Default::default()
                 }),
                 false,
                 true,

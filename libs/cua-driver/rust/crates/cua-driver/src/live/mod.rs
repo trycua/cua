@@ -2,8 +2,8 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 //! Live MCP surface: the `computer` tool for one authorized process, either
-//! locked by the host with `cua-driver mcp --pid` or selected with `apps` on
-//! the desktop surface of `cua-driver mcp`. All desktop operations go through
+//! locked by the host with `cua-driver mcp --pid` or selected with `apps` or
+//! `browser` on the desktop surface. All desktop operations go through
 //! the native Rust SDK and its tool checks. `models/live_session.tla` checks
 //! the session states and the checks before each input, and
 //! `models/live_select.tla` the app switch, stop and cancellation.
@@ -34,28 +34,34 @@ use serde_json::{json, Value};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::time::Instant;
 
-/// What the host granted at startup. `--pid` locks `computer` to one
-/// process. Without it the desktop surface lets `apps` choose the process.
-/// Only the host chooses delivery.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Grant {
-    #[serde(default)]
-    pub pid: Option<u32>,
-    #[serde(default)]
-    pub foreground: bool,
-}
+pub use lanes::LiveGrant as Grant;
 
 #[derive(Clone)]
 struct Driver {
     sdk: Arc<CuaDriver>,
     target: Arc<target::Target>,
     foreground: bool,
+    allow_focus: bool,
+    image: cua_driver_core::image_defaults::ImageDefaults,
     /// The desktop connection's transport session. Its calls carry it, as
     /// legacy calls on the connection do, so a recording started there
     /// records them. A host-locked session has no other caller.
     transport: Option<Arc<str>>,
 }
+
+impl Driver {
+    fn new(sdk: Arc<CuaDriver>, target: target::Target, grant: Grant) -> Self {
+        Self {
+            sdk,
+            target: Arc::new(target),
+            foreground: grant.foreground,
+            allow_focus: grant.foreground || grant.allow_foreground,
+            image: grant.image.with_saved(),
+            transport: None,
+        }
+    }
+}
+
 type Windows = BTreeMap<u64, Value>;
 
 /// An SDK call outside any target, such as listing apps.
@@ -422,14 +428,6 @@ impl Live {
         os::menus(self.driver.foreground)
     }
 
-    fn delivery_notice(&self) -> &'static str {
-        if self.driver.foreground {
-            "Foreground delivery can change focus, move the pointer and show overlapping screen content."
-        } else {
-            "Background delivery cannot switch to foreground input."
-        }
-    }
-
     fn ready(&self) -> Option<(&View, &Camera)> {
         match &self.state {
             State::Ready(ready) => Some((&ready.0, &ready.1)),
@@ -601,6 +599,7 @@ impl Live {
         let target = Arc::new(target::Target::select(pid)?);
         self.clear_native().await;
         self.driver.target = target;
+        self.browser.app_selected(pid);
         self.state = State::Idle;
         Ok(())
     }
@@ -658,7 +657,7 @@ impl Live {
         log: &mut Journal,
     ) -> Result<Option<(View, Camera)>> {
         turn.validate_observation()?;
-        let capture = turn.capture()?;
+        let capture = turn.capture(self.driver.image)?;
         let (mut now, front) = match self.discover(log).await {
             Ok(windows) => windows,
             Err(err) => {
@@ -751,12 +750,12 @@ impl Live {
         if let (Some(role), Some(parent), Some(popup)) = (tooltip_role, current, next) {
             if let Some(image) = self.hover_preview(role, parent, popup, &now).await? {
                 log.push("Native tooltip (read only). Use the following window view for input.");
-                log.content.push(image);
+                log.content.push(capture.encode(image).await?);
                 next = current;
             }
         }
         if let Some(camera) = camera {
-            camera.report(log, turn.replay);
+            camera.report(log, turn.replay.then_some(capture)).await?;
         }
         if recovery {
             // No actor snapshot, lease renewal or new input authority after
@@ -774,7 +773,7 @@ impl Live {
                 log.push(format!(
                     "Window {id} (read only). Use {{}} if further input is needed."
                 ));
-                log.content.push(image);
+                log.content.push(capture.encode(image).await?);
             } else {
                 log.push("Choose a listed window with {\"window\":ID} before acting.");
             }
@@ -1233,27 +1232,27 @@ pub(crate) fn main(grant: Grant, grants: Vec<String>) -> i32 {
     run()
 }
 
-fn run(Grant { pid, foreground }: Grant, grants: &[String]) -> Result<()> {
-    // Typed envelopes would bypass this transport's turn and preview rules.
+// Typed envelopes would bypass this transport's turn and preview rules.
+fn check_transport() -> Result<()> {
     ensure!(
         !crate::mcp_envelope::configured()?,
         "the live computer tool cannot be combined with CUA_DRIVER_MCP_ENVELOPES=1"
     );
-    let target = match pid {
+    Ok(())
+}
+
+fn run(grant: Grant, grants: &[String]) -> Result<()> {
+    check_transport()?;
+    let target = match grant.pid {
         Some(pid) => target::Target::bind(pid)?,
         None => target::Target::unbound(),
     };
     crate::configure_startup_permission_mode(None, false, None, false, grants)?;
-    let driver = Driver {
-        sdk: crate::direct_driver()?,
-        target: Arc::new(target),
-        foreground,
-        transport: None,
-    };
+    let driver = Driver::new(crate::direct_driver()?, target, grant);
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    rt.block_on(session(driver, pid.is_some()))
+    rt.block_on(session(driver, grant.pid.is_some()))
 }
 
 fn new_session(driver: Driver, scoped: bool) -> (Live, preview::Viewer) {
@@ -1301,11 +1300,11 @@ where
     R: tokio::io::AsyncBufRead + Unpin + Send + 'static,
 {
     use crate::serve::DaemonResponse;
-    let (pid, foreground) = match surface {
-        Surface::Live { pid, foreground } => (pid, foreground),
-        Surface::Tools { .. } | Surface::Cli => (None, false),
+    let grant = match surface {
+        Surface::Live(grant) => grant,
+        Surface::Tools { .. } | Surface::Cli => Grant::default(),
     };
-    let target = match pid {
+    let target = match grant.pid {
         Some(pid) => match target::Target::bind(pid) {
             Ok(target) => target,
             Err(error) => {
@@ -1315,7 +1314,7 @@ where
         },
         None => target::Target::unbound(),
     };
-    let scoped = pid.is_some();
+    let scoped = grant.pid.is_some();
     let driver = sdk.driver();
     let desktop = match surface {
         Surface::Tools { text_only } => Some(transport::Desktop::registry(
@@ -1326,8 +1325,8 @@ where
             sdk,
             crate::proxy::Registry::Cli,
         )),
-        Surface::Live { .. } if scoped => None,
-        Surface::Live { .. } => Some(transport::Desktop::from_adapter(sdk)),
+        Surface::Live(_) if scoped => None,
+        Surface::Live(_) => Some(transport::Desktop::from_adapter(sdk)),
     };
     let transport = desktop.as_ref().map(|d| d.transport().to_owned());
     let session = lanes::WindowSessionId(
@@ -1347,12 +1346,8 @@ where
         .await?;
         None
     };
-    let driver = Driver {
-        sdk: driver,
-        target: Arc::new(target),
-        foreground,
-        transport: transport.map(Into::into),
-    };
+    let mut driver = Driver::new(driver, target, grant);
+    driver.transport = transport.map(Into::into);
     let (mut live, viewer) = new_session(driver, scoped);
     transport::serve_io(&mut live, viewer, desktop.as_ref(), reader, writer, frames).await
 }
@@ -1366,10 +1361,8 @@ pub(crate) enum ProxyOutcome {
 /// Both MCP surfaces use the same v1 stdio adapter. Only a confirmed
 /// unversioned daemon can enter the released packed handshake below.
 pub(crate) async fn proxy(socket_path: &str, grant: Grant) -> Result<ProxyOutcome> {
-    let surface = Surface::Live {
-        pid: grant.pid,
-        foreground: grant.foreground,
-    };
+    check_transport()?;
+    let surface = Surface::Live(grant);
     if let Some(client) = lanes::Client::connect(socket_path, surface).await? {
         crate::proxy::stream::relay(socket_path, surface, client, &[]).await?;
         return Ok(ProxyOutcome::Completed);

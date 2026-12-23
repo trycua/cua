@@ -22,15 +22,30 @@ In bounded mode, the approved manifest must cover the profile and tools.
 The packed `browser` tool only attaches to an existing window. For an
 [isolated launch](#use-an-isolated-browser), use the full registry.
 
-`browser` uses the selected or frontmost supported browser. To choose
-another process, select its PID with `apps`. Each turn returns the tabs, the page
-address and title, controls with viewport coordinates and text. Later turns
-on the same page can show just the changes.
+Call `browser` with `{}` to observe the selected or frontmost supported browser.
+To select and act in one call, pass either `pid` or the exact `app` name
+shown by `apps`. For example, `{"pid":844,"steps":[{"eval":"document.title"}]}`
+reads the title, and `{"app":"Google Chrome","query":"Save"}` searches the page.
+If multiple processes match the name, use a PID. The selection also applies to
+`computer` and ends its previous view.
+
+Window activation requires separate host permission. With
+`cua-driver mcp --allow-foreground`, the driver can bring a browser forward
+for DevTools approval, activate a successfully attached target, and honor
+`"focus":true` on an `apps` selection or launch. A missing profile grant or
+a missing endpoint in a browser such as Helium leaves the window in place.
+Native input and capture stay in background mode. The broader `--foreground`
+option also permits real pointer movement and screen crops that can include
+overlapping windows.
+
+Each turn returns the tabs, the page address and title, controls with viewport
+coordinates and text. Later turns on the same page can show just the changes.
 
 Batch up to 20 steps. For example,
 `{"steps":[{"cdp":"Page.navigate","params":{"url":"https://example.org/"}},{"eval":"document.title"}]}`
 opens a page and returns its title. `eval` runs in the selected page with
-that page's privileges. Use `Input.*` CDP commands for trusted input, or
+that page's privileges. Use `Input.*` CDP commands for trusted input.
+Commands that can activate the browser require `--foreground`. Use
 `{"tab":"t2"}` to change the selected tab.
 A failure stops the batch. Check the completed steps and current view before
 retrying any action.
@@ -38,6 +53,20 @@ retrying any action.
 Use `{"query":"Support|Contact"}` to find matches beyond the viewport and
 `{"image":true,"format":"jpeg","max_width":800}` to add a screenshot.
 Coordinates in the text are viewport CSS pixels, even when the image is scaled.
+
+To default to JPEG screenshots for both `computer` and `browser`, launch
+`cua-driver mcp --image-format jpeg --image-quality 75`. To save preferences
+for new connections, run these commands with the daemon running.
+
+```bash test="cli-shape" id="cua-driver-config-image-defaults"
+cua-driver config set image.format jpeg
+cua-driver config set image.quality 75
+```
+
+Per-call options override launch flags, which override saved settings.
+The built-in format is PNG. JPEG quality ranges from 1 to 95 and defaults to
+85. A per-call `"format":"png"` skips the saved JPEG quality. The browser
+only returns an image when you request `"image":true`.
 
 ## Use the full registry
 

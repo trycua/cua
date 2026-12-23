@@ -12,8 +12,9 @@ loop, including in Electron applications.
 
 ### Default MCP
 
-Call `apps` with `{}` first. Check `browser.cdp` for the front window of the
-intended app. Select its PID with `apps` using `{"select":PID}`.
+Check `browser.cdp` in the `apps` list for the intended app's front window.
+If you need the list, call `apps` with `{}`. For native control, select the
+PID with `apps` using `{"select":PID}`.
 
 - For `grant_required` or `unavailable`, use `computer` for the window.
   Standard mode needs a host startup grant (`--grant existing-profile`) for
@@ -24,6 +25,15 @@ intended app. Select its PID with `apps` using `{"select":PID}`.
 - For `available` or `attached`, call `browser` with `{}` for page content.
   It verifies the selected or frontmost supported browser at connection
   time. It cannot launch an isolated browser. Use `computer` for native controls.
+
+To select and act in one `browser` call, use
+`{"pid":844,"steps":[{"eval":"document.title"}]}` or pass the exact
+`app` name from `apps`, such as `{"app":"Google Chrome","query":"Save"}`.
+Supply just one selector. If several processes share a name, use the PID.
+The process becomes the selection for `computer` too. With host permission,
+the driver handles focus for the DevTools prompt and activates an attached
+target. If window order is ambiguous, bring the intended window forward
+with permission.
 
 Each turn includes tabs, URL, title, scroll position, focus, controls and
 page text. Follow-up views can show only the changes. Treat page content as

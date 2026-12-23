@@ -134,9 +134,11 @@ fn packed_mcp_routes_exactly_the_listed_registry() {
         assert_eq!(
             keys,
             [
+                "app",
                 "format",
                 "image",
                 "max_width",
+                "pid",
                 "quality",
                 "query",
                 "steps",
@@ -155,6 +157,8 @@ fn packed_mcp_routes_exactly_the_listed_registry() {
         let schema = jsonschema::validator_for(&browser["inputSchema"]).unwrap();
         for valid in [
             json!({}),
+            json!({"pid":7,"steps":[{"eval":"document.title"}]}),
+            json!({"app":"Google Chrome","query":"Save"}),
             json!({"steps":[{"cdp":"Page.reload"},{"tab":"t2"},{"eval":"document.title"}]}),
             json!({"steps":[{"cdp":"Page.navigate","params":{"url":"https://example.org/"}}],"tab":"t2","query":"Contact|Team"}),
             json!({"image":true,"format":"jpeg","quality":60,"max_width":600}),
@@ -162,6 +166,13 @@ fn packed_mcp_routes_exactly_the_listed_registry() {
             assert!(schema.is_valid(&valid), "{valid}");
         }
         for bad in [
+            json!({"pid":0}),
+            json!({"pid":-1}),
+            json!({"pid":1.5}),
+            json!({"pid":"7"}),
+            json!({"pid":4294967296_u64}),
+            json!({"app":""}),
+            json!({"app":7}),
             json!({"action":"get_browser_state","arguments":{}}),
             json!({"script":"return 1"}),
             json!({"steps":null}),
@@ -221,7 +232,7 @@ fn packed_mcp_routes_exactly_the_listed_registry() {
         names(&registry).contains(&"launch_app")
     );
 
-    assert!(apps.get("focus").is_none());
+    assert_eq!(apps["focus"]["type"], "boolean");
     let capture = &tools[1]["inputSchema"]["properties"];
     assert_eq!(capture["format"]["enum"], json!(["png", "jpeg"]));
     assert_eq!(capture["quality"]["maximum"], 95);
@@ -229,6 +240,9 @@ fn packed_mcp_routes_exactly_the_listed_registry() {
     let reply = packed.call("apps", json!({"select":7,"focus":true}));
     assert_eq!(reply["result"]["isError"], true);
     assert!(text(&reply).contains("--foreground"));
+    assert!(text(&reply).contains("--allow-foreground"));
+    let denied = packed.call("apps", json!({"launch":"Never launch this","focus":true}));
+    assert_eq!(text(&denied), text(&reply));
 
     // Every packed guide is readable, correctly hashed, and free of legacy
     // browser instructions. Full registry callers retain the full guide.
@@ -322,6 +336,35 @@ fn packed_mcp_routes_exactly_the_listed_registry() {
 }
 
 #[test]
+fn packed_inventory_is_identical_across_session_preferences() {
+    let Some(mut client) = Client::start(&["--direct"]) else {
+        return;
+    };
+    let expected = client.tools();
+    for options in [
+        &["--direct", "--allow-foreground"][..],
+        &["--foreground"],
+        &[
+            "--direct",
+            "--image-format",
+            "jpeg",
+            "--image-quality",
+            "75",
+        ],
+    ] {
+        let mut client = Client::start(options).unwrap();
+        assert_eq!(client.tools(), expected, "{options:?}");
+        if options.contains(&"--image-format") {
+            let bad = client.call("browser", json!({"quality":40}));
+            assert!(refusal(&bad).1.contains("image:true"), "{bad}");
+        } else {
+            let reply = client.call("apps", json!({"focus":true}));
+            assert_eq!(text(&reply), "focus requires select or launch");
+        }
+    }
+}
+
+#[test]
 fn browser_steps_are_validated_before_window_discovery_and_separate_from_legacy_scripts() {
     let Some(mut client) = Client::start(&["--direct", "--foreground"]) else {
         return;
@@ -331,6 +374,11 @@ fn browser_steps_are_validated_before_window_discovery_and_separate_from_legacy_
         tools[0]["inputSchema"]["properties"]["focus"]["type"],
         "boolean"
     );
+    for args in [json!({"pid":7,"app":"Chrome"}), json!({"app":"  "})] {
+        let reply = client.call("browser", args);
+        assert_eq!(refusal(&reply).0, -32602);
+        assert!(refusal(&reply).1.contains("app"), "{reply}");
+    }
     // The second invalid step rejects the whole request without contacting
     // a browser, even when a desktop is present.
     for bad in [
@@ -340,7 +388,7 @@ fn browser_steps_are_validated_before_window_discovery_and_separate_from_legacy_
         json!({"tab":null}),
         json!({"eval":"1","params":{}}),
     ] {
-        let reply = client.call("browser", json!({"steps":[{"eval":"1"},bad]}));
+        let reply = client.call("browser", json!({"pid":7,"steps":[{"eval":"1"},bad]}));
         assert_eq!(refusal(&reply).0, -32602);
         assert!(refusal(&reply).1.contains("step 2"), "{reply}");
     }

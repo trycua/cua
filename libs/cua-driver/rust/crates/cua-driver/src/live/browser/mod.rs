@@ -3,7 +3,7 @@
 
 //! Browser batches share the live actor, target checks, journal and camera.
 //! Page code runs in the selected renderer. No caller can supply the transport,
-//! connection, process, profile grant or DevTools session.
+//! connection, profile grant or DevTools session.
 
 mod binding;
 mod discovery;
@@ -56,7 +56,7 @@ pub(super) async fn run(live: &mut Live, desktop: &Desktop, request: Request, lo
         log,
         dirty_tabs: false,
     };
-    if let Err(error) = host.attach().await {
+    if let Err(error) = host.attach(request.selector.as_ref()).await {
         host.fail("attach", None, error);
         return;
     }

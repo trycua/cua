@@ -323,7 +323,8 @@ def a_double_click(c: Ctx):
 def a_right_click(c: Ctx):
     x, y = c.px("Notes")
     return c.call(
-        "click", {"button": "right", "pid": c.win["pid"], "window_id": c.win["window_id"], "x": x, "y": y}
+        "click",
+        {"button": "right", "pid": c.win["pid"], "window_id": c.win["window_id"], "x": x, "y": y},
     )
 
 
@@ -381,7 +382,8 @@ def a_press_key(c: Ctx):
 
 def a_hotkey(c: Ctx):
     return c.call(
-        "press_key", {"pid": c.win["pid"], "window_id": c.win["window_id"], "key": "a", "modifiers": ["cmd"]}
+        "press_key",
+        {"pid": c.win["pid"], "window_id": c.win["window_id"], "key": "a", "modifiers": ["cmd"]},
     )
 
 

@@ -111,7 +111,8 @@ def a_paste(c):
     c.drv.call("clipboard_write", {"text": txt(c)})
     c.call("click", {"element_token": c.tok("Customer name")})
     return c.call(
-        "press_key", {"pid": c.win["pid"], "window_id": c.win["window_id"], "key": "v", "modifiers": ["cmd"]}
+        "press_key",
+        {"pid": c.win["pid"], "window_id": c.win["window_id"], "key": "v", "modifiers": ["cmd"]},
     )
 
 

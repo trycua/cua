@@ -2772,9 +2772,6 @@ pub(crate) enum PointerRoute {
     Atspi(crate::atspi::AtPointHit),
     /// Target-addressed synthetic `XSendEvent` (core-only toolkits).
     Synthetic,
-    /// Activated the window first and used XTest (delivery_mode=foreground);
-    /// the pid whose open menu kept the target focused.
-    Foreground { menu_open: Option<u32> },
 }
 
 impl PointerRoute {
@@ -2783,7 +2780,6 @@ impl PointerRoute {
             Self::Mpx(_) => crate::input::MPX_POINTER_PATH,
             Self::Atspi(_) => "x11_atspi",
             Self::Synthetic => "x11_xsendevent",
-            Self::Foreground { .. } => "x11_xtest_fg",
         }
     }
 
@@ -2918,9 +2914,6 @@ impl PointerRoute {
     /// Human-readable tail for the result text.
     pub(crate) fn text_suffix(&self, mode_label: &str) -> String {
         let mut text = self.text_suffix_inner(mode_label);
-        if let Self::Foreground { menu_open } = self {
-            text.push_str(&crate::input::foreground::menu_open_note(*menu_open));
-        }
         if let Self::Mpx(effect) = self {
             if let Some(popup) = effect.popups.last() {
                 text.push_str(&format!(

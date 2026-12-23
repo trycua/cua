@@ -7,7 +7,8 @@ mod managed_policy;
 pub mod platform;
 mod setup_ui;
 
-pub(crate) use electron::{execute_main, is_electron};
+pub(crate) use electron::execute_main;
+pub use electron::is_electron;
 pub use platform::MacOsBrowserPlatform;
 
 const MACOS_LSOF_PATH: &str = "/usr/sbin/lsof";

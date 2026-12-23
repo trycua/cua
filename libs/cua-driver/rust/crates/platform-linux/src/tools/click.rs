@@ -451,6 +451,12 @@ fn element_click_prefers_ax(button: u8, count: usize, has_modifiers: bool) -> bo
     button == 1 && count == 1 && !has_modifiers
 }
 
+// The X11 pointer fallback is shared by element and pixel targets. Modified
+// clicks always use XSendEvent, even when an MPX pointer is available.
+fn x11_click_would_be_dropped(pid: u32, real_pointer: bool, modifiers: &[String]) -> bool {
+    (!real_pointer || !modifiers.is_empty()) && synthetic_pointer_is_dropped(pid)
+}
+
 /// Whether a background element AT-SPI click runs under the X11 focus guard.
 /// Native Wayland sessions do not expose focus over X11, matching `invoke_menu`
 /// and `launch_app`.
@@ -1479,10 +1485,7 @@ impl Tool for ClickTool {
             // window and XTest-click the element's screen centre. No AT-SPI
             // action, no second tree walk. Element bounds come from the
             // (bounded) placement above.
-            if delivery.is_foreground()
-                && !crate::wayland::is_wayland()
-                && !hyprland_foreground(delivery)
-            {
+            if delivery.is_foreground() && !crate::wayland::is_wayland() {
                 return self
                     .foreground_element_click(
                         &cursor_id, pid, idx, &observed, xid_hint, placement, button, count,
@@ -1538,7 +1541,7 @@ impl Tool for ClickTool {
             if !delivery.is_foreground()
                 && !crate::wayland::is_wayland()
                 && needs_real_click
-                && !crate::input::real_pointer_input_available()
+                && !real_pointer
             {
                 if let Some(refusal) = unavailable_chromium_background(pid, delivery) {
                     return refusal;
@@ -1730,85 +1733,42 @@ impl Tool for ClickTool {
                 ));
             }
 
-            // The AX route was unavailable. Fall back to a real MPX pointer
-            // click at the element (no focus steal), then to a target-addressed
-            // X11 event for toolkits that accept it.
-            let cursor_id_for_fallback = cursor_id.clone();
+            // Only X11 background delivery remains. Give a plain click its
+            // AT-SPI action first, but never report a discarded XSendEvent
+            // as a right click, a click train or a fallback for a missing action.
             let result = spawn_blocking_bounded(
                 "element click",
                 foreground_budget(0),
-                move || -> anyhow::Result<PointerRoute> {
-                    let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
-                    let (xid2, lx, ly) = checked_element_local_coords(pid, &token, xid_hint)?;
-                    // An explicit X11 foreground request needs the real XTest path
-                    // even for a plain click. Some native widgets (notably GTK
-                    // selectable rows) expose bounds but no AT-SPI Action and
-                    // ignore a targeted XSendEvent; limiting XTest to modified
-                    // clicks made those rows addressable but not selectable.
-                    if delivery.is_foreground() {
-                        let (_, sx, sy) = placement
-                            .ok_or_else(|| anyhow::anyhow!("element screen bounds unavailable"))?;
-                        crate::interaction::with_x11_foreground(
-                            xid2,
-                            crate::input::ForegroundOptions::pointer(),
-                            crate::interaction::session_policy().click,
-                            || {
-                                crate::input::send_click_xtest_desktop_with_modifiers(
-                                    sx.round() as i32,
-                                    sy.round() as i32,
-                                    button,
-                                    count,
-                                    &modifier_refs,
-                                )
-                            },
-                        )
-                        .map(|((), report)| PointerRoute::Foreground {
-                            menu_open: report.menu_open,
-                        })
-                    } else {
-                        let click = || {
-                            if modifier_refs.is_empty() {
-                                x11_pixel_click_no_focus_steal(
-                                    &cursor_id_for_fallback,
-                                    xid2,
-                                    lx as i32,
-                                    ly as i32,
-                                    button,
-                                    count,
-                                )
-                            } else {
-                                crate::input::send_click_with_modifiers(
-                                    xid2,
-                                    lx as i32,
-                                    ly as i32,
-                                    count,
-                                    button,
-                                    &modifier_refs,
-                                )
-                                .map(|()| PointerRoute::Synthetic)
-                            }
-                        };
-                        x11_background_click(pid, click)
+                move || -> anyhow::Result<Option<PointerRoute>> {
+                    if x11_click_would_be_dropped(pid, real_pointer, &modifiers) {
+                        return Ok(None);
                     }
+                    let (xid, lx, ly) = checked_element_local_coords(pid, &token, xid_hint)?;
+                    let (x, y) = (lx as i32, ly as i32);
+                    x11_background_click(pid, || {
+                        if modifiers.is_empty() {
+                            x11_pixel_click_no_focus_steal(&cursor_id, xid, x, y, button, count)
+                        } else {
+                            let refs: Vec<_> = modifiers.iter().map(String::as_str).collect();
+                            crate::input::send_click_with_modifiers(xid, x, y, count, button, &refs)
+                                .map(|()| PointerRoute::Synthetic)
+                        }
+                    })
+                    .map(Some)
                 },
             )
             .await;
-            let mode_label = if delivery.is_foreground() {
-                "foreground"
-            } else {
-                "background"
-            };
             return match result {
-                // The MPX route reports its cheap post-checks (screen region
-                // around the element, focus untouched); the other routes stay
-                // unverifiable and the caller confirms via screenshot.
-                Ok(Ok(route)) => {
+                Ok(Ok(None)) => crate::input::delivery::background_unavailable_error(
+                    crate::input::delivery::BackgroundUnavailable::SyntheticPointerDropped,
+                ),
+                Ok(Ok(Some(route))) => {
                     attach_focused_cell(
                         ToolResult::text(format!(
                             "Pointer click on [{idx}] (pid {pid}) {}",
-                            route.text_suffix(mode_label)
+                            route.text_suffix("background")
                         ))
-                        .with_structured(route.structured(mode_label)),
+                        .with_structured(route.structured("background")),
                         pid,
                     )
                     .await
@@ -2067,7 +2027,8 @@ impl Tool for ClickTool {
             // Foreground skips the AT-SPI shortcut and does a real activated pixel
             // click (the agent's escalation when background didn't land).
             let inject = |fg: bool| -> anyhow::Result<(&'static str, Option<PointerRoute>)> {
-                if !fg && button == 1 && count == 1 && modifiers_for_task.is_empty() {
+                let real_pointer = !fg && !chromium_atspi_only && crate::input::real_pointer_input_available();
+                if !fg && plain_left {
                     // The accessible action under the point may open a menu or
                     // a dialog that takes the focus: guard and restore. With a
                     // real pointer available, an entry / spin button / cell
@@ -2075,8 +2036,7 @@ impl Tool for ClickTool {
                     // `doAction` would not focus it for a following type_text).
                     // Chromium: an editable's action does not focus it for a
                     // following type, so leave it to the refusal.
-                    let real_click_for_focus_roles =
-                        chromium_atspi_only || crate::input::real_pointer_input_available();
+                    let real_click_for_focus_roles = chromium_atspi_only || real_pointer;
                     match crate::atspi::perform_action_at_point_in(
                         pid, xid, xi, yi, real_click_for_focus_roles,
                     ) {
@@ -2089,10 +2049,7 @@ impl Tool for ClickTool {
                 if chromium_atspi_only {
                     return Ok(("background_unavailable_chromium", None));
                 }
-                if !fg
-                    && !crate::input::real_pointer_input_available()
-                    && synthetic_pointer_is_dropped(pid)
-                {
+                if !fg && x11_click_would_be_dropped(pid, real_pointer, &modifiers_for_task) {
                     // No accessible actuator covers the point and the only
                     // route left is a synthetic XSendEvent that this toolkit
                     // (GTK3/4 XInput2, LibreOffice VCL) discards. Say so

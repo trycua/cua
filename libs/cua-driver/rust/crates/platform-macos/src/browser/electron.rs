@@ -8,7 +8,7 @@ use cua_driver_core::browser::{cdp_ws::CdpConnection, node_inspector_ws_url};
 use std::time::Duration;
 
 /// Returns true if the process at `pid` is an Electron app.
-pub(crate) fn is_electron(pid: i32) -> bool {
+pub fn is_electron(pid: i32) -> bool {
     // The executable check below is cheap and decides most apps, so it
     // runs first; the answer is the same either way round.
     if exe_has_electron_framework(pid) {

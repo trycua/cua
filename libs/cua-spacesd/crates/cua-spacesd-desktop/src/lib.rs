@@ -2134,7 +2134,7 @@ fn action_guarantee_for_native(action: &str, native: NativeTarget) -> ActionDeli
     if action == "scroll"
         && i32::try_from(native.pid)
             .ok()
-            .is_some_and(platform_macos::browser::ElectronJs::is_electron)
+            .is_some_and(platform_macos::browser::is_electron)
     {
         return ActionDeliveryGuarantee::MayActivate;
     }

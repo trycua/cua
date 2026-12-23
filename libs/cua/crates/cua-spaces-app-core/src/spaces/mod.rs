@@ -383,14 +383,19 @@ pub fn count_active(spaces: &[Space]) -> u32 {
         .count() as u32
 }
 
-/// A machine's own desktop, not a Space: This machine (`this-mac`, and any
-/// row reported as `Local`), or one of your machines sharing its own desktop
-/// over the relay (`relay:<machine>` with no host above it). They belong
-/// with the machines (the sidebar's This Mac and My machines, the web UI's
-/// Machines page), not in the count of Spaces; the web UI's
+/// A machine's own desktop or host entry, not a Space: This machine
+/// (`this-mac`, and any row reported as `Local`), one of your machines
+/// sharing its own desktop over the relay (`relay:<machine>` with no host
+/// above it), or a direct host added by address that advertises
+/// `host_spaces` (`direct:<addr>` with no host above it). They belong with
+/// the machines (the sidebar's This Mac, Connected and My machines, the web
+/// UI's Machines page), not in the count of Spaces; the web UI's
 /// `isMachineDesktop` is the same rule.
 pub fn is_machine_desktop(space: &Space) -> bool {
     if space.id == crate::host::THIS_MACHINE_ID || space.status == SpaceStatus::Local {
+        return true;
+    }
+    if crate::machines::is_direct_host(space) {
         return true;
     }
     if space.provider != Some(SpaceProvider::Relay) || space.host.is_some() {
@@ -402,12 +407,14 @@ pub fn is_machine_desktop(space: &Space) -> bool {
         .is_some_and(|own| !own.is_empty() && !own.contains('/') && !own.starts_with("space-"))
 }
 
-/// Whether `space` is the desktop of one of your other machines, reached
-/// through the relay (`relay:<machine>`, no host above it): a machine's
-/// own desktop that is not This machine's. A Space the machine provides is
-/// a Space, not this.
+/// Whether `space` is the desktop or host entry of one of your other
+/// machines, reached through the relay (`relay:<machine>`, no host above
+/// it) or as a direct host (`direct:<addr>` advertising `host_spaces`, no
+/// host above it): a machine's own entry that is not This machine's. A
+/// Space the machine provides is a Space, not this.
 pub fn is_remote_desktop(space: &Space) -> bool {
-    is_machine_desktop(space) && space.id.starts_with("relay:")
+    is_machine_desktop(space)
+        && (space.id.starts_with("relay:") || crate::machines::is_direct_host(space))
 }
 
 /// Whether a machine's desktop can be opened right now.

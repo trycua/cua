@@ -33,7 +33,7 @@
 //! (the SwiftUI app, the web UI in the Mac app and in Electron) lists
 //! these rows.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -357,7 +357,7 @@ pub struct MachinePageRow {
     pub online: bool,
     /// `macos`, `linux`, `windows`, or empty when unknown.
     pub os: String,
-    /// `local` (this machine) or `relay`.
+    /// `local` (this machine), `relay`, or `direct`.
     pub via: String,
     /// The machine this app runs on.
     pub current: bool,
@@ -433,15 +433,32 @@ pub fn desktop_spaces_label(n: u32) -> String {
 
 /// The Spaces on a machine: this machine's local Spaces, or those another
 /// machine provides (the classic UI's `hosted_rows`). A machine's own
-/// desktop is not one of them.
-fn spaces_on(spaces: &[Space], id: &str, current: bool) -> u32 {
+/// desktop is not one of them. Direct-host children name the host's own
+/// Space id (`space_id`) or its direct host name (`direct_alias` when its row
+/// id fell back to `space_id` on collision), while relay children name the
+/// relay machine id.
+fn spaces_on(
+    spaces: &[Space],
+    id: &str,
+    space_id: Option<&str>,
+    direct_alias: Option<&str>,
+    current: bool,
+    via: &str,
+) -> u32 {
     let n = spaces
         .iter()
         .filter(|s| {
             if current {
                 s.provider == Some(SpaceProvider::Local) && s.id != THIS_MACHINE_ID
             } else {
+                let is_direct = s.provider == Some(SpaceProvider::Direct)
+                    || s.host.as_deref().is_some_and(|h| h.starts_with("direct:"));
+                if (via == "direct") != is_direct {
+                    return false;
+                }
                 s.host.as_deref() == Some(id)
+                    || space_id.is_some_and(|sid| s.host.as_deref() == Some(sid))
+                    || direct_alias.is_some_and(|alias| s.host.as_deref() == Some(alias))
             }
         })
         .count();
@@ -483,16 +500,42 @@ pub(crate) fn says_listed_offline(space: &Space) -> bool {
         .is_some_and(cua_spaces_contract::presence::says_listed_offline)
 }
 
-/// The machine whose own desktop `space` is (`relay:<machine>`, no host
-/// above it), if it is one.
-fn own_desktop(space: &Space) -> Option<&str> {
-    if space.provider != Some(SpaceProvider::Relay) || space.host.is_some() {
+/// The machine id (`on="host:<id>"`) of a direct host added by address
+/// (`provider: "direct"`, `id: "direct:<addr>"`, no host above it) that
+/// advertises `host_spaces`. Ordinary direct Spaces without `host_spaces`
+/// return `None`.
+pub(crate) fn direct_host_id(space: &Space) -> Option<&str> {
+    if space.provider != Some(SpaceProvider::Direct)
+        || space.host.as_deref().is_some_and(|h| !h.is_empty())
+    {
         return None;
     }
-    space
-        .id
-        .strip_prefix("relay:")
-        .filter(|own| !own.is_empty() && !own.contains('/') && !own.starts_with("space-"))
+    let rest = space.id.strip_prefix("direct:").filter(|r| !r.is_empty())?;
+    if !crate::spaces::has_feature(space, crate::spaces::sidebar::HOST_SPACES_FEATURE) {
+        return None;
+    }
+    let name = space.name.trim();
+    Some(if name.is_empty() { rest } else { name })
+}
+
+/// Whether `space` is a direct host registered by address that advertises
+/// `host_spaces` (with no host above it).
+pub fn is_direct_host(space: &Space) -> bool {
+    direct_host_id(space).is_some()
+}
+
+/// The machine and connection kind (`relay` or `direct`) whose own entry
+/// `space` is: a relay machine (`relay:<machine>`, no host above it) or a
+/// direct host advertising `host_spaces` (`direct:<addr>`, no host above it).
+fn own_desktop(space: &Space) -> Option<(&str, &'static str)> {
+    if space.provider == Some(SpaceProvider::Relay) && space.host.is_none() {
+        return space
+            .id
+            .strip_prefix("relay:")
+            .filter(|own| !own.is_empty() && !own.contains('/') && !own.starts_with("space-"))
+            .map(|own| (own, "relay"));
+    }
+    direct_host_id(space).map(|own| (own, "direct"))
 }
 
 /// A Space's system as a machine's `os`: empty when unknown, so it never
@@ -511,9 +554,39 @@ pub fn page_rows(input: &MachinesPageInput) -> Vec<MachinePageRow> {
     struct Extra {
         via: &'static str,
         space_id: Option<String>,
+        /// The direct host's preferred `direct_host_id` (or orphan child host key),
+        /// kept so a name-keyed direct child still finds its host when `id` fell
+        /// back to `space_id` on collision with `this-mac` or a relay machine.
+        direct_name: Option<String>,
         stopped_sharing: bool,
         /// Its row's connect failed because the relay lists it offline.
         listed_offline: bool,
+    }
+    // Reserve this machine and every relay machine id upfront so a direct host
+    // named "this-mac" or sharing a relay machine's id always gets a unique id
+    // regardless of roster order.
+    let mut reserved_ids: HashSet<&str> = HashSet::from([THIS_MACHINE_ID]);
+    let mut direct_space_ids: HashSet<&str> = HashSet::new();
+    for space in &input.spaces {
+        match own_desktop(space) {
+            Some((own, "relay")) => {
+                reserved_ids.insert(own);
+            }
+            Some((_, "direct")) => {
+                direct_space_ids.insert(space.id.as_str());
+            }
+            Some(_) => {}
+            None => {
+                if space.provider != Some(SpaceProvider::Direct)
+                    && let Some(host) = space
+                        .host
+                        .as_deref()
+                        .filter(|h| !h.is_empty() && !h.starts_with("direct:"))
+                {
+                    reserved_ids.insert(host);
+                }
+            }
+        }
     }
     let mut machines = vec![MachineIn {
         id: THIS_MACHINE_ID.into(),
@@ -530,30 +603,96 @@ pub fn page_rows(input: &MachinesPageInput) -> Vec<MachinePageRow> {
             .iter()
             .find(|s| s.id == THIS_MACHINE_ID)
             .map(|s| s.id.clone()),
+        direct_name: None,
         stopped_sharing: false,
         listed_offline: false,
     }];
+    let pick_direct_id = |preferred: &str,
+                          fallback: &str,
+                          own_space_id: Option<&str>,
+                          existing: Option<usize>,
+                          machines: &[MachineIn]|
+     -> String {
+        let taken = |cand: &str| {
+            reserved_ids.contains(cand)
+                || (direct_space_ids.contains(cand) && own_space_id != Some(cand))
+                || machines
+                    .iter()
+                    .enumerate()
+                    .any(|(j, m)| Some(j) != existing && m.id == cand)
+        };
+        let mut id = if taken(preferred) {
+            fallback.to_string()
+        } else {
+            preferred.to_string()
+        };
+        let mut n = 2usize;
+        while taken(&id) {
+            id = format!("{fallback}#{n}");
+            n += 1;
+        }
+        id
+    };
     for space in &input.spaces {
-        if let Some(own) = own_desktop(space) {
+        if let Some((own, via)) = own_desktop(space) {
             // A machine that refused because its owner stopped sharing it
             // is connected (that is how it refused), not offline.
             let stopped = says_stopped_sharing(space);
             let online =
                 matches!(space.status, SpaceStatus::Running | SpaceStatus::Local) || stopped;
+            let existing = if via == "direct" {
+                // Never match `this-mac` or a relay row by name, and never merge
+                // two distinct direct hosts that happen to share a display name.
+                machines
+                    .iter()
+                    .zip(&extra)
+                    .position(|(_, ex)| ex.space_id.as_deref() == Some(space.id.as_str()))
+                    .or_else(|| {
+                        machines.iter().zip(&extra).position(|(m, ex)| {
+                            ex.via == "direct"
+                                && ex.space_id.is_none()
+                                && (m.id == space.id
+                                    || m.id == own
+                                    || ex.direct_name.as_deref() == Some(space.id.as_str())
+                                    || ex.direct_name.as_deref() == Some(own))
+                        })
+                    })
+            } else {
+                machines.iter().zip(&extra).position(|(m, ex)| {
+                    (m.id == own && (ex.via == "relay" || m.current))
+                        || ex.space_id.as_deref() == Some(space.id.as_str())
+                })
+            };
+            let id = if via == "direct" {
+                pick_direct_id(own, &space.id, Some(&space.id), existing, &machines)
+            } else {
+                own.into()
+            };
+            let name = if via == "direct" {
+                let trimmed = space.name.trim();
+                if trimmed.is_empty() {
+                    own.into()
+                } else {
+                    trimmed.into()
+                }
+            } else {
+                space.name.clone()
+            };
             let row = MachineIn {
-                id: own.into(),
-                name: space.name.clone(),
+                id,
+                name,
                 online,
                 os: os_word(space.os),
                 ..Default::default()
             };
             let e = Extra {
-                via: "relay",
+                via,
                 space_id: Some(space.id.clone()),
+                direct_name: (via == "direct").then(|| own.to_string()),
                 stopped_sharing: stopped,
-                listed_offline: says_listed_offline(space),
+                listed_offline: via == "relay" && says_listed_offline(space),
             };
-            match machines.iter().position(|m| m.id == own) {
+            match existing {
                 Some(i) if !machines[i].current => {
                     machines[i] = row;
                     extra[i] = e;
@@ -569,18 +708,39 @@ pub fn page_rows(input: &MachinesPageInput) -> Vec<MachinePageRow> {
         let Some(host) = space.host.as_deref().filter(|h| !h.is_empty()) else {
             continue;
         };
-        if machines.iter().any(|m| m.id == host) {
+        let via = if space.provider == Some(SpaceProvider::Direct) || host.starts_with("direct:") {
+            "direct"
+        } else {
+            "relay"
+        };
+        if machines.iter().zip(&extra).any(|(m, e)| {
+            (m.id == host && (e.via == via || (via == "relay" && m.current)))
+                || (e.via == via && e.space_id.as_deref() == Some(host))
+                || (via == "direct" && e.via == "direct" && e.direct_name.as_deref() == Some(host))
+        }) {
             continue;
         }
+        let id = if via == "direct" {
+            let fallback = if host.starts_with("direct:") {
+                host.to_string()
+            } else {
+                format!("direct:{host}")
+            };
+            let own_space_id = host.starts_with("direct:").then_some(host);
+            pick_direct_id(host, &fallback, own_space_id, None, &machines)
+        } else {
+            host.into()
+        };
         machines.push(MachineIn {
-            id: host.into(),
+            id,
             name: space.host_name.clone().unwrap_or_else(|| host.into()),
             online: true,
             ..Default::default()
         });
         extra.push(Extra {
-            via: "relay",
+            via,
             space_id: None,
+            direct_name: (via == "direct").then(|| host.to_string()),
             stopped_sharing: false,
             listed_offline: false,
         });
@@ -589,7 +749,7 @@ pub fn page_rows(input: &MachinesPageInput) -> Vec<MachinePageRow> {
         if let Some(h) = input.hostnames.get(&m.id).filter(|h| !h.is_empty()) {
             m.hostname = Some(h.clone());
         }
-        if !m.current {
+        if !m.current && e.via == "relay" {
             // The Spaces list read the relay just now; the shell's presence
             // can be older (another, slower read). When the list's connect
             // found the computer offline, that is its presence.
@@ -605,6 +765,10 @@ pub fn page_rows(input: &MachinesPageInput) -> Vec<MachinePageRow> {
         devices: input.devices.clone(),
         now: input.now,
     });
+    // `merge` emits every input machine in its exact order before any
+    // `device_only` rows, so indexing tracks each machine's `Extra` 1:1
+    // without relying on a first-matching `id` scan.
+    let mut machine_idx = 0usize;
     merged
         .into_iter()
         .map(|r| {
@@ -631,7 +795,9 @@ pub fn page_rows(input: &MachinesPageInput) -> Vec<MachinePageRow> {
                     device_only: true,
                 };
             }
-            let i = machines.iter().position(|m| m.id == r.id).unwrap_or(0);
+            let i = machine_idx;
+            machine_idx += 1;
+            debug_assert_eq!(machines[i].id, r.id);
             let m = &machines[i];
             let os = if m.os.is_empty() {
                 device.map(|d| platform_os(&d.platform)).unwrap_or_default()
@@ -639,7 +805,27 @@ pub fn page_rows(input: &MachinesPageInput) -> Vec<MachinePageRow> {
                 m.os.clone()
             };
             let stopped_sharing = extra[i].stopped_sharing && r.online;
-            let spaces = spaces_on(&input.spaces, &r.id, r.current);
+            let direct_alias = extra[i].direct_name.as_deref().filter(|&alias| {
+                extra[i].via == "direct"
+                    && alias != r.id
+                    && !machines
+                        .iter()
+                        .zip(&extra)
+                        .any(|(other, ex)| ex.via == "direct" && other.id == alias)
+                    && extra
+                        .iter()
+                        .filter(|ex| ex.via == "direct" && ex.direct_name.as_deref() == Some(alias))
+                        .count()
+                        == 1
+            });
+            let spaces = spaces_on(
+                &input.spaces,
+                &r.id,
+                extra[i].space_id.as_deref(),
+                direct_alias,
+                r.current,
+                extra[i].via,
+            );
             let desktop = shares_own_desktop(
                 &input.spaces,
                 extra[i].space_id.as_deref(),
@@ -1223,5 +1409,429 @@ mod tests {
             .filter_map(|o| o.id.strip_prefix("host:").map(str::to_string))
             .collect();
         assert_eq!(offered, machines);
+    }
+
+    #[test]
+    fn a_direct_host_with_host_spaces_is_a_computer_and_ordinary_direct_spaces_stay_spaces() {
+        use crate::checklist::{ChecklistAction, ChecklistSeen, observe_from};
+        use crate::machines_view::{self, MachinesViewInput};
+        use crate::spaces::{self, sidebar};
+
+        let host_only = space(serde_json::json!({
+            "id": "direct:10.0.0.5:3211",
+            "name": "example-linux-host",
+            "os": "linux",
+            "status": "running",
+            "provider": "direct",
+            "sdk": {"features": ["host_spaces"], "spacesdVersion": "0.17.2", "reachable": true}
+        }));
+        let plain_direct = space(serde_json::json!({
+            "id": "direct:10.0.0.6:3211",
+            "name": "plain-box",
+            "os": "linux",
+            "status": "running",
+            "provider": "direct",
+            "sdk": {"features": ["desktop_stream"], "spacesdVersion": "0.17.2", "reachable": true}
+        }));
+        let empty_direct = space(serde_json::json!({
+            "id": "direct:10.0.0.7:3211",
+            "name": "bare-box",
+            "os": "windows",
+            "status": "running",
+            "provider": "direct",
+            "sdk": {"features": [], "spacesdVersion": "", "reachable": true}
+        }));
+        assert!(is_direct_host(&host_only));
+        assert!(!is_direct_host(&plain_direct));
+        assert!(!is_direct_host(&empty_direct));
+        assert!(spaces::is_machine_desktop(&host_only));
+        assert!(spaces::is_remote_desktop(&host_only));
+        assert!(!spaces::is_machine_desktop(&plain_direct));
+        assert!(sidebar::is_your_machine(&host_only));
+        assert!(!sidebar::is_your_machine(&plain_direct));
+        assert_eq!(sidebar::shares_desktop(&host_only), Some(false));
+
+        let rows = page_rows(&MachinesPageInput {
+            spaces: vec![
+                host_only.clone(),
+                plain_direct.clone(),
+                empty_direct.clone(),
+            ],
+            presence: [("example-linux-host".to_string(), false)].into(),
+            now: NOW,
+            ..Default::default()
+        });
+        assert_eq!(rows.len(), 2);
+        let h = &rows[1];
+        assert_eq!(h.id, "example-linux-host");
+        assert_eq!(h.name, "example-linux-host");
+        assert_eq!(h.via, "direct");
+        assert_eq!(h.os, "linux");
+        assert!(h.online);
+        assert_eq!(h.status, ONLINE);
+        assert_eq!(h.space_id.as_deref(), Some("direct:10.0.0.5:3211"));
+        assert_eq!(h.spaces, 0);
+        assert_eq!(h.spaces_label, "No Spaces");
+
+        // Spaces-only direct host is not counted as an openable Space; plain direct Spaces are.
+        let openable: Vec<String> = spaces::openable_spaces(&[
+            host_only.clone(),
+            plain_direct.clone(),
+            empty_direct.clone(),
+        ])
+        .into_iter()
+        .map(|s| s.id)
+        .collect();
+        assert_eq!(openable, ["direct:10.0.0.6:3211", "direct:10.0.0.7:3211"]);
+        assert_eq!(spaces::on_count(std::slice::from_ref(&host_only)), 0);
+        assert_eq!(
+            observe_from(&ChecklistSeen {
+                machines: rows.clone(),
+                spaces: vec![host_only.clone()],
+                ..Default::default()
+            }),
+            ChecklistAction::Observe {
+                other_machine: true,
+                has_space: false,
+                agent_ran: false,
+            }
+        );
+
+        // Detail action targets `host:<name>`, not `host:direct:<addr>`.
+        let detail = sidebar::detail_for(&host_only, None, None, None);
+        assert_eq!(
+            detail.new_space.as_ref().map(|n| n.on.as_str()),
+            Some("host:example-linux-host")
+        );
+
+        // Machines view marks it Ready for Spaces, Direct, enabled for New Space, no relay remove.
+        let view = machines_view::view(&MachinesViewInput {
+            page: MachinesPageInput {
+                spaces: vec![host_only],
+                now: NOW,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let vm = view
+            .machines
+            .iter()
+            .find(|m| m.id == "example-linux-host")
+            .unwrap();
+        assert_eq!(vm.line, "Ready for Spaces");
+        assert!(vm.online);
+        assert!(vm.desktop.is_none());
+        assert!(vm.new_space.enabled);
+        assert_eq!(vm.new_space.on, "host:example-linux-host");
+        assert!(vm.remove.is_none());
+        assert!(
+            vm.details
+                .iter()
+                .any(|f| f.label == "Connection" && f.value == "Direct")
+        );
+        assert!(vm.toggles.iter().any(|t| t.id == "spaces" && t.on));
+        assert!(vm.toggles.iter().any(|t| t.id == "desktop" && !t.on));
+    }
+
+    #[test]
+    fn direct_host_children_desktop_sharing_and_offline_status_are_handled_cleanly() {
+        use crate::machines_view::{self, MachinesViewInput};
+        use crate::spaces::{self, sidebar};
+
+        let host_with_desktop = space(serde_json::json!({
+            "id": "direct:10.0.0.5:3211",
+            "name": "lab-box",
+            "os": "linux",
+            "status": "running",
+            "provider": "direct",
+            "sdk": {"features": ["desktop_stream", "host_spaces"], "spacesdVersion": "0.17.2", "reachable": true}
+        }));
+        let child = space(serde_json::json!({
+            "id": "direct:10.0.0.5:41000",
+            "name": "dev-space",
+            "os": "linux",
+            "status": "running",
+            "provider": "direct",
+            "host": "direct:10.0.0.5:3211",
+            "hostName": "lab-box",
+            "sdk": {"features": ["desktop_stream", "host_spaces"], "spacesdVersion": "0.17.2", "reachable": true}
+        }));
+        // A hosted child with `host` set is a Space, never a computer.
+        assert!(!is_direct_host(&child));
+        assert!(!spaces::is_machine_desktop(&child));
+
+        // Either roster order yields one computer row with 1 hosted Space.
+        for list in [
+            vec![host_with_desktop.clone(), child.clone()],
+            vec![child.clone(), host_with_desktop.clone()],
+        ] {
+            let rows = page_rows(&MachinesPageInput {
+                spaces: list.clone(),
+                now: NOW,
+                ..Default::default()
+            });
+            assert_eq!(rows.len(), 2);
+            let h = &rows[1];
+            assert_eq!(h.id, "lab-box");
+            assert_eq!(h.via, "direct");
+            assert_eq!(h.spaces, 1);
+            assert_eq!(h.spaces_label, "Desktop and 1 Space");
+
+            let view = machines_view::view(&MachinesViewInput {
+                page: MachinesPageInput {
+                    spaces: list,
+                    now: NOW,
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            let vm = view.machines.iter().find(|m| m.id == "lab-box").unwrap();
+            assert_eq!(vm.spaces.len(), 1);
+            assert_eq!(vm.spaces[0].id, "direct:10.0.0.5:41000");
+            assert_eq!(vm.line, "Desktop and 1 Space");
+            assert!(vm.desktop.is_some());
+        }
+        assert_eq!(
+            sidebar::hosted_rows(
+                &[host_with_desktop.clone(), child],
+                "direct:10.0.0.5:3211",
+                ""
+            )
+            .len(),
+            1
+        );
+        // A direct host sharing its desktop stays openable.
+        assert_eq!(
+            spaces::openable_count(std::slice::from_ref(&host_with_desktop)),
+            1
+        );
+
+        // An offline direct host remains a computer and ignores stale relay presence.
+        let offline = space(serde_json::json!({
+            "id": "direct:10.0.0.5:3211",
+            "name": "lab-box",
+            "os": "linux",
+            "status": "suspended",
+            "provider": "direct",
+            "sdk": {"features": ["host_spaces"], "spacesdVersion": "0.17.2", "reachable": false}
+        }));
+        let rows = page_rows(&MachinesPageInput {
+            spaces: vec![offline.clone()],
+            presence: [("lab-box".to_string(), true)].into(),
+            now: NOW,
+            ..Default::default()
+        });
+        assert_eq!(rows.len(), 2);
+        assert!(!rows[1].online);
+        assert_eq!(rows[1].status, OFFLINE);
+        assert_eq!(spaces::openable_count(&[offline]), 0);
+
+        // An offline child without the host's own row still reports via direct.
+        let orphan_child = space(serde_json::json!({
+            "id": "direct:10.0.0.9:41001",
+            "name": "dev-2",
+            "os": "linux",
+            "status": "running",
+            "provider": "direct",
+            "host": "direct:10.0.0.9:3211",
+            "hostName": "remote-box"
+        }));
+        let rows = page_rows(&MachinesPageInput {
+            spaces: vec![orphan_child],
+            now: NOW,
+            ..Default::default()
+        });
+        assert_eq!(rows[1].via, "direct");
+        assert_eq!(rows[1].name, "remote-box");
+    }
+
+    #[test]
+    fn direct_host_named_this_mac_or_colliding_with_relay_keeps_unique_id_and_via() {
+        use crate::machines_view::{self, MachinesViewInput, MachinesViewRelay};
+        use std::collections::HashSet;
+
+        let this_mac_entry = space(this_mac_space("local"));
+        let direct_this_mac = space(serde_json::json!({
+            "id": "direct:10.0.0.8:3211",
+            "name": "this-mac",
+            "os": "linux",
+            "status": "running",
+            "provider": "direct",
+            "sdk": {"features": ["host_spaces"], "spacesdVersion": "0.17.2", "reachable": true}
+        }));
+        let relay_m1 = space(serde_json::json!({
+            "id": "relay:m1",
+            "name": "Relay m1",
+            "os": "macos",
+            "status": "running",
+            "provider": "relay",
+            "sdk": {"features": ["desktop_stream", "host_spaces"], "spacesdVersion": "0.17.2", "reachable": true}
+        }));
+        let direct_m1 = space(serde_json::json!({
+            "id": "direct:10.0.0.5:3211",
+            "name": "m1",
+            "os": "linux",
+            "status": "suspended",
+            "provider": "direct",
+            "sdk": {"features": ["host_spaces"], "spacesdVersion": "0.17.2", "reachable": false}
+        }));
+        let relay_child = space(serde_json::json!({
+            "id": "relay:m1/space-1",
+            "name": "relay-kid",
+            "status": "running",
+            "provider": "relay",
+            "host": "m1"
+        }));
+        let direct_child = space(serde_json::json!({
+            "id": "pending:d1",
+            "name": "direct-kid",
+            "status": "provisioning",
+            "provider": "direct",
+            "host": "m1"
+        }));
+        let blank_direct = space(serde_json::json!({
+            "id": "direct:10.0.0.9:3211",
+            "name": "   ",
+            "os": "linux",
+            "status": "running",
+            "provider": "direct",
+            "sdk": {"features": ["host_spaces"], "spacesdVersion": "0.17.2", "reachable": true}
+        }));
+
+        // Both roster orders produce unique row IDs and never drop or overwrite either host.
+        for list in [
+            vec![
+                this_mac_entry.clone(),
+                relay_m1.clone(),
+                direct_m1.clone(),
+                direct_this_mac.clone(),
+                relay_child.clone(),
+                direct_child.clone(),
+                blank_direct.clone(),
+            ],
+            vec![
+                direct_child.clone(),
+                direct_m1.clone(),
+                direct_this_mac.clone(),
+                relay_m1.clone(),
+                relay_child.clone(),
+                this_mac_entry.clone(),
+                blank_direct.clone(),
+            ],
+        ] {
+            let rows = page_rows(&MachinesPageInput {
+                spaces: list.clone(),
+                presence: [("m1".to_string(), true)].into(),
+                now: NOW,
+                ..Default::default()
+            });
+            let ids: HashSet<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+            assert_eq!(ids.len(), rows.len(), "duplicate row ids: {rows:?}");
+
+            let local = rows.iter().find(|r| r.current).unwrap();
+            assert_eq!(local.id, THIS_MACHINE_ID);
+            assert_eq!(local.via, "local");
+
+            let d_this = rows
+                .iter()
+                .find(|r| r.space_id.as_deref() == Some("direct:10.0.0.8:3211"))
+                .expect("direct host named this-mac must not be dropped");
+            assert_eq!(d_this.id, "direct:10.0.0.8:3211");
+            assert_eq!(d_this.via, "direct");
+            assert!(!d_this.current);
+            assert_eq!(d_this.name, "this-mac");
+
+            let r_m1 = rows.iter().find(|r| r.id == "m1").unwrap();
+            assert_eq!(r_m1.via, "relay");
+            assert_eq!(r_m1.space_id.as_deref(), Some("relay:m1"));
+            assert_eq!(r_m1.spaces, 1);
+
+            let d_m1 = rows
+                .iter()
+                .find(|r| r.space_id.as_deref() == Some("direct:10.0.0.5:3211"))
+                .unwrap();
+            assert_eq!(d_m1.id, "direct:10.0.0.5:3211");
+            assert_eq!(d_m1.via, "direct");
+            assert_eq!(d_m1.name, "m1");
+            assert!(
+                !d_m1.online,
+                "relay presence must not flip direct host online"
+            );
+            assert_eq!(d_m1.spaces, 1);
+
+            let blank = rows
+                .iter()
+                .find(|r| r.space_id.as_deref() == Some("direct:10.0.0.9:3211"))
+                .unwrap();
+            assert_eq!(blank.id, "10.0.0.9:3211");
+            assert_eq!(blank.name, "10.0.0.9:3211");
+
+            // Even with a colliding relay record in `input.relay`, the direct host never
+            // inherits relay role, owner_email, provides_spaces, or rename actions.
+            let view = machines_view::view(&MachinesViewInput {
+                page: MachinesPageInput {
+                    spaces: list,
+                    now: NOW,
+                    ..Default::default()
+                },
+                relay: vec![MachinesViewRelay {
+                    id: "direct:10.0.0.5:3211".into(),
+                    role: "owner".into(),
+                    team: None,
+                    owner_email: Some("owner@example.com".into()),
+                    provides_spaces: Some(false),
+                }],
+                ..Default::default()
+            });
+            let d_vm = view
+                .machines
+                .iter()
+                .find(|m| m.id == "direct:10.0.0.5:3211")
+                .unwrap();
+            assert!(d_vm.rename.is_none());
+            assert!(d_vm.shared_by.is_none());
+            assert!(d_vm.remove.is_none());
+            assert!(d_vm.toggles.iter().any(|t| t.id == "spaces" && t.on));
+        }
+
+        // Direct row supplied explicitly via `input.rows` with the same `id` as a shared
+        // relay machine is also isolated from relay metadata.
+        let direct_row = MachinePageRow {
+            id: "m1".into(),
+            name: "m1".into(),
+            online: true,
+            os: "linux".into(),
+            via: "direct".into(),
+            current: false,
+            device: None,
+            device_only: false,
+            space_id: Some("direct:10.0.0.5:3211".into()),
+            stopped_sharing: false,
+            last_seen: None,
+            status: ONLINE.into(),
+            spaces: 0,
+            spaces_label: "No Spaces".into(),
+        };
+        let view = machines_view::view(&MachinesViewInput {
+            page: MachinesPageInput {
+                spaces: vec![direct_m1],
+                now: NOW,
+                ..Default::default()
+            },
+            rows: Some(vec![direct_row]),
+            relay: vec![MachinesViewRelay {
+                id: "m1".into(),
+                role: "shared".into(),
+                team: None,
+                owner_email: Some("teammate@example.com".into()),
+                provides_spaces: Some(false),
+            }],
+            ..Default::default()
+        });
+        let vm = view.machines.iter().find(|m| m.id == "m1").unwrap();
+        assert!(vm.shared_by.is_none());
+        assert!(vm.rename.is_none());
+        assert!(vm.remove.is_none());
+        assert!(vm.toggles.iter().any(|t| t.id == "spaces" && t.on));
     }
 }

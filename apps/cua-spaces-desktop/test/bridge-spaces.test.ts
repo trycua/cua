@@ -393,6 +393,23 @@ describe.skipIf(!built)("a Space's detail, files, sharing and clouds on the app 
         ["host:m1", "on-studio", native.AppSpaceKind.Vm],
       ]);
     });
+
+    it("surfaces hostsError in spaces.createOptions and retains prior hosts", async () => {
+      const directHost = { id: "lab-box", name: "Lab Box", via: "direct", online: true, os: "linux", limits: [], load: undefined };
+      backend.fixtureHosts = [directHost];
+      const ok = (await call("spaces.createOptions")) as { hostsError?: string; env: { hosts: { id: string }[] } };
+      expect(ok.hostsError).toBeUndefined();
+      expect(ok.env.hosts.map((h) => h.id)).toEqual(["lab-box"]);
+
+      backend.fixtureHostsError = new Error("direct-host registry unreadable");
+      const err = (await call("spaces.createOptions")) as { hostsError?: string; env: { hosts: { id: string }[] } };
+      expect(err.hostsError).toContain("direct-host registry unreadable");
+      expect(err.env.hosts.map((h) => h.id)).toEqual(["lab-box"]);
+
+      backend.fixtureHostsError = null;
+      const recovered = (await call("spaces.createOptions")) as { hostsError?: string };
+      expect(recovered.hostsError).toBeUndefined();
+    });
   });
 
   describe("the notch", () => {

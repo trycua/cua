@@ -12236,7 +12236,7 @@ export type AppMachinePageRow = {
      */
     os: string,
     /**
-     * `local` (this machine) or `relay`.
+     * `local` (this machine), `relay`, or `direct`.
      */
     via: string,
     /**

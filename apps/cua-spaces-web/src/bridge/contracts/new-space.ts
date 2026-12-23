@@ -153,6 +153,9 @@ export interface NewSpaceOptions {
    * what it knows so far, without this machine's runtimes or storage. The
    * page asks again once the host is ready. */
   pending?: boolean;
+  /** Why reading your other computers (`Spaces.hosts()`) failed or timed out,
+   * when it did. Null or absent when the read succeeded. */
+  hostsError?: string | null;
 }
 
 /* ---- The wizard (state, actions, view) ----------------------------------- */

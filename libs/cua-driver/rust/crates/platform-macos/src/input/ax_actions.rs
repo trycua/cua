@@ -177,8 +177,12 @@ impl ElementDisabled {
     pub const CODE: &'static str = "element_disabled";
 }
 
-fn ensure_ax_enabled(enabled: Option<bool>, action: &str) -> anyhow::Result<()> {
-    if enabled == Some(false) {
+fn ensure_ax_enabled_if(
+    enabled: Option<bool>,
+    action: &str,
+    ignores_disabled: impl FnOnce() -> bool,
+) -> anyhow::Result<()> {
+    if enabled == Some(false) && !ignores_disabled() {
         return Err(ElementDisabled {
             action: action.to_owned(),
         }
@@ -187,14 +191,123 @@ fn ensure_ax_enabled(enabled: Option<bool>, action: &str) -> anyhow::Result<()> 
     Ok(())
 }
 
+fn ensure_ax_enabled(enabled: Option<bool>, action: &str) -> anyhow::Result<()> {
+    ensure_ax_enabled_if(enabled, action, || false)
+}
+
+const MAX_WEB_ANCESTORS: usize = 40;
+
+fn ignores_disabled_flag_for(
+    role: Option<&str>,
+    actions: Result<&[String], AXError>,
+    in_web_content: bool,
+) -> bool {
+    !in_web_content
+        && role.is_some_and(|role| {
+            crate::ax::actions::is_actionless_link(
+                role,
+                crate::ax::actions::confirmed_empty(actions),
+            )
+        })
+}
+
+/// Whether `start` sits inside web content (`AXWebArea` / document role), so
+/// the native actionless `AXLink` `AXEnabled=false` exemption must not apply.
+///
+/// Walks `AXParent` up to `MAX_WEB_ANCESTORS` steps and returns `false` only
+/// once a native `AXWindow`, `AXSheet`, or `AXApplication` boundary is reached
+/// with no web-content ancestor. Missing parents or roles, cycles, and depth
+/// exhaustion fail closed (`true`) so unreadable ancestry or a deeply nested
+/// web DOM never bypasses `element_disabled`.
+fn has_web_content_ancestor<E>(
+    start: &E,
+    mut parent: impl FnMut(&E) -> Option<E>,
+    mut role: impl FnMut(&E) -> Option<String>,
+    mut same: impl FnMut(&E, &E) -> bool,
+) -> bool {
+    let mut visited: Vec<E> = Vec::new();
+    let mut next = parent(start);
+    for _ in 0..MAX_WEB_ANCESTORS {
+        let Some(current) = next else {
+            return true;
+        };
+        if same(start, &current) || visited.iter().any(|seen| same(seen, &current)) {
+            return true;
+        }
+        let Some(current_role) = role(&current) else {
+            return true;
+        };
+        if crate::ax::tree::is_web_content_role(&current_role) {
+            return true;
+        }
+        if matches!(
+            current_role.as_str(),
+            "AXWindow" | "AXSheet" | "AXApplication"
+        ) {
+            return false;
+        }
+        next = parent(&current);
+        visited.push(current);
+    }
+    true
+}
+
+unsafe fn element_in_web_content(element: AXUIElementRef) -> bool {
+    struct AxRef {
+        ptr: AXUIElementRef,
+        owned: bool,
+    }
+    impl Drop for AxRef {
+        fn drop(&mut self) {
+            if self.owned && !self.ptr.is_null() {
+                unsafe { CFRelease(self.ptr as CFTypeRef) };
+            }
+        }
+    }
+    let start = AxRef {
+        ptr: element,
+        owned: false,
+    };
+    has_web_content_ancestor(
+        &start,
+        |node| copy_element_attr(node.ptr, "AXParent").map(|ptr| AxRef { ptr, owned: true }),
+        |node| copy_string_attr(node.ptr, "AXRole"),
+        |a, b| CFEqual(a.ptr as CFTypeRef, b.ptr as CFTypeRef) != 0,
+    )
+}
+
+/// Inline SwiftUI `AXLink` nodes advertise no AX actions and report
+/// `AXEnabled=false` even though clicking them opens the link. Only ignore
+/// `AXEnabled=false` when the element is a native (non-web) `AXLink` whose
+/// action list is confirmed empty; links advertising any action, links inside
+/// `AXWebArea`, and unreadable action or ancestry reads fail closed as
+/// disabled.
+unsafe fn link_has_confirmed_no_actions(element: AXUIElementRef) -> bool {
+    let actions = copy_action_names_checked(element);
+    ignores_disabled_flag_for(
+        Some("AXLink"),
+        actions.as_deref().map_err(|&error| error),
+        false,
+    )
+}
+
+unsafe fn element_ignores_disabled_flag(element: AXUIElementRef) -> bool {
+    copy_string_attr(element, "AXRole").as_deref() == Some("AXLink")
+        && link_has_confirmed_no_actions(element)
+        && !element_in_web_content(element)
+}
+
 /// Refuse AX actions that macOS reports as disabled.
 ///
 /// This must be checked immediately before dispatch rather than trusting the
 /// cached snapshot value: foreground delivery can make a menu item live after
 /// it was resolved, while backgrounding can disable it in the other direction.
 pub fn ensure_ax_action_enabled(element_ptr: usize, action: &str) -> anyhow::Result<()> {
-    let enabled = unsafe { copy_bool_attr(element_ptr as AXUIElementRef, "AXEnabled") };
-    ensure_ax_enabled(enabled, action)
+    let element = element_ptr as AXUIElementRef;
+    let enabled = unsafe { copy_bool_attr(element, "AXEnabled") };
+    ensure_ax_enabled_if(enabled, action, || unsafe {
+        element_ignores_disabled_flag(element)
+    })
 }
 
 /// How long a read made right after a foreground activation waits for a
@@ -212,10 +325,28 @@ pub fn ensure_ax_action_enabled_after_activation(
     element_ptr: usize,
     action: &str,
 ) -> anyhow::Result<()> {
+    let element = element_ptr as AXUIElementRef;
     let deadline = std::time::Instant::now() + ACTIVATION_ENABLE_SETTLE;
+    let mut role_checked = false;
+    let mut is_link = false;
+    let mut in_web_content: Option<bool> = None;
     loop {
-        let enabled = unsafe { copy_bool_attr(element_ptr as AXUIElementRef, "AXEnabled") };
-        if enabled != Some(false) || std::time::Instant::now() >= deadline {
+        let enabled = unsafe { copy_bool_attr(element, "AXEnabled") };
+        if enabled != Some(false) {
+            return Ok(());
+        }
+        if !role_checked {
+            role_checked = true;
+            is_link = unsafe { copy_string_attr(element, "AXRole") }.as_deref() == Some("AXLink");
+        }
+        if is_link
+            && in_web_content != Some(true)
+            && unsafe { link_has_confirmed_no_actions(element) }
+            && !*in_web_content.get_or_insert_with(|| unsafe { element_in_web_content(element) })
+        {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
             return ensure_ax_enabled(enabled, action);
         }
         std::thread::sleep(ACTIVATION_ENABLE_POLL);
@@ -375,8 +506,202 @@ mod tests {
 
     #[test]
     fn enabled_or_unreported_state_is_allowed() {
-        assert!(ensure_ax_enabled(Some(true), "AXPress").is_ok());
-        assert!(ensure_ax_enabled(None, "AXPress").is_ok());
+        assert!(ensure_ax_enabled_if(Some(true), "AXPress", || {
+            panic!("must not probe when AXEnabled=true")
+        })
+        .is_ok());
+        assert!(ensure_ax_enabled_if(None, "AXPress", || {
+            panic!("must not probe when AXEnabled is absent")
+        })
+        .is_ok());
+    }
+
+    #[test]
+    fn only_confirmed_actionless_axlinks_ignore_axenabled_false() {
+        let empty: Vec<String> = vec![];
+        let nameless = vec!["Name:\nTarget:0x0".to_owned(), " ".to_owned()];
+        let press = vec!["AXPress".to_owned()];
+        let menu = vec!["AXShowMenu".to_owned()];
+        let custom = vec!["Name:Open\nTarget:0x0\nSelector:(null)".to_owned()];
+
+        assert!(ignores_disabled_flag_for(Some("AXLink"), Ok(&empty), false));
+        assert!(ignores_disabled_flag_for(
+            Some("AXLink"),
+            Ok(&nameless),
+            false
+        ));
+        assert!(ignores_disabled_flag_for(
+            Some("AXLink"),
+            Err(kAXErrorNoValue),
+            false
+        ));
+        assert!(ignores_disabled_flag_for(
+            Some("AXLink"),
+            Err(kAXErrorAttributeUnsupported),
+            false
+        ));
+        assert!(ignores_disabled_flag_for(
+            Some("AXLink"),
+            Err(kAXErrorActionUnsupported),
+            false
+        ));
+        assert!(ignores_disabled_flag_for(
+            Some("AXLink"),
+            Err(kAXErrorNotImplemented),
+            false
+        ));
+        assert!(ensure_ax_enabled_if(Some(false), "AXPress", || true).is_ok());
+
+        // Inside web content (AXWebArea), even confirmed-actionless links stay disabled.
+        assert!(!ignores_disabled_flag_for(Some("AXLink"), Ok(&empty), true));
+        assert!(!ignores_disabled_flag_for(
+            Some("AXLink"),
+            Err(kAXErrorNoValue),
+            true
+        ));
+
+        // Links advertising any action still fail as disabled.
+        assert!(!ignores_disabled_flag_for(
+            Some("AXLink"),
+            Ok(&press),
+            false
+        ));
+        assert!(!ignores_disabled_flag_for(Some("AXLink"), Ok(&menu), false));
+        assert!(!ignores_disabled_flag_for(
+            Some("AXLink"),
+            Ok(&custom),
+            false
+        ));
+
+        // Unreadable action reads fail closed so a disabled link is never bypassed.
+        for error in [
+            kAXErrorCannotComplete,
+            kAXErrorInvalidUIElement,
+            kAXErrorFailure,
+            kAXErrorAPIDisabled,
+        ] {
+            assert!(
+                !ignores_disabled_flag_for(Some("AXLink"), Err(error), false),
+                "{error}"
+            );
+        }
+
+        // Other roles and missing roles never ignore AXEnabled=false.
+        assert!(!ignores_disabled_flag_for(
+            Some("AXButton"),
+            Ok(&empty),
+            false
+        ));
+        assert!(!ignores_disabled_flag_for(
+            Some("AXStaticText"),
+            Ok(&empty),
+            false
+        ));
+        assert!(!ignores_disabled_flag_for(None, Ok(&empty), false));
+    }
+
+    #[test]
+    fn web_content_ancestor_walk_detects_web_areas_and_fails_closed() {
+        #[derive(Clone, Copy)]
+        struct Node {
+            parent: Option<usize>,
+            role: Option<&'static str>,
+        }
+        // Native sheet chain: 2(AXLink) -> 1(AXStaticText) -> 0(AXSheet)
+        // Native window chain: 4(AXLink) -> 3(AXWindow)
+        // Web chain: 7(AXLink) -> 6(AXGroup) -> 5(AXWebArea) -> 3(AXWindow)
+        // DocumentWeb chain: 9(AXLink) -> 8(AXDocumentWeb) -> 3(AXWindow)
+        // Missing parent: 11(AXLink) -> 10(AXGroup, parent None)
+        // Missing role: 13(AXLink) -> 12(None role) -> 3(AXWindow)
+        // Cycle: 15(AXLink) -> 14(AXGroup -> 15)
+        let tree = [
+            Node {
+                parent: None,
+                role: Some("AXSheet"),
+            },
+            Node {
+                parent: Some(0),
+                role: Some("AXStaticText"),
+            },
+            Node {
+                parent: Some(1),
+                role: Some("AXLink"),
+            },
+            Node {
+                parent: None,
+                role: Some("AXWindow"),
+            },
+            Node {
+                parent: Some(3),
+                role: Some("AXLink"),
+            },
+            Node {
+                parent: Some(3),
+                role: Some("AXWebArea"),
+            },
+            Node {
+                parent: Some(5),
+                role: Some("AXGroup"),
+            },
+            Node {
+                parent: Some(6),
+                role: Some("AXLink"),
+            },
+            Node {
+                parent: Some(3),
+                role: Some("AXDocumentWeb"),
+            },
+            Node {
+                parent: Some(8),
+                role: Some("AXLink"),
+            },
+            Node {
+                parent: None,
+                role: Some("AXGroup"),
+            },
+            Node {
+                parent: Some(10),
+                role: Some("AXLink"),
+            },
+            Node {
+                parent: Some(3),
+                role: None,
+            },
+            Node {
+                parent: Some(12),
+                role: Some("AXLink"),
+            },
+            Node {
+                parent: Some(15),
+                role: Some("AXGroup"),
+            },
+            Node {
+                parent: Some(14),
+                role: Some("AXLink"),
+            },
+        ];
+        let in_web = |start: usize| {
+            has_web_content_ancestor(
+                &start,
+                |&id| tree[id].parent,
+                |&id| tree[id].role.map(str::to_owned),
+                |a, b| a == b,
+            )
+        };
+        assert!(!in_web(2));
+        assert!(!in_web(4));
+        assert!(in_web(7));
+        assert!(in_web(9));
+        assert!(in_web(11));
+        assert!(in_web(13));
+        assert!(in_web(15));
+        // Exceeding MAX_WEB_ANCESTORS without a window/sheet boundary fails closed.
+        assert!(has_web_content_ancestor(
+            &0usize,
+            |&id| Some(id + 1),
+            |_| Some("AXGroup".to_owned()),
+            |a, b| a == b,
+        ));
     }
 
     #[test]

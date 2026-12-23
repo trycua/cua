@@ -426,6 +426,7 @@ pub struct ToolState {
     pub cursor_registry: Arc<CursorRegistry>,
     pub capture_service: Arc<cua_driver_core::capture_runtime::CaptureService>,
     pub mouse_hold: std::sync::Mutex<std::collections::HashMap<String, MouseHoldState>>,
+    pub(crate) cold_start: std::sync::Mutex<crate::walk_timeout::ColdStartTracker>,
     pub config: Arc<RwLock<DriverConfig>>,
 }
 
@@ -459,6 +460,7 @@ impl ToolState {
             cursor_registry: Arc::new(CursorRegistry::new()),
             capture_service,
             mouse_hold: std::sync::Mutex::new(Default::default()),
+            cold_start: std::sync::Mutex::new(crate::walk_timeout::ColdStartTracker::new()),
             config: Arc::new(RwLock::new(load_driver_config())),
         })
     }

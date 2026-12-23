@@ -76,12 +76,8 @@ fn select_x11_window(
     ))
 }
 
-fn is_helium(name: &str) -> bool {
-    std::path::Path::new(name)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.eq_ignore_ascii_case("helium"))
-}
+pub(crate) use crate::walk_timeout::is_chromium_identity;
+use crate::walk_timeout::{is_chromium, is_helium};
 
 fn hyprland_identity_matches(pid: u32, window_id: u64, owner_pid: u32, address: u64) -> bool {
     pid != 0 && window_id != 0 && owner_pid == pid && address == window_id
@@ -118,28 +114,6 @@ fn run_existing_profile_cleanup<T: Send + 'static>(
                 "exact browser cleanup worker panicked",
             )
         })
-}
-
-pub(crate) fn is_chromium_identity(name: &str) -> bool {
-    if is_helium(name) {
-        return true;
-    }
-    let name = name.to_ascii_lowercase();
-    let products = [
-        "chrome", "chromium", "electron", "brave", "edge", "msedge", "vivaldi", "opera", "arc",
-        "thorium", "iridium", "yandex",
-    ];
-    name.split(|ch: char| !ch.is_ascii_alphanumeric())
-        .any(|token| products.contains(&token))
-}
-
-fn is_chromium(name: &str) -> bool {
-    // BrowserOS neo ships as browserclaw. Match the executable only, not a
-    // directory token or a helper name, and keep product-specific setup off.
-    std::path::Path::new(name)
-        .file_name()
-        .is_some_and(|file| file == "browserclaw")
-        || is_chromium_identity(name)
 }
 
 fn browser_product(identity: &str) -> BrowserProduct {

@@ -435,7 +435,7 @@ mod tests {
         for ms in [100, 120_000] {
             set_at(&path, &json!({TIMEOUT_KEY: ms}), LINUX).unwrap();
             let saved = load_from(&path, LINUX);
-            for first_read in [None, Some(2_000)] {
+            for first_read in [None, Some(2_000), Some(4_000)] {
                 assert_eq!(saved.resolve_timeout(None, first_read), ms);
                 assert_eq!(saved.resolve_timeout(Some(&json!(750)), first_read), 750);
             }
@@ -443,7 +443,9 @@ mod tests {
         let (cleared, _) = set_at(&path, &json!({TIMEOUT_KEY: 0}), LINUX).unwrap();
         assert_eq!(cleared.resolve_timeout(None, None), TIMEOUT_MS_DEFAULT);
         assert_eq!(cleared.resolve_timeout(None, Some(2_000)), 2_000);
+        assert_eq!(cleared.resolve_timeout(None, Some(4_000)), 4_000);
         assert_eq!(cleared.resolve_timeout(Some(&json!(750)), Some(2_000)), 750);
+        assert_eq!(cleared.resolve_timeout(Some(&json!(750)), Some(4_000)), 750);
     }
 
     #[test]

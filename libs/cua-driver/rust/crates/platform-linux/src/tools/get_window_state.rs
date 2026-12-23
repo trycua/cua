@@ -705,8 +705,6 @@ pub struct GetWindowStateTool {
     pub(crate) state: Arc<ToolState>,
 }
 
-const COLD_START_WALK_TIMEOUT_MS: u64 = 2_000;
-
 /// The AT-SPI walker's own node budget when the caller gives none.
 const LINUX_DEFAULT_MAX_ELEMENTS: usize = 5_000;
 
@@ -868,15 +866,6 @@ impl Tool for GetWindowStateTool {
         let walk_defaults = cua_driver_core::walk_defaults::active();
         let max_elements = view.max_elements(&args, WALK_LIMITS, walk_defaults, observation_only);
         let max_depth = view.max_depth(&args, WALK_LIMITS, walk_defaults, observation_only);
-        let timeout_ms = walk_defaults.resolve_timeout(
-            args.get("timeout_ms"),
-            (!self
-                .state
-                .snapshots
-                .contains_semantic_window(pid as i32, xid))
-            .then_some(COLD_START_WALK_TIMEOUT_MS),
-        );
-        let walk_timeout = std::time::Duration::from_millis(timeout_ms);
 
         let process_is_live = crate::proc_fs::is_process_live(pid);
         // One connection for this observation. Do not cache window lists
@@ -934,6 +923,41 @@ impl Tool for GetWindowStateTool {
                  screenshot_out_file to force a capture.",
             );
         }
+        let wayland_app_name = wayland_meta
+            .as_ref()
+            .map(|meta| meta.app_name.as_str())
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned);
+        let instance_id = want_tree
+            .then(|| crate::proc_fs::process_instance_id(pid))
+            .flatten();
+        let is_cold = want_tree
+            && !self
+                .state
+                .cold_start
+                .lock()
+                .unwrap()
+                .is_warm(pid, xid, instance_id);
+        let is_chromium_known =
+            if is_cold && args.get("timeout_ms").is_none() && walk_defaults.timeout_ms.is_none() {
+                let app_name = wayland_app_name.clone();
+                Some(
+                    tokio::task::spawn_blocking(move || {
+                        crate::walk_timeout::is_chromium_process(pid, app_name.as_deref())
+                    })
+                    .await
+                    .unwrap_or(false),
+                )
+            } else {
+                None
+            };
+        let timeout_ms = crate::walk_timeout::resolve_walk_timeout_ms(
+            walk_defaults,
+            args.get("timeout_ms"),
+            is_cold,
+            is_chromium_known.unwrap_or(false),
+        );
+        let walk_timeout = std::time::Duration::from_millis(timeout_ms);
         let state = self.state.clone();
         let state_for_capture = state.clone();
         let query_for_walk = query.clone();
@@ -1144,6 +1168,15 @@ impl Tool for GetWindowStateTool {
                     );
                     let source_reason =
                         describe_tree_source(&tr, binds_window, timeout_ms, &mut header);
+                    let cold_start_reason = crate::walk_timeout::cold_start_timeout_reason(
+                        is_cold,
+                        tr.truncated,
+                        tr.truncation_reason.as_deref(),
+                        timeout_ms,
+                    );
+                    if let (None, Some(reason)) = (&source_reason, &cold_start_reason) {
+                        header.push_str(&format!("⚠️ {reason}\n"));
+                    }
                     header.push('\n');
                     let markdown_slot = content.len();
                     let markdown_header = header.clone();
@@ -1197,6 +1230,40 @@ impl Tool for GetWindowStateTool {
                         .flatten()
                         .unzip();
                     published_snapshot = snapshot_id.is_some();
+                    if is_cold && published_snapshot {
+                        let cold_budget = if tr.truncated
+                            && tr.truncation_reason.as_deref() == Some("timeout")
+                            && timeout_ms < crate::walk_timeout::COLD_START_CHROMIUM_WALK_TIMEOUT_MS
+                        {
+                            let is_chromium = match is_chromium_known {
+                                Some(known) => known,
+                                None => tokio::task::spawn_blocking(move || {
+                                    crate::walk_timeout::is_chromium_process(
+                                        pid,
+                                        wayland_app_name.as_deref(),
+                                    )
+                                })
+                                .await
+                                .unwrap_or(false),
+                            };
+                            crate::walk_timeout::cold_start_budget_ms(is_chromium)
+                        } else {
+                            crate::walk_timeout::COLD_START_WALK_TIMEOUT_MS
+                        };
+                        if crate::walk_timeout::should_mark_warm(
+                            true,
+                            tr.truncated,
+                            tr.truncation_reason.as_deref(),
+                            timeout_ms,
+                            cold_budget,
+                        ) {
+                            state
+                                .cold_start
+                                .lock()
+                                .unwrap()
+                                .mark_warm(pid, xid, instance_id);
+                        }
+                    }
                     invalidated.extend(replaced.into_iter().flatten());
 
                     // Structured `elements` array: one entry per actionable node.
@@ -1345,6 +1412,9 @@ impl Tool for GetWindowStateTool {
                     if let Some(reason) = source_reason {
                         structured["degraded"] = json!(true);
                         structured["degraded_reason"] = json!(reason);
+                    } else if let Some(reason) = cold_start_reason {
+                        structured["degraded"] = json!(true);
+                        structured["degraded_reason"] = json!(reason);
                     } else if count == 0 && tr.truncated {
                         structured["degraded"] = json!(true);
                         structured["degraded_reason"] =
@@ -1372,6 +1442,12 @@ impl Tool for GetWindowStateTool {
                         // recommendation is session-dependent (X11 → px,
                         // Wayland → foreground) — see non_ax_escalation.
                         structured["escalation"] = non_ax_escalation();
+                    }
+                    if let Some(note) =
+                        crate::walk_timeout::web_content_pending_note(tr.web_content_pending)
+                    {
+                        structured["web_content_pending"] = json!(note);
+                        content.push(cua_driver_core::protocol::Content::text(note));
                     }
                 }
 

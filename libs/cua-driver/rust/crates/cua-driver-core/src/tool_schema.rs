@@ -123,7 +123,7 @@ fn window_timeout_schema(default: u64) -> Value {
         "default": default,
         "description": format!(
             "Tree walk budget in ms (default {default}, configurable via get_window_state.timeout_ms). \
-             Linux allows 2000 ms on the first read if unset. On timeout the tree is partial \
+             Linux allows 2000 ms on the first read (4000 ms for Chromium/Electron) if unset. On timeout the tree is partial \
              (truncated:true, elements_complete:false). Raise the budget or narrow the read."
         )
     })
@@ -317,6 +317,9 @@ mod tests {
         assert_eq!(resolve_timeout_ms(Some(&json!(10_000_000))), TIMEOUT_MS_MAX);
         let schema = timeout_ms_schema();
         assert_eq!(schema["default"], TIMEOUT_MS_DEFAULT);
+        assert!(schema["description"].as_str().is_some_and(
+            |d| d.contains("2000 ms on the first read (4000 ms for Chromium/Electron)")
+        ));
         assert!(shared_schema_violations(
             "get_window_state",
             &json!({"type":"object","properties":{"timeout_ms": schema}})

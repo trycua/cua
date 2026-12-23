@@ -1715,11 +1715,76 @@ fn resolve_kwin_native_surface(
     })
 }
 
+/// Whether KWin puts an XWayland window's accessible `frame` where the client
+/// says it is: inside KWin's own title bar and borders, if any, or as the
+/// client's surface with the shadow it draws, which only the helper knows.
+/// Then the client's screen coordinates are KWin's. A client scaled differently
+/// from the display fits neither and stays on the general path.
+fn kwin_attests_xwayland_frame(
+    windows: &[crate::x11::WindowInfo],
+    pid: u32,
+    xid: u64,
+    frame: (i32, i32, i32, i32),
+    placement: impl FnOnce() -> Option<crate::wayland::kwin_capture::Placement>,
+    gate: KwinSurfaceGate,
+) -> bool {
+    if !gate.allowed || gate.is_popup || gate.native_wayland || pid == 0 || xid == 0 {
+        return false;
+    }
+    if frame.2 <= 0 || frame.3 <= 0 {
+        return false;
+    }
+    let Some(window) = windows
+        .iter()
+        .find(|window| window.xid == xid && window.pid == Some(pid))
+    else {
+        return false;
+    };
+    // How far `frame` is inside each edge. Both sides round under a display
+    // scale, by at most a pixel an edge.
+    let insets = |x: i32, y: i32, width: i64, height: i64| {
+        let (left, top) = (
+            i64::from(frame.0) - i64::from(x),
+            i64::from(frame.1) - i64::from(y),
+        );
+        let right = width - left - i64::from(frame.2);
+        let bottom = height - top - i64::from(frame.3);
+        (left, top, right, bottom)
+    };
+    let (left, top, right, bottom) = insets(
+        window.x,
+        window.y,
+        window.width.into(),
+        window.height.into(),
+    );
+    let border = -1..=32;
+    let decorated = border.contains(&left)
+        && border.contains(&right)
+        && border.contains(&bottom)
+        && (-1..=128).contains(&top)
+        && left.abs_diff(right) <= 2
+        // Below a title bar, not over it with the gap at the bottom.
+        && bottom <= top + 2;
+    let is_surface = || {
+        placement()
+            .filter(|placement| placement.pid == pid)
+            .and_then(|placement| placement.surface)
+            .is_some_and(|surface| {
+                let (left, top, right, bottom) =
+                    insets(surface.x, surface.y, surface.w.into(), surface.h.into());
+                [left, top, right, bottom]
+                    .iter()
+                    .all(|edge| edge.abs() <= 1)
+            })
+    };
+    decorated || is_surface()
+}
+
 #[cfg(test)]
 mod kwin_surface_origin_tests {
     use super::{
-        kwin_shadowed_surface_origin, kwin_surface_origin, resolve_kwin_native_surface,
-        screen_answer_overrides_window, KwinSurfaceGate,
+        kwin_attests_xwayland_frame, kwin_shadowed_surface_origin, kwin_surface_origin,
+        resolve_kwin_native_surface, screen_answer_overrides_window, KwinSurfaceGate,
     };
     use crate::wayland::kwin_capture::Placement;
     use crate::x11::WindowInfo;
@@ -2154,6 +2219,79 @@ mod kwin_surface_origin_tests {
             ),
             Some((0, 0))
         );
+    }
+
+    #[test]
+    fn an_xwayland_frame_is_attested_only_where_kwin_puts_it() {
+        let id = 0xE000_0001;
+        let attested = |window, frame, surface: Option<_>, gate| {
+            let windows = [sample_window(id, Some(42), window)];
+            let placement = || surface.map(|surface| placed(window, Some(surface)));
+            kwin_attests_xwayland_frame(&windows, 42, id, frame, placement, gate)
+        };
+        let gate = KwinSurfaceGate {
+            allowed: true,
+            is_popup: false,
+            native_wayland: false,
+        };
+        // Electron under KWin's title bar, without a helper.
+        let electron = (660, 364, 600, 436);
+        let frame = (660, 400, 600, 400);
+        assert!(attested(electron, frame, None, gate));
+        // Chromium rounds its frame outwards on displays at 110% and 175%.
+        for (window, frame) in [
+            ((571, 307, 601, 437), (570, 343, 602, 402)),
+            ((430, 220, 601, 437), (429, 256, 602, 400)),
+        ] {
+            assert!(attested(window, frame, None, gate));
+        }
+        // Chromium with its own shadow, at 100% and with the display and the
+        // client both at 125%.
+        for (window, frame, surface) in [
+            ((26, 20, 668, 458), (10, 10, 700, 500), (10, 10, 700, 500)),
+            ((26, 20, 669, 458), (9, 9, 702, 502), (10, 10, 701, 501)),
+        ] {
+            assert!(attested(window, frame, Some(surface), gate));
+            assert!(!attested(window, frame, None, gate));
+        }
+        // Firefox reports the window inside its shadow.
+        let (firefox, inner) = ((830, 507, 700, 500), (830, 507, 700, 500));
+        assert!(attested(firefox, inner, None, gate));
+        // Clients scaled to 125% and 110% on a display at 100%.
+        let scaled = Some((585, 350, 750, 500));
+        let window = (585, 314, 750, 536);
+        assert!(!attested(window, (468, 280, 600, 400), scaled, gate));
+        let window = (0, 0, 660, 476);
+        assert!(!attested(window, (0, 33, 600, 400), None, gate));
+        // GTK 4 doesn't know its place either, here in the screen's corner.
+        let (corner, local) = ((0, 0, 1000, 728), (0, 0, 1000, 700));
+        assert!(!attested(corner, local, None, gate));
+        // A scaled client in that corner shares two edges with its surface.
+        let (window, surface) = ((16, 10, 718, 458), Some((0, 0, 750, 500)));
+        assert!(!attested(window, (0, 0, 600, 400), surface, gate));
+        // No size, and coordinates that would overflow.
+        assert!(!attested((0, 0, 20, 20), (0, 0, 0, 0), None, gate));
+        let extreme = (i32::MIN, i32::MAX, i32::MAX, i32::MAX);
+        assert!(!attested(electron, extreme, None, gate));
+        // A native client doesn't know its place; popups and denied windows
+        // are never attested.
+        assert!(!attested(electron, (0, 0, 600, 400), None, gate));
+        for gate in [
+            KwinSurfaceGate {
+                native_wayland: true,
+                ..gate
+            },
+            KwinSurfaceGate {
+                is_popup: true,
+                ..gate
+            },
+            KwinSurfaceGate {
+                allowed: false,
+                ..gate
+            },
+        ] {
+            assert!(!attested(electron, frame, None, gate));
+        }
     }
 }
 
@@ -10799,12 +10937,20 @@ const MIN_WEB_CONTENT_VIEW_PX: i32 = 16;
 /// have negative origins, are smaller than [`MIN_WEB_CONTENT_VIEW_PX`], or
 /// imply a scale above [`MAX_WEB_CONTENT_SCALE`].
 fn web_content_scale(view: (i32, i32, i32, i32), document: (i32, i32, i32, i32)) -> Option<f64> {
+    if view.0 < 0 || view.1 < 0 || document.0 < 0 || document.1 < 0 {
+        return None;
+    }
+    screen_web_content_scale(view, document)
+}
+
+/// [`web_content_scale`] from screen positions, which are negative where a
+/// window is partly off the screen's left or top edge.
+fn screen_web_content_scale(
+    view: (i32, i32, i32, i32),
+    document: (i32, i32, i32, i32),
+) -> Option<f64> {
     if !crate::snapshot_queries::plausible_raw_extents(view)
         || !crate::snapshot_queries::plausible_raw_extents(document)
-        || view.0 < 0
-        || view.1 < 0
-        || document.0 < 0
-        || document.1 < 0
         || view.2 < MIN_WEB_CONTENT_VIEW_PX
         || view.3 < MIN_WEB_CONTENT_VIEW_PX
     {
@@ -10878,33 +11024,27 @@ fn project_scaled_screen_extents(
     project_screen_extents(raw, offset, document_origin)
 }
 
-fn web_content_scale_allowed(
-    kwin_surface: Option<(i32, i32)>,
-    xid: u64,
-    scoped_frame: Option<usize>,
-) -> bool {
-    kwin_surface.is_some() && xid != 0 && scoped_frame.is_some()
+fn web_content_scale_allowed(attested: bool, xid: u64, scoped_frame: Option<usize>) -> bool {
+    attested && xid != 0 && scoped_frame.is_some()
 }
 
-/// [`web_content_scale`] of the scoped window's visible pages. Only for native
-/// Wayland windows on KWin with an attested surface origin: an XWayland one is
-/// measured in X11 pixels, which its pages already use, and unattested or
-/// revoked windows stay on the unscaled path.
+/// [`web_content_scale`] of the scoped window's visible pages. Only for windows
+/// on KWin with an attested [`KwinOrigin`], whose frame is then known to be in
+/// logical pixels; unattested or revoked windows stay on the unscaled path.
 async fn web_content_scale_for_visited(
     visited: &[Visited<'_>],
     xid: u64,
     scoped_frame: Option<usize>,
-    kwin_surface: Option<(i32, i32)>,
+    attested: bool,
+    coord: CoordType,
 ) -> Option<f64> {
     use crate::wayland::kwin_capture;
-    if !web_content_scale_allowed(kwin_surface, xid, scoped_frame) {
+    if !web_content_scale_allowed(attested, xid, scoped_frame) {
         return None;
     }
     let scope = scoped_frame?;
     if !bounded_blocking(move || {
-        kwin_capture::knows_window(xid)
-            && kwin_capture::popup_owner(xid).is_none()
-            && kwin_capture::is_native_wayland(xid)
+        kwin_capture::knows_window(xid) && kwin_capture::popup_owner(xid).is_none()
     })
     .await
     .unwrap_or(false)
@@ -10920,12 +11060,11 @@ async fn web_content_scale_for_visited(
             && !node.in_web_doc
             && is_web_document_role(&node.role)
     }) {
-        let Some(extents) = window_extents(&node.acc).await else {
+        let Some(extents) = extents_in(&node.acc, coord).await else {
             continue;
         };
         if !crate::snapshot_queries::plausible_raw_extents(extents)
-            || extents.0 < 0
-            || extents.1 < 0
+            || (coord == CoordType::Window && (extents.0 < 0 || extents.1 < 0))
         {
             continue;
         }
@@ -10944,16 +11083,24 @@ async fn web_content_scale_for_visited(
     }
     let conn = shared_connection().await.ok()?;
     let view = call(accessible_for(conn, &view)).await?.ok()?;
-    let scale = web_content_scale(window_extents(&view).await?, extents)?;
+    let view = extents_in(&view, coord).await?;
+    let scale = match coord {
+        CoordType::Screen => screen_web_content_scale(view, extents),
+        _ => web_content_scale(view, extents),
+    }?;
     dlog!("element bounds: web content is reported at {scale} times its size");
     Some(scale)
 }
 
 async fn window_extents(acc: &AccessibleProxy<'_>) -> Option<(i32, i32, i32, i32)> {
+    extents_in(acc, CoordType::Window).await
+}
+
+async fn extents_in(acc: &AccessibleProxy<'_>, coord: CoordType) -> Option<(i32, i32, i32, i32)> {
     let component = call(call(acc.proxies()).await?.ok()?.component())
         .await?
         .ok()?;
-    call(component.get_extents(CoordType::Window)).await?.ok()
+    call(component.get_extents(coord)).await?.ok()
 }
 
 fn project_screen_extents(
@@ -11317,25 +11464,29 @@ async fn element_bounds_for_visited(
 /// the indexed elements, keyed by the display row's ordinal.
 type DisplayBounds = Vec<(usize, i32, i32, u32, u32)>;
 
-/// Where a native Wayland window's surface starts on a KWin screen. `None` when
-/// KWin capture is disabled or denied by the portal, for popups, for PID
-/// mismatches, for XWayland or unattested windows, or for a frame KWin's
-/// geometry does not explain; those keep the general path.
-async fn kwin_native_surface(
+/// What KWin attests about where a window is.
+enum KwinOrigin {
+    /// Where a native Wayland window's surface starts.
+    NativeSurface((i32, i32)),
+    /// That an XWayland client's own screen coordinates are right.
+    XWaylandClient,
+}
+
+/// The scoped window's [`KwinOrigin`]. `None` when KWin capture is disabled or
+/// denied by the portal, for popups, for PID mismatches, for unattested windows,
+/// or for a frame KWin's geometry does not explain; those keep the general path.
+async fn kwin_origin(
     visited: &[Visited<'_>],
     pid: u32,
     xid: u64,
     scoped_frame: Option<usize>,
-) -> Option<(i32, i32)> {
+) -> Option<KwinOrigin> {
     use crate::wayland::kwin_capture;
     if pid == 0 || xid == 0 || !crate::wayland::is_wayland() {
         return None;
     }
     let scope = scoped_frame?;
-    if !kwin_capture::listed(xid)
-        || kwin_capture::popup_owner(xid).is_some()
-        || !kwin_capture::is_native_wayland(xid)
-    {
+    if !kwin_capture::listed(xid) || kwin_capture::popup_owner(xid).is_some() {
         return None;
     }
     // `knows_window` checks `kwin_access::allowed()`, which may query the
@@ -11363,7 +11514,13 @@ async fn kwin_native_surface(
             native_wayland: kwin_capture::is_native_wayland(xid),
         };
         let placement = || kwin_capture::placement(xid);
-        resolve_kwin_native_surface(&windows, pid, xid, frame, placement, gate)
+        if gate.native_wayland {
+            resolve_kwin_native_surface(&windows, pid, xid, frame, placement, gate)
+                .map(KwinOrigin::NativeSurface)
+        } else {
+            kwin_attests_xwayland_frame(&windows, pid, xid, frame, placement, gate)
+                .then_some(KwinOrigin::XWaylandClient)
+        }
     })
     .await
     .flatten()
@@ -11404,7 +11561,11 @@ async fn element_and_display_bounds(
         bounded_blocking(move || window_to_screen_offset(pid, xid, window_title_owned.as_deref()))
             .await
             .flatten();
-    let kwin_surface = kwin_native_surface(visited, pid, xid, scoped_frame).await;
+    let (kwin_surface, xwayland_client) = match kwin_origin(visited, pid, xid, scoped_frame).await {
+        Some(KwinOrigin::NativeSurface(origin)) => (Some(origin), false),
+        Some(KwinOrigin::XWaylandClient) => (None, true),
+        None => (None, false),
+    };
     let offset = kwin_surface.or(offset);
     if crate::wayland::is_wayland()
         && (crate::wayland::hyprland::is_session() || crate::wayland::niri::is_session())
@@ -11594,12 +11755,21 @@ async fn element_and_display_bounds(
         || bounded_blocking(move || native_wayland_origin_attested(pid, xid))
             .await
             .unwrap_or(false);
-    let web_scale = if kwin_surface.is_some() {
+    // Under a scale, Chromium's Window extents for a page on X11 are its physical
+    // screen position less the frame's logical one. Its Screen extents are sound.
+    let web_coord = if xwayland_client {
+        CoordType::Screen
+    } else {
+        coord
+    };
+    let attested = kwin_surface.is_some() || xwayland_client;
+    let web_scale = if attested {
         within_half_budget(web_content_scale_for_visited(
             visited,
             xid,
             scoped_frame,
-            kwin_surface,
+            attested,
+            web_coord,
         ))
         .await
         .flatten()
@@ -11610,19 +11780,26 @@ async fn element_and_display_bounds(
         (node.frame_ordinal, node.has_component)
     })
     .map(|(idx, node)| async move {
-        let scale = web_scale.filter(|_| node.in_web_doc || is_web_document_role(&node.role));
+        let in_web_content = node.in_web_doc || is_web_document_role(&node.role);
+        let scale = web_scale.filter(|_| in_web_content);
+        let on_screen = in_web_content && xwayland_client;
         let proxies = call(node.acc.proxies()).await?.ok()?;
         let comp = call(proxies.component()).await?.ok()?;
         // A trustworthy Screen answer wins over the Window reconstruction
         // (see `screen_extents_trusted`); web content keeps its document
         // origin path.
-        if coord == CoordType::Window && !node.in_web_doc && scale.is_none() {
+        if coord == CoordType::Window && !node.in_web_doc && scale.is_none() && !on_screen {
             if let Some(Ok(raw)) = call(comp.get_extents(CoordType::Screen)).await {
                 if screen_answer_overrides_window(raw, display, origin_attested) {
                     return project_screen_extents(raw, (0, 0), None).map(|bounds| (idx, bounds));
                 }
             }
         }
+        let (coord, offset) = if on_screen {
+            (web_coord, (0, 0))
+        } else {
+            (coord, (offset_x, offset_y))
+        };
         if let Some(Ok(raw)) = call(comp.get_extents(coord)).await {
             if coord == CoordType::Screen && !node.in_web_doc && scale.is_none() {
                 if let Some(bounds) =
@@ -11631,18 +11808,13 @@ async fn element_and_display_bounds(
                     return Some((idx, bounds));
                 }
             }
-            let document_origin = if node.in_web_doc {
+            let document_origin = if node.in_web_doc && !on_screen {
                 web_document_origin
             } else {
                 None
             };
-            return project_scaled_screen_extents(
-                raw,
-                scale,
-                (offset_x, offset_y),
-                document_origin,
-            )
-            .map(|bounds| (idx, bounds));
+            return project_scaled_screen_extents(raw, scale, offset, document_origin)
+                .map(|bounds| (idx, bounds));
         }
         None
     });
@@ -11668,9 +11840,9 @@ async fn element_and_display_bounds(
 #[cfg(test)]
 mod web_content_scale_tests {
     use super::{
-        project_scaled_screen_extents, unscale_extents, web_content_scale,
-        web_content_scale_allowed, web_content_scale_for_visited, MAX_WEB_CONTENT_SCALE,
-        MIN_WEB_CONTENT_VIEW_PX,
+        project_scaled_screen_extents, screen_web_content_scale, unscale_extents,
+        web_content_scale, web_content_scale_allowed, web_content_scale_for_visited,
+        MAX_WEB_CONTENT_SCALE, MIN_WEB_CONTENT_VIEW_PX,
     };
 
     #[test]
@@ -11697,6 +11869,20 @@ mod web_content_scale_tests {
             unscale_extents((50, 86, 250, 75), 1.25),
             Some((40, 69, 200, 60))
         );
+    }
+
+    #[test]
+    fn a_window_partly_off_the_screen_still_gives_the_display_scale() {
+        // Chromium and Electron 39 under XWayland at 125%, 23 pixels past the
+        // left edge.
+        for (view, document) in [
+            ((-24, 106, 670, 373), (-30, 132, 838, 467)),
+            ((-24, 309, 600, 371), (-30, 386, 750, 464)),
+        ] {
+            assert_eq!(screen_web_content_scale(view, document), Some(1.25));
+            // A position in the window's own surface can't be negative.
+            assert_eq!(web_content_scale(view, document), None);
+        }
     }
 
     #[test]
@@ -11863,28 +12049,28 @@ mod web_content_scale_tests {
 
     #[tokio::test]
     async fn web_content_scale_requires_attested_kwin_surface() {
-        assert!(!web_content_scale_allowed(None, 0xE000_0001, Some(0)));
-        assert!(!web_content_scale_allowed(Some((10, 20)), 0, Some(0)));
-        assert!(!web_content_scale_allowed(
-            Some((10, 20)),
-            0xE000_0001,
-            None
-        ));
-        assert!(web_content_scale_allowed(
-            Some((10, 20)),
-            0xE000_0001,
-            Some(0)
-        ));
+        assert!(!web_content_scale_allowed(false, 0xE000_0001, Some(0)));
+        assert!(!web_content_scale_allowed(true, 0, Some(0)));
+        assert!(!web_content_scale_allowed(true, 0xE000_0001, None));
+        assert!(web_content_scale_allowed(true, 0xE000_0001, Some(0)));
         assert_eq!(
-            web_content_scale_for_visited(&[], 0xE000_0001, Some(0), None).await,
-            None
-        );
-        assert_eq!(
-            web_content_scale_for_visited(&[], 0, Some(0), Some((10, 20))).await,
+            web_content_scale_for_visited(
+                &[],
+                0xE000_0001,
+                Some(0),
+                false,
+                atspi::CoordType::Window
+            )
+            .await,
             None
         );
         assert_eq!(
-            web_content_scale_for_visited(&[], 0xE000_0001, None, Some((10, 20))).await,
+            web_content_scale_for_visited(&[], 0, Some(0), true, atspi::CoordType::Window).await,
+            None
+        );
+        assert_eq!(
+            web_content_scale_for_visited(&[], 0xE000_0001, None, true, atspi::CoordType::Window)
+                .await,
             None
         );
     }

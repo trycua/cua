@@ -533,7 +533,7 @@ impl Tool for DragTool {
             .await;
         }
 
-        let changes = super::finish_window_observation(snapshot).await;
+        let changes = snapshot.detect_async().await;
 
         crate::cursor::overlay::send_command(
             cursor_key.clone(),
@@ -578,30 +578,31 @@ impl Tool for DragTool {
             Ok(Ok(BackgroundDrag::SessionOpen)) => {
                 drag_and_drop_session_result(pid, wid, changes.result_suffix())
             }
-            Ok(Ok(outcome)) => ToolResult::text(format!(
-                "✅ Posted drag{btn_suffix}{mod_suffix} to pid {pid} window {wid} \
+            Ok(Ok(outcome)) => changes.result(
+                format!(
+                    "✅ Posted drag{btn_suffix}{mod_suffix} to pid {pid} window {wid} \
                  from window-pixel ({}, {}) → ({}, {}), \
                  screen ({}, {}) → ({}, {}) \
                  in {duration_ms}ms / {steps} steps ({route_note}; not driver-verified — \
-                 confirm via screenshot).{session_note}{}",
-                from_x as i64,
-                from_y as i64,
-                to_x as i64,
-                to_y as i64,
-                from_sx as i64,
-                from_sy as i64,
-                to_sx as i64,
-                to_sy as i64,
-                changes.result_suffix(),
-            ))
-            .with_structured(serde_json::json!({
-                "path": path,
-                "delivery_mode": if fg { "foreground" } else { "background" },
-                "verified": false,
-                "effect": "unverifiable",
-                "drag_session": outcome == BackgroundDrag::SessionDropped,
-                "focus_without_raise": focus_without_raise
-            })),
+                 confirm via screenshot).{session_note}",
+                    from_x as i64,
+                    from_y as i64,
+                    to_x as i64,
+                    to_y as i64,
+                    from_sx as i64,
+                    from_sy as i64,
+                    to_sx as i64,
+                    to_sy as i64,
+                ),
+                serde_json::json!({
+                    "path": path,
+                    "delivery_mode": if fg { "foreground" } else { "background" },
+                    "verified": false,
+                    "effect": "unverifiable",
+                    "drag_session": outcome == BackgroundDrag::SessionDropped,
+                    "focus_without_raise": focus_without_raise
+                }),
+            ),
             Ok(Err(e)) => crate::security_prompt::tool_result(&e)
                 .unwrap_or_else(|| ToolResult::error(format!("drag failed: {e}"))),
             Err(e) => ToolResult::error(format!("Task error: {e}")),
@@ -811,8 +812,16 @@ enum BackgroundDrag {
 /// settle briefly. A drag that started no session returns almost at once.
 fn await_drag_session_end(pid: i32) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while !drag_image_windows(pid).is_empty() && std::time::Instant::now() < deadline {
+    // The HID release has already had its own 100 ms to drain.
+    // Only a visible drag image needs the additional drop settle.
+    if drag_image_windows(pid).is_empty() {
+        return;
+    }
+    while std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(50));
+        if drag_image_windows(pid).is_empty() {
+            break;
+        }
     }
     std::thread::sleep(std::time::Duration::from_millis(150));
 }

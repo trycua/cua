@@ -200,10 +200,10 @@ impl Tool for DoubleClickTool {
                 },
             )
             .await;
-            let changes = super::finish_window_observation(snapshot).await;
+            let changes = snapshot.detect_async().await;
 
             return match result {
-                Ok(Ok(msg)) => ToolResult::text(format!("{msg}{}", changes.result_suffix())),
+                Ok(Ok(msg)) => changes.result(msg, Value::Null),
                 Ok(Err(e)) => super::element_disabled_error(pid, wid, &e, foreground)
                     .unwrap_or_else(|| ToolResult::error(format!("double_click failed: {e}"))),
                 Err(e) => ToolResult::error(format!("Task error: {e}")),

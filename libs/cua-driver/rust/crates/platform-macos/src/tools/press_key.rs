@@ -750,7 +750,7 @@ impl Tool for PressKeyTool {
         )
         .await;
 
-        let changes = super::finish_window_observation(snapshot).await;
+        let changes = snapshot.detect_async().await;
 
         let delivery_outcome = match result {
             Ok(result) => map_delivery_outcome(result),
@@ -775,7 +775,6 @@ impl Tool for PressKeyTool {
                         .await
                         .unwrap_or(false);
                 let mut structured = delivered_structured(confirmed, fg, chromium_embedder);
-                changes.add_window_identity(&mut structured);
                 let note = if under_lock {
                     structured["locked_input"] = true.into();
                     super::UNDER_LOCK_NOTE.to_owned()
@@ -784,16 +783,12 @@ impl Tool for PressKeyTool {
                 } else {
                     String::new()
                 };
-                ToolResult::text(format!(
-                    "✅ Pressed {display_key} on pid {pid}{label}.{note}{}",
-                    changes.result_suffix()
-                ))
-                .with_structured(structured)
-                .with_action_record(action_record(
-                    confirmed,
-                    fg,
-                    chromium_embedder,
-                ))
+                changes
+                    .result(
+                        format!("✅ Pressed {display_key} on pid {pid}{label}.{note}"),
+                        structured,
+                    )
+                    .with_action_record(action_record(confirmed, fg, chromium_embedder))
             }
             PressKeyDeliveryOutcome::Failed(error) => delivery_failed(error),
         }

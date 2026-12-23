@@ -13,7 +13,7 @@ use crate::ax::bindings::{
     kAXErrorInvalidUIElement, AXUIElementCopyAttributeValue, AXUIElementCopyElementAtPosition,
     AXUIElementCreateApplication, AXUIElementRef, AXUIElementSetMessagingTimeout,
 };
-use crate::ax::tree::{copy_title_element_text, title_or_title_element, AXNode};
+use crate::ax::tree::{title_element_text, title_or_title_element, AXNode};
 use crate::windows::WindowCover;
 use core_foundation::base::{CFEqual, CFRelease, CFTypeRef, TCFType};
 use core_foundation::string::CFString;
@@ -172,7 +172,12 @@ unsafe fn observe(element: AXUIElementRef) -> ElementObservation {
     let title = title_or_title_element(
         copy_string_attr(element, "AXTitle").as_deref(),
         description.as_deref(),
-        || copy_title_element_text(element, CHECK_TIMEOUT_S),
+        || {
+            title_element_text(
+                copy_element_attr(element, "AXTitleUIElement")?,
+                CHECK_TIMEOUT_S,
+            )
+        },
     );
     ElementObservation {
         valid: true,
@@ -514,13 +519,13 @@ fn finish(
 /// The token path: check the cached element against its fingerprint.
 /// `pixel` is true when the action is delivered as a pointer event at the
 /// element's centre (button=middle) rather than an AX action.
-pub async fn guard_element(
+pub(crate) fn guard_element(
     store: &GuardStore,
-    tool: &str,
     pid: i32,
     window_id: u32,
     args: &Value,
     element_ptr: usize,
+    target: &crate::ax::snapshot::ClickTarget<'_>,
     pixel: bool,
 ) -> Outcome {
     if !fp::mode().checks() {
@@ -547,10 +552,17 @@ pub async fn guard_element(
             relocate: None,
         };
     };
-    let tool = tool.to_owned();
-    let verdict = tokio::task::spawn_blocking(move || unsafe {
+    let verdict = unsafe {
+        let identity = target.identity;
         let element = element_ptr as AXUIElementRef;
-        let now = observe(element);
+        let now = ElementObservation {
+            valid: true,
+            role: Some(identity.role.clone()),
+            label: label_of(identity.title.as_deref(), identity.description.as_deref()),
+            identifier: identity.identifier.clone().filter(|s| !s.is_empty()),
+            frame: target.frame.map(Rect::from_array),
+            ..Default::default()
+        };
         let delivery = if pixel {
             Delivery::Pixel
         } else {
@@ -589,11 +601,9 @@ pub async fn guard_element(
             }
         }
         verdict
-    })
-    .await
-    .unwrap_or(Verdict::Ok);
+    };
     finish(
-        &tool,
+        "click",
         verdict,
         Some(TargetClass::Rich),
         "ax",

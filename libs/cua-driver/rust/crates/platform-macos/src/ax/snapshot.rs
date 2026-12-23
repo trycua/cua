@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use super::bindings::AXUIElementRef;
+use super::batch::{NodeAttr, NodeAttributes};
+use super::bindings::{copy_action_names, AXUIElementRef};
 use super::tree::{AXNode, AX_MESSAGING_TIMEOUT_SECONDS};
 use core_foundation::base::{CFRelease, CFRetain, CFTypeRef};
 use cua_driver_core::snapshot_store::{SnapshotPayload, SnapshotStore};
@@ -10,10 +11,10 @@ use cua_driver_core::snapshot_store::{SnapshotPayload, SnapshotStore};
 /// say which control it is, read and normalised the way the tree prints them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ObservedIdentity {
-    role: String,
-    title: Option<String>,
-    description: Option<String>,
-    identifier: Option<String>,
+    pub(crate) role: String,
+    pub(crate) title: Option<String>,
+    pub(crate) description: Option<String>,
+    pub(crate) identifier: Option<String>,
 }
 
 impl ObservedIdentity {
@@ -26,24 +27,24 @@ impl ObservedIdentity {
         }
     }
 
-    unsafe fn read(ptr: usize) -> Self {
-        let [role, title, description, identifier] = super::batch::copy_string_attrs(
-            ptr as AXUIElementRef,
-            ["AXRole", "AXTitle", "AXDescription", "AXIdentifier"],
-        );
+    unsafe fn read(attrs: &NodeAttributes) -> Option<Self> {
+        let role = attrs.string(NodeAttr::Role)?;
+        let title = attrs.string(NodeAttr::Title);
+        let description = attrs.string(NodeAttr::Description);
+        let identifier = attrs.string(NodeAttr::Identifier);
         let title =
             super::tree::title_or_title_element(title.as_deref(), description.as_deref(), || {
-                super::tree::copy_title_element_text(
-                    ptr as AXUIElementRef,
+                super::tree::title_element_text(
+                    attrs.title_element()?,
                     AX_MESSAGING_TIMEOUT_SECONDS,
                 )
             });
-        Self {
-            role: role.unwrap_or_else(|| "AXUnknown".into()),
+        (!attrs.timed_out()).then(|| Self {
+            role,
             title: normalized_label(title),
             description: normalized_label(description),
             identifier,
-        }
+        })
     }
 }
 
@@ -52,6 +53,15 @@ fn normalized_label(value: Option<String>) -> Option<String> {
 }
 
 pub struct RetainedElement(usize, Option<ObservedIdentity>);
+
+/// A live read for one admission. Re-read after activation or a structural
+/// notification. Neither the frame nor advertised actions identify a token.
+pub(crate) struct ClickTarget<'a> {
+    pub identity: &'a ObservedIdentity,
+    pub frame: Option<[f64; 4]>,
+    pub actions: Vec<String>,
+    pub epoch: u64,
+}
 
 impl RetainedElement {
     pub fn as_ptr(&self) -> usize {
@@ -62,9 +72,28 @@ impl RetainedElement {
     /// control values or layout as identity. The retained AX object alone does
     /// not prove that a button still represents the observed action.
     pub fn observed_identity_is_current(&self) -> bool {
-        self.1.as_ref().is_some_and(|expected| {
-            self.0 != 0 && unsafe { ObservedIdentity::read(self.0) } == *expected
+        self.checked_attributes().is_some()
+    }
+
+    pub(crate) fn click_target(&self) -> Option<ClickTarget<'_>> {
+        let epoch = cua_driver_core::desktop_state::desktop().snapshot().epoch;
+        let attrs = self.checked_attributes()?;
+        Some(ClickTarget {
+            identity: self.1.as_ref()?,
+            frame: unsafe { attrs.screen_rect() },
+            actions: unsafe { copy_action_names(self.0 as AXUIElementRef) },
+            epoch,
         })
+    }
+
+    fn checked_attributes(&self) -> Option<NodeAttributes> {
+        let expected = self.1.as_ref()?;
+        if self.0 == 0 {
+            return None;
+        }
+        let attrs = unsafe { NodeAttributes::for_click(self.0 as AXUIElementRef) };
+        let live = unsafe { ObservedIdentity::read(&attrs)? };
+        (live == *expected).then_some(attrs)
     }
 
     /// Take a +1 reference on an AX element pointer (0 is kept as null).

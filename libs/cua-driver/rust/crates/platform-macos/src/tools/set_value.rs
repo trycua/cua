@@ -246,8 +246,7 @@ impl Tool for SetValueTool {
                 screen_x,
                 screen_y,
                 target_rect,
-            )
-            .await;
+            );
             self.state
                 .cursor_registry
                 .update_position(&cursor_key, screen_x, screen_y);
@@ -288,7 +287,6 @@ impl Tool for SetValueTool {
         // child option which can trigger app activation in some setups.
         let prior_front = apps::frontmost_pid();
         let snapshot = WindowChangeDetector::snapshot(prior_front);
-        let settle_guard = element_guard.clone();
         // The mutation lease is shared with the worker, which takes and
         // restores the key window: a cancelled call keeps it until the worker
         // is done, and a finished one keeps it through cleanup and the
@@ -329,20 +327,9 @@ impl Tool for SetValueTool {
             Err(error) => Err(error),
         };
 
-        // A native text write the read-back confirmed is done once the field
-        // holds the value; the result need not wait out the window-change
-        // report window for it. Web content's AX echo proves nothing, so it
-        // keeps the full wait.
-        let changes = match &result {
-            Ok(Ok(outcome)) if !ax_echo_surface && outcome.verified == Some(true) => {
-                let settled = watch_field_settle(settle_guard, outcome.value.clone());
-                snapshot.detect_async_until(settled).await
-            }
-            _ => {
-                drop(settle_guard);
-                snapshot.detect_async().await
-            }
-        };
+        // Value verification is part of the write. Window observations
+        // neither delay it nor turn a web accessibility echo into proof.
+        let changes = snapshot.detect_async().await;
         let disturbance = disturbance_note(undone_before, crate::key_focus_guard::undone());
 
         match result {
@@ -356,7 +343,6 @@ impl Tool for SetValueTool {
                 apply_verification_label(&mut outcome);
                 let committed = outcome.committed;
                 let mut msg = outcome.detail;
-                msg.push_str(&changes.result_suffix());
                 let verified = outcome.verified.unwrap_or(false);
                 let mut structured = serde_json::json!({
                     "path": outcome.path,
@@ -387,7 +373,7 @@ impl Tool for SetValueTool {
                                    manipulate the control through its pixel action."
                     });
                 }
-                ToolResult::text(msg).with_structured(structured)
+                changes.result(msg, structured)
             }
             Ok(Err(e)) => match e.downcast_ref::<PopupMenuWouldRaise>() {
                 Some(refused) => {
@@ -485,7 +471,7 @@ async fn calc_set_value(
         },
     )
     .await;
-    let changes = super::finish_window_observation(snapshot).await;
+    let changes = snapshot.detect_async().await;
     let shown = match result {
         Ok(Ok(shown)) => shown,
         Ok(Err(error)) => {
@@ -525,9 +511,8 @@ async fn calc_set_value(
     if let Some(Some(shown)) = shown {
         structured["cell_value"] = serde_json::json!(shown);
     }
-    changes.add_window_identity(&mut structured);
-    ToolResult::text(format!("{detail}{}", changes.result_suffix()))
-        .with_structured(structured)
+    changes
+        .result(detail, structured)
         .with_action_record(calc_cell_record(verified))
 }
 
@@ -952,6 +937,9 @@ fn refused_keystroke_plan(plan: &WritePlan, advertised: &[String]) -> Option<Wri
 /// AppKit can clobber an accepted `AXFocused` write with the window's
 /// remembered first responder.
 fn take_keyboard_focus(pid: i32, element_ptr: usize) -> bool {
+    if crate::input::ax_actions::is_element_focused(pid, element_ptr) {
+        return true;
+    }
     for _ in 0..2 {
         let _ = crate::input::ax_actions::focus_element(element_ptr);
         std::thread::sleep(FOCUS_SETTLE);
@@ -1179,8 +1167,6 @@ fn judge_commit(
 /// it — the same trap `type_text` already documents.
 struct SetValueOutcome {
     detail: String,
-    /// The field's value as read back after the write, when readable.
-    value: Option<String>,
     verified: Option<bool>,
     /// `Some(false)` when the element already held the requested value, so the
     /// write was a no-op. Lets callers distinguish "idempotent" from "applied".
@@ -1268,7 +1254,6 @@ fn set_value_blocking(
         )
         .map(|choice| SetValueOutcome {
             detail: choice.detail,
-            value: None,
             verified: choice.verified,
             changed: choice.changed,
             not_applied: false,
@@ -1428,7 +1413,6 @@ fn set_value_blocking(
                     },
                     document.note()
                 ),
-                value: after,
                 verified,
                 changed,
                 // A secure text field reads back empty or masked, so its
@@ -1451,7 +1435,6 @@ fn set_value_blocking(
                     detail: format!(
                         "✅ Set AXValue on [{element_index}] {role} via AXIncrement/AXDecrement stepping."
                     ),
-                    value: after,
                     verified,
                     changed,
                     not_applied: false,
@@ -1469,77 +1452,6 @@ fn set_value_blocking(
         }
     }
 }
-
-/// How long a written field must keep its read-back value before the result
-/// returns without waiting out the window-change report window.
-const FIELD_QUIET: std::time::Duration = std::time::Duration::from_millis(150);
-
-/// Whether a written field has settled: it has held the value its read-back
-/// confirmed for [`FIELD_QUIET`] since the write. A field that reads anything
-/// else even once (a later change, a rejection, an unreadable or lost element)
-/// never settles, and the result waits the usual report window instead.
-struct FieldSettle {
-    expected: Option<String>,
-    written_at: std::time::Instant,
-}
-
-impl FieldSettle {
-    fn new(expected: Option<String>, written_at: std::time::Instant) -> Self {
-        Self {
-            expected,
-            written_at,
-        }
-    }
-
-    /// False once a read has ruled settling out.
-    fn can_settle(&self) -> bool {
-        self.expected.is_some()
-    }
-
-    /// Record one read of the field at `now`; true once it has settled.
-    fn observe(&mut self, now: std::time::Instant, current: Option<&str>) -> bool {
-        if self.expected.is_none() || current != self.expected.as_deref() {
-            self.expected = None;
-            return false;
-        }
-        now.duration_since(self.written_at) >= FIELD_QUIET
-    }
-}
-
-/// Watch a written field on its own thread and return a check that is true
-/// once it has settled. The detector's poll loop only reads the flag, so an
-/// app that stops answering accessibility calls stalls this thread, never the
-/// window-change watch or its focus-steal lease. The thread ends when the
-/// field settles or reads anything else, or when the detector drops the check.
-fn watch_field_settle(
-    element: crate::ax::snapshot::RetainedElement,
-    expected: Option<String>,
-) -> impl FnMut() -> bool + Send + 'static {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let settled = Arc::new(AtomicBool::new(false));
-    let flag = Arc::downgrade(&settled);
-    let mut settle = FieldSettle::new(expected, std::time::Instant::now());
-    let _ = std::thread::Builder::new()
-        .name("cua-field-settle".into())
-        .spawn(move || loop {
-            std::thread::sleep(FIELD_POLL);
-            if flag.strong_count() == 0 {
-                return;
-            }
-            let current =
-                unsafe { copy_string_attr(element.as_ptr() as AXUIElementRef, "AXValue") };
-            let done = settle.observe(std::time::Instant::now(), current.as_deref());
-            match flag.upgrade() {
-                Some(flag) if done => return flag.store(true, Ordering::Release),
-                Some(_) if settle.can_settle() => {}
-                _ => return,
-            }
-        });
-    move || settled.load(Ordering::Acquire)
-}
-
-/// How often [`watch_field_settle`] re-reads the field.
-const FIELD_POLL: std::time::Duration = std::time::Duration::from_millis(25);
 
 /// A terminal that commits `AXValue` writes to its pty (kitty) reads blank
 /// while unfocused, so a blank read-back there proves nothing. Terminal.app
@@ -1695,7 +1607,6 @@ fn retype_blocking(
         detail: format!(
             "{gesture} through the app's own editing pipeline.{delivery}{commit_detail}"
         ),
-        value: after,
         verified,
         changed,
         committed,
@@ -2144,9 +2055,6 @@ pub(super) fn background_popup_open_refusal(
     element_index: Option<usize>,
     element: AXUIElementRef,
 ) -> Option<cua_driver_core::protocol::ToolResult> {
-    if unsafe { copy_string_attr(element, "AXRole") }.as_deref() != Some("AXPopUpButton") {
-        return None;
-    }
     if is_chromium_web_popup(pid, window_id, element) {
         // A page-drawn dropdown opens its list in the page, which raises no
         // window even when another app's window covers the browser.
@@ -3377,6 +3285,7 @@ mod tests {
 
     #[test]
     fn popup_probe_timeout_is_bounded_and_strictly_positive() {
+        use std::time::Duration;
         let now = std::time::Instant::now();
         assert_eq!(super::popup_probe_timeout_seconds(now, now), None);
         assert_eq!(
@@ -3401,11 +3310,10 @@ mod tests {
         classify_write, commit_written_value, file_name_needs_rename, honest_verdict,
         is_file_name_cell, is_get_info_name_field, judge_commit, keystrokes_for_host,
         needs_clear_first, not_applied_result, refused_keystroke_plan, text_field_host,
-        write_not_applied, write_plan, FieldSettle, SetValueOutcome, TextFieldHost, WritePlan,
-        FIELD_QUIET, GET_INFO_RENAME_ROUTE, LIST_RENAME_ROUTE,
+        write_not_applied, write_plan, SetValueOutcome, TextFieldHost, WritePlan,
+        GET_INFO_RENAME_ROUTE, LIST_RENAME_ROUTE,
     };
     use cua_driver_contract::ActionCommit;
-    use std::time::Duration;
 
     #[test]
     fn a_listed_file_name_is_a_file_name_cell() {
@@ -3669,7 +3577,6 @@ mod tests {
     ) -> SetValueOutcome {
         SetValueOutcome {
             detail: detail.to_owned(),
-            value: None,
             verified,
             changed: Some(true),
             committed,
@@ -3958,36 +3865,6 @@ mod tests {
             classify_write(None, Some("25.0"), "25", true),
             (Some(true), None)
         );
-    }
-
-    #[test]
-    fn a_field_that_keeps_its_value_settles_after_the_quiet_period() {
-        let t0 = std::time::Instant::now();
-        let mut settle = FieldSettle::new(Some("hello".into()), t0);
-        assert!(!settle.observe(t0 + Duration::from_millis(25), Some("hello")));
-        assert!(!settle.observe(t0 + Duration::from_millis(125), Some("hello")));
-        assert!(settle.can_settle());
-        assert!(settle.observe(t0 + FIELD_QUIET, Some("hello")));
-    }
-
-    #[test]
-    fn a_field_that_changes_after_the_write_never_settles() {
-        let t0 = std::time::Instant::now();
-        let mut settle = FieldSettle::new(Some("hello".into()), t0);
-        assert!(!settle.observe(t0 + Duration::from_millis(50), Some("HELLO")));
-        // Changing back does not restart the clock: the field is not quiet.
-        assert!(!settle.observe(t0 + Duration::from_millis(400), Some("hello")));
-    }
-
-    #[test]
-    fn an_unreadable_or_unknown_field_never_settles() {
-        let t0 = std::time::Instant::now();
-        let mut lost = FieldSettle::new(Some("hello".into()), t0);
-        assert!(!lost.observe(t0 + Duration::from_millis(50), None));
-        assert!(!lost.observe(t0 + Duration::from_millis(400), Some("hello")));
-        assert!(!lost.can_settle());
-        let mut unknown = FieldSettle::new(None, t0);
-        assert!(!unknown.observe(t0 + Duration::from_millis(400), None));
     }
 
     #[test]

@@ -534,50 +534,62 @@ async fn decide_background_window_action(
     action: cua_driver_core::background_input::BackgroundAction,
     locked_input: bool,
 ) -> Result<bool, cua_driver_core::protocol::ToolResult> {
+    let element_guard =
+        element_ptr.map(|ptr| unsafe { crate::ax::snapshot::RetainedElement::retain(ptr) });
+    tokio::task::spawn_blocking(move || {
+        decide_background_window_action_blocking(
+            pid,
+            window_id,
+            element_guard.as_ref().map(|guard| guard.as_ptr()),
+            action,
+            locked_input,
+        )
+    })
+    .await
+    .map_err(|error| {
+        cua_driver_core::protocol::ToolResult::error(format!(
+            "Could not gather exact-target facts for pid {pid} window {window_id}: {error}"
+        ))
+    })?
+}
+
+/// The caller holds the mutation lease and retains any addressed element.
+fn decide_background_window_action_blocking(
+    pid: i32,
+    window_id: u32,
+    element_ptr: Option<usize>,
+    action: cua_driver_core::background_input::BackgroundAction,
+    locked_input: bool,
+) -> Result<bool, cua_driver_core::protocol::ToolResult> {
     use cua_driver_core::background_input::{
         decide_background_input_under_lock, BackgroundInputDecision, ElementAncestry,
         ExactWindowTarget,
     };
-    let element_guard =
-        element_ptr.map(|ptr| unsafe { crate::ax::snapshot::RetainedElement::retain(ptr) });
     let target = ExactWindowTarget { pid, window_id };
-    let (facts, decision) = match tokio::task::spawn_blocking(move || {
-        let element_ptr = element_guard.as_ref().map(|guard| guard.as_ptr());
-        let mut source = LiveFactSource::new(pid, window_id, element_ptr);
-        let (facts, decision, _) = cua_driver_core::background_retry::decide_with_retry(
-            &mut source,
-            cua_driver_core::background_retry::RetryPolicy::DEFAULT,
-            |facts| {
-                if locked_input && facts.screen_locked {
-                    return decide_background_input_under_lock(target, facts, action);
-                }
-                // An unproven item of a Catalyst-style menu: is a menu of the
-                // app still on screen (so a refusal does not leave it open
-                // silently)?
-                // A blocked app answers none of these reads; each would wait out
-                // the messaging timeout, so skip them while it is blocked.
-                let menu_open = facts.element == ElementAncestry::Unproven
-                    && !facts.app_unresponsive
-                    && element_ptr.is_some_and(|ptr| unsafe {
-                        crate::ax::exact_target::in_parentless_menu(
-                            ptr as crate::ax::bindings::AXUIElementRef,
-                        )
-                    })
-                    && crate::windows::menu_window_ids(pid).is_some_and(|ids| !ids.is_empty());
-                decide_with_open_menu(target, facts, action, menu_open)
-            },
-        );
-        (facts, decision)
-    })
-    .await
-    {
-        Ok(gathered) => gathered,
-        Err(error) => {
-            return Err(cua_driver_core::protocol::ToolResult::error(format!(
-                "Could not gather exact-target facts for pid {pid} window {window_id}: {error}"
-            )));
-        }
-    };
+    let mut source = LiveFactSource::new(pid, window_id, element_ptr);
+    let (facts, decision, _) = cua_driver_core::background_retry::decide_with_retry(
+        &mut source,
+        cua_driver_core::background_retry::RetryPolicy::DEFAULT,
+        |facts| {
+            if locked_input && facts.screen_locked {
+                return decide_background_input_under_lock(target, facts, action);
+            }
+            // An unproven item of a Catalyst-style menu: is a menu of the
+            // app still on screen (so a refusal does not leave it open
+            // silently)?
+            // A blocked app answers none of these reads; each would wait out
+            // the messaging timeout, so skip them while it is blocked.
+            let menu_open = facts.element == ElementAncestry::Unproven
+                && !facts.app_unresponsive
+                && element_ptr.is_some_and(|ptr| unsafe {
+                    crate::ax::exact_target::in_parentless_menu(
+                        ptr as crate::ax::bindings::AXUIElementRef,
+                    )
+                })
+                && crate::windows::menu_window_ids(pid).is_some_and(|ids| !ids.is_empty());
+            decide_with_open_menu(target, facts, action, menu_open)
+        },
+    );
     let under_lock = locked_input && facts.screen_locked;
     match decision {
         BackgroundInputDecision::Execute { .. } => Ok(under_lock),
@@ -950,14 +962,6 @@ pub(crate) async fn acquire_background_mutation(pid: i32) -> BackgroundMutationL
         pid,
         _guard: crate::background_mutation::acquire(pid).await,
     }
-}
-
-/// Finish the synchronous report. The host controls the suppression
-/// deadline through `CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS`.
-pub(crate) async fn finish_window_observation(
-    snapshot: crate::window_change_detector::Snapshot,
-) -> crate::window_change_detector::Changes {
-    snapshot.detect_async().await
 }
 
 /// Outcome of focusing a target before dispatching a keyboard tool.

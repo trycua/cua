@@ -162,6 +162,35 @@ describe("the Linux install tree", () => {
   });
 });
 
+describe("the Windows install tree", () => {
+  const dirs: string[] = [];
+  afterEach(() => dirs.splice(0).forEach((d) => rmSync(d, { recursive: true, force: true })));
+
+  function windowsApp(files: string[]): string {
+    const root = mkdtempSync(path.join(tmpdir(), "cua-win-unpacked-"));
+    dirs.push(root);
+    const native = path.join(root, "resources", "native");
+    mkdirSync(native, { recursive: true });
+    for (const f of files) writeFileSync(path.join(native, f), "x");
+    return root;
+  }
+
+  it("requires cua-netgw.exe beside cua.exe on both x64 and arm64", async () => {
+    const packager = { appInfo: { productFilename: "Cua Spaces" }, signIf: async () => undefined };
+    const x64 = ["cua_spaces_ffi.dll", "cua_node_runtime.node", "cua.exe", "cua-microvm-init"];
+    await expect(config.afterPack({ electronPlatformName: "win32", arch: 1, appOutDir: windowsApp(x64), packager })).rejects.toThrow(/cua-netgw\.exe/);
+    await expect(
+      config.afterPack({ electronPlatformName: "win32", arch: 1, appOutDir: windowsApp([...x64, "cua-netgw.exe"]), packager }),
+    ).resolves.toBeUndefined();
+
+    const arm64 = ["cua_spaces_ffi.dll", "cua_node_runtime.node", "cua.exe"];
+    await expect(config.afterPack({ electronPlatformName: "win32", arch: 3, appOutDir: windowsApp(arm64), packager })).rejects.toThrow(/cua-netgw\.exe/);
+    await expect(
+      config.afterPack({ electronPlatformName: "win32", arch: 3, appOutDir: windowsApp([...arm64, "cua-netgw.exe"]), packager }),
+    ).resolves.toBeUndefined();
+  });
+});
+
 describe("windowIconPath", () => {
   const base = { packaged: true, resourcesPath: "/opt/Cua Spaces/resources", devIconsDir: "/src/icons", exists: () => true };
 

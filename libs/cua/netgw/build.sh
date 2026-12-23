@@ -20,7 +20,9 @@ out="$(cd "$out" && pwd)"
 version="${CUA_NETGW_VERSION:-dev}"
 goos="${GOOS:-$(go env GOOS)}"
 build() { # <goarch> <output>
-  (cd "$here" && CGO_ENABLED=0 GOOS="$goos" GOARCH="$1" go build -trimpath \
+  # -buildvcs=false: Go runs `git status` for VCS stamping, which exits 128 in
+  # containerized CI checkouts owned by a different UID; main.version is set below.
+  (cd "$here" && CGO_ENABLED=0 GOOS="$goos" GOARCH="$1" go build -trimpath -buildvcs=false \
     -ldflags "-s -w -X main.version=$version" -o "$2" ./cmd/cua-netgw)
 }
 if [ "$goos" = windows ]; then

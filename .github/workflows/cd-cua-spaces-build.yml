@@ -762,10 +762,13 @@ jobs:
           SIGNED: ${{ steps.signing.outputs.azure }}
           ARCH: ${{ matrix.arch }}
         run: |
+          $unpacked = if ($env:ARCH -eq 'arm64') { 'dist/win-arm64-unpacked' } else { 'dist/win-unpacked' }
+          $netgw = Join-Path $unpacked 'resources/native/cua-netgw.exe'
+          if (-not (Test-Path $netgw)) { throw "no $netgw in dist" }
           $files = @(Get-ChildItem dist -Filter *.exe) + @(Get-ChildItem dist/win-unpacked, dist/win-arm64-unpacked -Filter "Cua Spaces.exe" -ErrorAction SilentlyContinue)
           if ($files.Count -lt 2) { throw "no Windows installer for $env:ARCH in dist" }
           if (-not (Test-Path "dist/Cua-Spaces-Setup-$env:VERSION-$env:ARCH.exe")) { throw "no Cua-Spaces-Setup-$env:VERSION-$env:ARCH.exe in dist" }
-          foreach ($file in $files) {
+          foreach ($file in $files + @(Get-Item $netgw)) {
             $signature = Get-AuthenticodeSignature -FilePath $file.FullName
             Write-Host "$($file.Name): $($signature.Status)"
             if ($env:SIGNED -eq 'true' -and $signature.Status -ne 'Valid') { throw "$($file.Name) is not Authenticode-signed" }

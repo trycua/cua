@@ -830,6 +830,8 @@ impl Runtime {
     /// Drops everything this runtime caches for `key`.
     async fn evict(&self, key: &str) {
         self.forget(key).await;
+        #[cfg(feature = "spaces")]
+        let _ = self.spaces().forget_connection(key).await;
         self.inner.shares.revoke_sandbox(key);
         #[cfg(feature = "spaces")]
         if let Some(hub) = self.inner.share_hub.get() {
@@ -1576,19 +1578,42 @@ impl Runtime {
     /// Resumes.
     pub async fn resume(&self, name: &str) -> Result<()> {
         let key = self.key(name).await?;
-        match self.handle(&key).await {
+        let target = match self.handle(&key).await {
             // A local VM that was stopped boots with a new address (Lume,
             // a Mac microVM) or new host ports (a Linux microVM):
             // `refresh_handle` below points the cached handle at them.
-            Ok(sandbox) => sandbox.resume().await?,
+            Ok(sandbox) => Ok(sandbox),
             // A stopped local VM or container is not connected to (connect
             // wants it running): the manager resumes it by its record.
             Err(e) => match self.stopped_local(&key).await {
-                Some(state_name) => self.inner.sandboxes.resume(&state_name).await?,
+                Some(stopped) => Err(stopped),
                 None => return Err(e),
             },
+        };
+        #[cfg(feature = "spaces")]
+        let boot_paused = match &target {
+            Err((_, paused)) => Some(*paused),
+            Ok(_) => match self.inner.sandboxes.power_state(&Self::state_name(&key)) {
+                Some(cua_sandbox_core::PowerState::Stopped) => Some(false),
+                Some(cua_sandbox_core::PowerState::Suspended) => Some(true),
+                _ => None,
+            },
+        };
+        self.inner.envs.lock().await.remove(&key);
+        #[cfg(feature = "spaces")]
+        if let Some(paused) = boot_paused {
+            self.prepare_space_boot(&key, paused).await;
         }
+        let res = match target {
+            Ok(sandbox) => sandbox.resume().await,
+            Err((state_name, _)) => self.inner.sandboxes.resume(&state_name).await,
+        };
         self.refresh_handle(&key).await;
+        res?;
+        #[cfg(feature = "spaces")]
+        if boot_paused.is_some() {
+            self.spaces().after_local_boot(&key).await;
+        }
         Ok(())
     }
 
@@ -1598,13 +1623,28 @@ impl Runtime {
         for name in self.inner.sandboxes.mend_local().await {
             if let Ok(key) = self.key(&name).await {
                 self.refresh_handle(&key).await;
+                #[cfg(feature = "spaces")]
+                self.spaces().after_local_boot(&key).await;
             }
         }
     }
 
-    /// A sandbox that booted again may listen on new host ports (a microVM
-    /// picks them on every boot): point its cached handle and env connection
-    /// at the endpoints its record now holds.
+    /// Drops a registered local Space's cached connection, hotspot, and
+    /// extension attachments (such as Cua Volume) before a sandbox-level
+    /// reboot. When `paused` is true, forgets only the cached connection so we
+    /// do not wait on a `DetachVolume` RPC against a frozen guest.
+    #[cfg(feature = "spaces")]
+    async fn prepare_space_boot(&self, key: &str, paused: bool) {
+        if paused {
+            let _ = self.spaces().forget_connection(key).await;
+        } else {
+            self.spaces().before_local_boot(key).await;
+        }
+    }
+
+    /// A sandbox that booted again may listen on new host ports (a container
+    /// or microVM picks them on every boot): point its cached handle and env
+    /// connection at the endpoints its record now holds.
     async fn refresh_handle(&self, key: &str) {
         self.inner.envs.lock().await.remove(key);
         // The Space of this sandbox caches its own connection (what the
@@ -1615,25 +1655,41 @@ impl Runtime {
         // resume must too. Not a Space: nothing is cached.
         #[cfg(feature = "spaces")]
         let _ = self.spaces().forget_connection(key).await;
-        let Ok(r) = SandboxRef::parse(key) else {
-            return;
+        let incarnation = self.incarnation(key);
+        let fresh = match SandboxRef::parse(key) {
+            Ok(r) => match self.inner.sandboxes.resolve_ref_among(&r, vec![]).await {
+                Ok(r) => self.inner.sandboxes.connect_ref(&r).await.ok(),
+                Err(_) => None,
+            },
+            Err(_) => None,
         };
-        let Ok(r) = self.inner.sandboxes.resolve_ref_among(&r, vec![]).await else {
-            return;
-        };
-        let Ok(fresh) = self.inner.sandboxes.connect_ref(&r).await else {
-            return;
-        };
-        if let Some(h) = self.inner.handles.lock().unwrap().get_mut(key) {
-            h.sandbox = fresh;
+        let mut handles = self.inner.handles.lock().unwrap();
+        match fresh {
+            Some(fresh) => {
+                if let Some(h) = handles.get_mut(key) {
+                    h.sandbox = fresh;
+                    h.incarnation = incarnation;
+                }
+            }
+            None => {
+                // Drop a stale persisted handle so a failed reconnect after a
+                // partial restart cannot keep dialing the old port; keep
+                // ephemeral/direct handles that have no state file to re-read.
+                if handles
+                    .get(key)
+                    .is_some_and(|h| matches!(h.incarnation, Incarnation::Is(_)))
+                {
+                    handles.remove(key);
+                }
+            }
         }
     }
 
-    /// The state name of `key` when it is a local or provider sandbox (a
-    /// cloud VM) with a state file whose instance is not running (stopped,
-    /// or suspended by another process), so lifecycle calls go through the
-    /// manager instead of a handle.
-    async fn stopped_local(&self, key: &str) -> Option<String> {
+    /// The state name of `key` and whether it is paused (`Suspended`) when it
+    /// is a local or provider sandbox (a cloud VM) with a state file whose
+    /// instance is not running (stopped, or suspended by another process), so
+    /// lifecycle calls go through the manager instead of a handle.
+    async fn stopped_local(&self, key: &str) -> Option<(String, bool)> {
         if key.starts_with("cloud:") || key.starts_with("direct:") || key.starts_with("relay:") {
             return None;
         }
@@ -1642,7 +1698,7 @@ impl Runtime {
         (matches!(info.provider, ProviderKind::Local | ProviderKind::Contrib)
             && info.id == key
             && matches!(info.status, Status::Stopped | Status::Suspended))
-        .then_some(state_name)
+        .then_some((state_name, info.status == Status::Suspended))
     }
 
     /// Drops the handle and the cached connection of `name` (a bare name
@@ -1677,15 +1733,32 @@ impl Runtime {
     /// Restarts.
     pub async fn restart(&self, name: &str) -> Result<()> {
         let key = self.key(name).await?;
-        self.inner.envs.lock().await.remove(&key);
-        match self.handle(&key).await {
-            Ok(sandbox) => sandbox.restart().await?,
+        let target = match self.handle(&key).await {
+            Ok(sandbox) => Ok(sandbox),
             Err(e) => match self.stopped_local(&key).await {
-                Some(state_name) => self.inner.sandboxes.restart(&state_name).await?,
+                Some(stopped) => Err(stopped),
                 None => return Err(e),
             },
-        }
+        };
+        #[cfg(feature = "spaces")]
+        let paused = match &target {
+            Err((_, paused)) => *paused,
+            Ok(_) => {
+                self.inner.sandboxes.power_state(&Self::state_name(&key))
+                    == Some(cua_sandbox_core::PowerState::Suspended)
+            }
+        };
+        self.inner.envs.lock().await.remove(&key);
+        #[cfg(feature = "spaces")]
+        self.prepare_space_boot(&key, paused).await;
+        let res = match target {
+            Ok(sandbox) => sandbox.restart().await,
+            Err((state_name, _)) => self.inner.sandboxes.restart(&state_name).await,
+        };
         self.refresh_handle(&key).await;
+        res?;
+        #[cfg(feature = "spaces")]
+        self.spaces().after_local_boot(&key).await;
         Ok(())
     }
 
@@ -1693,15 +1766,32 @@ impl Runtime {
     /// its own disk (see [`cua_sandbox_core::Sandboxes::resize`]).
     pub async fn resize(&self, name: &str, shape: &cua_vmm::Resize) -> Result<()> {
         let key = self.key(name).await?;
-        self.inner.envs.lock().await.remove(&key);
-        match self.handle(&key).await {
-            Ok(sandbox) => sandbox.resize(shape).await?,
+        let target = match self.handle(&key).await {
+            Ok(sandbox) => Ok(sandbox),
             Err(e) => match self.stopped_local(&key).await {
-                Some(state_name) => self.inner.sandboxes.resize(&state_name, shape).await?,
+                Some(stopped) => Err(stopped),
                 None => return Err(e),
             },
-        }
+        };
+        #[cfg(feature = "spaces")]
+        let paused = match &target {
+            Err((_, paused)) => *paused,
+            Ok(_) => {
+                self.inner.sandboxes.power_state(&Self::state_name(&key))
+                    == Some(cua_sandbox_core::PowerState::Suspended)
+            }
+        };
+        self.inner.envs.lock().await.remove(&key);
+        #[cfg(feature = "spaces")]
+        self.prepare_space_boot(&key, paused).await;
+        let res = match target {
+            Ok(sandbox) => sandbox.resize(shape).await,
+            Err((state_name, _)) => self.inner.sandboxes.resize(&state_name, shape).await,
+        };
         self.refresh_handle(&key).await;
+        res?;
+        #[cfg(feature = "spaces")]
+        self.spaces().after_local_boot(&key).await;
         Ok(())
     }
 

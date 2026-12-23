@@ -33,6 +33,13 @@ pub(crate) fn service_port(services: &BTreeMap<String, u16>, service: &str) -> R
         ))),
     }
 }
+/// Parses the trailing numeric port from an optional `host:port` endpoint string.
+fn endpoint_port(s: &Option<String>) -> Option<u16> {
+    s.as_deref()
+        .and_then(|a| a.rsplit(':').next())
+        .and_then(|p| p.parse::<u16>().ok())
+}
+
 use serde_json::{Map, Value};
 use std::{
     collections::BTreeMap,
@@ -1404,11 +1411,6 @@ impl Sandboxes {
         if let Some(b) = &ep.bulk {
             extra.insert("bulk".into(), Value::String(b.clone()));
         }
-        let port_of = |s: &Option<String>| {
-            s.as_deref()
-                .and_then(|a| a.rsplit(':').next())
-                .and_then(|p| p.parse::<u16>().ok())
-        };
         self.inner.state.save(&SandboxState::Local(LocalState {
             name: name.into(),
             runtime_type: backend.into(),
@@ -1416,8 +1418,8 @@ impl Sandboxes {
             host: ep.host.clone(),
             api_port,
             exposed_ports: Some(ep.ports.iter().map(|(g, h)| (g.to_string(), *h)).collect()),
-            vnc_port: port_of(&ep.vnc),
-            qmp_port: port_of(&ep.qmp),
+            vnc_port: endpoint_port(&ep.vnc),
+            qmp_port: endpoint_port(&ep.qmp),
             os_type: Some(os.to_string()),
             memory_mb: Some(o.memory_mb),
             cpu_count: Some(o.cpus),
@@ -2038,8 +2040,9 @@ impl Sandboxes {
     pub async fn resume(&self, name: &str) -> Result<()> {
         match self.kind_of(name)? {
             (ProviderKind::Local, _) => {
-                let inst = self.local()?.resume(name).await?;
-                self.record_endpoints(name, &inst)?;
+                let rt = self.local()?;
+                let inst = rt.resume(name).await?;
+                self.record_or_fetch_endpoints(rt, name, &inst).await?;
                 self.inner.state.set_status(name, "running")?;
                 // A resumed VM reports running once it has an address; what
                 // its create waited for (a Space's cua-spacesd: 20 to 40 s
@@ -2071,9 +2074,28 @@ impl Sandboxes {
         }
     }
 
+    /// Persists `inst`'s endpoints, falling back to querying `rt.endpoints`
+    /// when a runtime's `resume` or `resize` returns no published ports.
+    async fn record_or_fetch_endpoints(
+        &self,
+        rt: &Arc<dyn LocalRuntime>,
+        name: &str,
+        inst: &LocalInstance,
+    ) -> Result<()> {
+        if !inst.endpoints.ports.is_empty() {
+            return self.record_endpoints(name, inst);
+        }
+        if let Ok(ep) = rt.endpoints(name).await
+            && !ep.ports.is_empty()
+        {
+            return self.record_endpoints_map(name, &ep);
+        }
+        self.record_endpoints(name, inst)
+    }
+
     /// Records where a local instance that booted again listens: a runtime
-    /// may publish its ports on new host ports (a microVM picks them on
-    /// every boot), and connections must not go to the old ones.
+    /// may publish its ports on new host ports (a container or microVM picks
+    /// them on every boot), and connections must not go to the old ones.
     fn record_endpoints(&self, name: &str, inst: &LocalInstance) -> Result<()> {
         self.record_endpoints_map(name, &inst.endpoints)
     }
@@ -2083,15 +2105,45 @@ impl Sandboxes {
         name: &str,
         ep: &crate::runtime::LocalEndpoints,
     ) -> Result<()> {
-        if ep.ports.is_empty() {
+        if ep.ports.is_empty() && ep.vnc.is_none() && ep.qmp.is_none() {
             return Ok(());
         }
         if let Some(SandboxState::Local(mut l)) = self.inner.state.load(name) {
-            l.host = ep.host.clone();
-            if let Some(port) = ep.ports.get(&ENV_PORT).copied() {
-                l.api_port = port;
+            if !ep.host.is_empty() {
+                l.host = ep.host.clone();
             }
-            l.exposed_ports = Some(ep.ports.iter().map(|(g, h)| (g.to_string(), *h)).collect());
+            if !ep.ports.is_empty() {
+                let env_port = l
+                    .extra
+                    .get("services")
+                    .and_then(|v| v.get("env"))
+                    .and_then(Value::as_u64)
+                    .and_then(|p| u16::try_from(p).ok())
+                    .unwrap_or(ENV_PORT);
+                if let Some(port) = ep
+                    .ports
+                    .get(&env_port)
+                    .or_else(|| ep.ports.get(&ENV_PORT))
+                    .or_else(|| ep.ports.values().next())
+                    .copied()
+                {
+                    l.api_port = port;
+                }
+                l.exposed_ports = Some(ep.ports.iter().map(|(g, h)| (g.to_string(), *h)).collect());
+            }
+            if let Some(vnc) = endpoint_port(&ep.vnc) {
+                l.vnc_port = Some(vnc);
+            }
+            if let Some(qmp) = endpoint_port(&ep.qmp) {
+                l.qmp_port = Some(qmp);
+            }
+            if let Some(b) = &ep.bulk {
+                l.extra.insert("bulk".into(), Value::String(b.clone()));
+            }
+            if let Some(c) = &ep.container_id {
+                l.extra
+                    .insert("container_id".into(), Value::String(c.clone()));
+            }
             self.inner.state.save(&SandboxState::Local(l))?;
         }
         Ok(())
@@ -2204,7 +2256,7 @@ impl Sandboxes {
                 let rt = self.local()?;
                 rt.stop(name).await?;
                 let inst = rt.resume(name).await?;
-                self.record_endpoints(name, &inst)?;
+                self.record_or_fetch_endpoints(rt, name, &inst).await?;
                 self.inner.state.set_status(name, "running")?;
                 // Restarted means answering, as a resume and a resize are
                 // waited for: a VM's resume returns while its guest boots.
@@ -2224,8 +2276,9 @@ impl Sandboxes {
     pub async fn resize(&self, name: &str, shape: &cua_vmm::Resize) -> Result<()> {
         match self.kind_of(name)? {
             (ProviderKind::Local, _) => {
-                let inst = self.local()?.resize(name, shape).await?;
-                self.record_endpoints(name, &inst)?;
+                let rt = self.local()?;
+                let inst = rt.resize(name, shape).await?;
+                self.record_or_fetch_endpoints(rt, name, &inst).await?;
                 if let Some(SandboxState::Local(mut l)) = self.inner.state.load(name) {
                     if let Some(c) = shape.cpus {
                         l.cpu_count = Some(c);
@@ -2345,8 +2398,12 @@ impl Sandboxes {
         };
         match self.kind_of(name)? {
             (ProviderKind::Local, s) => {
-                let status = self.local()?.status_on(name, s.runtime_type()).await?;
+                let rt = self.local()?;
+                let status = rt.status_on(name, s.runtime_type()).await?;
                 if status == InstanceStatus::Running {
+                    if let Ok(ep) = rt.endpoints(name).await {
+                        self.record_endpoints_map(name, &ep)?;
+                    }
                     return self.inner.state.set_status(name, "running");
                 }
                 self.resume(name).await

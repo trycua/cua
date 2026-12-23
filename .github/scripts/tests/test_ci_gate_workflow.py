@@ -801,18 +801,61 @@ def test_the_quick_workflow_a_fork_relies_on_is_safe_to_run_on_its_code():
 
 
 def test_quick_stage_runs_once_per_commit():
-    steps = yaml.safe_load((WORKFLOWS / 'ci-quick.yml').read_text())['jobs']['quick']['steps']
-    restore, *middle, save = [s for s in steps if s.get('id') == 'marker' or 'if' in s or 'cache' in str(s.get('uses', ''))]
-    key = 'ci-quick-pass-${{ github.sha }}'
-    assert restore['uses'].startswith('actions/cache/restore@') and restore['with']['key'] == key
-    assert save['uses'].startswith('actions/cache/save@') and save['with']['key'] == key
-    assert steps[0] is restore
-    # Every step after the restore is skipped on a hit; the save runs last, after the checks passed
-    # (a failing step stops the job before it, so a failure is never cached).
-    for step in steps[1:]:
-        assert step['if'] == "steps.marker.outputs.cache-hit != 'true'", step.get('name', step.get('uses'))
-    assert steps[-1] is save
-    assert any('bin/ci --quick' in str(s.get('run', '')) for s in middle)
+    jobs = yaml.safe_load((WORKFLOWS / 'ci-quick.yml').read_text())['jobs']
+    standalone = "contains(github.workflow_ref, '/.github/workflows/ci-quick.yml@')"
+    assert '!' + standalone in jobs['scope']['if']
+    assert jobs['quick']['if'] == (
+        standalone + " && (github.event_name == 'pull_request' || "
+        "(github.event_name == 'merge_group' && vars.CI_QUEUE_RUNS == 'true'))")
+    assert 'ci-quick-pass' not in str(jobs)
+    check, = [s for s in jobs['quick']['steps'] if s.get('name') == 'bin/ci --quick']
+    assert 'if' not in check and check['env']['CUA_CI_REQUIRE_TOOLS'] == '1'
+    assert check['run'] == 'python3 bin/ci --quick --no-install'
+    assert 'scripts/images/install-crane.sh' in str(jobs['quick']['steps'])
+
+
+@pytest.mark.parametrize('change', [
+    'ok', 'missing', 'failure', 'skipped', 'neutral', 'cancelled', 'queued', 'other-event',
+    'other-sha', 'no-job', 'skipped-job', 'api', 'queue-skipped', 'queue-ok', 'queue-failure',
+])
+def test_quick_is_required_even_with_a_local_signoff(change):
+    gate = STEPS['Require standalone Quick']
+    assert gate['env']['PR_SHA'] == '${{ steps.signoff.outputs.sha }}'
+    assert gate['env']['QUEUE_RUNS'] == '${{ vars.CI_QUEUE_RUNS }}'
+    run = dict(id=21, run_attempt=3, created_at=T1, status='completed', event='pull_request',
+               head_sha=HEAD_SHA, conclusion='success')
+    if change in {'failure', 'skipped', 'neutral', 'cancelled'}:
+        run['conclusion'] = change
+    if change == 'queued':
+        run.update(status='queued', conclusion=None)
+    if change == 'other-event':
+        run['event'] = 'push'
+    if change == 'other-sha':
+        run['head_sha'] = 'b' * 40
+    older = dict(run, id=20, created_at=T0, status='completed', conclusion='success')
+    queue = dict(run, event='merge_group', head_sha='queue', id=30,
+                 conclusion='failure' if change == 'queue-failure' else 'success')
+    stub = """
+gh() {
+  echo "$2" >&2
+  case "$2" in
+    *head_sha=queue*event=merge_group*) echo "$QUEUE" ;;
+    *head_sha="$PR_SHA"*event=pull_request*) echo "$RUNS" ;;
+    */21/attempts/3/jobs*|*/30/attempts/3/jobs*) echo "$JOBS" ;;
+    *) return 1 ;;
+  esac
+}
+"""
+    jobs = [{'name': 'scope', 'conclusion': 'success'}]
+    if change != 'no-job':
+        jobs.append({'name': 'quick', 'conclusion': 'skipped' if change == 'skipped-job' else 'success'})
+    env = dict(os.environ, GITHUB_REPOSITORY='test/repo', PR_SHA=HEAD_SHA, QUEUE_SHA='queue',
+               QUEUE_RUNS='true' if change in {'queue-ok', 'queue-failure'} else '',
+               RUNS='bad' if change == 'api' else json.dumps({'workflow_runs': [] if change == 'missing' else [run, older]}),
+               QUEUE=json.dumps({'workflow_runs': [queue]}), JOBS=json.dumps({'jobs': jobs}))
+    done = subprocess.run(['bash', '-e', '-c', stub + gate['run']], capture_output=True, text=True, env=env)
+    assert (done.returncode == 0) == (change in {'ok', 'queue-skipped', 'queue-ok'}), done.stderr
+    assert ('event=merge_group' in done.stderr) == (change in {'queue-ok', 'queue-failure'})
 
 
 # Merge queue runs (CUA-3856): the listing for the queue commit answers QROWS, the pull request head ROWS.

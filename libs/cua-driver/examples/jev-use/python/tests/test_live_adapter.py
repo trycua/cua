@@ -32,16 +32,16 @@ class LiveAdapterTest(unittest.TestCase):
             "tab_id": "tab",
             "page": {"url": "http://fixture.test/"},
             "outline": "textbox verification value",
-            "refs": [
+            "controls": [
                 {
                     "role": "textbox",
                     "name": "verification value",
-                    "ref": "p1:0",
+                    "objectId": "p1:0",
                     "value": None,
                 }
             ],
         }
-        snapshot["refs"][0]["value"] = "expected"
+        snapshot["controls"][0]["value"] = "expected"
         payload = json.loads(
             (
                 Path(__file__).resolve().parents[2] / "fixtures/parse-visual-regions-submit-v1.json"
@@ -74,7 +74,7 @@ class LiveAdapterTest(unittest.TestCase):
         self.assertNotIn("expected", json.dumps(FakeClient.request["state"]))
 
     def test_live_adapter_rejects_id_outside_the_supplied_table(self) -> None:
-        snapshot = {"target_id": "target", "tab_id": "tab", "refs": []}
+        snapshot = {"target_id": "target", "tab_id": "tab", "controls": []}
         candidates = build_candidates(snapshot, "expected")
 
         class UnknownClient(FakeClient):

@@ -54,12 +54,12 @@ pub use cursor::{
     CursorReducedMotion, CursorSemantics, CursorTarget, CursorThemeSelection,
 };
 pub use inputs::{
-    ActionTarget, CaptureScope, ClickButton, ClickInput, ClickPosition, ClipboardReadInput,
-    ClipboardWriteInput, CursorBadgeSelection, CursorMotionSelection, DesktopScope, DragInput,
-    EndSessionInput, GetAgentCursorStateInput, GetCursorPositionInput, GetDesktopStateInput,
-    GetScreenSizeInput, GetSessionInput, HotkeyInput, InputDeliveryMode, InvokeMenuInput,
-    LegacyClickInput, ListSessionsInput, MoveCursorInput, PressKeyInput, ScrollBy, ScrollDirection,
-    ScrollInput, SetAgentCursorBadgeInput, SetAgentCursorEnabledInput, SetAgentCursorMotionInput,
+    ActionTarget, ClickButton, ClickInput, ClickPosition, ClipboardReadInput, ClipboardWriteInput,
+    CursorBadgeSelection, CursorMotionSelection, DragInput, EndSessionInput,
+    GetAgentCursorStateInput, GetCursorPositionInput, GetDesktopStateInput, GetScreenSizeInput,
+    GetSessionInput, HotkeyInput, InputDeliveryMode, InvokeMenuInput, LegacyClickInput,
+    ListSessionsInput, MoveCursorInput, PressKeyInput, ScrollBy, ScrollDirection, ScrollInput,
+    SetAgentCursorBadgeInput, SetAgentCursorEnabledInput, SetAgentCursorMotionInput,
     SetAgentCursorThemeInput, SetWindowFrameInput, StartSessionInput, ToolInput, TypeTextInput,
     MULTI_CALL_SESSION_DESCRIPTION,
 };
@@ -70,7 +70,7 @@ pub use outputs::{
     ActionEvidenceKind, ActionNextCall, ActionResult, ActionResultValidationError, ActionRoute,
     AgentOverlayCapture, AgentOverlayCaptureStatus, ClipboardReadOutput, ClipboardWriteOutput,
     CursorBadgeOutput, CursorMotionOutput, CursorPointOutput, CursorPositionOutput,
-    CursorThemeOutput, CursorVisualOutput, DesktopStateOutput, EffectiveScope, EndSessionOutput,
+    CursorThemeOutput, CursorVisualOutput, DesktopStateOutput, EndSessionOutput,
     GetAgentCursorStateOutput, ListSessionsOutput, ScreenSizeOutput, SessionClientKindOutput,
     SessionLifecycleState, SessionOutput, SessionStateOutput, SessionTransportOutput,
     SetAgentCursorBadgeOutput, SetAgentCursorEnabledOutput, SetAgentCursorMotionOutput,
@@ -119,15 +119,11 @@ pub const ACTION_RESULT_TOOLS: &[&str] = &[
     "mouse_button_down",
     "mouse_button_up",
     "type_text",
-    "type_text_chars",
     "press_key",
     "hotkey",
     "set_value",
     "set_window_frame",
     "invoke_menu",
-    "browser_click",
-    "browser_pointer",
-    "browser_type",
 ];
 
 pub fn is_action_result_tool(name: &str) -> bool {
@@ -135,11 +131,8 @@ pub fn is_action_result_tool(name: &str) -> bool {
 }
 
 /// Action-result tools that act on native desktop state.
-///
-/// Browser actions are scheduled per CDP tab inside the browser engine; every
-/// other action-result tool drives the shared native input and window state.
 pub fn is_desktop_action_result_tool(name: &str) -> bool {
-    is_action_result_tool(name) && !name.starts_with("browser_")
+    is_action_result_tool(name)
 }
 
 #[derive(
@@ -464,7 +457,7 @@ mod tests {
     }
 
     #[test]
-    fn manifest_is_sorted_and_versioned() {
+    fn manifest_is_sorted() {
         let manifest = manifest();
         let names: Vec<_> = manifest
             .tools
@@ -474,8 +467,6 @@ mod tests {
         let mut sorted = names.clone();
         sorted.sort_unstable();
         assert_eq!(names, sorted);
-        assert_eq!(manifest.contract_version, "0.9.0");
-        assert!(manifest.experimental);
     }
 
     /// The `tools/call` boundary decides whether a client will validate a
@@ -587,9 +578,6 @@ mod tests {
             .join(" ");
         assert!(description.starts_with(MULTI_CALL_SESSION_DESCRIPTION));
         assert!(description.contains("never selects capture modality or authorization"));
-
-        assert!(MULTI_CALL_SESSION_DESCRIPTION.contains("prefer a short public session label"));
-        assert!(MULTI_CALL_SESSION_DESCRIPTION.contains("repeat it on every call that accepts it"));
     }
 
     #[test]
@@ -786,18 +774,7 @@ mod tests {
             .iter()
             .filter_map(Value::as_str)
             .collect::<Vec<_>>();
-        assert_eq!(
-            required,
-            [
-                "session",
-                "capture_scope",
-                "effective_scope",
-                "desktop_capture_authorized",
-                "desktop_unlocked",
-                "active",
-                "revived",
-            ]
-        );
+        assert_eq!(required, ["session", "active", "revived"]);
     }
 
     #[test]

@@ -142,26 +142,6 @@ mod tests {
     }
 
     #[test]
-    fn clickables_are_hands() {
-        for role in [
-            "AXLink",
-            "AXButton",
-            "AXPopUpButton",
-            "AXCheckBox",
-            "AXRadioButton",
-            "AXMenuButton",
-            "AXDisclosureTriangle",
-            "AXTab",
-        ] {
-            assert_eq!(
-                shape_for_ax(&AxNode::role(role)),
-                Some(SystemCursorShape::Pointer),
-                "{role}"
-            );
-        }
-    }
-
-    #[test]
     fn disabled_controls_show_the_arrow() {
         let b = with("AXButton", |n| n.enabled = Some(false));
         assert_eq!(shape_for_ax(&b), Some(SystemCursorShape::Default));

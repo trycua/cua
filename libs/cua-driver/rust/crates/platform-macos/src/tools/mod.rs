@@ -7,11 +7,19 @@ mod agent_display;
 mod bring_to_front;
 mod calc_cell;
 mod capture_binding;
+mod check_permissions;
 mod click;
 mod clipboard;
+mod cursor_tools;
+pub(crate) mod desktop_pointer_guard;
 mod double_click;
 mod drag;
+mod get_config;
+mod get_cursor_position;
+mod get_desktop_state;
+pub(crate) mod get_screen_size;
 mod get_window_state;
+pub(crate) mod health_report;
 mod hotkey;
 mod invoke_menu;
 mod kill_app;
@@ -20,31 +28,17 @@ mod list_apps;
 mod list_windows;
 mod menu_equivalent;
 mod menu_raise;
-mod press_key;
-mod right_click;
-mod scroll;
-mod set_value;
-mod set_window_frame;
-mod type_text;
-// `screenshot` / `screenshot_compat` modules removed in PR #1692 —
-// `get_window_state` capture_mode:"vision" is the canonical screenshot
-// path. The capture functions they wrapped (ScreenCaptureKit, CGWindow,
-// etc.) live elsewhere under CuaDriverCore::Capture and are reached
-// through GetWindowStateTool.
-mod check_permissions;
-mod cursor_tools;
-mod desktop_pointer_guard;
-mod get_accessibility_tree;
-mod get_config;
-mod get_cursor_position;
-mod get_desktop_state;
-pub(crate) mod get_screen_size;
-pub(crate) mod health_report;
 mod move_cursor;
 mod page;
 mod pixel_route;
+mod press_key;
 pub(crate) mod px_frame;
+mod right_click;
+mod scroll;
 mod set_config;
+mod set_value;
+pub(crate) mod set_window_frame;
+mod type_text;
 mod zoom;
 
 use cua_driver_core::{
@@ -55,6 +49,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::{ax::snapshot::Snapshots, cursor::state::CursorRegistry};
+
+/// Whether the kernel has `pid`. `EPERM` still proves the process exists.
+fn process_exists(pid: i32) -> bool {
+    pid > 0
+        && (unsafe { libc::kill(pid, 0) } == 0
+            || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
+}
 
 fn native_window_id(
     window_id: Option<u64>,
@@ -951,15 +952,56 @@ pub(crate) async fn acquire_background_mutation(pid: i32) -> BackgroundMutationL
     }
 }
 
-/// Finish the post-action observation window and release the wildcard
-/// focus-steal lease. The observation bound is a daemon-launch setting
-/// (`CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS` / `CUA_DRIVER_WINDOW_CHANGE_POLL_MS`),
-/// never a per-call argument: every ingress strips `_`-prefixed arguments, so
-/// a tool call cannot shorten focus protection for itself.
+/// Finish the synchronous report. The host controls the suppression
+/// deadline through `CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS`.
 pub(crate) async fn finish_window_observation(
     snapshot: crate::window_change_detector::Snapshot,
 ) -> crate::window_change_detector::Changes {
     snapshot.detect_async().await
+}
+
+/// Outcome of focusing a target before dispatching a keyboard tool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PixelFocusOutcome {
+    /// The target already held keyboard focus, so no focus action or click ran.
+    AlreadyFocused,
+    /// Focus was requested through accessibility without posting a real click.
+    FocusedAx,
+    /// The explicit foreground real-click fallback ran.
+    Clicked,
+}
+
+impl PixelFocusOutcome {
+    /// Whether any focus action ran (`false` when the target already held focus).
+    pub(crate) fn acted(self) -> bool {
+        !matches!(self, Self::AlreadyFocused)
+    }
+}
+
+/// Next step after issuing a direct `AXFocused = true` write on a resolved
+/// target element.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AxFocusFollowup {
+    /// Poll the target element for focus confirmation; if confirmation times
+    /// out in foreground mode, escalate to the real pixel-click fallback.
+    AwaitConfirmation { escalate_on_timeout: bool },
+    /// The AX write was rejected in foreground mode; escalate immediately to
+    /// the real pixel-click fallback without waiting out the settle window.
+    ClickNow,
+    /// Background mode cannot escalate to a real foreground click; finish now.
+    DoneBackground,
+}
+
+fn decide_ax_focus_followup(ax_written: bool, foreground: bool) -> AxFocusFollowup {
+    if ax_written {
+        AxFocusFollowup::AwaitConfirmation {
+            escalate_on_timeout: foreground,
+        }
+    } else if foreground {
+        AxFocusFollowup::ClickNow
+    } else {
+        AxFocusFollowup::DoneBackground
+    }
 }
 
 /// px-focus for the keyboard family (type_text / press_key / hotkey): focus the
@@ -969,7 +1011,7 @@ pub(crate) async fn finish_window_observation(
 /// type_text or Cmd+V. Otherwise prefer non-destructive AX focus; the
 /// foreground rung falls back to a real pixel click when needed.
 /// Reuses ClickTool's exact coordinate translation and delivery mode.
-/// `Ok(())` on success; `Err(ToolResult)` short-circuits the caller.
+/// `Ok(false)` when the point's element already held the focus, `Ok(true)` when a focus action ran; `Err(ToolResult)` short-circuits the caller.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn focus_by_pixel(
     state: &Arc<ToolState>,
@@ -981,24 +1023,99 @@ pub(crate) async fn focus_by_pixel(
     session: Option<String>,
     session_id: Option<String>,
     from_zoom: bool,
+    native_pixels: bool,
     mutation_lease: Option<&BackgroundMutationLease>,
-) -> Result<(), cua_driver_core::protocol::ToolResult> {
+) -> Result<bool, cua_driver_core::protocol::ToolResult> {
+    focus_target_with_pixel(
+        state,
+        pid,
+        window_id,
+        x,
+        y,
+        foreground,
+        session,
+        session_id,
+        from_zoom,
+        native_pixels,
+        mutation_lease,
+        None,
+    )
+    .await
+    .map(PixelFocusOutcome::acted)
+}
+
+/// Like [`focus_by_pixel`] when the caller already holds the resolved web
+/// `AXUIElement` (from `element_token`) alongside its native-window-pixel
+/// center. Checks and writes `AXFocused` directly on `target` instead of
+/// round-tripping through `AXUIElementCopyElementAtPosition`, which Chromium's
+/// `CachingAsyncHitTest` can satisfy with a cached `AXWebArea` spanning the
+/// entire viewport after `flush_pending_web_updates` hit-tests empty page
+/// space (#9747). Falls back to a real foreground click at `(x, y)` only when
+/// `foreground` is true and direct AX focus is rejected or does not land on
+/// `target`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn focus_element_with_pixel_fallback(
+    state: &Arc<ToolState>,
+    pid: i32,
+    window_id: Option<u32>,
+    target: &crate::ax::snapshot::RetainedElement,
+    x: f64,
+    y: f64,
+    foreground: bool,
+    session: Option<String>,
+    session_id: Option<String>,
+    from_zoom: bool,
+    native_pixels: bool,
+    mutation_lease: Option<&BackgroundMutationLease>,
+) -> Result<PixelFocusOutcome, cua_driver_core::protocol::ToolResult> {
+    focus_target_with_pixel(
+        state,
+        pid,
+        window_id,
+        x,
+        y,
+        foreground,
+        session,
+        session_id,
+        from_zoom,
+        native_pixels,
+        mutation_lease,
+        Some(target),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn focus_target_with_pixel(
+    state: &Arc<ToolState>,
+    pid: i32,
+    window_id: Option<u32>,
+    x: f64,
+    y: f64,
+    foreground: bool,
+    session: Option<String>,
+    session_id: Option<String>,
+    from_zoom: bool,
+    native_pixels: bool,
+    mutation_lease: Option<&BackgroundMutationLease>,
+    target: Option<&crate::ax::snapshot::RetainedElement>,
+) -> Result<PixelFocusOutcome, cua_driver_core::protocol::ToolResult> {
     use cua_driver_core::tool::Tool;
-    let mut click_args = serde_json::json!({
-        "pid": pid, "x": x, "y": y,
-        "delivery_mode": "background",
-        "action": "focus",
-    });
+    let mut click_args = focus_click_args(pid, x, y, "background", "focus", native_pixels);
     if let Some(wid) = window_id {
         click_args["window_id"] = serde_json::json!(wid);
         if let Some(lease) = mutation_lease {
-            lease
-                .gate_again(
-                    wid,
+            let (gate_element, gate_action) = match target {
+                Some(element) => (
+                    Some(element.as_ptr()),
+                    cua_driver_core::background_input::BackgroundAction::AxSemantic,
+                ),
+                None => (
                     None,
                     cua_driver_core::background_input::BackgroundAction::WindowPointer,
-                )
-                .await?;
+                ),
+            };
+            lease.gate_again(wid, gate_element, gate_action).await?;
         }
     }
     // The requested field may already hold keyboard focus, for example after
@@ -1006,50 +1123,98 @@ pub(crate) async fn focus_by_pixel(
     // click fallback would be destructive: Chromium's omnibox hit-tests to an
     // enclosing AXGroup that rejects AXFocused, so the fallback click moved
     // the caret and dropped the selection (#4125).
-    if focused_element_holds_point(pid, window_id, x, y, true).await {
-        return Ok(());
-    }
-    if let Some(ref s) = session {
-        click_args["session"] = serde_json::json!(s);
-    }
-    if let Some(ref s) = session_id {
-        click_args["_session_id"] = serde_json::json!(s);
-    }
-    if from_zoom {
-        click_args["from_zoom"] = serde_json::json!(true);
-    }
-    let click_tool = click::ClickTool::new(state.clone());
-    let click = click_tool.invoke(click_args);
-    let focus = if let Some(lease) = mutation_lease {
-        crate::background_mutation::with_held_lease(lease.pid, click).await
-    } else {
-        click.await
-    };
-    if focus.is_error != Some(true) {
-        // AXFocused is non-destructive: unlike a second real click, it keeps a
-        // Cmd+A selection intact before a follow-up type_text or Cmd+V.
-        // A background focus-click is `effect:"unverifiable"` by construction:
-        // it cannot prove the renderer moved its first responder. Returning on
-        // "it didn't error" therefore skipped the real-click fallback below
-        // whenever the click was a silent no-op — advancing on transport
-        // success alone, which is exactly what the ladder forbids. Confirm the
-        // focus actually moved before claiming this rung worked.
-        if await_pixel_focus(pid, window_id, x, y).await || !foreground {
-            return Ok(());
+    let already_focused = match target {
+        Some(element) => {
+            element_holds_keyboard_focus(pid, window_id, element, true, foreground).await
         }
-    } else if !foreground {
-        return Err(cua_driver_core::protocol::ToolResult::error(format!(
-            "focus pixel-click at ({x:.0},{y:.0}) failed."
-        )));
+        None => focused_element_holds_point(pid, window_id, x, y, true).await,
+    };
+    if already_focused {
+        return Ok(PixelFocusOutcome::AlreadyFocused);
+    }
+
+    if let Some(element) = target {
+        // Suppress any reflexive self-activation during the background AX focus
+        // write so a subsequent foreground activation still records the true
+        // prior frontmost app and restores it afterward (matching
+        // `ClickTool`'s background hit-test focus rung).
+        let prior_front = crate::apps::frontmost_pid();
+        let write_target = element.clone();
+        let ax_written = crate::focus_guard::with_focus_suppressed(
+            Some(pid),
+            prior_front,
+            "focus_by_pixel.AXFocused",
+            || async move {
+                cua_driver_core::desktop_state::spawn_blocking(move || {
+                    let err = unsafe {
+                        crate::ax::bindings::set_bool_attr_true(
+                            write_target.as_ptr() as crate::ax::bindings::AXUIElementRef,
+                            "AXFocused",
+                        )
+                    };
+                    if err == crate::ax::bindings::kAXErrorSuccess {
+                        true
+                    } else {
+                        tracing::warn!("AXSetAttribute(AXFocused) returned {err}");
+                        false
+                    }
+                })
+                .await
+                .unwrap_or(false)
+            },
+        )
+        .await;
+        match decide_ax_focus_followup(ax_written, foreground) {
+            AxFocusFollowup::AwaitConfirmation {
+                escalate_on_timeout,
+            } => {
+                if await_element_focus(pid, window_id, element, foreground).await
+                    || !escalate_on_timeout
+                {
+                    return Ok(PixelFocusOutcome::FocusedAx);
+                }
+            }
+            AxFocusFollowup::DoneBackground => return Ok(PixelFocusOutcome::FocusedAx),
+            AxFocusFollowup::ClickNow => {}
+        }
+    } else {
+        if let Some(ref s) = session {
+            click_args["session"] = serde_json::json!(s);
+        }
+        if let Some(ref s) = session_id {
+            click_args["_session_id"] = serde_json::json!(s);
+        }
+        if from_zoom {
+            click_args["from_zoom"] = serde_json::json!(true);
+        }
+        let click_tool = click::ClickTool::new(state.clone());
+        let click = click_tool.invoke(click_args);
+        let focus = if let Some(lease) = mutation_lease {
+            crate::background_mutation::with_held_lease(lease.pid, click).await
+        } else {
+            click.await
+        };
+        if focus.is_error != Some(true) {
+            // AXFocused is non-destructive: unlike a second real click, it keeps a
+            // Cmd+A selection intact before a follow-up type_text or Cmd+V.
+            // A background focus-click is `effect:"unverifiable"` by construction:
+            // it cannot prove the renderer moved its first responder. Returning on
+            // "it didn't error" therefore skipped the real-click fallback below
+            // whenever the click was a silent no-op — advancing on transport
+            // success alone, which is exactly what the ladder forbids. Confirm the
+            // focus actually moved before claiming this rung worked.
+            if await_pixel_focus(pid, window_id, x, y).await || !foreground {
+                return Ok(PixelFocusOutcome::FocusedAx);
+            }
+        } else if !foreground {
+            // Keep ClickTool's refusal code, reason, and recovery guidance.
+            return Err(focus);
+        }
     }
 
     // Some renderer surfaces do not expose a usable AX focus action. The
     // explicit foreground rung retains its real-click fallback for them.
-    let mut click_args = serde_json::json!({
-        "pid": pid, "x": x, "y": y,
-        "delivery_mode": "foreground",
-        "action": "press",
-    });
+    let mut click_args = focus_click_args(pid, x, y, "foreground", "press", native_pixels);
     if let Some(wid) = window_id {
         click_args["window_id"] = serde_json::json!(wid);
     }
@@ -1066,19 +1231,470 @@ pub(crate) async fn focus_by_pixel(
         .invoke(click_args)
         .await;
     if focus.is_error == Some(true) {
-        return Err(cua_driver_core::protocol::ToolResult::error(format!(
-            "focus pixel-click at ({x:.0},{y:.0}) failed."
-        )));
+        // Keep ClickTool's refusal code, reason, and recovery guidance.
+        return Err(focus);
     }
     // Let the renderer register focus before the keystrokes.
-    await_pixel_focus(pid, window_id, x, y).await;
-    Ok(())
+    match target {
+        Some(element) => {
+            await_element_focus(pid, window_id, element, foreground).await;
+        }
+        None => {
+            await_pixel_focus(pid, window_id, x, y).await;
+        }
+    }
+    Ok(PixelFocusOutcome::Clicked)
+}
+
+/// The ClickTool arguments for one rung of [`focus_by_pixel`]. A point that is
+/// already in native window pixels (a web element's AX centre) is marked so
+/// ClickTool does not rescale it by the last screenshot's ratio (#9155);
+/// caller pixels stay in screenshot space.
+fn focus_click_args(
+    pid: i32,
+    x: f64,
+    y: f64,
+    delivery_mode: &str,
+    action: &str,
+    native_pixels: bool,
+) -> serde_json::Value {
+    let mut args = serde_json::json!({
+        "pid": pid, "x": x, "y": y,
+        "delivery_mode": delivery_mode,
+        "action": action,
+    });
+    if native_pixels {
+        args[cua_driver_core::snapshot_store::NATIVE_WINDOW_PIXELS_ARG] = serde_json::json!(true);
+    }
+    args
+}
+
+#[cfg(test)]
+mod pixel_focus_refusal_tests {
+    use super::*;
+    use crate::ax::snapshot::AxSnapshot;
+    use cua_driver_core::authorization::PermissionMode;
+    use cua_driver_core::protocol::{Content, ToolResult};
+    use cua_driver_core::session_authorization::{
+        EffectiveAuthorizationContext, SessionAuthorizationRegistry, SessionModeCeiling,
+    };
+    use cua_driver_core::snapshot_store::NATIVE_WINDOW_PIXELS_ARG;
+    use cua_driver_core::tool::{Tool, ToolDef};
+    use std::time::Duration;
+
+    fn unrestricted_context() -> Arc<EffectiveAuthorizationContext> {
+        let ceiling = SessionModeCeiling::for_trusted_sessions(
+            [PermissionMode::Unrestricted],
+            true,
+            Duration::from_secs(60),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        SessionAuthorizationRegistry::with_ceiling(ceiling)
+            .compatibility_context(PermissionMode::Unrestricted, None)
+            .unwrap()
+    }
+
+    fn first_text(result: &ToolResult) -> &str {
+        result
+            .content
+            .iter()
+            .find_map(|content| match content {
+                Content::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .expect("error text")
+    }
+
+    struct SeedSnapshotTool {
+        def: ToolDef,
+        state: Arc<ToolState>,
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for SeedSnapshotTool {
+        fn def(&self) -> &ToolDef {
+            &self.def
+        }
+
+        async fn invoke(&self, args: serde_json::Value) -> ToolResult {
+            let pid = args["pid"].as_i64().expect("pid") as i32;
+            let wid = args["window_id"].as_u64().expect("window_id");
+            let session_id = args.get("_session_id").and_then(serde_json::Value::as_str);
+            self.state
+                .snapshots
+                .publish_for_session(pid, wid, AxSnapshot::from_nodes(&[]), session_id, Some(1.0))
+                .expect("snapshot published");
+            ToolResult::text("seeded")
+        }
+    }
+
+    fn test_registry(state: Arc<ToolState>) -> ToolRegistry {
+        let mut registry = ToolRegistry::new();
+        registry.register_session_tools();
+        registry.register(Box::new(SeedSnapshotTool {
+            def: ToolDef {
+                name: "get_window_state".to_owned(),
+                description: "seed a test screenshot snapshot for the dispatched session"
+                    .to_owned(),
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "pid": {"type": "integer"},
+                        "window_id": {"type": "integer"},
+                        "session": {"type": "string"},
+                    },
+                    "required": ["pid", "window_id"],
+                }),
+                read_only: true,
+                destructive: false,
+                idempotent: true,
+                open_world: false,
+            },
+            state: state.clone(),
+        }));
+        registry.register(Box::new(click::ClickTool::new(state.clone())));
+        registry.register(Box::new(type_text::TypeTextTool::new(state)));
+        registry
+    }
+
+    #[tokio::test]
+    async fn keyboard_pixel_focus_preserves_the_click_refusal_in_both_delivery_modes() {
+        // No real window, snapshot, or input: both click rungs must refuse
+        // screenshot coordinates before attempting any native delivery.
+        let state = Arc::new(ToolState::new(false, true, None));
+        let pid = i32::MAX;
+        let wid = u32::MAX;
+        for foreground in [false, true] {
+            let expected = click::ClickTool::new(state.clone())
+                .invoke(serde_json::json!({
+                    "pid": pid, "window_id": wid, "x": 12, "y": 34,
+                    "delivery_mode": if foreground { "foreground" } else { "background" },
+                    "action": if foreground { "press" } else { "focus" },
+                    "session": "pixel-focus-refusal",
+                }))
+                .await;
+            let structured = expected
+                .structured_content
+                .as_ref()
+                .expect("structured refusal");
+            assert_eq!(structured["code"], "screenshot_context_missing");
+            assert_eq!(structured["reason"], "window_never_read");
+            let actual = focus_by_pixel(
+                &state,
+                pid,
+                Some(wid),
+                12.0,
+                34.0,
+                foreground,
+                Some("pixel-focus-refusal".into()),
+                None,
+                false,
+                false,
+                None,
+            )
+            .await
+            .expect_err("unread screenshot coordinates must not reach keyboard delivery");
+            assert_eq!(
+                serde_json::to_value(actual).unwrap(),
+                serde_json::to_value(expected).unwrap(),
+                "foreground={foreground}: preserve the entire refusal, including recovery guidance",
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn native_pixel_focus_preserves_the_click_refusal_in_both_delivery_modes() {
+        // Native window pixels skip the screenshot-context gate and hit the
+        // live-frame refusal instead; both rungs must return it intact.
+        let state = Arc::new(ToolState::new(false, true, None));
+        let pid = i32::MAX;
+        let wid = u32::MAX;
+        for foreground in [false, true] {
+            let mut click_args = serde_json::json!({
+                "pid": pid, "window_id": wid, "x": 12, "y": 34,
+                "delivery_mode": if foreground { "foreground" } else { "background" },
+                "action": if foreground { "press" } else { "focus" },
+                "session": "pixel-focus-refusal-native",
+            });
+            click_args[NATIVE_WINDOW_PIXELS_ARG] = serde_json::json!(true);
+            let expected = click::ClickTool::new(state.clone())
+                .invoke(click_args)
+                .await;
+            let structured = expected
+                .structured_content
+                .as_ref()
+                .expect("structured refusal");
+            assert_eq!(structured["code"], "px_window_not_found");
+            let actual = focus_by_pixel(
+                &state,
+                pid,
+                Some(wid),
+                12.0,
+                34.0,
+                foreground,
+                Some("pixel-focus-refusal-native".into()),
+                None,
+                false,
+                true,
+                None,
+            )
+            .await
+            .expect_err("native pixels for a missing window must not reach keyboard delivery");
+            assert_eq!(
+                serde_json::to_value(actual).unwrap(),
+                serde_json::to_value(expected).unwrap(),
+                "foreground={foreground}: preserve the native-pixel refusal verbatim",
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn type_text_dispatch_preserves_pixel_focus_refusal_and_recovery_guidance() {
+        let state = Arc::new(ToolState::new(false, true, None));
+        let registry = test_registry(state);
+        let ctx = unrestricted_context();
+        let pid = i32::MAX;
+        let wid = u32::MAX;
+
+        // Background without window_id reaches the background focus rung;
+        // foreground with window_id bypasses the background gate and reaches
+        // the foreground fallback rung.
+        for (foreground, window_id) in [(false, None), (true, Some(wid))] {
+            let delivery_mode = if foreground {
+                "foreground"
+            } else {
+                "background"
+            };
+            let action = if foreground { "press" } else { "focus" };
+            let mut click_args = serde_json::json!({
+                "pid": pid,
+                "x": 12,
+                "y": 34,
+                "delivery_mode": delivery_mode,
+                "action": action,
+                "session": format!("pixel-focus-click-{delivery_mode}"),
+            });
+            let mut type_args = serde_json::json!({
+                "pid": pid,
+                "x": 12,
+                "y": 34,
+                "text": "hello",
+                "delivery_mode": delivery_mode,
+                "session": format!("pixel-focus-type-{delivery_mode}"),
+            });
+            if let Some(id) = window_id {
+                click_args["window_id"] = serde_json::json!(id);
+                type_args["window_id"] = serde_json::json!(id);
+            }
+
+            let expected = registry
+                .invoke_with_context("click", click_args, ctx.clone())
+                .await;
+            let actual = registry
+                .invoke_with_context("type_text", type_args, ctx.clone())
+                .await;
+
+            assert_eq!(actual.is_error, Some(true), "delivery_mode={delivery_mode}");
+            assert!(
+                !first_text(&actual).contains("focus pixel-click"),
+                "delivery_mode={delivery_mode}: refusal text must not be masked: {}",
+                first_text(&actual),
+            );
+            let structured = actual
+                .structured_content
+                .as_ref()
+                .expect("structured refusal");
+            assert_eq!(structured["code"], "screenshot_context_missing");
+            assert_eq!(structured["reason"], "window_never_read");
+            assert!(
+                structured["hint"]
+                    .as_str()
+                    .is_some_and(|hint| !hint.is_empty()),
+                "delivery_mode={delivery_mode}: preserve producer hint",
+            );
+            assert_eq!(
+                serde_json::to_value(actual).unwrap(),
+                serde_json::to_value(expected).unwrap(),
+                "delivery_mode={delivery_mode}: preserve the full dispatched refusal",
+            );
+        }
+
+        // Once a screenshot frame exists for the session, ClickTool refuses
+        // with px_window_not_found; keeping that structured payload intact lets
+        // ToolRegistry attach both hint and next_call.
+        let session = "pixel-focus-type-missing-window";
+        let seed = registry
+            .invoke_with_context(
+                "get_window_state",
+                serde_json::json!({ "pid": pid, "window_id": wid, "session": session }),
+                ctx.clone(),
+            )
+            .await;
+        assert_ne!(seed.is_error, Some(true));
+
+        let actual = registry
+            .invoke_with_context(
+                "type_text",
+                serde_json::json!({
+                    "pid": pid,
+                    "window_id": wid,
+                    "x": 12,
+                    "y": 34,
+                    "text": "hello",
+                    "delivery_mode": "foreground",
+                    "session": session,
+                }),
+                ctx,
+            )
+            .await;
+        assert_eq!(actual.is_error, Some(true));
+        assert!(
+            !first_text(&actual).contains("focus pixel-click"),
+            "refusal text must not be masked: {}",
+            first_text(&actual),
+        );
+        let structured = actual
+            .structured_content
+            .as_ref()
+            .expect("structured refusal");
+        assert_eq!(structured["code"], "px_window_not_found");
+        assert!(
+            structured["hint"]
+                .as_str()
+                .is_some_and(|hint| !hint.is_empty()),
+            "ToolRegistry must attach recovery hint for preserved refusal code",
+        );
+        assert_eq!(
+            structured["next_call"],
+            serde_json::json!({
+                "tool": "list_windows",
+                "arguments": { "pid": pid },
+            }),
+        );
+    }
 }
 
 /// Longest a pixel focus-click waits for the focused element to cover its
 /// point before the keystrokes go out.
 const PX_FOCUS_SETTLE: std::time::Duration = std::time::Duration::from_millis(120);
 const PX_FOCUS_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Wait up to [`PX_FOCUS_SETTLE`] for `target` (or a descendant of it) to
+/// acquire keyboard focus without issuing a coordinate hit-test; whether it did.
+async fn await_element_focus(
+    pid: i32,
+    window_id: Option<u32>,
+    target: &crate::ax::snapshot::RetainedElement,
+    foreground: bool,
+) -> bool {
+    let deadline = std::time::Instant::now() + PX_FOCUS_SETTLE;
+    loop {
+        tokio::time::sleep(PX_FOCUS_POLL).await;
+        if element_holds_keyboard_focus(pid, window_id, target, false, foreground).await {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+    }
+}
+
+/// Async wrapper around [`element_ptr_holds_keyboard_focus_sync`].
+async fn element_holds_keyboard_focus(
+    pid: i32,
+    window_id: Option<u32>,
+    target: &crate::ax::snapshot::RetainedElement,
+    require_window: bool,
+    foreground: bool,
+) -> bool {
+    let target = target.clone();
+    cua_driver_core::desktop_state::spawn_blocking(move || unsafe {
+        element_ptr_holds_keyboard_focus_sync(
+            pid,
+            window_id,
+            target.as_ptr(),
+            require_window,
+            foreground,
+        )
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// Whether `target_ptr` (or a descendant of it) currently holds keyboard focus
+/// for `pid`, without issuing a coordinate hit-test.
+///
+/// With `require_window`, a focused element belonging to another window is
+/// rejected and `target_ptr` itself must belong to `window_id` when its own
+/// `AXFocused` attribute is accepted. In foreground mode (`require_app_focus`),
+/// only the app's `AXFocusedUIElement` counts so a stale or background-only
+/// `AXFocused` attribute on a web node cannot suppress the foreground click
+/// fallback or post-activation re-focus. In background mode, `target_ptr`'s own
+/// `AXFocused == true` is also accepted for WebKit/Tauri views whose
+/// `AXFocusedUIElement` omits the DOM control while inactive.
+///
+/// # Safety
+///
+/// `target_ptr` must be a valid, live `AXUIElementRef` for the duration of the call.
+pub(crate) unsafe fn element_ptr_holds_keyboard_focus_sync(
+    pid: i32,
+    window_id: Option<u32>,
+    target_ptr: usize,
+    require_window: bool,
+    require_app_focus: bool,
+) -> bool {
+    use core_foundation::base::{CFRelease, CFTypeRef};
+    let target = target_ptr as crate::ax::bindings::AXUIElementRef;
+    let in_window = |element| match window_id {
+        Some(wid) if require_window => {
+            crate::ax::exact_target::element_window_id(element).is_some_and(|window| window.is(wid))
+        }
+        _ => true,
+    };
+    let focused = crate::ax::bindings::focused_element_of_pid(pid);
+    let (focused_in_other_window, focused_is_target_or_descendant) = match focused {
+        Some(focused) => {
+            let same_window = in_window(focused);
+            let matches =
+                same_window && crate::fast_path_guard::is_self_or_ancestor(focused, target);
+            CFRelease(focused as CFTypeRef);
+            (!same_window, matches)
+        }
+        None => (false, false),
+    };
+    let target_reports_focus = !focused_in_other_window
+        && !focused_is_target_or_descendant
+        && !require_app_focus
+        && in_window(target)
+        && crate::ax::bindings::copy_bool_attr(target, "AXFocused") == Some(true);
+    element_focus_matches(ElementFocusEvidence {
+        focused_in_other_window,
+        focused_is_target_or_descendant,
+        target_reports_focus,
+        require_app_focus,
+    })
+}
+
+/// What the accessibility tree says about keyboard focus on a resolved target element.
+#[derive(Clone, Copy, Debug)]
+struct ElementFocusEvidence {
+    /// The app's `AXFocusedUIElement` belongs to a different window than requested.
+    focused_in_other_window: bool,
+    /// The app's `AXFocusedUIElement` is the target element or a descendant of it.
+    focused_is_target_or_descendant: bool,
+    /// The target element itself belongs to the requested window (when required)
+    /// and reports `AXFocused == true`.
+    target_reports_focus: bool,
+    /// Require the app's `AXFocusedUIElement` rather than `target.AXFocused` alone.
+    require_app_focus: bool,
+}
+
+fn element_focus_matches(evidence: ElementFocusEvidence) -> bool {
+    !evidence.focused_in_other_window
+        && (evidence.focused_is_target_or_descendant
+            || (!evidence.require_app_focus && evidence.target_reports_focus))
+}
 
 /// Wait up to [`PX_FOCUS_SETTLE`] for the focus-click to land on the point;
 /// whether it did.
@@ -1147,21 +1763,33 @@ async fn focused_element_holds_point(
                 CFRelease(focused as CFTypeRef);
                 return false;
             }
+            let focused_role = crate::ax::bindings::copy_string_attr(focused, "AXRole");
             let hit = crate::ax::bindings::element_at_screen_position(pid, screen_x, screen_y);
             let hit_in_window = hit.is_some_and(in_window);
+            let focused_within_hit = hit_in_window
+                && hit.is_some_and(|hit| crate::fast_path_guard::is_self_or_ancestor(focused, hit));
+            let hit_reports_focus = hit_in_window
+                && hit.is_some_and(|hit| {
+                    crate::ax::bindings::copy_bool_attr(hit, "AXFocused") == Some(true)
+                });
+            let hit_is_web_document = (focused_within_hit || hit_reports_focus)
+                && hit.is_some_and(|hit| {
+                    crate::ax::bindings::copy_string_attr(hit, "AXRole")
+                        .as_deref()
+                        .is_some_and(crate::ax::tree::is_web_content_role)
+                });
             let evidence = PixelFocusEvidence {
                 focused_covers_point: crate::ax::bindings::element_screen_rect(focused)
                     .is_some_and(|rect| point_within_rect(rect, screen_x, screen_y)),
-                focused_within_hit: hit_in_window
-                    && hit.is_some_and(|hit| {
-                        crate::fast_path_guard::is_self_or_ancestor(focused, hit)
-                    }),
-                focused_is_text_input: crate::ax::bindings::copy_string_attr(focused, "AXRole")
-                    .is_some_and(|role| type_text::is_text_input_role(&role)),
-                hit_reports_focus: hit_in_window
-                    && hit.is_some_and(|hit| {
-                        crate::ax::bindings::copy_bool_attr(hit, "AXFocused") == Some(true)
-                    }),
+                focused_within_hit,
+                focused_is_text_input: focused_role
+                    .as_deref()
+                    .is_some_and(type_text::is_text_input_role),
+                focused_is_web_document: focused_role
+                    .as_deref()
+                    .is_some_and(crate::ax::tree::is_web_content_role),
+                hit_reports_focus,
+                hit_is_web_document,
             };
             if let Some(hit) = hit {
                 CFRelease(hit as CFTypeRef);
@@ -1184,8 +1812,17 @@ struct PixelFocusEvidence {
     focused_within_hit: bool,
     /// The focused element has a text input role.
     focused_is_text_input: bool,
+    /// The focused element is a web document root (`AXWebArea` /
+    /// `AXDocumentWeb`), which Chromium reports when `document.activeElement`
+    /// is `body`.
+    focused_is_web_document: bool,
     /// The element hit-tested at the point reports `AXFocused` itself.
     hit_reports_focus: bool,
+    /// The element hit-tested at the point is a web document root
+    /// (`AXWebArea` / `AXDocumentWeb`), e.g. Chromium's `CachingAsyncHitTest`
+    /// returning a cached `AXWebArea` whose bounds cover the viewport after
+    /// `flush_pending_web_updates` hit-tests empty space (#9747).
+    hit_is_web_document: bool,
 }
 
 /// Keyboard focus holds a pixel when the field there has it. A focused element
@@ -1195,10 +1832,18 @@ struct PixelFocusEvidence {
 /// also be the hit-tested element (or inside it), or itself be a text input
 /// (whose hit-test can return one of its own text runs). The hit-tested
 /// element reporting `AXFocused` is enough on its own.
+///
+/// A web document root (`AXWebArea` / `AXDocumentWeb`) never satisfies either
+/// side on its own: when `document.activeElement` is `body`, Chromium reports
+/// `AXWebArea` as both `AXFocusedUIElement` and `AXFocused=true`, and its
+/// `CachingAsyncHitTest` returns that same `AXWebArea` for any point inside the
+/// viewport while `last_hover_bounds_` holds a prior midpoint hit-test (#9747).
 fn focus_holds_pixel(evidence: PixelFocusEvidence) -> bool {
-    evidence.hit_reports_focus
+    (evidence.hit_reports_focus && !evidence.hit_is_web_document)
         || (evidence.focused_covers_point
-            && (evidence.focused_within_hit || evidence.focused_is_text_input))
+            && !evidence.focused_is_web_document
+            && ((evidence.focused_within_hit && !evidence.hit_is_web_document)
+                || evidence.focused_is_text_input))
 }
 
 /// Whether `[x, y, width, height]` (screen coordinates, top-left origin)
@@ -1240,7 +1885,7 @@ pub fn config_file_path() -> std::path::PathBuf {
 
 /// Load `DriverConfig` from `~/.cua-driver/config.json`, falling back to
 /// defaults for any missing or unrecognised keys.  Called at MCP startup so
-/// that `cua-driver config set capture_mode vision` (CLI) carries over into
+/// that `cua-driver config set max_image_dimension 1024` carries over into
 /// the next MCP session without requiring a per-call `set_config`.
 pub fn load_driver_config() -> DriverConfig {
     let mut cfg = DriverConfig::default();
@@ -1253,8 +1898,6 @@ pub fn load_driver_config() -> DriverConfig {
         Ok(v) => v,
         Err(_) => return cfg, // malformed file — use defaults
     };
-    // `capture_mode` is per-call now; old on-disk `capture_mode` and
-    // `capture_scope` keys are intentionally inert.
     if let Some(v) = json.get("max_image_dimension").and_then(|v| v.as_u64()) {
         if let Ok(v32) = u32::try_from(v) {
             cfg.max_image_dimension = v32;
@@ -1264,10 +1907,15 @@ pub fn load_driver_config() -> DriverConfig {
     cfg
 }
 
-/// Convert native pixels from `get_desktop_state` into logical points.
+/// Convert uncapped native pixels from `get_desktop_state` into logical points.
+/// Capped coordinates are scaled back by `desktop_capture_scale` at dispatch.
 pub fn desktop_screenshot_point(x: f64, y: f64) -> (f64, f64) {
     let ratio = get_screen_size::main_screen_size().map_or(1.0, |(_, _, s)| s);
-    (x / ratio, y / ratio)
+    desktop_screenshot_point_for_scale(x, y, ratio)
+}
+
+pub(crate) fn desktop_screenshot_point_for_scale(x: f64, y: f64, scale_factor: f64) -> (f64, f64) {
+    (x / scale_factor, y / scale_factor)
 }
 
 /// Persist a single key/value pair to `~/.cua-driver/config.json`.
@@ -1292,14 +1940,9 @@ pub fn write_driver_config_key(key: &str, value: &serde_json::Value) -> Result<(
 
 /// Per-session config overrides layered over the global persisted `DriverConfig`.
 ///
-/// The cua-driver daemon is one shared process: every `cua-driver mcp` proxy
-/// connects to it and shares its `ToolState`. `DriverConfig` is therefore
-/// multi-tenant AND persisted to disk — so without session scoping, session A's
-/// `set_config capture_mode=vision` clobbers session B's value and flips the
-/// on-disk default under everyone. These overrides fix that: a named MCP session
-/// gets an in-memory, non-persisted override keyed by its `_session_id`; the
-/// anonymous session (CLI / one-shot `call`) still writes the shared global +
-/// disk. `None` fields mean "fall through to the global layer".
+/// Named MCP sessions get in-memory overrides keyed by `_session_id`.
+/// Anonymous CLI calls update the shared on-disk defaults. Missing fields
+/// inherit the global value.
 #[derive(Clone, Default)]
 pub struct ConfigOverrides {
     pub max_image_dimension: Option<u32>,
@@ -1515,11 +2158,9 @@ pub(crate) fn cursor_overlay_unavailable() -> cua_driver_core::protocol::ToolRes
     }))
 }
 
-/// Register all macOS tools into the registry. `compat` is retained for
-/// launch compatibility but currently has no effect on the tool surface.
+/// Register all macOS tools into the registry.
 pub fn register_all(
     registry: &mut ToolRegistry,
-    compat: bool,
     cursor_overlay_available: bool,
     host_owns_permission_ux: bool,
     host_bundle_id: Option<String>,
@@ -1528,6 +2169,7 @@ pub fn register_all(
     // from elements no caller sets a timeout on, so one blocked app cannot
     // hold a tool for the system's longer default.
     crate::ax::responsiveness::install_default_messaging_timeout();
+    cua_driver_core::desktop_state::desktop().install(crate::events::watch);
     let state = Arc::new(ToolState::new_with_runtime_services(
         registry.capture_service(),
         registry.guard_store(),
@@ -1691,11 +2333,6 @@ pub fn register_all(
         registry,
         Arc::new(clipboard::MacosClipboard::new()),
     );
-    // The standalone `screenshot` tool was removed in #1692. Window capture
-    // now comes from `get_window_state` (tree plus screenshot by default), while
-    // `get_desktop_state` handles explicit full-display capture. `capture_mode`
-    // is deprecated and ignored. `compat` no longer gates a tool swap here.
-    let _ = compat;
     registry.register(Box::new(get_screen_size::GetScreenSizeTool));
     registry.register(Box::new(get_desktop_state::GetDesktopStateTool::new(
         state.clone(),
@@ -1731,9 +2368,6 @@ pub fn register_all(
     ));
     registry.register(Box::new(get_config::GetConfigTool::new(state.clone())));
     registry.register(Box::new(set_config::SetConfigTool::new(state.clone())));
-    registry.register(Box::new(
-        get_accessibility_tree::GetAccessibilityTreeTool::new(state.clone()),
-    ));
     registry.register(Box::new(zoom::ZoomTool {
         state: state.clone(),
     }));
@@ -1743,14 +2377,12 @@ pub fn register_all(
         page::MacOsPageBackend::new(state.clone()),
     ))));
     let browser_engine = cua_driver_core::browser::BrowserEngine::new_with_runtime_services(
-        Arc::new(crate::browser::MacOsBrowserPlatform::new(
-            state.cursor_registry.clone(),
-        )),
+        Arc::new(crate::browser::MacOsBrowserPlatform),
         registry.approval_broker(),
         registry.protected_resource_ownership(),
     );
     cua_driver_core::browser::register_browser_tools(&browser_engine, registry);
-    // Recording / replay + session-lifecycle tools are platform-independent.
+    // Recording and session lifecycle tools are platform-independent.
     registry.register_recording_tools();
     registry.register_session_tools();
 }
@@ -1837,29 +2469,6 @@ mod open_menu_refusal_tests {
                 }
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod registry_surface_tests {
-    use super::*;
-
-    fn names(compat: bool) -> Vec<String> {
-        let mut registry = ToolRegistry::new();
-        register_all(&mut registry, compat, false, false, None);
-        registry.tool_names().map(str::to_owned).collect()
-    }
-
-    #[test]
-    fn default_and_legacy_compat_surfaces_have_no_screenshot_tool() {
-        let default = names(false);
-        let compat = names(true);
-        assert!(!default.iter().any(|name| name == "screenshot"));
-        assert!(!compat.iter().any(|name| name == "screenshot"));
-        assert_eq!(
-            default, compat,
-            "legacy compat flag must remain surface-neutral"
-        );
     }
 }
 
@@ -2046,13 +2655,50 @@ mod cursor_overlay_facility_tests {
     }
 }
 
+#[cfg(test)]
+mod focus_click_args_tests {
+    use super::focus_click_args;
+    use crate::ax::snapshot::AxSnapshot;
+    use cua_driver_core::snapshot_store::{SnapshotStore, NATIVE_WINDOW_PIXELS_ARG};
+
+    #[test]
+    fn a_web_element_point_is_not_rescaled_by_the_screenshot_ratio() {
+        // #9155: web_ax_focus_point returns native window pixels. Without the
+        // marker, ClickTool multiplied them by the last screenshot's downscale
+        // ratio (a miss), or refused when the latest read had no screenshot.
+        for (delivery, action) in [("background", "focus"), ("foreground", "press")] {
+            let store = SnapshotStore::new();
+            store.publish(1, 2, AxSnapshot::from_nodes(&[]));
+            let native = focus_click_args(1, 280.0, 510.0, delivery, action, true);
+            assert_eq!(native[NATIVE_WINDOW_PIXELS_ARG], serde_json::json!(true));
+            assert_eq!(store.screenshot_scale(1, Some(2), &native).unwrap(), 1.0);
+            let caller = focus_click_args(1, 280.0, 510.0, delivery, action, false);
+            assert!(caller.get(NATIVE_WINDOW_PIXELS_ARG).is_none());
+            let refusal = store.screenshot_scale(1, Some(2), &caller).unwrap_err();
+            assert_eq!(
+                refusal.structured_content.unwrap()["code"],
+                "screenshot_context_missing"
+            );
+
+            store
+                .publish_for_session(1, 2, AxSnapshot::from_nodes(&[]), None, Some(2.5))
+                .unwrap();
+            assert_eq!(store.screenshot_scale(1, Some(2), &native).unwrap(), 1.0);
+            assert_eq!(store.screenshot_scale(1, Some(2), &caller).unwrap(), 2.5);
+        }
+    }
+}
+
 // RecordingSession lives in cua-driver-core, but its `start()` pulls in the
 // macOS cursor sampler (CoreGraphics), so the start-guard test runs here in
 // platform-macos where build.rs links the frameworks — the core crate's test
 // binary has no CoreGraphics linkage.
 #[cfg(test)]
 mod pixel_focus_readback_tests {
-    use super::{focus_holds_pixel, point_within_rect, PixelFocusEvidence};
+    use super::{
+        decide_ax_focus_followup, element_focus_matches, focus_holds_pixel, point_within_rect,
+        AxFocusFollowup, ElementFocusEvidence, PixelFocusEvidence, PixelFocusOutcome,
+    };
 
     #[test]
     fn a_focused_container_around_the_point_does_not_hold_it() {
@@ -2063,7 +2709,43 @@ mod pixel_focus_readback_tests {
             focused_covers_point: true,
             focused_within_hit: false,
             focused_is_text_input: false,
+            focused_is_web_document: true,
             hit_reports_focus: false,
+            hit_is_web_document: false,
+        }));
+    }
+
+    #[test]
+    fn a_focused_web_document_and_cached_web_area_hit_do_not_hold_the_point() {
+        // Chromium (#9747): after blur(), AXFocusedUIElement is AXWebArea with
+        // AXFocused=true, and CachingAsyncHitTest returns that same AXWebArea
+        // for any point inside the viewport after flush_pending_web_updates
+        // hit-tests empty page space. That must not short-circuit focusing.
+        assert!(!focus_holds_pixel(PixelFocusEvidence {
+            focused_covers_point: true,
+            focused_within_hit: true,
+            focused_is_text_input: false,
+            focused_is_web_document: true,
+            hit_reports_focus: true,
+            hit_is_web_document: true,
+        }));
+        // Same if the hit-test stops at an ancestor of AXWebArea (e.g. AXScrollArea).
+        assert!(!focus_holds_pixel(PixelFocusEvidence {
+            focused_covers_point: true,
+            focused_within_hit: true,
+            focused_is_text_input: false,
+            focused_is_web_document: true,
+            hit_reports_focus: false,
+            hit_is_web_document: false,
+        }));
+        // A coarse AXWebArea hit must not vouch for an enclosing non-text AXGroup either.
+        assert!(!focus_holds_pixel(PixelFocusEvidence {
+            focused_covers_point: true,
+            focused_within_hit: true,
+            focused_is_text_input: false,
+            focused_is_web_document: false,
+            hit_reports_focus: false,
+            hit_is_web_document: true,
         }));
     }
 
@@ -2073,7 +2755,9 @@ mod pixel_focus_readback_tests {
             focused_covers_point: true,
             focused_within_hit: true,
             focused_is_text_input: true,
+            focused_is_web_document: false,
             hit_reports_focus: false,
+            hit_is_web_document: false,
         };
         assert!(focus_holds_pixel(field));
         // Chromium's omnibox: the hit-test returns an enclosing group.
@@ -2086,13 +2770,21 @@ mod pixel_focus_readback_tests {
             focused_within_hit: false,
             ..field
         }));
+        // An already-focused web text input (e.g. right after Cmd+A) still
+        // preserves its selection even if Chromium's cached hit-test returns AXWebArea.
+        assert!(focus_holds_pixel(PixelFocusEvidence {
+            hit_is_web_document: true,
+            ..field
+        }));
         // Background web content (Tauri): AXFocusedUIElement does not name
         // the DOM control, but the control reports AXFocused.
         assert!(focus_holds_pixel(PixelFocusEvidence {
             focused_covers_point: false,
             focused_within_hit: false,
             focused_is_text_input: false,
+            focused_is_web_document: true,
             hit_reports_focus: true,
+            hit_is_web_document: false,
         }));
     }
 
@@ -2103,8 +2795,78 @@ mod pixel_focus_readback_tests {
             focused_covers_point: false,
             focused_within_hit: false,
             focused_is_text_input: true,
+            focused_is_web_document: false,
             hit_reports_focus: false,
+            hit_is_web_document: false,
         }));
+    }
+
+    #[test]
+    fn element_focus_matches_requires_exact_target_and_window() {
+        // Matching AXFocusedUIElement in the same window counts in both modes.
+        for require_app_focus in [false, true] {
+            assert!(element_focus_matches(ElementFocusEvidence {
+                focused_in_other_window: false,
+                focused_is_target_or_descendant: true,
+                target_reports_focus: false,
+                require_app_focus,
+            }));
+            // Focus on an enclosing AXWebArea or sibling never matches.
+            assert!(!element_focus_matches(ElementFocusEvidence {
+                focused_in_other_window: false,
+                focused_is_target_or_descendant: false,
+                target_reports_focus: false,
+                require_app_focus,
+            }));
+            // Focus in a sibling window is rejected even if target reports AXFocused.
+            assert!(!element_focus_matches(ElementFocusEvidence {
+                focused_in_other_window: true,
+                focused_is_target_or_descendant: false,
+                target_reports_focus: true,
+                require_app_focus,
+            }));
+        }
+        // Background mode accepts target.AXFocused when AXFocusedUIElement omits
+        // the DOM control (WebKit/Tauri); foreground mode requires AXFocusedUIElement.
+        assert!(element_focus_matches(ElementFocusEvidence {
+            focused_in_other_window: false,
+            focused_is_target_or_descendant: false,
+            target_reports_focus: true,
+            require_app_focus: false,
+        }));
+        assert!(!element_focus_matches(ElementFocusEvidence {
+            focused_in_other_window: false,
+            focused_is_target_or_descendant: false,
+            target_reports_focus: true,
+            require_app_focus: true,
+        }));
+    }
+
+    #[test]
+    fn ax_focus_followup_escalates_in_foreground_and_stops_in_background() {
+        assert_eq!(
+            decide_ax_focus_followup(true, true),
+            AxFocusFollowup::AwaitConfirmation {
+                escalate_on_timeout: true,
+            }
+        );
+        assert_eq!(
+            decide_ax_focus_followup(true, false),
+            AxFocusFollowup::AwaitConfirmation {
+                escalate_on_timeout: false,
+            }
+        );
+        assert_eq!(
+            decide_ax_focus_followup(false, true),
+            AxFocusFollowup::ClickNow
+        );
+        assert_eq!(
+            decide_ax_focus_followup(false, false),
+            AxFocusFollowup::DoneBackground
+        );
+        assert!(!PixelFocusOutcome::AlreadyFocused.acted());
+        assert!(PixelFocusOutcome::FocusedAx.acted());
+        assert!(PixelFocusOutcome::Clicked.acted());
     }
 
     #[test]

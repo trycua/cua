@@ -8,18 +8,16 @@ name: "CI: infinite-canvas (Swift)"
 # decode), and a UI smoke test in an offscreen window. Nothing connects to a
 # Space and nothing touches host apps. Liquid Glass needs the macOS 26 SDK.
 #
-# The macOS build is 28 to 33 minutes, so a pull request runs it only when
+# The macOS build is 28 to 33 minutes, so PRs and pushes to main run it only when
 # something it compiles or reads changes: the sample, the Swift packages, the
 # SDK crate the binding is generated from, the composite actions it runs and
 # the cursor theme (the map and the reasons are in
 # .github/scripts/ci_swift_samples_scope.py). There is no event-level `paths:`
 # filter: the cheap ubuntu `scope` job always runs and decides, so the `ci:full`
-# label, every push to main and the nightly schedule reach it. Rust-internal
-# changes that leave the binding alone are covered by the full run on every
-# push to main and by the nightly schedule. Release-please branches skip the
-# macOS job as they always have. The benchmark is a separate job that
-# never runs on pull requests (it is not a gate: it only records numbers), so it
-# cannot delay or fail one.
+# label, every push to main and the nightly schedule reach it. The nightly full
+# build covers Rust changes that leave the binding alone. Release-please PRs
+# skip the macOS job. The benchmark uses the same scope on push and never
+# runs on pull requests.
 
 on:
   pull_request:
@@ -73,6 +71,9 @@ jobs:
           LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
           REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+          FORCED: ${{ github.event.forced }}
         run: |
           set -euo pipefail
           # Fails when the dependency map no longer matches the Swift manifests.
@@ -82,6 +83,11 @@ jobs:
             # Both names of a renamed file: moving a dependency out of a mapped
             # directory is still a change to the dependency.
             files=$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/files?per_page=100" --jq '.[] | .filename, (.previous_filename // empty)')
+          elif [[ "$EVENT" == push && "$FORCED" == false && "$BEFORE" =~ [1-9a-f] ]]; then
+            # The compare API lists up to 300 files on the first page only.
+            # An uncertain range or failed request leaves the list empty for a full build.
+            files=$(gh api "repos/$REPO/compare/$BEFORE...$SHA?per_page=1" \
+              --jq 'select(.status == "ahead" and (.files | length) < 300) | .files[] | .filename, (.previous_filename // empty)') || files=""
           fi
           python3 .github/scripts/ci_swift_samples_scope.py scope infinite-canvas <<< "$files" | tee -a "$GITHUB_STEP_SUMMARY"
 

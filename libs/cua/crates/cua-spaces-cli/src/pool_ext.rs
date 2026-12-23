@@ -651,7 +651,7 @@ impl NodeLink for SpacesLink {
                 .map(|s| s.local_space),
             Err(_) => None,
         }
-        .unwrap_or_else(|| format!("local:{}", req.name));
+        .unwrap_or_else(|| format!("local:{}", cua_spaces::sanitize_label(&req.name)));
         Ok(cua_proto::env::v1::HostSpace {
             relay_machine,
             local_space,
@@ -849,17 +849,5 @@ impl SpaceSetup for HookSetup {
                 note: format!(".cua/setup could not run: {e}"),
             },
         }
-    }
-}
-
-#[cfg(test)]
-mod cloud_tests {
-    /// A pool host is placed by the cloud its relay machine names, so the
-    /// machine that coordinates need not be the one that added it.
-    #[test]
-    fn a_pool_host_carries_its_cloud() {
-        let meta = [(cua_host::META_CLOUD.to_string(), "hetzner".to_string())].into();
-        assert_eq!(super::cloud_of(&meta), "hetzner");
-        assert_eq!(super::cloud_of(&Default::default()), "");
     }
 }

@@ -192,7 +192,13 @@ foreground binding; primary focus and cursor position may change. This route
 makes no promise to restore focus or cursor position after delivery.
 
 Before taking over primary input, the plugin must refuse held physical keys or
-buttons, active grabs, pointer constraints, and drag-and-drop. It requires a
+buttons, active grabs, pointer constraints, and drag-and-drop. A keyboard-only
+`KEY` request (capability `2`) is admitted while constrained only when the
+target window already holds exact keyboard focus and the active pointer
+constraint is verified to belong to the target's root surface or a subsurface of
+it; `CLICK`, `SCROLL`, `DRAG`, and `ACTIVATE`, unfocused targets, constraints
+held by another window or popup, and constraints whose owner cannot be verified
+still refuse with `foreground_constraint`. It requires a
 single primary seat binding, excluding its own agent seats by resource identity,
 and refuses binding or input-resource changes during dispatch. Foreground
 keyboard delivery never changes the human keyboard's modifiers or locks, so the

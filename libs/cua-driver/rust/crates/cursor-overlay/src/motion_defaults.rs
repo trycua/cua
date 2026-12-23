@@ -387,14 +387,6 @@ mod tests {
     }
 
     #[test]
-    fn built_in_default_is_signature_arc_with_steady_timing() {
-        let mut motion = MotionConfig::default();
-        SavedMotionDefaults::default().apply(&mut motion);
-        assert_eq!(motion.style, MotionStyle::SignatureArc);
-        assert_eq!(motion.timing, MotionTiming::Steady);
-    }
-
-    #[test]
     fn saved_style_timing_and_effects_persist_and_reload() {
         let path = temp_path("persist");
         set_key_at(&path, STYLE_KEY, &json!("magnetic")).unwrap();

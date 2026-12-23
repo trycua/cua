@@ -162,7 +162,7 @@ def test_windows_installer_falls_back_when_baked_release_is_unpublished() -> Non
     # The recovery must consult the API and retry the download, in that order.
     api_call = source.index("$apiVersion = Get-LatestVersionFromApi", fallback)
     retry = source.index(
-        "$download = Get-ReleaseZip $resolvedVersion $archLabel $destDir", api_call
+        "$download = Get-PreferredReleaseZip $resolvedVersion $archLabel $destDir", api_call
     )
     fatal = source.index("if ($download.Missing) {", retry)
     assert fallback < api_call < retry < fatal
@@ -655,6 +655,7 @@ def _run_download(
                         ;;
                 esac
             }}
+            {_extract_shell_function(_unix_source(), "release_cli_tarball_name")}
             {_extract_shell_function(_unix_source(), "release_tarball_name")}
             {_extract_shell_function(_unix_source(), "fetch_release_url")}
             {_extract_shell_function(_unix_source(), "download_release_tarball")}
@@ -674,7 +675,10 @@ def _run_download(
 def test_unix_download_reports_confirmed_404_without_retry(tmp_path: Path) -> None:
     returncode, calls, _, sleeps = _run_download(tmp_path, "missing")
     assert returncode == 44
-    assert len(calls) == 1
+    # Probes the slim -cli tarball once, then the legacy fallback once, with zero retries.
+    assert len(calls) == 2
+    assert "linux-x86_64-cli.tar.gz" in calls[0]
+    assert "linux-x86_64-binary.tar.gz" in calls[1]
     assert sleeps == []
 
 
@@ -708,7 +712,7 @@ def test_unix_download_outlasts_a_minute_of_504s(tmp_path: Path) -> None:
     assert returncode == 0, stderr
     assert len(calls) == 5
     assert sum(int(s) for s in sleeps) == 60
-    assert (tmp_path / "cua-driver-rs-1.2.3-linux-x86_64-binary.tar.gz").read_text() == "archive"
+    assert (tmp_path / "cua-driver-rs-1.2.3-linux-x86_64-cli.tar.gz").read_text() == "archive"
     assert not list(tmp_path.glob("*.partial"))
 
 
@@ -745,8 +749,37 @@ def test_unix_download_uses_github_releases_by_default(tmp_path: Path) -> None:
     assert returncode == 0, stderr
     assert (
         "https://github.com/trycua/cua/releases/download/cua-driver-rs-v1.2.3/"
-        "cua-driver-rs-1.2.3-linux-x86_64-binary.tar.gz"
+        "cua-driver-rs-1.2.3-linux-x86_64-cli.tar.gz"
     ) in calls[0]
+
+
+@requires_posix_bash
+@pytest.mark.parametrize(
+    ("label", "expected_cli", "expected_legacy"),
+    [
+        ("darwin-arm64", "cua-driver-rs-1.2.3-darwin-arm64-cli.tar.gz", "cua-driver-rs-1.2.3-darwin-universal.tar.gz"),
+        ("darwin-x86_64", "cua-driver-rs-1.2.3-darwin-x86_64-cli.tar.gz", "cua-driver-rs-1.2.3-darwin-universal.tar.gz"),
+        ("linux-x86_64", "cua-driver-rs-1.2.3-linux-x86_64-cli.tar.gz", "cua-driver-rs-1.2.3-linux-x86_64-binary.tar.gz"),
+        ("linux-arm64", "cua-driver-rs-1.2.3-linux-arm64-cli.tar.gz", "cua-driver-rs-1.2.3-linux-arm64-binary.tar.gz"),
+    ],
+)
+def test_unix_tarball_names_select_arch_specific_cli_and_preserve_legacy(
+    tmp_path: Path, label: str, expected_cli: str, expected_legacy: str
+) -> None:
+    script = tmp_path / "names.sh"
+    script.write_text(
+        textwrap.dedent(
+            f"""\
+            LABEL="{label}"
+            {_extract_shell_function(_unix_source(), "release_cli_tarball_name")}
+            {_extract_shell_function(_unix_source(), "release_tarball_name")}
+            printf '%s\\n%s\\n' "$(release_cli_tarball_name 1.2.3)" "$(release_tarball_name 1.2.3)"
+            """
+        ),
+        encoding="utf-8",
+    )
+    result = subprocess.run(["bash", script.as_posix()], capture_output=True, text=True, check=True)
+    assert result.stdout.splitlines() == [expected_cli, expected_legacy]
 
 
 @requires_posix_bash

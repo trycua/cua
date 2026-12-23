@@ -36,7 +36,7 @@ const CONFIG: DriverConfig = {
   version: "0.38.0",
   platform: "macos",
   agent_cursor: { enabled: true },
-  cursor: { badges: "minimal", float: true, marks: false, rotate: false, motion: { style: "signature_arc", timing: "steady", effects: {} } },
+  cursor: { badges: "minimal", float: true, rotate: false, motion: { style: "signature_arc", timing: "steady", effects: {} } },
   max_image_dimension: 1366,
 };
 

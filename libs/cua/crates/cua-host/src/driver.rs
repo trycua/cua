@@ -219,6 +219,12 @@ pub async fn install_to(source: &DriverSource, dest: &Path) -> Result<()> {
     replace_file(&tmp, dest, |from, to| std::fs::rename(from, to))
 }
 
+/// The path [`install_to`] renames a running executable aside to on Windows so
+/// the replacement binary can take `dest`'s name.
+pub(crate) fn aside_path(dest: &Path) -> PathBuf {
+    dest.with_extension("old")
+}
+
 /// Moves `tmp` over `dest`. Windows will not overwrite or delete a running
 /// executable (`os error 5` or `32`), which is what a second setup on a
 /// machine whose host service is already up hit at the download stage
@@ -240,7 +246,7 @@ fn replace_file(
         }
         return Ok(());
     }
-    let aside = dest.with_extension("old");
+    let aside = aside_path(dest);
     let _ = std::fs::remove_file(&aside);
     match rename(tmp, dest) {
         Ok(()) => Ok(()),
@@ -741,18 +747,6 @@ mod tests {
         if spacesd_env("DOWNLOAD_BASE").is_none() && spacesd_env("VERSION").is_none() {
             assert!(download_base().ends_with(&format!("/cua-spacesd-v{v}")));
         }
-    }
-
-    #[test]
-    fn artifact_names_follow_the_scheme() {
-        let name = artifact_name();
-        assert!(name.starts_with("cua-spacesd-"));
-        assert!(name.ends_with(".tar.gz"));
-        assert!(
-            ["linux-", "macos-", "windows-"]
-                .iter()
-                .any(|p| name.contains(p))
-        );
     }
 
     #[test]

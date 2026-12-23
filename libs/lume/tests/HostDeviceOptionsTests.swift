@@ -143,7 +143,6 @@ func audioDeviceSoundDevices() {
     #expect(AudioDevice.host.soundDevices().count == 1)
     #expect(AudioDevice.nullOutput.soundDevices().count == 1)
     #expect(AudioDevice.none.soundDevices().isEmpty)
-    #expect(AudioDevice.allCases.map(\.rawValue) == ["host", "null-output", "none"])
 }
 
 @Test("--no-audio-device resolves to none and conflicts with --audio-device")

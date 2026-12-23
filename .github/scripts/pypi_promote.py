@@ -54,6 +54,14 @@ class Component:
     projects: tuple[tuple[str, str, tuple[str, ...]], ...]
 
 
+DRIVER_SPLIT_MACOS_TAGS = (
+    "py3-none-macosx_13_0_arm64",
+    "py3-none-macosx_13_0_x86_64",
+    "py3-none-manylinux_2_31_x86_64",
+    "py3-none-manylinux_2_31_aarch64",
+    "py3-none-win_amd64",
+    "py3-none-win_arm64",
+)
 DRIVER_TAGS = (
     "py3-none-macosx_13_0_universal2",
     "py3-none-manylinux_2_31_x86_64",
@@ -127,8 +135,11 @@ def wheel_names(comp: Component, version: str, assets: set[str]) -> list[str] | 
     names = []
     for project, prefix, tags in comp.projects:
         want = [f"{prefix}-{version}-{t}.whl" for t in tags]
+        split_driver = [f"{prefix}-{version}-{t}.whl" for t in DRIVER_SPLIT_MACOS_TAGS]
         thin = f"{prefix}-{version}-py3-none-any.whl"
-        if all(w in assets for w in want):
+        if project == "cua-driver" and all(w in assets for w in split_driver):
+            names += split_driver
+        elif all(w in assets for w in want):
             names += want
         elif project == "cua-cli" and thin in assets:
             names.append(thin)

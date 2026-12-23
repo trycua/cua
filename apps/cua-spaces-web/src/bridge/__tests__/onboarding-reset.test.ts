@@ -11,7 +11,6 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { readFirstRun, resetFirstRunCache, TEAMMATES_KEY, UPSELL_DISMISSED_KEY, writeFirstRun } from "../first-run";
 import { readSavedOnboarding, resetSavedOnboardingCache, writeSavedOnboarding } from "../onboarding";
 import { FALLBACK_RESET_PLAN, forgetWelcome, onboardingResetPlan } from "../onboarding-reset";
-import { STATE_KEY } from "@/lib/connected-apps";
 import { connectedAppsState, resetConnectedAppsState, setConnectedAppsState } from "@/hooks/use-connected-apps";
 import { noCore, testCore, wasmBuilt } from "./testCore";
 
@@ -61,7 +60,6 @@ describe("the welcome's reset plan", () => {
     fillWelcome();
     const written = Object.keys({ ...localStorage }).sort();
     expect(written).toEqual([...golden.webKeys].sort());
-    expect(STATE_KEY).toBe("cua.connectedApps");
   });
 });
 

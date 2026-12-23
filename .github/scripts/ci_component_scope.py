@@ -83,7 +83,8 @@ LANES = {
         "labels": {LINUX: "ubuntu-latest", MACOS: "macos-latest", WINDOWS: "windows-latest"},
         "common": (
             r"libs/cua-driver/(contract|compat-fixtures|typescript|python|examples/agent-sdks)/",
-            r"libs/cua-driver/scripts/(generate-uniffi-bindings|stage-uniffi-library|build-npm-packages)\.mjs",
+            r"libs/cua-driver/scripts/(generate-uniffi-bindings|stage-uniffi-library|build-npm-packages|build-node-runtime)\.mjs$",
+            r"libs/cua-driver/scripts/node-runtime-(Cargo\.lock|trampoline-cache\.rs)$",
             r"libs/python/cua-sandbox/",
             r"\.github/scripts/cua-driver-mcp-compat/",
             *(DRIVER + f"crates/{c}/" for c in DRIVER_COMMON),

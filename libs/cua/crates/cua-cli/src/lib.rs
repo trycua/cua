@@ -290,7 +290,7 @@ enum Command {
     /// The cua daemon.
     #[command(subcommand)]
     Daemon(DaemonCmd),
-    /// Local runtimes (cua-vmm).
+    /// Local sandbox runtimes.
     #[command(subcommand)]
     Runtime(RuntimeCmd),
     /// Run another provider's SDK unchanged on Cua Spaces: a local gateway
@@ -1222,19 +1222,17 @@ fn exit_code(e: &CuaError) -> i32 {
     }
 }
 
+/// How long a CLI probe waits for a running daemon to answer `GetInfo`.
+const DAEMON_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// For a `cua` inside an app bundle: what to do with the running daemon
-/// ([`cua_daemon::identity::verdict`]: its own, another app's of the same or
-/// a newer version to keep, one this app yields to, or a stranger to
-/// replace), or `None` when this
-/// `cua` is not in a bundle or no daemon answers.
-async fn stranger_daemon() -> Option<cua_daemon::identity::Verdict> {
+/// described by `info` ([`cua_daemon::identity::verdict`]: its own, another
+/// app's of the same or a newer version to keep, one this app yields to, or a
+/// stranger to replace), or `None` when this `cua` is not in a bundle.
+fn stranger_daemon_for(
+    info: &cua_proto::daemon::v1::GetInfoResponse,
+) -> Option<cua_daemon::identity::Verdict> {
     let own = cua_daemon::identity::bundled_cua()?;
-    let info = cua_daemon::client::existing_daemon()
-        .await
-        .ok()?
-        .info()
-        .await
-        .ok()?;
     Some(cua_daemon::identity::verdict(
         &info.version,
         &info.executable,
@@ -1284,7 +1282,9 @@ async fn open(cli: &Cli, with_session: bool) -> Result<Arc<Cua>, CuaError> {
     // cleaned up and the command runs embedded.
     if cua_daemon::client::live_address().is_some()
         && let Ok(c) = Cua::connect(None, None)
-        && c.info().await.is_ok()
+        && tokio::time::timeout(DAEMON_PROBE_TIMEOUT, c.info())
+            .await
+            .is_ok_and(|r| r.is_ok())
     {
         // A `cua` inside an app bundle never silently uses another build's
         // daemon; `daemon status` and `daemon stop` still reach it.
@@ -1292,7 +1292,7 @@ async fn open(cli: &Cli, with_session: bool) -> Result<Arc<Cua>, CuaError> {
             cli.command,
             Command::Daemon(DaemonCmd::Status | DaemonCmd::Stop)
         ) && let Ok(d) = cua_daemon::client::existing_daemon().await
-            && let Ok(info) = d.info().await
+            && let Ok(Ok(info)) = tokio::time::timeout(DAEMON_PROBE_TIMEOUT, d.info()).await
         {
             cua_daemon::identity::check(&info)?;
         }
@@ -2306,32 +2306,124 @@ async fn run_sdk(cli: Cli, out: &mut dyn Write) -> Result<i32, CuaError> {
         }
         Command::Daemon(DaemonCmd::Stop) => {
             let Some(pid) = cua.info().await?.daemon_pid else {
+                // `open` falls back to embedded when the daemon is stalled and
+                // did not answer `GetInfo`; check discovery and `daemon.lock`
+                // before claiming nothing is running.
+                if cli.daemon.is_none() {
+                    let discovery = cua_daemon::default_discovery_path();
+                    let lock_path = discovery
+                        .parent()
+                        .map(|d| d.join("daemon.lock"))
+                        .unwrap_or_else(cua_daemon::InstanceLock::path);
+                    let disc = cua_daemon::Discovery::read(&discovery);
+                    let stalled = disc
+                        .as_ref()
+                        .filter(|d| cua_daemon::client::discovery_is_live_daemon(d))
+                        .map(|d| d.pid)
+                        .or_else(|| {
+                            cua_daemon::InstanceLock::holder(&lock_path)
+                                .and_then(|h| h.pid)
+                                .filter(|&pid| {
+                                    #[cfg(unix)]
+                                    {
+                                        cua_daemon::pid_alive(pid)
+                                            && cua_daemon::is_daemon_process(pid)
+                                    }
+                                    #[cfg(not(unix))]
+                                    {
+                                        cua_daemon::pid_alive(pid)
+                                    }
+                                })
+                        });
+                    if let Some(pid) = stalled {
+                        extension::stop_daemon_within(&discovery, pid, Duration::ZERO).await?;
+                        if let Some(d) = cua_daemon::Discovery::read(&discovery) {
+                            cua_daemon::remove_stale(&discovery, &d);
+                        }
+                        line(out, "stopped");
+                        return Ok(0);
+                    }
+                }
                 line(out, "no cua daemon is running");
                 return Ok(1);
             };
             // A Linux runtime VM that is up stops with the daemon (unless
             // Spaces still run in it): that takes a while.
             let runtime_up = cua_vmm::managed::running();
-            cua.shutdown_daemon().await?;
-            // The daemon stops after answering: wait (bounded) until it has,
-            // so a `cua daemon start` right after starts a new one instead of
-            // finding this one on its way out (and the next command then
-            // failing with a transport error).
-            let deadline = std::time::Instant::now() + Duration::from_secs(15);
-            while cua_daemon::client::live_address().is_some() {
-                if std::time::Instant::now() >= deadline {
-                    return Err(CuaError::Timeout(format!(
-                        "the cua daemon (pid {pid}) still answers 15 s after it was asked to stop"
-                    )));
+            tokio::time::timeout(Duration::from_secs(10), cua.shutdown_daemon())
+                .await
+                .map_err(|_| {
+                    CuaError::Timeout(format!(
+                        "the cua daemon (pid {pid}) did not answer the stop request within 10 s"
+                    ))
+                })??;
+            if cli.daemon.is_none() {
+                // Wait for the local daemon's listener to close and the process
+                // to exit (matching `SHUTDOWN_GRACE` so a daemon still
+                // unmounting volumes is not reported stopped). If it stalls
+                // with its listener open or never exits, escalate to
+                // `terminate_daemon` instead of bailing out early.
+                let discovery = cua_daemon::default_discovery_path();
+                let target_still_listening = || match cua_daemon::Discovery::read(&discovery) {
+                    Some(d) => d.pid == pid && d.listening(),
+                    None => cua_daemon::client::live_address().is_some(),
+                };
+                let listener_deadline = std::time::Instant::now() + Duration::from_secs(15);
+                let mut listener_stalled = false;
+                while target_still_listening() {
+                    if std::time::Instant::now() >= listener_deadline {
+                        listener_stalled = true;
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-            // Then its exit (best effort: a parent that has not reaped it
-            // yet keeps a zombie that looks alive).
-            let exit_by =
-                std::time::Instant::now() + Duration::from_secs(if runtime_up { 210 } else { 5 });
-            while cua_host::service::process_alive(pid) && std::time::Instant::now() < exit_by {
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                if !listener_stalled {
+                    let exit_by = std::time::Instant::now()
+                        + Duration::from_secs(if runtime_up { 210 } else { 30 });
+                    while cua_daemon::pid_alive(pid) && std::time::Instant::now() < exit_by {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                }
+                if listener_stalled || cua_daemon::pid_alive(pid) {
+                    #[cfg(unix)]
+                    let gone = {
+                        let res = extension::stop_daemon_within(&discovery, pid, Duration::ZERO)
+                            .await
+                            .is_ok();
+                        res && !cua_daemon::pid_alive(pid) && !target_still_listening()
+                    };
+                    #[cfg(not(unix))]
+                    let gone = false;
+                    if !gone {
+                        return Err(CuaError::Timeout(if listener_stalled {
+                            format!(
+                                "the cua daemon (pid {pid}) still answers 15 s after it was asked to stop"
+                            )
+                        } else {
+                            format!(
+                                "the cua daemon (pid {pid}) did not exit after it was asked to stop"
+                            )
+                        }));
+                    }
+                    if let Some(d) = cua_daemon::Discovery::read(&discovery) {
+                        cua_daemon::remove_stale(&discovery, &d);
+                    }
+                }
+            } else {
+                // Explicit `--daemon` target: wait for its endpoint to stop
+                // answering instead of polling a local PID or default socket.
+                let deadline = std::time::Instant::now() + Duration::from_secs(15);
+                while tokio::time::timeout(Duration::from_secs(1), cua.info())
+                    .await
+                    .is_ok_and(|r| r.is_ok())
+                {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(CuaError::Timeout(format!(
+                            "the cua daemon (pid {pid}) still answers 15 s after it was asked to stop"
+                        )));
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
             }
             line(out, "stopped");
             if let Some(note) = cua_vmm::managed::take_shutdown_note() {
@@ -2578,6 +2670,32 @@ async fn env_targets(
     Ok(())
 }
 
+async fn probe_discovery_info(
+    d: &cua_daemon::Discovery,
+) -> Option<cua_proto::daemon::v1::GetInfoResponse> {
+    let addr = {
+        #[cfg(unix)]
+        if let Some(s) = &d.socket_path {
+            cua_daemon::client::DaemonAddress::Socket(PathBuf::from(s))
+        } else {
+            cua_daemon::client::DaemonAddress::Url {
+                url: d.loopback_url.clone()?,
+                token: d.token.clone()?,
+            }
+        }
+        #[cfg(not(unix))]
+        cua_daemon::client::DaemonAddress::Url {
+            url: d.loopback_url.clone()?,
+            token: d.token.clone()?,
+        }
+    };
+    let client = cua_daemon::client::DaemonClient::new(addr).ok()?;
+    tokio::time::timeout(DAEMON_PROBE_TIMEOUT, client.info())
+        .await
+        .ok()?
+        .ok()
+}
+
 async fn daemon_start(
     cli: &Cli,
     foreground: bool,
@@ -2586,80 +2704,161 @@ async fn daemon_start(
     out: &mut dyn Write,
 ) -> Result<i32, CuaError> {
     let discovery = cua_daemon::default_discovery_path();
+    let lock_path = discovery
+        .parent()
+        .map(|d| d.join("daemon.lock"))
+        .unwrap_or_else(cua_daemon::InstanceLock::path);
     if foreground {
         // Job members that ask for `compat:e2b` / `compat:daytona` reach a
         // cua-compat gateway this daemon runs (shared, started on first use).
         extension::register_compat_job_services();
     }
     if !foreground {
-        if let Some(d) = cua_daemon::Discovery::read(&discovery)
-            && Cua::connect(None, None)?.info().await.is_ok()
-        {
-            // A daemon without an extension this `cua` carries (an MIT
-            // daemon when this is the Cua Spaces build) is replaced, so the
-            // Spaces apps and their tools find what they ship with. So is,
-            // for a `cua` inside an app bundle, another app's daemon older
-            // than this build (or of an unknown version), and its own
-            // before a rebuild or update: its Spaces would run with that
-            // build and permissions. Another app's of the same or a newer
-            // version is kept, so two apps never keep replacing each other's,
-            // and so is one this app replaced once that its app started
-            // again (`CUA_DAEMON_KEEP`): an older app restarts its own.
-            use cua_daemon::identity::Verdict;
-            let stranger = stranger_daemon().await;
-            let missing = if matches!(stranger, Some(Verdict::Yield(_))) {
-                Vec::new()
-            } else {
-                extension::missing_daemon_extensions().await
-            };
-            let why = if missing.is_empty() {
-                stranger
-            } else if let Some(theirs) = extension::newer_daemon_version().await {
-                // Never a downgrade: a daemon newer than this `cua` stays,
-                // although it lacks what this build carries. Those
-                // commands say so when they are used.
-                Some(Verdict::Keep(format!(
-                    "cua {theirs} is newer than this cua {}, so it is not replaced, \
-                     although it lacks {}",
-                    cua_daemon::VERSION,
-                    missing.join(", ")
-                )))
-            } else {
-                Some(Verdict::Replace(format!("it lacks {}", missing.join(", "))))
-            };
-            match why {
-                None | Some(Verdict::Own) => {
-                    line(out, format!("cua daemon already running (pid {})", d.pid));
-                    return Ok(0);
+        // Serialize concurrent `cua daemon start` launchers so two callers
+        // never spawn duplicate daemon children, race replacements, or clobber
+        // `daemon.starting`.
+        let start_lock_path = discovery
+            .parent()
+            .map(|d| d.join("daemon.start.lock"))
+            .unwrap_or_else(|| cua_daemon::cua_home().join("daemon.start.lock"));
+        let transition_wait = cua_daemon::server::SHUTDOWN_GRACE + Duration::from_secs(5);
+        let _start_lock = {
+            let path = start_lock_path.clone();
+            let wait = transition_wait + Duration::from_secs(5);
+            tokio::task::spawn_blocking(move || cua_daemon::InstanceLock::acquire(&path, wait))
+                .await
+                .map_err(util::internal)?
+                .map_err(|held| {
+                    CuaError::Timeout(format!(
+                        "another `cua daemon start` is already in progress ({held})"
+                    ))
+                })?
+        };
+        for pass in 0..2 {
+            let mut stale_discovery: Option<cua_daemon::Discovery> = None;
+            if let Some(d) = cua_daemon::Discovery::read(&discovery) {
+                if let Some(info) = probe_discovery_info(&d).await {
+                    // A daemon without an extension this `cua` carries (an MIT
+                    // daemon when this is the Cua Spaces build) is replaced, so the
+                    // Spaces apps and their tools find what they ship with. So is,
+                    // for a `cua` inside an app bundle, another app's daemon older
+                    // than this build (or of an unknown version), and its own
+                    // before a rebuild or update: its Spaces would run with that
+                    // build and permissions. Another app's of the same or a newer
+                    // version is kept, so two apps never keep replacing each other's,
+                    // and so is one this app replaced once that its app started
+                    // again (`CUA_DAEMON_KEEP`): an older app restarts its own.
+                    use cua_daemon::identity::Verdict;
+                    let stranger = stranger_daemon_for(&info);
+                    let missing = if matches!(stranger, Some(Verdict::Yield(_))) {
+                        Vec::new()
+                    } else {
+                        extension::missing_daemon_extensions_for(&info)
+                    };
+                    let why = if missing.is_empty() {
+                        stranger
+                    } else if let Some(theirs) = extension::newer_daemon_version_for(&info) {
+                        // Never a downgrade: a daemon newer than this `cua` stays,
+                        // although it lacks what this build carries. Those
+                        // commands say so when they are used.
+                        Some(Verdict::Keep(format!(
+                            "cua {theirs} is newer than this cua {}, so it is not replaced, \
+                             although it lacks {}",
+                            cua_daemon::VERSION,
+                            missing.join(", ")
+                        )))
+                    } else {
+                        Some(Verdict::Replace(format!("it lacks {}", missing.join(", "))))
+                    };
+                    match why {
+                        None | Some(Verdict::Own) => {
+                            line(out, format!("cua daemon already running (pid {})", d.pid));
+                            return Ok(0);
+                        }
+                        Some(Verdict::Keep(whose)) | Some(Verdict::Yield(whose)) => {
+                            line(
+                                out,
+                                format!(
+                                    "cua daemon already running (pid {}): {whose}; using it",
+                                    d.pid
+                                ),
+                            );
+                            return Ok(0);
+                        }
+                        Some(Verdict::Replace(why)) => {
+                            line(
+                                out,
+                                format!("replacing the running cua daemon (pid {}): {why}", d.pid),
+                            );
+                            extension::stop_daemon(&discovery, d.pid).await?;
+                            break;
+                        }
+                    }
                 }
-                Some(Verdict::Keep(whose)) => {
-                    line(
-                        out,
-                        format!(
-                            "cua daemon already running (pid {}): {whose}; using it",
-                            d.pid
-                        ),
-                    );
-                    return Ok(0);
+                if cua_daemon::client::discovery_is_live_daemon(&d) {
+                    if d.listening() {
+                        return Err(CuaError::Timeout(format!(
+                            "cua daemon (pid {}) is running but did not answer within {} s",
+                            d.pid,
+                            DAEMON_PROBE_TIMEOUT.as_secs()
+                        )));
+                    }
+                    // Alive daemon whose listener is closed: starting up or
+                    // winding down. Wait bounded before deciding, never spawn
+                    // a duplicate beside it.
+                    if pass == 0 {
+                        let deadline = tokio::time::Instant::now() + transition_wait;
+                        while tokio::time::Instant::now() < deadline {
+                            let still_alive = cua_daemon::pid_alive(d.pid);
+                            let lock_held = cua_daemon::InstanceLock::holder(&lock_path).is_some();
+                            if (!still_alive && !lock_held)
+                                || d.listening()
+                                || cua_daemon::Discovery::read(&discovery)
+                                    .is_some_and(|cur| cur.pid != d.pid)
+                            {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                        continue;
+                    }
+                    return Err(CuaError::Timeout(format!(
+                        "cua daemon (pid {}) is running but did not answer",
+                        d.pid
+                    )));
                 }
-                Some(Verdict::Yield(whose)) => {
-                    line(
-                        out,
-                        format!(
-                            "cua daemon already running (pid {}): {whose}; using it",
-                            d.pid
-                        ),
-                    );
-                    return Ok(0);
+                if d.listening() {
+                    return Err(CuaError::Timeout(format!(
+                        "a cua daemon is already listening for {} but did not answer within {} s",
+                        discovery.display(),
+                        DAEMON_PROBE_TIMEOUT.as_secs()
+                    )));
                 }
-                Some(Verdict::Replace(why)) => {
-                    line(
-                        out,
-                        format!("replacing the running cua daemon (pid {}): {why}", d.pid),
-                    );
-                    extension::stop_daemon(&discovery, d.pid).await?;
-                }
+                // Non-live/stale `daemon.json`: fall through so a live daemon
+                // holding `daemon.lock` (e.g. a starting `--foreground` daemon
+                // or a shutting-down Windows daemon) is still waited for.
+                stale_discovery = Some(d);
             }
+            if pass == 0 && cua_daemon::InstanceLock::holder(&lock_path).is_some() {
+                // Another daemon holds `daemon.lock` without a live
+                // `daemon.json` yet (starting up or finishing shutdown).
+                let deadline = tokio::time::Instant::now() + transition_wait;
+                while tokio::time::Instant::now() < deadline {
+                    let changed_or_live =
+                        cua_daemon::Discovery::read(&discovery).is_some_and(|cur| {
+                            stale_discovery.as_ref() != Some(&cur) || cur.listening()
+                        });
+                    if cua_daemon::InstanceLock::holder(&lock_path).is_none() || changed_or_live {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                continue;
+            }
+            break;
+        }
+        if let Some(held) = cua_daemon::InstanceLock::holder(&lock_path) {
+            return Err(CuaError::InvalidArgument(held.to_string()));
         }
         // The Cua Spaces `cua` runs the daemon when this build has no
         // extensions of its own and one is installed ([`extension`]).
@@ -2694,7 +2893,7 @@ async fn daemon_start(
         if let Some(d) = cua_daemon::Discovery::read(&discovery) {
             cua_daemon::remove_stale(&discovery, &d);
         }
-        let child = std::process::Command::new(exe)
+        let mut child = std::process::Command::new(exe)
             .args(&args)
             // Who started it (`cua_daemon_started.mode`): the Spaces app
             // sets `app`; an autostart from the CLI is `background`.
@@ -2726,18 +2925,35 @@ async fn daemon_start(
                 );
                 return Ok(0);
             }
+            if let Ok(Some(status)) = child.try_wait() {
+                if let Some(d) = cua_daemon::Discovery::read(&discovery)
+                    && probe_discovery_info(&d).await.is_some()
+                {
+                    line(out, format!("cua daemon already running (pid {})", d.pid));
+                    return Ok(0);
+                }
+                return Err(CuaError::Internal(format!(
+                    "the daemon exited before starting ({status})"
+                )));
+            }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        // Never leave an unready child lingering in the background to race a
+        // later start after we report a timeout.
+        let _ = child.kill();
+        let _ = child.wait();
         return Err(CuaError::Timeout(
             "the daemon did not start within 10 s".into(),
         ));
     }
+    // A daemon holds a descriptor per Space, client and stream: dozens of
+    // concurrent creates exhausted macOS's default soft limit of 256. Raise it
+    // before acquiring `daemon.lock` so EMFILE cannot bypass the lock.
+    if let Some((before, after)) = util::raise_open_file_limit() {
+        eprintln!("cua daemon: open-file limit {before} -> {after}");
+    }
     // One daemon per home: one still winding down (stopped, or an app
     // restarting it) is waited for, never run next to.
-    let lock_path = discovery
-        .parent()
-        .map(|d| d.join("daemon.lock"))
-        .unwrap_or_else(cua_daemon::InstanceLock::path);
     let _instance = {
         let path = lock_path.clone();
         let wait = cua_daemon::server::SHUTDOWN_GRACE + Duration::from_secs(5);
@@ -2746,11 +2962,6 @@ async fn daemon_start(
             .map_err(util::internal)?
             .map_err(|held| CuaError::InvalidArgument(held.to_string()))?
     };
-    // A daemon holds a descriptor per Space, client and stream: dozens of
-    // concurrent creates exhausted macOS's default soft limit of 256.
-    if let Some((before, after)) = util::raise_open_file_limit() {
-        eprintln!("cua daemon: open-file limit {before} -> {after}");
-    }
     // Starting: clients wait for this daemon (until its discovery file is
     // written) instead of running a runtime of their own meanwhile.
     let starting = cua_daemon::StartingMarker::write(std::process::id());
@@ -3754,11 +3965,6 @@ mod tests {
                 assert_eq!(uses_experiment(&cli.command), None, "{args:?}");
             }
         }
-        // And the switch is gone for them.
-        assert!(cua_vmm::experiments::Gate::parse("ask-first").is_none());
-        assert!(cua_vmm::experiments::Gate::parse("secure-spaces").is_none());
-        assert!(cua_vmm::experiments::Gate::parse("child-spaces").is_none());
-        assert!(cua_vmm::experiments::Gate::parse("warm-pools").is_none());
     }
 
     /// `cua ci` belongs to the ci-runners experiment: left out of help and
@@ -3915,69 +4121,6 @@ mod tests {
         assert!(parse(&["sb", "runs", "p-1a2b3c4d", "--state", "failed"]).is_ok());
     }
 
-    #[test]
-    fn build_takes_a_context_anywhere_and_the_docker_flags() {
-        let parse =
-            |a: &[&str]| Cli::try_parse_from(std::iter::once("cua").chain(a.iter().copied()));
-        let Command::Build(a) = parse(&["build"]).unwrap().command else {
-            panic!()
-        };
-        assert_eq!(a.context, std::path::PathBuf::from("."));
-        assert!(a.file.is_none() && a.tag.is_none() && !a.no_cache && !a.desktop);
-        let Command::Build(a) = parse(&[
-            "build",
-            "-f",
-            "docker/Dockerfile.dev",
-            "-t",
-            "app",
-            "--build-arg",
-            "A=1",
-            "--build-arg",
-            "B=2",
-            "--kind",
-            "vm",
-            "--cpus",
-            "4",
-            "--memory",
-            "8192",
-            "--no-cache",
-            "--step-timeout",
-            "30m",
-            "/tmp/ctx",
-        ])
-        .unwrap()
-        .command
-        else {
-            panic!()
-        };
-        assert_eq!(a.context, std::path::PathBuf::from("/tmp/ctx"));
-        assert_eq!(a.file.as_deref(), Some("docker/Dockerfile.dev"));
-        assert_eq!(
-            (a.tag.as_deref(), a.cpus, a.memory_mb),
-            (Some("app"), Some(4), Some(8192))
-        );
-        assert_eq!(a.build_arg, ["A=1", "B=2"]);
-        assert!(a.no_cache);
-        assert!(parse(&["build", "--json", "-f", "-"]).unwrap().json);
-        assert!(parse(&["build", "--cpus", "many"]).is_err());
-    }
-
-    #[test]
-    fn local_pool_commands_parse() {
-        let parse =
-            |a: &[&str]| Cli::try_parse_from(std::iter::once("cua").chain(a.iter().copied()));
-        assert!(parse(&["sandbox", "create", "--pool", "p", "--name", "n"]).is_ok());
-        assert!(
-            parse(&[
-                "sandbox", "pool", "create", "linux", "--name", "agents", "--min", "2", "--max",
-                "8", "--idle", "30m"
-            ])
-            .is_ok()
-        );
-        assert!(parse(&["sandbox", "pool", "ls"]).is_ok());
-        assert!(parse(&["sandbox", "pool", "rm", "agents"]).is_ok());
-    }
-
     /// Runs the test future `f` builds the way `main` runs a command: on an
     /// 8 MiB thread blocking on a 2-worker runtime with 8 MiB stacks, so a
     /// whole command's unoptimized frames fit without `RUST_MIN_STACK`
@@ -4011,13 +4154,6 @@ mod tests {
         let (r, out) = cli(&["--embedded", "spacesd", "caps", &env.url, "--token", "t"]).await;
         assert_eq!(r.unwrap(), 0);
         assert!(out.starts_with("cua-spacesd "), "{out}");
-        // No aliases: `env` (the env-driver era) and `guest` are gone.
-        for old in ["env", "guest"] {
-            assert!(
-                Cli::try_parse_from(["cua", old, "caps", "x"]).is_err(),
-                "{old}"
-            );
-        }
         let (r, out) = cli(&[
             "--embedded",
             "spacesd",

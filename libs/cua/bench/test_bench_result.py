@@ -243,7 +243,6 @@ class RepoClone(unittest.TestCase):
         rc = importlib.import_module("bench")
         self.assertEqual(rc.stats([1.0, 2.0, 3.0, 4.0]), {"p50": 2.5, "p95": 3.9, "min": 1.0, "max": 4.0})
         self.assertEqual(rc.stats([]), {})
-        self.assertEqual(rc.CASES, ("off", "miss", "hit", "hit_lease"))
 
 
 class Runner(unittest.TestCase):

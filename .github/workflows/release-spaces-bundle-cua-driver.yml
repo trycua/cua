@@ -94,16 +94,29 @@ jobs:
           set -euo pipefail
           BRANCH=chore/spaces-bundle-cua-driver
           PIN=apps/cua-spaces-macos/cua-driver.release.json
+          NUM=$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&base=main&head=${GITHUB_REPOSITORY%/*}:$BRANCH" --jq '.[0].number // empty')
+          REMOTE_HEAD=$(git ls-remote --heads origin "refs/heads/$BRANCH" | cut -f1)
+          git add "$PIN"
+          if [[ -n "$NUM" && -n "$REMOTE_HEAD" ]]; then
+            # This workflow replaces the branch with one commit on main. Compare
+            # its full change (old and new blobs and modes), so unrelated merges
+            # into main don't restart CI but a changed pin on either side does.
+            git fetch --no-tags --depth=2 origin "$REMOTE_HEAD"
+            existing=$(git diff --raw --no-abbrev --no-renames "$REMOTE_HEAD^" "$REMOTE_HEAD")
+            proposed=$(git diff --cached --raw --no-abbrev --no-renames)
+            if [[ "$existing" == "$proposed" ]] || git diff --cached --quiet "$REMOTE_HEAD"; then
+              echo "PR #$NUM already bundles Cua Driver $VERSION with the same pin"
+              exit 0
+            fi
+          fi
           TITLE="fix(spaces-macos): bundle Cua Driver $VERSION in Cua Spaces"
           BODY="Cua Spaces must always bundle the latest Cua Driver. Cua Driver $VERSION was released, so this moves the pin in $PIN to it: version, tag, asset, size and SHA-256 are regenerated from the release assets, and the SHA-256 is checked against our own download and the release's SHA256SUMS. Opened and kept up to date automatically by release-spaces-bundle-cua-driver.yml."
           git config user.name "trycua-release[bot]"
           git config user.email "trycua-release[bot]@users.noreply.github.com"
           git checkout -B "$BRANCH"
-          git add "$PIN"
           git commit -m "$TITLE" \
             -m "Cua Driver $VERSION was released. The Mac app bundles the driver pinned in $PIN, so merging this lets Release Please open the next Cua Spaces release with it."
-          git push --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$BRANCH"
-          NUM="$(gh pr list --state open --head "$BRANCH" --json number -q '.[0].number')"
+          git push --force-with-lease="refs/heads/$BRANCH:$REMOTE_HEAD" origin "$BRANCH"
           if [ -n "$NUM" ]; then
             gh pr edit "$NUM" --title "$TITLE" --body "$BODY"
           else

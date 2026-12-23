@@ -63,15 +63,6 @@ static RENDER: Mutex<Option<RenderMap>> = Mutex::new(None);
 static ARRIVAL_TX: Mutex<Option<HashMap<CursorKey, tokio::sync::oneshot::Sender<()>>>> =
     Mutex::new(None);
 
-fn arrival_register(key: CursorKey, tx: tokio::sync::oneshot::Sender<()>) {
-    let mut guard = ARRIVAL_TX.lock().unwrap();
-    let map = guard.get_or_insert_with(HashMap::new);
-    // Cancel only the same key's previous waiter (superseded by new animation).
-    if let Some(old_tx) = map.insert(key, tx) {
-        let _ = old_tx.send(());
-    }
-}
-
 fn arrival_fire(key: &CursorKey) {
     if let Ok(mut guard) = ARRIVAL_TX.lock() {
         if let Some(map) = guard.as_mut() {
@@ -91,20 +82,127 @@ fn arrival_cancel(key: &CursorKey) {
     }
 }
 
+// ── Per-monitor DPI scaling ───────────────────────────────────────────────
+//
+// The overlay thread enters `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` via
+// `dpi::owned_thread`, so every Win32 coordinate (`GetSystemMetrics`,
+// `GetMonitorInfoW`, `GetCursorPos`, `UpdateLayeredWindowIndirect`) and every
+// cursor command (`core.pos`, `ClickPulse`, `target`) is in physical
+// virtual-screen pixels. Each monitor can still run at a different display
+// scale (e.g. 125% laptop next to 100% external monitor), so we cache each
+// monitor's physical rectangle and effective DPI (`GetDpiForMonitor` / 96) and
+// scale each cursor's artwork, effects, badge, dirty rect, and hover area
+// independently while keeping `coord_scale = 1.0`.
+
+/// Baseline Win32 DPI corresponding to 100% display scaling.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const USER_DEFAULT_SCREEN_DPI: u32 = 96;
+
+/// Upper bound on resolved display scale (Windows Settings allows up to 500% /
+/// 480 DPI; 800% leaves headroom while preventing dirty-rect overflow or huge
+/// glyph allocations from malformed DPI values).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+const MAX_DPI_SCALE: f32 = 8.0;
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn clamp_scale(scale: f32) -> f32 {
+    if scale.is_finite() {
+        scale.clamp(1.0, MAX_DPI_SCALE)
+    } else {
+        1.0
+    }
+}
+
+/// Convert a Win32 DPI value (`96` = 100%) to a display scale factor.
+/// Zero and below-baseline values return `1.0`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn dpi_to_scale(dpi: u32) -> f32 {
+    if dpi <= USER_DEFAULT_SCREEN_DPI {
+        1.0
+    } else {
+        clamp_scale(dpi as f32 / USER_DEFAULT_SCREEN_DPI as f32)
+    }
+}
+
+/// One monitor's half-open physical rectangle `[left, right) × [top, bottom)`
+/// paired with its effective DPI scale factor (`dpi / 96.0`).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MonitorDpi {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    scale: f32,
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+impl MonitorDpi {
+    fn contains(&self, x: i32, y: i32) -> bool {
+        x >= self.left && x < self.right && y >= self.top && y < self.bottom
+    }
+
+    /// Squared Euclidean distance from `(x, y)` to the nearest pixel inside
+    /// this monitor (`0` when contained), or `None` for degenerate rects.
+    fn distance_sq(&self, x: i32, y: i32) -> Option<i128> {
+        if self.right <= self.left || self.bottom <= self.top {
+            return None;
+        }
+        let cx = i128::from(x).clamp(i128::from(self.left), i128::from(self.right) - 1);
+        let cy = i128::from(y).clamp(i128::from(self.top), i128::from(self.bottom) - 1);
+        let dx = i128::from(x) - cx;
+        let dy = i128::from(y) - cy;
+        Some(dx * dx + dy * dy)
+    }
+}
+
+/// Resolve the display scale factor at physical virtual-screen point `(x, y)`,
+/// matching `MonitorFromPoint(..., MONITOR_DEFAULTTONEAREST)`: half-open
+/// containment first, then the nearest monitor for dead-space or out-of-bounds
+/// points, and `fallback_scale` when no valid monitor is available.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn scale_for_point(monitors: &[MonitorDpi], x: f64, y: f64, fallback_scale: f32) -> f32 {
+    let fallback = clamp_scale(fallback_scale);
+    if monitors.is_empty() || !x.is_finite() || !y.is_finite() {
+        return fallback;
+    }
+    // Floor rather than round so continuous coordinates in `[left, right)` stay
+    // on the owning pixel column right up to a monitor seam.
+    let px = x.floor().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+    let py = y.floor().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+    if let Some(monitor) = monitors.iter().find(|m| m.contains(px, py)) {
+        return clamp_scale(monitor.scale);
+    }
+    monitors
+        .iter()
+        .filter_map(|m| m.distance_sq(px, py).map(|dist| (dist, m.scale)))
+        .min_by_key(|(dist, _)| *dist)
+        .map_or(fallback, |(_, scale)| clamp_scale(scale))
+}
+
 // ── Keyed render collection ───────────────────────────────────────────────
 
-/// Virtual-screen geometry and timing kept beside the shared keyed render map
-/// (screen-global, written in `run_overlay_thread`, then refitted by the
-/// WM_TIMER handler when the display layout changes; see
-/// [`cursor_overlay::SurfaceFit`]).
+/// Virtual-screen geometry, per-monitor DPI table, and timing kept beside the
+/// shared keyed render map (screen-global, written in `run_overlay_thread`,
+/// then refitted by the WM_TIMER handler when the display layout or DPI
+/// changes; see [`cursor_overlay::SurfaceFit`]).
 struct WinScreen {
-    /// Virtual screen bounds (Win32 DIPs). `virt_x/y` are subtracted from each
-    /// cursor's `core.pos` when rendering so the pixmap is laid out in
-    /// window-local coordinates.
+    /// Virtual screen bounds (physical pixels under Per-Monitor V2 DPI
+    /// awareness). `virt_x/y` are subtracted from each cursor's `core.pos`
+    /// when rendering so the pixmap is laid out in window-local physical
+    /// pixel coordinates.
     virt_x: i32,
     virt_y: i32,
     virt_w: i32,
     virt_h: i32,
+    /// Cached per-monitor physical rectangles and effective DPI scales, sorted
+    /// by rect for deterministic change detection across polls.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    monitors: Vec<MonitorDpi>,
+    /// Fallback scale (from `GetDpiForWindow` / `GetDpiForSystem`) when
+    /// `monitors` is empty or a monitor DPI lookup fails.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    fallback_scale: f32,
     /// Last WM_TIMER wall-clock stamp; used to compute real `dt` (Windows
     /// timer resolution defaults to 15ms so a hardcoded 8ms would run the
     /// animation at half speed).
@@ -112,7 +210,20 @@ struct WinScreen {
 }
 
 impl WinScreen {
-    /// The geometry the layered surface covers (Win32 DIPs, scale 1).
+    fn new(virt_x: i32, virt_y: i32, virt_w: i32, virt_h: i32) -> Self {
+        Self {
+            virt_x,
+            virt_y,
+            virt_w,
+            virt_h,
+            monitors: Vec::new(),
+            fallback_scale: 1.0,
+            last_tick: Instant::now(),
+        }
+    }
+
+    /// The geometry the layered surface covers (physical pixels, 1:1 backing
+    /// store; per-monitor DPI is applied per cursor during paint).
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     fn geometry(&self) -> Option<SurfaceGeometry> {
         self.frame().map(|frame| SurfaceGeometry::new(frame, 1.0))
@@ -126,6 +237,42 @@ impl WinScreen {
         self.virt_y = geometry.frame.y.round() as i32;
         self.virt_w = geometry.frame.width.round() as i32;
         self.virt_h = geometry.frame.height.round() as i32;
+    }
+
+    /// Replace the cached per-monitor DPI table and fallback scale. Returns
+    /// `true` when either changed so static cursors are repainted.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    fn update_monitors(&mut self, mut monitors: Vec<MonitorDpi>, fallback_scale: f32) -> bool {
+        let fallback_scale = clamp_scale(fallback_scale);
+        monitors.retain(|m| m.right > m.left && m.bottom > m.top);
+        for monitor in &mut monitors {
+            monitor.scale = clamp_scale(monitor.scale);
+        }
+        monitors.sort_by_key(|m| (m.left, m.top, m.right, m.bottom));
+        let monitors_changed = if monitors.is_empty() && !self.monitors.is_empty() {
+            // Keep the last good table across transient empty readings during a
+            // display mode switch (matching SurfaceFit).
+            false
+        } else if self.monitors != monitors {
+            self.monitors = monitors;
+            true
+        } else {
+            false
+        };
+        let fallback_changed = (self.fallback_scale - fallback_scale).abs() > f32::EPSILON;
+        if fallback_changed {
+            self.fallback_scale = fallback_scale;
+        }
+        monitors_changed || fallback_changed
+    }
+
+    /// Display scale factor at `core`'s pointer hotspot (matching the native
+    /// Windows pointer, which switches scale when its hotspot crosses a seam).
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    fn scale_for_cursor(&self, core: &RenderStateCore) -> f32 {
+        let (tip_x, tip_y) =
+            cursor_overlay::pointer_for_anchor(core.pos.0, core.pos.1, core.heading);
+        scale_for_point(&self.monitors, tip_x, tip_y, self.fallback_scale)
     }
 
     fn frame(&self) -> Option<ScreenFrame> {
@@ -258,16 +405,7 @@ pub fn init(cfg: CursorConfig) {
             .expect("cursor overlay sender is initialized exactly once");
         *CMD_RX_CELL.lock().unwrap() = Some(rx);
         *ARRIVAL_TX.lock().unwrap() = Some(HashMap::new());
-        *RENDER.lock().unwrap() = Some(RenderMap::new(
-            cfg,
-            WinScreen {
-                virt_x: 0,
-                virt_y: 0,
-                virt_w: 1920,
-                virt_h: 1080,
-                last_tick: Instant::now(),
-            },
-        ));
+        *RENDER.lock().unwrap() = Some(RenderMap::new(cfg, WinScreen::new(0, 0, 1920, 1080)));
     });
     cua_driver_core::cursor_events::install_cursor_event_sink(std::sync::Arc::new(
         |event: cua_driver_core::cursor_events::CursorEvent| {
@@ -453,6 +591,26 @@ pub fn current_position(key: &str) -> Option<(f64, f64)> {
     read_render(|map| map.placed_position(key)).flatten()
 }
 
+/// Clicks can place the cursor without updating the move registry. Use the
+/// applied hotspot, including during a glide, once this session's cursor is
+/// placed. Until then use the registry: a first keyboard action records its
+/// point there before the overlay thread applies the queued snap.
+pub(crate) fn session_hotspot(key: &str, remembered: Option<(f64, f64)>) -> Option<(f64, f64)> {
+    read_render(|map| session_hotspot_in(map, key, remembered)).unwrap_or(remembered)
+}
+
+fn session_hotspot_in(
+    map: &RenderMap,
+    key: &str,
+    remembered: Option<(f64, f64)>,
+) -> Option<(f64, f64)> {
+    map.cursors
+        .get(key)
+        .and_then(cursor_sample)
+        .map(|(x, y, _)| (x, y))
+        .or(remembered)
+}
+
 /// Seed a brand-new (sentinel-positioned) cursor at an on-screen start point
 /// offset up-left of `(target_x, target_y)` so the immediately-following
 /// `MoveTo` glides INTO the target instead of silently snapping. No-op when the
@@ -482,9 +640,11 @@ pub async fn animate_cursor_to(key: CursorKey, x: f64, y: f64) {
     animate_cursor_to_target(key, x, y, None).await;
 }
 
-/// [`animate_cursor_to`] with the targeted element's screen rect
-/// `[x, y, width, height]` in the same space as `x`/`y`, so motion styles can
-/// use Fitts timing and highlight the target. `None` for pixel actions.
+/// Enqueue a cursor glide toward `(x, y)` without stalling the calling action.
+///
+/// The Win32 overlay thread animates and smoothly retargets the trajectory
+/// concurrently, adapting duration to rapid interaction cadences so input
+/// dispatch never waits on visual arrival.
 pub async fn animate_cursor_to_target(key: CursorKey, x: f64, y: f64, target: Option<[f64; 4]>) {
     if key.is_empty() {
         return;
@@ -504,12 +664,6 @@ pub async fn animate_cursor_to_target(key: CursorKey, x: f64, y: f64, target: Op
         return;
     }
 
-    // Install the keyed oneshot sender BEFORE issuing MoveTo, so the render
-    // thread's arrival-fire can never lose a race against an immediate
-    // path-end (e.g. zero-length glide).
-    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    arrival_register(key.clone(), tx);
-
     send_command(
         key,
         OverlayCommand::MoveTo {
@@ -521,8 +675,18 @@ pub async fn animate_cursor_to_target(key: CursorKey, x: f64, y: f64, target: Op
             target,
         },
     );
+}
 
-    let _ = rx.await;
+#[cfg(test)]
+const ARRIVAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
+#[cfg(test)]
+async fn await_arrival(mut rx: tokio::sync::oneshot::Receiver<()>) -> bool {
+    let limit = cua_driver_core::step_pacing::glide_wait_limit(ARRIVAL_TIMEOUT);
+    if limit.is_zero() {
+        return rx.try_recv().is_ok();
+    }
+    tokio::time::timeout(limit, rx).await.is_ok()
 }
 
 /// Spin up the overlay on a dedicated thread (STA for Win32 message loop).
@@ -662,6 +826,21 @@ impl RenderState {
 // ── Win32 message-loop thread ─────────────────────────────────────────────
 
 #[cfg(target_os = "windows")]
+const NON_RUDE_HWND_PROP: windows::core::PCWSTR = windows::core::w!("NonRudeHWND");
+
+/// Ask Explorer to exclude the virtual-screen overlay from full-screen
+/// detection so it doesn't suppress notifications or demote the taskbar.
+#[cfg(target_os = "windows")]
+unsafe fn mark_non_rude_hwnd(hwnd: windows::Win32::Foundation::HWND) {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::UI::WindowsAndMessaging::SetPropW;
+    let marker = HANDLE(std::ptr::without_provenance_mut(1));
+    if let Err(error) = SetPropW(hwnd, NON_RUDE_HWND_PROP, Some(marker)) {
+        tracing::warn!("Win32 overlay: could not set NonRudeHWND: {error}");
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMsg>) {
     use windows::core::PCWSTR;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -683,13 +862,7 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
     {
         let mut guard = RENDER.lock().unwrap();
         if let Some(map) = guard.as_mut() {
-            map.platform = WinScreen {
-                virt_x,
-                virt_y,
-                virt_w,
-                virt_h,
-                last_tick: Instant::now(),
-            };
+            map.platform = WinScreen::new(virt_x, virt_y, virt_w, virt_h);
             let applied = map.platform.geometry();
             SURFACE_FIT.with(|fit| *fit.borrow_mut() = SurfaceFit::new(applied));
         }
@@ -742,8 +915,20 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
     }
     let hwnd = hwnd.unwrap();
 
-    // Show without activation.
+    // Seed the per-monitor DPI table once the overlay HWND exists so
+    // `GetDpiForWindow` provides the fallback scale for the very first frame.
+    {
+        let fallback_scale = window_dpi_scale(Some(hwnd));
+        let monitors = enumerate_monitor_dpis(fallback_scale);
+        let mut guard = RENDER.lock().unwrap();
+        if let Some(map) = guard.as_mut() {
+            map.platform.update_monitors(monitors, fallback_scale);
+        }
+    }
+
+    // Explorer can classify the window as soon as it becomes visible.
     unsafe {
+        mark_non_rude_hwnd(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
 
@@ -779,6 +964,7 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
 
     // Message loop ended (WM_DESTROY): release the raised timer resolution
     // if the loop went down while still at the ACTIVE cadence.
+    OVERLAY_HWND.store(0, std::sync::atomic::Ordering::Release);
     set_timer_resolution_raised(false);
 }
 
@@ -883,7 +1069,7 @@ impl DirtyRect {
     }
 }
 
-/// Conservative half-extent for the checked-in theme plus the session badge.
+/// Conservative 1× half-extent for the checked-in theme plus the session badge.
 /// The badge is up to 188 px wide and clamps independently at display edges,
 /// so a cursor at an edge can have badge pixels almost 188 px to one side.
 /// Custom themes use a full-surface dirty rect because their bounded artifact
@@ -891,12 +1077,29 @@ impl DirtyRect {
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 const CURSOR_PAD: i32 = cursor_overlay::session_badge::BADGE_MAX_WIDTH as i32 + 12;
 
-/// Window-local region one cursor paints this frame: the cursor/badge
-/// envelope plus its motion effects (trail, glow, magnet target glow, click
-/// ripple), which `paint_cursor` draws into the same surface and which can
-/// reach far past `CURSOR_PAD`. `composite_dirty` keeps this frame's union in
+/// Half-extent in physical pixels around `core.pos` for a cursor rendered at
+/// `scale`. At `1.0` this equals [`CURSOR_PAD`]; above `1.0` it scales the base
+/// envelope and covers the extra `POINTER_ANCHOR_OFFSET` shift between
+/// `core.pos` and the scaled badge anchor.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn cursor_pad_for_scale(scale: f32) -> i32 {
+    let scale = clamp_scale(scale);
+    if (scale - 1.0).abs() <= f32::EPSILON {
+        CURSOR_PAD
+    } else {
+        (CURSOR_PAD as f32 * scale + cursor_overlay::POINTER_ANCHOR_OFFSET as f32 * scale).ceil()
+            as i32
+    }
+}
+
+/// Window-local region one cursor paints this frame at display scale `scale`:
+/// the scaled cursor/badge envelope plus the exact edge-clamped badge rect and
+/// its motion effects (trail, glow, magnet target glow, click ripple), which
+/// `paint_cursor_with_scales` draws into the same surface and which can reach
+/// far past `CURSOR_PAD`. `composite_dirty` keeps this frame's union in
 /// `PREV_DIRTY`, so the next frame clears and re-presents the area an effect
-/// covered after it shrinks or ends. `None` when the cursor paints nothing.
+/// covered after it shrinks, moves to a lower-DPI monitor, or ends. `None` when
+/// the cursor paints nothing.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn cursor_dirty_rect(
     core: &RenderStateCore,
@@ -904,11 +1107,19 @@ fn cursor_dirty_rect(
     virt_y: i32,
     w: i32,
     h: i32,
+    scale: f32,
 ) -> Option<DirtyRect> {
-    // Mirrors paint_cursor's own visibility early-return.
-    if !core.is_revealed() {
+    // Mirrors paint_cursor_with_scales's own visibility early-return.
+    if !core.is_revealed()
+        || core.pinned_target_off_workspace
+        || w <= 0
+        || h <= 0
+        || !core.pos.0.is_finite()
+        || !core.pos.1.is_finite()
+    {
         return None;
     }
+    let scale = clamp_scale(scale);
     let custom_theme = core
         .theme
         .as_deref()
@@ -922,19 +1133,47 @@ fn cursor_dirty_rect(
         }
         .clamped(w, h);
     }
-    let cx = (core.pos.0 - f64::from(virt_x)).round() as i32;
-    let cy = (core.pos.1 - f64::from(virt_y)).round() as i32;
+    let cx = (core.pos.0 - f64::from(virt_x))
+        .round()
+        .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+    let cy = (core.pos.1 - f64::from(virt_y))
+        .round()
+        .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+    let pad = cursor_pad_for_scale(scale);
     let cursor = DirtyRect {
-        x0: cx - CURSOR_PAD,
-        y0: cy - CURSOR_PAD,
-        x1: cx + CURSOR_PAD,
-        y1: cy + CURSOR_PAD,
+        x0: cx.saturating_sub(pad),
+        y0: cy.saturating_sub(pad),
+        x1: cx.saturating_add(pad),
+        y1: cy.saturating_add(pad),
     }
     .clamped(w, h);
+    // Include the exact edge-clamped session badge plus its diffuse glow,
+    // drop-shadow offset, and outline stroke so a cursor parked near a surface
+    // edge leaves no stale pixels behind at any DPI scale.
+    let (ax, ay) = core.visual_anchor(scale);
+    let badge = cursor_overlay::session_badge_layout(core.session_badge_input(
+        (
+            (ax - f64::from(virt_x)) as f32,
+            (ay - f64::from(virt_y)) as f32,
+        ),
+        scale,
+        Some((w as f32, h as f32)),
+    ))
+    .and_then(|layout| {
+        let glow = (cursor_overlay::session_badge_extents().above + 3.0) * scale;
+        let r = layout.rect;
+        DirtyRect {
+            x0: (r.left() - glow).floor() as i32,
+            y0: (r.top() - glow).floor() as i32,
+            x1: (r.right() + glow).ceil() as i32,
+            y1: (r.bottom() + glow).ceil() as i32,
+        }
+        .clamped(w, h)
+    });
     let effect = core
-        .effect_bounds()
+        .effect_bounds_with_scale(scale)
         .and_then(|rect| effect_dirty_rect(rect, virt_x, virt_y, w, h));
-    DirtyRect::union(cursor, effect)
+    DirtyRect::union(DirtyRect::union(cursor, badge), effect)
 }
 
 /// Convert a global `[x, y, w, h]` effect rect to a clamped window-local
@@ -1026,17 +1265,6 @@ impl WinSurface {
         })
     }
 
-    /// Zero the pixmap pixels inside `r` (rect must already be clamped).
-    fn clear_rect(&mut self, r: DirtyRect) {
-        let w = self.w as usize;
-        let data = self.pixmap.data_mut();
-        let row_len = (r.x1 - r.x0) as usize * 4;
-        for y in r.y0..r.y1 {
-            let start = (y as usize * w + r.x0 as usize) * 4;
-            data[start..start + row_len].fill(0);
-        }
-    }
-
     /// Copy the pixels inside `r` from the pixmap (premultiplied RGBA) into
     /// the DIB bits (premultiplied BGRA). Only the dirty region is touched —
     /// this replaces the old full-surface per-frame swizzle.
@@ -1072,12 +1300,74 @@ impl Drop for WinSurface {
     }
 }
 
+/// Zero the pixmap pixels inside `r` (`r` must already be clamped to `pixmap`).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn clear_pixmap_rect(pixmap: &mut tiny_skia::Pixmap, r: DirtyRect) {
+    let w = pixmap.width() as usize;
+    let data = pixmap.data_mut();
+    let row_len = (r.x1 - r.x0) as usize * 4;
+    for y in r.y0..r.y1 {
+        let start = (y as usize * w + r.x0 as usize) * 4;
+        data[start..start + row_len].fill(0);
+    }
+}
+
+/// Clear `prev_dirty` and this frame's dirty envelope in `pixmap`, then paint
+/// every cursor at its owning monitor's DPI scale while keeping physical
+/// coordinates unscaled (`coord_scale = 1.0`). Returns this frame's dirty rect.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn composite_into_pixmap(
+    pixmap: &mut tiny_skia::Pixmap,
+    map: &RenderMap,
+    prev_dirty: Option<DirtyRect>,
+) -> Option<DirtyRect> {
+    let screen = &map.platform;
+    let w = pixmap.width() as i32;
+    let h = pixmap.height() as i32;
+
+    // Union of every cursor that will produce pixels this frame
+    // (mirrors paint_cursor_with_scales's own visibility early-return).
+    let mut current: Option<DirtyRect> = None;
+    for rs in map.cursors.values() {
+        let scale = screen.scale_for_cursor(&rs.core);
+        current = DirtyRect::union(
+            current,
+            cursor_dirty_rect(&rs.core, screen.virt_x, screen.virt_y, w, h, scale),
+        );
+    }
+
+    for r in [prev_dirty.and_then(|r| r.clamped(w, h)), current]
+        .into_iter()
+        .flatten()
+    {
+        clear_pixmap_rect(pixmap, r);
+    }
+    for rs in map.cursors.values() {
+        let scale = screen.scale_for_cursor(&rs.core);
+        cursor_overlay::paint_cursor_with_scales(
+            pixmap,
+            &rs.core,
+            f64::from(screen.virt_x),
+            f64::from(screen.virt_y),
+            None, // focus-rect is macOS-only
+            1.0,
+            scale,
+            true,
+        );
+    }
+    current
+}
+
 #[cfg(target_os = "windows")]
 thread_local! {
     /// The geometry the overlay window was last fitted to. Overlay-thread
     /// only; seeded in `run_overlay_thread`.
     static SURFACE_FIT: std::cell::RefCell<SurfaceFit> =
         std::cell::RefCell::new(SurfaceFit::new(None));
+    /// Set by `WM_DPICHANGED` / `WM_DISPLAYCHANGE` so the next `WM_TIMER`
+    /// refreshes virtual-screen bounds and per-monitor DPI scales immediately
+    /// instead of waiting for `SURFACE_REFIT_INTERVAL`.
+    static DISPLAY_CONFIG_DIRTY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The persistent render surface. Overlay-thread only. `None` while the
     /// loop is parked at the IDLE cadence (freed to keep idle memory flat).
     static SURFACE: std::cell::RefCell<Option<WinSurface>> =
@@ -1110,30 +1400,10 @@ fn composite_dirty(map: &RenderMap) -> Option<DirtyRect> {
         }
         let surf = slot.as_mut()?;
 
-        // Union of every cursor that will produce pixels this frame
-        // (mirrors paint_cursor's own visibility early-return).
-        let mut current: Option<DirtyRect> = None;
-        for rs in map.cursors.values() {
-            current = DirtyRect::union(
-                current,
-                cursor_dirty_rect(&rs.core, screen.virt_x, screen.virt_y, w, h),
-            );
-        }
-
-        let prev = PREV_DIRTY.with(std::cell::Cell::get);
-        for r in [prev, current].into_iter().flatten() {
-            surf.clear_rect(r);
-        }
-        for rs in map.cursors.values() {
-            cursor_overlay::paint_cursor(
-                &mut surf.pixmap,
-                &rs.core,
-                screen.virt_x as f64,
-                screen.virt_y as f64,
-                None, // focus-rect is macOS-only
-                1.0,
-            );
-        }
+        let prev = PREV_DIRTY
+            .with(std::cell::Cell::get)
+            .and_then(|r| r.clamped(w, h));
+        let current = composite_into_pixmap(&mut surf.pixmap, map, prev);
         PREV_DIRTY.with(|p| p.set(current));
 
         let upload = DirtyRect::union(prev, current)?;
@@ -1235,7 +1505,8 @@ static TIMER_PERIOD_MS: std::sync::atomic::AtomicU32 =
 
 // ── Window procedure ──────────────────────────────────────────────────────
 
-/// The live virtual-screen bounds (all monitors) in Win32 DIPs.
+/// The live virtual-screen bounds (all monitors) in physical pixels under
+/// Per-Monitor V2 DPI awareness (1:1 backing store).
 #[cfg(target_os = "windows")]
 fn virtual_screen_geometry() -> Option<SurfaceGeometry> {
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -1254,6 +1525,88 @@ fn virtual_screen_geometry() -> Option<SurfaceGeometry> {
         ScreenFrame::new(f64::from(x), f64::from(y), f64::from(w), f64::from(h)),
         1.0,
     ))
+}
+
+/// Query the overlay window's fallback DPI scale via `GetDpiForWindow` (falling
+/// back to `GetDpiForSystem` when `hwnd` is absent or returns `0`).
+#[cfg(target_os = "windows")]
+fn window_dpi_scale(hwnd: Option<windows::Win32::Foundation::HWND>) -> f32 {
+    use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
+    let dpi = match hwnd {
+        Some(hwnd) if !hwnd.0.is_null() => {
+            let d = unsafe { GetDpiForWindow(hwnd) };
+            if d != 0 {
+                d
+            } else {
+                unsafe { GetDpiForSystem() }
+            }
+        }
+        _ => unsafe { GetDpiForSystem() },
+    };
+    dpi_to_scale(dpi)
+}
+
+/// Enumerate every display monitor's physical bounds and effective DPI scale.
+/// Mirrors `browser_platform::physical_displays` under Per-Monitor V2.
+#[cfg(target_os = "windows")]
+fn enumerate_monitor_dpis(fallback_scale: f32) -> Vec<MonitorDpi> {
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{LPARAM, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+    };
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+
+    struct CollectCtx {
+        monitors: Vec<MonitorDpi>,
+        fallback_scale: f32,
+    }
+
+    unsafe extern "system" fn collect(
+        monitor: HMONITOR,
+        _hdc: HDC,
+        _clip: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
+        let ctx = &mut *(data.0 as *mut CollectCtx);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            let (mut dpi_x, mut dpi_y) = (0u32, 0u32);
+            let scale = match GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) {
+                Ok(()) if dpi_x != 0 => dpi_to_scale(dpi_x),
+                Ok(()) if dpi_y != 0 => dpi_to_scale(dpi_y),
+                _ => ctx.fallback_scale,
+            };
+            let rect = info.rcMonitor;
+            if rect.right > rect.left && rect.bottom > rect.top {
+                ctx.monitors.push(MonitorDpi {
+                    left: rect.left,
+                    top: rect.top,
+                    right: rect.right,
+                    bottom: rect.bottom,
+                    scale,
+                });
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut ctx = CollectCtx {
+        monitors: Vec::new(),
+        fallback_scale: clamp_scale(fallback_scale),
+    };
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(collect),
+            LPARAM(&mut ctx as *mut CollectCtx as isize),
+        );
+    }
+    ctx.monitors
 }
 
 #[cfg(target_os = "windows")]
@@ -1333,6 +1686,22 @@ unsafe extern "system" fn wnd_proc(
             let (upload, arrived, pinned_wid, needs_tick, needs_hover_poll) = {
                 let mut guard = RENDER.lock().unwrap();
                 if let Some(map) = guard.as_mut() {
+                    let now = Instant::now();
+                    let real_dt = now.duration_since(map.platform.last_tick).as_secs_f64();
+                    // Clamped dt for the motion physics: a large gap between
+                    // ticks must not teleport an in-flight glide.
+                    let dt = real_dt.clamp(0.0, 0.05);
+                    map.platform.last_tick = now;
+
+                    // Credit any unclamped idle remainder to the cadence clock
+                    // before draining commands so a wake after a quiet period
+                    // resets burst cadence without double-counting `dt`.
+                    if real_dt > dt {
+                        for rs in map.cursors.values_mut() {
+                            rs.core.advance_cadence_clock(real_dt - dt);
+                        }
+                    }
+
                     // Drain the channel via get-or-create; the shared map
                     // tracks the last-touched key for z-order pinning.
                     let mut had_msg = false;
@@ -1345,27 +1714,29 @@ unsafe extern "system" fn wnd_proc(
                         }
                     }
 
-                    let now = Instant::now();
-                    // Follow display-layout changes (resolution, monitor
-                    // attach) so screen-coordinate cursors stay on the pointer.
-                    let refit = SURFACE_FIT.with(|fit| {
+                    // Follow display-layout and per-monitor DPI changes
+                    // (resolution, monitor attach, or scaling percentage — the
+                    // single virtual-screen HWND only receives `WM_DPICHANGED`
+                    // for its primary monitor, so polling `monitors` alongside
+                    // `SurfaceFit` also catches secondary-monitor DPI changes).
+                    let display_dirty = DISPLAY_CONFIG_DIRTY.with(|dirty| dirty.replace(false));
+                    let (refit, dpi_changed) = SURFACE_FIT.with(|fit| {
                         let mut fit = fit.borrow_mut();
-                        if !fit.due(now) {
-                            return false;
+                        if !display_dirty && !fit.due(now) {
+                            return (false, false);
                         }
-                        match fit.observe(now, virtual_screen_geometry()) {
+                        let refit = match fit.observe(now, virtual_screen_geometry()) {
                             Some(geometry) => {
                                 map.platform.refit(geometry);
                                 true
                             }
                             None => false,
-                        }
+                        };
+                        let fallback_scale = window_dpi_scale(Some(hwnd));
+                        let monitors = enumerate_monitor_dpis(fallback_scale);
+                        let dpi_changed = map.platform.update_monitors(monitors, fallback_scale);
+                        (refit, dpi_changed)
                     });
-                    let real_dt = now.duration_since(map.platform.last_tick).as_secs_f64();
-                    // Clamped dt for the motion physics: a large gap between
-                    // ticks must not teleport an in-flight glide.
-                    let dt = real_dt.clamp(0.0, 0.05);
-                    map.platform.last_tick = now;
 
                     // Tick every cursor; record the ones that just arrived.
                     let mut arrived: Vec<CursorKey> = Vec::new();
@@ -1393,8 +1764,10 @@ unsafe extern "system" fn wnd_proc(
                         .ok()
                         .map(|_| (f64::from(pointer.x), f64::from(pointer.y)));
                     let mut hover_changed = false;
+                    let screen = &map.platform;
                     for rs in map.cursors.values_mut() {
-                        hover_changed |= rs.core.update_session_badge_hover(pointer);
+                        let scale = screen.scale_for_cursor(&rs.core);
+                        hover_changed |= rs.core.update_session_badge_hover_scaled(pointer, scale);
                     }
 
                     // After ticking: does any cursor still need frame ticks?
@@ -1443,23 +1816,22 @@ unsafe extern "system" fn wnd_proc(
                     // final settle frame as the previous animation winds down
                     // (`was_active && !needs_tick`). A fully-quiescent idle tick
                     // returns `None` here and does no compositing at all.
-                    let should_render =
-                        had_msg || refit || hover_changed || needs_tick || was_active;
+                    let should_render = had_msg
+                        || refit
+                        || dpi_changed
+                        || hover_changed
+                        || needs_tick
+                        || was_active;
 
                     if !should_render {
                         (None, arrived, pinned, needs_tick, needs_hover_poll)
                     } else {
                         // Dirty-rect composite: paint only the union of last
                         // frame's and this frame's cursor bounds into the
-                        // persistent surface (see `composite_dirty`). The old
-                        // path re-allocated, fully repainted, and fully
-                        // swizzled a virtual-screen pixmap every frame —
-                        // ~52 ms/frame on a large desktop.
-                        //
-                        // TODO: thread `GetDpiForWindow` / per-monitor DPI
-                        // awareness into the paint so cursors render crisp on
-                        // HiDPI Windows displays (backing_scale stays 1.0 —
-                        // preserves pre-retina-fix behaviour on Windows).
+                        // persistent surface (see `composite_dirty`), scaling
+                        // each cursor's artwork and badge by its owning
+                        // monitor's effective DPI while keeping coordinates in
+                        // 1:1 physical virtual-screen pixels.
                         let upload = composite_dirty(map);
 
                         (upload, arrived, pinned, needs_tick, needs_hover_poll)
@@ -1544,7 +1916,20 @@ unsafe extern "system" fn wnd_proc(
 
             LRESULT(0)
         }
+        WM_DPICHANGED => {
+            DISPLAY_CONFIG_DIRTY.with(|dirty| dirty.set(true));
+            wake_overlay();
+            // Keep the overlay spanning the full physical virtual screen; do
+            // not adopt the single-monitor suggested rect in `lparam`.
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE => {
+            DISPLAY_CONFIG_DIRTY.with(|dirty| dirty.set(true));
+            wake_overlay();
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_DESTROY => {
+            let _ = RemovePropW(hwnd, NON_RUDE_HWND_PROP);
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -1813,6 +2198,24 @@ fn set_capture_excluded(_hwnd_isize: isize, _excluded: bool) -> Result<(), Strin
 mod tests {
     use super::*;
 
+    #[tokio::test(start_paused = true)]
+    async fn direct_and_batched_glides_never_stall_waiting_for_arrival() {
+        use cua_driver_core::step_pacing::{scope, StepPacing};
+        // The sender stays alive and never fires; cursor motion never blocks.
+        let (_tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let started = tokio::time::Instant::now();
+        assert!(!await_arrival(rx).await);
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+
+        let (_tx, rx) = tokio::sync::oneshot::channel::<()>();
+        assert!(!scope(StepPacing::Batched, await_arrival(rx)).await);
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tx.send(()).unwrap();
+        assert!(scope(StepPacing::Batched, await_arrival(rx)).await);
+    }
+
     /// A human-origin session (a Cua Spaces viewer's relayed input) never
     /// reaches the renderer; an agent's session does. The rule itself lives
     /// in `cua_driver_core::agent_cursor`.
@@ -1849,16 +2252,7 @@ mod tests {
     }
 
     fn empty_map() -> RenderMap {
-        RenderMap::new(
-            CursorConfig::default(),
-            WinScreen {
-                virt_x: 0,
-                virt_y: 0,
-                virt_w: 100,
-                virt_h: 100,
-                last_tick: Instant::now(),
-            },
-        )
+        RenderMap::new(CursorConfig::default(), WinScreen::new(0, 0, 100, 100))
     }
 
     fn move_msg(key: &str, x: f64, y: f64) -> OverlayMsg {
@@ -1884,6 +2278,38 @@ mod tests {
                 break;
             }
         }
+    }
+
+    #[test]
+    fn session_hotspot_follows_a_click_without_a_registry_update() {
+        let mut map = empty_map();
+        let key = "clicked";
+        let remembered = Some((14.0, 22.0));
+        map.apply_msg(OverlayMsg::Cmd(KeyedOverlayCommand {
+            key: key.to_owned(),
+            cmd: OverlayCommand::ClickPulse { x: -80.0, y: 70.0 },
+        }));
+        let (x, y, pressed) = cursor_sample(&map.cursors[key]).unwrap();
+        assert!(pressed);
+        assert!((x + 80.0).abs() < 0.001 && (y - 70.0).abs() < 0.001);
+        assert_eq!(session_hotspot_in(&map, key, None), Some((x, y)));
+        assert_eq!(session_hotspot_in(&map, key, remembered), Some((x, y)));
+    }
+
+    #[test]
+    fn session_hotspot_uses_the_registry_until_the_session_cursor_is_placed() {
+        let mut map = empty_map();
+        map.apply_msg(move_msg("default", 60.0, 50.0));
+        settle(&mut map);
+        assert!(cursor_sample(&map.cursors["default"]).is_some());
+        let remembered = Some((14.0, 22.0));
+        assert_eq!(session_hotspot_in(&map, "other", None), None);
+        assert_eq!(session_hotspot_in(&map, "other", remembered), remembered);
+        // Enabling creates an unplaced entry. A keyboard action's registry
+        // point stands until the overlay thread applies its queued snap.
+        map.cursor_mut("other").unwrap();
+        assert_eq!(session_hotspot_in(&map, "other", None), None);
+        assert_eq!(session_hotspot_in(&map, "other", remembered), remembered);
     }
 
     #[test]
@@ -2156,7 +2582,7 @@ mod tests {
         core.placed = true;
         let (vx, vy, w, h) = (-1920, 0, 3840, 1080);
 
-        let cursor_only = cursor_dirty_rect(core, vx, vy, w, h).unwrap();
+        let cursor_only = cursor_dirty_rect(core, vx, vy, w, h, 1.0).unwrap();
         assert_eq!(
             cursor_only,
             DirtyRect {
@@ -2195,7 +2621,318 @@ mod tests {
         );
 
         core.visible = false;
-        assert_eq!(cursor_dirty_rect(core, vx, vy, w, h), None);
+        assert_eq!(cursor_dirty_rect(core, vx, vy, w, h, 1.0), None);
+    }
+
+    #[test]
+    fn dpi_to_scale_maps_standard_windows_percentages_and_guards_invalid_values() {
+        assert_eq!(dpi_to_scale(0), 1.0);
+        assert_eq!(dpi_to_scale(72), 1.0);
+        assert_eq!(dpi_to_scale(96), 1.0);
+        assert_eq!(dpi_to_scale(120), 1.25);
+        assert_eq!(dpi_to_scale(144), 1.5);
+        assert_eq!(dpi_to_scale(168), 1.75);
+        assert_eq!(dpi_to_scale(192), 2.0);
+        assert_eq!(dpi_to_scale(216), 2.25);
+        assert_eq!(dpi_to_scale(240), 2.5);
+        assert_eq!(dpi_to_scale(288), 3.0);
+        assert_eq!(dpi_to_scale(480), 5.0);
+        assert_eq!(dpi_to_scale(u32::MAX), MAX_DPI_SCALE);
+    }
+
+    #[test]
+    fn scale_for_point_resolves_mixed_dpi_monitors_seams_negative_coords_and_nearest() {
+        let monitors = [
+            MonitorDpi {
+                left: -2560,
+                top: 0,
+                right: 0,
+                bottom: 1440,
+                scale: 2.0,
+            },
+            MonitorDpi {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+                scale: 1.25,
+            },
+            MonitorDpi {
+                left: 1920,
+                top: 0,
+                right: 4480,
+                bottom: 1440,
+                scale: 1.0,
+            },
+            // Degenerate zero-width monitor must be ignored.
+            MonitorDpi {
+                left: 100,
+                top: 100,
+                right: 100,
+                bottom: 500,
+                scale: 4.0,
+            },
+        ];
+
+        assert_eq!(scale_for_point(&monitors, -1200.0, 700.0, 1.5), 2.0);
+        assert_eq!(scale_for_point(&monitors, -0.01, 500.0, 1.5), 2.0);
+        assert_eq!(scale_for_point(&monitors, 0.0, 500.0, 1.5), 1.25);
+        assert_eq!(scale_for_point(&monitors, 1919.99, 500.0, 1.5), 1.25);
+        assert_eq!(scale_for_point(&monitors, 1920.0, 500.0, 1.5), 1.0);
+        // Dead space directly beneath the 1080p primary resolves to the nearest monitor (primary).
+        assert_eq!(scale_for_point(&monitors, 400.0, 1200.0, 1.5), 1.25);
+        // Far past the rightmost monitor resolves to the rightmost monitor.
+        assert_eq!(scale_for_point(&monitors, 5000.0, 500.0, 1.5), 1.0);
+        // Empty monitor list or non-finite coordinates use the sanitized fallback.
+        assert_eq!(scale_for_point(&[], 400.0, 300.0, 1.5), 1.5);
+        assert_eq!(scale_for_point(&[], 400.0, 300.0, f32::NAN), 1.0);
+        assert_eq!(scale_for_point(&monitors, f64::NAN, 300.0, 1.75), 1.75);
+    }
+
+    #[test]
+    fn scale_for_cursor_uses_hotspot_not_anchor_across_monitor_seam() {
+        let mut screen = WinScreen::new(0, 0, 4480, 1440);
+        screen.update_monitors(
+            vec![
+                MonitorDpi {
+                    left: 0,
+                    top: 0,
+                    right: 1920,
+                    bottom: 1080,
+                    scale: 1.25,
+                },
+                MonitorDpi {
+                    left: 1920,
+                    top: 0,
+                    right: 4480,
+                    bottom: 1440,
+                    scale: 1.0,
+                },
+            ],
+            1.0,
+        );
+
+        let mut core = RenderStateCore::new(CursorConfig::default());
+        core.heading = std::f64::consts::FRAC_PI_4;
+        // Hotspot at x=1918 is on the 125% primary, while `core.pos` (anchor)
+        // sits at x≈1929.3 on the 100% secondary.
+        core.pos = cursor_overlay::anchor_for_pointer(1918.0, 500.0, core.heading);
+        assert!(core.pos.0 > 1920.0);
+        assert_eq!(screen.scale_for_cursor(&core), 1.25);
+
+        core.pos = cursor_overlay::anchor_for_pointer(1920.0, 500.0, core.heading);
+        assert_eq!(screen.scale_for_cursor(&core), 1.0);
+    }
+
+    #[test]
+    fn update_monitors_detects_dpi_changes_ignores_order_and_keeps_last_on_empty() {
+        let a = MonitorDpi {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+            scale: 1.25,
+        };
+        let b = MonitorDpi {
+            left: 1920,
+            top: 0,
+            right: 4480,
+            bottom: 1440,
+            scale: 1.0,
+        };
+        let mut screen = WinScreen::new(0, 0, 4480, 1440);
+        assert!(screen.update_monitors(vec![b, a], 1.0));
+        assert!(
+            !screen.update_monitors(vec![a, b], 1.0),
+            "order-independent"
+        );
+
+        // Same physical geometry, secondary monitor DPI changed to 150%.
+        let b_scaled = MonitorDpi { scale: 1.5, ..b };
+        assert!(screen.update_monitors(vec![a, b_scaled], 1.0));
+        assert!(!screen.update_monitors(vec![a, b_scaled], 1.0));
+
+        // Transient empty reading during display reconfiguration preserves the
+        // last known monitor table.
+        assert!(!screen.update_monitors(Vec::new(), 1.0));
+        assert_eq!(scale_for_point(&screen.monitors, 2200.0, 500.0, 1.0), 1.5);
+
+        // Fallback scale changes still report dirty.
+        assert!(screen.update_monitors(Vec::new(), 1.25));
+    }
+
+    fn non_transparent_bounds(pixmap: &tiny_skia::Pixmap, alpha_min: u8) -> Option<DirtyRect> {
+        let w = pixmap.width() as i32;
+        let mut out: Option<DirtyRect> = None;
+        for (idx, px) in pixmap.data().chunks_exact(4).enumerate() {
+            if px[3] < alpha_min {
+                continue;
+            }
+            let x = idx as i32 % w;
+            let y = idx as i32 / w;
+            out = DirtyRect::union(
+                out,
+                Some(DirtyRect {
+                    x0: x,
+                    y0: y,
+                    x1: x + 1,
+                    y1: y + 1,
+                }),
+            );
+        }
+        out
+    }
+
+    #[test]
+    fn cursor_dirty_rect_encloses_all_painted_pixels_at_hidpi_scales() {
+        let (virt_x, virt_y, w, h) = (-600, -100, 1200, 900);
+        for scale in [1.0_f32, 1.25, 1.5, 2.0, 3.0] {
+            for (tip_x, tip_y) in [
+                (-600.0, -100.0), // top-left corner (edge-clamped badge)
+                (0.0, 350.0),     // center across negative origin
+                (599.0, 799.0),   // bottom-right corner (edge-clamped badge)
+            ] {
+                let mut core = RenderStateCore::new(CursorConfig::default());
+                core.badge_mode_override = Some(cursor_overlay::BadgeMode::Verbose);
+                core.options_override = Some(cursor_overlay::CursorOptions::ALL_ON);
+                core.motion.idle_hide_ms = 0.0;
+                core.motion.effects = cursor_overlay::MotionEffects {
+                    ripple: Some(true),
+                    squish: Some(true),
+                    ..Default::default()
+                };
+                core.apply_command_base(
+                    OverlayCommand::SetSessionLabel("A very long public session label".into()),
+                    false,
+                    false,
+                );
+                core.apply_command_base(
+                    OverlayCommand::ClickPulse { x: tip_x, y: tip_y },
+                    false,
+                    false,
+                );
+                core.tick_motion(0.2);
+
+                let dirty = cursor_dirty_rect(&core, virt_x, virt_y, w, h, scale).unwrap();
+                let mut pixmap = tiny_skia::Pixmap::new(w as u32, h as u32).unwrap();
+                cursor_overlay::paint_cursor_with_scales(
+                    &mut pixmap,
+                    &core,
+                    f64::from(virt_x),
+                    f64::from(virt_y),
+                    None,
+                    1.0,
+                    scale,
+                    true,
+                );
+                let painted = non_transparent_bounds(&pixmap, 1).unwrap();
+                assert!(
+                    dirty.x0 <= painted.x0
+                        && dirty.y0 <= painted.y0
+                        && dirty.x1 >= painted.x1
+                        && dirty.y1 >= painted.y1,
+                    "scale={scale} tip=({tip_x}, {tip_y}): dirty {dirty:?} missed painted {painted:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn composite_into_pixmap_scales_mixed_dpi_cursors_and_clears_transitions() {
+        let mut map = RenderMap::new(CursorConfig::default(), WinScreen::new(-600, 0, 1200, 600));
+        map.platform.update_monitors(
+            vec![
+                MonitorDpi {
+                    left: -600,
+                    top: 0,
+                    right: 0,
+                    bottom: 600,
+                    scale: 1.0,
+                },
+                MonitorDpi {
+                    left: 0,
+                    top: 0,
+                    right: 600,
+                    bottom: 600,
+                    scale: 2.0,
+                },
+            ],
+            1.0,
+        );
+
+        for (key, tip_x, tip_y) in [("left", -300.0, 260.0), ("right", 300.0, 260.0)] {
+            let entry = map.cursor_mut(key).unwrap();
+            entry.core.options_override = Some(cursor_overlay::CursorOptions::NONE);
+            entry.core.badge_mode_override = Some(cursor_overlay::BadgeMode::Verbose);
+            entry.core.motion.idle_hide_ms = 0.0;
+            entry.core.apply_command_base(
+                OverlayCommand::SetSessionLabel(key.to_owned()),
+                false,
+                false,
+            );
+            entry.core.apply_command_base(
+                OverlayCommand::ClickPulse { x: tip_x, y: tip_y },
+                false,
+                false,
+            );
+            entry.core.click_age = None;
+        }
+
+        let mut pixmap = tiny_skia::Pixmap::new(1200, 600).unwrap();
+        let dirty_1 = composite_into_pixmap(&mut pixmap, &map, None);
+        assert!(dirty_1.is_some());
+
+        // Measure strongly visible bounds in the left (1x, x in 0..600) and
+        // right (2x, x in 600..1200) halves independently.
+        let half_bounds = |pm: &tiny_skia::Pixmap, x_range: std::ops::Range<i32>| {
+            let w = pm.width() as i32;
+            let mut out: Option<DirtyRect> = None;
+            for y in 0..pm.height() as i32 {
+                for x in x_range.clone() {
+                    let a = pm.data()[((y * w + x) * 4 + 3) as usize];
+                    if a > 96 {
+                        out = DirtyRect::union(
+                            out,
+                            Some(DirtyRect {
+                                x0: x,
+                                y0: y,
+                                x1: x + 1,
+                                y1: y + 1,
+                            }),
+                        );
+                    }
+                }
+            }
+            out
+        };
+        let left = half_bounds(&pixmap, 0..600).unwrap();
+        let right = half_bounds(&pixmap, 600..1200).unwrap();
+        let left_h = (left.y1 - left.y0) as f64;
+        let right_h = (right.y1 - right.y0) as f64;
+        assert!(
+            (right_h / left_h - 2.0).abs() < 0.25,
+            "2x monitor cursor+badge height should roughly double 1x: left={left_h} right={right_h}"
+        );
+
+        // Move the right cursor onto the 1x left monitor; no ghost pixels may
+        // remain on the 2x right monitor.
+        let right_entry = map.cursor_mut("right").unwrap();
+        right_entry.core.apply_command_base(
+            OverlayCommand::ClickPulse {
+                x: -420.0,
+                y: 260.0,
+            },
+            false,
+            false,
+        );
+        right_entry.core.click_age = None;
+        let _dirty_2 = composite_into_pixmap(&mut pixmap, &map, dirty_1);
+        let right_has_any_pixel =
+            (0..600).any(|y| (600..1200).any(|x| pixmap.data()[(y * 1200 + x) * 4 + 3] > 0));
+        assert!(
+            !right_has_any_pixel,
+            "no ghost pixels left after 2x -> 1x transition"
+        );
     }
 
     #[test]

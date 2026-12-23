@@ -142,7 +142,8 @@ impl Tool for ZoomTool {
                     action_record: None,
                 }
             }
-            Ok(Err(e)) => ToolResult::error(format!("Zoom failed: {e}")),
+            Ok(Err(e)) => crate::screen_lock::capture_refusal_from_error(&e)
+                .unwrap_or_else(|| ToolResult::error(format!("Zoom failed: {e}"))),
             Err(e) => ToolResult::error(format!("Task error: {e}")),
         }
     }

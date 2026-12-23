@@ -85,6 +85,16 @@ class Routing(unittest.TestCase):
         self.assertIn("sdk-bindings", got)
         self.assertIn("spaces-app-bindings", got)
 
+    def test_sdk_node_runtime_inputs_run_lockfile_check(self):
+        for path in (
+            "libs/cua/scripts/build-node-runtime.mjs",
+            "libs/cua/scripts/node-runtime-Cargo.lock",
+            "libs/cua/typescript/package.json",
+            "libs/cua/typescript/package-lock.json",
+        ):
+            self.assertIn("sdk-node-runtime-lock", ids([path]), path)
+        self.assertNotIn("sdk-node-runtime-lock", ids(["libs/cua/scripts/README.md"]))
+
     def test_spaces_crate_runs_the_contract_check(self):
         self.assertIn("spaces-contract", ids(["libs/cua/crates/cua-spaces/src/spaces.rs"], crate_hits={"cua-spaces"}))
         self.assertNotIn("spaces-contract", ids(["libs/cua/crates/cua-image/src/manifest.rs"]))
@@ -94,6 +104,16 @@ class Routing(unittest.TestCase):
                   crate_hits={"cua-driver-contract", "cua-driver-sdk"})
         self.assertIn("driver-contract", got)
         self.assertIn("driver-bindings", got)
+
+    def test_driver_node_runtime_inputs_run_lockfile_check(self):
+        for path in (
+            "libs/cua-driver/scripts/build-node-runtime.mjs",
+            "libs/cua-driver/scripts/node-runtime-Cargo.lock",
+            "libs/cua-driver/typescript/package.json",
+            "libs/cua-driver/typescript/package-lock.json",
+        ):
+            self.assertIn("driver-node-runtime-lock", ids([path]), path)
+        self.assertNotIn("driver-node-runtime-lock", ids(["libs/cua-driver/scripts/README.md"]))
 
     def test_docs_page_runs_code_block_and_image_ref_checks(self):
         got = ids(["docs/content/docs/spaces/guides/connect-your-agent.mdx"])
@@ -217,6 +237,59 @@ class Hook(unittest.TestCase):
                              capture_output=True, text=True, cwd=self.repo)
         self.assertEqual(out.returncode, 3)
         self.assertIn("guard-ran", out.stdout)
+
+    def test_quick_hook_default_and_explicit_override(self):
+        ci.install_hook(force=False, quick=True)
+        stub = self.repo / "bin/ci"
+        stub.parent.mkdir()
+        stub.write_text('#!/bin/sh\necho "$@"\n')
+        stub.chmod(0o755)
+        for override, expected in [("", "--quick"), ("--full", "--full")]:
+            out = subprocess.run(sh_script(self.hooks / "pre-push"), cwd=self.repo,
+                                 env={**os.environ, "CUA_LOCAL_CI_ARGS": override, "CUA_SKIP_LOCAL_CI": "0"},
+                                 input="refs/heads/x 1 refs/heads/x 0\n", text=True, capture_output=True, check=True)
+            self.assertEqual(out.stdout.strip(), "--hook " + expected)
+
+    def test_linked_worktree_push_isolates_git_in_checks_but_preserves_the_chain(self):
+        # A push from a linked worktree exports GIT_DIR. Leaking it to a
+        # fixture's git init/add can reconfigure the real repo and replace its index.
+        with tempfile.TemporaryDirectory() as scratch:
+            linked = Path(scratch) / "linked"
+            remote = Path(scratch) / "remote.git"
+            fixture = Path(scratch) / "fixture"
+            env = {**os.environ, "CUA_SKIP_LOCAL_CI": "0", "FIXTURE": fixture.as_posix()}
+
+            def git(*args, cwd=self.repo):
+                return subprocess.run(
+                    ["git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                     "-c", "commit.gpgSign=false", "-c", "core.hooksPath=" + self.hooks.as_posix(), *args],
+                    env=env, cwd=cwd, capture_output=True, text=True, check=True,
+                ).stdout.strip()
+
+            git("init", "--bare", str(remote))
+            git("commit", "--allow-empty", "-m", "base")
+            git("worktree", "add", "--detach", str(linked), "HEAD")
+            original = self.hooks / "pre-push"
+            original.write_text('#!/bin/sh\nset -eu\ntest -n "$GIT_DIR"\ncat > chain-refs\n')
+            original.chmod(0o755)
+            self.assertEqual(ci.install_hook(force=False, quick=True), 0)
+            stub = linked / "bin/ci"
+            stub.parent.mkdir()
+            stub.write_text("""#!/bin/sh
+set -eu
+cmp chain-refs -
+for key in $(git rev-parse --local-env-vars); do
+    if printenv "$key" >/dev/null; then exit 1; fi
+done
+git init -q "$FIXTURE"
+echo test > "$FIXTURE/only-in-fixture"
+git -C "$FIXTURE" add only-in-fixture
+""")
+            stub.chmod(0o755)
+            git("push", str(remote), "HEAD:refs/heads/check", cwd=linked)
+            self.assertEqual(git("ls-files", cwd=fixture), "only-in-fixture")
+            self.assertEqual(git("ls-files", cwd=linked), "")
+            self.assertEqual(git("config", "--local", "core.bare"), "false")
 
     def test_skip_variable(self):
         ci.install_hook(force=False)

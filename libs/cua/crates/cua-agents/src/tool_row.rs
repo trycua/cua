@@ -222,6 +222,9 @@ pub fn cat_of_line(line: &str) -> Option<Cat> {
         "Brought a window",
         "Closed",
         "Looked at the screen",
+        "Listed browser tabs",
+        "Prepared the browser",
+        "Ran a browser command",
     ];
     let starts = |ps: &[&str]| ps.iter().any(|p| line.starts_with(p));
     if starts(OTHER) {
@@ -412,7 +415,7 @@ pub fn tool_row(name: &str, kind: &str, title: &str, input: &Value, location: &s
                 },
             )
         }
-        "webfetch" | "web_fetch" | "fetch" | "browser_navigate" | "web" => {
+        "webfetch" | "web_fetch" | "fetch" | "web" => {
             let obj = str_of(input, &["url", "uri"])
                 .map(host_of)
                 .unwrap_or_default();
@@ -523,21 +526,27 @@ fn is_computer(server: Option<&str>, key: &str) -> bool {
                 | "move_cursor"
                 | "launch_app"
                 | "get_window_state"
-                | "get_accessibility_tree"
                 | "list_windows"
                 | "get_screen_size"
                 | "get_desktop_state"
+                | "browser"
+                | "browser_cdp"
+                | "get_browser_state"
+                | "browser_prepare"
         )
 }
 
 fn computer_row(key: &str, input: &Value) -> ToolRow {
-    let k = key.strip_prefix("computer_").unwrap_or(key);
     let c = Cat::Computer;
+    if key == "computer_get_accessibility_tree" {
+        return row(c, "Looked at the screen", "");
+    }
+    let k = key.strip_prefix("computer_").unwrap_or(key);
     match k {
-        "click" | "browser_click" => row(c, "Clicked", ""),
+        "click" => row(c, "Clicked", ""),
         "double_click" => row(c, "Double-clicked", ""),
         "right_click" => row(c, "Right-clicked", ""),
-        "type" | "type_text" | "browser_type" | "set_value" => row(c, "Typed", ""),
+        "type" | "type_text" | "set_value" => row(c, "Typed", ""),
         "press_key" | "key" | "hotkey" | "key_down" | "key_up" => {
             let keys = input
                 .get("keys")
@@ -567,20 +576,24 @@ fn computer_row(key: &str, input: &Value) -> ToolRow {
         "kill_app" | "window_close" => {
             row(c, "Closed", str_of(input, &["name", "app"]).unwrap_or(""))
         }
-        "get_window_state"
-        | "get_accessibility_tree"
-        | "list_windows"
-        | "get_screen_size"
-        | "get_desktop_state"
-        | "get_current_window"
-        | "window_list"
-        | "get_browser_state"
-        | "list_apps" => row(c, "Looked at the screen", ""),
-        "browser_navigate" => row(
-            c,
-            "Opened",
-            &str_of(input, &["url"]).map(host_of).unwrap_or_default(),
-        ),
+        "get_window_state" | "list_windows" | "get_screen_size" | "get_desktop_state"
+        | "get_current_window" | "window_list" | "list_apps" => row(c, "Looked at the screen", ""),
+        "browser" => row(c, "Ran a browser command", ""),
+        "browser_prepare" => row(c, "Prepared the browser", ""),
+        "get_browser_state" => row(c, "Listed browser tabs", ""),
+        "browser_cdp" => {
+            // Keep page scripts, typed values and navigation URLs out of the transcript.
+            let args = input.get("arguments").unwrap_or(input);
+            match args["method"].as_str() {
+                Some("Page.navigate") => row(c, "Opened a page", ""),
+                Some("Page.captureScreenshot") => row(c, "Took a screenshot", ""),
+                Some("Input.insertText") => row(c, "Typed", ""),
+                Some("Input.dispatchMouseEvent") if args["params"]["type"] == "mouseWheel" => {
+                    row(c, "Scrolled", "")
+                }
+                _ => row(c, "Ran a browser command", ""),
+            }
+        }
         _ => row(c, "Used", &humanize(k)),
     }
 }
@@ -589,6 +602,47 @@ fn computer_row(key: &str, input: &Value) -> ToolRow {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn browser_commands_keep_page_data_out_of_direct_and_relayed_rows() {
+        for (name, args, line) in [
+            ("browser_prepare", json!({}), "Prepared the browser"),
+            ("get_browser_state", json!({}), "Listed browser tabs"),
+            (
+                "browser",
+                json!({"steps":[{"eval":"private"}]}),
+                "Ran a browser command",
+            ),
+            (
+                "browser_cdp",
+                json!({"method":"Runtime.callFunctionOn","params":{"arguments":[{"value":"private"}]}}),
+                "Ran a browser command",
+            ),
+            (
+                "browser_cdp",
+                json!({"method":"Input.insertText","params":{"text":"private"}}),
+                "Typed",
+            ),
+            (
+                "browser_cdp",
+                json!({"method":"Page.navigate","params":{"url":"https://example.org/?q=private"}}),
+                "Opened a page",
+            ),
+        ] {
+            let direct = tool_row(name, "", "", &args, "");
+            let relayed = tool_row(
+                "mcp__cua__call_tool",
+                "",
+                "",
+                &json!({"tool":name,"arguments":args}),
+                "",
+            );
+            assert_eq!(direct, relayed);
+            assert_eq!(direct.line, line);
+            assert_eq!(direct.cat, Cat::Computer);
+            assert_eq!(cat_of_line(&direct.line), Some(direct.cat));
+        }
+    }
 
     /// The cases both this file and the TypeScript mirror run.
     #[test]

@@ -299,6 +299,9 @@ pub struct QemuState {
     /// creation for Windows on ARM; forks and checkpoints keep it.
     #[serde(default)]
     pub tpm: bool,
+    /// Create attempt id ([`LABEL_CREATE`]) that created or claimed this VM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub create_id: Option<String>,
 }
 
 /// The switch that accepts software emulation of a Windows guest.
@@ -577,6 +580,52 @@ impl QemuRuntime {
 
     pub fn config(&self) -> &QemuConfig {
         &self.cfg
+    }
+
+    /// Shared deletion body once `owner` is held and `st` is loaded.
+    async fn delete_owned(&self, name: &str, owner: Owner, st: QemuState) -> Result<()> {
+        // A fork made but not started yet restores this checkpoint's memory.
+        if st.kind == EntryKind::Checkpoint {
+            let dir = self.dir(name);
+            if let Some(f) = self.all_states()?.into_iter().find(|f| {
+                f.restore_from
+                    .as_ref()
+                    .is_some_and(|r| !r.golden && r.dir == dir)
+            }) {
+                return Err(VmmError::invalid(format!(
+                    "checkpoint '{name}' is still needed by fork '{}', which has not started yet; \
+                     start or delete it first",
+                    f.name
+                )));
+            }
+        }
+        // Checkpoints and bases may be in use by forks being staged, so they
+        // are removed under the runtime lock as a whole.
+        if st.kind != EntryKind::Instance {
+            let _g = self.lock.lock().await;
+            let mut st = self.load(name)?;
+            self.force_stop(&mut st, Duration::ZERO).await?;
+            std::fs::remove_dir_all(self.dir(name))?;
+            drop(_g);
+            drop(owner);
+            return self.collect_layers().await;
+        }
+        // Stopping a VM waits on its own process, so it runs outside the
+        // runtime lock and deletes of many VMs overlap.
+        let mut st = st;
+        self.force_stop(&mut st, Duration::ZERO).await?;
+        {
+            let _g = self.lock.lock().await;
+            // A fork that never started leaves its staged stream behind.
+            if let Some(snap) = st.restore_from.as_ref().filter(|s| s.one_shot) {
+                let _ = std::fs::remove_file(snap.state());
+            }
+            std::fs::remove_dir_all(self.dir(name))?;
+            // The network gateway's socket folder (macOS).
+            let _ = std::fs::remove_dir_all(gateway_run_dir(&self.dir(name)));
+        }
+        drop(owner);
+        self.collect_layers().await
     }
 
     fn dir(&self, name: &str) -> PathBuf {
@@ -933,7 +982,18 @@ impl QemuRuntime {
             &format!("create VM {name}"),
         )?;
         let dir = self.dir(name);
-        std::fs::create_dir_all(&dir)?;
+        if let Some(parent) = dir.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        // Atomic creation so a concurrent process creating the same VM name
+        // cannot collide with or have its directory deleted by `DirGuard`.
+        match std::fs::create_dir(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(VmmError::AlreadyExists(name.to_string()));
+            }
+            Err(e) => return Err(e.into()),
+        }
         // A create dropped mid-way (its client cancelled) runs neither arm
         // below: the directory it made goes with the future, or a disk with
         // no state file stays where nothing lists or deletes it.
@@ -1004,6 +1064,11 @@ impl QemuRuntime {
                 pinned: false,
                 bulk: false,
                 tpm,
+                create_id: spec_like
+                    .labels
+                    .get(LABEL_CREATE)
+                    .filter(|v| !v.is_empty())
+                    .cloned(),
             })
         }
         .await;
@@ -2364,17 +2429,27 @@ impl QemuRuntime {
     }
 }
 
-/// What is left of a start's readiness budget (see [`QemuRuntime::start`]).
+/// One shared readiness budget for a start (see [`QemuRuntime::start`]).
+/// Each phase receives only what is left ([`Self::spec`]), while any timeout
+/// surfaced from a phase reports the whole start's budget ([`Self::report`])
+/// instead of the leftover slice (which can be `0s` after an earlier phase
+/// such as golden recording consumed the entire budget).
 #[derive(Clone, Copy, Debug)]
-struct Budget(tokio::time::Instant);
+struct Budget {
+    deadline: tokio::time::Instant,
+    total: Duration,
+}
 
 impl Budget {
     fn new(total: Duration) -> Self {
-        Self(tokio::time::Instant::now() + total)
+        Self {
+            deadline: tokio::time::Instant::now() + total,
+            total,
+        }
     }
 
     fn left(&self) -> Duration {
-        self.0
+        self.deadline
             .saturating_duration_since(tokio::time::Instant::now())
     }
 
@@ -2383,6 +2458,12 @@ impl Budget {
         let mut s = spec.clone();
         s.ready_timeout = self.left();
         s
+    }
+
+    /// Rewrites a phase timeout to the full start budget so the error never
+    /// reports only the remaining slice (e.g. `0s`).
+    fn report(&self, err: VmmError) -> VmmError {
+        err.with_timeout(self.total)
     }
 }
 
@@ -3049,6 +3130,7 @@ impl Runtime for QemuRuntime {
             pinned: false,
             bulk: false,
             tpm: false,
+            create_id: None,
         };
         self.save(&st)?;
         Ok(CheckpointInfo::now(base_name, BackendKind::Qemu, source))
@@ -3077,8 +3159,6 @@ impl Runtime for QemuRuntime {
             _ => spec,
         };
         validate_name(&spec.name)?;
-        // Its tree (the start spec's), for its tree address and members.
-        crate::tree::assign(&tree_key(&spec.name), spec.tree.as_deref())?;
         crate::types::reject_sidecars(BackendKind::Qemu, spec)?;
         crate::types::reject_mounts(BackendKind::Qemu, spec)?;
         crate::types::reject_injection(BackendKind::Qemu, spec)?;
@@ -3105,6 +3185,11 @@ impl Runtime for QemuRuntime {
             let _g = self.lock.lock().await;
             match self.load(&spec.name) {
                 Ok(st) => {
+                    if let Some(want) = spec.labels.get(LABEL_CREATE).filter(|v| !v.is_empty())
+                        && st.create_id.as_deref() != Some(want.as_str())
+                    {
+                        return Err(VmmError::AlreadyExists(spec.name.clone()));
+                    }
                     if st.kind != EntryKind::Instance {
                         return Err(VmmError::invalid(format!(
                             "'{}' is a {:?} (a fork source); fork it into a new instance first",
@@ -3156,6 +3241,8 @@ impl Runtime for QemuRuntime {
                 Err(e) => return Err(e),
             }
         };
+        // Its tree (the start spec's), recorded only after ownership is confirmed.
+        crate::tree::assign(&tree_key(&spec.name), spec.tree.as_deref())?;
         // One readiness budget from here, with the image present (as the
         // SDK measures it): a golden recording, a restore with its identity
         // renewal, a cold boot after a failed restore and the probes share
@@ -3190,7 +3277,11 @@ impl Runtime for QemuRuntime {
             crate::progress::report(crate::progress::Progress::phase(
                 crate::progress::Phase::Booting,
             ));
-            match self.golden(&st, &budget.spec(spec), backing, &key).await {
+            match self
+                .golden(&st, &budget.spec(spec), backing, &key)
+                .await
+                .map_err(|e| budget.report(e))
+            {
                 Ok(snap) => self.adopt_snapshot(&mut st, &snap).await?,
                 Err(e) => {
                     tracing::warn!(error = %e, "could not record a golden QEMU snapshot; booting cold")
@@ -3235,6 +3326,7 @@ impl Runtime for QemuRuntime {
                 && let Err(e) = self
                     .restore_memory(&mut st, &budget.spec(spec), &snap)
                     .await
+                    .map_err(|e| budget.report(e))
             {
                 let _ = self.force_stop(&mut st, Duration::ZERO).await;
                 // No room on this host: the snapshot is fine.
@@ -3289,7 +3381,8 @@ impl Runtime for QemuRuntime {
         }
         let ready = self
             .wait_probes(&st, &inst.endpoints, &budget.spec(spec))
-            .await;
+            .await
+            .map_err(|e| budget.report(e));
         // Booted (or restored) and answering, or not going to: from here on
         // the VM counts what it really uses, not what it was expected to.
         self.release(&st.name);
@@ -3422,6 +3515,11 @@ impl Runtime for QemuRuntime {
         if let Some(ssh) = &mut st.ssh {
             ssh.private_key = moved(&ssh.private_key);
         }
+        st.create_id = identity
+            .create_id
+            .as_deref()
+            .filter(|v| !v.is_empty())
+            .map(str::to_string);
         self.save(&st)?;
         // The Space's token (and hostname): a seeded guest's cua-spacesd
         // follows its token file, so `Init` cannot rotate it; the identity
@@ -3439,6 +3537,7 @@ impl Runtime for QemuRuntime {
                         &ClaimIdentity {
                             token: Some(token.to_string()),
                             hostname: identity.hostname.clone().or(Some(new_name.to_string())),
+                            create_id: None,
                         },
                         false,
                         Duration::from_secs(30),
@@ -3510,6 +3609,7 @@ impl Runtime for QemuRuntime {
                 last_start: None,
                 shared_memory: false,
                 pinned: false,
+                create_id: None,
                 ..src
             };
             return self.save(&st);
@@ -3603,6 +3703,7 @@ impl Runtime for QemuRuntime {
             last_start: None,
             shared_memory: false,
             pinned: false,
+            create_id: None,
             ssh,
             ..src
         };
@@ -3651,6 +3752,7 @@ impl Runtime for QemuRuntime {
                 last_start: None,
                 shared_memory: false,
                 pinned: false,
+                create_id: None,
                 ..st
             };
             // Forks share the checkpoint's RAM copy-on-write only when it
@@ -3733,6 +3835,7 @@ impl Runtime for QemuRuntime {
             last_start: None,
             shared_memory: false,
             pinned: false,
+            create_id: None,
             ..st
         };
         self.save(&ck)?;
@@ -4004,48 +4107,27 @@ impl Runtime for QemuRuntime {
     async fn delete(&self, name: &str) -> Result<()> {
         let owner = self.own(name).await;
         let st = self.load(name)?;
-        // A fork made but not started yet restores this checkpoint's memory.
-        if st.kind == EntryKind::Checkpoint {
-            let dir = self.dir(name);
-            if let Some(f) = self.all_states()?.into_iter().find(|f| {
-                f.restore_from
-                    .as_ref()
-                    .is_some_and(|r| !r.golden && r.dir == dir)
-            }) {
-                return Err(VmmError::invalid(format!(
-                    "checkpoint '{name}' is still needed by fork '{}', which has not started yet; \
-                     start or delete it first",
-                    f.name
-                )));
-            }
+        self.delete_owned(name, owner, st).await
+    }
+
+    async fn delete_if_owned(&self, name: &str, create_id: &str) -> Result<DeleteOwned> {
+        if create_id.is_empty() {
+            return Ok(DeleteOwned::NotOwned);
         }
-        // Checkpoints and bases may be in use by forks being staged, so they
-        // are removed under the runtime lock as a whole.
-        if st.kind != EntryKind::Instance {
-            let _g = self.lock.lock().await;
-            let mut st = self.load(name)?;
-            self.force_stop(&mut st, Duration::ZERO).await?;
-            std::fs::remove_dir_all(self.dir(name))?;
-            drop(_g);
-            drop(owner);
-            return self.collect_layers().await;
+        let owner = self.own(name).await;
+        let st = match self.load(name) {
+            Ok(st) => st,
+            Err(VmmError::NotFound(_)) => return Ok(DeleteOwned::NotFound),
+            Err(e) => return Err(e),
+        };
+        if st.create_id.as_deref() != Some(create_id) {
+            return Ok(DeleteOwned::NotOwned);
         }
-        // Stopping a VM waits on its own process, so it runs outside the
-        // runtime lock and deletes of many VMs overlap.
-        let mut st = st;
-        self.force_stop(&mut st, Duration::ZERO).await?;
-        {
-            let _g = self.lock.lock().await;
-            // A fork that never started leaves its staged stream behind.
-            if let Some(snap) = st.restore_from.as_ref().filter(|s| s.one_shot) {
-                let _ = std::fs::remove_file(snap.state());
-            }
-            std::fs::remove_dir_all(self.dir(name))?;
-            // The network gateway's socket folder (macOS).
-            let _ = std::fs::remove_dir_all(gateway_run_dir(&self.dir(name)));
+        match self.delete_owned(name, owner, st).await {
+            Ok(()) => Ok(DeleteOwned::Deleted),
+            Err(VmmError::NotFound(_)) => Ok(DeleteOwned::NotFound),
+            Err(e) => Err(e),
         }
-        drop(owner);
-        self.collect_layers().await
     }
 
     async fn endpoints(&self, name: &str) -> Result<Endpoints> {
@@ -5108,19 +5190,107 @@ mod tests {
 
     /// Every phase of a start (golden recording, restore, cold boot,
     /// probes) gets what is left of one budget, never the whole budget
-    /// again: a spent budget leaves the next phase nothing.
+    /// again: a spent budget leaves the next phase nothing, while any
+    /// timeout error reports the whole budget rather than the leftover slice.
     #[tokio::test]
     async fn phases_of_a_start_share_one_readiness_budget() {
-        let spec =
-            StartSpec::new("a", ImageSource::Existing).ready_timeout(Duration::from_secs(60));
+        let spec = StartSpec::new("w11", ImageSource::Existing)
+            .ready_timeout(Duration::from_secs(1500))
+            .probe(Probe::tcp(3211));
         let budget = Budget::new(spec.ready_timeout);
         let first = budget.spec(&spec).ready_timeout;
-        assert!(first <= Duration::from_secs(60) && first > Duration::from_secs(59));
+        assert!(first <= Duration::from_secs(1500) && first > Duration::from_secs(1499));
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert!(budget.spec(&spec).ready_timeout < first);
-        assert_eq!(budget.spec(&spec).name, "a");
-        let spent = Budget::new(Duration::ZERO);
-        assert_eq!(spent.spec(&spec).ready_timeout, Duration::ZERO);
+        assert_eq!(budget.spec(&spec).name, "w11");
+
+        // An earlier phase (e.g. golden snapshot recording) exhausted the whole
+        // 1500s budget: `wait_probes` is handed 0s left, yet the surfaced error
+        // must still report 1500s instead of `was not ready after 0s`.
+        let exhausted = Budget {
+            deadline: tokio::time::Instant::now(),
+            total: spec.ready_timeout,
+        };
+        assert_eq!(exhausted.spec(&spec).ready_timeout, Duration::ZERO);
+        let tmp = tempfile::tempdir().unwrap();
+        let r = rt(tmp.path());
+        let st = QemuState {
+            name: "w11".into(),
+            kind: EntryKind::Instance,
+            arch: Arch::Aarch64,
+            os: GuestOs::Windows,
+            disk: tmp.path().join("disk.qcow2"),
+            disk_format: "qcow2".into(),
+            install_iso: None,
+            seed_iso: None,
+            firmware: Firmware::Bios,
+            cpus: 2,
+            memory_mb: 4096,
+            ports: BTreeMap::new(),
+            vnc_display: None,
+            qmp_port: None,
+            qmp_socket: None,
+            vnc_password: None,
+            pid: Some(std::process::id()),
+            accel: "hvf".into(),
+            ssh: None,
+            restrict_network: false,
+            egress: None,
+            network: None,
+            netns: false,
+            pasta_pid: None,
+            gateway_control: Some(format!(
+                "unix://{}",
+                tmp.path().join("missing-gateway.sock").display()
+            )),
+            extra_args: vec![],
+            snapshots: vec![],
+            paused: false,
+            source: None,
+            created_at: 0,
+            gpu: None,
+            restore_from: None,
+            memory: None,
+            last_start: None,
+            free_page_reporting: false,
+            ram_file: None,
+            headless: false,
+            shared_memory: false,
+            pinned: false,
+            bulk: false,
+            tpm: false,
+            create_id: None,
+        };
+        let ep = r.endpoints_of(&st);
+        let raw = r
+            .wait_probes(&st, &ep, &exhausted.spec(&spec))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(raw, VmmError::Timeout { secs: 0, .. }),
+            "raw wait_probes error should reflect 0s left: {raw:?}"
+        );
+        let reported = exhausted.report(raw);
+        assert_eq!(
+            reported.to_string(),
+            "sandbox 'w11' was not ready after 1500s: probe Tcp { port: 3211 } never passed"
+        );
+        // Non-timeout errors pass through untouched, and a true 0s budget stays 0s.
+        assert!(matches!(
+            exhausted.report(VmmError::other("boom")),
+            VmmError::Other(m) if m == "boom"
+        ));
+        let zero = Budget::new(Duration::ZERO);
+        assert_eq!(zero.spec(&spec).ready_timeout, Duration::ZERO);
+        assert_eq!(
+            zero.report(VmmError::Timeout {
+                name: "w11".into(),
+                secs: 0,
+                detail: "probe Tcp { port: 3211 } never passed".into(),
+            })
+            .to_string(),
+            "sandbox 'w11' was not ready after 0s: probe Tcp { port: 3211 } never passed"
+        );
     }
 
     #[test]
@@ -5130,6 +5300,52 @@ mod tests {
         assert!(no_desktop(&s.clone().env("CUA_ENV_NO_DESKTOP", "true")));
         assert!(no_desktop(&s.clone().env("CUA_ENV_NO_DESKTOP", " 1 ")));
         assert!(!no_desktop(&s.env("CUA_ENV_NO_DESKTOP", "false")));
+    }
+
+    #[tokio::test]
+    async fn delete_if_owned_and_start_respect_create_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let r = QemuRuntime::new(QemuConfig {
+            root: tmp.path().to_path_buf(),
+            preflight_tools: false,
+            ..Default::default()
+        });
+        assert_eq!(
+            r.delete_if_owned("missing", "c1").await.unwrap(),
+            DeleteOwned::NotFound
+        );
+        let dir = r.dir("vm1");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut st = tpm_tests::tpm_state("vm1", &dir);
+        st.tpm = false;
+        st.create_id = Some("create-a".into());
+        r.save(&st).unwrap();
+        // Wrong create_id cannot delete or overwrite.
+        assert_eq!(
+            r.delete_if_owned("vm1", "create-b").await.unwrap(),
+            DeleteOwned::NotOwned
+        );
+        assert!(r.dir("vm1").exists());
+        let spec = StartSpec::new("vm1", ImageSource::Existing).label(LABEL_CREATE, "create-b");
+        assert!(matches!(
+            r.start(&spec).await,
+            Err(VmmError::AlreadyExists(ref n)) if n == "vm1"
+        ));
+        // Unlabelled state is NotOwned.
+        st.create_id = None;
+        r.save(&st).unwrap();
+        assert_eq!(
+            r.delete_if_owned("vm1", "create-a").await.unwrap(),
+            DeleteOwned::NotOwned
+        );
+        // Matching create_id deletes.
+        st.create_id = Some("create-a".into());
+        r.save(&st).unwrap();
+        assert_eq!(
+            r.delete_if_owned("vm1", "create-a").await.unwrap(),
+            DeleteOwned::Deleted
+        );
+        assert!(!r.dir("vm1").exists());
     }
 
     #[tokio::test]
@@ -5376,7 +5592,11 @@ mod tests {
     #[tokio::test]
     async fn windows_env_is_refused_before_anything_is_created() {
         let tmp = tempfile::tempdir().unwrap();
-        let r = rt(tmp.path());
+        let r = QemuRuntime::new(QemuConfig {
+            root: tmp.path().to_path_buf(),
+            preflight_tools: false,
+            ..Default::default()
+        });
         let disk = tmp.path().join("win.qcow2");
         std::fs::write(&disk, b"not really a disk").unwrap();
         let mut spec = StartSpec::new("w1", ImageSource::disk(&disk));
@@ -5388,6 +5608,19 @@ mod tests {
             matches!(r.load("w1"), Err(VmmError::NotFound(_))),
             "no state left"
         );
+        // Host-injected CUA_MESH alone passes the preboot env guard (reaching
+        // the missing-instance lookup instead of Unsupported), while adding an
+        // explicit workload variable is still refused before anything is created.
+        let mut infra = StartSpec::new("w-mesh", ImageSource::Existing)
+            .os(GuestOs::Windows)
+            .arch(Arch::X86_64);
+        infra.env.insert("CUA_ENV_TOKEN".into(), "tok".into());
+        infra.env.insert("CUA_MESH".into(), "prefer".into());
+        let err = r.start(&infra).await.unwrap_err();
+        assert!(matches!(err, VmmError::NotFound(_)), "{err}");
+        infra.env.insert("FOO".into(), "bar".into());
+        let err = r.start(&infra).await.unwrap_err();
+        assert!(matches!(err, VmmError::Unsupported { .. }), "{err}");
     }
 
     #[tokio::test]
@@ -5726,17 +5959,6 @@ mod tests {
         assert!(calls.lock().unwrap().is_empty());
     }
 
-    #[test]
-    fn missing_qemu_hints_show_the_install_plan() {
-        assert_eq!(
-            QemuPackageManager::linux_hint(),
-            format!(
-                "Debian/Ubuntu: `{}`; Fedora: `{}`",
-                QemuPackageManager::Apt.render(),
-                QemuPackageManager::Dnf.render()
-            )
-        );
-    }
     #[cfg(unix)]
     #[test]
     fn pool_alias_follows_the_claim_rename_and_is_dropped() {

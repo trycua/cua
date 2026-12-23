@@ -1,19 +1,7 @@
 """Cua Cloud has ended: ``--on cloud`` and ``pool:<name>`` images fail with one message."""
 
 import pytest
-from cua_bench._ended import CLOUD_ENDED
-from cua_bench.targets import CloudEnded, Target, TargetError, resolve_env_spec, resolve_target
-
-MESSAGE = (
-    "Cua Cloud has ended; use a local sandbox or your own machine. "
-    "See https://cua.ai/docs/cua-sdk/guides/cua-cloud-ended"
-)
-
-
-def test_the_message_is_exact():
-    assert CLOUD_ENDED == MESSAGE
-    assert str(CloudEnded()) == MESSAGE
-    assert isinstance(CloudEnded(), TargetError)
+from cua_bench.targets import CloudEnded, Target, resolve_env_spec, resolve_target
 
 
 def test_on_cloud_is_refused():

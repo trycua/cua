@@ -13,20 +13,22 @@
 #include "keymap_equivalence.hpp"
 #include "wheel_steps.hpp"
 #include "external_pointer_motion.hpp"
+#include "hyprland_managers.hpp"
 
-#include <src/Compositor.hpp>
 #include <src/devices/IKeyboard.hpp>
 #include <src/event/EventBus.hpp>
-#include <src/managers/SeatManager.hpp>
 #include <src/output/Monitor.hpp>
+#include <src/protocols/PointerConstraints.hpp>
 #include <src/protocols/core/Compositor.hpp>
+#include <src/protocols/core/Subcompositor.hpp>
 #include <src/state/MonitorState.hpp>
 #include <src/desktop/state/FocusState.hpp>
-#include <src/managers/input/InputManager.hpp>
 #include <src/pointer/PointerManager.hpp>
 #include <src/protocols/core/Seat.hpp>
 #include <src/protocols/core/DataDevice.hpp>
-#include <src/layout/LayoutManager.hpp>
+#ifndef NO_XWAYLAND
+#include <src/xwayland/XWayland.hpp>
+#endif
 #include <linux/input-event-codes.h>
 #include <wayland.hpp>
 #include <wayland-server-core.h>
@@ -56,6 +58,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <type_traits>
 #include <unistd.h>
 
 #if defined(CUA_HYPRLAND_INPUT) == defined(CUA_HYPRLAND_TEST_INPUT)
@@ -103,9 +106,33 @@ pid_t window_pid(const PHLWINDOW& window) {
 }
 const std::vector<PHLLSREF>& exclusive_layer_surfaces() {
 #if CUA_HYPRLAND_WINDOW_BACKEND_API
-    return g_pInputManager->m_exclusiveKeyboardLSes;
+    return input_manager()->m_exclusiveKeyboardLSes;
 #else
-    return g_pInputManager->m_exclusiveLSes;
+    return input_manager()->m_exclusiveLSes;
+#endif
+}
+#ifndef NO_XWAYLAND
+#ifndef CUA_HYPRLAND_XWAYLAND_NAMESPACE_API
+#error CUA_HYPRLAND_XWAYLAND_NAMESPACE_API must name the detected Hyprland XWayland API
+#endif
+#endif
+// Xwayland 26.1 creates an extra X11 master pointer/keyboard pair for every
+// named non-default wl_seat, causing Chromium before 160 (and Electron) on X11
+// to ignore the user's keyboard. Because this plugin refuses XWayland windows,
+// match Xwayland's live wl_client so its agent-seat bindings stay inert without
+// replacing Hyprland's own wl_display global filter.
+bool is_xwayland_client(const wl_client* client) {
+#ifndef NO_XWAYLAND
+    if (!client) return false;
+#if CUA_HYPRLAND_XWAYLAND_NAMESPACE_API
+    const auto& xwayland = ::XWayland::xwayland();
+#else
+    const auto& xwayland = g_pXWayland;
+#endif
+    return xwayland && xwayland->m_server && xwayland->m_server->m_xwaylandClient == client;
+#else
+    (void)client;
+    return false;
 #endif
 }
 
@@ -201,15 +228,44 @@ void warp_pointer(const Vector2D& logical) {
     ::Pointer::mgr()->warpTo(logical);
     pointer_motion().rebase(cursor_position());
 }
+bool surface_within_root(SP<CWLSurfaceResource> surface, const SP<CWLSurfaceResource>& root) {
+    if (!root) return false;
+    // Bounded walk so a malformed or cyclic subsurface chain fails closed.
+    for (unsigned depth = 0; surface && depth < 64; ++depth) {
+        if (surface == root) return true;
+        if (!surface->m_role || surface->m_role->role() != SURFACE_ROLE_SUBSURFACE) return false;
+        const auto sub = static_cast<CSubsurfaceRole*>(surface->m_role.get())->m_subsurface.lock();
+        surface = sub ? sub->m_parent.lock() : nullptr;
+    }
+    return false;
+}
+bool surface_has_active_constraint(const SP<CWLSurfaceResource>& surface) {
+    const auto hl = Desktop::View::CWLSurface::fromResource(surface);
+    const auto active = hl ? hl->constraint() : nullptr;
+    return active && active->isActive() && active->owner() == hl;
+}
+// Hyprland 0.57+ activates pointer constraints on pointerFocus (including child
+// subsurfaces of the focused window); 0.56.2 activates them on the focused
+// window's root surface. Fail closed whenever the active constraint owner
+// cannot be confirmed as the target window's root surface or a subsurface of it.
+bool target_owns_constraint(const SP<CWLSurfaceResource>& root, const SP<CWLSurfaceResource>& pointer_focus) {
+    if (!root) return false;
+    if (pointer_focus)
+        return surface_within_root(pointer_focus, root) &&
+            (surface_has_active_constraint(pointer_focus) || surface_has_active_constraint(root));
+    return surface_has_active_constraint(root);
+}
 constexpr auto kDelivered = R"({"ok":true,"effect":"unverifiable","route":"synthetic_events"})";
 constexpr auto kForegroundDelivered = R"({"ok":true,"effect":"unverifiable","route":"primary_foreground"})";
 } // namespace
 
 struct InputExperiment::Impl {
-    struct Seat { SP<CWlSeat> wl; bool dead = false; };
+    struct Seat { SP<CWlSeat> wl; bool dead = false; bool inert = false; };
     struct Pointer { SP<CWlPointer> wl; bool dead = false; WP<CWLSurfaceResource> focus; };
     struct Keyboard { SP<CWlKeyboard> wl; bool dead = false; WP<CWLSurfaceResource> focus; };
     struct Touch { SP<CWlTouch> wl; bool dead = false; };
+    struct InertResource { bool dead = false; virtual ~InertResource() = default; };
+    template <class T> struct InertHolder : InertResource { SP<T> wl; };
     struct Client {
         Impl* owner = nullptr;
         int fd = -1;
@@ -255,6 +311,7 @@ struct InputExperiment::Impl {
     std::vector<std::unique_ptr<Pointer>> pointers;
     std::vector<std::unique_ptr<Keyboard>> keyboards;
     std::vector<std::unique_ptr<Touch>> touches;
+    std::vector<std::unique_ptr<InertResource>> inert_resources;
     Client* lease = nullptr;
     // Pointer presence is not input authority. Keep the same live surface
     // entered between actions, as a real pointer is, without retaining a grant.
@@ -359,7 +416,7 @@ struct InputExperiment::Impl {
     }
     bool layout_qualified() const {
         if (!kProduction) return true;
-        const auto keyboard = g_pSeatManager->m_keyboard.lock();
+        const auto keyboard = seat_manager()->m_keyboard.lock();
         return physical_keymap_present && typing_keymap && physical_keyboard_state && keyboard &&
             keyboard->m_xkbKeymapV1FD.get() >= 0 && keyboard->m_xkbKeymapV1String == physical_keymap_text;
     }
@@ -390,7 +447,7 @@ struct InputExperiment::Impl {
     }
     void sync_keymap() {
         initialize_agent_keymap();
-        const auto keyboard = g_pSeatManager->m_keyboard.lock();
+        const auto keyboard = seat_manager()->m_keyboard.lock();
         sync_key_repeat(keyboard);
         if (physical_keyboard != keyboard) {
             if (physical_keymap_present) desktop_transition();
@@ -434,9 +491,9 @@ struct InputExperiment::Impl {
     }
     void start() {
         sync_keymap();
-        timer = wl_event_loop_add_timer(g_pCompositor->m_wlEventLoop, tick, this);
+        timer = wl_event_loop_add_timer(compositor()->m_wlEventLoop, tick, this);
         if (!timer) throw std::runtime_error("input timer registration failed");
-        global = wl_global_create(g_pCompositor->m_wlDisplay, &wl_seat_interface, 9, this, bind_seat);
+        global = wl_global_create(compositor()->m_wlDisplay, &wl_seat_interface, 9, this, bind_seat);
         if (!global) throw std::runtime_error("synthetic seat unavailable");
         wl_event_source_timer_update(timer, 16);
     }
@@ -460,7 +517,7 @@ struct InputExperiment::Impl {
         socket_cleanup = "bound";
         if (chmod(path.c_str(), 0600) != 0 || listen(listener, 8) != 0)
             throw std::runtime_error("input socket setup failed");
-        listen_source = wl_event_loop_add_fd(g_pCompositor->m_wlEventLoop, listener, WL_EVENT_READABLE, accept_ready, this);
+        listen_source = wl_event_loop_add_fd(compositor()->m_wlEventLoop, listener, WL_EVENT_READABLE, accept_ready, this);
         if (!listen_source) throw std::runtime_error("input event loop registration failed");
         suspended = false;
     }
@@ -496,7 +553,7 @@ struct InputExperiment::Impl {
         keymap_listener.reset();
         retired = true;
         for (auto& seat : seats)
-            if (!seat->dead && seat->wl->resource())
+            if (!seat->dead && !seat->inert && seat->wl->resource())
                 seat->wl->sendCapabilities(static_cast<wl_seat_capability>(0));
         if (global) wl_global_remove(global);
     }
@@ -507,7 +564,7 @@ struct InputExperiment::Impl {
         if (timer) wl_event_source_remove(timer);
         clients.clear();
         // Destroy all plugin-owned resources before unloading code callbacks.
-        pointers.clear(); keyboards.clear(); touches.clear(); seats.clear();
+        pointers.clear(); keyboards.clear(); touches.clear(); inert_resources.clear(); seats.clear();
         if (listener >= 0) close(listener);
         cleanup_socket();
         if (keyboard_state) xkb_state_unref(keyboard_state);
@@ -518,15 +575,15 @@ struct InputExperiment::Impl {
         if (physical_xkb_context) xkb_context_unref(physical_xkb_context);
         if (keymap_fd >= 0) close(keymap_fd);
     }
-    std::uint32_t serial() const { return wl_display_next_serial(g_pCompositor->m_wlDisplay); }
+    std::uint32_t serial() const { return wl_display_next_serial(compositor()->m_wlDisplay); }
     SessionAvailability availability() const {
         return {
             .retired = retired,
             .suspended = suspended,
-            .compositor_session_active = g_pCompositor->m_sessionActive,
-            .compositor_dpms_on = g_pCompositor->m_dpmsStateOn,
-            .shutting_down = g_pCompositor->m_isShuttingDown,
-            .session_locked = g_pSessionLockManager->isSessionLocked(),
+            .compositor_session_active = compositor()->m_sessionActive,
+            .compositor_dpms_on = compositor()->m_dpmsStateOn,
+            .shutting_down = compositor()->m_isShuttingDown,
+            .session_locked = session_lock_manager()->isSessionLocked(),
         };
     }
     bool available() const { return availability().available(); }
@@ -543,15 +600,40 @@ struct InputExperiment::Impl {
         seat->wl->setData(nullptr);
         seat->wl->setRelease([entry](CWlSeat*) { entry->dead = true; });
         seat->wl->setOnDestroy([entry](CWlSeat*) { entry->dead = true; });
-        seat->wl->setGetPointer([&self](CWlSeat* r, std::uint32_t child) { self.add_pointer(r, child); });
-        seat->wl->setGetKeyboard([&self](CWlSeat* r, std::uint32_t child) { self.add_keyboard(r, child); });
-        seat->wl->setGetTouch([&self](CWlSeat* r, std::uint32_t child) { self.add_touch(r, child); });
-        if (version >= 2) seat->wl->sendName(kProduction ?
+        seat->inert = is_xwayland_client(client);
+        if (seat->inert) {
+            seat->wl->setGetPointer([&self](CWlSeat* r, std::uint32_t child) { self.add_inert_resource<CWlPointer>(r, child); });
+            seat->wl->setGetKeyboard([&self](CWlSeat* r, std::uint32_t child) { self.add_inert_resource<CWlKeyboard>(r, child); });
+            seat->wl->setGetTouch([&self](CWlSeat* r, std::uint32_t child) { self.add_inert_resource<CWlTouch>(r, child); });
+        } else {
+            seat->wl->setGetPointer([&self](CWlSeat* r, std::uint32_t child) { self.add_pointer(r, child); });
+            seat->wl->setGetKeyboard([&self](CWlSeat* r, std::uint32_t child) { self.add_keyboard(r, child); });
+            seat->wl->setGetTouch([&self](CWlSeat* r, std::uint32_t child) { self.add_touch(r, child); });
+        }
+        // Withhold wl_seat.name from XWayland (Xwayland 26.1 creates an extra
+        // X11 master pair on name even with zero capabilities), while still
+        // sending capabilities(0) once so its initial seat roundtrip completes.
+        if (version >= 2 && !seat->inert) seat->wl->sendName(kProduction ?
             (self.lane == 0 ? "Cua-Agent" : "Cua-Agent-2") :
             (self.lane == 0 ? "Cua-Test-Agent" : "Cua-Test-Agent-2"));
-        seat->wl->sendCapabilities(static_cast<wl_seat_capability>(self.retired ? 0 :
+        seat->wl->sendCapabilities(static_cast<wl_seat_capability>(self.retired || seat->inert ? 0 :
             WL_SEAT_CAPABILITY_POINTER | (self.keyboard_state ? WL_SEAT_CAPABILITY_KEYBOARD : 0)));
         self.seats.push_back(std::move(seat));
+    }
+    template <class T> void add_inert_resource(CWlSeat* seat, std::uint32_t id) {
+        // Bind a valid inert object outside the active delivery lists so a
+        // client that calls get_* on an inert seat gets neither a dangling id
+        // nor any future events (keymap, repeat_info, enter, or motion).
+        if (inert_resources.size() >= kMaxResources) { seat->noMemory(); return; }
+        auto r = std::make_unique<InertHolder<T>>(); auto* entry = r.get();
+        r->wl = makeShared<T>(seat->client(), seat->version(), id);
+        if (!r->wl->resource()) { seat->noMemory(); return; }
+        r->wl->setData(nullptr);
+        r->wl->setRelease([entry](T*) { entry->dead = true; });
+        r->wl->setOnDestroy([entry](T*) { entry->dead = true; });
+        if constexpr (std::is_same_v<T, CWlPointer>)
+            r->wl->setSetCursor([](CWlPointer*, std::uint32_t, wl_resource*, std::int32_t, std::int32_t) {});
+        inert_resources.push_back(std::move(r));
     }
     void add_pointer(CWlSeat* seat, std::uint32_t id) {
         if (pointers.size() >= kMaxResources) { seat->noMemory(); return; }
@@ -610,13 +692,15 @@ struct InputExperiment::Impl {
     }
     bool primary_conflict(const Client& c) const {
         if (c.route == InputRoute::primary_foreground)
-            return foreground_started && !foreground_activating && !foreground_guard(c).can_dispatch(foreground_needs_pointer);
+            return foreground_started && !foreground_activating &&
+                !foreground_guard(c).can_dispatch(foreground_needs_pointer,
+                    foreground_needs_keyboard && !foreground_needs_pointer);
         return primary_conflict(c.surface.lock());
     }
     bool primary_conflict(const SP<CWLSurfaceResource>& surface) const {
         if (!surface) return true;
-        const auto pointer = g_pSeatManager->m_state.pointerFocus.lock();
-        const auto keyboard = g_pSeatManager->m_state.keyboardFocus.lock();
+        const auto pointer = seat_manager()->m_state.pointerFocus.lock();
+        const auto keyboard = seat_manager()->m_state.keyboardFocus.lock();
         // Conservative per-client refusal avoids toolkit-global cross-window state.
         return (pointer && pointer->client() == surface->client()) ||
             (keyboard && keyboard->client() == surface->client());
@@ -789,7 +873,7 @@ struct InputExperiment::Impl {
             bool owned = false;
             try {
                 auto c = std::make_unique<Client>(); c->owner = &self; c->fd = fd; owned = true; c->challenge = nonce();
-                c->source = wl_event_loop_add_fd(g_pCompositor->m_wlEventLoop, fd, WL_EVENT_READABLE, client_ready, c.get());
+                c->source = wl_event_loop_add_fd(compositor()->m_wlEventLoop, fd, WL_EVENT_READABLE, client_ready, c.get());
                 if (!c->source) continue;
                 self.clients.push_back(std::move(c));
             } catch (...) { if (!owned) close(fd); }
@@ -901,33 +985,39 @@ struct InputExperiment::Impl {
         if (!foreground_started) return true;
         // A release/rebind or new child resource during a drag must not leave
         // our captured delivery set different from the primary seat's set.
-        const auto seat = g_pSeatManager->seatResourceForClient(client);
+        const auto seat = seat_manager()->seatResourceForClient(client);
         if (!seat || seat != foreground_seat.lock()) return false;
         return foreground_resources_match(seat->m_pointers, foreground_pointers) &&
             foreground_resources_match(seat->m_keyboards, foreground_keyboards);
     }
     ForegroundGuard foreground_guard(const Client& c) const {
+        const auto window = c.window.lock();
         const auto root = c.surface.lock();
-        const auto geometry = target_geometry(c.window.lock(), root);
-        bool pressed = !g_pInputManager->getKeysFromAllKBs().empty();
-        for (const auto& kb : g_pInputManager->m_keyboards) {
+        const auto geometry = target_geometry(window, root);
+        bool pressed = !input_manager()->getKeysFromAllKBs().empty();
+        for (const auto& kb : input_manager()->m_keyboards) {
             if (!kb->m_enabled || kb->isVirtual()) continue;
             for (std::uint32_t code = 0; code <= KEY_MAX && !pressed; ++code) pressed = kb->getPressed(code);
         }
         const bool exact_root = geometry && *geometry == c.geometry;
+        const bool constrained = input_manager()->isConstrained();
+        const bool exact_keyboard_focus = root && seat_manager()->m_state.keyboardFocus == root &&
+            Desktop::focusState()->window() == window && Desktop::focusState()->surface() == root;
+        const auto pointer_focus = seat_manager()->m_state.pointerFocus.lock();
         return {
             .exact_root = exact_root,
             .primary_binding = !exact_root || unique_primary_seat(root->client()),
             .peer_conflict = agent_conflict(c),
             .physical_keys = pressed,
-            .physical_buttons = g_pInputManager->hasHeldButtons(),
-            .grab = bool(g_pSeatManager->m_seatGrab) || bool(g_layoutManager->dragController()->target()) ||
+            .physical_buttons = input_manager()->hasHeldButtons(),
+            .grab = bool(seat_manager()->m_seatGrab) || bool(layout_manager()->dragController()->target()) ||
                 !exclusive_layer_surfaces().empty(),
             .dnd = PROTO::data && PROTO::data->dndActive(),
-            .constraint = g_pInputManager->isConstrained(),
-            .exact_keyboard_focus = root && g_pSeatManager->m_state.keyboardFocus == root &&
-                Desktop::focusState()->window() == c.window.lock() && Desktop::focusState()->surface() == root,
-            .exact_pointer_focus = root && g_pSeatManager->m_state.pointerFocus == root,
+            .constraint = constrained,
+            .own_constraint = constrained && exact_root && exact_keyboard_focus &&
+                target_owns_constraint(root, pointer_focus),
+            .exact_keyboard_focus = exact_keyboard_focus,
+            .exact_pointer_focus = root && pointer_focus == root,
         };
     }
     // Hyprland reports each keyboard's raw masks in that keyboard's own keymap
@@ -935,7 +1025,7 @@ struct InputExperiment::Impl {
     // keyboard action under any state other than neutral or an unambiguous
     // Num Lock, and name Caps Lock explicitly.
     std::array<std::uint32_t, 4> capture_foreground_modifiers(bool needs_keyboard) const {
-        const auto physical = g_pSeatManager->m_keyboard.lock();
+        const auto physical = seat_manager()->m_keyboard.lock();
         if (!physical) throw ForegroundFailure{ForegroundFailureReason::physical_keyboard};
         std::array<std::uint32_t, 4> result{};
         const auto observe = [&](const auto& kb, bool primary) {
@@ -954,9 +1044,9 @@ struct InputExperiment::Impl {
             if (primary) result[3] = state[3];
         };
         observe(physical, true);
-        for (const auto& kb : g_pInputManager->m_keyboards) {
+        for (const auto& kb : input_manager()->m_keyboards) {
             if (kb == physical || !kb->m_enabled || !kb->shareStates() ||
-                (kb->isVirtual() && g_pInputManager->shouldIgnoreVirtualKeyboard(kb))) continue;
+                (kb->isVirtual() && input_manager()->shouldIgnoreVirtualKeyboard(kb))) continue;
             observe(kb, false);
         }
         return result;
@@ -973,7 +1063,8 @@ struct InputExperiment::Impl {
         // activation, changes what the remaining events mean.
         if (foreground_needs_keyboard && capture_foreground_modifiers(true) != foreground_modifiers)
             throw ForegroundFailure{ForegroundFailureReason::keyboard_state};
-        const auto failure = foreground_guard(c).dispatch_failure(foreground_needs_pointer);
+        const auto failure = foreground_guard(c).dispatch_failure(foreground_needs_pointer,
+            foreground_needs_keyboard && !foreground_needs_pointer);
         if (failure != ForegroundFailureReason::none) throw ForegroundFailure{failure};
     }
     void finish_foreground() {
@@ -982,17 +1073,17 @@ struct InputExperiment::Impl {
         // Release only our own synthetic state, and only while these resources
         // still address the original root. A focus loss must not send to its successor.
         const auto root = foreground_surface.lock();
-        if (root && root->good() && g_pSeatManager->m_state.pointerFocus == root)
+        if (root && root->good() && seat_manager()->m_state.pointerFocus == root)
             for (const auto& weak : foreground_pointers)
                 if (const auto p = weak.lock(); p && p->good() && held_button) {
                     p->sendButton(event_ms(), held_button, WL_POINTER_BUTTON_STATE_RELEASED);
                     p->sendFrame();
                 }
-        if (foreground_keyboard_used && root && root->good() && g_pSeatManager->m_state.keyboardFocus == root) {
+        if (foreground_keyboard_used && root && root->good() && seat_manager()->m_state.keyboardFocus == root) {
             // Synthetic keys change only private state. If human input cancelled
             // the action, restore the human keyboard's current state, not the
             // state captured at admission.
-            const auto restore = g_pSeatManager->m_keyboard.lock() ?
+            const auto restore = seat_manager()->m_keyboard.lock() ?
                 capture_foreground_modifiers(false) : foreground_modifiers;
             for (const auto& weak : foreground_keyboards)
                 if (const auto k = weak.lock(); k && k->good()) {
@@ -1005,19 +1096,21 @@ struct InputExperiment::Impl {
         foreground_started = false;
         foreground_keyboard_used = false;
         foreground_needs_keyboard = false;
+        foreground_needs_pointer = false;
     }
     void start_foreground(Client& c, double x, double y, bool needs_pointer, bool needs_keyboard,
                           const std::array<std::uint32_t, 4>& modifiers) {
         const auto root = c.surface.lock();
-        const auto physical = g_pSeatManager->m_keyboard.lock();
-        const auto failure = foreground_guard(c).activation_failure();
+        const auto physical = seat_manager()->m_keyboard.lock();
+        const bool allow_own_constraint = needs_keyboard && !needs_pointer;
+        const auto failure = foreground_guard(c).activation_failure(allow_own_constraint);
         if (failure != ForegroundFailureReason::none) throw ForegroundFailure{failure};
         if (needs_keyboard && !physical) throw ForegroundFailure{ForegroundFailureReason::physical_keyboard};
         if (needs_keyboard && !physical_keyboard_state) throw ForegroundFailure{ForegroundFailureReason::keyboard_state};
-        if (needs_pointer && !g_pSeatManager->m_mouse) throw ForegroundFailure{ForegroundFailureReason::physical_pointer};
+        if (needs_pointer && !seat_manager()->m_mouse) throw ForegroundFailure{ForegroundFailureReason::physical_pointer};
         const Vector2D local{x + c.geometry[0] - c.geometry[4], y + c.geometry[1] - c.geometry[5]};
         if (needs_pointer && (!point(c, x, y) || root->at(local, true).first != root)) throw ForegroundFailure{ForegroundFailureReason::pointer_target};
-        const auto seat = g_pSeatManager->seatResourceForClient(root->client());
+        const auto seat = seat_manager()->seatResourceForClient(root->client());
         if (!seat || !seat->good()) throw ForegroundFailure{ForegroundFailureReason::seat_resource};
         foreground_pointers.clear(); foreground_keyboards.clear();
         for (const auto& p : seat->m_pointers) if (p && p->good()) foreground_pointers.push_back(p);
@@ -1041,12 +1134,12 @@ struct InputExperiment::Impl {
         foreground_started = true;
         foreground_activating = true;
         // Activation intentionally persists. Never save, borrow, or restore focus.
-        if (g_pSeatManager->m_state.keyboardFocus != root || Desktop::focusState()->window() != c.window.lock() ||
+        if (seat_manager()->m_state.keyboardFocus != root || Desktop::focusState()->window() != c.window.lock() ||
             Desktop::focusState()->surface() != root)
             Desktop::focusState()->fullWindowFocus(c.window.lock(), Desktop::FOCUS_REASON_OTHER, root);
         foreground_activating = false;
         if (lease != &c) throw ForegroundFailure{ForegroundFailureReason::lease};
-        const auto focus_failure = foreground_guard(c).dispatch_failure(false);
+        const auto focus_failure = foreground_guard(c).dispatch_failure(false, allow_own_constraint);
         if (focus_failure != ForegroundFailureReason::none) throw ForegroundFailure{focus_failure};
         if (!needs_pointer) { require_foreground(c); return; }
         foreground_activating = true;
@@ -1054,7 +1147,7 @@ struct InputExperiment::Impl {
         if (lease != &c) throw ForegroundFailure{ForegroundFailureReason::lease};
         const auto warp_failure = foreground_guard(c).dispatch_failure(false);
         if (warp_failure != ForegroundFailureReason::none) throw ForegroundFailure{warp_failure};
-        g_pSeatManager->setPointerFocus(root, local);
+        seat_manager()->setPointerFocus(root, local);
         foreground_activating = false;
         require_foreground(c);
         foreground_motion(c, x, y);
@@ -1253,7 +1346,7 @@ struct InputExperiment::Impl {
                 if (primary_conflict(c)) { invalidate(c); send(c, refusal("primary_target_busy")); return; }
                 if (agent_conflict(c)) { invalidate(c); send(c, refusal("agent_target_busy")); return; }
                 if (route == InputRoute::primary_foreground) {
-                    const auto failure = foreground_guard(c).activation_failure();
+                    const auto failure = foreground_guard(c).activation_failure(requested_cap == 2);
                     if (failure != ForegroundFailureReason::none) {
                         invalidate(c); send(c, refusal("primary_target_busy", ForegroundFailure{failure})); return;
                     }
@@ -1492,6 +1585,7 @@ struct InputExperiment::Impl {
         std::erase_if(pointers, [](auto& p) { return p->dead; });
         std::erase_if(keyboards, [](auto& k) { return k->dead; });
         std::erase_if(touches, [](auto& t) { return t->dead; });
+        std::erase_if(inert_resources, [](auto& r) { return r->dead; });
         std::erase_if(seats, [](auto& s) { return s->dead; });
     }
 };
@@ -1511,16 +1605,16 @@ struct InputExperiment::DesktopListeners {
     CHyprSignalListener mouse_move, mouse_button, mouse_axis, keyboard_key, touch_down, tablet_tip;
 
     explicit DesktopListeners(InputExperiment& input) : owner(input) {
-        lock = g_pSessionLockManager->m_events.lock.listen([this] { changed(); });
-        unlock = g_pSessionLockManager->m_events.unlock.listen([this] { changed(); });
-        if (g_pCompositor->m_aqBackend->hasSession())
-            active = g_pCompositor->m_aqBackend->session->events.changeActive.listen([this] { changed(); });
+        lock = session_lock_manager()->m_events.lock.listen([this] { changed(); });
+        unlock = session_lock_manager()->m_events.unlock.listen([this] { changed(); });
+        if (compositor()->m_aqBackend->hasSession())
+            active = compositor()->m_aqBackend->session->events.changeActive.listen([this] { changed(); });
         layout = Event::bus()->m_events.monitor.layoutChanged.listen([this] { changed(); });
         if (kProduction) {
             keyboard_layout = Event::bus()->m_events.input.keyboard.layout.listen(
                 [this](SP<IKeyboard>, const std::string&) { changed(); });
-            pointer_focus = g_pSeatManager->m_events.pointerFocusChange.listen([this] { primary_changed(); });
-            keyboard_focus = g_pSeatManager->m_events.keyboardFocusChange.listen([this] { primary_changed(); });
+            pointer_focus = seat_manager()->m_events.pointerFocusChange.listen([this] { primary_changed(); });
+            keyboard_focus = seat_manager()->m_events.keyboardFocusChange.listen([this] { primary_changed(); });
             // These notifications precede physical delivery. Retire our owned
             // press before the user's event can become held on the same resource.
             // Hyprland also emits mouse.move for its own refocus passes, with

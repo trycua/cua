@@ -8,7 +8,6 @@ import {
   DEFAULT_DREX_MODEL,
   DrexDecisionModel,
   imageDataUrl,
-  readDrexConfig,
   validateDrexConfig,
   type DrexConfig,
 } from './drex_model.js';
@@ -142,13 +141,7 @@ test('rejects a choice that is not the unique argmax or not a supplied ID', asyn
   );
 });
 
-test('config defaults to drex-max and refuses a missing key or plain HTTP', () => {
-  assert.deepEqual(readDrexConfig({ NACE_API_KEY: ' key ' }), {
-    apiKey: 'key',
-    baseUrl: 'https://console.nace.ai',
-    model: 'drex-max',
-    timeoutMs: 30000,
-  });
+test('config refuses a missing key or plain HTTP', () => {
   assert.throws(
     () => validateDrexConfig({ ...CONFIG, apiKey: '' }),
     /^Error: NACE_API_KEY is not set$/

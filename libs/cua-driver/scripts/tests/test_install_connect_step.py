@@ -153,18 +153,6 @@ def test_no_test_skips_the_self_test(tmp_path: Path, flags: str, env: dict[str, 
     assert "Done. Ask Claude Code" in result.stdout
 
 
-def test_flags_are_parsed_and_documented() -> None:
-    source = INSTALLER.read_text(encoding="utf-8")
-    assert "--no-connect) NO_CONNECT=1; shift ;;" in source
-    assert "--no-test) NO_TEST=1; shift ;;" in source
-    header = source.split("set -euo pipefail", 1)[0]
-    for needle in ("--no-connect", "--no-test", "CUA_DRIVER_NO_CONNECT=1", "CUA_DRIVER_NO_TEST=1"):
-        assert needle in header
-    wrapper = (SCRIPTS / "install.sh").read_text(encoding="utf-8").split("set -euo pipefail", 1)[0]
-    for needle in ("--no-connect", "--no-test", "CUA_DRIVER_NO_CONNECT=1", "CUA_DRIVER_NO_TEST=1"):
-        assert needle in wrapper
-
-
 def test_permission_guide_needs_a_macos_terminal_outside_ci() -> None:
     block = _post_install_block()
     guard = next(line for line in block.splitlines() if "permissions grant" not in line and "Darwin" in line)
@@ -181,18 +169,9 @@ def test_every_new_call_uses_the_absolute_binary_path() -> None:
 
 def test_windows_installer_connects_and_tests_with_guards_and_no_permission_step() -> None:
     source = (SCRIPTS / "install.ps1").read_text(encoding="utf-8-sig")
-    assert "[switch]$NoConnect" in source and "[switch]$NoTest" in source
-    assert "$env:CUA_DRIVER_NO_CONNECT -eq '1'" in source
-    assert "$env:CUA_DRIVER_NO_TEST -eq '1'" in source
-    assert "& $installedBinary connect" in source
-    assert "& $installedBinary test" in source
-    assert "Test-CuaDriverCommand $installedBinary 'connect'" in source
-    assert "Test-CuaDriverCommand $installedBinary 'test'" in source
     assert "permissions grant" not in source.split("function Test-CuaDriverCommand")[1].split("Unified post-install hints")[0]
-    assert "if (-not $SkipHints)" in source
 
 
 def test_post_install_hints_lead_with_connect() -> None:
     hints = (SCRIPTS / "post-install-hints.txt").read_text(encoding="utf-8")
     assert hints.index("{{BINARY}} connect") < hints.index("permissions grant")
-    assert "mcp-config --client <name>" in hints

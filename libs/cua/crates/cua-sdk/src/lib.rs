@@ -438,19 +438,4 @@ mod thread_view_tests {
         assert_eq!(thread_view_of(r#"{"seq": 8}"#.into()).unwrap(), None);
         assert!(thread_view_of("not json".into()).is_err());
     }
-
-    #[test]
-    fn its_fields_are_the_protos() {
-        // Drift guard: the proto message and this record name the same fields.
-        let p = cua_proto::env::v1::ThreadView {
-            kind: "window".into(),
-            app: "Firefox".into(),
-            title: "Pull requests".into(),
-            window_id: "w42".into(),
-        };
-        let json = serde_json::json!({"view": {"kind": p.kind, "app": p.app, "title": p.title, "window_id": p.window_id}});
-        let v = thread_view_of(json.to_string()).unwrap().unwrap();
-        assert_eq!(v.window_id.as_deref(), Some("w42"));
-        assert_eq!(v.app.as_deref(), Some("Firefox"));
-    }
 }

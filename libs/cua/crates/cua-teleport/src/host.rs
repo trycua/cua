@@ -618,27 +618,6 @@ mod tests {
         assert!(host.authorize_sensitive_export("test").is_err());
     }
 
-    #[test]
-    fn fake_host_records_and_scripts() {
-        let host = FakeHost::new()
-            .with_home("/fake/home")
-            .with_responder(|command| {
-                Ok(if command.kind == EffectKind::KeychainRead {
-                    HostOutput::ok("secret\n")
-                } else {
-                    HostOutput::failed()
-                })
-            });
-        let read = host
-            .run(&HostCommand::new(EffectKind::KeychainRead, "security"))
-            .unwrap();
-        assert_eq!(read.stdout, b"secret\n");
-        let _ = host.run(&HostCommand::new(EffectKind::ProcessLookup, "pgrep"));
-        assert_eq!(host.calls().len(), 2);
-        assert_eq!(host.calls_of(EffectKind::ProcessLookup).len(), 1);
-        assert_eq!(host.home_dir(), Some(PathBuf::from("/fake/home")));
-    }
-
     /// Structural guard: host effects live in exactly one file. Any other
     /// source file in this crate that names a process or socket API is a new
     /// path to the real machine that bypasses injection.

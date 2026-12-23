@@ -82,7 +82,10 @@ for arch in "$@"; do
     t0=$SECONDS
     # Emulated foreign-arch builds cannot run the host's sccache binary.
     sccache_args=()
-    [ "$mode" = emulate ] || sccache_args=("${DOCKER_SCCACHE[@]}")
+    if [ "$mode" != emulate ]; then
+        sccache_args=("${DOCKER_SCCACHE[@]}")
+        trap docker_sccache_restore_owner EXIT
+    fi
     docker run --rm --platform "$platform" --memory=6g --memory-swap=6g \
         ${sccache_args[@]+"${sccache_args[@]}"} \
         -v "$REPO_ROOT:/src:ro" \

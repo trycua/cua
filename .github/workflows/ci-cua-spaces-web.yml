@@ -145,9 +145,9 @@ jobs:
             apps/cua-spaces-desktop/pnpm-lock.yaml
       - name: Install (web UI, Electron shell)
         run: |
-          (cd apps/cua-spaces-web && pnpm install --ignore-workspace --frozen-lockfile)
-          # Its own pnpm-workspace.yaml (allowBuilds: Electron's download); with
-          # --ignore-workspace pnpm skips it and fails on electron-winstaller.
+          (cd apps/cua-spaces-web && pnpm install --frozen-lockfile)
+          # Its own pnpm-workspace.yaml (allowBuilds: Electron's download); a
+          # plain install reads it, so electron-winstaller stays a skipped build.
           (cd apps/cua-spaces-desktop && pnpm install --frozen-lockfile)
       # The Electron shell's tests load `electron`, which would download its binary there, once.
       - uses: ./.github/actions/install-electron
@@ -216,9 +216,9 @@ jobs:
             apps/cua-spaces-desktop/pnpm-lock.yaml
       - name: Install
         run: |
-          (cd apps/cua-spaces-web && pnpm install --ignore-workspace --frozen-lockfile)
-          # Its own pnpm-workspace.yaml (allowBuilds: Electron's download); with
-          # --ignore-workspace pnpm skips it and fails on electron-winstaller.
+          (cd apps/cua-spaces-web && pnpm install --frozen-lockfile)
+          # Its own pnpm-workspace.yaml (allowBuilds: Electron's download); a
+          # plain install reads it, so electron-winstaller stays a skipped build.
           (cd apps/cua-spaces-desktop && pnpm install --frozen-lockfile)
       - uses: ./.github/actions/install-electron
         if: matrix.host == 'electron'
@@ -237,13 +237,17 @@ jobs:
         if: matrix.host == 'browser'
         working-directory: apps/cua-spaces-web
         run: pnpm perf --shift
+      - name: Install Electron desktop dependencies
+        if: matrix.host == 'electron'
+        uses: ./.github/actions/apt-install
+        with:
+          packages: xvfb libnss3 libgbm1 libasound2t64
       - name: Parity flows and the bridge on the Electron shell (demo mode)
         if: matrix.host == 'electron'
         working-directory: apps/cua-spaces-web
         env:
           FLAKY_RESULTS_OUT: ${{ runner.temp }}/flaky-playwright/parity.json
         run: |
-          sudo apt-get update && sudo apt-get install -y --no-install-recommends xvfb libnss3 libgbm1 libasound2t64
           "$GITHUB_WORKSPACE/.github/scripts/flaky/flaky.sh" run --suite spaces-web-parity-electron --format playwright --results "$FLAKY_RESULTS_OUT" -- xvfb-run -a pnpm parity:electron
       - uses: ./.github/actions/flaky-upload
         if: always()

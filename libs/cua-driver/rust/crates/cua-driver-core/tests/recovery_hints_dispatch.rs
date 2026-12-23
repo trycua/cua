@@ -32,10 +32,10 @@ impl Tool for Scripted {
                 "hint": "the producer's own words",
                 "next_call": {"tool": "list_windows", "arguments": {"pid": 1}},
             })),
-            Some("browser_refusal") => ToolResult::text("refused (browser_ref_stale): gone")
+            Some("browser_refusal") => ToolResult::text("refused (browser_binding_stale): gone")
                 .with_structured(json!({
                     "status": "refused",
-                    "refusal": {"code": "browser_ref_stale", "message": "gone"},
+                    "refusal": {"code": "browser_binding_stale", "message": "gone"},
                 })),
             Some("missing") => ToolResult::error("Missing required parameter: from_x"),
             Some("unverifiable") => ToolResult::text("Posted click").with_structured(json!({
@@ -146,7 +146,7 @@ async fn a_browser_style_refusal_that_is_not_an_error_is_annotated_too() {
     let result = call("get_browser_state", json!({"script": "browser_refusal"})).await;
     assert_ne!(result.is_error, Some(true));
     let structured = result.structured_content.expect("structured");
-    assert_eq!(structured["refusal"]["code"], "browser_ref_stale");
+    assert_eq!(structured["refusal"]["code"], "browser_binding_stale");
     assert!(structured["hint"]
         .as_str()
         .unwrap()
@@ -163,7 +163,7 @@ async fn a_refused_action_result_keeps_its_closed_shape_and_gains_a_hint() {
     .await;
     let structured = result.structured_content.expect("structured");
     assert_eq!(structured["effect"], "refused");
-    assert_eq!(structured["error"]["code"], "browser_ref_stale");
+    assert_eq!(structured["error"]["code"], "browser_binding_stale");
     assert!(structured["hint"]
         .as_str()
         .unwrap()

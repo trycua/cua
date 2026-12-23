@@ -105,11 +105,6 @@ impl Tool for LaunchAppTool {
             .into_iter()
             .map(normalize_launch_url)
             .collect();
-        if args.get("cdp_debugging_port").is_some() {
-            return ToolResult::error(
-                "cdp_debugging_port moved to browser_prepare so DevTools is never enabled on an unproven user profile",
-            );
-        }
         let webkit_inspector_port = args.opt_u64("webkit_inspector_port").map(|v| v as u16);
         let creates_new_instance = args.bool_or("creates_new_application_instance", false);
         let additional_arguments: Vec<String> = args.str_array("additional_arguments");

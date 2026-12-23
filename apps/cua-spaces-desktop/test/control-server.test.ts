@@ -80,8 +80,6 @@ describe("the control server", () => {
 
   it("leaves a newer app's control file alone when it stops", async () => {
     const { file, server } = await start();
-    const newer = path.join(path.dirname(file), "newer.json");
-    expect(newer).not.toBe(file);
     const { writeControlFile } = await import("../src/control-server");
     writeControlFile(file, 1, "newer-token");
     await server.stop();

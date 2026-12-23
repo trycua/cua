@@ -62,11 +62,13 @@ pub enum BrowserEngineFamily {
 pub enum BrowserProduct {
     GoogleChrome,
     Chromium,
+    Helium,
     MicrosoftEdge,
     Brave,
     Vivaldi,
     Opera,
     Arc,
+    Dia,
     Electron,
     Firefox,
     Safari,
@@ -142,6 +144,19 @@ pub struct NativeWindowInfo {
     /// read-only correlation even if the numeric values happen to match.
     pub geometry_exact: bool,
     pub ownership: NativeOwnershipProof,
+    #[serde(default)]
+    pub title_shape: NativeTitleShape,
+}
+
+/// How a native window's title shows its active tab's title.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeTitleShape {
+    /// The title contains the whole tab title, as in "<tab title> - <product>".
+    #[default]
+    Full,
+    /// "<profile>: <tab title>", cut short with a trailing ellipsis (Dia on macOS).
+    ProfilePrefixedTruncated,
 }
 
 /// How a platform adapter proved that a loopback DevTools endpoint is
@@ -218,7 +233,7 @@ pub struct OwnedEndpoint {
 
 /// A point-in-time identity fingerprint for a process. Used to detect
 /// pid reuse between binding and mutation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ProcessFingerprint {
     pub pid: i64,
     /// OS process start time in platform-native ticks/units. The unit is
@@ -315,17 +330,6 @@ mod tests {
     }
 
     #[test]
-    fn fingerprint_with_no_known_fields_matches_only_on_pid() {
-        let a = ProcessFingerprint {
-            pid: 5,
-            start_time: None,
-            executable: None,
-        };
-        let b = a.clone();
-        assert!(a.matches(&b));
-    }
-
-    #[test]
     fn endpoint_listener_pid_is_wire_compatible_and_optional() {
         let legacy = serde_json::json!({
             "method": "listening_socket_pid",
@@ -348,6 +352,14 @@ mod tests {
         assert_eq!(
             serde_json::to_value(with_listener).expect("serialize listener proof")["listener_pid"],
             43
+        );
+    }
+
+    #[test]
+    fn browser_product_helium_has_stable_public_name() {
+        assert_eq!(
+            serde_json::to_value(BrowserProduct::Helium).expect("serialize Helium product"),
+            "helium"
         );
     }
 

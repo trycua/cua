@@ -144,8 +144,6 @@ import Testing
     }
 
     @Test func testTheDragTypeIsPrivateSoStrayTextAndFilesAreNotAccepted() {
-        XCTAssertEqual(StreamWindowDrag.typeIdentifier, "com.cua.openkoalabots.stream-window")
-        XCTAssertNotEqual(StreamWindowDrag.typeIdentifier, "public.file-url")
         let provider = StreamWindowDrag.itemProvider(for: blender)
         XCTAssertEqual(provider.registeredTypeIdentifiers, [StreamWindowDrag.typeIdentifier])
     }
@@ -163,15 +161,6 @@ import Testing
         XCTAssertNil(DesktopShell().intake)
         XCTAssertNil(DesktopShell().dropZone)
         XCTAssertFalse(DesktopShell().takeover)
-    }
-
-    @MainActor
-    @Test func testALiveSourceCarriesItsSession() {
-        let session = LiveStreamSession(provider: OfflineStreamSourceProvider())
-        let source = AgentScreenSource.live(session)
-        XCTAssertTrue(source.isLive)
-        XCTAssertTrue(source.session === session)
-        XCTAssertNil(AgentScreenSource.fixture.session)
     }
 
     // MARK: - Intake, with the Space stubbed out

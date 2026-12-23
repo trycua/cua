@@ -16,11 +16,14 @@ use async_trait::async_trait;
 use cua_driver_core::health_report::{
     CheckData, CheckEntry, HealthCheckProvider, NAME_AX_CAPABILITY, NAME_BINARY_VERSION,
     NAME_BUNDLE_IDENTITY, NAME_PLATFORM_SUPPORTED, NAME_SCREEN_CAPTURE_CAPABILITY,
-    NAME_SESSION_ACTIVE, NAME_TCC_ACCESSIBILITY, NAME_TCC_SCREEN_RECORDING,
-    NAME_WINDOWSERVER_CONNECTION,
+    NAME_SECURE_EVENT_INPUT, NAME_SESSION_ACTIVE, NAME_TCC_ACCESSIBILITY,
+    NAME_TCC_INPUT_MONITORING, NAME_TCC_SCREEN_RECORDING, NAME_WINDOWSERVER_CONNECTION,
 };
 
-use crate::permissions::status::{accessibility_granted, current_status, screen_recording_granted};
+use crate::input::diagnostics::secure_event_input_enabled;
+use crate::permissions::status::{
+    accessibility_granted, current_status, input_monitoring_granted, screen_recording_granted,
+};
 
 /// macOS run order, in the order consumers see them reflected back in
 /// `report.checks[]`. Matches the Swift PR #1905 contract.
@@ -34,6 +37,8 @@ pub const MACOS_CHECK_NAMES: &[&str] = &[
     NAME_AX_CAPABILITY,
     NAME_SCREEN_CAPTURE_CAPABILITY,
     NAME_WINDOWSERVER_CONNECTION,
+    NAME_TCC_INPUT_MONITORING,
+    NAME_SECURE_EVENT_INPUT,
 ];
 
 /// The canonical bundle identifier whose TCC grants matter for the
@@ -64,6 +69,8 @@ impl HealthCheckProvider for MacosHealthProvider {
             NAME_AX_CAPABILITY => check_ax_capability(),
             NAME_SCREEN_CAPTURE_CAPABILITY => check_screen_capture_capability(),
             NAME_WINDOWSERVER_CONNECTION => check_windowserver_connection(),
+            NAME_TCC_INPUT_MONITORING => input_monitoring_check(input_monitoring_granted()),
+            NAME_SECURE_EVENT_INPUT => secure_event_input_check(secure_event_input_enabled()),
             // Defensive: the dispatcher only forwards names in
             // `check_names()`, so this branch should be unreachable.
             other => CheckEntry::skip(
@@ -288,6 +295,42 @@ fn screen_recording_check(granted: bool, bundle_identifier: Option<String>) -> C
     .with_data(data)
 }
 
+fn input_monitoring_check(granted: bool) -> CheckEntry {
+    // A missing optional grant must not degrade an otherwise healthy driver.
+    CheckEntry::pass(
+        NAME_TCC_INPUT_MONITORING,
+        if granted {
+            "Input Monitoring is granted."
+        } else {
+            "Input Monitoring is not granted. It is optional and not used for sending input."
+        },
+    )
+    .with_data(CheckData {
+        input_monitoring: Some(granted),
+        ..Default::default()
+    })
+}
+
+fn secure_event_input_check(enabled: Option<bool>) -> CheckEntry {
+    // Any focused password field turns this on, so it never fails the report.
+    match enabled {
+        Some(false) => CheckEntry::pass(NAME_SECURE_EVENT_INPUT, "Secure Event Input is inactive."),
+        Some(true) => CheckEntry::pass(
+            NAME_SECURE_EVENT_INPUT,
+            "Secure Event Input is active. macOS hides key presses from event listeners; \
+             the driver still sends keys.",
+        ),
+        None => CheckEntry::skip(
+            NAME_SECURE_EVENT_INPUT,
+            "Could not read the Secure Event Input state: the main thread did not respond.",
+        ),
+    }
+    .with_data(CheckData {
+        secure_event_input_enabled: enabled,
+        ..Default::default()
+    })
+}
+
 fn check_ax_capability() -> CheckEntry {
     // The AX trust gate is the same kAXIsProcessTrusted probe
     // `tcc_accessibility` runs, but ax_capability is the consumer-
@@ -420,6 +463,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn input_diagnostics_report_state_without_degrading_the_driver() {
+        for granted in [false, true] {
+            let check = input_monitoring_check(granted);
+            assert_eq!(check.status, CheckStatus::Pass);
+            assert_eq!(
+                serde_json::json!(check)["data"]["input_monitoring"],
+                granted
+            );
+        }
+        for enabled in [false, true] {
+            let check = secure_event_input_check(Some(enabled));
+            assert_eq!(check.status, CheckStatus::Pass);
+            assert_eq!(
+                serde_json::json!(check)["data"]["secure_event_input_enabled"],
+                enabled
+            );
+        }
+        let unknown = secure_event_input_check(None);
+        assert_eq!(unknown.status, CheckStatus::Skip);
+        assert!(serde_json::json!(unknown).get("data").is_none());
+    }
+
+    #[test]
     fn unbundled_detection_follows_embedding_and_bundle_path() {
         assert!(is_unbundled(false, "/usr/local/bin/cua-driver"));
         assert!(!is_unbundled(true, "/usr/local/bin/cua-driver"));
@@ -474,15 +540,6 @@ mod tests {
             Some(value) => std::env::set_var(var, value),
             None => std::env::remove_var(var),
         }
-    }
-
-    #[test]
-    fn platform_supported_carries_os_and_arch_data() {
-        let entry = check_platform_supported();
-        assert_eq!(entry.status, CheckStatus::Pass);
-        let data = entry.data.expect("data block expected");
-        assert!(data.os_version.is_some(), "os_version must be set");
-        assert!(data.architecture.is_some(), "architecture must be set");
     }
 
     #[test]

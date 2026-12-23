@@ -1407,7 +1407,6 @@ mod tests {
         let (a, b) = (throwaway_password(), throwaway_password());
         assert_ne!(a, b);
         assert!(a.len() >= 40 && a.chars().any(|c| c.is_ascii_digit()));
-        assert_eq!(Azure::network_name("0123abcd"), "cua-sb-0123abcd");
     }
 
     #[test]

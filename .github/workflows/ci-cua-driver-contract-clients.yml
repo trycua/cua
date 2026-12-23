@@ -23,6 +23,9 @@ on:
       - "libs/cua-driver/rust/crates/platform-linux/**"
       - "libs/cua-driver/rust/crates/platform-macos/**"
       - "libs/cua-driver/rust/crates/platform-windows/**"
+      - "libs/cua-driver/scripts/build-node-runtime.mjs"
+      - "libs/cua-driver/scripts/node-runtime-Cargo.lock"
+      - "libs/cua-driver/scripts/node-runtime-trampoline-cache.rs"
       - "libs/cua-driver/scripts/generate-uniffi-bindings.mjs"
       - "libs/cua-driver/scripts/stage-uniffi-library.mjs"
       - "libs/cua-driver/scripts/build-npm-packages.mjs"
@@ -55,6 +58,9 @@ on:
       - "libs/cua-driver/rust/crates/platform-linux/**"
       - "libs/cua-driver/rust/crates/platform-macos/**"
       - "libs/cua-driver/rust/crates/platform-windows/**"
+      - "libs/cua-driver/scripts/build-node-runtime.mjs"
+      - "libs/cua-driver/scripts/node-runtime-Cargo.lock"
+      - "libs/cua-driver/scripts/node-runtime-trampoline-cache.rs"
       - "libs/cua-driver/scripts/generate-uniffi-bindings.mjs"
       - "libs/cua-driver/scripts/stage-uniffi-library.mjs"
       - "libs/cua-driver/scripts/build-npm-packages.mjs"
@@ -167,9 +173,13 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      # Warm the non-certifying driver checks on each OS. The release
+      # gate still builds the shipping profile on main and on tags.
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: "libs/cua-driver/rust -> target"
+          shared-key: cua-driver-fast
+          fast-link: "true"
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/setup-node@v4
         with:
@@ -180,13 +190,10 @@ jobs:
             .github/scripts/cua-driver-mcp-compat/modern-client/package-lock.json
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
-        run: |
-          if [[ -f /etc/apt/apt-mirrors.txt ]]; then
-            sudo sed -i 's#http://azure.archive.ubuntu.com/ubuntu#https://archive.ubuntu.com/ubuntu#g' /etc/apt/apt-mirrors.txt
-          fi
-          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 update
-          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 install -y --no-install-recommends \
-            clang pkg-config libdbus-1-dev libpipewire-0.3-dev libspa-0.2-dev \
+        uses: ./.github/actions/apt-install
+        with:
+          packages: >-
+            clang pkg-config libdbus-1-dev libpipewire-0.3-dev libspa-0.2-dev
             libei-dev libxkbcommon-dev libx11-dev libxi-dev libxtst-dev libxext-dev
       - name: Build the release-mode MCP server
         working-directory: libs/cua-driver/rust
@@ -213,6 +220,12 @@ jobs:
       - name: Verify modern MCP and embedded skill resources
         env:
           CUA_DRIVER_BINARY: ${{ github.workspace }}/libs/cua-driver/rust/target/release/cua-driver${{ runner.os == 'Windows' && '.exe' || '' }}
+        run: node .github/scripts/cua-driver-mcp-compat/verify-modern.mjs
+
+      - name: Verify modern MCP on the packed surface
+        env:
+          CUA_DRIVER_BINARY: ${{ github.workspace }}/libs/cua-driver/rust/target/release/cua-driver${{ runner.os == 'Windows' && '.exe' || '' }}
+          CUA_DRIVER_MCP_ARGS: '["mcp","--direct"]'
         run: node .github/scripts/cua-driver-mcp-compat/verify-modern.mjs
 
   runtime-parity:
@@ -242,13 +255,10 @@ jobs:
           "Windows runner process session id: $sessionId"
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
-        run: |
-          if [[ -f /etc/apt/apt-mirrors.txt ]]; then
-            sudo sed -i 's#http://azure.archive.ubuntu.com/ubuntu#https://archive.ubuntu.com/ubuntu#g' /etc/apt/apt-mirrors.txt
-          fi
-          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 update
-          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 install -y --no-install-recommends \
-            clang pkg-config libdbus-1-dev libpipewire-0.3-dev libspa-0.2-dev \
+        uses: ./.github/actions/apt-install
+        with:
+          packages: >-
+            clang pkg-config libdbus-1-dev libpipewire-0.3-dev libspa-0.2-dev
             libei-dev libxkbcommon-dev libx11-dev libxi-dev libxtst-dev libxext-dev
       - name: Prove portable contracts match the live registry
         if: runner.os != 'Windows' || steps.windows-session.outputs.session_id != '0'
@@ -315,13 +325,10 @@ jobs:
           workspaces: "libs/cua-driver/rust -> target"
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install Linux build dependencies
-        run: |
-          if [[ -f /etc/apt/apt-mirrors.txt ]]; then
-            sudo sed -i 's#http://azure.archive.ubuntu.com/ubuntu#https://archive.ubuntu.com/ubuntu#g' /etc/apt/apt-mirrors.txt
-          fi
-          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 update
-          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 install -y --no-install-recommends \
-            clang pkg-config libdbus-1-dev libpipewire-0.3-dev libspa-0.2-dev \
+        uses: ./.github/actions/apt-install
+        with:
+          packages: >-
+            clang pkg-config libdbus-1-dev libpipewire-0.3-dev libspa-0.2-dev
             libei-dev libxkbcommon-dev libx11-dev libxi-dev libxtst-dev libxext-dev
       - uses: actions/setup-python@v5
         with:
@@ -337,6 +344,10 @@ jobs:
       - name: Install TypeScript SDK dependencies
         working-directory: libs/cua-driver/typescript
         run: npm ci
+
+      - name: Verify Node runtime Cargo lockfile
+        working-directory: libs/cua-driver
+        run: node scripts/build-node-runtime.mjs --check
 
       - name: Verify generated files
         working-directory: libs/cua-driver/rust

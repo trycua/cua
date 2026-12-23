@@ -97,8 +97,9 @@ pub(crate) mod imp {
                 if r.sharing.is_none() {
                     r.sharing = info.sharing.as_ref().map(Into::into);
                 }
-                if r.durable.is_empty() {
-                    r.durable = info.durable;
+                if r.durable.is_empty() && !info.durable.is_empty() {
+                    r.durable = info.durable.clone();
+                    r.name = info.durable;
                 }
             }
             return Ok(r);
@@ -468,8 +469,9 @@ pub(crate) mod imp {
                     if s.sharing.is_none() {
                         s.sharing = info.sharing.as_ref().map(Into::into);
                     }
-                    if s.durable.is_empty() {
-                        s.durable = info.durable;
+                    if s.durable.is_empty() && !info.durable.is_empty() {
+                        s.durable = info.durable.clone();
+                        s.name = info.durable;
                     }
                 } else if info.provider == cua_spaces::Provider::Relay {
                     spaces.push(info_record(&info));

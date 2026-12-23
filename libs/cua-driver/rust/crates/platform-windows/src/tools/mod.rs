@@ -11,7 +11,7 @@ use cua_driver_core::tool::ToolRegistry;
 
 #[cfg(target_os = "windows")]
 mod bring_to_front;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 mod check_permissions;
 #[cfg(target_os = "windows")]
 mod click;
@@ -24,7 +24,6 @@ mod double_click;
 #[cfg(target_os = "windows")]
 mod drag;
 #[cfg(target_os = "windows")]
-mod get_accessibility_tree;
 #[cfg(target_os = "windows")]
 mod get_config;
 #[cfg(target_os = "windows")]
@@ -71,21 +70,24 @@ mod type_text;
 #[cfg(target_os = "windows")]
 mod zoom;
 
-pub fn build_registry(compat: bool) -> ToolRegistry {
-    build_registry_with_provider(compat, None)
+pub fn build_registry() -> ToolRegistry {
+    build_registry_with_provider(None, false, None)
 }
 
 pub fn build_registry_with_provider(
-    compat: bool,
     provider: Option<std::sync::Arc<dyn cua_driver_core::consent::ProtectedConsentProvider>>,
+    host_owns_permission_ux: bool,
+    host_bundle_id: Option<String>,
 ) -> ToolRegistry {
     #[cfg(target_os = "windows")]
-    return impl_::build_registry_with_provider(compat, provider);
+    {
+        cua_driver_core::desktop_state::desktop().install(crate::events::watch);
+        impl_::build_registry_with_provider(provider, host_owns_permission_ux, host_bundle_id)
+    }
 
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = compat;
-        let _ = provider;
+        let _ = (provider, host_owns_permission_ux, host_bundle_id);
         cua_driver_core::unsupported_platform::registry(
             cua_driver_contract::Platform::Windows,
             "Windows",

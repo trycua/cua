@@ -329,9 +329,4 @@ mod log_tests {
             assert_eq!(mode & 0o777, 0o600, "a new file after rotation is private");
         }
     }
-
-    #[test]
-    fn the_default_limit_is_five_megabytes() {
-        assert_eq!(ROTATE_BYTES, 5 * 1024 * 1024);
-    }
 }

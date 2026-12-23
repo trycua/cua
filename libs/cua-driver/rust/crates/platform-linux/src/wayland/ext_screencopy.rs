@@ -73,10 +73,45 @@ struct CapState {
     stride: u32,
     done: bool,
     stopped: bool,
-    // Frame outcome
-    ready: bool,
-    failed: bool,
-    fail_reason: Option<u32>,
+    frame: FrameOutcome,
+}
+
+/// The one frame's outcome. A failure is final: a later `ready` never
+/// clears it, and a later `failed` replaces its reason.
+#[derive(Debug, Default, PartialEq)]
+enum FrameOutcome {
+    #[default]
+    Pending,
+    Ready,
+    Failed(Option<u32>),
+}
+
+impl FrameOutcome {
+    fn record(&mut self, event: ext_image_copy_capture_frame_v1::Event) {
+        use ext_image_copy_capture_frame_v1::Event as Ev;
+        match event {
+            Ev::Ready if *self == Self::Pending => *self = Self::Ready,
+            Ev::Failed { reason } => {
+                *self = Self::Failed(reason.into_result().ok().map(|r| r as u32));
+            }
+            _ => {}
+        }
+    }
+
+    fn finish(&self, stopped: bool) -> anyhow::Result<()> {
+        match self {
+            Self::Ready => Ok(()),
+            Self::Failed(reason) => {
+                anyhow::bail!("ext-image-copy-capture frame failed (reason={reason:?})")
+            }
+            Self::Pending if stopped => {
+                anyhow::bail!("ext-image-copy-capture session stopped before the frame was ready")
+            }
+            Self::Pending => {
+                anyhow::bail!("ext-image-copy-capture frame timed out without ready event")
+            }
+        }
+    }
 }
 
 /// Capture the first `wl_output` via ext-image-copy-capture-v1, return raw
@@ -279,25 +314,18 @@ fn copy_source(
     frame.attach_buffer(&buffer);
     frame.capture();
     let frame_by = within(Duration::from_secs(5));
-    while !state.ready && !state.failed && !state.stopped && std::time::Instant::now() < frame_by {
+    while state.frame == FrameOutcome::Pending
+        && !state.stopped
+        && std::time::Instant::now() < frame_by
+    {
         if let Err(error) = sync(conn, queue, state, deadline) {
             super::cleanup_mmap(ptr, size, fd);
             return Err(error);
         }
     }
-    if state.failed {
+    if let Err(error) = state.frame.finish(state.stopped) {
         super::cleanup_mmap(ptr, size, fd);
-        anyhow::bail!(
-            "ext-image-copy-capture frame failed (reason={:?})",
-            state.fail_reason
-        );
-    }
-    if !state.ready {
-        super::cleanup_mmap(ptr, size, fd);
-        if state.stopped {
-            anyhow::bail!("ext-image-copy-capture session stopped before the frame was ready");
-        }
-        anyhow::bail!("ext-image-copy-capture frame timed out without ready event");
+        return Err(error);
     }
 
     // Copy + encode + cleanup.
@@ -583,14 +611,77 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, ()> for CapState {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        use ext_image_copy_capture_frame_v1::Event as Ev;
-        match event {
-            Ev::Ready => state.ready = true,
-            Ev::Failed { reason } => {
-                state.failed = true;
-                state.fail_reason = reason.into_result().ok().map(|r| r as u32);
-            }
-            _ => {}
+        state.frame.record(event);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FrameOutcome;
+    use ext_image_copy_capture_frame_v1::{Event as Ev, FailureReason};
+    use wayland_client::WEnum;
+    use wayland_protocols::ext::image_copy_capture::v1::client::ext_image_copy_capture_frame_v1;
+
+    fn failed(reason: WEnum<FailureReason>) -> Ev {
+        Ev::Failed { reason }
+    }
+
+    fn outcome(events: Vec<Ev>) -> FrameOutcome {
+        let mut frame = FrameOutcome::default();
+        for event in events {
+            frame.record(event);
         }
+        frame
+    }
+
+    fn finish(events: Vec<Ev>, stopped: bool) -> Result<(), String> {
+        outcome(events).finish(stopped).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn frame_outcome_matches_the_previous_flag_priority() {
+        let stopped_early = "ext-image-copy-capture session stopped before the frame was ready";
+        let timed_out = "ext-image-copy-capture frame timed out without ready event";
+        let reason_2 = "ext-image-copy-capture frame failed (reason=Some(2))";
+        assert_eq!(finish(vec![], false), Err(timed_out.into()));
+        assert_eq!(finish(vec![], true), Err(stopped_early.into()));
+        assert_eq!(finish(vec![Ev::Ready], false), Ok(()));
+        assert_eq!(finish(vec![Ev::Ready], true), Ok(()));
+        assert_eq!(
+            finish(vec![failed(WEnum::Value(FailureReason::Stopped))], false),
+            Err(reason_2.into())
+        );
+        assert_eq!(
+            finish(vec![failed(WEnum::Unknown(99))], true),
+            Err("ext-image-copy-capture frame failed (reason=None)".into())
+        );
+        assert_eq!(
+            finish(
+                vec![Ev::Ready, failed(WEnum::Value(FailureReason::Stopped))],
+                true
+            ),
+            Err(reason_2.into())
+        );
+        assert_eq!(
+            finish(
+                vec![failed(WEnum::Value(FailureReason::Stopped)), Ev::Ready],
+                false
+            ),
+            Err(reason_2.into())
+        );
+        assert_eq!(
+            outcome(vec![
+                failed(WEnum::Value(FailureReason::Unknown)),
+                failed(WEnum::Value(FailureReason::BufferConstraints)),
+            ]),
+            FrameOutcome::Failed(Some(1))
+        );
+        assert_eq!(
+            outcome(vec![
+                failed(WEnum::Value(FailureReason::Stopped)),
+                failed(WEnum::Unknown(7))
+            ]),
+            FrameOutcome::Failed(None)
+        );
     }
 }

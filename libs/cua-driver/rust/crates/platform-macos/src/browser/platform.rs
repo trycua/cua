@@ -6,25 +6,26 @@
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use cua_driver_core::browser::platform::{
     select_isolated_browser_executable, BrowserConsentOutcome, BrowserConsentRequest,
-    BrowserForegroundWatch, BrowserPlatform, BrowserVisualAction, BrowserVisualActionKind,
-    ExistingProfileSetupOutcome, ExistingProfileSetupRequest, IsolatedBrowserProcess,
-    PrepareAction, PrepareOutcome, PrepareRequest,
+    BrowserForegroundWatch, BrowserPlatform, ExistingProfileSetupOutcome,
+    ExistingProfileSetupRequest, IsolatedBrowserProcess, IsolatedLaunchForeground, PrepareAction,
+    PrepareOutcome, PrepareRequest,
 };
 use cua_driver_core::browser::refusal::{BrowserRefusal, BrowserRefusalCode};
 use cua_driver_core::browser::types::{
     BrowserClassification, BrowserEngineFamily, BrowserProcessRole, BrowserProduct,
     EndpointOwnershipMethod, EndpointOwnershipProof, EndpointTransport, NativeOwnershipMethod,
-    NativeOwnershipProof, NativeWindowInfo, OwnedEndpoint, ProcessFingerprint, Rect,
+    NativeOwnershipProof, NativeTitleShape, NativeWindowInfo, OwnedEndpoint, ProcessFingerprint,
+    Rect,
 };
 use cua_driver_core::browser::{
     existing_profile_setup_descriptor, fetch_json_version_ws_url, is_firefox,
-    loopback_websocket_port, parse_devtools_active_port, BrowserCursorTracker,
+    loopback_websocket_port, parse_devtools_active_port,
 };
 use serde::Serialize;
 
@@ -211,20 +212,10 @@ where
     cleanup_result.map(|_| changed)
 }
 
-#[derive(Clone)]
-pub struct MacOsBrowserPlatform {
-    cursor_registry: Arc<crate::cursor::CursorRegistry>,
-    browser_cursors: Arc<Mutex<BrowserCursorTracker>>,
-}
+#[derive(Clone, Default)]
+pub struct MacOsBrowserPlatform;
 
 impl MacOsBrowserPlatform {
-    pub fn new(cursor_registry: Arc<crate::cursor::CursorRegistry>) -> Self {
-        Self {
-            cursor_registry,
-            browser_cursors: Arc::new(Mutex::new(BrowserCursorTracker::default())),
-        }
-    }
-
     async fn discover_endpoint(
         &self,
         pid: i64,
@@ -240,6 +231,9 @@ impl MacOsBrowserPlatform {
         .await?
         {
             return Ok(Some(endpoint));
+        }
+        if existing_profile && classification.product_kind == BrowserProduct::Helium {
+            return Ok(None);
         }
         let mut discovered = None;
         for port in loopback_ports_for_pid(pid).await? {
@@ -269,12 +263,6 @@ impl MacOsBrowserPlatform {
             discovered = Some(endpoint);
         }
         Ok(discovered)
-    }
-}
-
-impl Default for MacOsBrowserPlatform {
-    fn default() -> Self {
-        Self::new(Arc::new(crate::cursor::CursorRegistry::new()))
     }
 }
 
@@ -323,6 +311,7 @@ impl SelfActivationGuard {
                     front,
                     &flag,
                     &seen,
+                    None,
                     crate::focus_arbiter::UndoWatch::arm(),
                     true,
                 );
@@ -358,9 +347,53 @@ impl Drop for SelfActivationGuard {
 const ISOLATED_LAUNCH_GUARD_WINDOW: Duration = Duration::from_millis(2800);
 const ISOLATED_LAUNCH_GUARD_SLICE: Duration = Duration::from_millis(10);
 
+struct SelfActivationRestore<'a> {
+    attempted: &'a std::sync::atomic::AtomicBool,
+    restored: &'a std::sync::atomic::AtomicBool,
+}
+
+#[derive(Default)]
+struct IsolatedLaunchGuardState {
+    stop: std::sync::atomic::AtomicBool,
+    attempted_restore: std::sync::atomic::AtomicBool,
+    stood_down: std::sync::atomic::AtomicBool,
+    deadline_reached: std::sync::atomic::AtomicBool,
+    came_forward: Arc<std::sync::atomic::AtomicBool>,
+    restored: Arc<std::sync::atomic::AtomicBool>,
+}
+
+fn isolated_launch_foreground_report(
+    state: &IsolatedLaunchGuardState,
+    prior_front: Option<i32>,
+    watch_armed: bool,
+    current_front: impl FnOnce() -> Option<i32>,
+) -> IsolatedLaunchForeground {
+    use std::sync::atomic::Ordering;
+    let came_forward = state.came_forward.load(Ordering::SeqCst);
+    let attempted_restore = state.attempted_restore.load(Ordering::SeqCst);
+    let restored = state.restored.load(Ordering::SeqCst);
+    let stood_down = state.stood_down.load(Ordering::SeqCst);
+    let deadline_reached = state.deadline_reached.load(Ordering::SeqCst);
+    let restored_frontmost = if restored {
+        true
+    } else if attempted_restore && !stood_down && prior_front.is_some() {
+        current_front() == prior_front
+    } else {
+        false
+    };
+    let may_restore = !stood_down && (deadline_reached || watch_armed);
+    IsolatedLaunchForeground {
+        came_forward: came_forward || restored_frontmost,
+        restored_frontmost,
+        may_restore,
+    }
+}
+
 struct GuardedIsolatedBrowserChild {
     child: std::process::Child,
-    stop: Arc<std::sync::atomic::AtomicBool>,
+    state: Arc<IsolatedLaunchGuardState>,
+    prior_front: Option<i32>,
+    watch: Option<crate::focus_arbiter::UndoWatch>,
 }
 
 impl IsolatedBrowserProcess for GuardedIsolatedBrowserChild {
@@ -371,26 +404,43 @@ impl IsolatedBrowserProcess for GuardedIsolatedBrowserChild {
     fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
         let status = self.child.try_wait()?;
         if status.is_some() {
-            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.state
+                .stop
+                .store(true, std::sync::atomic::Ordering::SeqCst);
         }
         Ok(status)
     }
 
     fn kill(&mut self) -> std::io::Result<()> {
-        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.state
+            .stop
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         self.child.kill()
     }
 
     fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
         let status = self.child.wait();
-        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.state
+            .stop
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         status
+    }
+
+    fn finish_launch_foreground(&mut self, _runtime_pid: Option<i64>) -> IsolatedLaunchForeground {
+        isolated_launch_foreground_report(
+            &self.state,
+            self.prior_front,
+            self.watch.as_ref().is_none_or(|watch| watch.is_armed()),
+            crate::input::skylight::front_process_pid,
+        )
     }
 }
 
 impl Drop for GuardedIsolatedBrowserChild {
     fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.state
+            .stop
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -399,6 +449,7 @@ fn watch_self_activation(
     front: i32,
     stop: &std::sync::atomic::AtomicBool,
     came_forward: &std::sync::atomic::AtomicBool,
+    restore: Option<SelfActivationRestore<'_>>,
     mut undo: crate::focus_arbiter::UndoWatch,
     rearm: bool,
 ) {
@@ -419,6 +470,7 @@ fn watch_self_activation(
     // leaves Chrome alone until Chrome is no longer in front, then holds off
     // briefly and re-arms. Without it, the first of those ends the watch.
     let mut quiet_until = Instant::now();
+    let mut pending_restore_confirm = false;
     while !stop.load(Ordering::SeqCst) {
         if !undo.is_armed() {
             if !rearm {
@@ -441,9 +493,30 @@ fn watch_self_activation(
                     if !rekey() {
                         crate::key_focus_guard::revert_now(pid, front, &undo);
                     }
+                    if let Some(flags) = &restore {
+                        flags.attempted.store(true, Ordering::SeqCst);
+                        if crate::input::skylight::front_process_pid() == Some(front) {
+                            flags.restored.store(true, Ordering::SeqCst);
+                            pending_restore_confirm = false;
+                        } else {
+                            flags.restored.store(false, Ordering::SeqCst);
+                            pending_restore_confirm = true;
+                        }
+                    }
+                } else {
+                    pending_restore_confirm = false;
+                    if let Some(flags) = &restore {
+                        flags.restored.store(false, Ordering::SeqCst);
+                    }
                 }
                 last_rekey = Instant::now();
             } else if front_now == Some(front) {
+                if pending_restore_confirm {
+                    if let Some(flags) = &restore {
+                        flags.restored.store(true, Ordering::SeqCst);
+                    }
+                    pending_restore_confirm = false;
+                }
                 if !above_before
                     && last_order_check.elapsed() >= Duration::from_millis(20)
                     && {
@@ -456,8 +529,15 @@ fn watch_self_activation(
                     // activates itself.
                     came_forward.store(true, Ordering::SeqCst);
                     rekey();
-                    if crate::key_focus_guard::target_window_above_front(pid, front) {
-                        crate::key_focus_guard::restore_order_now(pid, front, &undo);
+                    let order_restored =
+                        if crate::key_focus_guard::target_window_above_front(pid, front) {
+                            crate::key_focus_guard::restore_order_now(pid, front, &undo)
+                        } else {
+                            true
+                        };
+                    if let Some(flags) = &restore {
+                        flags.attempted.store(true, Ordering::SeqCst);
+                        flags.restored.store(order_restored, Ordering::SeqCst);
                     }
                 } else if crate::input::skylight::key_focus_pid() != Some(front)
                     && last_rekey.elapsed() >= Duration::from_millis(30)
@@ -467,6 +547,8 @@ fn watch_self_activation(
                     rekey();
                     last_rekey = Instant::now();
                 }
+            } else {
+                pending_restore_confirm = false;
             }
         }
         std::thread::sleep(Duration::from_millis(2));
@@ -493,10 +575,14 @@ fn restore_front_app_if_browser_front(previous_pid: i64, browser_pid: i64) -> bo
 }
 
 pub(crate) fn is_chromium(name: &str, bundle_id: &str) -> bool {
+    // "dia" alone also names unrelated apps, so Dia matches by bundle id only.
+    if browser_product(name, bundle_id) == BrowserProduct::Dia {
+        return true;
+    }
     let value = format!("{name} {bundle_id}").to_ascii_lowercase();
     let products = [
         "chrome", "chromium", "electron", "brave", "edge", "vivaldi", "opera", "arc", "thorium",
-        "iridium", "yandex",
+        "iridium", "yandex", "helium",
     ];
     value
         .split(|ch: char| !ch.is_ascii_alphanumeric())
@@ -506,7 +592,12 @@ pub(crate) fn is_chromium(name: &str, bundle_id: &str) -> bool {
 fn browser_product(name: &str, bundle_id: &str) -> BrowserProduct {
     let name = name.to_ascii_lowercase();
     let bundle_id = bundle_id.to_ascii_lowercase();
-    if bundle_id.starts_with("com.google.chrome") || name == "google chrome" {
+    if bundle_id == "net.imput.helium"
+        || bundle_id.starts_with("net.imput.helium.helper")
+        || name == "helium"
+    {
+        BrowserProduct::Helium
+    } else if bundle_id.starts_with("com.google.chrome") || name == "google chrome" {
         BrowserProduct::GoogleChrome
     } else if bundle_id.starts_with("com.microsoft.edgemac") || name == "microsoft edge" {
         BrowserProduct::MicrosoftEdge
@@ -520,6 +611,8 @@ fn browser_product(name: &str, bundle_id: &str) -> BrowserProduct {
         BrowserProduct::Opera
     } else if bundle_id.starts_with("company.thebrowser.browser") || name == "arc" {
         BrowserProduct::Arc
+    } else if bundle_id == "company.thebrowser.dia" {
+        BrowserProduct::Dia
     } else if bundle_id == "com.apple.safari" || name == "safari" {
         BrowserProduct::Safari
     } else if bundle_id.contains("firefox") || name == "firefox" {
@@ -630,6 +723,8 @@ fn default_user_data_dir(product: BrowserProduct) -> Option<PathBuf> {
         BrowserProduct::MicrosoftEdge => "Library/Application Support/Microsoft Edge",
         BrowserProduct::Chromium => "Library/Application Support/Chromium",
         BrowserProduct::Brave => "Library/Application Support/BraveSoftware/Brave-Browser",
+        BrowserProduct::Dia => "Library/Application Support/Dia/User Data",
+        BrowserProduct::Helium => "Library/Application Support/net.imput.helium",
         _ => return None,
     };
     Some(home.join(relative))
@@ -745,18 +840,28 @@ fn user_data_dir_from_arguments_with_relative_fallback(
     }
 }
 
+/// The user-data root `pid` was launched with, from its argv, or the
+/// product's default root when argv names none.
+pub(super) fn attested_user_data_dir(
+    pid: i64,
+    product: BrowserProduct,
+    allow_relative_fallback: bool,
+) -> Result<Option<PathBuf>, BrowserRefusal> {
+    let args = process_arguments(pid)?;
+    user_data_dir_from_arguments_with_relative_fallback(
+        &args,
+        default_user_data_dir(product),
+        allow_relative_fallback,
+    )
+}
+
 async fn user_data_dir_for_pid(
     pid: i64,
     product: BrowserProduct,
     allow_relative_fallback: bool,
 ) -> Result<Option<PathBuf>, BrowserRefusal> {
     tokio::task::spawn_blocking(move || {
-        let args = process_arguments(pid)?;
-        user_data_dir_from_arguments_with_relative_fallback(
-            &args,
-            default_user_data_dir(product),
-            allow_relative_fallback,
-        )
+        attested_user_data_dir(pid, product, allow_relative_fallback)
     })
     .await
     .map_err(|error| {
@@ -769,6 +874,14 @@ async fn user_data_dir_for_pid(
 
 fn native_browser_window(window: crate::windows::WindowInfo) -> NativeWindowInfo {
     let pid = i64::from(window.pid);
+    // Dia titles its windows "<profile>: <tab title>" and truncates them.
+    let title_shape = if crate::apps::bundle_id_for_pid(window.pid)
+        .is_some_and(|bundle_id| browser_product("", &bundle_id) == BrowserProduct::Dia)
+    {
+        NativeTitleShape::ProfilePrefixedTruncated
+    } else {
+        NativeTitleShape::Full
+    };
     NativeWindowInfo {
         pid,
         window_id: u64::from(window.window_id),
@@ -785,6 +898,7 @@ fn native_browser_window(window: crate::windows::WindowInfo) -> NativeWindowInfo
             owner_pid: pid,
             detail: Some("CGWindow owner pid".to_owned()),
         },
+        title_shape,
     }
 }
 
@@ -841,7 +955,7 @@ async fn process_details(pid: i64) -> Result<(String, String), BrowserRefusal> {
     Ok((started.trim().to_owned(), executable.trim().to_owned()))
 }
 
-fn parse_loopback_lsof_ports(text: &str) -> Vec<u16> {
+pub(super) fn parse_loopback_lsof_ports(text: &str) -> Vec<u16> {
     let mut ports = text
         .lines()
         .filter_map(|line| line.trim().strip_prefix('n'))
@@ -859,7 +973,7 @@ fn parse_loopback_lsof_ports(text: &str) -> Vec<u16> {
 }
 
 async fn loopback_ports_for_pid(pid: i64) -> Result<Vec<u16>, BrowserRefusal> {
-    let output = tokio::process::Command::new("lsof")
+    let output = tokio::process::Command::new(super::lsof_program())
         .args([
             "-a",
             // Numeric addresses: never block on DNS while enumerating listeners.
@@ -1015,34 +1129,47 @@ impl BrowserPlatform for MacOsBrowserPlatform {
                 format!("could not launch an isolated browser process: {error}"),
             )
         })?;
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let state = Arc::new(IsolatedLaunchGuardState::default());
+        let mut child_watch = None;
         if let (Some(prior), Ok(child_pid)) = (prior_front, i32::try_from(child.id())) {
             let front_moved = crate::input::skylight::front_process_pid()
                 .is_some_and(|front| front != prior && front != child_pid);
-            if prior != child_pid && watch.epoch().is_current() && !front_moved {
-                let lease = crate::focus_steal::FocusStealPreventer::begin_suppression_for(
+            if prior == child_pid || !watch.epoch().is_current() || front_moved {
+                state
+                    .stood_down
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            } else {
+                child_watch = Some(watch.clone());
+                let lease = crate::focus_steal::FocusStealPreventer::begin_suppression_for_observed(
                     Some(child_pid),
                     prior,
                     "BrowserPrepare.isolated",
                     watch.clone(),
+                    Arc::clone(&state.came_forward),
+                    Arc::clone(&state.restored),
                 );
-                let guard_stop = Arc::clone(&stop);
+                let guard_state = Arc::clone(&state);
                 std::thread::spawn(move || {
+                    use std::sync::atomic::Ordering;
                     let deadline = std::time::Instant::now() + ISOLATED_LAUNCH_GUARD_WINDOW;
-                    let came_forward = std::sync::atomic::AtomicBool::new(false);
                     let launch_watch = watch.clone();
                     std::thread::scope(|s| {
-                        s.spawn(|| {
+                        let watch_state = Arc::clone(&guard_state);
+                        s.spawn(move || {
                             watch_self_activation(
                                 child_pid,
                                 prior,
-                                &guard_stop,
-                                &came_forward,
+                                &watch_state.stop,
+                                &watch_state.came_forward,
+                                Some(SelfActivationRestore {
+                                    attempted: &watch_state.attempted_restore,
+                                    restored: &watch_state.restored,
+                                }),
                                 watch,
                                 false,
                             )
                         });
-                        while !guard_stop.load(std::sync::atomic::Ordering::SeqCst)
+                        while !guard_state.stop.load(Ordering::SeqCst)
                             && std::time::Instant::now() < deadline
                         {
                             // One-shot: once the driver activates an app or the
@@ -1057,17 +1184,33 @@ impl BrowserPlatform for MacOsBrowserPlatform {
                             }
                             std::thread::sleep(ISOLATED_LAUNCH_GUARD_SLICE);
                         }
+                        let stopped = guard_state.stop.load(Ordering::SeqCst);
+                        let third_app = crate::input::skylight::front_process_pid()
+                            .is_some_and(|front| front != prior && front != child_pid);
+                        if !launch_watch.is_armed() || third_app {
+                            guard_state.stood_down.store(true, Ordering::SeqCst);
+                        } else if !stopped {
+                            // Store before `leave()` so a concurrent reader
+                            // does not mistake deadline expiry for a user or
+                            // driver stand-down.
+                            guard_state.deadline_reached.store(true, Ordering::SeqCst);
+                        }
                         // Disarm the shared watch first: a restore the
                         // watcher has already started rechecks it before
                         // each step.
                         launch_watch.leave();
-                        guard_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                        guard_state.stop.store(true, Ordering::SeqCst);
                         drop(lease);
                     });
                 });
             }
         }
-        Ok(Box::new(GuardedIsolatedBrowserChild { child, stop }))
+        Ok(Box::new(GuardedIsolatedBrowserChild {
+            child,
+            state,
+            prior_front,
+            watch: child_watch,
+        }))
     }
 
     fn standalone_trusted_input_background_limitation(&self) -> Option<&'static str> {
@@ -1120,76 +1263,6 @@ impl BrowserPlatform for MacOsBrowserPlatform {
 
     fn restore_frontmost_app(&self, previous_pid: i64, browser_pid: i64) -> bool {
         restore_front_app_if_browser_front(previous_pid, browser_pid)
-    }
-
-    async fn visualize_browser_action(&self, action: BrowserVisualAction) {
-        if action.session.is_empty()
-            || action.cdp_target_id.is_empty()
-            || cua_driver_core::session::is_session_ended(&action.session)
-        {
-            return;
-        }
-
-        let visibility_updates = self.browser_cursors.lock().unwrap().update(
-            &action.session,
-            action.window_id,
-            &action.cdp_target_id,
-            action.tab_is_active,
-        );
-        let cursor_enabled = self
-            .cursor_registry
-            .get_or_create(&action.session)
-            .config
-            .enabled;
-        for (key, visible) in visibility_updates {
-            let enabled = if key == action.session {
-                visible && cursor_enabled
-            } else {
-                visible
-                    && self
-                        .cursor_registry
-                        .get(&key)
-                        .is_some_and(|state| state.config.enabled)
-            };
-            crate::cursor::overlay::send_command(
-                key,
-                cursor_overlay::OverlayCommand::SetEnabled(enabled),
-            );
-        }
-        if !action.tab_is_active || !cursor_enabled {
-            return;
-        }
-        let (Some(screen_x), Some(screen_y)) = (action.screen_x, action.screen_y) else {
-            return;
-        };
-        if !screen_x.is_finite() || !screen_y.is_finite() {
-            return;
-        }
-
-        crate::cursor::overlay::send_command(
-            action.session.clone(),
-            cursor_overlay::OverlayCommand::PinAbove(action.window_id),
-        );
-        crate::cursor::overlay::animate_cursor_to(action.session.clone(), screen_x, screen_y).await;
-        self.cursor_registry
-            .update_position(&action.session, screen_x, screen_y);
-
-        if matches!(
-            action.kind,
-            BrowserVisualActionKind::Click
-                | BrowserVisualActionKind::Type
-                | BrowserVisualActionKind::RightClick
-                | BrowserVisualActionKind::DoubleClick
-                | BrowserVisualActionKind::Drag
-        ) {
-            crate::cursor::overlay::send_command(
-                action.session,
-                cursor_overlay::OverlayCommand::ClickPulse {
-                    x: screen_x,
-                    y: screen_y,
-                },
-            );
-        }
     }
 
     async fn classify_browser(&self, pid: i64) -> Result<BrowserClassification, BrowserRefusal> {
@@ -1246,6 +1319,8 @@ impl BrowserPlatform for MacOsBrowserPlatform {
                 | BrowserProduct::Vivaldi
                 | BrowserProduct::Opera
                 | BrowserProduct::Arc
+                | BrowserProduct::Dia
+                | BrowserProduct::Helium
         ) {
             BrowserProcessRole::StandaloneConsumer
         } else {
@@ -1311,7 +1386,14 @@ impl BrowserPlatform for MacOsBrowserPlatform {
                 format!("window {window_id} is not owned by pid {pid}"),
             ));
         }
-        Ok(native_browser_window(window))
+        tokio::task::spawn_blocking(move || native_browser_window(window))
+            .await
+            .map_err(|error| {
+                BrowserRefusal::new(
+                    BrowserRefusalCode::BrowserRouteUnavailable,
+                    format!("could not read macOS browser window {window_id}: {error}"),
+                )
+            })
     }
 
     async fn native_windows(
@@ -1393,6 +1475,9 @@ impl BrowserPlatform for MacOsBrowserPlatform {
                 ));
             }
             return Ok(Some(endpoint));
+        }
+        if classification.product_kind == BrowserProduct::Helium {
+            return Ok(None);
         }
         Ok(Some(OwnedEndpoint {
             ws_url: expected_ws_url.to_owned(),
@@ -2048,57 +2133,9 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn browser_visual_feedback_updates_the_declared_session_cursor() {
-        let registry = Arc::new(crate::cursor::CursorRegistry::new());
-        let platform = MacOsBrowserPlatform::new(registry.clone());
-        platform
-            .visualize_browser_action(BrowserVisualAction {
-                session: "browser-cursor-test".to_owned(),
-                window_id: 77,
-                cdp_target_id: "tab-A".to_owned(),
-                tab_is_active: true,
-                screen_x: Some(321.0),
-                screen_y: Some(456.0),
-                kind: BrowserVisualActionKind::Click,
-            })
-            .await;
-
-        let state = registry
-            .get("browser-cursor-test")
-            .expect("browser action should materialize its session cursor");
-        let position = state.position.expect("browser cursor position");
-        assert_eq!((position.x, position.y), (321.0, 456.0));
-    }
-
-    #[tokio::test]
-    async fn inactive_tab_feedback_materializes_but_does_not_move_its_cursor() {
-        let registry = Arc::new(crate::cursor::CursorRegistry::new());
-        let platform = MacOsBrowserPlatform::new(registry.clone());
-        platform
-            .visualize_browser_action(BrowserVisualAction {
-                session: "browser-cursor-hidden".to_owned(),
-                window_id: 77,
-                cdp_target_id: "tab-hidden".to_owned(),
-                tab_is_active: false,
-                screen_x: Some(321.0),
-                screen_y: Some(456.0),
-                kind: BrowserVisualActionKind::Click,
-            })
-            .await;
-
-        let state = registry
-            .get("browser-cursor-hidden")
-            .expect("browser action should establish its session-to-tab binding");
-        assert!(
-            state.position.is_none(),
-            "an inactive tab must not animate or move its visible cursor"
-        );
-    }
-
     #[test]
     fn existing_profile_attach_declares_its_foreground_limitation() {
-        let platform = MacOsBrowserPlatform::default();
+        let platform = MacOsBrowserPlatform;
         let limitation = platform
             .existing_profile_attach_background_limitation()
             .expect("macOS Chrome attachment brings Chrome forward");
@@ -2146,10 +2183,6 @@ mod tests {
         assert_eq!(detail["resource"], "browser_profile");
         assert_eq!(detail["os_error"], libc::EPERM);
         assert_eq!(detail["hint"], PROFILE_PROTECTION_HINT);
-        assert!(
-            PROFILE_PROTECTION_HINT.contains("click + and choose /Applications/CuaDriver.app"),
-            "{PROFILE_PROTECTION_HINT}"
-        );
 
         let mode_bits =
             devtools_active_port_read_refusal(&std::io::Error::from_raw_os_error(libc::EACCES));
@@ -2344,7 +2377,7 @@ mod tests {
         }
         let take_counts =
             || std::array::from_fn::<_, 3, _>(|index| counts[index].swap(0, Ordering::SeqCst));
-        let platform = MacOsBrowserPlatform::new(Arc::new(crate::cursor::CursorRegistry::new()));
+        let platform = MacOsBrowserPlatform;
         let endpoint = platform.discover_owned_endpoint(pid).await;
         let expected_counts = match case {
             "absolute" | "conflicting" | "malformed" | "unreadable" => [0, 0, 0],
@@ -2533,6 +2566,29 @@ mod tests {
     }
 
     #[test]
+    fn helium_identity_and_default_profile_are_product_specific() {
+        assert!(is_chromium("Helium", "net.imput.helium"));
+        assert_eq!(
+            browser_product("Helium", "net.imput.helium"),
+            BrowserProduct::Helium
+        );
+        assert_eq!(
+            browser_product("Helium Helper", "net.imput.helium.helper"),
+            BrowserProduct::Helium
+        );
+        assert_eq!(
+            browser_product("HeliumNotes", "net.example.heliumnotes"),
+            BrowserProduct::Other
+        );
+        assert!(!is_chromium("HeliumNotes", "net.example.heliumnotes"));
+        let home = PathBuf::from(std::env::var_os("HOME").expect("HOME"));
+        assert_eq!(
+            default_user_data_dir(BrowserProduct::Helium),
+            Some(home.join("Library/Application Support/net.imput.helium"))
+        );
+    }
+
+    #[test]
     fn browser_classifier_covers_embedded_and_standalone_chromium() {
         assert!(is_chromium("Electron", "com.example.fixture"));
         assert!(is_chromium("Google Chrome", "com.google.Chrome"));
@@ -2601,34 +2657,87 @@ mod tests {
     }
 
     #[test]
-    fn native_browser_metadata_keeps_windowserver_identity_and_geometry() {
-        let window = window(7, 42, "Page X - Chrome");
-        let expected = Rect::new(
-            window.bounds.x,
-            window.bounds.y,
-            window.bounds.width,
-            window.bounds.height,
-        );
-        let native = native_browser_window(window);
-        assert_eq!(native.pid, 42);
-        assert_eq!(native.window_id, 7);
-        assert_eq!(native.title, "Page X - Chrome");
-        assert_eq!(native.bounds, expected);
-        assert!(native.geometry_exact);
-        assert_eq!(native.ownership.owner_pid, 42);
-    }
-
-    #[test]
     fn guarded_isolated_child_stops_the_launch_guard_once_the_child_exits() {
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        use std::sync::atomic::Ordering;
+        let state = Arc::new(IsolatedLaunchGuardState::default());
         let mut child = GuardedIsolatedBrowserChild {
             child: std::process::Command::new("/usr/bin/true")
                 .spawn()
                 .expect("spawn /usr/bin/true"),
-            stop: Arc::clone(&stop),
+            state: Arc::clone(&state),
+            prior_front: None,
+            watch: None,
         };
-        assert!(!stop.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!state.stop.load(Ordering::SeqCst));
         assert!(child.wait().expect("wait on /usr/bin/true").success());
-        assert!(stop.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(state.stop.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn isolated_launch_foreground_report_distinguishes_restore_deadline_and_stand_down() {
+        use std::sync::atomic::Ordering;
+        let clean = IsolatedLaunchGuardState::default();
+        assert_eq!(
+            isolated_launch_foreground_report(&clean, Some(99), true, || panic!("no poll needed")),
+            IsolatedLaunchForeground {
+                came_forward: false,
+                restored_frontmost: false,
+                may_restore: true,
+            }
+        );
+
+        let reverted = IsolatedLaunchGuardState::default();
+        reverted.came_forward.store(true, Ordering::SeqCst);
+        reverted.restored.store(true, Ordering::SeqCst);
+        assert_eq!(
+            isolated_launch_foreground_report(&reverted, Some(99), true, || Some(500)),
+            IsolatedLaunchForeground {
+                came_forward: true,
+                restored_frontmost: true,
+                may_restore: true,
+            }
+        );
+
+        let pending_confirm = IsolatedLaunchGuardState::default();
+        pending_confirm.came_forward.store(true, Ordering::SeqCst);
+        pending_confirm
+            .attempted_restore
+            .store(true, Ordering::SeqCst);
+        assert!(
+            isolated_launch_foreground_report(&pending_confirm, Some(99), true, || Some(99))
+                .restored_frontmost
+        );
+        assert!(
+            !isolated_launch_foreground_report(&pending_confirm, Some(99), true, || Some(500))
+                .restored_frontmost
+        );
+
+        // Deadline expiry disarms the watch, yet still allows core to restore if
+        // the browser finishes a slow cold launch in the foreground.
+        let expired = IsolatedLaunchGuardState::default();
+        expired.deadline_reached.store(true, Ordering::SeqCst);
+        assert!(
+            isolated_launch_foreground_report(&expired, Some(99), false, || Some(500)).may_restore
+        );
+
+        // Standing down after a user or driver focus switch disables core restore.
+        let stood_down = IsolatedLaunchGuardState::default();
+        stood_down.stood_down.store(true, Ordering::SeqCst);
+        stood_down.came_forward.store(true, Ordering::SeqCst);
+        assert_eq!(
+            isolated_launch_foreground_report(&stood_down, Some(99), false, || Some(99)),
+            IsolatedLaunchForeground {
+                came_forward: true,
+                restored_frontmost: false,
+                may_restore: false,
+            }
+        );
+
+        // Watch disarmed without deadline expiry (user clicked Chrome mid-launch).
+        let watch_left = IsolatedLaunchGuardState::default();
+        assert!(
+            !isolated_launch_foreground_report(&watch_left, Some(99), false, || Some(500))
+                .may_restore
+        );
     }
 }

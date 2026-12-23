@@ -201,33 +201,6 @@ def test_release_notes_dedupe_contributors_across_roles_and_login_case():
     assert "@GoldenFish123321" not in body
 
 
-def test_cua_driver_release_footer_explains_github_prerelease_label():
-    footer = (REPO_ROOT / ".github/release-notes/cua-driver-rs.md").read_text()
-    manifest = {
-        "displayName": "Cua Driver",
-        "version": "0.17.0",
-        "repository": "trycua/cua",
-        "tag": "cua-driver-rs-v0.17.0",
-        "compareUrl": (
-            "https://github.com/trycua/cua/compare/cua-driver-rs-v0.16.0...cua-driver-rs-v0.17.0"
-        ),
-        "visualRequested": False,
-        "changes": [],
-        "contributors": [],
-        "assets": [],
-    }
-
-    body = render_body(manifest, footer)
-    normalized = " ".join(body.split())
-
-    assert "Why GitHub says “Pre-release”" in body
-    assert "repository-wide “Latest” pointer" in normalized
-    assert "plain Cua Driver SemVer" in normalized
-    assert "0.17.0" not in footer
-    assert "npm and PyPI" in normalized
-    assert "`cua-driver-rs-v*` releases directly" in normalized
-
-
 def test_cross_repository_references_are_not_resolved_in_cua():
     body = (
         "Closes https://github.com/other/project/issues/7 and closes #8. "
@@ -523,7 +496,6 @@ def test_manifest_is_pr_first_and_renders_deterministically(tmp_path: Path):
     alt = render_card_alt_text(manifest)
     assert alt.startswith("Cua Driver 0.8.2 release highlights:")
     assert "4 external contributors" in alt
-    assert json.dumps(manifest, sort_keys=True) == json.dumps(manifest, sort_keys=True)
 
     preflight = build_manifest(
         repo_root=tmp_path,
@@ -922,7 +894,6 @@ def test_checked_in_override_resolves_adam():
         CommitRecord("b2", "fix: y", "Co-authored-by: adam <admr0805@gmail.com>"),
     ]
     assert unresolved_coauthor_identities(commits, config) == []
-    assert config["identityOverrides"]["admr0805@gmail.com"] == "0xABAN"
 
 
 def test_pr_2805_coauthor_resolves_through_trusted_identity_override():

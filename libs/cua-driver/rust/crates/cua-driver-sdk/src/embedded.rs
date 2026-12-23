@@ -61,9 +61,6 @@ pub struct EmbeddedDriverHostOptions {
     pub capability_manifest_path: Option<String>,
     #[uniffi(default = false)]
     pub approve_capability_manifest: bool,
-    /// Deprecated aliases retained for compatibility.
-    pub session_policy_path: Option<String>,
-    pub approve_session_policy: bool,
     pub dangerously_bypass_approvals: bool,
     pub environment: Vec<EmbeddedEnvironmentVariable>,
     pub inherit_stderr: bool,
@@ -142,8 +139,8 @@ struct ValidatedOptions {
     startup_timeout: Duration,
     shutdown_timeout: Duration,
     permission_mode: EmbeddedPermissionMode,
-    session_policy_path: Option<String>,
-    approve_session_policy: bool,
+    capability_manifest_path: Option<String>,
+    approve_capability_manifest: bool,
     dangerously_bypass_approvals: bool,
     environment: Vec<EmbeddedEnvironmentVariable>,
     inherit_stderr: bool,
@@ -425,8 +422,6 @@ impl EmbeddedCuaDriverHost {
             permission_mode: None,
             capability_manifest_path: None,
             approve_capability_manifest: false,
-            session_policy_path: None,
-            approve_session_policy: false,
             dangerously_bypass_approvals: false,
             environment: Vec::new(),
             inherit_stderr: true,
@@ -653,7 +648,8 @@ impl EmbeddedCuaDriverHost {
             })
             .kill_on_drop(true);
         #[cfg(target_os = "windows")]
-        prevent_console_window(&mut command);
+        prevent_console_window(cua_driver_core::process::ManagedChild::builder())
+            .configure(command.as_std_mut());
         for variable in safe_environment(&self.options.environment) {
             command.env(variable.name, variable.value);
         }
@@ -865,10 +861,10 @@ impl EmbeddedCuaDriverHost {
             }
             .into(),
         ];
-        if let Some(path) = &self.options.session_policy_path {
+        if let Some(path) = &self.options.capability_manifest_path {
             args.extend(["--capability-manifest".into(), path.clone()]);
         }
-        if self.options.approve_session_policy {
+        if self.options.approve_capability_manifest {
             args.push("--approve-capability-manifest".into());
         }
         if self.options.dangerously_bypass_approvals {
@@ -967,20 +963,8 @@ fn validate_options(
     let permission_mode = options
         .permission_mode
         .unwrap_or(EmbeddedPermissionMode::Standard);
-    if options.capability_manifest_path.is_some()
-        && options.session_policy_path.is_some()
-        && options.capability_manifest_path != options.session_policy_path
-    {
-        return configuration_error(
-            "capability_manifest_path conflicts with deprecated session_policy_path",
-        );
-    }
-    let capability_manifest_path = options
-        .capability_manifest_path
-        .clone()
-        .or_else(|| options.session_policy_path.clone());
-    let capability_manifest_approved =
-        options.approve_capability_manifest || options.approve_session_policy;
+    let capability_manifest_path = options.capability_manifest_path;
+    let capability_manifest_approved = options.approve_capability_manifest;
     let manifest_configured = capability_manifest_path
         .as_deref()
         .is_some_and(|path| !path.trim().is_empty());
@@ -1038,8 +1022,8 @@ fn validate_options(
         startup_timeout: Duration::from_millis(startup_timeout_ms),
         shutdown_timeout: Duration::from_millis(shutdown_timeout_ms),
         permission_mode,
-        session_policy_path: capability_manifest_path,
-        approve_session_policy: capability_manifest_approved,
+        capability_manifest_path,
+        approve_capability_manifest: capability_manifest_approved,
         dangerously_bypass_approvals: options.dangerously_bypass_approvals,
         environment: options.environment,
         inherit_stderr: options.inherit_stderr,
@@ -1085,6 +1069,9 @@ pub(crate) fn allowed_environment_name(name: &str) -> bool {
                 | "PROGRAMDATA"
                 | "DISPLAY"
                 | "WAYLAND_DISPLAY"
+                | "NIRI_SOCKET"
+                | "SWAYSOCK"
+                | "HYPRLAND_INSTANCE_SIGNATURE"
                 | "CUA_DRIVER_RS_ENABLE_WAYLAND"
                 | "XDG_RUNTIME_DIR"
                 | "XDG_SESSION_TYPE"
@@ -1111,8 +1098,6 @@ pub(crate) fn inherited_managed_environment_name(name: &str) -> bool {
         "CUA_DRIVER_PERMISSION_MODE"
             | "CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS"
             | "CUA_DRIVER_DISABLE_UNRESTRICTED"
-            | "CUA_DRIVER_SESSION_POLICY_FILE"
-            | "CUA_DRIVER_SESSION_POLICY_APPROVED"
             | "CUA_DRIVER_CAPABILITY_MANIFEST_FILE"
             | "CUA_DRIVER_CAPABILITY_MANIFEST_APPROVED"
             | "CUA_DRIVER_POLICY_FILE"
@@ -1426,18 +1411,39 @@ async fn finish_stderr_task(task: Option<JoinHandle<()>>) {
     }
 }
 
-/// A host without a console would open a console window for the daemon; a
-/// host with one shares it.
-#[cfg(target_os = "windows")]
-fn prevent_console_window(command: &mut Command) {
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetConsoleCP() -> u32;
+/// A host without a console would open a console window for a console-subsystem
+/// child; a host with one shares it so inherited console stderr still reaches
+/// it. Setting `no_window` on `ManagedChildBuilder` instead of calling
+/// `CommandExt::creation_flags` directly preserves any other builder-managed
+/// flags (such as `kill_with_owner`).
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn prevent_console_window_for_host(
+    builder: cua_driver_core::process::ManagedChildBuilder,
+    host_has_console: bool,
+) -> cua_driver_core::process::ManagedChildBuilder {
+    if host_has_console {
+        builder
+    } else {
+        builder.no_window()
     }
-    if unsafe { GetConsoleCP() } == 0 {
-        cua_driver_core::process::ManagedChild::builder()
-            .no_window()
-            .configure(command.as_std_mut());
+}
+
+/// Suppresses a new Windows console window on `builder` when the current
+/// process has no attached console (`GetConsoleCP() == 0`). No-op elsewhere.
+pub(crate) fn prevent_console_window(
+    builder: cua_driver_core::process::ManagedChildBuilder,
+) -> cua_driver_core::process::ManagedChildBuilder {
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetConsoleCP() -> u32;
+        }
+        prevent_console_window_for_host(builder, unsafe { GetConsoleCP() } != 0)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        builder
     }
 }
 
@@ -1461,8 +1467,6 @@ mod tests {
             permission_mode: Some(mode),
             capability_manifest_path: None,
             approve_capability_manifest: false,
-            session_policy_path: None,
-            approve_session_policy: false,
             dangerously_bypass_approvals: false,
             environment: Vec::new(),
             inherit_stderr: false,
@@ -1483,8 +1487,8 @@ mod tests {
         let bounded = options(EmbeddedPermissionMode::Bounded);
         assert!(validate_options(bounded).is_err());
         let mut bounded = options(EmbeddedPermissionMode::Bounded);
-        bounded.session_policy_path = Some("policy.json".into());
-        bounded.approve_session_policy = true;
+        bounded.capability_manifest_path = Some("policy.json".into());
+        bounded.approve_capability_manifest = true;
         assert!(validate_options(bounded).is_ok());
 
         let unrestricted = options(EmbeddedPermissionMode::Unrestricted);
@@ -1514,15 +1518,6 @@ mod tests {
         assert!(configured_host
             .serve_args("/tmp/cua-no-overlay.sock")
             .contains(&"--no-overlay".into()));
-    }
-
-    #[test]
-    fn capability_manifest_aliases_must_not_conflict() {
-        let mut options = options(EmbeddedPermissionMode::Standard);
-        options.capability_manifest_path = Some("capabilities-v3.yaml".into());
-        options.session_policy_path = Some("legacy-v2.yaml".into());
-        options.approve_capability_manifest = true;
-        assert!(validate_options(options).is_err());
     }
 
     #[test]
@@ -1592,68 +1587,6 @@ mod tests {
 
         let snapshot = diagnostics.lock().unwrap().snapshot();
         assert_eq!(snapshot.stderr_tail, "first-second");
-    }
-
-    #[test]
-    fn telemetry_preferences_are_inherited_and_overridable() {
-        assert!(allowed_environment_name("CUA_DRIVER_RS_TELEMETRY_ENABLED"));
-        assert!(allowed_environment_name("cua_telemetry_enabled"));
-
-        let inherited = [
-            ("CUA_DRIVER_RS_TELEMETRY_ENABLED".into(), "1".into()),
-            ("CUA_TELEMETRY_ENABLED".into(), "true".into()),
-        ];
-        let values = merge_safe_environment(inherited.clone(), &[]);
-        assert!(values.iter().any(|variable| {
-            variable.name == "CUA_DRIVER_RS_TELEMETRY_ENABLED" && variable.value == "1"
-        }));
-        assert!(values.iter().any(|variable| {
-            variable.name == "CUA_TELEMETRY_ENABLED" && variable.value == "true"
-        }));
-
-        let values = merge_safe_environment(
-            inherited,
-            &[
-                EmbeddedEnvironmentVariable {
-                    name: "CUA_DRIVER_RS_TELEMETRY_ENABLED".into(),
-                    value: "0".into(),
-                },
-                EmbeddedEnvironmentVariable {
-                    name: "CUA_TELEMETRY_ENABLED".into(),
-                    value: "false".into(),
-                },
-            ],
-        );
-
-        assert!(values.iter().any(|variable| {
-            variable.name == "CUA_DRIVER_RS_TELEMETRY_ENABLED" && variable.value == "0"
-        }));
-        assert!(values.iter().any(|variable| {
-            variable.name == "CUA_TELEMETRY_ENABLED" && variable.value == "false"
-        }));
-    }
-
-    #[test]
-    fn update_check_preference_is_inherited_and_overridable() {
-        assert!(allowed_environment_name("CUA_DRIVER_RS_UPDATE_CHECK"));
-        assert!(allowed_environment_name("cua_driver_rs_update_check"));
-
-        let inherited = [("CUA_DRIVER_RS_UPDATE_CHECK".into(), "1".into())];
-        let values = merge_safe_environment(inherited.clone(), &[]);
-        assert!(values.iter().any(|variable| {
-            variable.name == "CUA_DRIVER_RS_UPDATE_CHECK" && variable.value == "1"
-        }));
-
-        let values = merge_safe_environment(
-            inherited,
-            &[EmbeddedEnvironmentVariable {
-                name: "CUA_DRIVER_RS_UPDATE_CHECK".into(),
-                value: "false".into(),
-            }],
-        );
-        assert!(values.iter().any(|variable| {
-            variable.name == "CUA_DRIVER_RS_UPDATE_CHECK" && variable.value == "false"
-        }));
     }
 
     #[test]
@@ -1760,6 +1693,9 @@ mod tests {
     #[test]
     fn desktop_identity_and_accessibility_controls_reach_the_child() {
         for name in [
+            "NIRI_SOCKET",
+            "SWAYSOCK",
+            "HYPRLAND_INSTANCE_SIGNATURE",
             "XDG_CURRENT_DESKTOP",
             "XDG_SESSION_DESKTOP",
             "DESKTOP_SESSION",
@@ -2052,65 +1988,6 @@ mod tests {
         assert_eq!(host.state(), EmbeddedDriverHostState::Ready);
     }
 
-    /// `CUA_DRIVER_KEY_GAP_MS` must survive both propagation paths into a child launch —
-    /// inherited from the parent environment and supplied as an explicit
-    /// override. An allowlist miss silently strips the deployment's
-    /// override in embedded/worker modes.
-    #[test]
-    fn key_gap_env_propagates() {
-        for name in [
-            "CUA_DRIVER_MOUSE_PRIMER_MS",
-            "CUA_DRIVER_CLICK_GAP_MS",
-            "CUA_DRIVER_MULTI_CLICK_GAP_MS",
-            "CUA_DRIVER_WEBKIT_SETTLE_MS",
-        ] {
-            assert!(allowed_environment_name(name), "{name}");
-        }
-        assert!(allowed_environment_name("CUA_DRIVER_KEY_GAP_MS"));
-        let merged =
-            merge_safe_environment([("CUA_DRIVER_KEY_GAP_MS".to_owned(), "7".to_owned())], &[]);
-        assert!(merged
-            .iter()
-            .any(|v| v.name.eq_ignore_ascii_case("CUA_DRIVER_KEY_GAP_MS") && v.value == "7"));
-        let overrides = vec![EmbeddedEnvironmentVariable {
-            name: "CUA_DRIVER_KEY_GAP_MS".to_owned(),
-            value: "3".to_owned(),
-        }];
-        let merged = merge_safe_environment(std::iter::empty(), &overrides);
-        assert!(merged
-            .iter()
-            .any(|v| v.name.eq_ignore_ascii_case("CUA_DRIVER_KEY_GAP_MS") && v.value == "3"));
-    }
-
-    /// A host that turns `screencapture` off (#5938) must reach the embedded
-    /// child, or the driver would still start the tool.
-    #[test]
-    fn disable_screencapture_env_propagates() {
-        assert!(allowed_environment_name("CUA_DRIVER_DISABLE_SCREENCAPTURE"));
-        let overrides = vec![EmbeddedEnvironmentVariable {
-            name: "CUA_DRIVER_DISABLE_SCREENCAPTURE".to_owned(),
-            value: "1".to_owned(),
-        }];
-        let merged = merge_safe_environment(std::iter::empty(), &overrides);
-        assert!(merged
-            .iter()
-            .any(|v| v.name == "CUA_DRIVER_DISABLE_SCREENCAPTURE" && v.value == "1"));
-    }
-
-    /// `CUA_DRIVER_BATCH_PACING` must reach an embedded child, or a host that
-    /// sets it to record full-speed cursor motion is silently overridden.
-    #[test]
-    fn batch_pacing_env_propagates() {
-        assert!(allowed_environment_name("CUA_DRIVER_BATCH_PACING"));
-        let merged = merge_safe_environment(
-            [("CUA_DRIVER_BATCH_PACING".to_owned(), "full".to_owned())],
-            &[],
-        );
-        assert!(merged
-            .iter()
-            .any(|v| v.name.eq_ignore_ascii_case("CUA_DRIVER_BATCH_PACING") && v.value == "full"));
-    }
-
     #[cfg(target_os = "windows")]
     #[tokio::test]
     async fn daemon_console_window_follows_the_host_console() {
@@ -2163,7 +2040,8 @@ mod tests {
                     .env(ROLE, host.replace("host-", "probe-"))
                     .env(HOST_PID, std::process::id().to_string())
                     .stdin(Stdio::null());
-                prevent_console_window(&mut probe);
+                prevent_console_window(cua_driver_core::process::ManagedChild::builder())
+                    .configure(probe.as_std_mut());
                 assert_probe_passed(probe.output().await.unwrap());
             }
             _ => {

@@ -110,8 +110,11 @@ fn an_agent_with_no_skill_installed_can_fetch_the_drag_and_browser_guidance() {
     }
     let drag = text(&call(&mut driver, json!({"topic": "drag"})));
     assert!(drag.contains("`drag`"), "{drag}");
+    assert!(drag.contains("Input.dispatchMouseEvent"), "{drag}");
     let browser = text(&call(&mut driver, json!({"topic": "browser"})));
-    assert!(browser.contains("browser_prepare"), "{browser}");
+    for primitive in ["browser_prepare", "get_browser_state", "browser_cdp"] {
+        assert!(browser.contains(primitive), "{browser}");
+    }
 }
 
 #[test]

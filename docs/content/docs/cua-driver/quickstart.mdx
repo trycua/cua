@@ -31,11 +31,9 @@ Run every step in the desktop session you want the agent to drive.
 
 ## 1. Install and start Cua Driver
 
-### Install Cua Driver on its own
-
-This installs Cua Driver by itself, with no Cua Spaces, no VM and no sandbox. It
-works on macOS 14 or later, Windows and Linux. No administrator access is
-needed. The installer picks the right path for your platform.
+Install the Cua Driver CLI on macOS 14+, Windows, or Linux (no Cua Spaces, no VM,
+no sandbox, and no administrator access needed). The installer picks the right
+binary for your platform.
 
 <Tabs items={['macOS', 'Windows', 'Linux']}>
   <Tab value="macOS">
@@ -120,21 +118,9 @@ this walkthrough. Before a real workload, read [Permissions](/cua-driver/guides/
 to decide whether it should be `bounded`. If macOS grants look stale, see
 [Troubleshoot](/cua-driver/guides/troubleshoot#reset-stale-macos-permissions).
 
-### Or get Cua Driver with Cua Spaces (Mac, optional)
-
-You do not need this if you installed Cua Driver above. On a Mac with macOS 26
-or later, Cua Spaces can carry Cua Driver for you, keep it up to date and
-connect your agent. Cua Spaces is a separate product with its own sandboxes.
-
-1. Download Cua Spaces from the [download page](https://cua.ai/download) and open it.
-2. Press **Add this computer** to sign in if you want your other computers. **Skip for now** skips it.
-3. Allow Accessibility and Screen Recording when asked.
-4. Leave Claude Code or Codex ticked and press **Continue**.
-
-[How the install works](/cua-driver/guides/cua-spaces) explains what is installed,
-how it updates and how to check or repair it. With Cua Spaces, check Cua Driver on
-its **Cua Driver** page, with **Test now**, instead of the commands in step 2.
-Then go to [step 4](#4-ask-your-agent).
+Already using Cua Spaces on macOS 26+? Cua Spaces bundles Cua Driver: see
+[Get Cua Driver with Cua Spaces](/cua-driver/guides/cua-spaces), check it with
+**Test now**, and skip to [step 4](#4-ask-your-agent).
 
 ## 2. Check that it sees your apps
 

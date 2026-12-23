@@ -46,7 +46,14 @@ impl Tool for MoveCursorTool {
     fn def(&self) -> &ToolDef {
         MCURSOR_DEF.get_or_init(|| ToolDef {
             name: "move_cursor".into(),
-            description: "Move the synthetic agent cursor without changing the user's pointer. With target {kind: \"window\", pid, window_id}, x/y are window screenshot pixels (as for click); the background app is also hovered through a pointer of Cua's own, so hover styles, hover-only controls and tooltips appear while the user's pointer stays put (on X11 a second XInput2 master pointer; on Hyprland Cua's input seat), and the result says whether the app saw the hover (hover_delivered). On X11 the call is atomic: it moves, waits dwell_ms and returns what the hover caused (tooltip text and pixels, popups, focus, changed region), so no later call depends on where a pointer was left; follow with get_window_state and act by element token. Wayland compositors other than Hyprland have no per-window hover: the result says hover_delivered=false with code hover_unavailable; On X11, scope=desktop with dwell_ms moves the user's real pointer, waits and returns the same observation (the only way to see a GTK3 tooltip). Without a target, x/y are screen coordinates for the overlay only. Only an explicit scope=desktop request moves the real OS pointer in get_desktop_state coordinates.".into(),
+            description: "With target {kind:\"window\",pid,window_id}, hover at window screenshot x/y using a separate \
+                pointer on X11 or Hyprland. Check hover_delivered. Other Wayland compositors return \
+                hover_unavailable. X11 waits dwell_ms and reports tooltip, popup, focus and region \
+                changes. Read the window for newly revealed element tokens.\n\
+                \n\
+                Without a target, screen x/y move only the overlay. Only explicit scope:\"desktop\" moves \
+                the user's pointer in get_desktop_state coordinates. On X11 use that scope with dwell_ms \
+                for GTK3 tooltips.".into(),
             input_schema: json!({"type":"object","required":["x","y"],"properties":{
                 "x":{"type":"number","description":"Destination X. Window target: window screenshot pixels. No target: screen coordinates of the agent cursor overlay. Desktop scope: get_desktop_state screenshot pixels."},
                 "y":{"type":"number","description":"Destination Y, in the same space as x."},

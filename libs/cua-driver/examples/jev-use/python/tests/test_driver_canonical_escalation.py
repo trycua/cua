@@ -42,9 +42,9 @@ class CanonicalEscalationTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_canonical_error_code(self):
         await self.check(
-            {"effect": "refused", "route": "dom", "error": {"code": "browser_ref_stale"}},
-            code="browser_ref_stale",
-            tool="browser_click",
+            {"effect": "refused", "route": "dom", "error": {"code": "browser_tab_not_found"}},
+            code="browser_tab_not_found",
+            tool="browser_cdp",
         )
 
     async def test_canonical_foreground_target(self):

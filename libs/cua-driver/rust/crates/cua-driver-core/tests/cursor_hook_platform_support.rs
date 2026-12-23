@@ -3,10 +3,6 @@
 
 //! The cursor hook must publish its platform limitation explicitly.
 //!
-//! `AGENTS.md`: "When a platform cannot support the same contract, return or
-//! publish that limitation explicitly instead of substituting misleading
-//! behavior."
-//!
 //! An adapter declares an emitter only once it can produce events: macOS and
 //! Linux during tool registration, Windows once its overlay window is up. But
 //! `set_cursor_hook_fn` succeeds everywhere, so an embedder that trusted

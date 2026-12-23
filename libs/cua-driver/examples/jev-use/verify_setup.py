@@ -24,7 +24,7 @@ SUBMIT_IDS = ("submit-form", "submit-form-foreground")
 
 # Fixture-only fault injection: the initial Submit is unique, but the first
 # input mutation invalidates the completion proof. Both controls submit the
-# same form, so the ordinary provider can still succeed with a fresh ref.
+# same form, so the ordinary provider can still succeed with a fresh handle.
 DUPLICATE_SUBMIT_ON_INPUT = b"""<script>
 const field = document.querySelector('input[name="value"]');
 field.addEventListener('input', () => {
@@ -56,7 +56,7 @@ def fixture(port: int = 0, *, visual: bool = False, guarded_decline: bool = Fals
 def acted_path(events: list[dict]) -> dict:
     """Report which Driver path acted, from the runner's redacted JSONL log.
 
-    ``submit_tool`` is ``browser_click`` for the DOM page-structure path, ``click``
+    ``submit_tool`` is ``browser_cdp`` for the DOM page-structure path, ``click``
     for the capture-bound visual path, or ``None`` when nothing submitted.
     """
     steps = [event for event in events if event.get("event") == "step"]
@@ -71,7 +71,7 @@ def acted_path(events: list[dict]) -> dict:
         if event.get("event") == "step" or "visual" in event
     ]
     tool = submits[-1].get("tool") if submits else None
-    path = {"browser_click": "page_structure", "click": "visual"}.get(tool) if tool else None
+    path = {"browser_cdp": "page_structure", "click": "visual"}.get(tool) if tool else None
     return {
         "submit_tool": tool,
         "acted_path": path,
@@ -155,8 +155,7 @@ def verify(
             or set(proof)
             != {
                 "status",
-                "prior_ref",
-                "fresh_ref",
+                "fresh_handle",
                 "verification_field",
                 "submit_matches",
                 "session",
@@ -164,11 +163,9 @@ def verify(
             or proof["status"] != "accepted"
             or proof["verification_field"] != "contains_required_token"
             or proof["submit_matches"] != 1
-            or not all(
-                isinstance(proof[key], str) and proof[key]
-                for key in ("prior_ref", "fresh_ref", "session")
-            )
-            or proof["prior_ref"] == proof["fresh_ref"]
+            or not isinstance(proof["session"], str)
+            or not proof["session"]
+            or proof["fresh_handle"] is not True
             or step.get("provider_decision_ms") != 0
             or "confidence" not in step
             or step["confidence"] is not None
@@ -179,7 +176,7 @@ def verify(
     if require_guarded_decline:
         if (
             path["decision_routes"] != ["provider", "provider"]
-            or path["submit_tool"] != "browser_click"
+            or path["submit_tool"] != "browser_cdp"
             or steps[1].get("guarded_completion")
             != {"status": "declined", "reason": "submit_not_unique"}
             or steps[1].get("action_error")
@@ -244,7 +241,7 @@ def main() -> None:
     parser.add_argument(
         "--visual-fixture",
         action="store_true",
-        help="serve a Submit control with no DOM button ref so only the capture-bound visual click can submit",
+        help="serve a Submit control with no DOM button so only the capture-bound visual click can submit",
     )
     parser.add_argument(
         "--require-visual-path",

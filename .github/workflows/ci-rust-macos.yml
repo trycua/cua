@@ -74,6 +74,7 @@ jobs:
       - name: Clippy driver workspace (all targets)
         working-directory: libs/cua-driver/rust
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - uses: ./.github/actions/nextest
       # Run each crate's whole inline suite so new test modules cannot be
       # silently left out by a hand-maintained filter list. Tests that need a
       # logged-in, TCC-authorized desktop are #[ignore] and belong to the Lume
@@ -84,7 +85,17 @@ jobs:
           # The hosted runner's pasteboard is disposable; opt in to the native
           # clipboard round trip that would clobber a developer's clipboard.
           CUA_TEST_ALLOW_CLIPBOARD: "1"
-        run: cargo test --locked -p platform-macos --lib
+        # The shared CI profile retries just the failed tests once. Surface
+        # recoveries in the flaky digest and keep repeat failures blocking.
+        run: >-
+          "$GITHUB_WORKSPACE/.github/scripts/flaky/flaky.sh" run --suite driver-platform-macos --format junit
+          --results target/nextest/ci/junit.xml --
+          cargo nextest run --locked -p platform-macos --lib
+          --config-file "$GITHUB_WORKSPACE/.github/flaky/nextest.toml" --profile ci
+      - uses: ./.github/actions/flaky-upload
+        if: always()
+        with:
+          suite: driver-platform-macos
       - name: Run cua-driver-core unit tests on macOS
         working-directory: libs/cua-driver/rust
         run: cargo test --locked -p cua-driver-core --lib

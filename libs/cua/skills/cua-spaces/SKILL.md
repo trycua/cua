@@ -99,7 +99,10 @@ user's Tailscale, or the LAN):
    URL. Show both to the user and have them approve it (on another signed-in
    device or at the URL).
 4. `cua host setup --share spaces --name "<name>"` hosts Spaces only (no
-   desktop sharing), through the cua.ai relay.
+   desktop sharing), through the cua.ai relay. Run this on the target host,
+   never on the controller laptop: `--name` sets this machine's own display
+   name, and `cua host setup` refuses to rename an already-enrolled computer
+   without `--rename`.
 5. Tell the user: the mini needs an active GUI login session (cua-spacesd
    runs as a LaunchAgent in the Aqua session, so it won't start at the
    login window; auto-login is recommended for a headless mini), and it

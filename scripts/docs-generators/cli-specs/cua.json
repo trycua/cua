@@ -12392,7 +12392,7 @@
    "usage": "cua daemon [OPTIONS] <COMMAND>"
   },
   {
-   "abstract": "Local runtimes (cua-vmm)",
+   "abstract": "Local sandbox runtimes",
    "aliases": [],
    "arguments": [],
    "flags": [],
@@ -13805,8 +13805,8 @@
    "subcommand_optional": false,
    "subcommands": [
     {
-     "abstract": "Set this computer up for unattended access: install cua-spacesd as a service that joins the cua.ai relay as your account (default) or serves on a direct ip:port. By default it shares this computer's desktop and, on a computer set up for the first time through the relay, provides Spaces to your devices (a host in your pool: `cua run` jobs and `--on auto` Spaces can run here, within its limits). `--share` picks what it shares: `desktop`, `spaces` (its own desktop stays private), `both` or `none`; `cua host config` changes it later. A computer set up before keeps what it provides. Running it again with the same options changes nothing (a stopped service starts again)",
-     "after_help": "Examples:\n  # Join the cua.ai relay as your account (shares this desktop and\n  # provides Spaces to your devices)\n  cua host setup\n  # Share this desktop only\n  cua host setup --share desktop\n  # A spare computer: do not share its desktop, run Spaces for your devices\n  cua host setup --share spaces --name \"Mac mini (spare)\"\n  # Add this computer with a one-time code from the Cua Spaces app\n  # (Add a computer) or `cua host pair`: no sign-in needed here\n  cua host setup --pair K7QM-4XPB-2RHD\n  # Keep this computer off the end-to-end encrypted mesh (relay HTTPS only):\n  # run setup with CUA_MESH=off in the environment\n  # Self-hosting teams: cua help advanced",
+     "abstract": "Set this computer up for unattended access: install cua-spacesd as a service that joins the cua.ai relay as your account (default) or serves on a direct ip:port. By default it shares this computer's desktop and, on a computer set up for the first time through the relay, provides Spaces to your devices (a host in your pool: `cua run` jobs and `--on auto` Spaces can run here, within its limits). `--share` picks what it shares: `desktop`, `spaces` (its own desktop stays private), `both` or `none`; `cua host config` changes it later. A computer set up before keeps its name and what it provides (pass `--name` with `--rename` to change its name). Running it again with the same options changes nothing (a stopped service starts again)",
+     "after_help": "Examples:\n  # Join the cua.ai relay as your account (shares this desktop and\n  # provides Spaces to your devices)\n  cua host setup\n  # Share this desktop only\n  cua host setup --share desktop\n  # A spare computer: run on that computer; do not share its desktop, run Spaces\n  cua host setup --share spaces --name \"Mac mini (spare)\"\n  # Rename this computer after it is already set up\n  cua host setup --name \"Mac mini (lab)\" --rename\n  # Add this computer with a one-time code from the Cua Spaces app\n  # (Add a computer) or `cua host pair`: no sign-in needed here\n  cua host setup --pair K7QM-4XPB-2RHD\n  # Keep this computer off the end-to-end encrypted mesh (relay HTTPS only):\n  # run setup with CUA_MESH=off in the environment\n  # Self-hosting teams: cua help advanced",
      "aliases": [],
      "arguments": [],
      "flags": [
@@ -13817,6 +13817,17 @@
        "help": "When sign-in is needed, use a device code to approve it in a browser on another computer. The account session is not saved",
        "hidden": false,
        "name": "remote",
+       "repeatable": false,
+       "short_name": null,
+       "takes_value": false
+      },
+      {
+       "aliases": [],
+       "default_value": false,
+       "env": null,
+       "help": "Allow `--name` to rename this computer when it is already set up with a different display name. Without it, `cua host setup` refuses to change an existing host's name so running setup on the wrong machine does not rename it",
+       "hidden": false,
+       "name": "rename",
        "repeatable": false,
        "short_name": null,
        "takes_value": false
@@ -13955,7 +13966,7 @@
        "aliases": [],
        "default_value": null,
        "env": null,
-       "help": "Display name (default: the host name)",
+       "help": "Display name for this computer in Cua Spaces (default: this computer's name, or its current name when already set up). Sets this machine's own identity on the relay, not a remote computer or a Space created elsewhere",
        "hidden": false,
        "is_optional": true,
        "multiple_values": false,

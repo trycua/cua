@@ -16,7 +16,6 @@ use std::time::{Duration, Instant};
 pub struct BrowserFixtureServer {
     page_url: String,
     journal_url: String,
-    download_url: String,
     latest: Arc<Mutex<serde_json::Value>>,
     observed: Arc<Mutex<Vec<serde_json::Value>>>,
     stop: Arc<AtomicBool>,
@@ -34,7 +33,6 @@ impl BrowserFixtureServer {
             .expect("read browser fixture server address");
         let page_url = format!("http://{address}/fixture");
         let journal_url = format!("http://{address}/state");
-        let download_url = format!("http://{address}/download");
         let journal_script = format!(
             "<script>window.__CUA_E2E_FIXTURE_JOURNAL_URL={};</script>",
             serde_json::to_string(&journal_url).expect("serialize fixture journal URL")
@@ -80,7 +78,6 @@ impl BrowserFixtureServer {
         Self {
             page_url,
             journal_url,
-            download_url,
             latest,
             observed,
             stop,
@@ -92,25 +89,8 @@ impl BrowserFixtureServer {
         &self.page_url
     }
 
-    /// Return the fixture URL through another loopback hostname.
-    ///
-    /// This is used by browser E2E rows that require Chromium to place an
-    /// iframe in a distinct site while retaining a repo-owned loopback oracle.
-    pub fn page_url_on_host(&self, host: &str) -> String {
-        assert!(
-            matches!(host, "localhost" | "127.0.0.1"),
-            "fixture host must remain on loopback"
-        );
-        self.page_url.replacen("127.0.0.1", host, 1)
-    }
-
     pub fn journal_url(&self) -> &str {
         &self.journal_url
-    }
-
-    /// Fixed loopback attachment used by browser download E2E rows.
-    pub fn download_url(&self) -> &str {
-        &self.download_url
     }
 
     pub fn contains(&self, marker: &str) -> bool {
@@ -255,14 +235,6 @@ fn handle_connection(
         );
         let _ = stream.write_all(headers.as_bytes());
         let _ = stream.write_all(page);
-    } else if request_line.starts_with("GET /download ") {
-        const DOWNLOAD: &[u8] = b"CUA_DRIVER_BROWSER_DOWNLOAD_FIXTURE_V1\n";
-        let headers = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=fixture.txt\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-            DOWNLOAD.len()
-        );
-        let _ = stream.write_all(headers.as_bytes());
-        let _ = stream.write_all(DOWNLOAD);
     } else if request_line.starts_with("POST /state ") {
         if let Some((body_start, content_len)) = body_range {
             if let Some(body) = request.get(body_start..body_start + content_len) {
@@ -324,21 +296,6 @@ mod tests {
         assert!(response.contains("200 OK"));
         assert!(response.contains("marker"));
         assert!(response.contains(server.journal_url()));
-
-        let download_address = address(server.download_url(), "/download");
-        let mut stream =
-            TcpStream::connect(&download_address).expect("connect browser download fixture");
-        stream
-            .write_all(
-                format!("GET /download HTTP/1.1\r\nHost: {download_address}\r\n\r\n").as_bytes(),
-            )
-            .expect("request browser download fixture");
-        let mut response = String::new();
-        stream
-            .read_to_string(&mut response)
-            .expect("read browser download fixture");
-        assert!(response.contains("Content-Disposition: attachment"));
-        assert!(response.contains("CUA_DRIVER_BROWSER_DOWNLOAD_FIXTURE_V1"));
 
         let body = r#"{"status":{"text":"last_action=left_click"}}"#;
         let mut stream = TcpStream::connect(&fixture_address).expect("connect browser journal");

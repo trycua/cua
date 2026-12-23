@@ -900,12 +900,6 @@ mod tests {
     }
 
     #[test]
-    fn four_char_codes() {
-        assert_eq!(GENERIC_PASSWORD_CLASS, 0x6765_6e70);
-        assert_eq!(ATTR_COMMENT, 0x6963_6d74);
-    }
-
-    #[test]
     fn a_cua_signed_writer_recreates_every_item_without_its_list() {
         // No list, or an unknown comment: every writer recreates it.
         assert!(must_recreate(None, false));

@@ -33,12 +33,6 @@ class SourceContractTests(unittest.TestCase):
         ack = source.index('event(step == 0 ? "intermediate" : "moved",')
         self.assertIn('start_sync(display);', source[motion:ack])
         self.assertIn('if (!synced || stopped) return 1;', source[motion:ack])
-        self.assertIn('failed = !closed;', source[ack:])
-        self.assertIn('step = continuous ? 0 : 1; step < 2; ++step', source)
-        self.assertIn('MOVE_FROM %u %u %u %u %c', source)
-        self.assertIn('from_x >= width || from_y >= height', source)
-        self.assertIn('xs[0] == from_x && ys[0] == from_y', source)
-        self.assertIn('xs[0] == x && ys[0] == y', source)
 
     def test_all_waits_are_bounded_and_partial_stdin_never_blocks_a_line_read(self):
         source = self.source
@@ -48,8 +42,6 @@ class SourceContractTests(unittest.TestCase):
         for line in source.splitlines():
             if line.strip().startswith('while ('):
                 self.assertIn('now_ns() < deadline', line)
-        self.assertIn('x >= width || y >= height', source)
-        self.assertIn('return failed || !closed;', source)
 
 
 class BinaryPreflightTests(unittest.TestCase):

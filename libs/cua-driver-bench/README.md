@@ -414,6 +414,11 @@ agent on the desktop itself, as `agent.sh` does, the tool calls skip that networ
 `cua-driver-rs-v0.38.0` linux-x86_64 release, agent-desktop 1.2.0 linux-x64 from npm. Not run on Linux: Browser Use (no
 Linux desktop harness) and Codex computer use (not available on Linux).
 
+**Experimental local comparisons.** The [live control guide](../cua-driver/examples/turn-based/README.md#cua-driver-bench)
+shows how to compare `cua-driver` and `cua-driver-live` using the same local binary, seed and brief.
+Set `CDB_XFCE_AGENT=codex` for a separate experiment with the Codex CLI and a turn-based model.
+These runs use host-selected process grants for live control. Keep their results separate from the published arms.
+
 ### Linux on Hyprland (Wayland; the BenchLab tasks)
 
 The Hyprland port runs the same GTK3 BenchLab (`linux/benchlab.py`) as a native Wayland client, with a

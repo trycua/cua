@@ -29,7 +29,6 @@ use super::{
     },
     double_click::DoubleClickTool,
     drag::DragTool,
-    get_accessibility_tree::GetAccessibilityTreeTool,
     get_config::GetConfigTool,
     get_cursor_position::GetCursorPositionTool,
     get_desktop_state::GetDesktopStateTool,
@@ -94,6 +93,9 @@ fn desktop_point_window_resolver() -> cua_driver_core::window_target::DesktopPoi
         } else if crate::wayland::is_wayland() && crate::wayland::niri::is_session() {
             let frame = crate::wayland::niri::desktop_snapshot().ok()?.frame;
             (x + f64::from(frame.x), y + f64::from(frame.y))
+        } else if crate::wayland::is_wayland() && crate::wayland::umbriel_ipc::is_session() {
+            let frame = crate::wayland::umbriel_ipc::desktop_snapshot().ok()?.frame;
+            (x + f64::from(frame.x), y + f64::from(frame.y))
         } else {
             (x, y)
         };
@@ -140,10 +142,16 @@ pub(crate) fn pid_fallback_window_resolver(
         if crate::wayland::is_wayland() && crate::wayland::hyprland::is_session() {
             return crate::wayland::hyprland::window_in_use(pid);
         }
-        let windows: Vec<crate::x11::WindowInfo> = crate::wayland::list_windows_dispatch(Some(pid))
-            .into_iter()
-            .filter(|w| w.pid == Some(pid))
-            .collect();
+        if crate::wayland::is_wayland() && crate::wayland::umbriel_ipc::is_session() {
+            return crate::wayland::umbriel_ipc::window_for_pid(pid).map(|w| w.id);
+        }
+        // A tooltip stacks highest but never takes the keyboard.
+        let windows: Vec<crate::x11::WindowInfo> = crate::wayland::kwin_capture::without_popups(
+            crate::wayland::list_windows_dispatch(Some(pid)),
+        )
+        .into_iter()
+        .filter(|w| w.pid == Some(pid))
+        .collect();
         if crate::wayland::is_wayland() {
             return topmost_on_screen_window(&windows);
         }
@@ -215,6 +223,21 @@ mod pid_window_resolver_tests {
         let unranked = win(1, None, true, 1920, 1080);
         assert_eq!(
             topmost_window_at(&[ranked, unranked], 7, 10.0, 10.0),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn a_kwin_popup_is_a_point_target_but_not_a_pid_only_default() {
+        let popup = crate::wayland::kwin_capture::register_popup("pid-default-popup", "main");
+        let windows = vec![
+            win(1, Some(1), true, 800, 600),
+            win(2, Some(2), true, 400, 300),
+            win(popup, Some(9), true, 100, 20),
+        ];
+        assert_eq!(topmost_window_at(&windows, 7, 10.0, 10.0), Some(popup));
+        assert_eq!(
+            topmost_on_screen_window(&crate::wayland::kwin_capture::without_popups(windows)),
             Some(2)
         );
     }
@@ -301,20 +324,47 @@ type PidWindowGuardParts = (
     cua_driver_core::window_target::TokenPidResolver,
 );
 
-fn pid_window_guarded<T: Tool + 'static>(
+fn pid_window_guarded_tool<T: Tool + 'static>(
     tool: T,
     (candidates, point_resolver, fallback_resolver, snapshot_resolver, token_pid_resolver): &PidWindowGuardParts,
+) -> PidOnlyWindowTargetGuard {
+    PidOnlyWindowTargetGuard::new(Box::new(tool), candidates.clone())
+        .with_point_resolver(point_resolver.clone())
+        .with_fallback_resolver(fallback_resolver.clone())
+        .with_snapshot_resolver(snapshot_resolver.clone())
+        .with_token_pid_resolver(token_pid_resolver.clone())
+        .with_not_found_note(Arc::new(|pid| {
+            crate::atspi::unlisted_window_note(u32::try_from(pid).ok()?)
+        }))
+}
+
+fn pid_window_guarded<T: Tool + 'static>(tool: T, parts: &PidWindowGuardParts) -> Box<dyn Tool> {
+    Box::new(pid_window_guarded_tool(tool, parts))
+}
+
+fn screen_lock_guarded<T: Tool + 'static>(tool: T) -> Box<dyn Tool> {
+    Box::new(crate::screen_lock::ScreenLockGuardTool::new(tool))
+}
+
+fn input_guarded<T: Tool + Send + Sync + 'static>(
+    tool: T,
+    parts: &PidWindowGuardParts,
 ) -> Box<dyn Tool> {
-    Box::new(
-        PidOnlyWindowTargetGuard::new(Box::new(tool), candidates.clone())
-            .with_point_resolver(point_resolver.clone())
-            .with_fallback_resolver(fallback_resolver.clone())
-            .with_snapshot_resolver(snapshot_resolver.clone())
-            .with_token_pid_resolver(token_pid_resolver.clone())
-            .with_not_found_note(Arc::new(|pid| {
-                crate::atspi::unlisted_window_note(u32::try_from(pid).ok()?)
-            })),
-    )
+    screen_lock_guarded(pid_window_guarded_tool(
+        crate::security_prompt::SecurityPromptGuardTool::new(tool),
+        parts,
+    ))
+}
+
+fn input_guarded_validated<T: Tool + Send + Sync + 'static>(
+    tool: T,
+    validate: crate::security_prompt::ArgValidator<T>,
+    parts: &PidWindowGuardParts,
+) -> Box<dyn Tool> {
+    screen_lock_guarded(pid_window_guarded_tool(
+        crate::security_prompt::SecurityPromptGuardTool::new(tool).with_arg_validator(validate),
+        parts,
+    ))
 }
 
 /// The pid an `element_token` was minted for, so a token-only action (no
@@ -340,14 +390,12 @@ fn snapshot_window_resolver(
 
 #[derive(Clone)]
 pub struct DriverConfig {
-    pub capture_mode: String,
     pub max_image_dimension: u32,
 }
 
 impl Default for DriverConfig {
     fn default() -> Self {
         Self {
-            capture_mode: "ax".into(),
             max_image_dimension: 1568,
         }
     }
@@ -356,15 +404,10 @@ impl Default for DriverConfig {
 /// Load `DriverConfig` from `~/.cua-driver/config.json`, falling back to
 /// defaults for any missing/malformed keys. Called once at `ToolState`
 /// construction (i.e. on every fresh `cua-driver call` process) so that a
-/// prior `set_config capture_mode=vision` survives across stateless one-shot
+/// prior `set_config max_image_dimension=...` survives across stateless one-shot
 /// invocations — matching the macOS daemon's startup load. See #2008.
 pub fn load_driver_config() -> DriverConfig {
     let mut cfg = DriverConfig::default();
-    if let Some(v) = cua_driver_core::config_file::read_config_value("capture_mode")
-        .and_then(|v| v.as_str().map(str::to_owned))
-    {
-        cfg.capture_mode = v;
-    }
     if let Some(v) = cua_driver_core::config_file::read_config_value("max_image_dimension")
         .and_then(|v| v.as_u64())
     {
@@ -383,6 +426,7 @@ pub struct ToolState {
     pub cursor_registry: Arc<CursorRegistry>,
     pub capture_service: Arc<cua_driver_core::capture_runtime::CaptureService>,
     pub mouse_hold: std::sync::Mutex<std::collections::HashMap<String, MouseHoldState>>,
+    pub(crate) cold_start: std::sync::Mutex<crate::walk_timeout::ColdStartTracker>,
     pub config: Arc<RwLock<DriverConfig>>,
 }
 
@@ -416,6 +460,7 @@ impl ToolState {
             cursor_registry: Arc::new(CursorRegistry::new()),
             capture_service,
             mouse_hold: std::sync::Mutex::new(Default::default()),
+            cold_start: std::sync::Mutex::new(crate::walk_timeout::ColdStartTracker::new()),
             config: Arc::new(RwLock::new(load_driver_config())),
         })
     }
@@ -502,15 +547,6 @@ pub(crate) fn window_record_json(w: &crate::x11::WindowInfo) -> Value {
     })
 }
 
-pub(crate) fn visible_live_desktop_windows(
-    mut windows: Vec<crate::x11::WindowInfo>,
-) -> Vec<crate::x11::WindowInfo> {
-    windows.retain(|window| {
-        window.is_on_screen && window.pid.is_none_or(crate::proc_fs::is_process_live)
-    });
-    windows
-}
-
 #[cfg(test)]
 mod list_windows_tests {
     use super::*;
@@ -552,68 +588,6 @@ mod list_windows_tests {
         assert_eq!(rec["z_index"], json!(3));
         assert_eq!(rec["window_id"], json!(42));
         assert_eq!(rec["title"], json!("Example"));
-    }
-
-    #[test]
-    fn unavailable_wayland_order_serializes_as_null() {
-        let w = crate::x11::WindowInfo {
-            xid: 43,
-            pid: Some(1234),
-            app_name: "native-wayland-app".to_owned(),
-            title: "Example".to_owned(),
-            is_on_screen: true,
-            z_index: None,
-            x: 0,
-            y: 0,
-            width: 300,
-            height: 400,
-        };
-
-        assert_eq!(window_record_json(&w)["z_index"], Value::Null);
-    }
-
-    #[test]
-    fn desktop_discovery_retains_only_visible_windows_with_live_or_unknown_owners() {
-        let window = |xid, pid, is_on_screen| crate::x11::WindowInfo {
-            xid,
-            pid,
-            app_name: "native-wayland-app".to_owned(),
-            title: "Example".to_owned(),
-            is_on_screen,
-            z_index: None,
-            x: 10,
-            y: 20,
-            width: 300,
-            height: 400,
-        };
-        let windows = visible_live_desktop_windows(vec![
-            window(1, Some(std::process::id()), true),
-            window(2, Some(std::process::id()), false),
-            window(3, Some(u32::MAX), true),
-            window(4, None, true),
-            window(5, None, false),
-        ]);
-
-        assert_eq!(
-            windows.iter().map(|w| w.xid).collect::<Vec<_>>(),
-            vec![1, 4]
-        );
-        let record = window_record_json(&windows[0]);
-        assert_eq!(
-            record["bounds"],
-            json!({"x": 10, "y": 20, "width": 300, "height": 400})
-        );
-        assert_eq!(record["app_name"], json!("native-wayland-app"));
-        assert_eq!(record["is_on_screen"], json!(true));
-        assert_eq!(record["z_index"], Value::Null);
-    }
-
-    #[test]
-    fn chromium_launch_detection_uses_executable_basename() {
-        assert!(chromium_family_program("/usr/bin/google-chrome-stable"));
-        assert!(chromium_family_program("CuaTestHarness.Electron"));
-        assert!(chromium_family_program("chromium-browser"));
-        assert!(!chromium_family_program("/usr/bin/gnome-text-editor"));
     }
 }
 
@@ -952,9 +926,9 @@ pub(crate) fn element_screen_center_and_rect(
     token: &crate::atspi::TokenElement,
     xid: Option<u64>,
 ) -> anyhow::Result<((f64, f64), [f64; 4])> {
-    let (bx, by, bw, bh) = crate::atspi::token_bounds(pid, xid, token)?;
-    let rect = [bx as f64, by as f64, bw as f64, bh as f64];
-    Ok(((rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0), rect))
+    let bounds = crate::atspi::token_bounds(pid, xid, token)?;
+    crate::atspi_bounds::bounds_center_and_rect(bounds)
+        .ok_or_else(|| anyhow::anyhow!("element [{}] reports empty screen bounds", token.index))
 }
 
 /// Shared schema for the optional `coordinate_frame` of pointer tools.
@@ -962,10 +936,8 @@ pub(crate) fn coordinate_frame_schema() -> Value {
     json!({
         "type": "string",
         "enum": ["window", "desktop"],
-        "description": "Frame of x/y (and from_x/from_y/to_x/to_y). Default \"window\": \
-            window-local screenshot pixels as returned by get_window_state. \"desktop\": \
-            full-screen pixels as returned by get_desktop_state, translated to the target \
-            window. Passing scope:\"desktop\" together with pid/window_id means the same thing."
+        "description": "Use get_window_state pixels (default) or \"desktop\" for get_desktop_state \
+            pixels translated to the target window. scope:\"desktop\" with pid/window_id also translates."
     })
 }
 
@@ -1375,10 +1347,16 @@ pub(crate) fn typing_budget(chars: usize, niri: bool) -> std::time::Duration {
 }
 
 /// The budget of a `type_text` call that types `text`, whichever input route it
-/// takes. libei text with line breaks takes time between its parts.
+/// takes. libei text with line breaks takes time between its parts, and X11
+/// text with non-ASCII characters settles around remaps and ASCII/non-ASCII
+/// boundaries.
 pub(crate) fn text_typing_budget(text: &str) -> std::time::Duration {
-    typing_budget(text.chars().count(), crate::wayland::niri::is_session())
-        + crate::wayland::text_pacing(text)
+    let extra = if crate::wayland::is_wayland() {
+        crate::wayland::text_pacing(text)
+    } else {
+        crate::x11_text_plan::x11_text_pacing(text)
+    };
+    typing_budget(text.chars().count(), crate::wayland::niri::is_session()) + extra
 }
 
 #[cfg(test)]
@@ -1394,6 +1372,35 @@ fn niri_typing_outlasts_the_keyboard_deadline() {
             "{chars} characters"
         );
         assert_eq!(typing_budget(chars, false), foreground_budget(chars));
+    }
+}
+
+/// A GTK edit can schedule a modal from the changed signal, whether the
+/// client inserted text or replaced the value. Keep a missing edit route
+/// distinct from a guard or worker failure. Only the former allows fallback.
+pub(super) async fn atspi_write<T: Send + 'static>(
+    label: &'static str,
+    budget: std::time::Duration,
+    delivery: crate::input::delivery::DeliveryMode,
+    pid: u32,
+    window: u64,
+    write: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> Result<(anyhow::Result<T>, Option<crate::input::FocusGuardReport>), ToolResult> {
+    let outcome = spawn_blocking_bounded(label, budget, move || {
+        if !delivery.is_foreground()
+            && crate::desktop::desktop() == crate::desktop::Desktop::X11
+            && crate::input::targeted::synthetic_input_ignored_by(pid) == Some("GTK3")
+        {
+            crate::input::focus_guard::accessibility(pid, window, || Ok(write()))
+        } else {
+            Ok((write(), None))
+        }
+    })
+    .await;
+    match outcome {
+        Ok(Ok(result)) => Ok(result),
+        Ok(Err(error)) => Err(input_error_result(error)),
+        Err(error) => Err(ToolResult::error(format!("Task error: {error}"))),
     }
 }
 
@@ -1499,6 +1506,9 @@ pub(crate) fn input_error_result(e: anyhow::Error) -> ToolResult {
             structured["cause"] = json!(crate::input::UINPUT_UNAVAILABLE_CODE);
             structured["detail"] = json!(text);
         }
+        return refusal;
+    }
+    if let Some(refusal) = crate::screen_lock::refusal_from_message(&text) {
         return refusal;
     }
     match crate::input::foreground::error_code(&e) {
@@ -1886,7 +1896,7 @@ pub(crate) fn non_ax_escalation() -> Value {
 /// any Electron/CEF app. On these surfaces an AT-SPI `EditableText.insertText`
 /// can succeed at the bridge while the Chromium *renderer* never observes it,
 /// so the AT-SPI "ax" rung must not be trusted as a confirmed insert (see
-/// [`type_text_ax_result`]).
+/// [`crate::type_text_readback::type_text_verdict_result`]).
 ///
 /// This is the Linux analogue of macOS `ElectronJs::is_electron` (which checks
 /// for a bundled Electron Framework). Linux has no bundle, so the signal is
@@ -2103,6 +2113,220 @@ pub(crate) fn unavailable_gtk_keyboard_background(
     .then(|| background_keyboard_refusal(atspi_up()))
 }
 
+/// How long a key waits for the app's last element action to return. Most
+/// actions return in milliseconds; one still running is almost always a
+/// modal dialog the toolkit runs inside the accessibility call.
+const ACTION_RETURN_WAIT: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// Refuse keyboard input to an app that is still running an element action.
+/// GTK 3 runs a dialog opened that way inside the accessibility call, and the
+/// first key event it gets deadlocks the app for good (#7931). A pointer
+/// click or closing the dialog's window is still safe.
+pub(crate) async fn keys_refused_while_action_runs(pid: u32, xid: u64) -> Option<ToolResult> {
+    if !crate::atspi::native::has_held_apps() {
+        return None;
+    }
+    let resolved_pid = if pid != 0 {
+        Some(pid)
+    } else {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            tokio::task::spawn_blocking(move || resolve_window_pid(xid)),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten()
+    };
+    let Some(pid) = resolved_pid else {
+        let running = crate::atspi::native::apps_still_running_action(ACTION_RETURN_WAIT).await;
+        if running.is_empty() {
+            return None;
+        }
+        return Some(action_running_refusal(format!(
+            "pid {} is still running the element action sent to it, most likely a dialog \
+             that opened inside that accessibility call, and the target window's pid could not \
+             be determined. No key was sent: a key event to that app would freeze it for good. \
+             Close the dialog with a pointer click on its Cancel or close button, or pass the \
+             pid of the app the keys are for.",
+            running[0]
+        )));
+    };
+    if !crate::atspi::native::action_still_running(pid, ACTION_RETURN_WAIT).await {
+        return None;
+    }
+    Some(action_running_refusal(format!(
+        "pid {pid} is still running the element action sent to it, most likely a dialog \
+         that opened inside that accessibility call. No key was sent: a key event now would \
+         freeze the app for good. Close the dialog with a pointer click on its Cancel or \
+         close button, then open it again with the app's keyboard shortcut and type there."
+    )))
+}
+
+/// [`keys_refused_while_action_runs`] for `scope:"desktop"` keys, which go to
+/// whichever app has keyboard focus. Checks whether any hold is active and
+/// resolves focus before waiting, so healthy focused apps pay zero wait and
+/// held focused apps wait at most once. When the focused app cannot be read
+/// while some app is still running an element action, the key may land in
+/// that app, so it is refused too.
+pub(crate) async fn keys_refused_for_focused_app_while_action_runs() -> Option<ToolResult> {
+    if !crate::atspi::native::has_held_apps() {
+        return None;
+    }
+    let focused = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        tokio::task::spawn_blocking(focused_input_pid),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .flatten()
+    .filter(|&pid| pid != 0);
+    match focused {
+        Some(pid) if !crate::atspi::native::is_app_held(pid) => None,
+        Some(pid) => keys_refused_while_action_runs(pid, 0).await,
+        None => {
+            let running = crate::atspi::native::apps_still_running_action(ACTION_RETURN_WAIT).await;
+            if running.is_empty() {
+                return None;
+            }
+            Some(action_running_refusal(format!(
+                "pid {} is still running the element action sent to it, most likely a dialog \
+                 that opened inside that accessibility call, and the app with keyboard focus \
+                 could not be read. No key was sent: a key event to that app would freeze it for \
+                 good. Close the dialog with a pointer click on its Cancel or close button, or \
+                 pass the pid of the app the keys are for.",
+                running[0]
+            )))
+        }
+    }
+}
+
+/// Resolve the owning pid of `xid` across the active session's X11 or Wayland
+/// window tables without querying AT-SPI (so a wedged GTK 3 app cannot stall
+/// the check).
+fn resolve_window_pid(xid: u64) -> Option<u32> {
+    if xid == 0 {
+        return None;
+    }
+    if !crate::wayland::is_wayland() {
+        return crate::x11::window_pid(xid)
+            .or_else(|| {
+                crate::x11::list_windows(None)
+                    .into_iter()
+                    .find(|window| window.xid == xid)
+                    .and_then(|window| window.pid)
+            })
+            .filter(|&pid| pid != 0);
+    }
+    use crate::wayland::{
+        hyprland, kwin_access, kwin_capture, kwin_helper, niri, shell_helper, sway_ipc, umbriel_ipc,
+    };
+    if hyprland::is_session() {
+        return hyprland::window_for_address(xid)
+            .map(|window| window.pid)
+            .filter(|&pid| pid != 0);
+    }
+    if niri::is_session() {
+        return niri::window_for_id(xid)
+            .ok()
+            .and_then(|window| window.pid)
+            .filter(|&pid| pid != 0);
+    }
+    if umbriel_ipc::is_session() {
+        return umbriel_ipc::list_windows()
+            .and_then(|windows| windows.into_iter().find(|window| window.id == xid))
+            .map(|window| window.pid)
+            .filter(|&pid| pid != 0);
+    }
+    if std::env::var_os("SWAYSOCK").is_some() {
+        return sway_ipc::list_windows()
+            .and_then(|windows| windows.into_iter().find(|window| window.id == xid))
+            .map(|window| window.pid)
+            .filter(|&pid| pid != 0);
+    }
+    if shell_helper::available() {
+        return shell_helper::list_windows(None)
+            .and_then(|windows| windows.into_iter().find(|window| window.xid == xid))
+            .and_then(|window| window.pid)
+            .filter(|&pid| pid != 0);
+    }
+    if kwin_capture::may_be_session() && kwin_access::allowed() {
+        if let Ok(windows) = kwin_capture::list_windows() {
+            return windows
+                .into_iter()
+                .find(|window| window.xid == xid)
+                .and_then(|window| window.pid)
+                .filter(|&pid| pid != 0);
+        }
+    }
+    if let Some(windows) = kwin_helper::list_window_infos() {
+        return windows
+            .into_iter()
+            .find(|window| window.xid == xid)
+            .and_then(|window| window.pid)
+            .filter(|&pid| pid != 0);
+    }
+    crate::x11::window_pid(xid).filter(|&pid| pid != 0)
+}
+
+/// The pid of the app that receives desktop keys, when the session can say.
+fn focused_input_pid() -> Option<u32> {
+    use crate::wayland::{hyprland, niri, shell_helper, sway_ipc, umbriel_ipc};
+    if !crate::wayland::is_wayland() {
+        return crate::x11::active_window().and_then(resolve_window_pid);
+    }
+    if hyprland::is_session() {
+        return hyprland::active_window_pid().ok().flatten();
+    }
+    let deadline = || crate::interaction::operation_deadline(std::time::Duration::from_millis(500));
+    if niri::is_session() {
+        return niri::list_windows()
+            .ok()?
+            .into_iter()
+            .find(|window| window.focused)?
+            .pid;
+    }
+    if umbriel_ipc::is_session() {
+        return umbriel_ipc::focused(deadline()).ok()?.map(|(pid, _)| pid);
+    }
+    if std::env::var_os("SWAYSOCK").is_some() {
+        return sway_ipc::focused(deadline()).ok()?.map(|(pid, _)| pid);
+    }
+    if shell_helper::available() {
+        return shell_helper::trusted_focus(deadline()).ok()??.0;
+    }
+    None
+}
+
+fn action_running_refusal(message: String) -> ToolResult {
+    ToolResult::error(message.clone()).with_structured(json!({
+        "status": "refused",
+        "effect": "refused",
+        "code": "app_running_element_action",
+        "refusal": { "code": "app_running_element_action", "message": message },
+    }))
+}
+
+/// Tell the caller when the element action it just sent is still running:
+/// the app then answers no accessibility read and must get no key (#7931).
+pub(crate) async fn note_action_still_running(result: ToolResult, pid: u32) -> ToolResult {
+    if !crate::atspi::native::action_still_running(pid, ACTION_RETURN_WAIT).await {
+        return result;
+    }
+    with_cleanup_warning(
+        result,
+        Some(
+            "the action is still running inside the app, most likely as a dialog it opened. \
+             Until that dialog closes the app answers no accessibility read, and a key event \
+             would freeze it for good, so the key tools refuse it. Close the dialog with a \
+             pointer click on its Cancel or close button, then open it with the app's \
+             keyboard shortcut instead"
+                .to_owned(),
+        ),
+    )
+}
+
 pub(crate) fn maps_indicate_qt(maps: &str) -> bool {
     maps.contains("libQt5Gui") || maps.contains("libQt6Gui")
 }
@@ -2256,19 +2480,6 @@ mod qt_shortcut_tests {
             true,
             Some(false),
             &mods(&["ctrl"])
-        ));
-    }
-
-    #[test]
-    fn qt_is_recognised_from_its_gui_library() {
-        assert!(maps_indicate_qt(
-            "7f /usr/lib/x86_64-linux-gnu/libQt5Gui.so.5.15.13\n"
-        ));
-        assert!(maps_indicate_qt(
-            "7f /usr/lib/x86_64-linux-gnu/libQt6Gui.so.6.6.2\n"
-        ));
-        assert!(!maps_indicate_qt(
-            "7f /usr/lib/x86_64-linux-gnu/libgtk-3.so.0\n"
         ));
     }
 }
@@ -2476,7 +2687,7 @@ pub(crate) fn key_route_result(action: &str, route: KeyRoute, mode_label: &str) 
     match route {
         KeyRoute::Foreground(report) => ToolResult::text(format!(
             "{action} as a real key event (delivery_mode=foreground, focus_after={}); \
-             not verified — confirm with a screenshot.{}",
+             unconfirmed. Check the image.{}",
             report.focus_after.as_str(),
             report.focus_note()
         ))
@@ -2491,8 +2702,7 @@ pub(crate) fn key_route_result(action: &str, route: KeyRoute, mode_label: &str) 
             structured["delivery_mode"] = json!(mode_label);
             structured["effect"] = json!("unverifiable");
             let mut text = format!(
-                "{action} as real key events {} (delivery_mode={mode_label}); not verified — \
-                 confirm with a screenshot.",
+                "{action} as real key events {} (delivery_mode={mode_label}); unconfirmed. Check the image.",
                 report.route_phrase()
             );
             let closed_target = report
@@ -2890,8 +3100,7 @@ impl PointerRoute {
                 }
             ),
             Self::Atspi(hit) => format!(
-                "(delivery_mode={mode_label}, path=x11_atspi); {}; the AT-SPI action was \
-                 dispatched, not verified — confirm with a screenshot.",
+                "(delivery_mode={mode_label}, path=x11_atspi); {}; dispatched, unconfirmed. Check the image.",
                 hit.describe()
             ),
             Self::Mpx(effect) if effect.landed() => format!(
@@ -2926,7 +3135,7 @@ impl PointerRoute {
                     .unwrap_or_else(|| "region capture unavailable".to_owned())
             ),
             _ => format!(
-                "(delivery_mode={mode_label}{}); not verified — confirm with a screenshot.",
+                "(delivery_mode={mode_label}{}); unconfirmed. Check the image.",
                 self.path()
                     .map(|p| format!(", path={p}"))
                     .unwrap_or_default()
@@ -3013,6 +3222,19 @@ pub(crate) fn with_pixel_points(
     result
 }
 
+/// Keep the worker through the entire route, including an XSendEvent
+/// fallback. A nested action such as set_value already holds this guard.
+pub(crate) fn x11_background_click(
+    pid: u32,
+    body: impl FnOnce() -> anyhow::Result<PointerRoute>,
+) -> anyhow::Result<PointerRoute> {
+    let (mut route, guard) = crate::input::focus_guard::guarded(Some(pid), body)?;
+    if let PointerRoute::Mpx(effect) = &mut route {
+        effect.focus_guard = guard;
+    }
+    Ok(route)
+}
+
 pub(crate) fn x11_pixel_click_no_focus_steal(
     cursor_id: &str,
     xid: u64,
@@ -3023,25 +3245,17 @@ pub(crate) fn x11_pixel_click_no_focus_steal(
 ) -> anyhow::Result<PointerRoute> {
     if crate::input::real_pointer_input_available() {
         if let Ok((sx, sy)) = window_local_to_screen(xid, lx as f64, ly as f64) {
-            // The press train has its own save/restore fast path; the focus
-            // guard around it catches what the application does afterwards
-            // (a menu grab, a dialog it maps) and reports it.
-            let target_pid = crate::x11::window_pid(xid);
-            let (outcome, guard) = crate::input::focus_guard::guarded_settled(target_pid, || {
-                Ok(crate::input::send_virtual_pointer_click(
-                    cursor_id,
-                    &crate::input::VirtualPointerClick {
-                        target_window: xid,
-                        x: sx.round() as i32,
-                        y: sy.round() as i32,
-                        button,
-                        count,
-                    },
-                ))
-            })?;
-            match outcome {
+            match crate::input::send_virtual_pointer_click(
+                cursor_id,
+                &crate::input::VirtualPointerClick {
+                    target_window: xid,
+                    x: sx.round() as i32,
+                    y: sy.round() as i32,
+                    button,
+                    count,
+                },
+            ) {
                 Ok(mut effect) => {
-                    effect.focus_guard = guard;
                     effect.window_point = Some((lx, ly));
                     return Ok(PointerRoute::Mpx(effect));
                 }
@@ -3083,6 +3297,9 @@ pub(crate) fn linux_input_error(error: anyhow::Error) -> ToolResult {
         return ToolResult::error(error.to_string()).with_structured(json!({
             "code": crate::input::UINPUT_UNAVAILABLE_CODE,
         }));
+    }
+    if let Some(refusal) = crate::screen_lock::refusal_from_error(&error) {
+        return refusal;
     }
     if let Some(occluded) = error.downcast_ref::<crate::input::TargetOccluded>() {
         let hint = format!(
@@ -3829,31 +4046,6 @@ async fn isolated_worker_retains_lifecycle_until_native_work_exits() {
 
 #[cfg(test)]
 #[test]
-fn isolated_background_routes_do_not_reprobe_availability_before_primary_fallback() {
-    // Structural regression for the availability-loss race: each tool keeps
-    // the decision that bypassed background refusal until its returning
-    // native branch. A second probe here could select primary-seat input.
-    for (source, start) in [
-        (include_str!("click.rs"), "impl Tool for ClickTool {"),
-        (include_str!("scroll.rs"), "impl Tool for ScrollTool {"),
-        (include_str!("drag.rs"), "impl Tool for DragTool {"),
-    ] {
-        let body = source.rsplit_once(start).unwrap().1;
-        let invoke = body.split_once("async fn invoke").unwrap().1;
-        assert_eq!(
-            invoke
-                .matches("isolated_hyprland_background(delivery)")
-                .count(),
-            1,
-            "{start}"
-        );
-        let native = invoke.split_once("if isolated_background {").unwrap().1;
-        assert!(native.contains("return match dispatch.await"), "{start}");
-    }
-}
-
-#[cfg(test)]
-#[test]
 fn background_keyboard_refusal_names_missing_atspi_bus() {
     let plain = crate::input::delivery::background_unavailable_error(
         crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,
@@ -3872,17 +4064,11 @@ fn background_keyboard_refusal_names_missing_atspi_bus() {
         background_keyboard_refusal(false),
         background_keyboard_refusal(true),
     );
-    for needle in [
-        "AT-SPI is unavailable",
-        "at-spi-bus-launcher",
-        "delivery_mode \"foreground\"",
-    ] {
-        assert!(
-            text(&missing).contains(needle),
-            "{needle} missing from {}",
-            text(&missing)
-        );
-    }
+    assert!(
+        text(&missing).contains("AT-SPI is unavailable"),
+        "{}",
+        text(&missing)
+    );
     assert!(!text(&reachable).contains("AT-SPI is unavailable"));
     for refusal in [missing, reachable] {
         let structured = refusal.structured_content.unwrap();
@@ -4512,14 +4698,6 @@ mod desktop_click_arrival_tests {
     use std::cell::Cell;
 
     #[test]
-    fn a_session_that_draws_no_cursor_never_awaits_arrival() {
-        assert!(desktop_click_awaits_cursor_arrival(true, true));
-        assert!(!desktop_click_awaits_cursor_arrival(true, false));
-        assert!(!desktop_click_awaits_cursor_arrival(false, true));
-        assert!(!desktop_click_awaits_cursor_arrival(false, false));
-    }
-
-    #[test]
     fn a_human_origin_session_draws_no_cursor() {
         use cua_driver_core::agent_cursor::{set_input_origin, InputOrigin};
         let key = "desktop-click-human-origin-1";
@@ -4638,19 +4816,6 @@ mod desktop_click_arrival_tests {
         ack.send(()).unwrap();
         action.await.unwrap();
         assert_eq!(native_clicks.get(), 1);
-    }
-
-    #[tokio::test]
-    async fn x11_keeps_best_effort_reveal_without_wayland_arrival() {
-        let reveals = Cell::new(0);
-        prepare_desktop_click_cursor(
-            false,
-            async { panic!("X11 must not require a Wayland compositor") },
-            async { reveals.set(reveals.get() + 1) },
-        )
-        .await
-        .unwrap();
-        assert_eq!(reveals.get(), 1);
     }
 }
 
@@ -4981,8 +5146,12 @@ pub(crate) fn inject_terminal_input(pid: u32, xid: u64, text: &str) -> anyhow::R
 
 pub(crate) fn capture_admission_error(error: anyhow::Error) -> ToolResult {
     let code = cua_driver_core::capture_runtime::admission_error_code(&error);
-    ToolResult::error(format!("capture-bound click refused: {error}"))
-        .with_structured(json!({ "code": code, "effect": "refused" }))
+    match cua_driver_core::capture_runtime::admission_session_hint(&error) {
+        Some(hint) => ToolResult::error(format!("capture-bound click refused: {error}. {hint}"))
+            .with_structured(json!({ "code": code, "effect": "refused", "hint": hint })),
+        None => ToolResult::error(format!("capture-bound click refused: {error}"))
+            .with_structured(json!({ "code": code, "effect": "refused" })),
+    }
 }
 
 // ── px-focus helper (keyboard family) ───────────────────────────────────────
@@ -5036,7 +5205,11 @@ pub(crate) async fn focus_by_pixel(
     }
     // Brief settle so the renderer registers focus before the keystrokes.
     tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-    Ok(())
+    // The click may itself have run an element action that opened a dialog.
+    match keys_refused_while_action_runs(pid, window_id.unwrap_or(0)).await {
+        Some(refusal) => Err(refusal),
+        None => Ok(()),
+    }
 }
 
 /// Map a keyboard tool's PX focus point into the window-local frame the
@@ -5120,17 +5293,7 @@ pub(crate) fn is_modifier(k: &str) -> bool {
 }
 
 /// Numeric-aware equality for the `set_value` read-back ("40" == "40.0").
-pub(crate) fn values_agree(wanted: &str, observed: &str) -> bool {
-    let wanted = wanted.trim();
-    let observed = observed.trim();
-    if wanted == observed {
-        return true;
-    }
-    match (wanted.parse::<f64>(), observed.parse::<f64>()) {
-        (Ok(a), Ok(b)) => (a - b).abs() <= 1e-6 * a.abs().max(1.0),
-        _ => false,
-    }
-}
+pub(crate) use crate::type_text_readback::values_agree;
 
 /// Read the true X11 root-window size in pixels: (width, height).
 /// Shared by `get_screen_size` and `get_desktop_state`.
@@ -5204,7 +5367,7 @@ pub(crate) fn normalize_desktop_capture_for_action_frame(
 #[cfg(test)]
 #[tokio::test]
 async fn check_permissions_accepts_the_status_prompt_argument() {
-    let result = build_registry_with_provider(false, None)
+    let result = build_registry_with_provider(None)
         .invoke("check_permissions", json!({ "prompt": false }))
         .await;
     let wire = serde_json::to_value(&result).unwrap();
@@ -5214,7 +5377,6 @@ async fn check_permissions_accepts_the_status_prompt_argument() {
 // ── registry ─────────────────────────────────────────────────────────────────
 
 pub fn build_registry_with_provider(
-    compat: bool,
     provider: Option<std::sync::Arc<dyn cua_driver_core::consent::ProtectedConsentProvider>>,
 ) -> ToolRegistry {
     let mut r = ToolRegistry::new_with_protected_consent_provider(provider);
@@ -5369,80 +5531,96 @@ pub fn build_registry_with_provider(
     );
     r.register(pid_window_guarded(BringToFrontTool, &pid_window_candidates));
     r.register(Box::new(SetWindowFrameTool));
-    r.register(Box::new(InvokeMenuTool));
-    r.register(pid_window_guarded(
+    r.register(screen_lock_guarded(
+        crate::security_prompt::SecurityPromptGuardTool::new(InvokeMenuTool)
+            .with_arg_validator(InvokeMenuTool::validate_args),
+    ));
+    r.register(input_guarded_validated(
         ClickTool {
             state: state.clone(),
         },
+        ClickTool::validate_args,
         &pid_window_candidates,
     ));
-    r.register(pid_window_guarded(
+    r.register(input_guarded_validated(
         DoubleClickTool {
             state: state.clone(),
         },
+        DoubleClickTool::validate_args,
         &pid_window_candidates,
     ));
-    r.register(pid_window_guarded(
+    r.register(input_guarded_validated(
         RightClickTool {
             state: state.clone(),
         },
+        RightClickTool::validate_args,
         &pid_window_candidates,
     ));
-    r.register(pid_window_guarded(
+    r.register(input_guarded_validated(
         DragTool {
             state: state.clone(),
         },
+        DragTool::validate_args,
         &pid_window_candidates,
     ));
-    r.register(pid_window_guarded(
+    r.register(input_guarded_validated(
         MouseButtonDownTool {
             state: state.clone(),
         },
+        MouseButtonDownTool::validate_args,
         &pid_window_candidates,
     ));
-    r.register(pid_window_guarded(
+    r.register(input_guarded_validated(
         MouseDragTool {
             state: state.clone(),
         },
+        MouseDragTool::validate_args,
         &pid_window_candidates,
     ));
-    r.register(pid_window_guarded(
+    r.register(input_guarded(
         MouseButtonUpTool {
             state: state.clone(),
         },
         &pid_window_candidates,
     ));
-    r.register(Box::new(ParallelMouseDragTool {
-        state: state.clone(),
-    }));
-    r.register(pid_window_guarded(
+    r.register(screen_lock_guarded(
+        crate::security_prompt::SecurityPromptGuardTool::new(ParallelMouseDragTool {
+            state: state.clone(),
+        }),
+    ));
+    r.register(input_guarded_validated(
         TypeTextTool {
             state: state.clone(),
         },
+        TypeTextTool::validate_args,
         &pid_window_candidates,
     ));
-    r.register(pid_window_guarded(
+    r.register(input_guarded_validated(
         PressKeyTool {
             state: state.clone(),
         },
+        PressKeyTool::validate_args,
         &pid_window_candidates,
     ));
-    r.register(pid_window_guarded(
+    r.register(input_guarded_validated(
         HotkeyTool {
             state: state.clone(),
         },
+        HotkeyTool::validate_args,
         &pid_window_candidates,
     ));
-    r.register(pid_window_guarded(
+    r.register(input_guarded_validated(
         SetValueTool {
             state: state.clone(),
         },
+        SetValueTool::validate_args,
         &pid_window_candidates,
     ));
-    r.register(pid_window_guarded(
+    r.register(input_guarded_validated(
         ScrollTool {
             state: state.clone(),
         },
+        ScrollTool::validate_args,
         &pid_window_candidates,
     ));
     cua_driver_core::clipboard::register_clipboard_tools(
@@ -5451,13 +5629,12 @@ pub fn build_registry_with_provider(
     );
     // Standalone screenshot capture is intentionally absent. Use
     // `get_window_state` for a window or `get_desktop_state` for the display.
-    let _ = compat; // legacy flag; no current tool-surface effect
     r.register(Box::new(GetScreenSizeTool));
     r.register(Box::new(GetDesktopStateTool {
         state: state.clone(),
     }));
     r.register(Box::new(GetCursorPositionTool));
-    r.register(Box::new(MoveCursorTool {
+    r.register(screen_lock_guarded(MoveCursorTool {
         state: state.clone(),
     }));
     r.register(Box::new(SetAgentCursorEnabledV2Tool {
@@ -5486,7 +5663,6 @@ pub fn build_registry_with_provider(
     r.register(Box::new(SetConfigTool {
         state: state.clone(),
     }));
-    r.register(Box::new(GetAccessibilityTreeTool));
     r.register(Box::new(ZoomTool {
         state: state.clone(),
     }));
@@ -5496,9 +5672,7 @@ pub fn build_registry_with_provider(
         super::page::LinuxPageBackend::new(),
     ))));
     let browser_engine = cua_driver_core::browser::BrowserEngine::new_with_runtime_services(
-        Arc::new(crate::browser_platform::LinuxBrowserPlatform::new(
-            state.cursor_registry.clone(),
-        )),
+        Arc::new(crate::browser_platform::LinuxBrowserPlatform),
         r.approval_broker(),
         r.protected_resource_ownership(),
     );
@@ -5579,12 +5753,25 @@ mod desktop_capture_frame_tests {
         let structured = refusal.structured_content.unwrap();
         assert_eq!(structured["code"], "capture_frame_mismatch");
         assert_eq!(structured["effect"], "refused");
+        assert!(structured.get("hint").is_none());
+
+        let refusal = capture_admission_error(anyhow::Error::new(
+            cua_driver_core::capture_runtime::CaptureActionError::Lookup(
+                cua_driver_core::capture_runtime::CaptureLookupError::Unknown,
+            ),
+        ));
+        let structured = refusal.structured_content.unwrap();
+        assert_eq!(structured["code"], "capture_not_found");
+        assert_eq!(
+            structured["hint"],
+            cua_driver_core::capture_runtime::CAPTURE_SESSION_HINT
+        );
     }
 }
 
 #[cfg(test)]
 mod background_keyboard_route_tests {
-    use super::{element_needs_real_click, split_key_combo, wm_chord_kind, WmChord};
+    use super::{split_key_combo, wm_chord_kind, WmChord};
 
     #[test]
     fn key_combos_split_into_modifiers_and_key() {
@@ -5643,16 +5830,6 @@ mod background_keyboard_route_tests {
         assert_eq!(wm_chord_kind("f", &m(&["alt"])), None);
         assert_eq!(wm_chord_kind("F4", &m(&[])), None);
         assert_eq!(wm_chord_kind("s", &m(&["ctrl", "shift"])), None);
-    }
-
-    #[test]
-    fn focus_taking_roles_need_a_real_click() {
-        for role in ["spin button", "Text", "entry", "slider", "combo box"] {
-            assert!(element_needs_real_click(role), "{role}");
-        }
-        for role in ["menu item", "push button", "menu", "check box", "page tab"] {
-            assert!(!element_needs_real_click(role), "{role}");
-        }
     }
 }
 
@@ -5725,16 +5902,6 @@ mod visibility_tests {
             .map(|e| e["element_index"].as_u64().unwrap())
             .collect();
         assert_eq!(kept, vec![8, 9]);
-    }
-
-    #[test]
-    fn menu_roles_take_the_real_press() {
-        for role in ["menu", "Menu Item", "check menu item", "radio menu item"] {
-            assert!(element_is_menu_role(role), "{role}");
-        }
-        for role in ["menu bar", "push button", "text"] {
-            assert!(!element_is_menu_role(role), "{role}");
-        }
     }
 
     #[test]

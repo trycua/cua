@@ -290,7 +290,7 @@ jobs:
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: libs/cua
-          key: cli-${{ matrix.arch }}
+          shared-key: libs-cua-image-cli
       - name: Build the cua CLI
         working-directory: libs/cua
         run: cargo build --release --locked -p cua-cli --features byoc
@@ -301,15 +301,47 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  driver:
+    needs: meta
+    if: ${{ !startsWith(github.head_ref, 'release-please--branches--') && (inputs.promote_run == '' && inputs.doctor_children == '') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.meta.outputs.arch_matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - name: Install build dependencies
+        uses: ./.github/actions/apt-install
+        with:
+          packages: >-
+            build-essential pkg-config libx11-dev libxi-dev libxtst-dev libxext-dev libwayland-dev libxkbcommon-dev
+      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: ./.github/actions/rust-cache
+        with:
+          workspaces: libs/cua-driver/rust
+      - name: Build cua-driver
+        working-directory: libs/cua-driver/rust
+        env:
+          CUA_DRIVER_GIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: cargo build --release --locked -p cua-driver --features cua-driver/portal-input
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cua-driver-linux-${{ matrix.arch }}
+          path: libs/cua-driver/rust/target/release/cua-driver
+          if-no-files-found: error
+          retention-days: 7
+
   # Each tier and arch runs its release pipeline (libs/images/linux/release.json)
   # up to the doctored artifacts: build, every gate (doctor lanes under runc,
   # gVisor and QEMU, conformance, the per-claim token path, eval parity) and
   # the content digest. `cua images release` reproduces a job locally:
   #   cua images release libs/images/linux --tier TIER --arch ARCH --stamp STAMP --steps prepare,build,gate,stage
   release:
-    needs: [meta, spacesd, cli]
+    needs: [meta, spacesd, cli, driver]
     # spacesd is skipped unless source=local; run anyway, but not after a failure.
-    if: ${{ !cancelled() && needs.meta.result == 'success' && needs.cli.result == 'success' && needs.spacesd.result != 'failure' }}
+    if: ${{ !cancelled() && needs.meta.result == 'success' && needs.cli.result == 'success' && needs.driver.result == 'success' && needs.spacesd.result != 'failure' }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.meta.outputs.release_matrix) }}
@@ -334,6 +366,10 @@ jobs:
         with:
           name: cua-cli-linux-${{ matrix.arch }}
           path: ${{ runner.temp }}/bin
+      - uses: ./.github/actions/download-fresh-artifact
+        with:
+          name: cua-driver-linux-${{ matrix.arch }}
+          path: ${{ runner.temp }}/driver
       - name: Set up pasta (secure network)
         uses: ./.github/actions/setup-pasta
       - name: Host tools (QEMU, firmware, gVisor, crane)
@@ -346,6 +382,10 @@ jobs:
       # so an agent in a Space can run `cua spaces create`; every tier is FROM slim.
       - name: Stage the cua CLI for the image
         run: CUA_CLI_BIN="$RUNNER_TEMP/bin/cua" libs/images/linux/build-cua-cli-linux.sh "$ARCH"
+      # The slim tier also bakes this commit's standalone cua-driver binary (built by the
+      # driver job above) into /usr/local/bin/cua-driver; every tier is FROM slim.
+      - name: Stage cua-driver for the image
+        run: CUA_DRIVER_BIN="$RUNNER_TEMP/driver/cua-driver" libs/images/linux/build-cua-driver-linux.sh "$ARCH"
       - name: cua images release (build, gates, stage)
         run: |
           # prepare only builds cua-spacesd from source: skip it unless the
@@ -846,7 +886,7 @@ jobs:
 
   # A failed scheduled run opens (or comments on) one tracking issue.
   report-schedule-failure:
-    needs: [meta, spacesd, cli, release, plain, changes, push, publish]
+    needs: [meta, spacesd, cli, driver, release, plain, changes, push, publish]
     if: failure() && github.event_name == 'schedule'
     runs-on: ubuntu-latest
     permissions:

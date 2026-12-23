@@ -133,10 +133,11 @@ struct ForegroundGuard {
     bool grab = false;
     bool dnd = false;
     bool constraint = false;
+    bool own_constraint = false;
     bool exact_keyboard_focus = false;
     bool exact_pointer_focus = false;
 
-    ForegroundFailureReason activation_failure() const {
+    ForegroundFailureReason activation_failure(bool allow_own_constraint = false) const {
         if (!exact_root) return ForegroundFailureReason::exact_root;
         if (!primary_binding) return ForegroundFailureReason::primary_binding;
         if (peer_conflict) return ForegroundFailureReason::peer_conflict;
@@ -144,17 +145,26 @@ struct ForegroundGuard {
         if (physical_buttons) return ForegroundFailureReason::physical_buttons;
         if (grab) return ForegroundFailureReason::grab;
         if (dnd) return ForegroundFailureReason::dnd;
-        if (constraint) return ForegroundFailureReason::constraint;
+        // Keyboard-only actions may reach a target that already holds keyboard
+        // focus when the active pointer constraint belongs to that same target,
+        // so modal pointer locks can be confirmed or cancelled without moving
+        // the pointer or stealing focus.
+        if (constraint && !(allow_own_constraint && own_constraint && exact_keyboard_focus))
+            return ForegroundFailureReason::constraint;
         return ForegroundFailureReason::none;
     }
-    ForegroundFailureReason dispatch_failure(bool needs_pointer = true) const {
-        const auto failure = activation_failure();
+    ForegroundFailureReason dispatch_failure(bool needs_pointer = true, bool allow_own_constraint = false) const {
+        const auto failure = activation_failure(!needs_pointer && allow_own_constraint);
         if (failure != ForegroundFailureReason::none) return failure;
         if (!exact_keyboard_focus) return ForegroundFailureReason::keyboard_focus;
         if (needs_pointer && !exact_pointer_focus) return ForegroundFailureReason::pointer_focus;
         return ForegroundFailureReason::none;
     }
-    bool can_activate() const { return activation_failure() == ForegroundFailureReason::none; }
-    bool can_dispatch(bool needs_pointer = true) const { return dispatch_failure(needs_pointer) == ForegroundFailureReason::none; }
+    bool can_activate(bool allow_own_constraint = false) const {
+        return activation_failure(allow_own_constraint) == ForegroundFailureReason::none;
+    }
+    bool can_dispatch(bool needs_pointer = true, bool allow_own_constraint = false) const {
+        return dispatch_failure(needs_pointer, allow_own_constraint) == ForegroundFailureReason::none;
+    }
 };
 } // namespace cua::hyprland

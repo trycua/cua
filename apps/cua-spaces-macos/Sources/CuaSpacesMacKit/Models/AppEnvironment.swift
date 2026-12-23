@@ -284,9 +284,23 @@ public enum AppEnvironment {
     /// supervisor move to it.
     static func reconnect(_ model: AppModel, supervisor: DaemonSupervisor) async -> Bool {
         let made: LiveSpacesBackend? = await Task.detached(priority: .userInitiated) {
+            // Do not launch `cua daemon start` while this app's own daemon is
+            // still alive and merely slow; open a fresh client instead, and
+            // refuse an embedded fallback while that daemon runs.
+            if supervisor.hasLiveOwnDaemon() {
+                guard let live = try? LiveSpacesBackend.make(), live.cua.mode() == .daemon else {
+                    NSLog("Cua Spaces: reconnect: the cua daemon is still alive but did not accept a daemon connection; keeping supervision")
+                    return nil
+                }
+                return live
+            }
             var daemonError: String?
             let live = try? makeLiveBackend(supervisor: supervisor, daemonError: &daemonError)
             if let daemonError { NSLog("Cua Spaces: reconnect: %@", daemonError) }
+            if let live, live.cua.mode() != .daemon, supervisor.hasLiveOwnDaemon() {
+                NSLog("Cua Spaces: reconnect: skipping embedded fallback while this app's daemon is alive")
+                return nil
+            }
             return live
         }.value
         guard let live = made, let pending = model.backend as? PendingSpacesBackend else { return false }
@@ -390,6 +404,10 @@ public enum AppEnvironment {
     nonisolated static func startDaemon(_ supervisor: DaemonSupervisor?) -> String? {
         guard let supervisor else { return nil }
         guard let first = supervisor.start() else { return nil }
+        if supervisor.hasLiveOwnDaemon() {
+            NSLog("Cua Spaces: not retrying `cua daemon start` while this app's daemon is still alive: %@", first)
+            return first
+        }
         NSLog("Cua Spaces: starting the cua daemon failed, trying again: %@", first)
         return supervisor.start()
     }

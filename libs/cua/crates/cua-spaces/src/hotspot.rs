@@ -402,10 +402,19 @@ impl crate::Spaces {
                         if !map.contains_key(&key) {
                             return Ok(Attempt::Unsupported);
                         }
-                        let fresh = space
-                            .start_hotspot(options)
-                            .await
-                            .map_err(|e| e.to_string())?;
+                        let fresh = match space.start_hotspot(options).await {
+                            Ok(fresh) => fresh,
+                            Err(e) => {
+                                if matches!(
+                                    e,
+                                    crate::Error::Env(cua_spacesd_client::Error::Transport(_))
+                                ) {
+                                    drop(map);
+                                    spaces.forget_stale_connection(&key).await;
+                                }
+                                return Err(e.to_string());
+                            }
+                        };
                         tracing::info!(space = %key, "hotspot re-attached after the guest daemon restarted");
                         *mine.lock().expect("hotspot id") = Some(fresh.id().to_string());
                         if let Some(old) = map.insert(key, fresh) {

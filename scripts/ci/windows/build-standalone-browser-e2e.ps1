@@ -8,7 +8,7 @@
 # run-rust-standalone-browser-e2e.ps1 -PrebuiltDir.
 #
 # Layout of -OutputDir:
-#   driver\cua-driver.exe
+#   driver\cua-driver.exe (CD supplies its signed build directly to each shard)
 #   tests\standalone_browser_behavior_test.exe
 #   report\cua-e2e-report.exe
 #   test-apps\harness-electron\...   (the Electron foreground sentinel)
@@ -42,15 +42,18 @@ function Invoke-Cargo {
     }
 }
 
-Invoke-Cargo @("build", "--release", "-p", "cua-driver")
-Invoke-Cargo @("build", "--release", "-p", "cua-driver-testkit", "--bin", "cua-e2e-report")
+$driverFromCD = $env:CUA_E2E_BROWSER_DRIVER_FROM_CD -eq "1"
+if (-not $driverFromCD) {
+    Invoke-Cargo @("build", "--locked", "--release", "-p", "cua-driver")
+}
+Invoke-Cargo @("build", "--locked", "--release", "-p", "cua-driver-testkit", "--bin", "cua-e2e-report")
 
 # `cargo test --no-run` prints the test binary's path only in its JSON
 # messages; the file name carries a hash, so read it from there.
 Write-Host "[RUN] cargo test --no-run standalone_browser_behavior_test" -ForegroundColor Yellow
 Push-Location $rustRoot
 try {
-    $messages = @(& cargo test --release -p cua-driver-e2e --test standalone_browser_behavior_test --no-run --message-format=json)
+    $messages = @(& cargo test --locked --release -p cua-driver-e2e --test standalone_browser_behavior_test --no-run --message-format=json)
     if ($LASTEXITCODE -ne 0) { throw "building the standalone-browser test binary failed with exit code $LASTEXITCODE" }
 } finally {
     Pop-Location
@@ -77,7 +80,9 @@ if (-not (Test-Path (Join-Path $sentinelDir "CuaTestHarness.Electron.exe"))) {
 }
 
 New-Item -ItemType Directory -Force (Join-Path $OutputDir "driver"), (Join-Path $OutputDir "tests"), (Join-Path $OutputDir "report"), (Join-Path $OutputDir "test-apps") | Out-Null
-Copy-Item -LiteralPath (Join-Path $rustRoot "target\release\cua-driver.exe") -Destination (Join-Path $OutputDir "driver\cua-driver.exe")
+if (-not $driverFromCD) {
+    Copy-Item -LiteralPath (Join-Path $rustRoot "target\release\cua-driver.exe") -Destination (Join-Path $OutputDir "driver\cua-driver.exe")
+}
 Copy-Item -LiteralPath $testExe -Destination (Join-Path $OutputDir "tests\standalone_browser_behavior_test.exe")
 Copy-Item -LiteralPath (Join-Path $rustRoot "target\release\cua-e2e-report.exe") -Destination (Join-Path $OutputDir "report\cua-e2e-report.exe")
 Copy-Item -LiteralPath $sentinelDir -Destination (Join-Path $OutputDir "test-apps\harness-electron") -Recurse

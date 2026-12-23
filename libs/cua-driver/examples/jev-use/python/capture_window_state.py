@@ -18,7 +18,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from driver_env import driver_environment
+from driver_env import DRIVER_ARGS, driver_environment
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from run import Driver
@@ -46,7 +46,9 @@ async def capture(
     pid: int, title: str, source: str, max_depth: int | None = None
 ) -> dict[str, Any]:
     params = StdioServerParameters(
-        command=os.getenv("CUA_DRIVER_BIN", "cua-driver"), args=["mcp"], env=driver_environment()
+        command=os.getenv("CUA_DRIVER_BIN", "cua-driver"),
+        args=DRIVER_ARGS,
+        env=driver_environment(),
     )
     async with stdio_client(params) as (read, write):
         async with ClientSession(read, write) as session:

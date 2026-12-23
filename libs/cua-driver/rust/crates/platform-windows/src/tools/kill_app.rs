@@ -63,7 +63,7 @@ impl Tool for KillAppTool {
             .and_then(Value::as_i64)
             .filter(|pid| *pid > 0)
             .ok_or_else(|| "kill_app requires a positive integer pid".to_owned())?;
-        let fingerprint = crate::browser_platform::WindowsBrowserPlatform::default()
+        let fingerprint = crate::browser_platform::WindowsBrowserPlatform
             .process_fingerprint(pid)
             .await
             .map_err(|error| error.message)?;

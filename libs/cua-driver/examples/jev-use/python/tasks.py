@@ -24,8 +24,8 @@ from typing import TYPE_CHECKING, Any, Literal, Mapping, Protocol
 from urllib.request import Request, urlopen
 
 from sources import (
-    BrowserSemanticSource,
     Candidate,
+    FixturePageSource,
     NativeAccessibilitySource,
     VisualRegionSource,
 )
@@ -75,13 +75,13 @@ class TaskSources:
     Driver refused background delivery on an earlier step.
     """
 
-    page: BrowserSemanticSource | None = None
+    page: FixturePageSource | None = None
     visual: VisualRegionSource | None = None
     visual_path: bool = False
     ax: NativeAccessibilitySource | None = None
     foreground_ids: frozenset[str] = frozenset()
 
-    def require_page(self) -> BrowserSemanticSource:
+    def require_page(self) -> FixturePageSource:
         if self.page is None:
             raise ValueError("this task needs a browser page source")
         return self.page
@@ -126,7 +126,7 @@ DEFAULT_MAX_STEPS = 4
 FIELD_NAME = "verification value"
 SUBMIT_NAME = "Submit"
 SUBMIT_IDS = frozenset({"submit-form", "submit-form-foreground"})
-FIXTURE_ACTION_KINDS = frozenset({"browser_type", "browser_click", "click"})
+FIXTURE_ACTION_KINDS = frozenset({"browser_cdp", "click"})
 
 HISTORY_OUTCOMES = {
     "type-verification-value": "typed the required token into the verification field",
@@ -224,8 +224,8 @@ class FixtureFormTask:
     def candidates(self, sources: TaskSources) -> list[Candidate]:
         """Build the closed candidate set for one decision.
 
-        Page-structure refs always win. The capture-bound visual Submit is offered
-        only when no Submit ref exists. A visual source with ``foreground``
+        Page controls always win. The capture-bound visual Submit is offered
+        only when no Submit button exists. A visual source with ``foreground``
         delivery yields a distinct ``submit-form-foreground`` candidate after
         Driver refused background delivery; the chooser must pick it explicitly.
         """
@@ -289,7 +289,7 @@ class FixtureFormTask:
         The raw field value never leaves the runner; the model receives only whether
         the field is empty, holds the required token, or holds something else.
 
-        ``submit_button`` is ``available`` for a clickable page-structure ref. When
+        ``submit_button`` is ``available`` for a clickable page button. When
         the page structure has none and the capture-bound visual path is enabled
         (``visual_path``), it is ``visual_only`` if this observation holds a unique
         validated visual Submit region, ``visual_check_pending`` if no visual regions
@@ -345,7 +345,7 @@ def fixture_sources(
 ) -> TaskSources:
     """Build one step's sources from a browser snapshot and optional visual parse."""
     return TaskSources(
-        BrowserSemanticSource(snapshot),
+        FixturePageSource(snapshot),
         (
             None
             if visual is None

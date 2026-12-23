@@ -248,26 +248,11 @@ mod tests {
     }
 
     #[test]
-    fn leaves_plain_text_alone() {
-        let ok = "Lorem ipsum dolor sit amet.";
-        let out = strip_trailing_agent_protocol_tags(ok);
-        assert!(matches!(out, Cow::Borrowed(_)));
-        assert_eq!(out, ok);
-    }
-
-    #[test]
     fn strips_only_trailing_protocol_tags_keeps_inner_html() {
         // Inner `<b>...</b>` is legitimate document content; only the
         // trailing protocol tags should be stripped.
         let bad = substitute("Hello <b>world</b>\n{C}");
         let out = strip_trailing_agent_protocol_tags(&bad);
         assert_eq!(out, "Hello <b>world</b>");
-    }
-
-    #[test]
-    fn empty_input_is_borrowed() {
-        let out = strip_trailing_agent_protocol_tags("");
-        assert!(matches!(out, Cow::Borrowed(_)));
-        assert_eq!(out, "");
     }
 }

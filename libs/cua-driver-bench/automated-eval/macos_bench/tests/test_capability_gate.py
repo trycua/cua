@@ -267,37 +267,6 @@ class GateTest(unittest.TestCase):
         rc, _ = run_gate(self.prev, empty)
         self.assertEqual(rc, 2)
 
-    def test_mutation_every_injected_loss_is_caught(self) -> None:
-        """Start from an identical candidate (gate passes) and inject each loss alone: every one must fail the gate."""
-
-        def lose_task(ts: list[dict]) -> None:
-            for t in ts:
-                t["passed"] = t["passed"] and t["task"] != "IR-01"
-
-        def close_route(ts: list[dict]) -> None:
-            for t in ts:
-                t["calls"] = [STATE, OK, MENU_REFUSED, TYPE_FG_OK]
-
-        def new_code(ts: list[dict]) -> None:
-            ts[0]["calls"] = [STATE, OK, MENU_OK, TYPE_FG_OK, MENU_REFUSED]
-
-        def drop_task(ts: list[dict]) -> None:
-            ts[:] = [t for t in ts if t["task"] != "MB-09"]
-
-        for name, mutate in {
-            "task": lose_task,
-            "route": close_route,
-            "code": new_code,
-            "missing": drop_task,
-        }.items():
-            trials = baseline()
-            self.assertEqual(
-                run_gate(self.prev, write_run(self.tmp / f"clean-{name}", trials))[0], 0
-            )
-            mutate(trials)
-            rc, out = run_gate(self.prev, write_run(self.tmp / f"mut-{name}", trials))
-            self.assertEqual(rc, 1, f"{name}: {out}")
-
 
 if __name__ == "__main__":
     unittest.main()

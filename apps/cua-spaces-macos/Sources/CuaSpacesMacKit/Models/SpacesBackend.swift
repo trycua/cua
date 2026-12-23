@@ -61,8 +61,9 @@ public protocol SpacesBackend: AnyObject, Sendable {
     /// `gpu_support`), for the New Space wizard; `nil` when unknown.
     func gpuChoices() async -> [AppGpuChoice]?
     /// Your machines that provide Spaces (the SDK's `Spaces.hosts()`), for
-    /// the New Space wizard's Run on menu; none when they cannot be read.
-    func hosts() async -> [AppSpaceHost]
+    /// the New Space wizard's Run on menu. Throws when they cannot be read
+    /// or the lookup times out.
+    func hosts() async throws -> [AppSpaceHost]
     /// The hostname a reachable Space's cua-spacesd reported at the last
     /// `rows()` probe (a relay machine's, to match its enrolled device).
     func reportedHostname(id: String) -> String?
@@ -467,7 +468,7 @@ public extension SpacesBackend {
     func usage(id: String) async -> AppSpaceUsage? { nil }
     func resources(visible: Bool) async -> CuaSDK.ResourcesSnapshot? { nil }
     func gpuChoices() async -> [AppGpuChoice]? { nil }
-    func hosts() async -> [AppSpaceHost] { [] }
+    func hosts() async throws -> [AppSpaceHost] { [] }
     func reportedHostname(id: String) -> String? { nil }
     func localRuntimes() async -> (ready: [String], details: [String: String])? {
         await localBackends().map { (ready: $0, details: [:]) }
@@ -711,12 +712,18 @@ public final class LiveSpacesBackend: SpacesBackend, @unchecked Sendable {
     }
 
     /// Bounded: each machine is asked for its limits (the SDK waits a few
-    /// seconds for each, all at once).
-    public func hosts() async -> [AppSpaceHost] {
-        let result = await withTimeout(seconds: Self.probeSeconds) { [cua] in
-            try await cua.spaces().hosts()
+    /// seconds for each, all at once). Throws on SDK errors or timeout so
+    /// callers can surface discovery failures instead of an empty picker.
+    public func hosts() async throws -> [AppSpaceHost] {
+        try await Self.boundedHosts { [cua] in
+            try await cua.spaces().hosts().map { appSpaceHost(host: $0) }
         }
-        return ((try? result.get()) ?? []).map { appSpaceHost(host: $0) }
+    }
+
+    static func boundedHosts(seconds: Double = probeSeconds,
+                             deadline: DeadlineScheduler = dispatchDeadline,
+                             _ fetch: @escaping @Sendable () async throws -> [AppSpaceHost]) async throws -> [AppSpaceHost] {
+        try await withTimeout(seconds: seconds, deadline: deadline, fetch).get()
     }
 
     public func add(url: String, token: String?, name: String?) async throws {
@@ -1777,7 +1784,14 @@ public final class FixtureSpacesBackend: SpacesBackend, @unchecked Sendable {
     public var fixtureBackends: [String] = ["docker"]
     /// The fixture account's other machines that provide Spaces.
     public var fixtureHosts: [AppSpaceHost] = []
-    public func hosts() async -> [AppSpaceHost] { await MainActor.run { fixtureHosts } }
+    /// When set, `hosts()` throws this error instead of returning `fixtureHosts`.
+    public var fixtureHostsError: Error?
+    public func hosts() async throws -> [AppSpaceHost] {
+        try await MainActor.run {
+            if let error = fixtureHostsError { throw error }
+            return fixtureHosts
+        }
+    }
     /// The fixture Mac's `runtime.lume`.
     public var fixtureLumeSource: String? = "auto"
     public func lumeSource() async -> String? { await MainActor.run { fixtureLumeSource } }

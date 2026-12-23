@@ -27,10 +27,10 @@ export {
 
 export type VisualDelivery = 'background' | 'foreground';
 
-export type PageRef = {
+export type FixtureControl = {
   role?: string;
   name?: string | null;
-  ref?: string;
+  objectId?: string;
   value?: string | null;
 };
 
@@ -38,7 +38,7 @@ export type BrowserSnapshot = {
   target_id: string;
   tab_id: string;
   capture_id?: string;
-  refs?: PageRef[];
+  controls?: FixtureControl[];
   page?: unknown;
   outline?: string;
 };

@@ -3111,6 +3111,35 @@ impl MicroVmRuntime {
             token,
         ))
     }
+
+    /// Shared deletion body once the per-name lock is held and `st` is loaded.
+    async fn delete_locked(&self, name: &str, mut st: VmState) -> Result<()> {
+        // The pid is gone from `st` once killed: wait for the process itself, then
+        // remove the directory (Windows refuses while the VMM holds its files open).
+        let pid = st.fc_pid;
+        self.kill(&mut st);
+        if let Some(p) = pid {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while host::pid_alive(p) && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        let dir = self.dir(name);
+        let mut tries = 0;
+        loop {
+            match std::fs::remove_dir_all(&dir) {
+                Ok(()) => break,
+                Err(e) if cfg!(windows) && tries < 40 && dir.exists() => {
+                    tries += 1;
+                    let _ = e;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -3189,15 +3218,20 @@ impl Runtime for MicroVmRuntime {
         }
         let lock = self.lock_for(&spec.name);
         let _g = lock.lock().await;
-        // Its tree (the start spec's), for its tree address and members.
-        crate::tree::assign(&tree_key(&spec.name), spec.tree.as_deref())?;
         if let Ok(mut st) = self.load(&spec.name) {
+            if let Some(want) = spec.labels.get(LABEL_CREATE).filter(|v| !v.is_empty())
+                && st.labels.get(LABEL_CREATE) != Some(want)
+            {
+                return Err(VmmError::AlreadyExists(spec.name.clone()));
+            }
             if st.kind == EntryKind::Base {
                 return Err(VmmError::invalid(format!(
                     "{} is a base, not a VM",
                     spec.name
                 )));
             }
+            // Its tree (the start spec's), recorded only after ownership is confirmed.
+            crate::tree::assign(&tree_key(&spec.name), spec.tree.as_deref())?;
             if self.running(&st) {
                 if st.paused {
                     self.ctl(&st.name).resume().await?;
@@ -3301,9 +3335,20 @@ impl Runtime for MicroVmRuntime {
         };
         let _vcpus = self.reserve_vcpus(st.cpus)?;
         let dir = self.dir(&st.name);
-        std::fs::create_dir_all(&dir)?;
+        if let Some(parent) = dir.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        match std::fs::create_dir(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(VmmError::AlreadyExists(spec.name.clone()));
+            }
+            Err(e) => return Err(e.into()),
+        }
         st.pool_member = spec.pool_member;
         let result = async {
+            // Its tree (the start spec's), recorded only after atomic `create_dir`.
+            crate::tree::assign(&tree_key(&spec.name), spec.tree.as_deref())?;
             self.save(&st)?;
             self.boot(&mut st, true, spec.ready_timeout).await?;
             if st.pool_member {
@@ -3449,6 +3494,11 @@ impl Runtime for MicroVmRuntime {
             }
         }
         st.pool_member = false;
+        if let Some(cid) = identity.create_id.as_deref().filter(|v| !v.is_empty()) {
+            st.labels.insert(LABEL_CREATE.into(), cid.to_string());
+        } else {
+            st.labels.remove(LABEL_CREATE);
+        }
         if identity.token.is_some() {
             st.token = identity.token.clone();
         }
@@ -3781,32 +3831,26 @@ impl Runtime for MicroVmRuntime {
     async fn delete(&self, name: &str) -> Result<()> {
         let lock = self.lock_for(name);
         let _g = lock.lock().await;
-        let mut st = self.load(name)?;
-        // The pid is gone from `st` once killed: wait for the process itself, then
-        // remove the directory (Windows refuses while the VMM holds its files open).
-        let pid = st.fc_pid;
-        self.kill(&mut st);
-        if let Some(p) = pid {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-            while host::pid_alive(p) && tokio::time::Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
+        let st = self.load(name)?;
+        self.delete_locked(name, st).await
+    }
+
+    async fn delete_if_owned(&self, name: &str, create_id: &str) -> Result<DeleteOwned> {
+        if create_id.is_empty() {
+            return Ok(DeleteOwned::NotOwned);
         }
-        let dir = self.dir(name);
-        let mut tries = 0;
-        loop {
-            match std::fs::remove_dir_all(&dir) {
-                Ok(()) => break,
-                Err(e) if cfg!(windows) && tries < 40 && dir.exists() => {
-                    tries += 1;
-                    let _ = e;
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-                Err(e) => return Err(e.into()),
-            }
+        let lock = self.lock_for(name);
+        let _g = lock.lock().await;
+        let st = match self.load(name) {
+            Ok(st) => st,
+            Err(VmmError::NotFound(_)) => return Ok(DeleteOwned::NotFound),
+            Err(e) => return Err(e),
+        };
+        if st.labels.get(LABEL_CREATE).map(String::as_str) != Some(create_id) {
+            return Ok(DeleteOwned::NotOwned);
         }
-        Ok(())
+        self.delete_locked(name, st).await?;
+        Ok(DeleteOwned::Deleted)
     }
 
     async fn endpoints(&self, name: &str) -> Result<Endpoints> {
@@ -4415,6 +4459,7 @@ mod tests {
         let id = ClaimIdentity {
             token: Some("t".repeat(32)),
             hostname: None,
+            create_id: None,
         };
         assert!(matches!(
             rt.claim("missing", "space", &id).await,

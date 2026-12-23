@@ -2372,27 +2372,6 @@ def _uniffi_cancel_task(task):
 # Public interface members begin here.
 
 
-class _UniffiFfiConverterBoolean:
-    @classmethod
-    def check_lower(cls, value):
-        return not not value
-
-    @classmethod
-    def lower(cls, value):
-        return 1 if value else 0
-
-    @staticmethod
-    def lift(value):
-        return value != 0
-
-    @classmethod
-    def read(cls, buf):
-        return cls.lift(buf.read_u8())
-
-    @classmethod
-    def write(cls, value, buf):
-        buf.write_u8(value)
-
 
 
 
@@ -2524,6 +2503,27 @@ class _UniffiFfiConverterOptionalString(_UniffiConverterRustBuffer):
         else:
             raise InternalError("Unexpected flag byte for optional type")
 
+class _UniffiFfiConverterBoolean:
+    @classmethod
+    def check_lower(cls, value):
+        return not not value
+
+    @classmethod
+    def lower(cls, value):
+        return 1 if value else 0
+
+    @staticmethod
+    def lift(value):
+        return value != 0
+
+    @classmethod
+    def read(cls, buf):
+        return cls.lift(buf.read_u8())
+
+    @classmethod
+    def write(cls, value, buf):
+        buf.write_u8(value)
+
 class _UniffiFfiConverterUInt64(_UniffiConverterPrimitiveInt):
     CLASS_NAME = "u64"
     VALUE_MIN = 0
@@ -2542,14 +2542,13 @@ class RuntimeAuthorizationOptions:
     """
     Immutable authorization ceiling supplied before a runtime accepts actions.
 """
-    def __init__(self, *, allowed_modes:typing.List[SessionPermissionMode], compatibility_mode:SessionPermissionMode, compatibility_capability_manifest_path:typing.Optional[str] = _DEFAULT, compatibility_bounded_manifest_path:typing.Optional[str], unrestricted_acknowledged:bool, max_session_ttl_seconds:int, max_idle_ttl_seconds:int):
+    def __init__(self, *, allowed_modes:typing.List[SessionPermissionMode], compatibility_mode:SessionPermissionMode, compatibility_capability_manifest_path:typing.Optional[str] = _DEFAULT, unrestricted_acknowledged:bool, max_session_ttl_seconds:int, max_idle_ttl_seconds:int):
         self.allowed_modes = allowed_modes
         self.compatibility_mode = compatibility_mode
         if compatibility_capability_manifest_path is _DEFAULT:
             self.compatibility_capability_manifest_path = None
         else:
             self.compatibility_capability_manifest_path = compatibility_capability_manifest_path
-        self.compatibility_bounded_manifest_path = compatibility_bounded_manifest_path
         self.unrestricted_acknowledged = unrestricted_acknowledged
         self.max_session_ttl_seconds = max_session_ttl_seconds
         self.max_idle_ttl_seconds = max_idle_ttl_seconds
@@ -2558,15 +2557,13 @@ class RuntimeAuthorizationOptions:
 
 
     def __str__(self):
-        return "RuntimeAuthorizationOptions(allowed_modes={}, compatibility_mode={}, compatibility_capability_manifest_path={}, compatibility_bounded_manifest_path={}, unrestricted_acknowledged={}, max_session_ttl_seconds={}, max_idle_ttl_seconds={})".format(self.allowed_modes, self.compatibility_mode, self.compatibility_capability_manifest_path, self.compatibility_bounded_manifest_path, self.unrestricted_acknowledged, self.max_session_ttl_seconds, self.max_idle_ttl_seconds)
+        return "RuntimeAuthorizationOptions(allowed_modes={}, compatibility_mode={}, compatibility_capability_manifest_path={}, unrestricted_acknowledged={}, max_session_ttl_seconds={}, max_idle_ttl_seconds={})".format(self.allowed_modes, self.compatibility_mode, self.compatibility_capability_manifest_path, self.unrestricted_acknowledged, self.max_session_ttl_seconds, self.max_idle_ttl_seconds)
     def __eq__(self, other):
         if self.allowed_modes != other.allowed_modes:
             return False
         if self.compatibility_mode != other.compatibility_mode:
             return False
         if self.compatibility_capability_manifest_path != other.compatibility_capability_manifest_path:
-            return False
-        if self.compatibility_bounded_manifest_path != other.compatibility_bounded_manifest_path:
             return False
         if self.unrestricted_acknowledged != other.unrestricted_acknowledged:
             return False
@@ -2583,7 +2580,6 @@ class _UniffiFfiConverterTypeRuntimeAuthorizationOptions(_UniffiConverterRustBuf
             allowed_modes=_UniffiFfiConverterSequenceTypeSessionPermissionMode.read(buf),
             compatibility_mode=_UniffiFfiConverterTypeSessionPermissionMode.read(buf),
             compatibility_capability_manifest_path=_UniffiFfiConverterOptionalString.read(buf),
-            compatibility_bounded_manifest_path=_UniffiFfiConverterOptionalString.read(buf),
             unrestricted_acknowledged=_UniffiFfiConverterBoolean.read(buf),
             max_session_ttl_seconds=_UniffiFfiConverterUInt64.read(buf),
             max_idle_ttl_seconds=_UniffiFfiConverterUInt64.read(buf),
@@ -2594,7 +2590,6 @@ class _UniffiFfiConverterTypeRuntimeAuthorizationOptions(_UniffiConverterRustBuf
         _UniffiFfiConverterSequenceTypeSessionPermissionMode.check_lower(value.allowed_modes)
         _UniffiFfiConverterTypeSessionPermissionMode.check_lower(value.compatibility_mode)
         _UniffiFfiConverterOptionalString.check_lower(value.compatibility_capability_manifest_path)
-        _UniffiFfiConverterOptionalString.check_lower(value.compatibility_bounded_manifest_path)
         _UniffiFfiConverterBoolean.check_lower(value.unrestricted_acknowledged)
         _UniffiFfiConverterUInt64.check_lower(value.max_session_ttl_seconds)
         _UniffiFfiConverterUInt64.check_lower(value.max_idle_ttl_seconds)
@@ -2604,7 +2599,6 @@ class _UniffiFfiConverterTypeRuntimeAuthorizationOptions(_UniffiConverterRustBuf
         _UniffiFfiConverterSequenceTypeSessionPermissionMode.write(value.allowed_modes, buf)
         _UniffiFfiConverterTypeSessionPermissionMode.write(value.compatibility_mode, buf)
         _UniffiFfiConverterOptionalString.write(value.compatibility_capability_manifest_path, buf)
-        _UniffiFfiConverterOptionalString.write(value.compatibility_bounded_manifest_path, buf)
         _UniffiFfiConverterBoolean.write(value.unrestricted_acknowledged, buf)
         _UniffiFfiConverterUInt64.write(value.max_session_ttl_seconds, buf)
         _UniffiFfiConverterUInt64.write(value.max_idle_ttl_seconds, buf)
@@ -2615,18 +2609,15 @@ class ConfiguredDriverOptions:
     Additive configured-runtime constructor options. Existing callers continue
     to use [`DriverOptions`] and inherit the compatibility session.
 """
-    def __init__(self, *, claude_code_compatibility:bool, authorization:RuntimeAuthorizationOptions):
-        self.claude_code_compatibility = claude_code_compatibility
+    def __init__(self, *, authorization:RuntimeAuthorizationOptions):
         self.authorization = authorization
 
 
 
 
     def __str__(self):
-        return "ConfiguredDriverOptions(claude_code_compatibility={}, authorization={})".format(self.claude_code_compatibility, self.authorization)
+        return "ConfiguredDriverOptions(authorization={})".format(self.authorization)
     def __eq__(self, other):
-        if self.claude_code_compatibility != other.claude_code_compatibility:
-            return False
         if self.authorization != other.authorization:
             return False
         return True
@@ -2635,18 +2626,15 @@ class _UniffiFfiConverterTypeConfiguredDriverOptions(_UniffiConverterRustBuffer)
     @staticmethod
     def read(buf):
         return ConfiguredDriverOptions(
-            claude_code_compatibility=_UniffiFfiConverterBoolean.read(buf),
             authorization=_UniffiFfiConverterTypeRuntimeAuthorizationOptions.read(buf),
         )
 
     @staticmethod
     def check_lower(value):
-        _UniffiFfiConverterBoolean.check_lower(value.claude_code_compatibility)
         _UniffiFfiConverterTypeRuntimeAuthorizationOptions.check_lower(value.authorization)
 
     @staticmethod
     def write(value, buf):
-        _UniffiFfiConverterBoolean.write(value.claude_code_compatibility, buf)
         _UniffiFfiConverterTypeRuntimeAuthorizationOptions.write(value.authorization, buf)
 
 class _UniffiFfiConverterFloat64(_UniffiConverterPrimitiveFloat):
@@ -5551,7 +5539,7 @@ class _UniffiFfiConverterOptionalTypeEmbeddedPermissionMode(_UniffiConverterRust
 
 @dataclass
 class EmbeddedDriverHostOptions:
-    def __init__(self, *, binary_path:str, host_bundle_id:str, socket_path:typing.Optional[str], startup_timeout_ms:typing.Optional[int], shutdown_timeout_ms:typing.Optional[int], permission_mode:typing.Optional[EmbeddedPermissionMode], capability_manifest_path:typing.Optional[str] = _DEFAULT, approve_capability_manifest:bool = False, session_policy_path:typing.Optional[str], approve_session_policy:bool, dangerously_bypass_approvals:bool, environment:typing.List[EmbeddedEnvironmentVariable], inherit_stderr:bool, no_overlay:bool = False, capture_stderr:bool = False):
+    def __init__(self, *, binary_path:str, host_bundle_id:str, socket_path:typing.Optional[str], startup_timeout_ms:typing.Optional[int], shutdown_timeout_ms:typing.Optional[int], permission_mode:typing.Optional[EmbeddedPermissionMode], capability_manifest_path:typing.Optional[str] = _DEFAULT, approve_capability_manifest:bool = False, dangerously_bypass_approvals:bool, environment:typing.List[EmbeddedEnvironmentVariable], inherit_stderr:bool, no_overlay:bool = False, capture_stderr:bool = False):
         self.binary_path = binary_path
         self.host_bundle_id = host_bundle_id
         self.socket_path = socket_path
@@ -5563,8 +5551,6 @@ class EmbeddedDriverHostOptions:
         else:
             self.capability_manifest_path = capability_manifest_path
         self.approve_capability_manifest = approve_capability_manifest
-        self.session_policy_path = session_policy_path
-        self.approve_session_policy = approve_session_policy
         self.dangerously_bypass_approvals = dangerously_bypass_approvals
         self.environment = environment
         self.inherit_stderr = inherit_stderr
@@ -5575,7 +5561,7 @@ class EmbeddedDriverHostOptions:
 
 
     def __str__(self):
-        return "EmbeddedDriverHostOptions(binary_path={}, host_bundle_id={}, socket_path={}, startup_timeout_ms={}, shutdown_timeout_ms={}, permission_mode={}, capability_manifest_path={}, approve_capability_manifest={}, session_policy_path={}, approve_session_policy={}, dangerously_bypass_approvals={}, environment={}, inherit_stderr={}, no_overlay={}, capture_stderr={})".format(self.binary_path, self.host_bundle_id, self.socket_path, self.startup_timeout_ms, self.shutdown_timeout_ms, self.permission_mode, self.capability_manifest_path, self.approve_capability_manifest, self.session_policy_path, self.approve_session_policy, self.dangerously_bypass_approvals, self.environment, self.inherit_stderr, self.no_overlay, self.capture_stderr)
+        return "EmbeddedDriverHostOptions(binary_path={}, host_bundle_id={}, socket_path={}, startup_timeout_ms={}, shutdown_timeout_ms={}, permission_mode={}, capability_manifest_path={}, approve_capability_manifest={}, dangerously_bypass_approvals={}, environment={}, inherit_stderr={}, no_overlay={}, capture_stderr={})".format(self.binary_path, self.host_bundle_id, self.socket_path, self.startup_timeout_ms, self.shutdown_timeout_ms, self.permission_mode, self.capability_manifest_path, self.approve_capability_manifest, self.dangerously_bypass_approvals, self.environment, self.inherit_stderr, self.no_overlay, self.capture_stderr)
     def __eq__(self, other):
         if self.binary_path != other.binary_path:
             return False
@@ -5592,10 +5578,6 @@ class EmbeddedDriverHostOptions:
         if self.capability_manifest_path != other.capability_manifest_path:
             return False
         if self.approve_capability_manifest != other.approve_capability_manifest:
-            return False
-        if self.session_policy_path != other.session_policy_path:
-            return False
-        if self.approve_session_policy != other.approve_session_policy:
             return False
         if self.dangerously_bypass_approvals != other.dangerously_bypass_approvals:
             return False
@@ -5621,8 +5603,6 @@ class _UniffiFfiConverterTypeEmbeddedDriverHostOptions(_UniffiConverterRustBuffe
             permission_mode=_UniffiFfiConverterOptionalTypeEmbeddedPermissionMode.read(buf),
             capability_manifest_path=_UniffiFfiConverterOptionalString.read(buf),
             approve_capability_manifest=_UniffiFfiConverterBoolean.read(buf),
-            session_policy_path=_UniffiFfiConverterOptionalString.read(buf),
-            approve_session_policy=_UniffiFfiConverterBoolean.read(buf),
             dangerously_bypass_approvals=_UniffiFfiConverterBoolean.read(buf),
             environment=_UniffiFfiConverterSequenceTypeEmbeddedEnvironmentVariable.read(buf),
             inherit_stderr=_UniffiFfiConverterBoolean.read(buf),
@@ -5640,8 +5620,6 @@ class _UniffiFfiConverterTypeEmbeddedDriverHostOptions(_UniffiConverterRustBuffe
         _UniffiFfiConverterOptionalTypeEmbeddedPermissionMode.check_lower(value.permission_mode)
         _UniffiFfiConverterOptionalString.check_lower(value.capability_manifest_path)
         _UniffiFfiConverterBoolean.check_lower(value.approve_capability_manifest)
-        _UniffiFfiConverterOptionalString.check_lower(value.session_policy_path)
-        _UniffiFfiConverterBoolean.check_lower(value.approve_session_policy)
         _UniffiFfiConverterBoolean.check_lower(value.dangerously_bypass_approvals)
         _UniffiFfiConverterSequenceTypeEmbeddedEnvironmentVariable.check_lower(value.environment)
         _UniffiFfiConverterBoolean.check_lower(value.inherit_stderr)
@@ -5658,8 +5636,6 @@ class _UniffiFfiConverterTypeEmbeddedDriverHostOptions(_UniffiConverterRustBuffe
         _UniffiFfiConverterOptionalTypeEmbeddedPermissionMode.write(value.permission_mode, buf)
         _UniffiFfiConverterOptionalString.write(value.capability_manifest_path, buf)
         _UniffiFfiConverterBoolean.write(value.approve_capability_manifest, buf)
-        _UniffiFfiConverterOptionalString.write(value.session_policy_path, buf)
-        _UniffiFfiConverterBoolean.write(value.approve_session_policy, buf)
         _UniffiFfiConverterBoolean.write(value.dangerously_bypass_approvals, buf)
         _UniffiFfiConverterSequenceTypeEmbeddedEnvironmentVariable.write(value.environment, buf)
         _UniffiFfiConverterBoolean.write(value.inherit_stderr, buf)
@@ -5931,7 +5907,7 @@ class TrustedSessionOptions:
     """
     Trusted host request for one immutable, connection-bound action surface.
 """
-    def __init__(self, *, public_session:str, mode:SessionPermissionMode, ttl_seconds:int, idle_ttl_seconds:int, capability_manifest_path:typing.Optional[str] = _DEFAULT, bounded_manifest_path:typing.Optional[str]):
+    def __init__(self, *, public_session:str, mode:SessionPermissionMode, ttl_seconds:int, idle_ttl_seconds:int, capability_manifest_path:typing.Optional[str] = _DEFAULT):
         self.public_session = public_session
         self.mode = mode
         self.ttl_seconds = ttl_seconds
@@ -5940,13 +5916,12 @@ class TrustedSessionOptions:
             self.capability_manifest_path = None
         else:
             self.capability_manifest_path = capability_manifest_path
-        self.bounded_manifest_path = bounded_manifest_path
 
 
 
 
     def __str__(self):
-        return "TrustedSessionOptions(public_session={}, mode={}, ttl_seconds={}, idle_ttl_seconds={}, capability_manifest_path={}, bounded_manifest_path={})".format(self.public_session, self.mode, self.ttl_seconds, self.idle_ttl_seconds, self.capability_manifest_path, self.bounded_manifest_path)
+        return "TrustedSessionOptions(public_session={}, mode={}, ttl_seconds={}, idle_ttl_seconds={}, capability_manifest_path={})".format(self.public_session, self.mode, self.ttl_seconds, self.idle_ttl_seconds, self.capability_manifest_path)
     def __eq__(self, other):
         if self.public_session != other.public_session:
             return False
@@ -5957,8 +5932,6 @@ class TrustedSessionOptions:
         if self.idle_ttl_seconds != other.idle_ttl_seconds:
             return False
         if self.capability_manifest_path != other.capability_manifest_path:
-            return False
-        if self.bounded_manifest_path != other.bounded_manifest_path:
             return False
         return True
 
@@ -5971,7 +5944,6 @@ class _UniffiFfiConverterTypeTrustedSessionOptions(_UniffiConverterRustBuffer):
             ttl_seconds=_UniffiFfiConverterUInt64.read(buf),
             idle_ttl_seconds=_UniffiFfiConverterUInt64.read(buf),
             capability_manifest_path=_UniffiFfiConverterOptionalString.read(buf),
-            bounded_manifest_path=_UniffiFfiConverterOptionalString.read(buf),
         )
 
     @staticmethod
@@ -5981,7 +5953,6 @@ class _UniffiFfiConverterTypeTrustedSessionOptions(_UniffiConverterRustBuffer):
         _UniffiFfiConverterUInt64.check_lower(value.ttl_seconds)
         _UniffiFfiConverterUInt64.check_lower(value.idle_ttl_seconds)
         _UniffiFfiConverterOptionalString.check_lower(value.capability_manifest_path)
-        _UniffiFfiConverterOptionalString.check_lower(value.bounded_manifest_path)
 
     @staticmethod
     def write(value, buf):
@@ -5990,7 +5961,6 @@ class _UniffiFfiConverterTypeTrustedSessionOptions(_UniffiConverterRustBuffer):
         _UniffiFfiConverterUInt64.write(value.ttl_seconds, buf)
         _UniffiFfiConverterUInt64.write(value.idle_ttl_seconds, buf)
         _UniffiFfiConverterOptionalString.write(value.capability_manifest_path, buf)
-        _UniffiFfiConverterOptionalString.write(value.bounded_manifest_path, buf)
 
 
 class ForeignDriverEnvelopeChannel():

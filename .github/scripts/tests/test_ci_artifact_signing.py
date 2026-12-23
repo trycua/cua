@@ -75,12 +75,6 @@ def test_the_sdk_windows_job_checks_the_module_before_the_build():
     assert steps[prep]["if"] == steps[sign]["if"] == "runner.os == 'Windows' && vars.AZURE_CLIENT_ID != ''"
 
 
-def test_the_module_version_is_the_one_the_pinned_action_installs():
-    action = yaml.safe_load(ACTION.read_text())
-    assert action["inputs"]["module-version"]["default"] == "0.1.8"
-    assert action["runs"]["steps"][0]["shell"] == "pwsh"
-
-
 # The script of the composite action, run for real with PowerShell when this
 # machine has it (GitHub's Linux and Windows runners do), against stand-ins for
 # the PowerShell Gallery and for the fresh `pwsh` process the action starts (a

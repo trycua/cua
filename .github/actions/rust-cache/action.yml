@@ -23,6 +23,15 @@ description: >-
   scratch; those keep their own explicit cache settings.
 
 inputs:
+  fast-link:
+    description: "Disable release LTO for non-certifying checks. Only an explicit -fast family can save this profile."
+    default: "false"
+  dev-debug:
+    description: "Optional Cargo dev debug level (0 or line-tables-only) for large test builds."
+    default: ""
+  preload:
+    description: "Restore an additional family into the local directory before the job starts sccache. Never saves."
+    default: "false"
   workspaces:
     description: "Cargo workspaces of the job (as for rust-cache). The first one names the cache family."
     default: ""
@@ -83,6 +92,40 @@ outputs:
 runs:
   using: composite
   steps:
+    # sccache hashes CARGO_PROFILE_* even for crates unaffected by the
+    # override. Cargo config changes only the relevant rustc arguments.
+    # Apply it even if sccache cannot be installed.
+    - name: Configure Cargo profiles
+      if: inputs.fast-link == 'true' || inputs.dev-debug != ''
+      shell: bash
+      env:
+        FAST_LINK: ${{ inputs.fast-link }}
+        DEV_DEBUG: ${{ inputs.dev-debug }}
+      run: |
+        set -eu
+        home="${CARGO_HOME:-${USERPROFILE:-$HOME}/.cargo}"
+        mkdir -p "$home"
+        cd "$home"
+        # Cargo prefers the legacy name when both exist. Include the
+        # original from the same directory so relative paths still resolve
+        # and existing profile tables merge without duplicate TOML keys.
+        config=config.toml
+        if [ -f config ]; then config=config; fi
+        tmp="$(mktemp .cua-config.XXXXXX)"
+        if [ -f "$config" ]; then
+          cp -p "$config" "$tmp.toml"
+          printf 'include = ["%s.toml"]\n' "$tmp" > "$tmp"
+        fi
+        if [ "$FAST_LINK" = true ]; then
+          printf '%s\n' '[profile.release]' 'lto = "off"' 'codegen-units = 16' >> "$tmp"
+        fi
+        case "$DEV_DEBUG" in
+          '') ;;
+          0) printf '%s\n' '[profile.dev]' 'debug = 0' >> "$tmp" ;;
+          line-tables-only) printf '%s\n' '[profile.dev]' 'debug = "line-tables-only"' >> "$tmp" ;;
+          *) echo "::error::Invalid dev-debug level"; exit 1 ;;
+        esac
+        mv "$tmp" "$config"
     - name: Plan the cache
       id: plan
       shell: bash
@@ -91,6 +134,8 @@ runs:
         PR_SAVE: ${{ inputs.pr-save }}
         SHARED: ${{ inputs.shared-key }}
         SAVE_IF: ${{ inputs.save-if }}
+        FAST_LINK: ${{ inputs.fast-link }}
+        PRELOAD: ${{ inputs.preload }}
         EVENT: ${{ github.event_name }}
         REF: ${{ github.ref }}
       run: |
@@ -111,7 +156,10 @@ runs:
         if [ "$REF" = refs/heads/main ]; then save=true
         elif [ "$EVENT" = workflow_dispatch ]; then save=true
         elif [ "$PR_SAVE" = true ] && [ "$RUNNER_OS" = Linux ]; then save=true; fi
-        [ "$SAVE_IF" = false ] && save=false
+        # Quick E2E builds can still reuse the full family's test units,
+        # but must never replace it. Only a dedicated fast family can save.
+        if [[ "$FAST_LINK" = true && "$fam" != *-fast ]]; then save=false; fi
+        if [[ "$SAVE_IF" = false || "$PRELOAD" = true ]]; then save=false; fi
         dir="$RUNNER_TEMP/sccache"
         # The prefix ends in "_", which the family never contains (it is
         # reduced to letters, digits and "-"). With a "-" the family libs-cua
@@ -137,12 +185,13 @@ runs:
     # release CDN), the next step finds no sccache and cargo compiles without
     # it. This also covers the action's post step, which then has no binary.
     - name: Install sccache
+      if: inputs.preload != 'true'
       continue-on-error: true
       uses: mozilla-actions/sccache-action@fd02668681acd5f960e1372061bee5e3e987195c # v0.0.11
     - name: Restore the sccache directory
       id: restore
       if: steps.plan.outputs.save != 'true' || inputs.save-always == 'true'
-      uses: actions/cache/restore@v4
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
         path: ${{ steps.plan.outputs.dir }}
         key: ${{ steps.plan.outputs.key }}
@@ -150,12 +199,13 @@ runs:
     - name: Restore and later save the sccache directory
       id: restore-save
       if: steps.plan.outputs.save == 'true' && inputs.save-always != 'true'
-      uses: actions/cache@v4
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
         path: ${{ steps.plan.outputs.dir }}
         key: ${{ steps.plan.outputs.key }}
         restore-keys: ${{ steps.plan.outputs.prefix }}
     - name: Route rustc through sccache
+      if: inputs.preload != 'true'
       shell: bash
       env:
         DIR: ${{ steps.plan.outputs.dir }}

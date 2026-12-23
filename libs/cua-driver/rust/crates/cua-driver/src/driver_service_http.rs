@@ -559,8 +559,7 @@ mod tests {
                 .env("CUA_DRIVER_PERMISSION_MODE", host)
                 .env("CUA_DRIVER_DANGEROUSLY_BYPASS_APPROVALS", if acknowledged { "1" } else { "0" })
                 .env_remove("CUA_DRIVER_ENVELOPE_PERMISSION_MODE")
-                .env_remove("CUA_DRIVER_CAPABILITY_MANIFEST_FILE")
-                .env_remove("CUA_DRIVER_SESSION_POLICY_FILE");
+                .env_remove("CUA_DRIVER_CAPABILITY_MANIFEST_FILE");
             if manifest {
                 command.env("CUA_DRIVER_CAPABILITY_MANIFEST_FILE", file.path());
             }

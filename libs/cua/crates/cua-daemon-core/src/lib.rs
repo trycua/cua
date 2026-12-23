@@ -395,7 +395,7 @@ impl From<cua_sandbox_core::Error> for Error {
             },
             E::ProviderNotConfigured(p) => Error::ProviderNotConfigured(match p {
                 cua_sandbox_core::ProviderKind::Local => {
-                    "local runtimes are not available in this build yet (cua-vmm)".into()
+                    "local runtimes are not available in this build yet".into()
                 }
                 cua_sandbox_core::ProviderKind::Direct
                 | cua_sandbox_core::ProviderKind::Contrib => m,
@@ -538,6 +538,55 @@ pub fn default_discovery_path() -> PathBuf {
 #[derive(Debug)]
 pub struct InstanceLock {
     _file: Option<std::fs::File>,
+    path: PathBuf,
+    #[cfg(unix)]
+    id: Option<(u64, u64)>,
+}
+
+/// The `(st_dev, st_ino)` identity of `path` itself (does not follow a final
+/// symlink), or `None` when it does not exist or cannot be stat'd.
+#[cfg(unix)]
+pub fn file_id(path: &std::path::Path) -> Option<(u64, u64)> {
+    std::fs::symlink_metadata(path).ok().map(metadata_file_id)
+}
+
+/// The `(st_dev, st_ino)` identity of `path` (following symlinks), or `None`
+/// when it does not exist or cannot be stat'd.
+#[cfg(unix)]
+pub fn target_file_id(path: &std::path::Path) -> Option<(u64, u64)> {
+    std::fs::metadata(path).ok().map(metadata_file_id)
+}
+
+#[cfg(unix)]
+fn metadata_file_id(meta: std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
+}
+
+fn read_lock_pid(pid_path: &std::path::Path) -> Option<u32> {
+    std::fs::read_to_string(pid_path)
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+}
+
+fn write_lock_pid(file: &mut std::fs::File, pid_path: &std::path::Path, pid: u32) {
+    let text = pid.to_string();
+    #[cfg(unix)]
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        let _ = pid_path;
+        if file.set_len(0).is_ok()
+            && file.seek(SeekFrom::Start(0)).is_ok()
+            && file.write_all(text.as_bytes()).is_ok()
+        {
+            let _ = file.flush();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        let _ = std::fs::write(pid_path, text);
+    }
 }
 
 /// The daemon holding an [`InstanceLock`] (its pid, when it wrote one).
@@ -583,6 +632,41 @@ impl InstanceLock {
         cua_home().join("daemon.lock")
     }
 
+    /// The holder of `path` when another handle currently holds the exclusive
+    /// lock (non-blocking), or `None` when the lock is free or absent.
+    pub fn holder(path: &std::path::Path) -> Option<InstanceHeld> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .ok()?;
+        match file.try_lock() {
+            Ok(()) => None,
+            Err(std::fs::TryLockError::WouldBlock) => Some(InstanceHeld {
+                path: path.to_path_buf(),
+                pid: read_lock_pid(&instance_pid_path(path)),
+            }),
+            Err(std::fs::TryLockError::Error(_)) => None,
+        }
+    }
+
+    /// Whether the lock file on disk is still the same inode this handle
+    /// locked (always `true` when no OS file lock is held).
+    pub fn is_current(&self) -> bool {
+        if self._file.is_none() {
+            return true;
+        }
+        #[cfg(unix)]
+        {
+            self.id
+                .is_none_or(|id| target_file_id(&self.path) == Some(id))
+        }
+        #[cfg(not(unix))]
+        {
+            self.path.exists()
+        }
+    }
+
     /// Takes the lock at `path`, waiting up to `wait` for a daemon that
     /// holds it to exit.
     pub fn acquire(
@@ -595,40 +679,77 @@ impl InstanceLock {
         let pid_path = instance_pid_path(path);
         let held = || InstanceHeld {
             path: path.to_path_buf(),
-            pid: std::fs::read_to_string(&pid_path)
-                .ok()
-                .and_then(|s| s.trim().parse().ok()),
-        };
-        let file = match std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-        {
-            Ok(f) => f,
-            // A home it cannot write: no guard rather than no daemon.
-            Err(e) => {
-                tracing::warn!(path = %path.display(), error = %e, "no single-instance lock");
-                return Ok(Self { _file: None });
-            }
+            pid: read_lock_pid(&pid_path),
         };
         let deadline = std::time::Instant::now() + wait;
-        loop {
+        #[cfg_attr(not(unix), allow(unused_mut, unused_variables))]
+        let mut unlink_retries = 0u8;
+        let mut file = loop {
+            let file = match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)
+            {
+                Ok(f) => f,
+                // A home it cannot write: no guard rather than no daemon.
+                Err(e) => {
+                    tracing::warn!(path = %path.display(), error = %e, "no single-instance lock");
+                    return Ok(Self {
+                        _file: None,
+                        path: path.to_path_buf(),
+                        #[cfg(unix)]
+                        id: None,
+                    });
+                }
+            };
             match file.try_lock() {
-                Ok(()) => break,
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        let locked_id = file.metadata().ok().map(metadata_file_id);
+                        if locked_id.is_some() && locked_id != target_file_id(path) {
+                            // Unlinked or replaced while waiting: reopen so two
+                            // processes never hold locks on different inodes.
+                            drop(file);
+                            unlink_retries = unlink_retries.saturating_add(1);
+                            if unlink_retries <= 16 || std::time::Instant::now() < deadline {
+                                std::thread::sleep(std::time::Duration::from_millis(25));
+                                continue;
+                            }
+                            return Err(held());
+                        }
+                    }
+                    break file;
+                }
                 Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    drop(file);
                     std::thread::sleep(std::time::Duration::from_millis(100));
                 }
                 Err(std::fs::TryLockError::WouldBlock) => return Err(held()),
                 Err(std::fs::TryLockError::Error(e)) => {
                     tracing::warn!(path = %path.display(), error = %e, "no single-instance lock");
-                    return Ok(Self { _file: Some(file) });
+                    #[cfg(unix)]
+                    let id = file.metadata().ok().map(metadata_file_id);
+                    return Ok(Self {
+                        _file: Some(file),
+                        path: path.to_path_buf(),
+                        #[cfg(unix)]
+                        id,
+                    });
                 }
             }
-        }
-        let _ = std::fs::write(&pid_path, std::process::id().to_string());
-        Ok(Self { _file: Some(file) })
+        };
+        write_lock_pid(&mut file, &pid_path, std::process::id());
+        #[cfg(unix)]
+        let id = file.metadata().ok().map(metadata_file_id);
+        Ok(Self {
+            _file: Some(file),
+            path: path.to_path_buf(),
+            #[cfg(unix)]
+            id,
+        })
     }
 }
 
@@ -750,13 +871,94 @@ impl Discovery {
     }
 }
 
-/// Whether `pid` is a live process.
+/// Whether `pid` is a live, non-zombie process. A zombie has already exited
+/// and released its descriptors and file locks, so liveness and exit checks
+/// treat it as gone.
 pub fn pid_alive(pid: u32) -> bool {
-    pid != 0 && cua_vmm::host::pid_alive(pid)
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        if pid > i32::MAX as u32 {
+            return false;
+        }
+        // SAFETY: signal 0 probes existence without delivering a signal; pid is
+        // verified positive and within `pid_t` range.
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        let exists = rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+        exists && !is_zombie(pid)
+    }
+    #[cfg(not(unix))]
+    {
+        cua_vmm::host::pid_alive(pid)
+    }
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+fn ps_is_zombie(pid: u32) -> bool {
+    std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .output()
+        .is_ok_and(|o| {
+            o.status.success()
+                && String::from_utf8_lossy(&o.stdout)
+                    .trim_start()
+                    .starts_with('Z')
+        })
+}
+
+/// Whether `pid` is a zombie (`Z`) awaiting its parent's `wait`.
+#[cfg(unix)]
+pub fn is_zombie(pid: u32) -> bool {
+    if pid <= 1 || pid > i32::MAX as u32 || pid == std::process::id() {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // `SZOMB` in Darwin's `<sys/proc.h>`. `proc_pidinfo` handles live
+        // processes without spawning, and returns `0` for zombies on macOS;
+        // fall back to `ps` only when `proc_pidinfo` does not return a record.
+        const SZOMB: u32 = 5;
+        // SAFETY: `proc_pidinfo` writes a `proc_bsdinfo` of the stated size.
+        let status = unsafe {
+            let mut info: libc::proc_bsdinfo = std::mem::zeroed();
+            let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+            let n = libc::proc_pidinfo(
+                pid as libc::pid_t,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                (&mut info as *mut libc::proc_bsdinfo).cast(),
+                size,
+            );
+            (n == size).then_some(info.pbi_status)
+        };
+        match status {
+            Some(s) => s == SZOMB,
+            None => ps_is_zombie(pid),
+        }
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| {
+                // Field 3 (after the parenthesised comm) is the process state.
+                stat.rsplit_once(')')
+                    .and_then(|(_, rest)| rest.split_whitespace().next())
+                    .map(|s| s == "Z" || s == "X")
+            })
+            .unwrap_or(false)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
+    {
+        ps_is_zombie(pid)
+    }
 }
 
 /// Whether `command` (a process's command line) runs a cua daemon:
-/// `<dir>/cua daemon start ...` (or the Cua Spaces `cua-spaces-cli`).
+/// `<dir>/cua daemon start ...` (`cua-local` on Local, or `cua-spaces-cli`).
 #[cfg(unix)]
 fn is_daemon_command(command: &str) -> bool {
     let Some(at) = command.find(" daemon start") else {
@@ -767,7 +969,7 @@ fn is_daemon_command(command: &str) -> bool {
     std::path::Path::new(command[..at].trim())
         .file_name()
         .and_then(|n| n.to_str())
-        .is_some_and(|n| matches!(n, "cua" | "cua-spaces-cli"))
+        .is_some_and(|n| matches!(n, "cua" | "cua-local" | "cua-spaces-cli"))
 }
 
 /// Whether the live process `pid` is a cua daemon (by its command line),
@@ -789,18 +991,23 @@ pub fn is_daemon_process(pid: u32) -> bool {
 /// Blocking; call it off the async runtime.
 #[cfg(unix)]
 pub fn terminate_daemon(pid: u32, grace: std::time::Duration) -> bool {
-    if pid == 0 || pid == std::process::id() || pid > i32::MAX as u32 {
-        return false;
-    }
-    if !pid_alive(pid) {
-        return true;
-    }
-    if !is_daemon_process(pid) {
+    if pid <= 1 || pid == std::process::id() || pid > i32::MAX as u32 {
         return false;
     }
     for signal in [libc::SIGTERM, libc::SIGKILL] {
+        if !pid_alive(pid) {
+            return true;
+        }
+        // Re-check before each signal so a pid reused between SIGTERM and
+        // SIGKILL is never signalled.
+        if !is_daemon_process(pid) {
+            return !pid_alive(pid);
+        }
         // SAFETY: plain kill(2) on a positive pid checked above.
-        unsafe { libc::kill(pid as libc::pid_t, signal) };
+        let rc = unsafe { libc::kill(pid as libc::pid_t, signal) };
+        if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            return true;
+        }
         let deadline = std::time::Instant::now() + grace;
         while std::time::Instant::now() < deadline {
             if !pid_alive(pid) {
@@ -966,6 +1173,9 @@ mod tests {
         assert!(is_daemon_command(
             "/usr/local/bin/cua-spaces-cli daemon start --foreground"
         ));
+        assert!(is_daemon_command(
+            "/usr/local/bin/cua-local daemon start --foreground"
+        ));
         assert!(!is_daemon_command("/usr/bin/vim daemon start"));
         assert!(!is_daemon_command(
             "/Applications/Cua Spaces.app/Contents/MacOS/cua daemon stop"
@@ -1026,8 +1236,39 @@ mod tests {
             std::process::id(),
             std::time::Duration::from_millis(100)
         ));
+        assert!(!terminate_daemon(0, std::time::Duration::from_millis(10)));
+        assert!(!terminate_daemon(1, std::time::Duration::from_millis(10)));
+        assert!(!terminate_daemon(
+            i32::MAX as u32 + 1,
+            std::time::Duration::from_millis(10)
+        ));
+        assert!(!terminate_daemon(
+            u32::MAX,
+            std::time::Duration::from_millis(10)
+        ));
         other.kill().unwrap();
         other.wait().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zombie_process_is_not_alive_and_terminate_returns_immediately() {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !is_zombie(pid) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(is_zombie(pid), "un-reaped exited child should be a zombie");
+        assert!(!pid_alive(pid), "zombie must be treated as exited");
+        let started = std::time::Instant::now();
+        assert!(terminate_daemon(pid, std::time::Duration::from_secs(5)));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "terminate_daemon must not wait on a zombie ({:?})",
+            started.elapsed()
+        );
+        child.wait().unwrap();
     }
 
     #[cfg(unix)]
@@ -1177,5 +1418,36 @@ mod instance_lock_tests {
         });
         InstanceLock::acquire(&path, Duration::from_secs(5)).unwrap();
         t.join().unwrap();
+    }
+
+    #[test]
+    fn holder_reports_locked_pid_without_creating_a_file() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("daemon.lock");
+        assert_eq!(InstanceLock::holder(&path), None);
+        assert!(!path.exists());
+        let first = InstanceLock::acquire(&path, Duration::ZERO).unwrap();
+        let held = InstanceLock::holder(&path).expect("locked");
+        assert_eq!(held.pid, Some(std::process::id()));
+        drop(first);
+        assert_eq!(InstanceLock::holder(&path), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unlinking_the_lock_file_marks_the_old_handle_stale_and_reacquires_the_path() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("daemon.lock");
+        let first = InstanceLock::acquire(&path, Duration::ZERO).unwrap();
+        assert!(first.is_current());
+        std::fs::remove_file(&path).unwrap();
+        assert!(!first.is_current());
+        let second = InstanceLock::acquire(&path, Duration::ZERO).unwrap();
+        assert!(second.is_current());
+        assert!(!first.is_current());
+        // Dropping the unlinked first lock must not release the second lock.
+        drop(first);
+        assert!(InstanceLock::acquire(&path, Duration::ZERO).is_err());
+        drop(second);
     }
 }

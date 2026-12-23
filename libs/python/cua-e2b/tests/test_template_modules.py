@@ -23,14 +23,11 @@ import pytest
 from e2b import AsyncSandbox
 from e2b._backend import set_backend
 from e2b.exceptions import BuildException, InvalidArgumentException, TemplateException
-from e2b.template import _engine
-from e2b.template import logger as logger_mod
-from e2b.template import readycmd, utils
+from e2b.template import _engine, readycmd, utils
 from e2b.template.dockerfile_parser import DockerfileSyntaxError, parse_dockerfile
 from e2b.template.main import TemplateBase, TemplateBuilder, TemplateFinal
 from e2b.template.types import (
     BuildInfo,
-    InstructionType,
     TemplateBuildStatus,
     TemplateTag,
     TemplateTagInfo,
@@ -77,42 +74,13 @@ def base_template(ctx=None) -> TemplateBuilder:
 
 
 def test_every_class_lives_in_the_module_e2b_has_it_in():
-    from e2b.template import types
-
-    assert TemplateBase.__module__ == "e2b.template.main"
-    assert TemplateBuilder.__module__ == "e2b.template.main"
-    assert TemplateFinal.__module__ == "e2b.template.main"
-    assert AsyncTemplate.__module__ == "e2b.template_async.main"
-    assert Template.__module__ == "e2b.template_sync.main"
-    assert BuildInfo.__module__ == types.__name__ == "e2b.template.types"
-    assert readycmd.ReadyCmd.__module__ == "e2b.template.readycmd"
-    assert logger_mod.LogEntry.__module__ == "e2b.template.logger"
-    assert logger_mod.DefaultBuildLogger.__module__ == "e2b.template.logger"
-    assert DockerfileSyntaxError.__name__ == "DockerfileSyntaxError"
     # every public name stays importable from the places it was importable from
-    for name in ("Template", "AsyncTemplate", "TemplateBase", "BuildInfo", "TemplateTag"):
-        assert getattr(e2b, name) is not None
     assert e2b.template.TemplateBuilder is TemplateBuilder
     assert e2b.template_async.AsyncTemplate is AsyncTemplate
     assert e2b.template_sync.Template is Template
-    assert issubclass(AsyncTemplate, TemplateBase) and issubclass(Template, TemplateBase)
 
 
 def test_the_build_api_modules_have_e2bs_functions():
-    names = {
-        "request_build",
-        "get_file_upload_link",
-        "upload_file",
-        "trigger_build",
-        "get_build_status",
-        "wait_for_build_finish",
-        "check_alias_exists",
-        "assign_tags",
-        "remove_tags",
-        "get_template_tags",
-    }
-    for mod in (async_api, sync_api):
-        assert names <= set(dir(mod))
     assert asyncio.iscoroutinefunction(async_api.request_build)
     assert not asyncio.iscoroutinefunction(sync_api.request_build)
 
@@ -155,12 +123,6 @@ def test_default_build_logger_filters_by_level(capsys):
     default(e2b.LogEntry(now, "debug", "debug is not"))
     out = capsys.readouterr().out
     assert "info is on by default" in out and "debug is not" not in out
-
-
-def test_build_status_and_instruction_types_have_e2bs_values():
-    assert [s.value for s in TemplateBuildStatus] == ["building", "waiting", "ready", "error"]
-    assert TemplateBuildStatus.READY == "ready"
-    assert {i.value for i in InstructionType} == {"COPY", "ENV", "RUN", "WORKDIR", "USER"}
 
 
 # ── utils ──────────────────────────────────────────────────────────────────

@@ -62,7 +62,7 @@ class ReplayClient:
 class VisualFormStateTest(unittest.TestCase):
     def test_fixture_exposes_submit_only_as_text_and_as_one_visual_region(self) -> None:
         for snapshot in (BEFORE, AFTER):
-            self.assertFalse(any(ref["role"] == "button" for ref in snapshot["refs"]))
+            self.assertFalse(any(ref["role"] == "button" for ref in snapshot["controls"]))
             self.assertIn('statictext "Submit"', snapshot["outline"])
         region = visual_submit_region(observation())
         self.assertIsNotNone(region)
@@ -123,18 +123,18 @@ class VisualFormStateTest(unittest.TestCase):
 
 
 class DeterministicPathsTest(unittest.TestCase):
-    def test_page_structure_fixture_types_then_submits_with_browser_click(self) -> None:
+    def test_page_structure_fixture_types_then_submits_with_browser_cdp(self) -> None:
         token = PAGE["token"]
         first = build_candidates(PAGE["snapshots"]["before_typing"], token)
         self.assertEqual(choose_mock(first)[0], "type-verification-value")
         second = build_candidates(PAGE["snapshots"]["after_typing"], token)
         choice = validate_choice(choose_mock(second)[0], second)
-        self.assertEqual((choice.id, choice.tool), ("submit-form", "browser_click"))
+        self.assertEqual((choice.id, choice.tool), ("submit-form", "browser_cdp"))
 
     def test_visual_fixture_types_then_submits_with_a_capture_bound_click(self) -> None:
         first = build_candidates(BEFORE, TOKEN, capture_bound_click=True)
         choice = validate_choice(choose_mock(first)[0], first)
-        self.assertEqual((choice.id, choice.tool), ("type-verification-value", "browser_type"))
+        self.assertEqual((choice.id, choice.tool), ("type-verification-value", "browser_cdp"))
 
         # After typing the page structure offers no action, so the runner parses.
         self.assertFalse(

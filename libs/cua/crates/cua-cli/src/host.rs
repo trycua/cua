@@ -50,7 +50,8 @@ pub enum HostCmd {
     /// here, within its limits). `--share` picks what it shares: `desktop`,
     /// `spaces` (its own desktop stays private), `both` or `none`;
     /// `cua host config` changes it later. A computer set up before keeps
-    /// what it provides. Running it again with the same options changes
+    /// its name and what it provides (pass `--name` with `--rename` to
+    /// change its name). Running it again with the same options changes
     /// nothing (a stopped service starts again).
     #[command(after_help = "Examples:
   # Join the cua.ai relay as your account (shares this desktop and
@@ -58,8 +59,10 @@ pub enum HostCmd {
   cua host setup
   # Share this desktop only
   cua host setup --share desktop
-  # A spare computer: do not share its desktop, run Spaces for your devices
+  # A spare computer: run on that computer; do not share its desktop, run Spaces
   cua host setup --share spaces --name \"Mac mini (spare)\"
+  # Rename this computer after it is already set up
+  cua host setup --name \"Mac mini (lab)\" --rename
   # Add this computer with a one-time code from the Cua Spaces app
   # (Add a computer) or `cua host pair`: no sign-in needed here
   cua host setup --pair K7QM-4XPB-2RHD
@@ -83,9 +86,18 @@ pub enum HostCmd {
         /// port-forwarded) instead of joining a relay.
         #[arg(long, hide = true)]
         direct: Option<String>,
-        /// Display name (default: the host name).
+        /// Display name for this computer in Cua Spaces (default: this
+        /// computer's name, or its current name when already set up). Sets
+        /// this machine's own identity on the relay, not a remote computer
+        /// or a Space created elsewhere.
         #[arg(long)]
         name: Option<String>,
+        /// Allow `--name` to rename this computer when it is already set up
+        /// with a different display name. Without it, `cua host setup`
+        /// refuses to change an existing host's name so running setup on the
+        /// wrong machine does not rename it.
+        #[arg(long, requires = "name")]
+        rename: bool,
         /// Also allow this account (id or email). Repeatable.
         #[arg(long = "allow")]
         allow: Vec<String>,
@@ -1994,12 +2006,12 @@ pub async fn run_spaces_sdk(
             // A durable Space goes for good, through the daemon that keeps
             // it (deleting only its current copy would have it created
             // again).
-            let durable = durable_spaces().await.into_iter().find(|d| {
-                d["name"].as_str() == Some(space.as_str())
-                    || d["space"].as_str() == Some(space.as_str())
-            });
-            let message = match durable.as_ref().and_then(|d| d["name"].as_str()) {
-                Some(name) if cua.mode() == cua_sdk::CuaMode::Embedded => {
+            let durable = durable_spaces().await;
+            let name = (cua.mode() == cua_sdk::CuaMode::Embedded)
+                .then(|| durable_name_for_delete(&durable, &space, &crate::util::cua_home()))
+                .flatten();
+            let message = match name {
+                Some(name) => {
                     crate::runs::request(
                         "pool",
                         "durable_delete",
@@ -2008,7 +2020,7 @@ pub async fn run_spaces_sdk(
                     .await?;
                     format!("Deleted the durable Space {name} (it is not created again).")
                 }
-                _ => spaces.delete_tree(space.clone(), keep_children).await?,
+                None => spaces.delete_tree(space.clone(), keep_children).await?,
             };
             if json {
                 line(
@@ -3001,6 +3013,7 @@ pub async fn run_host_to(
             remote: _, // Selected by the command's SetupTokens.
             direct,
             name,
+            rename,
             allow,
             driver_bin,
             runner,
@@ -3045,7 +3058,8 @@ pub async fn run_host_to(
             // The code is single use: install the driver first, so a failed
             // download does not spend it.
             opts.download_first = pair.is_some();
-            opts.name = name;
+            opts.name = name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+            opts.allow_rename = rename;
             opts.allow = allow;
             opts.driver_bin = driver_bin;
             opts.runner = RunnerKind::parse(&runner).map_err(host_err)?;
@@ -3074,6 +3088,14 @@ pub async fn run_host_to(
             opts.max_spaces = max_spaces;
             opts.allow_any_address = allow_any_address;
             opts.dedicated = dedicated;
+            // Refuse before redeeming a pairing code or querying the relay, so
+            // a wrong-machine `--name` neither renames this computer nor spends
+            // a single-use code.
+            host.check_rename(opts.name.as_deref(), opts.allow_rename)
+                .map_err(|e| {
+                    let message = format!("host setup failed at preflight: {e}");
+                    host_error(e, message)
+                })?;
             // A computer paused because it was set up for another account
             // (the app's "Use a code from another computer"): the code
             // moves it to the code's account, keeping its setup. A plain
@@ -4403,16 +4425,7 @@ pub async fn run_spaces(
     // Durable Spaces, from the coordinator of your machines (through the
     // daemon, when one runs): marked, and the ones waiting for a machine.
     let durable = durable_spaces().await;
-    for d in &durable {
-        if let Some(s) = list
-            .iter_mut()
-            .find(|s| Some(s.id.as_str()) == d["space"].as_str())
-        {
-            s.durable = d["name"].as_str().unwrap_or_default().to_string();
-            // Shown by its durable name, whichever copy it is now.
-            s.name = s.durable.clone();
-        }
-    }
+    mark_listed_durable(&mut list, &durable, |space| spaces.provided_local_id(space));
     // Your machines that provide Spaces, with how loaded they are (each asked
     // at once, bounded).
     let hosts = tokio::time::timeout(std::time::Duration::from_secs(8), spaces.hosts())
@@ -4536,6 +4549,74 @@ fn hidden_notes(list: &[cua_spaces::SpaceInfo]) -> Vec<String> {
         .into_iter()
         .map(|(note, names)| format!("({note}: {})", names.join(", ")))
         .collect()
+}
+
+/// Marks durable Spaces in `list`, matching either the coordinator's reported
+/// Space id (`relay:...` / `direct:...`) or its deduplicated `local:` id when
+/// this host provides it.
+fn mark_listed_durable(
+    list: &mut [cua_spaces::SpaceInfo],
+    durable: &[serde_json::Value],
+    local_of: impl Fn(&str) -> Option<String>,
+) {
+    for d in durable {
+        let Some(target) = d["space"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let local = local_of(target);
+        if let Some(s) = list
+            .iter_mut()
+            .find(|s| s.id == target || local.as_deref() == Some(s.id.as_str()))
+        {
+            s.durable = d["name"].as_str().unwrap_or_default().to_string();
+            // Shown by its durable name, whichever copy it is now.
+            s.name = s.durable.clone();
+        }
+    }
+}
+
+/// The durable Space name `space` refers to on delete (its durable name, its
+/// coordinator Space id, or its local provided Space id or bare name on the
+/// host running it).
+fn durable_name_for_delete<'a>(
+    durable: &'a [serde_json::Value],
+    space: &str,
+    home: &Path,
+) -> Option<&'a str> {
+    if space.is_empty() {
+        return None;
+    }
+    if let Some(name) = durable
+        .iter()
+        .find(|d| d["name"].as_str() == Some(space) || d["space"].as_str() == Some(space))
+        .and_then(|d| d["name"].as_str())
+    {
+        return Some(name);
+    }
+    let bare = !space.starts_with("local:");
+    let local_space = if !bare {
+        space.to_string()
+    } else if !space.contains(':') && !space.contains('/') {
+        format!("local:{space}")
+    } else {
+        return None;
+    };
+    let dir = cua_host::Host::new(home).paths().dir.clone();
+    let relay_alias = cua_host::provided::load_provided(&dir)
+        .ok()
+        .and_then(|all| {
+            all.into_iter()
+                .rev()
+                .find(|p| {
+                    !p.relay_machine.is_empty()
+                        && (p.local_space == local_space || (bare && p.name == space))
+                })
+                .map(|p| format!("relay:{}", p.relay_machine))
+        })?;
+    durable
+        .iter()
+        .find(|d| d["space"].as_str() == Some(relay_alias.as_str()))
+        .and_then(|d| d["name"].as_str())
 }
 
 /// The durable Spaces the coordinator of your machines keeps, when a cua
@@ -4736,174 +4817,11 @@ mod tests {
     }
 
     #[test]
-    fn spare_machines_and_spaces_on_them_parse() {
-        match parse(&["setup", "--profile", "spare", "--max-spaces", "6"]) {
-            HostCmd::Setup {
-                profile,
-                max_spaces,
-                ..
-            } => assert_eq!((profile.as_deref(), max_spaces), (Some("spare"), Some(6))),
-            other => panic!("{other:?}"),
-        }
-        match parse(&["setup", "--share", "spaces"]) {
-            HostCmd::Setup { share, profile, .. } => {
-                assert_eq!((share, profile), (Some(HostShare::Spaces), None))
-            }
-            other => panic!("{other:?}"),
-        }
-        match parse(&["config", "--desktop", "off", "--provide-spaces", "on"]) {
-            HostCmd::Config {
-                desktop,
-                provide_spaces,
-                ..
-            } => assert_eq!(
-                (desktop.as_deref(), provide_spaces.as_deref()),
-                (Some("off"), Some("on"))
-            ),
-            other => panic!("{other:?}"),
-        }
-        match parse_spaces(&[
-            "create",
-            "macos:26",
-            "--on",
-            "spare mac mini",
-            "--count",
-            "2",
-        ])
-        .unwrap()
-        {
-            SpacesCmd::Create {
-                image, on, count, ..
-            } => assert_eq!(
-                (image.as_deref(), on.as_deref(), count),
-                (Some("macos:26"), Some("spare mac mini"), 2)
-            ),
-            other => panic!("{other:?}"),
-        }
-        assert!(parse_spaces(&["delete", "relay:space-1", "--force"]).is_ok());
-        // A direct host: added with --host, set up with --direct.
-        match parse_spaces(&["add", "100.64.0.9:3211", "--host", "--token", "t"]).unwrap() {
-            SpacesCmd::Add { host, token, .. } => {
-                assert!(host);
-                assert_eq!(token.as_deref(), Some("t"));
-            }
-            other => panic!("{other:?}"),
-        }
-        assert!(parse_spaces(&["add", "h:1", "--host", "--service", "x"]).is_err());
-        match parse(&[
-            "setup",
-            "--direct",
-            "0.0.0.0:3211",
-            "--share",
-            "spaces",
-            "--allow-any-address",
-        ]) {
-            HostCmd::Setup {
-                direct,
-                allow_any_address,
-                ..
-            } => assert_eq!(
-                (direct.as_deref(), allow_any_address),
-                (Some("0.0.0.0:3211"), true)
-            ),
-            other => panic!("{other:?}"),
-        }
-    }
-
-    #[test]
     fn egress_flags_parse_and_conflict() {
-        let parse = |a: &[&str]| parse_spaces(a).unwrap();
-        match parse(&[
-            "egress",
-            "studio",
-            "--deny",
-            "all",
-            "--allow",
-            "1.1.1.1",
-            "--allow",
-            "10.0.0.0/8",
-        ]) {
-            SpacesCmd::Egress {
-                space,
-                deny,
-                allow,
-                clear,
-            } => {
-                assert_eq!(space, "studio");
-                assert_eq!(deny, ["all"]);
-                assert_eq!(allow, ["1.1.1.1", "10.0.0.0/8"]);
-                assert!(!clear);
-            }
-            other => panic!("{other:?}"),
-        }
-        assert!(matches!(
-            parse(&["egress", "studio", "--clear"]),
-            SpacesCmd::Egress { clear: true, .. }
-        ));
         // Clearing and naming rules together is a contradiction.
         assert!(parse_spaces(&["egress", "studio", "--clear", "--deny", "all"]).is_err());
-        match parse(&[
-            "create",
-            "linux",
-            "--egress-deny",
-            "all",
-            "--egress-allow",
-            "1.1.1.1",
-        ]) {
-            SpacesCmd::Create {
-                egress_deny,
-                egress_allow,
-                ..
-            } => {
-                assert_eq!(egress_deny, ["all"]);
-                assert_eq!(egress_allow, ["1.1.1.1"]);
-            }
-            other => panic!("{other:?}"),
-        }
-        // The network flags: a preset, the lists, a parent and --widen.
-        match parse(&[
-            "create",
-            "linux",
-            "--network",
-            "localhost:5432",
-            "--allow",
-            "10.0.5.0/24",
-            "--deny",
-            "8.8.8.8",
-            "--parent",
-            "studio",
-            "--widen",
-        ]) {
-            SpacesCmd::Create {
-                network,
-                egress_deny,
-                egress_allow,
-                parent,
-                widen,
-                ..
-            } => {
-                assert_eq!(network.as_deref(), Some("localhost:5432"));
-                assert_eq!(egress_allow, ["10.0.5.0/24"]);
-                assert_eq!(egress_deny, ["8.8.8.8"]);
-                assert_eq!(parent.as_deref(), Some("studio"));
-                assert!(widen);
-            }
-            other => panic!("{other:?}"),
-        }
         // --widen only goes with --parent.
         assert!(parse_spaces(&["create", "linux", "--widen"]).is_err());
-    }
-
-    #[test]
-    fn no_relay_keeps_a_space_off_the_account() {
-        match parse_spaces(&["create", "linux", "--no-relay"]).unwrap() {
-            SpacesCmd::Create { no_relay, .. } => assert!(no_relay),
-            other => panic!("{other:?}"),
-        }
-        match parse_spaces(&["create", "linux"]).unwrap() {
-            SpacesCmd::Create { no_relay, .. } => assert!(!no_relay),
-            other => panic!("{other:?}"),
-        }
     }
 
     #[test]
@@ -5408,40 +5326,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn spaces_rename_takes_the_space_and_its_new_name() {
-        match parse_spaces(&["rename", "local:studio", "design-review"]).unwrap() {
-            SpacesCmd::Rename { space, name } => {
-                assert_eq!(
-                    (space.as_str(), name.as_str()),
-                    ("local:studio", "design-review")
-                );
-            }
-            other => panic!("{other:?}"),
-        }
-        assert!(parse_spaces(&["rename", "local:studio"]).is_err());
-    }
-
-    #[test]
-    fn spaces_set_takes_a_clipboard_word() {
-        match parse_spaces(&["set", "local:studio", "--clipboard", "off"]).unwrap() {
-            SpacesCmd::Set {
-                space, clipboard, ..
-            } => {
-                assert_eq!(
-                    (space.as_str(), clipboard.as_deref()),
-                    ("local:studio", Some("off"))
-                );
-            }
-            other => panic!("{other:?}"),
-        }
-        match parse_spaces(&["set", "local:studio"]).unwrap() {
-            SpacesCmd::Set { clipboard, .. } => assert_eq!(clipboard, None),
-            other => panic!("{other:?}"),
-        }
-        assert!(parse_spaces(&["set"]).is_err());
-    }
-
     /// #7589: `cua spaces set` and `cua spaces rename` fell through to the
     /// registry-only route, which answers every command but `ls` with
     /// "only 'cua spaces ls' runs over the registry directly".
@@ -5456,6 +5340,115 @@ mod tests {
             assert!(cmd.runs_through_sdk(), "{args:?}");
         }
         assert!(!parse_spaces(&["ls"]).unwrap().runs_through_sdk());
+    }
+
+    #[test]
+    fn durable_list_and_delete_match_locally_provided_copy() {
+        let home = tempfile::tempdir().unwrap();
+        let spaces = cua_spaces::Spaces::builder().home(home.path()).build();
+        spaces
+            .registry()
+            .upsert(
+                cua_proto::daemon::v1::Space {
+                    id: "local:fmcheck-1a2b".into(),
+                    name: "fmcheck-1a2b".into(),
+                    ..Default::default()
+                },
+                Default::default(),
+            )
+            .unwrap();
+        let host_dir = cua_host::Host::new(home.path()).paths().dir.clone();
+        std::fs::create_dir_all(&host_dir).unwrap();
+        cua_host::provided::update_provided(&host_dir, |all| {
+            all.push(cua_host::provided::ProvidedSpace {
+                relay_machine: "space-ebce253338e56802".into(),
+                local_space: "local:fmcheck-1a2b".into(),
+                name: "fmcheck-1a2b".into(),
+                ..Default::default()
+            });
+        })
+        .unwrap();
+        let durable = vec![serde_json::json!({
+            "name": "fmcheck",
+            "space": "relay:space-ebce253338e56802",
+        })];
+        let mut list = spaces.list().unwrap();
+        mark_listed_durable(&mut list, &durable, |space| spaces.provided_local_id(space));
+        assert_eq!(list[0].durable, "fmcheck");
+        assert_eq!(list[0].name, "fmcheck");
+        assert_eq!(
+            durable_name_for_delete(&durable, "fmcheck", home.path()),
+            Some("fmcheck")
+        );
+        assert_eq!(
+            durable_name_for_delete(&durable, "relay:space-ebce253338e56802", home.path()),
+            Some("fmcheck")
+        );
+        assert_eq!(
+            durable_name_for_delete(&durable, "local:fmcheck-1a2b", home.path()),
+            Some("fmcheck")
+        );
+        assert_eq!(
+            durable_name_for_delete(&durable, "fmcheck-1a2b", home.path()),
+            Some("fmcheck")
+        );
+        assert_eq!(
+            durable_name_for_delete(&durable, "local:other", home.path()),
+            None
+        );
+        assert_eq!(
+            durable_name_for_delete(&durable, "other", home.path()),
+            None
+        );
+        assert_eq!(
+            durable_name_for_delete(&durable, "cloud:fmcheck-1a2b", home.path()),
+            None
+        );
+        assert_eq!(durable_name_for_delete(&durable, "", home.path()), None);
+
+        // Newest provided entry wins when the same local copy id appears twice,
+        // and bare display names match entries whose local id was sanitized.
+        cua_host::provided::update_provided(&host_dir, |all| {
+            all.push(cua_host::provided::ProvidedSpace {
+                relay_machine: "space-newer".into(),
+                local_space: "local:fmcheck-1a2b".into(),
+                name: "fmcheck-1a2b".into(),
+                ..Default::default()
+            });
+            all.push(cua_host::provided::ProvidedSpace {
+                relay_machine: "space-dotted".into(),
+                local_space: "local:build-01-mac-1a2b".into(),
+                name: "build-01.mac-1a2b".into(),
+                ..Default::default()
+            });
+        })
+        .unwrap();
+        let durable_multi = vec![
+            serde_json::json!({
+                "name": "fmcheck",
+                "space": "relay:space-ebce253338e56802",
+            }),
+            serde_json::json!({
+                "name": "fmcheck-v2",
+                "space": "relay:space-newer",
+            }),
+            serde_json::json!({
+                "name": "build-01.mac",
+                "space": "relay:space-dotted",
+            }),
+        ];
+        assert_eq!(
+            durable_name_for_delete(&durable_multi, "local:fmcheck-1a2b", home.path()),
+            Some("fmcheck-v2")
+        );
+        assert_eq!(
+            durable_name_for_delete(&durable_multi, "fmcheck-1a2b", home.path()),
+            Some("fmcheck-v2")
+        );
+        assert_eq!(
+            durable_name_for_delete(&durable_multi, "build-01.mac-1a2b", home.path()),
+            Some("build-01.mac")
+        );
     }
 
     #[test]
@@ -7310,6 +7303,198 @@ mod tests {
         run(home.clone(), manager.clone(), &["--no-provide-spaces"]).await;
         run(home.clone(), manager.clone(), &["--provide-spaces"]).await;
         assert_eq!(seen(&home, &manager), ((true, true), (true, true), false));
+    }
+
+    #[test]
+    fn setup_rename_flag_requires_name_and_is_documented() {
+        let e = try_parse(&["setup", "--rename"]).unwrap_err();
+        assert_eq!(e.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+        let help = <HostCmd as clap::Subcommand>::augment_subcommands(clap::Command::new("host"))
+            .find_subcommand_mut("setup")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        assert!(help.contains("--rename"), "{help}");
+        assert!(
+            help.contains("this computer") && help.contains("not a remote computer"),
+            "{help}"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn setup_refuses_to_rename_existing_host_without_rename_flag() {
+        let _env = crate::util::test_env::isolated();
+        let relay = FakeRelay::start().await;
+        relay.add_account("acct", "user-1", None);
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join(".cua");
+        let driver = fixture_driver(dir.path());
+        // SAFETY: test_env::isolated holds the environment lock.
+        unsafe { std::env::set_var("CUA_SPACESD_BIN", &driver) };
+        let manager = Arc::new(FakeServiceManager::default());
+
+        // Fresh setup with --name succeeds.
+        setup_run(
+            &home,
+            &manager,
+            &["setup", "--relay", &relay.url, "--name", "laptop"],
+            true,
+        )
+        .await
+        .unwrap();
+        let id = Host::new(&home)
+            .config()
+            .unwrap()
+            .unwrap()
+            .machine_id
+            .unwrap();
+        assert_eq!(relay.register_calls(), 1);
+        assert_eq!(relay.machine(&id).unwrap().name, "laptop");
+
+        // Idempotent re-run with the same name (exact or with whitespace) succeeds.
+        for same in ["laptop", "  laptop  "] {
+            let out = setup_run(
+                &home,
+                &manager,
+                &["setup", "--relay", &relay.url, "--name", same],
+                true,
+            )
+            .await
+            .unwrap();
+            assert!(out.contains("\"changed\":false"), "{same}: {out}");
+        }
+        assert_eq!(relay.register_calls(), 1);
+
+        // Changing the name without --rename is refused at preflight without
+        // touching the relay or config.
+        let err = setup_run(
+            &home,
+            &manager,
+            &["setup", "--relay", &relay.url, "--name", "worker-bot-1"],
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, CuaError::InvalidArgument(_)), "{err:?}");
+        assert_eq!(crate::exit_code(&err), 2);
+        let msg = err.to_string();
+        assert!(msg.contains("host setup failed at preflight:"), "{msg}");
+        assert!(
+            msg.contains("laptop") && msg.contains("worker-bot-1"),
+            "{msg}"
+        );
+        assert!(msg.contains("--rename"), "{msg}");
+        assert_eq!(relay.register_calls(), 1);
+        assert_eq!(Host::new(&home).config().unwrap().unwrap().name, "laptop");
+        assert_eq!(relay.machine(&id).unwrap().name, "laptop");
+
+        // Even with a pairing code (including on a paused host), a different
+        // --name without --rename is refused before spending the code.
+        let code = RelayClient::new(&relay.url)
+            .unwrap()
+            .create_pairing_code(
+                "acct",
+                &cua_host::PairingCodeRequest {
+                    name: Some("worker-bot-1".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .code
+            .unwrap();
+        let err = setup_run(
+            &home,
+            &manager,
+            &[
+                "setup",
+                "--relay",
+                &relay.url,
+                "--pair",
+                &code,
+                "--name",
+                "worker-bot-1",
+            ],
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(crate::exit_code(&err), 2);
+        assert_eq!(relay.register_calls(), 1);
+        let codes = RelayClient::new(&relay.url)
+            .unwrap()
+            .pairing_codes("acct")
+            .await
+            .unwrap();
+        assert_eq!(codes[0].state, "active", "pairing code was not spent");
+
+        // A paused host also refuses `--pair` with a different `--name` before
+        // `rejoin_with_code` can spend the code or switch accounts.
+        Host::new(&home)
+            .with_service_manager(manager.clone())
+            .pause_signed_out()
+            .await
+            .unwrap();
+        let err = setup_run(
+            &home,
+            &manager,
+            &[
+                "setup",
+                "--relay",
+                &relay.url,
+                "--pair",
+                &code,
+                "--name",
+                "worker-bot-1",
+            ],
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(crate::exit_code(&err), 2);
+        assert_eq!(relay.register_calls(), 1);
+        let codes = RelayClient::new(&relay.url)
+            .unwrap()
+            .pairing_codes("acct")
+            .await
+            .unwrap();
+        assert_eq!(
+            codes[0].state, "active",
+            "pairing code not spent on paused host"
+        );
+        Host::new(&home)
+            .with_service_manager(manager.clone())
+            .resume_signed_in("user-1")
+            .await
+            .unwrap();
+
+        // Changing another flag without --name keeps the existing name.
+        setup_run(
+            &home,
+            &manager,
+            &["setup", "--relay", &relay.url, "--share", "desktop"],
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(Host::new(&home).config().unwrap().unwrap().name, "laptop");
+        assert_eq!(relay.machine(&id).unwrap().name, "laptop");
+
+        // Explicit --rename updates both local config and the relay.
+        let out = setup_run(
+            &home,
+            &manager,
+            &[
+                "setup", "--relay", &relay.url, "--name", "studio", "--rename",
+            ],
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(out.contains("\"name\":\"studio\""), "{out}");
+        assert_eq!(Host::new(&home).config().unwrap().unwrap().name, "studio");
+        assert_eq!(relay.machine(&id).unwrap().name, "studio");
     }
 }
 

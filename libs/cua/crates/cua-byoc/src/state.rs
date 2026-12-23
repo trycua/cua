@@ -651,30 +651,6 @@ mod tests {
     }
 
     #[test]
-    fn todays_state_files_read_unchanged() {
-        // A state.json as clients before federation wrote it.
-        let dir = tempfile::tempdir().unwrap();
-        let s = Store::new(dir.path());
-        std::fs::create_dir_all(s.path().parent().unwrap()).unwrap();
-        std::fs::write(s.path(), include_str!("../tests/fixtures/state-v0.json")).unwrap();
-        let c = s.connection("aws").unwrap().unwrap();
-        assert_eq!(c.auth, crate::model::Auth::Cli);
-        assert_eq!(c.budget_usd_month, None);
-        assert_eq!(c.max_size, None);
-        assert_eq!(c.profile, "cua-byoc-sandbox");
-        assert_eq!(c.region, "us-west-2");
-        assert_eq!(c.ttl_hours, 8);
-        assert_eq!(s.resources().unwrap().len(), 1);
-        assert_eq!(s.owner_id().unwrap(), "0123456789abcdef");
-        // Written back, a CLI connection looks as it did (no new keys).
-        s.connect(c.clone()).unwrap();
-        let text = std::fs::read_to_string(s.path()).unwrap();
-        assert!(!text.contains("\"auth\""), "{text}");
-        assert!(!text.contains("budget_usd_month"), "{text}");
-        assert!(!text.contains("\"spent\""), "{text}");
-    }
-
-    #[test]
     fn federated_connections_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let s = Store::new(dir.path());

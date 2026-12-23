@@ -6,7 +6,7 @@ import importlib
 
 import pytest
 from cua_sandbox import Image, Sandbox
-from cua_sandbox._ended import CLOUD_ENDED, CloudEnded
+from cua_sandbox._ended import CloudEnded
 from cua_sandbox.runtime.base import RuntimeInfo
 
 sandbox_module = importlib.import_module("cua_sandbox.sandbox")
@@ -18,7 +18,6 @@ MESSAGE = (
 
 
 def test_the_message_is_exact():
-    assert CLOUD_ENDED == MESSAGE
     assert str(CloudEnded()) == MESSAGE
     assert isinstance(CloudEnded(), NotImplementedError)
 

@@ -140,11 +140,9 @@ echo ""
 echo "=== group 4: per-window state (harness pid=$HARNESS_PID wid=$WIN_ID) ==="
 if [[ -z "$WIN_ID" ]]; then
     record get_window_state SKIP "no window_id resolved"
-    record get_accessibility_tree SKIP "no window_id resolved"
     record zoom SKIP "no window_id resolved"
 else
-    run_tool get_window_state "{\"pid\":$HARNESS_PID,\"window_id\":$WIN_ID,\"capture_mode\":\"tree\"}"
-    run_tool get_accessibility_tree "{\"pid\":$HARNESS_PID}"
+    run_tool get_window_state "{\"pid\":$HARNESS_PID,\"window_id\":$WIN_ID}"
     run_tool zoom "{\"pid\":$HARNESS_PID,\"window_id\":$WIN_ID,\"x1\":0,\"y1\":0,\"x2\":200,\"y2\":200}"
 fi
 
@@ -172,15 +170,10 @@ else
     record set_value SKIP "exercised by harness_appkit_text_input integration test instead"
 fi
 
-# ── group 6: deferred-alias / special ───────────────────────────────────────
+# ── group 6: browser ───────────────────────────────────────────────────────
 echo ""
-echo "=== group 6: aliases + special ==="
-# type_text_chars is intentionally NOT in the registry (mirrors Windows
-# after this branch's parity fix). The mcp-server's invoke layer
-# resolves it as an alias to type_text.
-record type_text_chars SKIP "deprecated alias resolved by mcp-server, not registered"
+echo "=== group 6: browser ==="
 record page            SKIP "needs Chromium with --remote-debugging-port"
-record replay_trajectory SKIP "needs a recorded trajectory file"
 
 # ── summary ─────────────────────────────────────────────────────────────────
 echo ""

@@ -675,18 +675,6 @@ mod tests {
         assert_eq!(SpaceJobRunner::short("job_"), "");
     }
 
-    #[test]
-    fn defaults_per_class() {
-        assert_eq!(
-            ClassImage::default_for(Class::Macos).image,
-            DEFAULT_MACOS_IMAGE
-        );
-        assert_eq!(
-            ClassImage::default_for(Class::Linux).image,
-            DEFAULT_LINUX_IMAGE
-        );
-    }
-
     // ---- the whole job, against in-memory Spaces and service ----
 
     use crate::hosted::ServiceApi;

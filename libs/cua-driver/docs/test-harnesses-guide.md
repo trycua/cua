@@ -237,8 +237,7 @@ The fuzz smoke test drives the target bodies in
 `cua_driver_testkit::boundary_fuzz` (JSON-RPC parsing, reserved-argument
 stripping, argument normalisation, authorization, typed contract inputs, and
 `ToolRegistry` dispatch against stubs). The same bodies run under libFuzzer
-from `rust/fuzz/`; see `rust/fuzz/README.md` and
-`docs/2026-09-04-tool-call-boundary-fuzzing-design.md`.
+from `rust/fuzz/`; see `rust/fuzz/README.md`.
 
 ### Harness E2E Tests
 
@@ -310,6 +309,24 @@ Canonical runner: `libs/cua-driver/tests/runners/macos-lume/run-all.sh`
 For focused native development, the maintainer runner also accepts an exact
 AppKit cell in single-cell mode. See [the runner instructions](../tests/runners/macos-lume/README.md#focused-appkit-development).
 This keeps native preflights and evidence checks but does not certify the full matrix.
+
+For the manual `agent_display` layout regressions (#9185), use a disposable
+logged-in desktop. These tests create virtual monitors and deliberately configure
+a temporary mirror set; do not run them on a shared desktop runner. Run each in
+its own process:
+
+```sh
+cargo test --manifest-path libs/cua-driver/rust/Cargo.toml -p platform-macos --lib virtual_display::tests::native_layout_repairs_an_unwanted_mirror_set -- --ignored --exact --test-threads=1
+cargo test --manifest-path libs/cua-driver/rust/Cargo.toml -p platform-macos --lib virtual_display::tests::native_layout_multiple_displays_preserve_the_primary_and_cleanup -- --ignored --exact --test-threads=1
+```
+
+The first fixture makes the temporary display primary and mirrors it on the
+original screen. It checks that repair restores the original primary, bounds
+and mode. The second checks two simultaneous displays and cancellation of an
+invalid configuration. Both attempt to restore the captured layout on exit.
+Check the physical display's primary status, bounds and resolution independently
+after each process exits. Running both fixtures in one process can prevent
+registration of the third virtual display on macOS 15.7.
 
 Canonical Actions wrapper: manually dispatch
 `.github/workflows/e2e-rust-macos.yml` in `lume` mode at the exact source SHA. It runs the

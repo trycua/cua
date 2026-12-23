@@ -102,17 +102,22 @@ pub fn session_policy() -> ForegroundPolicy {
 
 /// Run `body` with the exact `pid`/`window_id` pair focused. On Wayland a
 /// compositor adapter confirms the pair and restores the prior focus
-/// afterwards; global input is refused when no adapter can confirm it. On
-/// X11 [`with_x11_foreground`] activates the window and restores the prior
-/// focus afterwards. [`RestoreMode::LeaveFocused`] runs `body` as it is: it
-/// activates the target itself and leaves it focused.
+/// afterwards; on a generic wlroots compositor without a dedicated IPC
+/// adapter, `zwlr_foreign_toplevel_manager_v1` activates and confirms the
+/// verified toplevel on one live connection and restores any prior active
+/// toplevel afterwards. Global input is refused when no adapter can confirm
+/// it. On X11 [`with_x11_foreground`] activates the window and restores the
+/// prior focus afterwards. [`RestoreMode::LeaveFocused`] runs `body` as it is:
+/// it activates the target itself and leaves it focused.
 pub fn with_target_foreground<T>(
     pid: u32,
     window_id: u64,
     mode: RestoreMode,
     body: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
-    use crate::wayland::{bind_foreground_target, kwin_helper, niri, shell_helper, sway_ipc};
+    use crate::wayland::{
+        bind_foreground_target, kwin_helper, niri, shell_helper, sway_ipc, umbriel_ipc,
+    };
     if let RestoreMode::LeaveFocused = mode {
         admit_lock(
             policy::Scope::TargetBoundInput,
@@ -124,6 +129,10 @@ pub fn with_target_foreground<T>(
         return with_x11_foreground(window_id, ForegroundOptions::pointer(), mode, body)
             .map(|(value, _report)| value);
     }
+    admit_lock(
+        policy::Scope::TargetBoundInput,
+        facts::Fact::Unknown("checked before focusing the target".into()),
+    )?;
     let body = || {
         let focused = if niri::is_session() {
             match niri::keyboard_focus() {
@@ -147,7 +156,13 @@ pub fn with_target_foreground<T>(
             niri::restore_saved,
         );
     }
-    if let Some(window) = sway_ipc::window_for_id(window_id) {
+    let sway_windows = sway_ipc::list_windows_checked();
+    let sway_window = sway_windows
+        .as_ref()
+        .ok()
+        .and_then(Option::as_deref)
+        .and_then(|windows| windows.iter().find(|window| window.id == window_id));
+    if let Some(window) = sway_window {
         policy::identity(
             &(pid, window_id),
             &facts::Fact::Known(Some((window.pid, window.id))),
@@ -168,18 +183,49 @@ pub fn with_target_foreground<T>(
             },
         );
     }
+    let umbriel_session = umbriel_ipc::is_session();
+    if let Some(window) = umbriel_session
+        .then(|| umbriel_ipc::window_for_id(window_id))
+        .flatten()
+    {
+        policy::identity(
+            &(pid, window_id),
+            &facts::Fact::Known(Some((window.pid, window.id))),
+        )?;
+        return transaction(
+            &mut (),
+            |()| {
+                let prior = umbriel_ipc::focused(confirm())?;
+                if policy::focused(&(pid, window_id), &facts::Fact::Known(prior)) {
+                    return Ok(None);
+                }
+                Ok(Some(prior))
+            },
+            |(), _| umbriel_ipc::focus(pid, window_id, confirm()),
+            body,
+            |(), prior, cleanup| {
+                prior.map_or(Ok(()), |(pid, prior)| {
+                    umbriel_ipc::focus(pid, prior, cleanup)
+                })
+            },
+        );
+    }
     if crate::wayland::is_kwin_window(window_id) {
         use crate::wayland::{kwin_capture, kwin_gate};
         crate::wayland::refuse_kwin_input(window_id)?;
+        let owner_id = kwin_capture::popup_owner(window_id)
+            .and_then(|owner_uuid| kwin_capture::known_id_for(&owner_uuid));
         // Activation runs inside the input gate, so focus confirmed for the
         // target stays bound to it: input that would reach another window if
         // focus moves again is held back and fails the call.
         return transaction(
             &mut (),
             |()| {
-                Ok(Some(
-                    kwin_gate::active_window()?.filter(|prior| *prior != window_id),
-                ))
+                Ok(Some(kwin_restore_target(
+                    window_id,
+                    kwin_gate::active_window()?,
+                    owner_id,
+                )))
             },
             |(), _| Ok(()),
             || {
@@ -191,12 +237,25 @@ pub fn with_target_foreground<T>(
             |(), prior, _cleanup| prior.map_or(Ok(()), |prior| kwin_capture::activate(prior, None)),
         );
     }
-    if kwin_helper::trusted_window_for_id(pid, window_id).is_some() {
+    let kwin_windows = kwin_helper::list_windows();
+    if kwin_windows.as_ref().is_some_and(|windows| {
+        windows
+            .iter()
+            .any(|window| window.pid == pid && window.token == window_id)
+    }) {
         // A helper token has no activation route; KWin input goes through the
         // window handles of the KWin capture adapter above.
-        policy::delivery(&facts::Fact::Known(false))?;
+        return Err(append_kwin_registration_hint(
+            policy::delivery(&facts::Fact::Known(false))
+                .expect_err("Known(false) delivery always refuses"),
+            true,
+        ));
     }
-    if shell_helper::trusted_window_for_id(pid, window_id).is_some() {
+    let shell_windows = shell_helper::trusted_window_ids_for_pid(pid);
+    if shell_windows
+        .as_ref()
+        .is_some_and(|ids| ids.iter().filter(|&&id| id == window_id).count() == 1)
+    {
         return transaction(
             &mut (),
             |()| {
@@ -214,9 +273,64 @@ pub fn with_target_foreground<T>(
             |(), (pid, prior), cleanup| shell_helper::trusted_focus_window(pid, prior, cleanup),
         );
     }
-    anyhow::bail!(
-        "foreground_unavailable: no trusted Wayland compositor adapter can confirm exact target window {window_id} for pid {pid}; no global keyboard input was sent"
-    )
+    let adapters = crate::wlr_foreign_toplevel::DedicatedAdapters {
+        wayland: crate::wayland::is_wayland(),
+        niri: false,
+        sway: !matches!(sway_windows, Ok(None)),
+        umbriel: umbriel_session,
+        hyprland: crate::wayland::hyprland::is_session(),
+        kwin: kwin_windows.is_some() || crate::wayland::kwin_capture::is_confirmed_session(),
+        gnome_shell: shell_windows.is_some(),
+        injected: crate::wayland::is_inject_mode(),
+    };
+    let wlr_session = if crate::wlr_foreign_toplevel::allow_generic_wlroots(adapters) {
+        crate::wayland::ForeignToplevelSession::open(pid, window_id, confirm())?
+    } else {
+        None
+    };
+    if let Some(mut session) = wlr_session {
+        return transaction(
+            &mut session,
+            |session| match session.save(confirm())? {
+                crate::wlr_foreign_toplevel::SavePlan::AlreadyFocused => Ok(None),
+                crate::wlr_foreign_toplevel::SavePlan::NeedsActivation { prior } => Ok(Some(prior)),
+            },
+            |session, _| session.focus(confirm()),
+            body,
+            |session, prior, cleanup| session.restore(prior, cleanup),
+        );
+    }
+    Err(append_kwin_registration_hint(
+        anyhow::anyhow!(
+            "foreground_unavailable: no trusted Wayland compositor adapter can confirm exact target window {window_id} for pid {pid}; no global keyboard input was sent"
+        ),
+        crate::wayland::kwin_capture::is_confirmed_session(),
+    ))
+}
+
+fn append_kwin_registration_hint(error: anyhow::Error, confirmed_kwin: bool) -> anyhow::Error {
+    let hint = confirmed_kwin
+        .then(crate::wayland::kwin_access::input_refusal_hint)
+        .flatten();
+    match hint {
+        Some(hint) => anyhow::anyhow!(
+            "{}",
+            crate::kwin_registration::append_hint(&error.to_string(), Some(&hint))
+        ),
+        None => error,
+    }
+}
+
+/// Which previously active KWin window to re-activate after an action on
+/// `window_id`. Re-activating `window_id` itself is a no-op, and re-activating
+/// a popup's verified owning top-level can dismiss a submenu or steal focus
+/// from a dialog opened by the action.
+fn kwin_restore_target(
+    window_id: u64,
+    prior: Option<u64>,
+    popup_owner: Option<u64>,
+) -> Option<u64> {
+    prior.filter(|prior| *prior != window_id && Some(*prior) != popup_owner)
 }
 
 /// The X11 foreground transaction (`delivery_mode:"foreground"`): activate
@@ -234,67 +348,97 @@ pub fn with_x11_foreground<T>(
     mode: RestoreMode,
     body: impl FnOnce() -> Result<T>,
 ) -> Result<(T, ForegroundReport)> {
-    let (_transaction, prior) = match mode {
-        RestoreMode::RestorePrevious => {
-            let held = hold_transaction()?;
-            let Some(prior) = crate::input::focus_guard::FocusSnapshot::capture() else {
-                anyhow::bail!(
-                    "{}: the prior X11 focus could not be read, so nothing was focused",
-                    crate::input::foreground::CODE_UNAVAILABLE
-                );
-            };
-            // No window held the focus before: there is nothing to give back.
-            (Some(held), prior.previous_focus_window().map(|_| prior))
-        }
-        RestoreMode::LeaveFocused => (None, None),
+    use crate::input::{focus_guard::FocusSnapshot, foreground};
+    use cua_driver_core::desktop_state::{Dispatch, Mode, Release, Window, Worker};
+    let _transaction = (mode == RestoreMode::RestorePrevious)
+        .then(hold_transaction)
+        .transpose()?;
+    // Refuse before capturing or changing X11 focus so a locked screen (or a
+    // failed probe against an owned screensaver) never steals focus or stalls
+    // inside `foreground::activate` and returns `foreground_unavailable`.
+    admit_lock(
+        policy::Scope::TargetBoundInput,
+        facts::Fact::Unknown("checked before activating the target".into()),
+    )?;
+    let target_pid = crate::x11::window_pid(xid).or(opts.target_pid);
+    let target = Window {
+        pid: target_pid.unwrap_or_default(),
+        id: xid,
     };
-    // Read before the body, which may close the target.
-    let target_pid = prior
+    let retained = matches!(Dispatch::current().focus_guard(),
+        Some((Mode::Active | Mode::Borrowed, window)) if window == target);
+    let prior = if !retained && mode == RestoreMode::RestorePrevious {
+        Some(FocusSnapshot::capture().ok_or_else(|| {
+            anyhow::anyhow!(
+                "{}: the prior X11 focus could not be read, so nothing was focused",
+                foreground::CODE_UNAVAILABLE
+            )
+        })?)
+    } else {
+        None
+    };
+    let saved = prior
         .as_ref()
-        .and_then(|_| crate::x11::window_pid(xid).or(opts.target_pid));
-    let mut delivered_at = None;
-    let ran = crate::input::foreground::activate(xid, opts).and_then(|activated| {
-        admit_lock(policy::Scope::WindowInput, facts::Fact::Known(true))?;
-        let value = body()?;
-        delivered_at = Some(Instant::now());
-        Ok((value, activated.report()))
-    });
-    let delivered_at = delivered_at.unwrap_or_else(Instant::now);
-    // Judged on whether the focus came back, not on the background guard's
-    // outcome order: a focused new dialog of the target is not a restore.
-    // Only a prior window the body closed leaves nothing to restore, a
-    // dialog the body opened over the prior window blocks it, and a menu
-    // the body opened keeps the focus, since giving it back would close it.
-    let restored = prior.map(|prior| prior.restore_after_foreground(target_pid, delivered_at));
-    let menu_open = restored
-        .as_ref()
-        .and_then(|r| r.as_ref().filter(|r| kept_focus(r))?.grab_held_by);
-    let unrestored = restored.and_then(|r| unrestored_reason(r.as_ref()));
-    let ran = ran.map(|(value, report)| {
-        (
-            value,
-            ForegroundReport {
-                menu_open,
-                ..report
-            },
-        )
-    });
-    match (ran, unrestored) {
-        (ran, None) => ran,
-        (Ok(_), Some(why)) => {
-            anyhow::bail!("the input was sent, but the prior focus could not be restored: {why}")
-        }
-        (Err(error), Some(why)) => {
-            let note = format!("{error}; the prior focus also could not be restored: {why}");
-            Err(error.context(note))
+        .map(FocusSnapshot::previous)
+        .unwrap_or_default();
+    let borrowed = saved.id != 0 && saved.id != xid;
+    let batched = cua_driver_core::step_pacing::in_batch();
+    let worker = Worker::begin_with_modal_guard(
+        target,
+        saved,
+        if borrowed {
+            Mode::Borrowed
+        } else {
+            Mode::Active
+        },
+        {
+            let prior = prior.clone();
+            move |release| {
+                if let Some(saved) = prior.filter(|p| p.previous_focus_window().is_some()) {
+                    if borrowed && (batched || release == Release::Interrupted) {
+                        saved.menu_after(xid as u32, target_pid);
+                    }
+                    let restored = saved.restore_after_foreground(target_pid);
+                    if let Some(why) = unrestored_reason(restored.as_ref()) {
+                        anyhow::bail!("{why}");
+                    }
+                    if borrowed && restored.is_some_and(|r| r.restored) {
+                        return Ok(Some(Box::new(move |dialog| {
+                            saved.restore_late_dialog(target, dialog)
+                        })));
+                    }
+                }
+                Ok(None)
+            }
+        },
+    )?;
+    // Never re-activate after a loss, even between two SDK calls.
+    let may_activate = worker.first && saved.id != xid;
+    let activated = foreground::activate(xid, opts, may_activate)?;
+    // Re-check after activation (in case the screen locked while waiting for
+    // focus). `LockState::Unknown` (an owned screensaver or live probe failed)
+    // still refuses even though `activate` confirmed X11 focus, while
+    // `LockState::Unavailable` (headless Xvfb) requires this confirmed focus.
+    admit_lock(policy::Scope::WindowInput, facts::Fact::Known(true))?;
+    activated.validate(&worker)?;
+    let value = worker.run(body)?;
+    let mut report = activated.report();
+    if borrowed {
+        if let Some(prior) = prior.filter(|_| !batched) {
+            report.menu_open = prior.menu_after(xid as u32, target_pid);
         }
     }
+    Ok((value, report))
 }
 
 /// The focus moved and was not given back, though the prior window still
 /// exists and the action did not open a dialog over it.
 fn kept_focus(r: &FocusGuardReport) -> bool {
-    r.changed && !r.restored && r.closed_window.is_none() && r.modal_for.is_none()
+    r.changed
+        && !r.restored
+        && !r.user_selection
+        && r.closed_window.is_none()
+        && r.modal_for.is_none()
 }
 
 /// Why an X11 foreground restore failed, or `None` when the focus is where
@@ -302,7 +446,7 @@ fn kept_focus(r: &FocusGuardReport) -> bool {
 /// closed prior, on a dialog the action opened over the prior window (a
 /// modal blocks its parent, so giving the focus back cannot hold), or on
 /// the target while a menu it opened holds the grab.
-fn unrestored_reason(report: Option<&FocusGuardReport>) -> Option<String> {
+pub(crate) fn unrestored_reason(report: Option<&FocusGuardReport>) -> Option<String> {
     match report {
         None => Some("the display could not be opened".to_owned()),
         Some(r) if kept_focus(r) && r.grab_held_by.is_none() => {
@@ -420,7 +564,7 @@ const SETTLE_CAP: Duration = Duration::from_secs(1);
 /// the action bound to this thread. Cleanup that must outlive the action
 /// (releases, focus restore) takes `Instant::now() + cap` instead.
 pub fn operation_deadline(cap: Duration) -> Instant {
-    let capped = Instant::now() + cap;
+    let capped = cua_driver_core::desktop_state::Dispatch::current().limit(Instant::now() + cap);
     crate::input::action::current().map_or(capped, |action| capped.min(action.deadline()))
 }
 
@@ -679,5 +823,129 @@ mod tests {
             || "unsettled",
         );
         assert_eq!(settling, Ok(2));
+    }
+
+    #[test]
+    fn kwin_restore_skips_the_target_and_a_popups_verified_owner() {
+        assert_eq!(kwin_restore_target(10, Some(10), None), None);
+        assert_eq!(kwin_restore_target(10, Some(20), None), Some(20));
+        assert_eq!(kwin_restore_target(10, Some(20), Some(20)), None);
+        assert_eq!(kwin_restore_target(10, Some(30), Some(20)), Some(30));
+        assert_eq!(kwin_restore_target(10, None, Some(20)), None);
+    }
+
+    #[test]
+    fn transaction_with_wlr_plan_activates_dispatches_and_restores_or_refuses() {
+        use crate::wlr_foreign_toplevel::{
+            check_activation, plan_restore, plan_save, ActivationState, LiveToplevel, RestorePlan,
+            SavePlan,
+        };
+        let browser = 0xff00_0000_u32;
+        let term = 0xff00_0001_u32;
+        let make = |b_act, t_act| {
+            vec![
+                LiveToplevel {
+                    protocol_id: browser,
+                    title: "New Tab".into(),
+                    app_id: "chromium".into(),
+                    activated: b_act,
+                    closed: false,
+                },
+                LiveToplevel {
+                    protocol_id: term,
+                    title: "foot".into(),
+                    app_id: "foot".into(),
+                    activated: t_act,
+                    closed: false,
+                },
+            ]
+        };
+
+        // type_text: unfocused target activates, runs body once, restores prior.
+        let mut typed = false;
+        let mut state = (make(false, true), Vec::new());
+        let outcome = transaction(
+            &mut state,
+            |(s, _)| match plan_save(browser, s).unwrap() {
+                SavePlan::AlreadyFocused => Ok(None),
+                SavePlan::NeedsActivation { prior } => Ok(Some(prior)),
+            },
+            |(s, events), _| {
+                events.push(("activate", browser));
+                s[0].activated = true;
+                s[1].activated = false;
+                anyhow::ensure!(
+                    check_activation(browser, s) == ActivationState::Confirmed,
+                    "foreground_unavailable: not activated"
+                );
+                Ok(())
+            },
+            || {
+                typed = true;
+                Ok("typed")
+            },
+            |(s, events), prior, _| {
+                if let RestorePlan::Activate(id) = plan_restore(browser, prior, s) {
+                    events.push(("restore", id));
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(outcome.unwrap(), "typed");
+        assert!(typed);
+        assert_eq!(state.1, vec![("activate", browser), ("restore", term)]);
+
+        // press_key: failed activation (wrong window stays active) never invokes body.
+        let mut pressed = false;
+        let mut stuck = make(false, true);
+        let err = transaction(
+            &mut stuck,
+            |s| match plan_save(browser, s).unwrap() {
+                SavePlan::AlreadyFocused => Ok(None),
+                SavePlan::NeedsActivation { prior } => Ok(Some(prior)),
+            },
+            |s, _| {
+                anyhow::ensure!(
+                    check_activation(browser, s) == ActivationState::Confirmed,
+                    "foreground_unavailable: compositor kept wrong window active; no input was sent"
+                );
+                Ok(())
+            },
+            || {
+                pressed = true;
+                Ok("pressed")
+            },
+            |_, _, _| Ok(()),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(!pressed);
+        assert!(err.starts_with("foreground_unavailable:"));
+
+        // Restore failure after press_key ran reports that input was sent.
+        let mut pressed_once = false;
+        let mut after_ok = make(false, true);
+        let err = transaction(
+            &mut after_ok,
+            |s| match plan_save(browser, s).unwrap() {
+                SavePlan::AlreadyFocused => Ok(None),
+                SavePlan::NeedsActivation { prior } => Ok(Some(prior)),
+            },
+            |s, _| {
+                s[0].activated = true;
+                s[1].activated = false;
+                Ok(())
+            },
+            || {
+                pressed_once = true;
+                Ok("pressed")
+            },
+            |_, _, _| anyhow::bail!("prior toplevel timed out"),
+        )
+        .unwrap_err();
+        assert!(pressed_once);
+        assert!(err
+            .to_string()
+            .contains("the input was sent, but the prior focus could not be restored"));
     }
 }

@@ -307,11 +307,11 @@ fn local_without_a_cua_local_on_the_path_names_the_bare_command() {
         (server.name.as_str(), server.command.as_str()),
         ("cua-local", "cua-local")
     );
-    // A Stable environment is unchanged: `cua mcp`, named `cua`.
+    // A Stable environment keeps the `cua` server name and launches `cua-spaces`.
     let server = McpServer::default_for(&f.env(CuaChannel::Stable));
     assert_eq!(
         (server.name.as_str(), server.command.as_str()),
-        ("cua", "cua")
+        ("cua", "cua-spaces")
     );
 }
 
@@ -403,14 +403,4 @@ fn local_setup_leaves_stables_legacy_cua_spaces_entry_alone() {
     let cursor = json(&f.read(".cursor/mcp.json"));
     assert!(cursor["mcpServers"]["cua-spaces"].is_object(), "{cursor}");
     assert!(cursor["mcpServers"]["cua-local"].is_null());
-
-    // Stable's setup still removes it, as before.
-    let out = f
-        .setup(CuaChannel::Stable)
-        .configure_mcp(&ids(&["cursor"]), &McpServer::new(STABLE_CUA))
-        .unwrap();
-    let removed: Vec<&Outcome> = out.iter().filter(|o| o.item == "cua-spaces").collect();
-    assert_eq!(removed.len(), 1, "{out:#?}");
-    assert_eq!(removed[0].change, Change::Removed);
-    assert!(json(&f.read(".cursor/mcp.json"))["mcpServers"]["cua-spaces"].is_null());
 }

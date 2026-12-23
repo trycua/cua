@@ -26,9 +26,15 @@
 
 use cua_driver_core::tool::ToolRegistry;
 
+#[cfg(any(target_os = "windows", test))]
+mod cmdline_quote;
 pub mod diagnostics;
 #[cfg(target_os = "windows")]
 pub mod dpi;
+#[cfg(any(target_os = "windows", test))]
+mod events;
+#[cfg(any(target_os = "windows", test))]
+mod focus;
 pub mod health_report;
 pub mod overlay;
 pub mod recording_hooks;
@@ -81,11 +87,19 @@ mod process_selection;
 #[cfg(any(target_os = "windows", test))]
 mod typing_turn;
 
-#[cfg(target_os = "windows")]
-pub mod win32;
+// Pure target-aware Chromium classification for hybrid native windows (e.g.
+// Win32/WPF/Office frames embedding CEF/WebView2 children); cfg-independent so
+// its unit tests run on any host.
+#[cfg(any(target_os = "windows", test))]
+mod hybrid_chromium;
+
+// Pure routing and refusal contract for untargeted background `type_text` on an
+// unfocused window; cfg-independent so its unit tests run on any host.
+#[cfg(any(target_os = "windows", test))]
+mod unfocused_text;
 
 #[cfg(target_os = "windows")]
-pub mod history;
+pub mod win32;
 
 #[cfg(target_os = "windows")]
 pub mod browser_platform;
@@ -107,10 +121,26 @@ mod browser_managed_policy;
 #[cfg(any(target_os = "windows", test))]
 mod browser_installation_path;
 
+// Pure executable-path and owner verification for delegating File Explorer
+// (`CabinetWClass`) window handoffs; cfg-independent so its unit tests run on
+// any host.
+#[cfg(any(target_os = "windows", test))]
+mod explorer_handoff;
+
+// Pure packaged-app window discovery and bounded polling loop; cfg-independent
+// so its unit tests run on any host.
+#[cfg(any(target_os = "windows", test))]
+mod packaged_launch;
+
 // Pure launch-token decision and command-line quoting for isolated browsers;
 // cfg-independent so its unit tests run on any host.
 #[cfg(any(target_os = "windows", test))]
 mod browser_launch_token;
+
+// Pure foreground-guard state machine for isolated browser launches;
+// cfg-independent so its unit tests run on any host.
+#[cfg(any(target_os = "windows", test))]
+mod browser_launch_focus;
 
 #[cfg(target_os = "windows")]
 mod browser_standard_user;
@@ -136,6 +166,10 @@ pub mod input;
 #[cfg(target_os = "windows")]
 pub mod capture;
 mod capture_admission;
+#[cfg(any(target_os = "windows", test))]
+mod capture_scale;
+#[cfg(any(target_os = "windows", test))]
+mod capture_source;
 #[cfg(target_os = "windows")]
 mod clipboard;
 
@@ -150,24 +184,141 @@ mod dxgi_duplication;
 #[cfg(target_os = "windows")]
 pub mod launch_uwp;
 
-pub fn register_tools() -> ToolRegistry {
-    tools::build_registry(false)
+#[cfg(any(target_os = "windows", test))]
+struct RetryablePin {
+    pinned: std::sync::atomic::AtomicBool,
+    guard: std::sync::Mutex<()>,
 }
 
-/// `compat` is a legacy Claude Code compatibility flag with no current
-/// tool-surface effect. It remains accepted for launch compatibility.
-pub fn register_tools_with_cursor(cfg: cursor_overlay::CursorConfig, compat: bool) -> ToolRegistry {
-    register_tools_with_cursor_and_provider(None, cfg, compat)
+#[cfg(any(target_os = "windows", test))]
+impl RetryablePin {
+    const fn new() -> Self {
+        Self {
+            pinned: std::sync::atomic::AtomicBool::new(false),
+            guard: std::sync::Mutex::new(()),
+        }
+    }
+
+    fn ensure<E>(&self, acquire: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
+        use std::sync::atomic::Ordering;
+
+        if self.pinned.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let _lock = self.guard.lock().unwrap_or_else(|e| e.into_inner());
+        if self.pinned.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        acquire()?;
+        self.pinned.store(true, Ordering::Release);
+        Ok(())
+    }
+}
+
+/// Hold one process-lifetime COM MTA reference via `CoIncrementMTAUsage` so
+/// retiring Tokio blocking threads cannot tear down the MTA and unload
+/// `uiautomationcore.dll` while retained UIA snapshots are still alive.
+/// Transient failures are not cached so subsequent callers can retry.
+#[cfg(target_os = "windows")]
+pub fn keep_mta_alive() -> windows::core::Result<()> {
+    use windows::Win32::System::Com::CoIncrementMTAUsage;
+
+    static PINNED: RetryablePin = RetryablePin::new();
+    PINNED.ensure(|| unsafe { CoIncrementMTAUsage().map(|_| ()) })
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn pin_mta_or_warn() {
+    if let Err(error) = keep_mta_alive() {
+        tracing::warn!(
+            target: "platform_windows",
+            "CoIncrementMTAUsage failed; COM MTA will not stay pinned across worker exits: {error}"
+        );
+    }
+}
+
+pub fn register_tools() -> ToolRegistry {
+    tools::build_registry()
+}
+
+pub fn register_tools_with_cursor(cfg: cursor_overlay::CursorConfig) -> ToolRegistry {
+    register_tools_with_cursor_and_provider(None, cfg, false, None)
 }
 
 pub fn register_tools_with_cursor_and_provider(
     provider: Option<std::sync::Arc<dyn cua_driver_core::consent::ProtectedConsentProvider>>,
     cfg: cursor_overlay::CursorConfig,
-    compat: bool,
+    host_owns_permission_ux: bool,
+    host_bundle_id: Option<String>,
 ) -> ToolRegistry {
     if cfg.enabled {
         overlay::init(cfg.clone());
         overlay::run_on_thread();
     }
-    tools::build_registry_with_provider(compat, provider)
+    tools::build_registry_with_provider(provider, host_owns_permission_ux, host_bundle_id)
+}
+
+#[cfg(test)]
+mod mta_pin_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    use super::RetryablePin;
+
+    #[test]
+    fn retries_after_transient_error_then_pins_once() {
+        let pin = RetryablePin::new();
+        let calls = AtomicUsize::new(0);
+
+        let err = pin
+            .ensure(|| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Err::<(), &str>("transient")
+            })
+            .unwrap_err();
+        assert_eq!(err, "transient");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        pin.ensure(|| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok::<(), &str>(())
+        })
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        pin.ensure(|| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err::<(), &str>("must not run once pinned")
+        })
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn concurrent_callers_acquire_at_most_once() {
+        let pin = Arc::new(RetryablePin::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(8));
+
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let pin = Arc::clone(&pin);
+                let calls = Arc::clone(&calls);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    pin.ensure(|| {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        Ok::<(), ()>(())
+                    })
+                    .unwrap();
+                })
+            })
+            .collect();
+
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
 }

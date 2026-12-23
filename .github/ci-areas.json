@@ -78,7 +78,6 @@
     "ci-ts-cursor-motion.yml",
     "clawhub-cua-driver.yml",
     "e2e-cua-sdk.yml",
-    "e2e-rust-linux.yml",
     "fuzz-cua-driver.yml",
     "license-check.yml",
     "smoke-cua-driver-live.yml"
@@ -102,6 +101,7 @@
     "ci-cua-perception-release.yml",
     "ci-cua-s1-weights.yml",
     "ci-cua-sandbox-doctor.yml",
+    "ci-cua-spaces-macos.yml",
     "ci-cua-spacesd.yml",
     "ci-driver-mcp-candidate.yml",
     "ci-hyprland-plugin.yml",
@@ -119,7 +119,6 @@
     "docs-driver-first-run-smoke.yml",
     "docs-page-tests.yml",
     "e2e-cua-sdk.yml",
-    "e2e-rust-linux.yml",
     "fuzz-cua-driver.yml",
     "license-check.yml",
     "nightly-hyprland-plugin-requalify.yml",
@@ -221,6 +220,7 @@
    ],
    "workflows": [
     "ci-check-docs-links.yml",
+    "ci-cua-spaces-macos.yml",
     "ci-cua-spaces-web.yml",
     "ci-cua-spaces.yml",
     "ci-installers.yml",

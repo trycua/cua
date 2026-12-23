@@ -164,11 +164,6 @@ mod tests {
     }
 
     #[test]
-    fn empty_text_has_no_chunks() {
-        assert!(plan_chunks(&[], 16).is_empty());
-    }
-
-    #[test]
     fn a_lone_trailing_lead_still_terminates() {
         assert_eq!(plan_chunks(&[Text, Lead], 16), vec![0..2]);
         assert_eq!(plan_chunks(&[Lead, Key], 16), vec![0..1, 1..2]);

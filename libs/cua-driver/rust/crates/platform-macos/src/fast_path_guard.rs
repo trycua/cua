@@ -14,8 +14,10 @@ use crate::ax::bindings::{
     AXUIElementCreateApplication, AXUIElementRef, AXUIElementSetMessagingTimeout,
 };
 use crate::ax::tree::{copy_title_element_text, title_or_title_element, AXNode};
+use crate::windows::WindowCover;
 use core_foundation::base::{CFEqual, CFRelease, CFTypeRef, TCFType};
 use core_foundation::string::CFString;
+use cua_driver_core::desktop_state::{desktop, Dispatch};
 use cua_driver_core::fast_path::{
     self as fp,
     classify::{classify, HitInfo, TargetClass, TreeStats},
@@ -30,7 +32,7 @@ use cua_driver_core::fast_path::{
 use cua_driver_core::protocol::ToolResult;
 use serde_json::Value;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Per-element AX messaging timeout for the act-time hit-test, so a hung
 /// app cannot stall the check for the 6 s default.
@@ -264,17 +266,17 @@ unsafe fn hit_info(hit: AXUIElementRef) -> HitInfo {
     }
 }
 
-fn window_observation(
-    pid: i32,
-    window_id: u32,
-    screen: (f64, f64),
-    want: &WindowFingerprint,
-) -> WindowObservation {
-    let windows = crate::windows::all_windows();
-    let Some(info) = windows.iter().find(|w| w.window_id == window_id) else {
+/// The window as it is now, on any layer: menus and panels are read by
+/// `get_window_state` too, so they must not count as gone here.
+///
+/// What covers the point is left out. Background delivery does not depend on
+/// it, and foreground delivery raises the window first, so that is checked
+/// after activation by [`ensure_uncovered`].
+fn window_observation(window_id: u32, want: &WindowFingerprint) -> WindowObservation {
+    let Some(info) = crate::windows::describe_window(window_id) else {
         return WindowObservation {
             exists: false,
-            pid,
+            pid: want.pid,
             frame: want.frame,
             scale: want.scale,
             visible: false,
@@ -283,26 +285,163 @@ fn window_observation(
         };
     };
     let b = &info.bounds;
-    // `z_index` grows toward the front (the frontmost window has the highest
-    // value), so the window at the point is the one with the largest z_index.
-    let front = windows
-        .iter()
-        .filter(|w| w.layer == 0 && w.is_on_screen)
-        .filter(|w| {
-            Rect::new(w.bounds.x, w.bounds.y, w.bounds.width, w.bounds.height)
-                .contains(screen.0, screen.1)
-        })
-        .max_by_key(|w| w.z_index);
     WindowObservation {
         exists: true,
         pid: info.pid,
         frame: Rect::new(b.x, b.y, b.width, b.height),
         // A scale change shows as a size change in pixels; points are enough.
         scale: want.scale,
-        visible: info.is_on_screen && info.on_current_space != Some(false),
-        pid_at_point: front.map(|w| w.pid),
-        covered_at_point: front.map(|w| w.window_id != window_id),
+        visible: info.is_on_screen
+            && crate::windows::window_on_current_space_by_id(window_id) != Some(false),
+        pid_at_point: None,
+        covered_at_point: None,
     }
+}
+
+/// How long a raise may take to show in WindowServer's window order.
+const RAISE_SETTLE: Duration = Duration::from_millis(250);
+const RAISE_POLL: Duration = Duration::from_millis(15);
+
+/// A foreground click withheld because the target window could not be confirmed
+/// uncovered at the point after activation.
+#[derive(Debug)]
+pub(crate) struct Occluded {
+    pid: i32,
+    window_id: u32,
+    detail: &'static str,
+    check_ms: f64,
+}
+
+#[cfg(test)]
+impl Occluded {
+    pub(crate) fn for_test(pid: i32, window_id: u32, detail: &'static str, check_ms: f64) -> Self {
+        Self {
+            pid,
+            window_id,
+            detail,
+            check_ms,
+        }
+    }
+}
+
+impl std::fmt::Display for Occluded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.detail)
+    }
+}
+
+impl std::error::Error for Occluded {}
+
+/// Check, once foreground activation has raised `window_id`, that it is on
+/// screen, contains `screen`, and no other interactive window covers the point
+/// the global event is about to hit.
+///
+/// Returns `Ok(Some(summary))` in `shadow` mode when the check would have
+/// refused, `Ok(None)` when uncovered or when checks are off, and `Err(Occluded)`
+/// when enforcing and the target stayed blocked past [`RAISE_SETTLE`].
+pub(crate) fn ensure_uncovered(
+    pid: i32,
+    window_id: u32,
+    screen: (f64, f64),
+) -> anyhow::Result<Option<Value>> {
+    let mode = fp::mode();
+    let dispatch = Dispatch::current();
+    let deadline = dispatch.limit(Instant::now() + RAISE_SETTLE);
+    ensure_uncovered_with(
+        mode,
+        pid,
+        window_id,
+        deadline,
+        RAISE_POLL,
+        || dispatch.check(),
+        || crate::windows::window_covering(window_id, screen.0, screen.1),
+        |until| {
+            let epoch = desktop().snapshot().epoch;
+            desktop().until(until, |s| (s.epoch != epoch).then_some(()));
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ensure_uncovered_with(
+    mode: fp::FastPathMode,
+    pid: i32,
+    window_id: u32,
+    deadline: Instant,
+    poll: Duration,
+    mut check_cancel: impl FnMut() -> anyhow::Result<()>,
+    mut probe: impl FnMut() -> WindowCover,
+    mut wait_until: impl FnMut(Instant),
+) -> anyhow::Result<Option<Value>> {
+    if !mode.checks() {
+        return Ok(None);
+    }
+    let started = Instant::now();
+    let cover = loop {
+        check_cancel()?;
+        match probe() {
+            WindowCover::Uncovered => return Ok(None),
+            blocked => {
+                check_cancel()?;
+                let now = Instant::now();
+                if now >= deadline {
+                    break blocked;
+                }
+                wait_until(deadline.min(now + poll));
+            }
+        }
+    };
+    let (cover_window_id, detail) = match cover {
+        WindowCover::Uncovered => return Ok(None),
+        WindowCover::Covered(cover) if cover.pid == pid => {
+            (Some(cover.window_id), "another window covers the point")
+        }
+        WindowCover::Covered(cover) => (
+            Some(cover.window_id),
+            "another app's window is at the point",
+        ),
+        WindowCover::TargetMissing => (None, "target window is no longer on screen"),
+        WindowCover::PointOutsideTarget => (None, "point is outside the target window"),
+    };
+    let check_ms = started.elapsed().as_secs_f64() * 1000.0;
+    tracing::debug!(
+        target: "cua_driver::fast_path",
+        window_id,
+        cover = ?cover_window_id,
+        check_ms,
+        detail,
+        "fast-path occlusion check"
+    );
+    if !mode.enforces() {
+        return Ok(Some(wire::check_summary(
+            &Verdict::refuse(Reason::Occluded, detail),
+            None,
+            "window",
+            check_ms,
+        )));
+    }
+    Err(anyhow::Error::new(Occluded {
+        pid,
+        window_id,
+        detail,
+        check_ms,
+    }))
+}
+
+/// The refusal for an [`Occluded`] delivery error; `None` for any other.
+pub(crate) fn occluded_result(tool: &str, error: &anyhow::Error) -> Option<ToolResult> {
+    let occluded = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<Occluded>())?;
+    Some(wire::refusal(
+        tool,
+        Reason::Occluded,
+        occluded.detail,
+        None,
+        occluded.pid,
+        Some(u64::from(occluded.window_id)),
+        occluded.check_ms,
+    ))
 }
 
 /// Act-time crops from the window itself (never the screen).
@@ -501,7 +640,7 @@ pub async fn guard_pixel(
             PointerDelivery::Background
         };
         if let Some(want) = window_fp.as_ref() {
-            let now = window_observation(pid, window_id, screen, want);
+            let now = window_observation(window_id, want);
             let v = verify_window(want, &now, delivery);
             if !v.is_ok() {
                 return (v, None, "window", 1.0);
@@ -582,12 +721,183 @@ pub fn annotate(result: &mut ToolResult, summary: Option<Value>) {
 
 #[cfg(test)]
 mod tests {
-    use super::label_of;
+    use super::*;
 
     #[test]
     fn label_prefers_title_then_description() {
         assert_eq!(label_of(Some(" Save "), Some("x")).as_deref(), Some("Save"));
         assert_eq!(label_of(Some(""), Some("2")).as_deref(), Some("2"));
         assert_eq!(label_of(None, Some("  ")), None);
+    }
+
+    #[test]
+    fn an_occluded_delivery_keeps_the_guard_refusal_through_context() {
+        let error = anyhow::Error::new(Occluded {
+            pid: 42,
+            window_id: 7,
+            detail: "another window covers the point",
+            check_ms: 1.0,
+        })
+        .context("foreground click failed")
+        .context("delivery wrapper");
+        let refusal = occluded_result("click", &error).expect("typed error in chain");
+        let structured = refusal.structured_content.expect("structured refusal");
+        assert_eq!(structured["reason"], "occluded");
+        assert_eq!(structured["effect"], "refused");
+        assert_eq!(structured["next_call"]["args"]["window_id"], 7);
+        assert!(occluded_result("click", &anyhow::anyhow!("other")).is_none());
+    }
+
+    #[test]
+    fn ensure_uncovered_fails_closed_for_missing_outside_and_covered_targets() {
+        let other = crate::windows::WindowDescription {
+            window_id: 9,
+            pid: 99,
+            app_name: "Other".into(),
+            title: String::new(),
+            bounds: crate::windows::WindowBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 100.0,
+                height: 100.0,
+            },
+            layer: 8,
+            is_on_screen: true,
+            alpha: 1.0,
+        };
+        let same = crate::windows::WindowDescription {
+            pid: 42,
+            ..other.clone()
+        };
+        for (cover, expected_detail) in [
+            (
+                WindowCover::TargetMissing,
+                "target window is no longer on screen",
+            ),
+            (
+                WindowCover::PointOutsideTarget,
+                "point is outside the target window",
+            ),
+            (
+                WindowCover::Covered(same),
+                "another window covers the point",
+            ),
+            (
+                WindowCover::Covered(other),
+                "another app's window is at the point",
+            ),
+        ] {
+            let err = ensure_uncovered_with(
+                fp::FastPathMode::Guard,
+                42,
+                7,
+                Instant::now(),
+                Duration::from_millis(1),
+                || Ok(()),
+                || cover.clone(),
+                |_| panic!("must not wait after deadline"),
+            )
+            .expect_err("must fail closed");
+            let refusal = occluded_result("click", &err).expect("occluded error");
+            let structured = refusal.structured_content.expect("structured refusal");
+            assert_eq!(structured["reason"], "occluded");
+            assert_eq!(structured["detail"], expected_detail);
+        }
+    }
+
+    #[test]
+    fn ensure_uncovered_retries_all_blocked_states_and_reports_shadow_verdict() {
+        let cover = crate::windows::WindowDescription {
+            window_id: 9,
+            pid: 99,
+            app_name: "Other".into(),
+            title: String::new(),
+            bounds: crate::windows::WindowBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 100.0,
+                height: 100.0,
+            },
+            layer: 0,
+            is_on_screen: true,
+            alpha: 1.0,
+        };
+        let mut states = [
+            WindowCover::Covered(cover),
+            WindowCover::TargetMissing,
+            WindowCover::PointOutsideTarget,
+            WindowCover::Uncovered,
+        ]
+        .into_iter();
+        let mut waits = 0;
+        let outcome = ensure_uncovered_with(
+            fp::FastPathMode::Guard,
+            42,
+            7,
+            Instant::now() + Duration::from_secs(1),
+            Duration::from_millis(1),
+            || Ok(()),
+            || states.next().unwrap_or(WindowCover::Uncovered),
+            |_| waits += 1,
+        )
+        .expect("should succeed once window settles");
+        assert_eq!(outcome, None);
+        assert_eq!(waits, 3);
+
+        // Shadow mode succeeds while carrying `would_refuse` and `detail`.
+        let shadow = ensure_uncovered_with(
+            fp::FastPathMode::Shadow,
+            42,
+            7,
+            Instant::now(),
+            Duration::from_millis(1),
+            || Ok(()),
+            || WindowCover::TargetMissing,
+            |_| {},
+        )
+        .expect("shadow mode does not refuse")
+        .expect("shadow summary");
+        assert_eq!(shadow["would_refuse"], "occluded");
+        assert_eq!(shadow["detail"], "target window is no longer on screen");
+
+        // Off mode returns immediately without probing or checking cancellation.
+        let off = ensure_uncovered_with(
+            fp::FastPathMode::Off,
+            42,
+            7,
+            Instant::now(),
+            Duration::from_millis(1),
+            || panic!("off mode skips cancellation check"),
+            || panic!("off mode skips probe"),
+            |_| panic!("off mode skips wait"),
+        )
+        .expect("off mode succeeds");
+        assert_eq!(off, None);
+    }
+
+    #[test]
+    fn ensure_uncovered_stops_immediately_when_cancelled() {
+        let mut checks = 0;
+        let mut waits = 0;
+        let err = ensure_uncovered_with(
+            fp::FastPathMode::Guard,
+            42,
+            7,
+            Instant::now() + Duration::from_secs(5),
+            Duration::from_millis(15),
+            || {
+                checks += 1;
+                if checks >= 2 {
+                    anyhow::bail!("input interrupted: request ended");
+                }
+                Ok(())
+            },
+            || WindowCover::TargetMissing,
+            |_| waits += 1,
+        )
+        .expect_err("cancelled dispatch returns error");
+        assert!(occluded_result("click", &err).is_none());
+        assert!(err.to_string().contains("input interrupted"));
+        assert_eq!(waits, 0);
     }
 }

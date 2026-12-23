@@ -159,59 +159,6 @@ fn cursor_theme_id_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({ "type": "string", "minLength": 1, "maxLength": 200 })
 }
 
-fn capture_scope_schema(_: &mut SchemaGenerator) -> Schema {
-    json_schema!({
-        "type": "string",
-        "enum": ["auto", "window", "desktop"]
-    })
-}
-
-#[derive(
-    Debug, Clone, Copy, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq, uniffi::Enum,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum CaptureScope {
-    #[default]
-    Auto,
-    Window,
-    Desktop,
-}
-
-impl CaptureScope {
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "auto" => Some(Self::Auto),
-            "window" => Some(Self::Window),
-            "desktop" => Some(Self::Desktop),
-            _ => None,
-        }
-    }
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::Window => "window",
-            Self::Desktop => "desktop",
-        }
-    }
-}
-
-impl std::fmt::Display for CaptureScope {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, uniffi::Enum)]
-pub enum DesktopScope {
-    #[serde(rename = "desktop")]
-    Desktop,
-}
-
-fn desktop_scope_schema(generator: &mut SchemaGenerator) -> Schema {
-    DesktopScope::json_schema(generator)
-}
-
 /// Exact capture/input target selected independently for each action.
 ///
 /// `display_id="primary"` is the portable desktop target in this release.
@@ -241,16 +188,6 @@ impl JsonSchema for ActionTarget {
                 "display_id": {"type": "string"}
             }
         })
-    }
-}
-
-impl JsonSchema for DesktopScope {
-    fn schema_name() -> std::borrow::Cow<'static, str> {
-        "DesktopScope".into()
-    }
-
-    fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        json_schema!({ "const": "desktop" })
     }
 }
 
@@ -309,6 +246,7 @@ impl ScrollBy {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
+#[serde(deny_unknown_fields)]
 pub struct StartSessionInput {
     /// Optional stable public label for this run (e.g. "research-run-1").
     /// When omitted, the authenticated transport lease's implicit session is
@@ -316,11 +254,6 @@ pub struct StartSessionInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "string_schema")]
     pub session: Option<String>,
-    /// Deprecated compatibility policy. New callers select window or desktop
-    /// modality on each action instead of storing it on the session.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(schema_with = "capture_scope_schema")]
-    pub capture_scope: Option<CaptureScope>,
     /// Optional initial cursor theme. The host applies it before the cursor is
     /// first made visible, avoiding a flash of the default theme.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -595,9 +528,11 @@ pub struct GetDesktopStateInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "string_schema")]
     pub screenshot_out_file: Option<String>,
-    /// Optional long-edge cap for the returned PNG, in pixels. Omitted or 0
-    /// returns the full-size capture. When the cap downsizes the image,
-    /// desktop-scope x/y taken from it are mapped back automatically.
+    /// Optional long-edge cap for the returned PNG, in pixels. Pass 0 for
+    /// full-size native capture. When omitted, macOS uses the configured
+    /// default (1366 unless changed via config), while Linux and Windows return
+    /// the full-size capture. When the cap downsizes the image, desktop-scope
+    /// x/y taken from it are mapped back automatically.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "nonnegative_integer_schema")]
     #[uniffi(default = None)]
@@ -650,14 +585,10 @@ pub struct MoveCursorInput {
     /// Destination Y, in the same space as `x`.
     #[schemars(schema_with = "number_schema")]
     pub y: f64,
-    /// Preferred per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the
+    /// Per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the
     /// primary desktop (`kind="desktop"`, `display_id="primary"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<ActionTarget>,
-    /// Deprecated flat desktop target retained for wire compatibility.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(schema_with = "desktop_scope_schema")]
-    pub scope: Option<DesktopScope>,
     /// For multi-call work, prefer a short public session label and repeat it on every call that
     /// accepts it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -744,14 +675,10 @@ pub struct LegacyClickInput {
     pub x: f64,
     #[schemars(schema_with = "number_schema")]
     pub y: f64,
-    /// Preferred per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the
+    /// Per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the
     /// primary desktop (`kind="desktop"`, `display_id="primary"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<ActionTarget>,
-    /// Deprecated flat desktop target retained for wire compatibility.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(schema_with = "desktop_scope_schema")]
-    pub scope: Option<DesktopScope>,
     /// For multi-call work, prefer a short public session label and repeat it on every call that
     /// accepts it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -923,14 +850,10 @@ pub struct DragInput {
     pub to_x: f64,
     #[schemars(schema_with = "number_schema")]
     pub to_y: f64,
-    /// Preferred per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the
+    /// Per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the
     /// primary desktop (`kind="desktop"`, `display_id="primary"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<ActionTarget>,
-    /// Deprecated flat desktop target retained for wire compatibility.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(schema_with = "desktop_scope_schema")]
-    pub scope: Option<DesktopScope>,
     /// For multi-call work, prefer a short public session label and repeat it on every call that
     /// accepts it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -962,14 +885,10 @@ pub struct ScrollInput {
     #[schemars(schema_with = "number_schema")]
     pub y: f64,
     pub direction: ScrollDirection,
-    /// Preferred per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the
+    /// Per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the
     /// primary desktop (`kind="desktop"`, `display_id="primary"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<ActionTarget>,
-    /// Deprecated flat desktop target retained for wire compatibility.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(schema_with = "desktop_scope_schema")]
-    pub scope: Option<DesktopScope>,
     /// For multi-call work, prefer a short public session label and repeat it on every call that
     /// accepts it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1003,14 +922,10 @@ impl ToolInput for ScrollInput {
 #[serde(deny_unknown_fields)]
 pub struct TypeTextInput {
     pub text: String,
-    /// Preferred per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the
+    /// Per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the
     /// primary desktop (`kind="desktop"`, `display_id="primary"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<ActionTarget>,
-    /// Deprecated flat desktop target retained for wire compatibility.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(schema_with = "desktop_scope_schema")]
-    pub scope: Option<DesktopScope>,
     /// For multi-call work, prefer a short public session label and repeat it on every call that
     /// accepts it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1070,14 +985,10 @@ impl ToolInput for ClipboardWriteInput {
 #[serde(deny_unknown_fields)]
 pub struct PressKeyInput {
     pub key: String,
-    /// Preferred per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the
+    /// Per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the
     /// primary desktop (`kind="desktop"`, `display_id="primary"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<ActionTarget>,
-    /// Deprecated flat desktop target retained for wire compatibility.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(schema_with = "desktop_scope_schema")]
-    pub scope: Option<DesktopScope>,
     /// For multi-call work, prefer a short public session label and repeat it on every call that
     /// accepts it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1102,14 +1013,10 @@ pub struct HotkeyInput {
     #[schemars(length(min = 2))]
     #[serde(deserialize_with = "at_least_two_keys")]
     pub keys: Vec<String>,
-    /// Preferred per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the
+    /// Per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the
     /// primary desktop (`kind="desktop"`, `display_id="primary"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<ActionTarget>,
-    /// Deprecated flat desktop target retained for wire compatibility.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(schema_with = "desktop_scope_schema")]
-    pub scope: Option<DesktopScope>,
     /// For multi-call work, prefer a short public session label and repeat it on every call that
     /// accepts it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1245,7 +1152,6 @@ mod tests {
         assert_eq!(schema["type"], "object");
         assert_eq!(schema["additionalProperties"], false);
         assert_eq!(schema["required"], json!(["x", "y"]));
-        assert_eq!(schema["properties"]["scope"]["enum"], json!(["desktop"]));
         assert_eq!(schema["properties"]["target"]["type"], "object");
         assert!(schema["properties"]["target"].get("anyOf").is_none());
         assert_eq!(
@@ -1259,17 +1165,10 @@ mod tests {
     }
 
     #[test]
-    fn generated_session_schema_makes_name_and_legacy_capture_optional() {
+    fn generated_session_schema_allows_implicit_sessions() {
         let schema = StartSessionInput::input_schema();
-        assert_eq!(schema["additionalProperties"], true);
+        assert_eq!(schema["additionalProperties"], false);
         assert_eq!(schema["required"], json!([]));
-        assert!(schema["properties"]["capture_scope"]
-            .get("default")
-            .is_none());
-        assert_eq!(
-            schema["properties"]["capture_scope"]["enum"],
-            json!(["auto", "window", "desktop"])
-        );
     }
 
     #[test]
@@ -1321,10 +1220,6 @@ mod tests {
         assert_eq!(
             target["properties"]["kind"]["enum"],
             json!(["window", "desktop"])
-        );
-        assert_eq!(
-            MoveCursorInput::input_schema()["properties"]["scope"]["enum"],
-            json!(["desktop"])
         );
         let effects = SetAgentCursorMotionInput::input_schema()["properties"]["effects"].clone();
         assert_eq!(effects["properties"]["trail"]["type"], "string");

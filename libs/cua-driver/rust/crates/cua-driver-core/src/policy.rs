@@ -93,7 +93,6 @@ impl PolicyEngine {
     }
 
     pub fn evaluate(&self, tool: &str, args: &Value) -> PolicyDecision {
-        let tool = canonical_tool_name(tool);
         let mut sanitized_args = args.clone();
         crate::tool_args::sanitize_reserved_args(&mut sanitized_args);
         let args = &sanitized_args;
@@ -118,7 +117,6 @@ impl PolicyEngine {
     /// arguments as an approximation; Rego rules can implement their own
     /// "no-args" sentinel if finer control is needed.
     pub fn is_potentially_listable(&self, tool: &str) -> bool {
-        let tool = canonical_tool_name(tool);
         #[cfg(not(any(feature = "yaml", feature = "rego")))]
         let _ = tool;
         match self {
@@ -132,13 +130,6 @@ impl PolicyEngine {
             #[cfg(not(any(feature = "yaml", feature = "rego")))]
             Self::Disabled => false,
         }
-    }
-}
-
-fn canonical_tool_name(tool: &str) -> &str {
-    match tool {
-        "type_text_chars" => "type_text",
-        other => crate::tool::renamed_tool(other).unwrap_or(other),
     }
 }
 
@@ -813,9 +804,9 @@ mod tests {
         let policy = yaml_policy(
             r#"
 allow:
-  tools: [get_window_state, wait]
+  tools: [get_window_state, verify_state]
 deny:
-  tools: [shell_execute]
+  tools: [clipboard_read]
 "#,
         );
         assert_eq!(
@@ -823,7 +814,7 @@ deny:
             PolicyDecision::Allow
         );
         assert!(matches!(
-            policy.evaluate("shell_execute", &serde_json::json!({})),
+            policy.evaluate("clipboard_read", &serde_json::json!({})),
             PolicyDecision::Deny(reason) if reason.contains("explicitly denied")
         ));
     }
@@ -841,11 +832,11 @@ deny:
     #[cfg(feature = "yaml")]
     #[test]
     fn managed_and_user_layers_are_intersected() {
-        let managed = yaml_policy("allow:\n  tools: [click, wait]\n");
-        let user = yaml_policy("allow:\n  tools: [wait]\n");
+        let managed = yaml_policy("allow:\n  tools: [click, get_config]\n");
+        let user = yaml_policy("allow:\n  tools: [get_config]\n");
 
         authorize_policy_layers(
-            "wait",
+            "get_config",
             &serde_json::json!({}),
             [("managed", &managed), ("user", &user)],
         )
@@ -866,8 +857,8 @@ deny:
         let dir = tempdir().unwrap();
         let first = dir.path().join("first.yaml");
         let second = dir.path().join("second.yaml");
-        fs::write(&first, "allow:\n  tools: [wait]\n").unwrap();
-        fs::write(&second, "allow:\n  tools: [wait]\n").unwrap();
+        fs::write(&first, "allow:\n  tools: [get_config]\n").unwrap();
+        fs::write(&second, "allow:\n  tools: [get_config]\n").unwrap();
         assert_eq!(
             policy_sha256(&first).unwrap(),
             policy_sha256(&first).unwrap()
@@ -1101,7 +1092,7 @@ allow if {
             PolicyDecision::Deny(_)
         ));
         assert!(matches!(
-            policy.evaluate("shell_execute", &serde_json::json!({})),
+            policy.evaluate("clipboard_read", &serde_json::json!({})),
             PolicyDecision::Deny(_)
         ));
     }
@@ -1123,16 +1114,6 @@ allow if {
         let policy = PolicyEngine::load(dir.path()).unwrap().unwrap();
         assert_eq!(
             policy.evaluate("get_window_state", &serde_json::json!({})),
-            PolicyDecision::Allow
-        );
-    }
-
-    #[cfg(feature = "yaml")]
-    #[test]
-    fn policy_uses_canonical_tool_names() {
-        let policy = yaml_policy("allow:\n  tools: [type_text]\n");
-        assert_eq!(
-            policy.evaluate("type_text_chars", &serde_json::json!({"text": "hello"})),
             PolicyDecision::Allow
         );
     }

@@ -147,10 +147,10 @@ export const CLI_GROUPS: CliGroup[] = [
     ],
   },
   {
-    slug: 'skills-recording-and-history',
-    title: 'Skills, recording and history',
-    summary: 'The agent skill pack, signed extensions and the perception parser; trajectory recording; the Computer History preview',
-    commands: ['skills', 'extension', 'perception', 'recording', 'history'],
+    slug: 'skills-and-recording',
+    title: 'Skills and recording',
+    summary: 'The agent skill pack, signed extensions, perception and trajectory recording',
+    commands: ['skills', 'extension', 'perception', 'recording'],
   },
 ];
 
@@ -171,7 +171,7 @@ export const MCP_CATEGORIES: Array<McpCategory & { tools: string[] }> = [
     slug: 'window-state',
     title: 'Window state tools',
     summary: 'Screenshots, accessibility trees, verification and visual regions of a window',
-    tools: ['get_window_state', 'get_accessibility_tree', 'verify_state', 'parse_visual_regions'],
+    tools: ['get_window_state', 'verify_state', 'parse_visual_regions'],
   },
   {
     slug: 'screen',
@@ -201,7 +201,7 @@ export const MCP_CATEGORIES: Array<McpCategory & { tools: string[] }> = [
     slug: 'keyboard',
     title: 'Typing tools',
     summary: 'Type text into a field or window',
-    tools: ['type_text', 'type_text_chars'],
+    tools: ['type_text'],
   },
   {
     slug: 'keys-and-shortcuts',
@@ -241,15 +241,9 @@ export const MCP_CATEGORIES: Array<McpCategory & { tools: string[] }> = [
   },
   {
     slug: 'page',
-    title: 'Page tools',
-    summary: 'Read and act on web pages, and prepare and navigate browsers',
-    tools: ['page', 'get_browser_state', 'browser_prepare', 'browser_navigate', 'browser_motion_policy'],
-  },
-  {
-    slug: 'browser-input',
-    title: 'Browser input tools',
-    summary: 'Exact browser input over CDP: clicks, typing, pointer, dialogs, files and downloads',
-    tools: ['browser_click', 'browser_type', 'browser_select', 'browser_pointer', 'browser_dialog', 'browser_set_input_files', 'browser_download'],
+    title: 'Page and browser tools',
+    summary: 'Prepare a browser, bind a window and send CDP commands to a tab',
+    tools: ['page', 'get_browser_state', 'browser_prepare', 'browser_cdp'],
   },
   {
     slug: 'sessions',
@@ -266,8 +260,8 @@ export const MCP_CATEGORIES: Array<McpCategory & { tools: string[] }> = [
   {
     slug: 'recording',
     title: 'Recording tools',
-    summary: 'Record and replay trajectories',
-    tools: ['start_recording', 'stop_recording', 'get_recording_state', 'replay_trajectory', 'install_ffmpeg'],
+    summary: 'Record trajectories',
+    tools: ['start_recording', 'stop_recording', 'get_recording_state'],
   },
   {
     slug: 'maintenance',
@@ -294,13 +288,13 @@ export const MCP_PAGES: McpPage[] = [
   {
     slug: 'pointer-cursor-and-browser',
     title: 'Pointer, cursor and browser',
-    summary: 'Drag, scroll and move the pointer; the agent cursor; web pages and browser input',
-    categories: ['pointer', 'agent-cursor', 'page', 'browser-input'],
+    summary: 'Pointer gestures, the agent cursor, page reads and browser commands',
+    categories: ['pointer', 'agent-cursor', 'page'],
   },
   {
     slug: 'batch-recording-and-settings',
     title: 'Batch, recording and settings',
-    summary: 'Run several actions in one call, record and replay trajectories, and configuration and maintenance',
+    summary: 'Run several actions in one call, record trajectories and configure the driver',
     categories: ['batch', 'recording', 'maintenance'],
   },
 ];

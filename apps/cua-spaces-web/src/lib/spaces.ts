@@ -50,8 +50,13 @@ export function spaceState(space: Pick<Space, "status" | "power"> & { progress?:
  * host above it). These belong on Machines; the Spaces grid, its count and
  * the command palette leave them out.
  */
-export function isMachineDesktop(space: Pick<Space, "id" | "status" | "provider" | "host">): boolean {
+export function isMachineDesktop(
+  space: Pick<Space, "id" | "status" | "provider" | "host"> & { sdk?: Pick<NonNullable<Space["sdk"]>, "features"> | null },
+): boolean {
   if (space.status === "local" || space.id === "this-mac") return true;
+  if (space.provider === "direct" && !space.host && space.id.startsWith("direct:") && space.id.length > "direct:".length) {
+    return space.sdk?.features.includes("host_spaces") === true;
+  }
   if (space.provider !== "relay" || space.host || !space.id.startsWith("relay:")) return false;
   const own = space.id.slice("relay:".length);
   return own.length > 0 && !own.includes("/") && !own.startsWith("space-");

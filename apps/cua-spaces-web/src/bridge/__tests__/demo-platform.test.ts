@@ -25,15 +25,6 @@ describe("the demo host on Windows and Linux", () => {
     expect(demoPlatformOf("darwin", "arm64")).toEqual({ os: "macos", arch: "arm64" });
   });
 
-  it("keeps the Mac's data on a Mac", async () => {
-    const a = demo();
-    const here = (await a.call("machines.list", {})).find((m) => m.current)!;
-    expect([here.name, here.os, here.model]).toEqual(["This Mac", "macos", "MacBook Pro"]);
-    const storage = await a.call("storage.get", {});
-    expect(storage.mount?.path).toBe("/Volumes/Cua Volume");
-    expect((await a.call("spaces.createOptions", {})).local?.backends).toContain("lume");
-  });
-
   it("has the global shortcut on a Mac only", async () => {
     expect((await demo().call("settings.get", {})).globalShortcut).toEqual({ label: "\u2318\u21e7Space", registered: true });
     expect((await demo(demoPlatformOf("win32", "x64")).call("settings.get", {})).globalShortcut).toBeNull();

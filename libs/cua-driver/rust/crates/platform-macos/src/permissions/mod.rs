@@ -31,7 +31,7 @@ pub mod status;
 #[cfg(target_os = "macos")]
 pub mod panel;
 #[cfg(target_os = "macos")]
-mod settings_window;
+pub(crate) mod settings_window;
 
 pub use gate::{
     run_if_needed, run_if_needed_with_observer, GateOpts, GateProgress, MissingPermission,

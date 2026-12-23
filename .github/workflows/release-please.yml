@@ -33,6 +33,7 @@ on:
           - major
 
 permissions:
+  actions: read # read the latest full Driver gate attempts with GITHUB_TOKEN
   contents: write
   pull-requests: write
 
@@ -73,7 +74,7 @@ jobs:
           echo "::error::Select a component (not automatic) when forcing a bump type."
           exit 1
 
-      - name: Reject manifest tags outside main history
+      - name: Validate manifest tags against main
         run: python3 .github/scripts/validate_release_please_tags.py --target HEAD
 
       - name: Resolve targeted release request
@@ -107,6 +108,15 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: python3 .github/scripts/mark_perception_release_prs_tagged.py
+
+      # Driver also skips the engine's GitHub release. Tag the merged PR
+      # head before the pending-PR guard so it cannot block other releases.
+      - name: Tag merged Driver release heads and create their drafts
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          GATE_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/tag_driver_release.py
 
       # Release Please reads each component's version from the merged PR body.
       # Text above the body's version heading makes it parse to no releases, and
@@ -168,6 +178,7 @@ jobs:
           (inputs.component == 'automatic' && inputs.bump == 'automatic')
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          RELEASE_PLEASE_EXCLUDE_PATH: libs/cua-driver
         run: |
           .github/scripts/release_please.sh release-pr \
             "--token=$GH_TOKEN" \
@@ -179,7 +190,7 @@ jobs:
       - name: Open or update the targeted release pull request
         if: >-
           github.event_name == 'workflow_dispatch' &&
-          inputs.component != 'automatic'
+          inputs.component != 'automatic' && inputs.component != 'cua-driver-rs'
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           NPM_CONFIG_IGNORE_SCRIPTS: "true"
@@ -201,11 +212,82 @@ jobs:
           fi
           .github/scripts/release_please.sh "${ARGS[@]}"
 
+      - name: Select the certified Driver release range
+        id: driver-range
+        if: >-
+          github.event_name == 'push' || inputs.component == 'automatic' ||
+          inputs.component == 'cua-driver-rs'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_AS: ${{ steps.request.outputs.release_as }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == refs/heads/main ]] || { echo "::error::Prepare Driver releases from main"; exit 1; }
+          git fetch origin "+refs/heads/main:refs/remotes/origin/main"
+          MAIN_SHA=$(git rev-parse origin/main)
+          export MAIN_SHA
+          PIN=$(python3 .github/scripts/cua_driver_certification.py newest)
+          if [[ -z "$PIN" ]]; then
+            echo "No full Driver gate on a usable main commit yet. Leaving the release PR alone."
+            exit 0
+          fi
+          BRANCH=release-please--branches--main--components--cua-driver-rs
+          OPEN=$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&base=main&head=${GITHUB_REPOSITORY%/*}:$BRANCH" --jq '.[0] // empty')
+          if [[ -n "$OPEN" ]]; then
+            if jq -e '.labels | any(.name == "release-hold" or .name == "hold")' <<<"$OPEN" >/dev/null; then
+              echo "Leaving held Driver PR alone"
+              exit 0
+            fi
+            git fetch origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"
+            DECISION=$(python3 .github/scripts/release_branch_needs_rebase.py \
+              --branch "$BRANCH" --head "origin/$BRANCH" --onto "$PIN" \
+              --driver-pr "$(jq -r .number <<<"$OPEN")" --release-as "$RELEASE_AS")
+            echo "Driver release: $DECISION"
+            if [[ "$DECISION" == keep* ]]; then exit 0; fi
+            echo "previous_head=$(git rev-parse "origin/$BRANCH")" >> "$GITHUB_OUTPUT"
+          fi
+          # VERSION identifies the last stable release, including a tag
+          # created earlier in this run. Its merge base is the tag itself
+          # for legacy releases and the previous certified pin otherwise.
+          TAG="cua-driver-rs-v$(git show origin/main:libs/cua-driver/rust/VERSION)"
+          git fetch origin "refs/tags/$TAG:refs/tags/$TAG"
+          FROM=$(git merge-base "refs/tags/$TAG" origin/main)
+          git merge-base --is-ancestor "$FROM" "$PIN"
+          echo "from=$FROM" >> "$GITHUB_OUTPUT"
+          echo "pin=$PIN" >> "$GITHUB_OUTPUT"
+
+      - name: Open or update the Driver release through the certified commit
+        id: driver-pr
+        if: steps.driver-range.outputs.pin != ''
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          RELEASE_PLEASE_FROM: ${{ steps.driver-range.outputs.from }}
+          RELEASE_PLEASE_TO: ${{ steps.driver-range.outputs.pin }}
+          RELEASE_AS: ${{ steps.request.outputs.release_as }}
+          PREVIOUS_HEAD: ${{ steps.driver-range.outputs.previous_head }}
+        run: |
+          set -euo pipefail
+          ARGS=(release-pr "--token=$GH_TOKEN" "--repo-url=$GITHUB_REPOSITORY"
+                --target-branch=main --config-file=release-please-config.json
+                --manifest-file=.release-please-manifest.json --path libs/cua-driver)
+          if [[ -n "$RELEASE_AS" ]]; then ARGS+=("--release-as=$RELEASE_AS"); fi
+          .github/scripts/release_please.sh "${ARGS[@]}"
+          # No releasable commits, or another merged PR still pending:
+          # never replay an old PR with notes from a different range.
+          BRANCH=release-please--branches--main--components--cua-driver-rs
+          HEAD_SHA=$(git ls-remote --heads origin "refs/heads/$BRANCH" | cut -f1)
+          if [[ "$HEAD_SHA" != "$PREVIOUS_HEAD" ]]; then
+            echo "head=$HEAD_SHA" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Synchronize generated files on release pull requests
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          DRIVER_PIN: ${{ steps.driver-range.outputs.pin }}
+          DRIVER_HEAD: ${{ steps.driver-pr.outputs.head }}
         run: |
           set -euo pipefail
+          DRIVER_BRANCH=release-please--branches--main--components--cua-driver-rs
           while read -r number; do
             PR=$(gh pr view "$number" --json headRefName,headRepositoryOwner,files)
             DRIVER=$(echo "$PR" | jq -r \
@@ -236,26 +318,38 @@ jobs:
               echo "Skipping non-release PR #$number; no branch code will run"
               continue
             fi
+            if [[ "$BRANCH" == "$DRIVER_BRANCH" || "$DRIVER" == true ]]; then
+              [[ -n "$DRIVER_HEAD" && -n "$DRIVER_PIN" ]] || continue
+              [[ "$BRANCH" == "$DRIVER_BRANCH" && "$DRIVER" == true ]] || exit 1
+            fi
 
-            # Release Please can update an existing branch that predates the
-            # current workflow. Refresh it, then replay only this trusted bot
-            # branch onto main when main changed this component or the release
-            # tooling, or when the branch conflicts, so validation uses the
-            # current release tooling. Otherwise keep the branch untouched.
+            # Fetch the engine's result. Driver is replayed onto the selected
+            # pin. Other components can follow main when their inputs change.
             git fetch origin "+refs/heads/main:refs/remotes/origin/main"
             git fetch origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH"
             REMOTE_HEAD=$(git rev-parse "origin/$BRANCH")
             # Every force-push restarts the release PR's checks, so replay
             # the branch only when it must move. Decide from main's copy of
             # the script, before the checkout swaps in the branch's tree.
-            DECISION=$(python3 .github/scripts/release_branch_needs_rebase.py \
-              --branch "$BRANCH" --head "origin/$BRANCH")
+            ONTO=()
+            if [[ "$DRIVER" == true ]]; then
+              [[ "$REMOTE_HEAD" == "$DRIVER_HEAD" ]] || { echo "::error::Driver head changed"; exit 1; }
+              VERDICT=$(EVENT=pull_request REPO="$GITHUB_REPOSITORY" PR_NUMBER="$number" PR_HEAD_SHA="$REMOTE_HEAD" \
+                python3 .github/scripts/cua_driver_release_pr_skip.py)
+              [[ "$VERDICT" == skip:* ]] || { echo "::error::Unsafe Driver release PR: $VERDICT"; exit 1; }
+              git diff --quiet "$DRIVER_PIN" origin/main -- libs/cua-driver/rust/VERSION
+              ONTO=(--onto "$DRIVER_PIN")
+              DECISION="rebase freshly generated release onto $DRIVER_PIN"
+            else
+              DECISION=$(python3 .github/scripts/release_branch_needs_rebase.py \
+                --branch "$BRANCH" --head "origin/$BRANCH")
+            fi
             echo "Release PR #$number: $DECISION"
             # Main's copy of the replay tooling, taken before the checkout swaps
             # in the branch's (possibly older) tree, which may not have it.
             TOOLS="$RUNNER_TEMP/release-tools"
             mkdir -p "$TOOLS"
-            for tool in replay_release_branch.sh merge_release_please_manifests.py; do
+            for tool in replay_release_branch.sh merge_release_please_manifests.py cua_driver_release_pr_skip.py; do
               git show "origin/main:.github/scripts/$tool" > "$TOOLS/$tool"
             done
             chmod +x "$TOOLS/replay_release_branch.sh"
@@ -265,7 +359,7 @@ jobs:
             if [[ "$DECISION" == keep* ]]; then
               echo "Leaving the release branch and its checks alone"
             else
-              # Replay onto main: reconcile the shared manifest and drop the
+              # Replay onto the base, reconcile the shared manifest and drop the
               # generated "synchronize" commit (regenerated below).
               COMPONENT_ARGS=()
               if [[ "${DRIVER}" == "true" ]]; then
@@ -292,7 +386,7 @@ jobs:
               if [[ "${SPACES}" == "true" ]]; then
                 COMPONENT_ARGS+=(--component cua-spaces)
               fi
-              "$TOOLS/replay_release_branch.sh" "origin/$BRANCH" "${COMPONENT_ARGS[@]}"
+              "$TOOLS/replay_release_branch.sh" "origin/$BRANCH" "${ONTO[@]}" "${COMPONENT_ARGS[@]}"
             fi
             if [[ "$PERCEPTION" == "true" ]]; then
               PERCEPTION_VERSION=$(tr -d '[:space:]' < \
@@ -314,7 +408,10 @@ jobs:
               python3 .github/scripts/validate_release_versions.py --product driver
               git add libs/cua-driver/rust/Cargo.lock \
                 libs/cua-spacesd/Cargo.lock libs/cua-spacesd/tests/*/Cargo.lock
-              COMMIT_MESSAGE="chore(cua-driver-rs): synchronize generated release files"
+              COMMIT_MESSAGE="chore(main): release cua-driver-rs $DRIVER_VERSION"
+              # Collapse the engine, manifest reconciliation and generated
+              # lockfiles into the one metadata commit that CD will build.
+              git reset --soft "$DRIVER_PIN"
             elif [[ "$LUME" == "true" ]]; then
               python3 .github/scripts/validate_release_versions.py --product lume
               COMMIT_MESSAGE="chore(lume): synchronize release files"
@@ -385,10 +482,17 @@ jobs:
             else
               git commit -m "$COMMIT_MESSAGE"
             fi
+            if [[ "$DRIVER" == true ]]; then
+              PARENT=$(PYTHONPATH="$TOOLS" python3 -P -c \
+                'import sys, cua_driver_release_pr_skip as r; print(r.local_metadata_parent(sys.argv[1], "origin/main"))' \
+                "$(git rev-parse HEAD)")
+              [[ "$PARENT" == "$DRIVER_PIN" ]] || { echo "::error::Unexpected Driver release parent"; exit 1; }
+            fi
             if [[ "$(git rev-parse HEAD)" != "$REMOTE_HEAD" ]]; then
               git push --force-with-lease="refs/heads/$BRANCH:$REMOTE_HEAD" \
                 origin "HEAD:refs/heads/$BRANCH"
             fi
+            git checkout -q --detach "$GITHUB_SHA"
           # Look up each component's release branch directly. An unfiltered
           # list returns only the newest 100 open pull requests, and the search
           # index can miss a release PR that Release Please opened moments ago.
@@ -435,6 +539,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: main
+          # Full history: the branch guard needs a merge base between origin/main
+          # and the bound branch even after main advances past the branch.
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Raise cua-sandbox's cua-driver bound for an open Driver release
@@ -512,13 +619,34 @@ jobs:
             git push "$REMOTE" "HEAD:refs/heads/$BOUND_BRANCH"
             HEAD_SHA=$(git rev-parse HEAD)
           fi
-          PR=$(gh pr list --state open --base main --head "$BOUND_BRANCH" \
-            --json number --jq '.[0].number // empty')
+          # The branch is unprotected, so a path-scoped diff cannot show a commit that
+          # touched other files. Check every commit and the whole branch, and refuse
+          # to enable auto-merge on anything the sync did not produce.
+          # Fork PRs can reuse the branch name, so the lookup is filtered server side
+          # to heads owned by this repository (owner:branch); a pile of fork PRs
+          # cannot page the same-repository PR out of the result.
+          same_repo_pr() {
+            gh api "repos/$REPO/pulls?state=open&base=main&head=${REPO%/*}:$BOUND_BRANCH&per_page=100" \
+              --jq '.[0].number // empty'
+          }
+          if ! python3 -I .github/scripts/verify_cua_sandbox_driver_bound_branch.py \
+            --base origin/main --head "$HEAD_SHA" --expected HEAD; then
+            # Never leave auto-merge armed on a branch that failed the guard.
+            OPEN_PR=$(same_repo_pr || true)
+            if [[ -n "$OPEN_PR" ]]; then
+              gh pr merge "$OPEN_PR" --disable-auto || true
+            fi
+            exit 1
+          fi
+          PR=$(same_repo_pr)
           if [[ -z "$PR" ]]; then
             gh pr create --base main --head "$BOUND_BRANCH" --title "$TITLE" --body \
               "Cua Driver $DRIVER_VERSION is about to release, and cua-sandbox's \`driver\` extra stops below the next minor, so \`pip install cua-sandbox[driver]\` would stay on the old Driver. This raises the upper bound to the next minor everywhere it is recorded. Opened by the release workflow (.github/scripts/sync_cua_sandbox_driver_bound.py); the cua-driver contract clients CI gates it, and it merges on green."
-            PR=$(gh pr list --state open --base main --head "$BOUND_BRANCH" \
-              --json number --jq '.[0].number')
+            PR=$(same_repo_pr)
+          fi
+          if [[ -z "$PR" ]]; then
+            echo "::error::No open same-repository PR for $BOUND_BRANCH"
+            exit 1
           fi
           # Re-enabled on every run, so a run that died before this line heals.
           # With a merge queue on main the queue sets the method and gh refuses --squash.

@@ -53,10 +53,11 @@ use windows::Win32::Storage::FileSystem::{
     FILE_SHARE_WRITE, FILE_TRAVERSE, OPEN_EXISTING,
 };
 use windows::Win32::System::Threading::{
-    CreateProcessAsUserW, GetCurrentProcess, GetCurrentThread, GetExitCodeProcess,
+    CreateProcessAsUserW, CreateProcessW, GetCurrentProcess, GetCurrentThread, GetExitCodeProcess,
     OpenProcessToken, OpenThreadToken, TerminateProcess, WaitForSingleObject, INFINITE,
-    PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW,
+    PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTF_USESHOWWINDOW, STARTUPINFOW,
 };
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE;
 
 use crate::browser_launch_token::{
     browser_launch_token, privileges_beyond_standard_user, standard_user_token_unavailable_message,
@@ -486,12 +487,14 @@ pub(crate) fn require_profile_writable(
     }
 }
 
-/// The root process of an isolated browser created with a standard-user
-/// token. File work in its profile runs while impersonating that token.
+/// The root process of an isolated browser created directly via
+/// `CreateProcessW` or `CreateProcessAsUserW` with `SW_SHOWNOACTIVATE`. When
+/// `token` is `Some`, file work in its profile runs while impersonating that
+/// standard-user token.
 pub(crate) struct StandardUserBrowserProcess {
     process: OwnedHandle,
     pid: u32,
-    token: Arc<OwnedHandle>,
+    token: Option<Arc<OwnedHandle>>,
 }
 
 impl StandardUserBrowserProcess {
@@ -539,22 +542,23 @@ impl IsolatedBrowserProcess for StandardUserBrowserProcess {
     }
 
     fn with_browser_file_authority(&self, work: &mut dyn FnMut()) -> std::io::Result<()> {
-        with_impersonation(&self.token, work)
+        match &self.token {
+            Some(token) => with_impersonation(token, work),
+            None => {
+                work();
+                Ok(())
+            }
+        }
     }
 }
 
-/// Create the process described by `command` with `token`. Only the program
-/// and arguments are used: the child inherits no handles (so no elevated
-/// handle crosses the boundary), the Driver's environment, and the Driver's
-/// window station and desktop.
-pub(crate) fn spawn_with_token(
-    token: Arc<OwnedHandle>,
+fn prepare_no_activate_command(
     command: &Command,
-) -> Result<StandardUserBrowserProcess, String> {
+) -> Result<(Vec<u16>, Vec<u16>, STARTUPINFOW), String> {
     if command.get_envs().next().is_some() || command.get_current_dir().is_some() {
         return Err(
             "the isolated browser command sets an environment or working directory that the \
-             standard-user launch does not forward"
+             direct launch does not forward"
                 .to_owned(),
         );
     }
@@ -571,8 +575,53 @@ pub(crate) fn spawn_with_token(
         .collect::<Vec<_>>();
     let startup = STARTUPINFOW {
         cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+        dwFlags: STARTF_USESHOWWINDOW,
+        wShowWindow: SW_SHOWNOACTIVATE.0 as u16,
         ..Default::default()
     };
+    Ok((application, command_line, startup))
+}
+
+/// Create the process described by `command` with the Driver's own token and
+/// `SW_SHOWNOACTIVATE` so its initial window is asked not to take the
+/// foreground. Only the program and arguments are forwarded.
+pub(crate) fn spawn_without_activation(
+    command: &Command,
+) -> Result<StandardUserBrowserProcess, String> {
+    let (application, mut command_line, startup) = prepare_no_activate_command(command)?;
+    let mut information = PROCESS_INFORMATION::default();
+    unsafe {
+        CreateProcessW(
+            PCWSTR(application.as_ptr()),
+            Some(PWSTR(command_line.as_mut_ptr())),
+            None,
+            None,
+            false,
+            PROCESS_CREATION_FLAGS(0),
+            None,
+            PCWSTR::null(),
+            &startup,
+            &mut information,
+        )
+    }
+    .map_err(|error| format!("CreateProcessW failed: {error}"))?;
+    drop(OwnedHandle(information.hThread));
+    Ok(StandardUserBrowserProcess {
+        process: OwnedHandle(information.hProcess),
+        pid: information.dwProcessId,
+        token: None,
+    })
+}
+
+/// Create the process described by `command` with `token` and
+/// `SW_SHOWNOACTIVATE`. Only the program and arguments are used: the child
+/// inherits no handles (so no elevated handle crosses the boundary), the
+/// Driver's environment, and the Driver's window station and desktop.
+pub(crate) fn spawn_with_token(
+    token: Arc<OwnedHandle>,
+    command: &Command,
+) -> Result<StandardUserBrowserProcess, String> {
+    let (application, mut command_line, startup) = prepare_no_activate_command(command)?;
     let mut information = PROCESS_INFORMATION::default();
     unsafe {
         CreateProcessAsUserW(
@@ -594,7 +643,7 @@ pub(crate) fn spawn_with_token(
     Ok(StandardUserBrowserProcess {
         process: OwnedHandle(information.hProcess),
         pid: information.dwProcessId,
-        token,
+        token: Some(token),
     })
 }
 

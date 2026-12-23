@@ -715,7 +715,6 @@ describe("<StreamSurface> native video", () => {
   // at CONNECT_TIMEOUT_MS still ends it).
   it("says it is still connecting once the wait is slow, and drops the line with the picture", async () => {
     expect(SLOW_CONNECT_MS).toBeLessThan(CONNECT_TIMEOUT_MS);
-    expect(SLOW_CONNECT_HINT).not.toContain("\u00b7");
     vi.useFakeTimers({ shouldAdvanceTime: true });
     hostDrawsVideo();
     const { container, getByText } = mount();

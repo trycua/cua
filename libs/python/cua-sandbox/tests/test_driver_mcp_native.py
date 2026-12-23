@@ -73,7 +73,6 @@ async def test_actual_driver_does_not_gain_trusted_session_binding(sdk, records)
                 ttl_seconds=60,
                 idle_ttl_seconds=30,
                 capability_manifest_path=None,
-                bounded_manifest_path=None,
             )
             before = len(transport.events)
             with pytest.raises(sdk.DriverError.Remote, match="rebinding is unsupported"):

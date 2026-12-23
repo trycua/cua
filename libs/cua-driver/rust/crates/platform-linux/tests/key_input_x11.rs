@@ -1003,3 +1003,119 @@ fn xsendevent_text_batches_deliver_every_key_in_order() -> Result<()> {
     let events = keyboard_events(&conn, text.chars().count() * 2)?;
     assert_typed(&conn, &events, text)
 }
+
+#[test]
+#[ignore = "requires an isolated X11 display with XTEST"]
+fn xtest_text_remaps_grosse_contiguously_and_paces_before_non_ascii() -> Result<()> {
+    let (conn, screen) = connect()?;
+    focused_input_window(&conn, screen)?;
+    let before = spare_keycodes(&conn)?;
+    assert!(
+        before.len() >= 2,
+        "the test display has fewer than 2 spare keycodes"
+    );
+    let has_contiguous_pair = before
+        .windows(2)
+        .any(|pair| pair[0] > 8 && pair[1] == pair[0].saturating_add(1));
+    conn.get_input_focus()?.reply()?;
+    while conn.poll_for_event()?.is_some() {}
+
+    let (events, bind_notifies, mid_notifies, restore_notifies) =
+        std::thread::scope(|scope| -> Result<_> {
+            let sender = scope.spawn(|| send_type_text_xtest("Größe"));
+            let mut key_events = Vec::new();
+            let mut bind = Vec::new();
+            let mut mid = Vec::new();
+            let mut restore = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut record = |event: Event| -> Result<()> {
+                match event {
+                    Event::MappingNotify(notify) if notify.request == Mapping::KEYBOARD => {
+                        let span = (notify.first_keycode, notify.count);
+                        if key_events.is_empty() {
+                            bind.push(span);
+                        } else if key_events.len() == 12 {
+                            restore.push(span);
+                        } else {
+                            mid.push(span);
+                        }
+                    }
+                    Event::KeyPress(ev) => {
+                        if key_events.len() == 6 {
+                            assert_key(&conn, &ev, 0x00f6)?;
+                        } else if key_events.len() == 8 {
+                            assert_key(&conn, &ev, 0x00df)?;
+                        }
+                        key_events.push((true, ev));
+                    }
+                    Event::KeyRelease(ev) => key_events.push((false, ev)),
+                    Event::Error(error) => bail!("X11 observer error: {error:?}"),
+                    _ => {}
+                }
+                Ok(())
+            };
+            while !sender.is_finished() && Instant::now() < deadline {
+                if let Some(event) = conn.poll_for_event()? {
+                    record(event)?;
+                } else {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            sender.join().expect("typing thread panicked")?;
+            conn.get_input_focus()?.reply()?;
+            while let Some(event) = conn.poll_for_event()? {
+                record(event)?;
+            }
+            Ok((key_events, bind, mid, restore))
+        })?;
+
+    assert_eq!(events.len(), 12, "expected 12 events for Größe");
+    assert_key(&conn, &events[1].1, u32::from('G'))?;
+    assert_key(&conn, &events[4].1, u32::from('r'))?;
+    assert_key(&conn, &events[10].1, u32::from('e'))?;
+    assert_ne!(events[6].1.detail, events[8].1.detail);
+    assert!(before.contains(&events[6].1.detail));
+    assert!(before.contains(&events[8].1.detail));
+    let before_non_ascii = events[6].1.time.wrapping_sub(events[5].1.time);
+    let after_non_ascii = events[10].1.time.wrapping_sub(events[9].1.time);
+    assert!(
+        before_non_ascii >= 60,
+        "gap before ö was only {before_non_ascii} ms"
+    );
+    assert!(
+        after_non_ascii >= 60,
+        "gap after ß was only {after_non_ascii} ms"
+    );
+    assert!(
+        mid_notifies.is_empty(),
+        "unexpected MappingNotify mid-string: {mid_notifies:?}"
+    );
+    let expand = |spans: &[(u8, u8)]| -> Vec<u8> {
+        let mut out = Vec::new();
+        for &(first, count) in spans {
+            for kc in u16::from(first)..u16::from(first) + u16::from(count) {
+                out.push(kc as u8);
+            }
+        }
+        out.sort_unstable();
+        out
+    };
+    let mut expected_spares = [events[6].1.detail, events[8].1.detail];
+    expected_spares.sort_unstable();
+    assert_eq!(expand(&bind_notifies), expected_spares);
+    assert_eq!(expand(&restore_notifies), expected_spares);
+    if has_contiguous_pair {
+        assert_eq!(
+            bind_notifies.len(),
+            1,
+            "expected one batched bind MappingNotify: {bind_notifies:?}"
+        );
+        assert_eq!(
+            restore_notifies.len(),
+            1,
+            "expected one batched restore MappingNotify: {restore_notifies:?}"
+        );
+    }
+    assert_eq!(spare_keycodes(&conn)?, before);
+    Ok(())
+}

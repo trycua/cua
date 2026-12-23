@@ -38,7 +38,6 @@ test(
     const requiredOptions = {
       binaryPath: "/example/cua-driver",
       hostBundleId: "com.example.host",
-      approveSessionPolicy: false,
       dangerouslyBypassApprovals: false,
       environment: [],
       inheritStderr: false,
@@ -46,13 +45,6 @@ test(
     assert.equal(
       embedded.EmbeddedDriverHostOptions.new(requiredOptions).noOverlay,
       false,
-    )
-    assert.equal(
-      embedded.EmbeddedDriverHostOptions.new({
-        ...requiredOptions,
-        noOverlay: true,
-      }).noOverlay,
-      true,
     )
 
     assert.throws(
@@ -66,7 +58,6 @@ test(
           embedded.EmbeddedDriverHostOptions.new({
             binaryPath: "/example/cua-driver",
             hostBundleId: "com.example.host",
-            approveSessionPolicy: false,
             dangerouslyBypassApprovals: false,
             environment: [
               embedded.EmbeddedEnvironmentVariable.new({

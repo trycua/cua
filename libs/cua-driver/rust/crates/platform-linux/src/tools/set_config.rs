@@ -35,9 +35,8 @@ impl Tool for SetConfigTool {
     fn def(&self) -> &ToolDef {
         SCFG_DEF.get_or_init(|| ToolDef {
             name: "set_config".into(),
-            description: "Update cua-driver-rs configuration. capture_mode / \
-                max_image_dimension take effect immediately.\n\n\
-                Pass each setting as its own field: `{\"capture_mode\": \"som\", \"max_image_dimension\": 0}`.\n\n\
+            description: "Update cua-driver-rs configuration. Changes to max_image_dimension take effect immediately.\n\n\
+                Pass each setting as its own field, e.g. `{\"max_image_dimension\": 0}`.\n\n\
                 `cursor.motion.style`, `cursor.motion.timing` and `cursor.motion.effects.<name>` \
                 (`on`, `off`, or `default`) save the default cursor motion for sessions started afterwards. \
                 `cursor.motion: \"default\"` clears every saved cursor motion default.\n\n\
@@ -45,14 +44,12 @@ impl Tool for SetConfigTool {
                 for every cursor at once.\n\n\
                 `cursor.float` (float at rest and while moving) and `cursor.halo` (soft glow) are \
                 `on` (default), `off` or `default`; `cursor.rotate` is `heading` (default), `lean`, \
-                `off` or `default`. All apply to every cursor at once. The cursor never draws \
-                action marks (`cursor.marks` is retired and ignored).\n\n\
+                `off` or `default`. All apply to every cursor at once.\n\n\
                 `get_window_state.max_elements` (1 to 5000) and `get_window_state.max_depth` \
                 (1 or more), or `0` to clear, are saved defaults for `get_window_state` \
                 reads that omit the argument and pass no `query` or `full_output`. A per-call \
                 argument always wins. They apply to every session at once.".into(),
             input_schema: with_cursor_motion_config_properties(json!({"type":"object","properties":{
-                "capture_mode":{"type":"string","enum":["ax","vision"],"description":"Default capture mode for get_window_state. (\"som\"/\"screenshot\" still decode as deprecated aliases.)"},
                 "max_image_dimension":{"type":"integer","description":"Max dimension for screenshot resizing (0 = no limit)."},
                 "fast_path": cua_driver_core::fast_path::wire::config_schema()
             },"additionalProperties":false})),
@@ -61,16 +58,6 @@ impl Tool for SetConfigTool {
     }
     async fn invoke(&self, args: Value) -> ToolResult {
         use cua_driver_core::tool_args::ArgsExt;
-        if args.get("capture_scope").is_some() {
-            return ToolResult::error(
-                "config key 'capture_scope' is retired; select a window or desktop target on each action",
-            )
-            .with_structured(json!({
-                "code": "config_key_retired",
-                "key": "capture_scope",
-                "replacement": "action.target",
-            }));
-        }
         if let Err(message) = cua_driver_core::walk_defaults::check_config_args(
             &args,
             super::get_window_state::WALK_LIMITS,
@@ -108,16 +95,6 @@ impl Tool for SetConfigTool {
                 .chain(walk_keys)
                 .map(|key| format!("{key} (applies now)")),
         );
-        if let Some(mode) = args.opt_str("capture_mode") {
-            if let Err(e) = cua_driver_core::config_file::write_config_key(
-                "capture_mode",
-                Value::String(mode.clone()),
-            ) {
-                tracing::warn!("set_config: failed to persist capture_mode: {e}");
-            }
-            parts.push(format!("capture_mode={mode}"));
-            cfg.capture_mode = mode;
-        }
         match cua_driver_core::fast_path::wire::apply_config_args(&args) {
             Ok(Some(mode)) => parts.push(format!(
                 "fast_path={} (applies now, not saved)",
@@ -142,7 +119,6 @@ impl Tool for SetConfigTool {
             format!("Config updated: {}", parts.join(", "))
         };
         ToolResult::text(msg).with_structured(json!({
-            "capture_mode": cfg.capture_mode,
             "max_image_dimension": cfg.max_image_dimension,
             "get_window_state": cua_driver_core::walk_defaults::config_json(
                 super::get_window_state::WALK_LIMITS,

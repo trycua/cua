@@ -3,7 +3,10 @@
 #
 #   source scripts/ci/lib/docker-sccache.sh
 #   docker_sccache_args           # fills the DOCKER_SCCACHE array
-#   docker run "${DOCKER_SCCACHE[@]}" ... bash -c '...; docker_sccache_stop'
+#   trap docker_sccache_restore_owner EXIT
+#   docker run "${DOCKER_SCCACHE[@]}" ... bash -c "$(declare -f docker_sccache_stop)"'
+#     trap docker_sccache_stop EXIT
+#     ...'
 #
 # The rust-cache action (.github/actions/rust-cache) restores an sccache
 # directory and exports SCCACHE_DIR, SCCACHE_CACHE_SIZE and RUSTC_WRAPPER for
@@ -43,6 +46,15 @@ docker_sccache_args() {
     -e CARGO_INCREMENTAL=0
   )
   echo "docker-sccache: the container compiles through $SCCACHE_DIR"
+}
+
+# On the host, after Docker exits (including a failed build). Containers
+# write root-owned objects that actions/cache cannot read at save time.
+# Never invoke sudo for a local build or a cache that was not mounted.
+docker_sccache_restore_owner() {
+  [ "${GITHUB_ACTIONS:-}" = true ] && [ "${#DOCKER_SCCACHE[@]}" -gt 0 ] || return 0
+  sudo chown -R "$(id -u):$(id -g)" -- "$SCCACHE_DIR" ||
+    echo "::warning::could not restore sccache ownership for $SCCACHE_DIR" >&2
 }
 
 # Inside the container, at the end of the build: flush the server's pending

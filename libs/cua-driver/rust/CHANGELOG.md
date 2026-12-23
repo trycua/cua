@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.85.1](https://github.com/trycua/cua/compare/cua-driver-rs-v0.85.0...cua-driver-rs-v0.85.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* **cua-driver:** align Windows session badge hover with rendered bounds ([#10251](https://github.com/trycua/cua/issues/10251)) ([3b38ff5](https://github.com/trycua/cua/commit/3b38ff5f84962de342774ad11fa151b734632ab6))
+* **cua-driver:** confirm KWin Wayland focus readiness, gate counts, and read-back on foreground type_text ([#10238](https://github.com/trycua/cua/issues/10238)) ([4eeb48a](https://github.com/trycua/cua/commit/4eeb48ae6c61d60761dafea6b2681c53da70dbe9)), closes [#9638](https://github.com/trycua/cua/issues/9638)
+* **cua-driver:** read the Windows UIA tree one element per call ([#10239](https://github.com/trycua/cua/issues/10239)) ([9b22d35](https://github.com/trycua/cua/commit/9b22d35dcdf0ae0ed874312eb4ce2353b79a3f42))
+* **cua-driver:** require get_desktop_state before macOS desktop scroll ([#10227](https://github.com/trycua/cua/issues/10227)) ([5431661](https://github.com/trycua/cua/commit/543166103984975c20001e3c532f529178a1e99c)), closes [#9795](https://github.com/trycua/cua/issues/9795)
+* **cua-driver:** scale Windows agent cursor and session badge with display DPI ([#10231](https://github.com/trycua/cua/issues/10231)) ([2e7105c](https://github.com/trycua/cua/commit/2e7105cdf3de99384f85ee4e5cdc73b1c7a51d70)), closes [#10223](https://github.com/trycua/cua/issues/10223)
+* **cua-driver:** send single-character Unicode events to background Chromium on macOS ([#10232](https://github.com/trycua/cua/issues/10232)) ([41bc938](https://github.com/trycua/cua/commit/41bc9386952c1448935ba4aef02fc4df16a125a8)), closes [#10212](https://github.com/trycua/cua/issues/10212)
+
 ## [0.85.0](https://github.com/trycua/cua/compare/cua-driver-rs-v0.84.1...cua-driver-rs-v0.85.0) (2026-12-23)
 
 

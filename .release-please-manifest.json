@@ -1,6 +1,6 @@
 {
   "libs/cua-driver/rust/crates/cua-perception": "0.2.3",
-  "libs/cua-driver": "0.85.0",
+  "libs/cua-driver": "0.85.1",
   "libs/lume": "0.11.4",
   "libs/python/cua-sandbox": "0.11.18",
   "libs/cua": "0.34.8",

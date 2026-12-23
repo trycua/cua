@@ -70,6 +70,31 @@ pub(crate) fn process_executable_path(pid: u32) -> Option<String> {
     (len > 0).then(|| String::from_utf16_lossy(&buffer[..len as usize]))
 }
 
+/// Return `true` only when `pid` is positively known to have exited.
+///
+/// PID `0` (unknown/brokered) and processes that cannot be opened due to
+/// access restrictions return `false` so callers fail safe and keep waiting.
+pub(crate) fn is_process_exited(pid: u32) -> bool {
+    use windows::Win32::Foundation::{ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+    };
+
+    if pid == 0 {
+        return false;
+    }
+    unsafe {
+        match OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            Ok(handle) => {
+                let exited = WaitForSingleObject(handle, 0) == WAIT_OBJECT_0;
+                let _ = CloseHandle(handle);
+                exited
+            }
+            Err(error) => error.code() == ERROR_INVALID_PARAMETER.to_hresult(),
+        }
+    }
+}
+
 /// Package identity Windows attests for a running process. Both fields are
 /// `None` for an unpackaged (classic Win32) process.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

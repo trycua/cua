@@ -1405,6 +1405,10 @@ pub struct ToolRegistry {
     /// belongs to; set by a platform whose windows can be hosted by another
     /// process.
     window_identity_resolver: Option<WindowIdentityResolver>,
+    /// Fast snapshot of currently running PIDs used before `launch_app` for
+    /// driver-ownership attribution, avoiding a full `list_apps` installed-app
+    /// catalog scan on every launch.
+    running_pids_resolver: Option<RunningPidsResolver>,
     /// What `list_apps` said about each running process instance a
     /// capability-manifest check looked at, so that check does not list every
     /// installed app again on each call.
@@ -1456,6 +1460,11 @@ pub type TokenWindowResolver = Arc<dyn Fn(&Value) -> Option<(i32, u64)> + Send +
 /// app's frame is owned by `ApplicationFrameHost.exe`). `None` keeps the
 /// owning pid as the window's identity.
 pub type WindowIdentityResolver = Arc<dyn Fn(i64, u64) -> Option<i64> + Send + Sync + 'static>;
+
+/// Snapshot of positive currently running PIDs, or `None` when enumeration
+/// fails so `launch_app` ownership tracking fails closed.
+pub type RunningPidsResolver =
+    Arc<dyn Fn() -> Option<std::collections::BTreeSet<i64>> + Send + Sync + 'static>;
 
 impl ToolRegistry {
     pub fn new() -> Self {
@@ -1546,6 +1555,7 @@ impl ToolRegistry {
             protected_resource_ownership,
             token_window_resolver: None,
             window_identity_resolver: None,
+            running_pids_resolver: None,
             app_identities: Arc::new(Mutex::new(HashMap::new())),
             action_cursor: Default::default(),
         }
@@ -1561,6 +1571,12 @@ impl ToolRegistry {
     /// a manifest app grant matches the app rather than its shared host.
     pub fn set_window_identity_resolver(&mut self, resolver: WindowIdentityResolver) {
         self.window_identity_resolver = Some(resolver);
+    }
+
+    /// Install a lightweight running-PID snapshot for `launch_app` ownership
+    /// tracking so launches do not have to invoke `list_apps`.
+    pub fn set_running_pids_resolver(&mut self, resolver: RunningPidsResolver) {
+        self.running_pids_resolver = Some(resolver);
     }
 
     /// The `(pid, window_id)` a live `element_token` in `args` names.
@@ -1598,6 +1614,12 @@ impl ToolRegistry {
     }
 
     async fn snapshot_running_pids(&self) -> Option<std::collections::BTreeSet<i64>> {
+        if let Some(resolver) = self.running_pids_resolver.clone() {
+            return tokio::task::spawn_blocking(move || resolver())
+                .await
+                .ok()
+                .flatten();
+        }
         let tool = self.tools.get("list_apps")?;
         let result = tool.invoke(serde_json::json!({})).await;
         if result.is_error == Some(true) {
@@ -8878,5 +8900,26 @@ mod app_identity_tests {
             .enrich_application_resource(&mut resource, 42)
             .await;
         assert_eq!(asked.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn running_pids_resolver_bypasses_list_apps_and_fails_closed_on_none() {
+        let (mut registry, _, asked) = registry();
+        let snapshot = registry.snapshot_running_pids().await;
+        assert_eq!(snapshot, Some(std::collections::BTreeSet::from([42])));
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+
+        registry.set_running_pids_resolver(Arc::new(|| {
+            Some(std::collections::BTreeSet::from([100, 200]))
+        }));
+        assert_eq!(
+            registry.snapshot_running_pids().await,
+            Some(std::collections::BTreeSet::from([100, 200]))
+        );
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+
+        registry.set_running_pids_resolver(Arc::new(|| None));
+        assert_eq!(registry.snapshot_running_pids().await, None);
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
     }
 }

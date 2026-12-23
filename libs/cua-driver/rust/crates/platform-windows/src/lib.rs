@@ -121,6 +121,11 @@ mod browser_installation_path;
 #[cfg(any(target_os = "windows", test))]
 mod explorer_handoff;
 
+// Pure packaged-app window discovery and bounded polling loop; cfg-independent
+// so its unit tests run on any host.
+#[cfg(any(target_os = "windows", test))]
+mod packaged_launch;
+
 // Pure launch-token decision and command-line quoting for isolated browsers;
 // cfg-independent so its unit tests run on any host.
 #[cfg(any(target_os = "windows", test))]

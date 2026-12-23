@@ -1392,6 +1392,17 @@ pub fn build_registry_with_provider(
     r.set_window_identity_resolver(Arc::new(|pid, window_id| {
         crate::win32::hosted_app_pid(u32::try_from(pid).ok()?, window_id).map(i64::from)
     }));
+    // Snapshot running PIDs directly from ToolHelp so `launch_app` ownership
+    // tracking does not trigger `list_apps`'s uncached Start Menu and WinRT
+    // package catalog scan on every launch (#9740). Fail closed (`None`) if
+    // the snapshot returns no processes.
+    r.set_running_pids_resolver(Arc::new(|| {
+        let pids: std::collections::BTreeSet<i64> = crate::win32::list_processes()
+            .into_iter()
+            .filter_map(|p| (p.pid != 0).then_some(i64::from(p.pid)))
+            .collect();
+        (!pids.is_empty()).then_some(pids)
+    }));
     let cursor_outcome_reader = {
         let cursor_registry = state.cursor_registry.clone();
         cua_driver_core::session::register_scoped_cursor_outcome_reader(std::sync::Arc::new(

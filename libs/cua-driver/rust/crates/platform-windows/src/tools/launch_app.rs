@@ -126,6 +126,46 @@ const STANDARD_USER_SHELL_LAUNCH_TIMEOUT: std::time::Duration = std::time::Durat
 
 type ShellLaunch = (u32, Option<std::collections::HashSet<u64>>);
 
+/// Minimum delay before re-polling after a `DesktopState` wake so rapid bursts
+/// of events (such as `EVENT_OBJECT_DESTROY`) cannot trigger zero-sleep
+/// back-to-back desktop and process scans inside the packaged launch wait.
+const PACKAGED_WINDOW_MIN_REPOLL_INTERVAL: std::time::Duration =
+    std::time::Duration::from_millis(15);
+
+/// Sleep up to `limit`, waking sooner if the desktop watcher reports a window
+/// list or focus change after `before`, while enforcing a 15 ms minimum re-poll
+/// floor capped at `limit`. Falls back to a bounded sleep when the WinEvent
+/// watcher has not been started yet.
+async fn wait_for_packaged_window_signal(
+    before: cua_driver_core::desktop_state::DesktopSnapshot,
+    limit: std::time::Duration,
+) {
+    let desktop = cua_driver_core::desktop_state::desktop();
+    if !before.connected {
+        tokio::time::sleep(limit).await;
+        return;
+    }
+    let now = std::time::Instant::now();
+    let deadline = now + limit;
+    let floor = now + limit.min(PACKAGED_WINDOW_MIN_REPOLL_INTERVAL);
+    let mut seen = before;
+    loop {
+        if seen.windows_epoch != before.windows_epoch || seen.focus_epoch != before.focus_epoch {
+            let pad = floor.saturating_duration_since(std::time::Instant::now());
+            if !pad.is_zero() {
+                tokio::time::sleep(pad).await;
+            }
+            return;
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        desktop.changed_since(seen, remaining).await;
+        seen = desktop.snapshot();
+    }
+}
+
 fn is_explorer_launch_target(target: &str) -> bool {
     let trimmed = target.trim().trim_matches('"');
     if trimmed
@@ -508,15 +548,26 @@ impl Tool for LaunchAppTool {
         // ShellExecuteExW. Both branches still need to handle `urls`
         // (additional URLs always go through ShellExecuteExW since the
         // Start Menu doesn't activate by URL).
-        let (pid, pre_launch_explorer_hwnds) = if let Some(aumid) = aumid_for_uwp.clone() {
+        let (pid, pre_launch_explorer_hwnds, pre_launch_packaged_hwnds) = if let Some(aumid) =
+            aumid_for_uwp.clone()
+        {
             let aumid_clone = aumid.clone();
             let args_clone = extra_joined.clone();
             let activation = tokio::task::spawn_blocking(move || {
-                crate::launch_uwp::launch_uwp(&aumid_clone, &args_clone)
+                // Capture visible top-level HWNDs before activation so the
+                // packaged window waiter can distinguish a newly opened window
+                // of a brokered or single-instance sibling process from an
+                // existing one.
+                let pre_hwnds: std::collections::HashSet<u64> = crate::win32::list_windows(None)
+                    .into_iter()
+                    .map(|w| w.hwnd)
+                    .collect();
+                let pid = crate::launch_uwp::launch_uwp(&aumid_clone, &args_clone)?;
+                windows::core::Result::Ok((pid, pre_hwnds))
             })
             .await;
             match activation {
-                Ok(Ok(p)) => (p, None),
+                Ok(Ok((p, pre_hwnds))) => (p, None, std::sync::Arc::new(pre_hwnds)),
                 Ok(Err(e)) => {
                     return ToolResult::error(format!(
                         "Failed to activate packaged app {aumid:?}: {e}"
@@ -711,7 +762,11 @@ impl Tool for LaunchAppTool {
             let result = tokio::time::timeout(std::time::Duration::from_secs(15), launch).await;
 
             match result {
-                Ok(Ok(Ok(launched))) => launched,
+                Ok(Ok(Ok((launched_pid, explorer_hwnds)))) => (
+                    launched_pid,
+                    explorer_hwnds,
+                    std::sync::Arc::new(std::collections::HashSet::new()),
+                ),
                 Ok(Ok(Err(e))) if name_lookup_missed => {
                     return ToolResult::error(format!(
                         "App {:?} was not found in shell:AppsFolder or by Windows PATH/association lookup: {e}",
@@ -806,28 +861,66 @@ impl Tool for LaunchAppTool {
         let mut resolved_pid: u32 = pid;
         let mut app_pid: Option<u32> = None;
 
-        // Check both kinds of packaged window on each retry. Store apps
-        // that own their HWND should not pay the full frame timeout (#9740).
-        if aumid_for_uwp.is_some() && pid != 0 {
-            for _ in 0..10 {
-                let wins = tokio::task::spawn_blocking(move || {
-                    crate::win32::windows::find_packaged_launch_windows(pid)
-                })
-                .await
-                .unwrap_or_default();
-                if let Some(w) = wins.first() {
-                    windows_json = windows_to_json(&wins);
-                    // Window tools require the frame owner's pid. A shared
-                    // ApplicationFrameHost also needs the app's own identity.
-                    app_pid = (w.pid != pid).then_some(pid);
-                    resolved_pid = w.pid;
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        // Wait once across hosted frames, directly owned windows, descendants,
+        // and OS-attested same-AUMID siblings (including brokered pid == 0
+        // activations and single-instance redirects). Terminates as soon as a
+        // ready window appears instead of burning the full 3 s budget, and
+        // skips the redundant primary/stub retry loops below (#9740).
+        if let Some(aumid) = aumid_for_uwp.as_deref() {
+            let aumid_arc: std::sync::Arc<str> = std::sync::Arc::from(aumid);
+            let pre_hwnds_arc = std::sync::Arc::clone(&pre_launch_packaged_hwnds);
+            let started = std::time::Instant::now();
+            let last_snapshot = std::sync::Arc::new(std::sync::Mutex::new(
+                cua_driver_core::desktop_state::desktop().snapshot(),
+            ));
+            let snapshot_for_poll = std::sync::Arc::clone(&last_snapshot);
+            let snapshot_for_wait = std::sync::Arc::clone(&last_snapshot);
+
+            if let Some(matched) = crate::packaged_launch::wait_for_packaged_launch(
+                crate::packaged_launch::PACKAGED_WINDOW_WAIT_TIMEOUT,
+                crate::packaged_launch::PACKAGED_WINDOW_POLL_INTERVAL,
+                move || started.elapsed(),
+                move || {
+                    let current = cua_driver_core::desktop_state::desktop().snapshot();
+                    *snapshot_for_poll
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = current;
+                    let aumid_poll = std::sync::Arc::clone(&aumid_arc);
+                    let pre_hwnds_poll = std::sync::Arc::clone(&pre_hwnds_arc);
+                    async move {
+                        tokio::task::spawn_blocking(move || {
+                            crate::win32::probe_packaged_launch_windows(
+                                pid,
+                                &aumid_poll,
+                                &pre_hwnds_poll,
+                            )
+                        })
+                        .await
+                        .unwrap_or(
+                            crate::packaged_launch::PackagedPollOutcome::Pending { fallback: None },
+                        )
+                    }
+                },
+                move |limit| {
+                    let before = *snapshot_for_wait
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    wait_for_packaged_window_signal(before, limit)
+                },
+            )
+            .await
+            {
+                windows_json = windows_to_json(&matched.windows);
+                // Window tools require the frame owner's pid. A shared
+                // ApplicationFrameHost also reports the hosted app's pid.
+                resolved_pid = matched.owner_pid;
+                app_pid = matched.app_pid;
             }
         }
 
-        let primary_attempts = if pre_launch_explorer_hwnds.is_some() {
+        let primary_attempts = if aumid_for_uwp.is_some() {
+            0
+        } else if pre_launch_explorer_hwnds.is_some() {
             10
         } else if pid != 0 {
             5
@@ -865,7 +958,7 @@ impl Tool for LaunchAppTool {
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             }
         }
-        if windows_json.is_empty() && pid != 0 {
+        if windows_json.is_empty() && aumid_for_uwp.is_none() && pid != 0 {
             // Launcher-stub fallback. Compute the exe basename from the
             // launchable target so name-based matching has something to work
             // with (e.g. "gimp-3.exe" → prefix "gimp" matches "gimp-3.2.exe").

@@ -3,18 +3,20 @@ title: "Connect a cloud: OIDC federation and sealed tokens"
 authors:
   - cua-spaces
 created: 2026-10-24
-last_updated: 2026-10-24
-status: accepted
+last_updated: 2026-12-23
+status: retired
 discussion:
 rfc_pr:
 implementation:
-  - libs/cua-spacesd/crates/cua-oidc (issuer, connection registry, token policy, audit)
-  - libs/cua-spacesd/crates/cua-relay (GET /internal/v1/devices/{id})
+  - libs/cua-spacesd/crates/cua-oidc (removed on 2026-12-23)
+  - libs/cua-spacesd/crates/cua-relay (GET /internal/v1/devices/{id}, removed on 2026-12-23)
 supersedes:
 superseded_by:
 ---
 
 # RFC: Connect a cloud: OIDC federation and sealed tokens
+
+> **Retired (2026-12-23):** Cua's hosted OIDC issuer (`oidc.cua.ai`, `cua-oidc`), the matching `GET /internal/v1/devices/{id}` relay route, and synced sealed tokens were retired. Kept here as historical context. Clouds connect via local CLI credentials (AWS, Google Cloud, Modal) or a local API token stored in the device's Cua credential store (Hetzner).
 
 Linear: CUA-2046 (federation, no stored keys) and CUA-2053 (link once, observability, billing).
 

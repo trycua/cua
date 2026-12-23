@@ -24,7 +24,8 @@ use super::platform::{
 };
 use super::refusal::{BrowserRefusal, BrowserRefusalCode};
 use super::types::{
-    BrowserEngineFamily, EndpointOwnershipMethod, EndpointOwnershipProof, OwnedEndpoint,
+    BrowserEngineFamily, BrowserProduct, EndpointOwnershipMethod, EndpointOwnershipProof,
+    OwnedEndpoint,
 };
 use super::BrowserEngine;
 
@@ -1824,7 +1825,7 @@ impl BrowserEngine {
 
     /// Refuse a background attachment the platform cannot make without
     /// bringing the browser in front of the user's app. Runs after the
-    /// read-only target proofs and before discovery, setup or any connection,
+    /// read-only target proofs and before setup or any WebSocket connection,
     /// so a refusal has no visible effect.
     fn existing_profile_background_check(
         &self,
@@ -1962,7 +1963,11 @@ impl BrowserEngine {
             ));
         }
         self.native_window_checked(pid, window_id).await?;
-        self.existing_profile_background_check(pid, request.foreground || guarded)?;
+        let automatic =
+            super::existing_profile_setup_descriptor(classification.product_kind).is_some();
+        if automatic {
+            self.existing_profile_background_check(pid, request.foreground || guarded)?;
+        }
         let fingerprint = self.platform.process_fingerprint(pid).await?;
         let mut setup = ExistingProfileSetupOutcome::default();
         let setup_request = ExistingProfileSetupRequest {
@@ -1975,6 +1980,27 @@ impl BrowserEngine {
             .platform
             .discover_existing_profile_endpoint(pid)
             .await?;
+        if !automatic {
+            // Discovery is read-only. Don't ask to bring a browser forward
+            // for a consent prompt it cannot show without an endpoint.
+            if endpoint.is_none() {
+                let message = match classification.product_kind {
+                    BrowserProduct::Helium => "Helium has no verified DevTools endpoint. Ask the \
+                        user to enable remote debugging at helium://inspect/#remote-debugging in \
+                        this instance, then retry. Otherwise use the native window."
+                        .to_owned(),
+                    product => format!(
+                        "{product:?} has no verified DevTools endpoint. Enable remote debugging \
+                         manually in this app before retrying, or use the native window."
+                    ),
+                };
+                return Err(BrowserRefusal::new(
+                    BrowserRefusalCode::BrowserRequiresSetup,
+                    message,
+                ));
+            }
+            self.existing_profile_background_check(pid, request.foreground || guarded)?;
+        }
         if endpoint.is_none() {
             setup = self
                 .platform

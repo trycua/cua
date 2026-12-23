@@ -1765,9 +1765,14 @@ unsafe extern "system" fn wnd_proc(
                         .map(|_| (f64::from(pointer.x), f64::from(pointer.y)));
                     let mut hover_changed = false;
                     let screen = &map.platform;
+                    let screen_frame = screen.frame();
                     for rs in map.cursors.values_mut() {
                         let scale = screen.scale_for_cursor(&rs.core);
-                        hover_changed |= rs.core.update_session_badge_hover_scaled(pointer, scale);
+                        hover_changed |= rs.core.update_session_badge_hover_in_frame(
+                            pointer,
+                            scale,
+                            screen_frame,
+                        );
                     }
 
                     // After ticking: does any cursor still need frame ticks?

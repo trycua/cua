@@ -313,6 +313,8 @@ struct FixturePlatform {
 /// and which restores core asked for.
 #[derive(Default)]
 struct FixtureFocus {
+    product: Option<BrowserProduct>,
+    endpoint_ready: bool,
     accept_consent: bool,
     consent_response_ready: Option<Arc<tokio::sync::Notify>>,
     consent_attempts: StdMutex<Vec<u8>>,
@@ -433,7 +435,7 @@ impl BrowserPlatform for FixturePlatform {
         Ok(BrowserClassification {
             is_browser: true,
             engine: BrowserEngineFamily::Chromium,
-            product_kind: BrowserProduct::GoogleChrome,
+            product_kind: self.focus.product.unwrap_or(BrowserProduct::GoogleChrome),
             product: Some("MockChrome".into()),
             channel: Some("stable".into()),
             // The mock endpoint is an explicit in-process harness, not a
@@ -873,7 +875,7 @@ async fn attach_fixture(
             managed_endpoint_visible: false,
             process_role: BrowserProcessRole::StandaloneConsumer,
             managed_discovery_invoked: Arc::new(AtomicBool::new(false)),
-            existing_endpoint_visible: Arc::new(AtomicBool::new(false)),
+            existing_endpoint_visible: Arc::new(AtomicBool::new(focus.endpoint_ready)),
             setup_invoked: setup_invoked.clone(),
             setup_aborted: Arc::new(AtomicBool::new(false)),
             stall_consent: false,
@@ -1485,6 +1487,48 @@ async fn approved_existing_profile_setup_reports_exact_side_effects() {
         }))
         .await;
     assert_eq!(structured(&state)["status"], "ok", "{}", structured(&state));
+}
+
+#[tokio::test]
+async fn manual_setup_precedes_foreground_advice_and_never_opens_setup_ui() {
+    for (endpoint_ready, frontmost, expected) in [
+        (false, 99, "browser_requires_setup"),
+        (false, 1, "browser_requires_setup"),
+        (true, 99, "background_unavailable"),
+        (true, 1, "attached_existing_profile"),
+    ] {
+        let (f, _, provider) = attach_fixture(FixtureFocus {
+            product: Some(BrowserProduct::Helium),
+            endpoint_ready,
+            attach_activates_browser: true,
+            frontmost: StdMutex::new(Some(frontmost)),
+            ..FixtureFocus::default()
+        })
+        .await;
+        let result = BrowserPrepareTool::new(f.engine.clone())
+            .invoke(json!({
+                "pid":1, "window_id":7, "session":SESSION,
+                "strategy":{"kind":"existing_profile"}
+            }))
+            .await;
+        let data = structured(&result);
+        assert!(!f.setup_invoked.load(Ordering::SeqCst));
+        if expected == "attached_existing_profile" {
+            assert_eq!(data["action"], expected, "{data}");
+        } else {
+            assert_eq!(data["refusal"]["code"], expected, "{data}");
+            assert!(!provider.consent_seen.load(Ordering::SeqCst));
+            assert!(f.state.lock().unwrap().calls.is_empty());
+        }
+        if !endpoint_ready {
+            let message = data["refusal"]["message"].as_str().unwrap();
+            assert!(
+                message.contains("helium://inspect/#remote-debugging"),
+                "{message}"
+            );
+            assert!(!message.contains("foreground"));
+        }
+    }
 }
 
 #[tokio::test]

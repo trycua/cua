@@ -3709,9 +3709,9 @@ export type WindowInfo = {
     /**
      * What the window is when it is not an ordinary application window.
      * `"window_sharing_indicator"` marks the indicator macOS attaches to an
-     * app while something captures it: it is listed so callers can see the
-     * capture, but it is not one of the app's windows. Omitted for ordinary
-     * windows.
+     * app during capture. `"passive_popup"` marks a nonmodal popup such as
+     * autocomplete while another window keeps keyboard focus. Skip both
+     * when choosing an input window. Omitted for ordinary windows.
      */
     kind?: string
 }

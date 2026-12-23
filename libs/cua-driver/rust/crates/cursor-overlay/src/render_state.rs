@@ -785,9 +785,39 @@ impl RenderStateCore {
         pointer: Option<(f64, f64)>,
         visual_scale: f32,
     ) -> bool {
+        self.update_session_badge_hover_in_frame(pointer, visual_scale, None)
+    }
+
+    /// Like [`Self::update_session_badge_hover_scaled`], clipping the badge
+    /// layout to `frame` in the same coordinate space as `pointer` and
+    /// `self.pos`. When `frame` is `None` (or non-positive), badge layout is
+    /// unclamped and uses `(0.0, 0.0)` as its origin.
+    pub fn update_session_badge_hover_in_frame(
+        &mut self,
+        pointer: Option<(f64, f64)>,
+        visual_scale: f32,
+        frame: Option<crate::ScreenFrame>,
+    ) -> bool {
         let scale = sanitize_scale(visual_scale);
         let hover_radius = crate::theme::DISPLAY_SIZE as f64 * 0.82 * f64::from(scale);
         let (ax, ay) = self.visual_anchor(scale);
+        let (origin_x, origin_y, clip) = match frame {
+            Some(frame)
+                if frame.x.is_finite()
+                    && frame.y.is_finite()
+                    && frame.width.is_finite()
+                    && frame.height.is_finite()
+                    && frame.width > 0.0
+                    && frame.height > 0.0 =>
+            {
+                (
+                    frame.x,
+                    frame.y,
+                    Some((frame.width as f32, frame.height as f32)),
+                )
+            }
+            _ => (0.0, 0.0, None),
+        };
         let hovered = self.session_badge_needs_hover_poll()
             && pointer.is_some_and(|(x, y)| {
                 let dx = x - ax;
@@ -795,17 +825,19 @@ impl RenderStateCore {
                 if dx * dx + dy * dy <= hover_radius * hover_radius {
                     return true;
                 }
+                let local_x = x - origin_x;
+                let local_y = y - origin_y;
                 crate::session_badge_layout(self.session_badge_input(
-                    (ax as f32, ay as f32),
+                    ((ax - origin_x) as f32, (ay - origin_y) as f32),
                     scale,
-                    None,
+                    clip,
                 ))
                 .is_some_and(|layout| {
                     let rect = layout.rect;
-                    x >= rect.x() as f64
-                        && x <= (rect.x() + rect.width()) as f64
-                        && y >= rect.y() as f64
-                        && y <= (rect.y() + rect.height()) as f64
+                    local_x >= rect.x() as f64
+                        && local_x <= (rect.x() + rect.width()) as f64
+                        && local_y >= rect.y() as f64
+                        && local_y <= (rect.y() + rect.height()) as f64
                 })
             });
         let changed = hovered != self.session_badge_hovered;
@@ -3070,6 +3102,97 @@ mod backing_scale_tests {
 
         assert!(core.update_session_badge_hover_scaled(Some((900.0, 900.0)), scale));
         assert_eq!(core.session_badge_alpha(), 0.0);
+    }
+
+    #[test]
+    fn hover_on_edge_clamped_session_badge_keeps_badge_visible() {
+        let scale = 2.0_f32;
+        let (w, h) = (500u32, 400u32);
+        let hover_radius = crate::theme::DISPLAY_SIZE as f64 * 0.82 * f64::from(scale);
+
+        for (origin_x, origin_y) in [(0.0, 0.0), (-500.0, -400.0)] {
+            let frame = crate::ScreenFrame::new(origin_x, origin_y, f64::from(w), f64::from(h));
+            for (local_x, local_y, pick_right_side) in [
+                (5.0, 150.0, true),
+                (495.0, 150.0, false),
+                (250.0, 390.0, true),
+                (250.0, 150.0, true),
+            ] {
+                let mut core = RenderStateCore::new(CursorConfig::default());
+                core.badge_mode_override = Some(BadgeMode::Verbose);
+                core.motion.idle_hide_ms = 0.0;
+                core.apply_command_base(
+                    OverlayCommand::SetSessionLabel("Very Long Session Label Name".into()),
+                    false,
+                    false,
+                );
+                core.apply_command_base(
+                    OverlayCommand::ClickPulse {
+                        x: origin_x + local_x,
+                        y: origin_y + local_y,
+                    },
+                    false,
+                    false,
+                );
+
+                let (ax, ay) = core.visual_anchor(scale);
+                let rendered = crate::session_badge_layout(core.session_badge_input(
+                    ((ax - origin_x) as f32, (ay - origin_y) as f32),
+                    scale,
+                    Some((w as f32, h as f32)),
+                ))
+                .unwrap();
+
+                let mut pixmap = tiny_skia::Pixmap::new(w, h).unwrap();
+                paint_cursor_with_scales(
+                    &mut pixmap,
+                    &core,
+                    origin_x,
+                    origin_y,
+                    None,
+                    1.0,
+                    scale,
+                    true,
+                );
+
+                let local_px = if pick_right_side {
+                    f64::from(rendered.rect.right() - 20.0)
+                } else {
+                    f64::from(rendered.rect.left() + 20.0)
+                };
+                let local_py = f64::from(rendered.rect.top() + rendered.rect.height() * 0.5);
+                let px = origin_x + local_px;
+                let py = origin_y + local_py;
+
+                assert!(
+                    (px - ax).hypot(py - ay) > hover_radius,
+                    "test point must be outside cursor hover radius"
+                );
+                assert!(
+                    pixmap
+                        .pixel(local_px.round() as u32, local_py.round() as u32)
+                        .unwrap()
+                        .alpha()
+                        > 0,
+                    "test point must land on visibly rendered badge pixels"
+                );
+
+                assert!(core.update_session_badge_hover_in_frame(
+                    Some((px, py)),
+                    scale,
+                    Some(frame)
+                ));
+                core.tick_motion(SESSION_BADGE_HOLD_SECS + SESSION_BADGE_FADE_SECS);
+                assert_eq!(core.session_badge_alpha(), 1.0);
+
+                assert!(core.update_session_badge_hover_in_frame(
+                    Some((origin_x + 250.0, origin_y + 10.0)),
+                    scale,
+                    Some(frame),
+                ));
+                assert_eq!(core.session_badge_alpha(), 0.0);
+            }
+        }
     }
 }
 

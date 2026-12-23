@@ -283,14 +283,12 @@ fn listed_window_registry() -> &'static Mutex<HashMap<(u32, u64), u64>> {
 fn remember_listed_windows(windows: &[WindowInfo]) {
     if let Ok(mut registry) = listed_window_registry().lock() {
         for window in windows {
-            if let Some((pid, instance_id)) = window.pid.and_then(|pid| {
-                crate::proc_fs::process_instance_id(pid).map(|instance_id| (pid, instance_id))
-            }) {
-                registry.retain(|&(existing_pid, existing_xid), _| {
-                    existing_xid != window.xid || existing_pid == pid
-                });
-                registry.insert((pid, window.xid), instance_id);
-            }
+            crate::foreign_toplevel_pid::update_listed_window_registry(
+                &mut registry,
+                window.xid,
+                window.pid,
+                crate::proc_fs::process_instance_id,
+            );
         }
     }
 }
@@ -1333,10 +1331,46 @@ fn wayland_window_crop(xid: u64) -> anyhow::Result<WaylandWindowCrop> {
 }
 
 /// Copy the toplevel an ext-foreign-toplevel-list window_id names, or `None`
-/// when the window was not listed through that protocol.
-fn ext_toplevel_capture(xid: u64) -> Option<anyhow::Result<Vec<u8>>> {
-    let identifier = ext_toplevel::identifier_for(xid).or_else(|| umbriel_ipc::raw_id_for(xid))?;
-    Some(ext_screencopy::screenshot_toplevel(&identifier))
+/// when the window was not listed through that protocol. When an explicit
+/// `pid` is provided, fail closed unless that PID is the live, verified owner
+/// of `xid`.
+fn ext_toplevel_capture(xid: u64, pid: Option<u32>) -> Option<anyhow::Result<Vec<u8>>> {
+    if let Some(identifier) = ext_toplevel::identifier_for(xid) {
+        if let Some(pid) = pid {
+            if let Err(error) = crate::foreign_toplevel_pid::verify_capture_ownership(
+                pid,
+                xid,
+                listed_pid_ownership(pid, xid),
+            ) {
+                return Some(Err(error));
+            }
+        }
+        return Some(ext_screencopy::screenshot_toplevel(&identifier));
+    }
+    if !umbriel_ipc::is_session() {
+        return None;
+    }
+    let window = umbriel_ipc::window_for_id(xid);
+    if let Some(pid) = pid {
+        let recorded_instance = listed_window_registry()
+            .lock()
+            .ok()
+            .and_then(|registry| registry.get(&(pid, xid)).copied());
+        let ownership = crate::foreign_toplevel_pid::umbriel_window_pid_ownership(
+            pid,
+            window.as_ref().map(|w| w.pid),
+            recorded_instance,
+            crate::proc_fs::process_instance_id,
+            crate::proc_fs::is_process_live,
+        );
+        if let Err(error) =
+            crate::foreign_toplevel_pid::verify_capture_ownership(pid, xid, ownership)
+        {
+            return Some(Err(error));
+        }
+    }
+    let window = window?;
+    Some(ext_screencopy::screenshot_toplevel(&window.raw_id))
 }
 
 /// The compositor's own copy of an ext-listed toplevel. No crop is needed,
@@ -1424,7 +1458,7 @@ impl WindowRoute {
                     None => Outcome::NotApplicable,
                 }
             }
-            WindowRoute::ExtToplevel => ext_toplevel_window(xid, ext_toplevel_capture(xid)),
+            WindowRoute::ExtToplevel => ext_toplevel_window(xid, ext_toplevel_capture(xid, pid)),
             WindowRoute::OutputCrop => crop_attested_window(xid, wayland_window_crop, || {
                 crate::routes::routes().capture_display()
             })
@@ -2561,8 +2595,15 @@ fn refresh_wlr_registry(state: &State, window_id: u64, atspi_windows: &[WindowIn
         .lock()
         .map(|registry| registry.clone())
         .unwrap_or_default();
-    let enriched =
+    let mut enriched =
         enrich_native_windows(wlr_windows_from_state(state), atspi_windows.to_vec(), false);
+    if !is_inject_mode()
+        && enriched
+            .iter()
+            .any(|w| w.pid.is_none() && !w.app_name.trim().is_empty())
+    {
+        ext_toplevel::correlate_unmatched_wlr_windows(&mut enriched, Some(atspi_windows));
+    }
     let mut to_remember = Vec::new();
     for window in enriched {
         let live_title = undecorated_native_title(&window);
@@ -5554,11 +5595,19 @@ pub(crate) fn list_windows_checked_with_note(
                             }
                         }
                     } else {
-                        enrich_native_windows(
+                        let mut enriched = enrich_native_windows(
                             ws,
                             wayland_atspi_windows(filter_pid),
                             is_inject_mode(),
-                        )
+                        );
+                        if !is_inject_mode()
+                            && enriched
+                                .iter()
+                                .any(|w| w.pid.is_none() && !w.app_name.trim().is_empty())
+                        {
+                            ext_toplevel::correlate_unmatched_wlr_windows(&mut enriched, None);
+                        }
+                        enriched
                     };
                     NativeListing::Windows(ws)
                 }
@@ -7200,6 +7249,22 @@ mod tests {
                 owner_pid: Some(pid),
             }
         );
+
+        // When a later listing reports pid=None for the same window, evict it.
+        remember_listed_windows(&[WindowInfo {
+            xid: window_id,
+            pid: None,
+            app_name: "chromium".into(),
+            title: "New Tab [chromium]".into(),
+            is_on_screen: true,
+            z_index: None,
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        }]);
+        assert!(!window_was_listed_for_pid(pid, window_id));
+        assert_eq!(listed_pid_ownership(pid, window_id), PidOwnership::Unknown);
     }
 
     #[test]
@@ -7304,6 +7369,42 @@ mod tests {
              4026531840: ext toplevel capture: compositor does not expose \
              ext_foreign_toplevel_image_capture_source_manager_v1"
         );
+    }
+
+    #[test]
+    fn ext_toplevel_capture_refuses_unproven_and_mismatched_pid() {
+        let id = ext_toplevel::test_register_identifier("opaque-9668-ownership");
+        let self_pid = std::process::id();
+
+        // Unattributed toplevel: requesting capture with any explicit PID fails closed.
+        let Outcome::Refused(unknown) =
+            ext_toplevel_window(id, ext_toplevel_capture(id, Some(self_pid)))
+        else {
+            panic!("unattributed ext toplevel capture must fail closed");
+        };
+        assert!(is_surface_identity_unproven(&unknown), "{unknown}");
+        assert!(unknown.to_string().contains("cannot verify"), "{unknown}");
+
+        // Record self_pid as the live owner; a different PID must still be refused.
+        remember_listed_windows(&[WindowInfo {
+            xid: id,
+            pid: Some(self_pid),
+            app_name: "com.system76.CosmicTerm".into(),
+            title: "Terminal".into(),
+            is_on_screen: true,
+            z_index: None,
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        }]);
+        let Outcome::Refused(wrong) =
+            ext_toplevel_window(id, ext_toplevel_capture(id, Some(u32::MAX - 3)))
+        else {
+            panic!("mismatched PID ext toplevel capture must fail closed");
+        };
+        assert!(is_surface_identity_unproven(&wrong), "{wrong}");
+        assert!(wrong.to_string().contains("belongs to pid"), "{wrong}");
     }
 
     #[test]

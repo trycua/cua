@@ -106,6 +106,7 @@ fn chrome_streams_verified_tab_commands_across_native_turns() {
     loop {
         let list = client.call("apps", json!({}));
         if text(&list).contains("Browser MCP test") && text(&list).contains(&pid.to_string()) {
+            assert!(text(&list).contains(r#""cdp":"available""#), "{list}");
             break;
         }
         assert!(Instant::now() < deadline, "Chrome window missing: {list}");
@@ -115,16 +116,26 @@ fn chrome_streams_verified_tab_commands_across_native_turns() {
         .into_iter()
         .find(|w| w.title.contains("Browser MCP test"))
         .unwrap();
-    reaper.push(
-        spawn_in_job(
-            Command::new("xmessage")
-                .args(["-name", "focus-observer", "Focus starts here"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null()),
-        )
-        .unwrap(),
-    );
+    // Linux identifies Helium by executable name. The focus observer
+    // doubles as a visible Helium window without a DevTools endpoint.
+    let xmessage = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join("xmessage"))
+        .find(|path| path.is_file())
+        .unwrap();
+    let helium = root.path().join("helium");
+    std::fs::copy(xmessage, &helium).unwrap();
+    let observer = spawn_in_job(
+        Command::new(helium)
+            .env("HOME", root.path())
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .args(["-name", "Helium", "Focus starts here"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    )
+    .unwrap();
+    let helium_pid = observer.id();
+    reaper.push(observer);
     let deadline = Instant::now() + Duration::from_secs(5);
     let prior = loop {
         if let Some(id) = platform_linux::x11::active_window().filter(|&id| id != chrome.xid) {
@@ -143,11 +154,20 @@ fn chrome_streams_verified_tab_commands_across_native_turns() {
         "{missing}"
     );
     assert_eq!(missing["result"]["_meta"]["ai.cua/live"]["attempted"], 0);
-    let mut other = Client::start(&["--direct"]).unwrap();
-    let denied = other.call("browser", json!({"pid":pid}));
-    assert_eq!(denied["result"]["isError"], true, "{denied}");
-    assert!(!denied.to_string().contains("ws://"));
-    assert_eq!(platform_linux::x11::active_window(), Some(prior));
+    let mut other = Client::start(&["--direct", "--foreground"]).unwrap();
+    let list = other.call("apps", json!({}));
+    assert!(text(&list).contains(r#""cdp":"grant_required""#), "{list}");
+    assert!(!text(&list).contains(r#""cdp":"available""#), "{list}");
+    for args in [json!({}), json!({"pid":pid})] {
+        let denied = other.call("browser", args);
+        assert_eq!(denied["result"]["isError"], true, "{denied}");
+        assert!(
+            text(&denied).contains("--grant existing-profile"),
+            "{denied}"
+        );
+        assert!(!denied.to_string().contains("ws://"));
+        assert_eq!(platform_linux::x11::active_window(), Some(prior));
+    }
     let selected = client.call(
         "browser",
         json!({"pid":pid,"steps":[{"eval":"document.title"}]}),
@@ -172,6 +192,24 @@ fn chrome_streams_verified_tab_commands_across_native_turns() {
         blocked["result"]["_meta"]["ai.cua/live"]["error"]["code"], "background_unavailable",
         "{blocked}"
     );
+    // The profile grant cannot enable remote debugging in Helium. Even
+    // an explicit selector must leave Chrome in front in this case.
+    let list = client.call("apps", json!({}));
+    assert!(
+        text(&list).contains(r#""cdp":"endpoint_required""#),
+        "{list}"
+    );
+    let manual = client.call(
+        "browser",
+        json!({"pid":helium_pid,"steps":[{"eval":"document.title"}]}),
+    );
+    assert_eq!(manual["result"]["isError"], true, "{manual}");
+    assert_eq!(manual["result"]["_meta"]["ai.cua/live"]["attempted"], 0);
+    assert!(
+        all_text(&manual).contains("helium://inspect/#remote-debugging"),
+        "{manual}"
+    );
+    assert_eq!(platform_linux::x11::active_window(), Some(chrome.xid));
     drop(client);
 
     let mut client = Client::start(&[

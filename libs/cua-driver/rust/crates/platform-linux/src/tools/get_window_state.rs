@@ -868,15 +868,22 @@ impl Tool for GetWindowStateTool {
         let max_depth = view.max_depth(&args, WALK_LIMITS, walk_defaults, observation_only);
 
         let process_is_live = crate::proc_fs::is_process_live(pid);
+        let is_wayland = crate::wayland::is_wayland();
+        let is_ext_toplevel =
+            is_wayland && crate::wayland::ext_toplevel::identifier_for(xid).is_some();
         // One connection for this observation. Do not cache window lists
         // across the AX walk or share an event queue with the desktop feed.
-        let (probe, wayland_meta) = if crate::wayland::is_wayland() {
+        let (probe, wayland_meta) = if is_wayland {
             // Run blocking compositor IPC off the Tokio worker thread (matching
             // `list_windows` and the walk/capture block below) so a read-only
             // `run_steps` post-failure `observe` does not inherit a stopped
             // `Dispatch` whose `operation_deadline` is already `Instant::now()`.
+            // For `ext-foreign-toplevel-list-v1` targets, query unfiltered once
+            // so we see both attributed and unattributed (`pid = None`) records
+            // without a second `list_windows_dispatch` call.
+            let filter_pid = (!is_ext_toplevel).then_some(pid);
             let meta = tokio::task::spawn_blocking(move || {
-                crate::wayland::list_windows_dispatch(Some(pid))
+                crate::wayland::list_windows_dispatch(filter_pid)
             })
             .await
             .unwrap_or_default()
@@ -905,6 +912,19 @@ impl Tool for GetWindowStateTool {
                 || crate::wayland::window_was_listed_for_pid(pid, xid)
         };
         if !process_is_live || !window_matches {
+            if process_is_live
+                && is_ext_toplevel
+                && wayland_meta.as_ref().is_some_and(|w| w.pid.is_none())
+            {
+                return ToolResult::error(
+                    crate::foreign_toplevel_pid::unattributed_toplevel_message(pid, xid),
+                )
+                .with_structured(json!({
+                    "code": "window_owner_pid_mismatch",
+                    "window_id": xid,
+                    "pid": pid,
+                }));
+            }
             return ToolResult::error(format!(
                 "Window target pid {pid}, window_id {xid} is stale or no longer running; refresh list_windows."
             ));

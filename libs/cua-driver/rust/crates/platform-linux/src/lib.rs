@@ -121,6 +121,12 @@ pub(crate) mod wayland_display;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) mod wayland_browser_cardinality;
 
+// Pure generic-Wayland foreign-toplevel PID correlation, systemd user unit
+// parsing, XDG desktop-entry Exec parsing, and capture ownership verification;
+// un-gated so its unit tests run on every host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod foreign_toplevel_pid;
+
 // Pure generic wlroots foreign-toplevel target selection, ownership checks,
 // activation confirmation, and focus-restore decisions; un-gated so unit tests
 // run on every host.

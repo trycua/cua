@@ -313,11 +313,6 @@
         {
           "type": "toml",
           "path": "/libs/cua-spacesd/Cargo.lock",
-          "jsonpath": "$.package[?(@.name.value=='cua-oidc')].version"
-        },
-        {
-          "type": "toml",
-          "path": "/libs/cua-spacesd/Cargo.lock",
           "jsonpath": "$.package[?(@.name.value=='cua-relay')].version"
         },
         {

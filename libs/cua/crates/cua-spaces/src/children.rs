@@ -59,10 +59,22 @@ fn save(home: &Path, spaces: &BTreeMap<String, u64>) -> std::io::Result<()> {
 
 impl Spaces {
     fn created_at(&self, id: &str) -> u64 {
-        self.registry()
+        let from_meta = self
+            .registry()
             .meta(id)
             .map(|m| m.created_at_unix)
-            .unwrap_or(0)
+            .unwrap_or(0);
+        if from_meta > 0 {
+            return from_meta;
+        }
+        if let Ok(crate::SpaceId::Local { name }) = crate::SpaceId::parse(id)
+            && let Some(state) = self.local_sandbox_state(&name)
+        {
+            return Self::parse_local_created_at(&state.created_at)
+                .and_then(Self::system_time_unix_secs)
+                .unwrap_or(0);
+        }
+        0
     }
 
     /// Turns child Spaces on or off for registered Space `id`.

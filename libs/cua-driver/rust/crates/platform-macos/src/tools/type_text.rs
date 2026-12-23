@@ -378,8 +378,7 @@ impl Tool for TypeTextTool {
                     screen_x,
                     screen_y,
                     target_rect,
-                )
-                .await;
+                );
                 self.state
                     .cursor_registry
                     .update_position(&cursor_key, screen_x, screen_y);
@@ -441,7 +440,7 @@ impl Tool for TypeTextTool {
         )
         .await;
 
-        let changes = super::finish_window_observation(snapshot).await;
+        let changes = snapshot.detect_async().await;
 
         // Unwrap the delivery envelope: a structured refusal means no
         // actuator ran and the caller gets the exact reason.
@@ -547,11 +546,7 @@ impl Tool for TypeTextTool {
                 } else {
                     ""
                 };
-                ToolResult::text(format!(
-                    "{mark} {char_count} char(s){detail}.{note}{commit_note}{}",
-                    changes.result_suffix()
-                ))
-                .with_structured({
+                changes.result(format!("{mark} {char_count} char(s){detail}.{note}{commit_note}"), {
                     // `effect` mirrors `verified`'s read-back tri-state: a TRUSTED
                     // positive read-back is "confirmed"; an unreadable/unchanged
                     // AXValue, a dropped CGEvent rung, or an Electron AX echo we

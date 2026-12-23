@@ -161,13 +161,27 @@ pub(super) fn background_menu_refusal(
     element: AXUIElementRef,
     context: bool,
 ) -> Option<ToolResult> {
-    if unsafe { copy_string_attr(element, "AXRole") }.as_deref() == Some("AXMenuButton") {
+    let role = unsafe { copy_string_attr(element, "AXRole") }.unwrap_or_default();
+    background_menu_refusal_for_role(pid, window_id, element_index, element, &role, context)
+}
+
+pub(super) fn background_menu_refusal_for_role(
+    pid: i32,
+    window_id: u32,
+    element_index: Option<usize>,
+    element: AXUIElementRef,
+    role: &str,
+    context: bool,
+) -> Option<ToolResult> {
+    if role == "AXMenuButton" {
         return defer_menu_button(pid, window_id, element_index, element);
     }
-    if let Some(refusal) =
-        super::set_value::background_popup_open_refusal(pid, window_id, element_index, element)
-    {
-        return Some(refusal);
+    if role == "AXPopUpButton" {
+        if let Some(refusal) =
+            super::set_value::background_popup_open_refusal(pid, window_id, element_index, element)
+        {
+            return Some(refusal);
+        }
     }
     // A web page's elements all advertise AXShowMenu, and a right-click there
     // is a DOM contextmenu event the page may or may not answer with a menu:
@@ -188,11 +202,10 @@ pub(super) fn background_menu_refusal(
     {
         return None;
     }
-    let role = unsafe { copy_string_attr(element, "AXRole") }.unwrap_or_default();
     Some(refusal(
         pid,
         window_id,
-        &describe(element_index, &role, &label(element)),
+        &describe(element_index, role, &label(element)),
         Menu::Context,
         "right-clicking",
         None,

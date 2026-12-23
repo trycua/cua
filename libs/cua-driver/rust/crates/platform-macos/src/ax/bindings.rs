@@ -453,7 +453,7 @@ pub(crate) fn finite_screen_rect(x: f64, y: f64, w: f64, h: f64) -> Option<[f64;
     finite_screen_frame(x, y, w, h).filter(|[_, _, w, h]| *w >= 1.0 && *h >= 1.0)
 }
 
-fn finite_screen_center([x, y, w, h]: [f64; 4]) -> Option<(f64, f64)> {
+pub(crate) fn finite_screen_center([x, y, w, h]: [f64; 4]) -> Option<(f64, f64)> {
     let cx = x + w / 2.0;
     let cy = y + h / 2.0;
     (cx.is_finite() && cy.is_finite()).then_some((cx, cy))

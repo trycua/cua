@@ -2007,18 +2007,18 @@ pub fn run_stop_cmd(socket_path: &str) {
         Ok(StopOutcome::Stopped) => wait_for_release(socket_path),
         Ok(StopOutcome::NotRunning(presence)) => {
             report_not_serving(socket_path, presence);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
         Ok(StopOutcome::StillStarting) => {
             eprintln!(
                 "Cua Driver daemon on {socket_path} is still starting after {}s; run `cua-driver stop` again",
                 STOP_STARTING_WAIT.as_secs()
             );
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
         Err(e) => {
             eprintln!("stop: {e}");
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
@@ -2060,7 +2060,7 @@ pub(crate) fn wait_for_release(socket_path: &str) {
         }
         if std::time::Instant::now() >= deadline {
             eprintln!("Cua Driver daemon did not release socket within 2s");
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
@@ -2089,7 +2089,7 @@ pub fn run_status_cmd(socket_path: &str, pid_file_path: Option<&str>) {
                 "  hint: the named pipe accepts only the Windows account that owns the daemon. \
                  Run `whoami /user` in this shell and in the interactive desktop; the SIDs must match."
             );
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
         println!("Cua Driver daemon is running");
         println!("  socket: {socket_path}");
@@ -2169,7 +2169,7 @@ pub fn run_status_cmd(socket_path: &str, pid_file_path: Option<&str>) {
         }
     } else {
         report_not_serving(socket_path, presence);
-        std::process::exit(1);
+        crate::cli::exit(1);
     }
 }
 
@@ -2261,11 +2261,11 @@ pub fn run_sessions_list_cmd(socket_path: &str, json: bool) {
                     .error
                     .unwrap_or_else(|| "session listing failed".to_owned())
             );
-            std::process::exit(response.exit_code.unwrap_or(1));
+            crate::cli::exit(response.exit_code.unwrap_or(1));
         }
         Err(error) => {
             eprintln!("session listing failed: {error}");
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
@@ -2300,11 +2300,11 @@ pub fn run_revoke_cmd(socket_path: &str, session: Option<&str>, all: bool) {
                     .error
                     .unwrap_or_else(|| "authorization revocation failed".to_owned())
             );
-            std::process::exit(response.exit_code.unwrap_or(1));
+            crate::cli::exit(response.exit_code.unwrap_or(1));
         }
         Err(error) => {
             eprintln!("authorization revocation failed: {error}");
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }

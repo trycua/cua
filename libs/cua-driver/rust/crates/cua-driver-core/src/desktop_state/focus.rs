@@ -280,6 +280,7 @@ pub struct Dispatch {
     pub(crate) observer: bool,
     pub(crate) step_result: Option<Arc<OnceLock<cua_driver_contract::ActionResult>>>,
     pub(crate) previous_open: Option<Window>,
+    pub(crate) report_end: Option<Arc<crate::window_observation::ReportEnd>>,
     pub(crate) wait: crate::post_action_wait::PostActionWait,
 }
 

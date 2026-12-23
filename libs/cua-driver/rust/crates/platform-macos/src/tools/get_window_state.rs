@@ -281,23 +281,21 @@ impl Tool for GetWindowStateTool {
         // hosts every sandboxed app's Open/Save panel in
         // `com.apple.appkit.xpc.openAndSavePanelService`, so the owner-mismatch
         // shape is routine, and the caller must be told the real owner pid.
+        let owner = match tokio::task::spawn_blocking(move || {
+            crate::windows::resolve_window_owner(pid, window_id)
+        })
+        .await
         {
-            let owner = match tokio::task::spawn_blocking(move || {
-                crate::windows::resolve_window_owner(pid, window_id)
-            })
-            .await
-            {
-                Ok(owner) => owner,
-                Err(e) => {
-                    return ToolResult::error(format!(
-                        "window ownership lookup for window_id {window_id} failed: {e}"
-                    ))
-                }
-            };
-            if let Some(scope) = crate::ax::window_scope::scope_from_owner(&owner) {
-                if let Some(refusal) = window_scope_refusal(pid, window_id, &scope) {
-                    return refusal;
-                }
+            Ok(owner) => owner,
+            Err(e) => {
+                return ToolResult::error(format!(
+                    "window ownership lookup for window_id {window_id} failed: {e}"
+                ))
+            }
+        };
+        if let Some(scope) = crate::ax::window_scope::scope_from_owner(&owner) {
+            if let Some(refusal) = window_scope_refusal(pid, window_id, &scope) {
+                return refusal;
             }
         }
 
@@ -410,12 +408,13 @@ impl Tool for GetWindowStateTool {
             // for an AX call that ignores the per-element messaging timeout
             // (dropping a spawn_blocking JoinHandle cannot cancel it).
             let walk_future = tokio::task::spawn_blocking(move || {
-                let tree = crate::ax::tree::walk_tree_budgeted(
+                let tree = crate::ax::tree::walk_tree_with_web_content(
                     pid,
-                    Some(window_id),
+                    Some((window_id, owner)),
                     q.as_deref(),
                     max_depth,
                     cua_driver_core::walk_budget::WalkBudget::new(timeout_ms, max_elements),
+                    true,
                 );
                 let payload = crate::ax::snapshot::AxSnapshot::from_nodes(&tree.nodes);
                 (tree, payload)

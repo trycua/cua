@@ -54,7 +54,9 @@ fn dispatch_scroll_keystrokes(
         if !send_one()? {
             anyhow::bail!("{}", stopped_message(sent, amount));
         }
-        pause();
+        if sent + 1 < amount {
+            pause();
+        }
     }
     Ok(())
 }
@@ -676,8 +678,7 @@ impl Tool for ScrollTool {
                 target.screen_x,
                 target.screen_y,
                 target.rect,
-            )
-            .await;
+            );
             self.state.cursor_registry.update_position(
                 &cursor_key,
                 target.screen_x,
@@ -747,20 +748,16 @@ impl Tool for ScrollTool {
             )
             .await;
 
-            let changes = super::finish_window_observation(snapshot).await;
+            let changes = snapshot.detect_async().await;
             let mode_label = if fg {
                 " (delivery_mode:foreground)"
             } else {
                 ""
             };
             return match result {
-                Ok(Ok(())) => ToolResult::text(format!(
-                    "✅ Sent {direction} scroll by {by} × {amount} via pixel wheel at \
+                Ok(Ok(())) => changes.result(format!("✅ Sent {direction} scroll by {by} × {amount} via pixel wheel at \
                      ({screen_x:.0}, {screen_y:.0}){mode_label} (background CGEvent; not \
-                     driver-verified — confirm via screenshot).{}",
-                    changes.result_suffix()
-                ))
-                .with_structured(serde_json::json!({
+                     driver-verified — confirm via screenshot)."), serde_json::json!({
                     "path": if fg { "cgevent_fg" } else { "cgevent" }, "verified": false, "effect": "unverifiable"
                 })),
                 Ok(Err(e)) => ToolResult::error(format!("Wheel scroll failed: {e}")),
@@ -873,39 +870,59 @@ impl Tool for ScrollTool {
             "scroll.CGEvent",
             || async move {
                 spawn_blocking(move || {
-                    run_under_key_scope_and_lease(key_scope, worker_lease, || {
-                        // Pre-focus the element under suppression so its
-                        // side-effects are captured by the snapshot + lease.
-                        if let Some(guard) = pre_focus_guard {
-                            let _ = crate::input::ax_actions::focus_element(guard.as_ptr());
-                            std::thread::sleep(SCROLL_PRE_FOCUS_SETTLE);
-                            Dispatch::current().admit()?;
-                        }
-                        if let Some(wid) = window_id.filter(|_| !fg) {
-                            send_background_scroll_keystrokes(pid, wid, &key, amount)
-                        } else {
-                            for _ in 0..amount {
-                                crate::input::keyboard::press_key(pid, &key, &[])?;
+                    let restore_key = key_scope
+                        .as_ref()
+                        .is_some_and(|scope| scope.posted_records());
+                    run_under_key_scope_and_lease(
+                        key_scope,
+                        worker_lease,
+                        || -> anyhow::Result<()> {
+                            // Pre-focus the element under suppression so its
+                            // side-effects are captured by the snapshot + lease.
+                            if let Some(guard) = pre_focus_guard {
+                                if !crate::input::ax_actions::is_element_focused(
+                                    pid,
+                                    guard.as_ptr(),
+                                ) {
+                                    let _ = crate::input::ax_actions::focus_element(guard.as_ptr());
+                                    std::thread::sleep(SCROLL_PRE_FOCUS_SETTLE);
+                                }
+                                Dispatch::current().admit()?;
+                            }
+                            if let Some(wid) = window_id.filter(|_| !fg) {
+                                send_background_scroll_keystrokes(pid, wid, &key, amount)?;
+                            } else {
+                                for sent in 0..amount {
+                                    if sent != 0 {
+                                        std::thread::sleep(SCROLL_KEY_INTERVAL);
+                                    }
+                                    crate::input::keyboard::press_key(pid, &key, &[])?;
+                                }
+                            }
+                            // A borrowed key window must consume the last key
+                            // before Drop hands the keyboard back to its sibling.
+                            if restore_key && amount != 0 {
                                 std::thread::sleep(SCROLL_KEY_INTERVAL);
                             }
                             Ok(())
-                        }
-                    })
+                        },
+                    )
                 })
                 .await
             },
         )
         .await;
 
-        let changes = super::finish_window_observation(snapshot).await;
+        let changes = snapshot.detect_async().await;
 
         match result {
-            Ok(Ok(())) => ToolResult::text(format!(
-                "✅ Sent {direction} scroll by {by} × {amount} via keystroke \
-                 (background; not driver-verified — confirm via screenshot).{}",
-                changes.result_suffix()
-            ))
-            .with_structured(serde_json::json!({ "path": "key_events", "verified": false })),
+            Ok(Ok(())) => changes.result(
+                format!(
+                    "✅ Sent {direction} scroll by {by} × {amount} via keystroke \
+                 (background; not driver-verified — confirm via screenshot)."
+                ),
+                serde_json::json!({ "path": "key_events", "verified": false }),
+            ),
             Ok(Err(e)) => ToolResult::error(format!("Scroll failed: {e}")),
             Err(e) => ToolResult::error(format!("Task error: {e}")),
         }
@@ -1083,12 +1100,14 @@ unsafe fn scroll_native_text_area(
     let index = base + usize::from(reverse);
     let mut delivered = false;
     if let Some(target) = buttons.get(index).copied() {
-        for _ in 0..amount.max(1) {
+        for sent in 0..amount.max(1) {
+            if sent != 0 {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
             if perform_action(target, "AXPress") != kAXErrorSuccess {
                 break;
             }
             delivered = true;
-            std::thread::sleep(std::time::Duration::from_millis(30));
         }
     }
     for button in buttons {
@@ -1418,7 +1437,14 @@ mod tests {
             scroll_panel_closed_message,
         )
         .unwrap();
-        assert_eq!((sent, pauses), (3, 3));
+        assert_eq!((sent, pauses), (3, 2));
+        dispatch_scroll_keystrokes(
+            1,
+            || Ok(true),
+            || panic!("no trailing pause"),
+            scroll_panel_closed_message,
+        )
+        .unwrap();
 
         // Guard rejects before the first key: nothing sent, no pause.
         let mut attempts = 0usize;

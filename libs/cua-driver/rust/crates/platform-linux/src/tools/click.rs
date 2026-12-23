@@ -67,6 +67,32 @@ fn element_click_placement(
     }
 }
 
+async fn reveal_element_click_placement(
+    state: &ToolState,
+    cursor_id: &str,
+    placement: Option<(u64, f64, f64)>,
+    observed_bounds: Option<(i32, i32, u32, u32)>,
+) {
+    let Some((xid, sx, sy)) = placement else {
+        return;
+    };
+    if xid != 0 {
+        crate::overlay::send_command_for(
+            cursor_id.to_owned(),
+            cursor_overlay::OverlayCommand::PinAbove(xid),
+        );
+    }
+    reveal_pointer_action_target_for(
+        state,
+        cursor_id,
+        sx,
+        sy,
+        true,
+        frame_target_rect(observed_bounds, sx, sy),
+    )
+    .await;
+}
+
 #[cfg(test)]
 mod token_window_scope_tests {
     use super::{element_click_placement, stale_observed_element, token_element_for};
@@ -227,6 +253,149 @@ mod token_window_scope_tests {
         // A write the toolkit rejected is not a stale token.
         let rejected = anyhow::anyhow!("EditableText write was rejected");
         assert!(stale_observed_element("type_text", INDEX, &rejected).is_none());
+    }
+}
+
+#[cfg(test)]
+mod element_click_cursor_tests {
+    use super::super::cursor_tools::GetAgentCursorStateV2Tool;
+    use super::{
+        element_click_placement, element_screen_center, frame_target_rect,
+        reveal_element_click_placement, ToolState,
+    };
+    use crate::atspi::snapshot::CachedElement;
+    use crate::atspi::{AtspiIdentity, TokenElement, WindowProof};
+    use cua_driver_core::agent_cursor::{set_input_origin, InputOrigin};
+    use cua_driver_core::cursor_hook::{set_cursor_hook_fn, CursorHookEvent};
+    use cua_driver_core::tool::Tool;
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+
+    fn token_with_bounds(bounds: Option<(i32, i32, u32, u32)>) -> TokenElement {
+        TokenElement::new(
+            10,
+            CachedElement {
+                key: 10,
+                identity: AtspiIdentity {
+                    bus_name: ":1.42".into(),
+                    path: "/button/9".into(),
+                    frame_bus_name: ":1.42".into(),
+                    frame_path: "/frame".into(),
+                },
+                object_ref: None,
+                role: "button".into(),
+                disabled: false,
+                in_web_content: false,
+                bounds,
+            },
+            WindowProof::Proven,
+        )
+    }
+
+    #[tokio::test]
+    async fn element_click_placement_updates_cursor_and_skips_empty_bounds() {
+        const CHILD: &str = "CUA_TEST_CLICK_ELEMENT_CURSOR";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tools::click::element_click_cursor_tests::element_click_placement_updates_cursor_and_skips_empty_bounds",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{output:?}"
+            );
+            return;
+        }
+
+        let events: Arc<Mutex<Vec<CursorHookEvent>>> = Arc::default();
+        let sink = events.clone();
+        assert!(
+            set_cursor_hook_fn(move |event| sink.lock().unwrap().push(event)),
+            "isolated child process owns the cursor hook"
+        );
+
+        let state = ToolState::new();
+        let state_tool = GetAgentCursorStateV2Tool {
+            state: state.clone(),
+        };
+        let session = "probe1";
+
+        // Valid cached bounds move the session cursor to the element center and
+        // emit both the move and click-pulse hook events (matching coordinate clicks).
+        let valid = token_with_bounds(Some((1528, 714, 102, 44)));
+        let center = element_screen_center(42, &valid, Some(7)).expect("valid bounds center");
+        assert_eq!(center, (1579.0, 736.0));
+        assert_eq!(
+            frame_target_rect(valid.observed.bounds, center.0, center.1),
+            Some([1528.0, 714.0, 102.0, 44.0])
+        );
+        let placement = element_click_placement(Ok((7, center.0, center.1)), Some(7))
+            .expect("valid placement does not refuse");
+        reveal_element_click_placement(&state, session, placement, valid.observed.bounds).await;
+
+        let report = state_tool.invoke(json!({ "session": session })).await;
+        assert_eq!(
+            report.structured_content.as_ref().unwrap()["position"],
+            json!({ "x": 1579.0, "y": 736.0 })
+        );
+        {
+            let recorded = events.lock().unwrap();
+            assert_eq!(recorded.len(), 2);
+            assert_eq!(
+                (
+                    recorded[0].cursor_id.as_str(),
+                    recorded[0].x,
+                    recorded[0].y,
+                    recorded[0].pressed
+                ),
+                (session, 1579.0, 736.0, false)
+            );
+            assert_eq!(
+                (
+                    recorded[1].cursor_id.as_str(),
+                    recorded[1].x,
+                    recorded[1].y,
+                    recorded[1].pressed
+                ),
+                (session, 1579.0, 736.0, true)
+            );
+        }
+
+        // Disable the cursor, then act on missing or zero-sized bounds: placement
+        // skips cleanly without refusing, moving the cursor, reviving it, or
+        // emitting cursor hook events.
+        state.cursor_registry.set_enabled(session, false);
+        for empty in [None, Some((1300, 160, 0, 44)), Some((1300, 160, 102, 0))] {
+            let token = token_with_bounds(empty);
+            let center_res = element_screen_center(42, &token, Some(7)).map(|(cx, cy)| (7, cx, cy));
+            let placement = element_click_placement(center_res, Some(7))
+                .expect("missing or empty bounds must not refuse the click");
+            assert_eq!(placement, None, "{empty:?}");
+            reveal_element_click_placement(&state, session, placement, token.observed.bounds).await;
+        }
+        let after_empty = state.cursor_registry.get(session).expect("session cursor");
+        assert_eq!(after_empty.x.zip(after_empty.y), Some((1579.0, 736.0)));
+        assert!(!after_empty.config.enabled);
+        assert_eq!(events.lock().unwrap().len(), 2);
+
+        // Linux input intentionally revives a disabled cursor once valid bounds exist.
+        let sibling = token_with_bounds(Some((1312, 714, 102, 44)));
+        let (sx, sy) = element_screen_center(42, &sibling, Some(7)).expect("sibling center");
+        reveal_element_click_placement(&state, session, Some((7, sx, sy)), sibling.observed.bounds)
+            .await;
+        let revived = state.cursor_registry.get(session).expect("session cursor");
+        assert!(revived.config.enabled);
+        assert_eq!(revived.x.zip(revived.y), Some((1363.0, 736.0)));
+
+        // Human-origin sessions remain suppressed from overlay rendering.
+        set_input_origin("human-probe", InputOrigin::Human);
+        assert!(!crate::overlay::draws_cursor("human-probe"));
+        set_input_origin("human-probe", InputOrigin::Agent);
     }
 }
 
@@ -1336,23 +1505,8 @@ impl Tool for ClickTool {
                     )
                     .await;
             }
-            if let Some((xid, sx, sy)) = placement {
-                if xid != 0 {
-                    crate::overlay::send_command_for(
-                        cursor_id.clone(),
-                        cursor_overlay::OverlayCommand::PinAbove(xid),
-                    );
-                }
-                reveal_pointer_action_target_for(
-                    &self.state,
-                    &cursor_id,
-                    sx,
-                    sy,
-                    true,
-                    frame_target_rect(observed.bounds, sx, sy),
-                )
+            reveal_element_click_placement(&self.state, &cursor_id, placement, observed.bounds)
                 .await;
-            }
 
             // Chromium can execute a genuine AT-SPI action without focus. Try
             // that route before applying its background synthetic-input gate.

@@ -85,6 +85,10 @@ pub mod atspi;
 pub(crate) mod atspi_state;
 
 #[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod atspi_bounds;
+
+#[cfg(any(target_os = "linux", test))]
 mod snapshot_queries;
 
 #[cfg(target_os = "linux")]

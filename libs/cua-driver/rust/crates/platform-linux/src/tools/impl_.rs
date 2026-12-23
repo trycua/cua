@@ -924,9 +924,9 @@ pub(crate) fn element_screen_center_and_rect(
     token: &crate::atspi::TokenElement,
     xid: Option<u64>,
 ) -> anyhow::Result<((f64, f64), [f64; 4])> {
-    let (bx, by, bw, bh) = crate::atspi::token_bounds(pid, xid, token)?;
-    let rect = [bx as f64, by as f64, bw as f64, bh as f64];
-    Ok(((rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0), rect))
+    let bounds = crate::atspi::token_bounds(pid, xid, token)?;
+    crate::atspi_bounds::bounds_center_and_rect(bounds)
+        .ok_or_else(|| anyhow::anyhow!("element [{}] reports empty screen bounds", token.index))
 }
 
 /// Shared schema for the optional `coordinate_frame` of pointer tools.

@@ -244,7 +244,10 @@ jobs:
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: "libs/cua-driver/rust -> target"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # These are debug tests. The Windows unit shard already builds
+          # their dependencies and owns the daily archive.
+          shared-key: ${{ runner.os == 'Windows' && 'windows-unit' || '' }}
+          save-if: ${{ runner.os != 'Windows' && github.ref == 'refs/heads/main' }}
       - name: Record Windows runner session
         if: runner.os == 'Windows'
         id: windows-session

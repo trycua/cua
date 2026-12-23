@@ -38,7 +38,7 @@ if [ -n "$cached_go" ] && [ -x "$cached_go/go" ]; then
 fi
 go version
 gobin="$(go env GOPATH)/bin"
-command -v crane >/dev/null || go install github.com/google/go-containerregistry/cmd/crane@v0.20.6
+"$HERE/install-crane.sh" "$gobin"
 command -v oras >/dev/null || go install oras.land/oras/cmd/oras@v1.3.0
 [ -n "${GITHUB_PATH:-}" ] && echo "$gobin" >>"$GITHUB_PATH"
 export PATH="$gobin:$PATH"

@@ -101,3 +101,39 @@ def test_release_tools_never_download_a_go_toolchain():
     assert "GOTOOLCHAIN=local" in script[pick:first_install]
     # The pick comes before the first go command.
     assert pick < script.index("go env GOPATH") < first_install
+
+
+def test_crane_fallback_checks_the_archive_before_extraction(tmp_path):
+    import os
+
+    curl = tmp_path / "curl"
+    curl.write_text("""#!/usr/bin/env bash
+echo "${!#}" >> "$CALLS"
+[[ "${!#}" == https://api.github.com/* ]] || exit 22
+while [[ "$1" != -o ]]; do shift; done
+echo corrupted > "$2"
+""")
+    curl.chmod(0o755)
+    tar = tmp_path / "tar"
+    tar.write_text('#!/bin/sh\necho "unexpected extraction" >> "$CALLS"\nexit 1\n')
+    tar.chmod(0o755)
+    env = dict(os.environ, PATH=f"{tmp_path}:/usr/bin:/bin", RUNNER_TEMP=str(tmp_path),
+               CALLS=str(tmp_path / "calls"), GITHUB_PATH=str(tmp_path / "path"))
+    done = subprocess.run([ROOT / "scripts/images/install-crane.sh"], env=env, capture_output=True, text=True)
+    assert done.returncode and "FAILED" in done.stdout
+    first, second = (tmp_path / "calls").read_text().splitlines()
+    assert "/releases/download/v0.20.6/" in first and "/releases/assets/" in second
+    assert not (tmp_path / "path").exists()
+
+
+def test_ci_uses_prebuilt_crane_and_the_wasm_project_pins():
+    version = yaml.safe_load((ACTIONS / "wasm-bindgen/action.yml").read_text())["inputs"]["version"]["default"]
+    assert f'wasm-bindgen = "={version}"' in (ROOT / "libs/cua/scripts/build-wasm.mjs").read_text()
+    assert f'name = "wasm-bindgen"\nversion = "{version}"' in (ROOT / "apps/cua-spaces/core-wasm/Cargo.lock").read_text()
+    for workflow, count in [("ci-openkoalabot-example-samples", 1), ("cd-cua-sdk", 1),
+                            ("cd-cua-spaces", 2), ("cd-cua-spaces-build", 1)]:
+        text = (WORKFLOWS / f"{workflow}.yml").read_text()
+        assert text.count("uses: ./.github/actions/wasm-bindgen") == count
+        assert "wasm-bindgen-cli" not in text
+    for path in [*WORKFLOWS.glob("*.yml"), ROOT / "scripts/images/install-release-tools.sh"]:
+        assert "go install github.com/google/go-containerregistry/cmd/crane@" not in path.read_text()

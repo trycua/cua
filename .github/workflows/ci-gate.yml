@@ -473,6 +473,35 @@ jobs:
           done
           exit $failed
 
+      # The general fan-in tolerates skipped and neutral jobs. Quick must
+      # have actually passed, independently of local sign-off exemptions.
+      - name: Require standalone Quick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_SHA: ${{ steps.signoff.outputs.sha }}
+          QUEUE_SHA: ${{ github.event.merge_group.head_sha }}
+          QUEUE_RUNS: ${{ vars.CI_QUEUE_RUNS }}
+        run: |
+          set -euo pipefail
+          require_quick() {
+            local event=$1 sha=$2 run
+            run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci-quick.yml/runs?head_sha=$sha&event=$event&per_page=30" |
+              jq -er --arg event "$event" --arg sha "$sha" '
+                .workflow_runs | max_by(.created_at, .id) |
+                select(.event == $event and .head_sha == $sha and .status == "completed" and .conclusion == "success") |
+                "\(.id)/attempts/\(.run_attempt)"') || {
+              echo "::error::Missing successful standalone CI: Quick run for $event at $sha"
+              return 1
+            }
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?per_page=100" |
+              jq -e 'any(.jobs[]; .name == "quick" and .conclusion == "success")' >/dev/null || {
+                echo "::error::The standalone quick job did not pass for $event at $sha ($run)"
+                return 1
+              }
+          }
+          require_quick pull_request "${PR_SHA:?}"
+          if [[ -n "$QUEUE_SHA" && "$QUEUE_RUNS" == true ]]; then require_quick merge_group "$QUEUE_SHA"; fi
+
       # The workflows (including CI: Quick) are done. Give a verdict now. A late
       # sign-off reruns the failed gate instead of tying up a runner for 75 minutes.
       - name: Require the sign-off on the pull request

@@ -182,7 +182,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends qemu-utils qemu-system-x86 ovmf
           "$GITHUB_WORKSPACE/scripts/images/enable-kvm.sh" --require
-          go install github.com/google/go-containerregistry/cmd/crane@v0.20.6
+          scripts/images/install-crane.sh "$(go env GOPATH)/bin"
           go install github.com/fullstorydev/grpcurl/cmd/grpcurl@v1.9.3
           go install oras.land/oras/cmd/oras@v1.3.0
           echo "$(go env GOPATH)/bin" >>"$GITHUB_PATH"
@@ -269,7 +269,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends qemu-utils qemu-system-x86 ovmf
           "$GITHUB_WORKSPACE/scripts/images/enable-kvm.sh" --require
-          go install github.com/google/go-containerregistry/cmd/crane@v0.20.6
+          scripts/images/install-crane.sh "$(go env GOPATH)/bin"
           go install github.com/fullstorydev/grpcurl/cmd/grpcurl@v1.9.3
           echo "$(go env GOPATH)/bin" >>"$GITHUB_PATH"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -312,7 +312,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Install crane and oras
         run: |
-          go install github.com/google/go-containerregistry/cmd/crane@v0.20.6
+          scripts/images/install-crane.sh "$(go env GOPATH)/bin"
           go install oras.land/oras/cmd/oras@v1.3.0
           echo "$(go env GOPATH)/bin" >>"$GITHUB_PATH"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4

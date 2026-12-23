@@ -150,18 +150,16 @@ locally, so the two cannot drift (`bin/ci --verify-sync` covers the rest). It ne
 nothing, so it is deterministic. A check that needs a package's `node_modules` is skipped there; that
 package's own workflow still runs it.
 
-The heavy workflows (Rust, macOS and Swift, Nix, containers, SDK and end-to-end) start with a `quick` job
-that calls it, and every job in them waits for it (`needs: quick`). A pull request that fails a cheap check
-stops in about a minute instead of spending runner minutes on builds. The jobs use
-`if: ${{ !failure() && !cancelled() }}` so they still run on pushes and manual runs, where `quick` is
-skipped. `ci-quick.yml` also runs on its own on every pull request, so the gate sees a quick failure even
-when no heavy workflow starts. A failed `quick` fails its workflow run; the jobs it skipped are not read as
-passed. It runs once per commit: the first `quick` that passes saves a cache marker (`ci-quick-pass-<sha>`) and the
-others restore it and finish in seconds. Jobs that start before the marker exists run the checks themselves.
-When you add a heavy workflow, add the `quick` job and the `needs` the same way.
+One standalone run supplies the result for each pull request head. The merge gate requires
+the latest run and its `quick` job to succeed, even with a local sign-off. When
+`CI_QUEUE_RUNS=true` it also requires a pass on the merge group commit.
 
-The stage also decides whether the calling workflow runs at all (its `scope` job; see the next section). Every
-job of a heavy workflow lists `quick` in its `needs` and adds `needs.quick.outputs.skip != 'true'` to its `if`.
+The heavy workflows call the same file for its trusted `scope` job. They can start selected
+builds while the standalone checks run. A scope failure blocks that workflow. A Quick failure
+blocks the gate even if those builds pass. Pushes and manual runs skip the scope call.
+
+When you add a heavy workflow, keep the reusable call named `quick`. Each job that follows
+must list `quick` in its `needs` and include `needs.quick.outputs.skip != 'true'` in its `if`.
 `test_ci_gate_workflow.py` checks both.
 
 ## Path-scoped gate and checks

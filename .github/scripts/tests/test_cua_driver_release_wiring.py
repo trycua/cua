@@ -705,7 +705,7 @@ fi
         verify = workflow.split("\n  verify-release-artifacts:\n", 1)[1].split(
             "\n  verify-mcp-client-discovery:\n", 1
         )[0]
-        self.assertIn("pattern: cua-driver-rs-*", verify)
+        self.assertIn('pattern: "{cua-driver-rs-*,cua-hyprland-plugin-source}"', verify)
         for job in gates:
             self.assertIn(job, verify.split("    steps:", 1)[0])
 

@@ -35,7 +35,7 @@ class FakeSession:
 def expect(result: SimpleNamespace, code: str = "browser_binding_stale") -> tuple[str, FakeSession]:
     session = FakeSession(result)
     driver = Driver(session, "jev-isolation-b")  # type: ignore[arg-type]
-    returned = asyncio.run(_expect_refusal(driver, "browser_click", {"ref": "p1:1"}, code))
+    returned = asyncio.run(_expect_refusal(driver, "browser_cdp", {"objectId": "p1:1"}, code))
     return returned, session
 
 
@@ -43,7 +43,7 @@ class ExpectRefusalTest(unittest.TestCase):
     def test_accepted_foreign_action_is_reported_as_a_leak(self) -> None:
         accepted = SimpleNamespace(
             isError=False,
-            structuredContent={"effect": "confirmed", "tool": "browser_click"},
+            structuredContent={"effect": "confirmed", "tool": "browser_cdp"},
         )
         with self.assertRaisesRegex(RuntimeError, "unexpectedly succeeded"):
             expect(accepted)

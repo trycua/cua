@@ -98,8 +98,7 @@ pub(crate) fn refusal_for(
         let message = format!(
             "{lead} {app} is a web browser: act on the page with the browser tools, which leave \
              the user's pointer alone. Call get_browser_state with pid {pid} and window_id {wid}, \
-             then browser_pointer (hover, drag, scroll, double or right click), browser_click or \
-             browser_type with its target_id and tab_id. If get_browser_state refuses, make the \
+             then browser_cdp (Input.dispatchMouseEvent or Input.insertText) with its target_id and tab_id. If get_browser_state refuses, make the \
              browser_prepare call in its detail.next_call. If browser_prepare refuses too, this \
              page cannot be driven in the background right now: say so rather than taking the \
              user's pointer.",
@@ -112,7 +111,7 @@ pub(crate) fn refusal_for(
                 "code": "background_unavailable",
                 "event_kind": event_kind,
                 "window": window,
-                "suggestion": "Use the browser tools: get_browser_state, then browser_pointer, browser_click or browser_type.",
+                "suggestion": "Use the browser tools: get_browser_state, then browser_cdp.",
                 "escalation": {
                     "recommended": "page",
                     "reason": "the point is on a background web browser page; the browser tools act on it without the user's pointer",
@@ -214,7 +213,7 @@ mod tests {
         let message = text(&refusal);
         assert!(message.contains("Nothing was sent"));
         assert!(message.contains("get_browser_state with pid 8601 and window_id 659"));
-        assert!(message.contains("browser_pointer (hover"));
+        assert!(message.contains("browser_cdp (Input.dispatchMouseEvent"));
         assert!(message.contains("detail.next_call"));
         assert!(!message.contains("delivery_mode:\"foreground\""));
         let structured = refusal.structured_content.unwrap();

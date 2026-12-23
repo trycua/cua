@@ -1246,11 +1246,23 @@ impl Runtime {
                 "checkpoints are for local sandboxes ({key} is not one)"
             )));
         }
-        Ok(self
+        let state_name = Self::state_name(&key);
+        let snap = || match self.inner.sandboxes.state().load(&state_name)? {
+            cua_sandbox_core::SandboxState::Local(l) => {
+                Some((l.status, l.host, l.api_port, l.exposed_ports))
+            }
+            _ => None,
+        };
+        let before = snap();
+        let res = self
             .inner
             .sandboxes
-            .checkpoint_with(&Self::state_name(&key), checkpoint, pin)
-            .await?)
+            .checkpoint_with(&state_name, checkpoint, pin)
+            .await;
+        if snap() != before {
+            self.refresh_handle(&key).await;
+        }
+        Ok(res?)
     }
 
     /// Creates and starts `new_name` from a local sandbox or a checkpoint.
@@ -1991,7 +2003,11 @@ pub(crate) fn options_from(
         .map_err(Error::InvalidArgument)?;
     let mut o = CreateOptions::new(provider, req.image.clone());
     o.name = req.name.clone().filter(|n| !n.is_empty());
-    if let Some(os) = req.os.filter(|s| !s.is_empty()) {
+    if let Some(os) = req
+        .os
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| crate::local::catalog_os_of(&req.image))
+    {
         o.os = os;
     }
     let (mut cpus_given, mut memory_given) = (false, false);

@@ -1894,7 +1894,7 @@ pub(crate) fn non_ax_escalation() -> Value {
 /// any Electron/CEF app. On these surfaces an AT-SPI `EditableText.insertText`
 /// can succeed at the bridge while the Chromium *renderer* never observes it,
 /// so the AT-SPI "ax" rung must not be trusted as a confirmed insert (see
-/// [`type_text_ax_result`]).
+/// [`crate::type_text_readback::type_text_verdict_result`]).
 ///
 /// This is the Linux analogue of macOS `ElectronJs::is_electron` (which checks
 /// for a bundled Electron Framework). Linux has no bundle, so the signal is
@@ -5291,17 +5291,7 @@ pub(crate) fn is_modifier(k: &str) -> bool {
 }
 
 /// Numeric-aware equality for the `set_value` read-back ("40" == "40.0").
-pub(crate) fn values_agree(wanted: &str, observed: &str) -> bool {
-    let wanted = wanted.trim();
-    let observed = observed.trim();
-    if wanted == observed {
-        return true;
-    }
-    match (wanted.parse::<f64>(), observed.parse::<f64>()) {
-        (Ok(a), Ok(b)) => (a - b).abs() <= 1e-6 * a.abs().max(1.0),
-        _ => false,
-    }
-}
+pub(crate) use crate::type_text_readback::values_agree;
 
 /// Read the true X11 root-window size in pixels: (width, height).
 /// Shared by `get_screen_size` and `get_desktop_state`.
@@ -5680,9 +5670,7 @@ pub fn build_registry_with_provider(
         super::page::LinuxPageBackend::new(),
     ))));
     let browser_engine = cua_driver_core::browser::BrowserEngine::new_with_runtime_services(
-        Arc::new(crate::browser_platform::LinuxBrowserPlatform::new(
-            state.cursor_registry.clone(),
-        )),
+        Arc::new(crate::browser_platform::LinuxBrowserPlatform),
         r.approval_broker(),
         r.protected_resource_ownership(),
     );

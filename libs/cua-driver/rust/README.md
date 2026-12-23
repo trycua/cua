@@ -125,7 +125,7 @@ allow:
         app:
           allowed: [Calculator, TextEdit, Safari]
 deny:
-  tools: [kill_app, browser_download]
+  tools: [kill_app, browser_cdp]
 ```
 
 Rego policies must expose a boolean rule at `data.cua.policy.allow`. The input

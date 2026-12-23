@@ -29,6 +29,7 @@ pub(super) struct Journal {
     unconfirmed: bool,
     window_change_ms: Option<u64>,
     pub history: Option<Value>,
+    browser_error: Option<Value>,
 }
 
 impl Journal {
@@ -43,6 +44,7 @@ impl Journal {
             unconfirmed: false,
             window_change_ms: None,
             history: None,
+            browser_error: None,
         }
     }
 
@@ -76,12 +78,22 @@ impl Journal {
     }
 
     pub fn begin(&mut self, action: &Action) {
+        self.begin_step(action.name());
+    }
+
+    pub fn begin_step(&mut self, action: &'static str) {
         self.steps.push(Step {
-            action: action.name(),
+            action,
             start_ms: self.elapsed(),
             end_ms: None,
             ok: None,
         });
+    }
+
+    pub fn browser_failure(&mut self, code: &str, step: Option<usize>, message: String) {
+        self.browser_error
+            .get_or_insert_with(|| json!({"code":code,"step":step}));
+        self.fail(message);
     }
 
     pub fn receipt(&mut self, ok: bool) {
@@ -179,7 +191,7 @@ impl Journal {
         }
         // Some clients replace all text blocks with structuredContent.
         // Keep receipts, control indices and image labels in content.
-        json!({"content":self.content,"isError":self.failed,
+        let mut result = json!({"content":self.content,"isError":self.failed,
             "_meta":{"ai.cua/live":{
                 "view":ready.map(|(v, _)| v.id), "window":ready.map(|(v, _)| v.window),
                 "source":ready.map(|(_, c)| c.backend),
@@ -190,13 +202,34 @@ impl Journal {
                     "window_change_ms":self.window_change_ms, "history":self.history
                 }
             }}
-        })
+        });
+        if let Some(error) = self.browser_error {
+            result["_meta"]["ai.cua/live"]["error"] = error;
+        }
+        result
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_batch_keeps_the_first_error_and_skipped_step_count() {
+        let mut log = Journal::new(3);
+        log.begin_step("eval");
+        log.receipt(true);
+        log.begin_step("cdp");
+        log.receipt(false);
+        log.browser_failure("command_failed", Some(2), "denied".into());
+        log.browser_failure("observe", None, "tab closed".into());
+        let reply = log.finish(None);
+        let meta = &reply["_meta"]["ai.cua/live"];
+        assert_eq!(meta["unattempted"], 1);
+        assert_eq!(meta["completed"], 1);
+        assert_eq!(meta["error"], json!({"code":"command_failed","step":2}));
+        assert_eq!(meta["timeline"]["steps"][1]["ok"], false);
+    }
 
     #[test]
     fn receipts_use_typed_evidence_and_never_echo_platform_success_messages() {

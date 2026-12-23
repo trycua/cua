@@ -2,9 +2,9 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 //! `cua-driver mcp` packs the canonical registry into `apps`, `computer` and
-//! the capability-gated `browser` and `recording` routers. `--legacy-mcp`
-//! lists the registry itself, and `--pid` serves `computer` alone. Nothing
-//! here lists windows or sends input.
+//! the capability-gated browser batch and recording router. `--legacy-mcp`
+//! lists the registry itself, and `--pid` serves `computer` alone. Only
+//! ignored desktop tests list windows or send input.
 
 use cua_driver_testkit::RawDriver;
 use serde_json::{json, Value};
@@ -28,6 +28,9 @@ impl Client {
                 "clientInfo":{"name":"packed-surface-test","version":"0"}}),
         );
         assert_eq!(reply["result"]["serverInfo"]["name"], "cua-driver");
+        if !args.contains(&"--legacy-mcp") {
+            assert_clean_surface(&reply.to_string());
+        }
         Some(client)
     }
 
@@ -60,6 +63,23 @@ fn names(tools: &[Value]) -> Vec<&str> {
         .collect()
 }
 
+fn assert_clean_surface(value: &str) {
+    for stale in [
+        "browser_",
+        "get_browser_state",
+        "browser.attach(",
+        "browser.page(",
+        "browser.list(",
+        "page.download(",
+        "snapshot_format",
+    ] {
+        assert!(
+            !value.contains(stale),
+            "stale packed browser instruction {stale}"
+        );
+    }
+}
+
 fn text(reply: &Value) -> &str {
     reply["result"]["content"][0]["text"]
         .as_str()
@@ -87,50 +107,167 @@ fn packed_mcp_routes_exactly_the_listed_registry() {
 
     let tools = packed.tools();
     let listed = names(&tools);
-    assert_eq!(listed[..2], ["apps", "computer"], "{listed:?}");
-    // Each router lists exactly the registry tools of its capability families.
-    let mut routers = vec![];
-    for (router, families) in [
-        ("browser", &["browser.", "page."][..]),
-        ("recording", &["recording."][..]),
-    ] {
-        let members: Vec<&str> = registry
-            .iter()
-            .filter(|tool| {
-                tool["capabilities"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .any(|cap| families.iter().any(|family| cap.starts_with(family)))
-            })
-            .filter_map(|tool| tool["name"].as_str())
+    assert_eq!(listed, ["apps", "computer", "browser", "recording"]);
+    assert_clean_surface(&json!(tools).to_string());
+    assert!(names(&registry).contains(&"browser_cdp"));
+    let has = |tool: &Value, family: &str| {
+        tool["capabilities"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|cap| cap.starts_with(family))
+    };
+    let mut expected = vec!["apps", "computer"];
+    if names(&registry).contains(&"browser_cdp") {
+        expected.push("browser");
+        let browser = &tools[2];
+        assert_eq!(browser["inputSchema"]["additionalProperties"], false);
+        let props = &browser["inputSchema"]["properties"];
+        let mut keys: Vec<_> = props
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
             .collect();
-        let Some(tool) = tools.iter().find(|tool| tool["name"] == router) else {
-            assert!(members.is_empty(), "{router} is missing");
-            continue;
-        };
-        routers.push(router);
+        keys.sort_unstable();
         assert_eq!(
-            tool["inputSchema"]["properties"]["action"]["enum"],
-            json!(members)
+            keys,
+            [
+                "format",
+                "image",
+                "max_width",
+                "quality",
+                "query",
+                "steps",
+                "tab"
+            ]
         );
-        assert_eq!(tool["inputSchema"]["required"], json!(["action"]));
-        assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+        assert_eq!(props["max_width"]["maximum"], 1920);
+        for key in ["format", "quality"] {
+            for bound in ["type", "enum", "minimum", "maximum"] {
+                assert_eq!(
+                    props[key][bound], tools[1]["inputSchema"]["properties"][key][bound],
+                    "{key} {bound}"
+                );
+            }
+        }
+        let schema = jsonschema::validator_for(&browser["inputSchema"]).unwrap();
+        for valid in [
+            json!({}),
+            json!({"steps":[{"cdp":"Page.reload"},{"tab":"t2"},{"eval":"document.title"}]}),
+            json!({"steps":[{"cdp":"Page.navigate","params":{"url":"https://example.org/"}}],"tab":"t2","query":"Contact|Team"}),
+            json!({"image":true,"format":"jpeg","quality":60,"max_width":600}),
+        ] {
+            assert!(schema.is_valid(&valid), "{valid}");
+        }
+        for bad in [
+            json!({"action":"get_browser_state","arguments":{}}),
+            json!({"script":"return 1"}),
+            json!({"steps":null}),
+            json!({"steps":[]}),
+            json!({"steps":vec![json!({"eval":"1"});21]}),
+            json!({"steps":[{"eval":""}]}),
+            json!({"steps":[{"sleep_ms":100}]}),
+            json!({"steps":[{"cdp":"Page.reload","params":42}]}),
+            json!({"steps":[{"eval":"x", "tab":"t2"}]}),
+            json!({"steps":[{"eval":"1"}],"session":"other"}),
+            json!({"tab":""}),
+            json!({"query":"x".repeat(257)}),
+            json!({"image":"yes"}),
+            json!({"image":true,"format":"jpeg","quality":96}),
+            json!({"image":true,"max_width":0}),
+            json!({"approved":true}),
+        ] {
+            assert!(!schema.is_valid(&bad), "{bad}");
+            let reply = packed.call("browser", bad);
+            assert_eq!(refusal(&reply).0, -32602);
+            assert!(refusal(&reply)
+                .1
+                .starts_with("Invalid browser request, nothing sent"));
+        }
     }
-    assert_eq!(listed[2..], routers[..]);
+    let recording = registry
+        .iter()
+        .filter(|t| has(t, "recording."))
+        .filter_map(|t| t["name"].as_str())
+        .collect::<Vec<_>>();
+    if !recording.is_empty() {
+        let schema = &tools[expected.len()]["inputSchema"];
+        assert_eq!(schema["properties"]["action"]["enum"], json!(recording));
+        assert_eq!(schema["required"], json!(["action"]));
+        assert_eq!(schema["additionalProperties"], false);
+        expected.push("recording");
+    }
+    let modern: Value = serde_json::from_str(MODERN).unwrap();
+    for name in names(&registry)
+        .into_iter()
+        .filter(|name| name.starts_with("browser_") || *name == "get_browser_state")
+        .chain(["page"])
+    {
+        for meta in [None, Some(&modern)] {
+            let mut params = json!({"name":name,"arguments":{}});
+            if let Some(meta) = meta {
+                params["_meta"] = meta.clone();
+            }
+            let reply = packed.request("tools/call", params);
+            assert_eq!(refusal(&reply), (-32602, "unknown tool"), "{name} {reply}");
+        }
+    }
+    assert_eq!(listed, expected);
     let apps = &tools[0]["inputSchema"]["properties"];
     assert_eq!(
         apps.get("launch").is_some(),
         names(&registry).contains(&"launch_app")
     );
 
-    // The same skill resources, after the live preview.
+    assert!(apps.get("focus").is_none());
+    let capture = &tools[1]["inputSchema"]["properties"];
+    assert_eq!(capture["format"]["enum"], json!(["png", "jpeg"]));
+    assert_eq!(capture["quality"]["maximum"], 95);
+    assert_eq!(capture["max_width"]["minimum"], 1);
+    let reply = packed.call("apps", json!({"select":7,"focus":true}));
+    assert_eq!(reply["result"]["isError"], true);
+    assert!(text(&reply).contains("--foreground"));
+
+    // Every packed guide is readable, correctly hashed, and free of legacy
+    // browser instructions. Full registry callers retain the full guide.
     let skills = legacy.request("resources/list", json!({}));
     let resources = packed.request("resources/list", json!({}));
     let resources = resources["result"]["resources"].as_array().unwrap();
     assert_eq!(resources[0]["uri"], "cua://live/preview");
-    assert_eq!(json!(resources[1..]), skills["result"]["resources"]);
+    let manifest = packed.request("skills/list", json!({}));
+    let manifest = manifest["result"]["skills"][0]["resources"]
+        .as_array()
+        .unwrap();
+    assert_eq!(resources.len(), manifest.len() + 1);
+    assert_clean_surface(&json!(resources).to_string());
+    for (idx, resource) in resources[1..].iter().enumerate() {
+        let uri = &resource["uri"];
+        let read = packed.request("resources/read", json!({"uri":uri}));
+        let content = read["result"]["contents"][0]["text"].as_str().unwrap();
+        assert_clean_surface(content);
+        assert_eq!(content.len() as u64, resource["size"]);
+        assert_eq!(manifest[idx]["uri"], *uri);
+        assert_eq!(manifest[idx]["size"], resource["size"]);
+        use sha2::{Digest, Sha256};
+        assert_eq!(
+            manifest[idx]["digest"],
+            format!("sha256:{:x}", Sha256::digest(content.as_bytes()))
+        );
+        if uri == "skill://cua-driver/BROWSER.md" {
+            assert!(
+                content.contains("Page.navigate")
+                    && !content.contains("sleep_ms")
+                    && content.contains("V8")
+            );
+            assert!(!content.contains("QuickJS") && !content.contains("\"script\""));
+            let full = legacy.request("resources/read", json!({"uri":uri}));
+            assert!(full.to_string().contains("browser_cdp"));
+        } else {
+            assert_eq!(resource, &skills["result"]["resources"][idx]);
+        }
+    }
 
     // Nothing is selected yet, and a Stop leaves the session usable.
     let reply = packed.call("computer", json!({}));
@@ -155,21 +292,9 @@ fn packed_mcp_routes_exactly_the_listed_registry() {
         (-32602, "unknown tool")
     );
 
-    if routers.contains(&"browser") {
-        assert_eq!(
-            refusal(&packed.call("browser", json!({"action":"list_windows"}))),
-            (-32602, "unknown browser action")
-        );
-        let reply = packed.call("browser", json!({"action":"page","target":1}));
-        assert_eq!(refusal(&reply).0, -32602);
-        assert!(refusal(&reply)
-            .1
-            .starts_with("Invalid browser request, nothing sent: unknown field `target`"));
-    }
-
     // A routed or unlisted registry call answers exactly as the registry
     // does, in either protocol era.
-    if routers.contains(&"recording") {
+    if listed.contains(&"recording") {
         assert_eq!(
             packed.call(
                 "recording",
@@ -178,7 +303,6 @@ fn packed_mcp_routes_exactly_the_listed_registry() {
             legacy.call("get_recording_state", json!({}))["result"]
         );
     }
-    let modern: Value = serde_json::from_str(MODERN).unwrap();
     for (name, arguments) in [
         ("get_config", json!({})),
         ("get_config", json!([])),
@@ -198,6 +322,48 @@ fn packed_mcp_routes_exactly_the_listed_registry() {
 }
 
 #[test]
+fn browser_steps_are_validated_before_window_discovery_and_separate_from_legacy_scripts() {
+    let Some(mut client) = Client::start(&["--direct", "--foreground"]) else {
+        return;
+    };
+    let tools = client.tools();
+    assert_eq!(
+        tools[0]["inputSchema"]["properties"]["focus"]["type"],
+        "boolean"
+    );
+    // The second invalid step rejects the whole request without contacting
+    // a browser, even when a desktop is present.
+    for bad in [
+        json!({"eval":" "}),
+        json!({"cdp":"invalid"}),
+        json!({"sleep_ms":100}),
+        json!({"tab":null}),
+        json!({"eval":"1","params":{}}),
+    ] {
+        let reply = client.call("browser", json!({"steps":[{"eval":"1"},bad]}));
+        assert_eq!(refusal(&reply).0, -32602);
+        assert!(refusal(&reply).1.contains("step 2"), "{reply}");
+    }
+    assert_eq!(
+        refusal(&client.call("browser", json!({"script":"return 1"}))).0,
+        -32602
+    );
+    let legacy = client.call(
+        "run_script",
+        json!({"script":"return [typeof browser,typeof cua.call,typeof cdp]"}),
+    );
+    assert_eq!(
+        legacy["result"]["structuredContent"]["value"],
+        json!(["undefined", "function", "undefined"]),
+        "{legacy}"
+    );
+    assert_eq!(
+        refusal(&client.call("computer", json!({"script":"return 1"}))).0,
+        -32602
+    );
+}
+
+#[test]
 fn pid_serves_only_the_live_computer_tool() {
     let pid = std::process::id().to_string();
     for args in [&["--pid", &pid][..], &["--live", "--pid", &pid][..]] {
@@ -205,6 +371,18 @@ fn pid_serves_only_the_live_computer_tool() {
             return;
         };
         assert_eq!(names(&live.tools()), ["computer"], "{args:?}");
+        for tool in [
+            "browser",
+            "browser_cdp",
+            "browser_prepare",
+            "get_browser_state",
+            "page",
+        ] {
+            assert_eq!(
+                refusal(&live.call(tool, json!({}))),
+                (-32602, "unknown tool")
+            );
+        }
         assert_eq!(
             refusal(&live.call("apps", json!({}))),
             (-32602, "unknown tool")
@@ -298,7 +476,7 @@ fn daemon_packed_mcp_stream_serves_packed_surface_and_survives_client_disconnect
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
-    assert_eq!(tool_names[..2], ["apps", "computer"], "{tool_names:?}");
+    assert_eq!(tool_names, ["apps", "computer", "browser", "recording"]);
 
     let unselected = send_recv(json!({
         "jsonrpc": "2.0",
@@ -330,3 +508,7 @@ fn daemon_packed_mcp_stream_serves_packed_surface_and_survives_client_disconnect
     assert!(stop.status.success(), "{stop:?}");
     let _ = daemon.wait();
 }
+
+#[cfg(target_os = "linux")]
+#[path = "packed_mcp_surface/chrome.rs"]
+mod chrome;

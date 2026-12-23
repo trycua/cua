@@ -234,7 +234,7 @@ impl Tool for SetValueTool {
                     let (sx, sy) = window_local_to_screen(win, lx, ly)?;
                     crate::interaction::with_x11_foreground(
                         win,
-                        crate::input::ForegroundOptions::pointer(),
+                        crate::input::ForegroundOptions::keyboard(),
                         crate::interaction::session_policy().menu,
                         || {
                             crate::input::send_click_xtest_desktop(

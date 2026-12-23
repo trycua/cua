@@ -297,7 +297,7 @@ Effect: destructive. Platforms: macOS, Linux, Windows.
 
 Insert at the token or focused element with AXSelectedText. For special keys use press_key or hotkey. If AX is unsupported or unsafe, use key events within the transport budget. Longer inputs return a safe chunk size. target_focus_unconfirmed means no key was sent.
 
-AX echoes cannot confirm web input. Inspect the screenshot for an unverifiable result or use get_browser_state and browser_type. Some web views refuse background delivery. For embedded web fields, x/y without a token clicks then types. Open closed controls with AX first. Use foreground only if background delivery fails. Several known actions: one `run_steps` (`get_guide({topic:"batching"})`).
+AX echoes cannot confirm web input. Inspect the screenshot for an unverifiable result or use get_browser_state and browser_cdp with Input.insertText. Some web views refuse background delivery. For embedded web fields, x/y without a token clicks then types. Open closed controls with AX first. Use foreground only if background delivery fails. Several known actions: one `run_steps` (`get_guide({topic:"batching"})`).
 
 **macOS parameters**
 

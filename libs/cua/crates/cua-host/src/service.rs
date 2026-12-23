@@ -1423,7 +1423,7 @@ const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
 
 impl WindowsTask {
     fn start_run_entry(&self) -> Result<()> {
-        let _ = self.stop();
+        self.stop()?;
         let spec = self.spec()?;
         let (program, line) = windows_start_now(&spec, &system_root());
         let spawn = |flags: u32| {
@@ -1565,11 +1565,10 @@ impl ServiceManager for WindowsTask {
         // and the driver under it keep running, the driver still online and
         // cmd.exe holding driver.log open, so ~/.cua/host could not be
         // removed (CUA-1749).
-        for pid in program
-            .map(|p| windows_procs::pids_of(&p))
-            .unwrap_or_default()
+        if let Some(p) = program
+            && let Err(e) = stop_windows_program(&p)
         {
-            let _ = run(Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]));
+            tracing::warn!(error = %e, "host driver did not exit before timeout during uninstall");
         }
         let _ = std::fs::remove_file(&self.xml_path);
         remove_legacy_task();
@@ -1733,14 +1732,27 @@ fn restart_windows_task_with(
     run_task()
 }
 
+/// Executable paths belonging to one Windows host driver install: the active
+/// binary plus the `.old` aside path [`crate::driver::aside_path`] that
+/// [`crate::driver::install_to`] renames a running executable to on Windows.
+fn windows_driver_targets(program: &Path) -> Vec<PathBuf> {
+    let aside = crate::driver::aside_path(program);
+    if aside == program {
+        vec![program.to_path_buf()]
+    } else {
+        vec![program.to_path_buf(), aside]
+    }
+}
+
 fn stop_windows_program(program: &Path) -> Result<()> {
-    let targets = windows_procs::tracked_of(program);
+    let programs = windows_driver_targets(program);
+    let targets = windows_procs::tracked_of(&programs);
     terminate_and_wait_with(
         &targets,
         DRIVER_EXIT_TIMEOUT,
         DRIVER_EXIT_POLL,
-        |proc| windows_procs::terminate_verified(program, proc),
-        |proc| windows_procs::is_verified_alive(program, proc),
+        |proc| windows_procs::terminate_verified(&programs, proc),
+        |proc| windows_procs::is_verified_alive(&programs, proc),
         std::thread::sleep,
     )
     .map_err(|remaining| {
@@ -1756,18 +1768,66 @@ fn stop_windows_program(program: &Path) -> Result<()> {
 /// the driver it starts at logon is not our child).
 mod windows_procs {
     use super::TrackedProcess;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
-    #[cfg(windows)]
-    fn normalize_program(program: &Path) -> String {
+    /// Normalizes a Windows path for case- and separator-insensitive comparison
+    /// against `QueryFullProcessImageNameW` (which returns Win32 paths without
+    /// verbatim `\\?\` prefixes).
+    #[cfg(any(windows, test))]
+    pub(super) fn normalize_path(raw: &str) -> String {
         // `envs/staging` joins into a Windows path with a forward slash;
-        // Windows reports the image with backslashes. Compare both with
-        // backslashes, so the staging home's driver is found (CUA-3512).
-        program.to_string_lossy().replace('/', "\\").to_lowercase()
+        // Windows reports the image with backslashes (CUA-3512).
+        let mut s = raw.replace('/', "\\");
+        if s.as_bytes()
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(br"\\?\UNC\"))
+        {
+            s = format!(r"\\{}", &s[8..]);
+        } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+            s = rest.to_string();
+        }
+        s.to_lowercase()
+    }
+
+    /// Collects normalized full paths and basenames for `programs` plus their
+    /// canonicalized targets (resolving 8.3 short paths and junctions).
+    /// Matching both `.exe` and `.old` basenames catches a running driver
+    /// renamed aside on Windows, where `PROCESSENTRY32W.szExeFile` retains the
+    /// launch basename while `QueryFullProcessImageNameW` reports the renamed
+    /// path.
+    #[cfg(any(windows, test))]
+    pub(super) fn matchers(
+        programs: &[PathBuf],
+        canonicalize: impl Fn(&Path) -> Option<PathBuf>,
+    ) -> (Vec<String>, Vec<String>) {
+        let mut paths = Vec::new();
+        let mut names = Vec::new();
+        let mut push_one = |p: &Path| {
+            let norm = normalize_path(&p.to_string_lossy());
+            if !norm.is_empty() && !paths.contains(&norm) {
+                if let Some(name) = norm.rsplit('\\').next()
+                    && !name.is_empty()
+                    && !names.iter().any(|existing| existing == name)
+                {
+                    names.push(name.to_string());
+                }
+                paths.push(norm);
+            }
+        };
+        for program in programs {
+            push_one(program);
+            if let Some(canon) = canonicalize(program) {
+                push_one(&canon);
+            }
+        }
+        (paths, names)
     }
 
     #[cfg(windows)]
-    unsafe fn image_matches(handle: windows_sys::Win32::Foundation::HANDLE, want: &str) -> bool {
+    unsafe fn image_matches(
+        handle: windows_sys::Win32::Foundation::HANDLE,
+        want_paths: &[String],
+    ) -> bool {
         use windows_sys::Win32::System::Threading::QueryFullProcessImageNameW;
 
         let mut buf = vec![0u16; 32_768];
@@ -1776,10 +1836,9 @@ mod windows_procs {
         // `buf` is valid for `n` UTF-16 code units.
         unsafe {
             QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut n) != 0
-                && String::from_utf16_lossy(&buf[..n as usize])
-                    .replace('/', "\\")
-                    .to_lowercase()
-                    == want
+                && want_paths.contains(&normalize_path(&String::from_utf16_lossy(
+                    &buf[..n as usize],
+                )))
         }
     }
 
@@ -1805,7 +1864,7 @@ mod windows_procs {
 
     #[cfg(windows)]
     fn for_each_matching_process(
-        program: &Path,
+        programs: &[PathBuf],
         mut visit: impl FnMut(u32, windows_sys::Win32::Foundation::HANDLE),
     ) {
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
@@ -1816,11 +1875,7 @@ mod windows_procs {
         use windows_sys::Win32::System::Threading::{
             OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
         };
-        let want = normalize_program(program);
-        let want_name = program
-            .file_name()
-            .map(|n| n.to_string_lossy().to_lowercase())
-            .unwrap_or_default();
+        let (want_paths, want_names) = matchers(programs, |p| std::fs::canonicalize(p).ok());
         // SAFETY: plain Win32 calls on handles we own and close; buffers
         // are sized and their lengths passed.
         unsafe {
@@ -1838,10 +1893,10 @@ mod windows_procs {
                     .position(|&c| c == 0)
                     .unwrap_or(e.szExeFile.len());
                 let name = String::from_utf16_lossy(&e.szExeFile[..len]).to_lowercase();
-                if name == want_name {
+                if want_names.contains(&name) {
                     let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, e.th32ProcessID);
                     if !h.is_null() {
-                        if image_matches(h, &want) {
+                        if image_matches(h, &want_paths) {
                             visit(e.th32ProcessID, h);
                         }
                         CloseHandle(h);
@@ -1855,15 +1910,16 @@ mod windows_procs {
 
     #[cfg(windows)]
     pub fn pids_of(program: &Path) -> Vec<u32> {
+        let programs = [program.to_path_buf()];
         let mut out = vec![];
-        for_each_matching_process(program, |pid, _| out.push(pid));
+        for_each_matching_process(&programs, |pid, _| out.push(pid));
         out
     }
 
     #[cfg(windows)]
-    pub fn tracked_of(program: &Path) -> Vec<TrackedProcess> {
+    pub fn tracked_of(programs: &[PathBuf]) -> Vec<TrackedProcess> {
         let mut out = vec![];
-        for_each_matching_process(program, |pid, h| {
+        for_each_matching_process(programs, |pid, h| {
             // SAFETY: `h` is an open handle with `PROCESS_QUERY_LIMITED_INFORMATION`.
             if pid > 1
                 && let Some(creation_time) = unsafe { process_creation_time(h) }
@@ -1875,7 +1931,7 @@ mod windows_procs {
     }
 
     #[cfg(windows)]
-    pub fn terminate_verified(program: &Path, proc: TrackedProcess) {
+    pub fn terminate_verified(programs: &[PathBuf], proc: TrackedProcess) {
         use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
         use windows_sys::Win32::System::Threading::{
             OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
@@ -1884,7 +1940,7 @@ mod windows_procs {
         if proc.pid <= 1 {
             return;
         }
-        let want = normalize_program(program);
+        let (want_paths, _) = matchers(programs, |p| std::fs::canonicalize(p).ok());
         // SAFETY: opens `proc.pid` once, re-verifies image path and creation
         // time on that pinned handle before calling `TerminateProcess` so PID
         // reuse cannot redirect termination, and closes the handle afterward.
@@ -1897,8 +1953,8 @@ mod windows_procs {
             if h.is_null() {
                 return;
             }
-            let same =
-                image_matches(h, &want) && process_creation_time(h) == Some(proc.creation_time);
+            let same = image_matches(h, &want_paths)
+                && process_creation_time(h) == Some(proc.creation_time);
             if same && WaitForSingleObject(h, 0) == WAIT_TIMEOUT {
                 let _ = TerminateProcess(h, 1);
             }
@@ -1907,7 +1963,7 @@ mod windows_procs {
     }
 
     #[cfg(windows)]
-    pub fn is_verified_alive(program: &Path, proc: TrackedProcess) -> bool {
+    pub fn is_verified_alive(programs: &[PathBuf], proc: TrackedProcess) -> bool {
         use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE, WAIT_TIMEOUT};
         use windows_sys::Win32::System::Threading::{
             GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -1916,7 +1972,7 @@ mod windows_procs {
         if proc.pid <= 1 {
             return false;
         }
-        let want = normalize_program(program);
+        let (want_paths, _) = matchers(programs, |p| std::fs::canonicalize(p).ok());
         // SAFETY: opens `proc.pid`, verifies image path and creation time so a
         // recycled PID counts as exited, and closes the handle before returning.
         unsafe {
@@ -1926,7 +1982,7 @@ mod windows_procs {
                 proc.pid,
             );
             if !h.is_null() {
-                let alive = image_matches(h, &want)
+                let alive = image_matches(h, &want_paths)
                     && process_creation_time(h) == Some(proc.creation_time)
                     && WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
                 CloseHandle(h);
@@ -1940,7 +1996,7 @@ mod windows_procs {
                 return false;
             }
             let mut exit_code = 0u32;
-            let alive = image_matches(h, &want)
+            let alive = image_matches(h, &want_paths)
                 && process_creation_time(h) == Some(proc.creation_time)
                 && (GetExitCodeProcess(h, &mut exit_code) == 0
                     || exit_code == STILL_ACTIVE.cast_unsigned());
@@ -1955,15 +2011,15 @@ mod windows_procs {
     }
 
     #[cfg(not(windows))]
-    pub fn tracked_of(_program: &Path) -> Vec<TrackedProcess> {
+    pub fn tracked_of(_programs: &[PathBuf]) -> Vec<TrackedProcess> {
         vec![]
     }
 
     #[cfg(not(windows))]
-    pub fn terminate_verified(_program: &Path, _proc: TrackedProcess) {}
+    pub fn terminate_verified(_programs: &[PathBuf], _proc: TrackedProcess) {}
 
     #[cfg(not(windows))]
-    pub fn is_verified_alive(_program: &Path, _proc: TrackedProcess) -> bool {
+    pub fn is_verified_alive(_programs: &[PathBuf], _proc: TrackedProcess) -> bool {
         false
     }
 }
@@ -3091,6 +3147,53 @@ mod tests {
             windows_quote(r"C:\dir with space\"),
             r#""C:\dir with space\\""#
         );
+    }
+
+    #[test]
+    fn windows_driver_targets_include_aside_path() {
+        let targets =
+            windows_driver_targets(Path::new(r"C:\Users\Ada\.cua\host\bin\cua-spacesd.exe"));
+        assert_eq!(
+            targets,
+            vec![
+                PathBuf::from(r"C:\Users\Ada\.cua\host\bin\cua-spacesd.exe"),
+                PathBuf::from(r"C:\Users\Ada\.cua\host\bin\cua-spacesd.old"),
+            ]
+        );
+        // Already `.old` is not duplicated.
+        let same = windows_driver_targets(Path::new(r"C:\Users\Ada\.cua\host\bin\cua-spacesd.old"));
+        assert_eq!(same.len(), 1);
+    }
+
+    #[test]
+    fn windows_program_matchers_normalize_verbatim_canonical_and_aside_paths() {
+        use super::windows_procs::{matchers, normalize_path};
+
+        assert_eq!(
+            normalize_path(r"\\?\C:\Users\Ada\.cua/envs/staging\host\bin\Cua-Spacesd.exe"),
+            r"c:\users\ada\.cua\envs\staging\host\bin\cua-spacesd.exe"
+        );
+        assert_eq!(
+            normalize_path(r"\\?\UNC\FileSrv\Share\cua-spacesd.exe"),
+            r"\\filesrv\share\cua-spacesd.exe"
+        );
+        assert_eq!(
+            normalize_path(r"\\?\unc\FileSrv\Share\cua-spacesd.exe"),
+            r"\\filesrv\share\cua-spacesd.exe"
+        );
+
+        let programs =
+            windows_driver_targets(Path::new(r"C:\Users\JANE~1\.cua/host\bin\cua-spacesd.exe"));
+        let (paths, names) = matchers(&programs, |p| {
+            let s = p.to_string_lossy();
+            s.contains("JANE~1")
+                .then(|| PathBuf::from(format!(r"\\?\{}", s.replace("JANE~1", "Jane Doe"))))
+        });
+        assert!(paths.contains(&r"c:\users\jane~1\.cua\host\bin\cua-spacesd.exe".to_string()));
+        assert!(paths.contains(&r"c:\users\jane doe\.cua\host\bin\cua-spacesd.exe".to_string()));
+        assert!(paths.contains(&r"c:\users\jane~1\.cua\host\bin\cua-spacesd.old".to_string()));
+        assert!(paths.contains(&r"c:\users\jane doe\.cua\host\bin\cua-spacesd.old".to_string()));
+        assert_eq!(names, vec!["cua-spacesd.exe", "cua-spacesd.old"]);
     }
 
     #[test]

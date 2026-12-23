@@ -87,6 +87,11 @@ mod process_selection;
 #[cfg(any(target_os = "windows", test))]
 mod typing_turn;
 
+// Pure routing and refusal contract for untargeted background `type_text` on an
+// unfocused window; cfg-independent so its unit tests run on any host.
+#[cfg(any(target_os = "windows", test))]
+mod unfocused_text;
+
 #[cfg(target_os = "windows")]
 pub mod win32;
 

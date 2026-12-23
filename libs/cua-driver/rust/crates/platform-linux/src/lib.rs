@@ -42,6 +42,11 @@ mod x11_fallback;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) mod x11_text_plan;
 
+// Pure X11 MPX master/uinput-slave pooling and hotplug-guard decisions;
+// un-gated so its unit tests run on every host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod x11_mpx_pool;
+
 #[cfg(target_os = "linux")]
 pub mod input;
 
@@ -96,6 +101,11 @@ pub mod wayland;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) mod wayland_display;
 
+// Pure generic-Wayland foreign-toplevel browser cardinality rules; un-gated so
+// their unit tests run on every host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod wayland_browser_cardinality;
+
 pub mod desktop;
 
 // Pure KWin desktop-entry registration diagnostics; un-gated so their unit
@@ -135,10 +145,20 @@ pub mod terminal;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod at_point_policy;
 
+// Pure post-write AT-SPI type_text read-back classification, settling, and
+// result formatting; un-gated so its unit tests run on every host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod type_text_readback;
+
 // Pure screen-lock probe ordering, session matching, admission decisions, and
 // guard wrapper; un-gated so their unit tests run on every host.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod screen_lock;
+
+// Pure X11 foreground keyboard focus-readiness policy and state machine;
+// un-gated so its unit tests run on every host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod x11_focus_ready;
 
 #[cfg(target_os = "linux")]
 pub mod xauth;

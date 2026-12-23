@@ -4,13 +4,13 @@
 while Cua Driver observes the page, performs that action, and verifies the
 result. Equivalent Python and TypeScript programs run the same bounded loop.
 
-The runnable path prefers fresh browser DOM and semantic evidence. It also
+The runnable path prefers controls found in the fixture DOM. It also
 contains an optional adapter for the public `cua.visual_regions_v1` contract.
 The checked-in typed fixtures exercise that adapter without a model or secret.
 At runtime the agents use `parse_visual_regions` only when Driver also
 advertises the capture-bound `click.capture_id` contract. They capture the
 browser window with `get_window_state`, then keep that exact `capture_id` in the
-click arguments. Otherwise they continue through the semantic path.
+click arguments. Otherwise they continue through the page structure path.
 
 The TypeSafe-specific code lives in `python/jev_adapter.py` and
 `typescript/jev_adapter.ts`, outside Driver. Both adapters send Jev the bounded
@@ -21,8 +21,8 @@ observation also carries a `form` summary that the runner derives from the page
 structure and any validated visual regions. The summary reports whether the
 verification field is `empty`, holds the required token
 (`contains_required_token`), or holds `contains_other_value`. It also reports
-the Submit control: `available` for a page-structure button ref. When there is
-no ref and the capture-bound visual path is enabled, it reports `visual_only`
+the Submit control: `available` for a button handle from the DOM. When there is
+no handle and the capture-bound visual path is enabled, it reports `visual_only`
 for a unique validated visual Submit region, `visual_check_pending` before that
 step's visual regions are parsed, or `not_found_visually`. Without a visual path,
 it reports `not_in_page_structure`. The token itself is replaced
@@ -35,23 +35,23 @@ You can run the complete deterministic proof without credentials or network
 access to Jev. If you have a TypeSafe API key, you can separately verify the
 same loop against the live Jev service.
 
-Follow the [setup guide](../../../../docs/content/docs/how-to-guides/driver/jev-use.mdx)
-for installation and your first run. The sections below cover the implementation,
-standalone runners, and development checks.
+[Install the prerequisites](#install-the-prerequisites) and
+[run the mock proof](#verify-setup-in-one-agent-command) to try both agents.
 
 ## What the example proves
 
 The local fixture contains a small browser task and exposes its submitted value
 through an independent `/state` endpoint. Each runner:
 
-1. opens one persistent `cua-driver mcp` connection;
+1. opens one persistent `cua-driver mcp --legacy-mcp` connection;
 2. creates a Driver-owned isolated Chromium profile with `browser_prepare`;
-3. navigates to the loopback fixture with typed browser tools;
-4. captures a browser snapshot before asking for or performing an action;
+3. binds the window with `get_browser_state` and sends `Page.navigate`
+   through `browser_cdp`;
+4. reads the fixture controls before asking for or performing an action;
 5. constructs immutable candidates plus reserved `reobserve` and `abstain`
    choices;
 6. asks the selected provider for one typed choice;
-7. uses fresh page references for typing and semantic clicking, or one unique
+7. uses fresh DOM handles to fill the form and submit, or one unique
    validated capture-bound visual Submit region when available; and
 8. checks the fixture's `/state` endpoint instead of treating the action
    response or a screenshot as proof of success.
@@ -61,8 +61,10 @@ through an independent `/state` endpoint. Each runner:
 The loop separates where candidates come from from what the task needs. A
 candidate source (`python/sources.py`, `typescript/sources.ts`) finds controls
 in one observation and builds fully specified candidates for them:
-`BrowserSemanticSource` reads the `get_browser_state` snapshot and acts through
-page refs, and `VisualRegionSource` reads validated `parse_visual_regions`
+`FixturePageSource` uses the handles returned by `Runtime.getProperties`
+for the verification field and Submit buttons. It calls `Runtime.callFunctionOn`
+with a fixed function and the selected handle. `VisualRegionSource` reads validated
+`parse_visual_regions`
 regions and acts through a capture-bound `click`. A task spec
 (`python/tasks.py`, `typescript/tasks.ts`) holds the goal, the parameters with
 the secret token marked for redaction, the step budget, the allowed Driver
@@ -277,18 +279,18 @@ the default remains one provider decision per action.
 
 With the flag enabled, a provider-selected type action may bind exactly one
 local completion obligation. The next step still takes a **fresh**
-`semantic_v2` snapshot. The runner skips the provider only when that snapshot
+observation. The runner skips the provider only when that observation
 shows the required token in the field and exactly one page-structure
 `button / Submit` target. The completion is bound to the same named Cua
-session, and the click uses only the ref from that fresh snapshot. A foreign
+session and tab. The click uses the new Submit handle. A foreign
 session, ambiguous/missing target, mismatched field value, changed candidate,
-or stale/tampered ref falls back to the ordinary chooser.
+or stale or altered handle falls back to the ordinary chooser.
 
 This is caller policy in the example, not a Driver batch API or a reusable
 authorization service. It does not skip the fresh observation.
 
 An accepted step logs `guarded_completion` with `status: "accepted"`, the
-prior and fresh refs, `verification_field: "contains_required_token"`,
+`fresh_handle: true`, `verification_field: "contains_required_token"`,
 `submit_matches: 1`, and the session label. Its `confidence` and `probabilities`
 are `null`, not model calibration output, and `provider_decision_ms` remains
 zero. A declined proof logs `status: "declined"` and a stable `reason` on the
@@ -306,8 +308,10 @@ uv run --frozen python verify_setup.py --typescript --guarded-completion \
 This row requires `provider → provider`, `submit_not_unique`, and success from
 the independent fixture state, rather than trusting the runner's outcome alone.
 
-Page references are snapshot-bound, so the runners take another snapshot after
-the page changes rather than reusing an older reference.
+On each observation the runners release the previous CDP object group.
+They use `Runtime.evaluate` on the loopback fixture to discover the current
+controls. The provider receives bounded descriptions and candidate IDs. Only
+the local runner handles CDP object IDs and executable code.
 Visual candidates are also bound to the exact capture ID and screenshot
 reference. Driver receives the original screenshot-space point and capture ID
 atomically, so a retired, changed, or mismatched capture is refused before
@@ -366,7 +370,7 @@ Chromium-based browser that Cua Driver can prepare. Python with `uv` supplies
 the fixture and Python agent. Node.js 22 or later and npm are needed only for
 the optional TypeScript agent.
 
-The agents start `cua-driver mcp` with the MCP SDK's minimal default
+The agents start `cua-driver mcp --legacy-mcp` with the MCP SDK's minimal default
 environment plus the desktop-session variables (`DISPLAY`, `WAYLAND_DISPLAY`,
 `XAUTHORITY`, `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`,
 `AT_SPI_BUS_ADDRESS`, `XDG_SESSION_TYPE`, `XDG_CURRENT_DESKTOP`) and any
@@ -422,7 +426,7 @@ are not provider billing caps.
 ### Prove which path acted
 
 Every `step` event in a runner's JSONL log records the Driver tool that acted
-(`browser_type`, `browser_click`, or `click`), its `delivery_mode` for a visual
+(`browser_cdp` or `click`), its `delivery_mode` for a visual
 click, and a redacted `visual` record. In the browser-fixture runners, every
 step and decision outcome also records `backend`, the backend that chose it:
 `mock`, `typesafe` (for `--provider live`), or `s1`. It is `null` on a guarded
@@ -443,7 +447,7 @@ any action is dispatched. The `visual` record is one of:
 structure offers no executable candidate, because only then can a visual
 region add one. This avoids several seconds of CPU parsing per step on the
 default fixture. `--visual-observation always` restores the per-step parse,
-which also sends regions to Jev alongside page refs, and `off` disables it
+which also sends regions to Jev alongside page structure, and `off` disables it
 (reason `disabled`). `ok` means a validated `cua.visual_regions_v1`
 observation was available for that decision. `not_installed` is Driver's stable code when the perception
 extension is absent. `error` carries Driver's error code or a local
@@ -466,14 +470,14 @@ activates the browser window. Other action errors still end the run as
 `unknown`.
 
 `verify_setup.py` copies this into each `summary.json` check as `submit_tool`,
-`acted_path` (`page_structure` for DOM `browser_click`, `visual` for the
+`acted_path` (`page_structure` for `browser_cdp`, `visual` for the
 capture-bound `click`), `submit_delivery_mode`, the per-step
 `visual_statuses`, and any `escalations`.
 
-The default fixture always exposes a semantic `button "Submit"` ref, so its
-Submit step uses `browser_click` even when visual regions are available. To
+The default fixture always exposes a DOM `button "Submit"`, so its
+Submit step uses `browser_cdp` even when visual regions are available. To
 prove the capture-bound visual action path, serve the visual fixture, whose
-Submit control is a presentational element with no button ref, and require
+Submit control is a presentational element with no button handle, and require
 the visual path:
 
 ```bash
@@ -505,7 +509,7 @@ The fixture prints its local URL. Leave it running while you run either demo.
 
 The mock adapter returns deterministic typed choices through the same provider
 boundary used by the live adapter. It proves the Cua Driver MCP lifecycle,
-browser observation and action loop, snapshot-bound references, and independent
+browser observation and action loop, fresh DOM handles, and independent
 postcondition check. It does not prove that the TypeSafe service accepted the
 request or made the same choices.
 
@@ -600,7 +604,7 @@ resets the fixture and prepares/navigates the browser; it is not side-effect-fre
 The managed verifier bounds each child runner to 180 seconds. Provider SDKs may
 retry network requests, so action and process limits do not guarantee a billing
 cap. `decision_ms` remains the backward-compatible aggregate from the start of
-the fresh semantic snapshot through validated provider choice. Step events also
+the fresh observation through validated provider choice. Step events also
 report `semantic_observe_ms`, `visual_observe_ms`,
 `candidate_build_ms`, and `provider_decision_ms`; `action_ms` remains
 separate and `total_step_ms` measures through the end of the action (or a
@@ -639,14 +643,14 @@ browser's small residual.
 
 The Python and TypeScript programs are the two complete agent loops. They use a
 persistent MCP transport and repeat one explicit session label because browser
-targets and snapshot refs belong to that session. Use the Cua Driver CLI for
+targets and CDP handles belong to that session. Use the Cua Driver CLI for
 installation and diagnostics,
 for example `cua-driver doctor` and `cua-driver status`, rather than maintaining
 a third copy of the loop.
 
-The default fixture exposes semantic browser refs, so the normal proof does
+The default fixture exposes a Submit button in the DOM, so the normal proof does
 not need screenshot perception and never acts visually. The visual fixture
-removes the Submit button ref so only the visual candidate can submit. The optional visual path consumes only the public
+omits that button so only the visual candidate can submit. The optional visual path consumes only the public
 `parse_visual_regions` structured result and never adds a model, extension, or
 Driver internals to this example. It validates capture identity, PNG geometry,
 coordinate mapping, region IDs, bounds, content, confidence, and ambiguity
@@ -655,8 +659,8 @@ The coordinate mapping is `screenshot_pixels` for an identity capture or a
 finite, invertible `affine` transform otherwise (for example, a Retina window).
 The click still carries the original screenshot-pixel point; Driver applies the
 capture's mapping itself, so the example never maps a point twice.
-Visual evidence never replaces the semantic editable ref required by
-`browser_type`.
+The runner needs the editable field’s DOM handle to fill it, even when it
+selects Submit visually.
 
 The credential-free tests load `fixtures/parse-visual-regions-*-v1.json` to
 exercise the same parser, candidate builder, and mock Jev boundary used by the
@@ -697,5 +701,5 @@ It does not depend on the proposed `suggest_action` tool.
 The example was inspired by
 [`awlevin/typesafe-computer-use`](https://github.com/awlevin/typesafe-computer-use),
 an MIT-licensed early TypeSafe computer-use integration. This implementation
-uses Cua Driver's current typed browser and MCP contracts and does not copy its
-source code.
+uses Cua Driver's tab-scoped CDP commands over MCP. It shares no source code
+with the original integration.

@@ -236,15 +236,9 @@ export const MCP_CATEGORIES: Array<McpCategory & { tools: string[] }> = [
   },
   {
     slug: 'page',
-    title: 'Page tools',
-    summary: 'Read and act on web pages, and prepare and navigate browsers',
-    tools: ['page', 'get_browser_state', 'browser_prepare', 'browser_navigate', 'browser_motion_policy'],
-  },
-  {
-    slug: 'browser-input',
-    title: 'Browser input tools',
-    summary: 'Exact browser input over CDP: clicks, typing, pointer, dialogs, files and downloads',
-    tools: ['browser_click', 'browser_type', 'browser_select', 'browser_pointer', 'browser_dialog', 'browser_set_input_files', 'browser_download'],
+    title: 'Page and browser tools',
+    summary: 'Prepare a browser, bind a window and send CDP commands to a tab',
+    tools: ['page', 'get_browser_state', 'browser_prepare', 'browser_cdp'],
   },
   {
     slug: 'sessions',
@@ -289,8 +283,8 @@ export const MCP_PAGES: McpPage[] = [
   {
     slug: 'pointer-cursor-and-browser',
     title: 'Pointer, cursor and browser',
-    summary: 'Drag, scroll and move the pointer; the agent cursor; web pages and browser input',
-    categories: ['pointer', 'agent-cursor', 'page', 'browser-input'],
+    summary: 'Pointer gestures, the agent cursor, page reads and browser commands',
+    categories: ['pointer', 'agent-cursor', 'page'],
   },
   {
     slug: 'batch-recording-and-settings',

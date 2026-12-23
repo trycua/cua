@@ -75,8 +75,6 @@ pub struct Seed {
     pid: Option<i64>,
     window_id: Option<i64>,
     session: Option<String>,
-    target_id: Option<String>,
-    tab_id: Option<String>,
     desktop_target: bool,
 }
 
@@ -99,8 +97,6 @@ impl Seed {
             window_id: number(args, "window_id")
                 .or_else(|| window_target.and_then(|t| number(t, "window_id"))),
             session: text(args, "session"),
-            target_id: text(args, "target_id"),
-            tab_id: text(args, "tab_id"),
             desktop_target: target
                 .is_some_and(|t| t.get("kind").and_then(Value::as_str) == Some("desktop"))
                 || args.get("scope").and_then(Value::as_str) == Some("desktop"),
@@ -205,25 +201,7 @@ impl<'a> Ctx<'a> {
         })
     }
 
-    /// `get_browser_state`: the snapshot of a bound tab, else a fresh bind.
-    fn read_page(&self) -> Option<NextCall> {
-        let mut arguments = Map::new();
-        if let (Some(target_id), Some(tab_id)) = (&self.seed.target_id, &self.seed.tab_id) {
-            arguments.insert("target_id".into(), json!(target_id));
-            arguments.insert("tab_id".into(), json!(tab_id));
-        } else {
-            return self.bind_page();
-        }
-        if let Some(session) = &self.seed.session {
-            arguments.insert("session".into(), json!(session));
-        }
-        Some(NextCall {
-            tool: "get_browser_state",
-            arguments,
-        })
-    }
-
-    /// `get_browser_state` in bind mode, which needs the native window.
+    /// `get_browser_state` needs the native window.
     fn bind_page(&self) -> Option<NextCall> {
         Some(NextCall {
             tool: "get_browser_state",
@@ -231,8 +209,6 @@ impl<'a> Ctx<'a> {
         })
     }
 
-    /// The `browser_prepare` call that attaches the user's own browser. It
-    /// refuses with nothing changed when it cannot attach.
     /// The `browser_prepare` call a browser refusal names in
     /// `detail.next_call`, kept with its exact arguments.
     fn named_prepare_call(&self) -> Option<NextCall> {
@@ -244,6 +220,7 @@ impl<'a> Ctx<'a> {
         })
     }
 
+    /// Build a request to attach the user's existing profile.
     fn attach_browser(&self) -> Option<NextCall> {
         let mut arguments = self.window_args()?;
         arguments.insert("strategy".into(), json!({ "kind": "existing_profile" }));
@@ -603,7 +580,7 @@ static RULES: &[Rule] = &[
         build: |_| {
             RecoveryHint::new(
                 "The focused field is the browser's own address bar, not the page. Focus the page field \
-                 first (click it by element_token), or use browser_type for page text.",
+                 first (click it by element_token), or use browser_cdp with Input.insertText for page text.",
             )
         },
     },
@@ -789,16 +766,6 @@ static RULES: &[Rule] = &[
         },
     },
     Rule {
-        codes: &["browser_ref_stale"],
-        build: |c| {
-            RecoveryHint::new(
-                "That page ref no longer matches the live page. Read the page again with get_browser_state \
-                 for fresh refs, then act on a new one.",
-            )
-            .call(c.read_page())
-        },
-    },
-    Rule {
         codes: &["browser_binding_stale"],
         build: |c| {
             RecoveryHint::new(
@@ -819,7 +786,7 @@ static RULES: &[Rule] = &[
         },
     },
     Rule {
-        codes: &["browser_tab_required", "browser_tab_not_found"],
+        codes: &["browser_tab_not_found"],
         build: |c| {
             RecoveryHint::new(
                 "This call needs a current tab_id. Bind the window with get_browser_state (pid and \
@@ -849,34 +816,12 @@ static RULES: &[Rule] = &[
         },
     },
     Rule {
-        codes: &["browser_input_trust_unavailable"],
-        build: browser_input_trust_unavailable,
-    },
-    Rule {
-        codes: &["browser_input_incomplete"],
-        build: |c| {
-            let counts = c.refusal_detail().and_then(|detail| {
-                Some(format!(
-                    "Typing stopped after {} of {} characters. ",
-                    detail.get("delivered_chars")?.as_u64()?,
-                    detail.get("requested_chars")?.as_u64()?
-                ))
-            });
-            RecoveryHint::new(format!(
-                "{}Read the field with get_browser_state, then type only what is missing.",
-                counts.unwrap_or_default()
-            ))
-            .call(c.read_page())
-        },
-    },
-    Rule {
         codes: &["browser_action_unavailable"],
         build: |c| {
             RecoveryHint::new(
-                "That ref does not support this action. Read the page again with get_browser_state and \
-                 pick a ref that lists it, or use another browser tool such as browser_pointer.",
+                "This CDP command is unavailable. Check the method, parameters and current tab. Bind again with get_browser_state if the tab changed.",
             )
-            .call(c.read_page())
+            .call(c.bind_page())
         },
     },
     Rule {
@@ -995,7 +940,7 @@ fn background_unavailable(c: &Ctx) -> RecoveryHint {
         .call(c.read_window()),
         _ if c.recommended() == Some("page") => RecoveryHint::new(
             "This is a web page: use the browser tools, which leave the user's pointer alone. Read it \
-             with get_browser_state, then browser_click, browser_type or browser_pointer.",
+             with get_browser_state, then browser_cdp with the returned target_id and tab_id.",
         )
         .call(c.bind_page()),
         _ if c.recommended() == Some("px") => RecoveryHint::new(
@@ -1040,74 +985,14 @@ fn browser_consent_required(c: &Ctx) -> RecoveryHint {
     .call(named.or_else(|| c.attach_browser()))
 }
 
-fn browser_input_trust_unavailable(c: &Ctx) -> RecoveryHint {
-    let alternative = c
-        .refusal_detail()
-        .and_then(|detail| detail.get("alternative_route"))
-        .and_then(Value::as_str);
-    match alternative {
-        Some(route) => RecoveryHint::new(format!(
-            "Trusted input is not available in the background here. For a ref, retry with \
-             input_route:\"{route}\" (a synthetic click). Foreground delivery {FOREGROUND_CONDITION}."
-        )),
-        None => RecoveryHint::new(format!(
-            "Trusted browser input is not available right now. Read the page again with get_browser_state \
-             and retry once, or act through the accessibility tree. Foreground delivery {FOREGROUND_CONDITION}."
-        ))
-        .call(c.read_page()),
-    }
-}
-
-/// Tools whose successful result is an action result.
-const ACTION_TOOLS: &[&str] = &[
-    "click",
-    "double_click",
-    "right_click",
-    "scroll",
-    "drag",
-    "mouse_drag",
-    "parallel_mouse_drag",
-    "move_cursor",
-    "mouse_button_down",
-    "mouse_button_up",
-    "type_text",
-    "press_key",
-    "hotkey",
-    "set_value",
-    "set_window_frame",
-    "invoke_menu",
-    "browser_click",
-    "browser_pointer",
-    "browser_type",
-    "browser_select",
-    "browser_set_input_files",
-];
-
 /// The hint for an action that ran but was not confirmed. `effect` is
 /// `unverifiable` (nothing could prove it) or `suspected_noop` (the evidence
 /// says nothing changed).
 fn effect_hint(c: &Ctx, effect: &str) -> Option<RecoveryHint> {
-    if !ACTION_TOOLS.contains(&c.tool) {
+    if !cua_driver_contract::is_action_result_tool(c.tool) {
         return None;
     }
     let noop = effect == "suspected_noop";
-    let browser = c.tool.starts_with("browser_");
-    if browser {
-        let text = match (c.tool, noop) {
-            ("browser_type", false) => {
-                "The text was typed but not read back. Read the field with get_browser_state before typing again."
-            }
-            (_, true) => {
-                "The page probably did not react. Read it again with get_browser_state and pick a fresh \
-                 ref before retrying."
-            }
-            _ => {
-                "The action was sent but nothing confirmed it. Read the page again with get_browser_state \
-                 and check the change before repeating."
-            }
-        };
-        return Some(RecoveryHint::new(text).call(c.read_page()));
-    }
     let text = match (c.tool, noop) {
         ("click" | "double_click" | "right_click", false) => {
             "The click was sent but nothing confirmed it. Read what changed before clicking again; a \
@@ -1122,8 +1007,12 @@ fn effect_hint(c: &Ctx, effect: &str) -> Option<RecoveryHint> {
              moved, start the press inside the item (pixels of the latest screenshot) or use a Move \
              control or menu instead."
         }
-        ("type_text", _) => {
+        ("type_text", false) => {
             "The text was delivered but not read back. Read the field before typing again, or it may be \
+             duplicated."
+        }
+        ("type_text", true) => {
+            "The text probably did not land. Read the field before retrying, or it may be \
              duplicated."
         }
         ("press_key" | "hotkey", _) => {

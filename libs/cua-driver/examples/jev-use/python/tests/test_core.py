@@ -17,6 +17,7 @@ from core import (
     parse_visual_regions,
     validate_choice,
 )
+from sources import FIXTURE_ACTION
 
 FIXTURES = Path(__file__).resolve().parents[2] / "fixtures"
 
@@ -26,9 +27,14 @@ class CoreTest(unittest.TestCase):
         return {
             "target_id": "target",
             "tab_id": "tab",
-            "refs": [
-                {"role": "textbox", "name": "verification value", "ref": "p1:0", "value": value},
-                {"role": "button", "name": "Submit", "ref": "p1:1"},
+            "controls": [
+                {
+                    "role": "textbox",
+                    "name": "verification value",
+                    "objectId": "p1:0",
+                    "value": value,
+                },
+                {"role": "button", "name": "Submit", "objectId": "p1:1"},
             ],
         }
 
@@ -36,7 +42,7 @@ class CoreTest(unittest.TestCase):
         candidates = build_candidates(self.snapshot(), "expected")
         choice, confidence, probabilities = choose_mock(candidates)
         self.assertEqual(choice, "type-verification-value")
-        self.assertEqual(candidates[0].arguments["ref"], "p1:0")
+        self.assertEqual(candidates[0].arguments["params"]["objectId"], "p1:0")
         self.assertEqual(confidence, 1.0)
         self.assertEqual(probabilities[choice], 1.0)
 
@@ -54,23 +60,26 @@ class CoreTest(unittest.TestCase):
         selected = validate_choice("type-verification-value", candidates)
         self.assertIs(selected, candidates[0])
         self.assertEqual(
-            selected.arguments,
+            selected.wire_arguments(),
             {
                 "target_id": "target",
                 "tab_id": "tab",
-                "ref": "p1:0",
-                "text": "expected",
-                "replace": True,
+                "method": "Runtime.callFunctionOn",
+                "params": {
+                    "objectId": "p1:0",
+                    "functionDeclaration": FIXTURE_ACTION,
+                    "arguments": [{"value": "expected"}],
+                },
             },
         )
         with self.assertRaises(TypeError):
-            selected.arguments["ref"] = "changed"
+            selected.arguments["params"]["objectId"] = "changed"
         with self.assertRaises(FrozenInstanceError):
             selected.capture_id = "changed"
 
     def test_reserved_candidates_are_always_available(self) -> None:
         candidates = build_candidates(
-            {"target_id": "target", "tab_id": "tab", "refs": []}, "expected"
+            {"target_id": "target", "tab_id": "tab", "controls": []}, "expected"
         )
         self.assertEqual([candidate.id for candidate in candidates], ["reobserve", "abstain"])
         self.assertEqual(choose_mock(candidates)[0], "reobserve")
@@ -85,7 +94,7 @@ class CoreTest(unittest.TestCase):
             expected_window_id=9,
         )
         page = self.snapshot("expected")
-        page["refs"] = page["refs"][:1]
+        page["controls"] = page["controls"][:1]
         candidates = build_candidates(page, "expected", visual, capture_bound_click=True)
         selected = validate_choice("submit-form", candidates, current_capture_id="capture-submit")
 
@@ -116,11 +125,11 @@ class CoreTest(unittest.TestCase):
             self.snapshot("expected"), "expected", visual, capture_bound_click=True
         )
         self.assertEqual(with_ref[0].id, "submit-form")
-        self.assertEqual(with_ref[0].tool, "browser_click")
+        self.assertEqual(with_ref[0].tool, "browser_cdp")
         self.assertIsNone(with_ref[0].capture_id)
 
         page = self.snapshot("expected")
-        page["refs"] = page["refs"][:1]
+        page["controls"] = page["controls"][:1]
         without_ref = build_candidates(page, "expected", visual, capture_bound_click=True)
         self.assertEqual(without_ref[0].id, "submit-form")
         self.assertEqual(without_ref[0].tool, "click")
@@ -163,7 +172,7 @@ class CoreTest(unittest.TestCase):
             expected_window_id=9,
         )
         page = self.snapshot("expected")
-        page["refs"] = page["refs"][:1]
+        page["controls"] = page["controls"][:1]
         candidates = build_candidates(
             page, "expected", visual, capture_bound_click=True, visual_delivery="foreground"
         )
@@ -183,7 +192,7 @@ class CoreTest(unittest.TestCase):
                 capture_bound_click=True,
                 visual_delivery="foreground",
             )[0].tool,
-            "browser_click",
+            "browser_cdp",
         )
 
     def test_visual_ambiguity_offers_only_reserved_candidates(self) -> None:
@@ -197,7 +206,7 @@ class CoreTest(unittest.TestCase):
             expected_window_id=9,
         )
         page = self.snapshot("expected")
-        page["refs"] = page["refs"][:1]
+        page["controls"] = page["controls"][:1]
         self.assertEqual(
             [
                 candidate.id
@@ -219,7 +228,7 @@ class CoreTest(unittest.TestCase):
             expected_window_id=9,
         )
         page = self.snapshot("expected")
-        page["refs"] = page["refs"][:1]
+        page["controls"] = page["controls"][:1]
 
         self.assertEqual(
             [
@@ -240,7 +249,7 @@ class CoreTest(unittest.TestCase):
             expected_window_id=9,
         )
         page = self.snapshot("expected")
-        page["refs"] = page["refs"][:1]
+        page["controls"] = page["controls"][:1]
         self.assertEqual(
             [candidate.id for candidate in build_candidates(page, "expected", visual)],
             ["reobserve", "abstain"],
@@ -255,7 +264,7 @@ class CoreTest(unittest.TestCase):
             expected_window_id=9,
         )
         page = self.snapshot("expected")
-        page["refs"] = page["refs"][:1]
+        page["controls"] = page["controls"][:1]
         candidates = build_candidates(page, "expected", visual, capture_bound_click=True)
         selected = validate_choice("submit-form", candidates, current_capture_id="capture-edge")
         self.assertEqual(selected.arguments["x"], 140.0)
@@ -296,7 +305,7 @@ class CoreTest(unittest.TestCase):
         )
         self.assertEqual(visual.screenshot_to_action, (0.5, 0.0, 0.0, 0.5, 100.0, 200.0))
         page = self.snapshot("expected")
-        page["refs"] = page["refs"][:1]
+        page["controls"] = page["controls"][:1]
         selected = validate_choice(
             "submit-form",
             build_candidates(page, "expected", visual, capture_bound_click=True),
@@ -379,7 +388,7 @@ class CoreTest(unittest.TestCase):
             expected_window_id=9,
         )
         page = self.snapshot("expected")
-        page["refs"] = page["refs"][:1]
+        page["controls"] = page["controls"][:1]
         with self.assertRaisesRegex(ValueError, "stale"):
             validate_choice(
                 "submit-form",

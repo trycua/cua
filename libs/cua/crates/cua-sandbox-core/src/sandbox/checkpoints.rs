@@ -156,7 +156,13 @@ impl Sandboxes {
             )));
         }
         let rt = self.local()?;
-        let shared_memory = rt.checkpoint_shared(name, checkpoint).await?;
+        let shared = rt.checkpoint_shared(name, checkpoint).await;
+        // Checkpointing a running VM (e.g. Lume) can suspend and restart it
+        // behind new gateway ports, or leave it stopped if the restart fails:
+        // keep the source state file in sync with the engine either way.
+        self.reconcile_after_checkpoint(name, &template.runtime_type)
+            .await;
+        let shared_memory = shared?;
         if pin
             && let Err(e) = rt
                 .pin_checkpoint(&template.runtime_type, checkpoint, true)

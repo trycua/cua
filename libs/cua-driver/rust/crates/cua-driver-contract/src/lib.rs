@@ -124,9 +124,6 @@ pub const ACTION_RESULT_TOOLS: &[&str] = &[
     "set_value",
     "set_window_frame",
     "invoke_menu",
-    "browser_click",
-    "browser_pointer",
-    "browser_type",
 ];
 
 pub fn is_action_result_tool(name: &str) -> bool {
@@ -134,11 +131,8 @@ pub fn is_action_result_tool(name: &str) -> bool {
 }
 
 /// Action-result tools that act on native desktop state.
-///
-/// Browser actions are scheduled per CDP tab inside the browser engine; every
-/// other action-result tool drives the shared native input and window state.
 pub fn is_desktop_action_result_tool(name: &str) -> bool {
-    is_action_result_tool(name) && !name.starts_with("browser_")
+    is_action_result_tool(name)
 }
 
 #[derive(

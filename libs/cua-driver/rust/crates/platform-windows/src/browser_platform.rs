@@ -16,10 +16,9 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use cua_driver_core::browser::platform::{
-    BrowserConsentOutcome, BrowserConsentRequest, BrowserPlatform, BrowserVisualAction,
-    BrowserVisualActionKind, ExistingProfileSetupOutcome, ExistingProfileSetupRequest,
-    IsolatedBrowserProcess, IsolatedLaunchForeground, PrepareAction, PrepareOutcome,
-    PrepareRequest,
+    BrowserConsentOutcome, BrowserConsentRequest, BrowserPlatform, ExistingProfileSetupOutcome,
+    ExistingProfileSetupRequest, IsolatedBrowserProcess, IsolatedLaunchForeground, PrepareAction,
+    PrepareOutcome, PrepareRequest,
 };
 use cua_driver_core::browser::refusal::{BrowserRefusal, BrowserRefusalCode};
 use cua_driver_core::browser::types::{
@@ -30,7 +29,7 @@ use cua_driver_core::browser::types::{
 };
 use cua_driver_core::browser::{
     existing_profile_setup_descriptor, fetch_json_version_ws_url, is_electron_app_layout,
-    is_firefox, parse_devtools_active_port, BrowserCursorTracker,
+    is_firefox, parse_devtools_active_port,
 };
 
 use crate::browser_installation_path::{
@@ -77,8 +76,8 @@ use windows::Win32::UI::Shell::{
     FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, SHGetKnownFolderPath, KF_FLAG_DEFAULT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetAncestor, GetForegroundWindow, GetGUIThreadInfo, GetWindowRect, GetWindowThreadProcessId,
-    IsIconic, GA_ROOT, GUITHREADINFO, GUI_INMENUMODE, GUI_POPUPMENUMODE,
+    GetForegroundWindow, GetGUIThreadInfo, GetWindowRect, GetWindowThreadProcessId, IsIconic,
+    GUITHREADINFO, GUI_INMENUMODE, GUI_POPUPMENUMODE,
 };
 
 const WINDOWS_LAUNCH_WATCH_CEILING: Duration = Duration::from_secs(30);
@@ -90,21 +89,15 @@ const WINDOWS_POST_WINDOW_SETTLE: Duration = Duration::from_millis(120);
 const WINDOWS_POST_WINDOW_POLL: Duration = Duration::from_millis(20);
 const WINDOWS_FINAL_RESTORE_ATTEMPTS: usize = 2;
 
-#[derive(Clone)]
-pub struct WindowsBrowserPlatform {
-    cursor_registry: Arc<cursor_overlay::CursorRegistry>,
-    browser_cursors: Arc<Mutex<BrowserCursorTracker>>,
-    last_foreground_by_pid: Arc<Mutex<HashMap<u32, u64>>>,
-}
+#[derive(Clone, Default)]
+pub struct WindowsBrowserPlatform;
 
-impl WindowsBrowserPlatform {
-    pub fn new(cursor_registry: Arc<cursor_overlay::CursorRegistry>) -> Self {
-        Self {
-            cursor_registry,
-            browser_cursors: Arc::new(Mutex::new(BrowserCursorTracker::default())),
-            last_foreground_by_pid: Arc::new(Mutex::new(HashMap::new())),
-        }
-    }
+/// Last foreground window seen per PID by `frontmost_app_pid`, so
+/// `restore_frontmost_app` can bring back the exact window. Process-wide
+/// because `WindowsBrowserPlatform` is a stateless unit struct.
+fn last_foreground_by_pid() -> &'static Mutex<HashMap<u32, u64>> {
+    static MAP: std::sync::OnceLock<Mutex<HashMap<u32, u64>>> = std::sync::OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn lock_focus_guard(state: &Mutex<LaunchFocusGuard>) -> MutexGuard<'_, LaunchFocusGuard> {
@@ -439,12 +432,6 @@ impl Drop for GuardedWindowsBrowserProcess {
     fn drop(&mut self) {
         self.stop_watcher();
         release_foreground_lock(&self.foreground_lock);
-    }
-}
-
-impl Default for WindowsBrowserPlatform {
-    fn default() -> Self {
-        Self::new(Arc::new(cursor_overlay::CursorRegistry::new()))
     }
 }
 
@@ -1589,22 +1576,6 @@ fn physical_window_to_chromium_dip(
     ))
 }
 
-fn overlay_window_and_scale(window_id: u64) -> Option<(u64, f64)> {
-    let hwnd = HWND(window_id as *mut _);
-    if hwnd.0.is_null() {
-        return None;
-    }
-    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
-    let overlay_window = if root.0.is_null() {
-        window_id
-    } else {
-        root.0 as u64
-    };
-    let dpi = unsafe { GetDpiForWindow(hwnd) };
-    let scale = if dpi == 0 { 1.0 } else { f64::from(dpi) / 96.0 };
-    Some((overlay_window, scale))
-}
-
 /// Rows come from the listener-only table, so neither `dwState` nor the remote
 /// endpoint is kept: on Windows 11 10.0.26300.9818 `dwState` is unreliable
 /// there (live listeners report 0, 1, 2 or 6), and Windows documents the
@@ -2433,7 +2404,7 @@ impl BrowserPlatform for WindowsBrowserPlatform {
 
     fn frontmost_app_pid(&self) -> Option<i64> {
         let current = current_foreground_window()?;
-        if let Ok(mut map) = self.last_foreground_by_pid.lock() {
+        if let Ok(mut map) = last_foreground_by_pid().lock() {
             if map.len() >= 64 && !map.contains_key(&current.pid) {
                 map.clear();
             }
@@ -2456,8 +2427,7 @@ impl BrowserPlatform for WindowsBrowserPlatform {
         if current.pid != browser || menu_open_on_foreground(current.hwnd) {
             return false;
         }
-        let remembered = self
-            .last_foreground_by_pid
+        let remembered = last_foreground_by_pid()
             .lock()
             .ok()
             .and_then(|map| map.get(&previous).copied())
@@ -2479,78 +2449,6 @@ impl BrowserPlatform for WindowsBrowserPlatform {
             return false;
         };
         restore_foreground_window_assisted(target, |pid| pid == browser)
-    }
-
-    async fn visualize_browser_action(&self, action: BrowserVisualAction) {
-        if action.session.is_empty()
-            || action.cdp_target_id.is_empty()
-            || cua_driver_core::session::is_session_ended(&action.session)
-        {
-            return;
-        }
-
-        let visibility_updates = self.browser_cursors.lock().unwrap().update(
-            &action.session,
-            action.window_id,
-            &action.cdp_target_id,
-            action.tab_is_active,
-        );
-        let cursor_enabled = self
-            .cursor_registry
-            .get_or_create(&action.session)
-            .config
-            .enabled;
-        for (key, visible) in visibility_updates {
-            let enabled = if key == action.session {
-                visible && cursor_enabled
-            } else {
-                visible
-                    && self
-                        .cursor_registry
-                        .get(&key)
-                        .is_some_and(|state| state.config.enabled)
-            };
-            crate::overlay::send_command(key, cursor_overlay::OverlayCommand::SetEnabled(enabled));
-        }
-        if !action.tab_is_active || !cursor_enabled {
-            return;
-        }
-        let (Some(screen_x), Some(screen_y)) = (action.screen_x, action.screen_y) else {
-            return;
-        };
-        if !screen_x.is_finite() || !screen_y.is_finite() {
-            return;
-        }
-        let Some((overlay_window, scale)) = overlay_window_and_scale(action.window_id) else {
-            return;
-        };
-        let screen_x = screen_x * scale;
-        let screen_y = screen_y * scale;
-
-        crate::overlay::send_command(
-            action.session.clone(),
-            cursor_overlay::OverlayCommand::PinAbove(overlay_window),
-        );
-        crate::overlay::animate_cursor_to(action.session.clone(), screen_x, screen_y).await;
-        self.cursor_registry
-            .update_position(&action.session, screen_x, screen_y);
-
-        if matches!(
-            action.kind,
-            BrowserVisualActionKind::Click
-                | BrowserVisualActionKind::Type
-                | BrowserVisualActionKind::RightClick
-                | BrowserVisualActionKind::DoubleClick
-                | BrowserVisualActionKind::Drag
-        ) {
-            crate::overlay::send_command(
-                action.session,
-                cursor_overlay::OverlayCommand::ClickPulse {
-                    x: screen_x,
-                    y: screen_y,
-                },
-            );
-        }
     }
 
     async fn classify_browser(&self, pid: i64) -> Result<BrowserClassification, BrowserRefusal> {
@@ -3301,7 +3199,7 @@ mod tests {
         use std::io::Write;
 
         let pid = i64::from(std::process::id());
-        let fingerprint = WindowsBrowserPlatform::default()
+        let fingerprint = WindowsBrowserPlatform
             .process_fingerprint(pid)
             .await
             .expect("live Windows process identity");
@@ -3723,11 +3621,9 @@ mod tests {
                 "the standard-user launch token must not be able to modify {}",
                 installed.0.display()
             );
-            let selected = WindowsBrowserPlatform::default()
-                .isolated_browser_executable()
-                .expect(
-                    "an elevated Driver selects a protected browser for its standard-user token",
-                );
+            let selected = WindowsBrowserPlatform.isolated_browser_executable().expect(
+                "an elevated Driver selects a protected browser for its standard-user token",
+            );
             let selected_path = selected.strip_prefix(r"\\?\").unwrap_or(&selected);
             assert!(
                 candidates.iter().any(|(candidate, _, _, _)| selected_path

@@ -239,7 +239,6 @@ const PRIVATE_OBSERVATION_OPERATIONS: &[&str] = &[
     "list_windows",
     "debug_window_info",
     "get_browser_state",
-    "browser_dialog[action=inspect]",
     "page[action=get_text|query_dom]",
     "zoom",
     "start_recording",
@@ -288,8 +287,6 @@ const DESKTOP_INPUT_SCOPE_KEYS: &[&str] = &[
 ];
 
 pub(crate) const FILE_TRANSFER_OPERATIONS: &[&str] = &[
-    "browser_set_input_files",
-    "browser_download",
     "get_desktop_state[with_file_output]",
     "get_window_state[with_file_output]",
     "start_recording",
@@ -299,24 +296,9 @@ pub(crate) const FILE_TRANSFER_OPERATIONS: &[&str] = &[
 const FILE_TRANSFER_SCOPE_KEYS: &[&str] = &[
     "daemon_generation",
     "public_session",
-    "browser_binding",
-    "tab",
     "canonical_path",
     "destination_class",
     "direction",
-    "permission_mode",
-    "managed_policy_sha256",
-    "user_policy_sha256",
-];
-
-const CONSEQUENTIAL_OPERATIONS: &[&str] = &["browser_dialog[action=accept|dismiss]"];
-const CONSEQUENTIAL_SCOPE_KEYS: &[&str] = &[
-    "daemon_generation",
-    "public_session",
-    "browser_binding",
-    "tab",
-    "origin",
-    "action_kind",
     "permission_mode",
     "managed_policy_sha256",
     "user_policy_sha256",
@@ -334,14 +316,7 @@ const LEGACY_PAGE_MUTATING_ACTIONS: &[&str] = &[
     "enable_javascript_apple_events",
 ];
 
-const BROWSER_BOUND_INPUT_OPERATIONS: &[&str] = &[
-    "browser_navigate",
-    "browser_motion_policy",
-    "browser_click",
-    "browser_type",
-    "browser_select",
-    "browser_pointer",
-];
+const BROWSER_BOUND_INPUT_OPERATIONS: &[&str] = &["browser_cdp"];
 const BROWSER_BOUND_INPUT_SCOPE_KEYS: &[&str] = &[
     "daemon_generation",
     "public_session",
@@ -473,23 +448,6 @@ pub const ENFORCEMENT_ADAPTERS: &[EnforcementAdapterDescriptor] = &[
         grant_type: Some("protected_resource_grant"),
         idle_ttl_seconds: Some(30 * 60),
         absolute_ttl_seconds: Some(8 * 60 * 60),
-        authorization_requirement: "profile_behavior_and_optional_capability_manifest",
-        revocation_triggers: SESSION_REVOCATION,
-        refusal_code: Some("authorization_required"),
-        authorization_source: "built_in_standard; unattended_bounded_profile; trusted_unrestricted_mode; optional_capability_manifest_ceiling",
-        enforcement_by_mode: AdapterEnforcement::uniform(RiskEnforcement::Active),
-        profile_behavior: AdapterProfileBehavior::Routine,
-    },
-    EnforcementAdapterDescriptor {
-        id: "browser_consequential_action",
-        operations: CONSEQUENTIAL_OPERATIONS,
-        state: RiskEnforcement::Active,
-        risk_class: RiskClass::R3,
-        resource_kind: "typed_browser_consequential_action",
-        scope_keys: CONSEQUENTIAL_SCOPE_KEYS,
-        grant_type: Some("protected_resource_grant"),
-        idle_ttl_seconds: Some(5 * 60),
-        absolute_ttl_seconds: Some(30 * 60),
         authorization_requirement: "profile_behavior_and_optional_capability_manifest",
         revocation_triggers: SESSION_REVOCATION,
         refusal_code: Some("authorization_required"),
@@ -756,8 +714,6 @@ pub fn enforcement_adapters_for_call(
             args.get("action").and_then(Value::as_str),
             Some("get_text" | "query_dom")
         ))
-        || (tool == "browser_dialog"
-            && args.get("action").and_then(Value::as_str) == Some("inspect"))
     {
         add("private_observation");
     }
@@ -779,10 +735,8 @@ pub fn enforcement_adapters_for_call(
             .get("screenshot_out_file")
             .and_then(Value::as_str)
             .is_some_and(|path| !path.is_empty());
-    if matches!(
-        tool,
-        "browser_set_input_files" | "browser_download" | "start_recording" | "stop_recording"
-    ) || writes_screenshot
+    if matches!(tool, "start_recording" | "stop_recording")
+        || writes_screenshot
         || (tool == "clipboard_write"
             && (args.get("image_path").and_then(Value::as_str).is_some()
                 || args.get("file_path").and_then(Value::as_str).is_some()))
@@ -790,15 +744,6 @@ pub fn enforcement_adapters_for_call(
             && args.get("confirm").and_then(Value::as_bool) == Some(true))
     {
         add("file_transfer_and_output");
-    }
-
-    if tool == "browser_dialog"
-        && matches!(
-            args.get("action").and_then(Value::as_str),
-            Some("accept" | "dismiss")
-        )
-    {
-        add("browser_consequential_action");
     }
 
     if tool == "page"
@@ -921,12 +866,7 @@ pub fn advertised_risk_for(tool: &str) -> RiskAssessment {
         | "start_recording"
         | "get_browser_state"
         | "browser_prepare"
-        | "browser_navigate"
-        | "browser_motion_policy"
-        | "browser_click"
-        | "browser_type"
-        | "browser_select"
-        | "browser_pointer"
+        | "browser_cdp"
         | "parse_visual_regions" => RiskClass::R2,
 
         // External/file side effects or generic compound action surfaces.
@@ -937,15 +877,8 @@ pub fn advertised_risk_for(tool: &str) -> RiskAssessment {
         "create_space" | "fork_space" | "delete_space" | "stop_space" | "start_space"
         | "space_bash" | "share_tcp_port" | "stop_tcp_share" => RiskClass::R3,
 
-        "get_desktop_state"
-        | "get_window_state"
-        | "kill_app"
-        | "stop_recording"
-        | "install_extension"
-        | "page"
-        | "browser_dialog"
-        | "browser_set_input_files"
-        | "browser_download" => RiskClass::R3,
+        "get_desktop_state" | "get_window_state" | "kill_app" | "stop_recording"
+        | "install_extension" | "page" => RiskClass::R3,
 
         _ => RiskClass::Unclassified,
     };
@@ -996,18 +929,6 @@ pub fn classify_tool_call(tool: &str, args: &Value) -> RiskAssessment {
                     enforcement: RiskEnforcement::Active,
                     operation_sensitive: true,
                 }
-            }
-        }
-        "browser_dialog" => {
-            let class = match args.get("action").and_then(Value::as_str) {
-                Some("inspect") => RiskClass::R2,
-                Some("accept" | "dismiss") => RiskClass::R3,
-                _ => RiskClass::R3,
-            };
-            RiskAssessment {
-                class,
-                enforcement: RiskEnforcement::MetadataOnly,
-                operation_sensitive: true,
             }
         }
         "page" => {
@@ -1066,13 +987,11 @@ pub fn classify_tool_call(tool: &str, args: &Value) -> RiskAssessment {
                 operation_sensitive: prompting,
             }
         }
-        "browser_set_input_files" | "browser_download" | "start_recording" | "stop_recording" => {
-            RiskAssessment {
-                class: RiskClass::R3,
-                enforcement: RiskEnforcement::Active,
-                operation_sensitive: true,
-            }
-        }
+        "start_recording" | "stop_recording" => RiskAssessment {
+            class: RiskClass::R3,
+            enforcement: RiskEnforcement::Active,
+            operation_sensitive: true,
+        },
         "clipboard_write" => RiskAssessment {
             class: if args.get("image_path").and_then(Value::as_str).is_some()
                 || args.get("file_path").and_then(Value::as_str).is_some()
@@ -1527,13 +1446,13 @@ mod tests {
     }
 
     #[test]
-    fn motion_policy_is_reviewed_r2_and_bound_without_whitelisting_unknown_tools() {
-        let risk = advertised_risk_for("browser_motion_policy");
+    fn cdp_is_reviewed_r2_and_bound_without_whitelisting_unknown_tools() {
+        let risk = advertised_risk_for("browser_cdp");
         assert_eq!(risk.class, RiskClass::R2);
         assert_eq!(risk.enforcement, RiskEnforcement::Active);
         let adapters = enforcement_adapters_for_call(
-            "browser_motion_policy",
-            &serde_json::json!({"target_id": "t", "tab_id": "tab", "mode": "reduce"}),
+            "browser_cdp",
+            &serde_json::json!({"target_id": "t", "tab_id": "tab", "method": "Page.reload"}),
         );
         assert_eq!(
             adapters
@@ -1543,7 +1462,7 @@ mod tests {
             vec!["browser_bound_input"]
         );
         assert_eq!(
-            advertised_risk_for("browser_motion_policy_unreviewed").class,
+            advertised_risk_for("browser_cdp_unreviewed").class,
             RiskClass::Unclassified
         );
     }
@@ -1716,7 +1635,6 @@ mod tests {
                 "private_observation",
                 "desktop_input",
                 "file_transfer_and_output",
-                "browser_consequential_action",
                 "browser_unbounded_script",
                 "browser_bound_input",
                 "process_control",
@@ -1742,7 +1660,6 @@ mod tests {
                 "private_observation",
                 "desktop_input",
                 "file_transfer_and_output",
-                "browser_consequential_action",
                 "browser_unbounded_script",
                 "browser_bound_input",
                 "process_control",
@@ -1778,7 +1695,6 @@ mod tests {
             "private_observation",
             "desktop_input",
             "file_transfer_and_output",
-            "browser_consequential_action",
             "browser_bound_input",
             "driver_configuration",
             "clipboard",
@@ -1931,10 +1847,6 @@ mod tests {
             vec!["browser_prepare.existing_profile"]
         );
         assert_eq!(
-            ids("browser_dialog", serde_json::json!({"action": "accept"})),
-            vec!["browser_consequential_action"]
-        );
-        assert_eq!(
             ids("start_recording", serde_json::json!({})),
             vec!["private_observation", "file_transfer_and_output"]
         );
@@ -1962,15 +1874,7 @@ mod tests {
             vec!["private_observation"]
         );
         assert_eq!(
-            ids("browser_dialog", serde_json::json!({"action": "inspect"})),
-            vec!["private_observation"]
-        );
-        assert_eq!(
-            ids("browser_click", serde_json::json!({})),
-            vec!["browser_bound_input"]
-        );
-        assert_eq!(
-            ids("browser_select", serde_json::json!({})),
+            ids("browser_cdp", serde_json::json!({})),
             vec!["browser_bound_input"]
         );
         assert_eq!(
@@ -2019,7 +1923,6 @@ mod tests {
                 "private_observation",
                 "desktop_input",
                 "file_transfer_and_output",
-                "browser_consequential_action",
                 "browser_unbounded_script",
                 "browser_bound_input",
                 "process_control",
@@ -2045,7 +1948,6 @@ mod tests {
                 "private_observation",
                 "desktop_input",
                 "file_transfer_and_output",
-                "browser_consequential_action",
                 "browser_unbounded_script",
                 "browser_bound_input",
                 "process_control",

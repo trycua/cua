@@ -469,7 +469,7 @@ impl Tool for HotkeyTool {
                         "hotkey: the browser's focused field is its own address/search bar, \
                          not a page field, so the paste was not sent. Focus the page field \
                          first (type_text with x,y, or a snapshot element_token), or use \
-                         browser_type for page text.",
+                         browser_cdp with Input.insertText for page text.",
                     )
                     .with_structured(serde_json::json!({
                         "code": "paste_target_is_browser_chrome",

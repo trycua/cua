@@ -868,6 +868,14 @@ def static_checks(changes: Changes, ctx: "Context") -> List[Check]:
                   tools=("node", "cargo"), requires=(("libs/cua-driver/typescript/node_modules", "npm --prefix libs/cua-driver/typescript ci"),),
                   group="cargo:libs/cua-driver/rust", heavy=True, tier="build",
                   ci=(("ci-cua-driver-contract-clients.yml", "node scripts/generate-uniffi-bindings.mjs --check"),)))
+    if changes.touches(r"^libs/cua-driver/(scripts/build-node-runtime\.mjs$|scripts/node-runtime-Cargo\.lock$|typescript/package(-lock)?\.json$)"):
+        add(Check("driver-node-runtime-lock", "Cua Driver Node runtime Cargo.lock matches pinned UBRN",
+                  "node scripts/build-node-runtime.mjs --check", cwd="libs/cua-driver",
+                  fix="(cd libs/cua-driver && node scripts/build-node-runtime.mjs --update-lockfile)", safe_fix=True,
+                  tools=("node", "cargo"),
+                  requires=(("libs/cua-driver/typescript/node_modules", "npm --prefix libs/cua-driver/typescript ci"),),
+                  group="lockfiles", tier="build",
+                  ci=(("ci-cua-driver-contract-clients.yml", "node scripts/build-node-runtime.mjs --check"),)))
     # The Spaces app library (cua-spaces-ffi) re-exports the SDK; only UniFFI crates change its interface.
     if changes.touches(r"^libs/cua/crates/(cua-sdk|cua-spaces-ffi)/.*\.rs$|^apps/cua-spaces-desktop/src/native/generated/|^libs/spaces-app-swift/"):
         desk_pnpm = pnpm_cmd(package_manager(ROOT / "apps/cua-spaces-desktop"))
@@ -1511,7 +1519,7 @@ def all_check_refs() -> List[Tuple[str, str, str]]:
         def crate_trigger(self, *a):
             return True
 
-    full = Changes("HEAD", "HEAD", ["x.rs", "x.py", ".github/workflows/x.yml", "Cargo.toml", "docs/content/x.mdx", "libs/cua/crates/cua-sdk/x.rs", ".github/scripts/x.py", "libs/cua-driver/x.rs", "scripts/images/x.py", "bin/ci", "libs/cua-driver/examples/action-read-overlap/x.py"], full=False)
+    full = Changes("HEAD", "HEAD", ["x.rs", "x.py", ".github/workflows/x.yml", "Cargo.toml", "docs/content/x.mdx", "libs/cua/crates/cua-sdk/x.rs", ".github/scripts/x.py", "libs/cua-driver/x.rs", "libs/cua-driver/scripts/build-node-runtime.mjs", "scripts/images/x.py", "bin/ci", "libs/cua-driver/examples/action-read-overlap/x.py"], full=False)
     refs = []
     for c in static_checks(full, Dummy()):  # type: ignore[arg-type]
         refs.extend((c.id, wf, text) for wf, text in c.ci)

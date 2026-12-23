@@ -142,13 +142,24 @@ impl Layer {
         // precede Openbox's raise, even after a modal vetoed further input.
         // A real selection ends the wait immediately.
         let mut prompt = false;
-        desktop().confirm(Instant::now() + PROMPT_REACTION, || {
+        let settled = desktop().confirm(Instant::now() + PROMPT_REACTION, || {
             if !self.unchanged() {
                 return true;
             }
             prompt = self.dialog().is_some();
             prompt
         });
+        if !settled && self.unchanged() && self.x.window_pid(self.parent) == Some(self.pid) {
+            // The timer may already have fired while GTK is still inside
+            // the callback constructing the dialog. Keep the target below
+            // the user until its own event loop can answer again. A pong
+            // only orders the read, it never proves a window or focus.
+            let deadline = crate::interaction::operation_deadline(MAPPING_GUARD);
+            if let Some(timeout) = deadline.checked_duration_since(Instant::now()) {
+                crate::input::ping_client(&self.x.conn, Some(self.parent), timeout);
+                prompt = self.unchanged() && self.dialog().is_some();
+            }
+        }
         if prompt {
             desktop().confirm(Instant::now() + RESTORE_LIMIT, || !self.unchanged());
         }

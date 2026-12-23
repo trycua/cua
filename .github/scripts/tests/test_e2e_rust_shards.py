@@ -245,7 +245,14 @@ def test_linux_browser_bundle_runs_the_same_cases_without_cargo(tmp_path: Path, 
     assert "cua-driver-testkit" in commands and "standalone_browser_behavior_test" in commands
     subprocess.run([runner], env=env, check=True)
     expected = (tmp_path / "local").read_text().splitlines()
-    assert len(set(expected[:-1])) >= 25 and expected[-1] == "report"
+    # Match the regular Linux lane to the declared tests, excluding the
+    # dedicated generic-Wayland lane and the macOS-only native scenarios.
+    rust_tests = (ROOT / RUST / "crates/cua-driver-e2e/tests/standalone_browser_behavior_test.rs").read_text()
+    declared = set(re.findall(r"standalone_browser_test!\(\s*(\w+),", rust_tests))
+    mac_only = set(re.findall(r'#\[cfg\(target_os = "macos"\)\]\s*standalone_browser_test!\(\s*(\w+),', rust_tests))
+    cases = [case.split()[0] for case in expected[:-1]]
+    assert expected[-1] == "report" and len(set(cases)) == len(cases)
+    assert set(cases) == declared - mac_only - {"standalone_browser_generic_wayland_existing_profile_refusal"}
     assert all(case.endswith(" --ignored --exact --nocapture --test-threads=1") for case in expected[:-1])
 
     workflow = yaml.safe_load((WORKFLOWS / "e2e-rust-standalone-browsers.yml").read_text())

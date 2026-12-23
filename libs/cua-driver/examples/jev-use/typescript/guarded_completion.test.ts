@@ -10,9 +10,9 @@ function snapshot(value: string, submitRefs: string[]): BrowserSnapshot {
   return {
     target_id: 'target',
     tab_id: 'tab',
-    refs: [
-      { role: 'textbox', name: 'verification value', ref: 'p1:0', value },
-      ...submitRefs.map((ref) => ({ role: 'button', name: 'Submit', ref })),
+    controls: [
+      { role: 'textbox', name: 'verification value', objectId: 'p1:0', value },
+      ...submitRefs.map((ref) => ({ role: 'button', name: 'Submit', objectId: ref })),
     ],
   };
 }
@@ -31,15 +31,17 @@ test('guarded completion returns the fresh candidate and exact redacted accepted
     candidate: candidates[0],
     telemetry: {
       status: 'accepted',
-      prior_ref: 'p1:1',
-      fresh_ref: 'p2:1',
+      fresh_handle: true,
       verification_field: 'contains_required_token',
       submit_matches: 1,
       session: 'session-a',
     },
   });
   assert.equal(completion.candidate, candidates[0]);
-  assert.notEqual(completion.candidate.arguments.ref, plan.priorRef);
+  assert.notEqual(
+    (completion.candidate.arguments.params as { objectId: string }).objectId,
+    plan.priorObjectId
+  );
   assert.ok(!JSON.stringify(completion.telemetry).includes(task.token));
 });
 
@@ -51,6 +53,20 @@ function plannedCompletion() {
   const fresh = fixtureSources(snapshot('proof', ['p2:1']));
   return { task, initial, plan, fresh, candidates: task.candidates(fresh) };
 }
+
+test('guarded completion does not follow a different window or tab', () => {
+  const { task, plan } = plannedCompletion();
+  for (const key of ['target_id', 'tab_id']) {
+    const fresh = fixtureSources({ ...snapshot('proof', ['p2:1']), [key]: 'other' });
+    assert.deepEqual(
+      resolveGuardedCompletion(plan, task, fresh, task.candidates(fresh), 'session-a'),
+      {
+        candidate: undefined,
+        telemetry: { status: 'declined', reason: 'tab_mismatch' },
+      }
+    );
+  }
+});
 
 for (const session of ['', 'session-b']) {
   test(`guarded completion declines session ${JSON.stringify(session)} before other checks`, () => {
@@ -97,7 +113,7 @@ for (const value of ['', 'other', undefined]) {
   test(`guarded completion declines unproven field ${JSON.stringify(value)} before targets`, () => {
     const { task, plan } = plannedCompletion();
     const observed = snapshot(value ?? '', []);
-    if (value === undefined) observed.refs = [];
+    if (value === undefined) observed.controls = [];
     const sources = fixtureSources(observed);
     assert.deepEqual(
       resolveGuardedCompletion(plan, task, sources, task.candidates(sources), 'session-a'),
@@ -119,16 +135,16 @@ for (const refs of [[], ['p2:1', 'p2:2'], ['p1:1', 'p1:1'], ['']]) {
 
 test('guarded completion declines old-ref reuse before checking executable candidates', () => {
   const { task, plan } = plannedCompletion();
-  const reused = fixtureSources(snapshot('proof', [plan.priorRef]));
+  const reused = fixtureSources(snapshot('proof', [plan.priorObjectId]));
   assert.deepEqual(resolveGuardedCompletion(plan, task, reused, [], 'session-a'), {
     candidate: undefined,
-    telemetry: { status: 'declined', reason: 'ref_reused' },
+    telemetry: { status: 'declined', reason: 'handle_reused' },
   });
 });
 
 const nonExecutable: [string, Partial<Candidate>][] = [
   ['wrong ID', { id: 'another-submit' }],
-  ['wrong tool', { tool: 'browser_type' }],
+  ['wrong tool', { tool: 'get_browser_state' }],
   ['visual tool', { tool: 'click' }],
   ['missing tool', { tool: null }],
   ['visual source', { source: 'visual' }],
@@ -150,7 +166,10 @@ for (const [name, overrides] of nonExecutable) {
 for (const count of [0, 2]) {
   test(`guarded completion declines ${count} executable candidates before ref matching`, () => {
     const { task, plan, fresh, candidates } = plannedCompletion();
-    const bad = immutableCandidate({ ...candidates[0], arguments: { ref: plan.priorRef } });
+    const bad = immutableCandidate({
+      ...candidates[0],
+      arguments: { objectId: plan.priorObjectId },
+    });
     assert.deepEqual(
       resolveGuardedCompletion(plan, task, fresh, Array<Candidate>(count).fill(bad), 'session-a'),
       { candidate: undefined, telemetry: { status: 'declined', reason: 'candidate_not_unique' } }
@@ -158,7 +177,7 @@ for (const count of [0, 2]) {
   });
 }
 
-for (const ref of ['p1:1', 'p2:2', '', undefined, null, 2, { ref: 'p2:1' }]) {
+for (const ref of ['p1:1', 'p2:2', '', undefined, null, 2, { objectId: 'p2:1' }]) {
   test(`guarded completion declines mismatched or malformed candidate ref ${JSON.stringify(ref)}`, () => {
     const { task, plan, fresh, candidates } = plannedCompletion();
     const bad = immutableCandidate({

@@ -233,7 +233,7 @@ pub struct OwnedEndpoint {
 
 /// A point-in-time identity fingerprint for a process. Used to detect
 /// pid reuse between binding and mutation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ProcessFingerprint {
     pub pid: i64,
     /// OS process start time in platform-native ticks/units. The unit is

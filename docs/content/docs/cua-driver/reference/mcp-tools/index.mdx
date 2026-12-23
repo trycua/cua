@@ -150,31 +150,16 @@ Run several action tools, or a script that drives them, in one call. [Reference]
 | <span id="run_steps"></span>[`run_steps`](/cua-driver/reference/mcp-tools/batch-recording-and-settings#run_steps) | Batch up to 64 known actions or checks in order (60 s total). | macOS, Linux, Windows |
 | <span id="run_script"></span>[`run_script`](/cua-driver/reference/mcp-tools/batch-recording-and-settings#run_script) | Run an async JavaScript function body for loops, branches or checks between actions. | macOS, Linux, Windows |
 
-## Page tools
+## Page and browser tools
 
-Read and act on web pages, and prepare and navigate browsers. [Reference](/cua-driver/reference/mcp-tools/pointer-cursor-and-browser#page-tools).
+Prepare a browser, bind a window and send CDP commands to a tab. [Reference](/cua-driver/reference/mcp-tools/pointer-cursor-and-browser#page-and-browser-tools).
 
 | Tool | Description | Platforms |
 | --- | --- | --- |
 | <span id="page"></span>[`page`](/cua-driver/reference/mcp-tools/pointer-cursor-and-browser#page) | Read-only legacy browser compatibility tool: read a page's text or query its DOM. | macOS, Linux, Windows |
-| <span id="get_browser_state"></span>[`get_browser_state`](/cua-driver/reference/mcp-tools/pointer-cursor-and-browser#get_browser_state) | Read-only browser inspection. | macOS, Linux, Windows |
+| <span id="get_browser_state"></span>[`get_browser_state`](/cua-driver/reference/mcp-tools/pointer-cursor-and-browser#get_browser_state) | Bind a native browser window by pid and window_id. | macOS, Linux, Windows |
 | <span id="browser_prepare"></span>[`browser_prepare`](/cua-driver/reference/mcp-tools/pointer-cursor-and-browser#browser_prepare) | Attach the browser tools to a browser. | macOS, Linux, Windows |
-| <span id="browser_navigate"></span>[`browser_navigate`](/cua-driver/reference/mcp-tools/pointer-cursor-and-browser#browser_navigate) | Navigate one tab of an exactly-bound browser target to a new URL (http/https/about only). | macOS, Linux, Windows |
-| <span id="browser_motion_policy"></span>[`browser_motion_policy`](/cua-driver/reference/mcp-tools/pointer-cursor-and-browser#browser_motion_policy) | Apply or clear the standard prefers-reduced-motion media emulation for one exactly-bound driver-owned browser tab. | macOS, Linux, Windows |
-
-## Browser input tools
-
-Exact browser input over CDP: clicks, typing, pointer, dialogs, files and downloads. [Reference](/cua-driver/reference/mcp-tools/pointer-cursor-and-browser#browser-input-tools).
-
-| Tool | Description | Platforms |
-| --- | --- | --- |
-| <span id="browser_click"></span>[`browser_click`](/cua-driver/reference/mcp-tools/pointer-cursor-and-browser#browser_click) | Click a page element (by ref) or viewport coordinates in an exactly-bound tab. | macOS, Linux, Windows |
-| <span id="browser_type"></span>[`browser_type`](/cua-driver/reference/mcp-tools/pointer-cursor-and-browser#browser_type) | Type text into an exactly-bound tab via the Input domain. | macOS, Linux, Windows |
-| <span id="browser_select"></span>[`browser_select`](/cua-driver/reference/mcp-tools/pointer-cursor-and-browser#browser_select) | Select one option of a native HTML &lt;select&gt; ref on an exactly-bound tab without opening its popup. | macOS, Linux, Windows |
-| <span id="browser_pointer"></span>[`browser_pointer`](/cua-driver/reference/mcp-tools/pointer-cursor-and-browser#browser_pointer) | Perform hover, right-click, double-click, scroll, or drag in an exactly-bound browser tab. | macOS, Linux, Windows |
-| <span id="browser_dialog"></span>[`browser_dialog`](/cua-driver/reference/mcp-tools/pointer-cursor-and-browser#browser_dialog) | Inspect or resolve a page-owned JavaScript alert, confirm, prompt, or beforeunload dialog on one exactly-bound tab. | macOS, Linux, Windows |
-| <span id="browser_set_input_files"></span>[`browser_set_input_files`](/cua-driver/reference/mcp-tools/pointer-cursor-and-browser#browser_set_input_files) | Assign one or more explicit absolute local files to an exact live &lt;input type=file&gt; ref through CDP. | macOS, Linux, Windows |
-| <span id="browser_download"></span>[`browser_download`](/cua-driver/reference/mcp-tools/pointer-cursor-and-browser#browser_download) | Trigger one download through an exact live browser ref and save it inside an explicitly approved directory. | macOS, Linux, Windows |
+| <span id="browser_cdp"></span>[`browser_cdp`](/cua-driver/reference/mcp-tools/pointer-cursor-and-browser#browser_cdp) | Send one policy-filtered Chrome DevTools Protocol command to an exactly bound tab. | macOS, Linux, Windows |
 
 ## Session tools
 

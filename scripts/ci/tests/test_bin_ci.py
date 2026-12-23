@@ -95,6 +95,16 @@ class Routing(unittest.TestCase):
         self.assertIn("driver-contract", got)
         self.assertIn("driver-bindings", got)
 
+    def test_driver_node_runtime_inputs_run_lockfile_check(self):
+        for path in (
+            "libs/cua-driver/scripts/build-node-runtime.mjs",
+            "libs/cua-driver/scripts/node-runtime-Cargo.lock",
+            "libs/cua-driver/typescript/package.json",
+            "libs/cua-driver/typescript/package-lock.json",
+        ):
+            self.assertIn("driver-node-runtime-lock", ids([path]), path)
+        self.assertNotIn("driver-node-runtime-lock", ids(["libs/cua-driver/scripts/README.md"]))
+
     def test_docs_page_runs_code_block_and_image_ref_checks(self):
         got = ids(["docs/content/docs/spaces/guides/connect-your-agent.mdx"])
         self.assertIn("docs-code-blocks", got)

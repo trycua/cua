@@ -363,7 +363,7 @@ mod tests {
     #[test]
     fn v0_refuses_tool_outside_portable_contract() {
         let mut probe = passing_probe();
-        probe.tool = "browser_set_input_files".into();
+        probe.tool = "browser_cdp".into();
         let witness = RuntimeWitnessV0::new(
             "0.14.0",
             None,
@@ -377,8 +377,7 @@ mod tests {
         assert_eq!(
             witness.validate(),
             Err(
-                "runtime witness v0 refuses probe browser_set_input_files outside the portable contract"
-                    .into()
+                "runtime witness v0 refuses probe browser_cdp outside the portable contract".into()
             )
         );
     }

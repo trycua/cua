@@ -2373,9 +2373,7 @@ pub fn register_all(
         page::MacOsPageBackend::new(state.clone()),
     ))));
     let browser_engine = cua_driver_core::browser::BrowserEngine::new_with_runtime_services(
-        Arc::new(crate::browser::MacOsBrowserPlatform::new(
-            state.cursor_registry.clone(),
-        )),
+        Arc::new(crate::browser::MacOsBrowserPlatform),
         registry.approval_broker(),
         registry.protected_resource_ownership(),
     );

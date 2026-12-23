@@ -1630,8 +1630,68 @@ fn target_in_stack(target_wid: u64, windows: &[crate::windows::WindowInfo]) -> b
         .any(|window| u64::from(window.window_id) == target_wid && window.is_on_screen)
 }
 
+const NS_WINDOW_BELOW: i64 = -1;
+const NS_WINDOW_ABOVE: i64 = 1;
+
+/// Ordering action for pinning the layer-0 overlay relative to a target window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PinOrder {
+    /// Order immediately above `target_wid` (`NSWindowAbove`), optionally
+    /// following with `orderFrontRegardless` when `target_wid` is already the
+    /// frontmost visible normal window.
+    Above { target_wid: u64, raise_front: bool },
+    /// Order immediately below `anchor_wid` (`NSWindowBelow`) so the layer-0
+    /// overlay is not lifted above the frontmost app's top window while a
+    /// background target transiently sits above it.
+    Below { anchor_wid: u64 },
+}
+
+/// Choose how to order the overlay windows for `target_wid` given the live
+/// overlay-free layer-0 stack and WindowServer's frontmost pid. Returns `None`
+/// when `target_wid` is not an on-screen layer-0 window.
+fn plan_pin_order(
+    target_wid: u64,
+    frontmost_pid: Option<i32>,
+    windows: &[crate::windows::WindowInfo],
+) -> Option<PinOrder> {
+    if target_wid == 0 {
+        return None;
+    }
+    let target = windows.iter().find(|window| {
+        u64::from(window.window_id) == target_wid && window.is_on_screen && window.layer == 0
+    })?;
+    if let Some(front_pid) = frontmost_pid.filter(|&pid| pid != target.pid) {
+        let front_top = windows
+            .iter()
+            .filter(|window| {
+                window.window_id != 0
+                    && window.pid == front_pid
+                    && window.is_on_screen
+                    && window.layer == 0
+                    && window.bounds.width > 1.0
+                    && window.bounds.height > 1.0
+            })
+            .max_by_key(|window| window.z_index);
+        if let Some(front_top) = front_top {
+            if matches!(
+                (target.z_index, front_top.z_index),
+                (Some(target_z), Some(front_z)) if target_z > front_z
+            ) {
+                return Some(PinOrder::Below {
+                    anchor_wid: u64::from(front_top.window_id),
+                });
+            }
+        }
+    }
+    let raise_front = target_is_frontmost_visible_window(target_wid, frontmost_pid, windows);
+    Some(PinOrder::Above {
+        target_wid,
+        raise_front,
+    })
+}
+
 fn stack_without_overlays() -> Vec<crate::windows::WindowInfo> {
-    let mut windows = crate::windows::visible_windows();
+    let mut windows = crate::windows::visible_windows_without_spaces();
     windows.retain(|window| !is_overlay_window(window.window_id));
     windows
 }
@@ -1652,32 +1712,47 @@ fn dispatch_pin_above(win_ptrs: Vec<usize>, target_wid: u64, request: Option<u64
     }
 
     unsafe extern "C" fn reorder_cb(ctx: *mut c_void) {
-        let (win_ptrs, target_wid, raise_front, request): (Vec<usize>, u64, bool, Option<u64>) =
-            *Box::from_raw(ctx as *mut (Vec<usize>, u64, bool, Option<u64>));
-        // The target can close between the render thread's snapshot and this
-        // callback; ordering against its stale number would still lift the
-        // overlay above the user's front app.
-        let target_live = u32::try_from(target_wid)
-            .ok()
-            .and_then(crate::windows::describe_window)
-            .is_some_and(|window| window.layer == 0 && window.is_on_screen);
-        if !target_live {
+        let (win_ptrs, target_wid, request): (Vec<usize>, u64, Option<u64>) =
+            *Box::from_raw(ctx as *mut (Vec<usize>, u64, Option<u64>));
+        // Re-evaluate against the live stack on the main queue: the target or
+        // frontmost anchor can close, or a background target can transiently
+        // rise above the frontmost app, between the render thread's snapshot
+        // and this callback. Ordering against a stale number would still lift
+        // the overlay above the user's front app.
+        let windows = stack_without_overlays();
+        let Some(order) = plan_pin_order(target_wid, crate::apps::frontmost_pid(), &windows) else {
             settle_show(request, false);
             return;
-        }
+        };
         for win_ptr in win_ptrs {
             let win = win_ptr as *mut objc2::runtime::AnyObject;
-            // NSWindowAbove = 1; relativeTo: takes NSInteger (i64 on 64-bit)
-            let _: () = objc2::msg_send![win, orderWindow: 1i64 relativeTo: target_wid as i64];
+            match order {
+                PinOrder::Above {
+                    target_wid,
+                    raise_front,
+                } => {
+                    // relativeTo: takes NSInteger (i64 on 64-bit).
+                    let _: () = objc2::msg_send![
+                        win,
+                        orderWindow: NS_WINDOW_ABOVE relativeTo: target_wid as i64
+                    ];
 
-            // Tahoe can leave a normal-level transparent window behind an
-            // already-frontmost cross-process target even after the relative
-            // ordering request. `orderFrontRegardless` does not activate the
-            // driver app. Use it only when the exact target is already the
-            // frontmost visible normal window, so background browser actions
-            // do not put the overlay above the user's foreground app.
-            if raise_front {
-                let _: () = objc2::msg_send![win, orderFrontRegardless];
+                    // Tahoe can leave a normal-level transparent window behind an
+                    // already-frontmost cross-process target even after the relative
+                    // ordering request. `orderFrontRegardless` does not activate the
+                    // driver app. Use it only when the exact target is already the
+                    // frontmost visible normal window, so background browser actions
+                    // do not put the overlay above the user's foreground app.
+                    if raise_front {
+                        let _: () = objc2::msg_send![win, orderFrontRegardless];
+                    }
+                }
+                PinOrder::Below { anchor_wid } => {
+                    let _: () = objc2::msg_send![
+                        win,
+                        orderWindow: NS_WINDOW_BELOW relativeTo: anchor_wid as i64
+                    ];
+                }
             }
         }
         settle_show(request, true);
@@ -1688,13 +1763,11 @@ fn dispatch_pin_above(win_ptrs: Vec<usize>, target_wid: u64, request: Option<u64
     // has no place in the stack: AppKit orders a window relative to an unknown
     // window number above every window of its level, which put the agent
     // cursor over the user's front app. Keep the current order instead.
-    if !target_in_stack(target_wid, &windows) {
+    if target_wid == 0 || !target_in_stack(target_wid, &windows) {
         settle_show(request, false);
         return;
     }
-    let raise_front =
-        target_is_frontmost_visible_window(target_wid, crate::apps::frontmost_pid(), &windows);
-    let payload = Box::new((win_ptrs, target_wid, raise_front, request));
+    let payload = Box::new((win_ptrs, target_wid, request));
     unsafe {
         let main_queue = &raw const _dispatch_main_q as *const c_void;
         dispatch_async_f(
@@ -2224,6 +2297,132 @@ mod tests {
             Some(target_pid),
             &windows,
         ));
+    }
+
+    #[test]
+    fn background_target_transiently_above_frontmost_pins_overlay_below_frontmost() {
+        let target_pid = 100;
+        let front_pid = 200;
+
+        // Background target sitting below the frontmost window stays pinned
+        // directly above the target without a fallback raise.
+        let below = vec![window(10, target_pid, 10), window(11, front_pid, 20)];
+        assert_eq!(
+            plan_pin_order(10, Some(front_pid), &below),
+            Some(PinOrder::Above {
+                target_wid: 10,
+                raise_front: false,
+            })
+        );
+
+        // Background target transiently raised above frontmost (e.g. an OS
+        // alert sheet lift) must not lift the layer-0 overlay above frontmost.
+        let raised = vec![window(10, target_pid, 30), window(11, front_pid, 20)];
+        assert_eq!(
+            plan_pin_order(10, Some(front_pid), &raised),
+            Some(PinOrder::Below { anchor_wid: 11 })
+        );
+
+        // Non-overlapping side-by-side windows still respect the layer-0
+        // stacking order against frontmost's top window.
+        let mut side_by_side = raised.clone();
+        side_by_side[1].bounds.x = 900.0;
+        assert_eq!(
+            plan_pin_order(10, Some(front_pid), &side_by_side),
+            Some(PinOrder::Below { anchor_wid: 11 })
+        );
+
+        // Compare against frontmost's top real layer-0 window, ignoring 1x1
+        // helper windows.
+        let mut tiny_helper = window(12, front_pid, 50);
+        tiny_helper.bounds.width = 1.0;
+        tiny_helper.bounds.height = 1.0;
+        let with_helper = vec![
+            window(10, target_pid, 30),
+            window(11, front_pid, 20),
+            tiny_helper,
+        ];
+        assert_eq!(
+            plan_pin_order(10, Some(front_pid), &with_helper),
+            Some(PinOrder::Below { anchor_wid: 11 })
+        );
+
+        // Target between two real frontmost windows stays pinned above itself
+        // because it is still below frontmost's top window; once above both, it
+        // pins below the topmost frontmost window.
+        let between = vec![
+            window(11, front_pid, 10),
+            window(10, target_pid, 20),
+            window(12, front_pid, 30),
+        ];
+        assert_eq!(
+            plan_pin_order(10, Some(front_pid), &between),
+            Some(PinOrder::Above {
+                target_wid: 10,
+                raise_front: false,
+            })
+        );
+        let above_both = vec![
+            window(11, front_pid, 10),
+            window(12, front_pid, 30),
+            window(10, target_pid, 40),
+        ];
+        assert_eq!(
+            plan_pin_order(10, Some(front_pid), &above_both),
+            Some(PinOrder::Below { anchor_wid: 12 })
+        );
+
+        // When the target itself belongs to the frontmost app, normal ordering
+        // (and fallback raise when unoccluded) still applies.
+        assert_eq!(
+            plan_pin_order(10, Some(target_pid), &raised),
+            Some(PinOrder::Above {
+                target_wid: 10,
+                raise_front: true,
+            })
+        );
+
+        // Missing, zero, off-screen, or non-layer-0 targets return None so we
+        // never order relative to an invalid window number.
+        assert_eq!(plan_pin_order(0, Some(front_pid), &raised), None);
+        assert_eq!(plan_pin_order(999, Some(front_pid), &raised), None);
+        let mut off_screen = window(10, target_pid, 30);
+        off_screen.is_on_screen = false;
+        assert_eq!(
+            plan_pin_order(
+                10,
+                Some(front_pid),
+                &[off_screen, window(11, front_pid, 20)]
+            ),
+            None
+        );
+        let mut non_normal = window(10, target_pid, 30);
+        non_normal.layer = 101;
+        assert_eq!(
+            plan_pin_order(
+                10,
+                Some(front_pid),
+                &[non_normal, window(11, front_pid, 20)]
+            ),
+            None
+        );
+
+        // No frontmost pid or no frontmost layer-0 window falls back to pinning
+        // above the target without `orderFrontRegardless`.
+        assert_eq!(
+            plan_pin_order(10, None, &raised),
+            Some(PinOrder::Above {
+                target_wid: 10,
+                raise_front: false,
+            })
+        );
+        assert_eq!(
+            plan_pin_order(10, Some(front_pid), &[window(10, target_pid, 30)]),
+            Some(PinOrder::Above {
+                target_wid: 10,
+                raise_front: false,
+            })
+        );
     }
 
     #[test]

@@ -585,6 +585,12 @@ unsafe extern "C" fn changed(
         }
         "AXMenuOpened" => Event::Menu(window, true),
         "AXMenuClosed" => Event::Menu(window, false),
+        // Attached sheets (such as NSAlert) can raise their parent window
+        // without emitting AXWindowCreated. Publish a stacking/inventory wake
+        // so watchers re-read native state promptly without emitting an
+        // unpaired Modal/Open (AXUIElementDestroyed drops non-AXWindow roles)
+        // or revoking an active focus loan.
+        "AXSheetCreated" => Event::WindowList,
         _ => return,
     };
     if matches!(
@@ -667,6 +673,7 @@ pub(crate) fn watch(target: Window) {
                         "AXMoved",
                         "AXResized",
                         "AXWindowCreated",
+                        "AXSheetCreated",
                         "AXUIElementDestroyed",
                         "AXMenuOpened",
                         "AXMenuClosed",

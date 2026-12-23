@@ -109,6 +109,14 @@ fn core_pointer_position(display: *mut x11::xlib::Display) -> Option<(i32, i32)>
 
 /// Take (or reuse) the session's hover master pair. No uinput slave.
 fn ensure_hover_master(key: &str) -> Result<MasterPointerIds> {
+    ensure_hover_master_for_session(key, crate::desktop::kde_x11())
+}
+
+fn ensure_hover_master_for_session(
+    key: &str,
+    unsafe_hotplug_session: bool,
+) -> Result<MasterPointerIds> {
+    reject_unsafe_hotplug_session(unsafe_hotplug_session, "use scope='desktop' with dwell_ms")?;
     if let Some(ids) = mpx_pointers().lock().unwrap().get(key).copied() {
         return Ok(ids);
     }
@@ -121,7 +129,13 @@ fn ensure_hover_master(key: &str) -> Result<MasterPointerIds> {
             bail!("XInput 2.3 is not available (XIQueryVersion status {rc})");
         }
         let base = master_pointer_name(key);
-        let pair = MasterEvents::Core.take(display, &base)?;
+        let parked_masters = pooled_pointer_master_ids(display);
+        let preference = if parked_masters.is_empty() {
+            PairPreference::Any
+        } else {
+            PairPreference::Avoid(&parked_masters)
+        };
+        let pair = MasterEvents::Core.take(display, &base, preference)?;
         let ids = MasterPointerIds {
             pointer_id: pair.pointer_id,
             keyboard_id: pair.keyboard_id,
@@ -394,6 +408,14 @@ mod tests {
     fn hover_pair_has_its_own_key() {
         assert_ne!(hover_key("default"), "default");
         assert!(hover_key("default").starts_with("default"));
+    }
+
+    #[test]
+    fn an_unsafe_hotplug_session_refuses_hover_master_creation() {
+        let error = ensure_hover_master_for_session("regression-test:hover", true)
+            .expect_err("hover master creation must refuse before opening X11");
+        assert!(is_uinput_unavailable(&error));
+        assert!(error.to_string().contains("scope='desktop'"));
     }
 }
 

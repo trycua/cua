@@ -166,7 +166,7 @@ impl Drop for ManagedChild {
 /// Whether the child `pid` has exited, without reaping it. With `block`,
 /// waits for the exit.
 #[cfg(unix)]
-fn leader_exited(pid: u32, block: bool) -> io::Result<bool> {
+pub(crate) fn leader_exited(pid: u32, block: bool) -> io::Result<bool> {
     let pid = libc::id_t::from(pid);
     let mut flags = libc::WEXITED | libc::WNOWAIT;
     if !block {
@@ -364,7 +364,7 @@ impl Owner {
 /// The kill(2) target for the process group led by `pid`. Never 0 (the
 /// caller's own group) or -1 (every process the caller may signal).
 #[cfg(unix)]
-fn process_group_target(pid: u32) -> Option<i32> {
+pub(crate) fn process_group_target(pid: u32) -> Option<i32> {
     let pid = i32::try_from(pid).ok()?;
     (pid > 1).then_some(-pid)
 }

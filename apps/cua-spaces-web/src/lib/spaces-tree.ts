@@ -228,7 +228,9 @@ export function buildSpacesTree({
   }
 
   const spaceNode = (s: Space, parent: TreeNode | null, computer: TreeNode | null = parent, depth = 1): TreeNode => {
-    const waits = computer !== null && !computer.online;
+    // Local Spaces on this computer are run by the local daemon, not the
+    // remote sharing host service, so a stopped host service does not mark them offline.
+    const waits = computer !== null && !computer.online && !computer.current;
     const state = spaceState(s);
     const settingsId = relayId(s.id);
     const isDefault = settingsId !== null && settingsId === defaultKey;
@@ -284,9 +286,16 @@ export function buildSpacesTree({
     );
     // This Mac before it is shared, with no Space on it: not a Space yet (the empty state offers "Add this Mac").
     if (m.current && !id && !m.connection && kids.length === 0) continue;
-    const online = reachable(m) && !relayCallsOffline(m, relayOnline);
+    const serviceStopped = Boolean(m.serviceStopped);
+    const online = !serviceStopped && reachable(m) && !relayCallsOffline(m, relayOnline);
     const isDefault = key === defaultKey;
-    const word = online ? t("computers.row.online") : m.online && m.notSharing ? t("computers.row.not_sharing") : offlineWord(m, now);
+    const word = serviceStopped
+      ? t("computers.row.service_stopped")
+      : online
+        ? t("computers.row.online")
+        : m.online && m.notSharing
+          ? t("computers.row.not_sharing")
+          : offlineWord(m, now);
     const node: TreeNode = {
       key,
       kind: "computer",
@@ -297,7 +306,7 @@ export function buildSpacesTree({
       machine: m,
       current: m.current,
       online,
-      tone: online ? "online" : "offline",
+      tone: online ? "online" : serviceStopped ? "stopped" : "offline",
       status: isDefault ? withDefault(word) : word,
       isDefault,
       dim: false,
@@ -316,7 +325,7 @@ export function buildSpacesTree({
     node.children = top.map((s) => spaceNode(s, node));
     node.running = runningOf(id) + (m.current ? runningOf("this-mac") : 0) + node.children.reduce((sum, c) => sum + c.running, 0);
     node.tasks = tasksText(node.running, false);
-    if (!online && node.running > 0) node.tasks = t("computers.tree.tasks_paused");
+    if (!online && !m.current && node.running > 0) node.tasks = t("computers.tree.tasks_paused");
     // A computer shared with you: whoever is on its Spaces is on it too.
     if (node.people.length <= 1) node.people = [...new Set([...node.people, ...node.children.flatMap((c) => c.people)])];
     roots.push(node);

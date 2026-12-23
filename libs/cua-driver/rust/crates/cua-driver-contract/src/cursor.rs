@@ -463,28 +463,28 @@ pub fn classify_cursor_semantics(name: &str, args: &Value) -> Option<CursorSeman
         | "get_cursor_position"
         | "screenshot"
         | "zoom"
-        | "browser_get_state"
-        | "browser_snapshot"
-        | "browser_screenshot"
-        | "browser_tabs"
-        | "browser_get_tabs" => CursorAction::Observe,
-
-        "click"
-        | "double_click"
-        | "right_click"
-        | "browser_click"
-        | "browser_double_click"
-        | "browser_right_click" => CursorAction::Click,
-
-        "drag" | "browser_drag" => CursorAction::Drag,
-        "scroll" | "browser_scroll" => CursorAction::Scroll,
-        "type_text" | "set_value" | "browser_type" | "browser_fill" => CursorAction::Text,
-        "press_key" | "hotkey" | "browser_press_key" | "browser_hotkey" => CursorAction::Key,
-
-        "move_cursor" | "browser_navigate" | "browser_go_back" | "browser_go_forward"
-        | "browser_reload" | "browser_new_tab" | "browser_close_tab" | "browser_select_tab" => {
-            CursorAction::Navigate
-        }
+        | "get_browser_state" => CursorAction::Observe,
+        "click" | "double_click" | "right_click" => CursorAction::Click,
+        "drag" => CursorAction::Drag,
+        "scroll" => CursorAction::Scroll,
+        "type_text" | "set_value" => CursorAction::Text,
+        "press_key" | "hotkey" => CursorAction::Key,
+        "move_cursor" => CursorAction::Navigate,
+        "browser_cdp" => match args["method"].as_str()? {
+            "Page.navigate" | "Page.reload" | "Page.navigateToHistoryEntry" => {
+                CursorAction::Navigate
+            }
+            "Input.insertText" => CursorAction::Text,
+            "Input.dispatchKeyEvent" => CursorAction::Key,
+            "Input.dispatchMouseEvent" => match args["params"]["type"].as_str()? {
+                "mousePressed" | "mouseReleased" => CursorAction::Click,
+                "mouseWheel" => CursorAction::Scroll,
+                "mouseMoved" => CursorAction::Navigate,
+                _ => return None,
+            },
+            "Page.captureScreenshot" => CursorAction::Observe,
+            _ => return None,
+        },
 
         "launch_app" | "activate_app" | "bring_to_front" | "set_window_frame" | "invoke_menu"
         | "list_apps" | "list_windows" | "kill_app" | "agent_display" => CursorAction::App,
@@ -494,8 +494,7 @@ pub fn classify_cursor_semantics(name: &str, args: &Value) -> Option<CursorSeman
         "start_recording" | "stop_recording" | "get_recording_state" => CursorAction::Record,
 
         "start_session" | "end_session" | "check_permissions" | "get_config" | "set_config"
-        | "health_report" | "browser_prepare" | "browser_close" | "browser_release"
-        | "browser_activate" | "install_extension" | "check_update" | "update" => {
+        | "health_report" | "browser_prepare" | "install_extension" | "check_update" | "update" => {
             CursorAction::System
         }
 
@@ -507,7 +506,10 @@ pub fn classify_cursor_semantics(name: &str, args: &Value) -> Option<CursorSeman
         _ => return None,
     };
 
-    let target = if name.starts_with("browser_") {
+    let target = if matches!(
+        name,
+        "browser_prepare" | "browser_cdp" | "get_browser_state"
+    ) {
         Some(CursorTarget::Browser)
     } else if matches!(name, "set_window_frame" | "invoke_menu") {
         Some(CursorTarget::Desktop)
@@ -577,7 +579,10 @@ mod tests {
             })
         );
         assert_eq!(
-            classify_cursor_semantics("browser_click", &json!({"x":12,"y":14})),
+            classify_cursor_semantics(
+                "browser_cdp",
+                &json!({"method":"Input.dispatchMouseEvent","params":{"type":"mousePressed","x":12,"y":14}})
+            ),
             Some(CursorSemantics {
                 action: CursorAction::Click,
                 delivery: None,

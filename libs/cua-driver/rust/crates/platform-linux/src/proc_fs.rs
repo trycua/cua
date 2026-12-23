@@ -254,6 +254,33 @@ fn is_system_owned(uid: u32, mode: u32) -> bool {
     uid == 0 && mode & 0o022 == 0
 }
 
+fn live_name(pid: u32, status: &str) -> Option<String> {
+    // /proc/<tid> is readable even for threads omitted by readdir(/proc).
+    // A direct lookup must still select only a live thread-group leader.
+    let leader = status
+        .lines()
+        .find_map(|line| line.strip_prefix("Tgid:")?.trim().parse::<u32>().ok())?;
+    if leader != pid || !is_process_live_state(status) {
+        return None;
+    }
+    Some(
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix("Name:"))
+            .unwrap_or_default()
+            .trim()
+            .to_owned(),
+    )
+}
+
+/// Look up one visible process without reading unrelated command lines.
+pub(crate) fn live_process_name(pid: u32) -> Option<String> {
+    live_name(
+        pid,
+        &fs::read_to_string(format!("/proc/{pid}/status")).ok()?,
+    )
+}
+
 /// Return all running processes by reading /proc/<pid>/status.
 pub fn list_processes() -> Vec<ProcessInfo> {
     let mut result = Vec::new();
@@ -271,21 +298,9 @@ pub fn list_processes() -> Vec<ProcessInfo> {
             Err(_) => continue, // Skip non-numeric entries.
         };
 
-        let status_path = proc_dir.join(&*pid_str).join("status");
-        let status = match fs::read_to_string(&status_path) {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
-
-        if !is_process_live_state(&status) {
+        let Some(proc_name) = live_process_name(pid) else {
             continue;
-        }
-
-        let proc_name = status
-            .lines()
-            .find(|l| l.starts_with("Name:"))
-            .map(|l| l[5..].trim().to_owned())
-            .unwrap_or_default();
+        };
 
         let cmdline_path = proc_dir.join(&*pid_str).join("cmdline");
         let cmdline = fs::read(cmdline_path)
@@ -819,6 +834,16 @@ pub(crate) mod tests {
             super::process_exit_observation(stat('S'), Some(reused)),
             Some("pid_reused")
         );
+    }
+
+    #[test]
+    fn direct_process_lookup_skips_threads_dead_and_incomplete_entries() {
+        let status = "Name:\ttest app\nState:\tS (sleeping)\nTgid:\t42\n";
+        assert_eq!(super::live_name(42, status).as_deref(), Some("test app"));
+        assert_eq!(super::live_name(43, status), None);
+        assert_eq!(super::live_name(42, "State:\tS\n"), None);
+        assert_eq!(super::live_name(42, "State:\tZ\nTgid:\t42\n"), None);
+        assert!(super::live_process_name(std::process::id()).is_some());
     }
 
     #[test]

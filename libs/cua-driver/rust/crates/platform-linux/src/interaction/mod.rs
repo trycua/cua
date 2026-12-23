@@ -102,10 +102,13 @@ pub fn session_policy() -> ForegroundPolicy {
 
 /// Run `body` with the exact `pid`/`window_id` pair focused. On Wayland a
 /// compositor adapter confirms the pair and restores the prior focus
-/// afterwards; global input is refused when no adapter can confirm it. On
-/// X11 [`with_x11_foreground`] activates the window and restores the prior
-/// focus afterwards. [`RestoreMode::LeaveFocused`] runs `body` as it is: it
-/// activates the target itself and leaves it focused.
+/// afterwards; on a generic wlroots compositor without a dedicated IPC
+/// adapter, `zwlr_foreign_toplevel_manager_v1` activates and confirms the
+/// verified toplevel on one live connection and restores any prior active
+/// toplevel afterwards. Global input is refused when no adapter can confirm
+/// it. On X11 [`with_x11_foreground`] activates the window and restores the
+/// prior focus afterwards. [`RestoreMode::LeaveFocused`] runs `body` as it is:
+/// it activates the target itself and leaves it focused.
 pub fn with_target_foreground<T>(
     pid: u32,
     window_id: u64,
@@ -153,7 +156,13 @@ pub fn with_target_foreground<T>(
             niri::restore_saved,
         );
     }
-    if let Some(window) = sway_ipc::window_for_id(window_id) {
+    let sway_windows = sway_ipc::list_windows_checked();
+    let sway_window = sway_windows
+        .as_ref()
+        .ok()
+        .and_then(Option::as_deref)
+        .and_then(|windows| windows.iter().find(|window| window.id == window_id));
+    if let Some(window) = sway_window {
         policy::identity(
             &(pid, window_id),
             &facts::Fact::Known(Some((window.pid, window.id))),
@@ -174,7 +183,11 @@ pub fn with_target_foreground<T>(
             },
         );
     }
-    if let Some(window) = umbriel_ipc::window_for_id(window_id) {
+    let umbriel_session = umbriel_ipc::is_session();
+    if let Some(window) = umbriel_session
+        .then(|| umbriel_ipc::window_for_id(window_id))
+        .flatten()
+    {
         policy::identity(
             &(pid, window_id),
             &facts::Fact::Known(Some((window.pid, window.id))),
@@ -224,7 +237,12 @@ pub fn with_target_foreground<T>(
             |(), prior, _cleanup| prior.map_or(Ok(()), |prior| kwin_capture::activate(prior, None)),
         );
     }
-    if kwin_helper::trusted_window_for_id(pid, window_id).is_some() {
+    let kwin_windows = kwin_helper::list_windows();
+    if kwin_windows.as_ref().is_some_and(|windows| {
+        windows
+            .iter()
+            .any(|window| window.pid == pid && window.token == window_id)
+    }) {
         // A helper token has no activation route; KWin input goes through the
         // window handles of the KWin capture adapter above.
         return Err(append_kwin_registration_hint(
@@ -233,7 +251,11 @@ pub fn with_target_foreground<T>(
             true,
         ));
     }
-    if shell_helper::trusted_window_for_id(pid, window_id).is_some() {
+    let shell_windows = shell_helper::trusted_window_ids_for_pid(pid);
+    if shell_windows
+        .as_ref()
+        .is_some_and(|ids| ids.iter().filter(|&&id| id == window_id).count() == 1)
+    {
         return transaction(
             &mut (),
             |()| {
@@ -249,6 +271,33 @@ pub fn with_target_foreground<T>(
             |(), _| shell_helper::trusted_focus_window(pid, window_id, confirm()),
             body,
             |(), (pid, prior), cleanup| shell_helper::trusted_focus_window(pid, prior, cleanup),
+        );
+    }
+    let adapters = crate::wlr_foreign_toplevel::DedicatedAdapters {
+        wayland: crate::wayland::is_wayland(),
+        niri: false,
+        sway: !matches!(sway_windows, Ok(None)),
+        umbriel: umbriel_session,
+        hyprland: crate::wayland::hyprland::is_session(),
+        kwin: kwin_windows.is_some() || crate::wayland::kwin_capture::is_confirmed_session(),
+        gnome_shell: shell_windows.is_some(),
+        injected: crate::wayland::is_inject_mode(),
+    };
+    let wlr_session = if crate::wlr_foreign_toplevel::allow_generic_wlroots(adapters) {
+        crate::wayland::ForeignToplevelSession::open(pid, window_id, confirm())?
+    } else {
+        None
+    };
+    if let Some(mut session) = wlr_session {
+        return transaction(
+            &mut session,
+            |session| match session.save(confirm())? {
+                crate::wlr_foreign_toplevel::SavePlan::AlreadyFocused => Ok(None),
+                crate::wlr_foreign_toplevel::SavePlan::NeedsActivation { prior } => Ok(Some(prior)),
+            },
+            |session, _| session.focus(confirm()),
+            body,
+            |session, prior, cleanup| session.restore(prior, cleanup),
         );
     }
     Err(append_kwin_registration_hint(
@@ -783,5 +832,120 @@ mod tests {
         assert_eq!(kwin_restore_target(10, Some(20), Some(20)), None);
         assert_eq!(kwin_restore_target(10, Some(30), Some(20)), Some(30));
         assert_eq!(kwin_restore_target(10, None, Some(20)), None);
+    }
+
+    #[test]
+    fn transaction_with_wlr_plan_activates_dispatches_and_restores_or_refuses() {
+        use crate::wlr_foreign_toplevel::{
+            check_activation, plan_restore, plan_save, ActivationState, LiveToplevel, RestorePlan,
+            SavePlan,
+        };
+        let browser = 0xff00_0000_u32;
+        let term = 0xff00_0001_u32;
+        let make = |b_act, t_act| {
+            vec![
+                LiveToplevel {
+                    protocol_id: browser,
+                    title: "New Tab".into(),
+                    app_id: "chromium".into(),
+                    activated: b_act,
+                    closed: false,
+                },
+                LiveToplevel {
+                    protocol_id: term,
+                    title: "foot".into(),
+                    app_id: "foot".into(),
+                    activated: t_act,
+                    closed: false,
+                },
+            ]
+        };
+
+        // type_text: unfocused target activates, runs body once, restores prior.
+        let mut typed = false;
+        let mut state = (make(false, true), Vec::new());
+        let outcome = transaction(
+            &mut state,
+            |(s, _)| match plan_save(browser, s).unwrap() {
+                SavePlan::AlreadyFocused => Ok(None),
+                SavePlan::NeedsActivation { prior } => Ok(Some(prior)),
+            },
+            |(s, events), _| {
+                events.push(("activate", browser));
+                s[0].activated = true;
+                s[1].activated = false;
+                anyhow::ensure!(
+                    check_activation(browser, s) == ActivationState::Confirmed,
+                    "foreground_unavailable: not activated"
+                );
+                Ok(())
+            },
+            || {
+                typed = true;
+                Ok("typed")
+            },
+            |(s, events), prior, _| {
+                if let RestorePlan::Activate(id) = plan_restore(browser, prior, s) {
+                    events.push(("restore", id));
+                }
+                Ok(())
+            },
+        );
+        assert_eq!(outcome.unwrap(), "typed");
+        assert!(typed);
+        assert_eq!(state.1, vec![("activate", browser), ("restore", term)]);
+
+        // press_key: failed activation (wrong window stays active) never invokes body.
+        let mut pressed = false;
+        let mut stuck = make(false, true);
+        let err = transaction(
+            &mut stuck,
+            |s| match plan_save(browser, s).unwrap() {
+                SavePlan::AlreadyFocused => Ok(None),
+                SavePlan::NeedsActivation { prior } => Ok(Some(prior)),
+            },
+            |s, _| {
+                anyhow::ensure!(
+                    check_activation(browser, s) == ActivationState::Confirmed,
+                    "foreground_unavailable: compositor kept wrong window active; no input was sent"
+                );
+                Ok(())
+            },
+            || {
+                pressed = true;
+                Ok("pressed")
+            },
+            |_, _, _| Ok(()),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(!pressed);
+        assert!(err.starts_with("foreground_unavailable:"));
+
+        // Restore failure after press_key ran reports that input was sent.
+        let mut pressed_once = false;
+        let mut after_ok = make(false, true);
+        let err = transaction(
+            &mut after_ok,
+            |s| match plan_save(browser, s).unwrap() {
+                SavePlan::AlreadyFocused => Ok(None),
+                SavePlan::NeedsActivation { prior } => Ok(Some(prior)),
+            },
+            |s, _| {
+                s[0].activated = true;
+                s[1].activated = false;
+                Ok(())
+            },
+            || {
+                pressed_once = true;
+                Ok("pressed")
+            },
+            |_, _, _| anyhow::bail!("prior toplevel timed out"),
+        )
+        .unwrap_err();
+        assert!(pressed_once);
+        assert!(err
+            .to_string()
+            .contains("the input was sent, but the prior focus could not be restored"));
     }
 }

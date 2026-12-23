@@ -205,6 +205,41 @@ fn type_text_routes_isolated_background_before_generic_wayland_refusal() {
     assert!(invoke.contains("execute_background_text"));
 }
 
+#[cfg(test)]
+#[test]
+fn type_text_wayland_foreground_uses_target_foreground_after_background_refusal() {
+    use crate::desktop::{Compositor, Desktop};
+    use crate::interaction::{foreground_policy, RestoreMode};
+
+    assert_eq!(
+        foreground_policy(Desktop::Wayland(Compositor::Other)).typing,
+        RestoreMode::RestorePrevious
+    );
+    let source = include_str!("type_text.rs");
+    let invoke = source
+        .rsplit_once("impl Tool for TypeTextTool {")
+        .unwrap()
+        .1
+        .split_once("async fn invoke")
+        .unwrap()
+        .1;
+    let wayland_branch = invoke
+        .find("if crate::wayland::is_wayland() {")
+        .expect("type_text must keep its native Wayland branch");
+    let tail = &invoke[wayland_branch..];
+    let bg_refusal = tail
+        .find("if !delivery.is_foreground()")
+        .expect("type_text must refuse background delivery on native Wayland");
+    let fg_guard = tail
+        .find("crate::interaction::with_target_foreground")
+        .expect("type_text must activate and verify via with_target_foreground");
+    let focused_send = tail
+        .find("wayland_focused_paced")
+        .expect("type_text must inject text only inside the verified foreground transaction");
+    assert!(bg_refusal < fg_guard && fg_guard < focused_send);
+    assert!(tail.contains("crate::interaction::session_policy().typing"));
+}
+
 // ── type_text ─────────────────────────────────────────────────────────────────
 
 pub struct TypeTextTool {

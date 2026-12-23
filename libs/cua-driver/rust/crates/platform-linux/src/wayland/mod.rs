@@ -286,10 +286,33 @@ fn remember_listed_windows(windows: &[WindowInfo]) {
             if let Some((pid, instance_id)) = window.pid.and_then(|pid| {
                 crate::proc_fs::process_instance_id(pid).map(|instance_id| (pid, instance_id))
             }) {
+                registry.retain(|&(existing_pid, existing_xid), _| {
+                    existing_xid != window.xid || existing_pid == pid
+                });
                 registry.insert((pid, window.xid), instance_id);
             }
         }
     }
+}
+
+fn listed_pid_ownership(pid: u32, window_id: u64) -> crate::wlr_foreign_toplevel::PidOwnership {
+    let entries: Vec<(u32, u64, u64)> = listed_window_registry()
+        .lock()
+        .map(|registry| {
+            registry
+                .iter()
+                .filter_map(|(&(entry_pid, entry_window), &instance)| {
+                    (entry_window == window_id).then_some((entry_pid, entry_window, instance))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    crate::wlr_foreign_toplevel::classify_pid_ownership(
+        pid,
+        window_id,
+        &entries,
+        crate::proc_fs::process_instance_id,
+    )
 }
 
 pub fn window_was_listed_for_pid(pid: u32, window_id: u64) -> bool {
@@ -2431,6 +2454,368 @@ pub fn activate_window_for_input_target(
     }
 
     Err(no_input_activation(window_id))
+}
+
+fn wlr_roundtrip(
+    connection: &Connection,
+    queue: &mut wayland_client::EventQueue<State>,
+    state: &mut State,
+    deadline: std::time::Instant,
+) -> anyhow::Result<()> {
+    bounded_roundtrip(connection, queue, state, deadline).map_err(|error| {
+        if error.is::<RoundTripTimedOut>() {
+            anyhow::anyhow!(
+                "foreground_unavailable: Wayland compositor did not answer a round trip in time"
+            )
+        } else {
+            anyhow::anyhow!("foreground_unavailable: {error:#}")
+        }
+    })
+}
+
+fn snapshot_toplevels(state: &State) -> Vec<crate::wlr_foreign_toplevel::LiveToplevel> {
+    state
+        .toplevels
+        .iter()
+        .map(
+            |(&protocol_id, tl)| crate::wlr_foreign_toplevel::LiveToplevel {
+                protocol_id,
+                title: tl.title.clone(),
+                app_id: tl.app_id.clone(),
+                activated: tl.activated,
+                closed: tl.closed,
+            },
+        )
+        .collect()
+}
+
+fn wlr_windows_from_state(state: &State) -> Vec<WindowInfo> {
+    let mut out = Vec::new();
+    for (&id, tl) in &state.toplevels {
+        if tl.closed {
+            continue;
+        }
+        let title = if tl.app_id.is_empty() {
+            tl.title.clone()
+        } else {
+            format!("{} [{}]", tl.title, tl.app_id)
+        };
+        out.push(WindowInfo {
+            xid: u64::from(id),
+            pid: None,
+            app_name: tl.app_id.clone(),
+            title,
+            is_on_screen: true,
+            z_index: None,
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        });
+    }
+    out
+}
+
+fn cached_wlr_identity(id: u64) -> Option<crate::wlr_foreign_toplevel::TargetIdentity> {
+    identity_registry()
+        .lock()
+        .ok()
+        .and_then(|registry| registry.get(&id).cloned())
+        .map(|cached| crate::wlr_foreign_toplevel::TargetIdentity {
+            title: cached.title,
+            app_id: cached.app_id,
+            app_id_exact: true,
+        })
+}
+
+fn atspi_wlr_identity(
+    pid: u32,
+    id: u64,
+    atspi_windows: &[WindowInfo],
+) -> Option<crate::wlr_foreign_toplevel::TargetIdentity> {
+    atspi_windows
+        .iter()
+        .find(|window| {
+            window.pid == Some(pid) && (window.xid == id || u64::from(window.xid as u32) == id)
+        })
+        .map(|window| crate::wlr_foreign_toplevel::TargetIdentity {
+            title: window.title.clone(),
+            app_id: window.app_name.clone(),
+            app_id_exact: false,
+        })
+}
+
+fn refresh_wlr_registry(state: &State, window_id: u64, atspi_windows: &[WindowInfo]) {
+    let existing_identities: HashMap<u64, ToplevelIdentity> = identity_registry()
+        .lock()
+        .map(|registry| registry.clone())
+        .unwrap_or_default();
+    let enriched =
+        enrich_native_windows(wlr_windows_from_state(state), atspi_windows.to_vec(), false);
+    let mut to_remember = Vec::new();
+    for window in enriched {
+        let live_title = undecorated_native_title(&window);
+        let conflicts = existing_identities.get(&window.xid).is_some_and(|prior| {
+            crate::wlr_foreign_toplevel::identity_conflicts(
+                &prior.title,
+                &prior.app_id,
+                live_title,
+                &window.app_name,
+            )
+        });
+        if conflicts {
+            continue;
+        }
+        if !existing_identities.contains_key(&window.xid) {
+            remember_identity(
+                window.xid,
+                &Toplevel {
+                    title: live_title.to_owned(),
+                    app_id: window.app_name.clone(),
+                    closed: false,
+                    activated: false,
+                },
+            );
+        }
+        to_remember.push(window);
+    }
+    remember_listed_windows(&to_remember);
+
+    let is_live_wlr_id = u32::try_from(window_id).is_ok_and(|id| state.toplevels.contains_key(&id));
+    if !is_live_wlr_id {
+        let ext_matched = ext_capture_listing().is_some_and(|ext_windows| {
+            let matched = ext_windows.iter().any(|window| window.xid == window_id);
+            remember_listed_windows(&ext_windows);
+            matched
+        });
+        if !ext_matched {
+            let matching: Vec<WindowInfo> = atspi_windows
+                .iter()
+                .filter(|window| window.xid == window_id)
+                .cloned()
+                .collect();
+            remember_listed_windows(&matching);
+        }
+    }
+}
+
+enum ConfirmOutcome {
+    Confirmed,
+    TimedOut,
+    Closed,
+}
+
+/// Live `zwlr_foreign_toplevel_manager_v1` connection held across one
+/// [`crate::interaction::with_target_foreground`] transaction on a generic
+/// wlroots compositor (such as `labwc`) with no dedicated IPC adapter.
+///
+/// Keeping a single connection alive keeps the server-assigned `protocol_id`s
+/// for both the target and previously active toplevels valid from save through
+/// restore without relying on cross-connection title lookups.
+pub(crate) struct ForeignToplevelSession {
+    conn: Connection,
+    queue: wayland_client::EventQueue<State>,
+    state: State,
+    seat: WlSeat,
+    target_protocol_id: u32,
+    target_pid: u32,
+    target_window_id: u64,
+}
+
+impl ForeignToplevelSession {
+    /// Open a session and resolve `(pid, window_id)` when the compositor
+    /// advertises `zwlr_foreign_toplevel_manager_v1`.
+    ///
+    /// Returns `Ok(None)` when the protocol is absent so callers keep the
+    /// standard no-adapter refusal. Returns `Err` with a
+    /// `foreground_unavailable:` prefix when the protocol is present but the
+    /// display is unreachable, no seat is exposed, PID ownership cannot be
+    /// verified, or the target is missing/ambiguous.
+    pub(crate) fn open(
+        pid: u32,
+        window_id: u64,
+        deadline: std::time::Instant,
+    ) -> anyhow::Result<Option<Self>> {
+        use crate::wlr_foreign_toplevel::{
+            format_resolve_error, resolve_target, verify_pid_ownership, PidOwnership,
+        };
+
+        let conn = Connection::connect_to_env().map_err(|error| {
+            anyhow::anyhow!(
+                "foreground_unavailable: could not connect to Wayland display to activate window \
+                 {window_id} for pid {pid}: {error}; no input was sent"
+            )
+        })?;
+        let mut queue = conn.new_event_queue::<State>();
+        let qh = queue.handle();
+        conn.display().get_registry(&qh, ());
+        let mut state = State::default();
+        wlr_roundtrip(&conn, &mut queue, &mut state, deadline)?;
+        if state.manager.is_none() {
+            return Ok(None);
+        }
+        for _ in 0..4 {
+            wlr_roundtrip(&conn, &mut queue, &mut state, deadline)?;
+        }
+        let Some(seat) = state.seats.selected() else {
+            anyhow::bail!(
+                "foreground_unavailable: Wayland compositor exposed \
+                 zwlr_foreign_toplevel_manager_v1 but no wl_seat to activate window {window_id} \
+                 for pid {pid}; no input was sent"
+            );
+        };
+
+        let mut ownership = listed_pid_ownership(pid, window_id);
+        let mut identity = cached_wlr_identity(window_id);
+        let mut atspi_windows: Option<Vec<WindowInfo>> = None;
+        if pid != 0
+            && crate::proc_fs::process_instance_id(pid).is_some()
+            && (ownership == PidOwnership::Unknown || identity.is_none())
+        {
+            let fetched_atspi = wayland_atspi_windows(None);
+            refresh_wlr_registry(&state, window_id, &fetched_atspi);
+            ownership = listed_pid_ownership(pid, window_id);
+            identity = cached_wlr_identity(window_id);
+            atspi_windows = Some(fetched_atspi);
+        }
+        verify_pid_ownership(pid, window_id, ownership)?;
+
+        if identity.is_none() {
+            let fetched = atspi_windows.get_or_insert_with(|| wayland_atspi_windows(None));
+            identity = atspi_wlr_identity(pid, window_id, fetched);
+        }
+        let snapshot = snapshot_toplevels(&state);
+        let target_protocol_id = resolve_target(window_id, identity.as_ref(), &snapshot)
+            .map_err(|error| anyhow::Error::msg(format_resolve_error(pid, window_id, error)))?;
+
+        Ok(Some(Self {
+            conn,
+            queue,
+            state,
+            seat,
+            target_protocol_id,
+            target_pid: pid,
+            target_window_id: window_id,
+        }))
+    }
+
+    /// Refresh live toplevel state inside the foreground transaction lock and
+    /// return whether the target must be activated (and which prior toplevel
+    /// to restore afterwards).
+    pub(crate) fn save(
+        &mut self,
+        deadline: std::time::Instant,
+    ) -> anyhow::Result<crate::wlr_foreign_toplevel::SavePlan> {
+        use crate::wlr_foreign_toplevel::{format_resolve_error, plan_save};
+        wlr_roundtrip(&self.conn, &mut self.queue, &mut self.state, deadline)?;
+        let snapshot = snapshot_toplevels(&self.state);
+        plan_save(self.target_protocol_id, &snapshot).map_err(|error| {
+            anyhow::Error::msg(format_resolve_error(
+                self.target_pid,
+                self.target_window_id,
+                error,
+            ))
+        })
+    }
+
+    /// Activate the resolved target toplevel and confirm via read-back that it
+    /// became activated before `deadline`.
+    pub(crate) fn focus(&mut self, deadline: std::time::Instant) -> anyhow::Result<()> {
+        let label = format!(
+            "Wayland window {} for pid {}",
+            self.target_window_id, self.target_pid
+        );
+        match self.activate_and_confirm(
+            self.target_protocol_id,
+            deadline,
+            &label,
+            "; no input was sent",
+        )? {
+            ConfirmOutcome::Confirmed => Ok(()),
+            ConfirmOutcome::Closed => anyhow::bail!(
+                "foreground_unavailable: {label} closed before activation was confirmed; \
+                 no input was sent"
+            ),
+            ConfirmOutcome::TimedOut => {
+                let active =
+                    crate::wlr_foreign_toplevel::active_summary(&snapshot_toplevels(&self.state));
+                anyhow::bail!(
+                    "foreground_unavailable: Wayland compositor did not confirm activation of \
+                     {label} (active: {active}); no input was sent"
+                );
+            }
+        }
+    }
+
+    /// Restore `prior` when it is still open, not already active, and focus
+    /// did not move to a third window during the transaction body.
+    pub(crate) fn restore(
+        &mut self,
+        prior: Option<u32>,
+        deadline: std::time::Instant,
+    ) -> anyhow::Result<()> {
+        use crate::wlr_foreign_toplevel::{plan_restore, RestorePlan};
+        let Some(prior_id) = prior else {
+            return Ok(());
+        };
+        wlr_roundtrip(&self.conn, &mut self.queue, &mut self.state, deadline)?;
+        let snapshot = snapshot_toplevels(&self.state);
+        let RestorePlan::Activate(id) =
+            plan_restore(self.target_protocol_id, Some(prior_id), &snapshot)
+        else {
+            return Ok(());
+        };
+        let label = format!("prior Wayland toplevel {id}");
+        match self.activate_and_confirm(id, deadline, &label, "")? {
+            ConfirmOutcome::Confirmed | ConfirmOutcome::Closed => Ok(()),
+            ConfirmOutcome::TimedOut => {
+                let active =
+                    crate::wlr_foreign_toplevel::active_summary(&snapshot_toplevels(&self.state));
+                anyhow::bail!(
+                    "Wayland compositor did not confirm activation of {label} (active: {active})"
+                );
+            }
+        }
+    }
+
+    fn activate_and_confirm(
+        &mut self,
+        protocol_id: u32,
+        deadline: std::time::Instant,
+        label: &str,
+        suffix: &str,
+    ) -> anyhow::Result<ConfirmOutcome> {
+        use crate::wlr_foreign_toplevel::{check_activation, ActivationState};
+        let Some(handle) = self.state.handles.get(&protocol_id).cloned() else {
+            return Ok(ConfirmOutcome::Closed);
+        };
+        if std::time::Instant::now() >= deadline {
+            anyhow::bail!(
+                "foreground_unavailable: action deadline expired before activating {label}{suffix}"
+            );
+        }
+        handle.activate(&self.seat);
+        let mut closed = false;
+        let confirmed = crate::interaction::confirm(deadline, |limit| -> anyhow::Result<bool> {
+            wlr_roundtrip(&self.conn, &mut self.queue, &mut self.state, limit)?;
+            let snapshot = snapshot_toplevels(&self.state);
+            match check_activation(protocol_id, &snapshot) {
+                ActivationState::Confirmed => Ok(true),
+                ActivationState::Pending => Ok(false),
+                ActivationState::Closed => {
+                    closed = true;
+                    Ok(true)
+                }
+            }
+        })?;
+        if closed {
+            Ok(ConfirmOutcome::Closed)
+        } else if confirmed {
+            Ok(ConfirmOutcome::Confirmed)
+        } else {
+            Ok(ConfirmOutcome::TimedOut)
+        }
+    }
 }
 
 /// Query one `wl_output`'s pixel dimensions via a short Wayland roundtrip,
@@ -6685,6 +7070,85 @@ mod tests {
         assert!(window_was_listed_for_pid(pid, window_id));
         assert!(!window_was_listed_for_pid(pid + 1, window_id));
         assert!(!window_was_listed_for_pid(pid, window_id + 1));
+    }
+
+    #[test]
+    fn remember_listed_windows_replaces_stale_owner_and_verifies_live_pid() {
+        use crate::wlr_foreign_toplevel::PidOwnership;
+        let pid = std::process::id();
+        let window_id = 0x000f_6711_0001_u64;
+        let prior_pid = u32::MAX - 1;
+        listed_window_registry()
+            .lock()
+            .unwrap()
+            .insert((prior_pid, window_id), 42);
+        remember_listed_windows(&[WindowInfo {
+            xid: window_id,
+            pid: Some(pid),
+            app_name: "chromium".into(),
+            title: "New Tab [chromium]".into(),
+            is_on_screen: true,
+            z_index: None,
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        }]);
+        assert!(window_was_listed_for_pid(pid, window_id));
+        assert!(!listed_window_registry()
+            .lock()
+            .unwrap()
+            .contains_key(&(prior_pid, window_id)));
+        assert_eq!(listed_pid_ownership(pid, window_id), PidOwnership::Verified);
+        assert_eq!(
+            listed_pid_ownership(u32::MAX, window_id),
+            PidOwnership::Mismatch {
+                owner_pid: Some(pid),
+            }
+        );
+    }
+
+    #[test]
+    fn refresh_wlr_registry_preserves_conflicting_cached_identity() {
+        let protocol_id = 0xff00_6711_u32;
+        let window_id = u64::from(protocol_id);
+        let pid = std::process::id();
+        remember_identity(
+            window_id,
+            &Toplevel {
+                title: "New Tab".into(),
+                app_id: "chromium".into(),
+                closed: false,
+                activated: false,
+            },
+        );
+        let mut state = State::default();
+        state.toplevels.insert(
+            protocol_id,
+            Toplevel {
+                title: "bash".into(),
+                app_id: "foot".into(),
+                closed: false,
+                activated: true,
+            },
+        );
+        let atspi = [WindowInfo {
+            xid: 0x000f_6711_0002,
+            pid: Some(pid),
+            app_name: "foot".into(),
+            title: "bash".into(),
+            is_on_screen: true,
+            z_index: None,
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        }];
+        refresh_wlr_registry(&state, window_id, &atspi);
+        let identity = cached_wlr_identity(window_id).expect("cached identity preserved");
+        assert_eq!(identity.title, "New Tab");
+        assert_eq!(identity.app_id, "chromium");
+        assert!(!window_was_listed_for_pid(pid, window_id));
     }
 
     #[test]

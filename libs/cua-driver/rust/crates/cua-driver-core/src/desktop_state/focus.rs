@@ -478,6 +478,9 @@ impl Dispatch {
         let state = &mut *state;
         if let Some(loan) = state.loan.as_mut().filter(|l| Arc::ptr_eq(owner, &l.owner)) {
             loan.expire(now);
+            if loan.busy && loan.release == Release::Interrupted {
+                loan.revoke("target closed");
+            }
             if loan.phase != Phase::Holding || !loan.busy {
                 loan.revoke("no checked worker owns the desktop");
             } else if loan.ticket != epoch {
@@ -1353,6 +1356,22 @@ mod tests {
         })
         .await
         .unwrap();
+
+        for probe in [Dispatch::admit, Dispatch::check] {
+            request(async {
+                let worker = Worker::begin(TARGET, PRIOR, Mode::Background, |_| Ok(())).unwrap();
+                worker.checked(desktop().snapshot().epoch).unwrap();
+                let error = worker
+                    .run(|| {
+                        desktop().publish(Event::Close(TARGET));
+                        probe(&Dispatch::current())
+                    })
+                    .unwrap_err();
+                assert_eq!(error.to_string(), "input interrupted: target closed");
+            })
+            .await
+            .unwrap();
+        }
     }
 
     #[tokio::test(start_paused = true)]

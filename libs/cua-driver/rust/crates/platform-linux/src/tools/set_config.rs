@@ -18,6 +18,7 @@ fn with_cursor_motion_config_properties(mut schema: Value) -> Value {
         properties.extend(cursor_overlay::motion_defaults::config_schema_properties());
         properties.extend(cursor_overlay::badge_mode::config_schema_properties());
         properties.extend(cursor_overlay::cursor_options::config_schema_properties());
+        properties.extend(cua_driver_core::image_defaults::config_schema_properties());
         properties.extend(cua_driver_core::walk_defaults::config_schema_properties(
             super::get_window_state::WALK_LIMITS,
         ));
@@ -64,6 +65,9 @@ impl Tool for SetConfigTool {
         ) {
             return ToolResult::error(message);
         }
+        if let Err(message) = cua_driver_core::image_defaults::check_config_args(&args) {
+            return ToolResult::error(message);
+        }
         let motion_keys = match cursor_overlay::motion_defaults::apply_config_args(&args) {
             Ok(keys) => keys,
             Err(message) => return ToolResult::error(message),
@@ -73,6 +77,10 @@ impl Tool for SetConfigTool {
             Err(message) => return ToolResult::error(message),
         };
         let option_keys = match cursor_overlay::cursor_options::apply_config_args(&args) {
+            Ok(keys) => keys,
+            Err(message) => return ToolResult::error(message),
+        };
+        let image_keys = match cua_driver_core::image_defaults::apply_config_args(&args) {
             Ok(keys) => keys,
             Err(message) => return ToolResult::error(message),
         };
@@ -86,6 +94,7 @@ impl Tool for SetConfigTool {
         let mut cfg = self.state.config.write().unwrap();
         let mut parts: Vec<String> = motion_keys
             .iter()
+            .chain(&image_keys)
             .map(|key| format!("{key} (applies to sessions started from now on)"))
             .collect();
         parts.extend(
@@ -120,6 +129,7 @@ impl Tool for SetConfigTool {
         };
         ToolResult::text(msg).with_structured(json!({
             "max_image_dimension": cfg.max_image_dimension,
+            "image": cua_driver_core::image_defaults::config_json(),
             "get_window_state": cua_driver_core::walk_defaults::config_json(
                 super::get_window_state::WALK_LIMITS,
             ),

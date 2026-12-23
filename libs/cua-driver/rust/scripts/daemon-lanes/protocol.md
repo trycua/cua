@@ -21,9 +21,16 @@ driver interface. Public MCP clients continue to speak ordinary MCP.
 
 | Surface | Fields | Scope |
 | --- | --- | --- |
-| live | pid, foreground | A bound PID exposes only computer. An unbound session starts without a selection. |
+| live | pid, foreground, allow_foreground?, image? | A bound PID exposes only computer. An unbound session starts without a selection. |
 | tools | text_only | The policy-filtered MCP registry, including existing metadata and skill methods. |
 | cli | none | The same daemon call path with CLI response and ownership rules. |
+
+An optional `allow_foreground: true` permits app and browser activation while
+keeping input and capture in background mode. The broader `foreground: true`
+also enables foreground input. Both remain subject to the daemon policy.
+An optional `image` object overrides saved settings for this connection.
+It accepts `format` (`png` or `jpeg`) and `quality` (1 to 95). Omit unset
+options when talking to older daemons.
 
 3. Check the normal daemon acknowledgement. Its result contains
    `session_begin: true`, version 1, the daemon-minted session and a mapping.

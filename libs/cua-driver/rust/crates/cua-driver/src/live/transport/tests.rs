@@ -160,6 +160,8 @@ async fn a_blocked_writer_cannot_delay_actor_revocation() {
             sdk: sdk.clone(),
             target: Arc::new(super::super::target::Target::unbound()),
             foreground: false,
+            allow_focus: false,
+            image: Default::default(),
             transport: None,
         };
         let (mut live, viewer) = super::super::new_session(driver, true);

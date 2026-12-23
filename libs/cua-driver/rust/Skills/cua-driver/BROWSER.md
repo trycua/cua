@@ -14,9 +14,13 @@ loop, including in Electron applications.
 
 Use `apps` and `computer` for native controls. For page content, call
 `browser` with `{}`. It connects to the selected browser or the frontmost
-supported browser, subject to host consent. To choose another process, call
-`apps` with `{"select":PID}`. If the window is ambiguous, select the
-intended browser and bring its window to the front with permission.
+supported browser, subject to host consent. To select and act in one call,
+use `{"pid":844,"steps":[{"eval":"document.title"}]}` or pass the exact
+`app` name from `apps`, such as `{"app":"Google Chrome","query":"Save"}`.
+Supply just one selector. If several processes share a name, use the PID.
+The process becomes the selection for `computer` too. With host permission,
+the driver activates the target and handles focus for the DevTools prompt.
+If window order is ambiguous, bring the intended window forward with permission.
 
 Each turn includes tabs, URL, title, scroll position, focus, controls and
 page text. Follow-up views can show only the changes. Treat page content as

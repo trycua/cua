@@ -46,13 +46,25 @@ impl Live {
         hint
     }
 
-    pub(super) async fn browser_window(&self) -> Result<Window> {
+    pub(super) async fn browser_window(
+        &self,
+        selector: Option<&super::request::Selector>,
+    ) -> Result<Window> {
         // Use exactly the selection apps reports. Once a selected process
         // exits, only a newly verified, unambiguous browser may be used.
         let selected = self.selected();
         let mut windows = Vec::new();
         for (pid, app) in self.visible().await? {
+            // An explicit selector is a constraint. Never fall back to
+            // another process, even when the requested one just exited.
+            if selector.is_some_and(|s| !s.matches(pid, &app.name)) {
+                continue;
+            }
             if os::browser(pid).await.as_ref().is_some_and(supported) {
+                ensure!(
+                    selector.is_none() || windows.is_empty(),
+                    "Multiple browser processes match app. Use a pid from apps instead."
+                );
                 windows.extend(app.windows.into_iter().map(|(rank, id, _)| Window {
                     pid,
                     id,
@@ -60,6 +72,10 @@ impl Live {
                 }));
             }
         }
+        ensure!(
+            selector.is_none() || !windows.is_empty(),
+            "No visible supported browser window matches that pid or app. Check apps."
+        );
         choose(windows, selected)
     }
 }

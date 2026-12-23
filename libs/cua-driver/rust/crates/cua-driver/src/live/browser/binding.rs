@@ -155,6 +155,17 @@ fn accepted(reply: &ToolResult, data: &Value) -> Result<()> {
     Ok(())
 }
 
+// Only this preflight refusal proves that setup did nothing and needs
+// the same browser in front. Never retry a consent or input failure.
+fn needs_prompt_focus(data: &Value, pid: u32) -> bool {
+    let refusal = &data["refusal"];
+    let detail = &refusal["detail"];
+    refusal["code"] == "background_unavailable"
+        && detail["browser_pid"] == pid
+        && detail["alternative_delivery_mode"] == "foreground"
+        && detail["visible_effects"] == false
+}
+
 impl Host<'_> {
     pub(super) fn binding(&self) -> Result<&Binding> {
         self.live
@@ -192,16 +203,23 @@ impl Host<'_> {
         Ok((data, reply))
     }
 
-    // This is the only automatic retry. It runs before any step is dispatched,
-    // never in response to failure or uncertain delivery of an input command.
-    pub(super) async fn attach(&mut self) -> Result<()> {
-        let window = match self.live.browser_window().await {
+    // Resolve a single window for the entire batch before dispatching steps.
+    pub(super) async fn attach(&mut self, selector: Option<&request::Selector>) -> Result<()> {
+        let window = match self.live.browser_window(selector).await {
             Ok(window) => window,
             Err(error) => {
-                self.live.browser.detach();
+                if selector.is_none() {
+                    self.live.browser.detach();
+                }
                 return Err(error);
             }
         };
+        if selector.is_some() {
+            self.live.bind(window.pid).await?;
+            if self.live.driver.check_focus(self.desktop).is_ok() {
+                self.live.driver.focus_window(window.id).await?;
+            }
+        }
         if self.live.browser.attached().is_some_and(|b| {
             b.driver.target.pid == window.pid
                 && b.window_id == window.id
@@ -227,7 +245,7 @@ impl Host<'_> {
         }
         self.live.browser.detach();
         let mut driver = self.live.driver.clone();
-        if self.live.selected() != Some(window.pid) {
+        if selector.is_none() && self.live.selected() != Some(window.pid) {
             driver.target = Arc::new(Target::select(window.pid)?);
         }
         let anchor = json!({"pid":window.pid,"window_id":window.id});
@@ -238,20 +256,7 @@ impl Host<'_> {
             data["refusal"]["code"].as_str(),
             Some("browser_requires_setup" | "browser_consent_required")
         ) {
-            let mut setup = anchor.clone();
-            setup["strategy"] = json!({"kind":"existing_profile"});
-            setup["delivery_mode"] = json!(self.delivery());
-            let (prep, receipt) = self.send(&driver, "browser_prepare", setup).await?;
-            accepted(&receipt, &prep)?;
-            ensure!(
-                prep["prepared"] == true,
-                "Browser setup unavailable: {}",
-                prep["message"]
-            );
-            ensure!(
-                prep["prepared_pid"].is_null() || prep["prepared_pid"] == window.pid,
-                "Browser process changed during setup. Check apps."
-            );
+            self.prepare(&driver, window, anchor.clone()).await?;
             (data, reply) = self.send(&driver, "get_browser_state", anchor).await?;
         }
         accepted(&reply, &data)?;
@@ -271,6 +276,41 @@ impl Host<'_> {
             pinned,
             last_view: None,
         }));
+        Ok(())
+    }
+
+    async fn prepare(
+        &self,
+        driver: &Driver,
+        window: discovery::Window,
+        mut setup: Value,
+    ) -> Result<()> {
+        setup["strategy"] = json!({"kind":"existing_profile"});
+        setup["delivery_mode"] = json!(self.delivery());
+        let (mut prep, mut receipt) = self.send(driver, "browser_prepare", setup.clone()).await?;
+        if !driver.foreground && needs_prompt_focus(&prep, window.pid) {
+            driver.check_focus(self.desktop).map_err(|reason| Refusal {
+                code: "background_unavailable".into(),
+                message: format!(
+                    "The DevTools approval prompt needs this browser in front. {reason}"
+                ),
+            })?;
+            driver.focus_window(window.id).await?;
+            // Only setup may use foreground delivery under --allow-foreground.
+            // Page actions still use the connection's original delivery mode.
+            setup["delivery_mode"] = json!("foreground");
+            (prep, receipt) = self.send(driver, "browser_prepare", setup).await?;
+        }
+        accepted(&receipt, &prep)?;
+        ensure!(
+            prep["prepared"] == true,
+            "Browser setup unavailable: {}",
+            prep["message"]
+        );
+        ensure!(
+            prep["prepared_pid"].is_null() || prep["prepared_pid"] == window.pid,
+            "Browser process changed during setup. Check apps."
+        );
         Ok(())
     }
 
@@ -332,6 +372,34 @@ impl Host<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_matching_no_effects_preflight_can_trigger_automatic_focus() {
+        let data = json!({"refusal":{
+            "code":"background_unavailable",
+            "detail":{"browser_pid":12,"visible_effects":false,"alternative_delivery_mode":"foreground"}
+        }});
+        assert!(needs_prompt_focus(&data, 12));
+        assert!(!needs_prompt_focus(&data, 13));
+        for field in [
+            "browser_pid",
+            "visible_effects",
+            "alternative_delivery_mode",
+        ] {
+            let mut incomplete = data.clone();
+            incomplete["refusal"]["detail"]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            assert!(!needs_prompt_focus(&incomplete, 12));
+        }
+        let mut effect = data.clone();
+        effect["refusal"]["detail"]["visible_effects"] = json!(true);
+        assert!(!needs_prompt_focus(&effect, 12));
+        let mut denied = data;
+        denied["refusal"]["code"] = json!("browser_consent_required");
+        assert!(!needs_prompt_focus(&denied, 12));
+    }
 
     fn tab(id: &str, active: bool) -> Tab {
         Tab {

@@ -13,6 +13,7 @@ use super::{
 };
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
+use cua_driver_core::image_defaults::ImageDefaults;
 use cua_driver_core::image_utils::{png_bytes_to_jpeg, ScreenshotEncoding};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -46,7 +47,7 @@ impl Default for Capture {
 }
 
 impl Capture {
-    pub fn parse(args: &Value) -> Result<Self> {
+    pub fn parse(args: &Value, defaults: ImageDefaults) -> Result<Self> {
         let max_dim = match args.get("max_width").filter(|n| !n.is_null()) {
             None => Self::default().max_dim,
             Some(n) => n
@@ -55,13 +56,7 @@ impl Capture {
                 .filter(|n| *n > 0)
                 .context("max_width must be a positive integer")?,
         };
-        let encoding = ScreenshotEncoding::from_args(
-            "format",
-            args.get("format"),
-            "quality",
-            args.get("quality"),
-        )
-        .map_err(anyhow::Error::msg)?;
+        let encoding = defaults.encoding(args).map_err(anyhow::Error::msg)?;
         Ok(Self { max_dim, encoding })
     }
 
@@ -127,12 +122,13 @@ impl Film {
         Some(frame)
     }
 
-    fn replay(&self, output: &mut Vec<Value>) {
+    async fn replay(&self, output: &mut Vec<Value>, capture: Capture) -> Result<()> {
         for (i, (at, frame)) in self.recent.iter().enumerate() {
             let sequence = self.sequence - self.recent.len() as u64 + i as u64 + 1;
             output.push(json!({"type":"text","text":format!("Historical preview #{sequence}, {} ms ago. Do not use for input.",at.elapsed().as_millis())}));
-            output.push((**frame).clone());
+            output.push(capture.encode((**frame).clone()).await?);
         }
+        Ok(())
     }
 }
 
@@ -394,7 +390,7 @@ impl Camera {
             .flatten()
     }
 
-    pub fn report(&mut self, log: &mut Journal, replay: bool) {
+    pub async fn report(&mut self, log: &mut Journal, replay: Option<Capture>) -> Result<()> {
         let film = self.film.borrow().clone();
         let ended = self.ended();
         let samples = film.samples - self.reported.0;
@@ -418,9 +414,10 @@ impl Camera {
                 self.window
             ));
         }
-        if replay {
-            film.replay(&mut log.content);
+        if let Some(capture) = replay {
+            film.replay(&mut log.content, capture).await?;
         }
+        Ok(())
     }
 
     pub async fn verify_pixels(&mut self, check: FrameCheck) -> Result<()> {
@@ -685,7 +682,7 @@ mod tests {
         let same = json!({"data":"same"});
         let (sender, mut camera) = camera(&same);
         let mut log = Journal::new(0);
-        camera.report(&mut log, false);
+        camera.report(&mut log, None).await.unwrap();
         sender.send_modify(|f| {
             for n in 0..5 {
                 f.push(Instant::now(), json!({"data":n.to_string()}));
@@ -697,13 +694,13 @@ mod tests {
             f.push(Instant::now(), same.clone());
         });
         assert!(!camera.wait_for_change(Duration::ZERO).await);
-        camera.report(&mut log, false);
+        camera.report(&mut log, None).await.unwrap();
         let history = log.history.take().unwrap();
         assert_eq!(history["new_frames"], 6);
         assert_eq!(history["samples"], 7);
         assert_eq!(history["overwritten"], 2);
         assert_eq!(history["frames"][0]["sequence"], 4);
-        camera.report(&mut log, false);
+        camera.report(&mut log, None).await.unwrap();
         assert_eq!(log.history.unwrap()["new_frames"], 0);
         assert!(log.content.is_empty());
     }
@@ -714,7 +711,7 @@ mod tests {
         let (sender, mut camera) = camera(&frame);
         let mut log = Journal::new(0);
         sender.send_modify(|film| film.fail(Instant::now(), "blocked".into()));
-        camera.report(&mut log, false);
+        camera.report(&mut log, None).await.unwrap();
         assert_eq!(
             log.content[0]["text"],
             "Preview unavailable for window 1: blocked"
@@ -722,9 +719,12 @@ mod tests {
         sender.send_modify(|film| {
             film.push(Instant::now(), frame);
         });
-        camera.report(&mut log, false);
+        camera.report(&mut log, None).await.unwrap();
         assert_eq!(log.content.len(), 1);
-        camera.report(&mut log, true);
+        camera
+            .report(&mut log, Some(Capture::default()))
+            .await
+            .unwrap();
         assert!(log.content[1]["text"]
             .as_str()
             .unwrap()

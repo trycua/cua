@@ -20,15 +20,21 @@ observation, input delivery, and safety guards on macOS, Windows, and Linux.
 
 ## Start with the packed live surface
 
-When you launch `cua-driver mcp` (or lock it to one process with `--pid PID`),
-the server exposes a minimal surface built for tight loops:
+Use the packed tools in `cua-driver mcp` to select an app or a browser and
+act on it. The host controls which operations can bring a window forward.
 
 | Tool | What it does |
 | --- | --- |
-| `apps` | `{}` lists apps with visible windows. `{"select": PID}` binds `computer` to that process; `{"launch": "Name"}` launches and selects it when offered. |
+| `apps` | `{}` lists apps with visible windows. Use `{"select": PID}` or `{"launch": "Name"}` to bind `computer` to a process. Add `"focus": true` to a selection or launch to activate it when permitted. |
+| `browser` | Pass `pid` or `app` with the page steps to [select a browser and act in one call](/cua-driver/guides/browsers). This avoids a race between parallel tool calls. |
 | `computer` | `{}` captures the window and mints a single-use `view`. `{"view": N, "actions": [...]}` runs up to 12 ordered actions against that view and returns receipts plus the next view in one round-trip. `{"stop": true}` cancels an in-flight turn and clears the watch. |
 
-Start a single-app live session over stdio:
+For a voice or video host, `--allow-foreground` permits window activation for
+app focus, browser targeting and DevTools approval. The tool schemas stay
+the same with or without this permission. Add `--image-format jpeg` and
+`--image-quality 75` to set screenshot defaults for both tools.
+
+Use `--pid` to expose only `computer` and lock it to one process over stdio.
 
 ```bash test="cli-shape" id="cua-driver-mcp-pid"
 cua-driver mcp --direct --pid 12345
@@ -178,7 +184,8 @@ session and stream function calls while watching frames:
   [Set permissions](/cua-driver/guides/permissions).
 - **Prefer background delivery.** Keep background delivery as the default so
   the user can continue typing and clicking in other apps without focus fights.
-  Only opt into `--foreground` when the target app requires visible focus.
+  Use `--allow-foreground` for activation alone and `--foreground` when the
+  app requires foreground input.
 - **Verify before claiming done.** A successful dispatch receipt proves input
   was delivered, not that the application committed the change. Read the
   returned `view` (or call `verify_state`) before finishing a task.

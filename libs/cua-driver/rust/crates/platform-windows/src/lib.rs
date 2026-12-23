@@ -87,6 +87,12 @@ mod process_selection;
 #[cfg(any(target_os = "windows", test))]
 mod typing_turn;
 
+// Pure target-aware Chromium classification for hybrid native windows (e.g.
+// Win32/WPF/Office frames embedding CEF/WebView2 children); cfg-independent so
+// its unit tests run on any host.
+#[cfg(any(target_os = "windows", test))]
+mod hybrid_chromium;
+
 // Pure routing and refusal contract for untargeted background `type_text` on an
 // unfocused window; cfg-independent so its unit tests run on any host.
 #[cfg(any(target_os = "windows", test))]

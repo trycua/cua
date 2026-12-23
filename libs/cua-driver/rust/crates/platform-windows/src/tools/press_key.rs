@@ -17,6 +17,15 @@ use super::impl_::{
     position_keyboard_cursor, resolve_onscreen_point_with_scroll, ToolState,
 };
 
+/// Pixel-focused background chords cannot update `GetKeyState` and cannot be
+/// safely routed as window-level shortcuts, matching `hotkey` without gating on
+/// `has_chromium_descendant`. Unmodified pixel-focused keystrokes still flow to
+/// `would_be_silently_dropped` so native and embedded-WebView2 `px/background`
+/// key taps continue working.
+fn px_focus_drops_background_key(px_focus: bool, has_modifiers: bool) -> bool {
+    px_focus && has_modifiers
+}
+
 /// Resolve only the admitted control's native message target. UIA SetFocus
 /// is not a background preparation step: providers can activate their frame.
 fn native_background_key_target(
@@ -247,13 +256,21 @@ impl Tool for PressKeyTool {
 
         // Classify known background drops before touching UIA focus. Focusing
         // first made an honest Chromium refusal transiently activate the target.
-        let event_kind = if mods.is_empty() {
-            EventKind::Keystroke
-        } else {
+        let has_modifiers = !mods.is_empty();
+        let event_kind = if has_modifiers {
             EventKind::KeyCombo
+        } else {
+            EventKind::Keystroke
         };
         if delivery.is_background()
-            && crate::input::delivery::would_be_silently_dropped(hwnd, event_kind)
+            && (px_focus_drops_background_key(px_focus, has_modifiers)
+                || crate::input::delivery::background_key_would_be_dropped(
+                    hwnd,
+                    event_kind,
+                    has_modifiers && elem_idx.is_some(),
+                    &admitted,
+                )
+                .await)
         {
             return crate::input::delivery::background_unavailable_error(hwnd, event_kind);
         }
@@ -427,7 +444,7 @@ impl Tool for PressKeyTool {
 
 #[cfg(test)]
 mod tests {
-    use super::element_in_embedded_webview;
+    use super::{element_in_embedded_webview, px_focus_drops_background_key};
 
     const OWNER: u64 = 0x100;
     const EDIT: u64 = 0x200;
@@ -493,5 +510,13 @@ mod tests {
             is_chromium,
             parent
         ));
+    }
+
+    #[test]
+    fn px_focus_refuses_background_chords_without_blocking_plain_keys() {
+        assert!(!px_focus_drops_background_key(false, false));
+        assert!(!px_focus_drops_background_key(false, true));
+        assert!(!px_focus_drops_background_key(true, false));
+        assert!(px_focus_drops_background_key(true, true));
     }
 }

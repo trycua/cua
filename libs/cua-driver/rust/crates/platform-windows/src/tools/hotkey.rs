@@ -337,7 +337,14 @@ impl Tool for HotkeyTool {
             EventKind::Keystroke
         };
         if delivery.is_background()
-            && (px_focus || crate::input::delivery::would_be_silently_dropped(hwnd, event_kind))
+            && (px_focus
+                || crate::input::delivery::background_key_would_be_dropped(
+                    hwnd,
+                    event_kind,
+                    has_modifiers && elem_idx.is_some(),
+                    &admitted,
+                )
+                .await)
         {
             // A menu command applies to the entire window. Never substitute
             // it for input aimed at a control or a guessed window of the PID.

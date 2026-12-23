@@ -20,6 +20,7 @@
 
 use anyhow::{bail, Result};
 use cua_driver_core::desktop_state::{desktop, Dispatch};
+use std::collections::HashSet;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 use windows::core::BOOL;
@@ -227,22 +228,43 @@ const KEY_DELAY_MS: u64 = 4;
 
 pub(crate) const POST_TARGET_ANSWER_MS: u32 = 2000;
 
-/// Every window below `parent`, at any depth.
-fn descendant_windows(parent: HWND) -> Vec<HWND> {
+/// Maximum descendant HWNDs collected before failing closed (`None`).
+const MAX_DESCENDANT_WINDOWS: usize = 4096;
+
+/// Maximum distinct UI threads collected per window before failing closed (`None`).
+const MAX_WINDOW_UI_THREADS: usize = 256;
+
+/// Every window below `parent`, at any depth, up to [`MAX_DESCENDANT_WINDOWS`].
+/// Returns `None` if the tree exceeds the cap so callers can fail closed
+/// instead of walking an unbounded window hierarchy.
+fn descendant_windows(parent: HWND) -> Option<Vec<HWND>> {
+    struct Collect {
+        windows: Vec<HWND>,
+        overflowed: bool,
+    }
+
     unsafe extern "system" fn collect(child: HWND, lparam: LPARAM) -> BOOL {
-        (*(lparam.0 as *mut Vec<HWND>)).push(child);
+        let state = &mut *(lparam.0 as *mut Collect);
+        if state.windows.len() >= MAX_DESCENDANT_WINDOWS {
+            state.overflowed = true;
+            return FALSE;
+        }
+        state.windows.push(child);
         TRUE
     }
 
-    let mut windows = Vec::new();
+    let mut state = Collect {
+        windows: Vec::new(),
+        overflowed: false,
+    };
     unsafe {
         let _ = EnumChildWindows(
             Some(parent),
             Some(collect),
-            LPARAM(&mut windows as *mut Vec<HWND> as isize),
+            LPARAM(&mut state as *mut Collect as isize),
         );
     }
-    windows
+    (!state.overflowed).then_some(state.windows)
 }
 
 /// If any UI thread under the target has a focused child window that's a
@@ -268,10 +290,15 @@ fn focused_descendant(parent: HWND) -> Option<HWND> {
         return None;
     }
 
+    let descendants = descendant_windows(parent)?;
+    let mut seen_threads = HashSet::from([parent_thread]);
     let mut target_threads = vec![parent_thread];
-    for child in descendant_windows(parent) {
+    for child in descendants {
         let thread = unsafe { GetWindowThreadProcessId(child, None) };
-        if thread != 0 && !target_threads.contains(&thread) {
+        if thread != 0 && seen_threads.insert(thread) {
+            if target_threads.len() >= MAX_WINDOW_UI_THREADS {
+                return None;
+            }
             target_threads.push(thread);
         }
     }
@@ -354,17 +381,12 @@ pub(crate) fn probe_unfocused_text_target(hwnd: u64, pid: u32) -> UnfocusedTextP
     if frame.0.is_null() {
         return UnfocusedTextProbe::Unknown;
     }
-    let descendants = descendant_windows(frame);
-    let mut threads = Vec::new();
-    for window in std::iter::once(frame).chain(descendants.iter().copied()) {
-        let thread = unsafe { GetWindowThreadProcessId(window, None) };
-        if thread == 0 {
-            return UnfocusedTextProbe::Unknown;
-        }
-        if !threads.contains(&thread) {
-            threads.push(thread);
-        }
-    }
+    let Some(descendants) = descendant_windows(frame) else {
+        return UnfocusedTextProbe::Unknown;
+    };
+    let Some(threads) = window_ui_threads(frame, &descendants) else {
+        return UnfocusedTextProbe::Unknown;
+    };
     let mut focused_elsewhere = false;
     for thread in threads {
         let Some(focus) = thread_focus_hwnd(thread) else {
@@ -407,6 +429,83 @@ fn thread_focus_hwnd(thread: u32) -> Option<HWND> {
     };
     unsafe { GetGUIThreadInfo(thread, &mut info) }.ok()?;
     Some(info.hwndFocus)
+}
+
+fn window_ui_threads(frame: HWND, descendants: &[HWND]) -> Option<Vec<u32>> {
+    let mut seen = HashSet::new();
+    let mut threads = Vec::new();
+    for window in std::iter::once(frame).chain(descendants.iter().copied()) {
+        let thread = unsafe { GetWindowThreadProcessId(window, None) };
+        if thread == 0 {
+            return None;
+        }
+        if seen.insert(thread) {
+            if threads.len() >= MAX_WINDOW_UI_THREADS {
+                return None;
+            }
+            threads.push(thread);
+        }
+    }
+    Some(threads)
+}
+
+/// Return `Some(true)` if `target` is a Chromium-family window or sits beneath
+/// one before reaching `owner`, `Some(false)` if its ancestry reaches `owner`
+/// without hitting a Chromium-family class, and `None` (fail-closed) if any
+/// class name or parent link cannot be read or the walk fails to reach `owner`.
+pub(crate) fn hwnd_in_chromium_ancestry(target: u64, owner: u64) -> Option<bool> {
+    crate::hybrid_chromium::hwnd_in_chromium_subtree(
+        target,
+        owner,
+        |hwnd| class_name(HWND(hwnd as *mut _)),
+        |hwnd| unsafe { GetAncestor(HWND(hwnd as *mut _), GA_PARENT) }.0 as usize as u64,
+    )
+}
+
+/// Classify where keyboard focus sits for a hybrid native/Chromium window by
+/// inspecting every UI thread owning `hwnd` or a descendant.
+///
+/// Inspects both focused HWNDs inside `hwnd` and non-null focused HWNDs outside
+/// `hwnd` on those same UI threads (such as owned Chromium/CEF/WebView2 popups,
+/// which are not `IsChild` descendants of `hwnd`). Fails closed
+/// (`HybridFocus::Unknown`) if any handle, enumeration cap
+/// ([`MAX_DESCENDANT_WINDOWS`] / [`MAX_WINDOW_UI_THREADS`]), thread ID,
+/// `GetGUIThreadInfo` call, class name, or parent link cannot be read cleanly.
+pub(crate) fn probe_hybrid_focus(hwnd: u64) -> crate::hybrid_chromium::HybridFocus {
+    let frame = HWND(hwnd as *mut _);
+    // A null parent would enumerate the whole desktop.
+    if frame.0.is_null() {
+        return crate::hybrid_chromium::HybridFocus::Unknown;
+    }
+    let Some(descendants) = descendant_windows(frame) else {
+        return crate::hybrid_chromium::HybridFocus::Unknown;
+    };
+    let Some(threads) = window_ui_threads(frame, &descendants) else {
+        return crate::hybrid_chromium::HybridFocus::Unknown;
+    };
+    let mut focused_in_owner = Vec::new();
+    let mut focused_external = Vec::new();
+    for thread in threads {
+        let Some(focus) = thread_focus_hwnd(thread) else {
+            return crate::hybrid_chromium::HybridFocus::Unknown;
+        };
+        if focus.0.is_null() {
+            continue;
+        }
+        let raw = focus.0 as usize as u64;
+        if focus == frame || unsafe { IsChild(frame, focus) }.as_bool() {
+            focused_in_owner.push(raw);
+        } else {
+            focused_external.push(raw);
+        }
+    }
+    crate::hybrid_chromium::classify_focused_hwnds(
+        &focused_in_owner,
+        &focused_external,
+        hwnd,
+        |window| class_name(HWND(window as *mut _)),
+        |window| unsafe { GetAncestor(HWND(window as *mut _), GA_PARENT) }.0 as usize as u64,
+    )
 }
 
 /// The one text control untargeted text can only be meant for, in a window

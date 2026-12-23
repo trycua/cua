@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.22.4](https://github.com/trycua/cua/compare/cua-spacesd-v0.22.3...cua-spacesd-v0.22.4) (2026-12-23)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** fall back when VideoToolbox rejects ConstrainedBaseline ([#10166](https://github.com/trycua/cua/issues/10166)) ([dd61822](https://github.com/trycua/cua/commit/dd6182287e479b068cb7f3ddb37cbd551db9a2d1)), closes [#7087](https://github.com/trycua/cua/issues/7087)
+
 ## [0.22.3](https://github.com/trycua/cua/compare/cua-spacesd-v0.22.2...cua-spacesd-v0.22.3) (2026-12-22)
 
 

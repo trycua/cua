@@ -231,6 +231,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let id = ClaimIdentity {
             token: Some(tok.clone()),
             hostname: None,
+            create_id: None,
         };
         let mut line = serde_json::json!({"mode": "claim", "i": i, "name": name});
         let outcome: Result<(u16, f64), String> = async {

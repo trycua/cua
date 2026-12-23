@@ -821,6 +821,7 @@ impl QemuRuntime {
         let id = ClaimIdentity {
             token: token.clone(),
             hostname: Some(st.name.clone()),
+            create_id: None,
         };
         identity
             .renew(&ep, &current, &id, true, spec.ready_timeout)
@@ -1386,6 +1387,7 @@ mod tests {
             headless: false,
             bulk: false,
             tpm: false,
+            create_id: None,
             egress: None,
             network: None,
             netns: false,

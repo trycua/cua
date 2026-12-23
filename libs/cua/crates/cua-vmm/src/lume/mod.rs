@@ -646,15 +646,22 @@ struct CloneGuard {
     client: LumeClient,
     name: String,
     root: PathBuf,
+    create_id: Option<String>,
     finished: bool,
 }
 
 impl CloneGuard {
-    fn new(client: LumeClient, name: &str, root: &std::path::Path) -> Self {
+    fn new(
+        client: LumeClient,
+        name: &str,
+        root: &std::path::Path,
+        create_id: Option<String>,
+    ) -> Self {
         Self {
             client,
             name: name.into(),
             root: root.to_path_buf(),
+            create_id,
             finished: false,
         }
     }
@@ -669,18 +676,34 @@ impl Drop for CloneGuard {
         if self.finished {
             return;
         }
-        let (client, name, dir) = (
+        let still_owned = |name: &str, create_id: Option<&str>| {
+            create_id.is_none_or(|cid| OwnedVms::default().create_id(name).as_deref() == Some(cid))
+        };
+        if !still_owned(&self.name, self.create_id.as_deref()) {
+            return;
+        }
+        let (client, name, dir, create_id) = (
             self.client.clone(),
             self.name.clone(),
             self.root.join(&self.name),
+            self.create_id.clone(),
         );
         crate::cleanup::spawn(async move {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
             loop {
+                if !still_owned(&name, create_id.as_deref()) {
+                    return;
+                }
                 match client.get(&name).await {
                     Ok(Some(vm)) if vm.status != "provisioning" => {
+                        if !still_owned(&name, create_id.as_deref()) {
+                            return;
+                        }
                         if vm.status == "running" {
                             let _ = client.stop_for_delete(&name).await;
+                        }
+                        if !still_owned(&name, create_id.as_deref()) {
+                            return;
                         }
                         match client.delete(&name).await {
                             Ok(()) => tracing::info!(vm = %name, "deleted a cancelled clone"),
@@ -694,8 +717,14 @@ impl Drop for CloneGuard {
                     _ => tokio::time::sleep(Duration::from_millis(250)).await,
                 }
             }
+            if !still_owned(&name, create_id.as_deref()) {
+                return;
+            }
             crate::netgw::stop(&dir).await;
             let _ = std::fs::remove_dir_all(gateway_run_dir(&dir));
+            if !still_owned(&name, create_id.as_deref()) {
+                return;
+            }
             OwnedVms::default().forget(&name);
             let _ = std::fs::remove_dir_all(dir);
         });
@@ -2561,6 +2590,17 @@ impl LumeRuntime {
             spec
         };
         let existing = self.client.get(&spec.name).await?;
+        let create_id = spec
+            .labels
+            .get(LABEL_CREATE)
+            .filter(|v| !v.is_empty())
+            .cloned();
+        if existing.is_some()
+            && let Some(ref want) = create_id
+            && OwnedVms::default().create_id(&spec.name).as_deref() != Some(want.as_str())
+        {
+            return Err(VmmError::AlreadyExists(spec.name.clone()));
+        }
         // A stopped VM with a saved state (a fork of a checkpoint, a
         // suspended Space) resumes with the host name it was saved with.
         let resumes_state = existing
@@ -2568,8 +2608,11 @@ impl LumeRuntime {
             .is_some_and(|vm| vm.saved_state && vm.status != "running");
         let mut macos_booted = false;
         match (&existing, &spec.image) {
-            (Some(vm), _) if vm.status == "running" => {}
+            (Some(vm), _) if vm.status == "running" => {
+                crate::tree::assign(&tree_key(&spec.name), spec.tree.as_deref())?;
+            }
             (Some(_), _) => {
+                crate::tree::assign(&tree_key(&spec.name), spec.tree.as_deref())?;
                 // Stopped VM (fork/clone or earlier run): boot it again.
                 match self.linux_state(&spec.name) {
                     Some((disk, mut seed)) => {
@@ -2614,14 +2657,36 @@ impl LumeRuntime {
                     crate::progress::report(crate::progress::Progress::phase(
                         crate::progress::Phase::Creating,
                     ));
-                    let mut made = CloneGuard::new(self.client.clone(), &spec.name, &self.cfg.root);
-                    self.client
-                        .clone_vm_with_state(&warm, &spec.name)
-                        .await
-                        .inspect_err(|_| made.done())?;
+                    let client = self.client.clone();
+                    let undo_client = self.client.clone();
+                    let warm_name = warm.clone();
+                    let vm_name = spec.name.clone();
+                    let undo_name = spec.name.clone();
+                    let undo_root = self.cfg.root.clone();
+                    crate::cleanup::complete_or_undo(
+                        async move { client.clone_vm_with_state(&warm_name, &vm_name).await },
+                        move |()| async move {
+                            let _ = undo_client.delete(&undo_name).await;
+                            let _ = std::fs::remove_dir_all(undo_root.join(&undo_name));
+                        },
+                    )
+                    .await?;
                     *created = true;
-                    OwnedVms::default().mark(&spec.name, OwnedKind::Instance, Some(&base));
+                    OwnedVms::default().mark_with_create(
+                        &spec.name,
+                        OwnedKind::Instance,
+                        Some(&base),
+                        create_id.as_deref(),
+                    );
+                    let mut made = CloneGuard::new(
+                        self.client.clone(),
+                        &spec.name,
+                        &self.cfg.root,
+                        create_id.clone(),
+                    );
                     OwnedVms::default().touch(&base);
+                    crate::tree::assign(&tree_key(&spec.name), spec.tree.as_deref())
+                        .inspect_err(|_| made.done())?;
                     let run = self
                         .protected_run(&spec.name, Some(spec))
                         .await
@@ -2650,18 +2715,36 @@ impl LumeRuntime {
                 crate::progress::report(crate::progress::Progress::phase(
                     crate::progress::Phase::Creating,
                 ));
-                // From here the VM exists in Lume (a clone Lume finishes even
-                // when the request is dropped): a create cut off before it
-                // booted deletes it again.
-                let mut made = CloneGuard::new(self.client.clone(), &spec.name, &self.cfg.root);
-                // An error is Lume's answer (no clone made); only a create
-                // cut off mid-request leaves the guard to clean up.
-                self.client
-                    .clone_vm(&base, &spec.name)
-                    .await
-                    .inspect_err(|_| made.done())?;
+                // Complete or undo the clone so a dropped request deletes the
+                // VM only if `lume serve` actually created it (never an
+                // existing VM when the clone fails due to a name conflict).
+                let client = self.client.clone();
+                let undo_client = self.client.clone();
+                let base_name = base.clone();
+                let vm_name = spec.name.clone();
+                let undo_name = spec.name.clone();
+                let undo_root = self.cfg.root.clone();
+                crate::cleanup::complete_or_undo(
+                    async move { client.clone_vm(&base_name, &vm_name).await },
+                    move |()| async move {
+                        let _ = undo_client.delete(&undo_name).await;
+                        let _ = std::fs::remove_dir_all(undo_root.join(&undo_name));
+                    },
+                )
+                .await?;
                 *created = true;
-                OwnedVms::default().mark(&spec.name, OwnedKind::Instance, Some(&base));
+                OwnedVms::default().mark_with_create(
+                    &spec.name,
+                    OwnedKind::Instance,
+                    Some(&base),
+                    create_id.as_deref(),
+                );
+                let mut made = CloneGuard::new(
+                    self.client.clone(),
+                    &spec.name,
+                    &self.cfg.root,
+                    create_id.clone(),
+                );
                 OwnedVms::default().touch(&base);
                 // A clone inherits the base's CPU, memory and disk: apply the
                 // requested ones before the first boot.
@@ -2676,6 +2759,8 @@ impl LumeRuntime {
                 }
                 self.before_macos_boot(&spec.name)
                     .await
+                    .inspect_err(|_| made.done())?;
+                crate::tree::assign(&tree_key(&spec.name), spec.tree.as_deref())
                     .inspect_err(|_| made.done())?;
                 let run = self
                     .protected_run(&spec.name, Some(spec))
@@ -2713,7 +2798,13 @@ impl LumeRuntime {
                     })
                     .await?;
                 *created = true;
-                OwnedVms::default().mark(&spec.name, OwnedKind::Instance, None);
+                OwnedVms::default().mark_with_create(
+                    &spec.name,
+                    OwnedKind::Instance,
+                    None,
+                    create_id.as_deref(),
+                );
+                crate::tree::assign(&tree_key(&spec.name), spec.tree.as_deref())?;
                 // Creation is asynchronous; wait until the VM shell exists.
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
                 loop {
@@ -2895,10 +2986,21 @@ impl LumeRuntime {
 
     /// Deletes `name`, which this start created and failed to bring up
     /// with `why`. Best effort: a failure to delete is logged.
-    async fn discard_failed(&self, name: &str, why: &VmmError) {
-        match Runtime::delete(self, name).await {
-            Ok(()) | Err(VmmError::NotFound(_)) => {
+    async fn discard_failed(&self, name: &str, create_id: Option<&str>, why: &VmmError) {
+        let removed = match create_id {
+            Some(cid) => Runtime::delete_if_owned(self, name, cid).await,
+            None => match Runtime::delete(self, name).await {
+                Ok(()) => Ok(DeleteOwned::Deleted),
+                Err(VmmError::NotFound(_)) => Ok(DeleteOwned::NotFound),
+                Err(e) => Err(e),
+            },
+        };
+        match removed {
+            Ok(DeleteOwned::Deleted | DeleteOwned::NotFound) => {
                 tracing::info!(vm = name, error = %why, "deleted a VM whose create failed")
+            }
+            Ok(DeleteOwned::NotOwned) => {
+                tracing::warn!(vm = name, error = %why, "start failed; VM belongs to another create and was retained")
             }
             Err(e) => {
                 tracing::warn!(vm = name, error = %e, "could not delete a VM whose create failed")
@@ -3300,8 +3402,6 @@ impl Runtime for LumeRuntime {
     }
 
     async fn start(&self, spec: &StartSpec) -> Result<Instance> {
-        // Its tree (the start spec's), for its tree address and members.
-        crate::tree::assign(&tree_key(&spec.name), spec.tree.as_deref())?;
         let mut created = false;
         match self.start_vm(spec, &mut created).await {
             Ok(inst) => Ok(inst),
@@ -3312,7 +3412,12 @@ impl Runtime for LumeRuntime {
                 // GB and its name, so the next create would boot the
                 // broken one instead of a new one.
                 if created {
-                    self.discard_failed(&spec.name, &e).await;
+                    let create_id = spec
+                        .labels
+                        .get(LABEL_CREATE)
+                        .filter(|v| !v.is_empty())
+                        .map(String::as_str);
+                    self.discard_failed(&spec.name, create_id, &e).await;
                 }
                 Err(self.name_old_lume(e))
             }
@@ -3422,7 +3527,12 @@ impl Runtime for LumeRuntime {
         let owned = OwnedVms::default();
         let source = owned.get(member).and_then(|r| r.source);
         owned.forget(member);
-        owned.mark(new_name, OwnedKind::Instance, source.as_deref());
+        owned.mark_with_create(
+            new_name,
+            OwnedKind::Instance,
+            source.as_deref(),
+            identity.create_id.as_deref(),
+        );
         let vm = self
             .client
             .get(new_name)
@@ -3610,6 +3720,25 @@ impl Runtime for LumeRuntime {
         }
         self.forget_gpu(name);
         Ok(())
+    }
+
+    async fn delete_if_owned(&self, name: &str, create_id: &str) -> Result<DeleteOwned> {
+        if create_id.is_empty() {
+            return Ok(DeleteOwned::NotOwned);
+        }
+        if OwnedVms::default().create_id(name).as_deref() != Some(create_id) {
+            // Check status without starting `lume serve`.
+            return match self.status(name).await {
+                Err(VmmError::NotFound(_)) => Ok(DeleteOwned::NotFound),
+                Ok(_) => Ok(DeleteOwned::NotOwned),
+                Err(e) => Err(e),
+            };
+        }
+        match self.delete(name).await {
+            Ok(()) => Ok(DeleteOwned::Deleted),
+            Err(VmmError::NotFound(_)) => Ok(DeleteOwned::NotFound),
+            Err(e) => Err(e),
+        }
     }
 
     async fn network_events(&self, name: &str) -> Result<Vec<crate::egress::NetworkEvent>> {

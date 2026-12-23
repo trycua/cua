@@ -20,6 +20,8 @@ pub mod external;
 pub mod http;
 pub mod mcp;
 pub mod placement;
+/// Outcome of deleting a local instance only when a create attempt owns it.
+pub use cua_vmm::DeleteOwned;
 /// A new shape for a sandbox ([`Sandboxes::resize`]).
 pub use cua_vmm::Resize;
 /// Clean-up a dropped (cancelled) create hands off ([`cleanup::settle`]).

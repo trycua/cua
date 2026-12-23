@@ -123,31 +123,92 @@ fn is_executable(p: &Path) -> bool {
     }
 }
 
-/// A free loopback TCP port chosen by the OS.
-/// Writes `data` to `path` readable by the owner only (`0600` on Unix):
-/// written to a sibling temp file created with that mode, then renamed, so
-/// the contents are never readable by others, even briefly.
-pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+/// A per-call unique ASCII suffix (`<pid>.<seq>.<nanos>`) safe for file names.
+pub(crate) fn unique_suffix() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    format!("{pid}.{seq}.{nanos:016x}")
+}
+
+fn write_atomic_with_mode(path: &Path, data: &[u8], private: bool) -> std::io::Result<()> {
     use std::io::Write as _;
-    let tmp = path.with_extension(format!(
-        "{}tmp",
-        path.extension()
-            .map(|e| format!("{}.", e.to_string_lossy()))
-            .unwrap_or_default()
-    ));
-    let _ = std::fs::remove_file(&tmp);
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let mut last_err = None;
+    let mut created = None;
+    for _ in 0..64 {
+        let tmp = path.with_file_name(format!(".{file_name}.tmp.{}", unique_suffix()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp) {
+            Ok(f) => {
+                created = Some((tmp, f));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last_err = Some(e),
+            Err(e) => return Err(e),
+        }
     }
-    let mut f = opts.open(&tmp)?;
-    f.write_all(data)?;
-    f.sync_all()?;
+    let (tmp, mut f) = created.ok_or_else(|| {
+        last_err.unwrap_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "could not allocate a unique temporary file",
+            )
+        })
+    })?;
+    let written = (|| {
+        f.write_all(data)?;
+        if private {
+            f.sync_all()?;
+        }
+        Ok(())
+    })();
     drop(f);
-    std::fs::rename(&tmp, path)
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Writes `data` to `path` via a unique sibling temp file and atomic rename.
+pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    write_atomic_with_mode(path, data, false)
+}
+
+/// Writes `data` to `path` readable by the owner only (`0600` on Unix):
+/// written to a unique sibling temp file created with that mode, then renamed,
+/// so the contents are never readable by others, even briefly.
+pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    write_atomic_with_mode(path, data, true)
+}
+
+/// A shared temp `CUA_HOME` for unit tests in this crate (set once so tests
+/// never write under the user's real `~/.cua` or race on `set_var`).
+#[cfg(test)]
+pub(crate) fn temp_home() {
+    static HOME: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| {
+        let d = tempfile::tempdir().unwrap();
+        // SAFETY: initialized at most once inside this `OnceLock` for tests.
+        unsafe {
+            std::env::set_var("CUA_HOME", d.path().join(".cua"));
+        }
+        d
+    });
 }
 
 pub fn free_port() -> Result<u16> {

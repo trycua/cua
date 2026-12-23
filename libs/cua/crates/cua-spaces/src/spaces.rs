@@ -493,6 +493,7 @@ impl SpacesBuilder {
                 download_dir,
                 connections: tokio::sync::Mutex::new(HashMap::new()),
                 connected_sessions: Default::default(),
+                connected_local_endpoints: Default::default(),
                 connecting: Default::default(),
                 dial_backoff: Default::default(),
                 mesh: crate::mesh::MeshClients::default(),
@@ -734,6 +735,12 @@ pub(crate) struct Inner {
     /// cached connection when it was made: a computer that reconnected since
     /// (its cua-spacesd restarted) is dialed again ([`session_changed`]).
     connected_sessions: std::sync::Mutex<HashMap<String, crate::dial_backoff::Presence>>,
+    /// Persisted local sandbox endpoint snapshot (`created_at`, `host`,
+    /// `api_port`, `exposed_ports`) recorded when each cached `local:`
+    /// connection was made: if another process restarts or recreates the
+    /// sandbox on new ephemeral ports, [`Spaces::cached_connection`] drops the
+    /// stale handle and reconnects.
+    connected_local_endpoints: std::sync::Mutex<HashMap<String, Option<String>>>,
     /// One connect at a time per Space; callers that arrive meanwhile take
     /// its outcome instead of dialing again.
     connecting: std::sync::Mutex<HashMap<String, Arc<ConnectGate>>>,
@@ -1440,11 +1447,8 @@ impl Spaces {
             Err(e) => return Err(e),
         };
         self.store(&space, credential)?;
-        self.inner
-            .connections
-            .lock()
-            .await
-            .insert(id.to_string(), space.clone());
+        self.cache_connection(id.to_string(), space.clone(), None)
+            .await;
         self.info(&id)
     }
 
@@ -1553,7 +1557,7 @@ impl Spaces {
         for e in &self.inner.extensions {
             e.space_dropped(self, &id.to_string()).await;
         }
-        self.inner.connections.lock().await.remove(&id.to_string());
+        self.forget_stale_connection(&id.to_string()).await;
         let _ = self
             .inner
             .registry
@@ -1946,6 +1950,13 @@ impl Spaces {
             return None;
         }
         if cached.is_some()
+            && let Some(reason) = self.local_endpoint_changed(&key)
+        {
+            tracing::info!(space = %key, %reason, "its sandbox endpoint changed; reconnecting");
+            self.forget_stale_connection(&key).await;
+            return None;
+        }
+        if cached.is_some()
             && let Some(reason) = self.peer_reconnected(&key)
         {
             tracing::info!(space = %key, %reason, "its computer reconnected; reconnecting");
@@ -2041,6 +2052,9 @@ impl Spaces {
         {
             return Err(Error::SpacesdNotAvailable { space: key, reason });
         }
+        // Read before connecting so a restart in between looks stale instead
+        // of matching the old endpoint.
+        let local_ep = self.local_recorded_endpoint(&key);
         let s = match self
             .connect(&id, &credential, name.as_deref(), record.as_ref())
             .await
@@ -2079,7 +2093,7 @@ impl Spaces {
             .lock()
             .expect("sessions")
             .insert(key.clone(), session);
-        self.inner.connections.lock().await.insert(key, s.clone());
+        self.cache_connection(key, s.clone(), Some(local_ep)).await;
         #[cfg(feature = "mcp")]
         self.notify_connected(&id);
         Ok(s)
@@ -2127,6 +2141,56 @@ impl Spaces {
             .then(|| "the relay says it connected again since".to_string())
     }
 
+    fn local_recorded_endpoint(&self, key: &str) -> Option<String> {
+        let name = key.strip_prefix("local:")?;
+        let cua_sandbox_core::SandboxState::Local(state) =
+            self.inner.sandboxes.state().load(name)?
+        else {
+            return None;
+        };
+        Some(format!(
+            "{}|{}|{}|{:?}",
+            state.created_at, state.host, state.api_port, state.exposed_ports
+        ))
+    }
+
+    fn local_endpoint_changed(&self, key: &str) -> Option<String> {
+        if !key.starts_with("local:") {
+            return None;
+        }
+        let then = self
+            .inner
+            .connected_local_endpoints
+            .lock()
+            .expect("local endpoints")
+            .get(key)?
+            .clone();
+        let now = self.local_recorded_endpoint(key);
+        match (then, now) {
+            (Some(was), Some(is)) if was != is => {
+                Some("its recorded local endpoint changed since".to_string())
+            }
+            _ => None,
+        }
+    }
+
+    async fn cache_connection(
+        &self,
+        key: String,
+        space: Space,
+        local_endpoint: Option<Option<String>>,
+    ) {
+        if key.starts_with("local:") {
+            let ep = local_endpoint.unwrap_or_else(|| self.local_recorded_endpoint(&key));
+            self.inner
+                .connected_local_endpoints
+                .lock()
+                .expect("local endpoints")
+                .insert(key.clone(), ep);
+        }
+        self.inner.connections.lock().await.insert(key, space);
+    }
+
     /// Forgets the cached connection to `key` (its next use dials again),
     /// keeping what [`crate::dial_backoff`] learned: unlike
     /// [`Spaces::forget_connection`], nobody asked for a dial. Unlike
@@ -2139,6 +2203,11 @@ impl Spaces {
             .connected_sessions
             .lock()
             .expect("sessions")
+            .remove(key);
+        self.inner
+            .connected_local_endpoints
+            .lock()
+            .expect("local endpoints")
             .remove(key);
     }
 
@@ -2205,6 +2274,69 @@ impl Spaces {
         // Asked for on purpose: dial at once, whatever failed before.
         self.inner.dial_backoff.clear(&id.to_string());
         Ok(())
+    }
+
+    /// Drops the cached connection, hotspot, and extension attachments (such as
+    /// Cua Volume) of a registered local Space before a sandbox-level restart,
+    /// resize, or resume from stopped, matching [`Spaces::stop`],
+    /// [`Spaces::start`], and [`Spaces::resize`]. Calling this before stopping
+    /// lets extensions unmount cleanly while the guest still answers and keeps
+    /// background re-attach supervisors from racing the stop (either dialing
+    /// the old host port or exiting permanently on `Stopped`). No-op when
+    /// `space` is not a registered local Space.
+    pub async fn before_local_boot(&self, space: &str) {
+        let Ok(id @ SpaceId::Local { .. }) = self.resolve(space) else {
+            return;
+        };
+        let canonical = id.to_string();
+        if !self
+            .inner
+            .registry
+            .get(&canonical)
+            .is_ok_and(|r| r.is_some())
+        {
+            return;
+        }
+        self.drop_connection(&id).await;
+        self.inner.dial_backoff.clear(&canonical);
+    }
+
+    /// Re-attaches extensions (such as Cua Volume) and the relay for a
+    /// registered local Space after a sandbox-level restart, resize, repair, or
+    /// resume from stopped, once its new endpoints are persisted and any stale
+    /// cached connection has been dropped. Matches [`Spaces::start`] and
+    /// [`Spaces::resize`]. No-op when `space` is not a registered local Space.
+    pub async fn after_local_boot(&self, space: &str) {
+        let Ok(id @ SpaceId::Local { .. }) = self.resolve(space) else {
+            return;
+        };
+        let canonical = id.to_string();
+        if !self
+            .inner
+            .registry
+            .get(&canonical)
+            .is_ok_and(|r| r.is_some())
+        {
+            return;
+        }
+        self.forget_stale_connection(&canonical).await;
+        self.inner.dial_backoff.clear(&canonical);
+        self.reattach_local_after_boot(&id).await;
+    }
+
+    async fn reattach_local_after_boot(&self, id: &SpaceId) {
+        // What extensions keep for a connected Space (its Cua Volume) ended
+        // with the connection above: start it again now, not only when
+        // something next connects.
+        #[cfg(feature = "mcp")]
+        self.notify_connected(id);
+        // A guest that booted again forgot its relay attachment.
+        #[cfg(feature = "spaces-agents")]
+        self.reattach_relay_after_boot(id).await;
+        #[cfg(feature = "spaces-agents")]
+        crate::share::PUBLISH_CHANGED.notify_waiters();
+        #[cfg(not(any(feature = "mcp", feature = "spaces-agents")))]
+        let _ = id;
     }
 
     async fn connect(
@@ -3487,11 +3619,7 @@ impl Spaces {
             crate::repo_cache::install(&space, &name).await;
         }
         self.store(&space, credential)?;
-        self.inner
-            .connections
-            .lock()
-            .await
-            .insert(id.to_string(), space);
+        self.cache_connection(id.to_string(), space, None).await;
         #[cfg(feature = "mcp")]
         self.notify_connected(&id);
         self.info(&id)
@@ -3582,11 +3710,7 @@ impl Spaces {
             .to_string(),
             &id.to_string(),
         );
-        self.inner
-            .connections
-            .lock()
-            .await
-            .insert(id.to_string(), space);
+        self.cache_connection(id.to_string(), space, None).await;
         #[cfg(feature = "mcp")]
         self.notify_connected(&id);
         self.info(&id)
@@ -3669,11 +3793,7 @@ impl Spaces {
                 {
                     Ok(space) => match self.store(&space, credential) {
                         Ok(()) => {
-                            self.inner
-                                .connections
-                                .lock()
-                                .await
-                                .insert(id.to_string(), space);
+                            self.cache_connection(id.to_string(), space, None).await;
                             #[cfg(feature = "mcp")]
                             self.notify_connected(&id);
                             RecoveryOutcome::Registered
@@ -4222,11 +4342,7 @@ impl Spaces {
             probes: Vec::new(),
         };
         self.inner.sandboxes.resize(name, &shape).await?;
-        #[cfg(feature = "mcp")]
-        self.notify_connected(&id);
-        // It booted again: a Space that was on the relay goes back on it.
-        #[cfg(feature = "spaces-agents")]
-        self.reattach_relay_after_boot(&id).await;
+        self.reattach_local_after_boot(&id).await;
         let mut what = Vec::new();
         if let Some(c) = cpus {
             what.push(format!("{c} vCPUs"));
@@ -4265,14 +4381,7 @@ impl Spaces {
                 self.drop_connection(&id).await;
                 let state = if on {
                     sandboxes.power_on(name).await?;
-                    // What extensions keep for a connected Space (its Cua
-                    // Volume) ended with the connection above: start it
-                    // again now, not only when something next connects.
-                    #[cfg(feature = "mcp")]
-                    self.notify_connected(&id);
-                    // A guest that booted again forgot its relay attachment.
-                    #[cfg(feature = "spaces-agents")]
-                    self.reattach_relay_after_boot(&id).await;
+                    self.reattach_local_after_boot(&id).await;
                     cua_sandbox_core::PowerState::Running
                 } else {
                     sandboxes.power_off(name).await?

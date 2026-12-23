@@ -473,13 +473,29 @@ impl SpacesDrive for Spaces {
                 limitation: format!("this host cannot serve a {backend} guest mount"),
             });
         }
-        let attachment = s
+        let attachment = match s
             .attach_volume_with(
                 servers.dialer(),
                 None,
                 cua_spaces::named_volumes::binds(&named),
             )
-            .await?;
+            .await
+        {
+            Ok(attachment) => attachment,
+            Err(e) => {
+                if let Ok(s) = Arc::try_unwrap(servers) {
+                    let _ = s.stop().await;
+                }
+                if matches!(e, Error::Env(cua_spacesd_client::Error::Transport(_))) {
+                    // The cached connection may point at an old ephemeral host
+                    // port (for example after a container restarted outside
+                    // Spaces): drop it so the next attempt dials the current
+                    // endpoint instead of retrying a closed port.
+                    let _ = self.forget_connection(&id).await;
+                }
+                return Err(e);
+            }
+        };
         if let Err(e) = attachment.wait_mounted(MOUNT_TIMEOUT).await {
             let _ = attachment.detach().await;
             if let Ok(s) = Arc::try_unwrap(servers) {

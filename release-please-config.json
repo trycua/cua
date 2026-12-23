@@ -35,6 +35,7 @@
       "bump-minor-pre-major": true,
       "version-file": "rust/VERSION",
       "changelog-path": "rust/CHANGELOG.md",
+      "skip-github-release": true,
       "exclude-paths": [
         "libs/cua-driver/docs",
         "libs/cua-driver/examples",

@@ -32,7 +32,7 @@ function heading(component, version) {
 
 (async () => {
   // A pristine Release Please PR for each component tags that component only
-  // (Perception skips GitHub releases, so it tags nothing here).
+  // (Driver and Perception have their own taggers).
   for (const [pkgPath, pkg] of Object.entries(config.packages)) {
     const pr = releasePr(pkg.component, '9.9.9', heading(pkg.component, '9.9.9'));
     const result = await guard.check(pr, root);

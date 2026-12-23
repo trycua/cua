@@ -106,7 +106,7 @@
      },
      "timeout_ms": {
       "default": 1000,
-      "description": "Tree walk budget in ms (default 1000, configurable via get_window_state.timeout_ms). Linux allows 2000 ms on the first read if unset. On timeout the tree is partial (truncated:true, elements_complete:false). Raise the budget or narrow the read.",
+      "description": "Tree walk budget in ms (default 1000, configurable via get_window_state.timeout_ms). Linux allows 2000 ms on the first read (4000 ms for Chromium/Electron) if unset. On timeout the tree is partial (truncated:true, elements_complete:false). Raise the budget or narrow the read.",
       "maximum": 120000,
       "minimum": 100,
       "type": "integer"

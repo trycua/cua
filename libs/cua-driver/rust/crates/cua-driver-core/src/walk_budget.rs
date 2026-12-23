@@ -13,6 +13,23 @@ use crate::element_query::Query;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
+/// Bounded cold-start accessibility-tree budget for Chromium and Electron
+/// applications (4 s), shared between macOS materialization (4 s) and Linux's
+/// first semantic AT-SPI walk (covering wake, settle, and initial traversal
+/// when neither an explicit `timeout_ms` nor a saved default is configured).
+pub const CHROMIUM_COLD_START_TIMEOUT_MS: u64 = 4_000;
+
+/// Machine-readable reason (`<backend>_cold_start_timeout: ...`) attached when
+/// a window's first accessibility walk hits its `timeout_ms` budget while the
+/// application may still be building its initial tree.
+pub fn cold_start_timeout_reason(backend: &str, timeout_ms: u64) -> String {
+    format!(
+        "{backend}_cold_start_timeout: the window's first accessibility walk ran out of the \
+         {timeout_ms} ms timeout_ms budget while the application may still be building its \
+         initial tree; retry in a moment or with a larger timeout_ms (e.g. 5000)."
+    )
+}
+
 /// Why a walk stopped before it had visited every node it discovered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WalkStop {
@@ -738,5 +755,13 @@ mod tests {
              the cut are missing. If the element you need is absent, retry with a larger \
              max_elements or narrow with query / max_depth."
         );
+    }
+
+    #[test]
+    fn cold_start_timeout_reason_names_backend_and_budget() {
+        let reason = cold_start_timeout_reason("atspi", CHROMIUM_COLD_START_TIMEOUT_MS);
+        assert!(reason.starts_with("atspi_cold_start_timeout:"));
+        assert!(reason.contains("4000 ms"));
+        assert!(reason.contains("timeout_ms"));
     }
 }

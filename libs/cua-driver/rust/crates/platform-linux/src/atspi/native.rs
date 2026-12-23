@@ -795,6 +795,7 @@ struct Collected<'a> {
     visited: Vec<Visited<'a>>,
     scoped_frame: Option<usize>,
     truncation: Option<Truncation>,
+    web_content_pending: bool,
 }
 
 /// Role names that denote embedded web/document content. An editable beneath
@@ -3034,6 +3035,7 @@ async fn collect_visited_bounded_opts<'a>(
             visited: Vec::new(),
             scoped_frame: None,
             truncation: None,
+            web_content_pending: false,
         }));
     }
     // Wake the application once, then settle each window once. A concurrent
@@ -3063,15 +3065,24 @@ async fn collect_visited_bounded_opts<'a>(
     let settled = once_per(pid, root);
     // A walk that gave up waiting on the wake skips the settle: it would
     // poll a tree that is not on yet.
-    if within_half_budget(woken.wait_for(|done| *done))
+    let web_content_pending = if within_half_budget(woken.wait_for(|done| *done))
         .await
         .is_some()
     {
-        let _ = within_half_budget(
+        match within_half_budget(
             settled.get_or_try_init(|| settle_woken_chromium_tree(conn, &app, root)),
         )
-        .await;
-    }
+        .await
+        {
+            Some(Ok(_)) => false,
+            Some(Err(SettlePending::Chromium)) => true,
+            Some(Err(SettlePending::ToolkitUnknown)) | None => {
+                crate::walk_timeout::is_chromium_process(pid, None)
+            }
+        }
+    } else {
+        crate::walk_timeout::is_chromium_process(pid, None)
+    };
 
     // Walk the caller's window FIRST when it was resolved: under a short
     // budget an application-wide pre-order (main window, then dialogs) could
@@ -3657,6 +3668,7 @@ async fn collect_visited_bounded_opts<'a>(
         visited,
         scoped_frame,
         truncation,
+        web_content_pending,
     }))
 }
 
@@ -4274,6 +4286,16 @@ fn is_indexable_capabilities(
 const CHROMIUM_TREE_SETTLE: Duration = Duration::from_millis(500);
 const CHROMIUM_TREE_POLL: Duration = Duration::from_millis(25);
 
+/// Why a Chromium settle attempt did not finish and should be retried on the
+/// next walk.
+enum SettlePending {
+    /// Confirmed `chromium` toolkit whose web document had no children before
+    /// the bounded wait ran out or a probe failed.
+    Chromium,
+    /// `toolkit_name` did not answer in time.
+    ToolkitUnknown,
+}
+
 /// Wait, bounded, for a Chromium tree that this walk just turned on to
 /// publish the page under `root` (the caller's window, else the application).
 ///
@@ -4292,26 +4314,26 @@ async fn settle_woken_chromium_tree(
     conn: &AccessibilityConnection,
     app: &AccessibleProxy<'_>,
     root: &RawObjectRef,
-) -> std::result::Result<(), ()> {
+) -> std::result::Result<(), SettlePending> {
     let window = CHROMIUM_TREE_SETTLE.min(remaining_budget() / 2);
     let until = tokio::time::Instant::now() + window;
     OP_DEADLINE
         .scope(until, async {
             match toolkit_of(app).await {
-                Some(toolkit) if toolkit.trim().eq_ignore_ascii_case("chromium") => {}
+                Some(toolkit) if crate::walk_timeout::is_chromium_toolkit(&toolkit) => {}
                 Some(_) => return Ok(()),
-                None => return Err(()),
+                None => return Err(SettlePending::ToolkitUnknown),
             }
             loop {
                 match web_document_populated(conn, root).await {
                     Some(true) => return Ok(()),
                     Some(false) => {}
-                    None => return Err(()),
+                    None => return Err(SettlePending::Chromium),
                 }
                 if tokio::time::Instant::now() + CHROMIUM_TREE_POLL >= until {
                     dlog!("woken Chromium tree published no web content in time; walking it as is");
                     return if window < CHROMIUM_TREE_SETTLE {
-                        Err(())
+                        Err(SettlePending::Chromium)
                     } else {
                         Ok(())
                     };
@@ -4370,6 +4392,7 @@ fn unresponsive_collected<'a>() -> Collected<'a> {
             visited: 0,
             pending: 0,
         }),
+        web_content_pending: false,
     }
 }
 
@@ -4463,6 +4486,10 @@ pub struct WalkedTree {
     /// client-side decoration margins), when the walk finished but published
     /// no frames.
     pub bounds_suppressed: Option<String>,
+    /// True when this walk's Chromium/Electron accessibility wake or initial
+    /// `DocumentWeb` settle did not finish within the budget, so the tree may
+    /// hold browser chrome only.
+    pub web_content_pending: bool,
     /// Wall time of the walk + bounds phases.
     pub elapsed: Duration,
 }
@@ -4536,6 +4563,7 @@ pub(super) fn walk_tree_bounded_with_timeout(
                     }),
                     bounds_complete: false,
                     bounds_suppressed: None,
+                    web_content_pending: false,
                     elapsed: walk_started.elapsed(),
                 }));
             }
@@ -4556,6 +4584,7 @@ pub(super) fn walk_tree_bounded_with_timeout(
                     }),
                     bounds_complete: false,
                     bounds_suppressed: None,
+                    web_content_pending: false,
                     elapsed: walk_started.elapsed(),
                 }));
             }
@@ -4564,6 +4593,7 @@ pub(super) fn walk_tree_bounded_with_timeout(
             visited,
             scoped_frame,
             truncation,
+            web_content_pending,
         }) = walked
         else {
             return Ok(None);
@@ -4642,6 +4672,7 @@ pub(super) fn walk_tree_bounded_with_timeout(
             truncation,
             bounds_complete,
             bounds_suppressed,
+            web_content_pending,
             elapsed: walk_started.elapsed(),
         }))
     })

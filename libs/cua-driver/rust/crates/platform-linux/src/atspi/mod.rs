@@ -159,6 +159,10 @@ pub struct AtspiTreeResult {
     /// (compositor identity unproven, or niri client-side decoration margins).
     /// `bounds_complete` can still be true; element_token actions still work.
     pub frame_suppressed: Option<String>,
+    /// True when a Chromium/Electron AT-SPI wake or initial `DocumentWeb`
+    /// settle did not finish within the budget, so the tree may hold browser
+    /// chrome only.
+    pub web_content_pending: bool,
     /// Wall time the native snapshot took (walk + bounds), in milliseconds.
     pub elapsed_ms: u128,
 }
@@ -225,6 +229,7 @@ impl AtspiTreeResult {
             nodes_pending,
             bounds_complete: walked.bounds_complete,
             frame_suppressed: walked.bounds_suppressed,
+            web_content_pending: walked.web_content_pending,
             elapsed_ms: walked.elapsed.as_millis(),
         }
     }
@@ -1087,6 +1092,7 @@ pub(crate) fn x11_property_tree(
         nodes_pending: 0,
         bounds_complete: true,
         frame_suppressed: None,
+        web_content_pending: false,
         elapsed_ms: 0,
     }
 }
@@ -1177,6 +1183,7 @@ mod budget_tests {
             truncation,
             bounds_complete: false,
             bounds_suppressed: None,
+            web_content_pending: false,
             elapsed: std::time::Duration::from_millis(1234),
         }
     }

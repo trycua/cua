@@ -84,6 +84,12 @@ pub mod atspi;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) mod atspi_state;
 
+// Pure Linux cold-start walk-timeout selection, Chromium/Electron identity
+// matching, and process-lifetime tracking; un-gated so unit tests run on every
+// host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod walk_timeout;
+
 #[cfg(any(target_os = "linux", test))]
 mod snapshot_queries;
 

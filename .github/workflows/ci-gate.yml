@@ -84,6 +84,7 @@ jobs:
             Cargo.toml
             package.json
             pnpm-workspace.yaml
+            ${{ github.event_name == 'merge_group' && '/.github/workflows/' || '' }}
           sparse-checkout-cone-mode: false
       - name: Scope the gate to the changed areas
         id: scope
@@ -295,15 +296,15 @@ jobs:
             # Merge queue runs (CUA-3856): a workflow that ran on the queue commit (merge_group, on the
             # merged result) is judged in addition to the pull request's run, never instead of it, so a
             # queue run whose jobs were all skipped cannot hide a failing pull request run.
-            queue_sha=${QUEUE_SHA:-}
+            queue_sha=${QUEUE_SHA:?missing merge group head}
           fi
           # IGNORE_RE (from the scope step) names workflow files that belong only to areas this PR
           # did not touch. Empty means wait for every run.
           # contributor-attribution enforces the CLA, so the gate never waits on cla.yml.
-          scope_jq='(env.IGNORE_RE // "") == "" or ((.path | sub("@.*"; "") | split("/") | last) | test(env.IGNORE_RE) | not)'
+          scope_jq='(.path | test("claude-auto-fix|ci-release-reminder|review-cua-perception-candidates|(^|/)cla[.]yml($|@)") | not) and ((env.IGNORE_RE // "") == "" or ((.path | sub("@.*"; "") | split("/") | last) | test(env.IGNORE_RE) | not))'
           list_runs() {
             api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$1&per_page=100" \
-              --jq ".workflow_runs[] | select(.workflow_id != $GITHUB_WORKFLOW_ID and ($2) and (.path | test(\"claude-auto-fix|ci-release-reminder|review-cua-perception-candidates|/cla[.]yml($|@)\") | not) and ($scope_jq)) | [.workflow_id, .id, .name, .conclusion // \"\", .status, .created_at // \"\"] | @tsv"
+              --jq ".workflow_runs[] | select(.workflow_id != $GITHUB_WORKFLOW_ID and ($2) and ($scope_jq)) | [.workflow_id, .id, .name, .conclusion // \"\", .status, .created_at // \"\", (.path | sub(\"@.*\"; \"\") | split(\"/\") | last)] | @tsv"
           }
           runs() {
             local pr queue
@@ -312,18 +313,31 @@ jobs:
               [[ -z "$pr" ]] || printf '%s\n' "$pr"
               return 0
             fi
-            queue=$(list_runs "$queue_sha" '.event == "merge_group" and .conclusion != "skipped"') || return 1
+            # Include skipped runs for arrival tracking. They have no verdict.
+            queue=$(list_runs "$queue_sha" '.event == "merge_group"') || return 1
             # A queue run is its own row (workflow id + ":queue"), so the verdict reads both runs.
             { printf '%s\n' "$pr"
               awk -F'\t' 'BEGIN { OFS = FS } $1 != "" { $1 = $1 ":queue"; print }' <<<"$queue"
             } | sed '/^$/d'
           }
           GITHUB_WORKFLOW_ID=$(api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .workflow_id) || exit 1
-          # Two identical listings cannot prove every run has appeared, so no verdict is allowed
-          # before a fixed 120 s window. Runs for one event are created within 4 s of it (30 recent
-          # PRs); the window leaves 30x margin for slow fan-out. After it, a poll counts only when
-          # the run set equals the previous poll's and every run is completed. Poll fast while quick
-          # PRs finish, then back off: a long suite costs about 85 run listings an hour.
+          # Unlike path-filtered PRs, every merge_group trigger is unconditional.
+          # Read only the trigger declarations from the exact queued tree. The
+          # workflow tests check this inventory against parsed YAML. Apply the
+          # same trusted area exclusions as the Actions listing.
+          expected_queue=
+          if [[ -n "$queue_sha" ]]; then
+            expected_queue=$(git -C head grep -l '^  merge_group:' "$queue_sha" -- '.github/workflows/*.yml' '.github/workflows/*.yaml' |
+              sed 's|.*/||' | jq -Rr "{path: .} | select(.path != \"ci-gate.yml\" and ($scope_jq)) | .path") || exit 1
+            [[ -n "$expected_queue" ]] || { echo "::error::empty merge queue workflow inventory"; exit 1; }
+          fi
+          queue_ready() {
+            [[ -n "$queue_sha" ]] || return 0
+            local missing
+            missing=$(awk -F'\t' 'NR == FNR { if ($1 ~ /:queue$/) seen[$7] = 1; next }
+              !($0 in seen) {print}' <(printf '%s\n' "$current") - <<<"$expected_queue") || exit 1
+            [[ -z "$missing" ]] || { echo "Waiting for queue runs: $missing" >&2; return 1; }
+          }
           poll_interval() {
             local elapsed=$((SECONDS - started))
             if (( elapsed < 300 )); then echo 10
@@ -389,12 +403,14 @@ jobs:
             return 1
           }
           started=$SECONDS
-          sleep 120
+          # Give queue events at least 30 s to fan out, then require every
+          # expected run and two identical completed polls. PRs retain 120 s.
+          if [[ -n "$queue_sha" ]]; then sleep 30; else sleep 120; fi
           while :; do
           previous=
           while :; do
             current=$(runs) || exit 1
-            if [[ -n "$current" && "$current" == "$previous" ]] && awk -F'\t' '$5 != "completed" { exit 1 }' <<<"$current"; then
+            if [[ -n "$current" && "$current" == "$previous" ]] && awk -F'\t' '$5 != "completed" { exit 1 }' <<<"$current" && queue_ready; then
               break
             fi
             previous=$current
@@ -417,6 +433,7 @@ jobs:
             # Newest first by creation time (then id); a row without a time sorts by id.
             for run in $(awk -F'\t' -v w="$workflow" '$1 == w {print $6 "\t" $2}' <<<"$current" | sort -t$'\t' -k1,1r -k2,2nr | cut -f2); do
               conclusion=$(awk -F'\t' -v r="$run" '$2 == r {print $4}' <<<"$current")
+              if [[ "$workflow" == *:queue && "$conclusion" == skipped ]]; then continue; fi
               # A cancelled run that GitHub cancelled at creation through concurrency has a sibling run of the
               # same workflow on the same head created at the same moment or later (a labeled event right after
               # an opened one, #8869). That sibling is the run the concurrency group kept, and it is judged
@@ -424,7 +441,8 @@ jobs:
               # lone cancelled run, one with only an older sibling, or two cancelled runs still fail the gate.
               if [[ "$conclusion" == cancelled ]] && awk -F'\t' -v w="$workflow" -v r="$run" '
                   $1 == w && $2 == r { c = $6 }
-                  $1 == w && $2 != r && $4 != "cancelled" && $6 != "" { s[$2] = $6 }
+                  $1 == w && $2 != r && $4 != "cancelled" && $6 != "" &&
+                    (w !~ /:queue$/ || $4 != "skipped") { s[$2] = $6 }
                   END { if (c == "") exit 1; for (i in s) if (s[i] >= c) exit 0; exit 1 }' <<<"$current"; then
                 continue
               fi

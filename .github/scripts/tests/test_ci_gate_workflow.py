@@ -284,7 +284,7 @@ def test_gate_poll_schedule_backs_off_and_stays_within_the_api_budget():
 
 def test_gate_reads_the_pull_request_number_from_a_merge_queue_ref():
     ref = 'refs/heads/gh-readonly-queue/main/pr-5811-0123abcd'
-    completed = run_gate(DONE, queue_ref=ref)
+    completed = run_queue_gate(DONE, QUEUE_DONE, queue_ref=ref)
     assert completed.returncode == 0, completed.stderr
     assert 'build: pass' in completed.stdout
 
@@ -371,8 +371,13 @@ def test_quick_stage_is_wired_into_heavy_workflows():
         if path.name == 'e2e-cua-driver-release-gate.yml':
             # The gate always reports a result. Its extra preflight only runs
             # when the event can select desktop work.
-            events = ("github.event_name == 'merge_group' || (github.event_name == 'pull_request' "
-                      "&& contains(github.event.pull_request.labels.*.name, 'e2e-gate'))")
+            labels = ("((github.event.action != 'labeled' && github.event.action != 'unlabeled') "
+                      "|| github.event.label.name == 'e2e-gate')")
+            events = ("github.event_name == 'merge_group' || (github.event_name == 'pull_request' && "
+                      "(github.event.pull_request.draft == false || "
+                      "contains(github.event.pull_request.labels.*.name, 'e2e-gate')) && " + labels + ")")
+            for job in ('quick', 'decide', 'result'):
+                assert labels in jobs[job]['if']
             assert 'labeled' in workflow[True]['pull_request']['types']
             assert 'unlabeled' in workflow[True]['pull_request']['types']
             assert 'always()' in jobs['result']['if']
@@ -811,24 +816,91 @@ def test_quick_stage_runs_once_per_commit():
 
 
 # Merge queue runs (CUA-3856): the listing for the queue commit answers QROWS, the pull request head ROWS.
-QUEUE_MOCK = MOCK.replace("""    *'head_sha='*)""", """    *'head_sha=queue'*) printf '%s' "$QROWS" ;;
-    *'head_sha='*)""")
+QUEUE_DONE = '1\t12\tbuild\tsuccess\tcompleted\t\tbuild.yml'
+QUEUE_MOCK = MOCK.replace("""    *'head_sha='*)""", """    *'head_sha=queue'*)
+      if [[ -n "$LATE_QROWS" && $SECONDS -ge 45 ]]; then printf '%s' "$LATE_QROWS"
+      else printf '%s' "$QROWS"; fi ;;
+    *'head_sha='*)""") + """
+git() {
+  [[ "$*" == "-C head grep -l "* ]] || exit 1
+  printf '%s\\n' "$WORKFLOWS"
+}
+"""
 
 
-def run_queue_gate(rows, qrows, jobs='test\tsuccess', check_runs=''):
+def run_queue_gate(rows, qrows, jobs='test\tsuccess', check_runs='', late_qrows='',
+                   workflows='build.yml', ignore_re='', queue_ref='refs/heads/gh-readonly-queue/main/pr-7-abc'):
     return subprocess.run(
         ['bash', '-e', '-c', QUEUE_MOCK + SCRIPT[SCRIPT.index('sha=$PR_SHA'):]],
-        env={**os.environ, 'PR_SHA': '', 'QUEUE_REF': 'refs/heads/gh-readonly-queue/main/pr-7-abc',
+        env={**os.environ, 'PR_SHA': '', 'QUEUE_REF': queue_ref, 'IGNORE_RE': ignore_re,
              'QUEUE_SHA': 'queue', 'GITHUB_REPOSITORY': 'test/repo',
              'GITHUB_RUN_ID': '99', 'ROWS': rows, 'QROWS': qrows, 'JOBS': jobs, 'OLDER_JOBS': jobs,
+             'WORKFLOWS': workflows, 'LATE_QROWS': late_qrows,
              'ROWS_DIR': '', 'MAX_SLEEPS': '6', 'MAX_SECONDS': str(10**9), 'CHECK_RUNS': check_runs},
         capture_output=True, text=True, timeout=10,
     )
 
 
+def test_merge_queue_inventory_matches_every_unconditional_trigger():
+    # The shell reads the checked-out tree as data. Keep its small inventory
+    # extractor equivalent to the YAML parser, including newly added workflows.
+    pattern = re.search(r"git -C head grep -l '([^']+)'", SCRIPT)[1]
+    inventory = set()
+    expected = set()
+    for path in WORKFLOWS.glob('*.y*ml'):
+        body = path.read_text()
+        if re.search(pattern, body, re.M):
+            inventory.add(path.name)
+        events = yaml.safe_load(body)[True]
+        if events == 'merge_group' or (isinstance(events, (dict, list)) and 'merge_group' in events):
+            if isinstance(events, dict):
+                assert events['merge_group'] is None, path.name
+            expected.add(path.name)
+    assert inventory == expected
+    assert {'ci-gate.yml', 'ci-quick.yml', 'e2e-cua-driver-release-gate.yml',
+            'ci-release-metadata.yml', 'ci-contributor-attribution.yml'} <= inventory
+    head = STEPS["Check out the pull request's manifests"]['with']
+    assert '/.github/workflows/' in head['sparse-checkout']
+    assert 'github.event_name == \'merge_group\'' in head['sparse-checkout']
+
+
+def test_merge_queue_requires_floor_and_two_identical_polls():
+    result = run_queue_gate(DONE, QUEUE_DONE)
+    assert result.returncode == 0, result.stderr
+    assert sleeps_of(result) == [30, 10]
+
+
+def test_merge_queue_waits_for_a_late_failure_even_after_stable_polls():
+    late = QUEUE_DONE + '\n2\t22\tLint\tfailure\tcompleted\t\tlint.yml'
+    result = run_queue_gate(DONE, QUEUE_DONE, late_qrows=late, workflows='build.yml\nlint.yml')
+    assert result.returncode == 1, result.stderr
+    assert sleeps_of(result) == [30, 10, 10, 10]
+    assert 'Lint (merge queue): fail' in result.stdout
+
+
+def test_merge_queue_counts_skipped_arrivals_but_never_ignores_a_missing_run():
+    workflows = 'ci-gate.yml\ncla.yml\nbuild.yml\nci-quick.yml\nignored.yml'
+    skipped = QUEUE_DONE + '\n2\t21\tQuick\tskipped\tcompleted\t\tci-quick.yml'
+    result = run_queue_gate(DONE, skipped, workflows=workflows, ignore_re='^ignored[.]yml$')
+    assert result.returncode == 0, result.stderr
+    assert sleeps_of(result) == [30, 10]
+    assert 'Quick (merge queue): skipped' in result.stdout
+    waiting = run_queue_gate(DONE, skipped, workflows=workflows)
+    assert waiting.returncode == 124
+    assert 'Waiting for queue runs: ignored.yml' in waiting.stderr
+
+
+def test_skipped_arrival_does_not_replace_a_cancelled_queue_run():
+    queue = ('1\t12\tbuild\tcancelled\tcompleted\t2026-12-01T15:25:49Z\tbuild.yml\n'
+             '1\t13\tbuild\tskipped\tcompleted\t2026-12-01T15:25:50Z\tbuild.yml')
+    result = run_queue_gate(DONE, queue)
+    assert result.returncode == 1
+    assert 'build (merge queue): fail' in result.stdout
+
+
 def test_merge_queue_judges_the_queue_run_in_addition_to_the_pull_request_run():
     pr = '1\t11\tbuild\tsuccess\tcompleted\n2\t21\tlint\tsuccess\tcompleted'
-    queue = '1\t12\tbuild\tfailure\tcompleted'
+    queue = QUEUE_DONE.replace('success', 'failure')
     failing = run_queue_gate(pr, queue, jobs='test\tfailure')
     assert failing.returncode == 1 and 'build (merge queue): fail' in failing.stdout
     # `lint` has no queue run, so its pull request result still counts.
@@ -838,24 +910,24 @@ def test_merge_queue_judges_the_queue_run_in_addition_to_the_pull_request_run():
 def test_a_green_queue_run_never_hides_a_failing_pull_request_run():
     # The queue run of `build` passed, but the pull request run of the same workflow failed: both count.
     pr = '1\t11\tbuild\tfailure\tcompleted'
-    queue = '1\t12\tbuild\tsuccess\tcompleted'
+    queue = QUEUE_DONE
     completed = run_queue_gate(pr, queue, jobs='test\tfailure')
     assert completed.returncode == 1, completed.stdout
     assert 'build: fail' in completed.stdout
 
 
 def test_merge_queue_passes_on_green_queue_runs():
-    completed = run_queue_gate('1\t11\tbuild\tsuccess\tcompleted', '1\t12\tbuild\tsuccess\tcompleted')
+    completed = run_queue_gate(DONE, QUEUE_DONE)
     assert completed.returncode == 0, completed.stderr
     assert 'build: pass' in completed.stdout
     assert 'build (merge queue): pass' in completed.stdout
 
 
-def test_merge_queue_without_queue_runs_reads_the_pull_request_runs():
-    # Every merge_group run skipped (listed with conclusion skipped, so filtered out): the pull request's result decides.
-    completed = run_queue_gate('1\t11\tbuild\tsuccess\tcompleted', '')
-    assert completed.returncode == 0, completed.stderr
-    assert 'build: pass' in completed.stdout and 'merge queue' not in completed.stdout
+def test_pr_rows_cannot_stand_in_for_an_absent_queue_run():
+    completed = run_queue_gate(QUEUE_DONE, '')
+    assert completed.returncode == 124
+    assert 'build: pass' not in completed.stdout
+    assert 'Waiting for queue runs: build.yml' in completed.stderr
 
 
 # Fail fast (10 Nov 2026): a job that already failed in a run that is still going fails the gate at once.

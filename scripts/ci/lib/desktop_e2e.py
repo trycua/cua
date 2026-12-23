@@ -14,8 +14,8 @@ import tarfile
 
 RUST = Path(__file__).resolve().parents[3] / "libs/cua-driver/rust"
 TARGET = Path(os.environ.get("CARGO_TARGET_DIR", RUST / "target")).resolve()
-WINDOWS = sys.platform == "win32"
-EXE = ".exe" if WINDOWS else ""
+HOST = sys.platform
+EXE = ".exe" if HOST == "win32" else ""
 
 SHARED = """
 permission_prompt_authorization_test runtime_configuration private_worker_test
@@ -31,6 +31,9 @@ WINDOWS_NATIVE = """
 protocol_tools_call_test harness_wpf_test harness_winui3_test harness_web_test
 menu_hotkey_windows_test launch_windows_test agent_cursor_windows_test
 """
+LINUX_CAPTURE = """
+desktop_scope_linux_test x11_unpublished_pid_linux_test x11_foreground_restore_linux_test
+"""
 
 
 def targets(lanes):
@@ -39,14 +42,24 @@ def targets(lanes):
     if lanes in ("shared", "quick", "all"):
         tests.extend(SHARED.split())
         libs.append("cua-driver-sdk")
-    if lanes in ("queue", "quick", "all"):
+        if HOST == "linux":
+            tests.append("chromium_tree_wake_linux_test")
+    if lanes == "verify":
+        tests.append("cross_platform_behavior_test")
+    if lanes in ("queue", "quick", "native", "all"):
         tests.append("agent_cursor_showcase_test")
-        tests.extend((WINDOWS_NATIVE if WINDOWS else MAC_NATIVE).split())
-        if not WINDOWS:
+        if HOST == "linux":
+            tests.extend(["harness_gtk3_test", "harness_gtk4_test"])
+        elif HOST == "win32":
+            tests.extend(WINDOWS_NATIVE.split())
+        else:
+            tests.extend(MAC_NATIVE.split())
             libs.append("platform-macos")
-    if lanes in ("queue", "all"):
+    if lanes in ("queue", "capture", "all"):
         tests.extend(["capture_contract_test", "perception_capture_loop_test"])
-        if WINDOWS:
+        if HOST == "linux":
+            tests.extend(LINUX_CAPTURE.split())
+        elif HOST == "win32":
             tests.append("desktop_scope_windows_test")
             if "cua-driver-sdk" not in libs:
                 libs.append("cua-driver-sdk")
@@ -61,19 +74,24 @@ def test_paths(lanes):
     tests, libs = targets(lanes)
     paths = {name: TARGET / "debug/desktop-tests" / (name + EXE)
              for name in tests + [lib.replace("-", "_") for lib in libs]}
-    # Integration tests use env!("CARGO_BIN_EXE_cua-driver") at compile time.
-    for name in ("cua-driver", "cua-e2e-report"):
-        paths[name] = TARGET / "debug" / (name + EXE)
+    # Only integration tests in the driver crate embed CARGO_BIN_EXE_cua-driver.
+    if lanes not in ("verify", "native", "capture"):
+        paths["cua-driver"] = TARGET / "debug" / ("cua-driver" + EXE)
+    paths["cua-e2e-report"] = TARGET / "debug" / ("cua-e2e-report" + EXE)
     return paths
 
 
 def compile_tests(lanes):
     tests, libs = targets(lanes)
-    packages = sorted({"cua-driver-e2e", "cua-driver", *libs})
+    paths = test_paths(lanes)
+    packages = {"cua-driver-e2e", *libs}
+    if "cua-driver" in paths:
+        packages.add("cua-driver")
     args = ["cargo", "test", "--no-run", "--locked", "--message-format=json-render-diagnostics"]
-    for package in packages:
+    for package in sorted(packages):
         args.extend(["-p", package])
-    args.append("--lib")
+    if libs:
+        args.append("--lib")
     for name in tests:
         args.extend(["--test", name])
     # Keep debug assertions and omit PDBs/dSYM. Profile environment
@@ -81,7 +99,6 @@ def compile_tests(lanes):
     debug = ["--config", "profile.test.debug=0", "--config", "profile.dev.debug=0"]
     env = dict(os.environ, CARGO_INCREMENTAL="0")
     output = subprocess.check_output([*args, *debug], cwd=RUST, env=env)
-    paths = test_paths(lanes)
     expected = set(paths) - {"cua-e2e-report"}
     for line in output.splitlines():
         event = json.loads(line)
@@ -124,7 +141,7 @@ def transfer(mode, part, lanes):
         return
     if part == "driver":
         names = ["cua-driver"]
-        if not WINDOWS and lanes != "queue":
+        if HOST != "win32" and lanes != "queue":
             names.append("cua-cursor-theme")
         paths = {name: TARGET / "release" / (name + EXE) for name in names}
     else:
@@ -138,7 +155,7 @@ def transfer(mode, part, lanes):
     if mode == "build":
         if part == "driver":
             args = ["cargo", "build", "--release", "--locked", "-p", "cua-driver"]
-            if not WINDOWS and lanes != "queue":
+            if "cua-cursor-theme" in paths:
                 args.extend(["-p", "cursor-theme-cli"])
             subprocess.run(args, cwd=RUST, check=True)
         else:
@@ -209,8 +226,12 @@ if __name__ == "__main__":
         sys.exit(run(sys.argv[2:]))
     mode, part = sys.argv[1:]
     lanes = os.environ["CUA_E2E_DESKTOP"]
-    if mode not in ("local", "build", "restore") or part not in ("driver", "tests") or lanes not in (
-        "shared", "queue", "quick", "all"
-    ):
+    selections = {
+        "linux": ("all", "shared", "verify", "native", "capture", "installer"),
+        "win32": ("all", "shared", "queue"),
+        "darwin": ("all", "quick"),
+    }
+    if (mode not in ("local", "build", "restore") or part not in ("driver", "tests")
+            or lanes not in selections.get(HOST, ()) or (lanes == "installer" and part != "driver")):
         sys.exit("invalid desktop E2E request")
     transfer(mode, part, lanes)

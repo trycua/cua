@@ -1,7 +1,7 @@
 name: "E2E: Rust Linux interactive"
 
 on:
-  # The release gate owns PR opt-in and the merge queue, including the
+  # The release gate owns PR and merge queue checks, including the
   # verification proof. A second direct trigger would duplicate desktop work.
   workflow_call:
     inputs:
@@ -60,6 +60,8 @@ permissions:
   actions: read
 
 env:
+  # A proof requested alongside a diagnostic lane also needs the shared action test.
+  CUA_E2E_DESKTOP: ${{ inputs.verify_skill && inputs.lane != 'shared' && 'all' || inputs.lane }}
   CARGO_NET_RETRY: "10"
   CARGO_HTTP_TIMEOUT: "120"
   CARGO_HTTP_MULTIPLEXING: "false"
@@ -102,10 +104,53 @@ jobs:
           fi
           echo "sha=${sha,,}" >> "$GITHUB_OUTPUT"
 
-  verify-skill:
-    if: inputs.verify_skill || inputs.lane == 'verify'
-    name: "Linux / verification skill proof"
+  desktop-build:
+    name: "Linux / build desktop ${{ matrix.part }}"
     needs: source
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [driver, tests]
+        exclude:
+          - part: ${{ inputs.lane == 'installer' && !inputs.verify_skill && 'tests' || 'none' }}
+    env:
+      CUA_E2E_SOURCE_SHA: ${{ needs.source.outputs.sha }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: ${{ needs.source.outputs.sha }}
+      - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+      - uses: ./.github/actions/rust-cache
+        with:
+          workspaces: "libs/cua-driver/rust -> target"
+          shared-key: ${{ matrix.part == 'driver' && (github.event_name == 'pull_request' || github.event_name == 'merge_group') && 'cua-driver-fast' || 'cua-driver-e2e-shared' }}
+          fast-link: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
+          save-if: ${{ matrix.part == 'tests' && github.event_name != 'pull_request' && needs.source.outputs.sha == github.sha }}
+      - name: Install Rust build dependencies
+        uses: ./.github/actions/apt-install
+        with:
+          packages: >-
+            clang pkg-config libdbus-1-dev libpipewire-0.3-dev
+            libspa-0.2-dev libei-dev libwayland-dev libxkbcommon-dev
+            libx11-dev libxi-dev libxtst-dev libxext-dev libssl-dev
+      - name: Compile desktop binaries for this run
+        run: python3 scripts/ci/lib/desktop_e2e.py build ${{ matrix.part }}
+      - name: Share desktop binaries
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
+        with:
+          name: desktop-linux-${{ needs.source.outputs.sha }}-${{ matrix.part }}
+          path: ${{ runner.temp }}/desktop-${{ matrix.part }}.tar.zst
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  verify-skill:
+    if: needs.desktop-build.result == 'success' && (inputs.verify_skill || inputs.lane == 'verify')
+    name: "Linux / verification skill proof"
+    needs: [source, desktop-build]
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
@@ -119,33 +164,25 @@ jobs:
           ref: ${{ needs.source.outputs.sha }}
       - name: Test evidence checker and workflow offline
         run: timeout 60 python3 -m unittest discover -s .github/scripts/tests -p test_e2e_rust_linux_workflow.py
-      - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
-      # Quick runs need both the fast driver and the shared debug tests.
-      - uses: ./.github/actions/rust-cache
-        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+      - name: Download this run's desktop binaries
+        uses: ./.github/actions/download-fresh-artifact
         with:
-          shared-key: cua-driver-fast
-          preload: "true"
-      - uses: ./.github/actions/rust-cache
-        with:
-          fast-link: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
-          workspaces: "libs/cua-driver/rust -> target"
-          shared-key: cua-driver-e2e-shared
-          save-if: ${{ github.event_name != 'pull_request' && needs.source.outputs.sha == github.sha }}
+          pattern: desktop-linux-${{ needs.source.outputs.sha }}-*
+          path: ${{ runner.temp }}
+          merge-multiple: "true"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: ${{ github.ref_type == 'branch' && needs.source.outputs.sha == github.sha && 'npm' || '' }}
           cache-dependency-path: libs/cua-driver/tests/fixtures/apps/cross-platform/electron/package-lock.json
-      - name: Install GUI and Rust build dependencies
+      - name: Install desktop dependencies
         uses: ./.github/actions/apt-install
         with:
           packages: >-
-            xvfb dbus-x11 at-spi2-core openbox picom python3-gi gir1.2-gtk-3.0
-            libgtk-3-dev clang pkg-config libdbus-1-dev libpipewire-0.3-dev
-            libspa-0.2-dev libei-dev libx11-dev libxi-dev libxtst-dev libxext-dev
-            libwebkit2gtk-4.1-dev libssl-dev libxdo-dev
-            libayatana-appindicator3-dev librsvg2-dev ffmpeg jq x11-utils
+            xvfb xauth dbus-x11 at-spi2-core openbox picom ffmpeg jq x11-utils
+            python3-gi gir1.2-gtk-3.0 libgtk-3-0t64 libasound2t64 libnss3
+            libx11-6 libxi6 libxtst6 libxext6 libwayland-client0 libxkbcommon0
+            libei1 libpipewire-0.3-0t64
       - name: Verify real Electron background clicks
         run: .cursor/skills/verify-cua-driver/scripts/verify-linux.sh x11
       - name: Upload verification evidence after cleanup
@@ -159,9 +196,9 @@ jobs:
           retention-days: 14
 
   shared:
-    if: ${{ !failure() && !cancelled() && (inputs.lane == 'all' || inputs.lane == 'shared') }}
+    if: ${{ !failure() && !cancelled() && needs.desktop-build.result == 'success' && (inputs.lane == 'all' || inputs.lane == 'shared') }}
     name: "Linux / shared ${{ matrix.shard.name }}"
-    needs: source
+    needs: [source, desktop-build]
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -178,34 +215,42 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           ref: ${{ needs.source.outputs.sha }}
-      - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
-      # Add the fast driver to the shared test and fixture cache on PRs and in the queue.
-      - uses: ./.github/actions/rust-cache
-        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+      - name: Download this run's desktop binaries
+        uses: ./.github/actions/download-fresh-artifact
         with:
-          shared-key: cua-driver-fast
-          preload: "true"
+          pattern: desktop-linux-${{ needs.source.outputs.sha }}-*
+          path: ${{ runner.temp }}
+          merge-multiple: "true"
+      # Only Tauri still compiles a Rust fixture on the test runner.
+      - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
+        if: matrix.shard.name != 'electron' && inputs.harness_filter != 'electron'
       - uses: ./.github/actions/rust-cache
+        if: matrix.shard.name != 'electron' && inputs.harness_filter != 'electron'
         with:
           fast-link: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
           workspaces: "libs/cua-driver/rust -> target"
           shared-key: cua-driver-e2e-shared
-          # Tauri also builds the Electron preflight fixture. Let it warm the full cache.
-          save-if: ${{ matrix.shard.name != 'electron' && github.event_name != 'pull_request' && needs.source.outputs.sha == github.sha }}
+          save-if: "false"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: ${{ matrix.shard.name != 'electron' && github.ref_type == 'branch' && needs.source.outputs.sha == github.sha && 'npm' || '' }}
           cache-dependency-path: libs/cua-driver/tests/fixtures/apps/cross-platform/electron/package-lock.json
-      - name: Install GUI and Rust build dependencies
+      - name: Install desktop dependencies
         uses: ./.github/actions/apt-install
         with:
           packages: >-
-            xvfb dbus-x11 at-spi2-core openbox picom python3-gi gir1.2-gtk-3.0
-            libgtk-3-dev clang pkg-config libdbus-1-dev libpipewire-0.3-dev
-            libspa-0.2-dev libei-dev libx11-dev libxi-dev libxtst-dev libxext-dev
-            libwebkit2gtk-4.1-dev libssl-dev libxdo-dev
-            libayatana-appindicator3-dev librsvg2-dev ffmpeg
+            xvfb xauth dbus-x11 at-spi2-core openbox picom ffmpeg jq x11-utils
+            python3-gi gir1.2-gtk-3.0 libgtk-3-0t64 libasound2t64 libnss3
+            libx11-6 libxi6 libxtst6 libxext6 libwayland-client0 libxkbcommon0
+            libei1 libpipewire-0.3-0t64
+      - name: Install Tauri build dependencies
+        if: matrix.shard.name != 'electron' && inputs.harness_filter != 'electron'
+        uses: ./.github/actions/apt-install
+        with:
+          packages: >-
+            libgtk-3-dev clang pkg-config libwebkit2gtk-4.1-dev libssl-dev
+            libxdo-dev libayatana-appindicator3-dev librsvg2-dev
       - name: Run shared Rust behavior matrix
         env:
           CUA_E2E_INTERNAL_LANE: shared
@@ -224,49 +269,36 @@ jobs:
           retention-days: 14
 
   native:
-    if: ${{ !failure() && !cancelled() && (inputs.lane == 'all' || inputs.lane == 'native') }}
+    if: ${{ !failure() && !cancelled() && needs.desktop-build.result == 'success' && (inputs.lane == 'all' || inputs.lane == 'native') }}
     name: "Linux / GTK3 + GTK4 native harnesses"
-    needs: [source, installer]
+    needs: [source, desktop-build]
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
-      CUA_E2E_PREBUILT_DRIVER: ${{ inputs.lane == 'all' && '1' || '0' }}
       CUA_E2E_SOURCE_SHA: ${{ needs.source.outputs.sha }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           ref: ${{ needs.source.outputs.sha }}
-      - name: Restore this run's desktop driver
-        if: inputs.lane == 'all'
+      - name: Download this run's desktop binaries
         uses: ./.github/actions/download-fresh-artifact
         with:
-          name: desktop-linux-${{ needs.source.outputs.sha }}
-          path: libs/cua-driver/rust/target/release
-      - name: Restore executable mode
-        if: inputs.lane == 'all'
-        run: chmod +x libs/cua-driver/rust/target/release/cua-driver
-      - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
-      - uses: ./.github/actions/rust-cache
-        with:
-          fast-link: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
-          workspaces: "libs/cua-driver/rust -> target"
-          shared-key: cua-driver-e2e-shared
-          save-if: "false"
+          pattern: desktop-linux-${{ needs.source.outputs.sha }}-*
+          path: ${{ runner.temp }}
+          merge-multiple: "true"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: ${{ github.ref_type == 'branch' && needs.source.outputs.sha == github.sha && 'npm' || '' }}
           cache-dependency-path: libs/cua-driver/tests/fixtures/apps/cross-platform/electron/package-lock.json
-      - name: Install GUI and Rust build dependencies
+      - name: Install desktop dependencies
         uses: ./.github/actions/apt-install
         with:
           packages: >-
-            xvfb dbus-x11 at-spi2-core openbox picom python3-gi gir1.2-gtk-3.0
-            gir1.2-gtk-4.0
-            libgtk-3-dev clang pkg-config libdbus-1-dev libpipewire-0.3-dev
-            libspa-0.2-dev libei-dev libx11-dev libxi-dev libxtst-dev libxext-dev
-            libwebkit2gtk-4.1-dev libssl-dev libxdo-dev
-            libayatana-appindicator3-dev librsvg2-dev ffmpeg
+            xvfb xauth dbus-x11 at-spi2-core openbox picom ffmpeg jq x11-utils
+            python3-gi gir1.2-gtk-3.0 libgtk-3-0t64 libasound2t64 libnss3
+            libx11-6 libxi6 libxtst6 libxext6 libwayland-client0 libxkbcommon0
+            libei1 libpipewire-0.3-0t64 gir1.2-gtk-4.0
       - name: Run GTK3 and GTK4 native Rust harnesses
         env:
           CUA_E2E_INTERNAL_LANE: native
@@ -285,49 +317,36 @@ jobs:
           retention-days: 14
 
   capture:
-    if: ${{ !failure() && !cancelled() && (inputs.lane == 'all' || inputs.lane == 'capture') }}
+    if: ${{ !failure() && !cancelled() && needs.desktop-build.result == 'success' && (inputs.lane == 'all' || inputs.lane == 'capture') }}
     name: "Linux / capture and desktop scope"
-    needs: [source, installer]
+    needs: [source, desktop-build]
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
-      CUA_E2E_PREBUILT_DRIVER: ${{ inputs.lane == 'all' && '1' || '0' }}
       CUA_E2E_SOURCE_SHA: ${{ needs.source.outputs.sha }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           ref: ${{ needs.source.outputs.sha }}
-      - name: Restore this run's desktop driver
-        if: inputs.lane == 'all'
+      - name: Download this run's desktop binaries
         uses: ./.github/actions/download-fresh-artifact
         with:
-          name: desktop-linux-${{ needs.source.outputs.sha }}
-          path: libs/cua-driver/rust/target/release
-      - name: Restore executable mode
-        if: inputs.lane == 'all'
-        run: chmod +x libs/cua-driver/rust/target/release/cua-driver
-      - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
-      - uses: ./.github/actions/rust-cache
-        with:
-          fast-link: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
-          workspaces: "libs/cua-driver/rust -> target"
-          shared-key: cua-driver-e2e-shared
-          save-if: "false"
+          pattern: desktop-linux-${{ needs.source.outputs.sha }}-*
+          path: ${{ runner.temp }}
+          merge-multiple: "true"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: ${{ github.ref_type == 'branch' && needs.source.outputs.sha == github.sha && 'npm' || '' }}
           cache-dependency-path: libs/cua-driver/tests/fixtures/apps/cross-platform/electron/package-lock.json
-      - name: Install GUI and Rust build dependencies
+      - name: Install desktop dependencies
         uses: ./.github/actions/apt-install
         with:
           packages: >-
-            xvfb dbus-x11 at-spi2-core openbox picom python3-gi gir1.2-gtk-3.0
-            libgtk-3-dev clang pkg-config libdbus-1-dev libpipewire-0.3-dev
-            libspa-0.2-dev libei-dev libx11-dev libxi-dev libxtst-dev libxext-dev
-            libwebkit2gtk-4.1-dev libssl-dev libxdo-dev
-            libayatana-appindicator3-dev librsvg2-dev ffmpeg
-            python3-tk x11-utils
+            xvfb xauth dbus-x11 at-spi2-core openbox picom ffmpeg jq x11-utils
+            python3-gi gir1.2-gtk-3.0 libgtk-3-0t64 libasound2t64 libnss3
+            libx11-6 libxi6 libxtst6 libxext6 libwayland-client0 libxkbcommon0
+            libei1 libpipewire-0.3-0t64 python3-tk
       - name: Run capture and desktop-scope contracts
         env:
           CUA_E2E_INTERNAL_LANE: capture
@@ -346,9 +365,9 @@ jobs:
           retention-days: 14
 
   installer:
-    if: ${{ !failure() && !cancelled() && (inputs.lane == 'all' || inputs.lane == 'installer') }}
+    if: ${{ !failure() && !cancelled() && needs.desktop-build.result == 'success' && (inputs.lane == 'all' || inputs.lane == 'installer') }}
     name: "Linux / install-local.sh smoke"
-    needs: source
+    needs: [source, desktop-build]
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -357,20 +376,17 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           ref: ${{ needs.source.outputs.sha }}
-      - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
-      - uses: ./.github/actions/rust-cache
+      - name: Download this run's installer binaries
+        uses: ./.github/actions/download-fresh-artifact
         with:
-          fast-link: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
-          workspaces: "libs/cua-driver/rust -> target"
-          shared-key: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && 'cua-driver-fast' || 'cua-driver-e2e-shared' }}
-          save-if: "false"
-      - name: Install Rust build dependencies
+          name: desktop-linux-${{ needs.source.outputs.sha }}-driver
+          path: ${{ runner.temp }}
+      - name: Install driver runtime dependencies
         uses: ./.github/actions/apt-install
         with:
           packages: >-
-            clang pkg-config libdbus-1-dev libpipewire-0.3-dev
-            libspa-0.2-dev libei-dev libwayland-dev libxkbcommon-dev
-            libx11-dev libxi-dev libxtst-dev libxext-dev
+            libx11-6 libxi6 libxtst6 libxext6 libwayland-client0 libxkbcommon0
+            libei1 libpipewire-0.3-0t64
       - name: Install into an isolated local namespace
         shell: bash
         env:
@@ -398,15 +414,6 @@ jobs:
           "$installed" --socket "$socket" call get_config '{}' \
             | tee "$RUNNER_TEMP/cua-driver-local-config.json"
           grep -Fq "$CUA_DRIVER_SOURCE_SHA" "$RUNNER_TEMP/cua-driver-local-config.json"
-      - name: Share the exact desktop driver for native and capture
-        if: inputs.lane == 'all'
-        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
-        with:
-          name: desktop-linux-${{ needs.source.outputs.sha }}
-          path: libs/cua-driver/rust/target/release/cua-driver
-          if-no-files-found: error
-          retention-days: 1
-          overwrite: true
       - name: Upload installer evidence
         if: always()
         uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
@@ -444,7 +451,7 @@ jobs:
           {
             echo "# CUA Rust Linux E2E matrix"
             echo
-            echo "Native and capture share the installer build in a full run."
+            echo "The desktop lanes share one driver and one set of compiled tests."
             echo
           } > "$summary_path"
           artifacts_json=$(gh api \
@@ -497,7 +504,7 @@ jobs:
               [[ -d "$dir" ]] || continue
               echo "Shared ${dir##*-}|${dir##*/}"
             done
-            echo "GTK3 native|rust-linux-native"
+            echo "GTK3 + GTK4 native and SDK|rust-linux-native"
             echo "Capture + desktop scope|rust-linux-capture"
           )
           {

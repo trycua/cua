@@ -1,4 +1,4 @@
-# Hyprland plugin requalification, 2026-12-23T02:50:17Z
+# Hyprland plugin requalification, 2026-12-23T06:52:07Z
 
 CI requalification of the Cua Hyprland plugin per Hyprland build. Not native certification and not a package: the reviewed kit/profile process stays the release gate.
 

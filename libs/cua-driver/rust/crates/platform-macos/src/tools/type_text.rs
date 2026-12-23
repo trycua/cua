@@ -1357,26 +1357,58 @@ pub(super) fn is_chromium_embedder(pid: i32) -> bool {
     is_chromium_identity(&bundle_id) || crate::browser::electron_js::ElectronJs::is_electron(pid)
 }
 
-/// Longest text sent as one key pair per character (about 20 ms each, so 40 s): a longer text keeps the
-/// batched Unicode path, whose cost does not grow per character, as before.
-const REAL_KEY_MAX_CHARS: usize = 2000;
+/// How the CGEvent rung packages text into synthetic Unicode keyboard events
+/// for a non-panel target.
+///
+/// Every printable character is carried via `CGEventKeyboardSetUnicodeString`
+/// on key code 0 with zero modifier flags rather than as a bare virtual key
+/// code, so active macOS input methods (such as Pinyin, Japanese, and Korean)
+/// do not compose or convert typed text, and Chromium does not drop ASCII
+/// characters after a window has been frontmost and returned to the
+/// background. Control characters (`\n`, `\r`, `\t`) remain real Return and
+/// Tab keys.
+///
+/// A non-frontmost Chromium browser drops multi-UTF-16-unit `insertText:`
+/// batches (routed through `ImeCommitText` in `RenderWidgetHostViewCocoa`),
+/// whereas single-UTF-16-unit BMP characters are forwarded as `kChar` key
+/// events and land. Non-frontmost Chromium targets therefore always use
+/// [`Self::PerCharacter`], even when `delay_ms == 0`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnicodeTypingMode {
+    /// Batch up to `MAX_UNICODE_UNITS_PER_EVENT` UTF-16 units per event pair
+    /// when `delay_ms == 0`; emit one character per pair when `delay_ms > 0`.
+    BatchedWhenZero,
+    /// Emit one character per event pair even when `delay_ms == 0`.
+    PerCharacter,
+}
 
-/// Whether the CGEvent rung sends each character as its real key code (see
-/// `type_text_while_keys`): only a Chromium browser in the background (no foreground settle) with no
-/// exact-window key loop. A foreground delivery, an Electron app (whose bundle is not a browser's), a
-/// terminal and every other app keep the Unicode payload.
-fn sends_real_key_codes(
-    settle_ms: u64,
-    is_terminal_target: bool,
-    exact_keys_window: Option<u32>,
+/// Select [`UnicodeTypingMode`] for a non-panel target.
+///
+/// Only a Chromium browser whose process is not currently frontmost needs
+/// [`UnicodeTypingMode::PerCharacter`] unconditionally. A frontmost Chromium
+/// browser, terminals, Electron apps, and every other app keep
+/// [`UnicodeTypingMode::BatchedWhenZero`].
+fn unicode_typing_mode(
     bundle_id: &str,
-    chars: usize,
-) -> bool {
-    settle_ms == 0
-        && chars <= REAL_KEY_MAX_CHARS
-        && !is_terminal_target
-        && exact_keys_window.is_none()
-        && is_chromium_identity(bundle_id)
+    is_terminal_target: bool,
+    target_is_frontmost: bool,
+) -> UnicodeTypingMode {
+    if !is_terminal_target && !target_is_frontmost && is_chromium_identity(bundle_id) {
+        UnicodeTypingMode::PerCharacter
+    } else {
+        UnicodeTypingMode::BatchedWhenZero
+    }
+}
+
+fn uses_batched_unicode(mode: UnicodeTypingMode, delay_ms: u64) -> bool {
+    mode == UnicodeTypingMode::BatchedWhenZero && delay_ms == 0
+}
+
+/// Resolve whether `pid` is currently frontmost from the exact-window check
+/// first, falling back to the frontmost PID and failing safe to `false` when
+/// neither is available.
+fn is_target_frontmost(front_matches: Option<bool>, frontmost_pid: Option<i32>, pid: i32) -> bool {
+    front_matches.unwrap_or(frontmost_pid == Some(pid))
 }
 
 pub(crate) fn is_chromium_identity(bundle_id: &str) -> bool {
@@ -1479,15 +1511,7 @@ fn cgevent_type_verified(
 ) -> anyhow::Result<(bool, Option<usize>)> {
     // Every key press first checks that no sibling window holds the focus; a
     // send stopped that way returns how many characters it posted.
-    // A Chromium browser in the background drops Unicode-payload keys on key
-    // code 0 but takes real key codes (see `type_text_while_keys`).
-    let real_keys = sends_real_key_codes(
-        settle_ms,
-        is_terminal_target,
-        exact_keys_window,
-        &bundle_id_of(pid),
-        text.chars().count(),
-    );
+    let bundle_id = (!is_terminal_target).then(|| bundle_id_of(pid));
     let send = |text: &str, delay_ms: u64| {
         // AX focus and read-back stay with the host even when AppKit receives
         // the keys. A sheet the Open and Save Panel Service draws takes them
@@ -1498,23 +1522,53 @@ fn cgevent_type_verified(
             window,
             /*sheet_only=*/ exact_keys_window.is_none(),
         );
-        match (panel, exact_keys_window) {
-            (Some(route), _) => {
-                crate::input::keyboard::type_text_while(route.recipient, text, delay_ms, || {
-                    route.holds(pid, window)
-                })
+        if let Some(route) = panel {
+            return crate::input::keyboard::type_text_while(
+                route.recipient,
+                text,
+                delay_ms,
+                || route.holds(pid, window),
+            )
+            .map(|sent| (sent, delay_ms == 0));
+        }
+        // Read live WindowServer frontmost state right before posting (after
+        // any foreground settle sleep). A non-frontmost Chromium browser drops
+        // multi-UTF-16-unit batches, so it gets one Unicode character per event
+        // pair (see `UnicodeTypingMode`).
+        let bundle_id = bundle_id.as_deref().unwrap_or_default();
+        let target_is_frontmost = if !is_terminal_target && is_chromium_identity(bundle_id) {
+            let front_matches =
+                window.and_then(|wid| crate::input::skylight::front_process_matches(pid, wid));
+            let front_pid = if front_matches.is_none() {
+                apps::frontmost_pid()
+            } else {
+                None
+            };
+            is_target_frontmost(front_matches, front_pid, pid)
+        } else {
+            false
+        };
+        let mode = unicode_typing_mode(bundle_id, is_terminal_target, target_is_frontmost);
+        let batched = uses_batched_unicode(mode, delay_ms);
+        let sent = match (exact_keys_window, mode) {
+            (Some(wid), UnicodeTypingMode::PerCharacter) => {
+                crate::input::keyboard::type_text_while_chars(pid, text, delay_ms, || {
+                    !crate::input::skylight::sibling_window_focused(pid, wid)
+                })?
             }
-            (None, Some(wid)) => {
+            (Some(wid), UnicodeTypingMode::BatchedWhenZero) => {
                 crate::input::keyboard::type_text_while(pid, text, delay_ms, || {
                     !crate::input::skylight::sibling_window_focused(pid, wid)
-                })
+                })?
             }
-            (None, None) if real_keys => {
-                crate::input::keyboard::type_text_while_keys(pid, text, delay_ms, || true)
+            (None, UnicodeTypingMode::PerCharacter) => {
+                crate::input::keyboard::type_text_while_chars(pid, text, delay_ms, || true)?
             }
-            (None, None) => crate::input::keyboard::type_text_with_delay(pid, text, delay_ms)
-                .map(|()| text.chars().count()),
-        }
+            (None, UnicodeTypingMode::BatchedWhenZero) => {
+                crate::input::keyboard::type_text_while(pid, text, delay_ms, || true)?
+            }
+        };
+        Ok((sent, batched))
     };
     // Focus the target element so the keystrokes land in IT. Critical in
     // foreground mode: a freshly-fronted window's keyboard focus may be on the
@@ -1556,7 +1610,7 @@ fn cgevent_type_verified(
         // AppKit can install another first responder during the settle.
         confirm_key_focus()?;
     }
-    let sent = send(text, delay_ms)?;
+    let (sent, batched) = send(text, delay_ms)?;
     if let Some(wid) = exact_keys_window.filter(|_| sent < text.chars().count()) {
         return Err(crate::input::skylight::sibling_focus_refusal(
             pid,
@@ -1564,7 +1618,6 @@ fn cgevent_type_verified(
             sent > 0,
         ));
     }
-    let batched = delay_ms == 0;
 
     // CGEvent posting is asynchronous with respect to the renderer. In
     // particular, Chromium can acknowledge the posting process while a long
@@ -1598,7 +1651,7 @@ fn cgevent_type_verified(
                 return Ok(outcome);
             }
             let tail: String = text.chars().skip(done).collect();
-            let sent = send(&tail, RETYPE_TAIL_DELAY_MS)?;
+            let (sent, _) = send(&tail, RETYPE_TAIL_DELAY_MS)?;
             if let Some(wid) = exact_keys_window.filter(|_| sent < tail.chars().count()) {
                 return Err(crate::input::skylight::sibling_focus_refusal(
                     pid, wid, true,
@@ -3079,29 +3132,84 @@ mod tests {
     }
 
     #[test]
-    fn only_a_background_chromium_browser_gets_real_key_codes() {
-        let chrome = "com.google.Chrome";
-        assert!(super::sends_real_key_codes(0, false, None, chrome, 5));
-        // Foreground delivery settles after fronting: unchanged.
-        assert!(!super::sends_real_key_codes(250, false, None, chrome, 5));
-        // The exact-window key loop and terminals keep their own paths.
-        assert!(!super::sends_real_key_codes(0, false, Some(7), chrome, 5));
-        assert!(!super::sends_real_key_codes(0, true, None, chrome, 5));
-        // A very long text keeps the batched Unicode path (its cost does not grow per character).
-        assert!(super::sends_real_key_codes(0, false, None, chrome, 2000));
-        assert!(!super::sends_real_key_codes(0, false, None, chrome, 2001));
-        // Electron apps and every other app: unchanged.
+    fn only_a_non_frontmost_chromium_browser_forces_per_character_unicode() {
         for id in [
-            "com.github.Electron",
-            "com.microsoft.VSCode",
-            "com.tinyspeck.slackmacgap",
-            "com.apple.Safari",
-            "com.apple.TextEdit",
-            "org.mozilla.firefox",
-            "",
+            "com.google.Chrome",
+            "com.google.Chrome.canary",
+            "org.chromium.Chromium",
+            "com.brave.Browser",
+            "com.microsoft.edgemac",
+            "com.vivaldi.Vivaldi",
+            "com.operasoftware.Opera",
+            "org.alex313031.thorium",
         ] {
-            assert!(!super::sends_real_key_codes(0, false, None, id, 5), "{id}");
+            // Non-frontmost Chromium browsers drop multi-UTF-16-unit batches,
+            // so they use one Unicode character per event pair.
+            assert_eq!(
+                super::unicode_typing_mode(id, false, false),
+                super::UnicodeTypingMode::PerCharacter,
+                "background {id}"
+            );
+            // Frontmost Chromium browsers accept batched Unicode payloads (and
+            // never emit bare virtual key codes that an active IME would convert).
+            assert_eq!(
+                super::unicode_typing_mode(id, false, true),
+                super::UnicodeTypingMode::BatchedWhenZero,
+                "frontmost {id}"
+            );
         }
+        // Terminals, Electron apps, and every other app keep batched-when-zero
+        // regardless of frontmost state.
+        for frontmost in [false, true] {
+            assert_eq!(
+                super::unicode_typing_mode("com.google.Chrome", true, frontmost),
+                super::UnicodeTypingMode::BatchedWhenZero
+            );
+            for id in [
+                "com.github.Electron",
+                "com.microsoft.VSCode",
+                "com.tinyspeck.slackmacgap",
+                "com.apple.Safari",
+                "com.apple.TextEdit",
+                "org.mozilla.firefox",
+                "",
+            ] {
+                assert_eq!(
+                    super::unicode_typing_mode(id, false, frontmost),
+                    super::UnicodeTypingMode::BatchedWhenZero,
+                    "frontmost={frontmost} {id}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn uses_batched_unicode_only_when_mode_and_delay_allow() {
+        assert!(super::uses_batched_unicode(
+            super::UnicodeTypingMode::BatchedWhenZero,
+            0
+        ));
+        for delay in [1, 20, 30] {
+            assert!(!super::uses_batched_unicode(
+                super::UnicodeTypingMode::BatchedWhenZero,
+                delay
+            ));
+        }
+        for delay in [0, 1, 20, 30] {
+            assert!(!super::uses_batched_unicode(
+                super::UnicodeTypingMode::PerCharacter,
+                delay
+            ));
+        }
+    }
+
+    #[test]
+    fn frontmost_resolution_prefers_exact_window_and_fails_safe_when_unknown() {
+        assert!(super::is_target_frontmost(Some(true), Some(99), 42));
+        assert!(!super::is_target_frontmost(Some(false), Some(42), 42));
+        assert!(super::is_target_frontmost(None, Some(42), 42));
+        assert!(!super::is_target_frontmost(None, Some(99), 42));
+        assert!(!super::is_target_frontmost(None, None, 42));
     }
 
     #[test]

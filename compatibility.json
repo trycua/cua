@@ -113,7 +113,7 @@
         "tree": "4a18eda833e03dff78cf660a3e933880809b26d4"
       },
       "main": {
-        "checked_at": "2026-12-23T06:51:15Z",
+        "checked_at": "2026-12-23T10:49:14Z",
         "status": "fail",
         "tree": "ca39875535ea5cdd3347c5c64f835b8496e26ced"
       }
@@ -130,7 +130,7 @@
         "tree": "eadabaf0e24ab99940b8b6a83247658e62df79fc"
       },
       "main": {
-        "checked_at": "2026-12-23T06:51:05Z",
+        "checked_at": "2026-12-23T10:48:27Z",
         "status": "fail",
         "tree": "ca39875535ea5cdd3347c5c64f835b8496e26ced"
       }
@@ -147,7 +147,7 @@
         "tree": "135325af5f0d01d6e2bd6bf1885434aaeca593ce"
       },
       "main": {
-        "checked_at": "2026-12-23T06:51:33Z",
+        "checked_at": "2026-12-23T10:49:19Z",
         "status": "fail",
         "tree": "ca39875535ea5cdd3347c5c64f835b8496e26ced"
       }
@@ -164,7 +164,7 @@
         "tree": "135325af5f0d01d6e2bd6bf1885434aaeca593ce"
       },
       "main": {
-        "checked_at": "2026-12-23T06:51:33Z",
+        "checked_at": "2026-12-23T10:49:19Z",
         "status": "fail",
         "tree": "ca39875535ea5cdd3347c5c64f835b8496e26ced"
       }
@@ -179,7 +179,7 @@
         "omarchy-rc",
         "omarchy-stable"
       ],
-      "checked_at": "2026-12-23T06:51:33Z",
+      "checked_at": "2026-12-23T10:49:19Z",
       "checks": {
         "build": {
           "status": "pass"
@@ -244,7 +244,7 @@
         ],
         "tree": "ca39875535ea5cdd3347c5c64f835b8496e26ced"
       },
-      "run_url": "https://github.com/trycua/cua/actions/runs/51269283404",
+      "run_url": "https://github.com/trycua/cua/actions/runs/51312758495",
       "runtime": {
         "basename": "libstdc++.so.6.0.36",
         "packages": {
@@ -354,7 +354,7 @@
       "channels": [
         "arch"
       ],
-      "checked_at": "2026-12-23T06:51:15Z",
+      "checked_at": "2026-12-23T10:49:14Z",
       "checks": {
         "build": {
           "status": "pass"
@@ -419,7 +419,7 @@
         ],
         "tree": "ca39875535ea5cdd3347c5c64f835b8496e26ced"
       },
-      "run_url": "https://github.com/trycua/cua/actions/runs/51269283404",
+      "run_url": "https://github.com/trycua/cua/actions/runs/51312758495",
       "runtime": {
         "basename": "libstdc++.so.6.0.36",
         "packages": {
@@ -530,7 +530,7 @@
       "channels": [
         "omarchy-edge"
       ],
-      "checked_at": "2026-12-23T06:51:05Z",
+      "checked_at": "2026-12-23T10:48:27Z",
       "checks": {
         "build": {
           "status": "pass"
@@ -595,7 +595,7 @@
         ],
         "tree": "ca39875535ea5cdd3347c5c64f835b8496e26ced"
       },
-      "run_url": "https://github.com/trycua/cua/actions/runs/51269283404",
+      "run_url": "https://github.com/trycua/cua/actions/runs/51312758495",
       "runtime": {
         "basename": "libstdc++.so.6.0.36",
         "packages": {
@@ -25840,9 +25840,9 @@
       }
     }
   ],
-  "generated_at": "2026-12-23T06:52:07Z",
+  "generated_at": "2026-12-23T10:49:49Z",
   "note": "CI requalification of the Cua Hyprland plugin per Hyprland build. Not native certification and not a package: the reviewed kit/profile process stays the release gate.",
-  "run_url": "https://github.com/trycua/cua/actions/runs/51269283404",
+  "run_url": "https://github.com/trycua/cua/actions/runs/51312758495",
   "schema": 1,
   "tracked_packages": [
     "hyprland",

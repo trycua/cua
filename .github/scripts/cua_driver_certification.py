@@ -22,6 +22,13 @@ from cua_driver_release_pr_skip import Api, Refuse, commit_sha
 
 WORKFLOW = "e2e-cua-driver-release-gate.yml"
 FULL_STEP = "Certify full desktop matrix on main"
+# Local actions used by the desktop lanes. Keep these in the gate's push paths too.
+DESKTOP_ACTIONS = (
+    ".github/actions/apt-install/",
+    ".github/actions/download-fresh-artifact/",
+    ".github/actions/rust-cache/",
+    ".github/actions/rust-cache-save/",
+)
 MAX_AGE = dt.timedelta(days=14)  # lifetime of the hosted desktop evidence
 STABLE = re.compile(r"refs/tags/cua-driver-rs-v([0-9]+\.[0-9]+\.[0-9]+)")
 
@@ -57,13 +64,20 @@ def compare_inputs(api: Api, repo: str, tested: str, base: str, *, for_push: boo
         if entry["status"] not in ("added", "modified", "removed") or entry.get("previous_filename"):
             return "changed"
         path = entry["filename"]
-        if not path or gated(path) or path == release.VERSION_FILE:
+        if not path or gated(path) or path == release.VERSION_FILE or path.startswith(DESKTOP_ACTIONS):
             return "changed"
         # The push trigger includes documentation and other unrelated files.
         # Preserve its narrow selection without weakening release certification.
-        if not for_push and path.startswith(("libs/cua-driver/", "scripts/ci/", ".github/actions/")):
+        if not for_push and path.startswith(("libs/cua-driver/", "scripts/ci/")):
             return "changed"
     return "same"
+
+
+def current_attempt(api: Api, repo: str, run: dict) -> dict:
+    current = api(f"repos/{repo}/actions/runs/{run['id']}")
+    if any(current[k] != run[k] for k in ("id", "head_sha", "run_attempt")):
+        raise Refuse("gate changed while verifying the run attempt")
+    return current
 
 
 def result_steps(api: Api, repo: str, run: dict) -> list[dict]:
@@ -84,8 +98,8 @@ def result_steps(api: Api, repo: str, run: dict) -> list[dict]:
         raise Refuse("gate result does not certify this run attempt")
     # A rerun can start between the workflow list and the attempt-specific
     # job request. The old attempt's successful jobs remain readable.
-    current = api(f"repos/{repo}/actions/runs/{run['id']}")
-    if any(current[k] != run[k] for k in ("id", "head_sha", "run_attempt", "status", "conclusion")):
+    current = current_attempt(api, repo, run)
+    if any(current[k] != run[k] for k in ("status", "conclusion")):
         raise Refuse("gate changed while verifying the run attempt")
     return result["steps"]
 
@@ -163,10 +177,16 @@ def push_skip(api: Api, repo: str, env: dict, now: dt.datetime) -> str:
     raise Refuse("no recent full main certification")
 
 
+def pending_or_cancelled(run: dict) -> bool:
+    if run["status"] == "completed":
+        return run["conclusion"] == "cancelled"
+    return run["status"] in ("requested", "queued", "pending", "waiting", "in_progress") and run["conclusion"] is None
+
+
 def find(api: Api, repo: str, base: str, now: dt.datetime) -> str | None:
-    """Return a citation, None if a run is needed, or refuse on red, pending or uncertain evidence."""
+    """Cite a verified pass, return None to request a missing gate, or refuse to proceed."""
     commit_sha(base)
-    # Don't cherry-pick an older green over a failure or a rerun in progress.
+    deferred = []
     for run in main_runs(api, repo, now):
         tested = run["head_sha"]
         inputs = compare_inputs(api, repo, tested, base)
@@ -175,12 +195,23 @@ def find(api: Api, repo: str, base: str, now: dt.datetime) -> str | None:
         if inputs != "same":
             # This run predates a change to the gated tree. Stop here rather
             # than walking every older (and equally stale) run on main.
-            return None
+            break
         url = run["html_url"]
+        if pending_or_cancelled(run):
+            deferred.append(run)
+            continue
         if run["status"] != "completed" or run["conclusion"] != "success":
             raise Refuse(f"full gate {run['conclusion'] or run['status']} at {url}")
         if full_matrix(api, repo, run):
+            # A pending run may have turned red while we checked the older pass.
+            for newer in deferred:
+                if not pending_or_cancelled(current_attempt(api, repo, newer)):
+                    raise Refuse(f"gate changed while verifying earlier evidence at {newer['html_url']}")
             return f"[Full gate {run['id']}]({url}) attempt {run['run_attempt']} on `{tested}` covers main `{base}`."
+    if deferred:
+        # Returning None would tell auto-merge to dispatch another run.
+        newest = deferred[0]
+        raise Refuse(f"full gate {newest['conclusion'] or newest['status']} at {newest['html_url']}")
     return None
 
 

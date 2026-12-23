@@ -39,6 +39,10 @@ on:
     paths:
       - "libs/cua-driver/**"
       - "scripts/ci/**"
+      - ".github/actions/apt-install/**"
+      - ".github/actions/download-fresh-artifact/**"
+      - ".github/actions/rust-cache/**"
+      - ".github/actions/rust-cache-save/**"
       - ".github/scripts/cua_driver_e2e_gate_paths.py"
       - ".github/scripts/cua_driver_certification.py"
       - ".github/scripts/cua_driver_pr_gate.py"
@@ -55,13 +59,14 @@ permissions:
   actions: read
   pull-requests: read
 
-# One run per PR (a new push supersedes the old one); nightly, push and manual runs
-# never cancel each other (a pending push run is replaced by the newest one). A label event for an unrelated label gets its own
-# group so it cannot cancel a running gate and then skip.
+# Push, nightly and manual runs on main share one running slot and one pending
+# slot. Only PRs cancel in-flight work. Unrelated labels keep their own group.
 concurrency:
   group: >-
-    e2e-gate-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-${{
-    (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'e2e-gate' && github.run_id || 'main' }}
+    e2e-gate-${{ github.ref == 'refs/heads/main' && 'main' ||
+    format('{0}-{1}-{2}', github.event_name, github.event.pull_request.number || github.ref,
+    (github.event.action == 'labeled' || github.event.action == 'unlabeled') &&
+    github.event.label.name != 'e2e-gate' && github.run_id || 'main') }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:

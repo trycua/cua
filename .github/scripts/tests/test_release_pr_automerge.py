@@ -3,6 +3,7 @@
 import datetime as dt
 import importlib.util
 import json
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -141,6 +142,37 @@ class Wiring(unittest.TestCase):
         text = (ROOT / ".github/workflows/release-pr-auto-merge.yml").read_text()
         self.assertIn("synchronize, edited,", text)
         self.assertIn("--guard .github/scripts/release_please_tag_guard.cjs", text)
+
+    def test_successful_main_gate_triggers_a_sweep_without_alerting(self):
+        import yaml
+
+        workflows = ROOT / ".github/workflows"
+        flow = yaml.safe_load((workflows / "release-pr-auto-merge.yml").read_text())
+        gate = yaml.safe_load((workflows / rp.certification.WORKFLOW).read_text())
+        self.assertEqual(flow[True]["workflow_run"], {
+            "workflows": [gate["name"]], "types": ["completed"], "branches": ["main"],
+        })
+        job = flow["jobs"]["auto-merge"]
+        self.assertIn("github.event_name != 'workflow_run' ||", job["if"])
+        self.assertIn("github.event.workflow_run.conclusion == 'success'", job["if"])
+        self.assertIn("github.event.workflow_run.head_repository.full_name == github.repository", job["if"])
+        self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", job["if"])
+        checkout = next(s for s in job["steps"] if s.get("uses", "").startswith("actions/checkout@"))
+        self.assertEqual(checkout["with"]["ref"], "${{ github.event.repository.default_branch }}")
+        self.assertFalse(checkout["with"]["persist-credentials"])
+        group = flow["concurrency"]["group"]
+        self.assertIn("github.event.workflow_run.conclusion != 'success'", group)
+        self.assertIn("github.event.workflow_run.head_repository.full_name != github.repository) && github.run_id", group)
+        script = 'python3() { printf "%s\\n" "$@"; }\n' + job["steps"][-1]["run"]
+        for event in ("pull_request", "push", "schedule", "workflow_dispatch", "workflow_run"):
+            with self.subTest(event=event):
+                args = subprocess.check_output(["bash", "-ec", script], text=True, env={
+                    "GITHUB_EVENT_NAME": event, "GITHUB_REPOSITORY": "trycua/cua", "RUNNER_TEMP": "/tmp",
+                    "PR_NUMBER": "42" if event == "pull_request" else "",
+                }).splitlines()
+                self.assertEqual("--alert" in args, event in ("schedule", "workflow_dispatch"))
+                self.assertEqual("--pr" in args, event == "pull_request")
+                self.assertIn(".github/scripts/release_please_tag_guard.cjs", args)
 
     def test_gate_queries_and_dispatch_use_the_workflow_token_only(self):
         with mock.patch.dict(rp.os.environ, GH_TOKEN="app", GATE_TOKEN="workflow"), mock.patch.object(
@@ -380,9 +412,9 @@ class DriverCertification(unittest.TestCase):
         ))
         self.assertEqual(self.find.call_args.args[1:], (self.repo, "b" * 40, NOW))
 
-    def test_red_pending_or_unreadable_certificate_disarms_without_redispatch(self):
+    def test_red_pending_cancelled_or_unreadable_certificate_disarms_without_redispatch(self):
         for error in (rp.release.Refuse("failed"), rp.release.Refuse("in progress"),
-                      SystemExit("API failed"), ValueError("invalid JSON")):
+                      rp.release.Refuse("cancelled"), SystemExit("API failed"), ValueError("invalid JSON")):
             with self.subTest(error=error):
                 self.commands.clear()
                 self.find.side_effect = error

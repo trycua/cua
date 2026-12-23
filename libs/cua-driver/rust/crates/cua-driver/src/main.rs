@@ -276,7 +276,7 @@ fn inspect_tools_without_runtime() -> serde_json::Value {
     })
 }
 
-/// A cua-driver host whose `get_screen_size` is a counting probe, so a test
+/// A cua-driver host whose `list_windows` is a counting probe, so a test
 /// can prove whether a route reached tool execution. The name is one the
 /// typed envelope route admits.
 #[cfg(test)]
@@ -300,7 +300,7 @@ async fn probe_sdk() -> (
     }
     fn register(registry: &mut cua_driver_core::tool::ToolRegistry) {
         registry.register(Box::new(Probe(cua_driver_core::tool::ToolDef {
-            name: "get_screen_size".into(),
+            name: "list_windows".into(),
             description: "test probe".into(),
             input_schema: serde_json::json!({"type": "object"}),
             read_only: true,

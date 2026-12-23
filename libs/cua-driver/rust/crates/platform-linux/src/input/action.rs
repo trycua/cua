@@ -231,7 +231,7 @@ mod tests {
 
     #[tokio::test]
     async fn x11_workers_keep_the_observer_and_step_role() {
-        use cua_driver_core::step_pacing::{scope, StepPacing, BATCH_REPORT_WINDOW};
+        use cua_driver_core::pacing::{scope, StepPacing, BATCH_REPORT_WINDOW};
         use cua_driver_core::window_observation::with_observer;
         let worker = || async {
             spawn_blocking_bounded("observe", Duration::from_secs(3), || {

@@ -6,15 +6,7 @@
 use crate::protocol::ToolResult;
 use serde_json::{json, Value};
 
-const TARGETED_TOOLS: &[&str] = &[
-    "move_cursor",
-    "click",
-    "drag",
-    "scroll",
-    "type_text",
-    "press_key",
-    "hotkey",
-];
+const TARGETED_TOOLS: &[&str] = &["click", "drag", "scroll", "type_text", "press_key"];
 
 pub fn supports_typed_target(tool_name: &str) -> bool {
     TARGETED_TOOLS.contains(&tool_name)

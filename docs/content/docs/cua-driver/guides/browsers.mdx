@@ -348,7 +348,5 @@ browser window to host the connection prompt, so it rejects every connection.
 | `browser_origin_outside_scope` | The tab left the manifest's origins; mutation pauses. |
 | `browser_action_unavailable` | Check the method and `refusal.detail.dialog` for a blocking page dialog. |
 
-The legacy `page` tool keeps its read-only `get_text` and `query_dom` actions,
-which are the way to read Safari and Firefox pages. Its page actions (run
-JavaScript, click, type) and the `CUA_DRIVER_ENABLE_LEGACY_PAGE_MUTATIONS`
-switch were removed. Use `browser` or `browser_cdp` for page actions.
+Use `browser` or `browser_cdp` for supported Chromium tabs. In Safari or
+Firefox, use `computer` to read and interact with the browser window.

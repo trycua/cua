@@ -313,25 +313,8 @@ async fn batch_level_delivery_mode_is_the_steps_default() {
 // ── read steps ───────────────────────────────────────────────────────────
 
 #[tokio::test]
-async fn a_trailing_zoom_runs_after_the_batch_and_a_screenshot_step_is_observe() {
+async fn a_trailing_screenshot_step_is_observe() {
     let harness = Harness::new();
-    let result = harness
-        .run(json!({"steps": [
-            {"tool": "click", "args": {"pid": 7, "window_id": 3}},
-            {"tool": "zoom", "args": {"pid": 7, "window_id": 3, "x": 340, "y": 80, "width": 640, "height": 340}}
-        ]}))
-        .await;
-    assert_ne!(result.is_error, Some(true), "{}", text(&result));
-    assert_eq!(harness.hits("zoom"), 1);
-    // zoom crops the latest screenshot, so the end read took one first.
-    assert_eq!(harness.last("get_window_state")["include_screenshot"], true);
-    let zoom = harness.last("zoom");
-    assert_eq!(
-        zoom["x2"], 980.0,
-        "zoom's own x/y/width/height aliases apply"
-    );
-    assert!(text(&result).contains("zoom: ok"), "{}", text(&result));
-
     let result = harness
         .run(json!({"steps": [
             {"tool": "click", "args": {"pid": 7, "window_id": 3, "x": 1, "y": 1}},
@@ -351,24 +334,25 @@ async fn tool_name_slips_become_the_action_they_mean() {
         .run(json!({"pid": 9, "window_id": 4, "steps": [
             {"tool": "triple_click", "args": {"x": 186, "y": 254}},
             {"tool": "down", "args": {}},
-            {"tool": "hotkey", "args": {"keys": ["Right"]}},
+            {"tool": "key", "args": {"key": "Right"}},
             {"tool": "press_key", "args": {"key": "asterisk"}},
             {"tool": "press_key", "args": {"key": "shift+Right"}},
-            {"tool": "hotkey", "args": {"keys": ["ctrl", "Page_Down"]}},
-            {"tool": "move_cursor", "args": {"x": 640, "y": 190}}
+            {"tool": "press_key", "args": {"key": "Page_Down", "modifiers": ["ctrl"]}},
+            {"tool": "hover", "args": {"x": 640, "y": 190}}
         ]}))
         .await;
     assert_ne!(result.is_error, Some(true), "{}", text(&result));
-    assert_eq!(harness.last("click")["count"], 3);
+    assert_eq!(harness.calls["click"].lock().unwrap()[0]["count"], 3);
     let presses = harness.calls["press_key"].lock().unwrap().clone();
-    assert_eq!(presses.len(), 3);
+    assert_eq!(presses.len(), 4);
     assert_eq!(presses[0]["key"], "down");
     assert_eq!(presses[1]["key"], "Right");
     assert_eq!(presses[2]["key"], "Right");
     assert_eq!(presses[2]["modifiers"], json!(["shift"]));
     assert_eq!(harness.last("type_text")["text"], "*");
-    assert_eq!(harness.last("hotkey")["keys"], json!(["ctrl", "pagedown"]));
-    assert_eq!(harness.hits("move_cursor"), 1);
+    assert_eq!(presses[3]["key"], "pagedown");
+    assert_eq!(presses[3]["modifiers"], json!(["ctrl"]));
+    assert_eq!(harness.last("click")["button"], "none");
 
     // v037-full: "press" with an element target is a click on it; with a
     // key it stays a key press.

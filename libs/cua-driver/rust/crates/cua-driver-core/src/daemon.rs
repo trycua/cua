@@ -369,7 +369,7 @@ mod tests {
     fn legacy_request_without_additive_fields_deserializes() {
         let request: DaemonRequest = serde_json::from_value(serde_json::json!({
             "method": "call",
-            "name": "get_screen_size",
+            "name": "list_apps",
             "args": {}
         }))
         .unwrap();

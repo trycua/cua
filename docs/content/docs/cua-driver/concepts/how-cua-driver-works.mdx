@@ -15,12 +15,12 @@ model -> agent harness -> Cua Driver (MCP, CLI, or SDK) -> OS accessibility + in
 
 ## Packed MCP and live sessions
 
-In Cua Driver 0.85.0+, `cua-driver mcp` serves the **packed surface** by
+`cua-driver mcp` serves the **packed surface** by
 default on all three platforms. In an interactive desktop session, Windows
 and Linux run it directly and macOS proxies it through `CuaDriver.app`.
 Use `apps` to discover and select a process, `browser` for web pages and
-`computer` for native windows. The runtime's permissions determine whether
-it offers `browser` and the trajectory recorder, `recording`. See the
+`computer` for native windows. Access to `browser` depends on runtime permissions.
+Use `cua-driver recording` to capture a trajectory. See the
 [push-to-talk example](/cua-driver/guides/realtime-agent#build-a-push-to-talk-agent).
 
 `cua-driver mcp --pid PID` serves only `computer`, locked to that process.
@@ -45,8 +45,8 @@ screenshot into labelled regions.
 
 ## Act: one exact target per call
 
-Every input tool (`click`, `type_text`, `press_key`, `hotkey`, `scroll`,
-`drag`, `move_cursor`) names its target:
+Every input tool (`click`, `type_text`, `press_key`, `scroll`,
+`drag`) names its target:
 
 | Target | Coordinates | Delivery |
 | --- | --- | --- |

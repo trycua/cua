@@ -58,10 +58,6 @@ mod keycodes;
 // pass that lives in this commit).
 pub mod lparam;
 
-/// UIA / `WM_NCHITTEST` / `IDC_*` -> cursor shape tables for presence (pure,
-/// every host).
-pub mod pointer_shape_map;
-
 #[cfg(target_os = "windows")]
 pub mod pointer_shape;
 

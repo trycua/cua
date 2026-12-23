@@ -1,32 +1,21 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use async_trait::async_trait;
-use cua_driver_contract::MoveCursorInput;
+//! The buttonless branch of `click`. An overlay move never presses a button.
+
+use super::click::ClickTool;
+use crate::routes::LinuxPointer as _;
 use cua_driver_core::{
     action_record::{ActionExecutionRecord, ActionTransport},
     protocol::ToolResult,
-    tool::{Tool, ToolDef},
-    tool_args::parse_typed_projection,
 };
 use serde_json::{json, Value};
-use std::sync::Arc;
-
-use crate::routes::LinuxPointer as _;
 
 use super::impl_::{
     foreground_budget, input_error_result, isolated_hyprland_background, named_session_cursor_key,
     resolve_cursor_key, reveal_pointer_action_for, screenshot_scale, spawn_blocking_bounded,
-    spawn_isolated_hyprland, ToolState,
+    spawn_isolated_hyprland,
 };
-
-// ── move_cursor ───────────────────────────────────────────────────────────────
-
-pub struct MoveCursorTool {
-    pub(crate) state: Arc<ToolState>,
-}
-
-static MCURSOR_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum CursorControlScope {
@@ -41,38 +30,14 @@ fn cursor_control_scope(args: &Value) -> CursorControlScope {
     }
 }
 
-#[async_trait]
-impl Tool for MoveCursorTool {
-    fn def(&self) -> &ToolDef {
-        MCURSOR_DEF.get_or_init(|| ToolDef {
-            name: "move_cursor".into(),
-            description: "With target {kind:\"window\",pid,window_id}, hover at window screenshot x/y using a separate \
-                pointer on X11 or Hyprland. Check hover_delivered. Other Wayland compositors return \
-                hover_unavailable. X11 waits dwell_ms and reports tooltip, popup, focus and region \
-                changes. Read the window for newly revealed element tokens.\n\
-                \n\
-                Without a target, screen x/y move only the overlay. Only explicit scope:\"desktop\" moves \
-                the user's pointer in get_desktop_state coordinates. On X11 use that scope with dwell_ms \
-                for GTK3 tooltips.".into(),
-            input_schema: json!({"type":"object","required":["x","y"],"properties":{
-                "x":{"type":"number","description":"Destination X. Window target: window screenshot pixels. No target: screen coordinates of the agent cursor overlay. Desktop scope: get_desktop_state screenshot pixels."},
-                "y":{"type":"number","description":"Destination Y, in the same space as x."},
-                "session": cua_driver_core::tool_schema::session_schema(),
-                "cursor_id":{"type":"string","description":"Cursor instance to move. Default: 'default'."},
-                "scope":{"type":"string","enum":["window","desktop"],"default":"window","description":"\"window\" (default) moves only the agent cursor overlay; \"desktop\" moves the real OS pointer."},
-                "dwell_ms":{"type":"integer","minimum":50,"maximum":5000,"description":"X11 only (window target, or scope=desktop): how long to wait for the app to react (tooltips need about 500-700 ms) before the call reads the result. Default 900. The call returns as soon as a tooltip has appeared and painted."}
-            },"additionalProperties":false}),
-            read_only: false, destructive: false, idempotent: true, open_world: false,
-        })
-    }
-    async fn invoke(&self, args: Value) -> ToolResult {
+impl ClickTool {
+    pub(super) async fn hover(&self, args: Value) -> ToolResult {
+        let (x, y) = match cua_driver_core::tool_args::hover_point(&args) {
+            Ok(point) => point,
+            Err(error) => return error,
+        };
         use cua_driver_core::tool_args::ArgsExt;
         if cursor_control_scope(&args) == CursorControlScope::Desktop {
-            let input = match parse_typed_projection::<MoveCursorInput>("move_cursor", &args) {
-                Ok(input) => input,
-                Err(result) => return result,
-            };
-            let (x, y) = (input.x, input.y);
             let xi = x.round() as i32;
             let yi = y.round() as i32;
             let wayland = crate::wayland::is_wayland();
@@ -83,7 +48,7 @@ impl Tool for MoveCursorTool {
                     return self.desktop_hover_x11(&args, (xi, yi), dwell).await;
                 }
             }
-            let result = spawn_blocking_bounded("move_cursor", foreground_budget(0), move || {
+            let result = spawn_blocking_bounded("hover", foreground_budget(0), move || {
                 // Only the Wayland routes read the input space.
                 let space = if wayland {
                     crate::wayland::DesktopInputSpace::current()?
@@ -107,12 +72,10 @@ impl Tool for MoveCursorTool {
         }
         if let (Some(pid), Some(xid)) = (args.opt_u64("pid"), args.opt_u64("window_id")) {
             let Ok(pid) = u32::try_from(pid) else {
-                return ToolResult::error("move_cursor: pid out of range");
+                return ToolResult::error("hover: pid out of range");
             };
             return self.move_over_window(&args, pid, xid).await;
         }
-        let x = args.f64_or("x", 0.0);
-        let y = args.f64_or("y", 0.0);
         let cursor_id = resolve_cursor_key(&args);
         crate::overlay::send_command_for(cursor_id.clone(), cursor_overlay::OverlayCommand::Unpin);
         // End pointing upper-left (45°) — matches Swift's
@@ -131,7 +94,7 @@ impl Tool for MoveCursorTool {
     }
 }
 
-impl MoveCursorTool {
+impl ClickTool {
     /// `target: {kind: "window", pid, window_id}`: x/y are window screenshot
     /// pixels, as for `click`. Moves the agent cursor over that point and, on
     /// Hyprland, hovers the app there through the lane's agent seat (`HOVER`),
@@ -216,7 +179,7 @@ impl MoveCursorTool {
             dwell_ms: crate::input::clamp_hover_dwell(Some(dwell_ms)),
         };
         let budget = foreground_budget(0) + std::time::Duration::from_millis(hover.dwell_ms);
-        let observed = spawn_blocking_bounded("move_cursor_hover", budget, move || {
+        let observed = spawn_blocking_bounded("hover", budget, move || {
             crate::input::send_real_pointer_hover(&hover)
         })
         .await;
@@ -258,7 +221,7 @@ impl MoveCursorTool {
         let cursor_id = resolve_cursor_key(args);
         let dwell = hover.dwell_ms;
         let observed = spawn_blocking_bounded(
-            "move_cursor_hover",
+            "hover",
             foreground_budget(0) + std::time::Duration::from_millis(dwell),
             move || crate::input::send_virtual_pointer_hover(&cursor_id, &hover),
         )
@@ -328,7 +291,7 @@ fn window_hover_result(moved: &str, args: &Value, outcome: HoverOutcome) -> Tool
             "ok": true,
             "hover_delivered": false,
             "code": "hover_unavailable",
-            "hint": "No background hover route on this desktop: only the drawn agent cursor moved. Read hover-only controls with get_window_state and act by element token, or, on X11, move_cursor scope=desktop with dwell_ms (moves the user's pointer)."
+            "hint": "No background hover route on this desktop: only the drawn agent cursor moved. Read hover-only controls with get_window_state and act by element token, or, on X11, click button=none scope=desktop with dwell_ms (moves the user's pointer)."
         }),
         None => json!({"ok": true, "hover_delivered": null}),
     };
@@ -387,7 +350,7 @@ fn x11_hover_result(
                 " [code hover_tooltip_not_shown] Enter, leave and motion reached the app (hover \
                  styles and hover-only controls react), but GTK3 shows a tooltip only for the \
                  user's own pointer, so a hover tooltip cannot appear for this background \
-                 pointer. To read a tooltip, repeat as move_cursor {scope:\"desktop\", x, y, dwell_ms} \
+                 pointer. To read a tooltip, repeat as click {button:\"none\",scope:\"desktop\", x, y, dwell_ms} \
                  (desktop screenshot pixels): it moves the user's real pointer for dwell_ms \
                  and returns the tooltip's pixels.",
             );
@@ -462,7 +425,7 @@ fn x11_hover_result(
 /// What a window-target move that delivered no hover means for the agent.
 const NO_HOVER_NOTE: &str = " The app saw no hover: only the drawn agent cursor moved. To \
      reveal hover-only controls, read them with get_window_state and act on their element \
-     tokens; for a web page use the browser tools. A desktop-scope move_cursor moves the user's \
+     tokens; for a web page use the browser tools. A desktop-scope hover moves the user's \
      real pointer, so use it only when nobody is using this screen.";
 
 #[cfg(test)]
@@ -587,7 +550,8 @@ mod window_hover_result_tests {
 
 #[cfg(test)]
 mod session_cursor_target_tests {
-    use super::{cursor_control_scope, reveal_pointer_action_for, CursorControlScope, ToolState};
+    use super::super::impl_::ToolState;
+    use super::{cursor_control_scope, reveal_pointer_action_for, CursorControlScope};
     use serde_json::json;
 
     #[test]

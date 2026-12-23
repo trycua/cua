@@ -733,7 +733,7 @@ impl Tool for TypeTextTool {
             if let Some(refusal) = unavailable_webkit_keyboard_background(pid, delivery) {
                 return refusal;
             }
-            let from_zoom = args.bool_or("from_zoom", false);
+
             if let Err(e) = focus_by_pixel(
                 &self.state,
                 pid,
@@ -741,7 +741,6 @@ impl Tool for TypeTextTool {
                 (cx, cy),
                 delivery.is_foreground(),
                 &args,
-                from_zoom,
             )
             .await
             {

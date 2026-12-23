@@ -14,29 +14,18 @@ use std::sync::Arc;
 use crate::routes::LinuxPointer as _;
 
 use super::impl_::{
-    coordinate_frame_schema, desktop_frame_requested, desktop_frame_unmapped, desktop_input_space,
-    desktop_to_window_local, drag_steps, foreground_budget, foreground_hyprland_refusal,
-    hyprland_foreground, hyprland_input_result, input_error_result, invalid_pointer_arguments,
-    isolated_hyprland_background, isolated_hyprland_refusal, isolated_hyprland_result,
-    isolated_hyprland_task_error, keys_refused_for_focused_app_while_action_runs,
-    keys_refused_while_action_runs, named_session_cursor_key, overlay_glide_to_for,
-    overlay_snap_to_for, parse_mouse_button, press_x11_drag_start, resolve_cursor_key,
-    screenshot_scale, spawn_blocking_bounded, spawn_isolated_hyprland,
-    synthetic_pointer_is_dropped, unavailable_chromium_background,
+    coordinate_frame_schema, coordinate_scale, desktop_frame_requested, desktop_frame_unmapped,
+    desktop_input_space, desktop_to_window_local, drag_steps, foreground_budget,
+    foreground_hyprland_refusal, hyprland_foreground, hyprland_input_result, input_error_result,
+    invalid_pointer_arguments, isolated_hyprland_background, isolated_hyprland_refusal,
+    isolated_hyprland_result, isolated_hyprland_task_error,
+    keys_refused_for_focused_app_while_action_runs, keys_refused_while_action_runs,
+    named_session_cursor_key, overlay_glide_to_for, overlay_snap_to_for, parse_mouse_button,
+    press_x11_drag_start, resolve_cursor_key, screenshot_scale, spawn_blocking_bounded,
+    spawn_isolated_hyprland, synthetic_pointer_is_dropped, unavailable_chromium_background,
     unavailable_synthetic_pointer_background, unavailable_wayland_focused_input_background,
-    unavailable_webkit_background, window_local_to_screen, CoordinateContext, PointerRoute,
-    ToolState,
+    unavailable_webkit_background, window_local_to_screen, PointerRoute, ToolState,
 };
-
-fn coordinate_drag_context(
-    native_refusal: Option<ToolResult>,
-    resolve_context: impl FnOnce() -> Result<CoordinateContext, ToolResult>,
-) -> Result<CoordinateContext, ToolResult> {
-    if let Some(refusal) = native_refusal {
-        return Err(refusal);
-    }
-    resolve_context()
-}
 
 #[cfg(test)]
 #[test]
@@ -47,9 +36,9 @@ fn coordinate_drag_keeps_wayland_background_refusal_ahead_of_screenshot_context(
     let native_refusal = crate::input::delivery::background_unavailable_error(
         crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,
     );
-    let result = coordinate_drag_context(Some(native_refusal), || {
+    let result = coordinate_scale(Some(native_refusal), || {
         resolved.store(true, Ordering::SeqCst);
-        Ok(CoordinateContext::Screenshot(7.35))
+        Ok(7.35)
     })
     .expect_err("unsupported Wayland background delivery must refuse drag");
 
@@ -225,7 +214,6 @@ impl Tool for DragTool {
                 "steps":{"type":"integer","minimum":1,"maximum":200,"description":"Intermediate MotionNotify events. Default: 20."},
                 "modifier": cua_driver_core::tool_schema::modifier_schema(),
                 "button": cua_driver_core::tool_schema::button_schema(),
-                "from_zoom":{"type":"boolean","description":"Set true after a zoom call to auto-translate zoom-image pixel coordinates back to full-window space."},
                 "scope":{"type":"string","enum":["window","desktop"],"default":"window","description":"Use \"desktop\" with no pid/window_id for get_desktop_state screen coordinates. Default \"window\"."},
                 "coordinate_frame": coordinate_frame_schema(),
                 "delivery_mode": crate::input::delivery::delivery_mode_schema()
@@ -354,22 +342,15 @@ impl Tool for DragTool {
             None
         };
 
-        let from_zoom = args.bool_or("from_zoom", false);
         let desktop_frame = desktop_frame_requested(&args);
-        let context = match coordinate_drag_context(native_refusal, || {
+        let scale = match coordinate_scale(native_refusal, || {
             if desktop_frame {
-                // Desktop pixels: no zoom/screenshot scaling; translated below.
-                Ok(CoordinateContext::Screenshot(1.0))
-            } else if from_zoom {
-                self.state
-                    .zoom_context(&args, pid, Some(xid))
-                    .map(CoordinateContext::Zoom)
+                Ok(1.0)
             } else {
                 screenshot_scale(&self.state, &args, pid, Some(xid))
-                    .map(CoordinateContext::Screenshot)
             }
         }) {
-            Ok(context) => context,
+            Ok(scale) => scale,
             Err(refusal) => return refusal,
         };
 
@@ -408,18 +389,10 @@ impl Tool for DragTool {
         let steps = drag_steps(&args);
         let button_str = args.str_or("button", "left");
         let button = parse_mouse_button(button_str.as_str());
-        match context {
-            CoordinateContext::Zoom(context) => {
-                (from_x, from_y) = context.zoom_to_window(from_x, from_y);
-                (to_x, to_y) = context.zoom_to_window(to_x, to_y);
-            }
-            CoordinateContext::Screenshot(scale) => {
-                from_x *= scale;
-                from_y *= scale;
-                to_x *= scale;
-                to_y *= scale;
-            }
-        }
+        from_x *= scale;
+        from_y *= scale;
+        to_x *= scale;
+        to_y *= scale;
         if desktop_frame {
             let mapped = tokio::task::spawn_blocking(move || {
                 Ok::<_, anyhow::Error>((

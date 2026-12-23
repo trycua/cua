@@ -79,8 +79,8 @@ func exerciseSpaces(_ cua: Cua, _ fx: Fixtures, tmp: URL, teleport: Bool = false
     #expect(down.verified)
     #expect(try String(contentsOf: back.appendingPathComponent("note.txt")) == "from swift")
 
-    #expect(try await space.listTools(service: nil).contains { $0.name == "get_screen_size" })
-    let r = try await space.callTool(tool: "get_screen_size", argumentsJson: "{}", service: nil, timeoutMs: nil)
+    #expect(try await space.listTools(service: nil).contains { $0.name == "get_desktop_state" })
+    let r = try await space.callTool(tool: "get_desktop_state", argumentsJson: #"{"metadata_only":"display"}"#, service: nil, timeoutMs: nil)
     #expect(!r.isError && r.text == "1280x800")
 
     do {

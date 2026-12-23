@@ -473,36 +473,12 @@ use crate::uia::Snapshots;
 use cursor_overlay::CursorRegistry;
 
 use super::{
-    bring_to_front::BringToFrontTool,
-    check_permissions::CheckPermissionsTool,
-    click::ClickTool,
-    cursor_tools::{
-        GetAgentCursorStateV2Tool, SetAgentCursorBadgeTool, SetAgentCursorEnabledV2Tool,
-        SetAgentCursorMotionV2Tool, SetAgentCursorThemeTool,
-    },
-    debug_window_info::DebugWindowInfoTool,
-    double_click::DoubleClickTool,
-    drag::DragTool,
-    get_config::GetConfigTool,
-    get_cursor_position::GetCursorPositionTool,
-    get_desktop_state::GetDesktopStateTool,
-    get_screen_size::GetScreenSizeTool,
-    get_window_state::GetWindowStateTool,
-    hotkey::HotkeyTool,
-    invoke_menu::InvokeMenuTool,
-    kill_app::KillAppTool,
-    launch_app::LaunchAppTool,
-    list_apps::ListAppsTool,
-    list_windows::ListWindowsTool,
-    move_cursor::MoveCursorTool,
-    press_key::PressKeyTool,
-    right_click::RightClickTool,
-    scroll::ScrollTool,
-    set_config::SetConfigTool,
-    set_value::SetValueTool,
-    set_window_frame::SetWindowFrameTool,
-    type_text::TypeTextTool,
-    zoom::ZoomTool,
+    bring_to_front::BringToFrontTool, check_permissions::CheckPermissionsTool, click::ClickTool,
+    debug_window_info::DebugWindowInfoTool, drag::DragTool, get_desktop_state::GetDesktopStateTool,
+    get_window_state::GetWindowStateTool, invoke_menu::InvokeMenuTool, kill_app::KillAppTool,
+    launch_app::LaunchAppTool, list_apps::ListAppsTool, list_windows::ListWindowsTool,
+    press_key::PressKeyTool, scroll::ScrollTool, set_value::SetValueTool,
+    set_window_frame::SetWindowFrameTool, type_text::TypeTextTool,
 };
 
 fn window_target_candidates_for_pid(
@@ -684,40 +660,31 @@ pub(crate) fn is_windowless_desktop_action(args: &serde_json::Value) -> bool {
     has_num("x") && has_num("y")
 }
 
-// ── DriverConfig + ZoomRegistry ─────────────────────────────────────────────
-
-#[derive(Clone)]
-pub struct DriverConfig {
-    pub max_image_dimension: u32,
-}
-
-impl Default for DriverConfig {
-    fn default() -> Self {
-        Self {
-            max_image_dimension: 1568,
-        }
+pub(super) fn cursor_controls(state: &ToolState) -> cursor_overlay::tools::SessionCursors {
+    use crate::overlay;
+    use cursor_overlay::tools::{registry_sender, SessionCursors};
+    let cursors = state.cursor_registry.clone();
+    SessionCursors {
+        disabled: (!state.cursor_overlay_enabled)
+            .then_some(cua_driver_core::agent_cursor::OverlayUnavailableReason::NotEnabledByHost),
+        unavailable: super::cursor_overlay_unavailable,
+        ensure_ready: || Box::pin(overlay::ensure_ready()),
+        set_enabled: |key, enabled| Box::pin(overlay::set_enabled(key, enabled)),
+        read: Box::new(move |key| {
+            let remembered = cursors.get(key).and_then(|c| c.x.zip(c.y));
+            (
+                overlay::is_enabled(key),
+                overlay::session_hotspot(key, remembered),
+            )
+        }),
+        send: registry_sender(state.cursor_registry.clone(), overlay::send_command),
+        motion: overlay::current_motion,
+        label_visible: overlay::current_show_session_label,
+        theme: overlay::current_theme_state,
     }
 }
 
-/// Load `DriverConfig` from `~/.cua-driver/config.json`, falling back to
-/// defaults for any missing/malformed keys. Called once at `ToolState`
-/// construction (i.e. on every fresh `cua-driver call` process) so that a
-/// prior `set_config max_image_dimension=...` survives across stateless
-/// one-shot invocations — matching the macOS daemon's startup load. See #2008.
-pub fn load_driver_config() -> DriverConfig {
-    let mut cfg = DriverConfig::default();
-    if let Some(v) = cua_driver_core::config_file::read_config_value("max_image_dimension")
-        .and_then(|v| v.as_u64())
-    {
-        if let Ok(v32) = u32::try_from(v) {
-            cfg.max_image_dimension = v32;
-        }
-    }
-    cua_driver_core::walk_defaults::load_active(super::get_window_state::WALK_LIMITS);
-    cfg
-}
-
-use cua_driver_core::snapshot_store::ZoomContext;
+use cua_driver_core::config_tools::DriverConfig;
 
 pub struct ToolState {
     pub snapshots: Arc<Snapshots>,
@@ -747,24 +714,14 @@ impl ToolState {
         Arc::new(Self {
             snapshots,
             cursor_registry: Arc::new(CursorRegistry::new()),
-            config: Arc::new(RwLock::new(load_driver_config())),
+            config: Arc::new(RwLock::new(DriverConfig::load(
+                super::get_window_state::WALK_LIMITS,
+                1568,
+            ))),
             capture_bridge: capture_service
                 .map(crate::capture_admission::WindowsCaptureBridge::new),
             cursor_overlay_enabled,
         })
-    }
-
-    pub(crate) fn zoom_context(
-        &self,
-        args: &Value,
-        pid: u32,
-        window_id: Option<u64>,
-    ) -> Result<ZoomContext, ToolResult> {
-        self.snapshots.zoom(
-            pid as i32,
-            window_id,
-            args.get("_session_id").and_then(Value::as_str),
-        )
     }
 }
 
@@ -1016,7 +973,7 @@ pub(crate) async fn restore_foreground_polling_best_effort(
     }
 }
 
-/// px-focus for the keyboard family (type_text / press_key / hotkey): pixel-click
+/// For `type_text` and `press_key`, click the pixel
 /// at (x,y) to establish real renderer focus before a keystroke — the *element px
 /// action* form of a keyboard tool. Reuses ClickTool's exact coordinate
 /// translation + delivery_mode (UIA hit-test → PostMessage fallback), so it lands
@@ -1031,7 +988,6 @@ pub(crate) fn focus_by_pixel_click_args(
     foreground: bool,
     session: Option<String>,
     session_id: Option<String>,
-    from_zoom: bool,
     native_coordinates: bool,
 ) -> Value {
     let mut click_args = json!({
@@ -1046,9 +1002,6 @@ pub(crate) fn focus_by_pixel_click_args(
     }
     if let Some(s) = session_id {
         click_args["_session_id"] = json!(s);
-    }
-    if from_zoom {
-        click_args["from_zoom"] = json!(true);
     }
     if native_coordinates {
         click_args["_native_coordinates"] = json!(true);
@@ -1066,7 +1019,6 @@ pub(crate) async fn focus_by_pixel(
     foreground: bool,
     session: Option<String>,
     session_id: Option<String>,
-    from_zoom: bool,
     native_coordinates: bool,
 ) -> Result<(), ToolResult> {
     let click_args = focus_by_pixel_click_args(
@@ -1077,7 +1029,6 @@ pub(crate) async fn focus_by_pixel(
         foreground,
         session,
         session_id,
-        from_zoom,
         native_coordinates,
     );
     let focus = ClickTool {
@@ -1210,49 +1161,6 @@ where
 // `GetWindowStateTool` — that's where the actual screenshot machinery
 // lives now.
 
-/// Chromium/Electron windows silently drop `PostMessage` mouse events — their
-/// input thread only honors SendInput-origin events (#1623). `ClickTool`
-/// auto-routes Chromium targets through SendInput, but `DoubleClickTool` /
-/// `RightClickTool` did not, so element/pixel gestures on Electron apps
-/// (Obsidian, VS Code, Slack, …) reached `post_click_screen` and no-op'd
-/// silently. This mirrors that short-circuit for those tools (#1984): when
-/// `hwnd` is a Chromium window, deliver `count` clicks of `button` at screen
-/// `(sx, sy)` via SendInput with async foreground restore and return
-/// `Some(result)`. Returns `None` for non-Chromium targets so the caller
-/// proceeds to its normal PostMessage path.
-pub(crate) async fn chromium_click_short_circuit(
-    hwnd: u64,
-    sx: i32,
-    sy: i32,
-    count: usize,
-    button: &str,
-    pid: u32,
-    gesture: &str,
-) -> Option<ToolResult> {
-    let is_chromium =
-        tokio::task::spawn_blocking(move || crate::input::is_chromium_target_window(hwnd))
-            .await
-            .unwrap_or(false);
-    if !is_chromium {
-        return None;
-    }
-    // Capture the pre-click foreground so the poller can restore it even if
-    // Chromium re-activates itself from a renderer-side handler (same pattern
-    // and rationale as the ClickTool Chromium branch).
-    let button_owned = button.to_string();
-    let send_result = cua_driver_core::desktop_state::spawn_blocking(move || {
-        crate::input::send_click_synthesized(hwnd, sx, sy, count, &button_owned)
-    })
-    .await;
-    Some(match send_result {
-        Ok(Ok(())) => ToolResult::text(format!(
-            "✅ Sent {gesture} via SendInput to pid {pid} at screen ({sx},{sy}) (Chromium target)."
-        )),
-        Ok(Err(e)) => ToolResult::error(e.to_string()),
-        Err(e) => ToolResult::error(format!("Task error: {e}")),
-    })
-}
-
 /// Fire UIA `InvokePattern.Invoke()` `count` times (min 2) in rapid succession
 /// on a cached WinUI3 element. Two rapid Invokes land within the system
 /// double-click time, so a Button's Click handler folds them into a
@@ -1314,8 +1222,7 @@ fn winui3_uia_multi_invoke(
     outcome
 }
 
-/// WinUI3 background click resolution, shared by click / double_click /
-/// right_click. For a WinUI3 (`WinUIDesktopWin32WindowClass`) target:
+/// Background click resolution for WinUI3 (`WinUIDesktopWin32WindowClass`):
 ///
 ///  - **double-click (left)** on a cached InvokePattern element → a double UIA
 ///    Invoke (lands + holds the no-foreground contract; see
@@ -1382,7 +1289,7 @@ pub(crate) async fn winui3_background_gesture(
 /// With permonitorv2 DPI awareness (set in cua-driver.manifest),
 /// `SM_CXSCREEN` / `SM_CYSCREEN` already return physical pixels — the same
 /// coordinate space screenshots and pixel clicks use on Windows. Shared by
-/// `get_screen_size` and `get_desktop_state`.
+/// desktop metadata and screenshot reads.
 pub(crate) fn physical_screen_size() -> (i32, i32) {
     use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
     unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) }
@@ -1527,18 +1434,6 @@ pub(crate) fn build_registry_with_provider_and_overlay(
         &pid_window_candidates,
     ));
     r.register(pid_window_guarded(
-        DoubleClickTool {
-            state: state.clone(),
-        },
-        &pid_window_candidates,
-    ));
-    r.register(pid_window_guarded(
-        RightClickTool {
-            state: state.clone(),
-        },
-        &pid_window_candidates,
-    ));
-    r.register(pid_window_guarded(
         DragTool {
             state: state.clone(),
         },
@@ -1552,12 +1447,6 @@ pub(crate) fn build_registry_with_provider_and_overlay(
     ));
     r.register(pid_window_guarded(
         PressKeyTool {
-            state: state.clone(),
-        },
-        &pid_window_candidates,
-    ));
-    r.register(pid_window_guarded(
-        HotkeyTool {
             state: state.clone(),
         },
         &pid_window_candidates,
@@ -1591,25 +1480,10 @@ pub(crate) fn build_registry_with_provider_and_overlay(
     //      `get_window_state` via its tool-anchor config — no need for
     //      a dedicated "screenshot" name.
     // The `capture::*` functions remain the underlying screenshot machinery.
-    r.register(Box::new(GetScreenSizeTool));
     r.register(Box::new(GetDesktopStateTool {
         state: state.clone(),
     }));
-    r.register(Box::new(GetCursorPositionTool));
-    r.register(Box::new(MoveCursorTool {
-        state: state.clone(),
-    }));
-    r.register(Box::new(SetAgentCursorEnabledV2Tool {
-        state: state.clone(),
-    }));
-    r.register(Box::new(SetAgentCursorMotionV2Tool));
-    r.register(Box::new(GetAgentCursorStateV2Tool {
-        state: state.clone(),
-    }));
-    r.register(Box::new(SetAgentCursorThemeTool {
-        state: state.clone(),
-    }));
-    r.register(Box::new(SetAgentCursorBadgeTool));
+    cursor_controls(&state).register(&mut r);
     r.register(Box::new(CheckPermissionsTool::new(
         host_owns_permission_ux,
         host_bundle_id,
@@ -1622,20 +1496,14 @@ pub(crate) fn build_registry_with_provider_and_overlay(
             crate::health_report::WindowsHealthProvider,
         )),
     ));
-    r.register(Box::new(GetConfigTool {
-        state: state.clone(),
-    }));
-    r.register(Box::new(SetConfigTool {
-        state: state.clone(),
-    }));
-    r.register(Box::new(ZoomTool {
-        state: state.clone(),
-    }));
-    // Cross-platform `page` tool definition lives in mcp-server; Windows plugs
-    // in its UIA TextPattern + FindAll backend.
-    r.register(Box::new(cua_driver_core::page::PageTool::new(
-        std::sync::Arc::new(super::page::WindowsPageBackend::new()),
-    )));
+    cua_driver_core::config_tools::register(
+        &mut r,
+        state.config.clone(),
+        None,
+        super::get_window_state::WALK_LIMITS,
+        cursor_overlay::cursor_options::SavedCursorDefaults,
+        |args| crate::overlay::is_enabled(&resolve_cursor_key(args)),
+    );
     let browser_engine = cua_driver_core::browser::BrowserEngine::new_with_runtime_services(
         std::sync::Arc::new(crate::browser_platform::WindowsBrowserPlatform),
         r.approval_broker(),
@@ -1808,6 +1676,33 @@ mod modal_glide_tests {
         }
     }
 
+    #[tokio::test]
+    async fn window_hover_uses_the_same_bitmap_origin_as_a_click() {
+        use cua_driver_core::tool::Tool;
+        use windows::Win32::UI::WindowsAndMessaging::MoveWindow;
+        let window = window(None, WS_POPUP, 100);
+        unsafe { MoveWindow(window, 120, 80, 100, 100, false).unwrap() };
+        let hwnd = window.0 as u64;
+        let expected = super::bitmap_to_screen(hwnd, 12, 15);
+        let state = super::ToolState::new(None);
+        let result = super::ClickTool {
+            state: state.clone(),
+        }
+        .invoke(serde_json::json!({
+            "pid":std::process::id(), "window_id":hwnd, "session":"hover-test",
+            "button":"none", "x":12, "y":15, "_native_coordinates":true
+        }))
+        .await;
+        unsafe { DestroyWindow(window).unwrap() };
+        assert_ne!(expected, (12, 15));
+        assert_ne!(result.is_error, Some(true));
+        let cursor = state.cursor_registry.get("hover-test").unwrap();
+        assert_eq!(
+            cursor.x.zip(cursor.y),
+            Some((f64::from(expected.0), f64::from(expected.1)))
+        );
+    }
+
     #[test]
     fn a_new_child_at_the_click_point_refuses_only_the_covered_point() {
         let parent = window(None, WS_POPUP, 100);
@@ -1895,7 +1790,7 @@ mod unanswered_window_tests {
         WINDOW_EX_STYLE, WM_CHAR, WM_KEYDOWN, WM_SYSKEYDOWN, WS_POPUP,
     };
 
-    use super::{HotkeyTool, PressKeyTool, ToolState, TypeTextTool};
+    use super::{PressKeyTool, ToolState, TypeTextTool};
 
     const HANG: Duration = Duration::from_secs(10);
 
@@ -1966,10 +1861,10 @@ mod unanswered_window_tests {
             )
             .await,
             timed(
-                &HotkeyTool {
+                &PressKeyTool {
                     state: state.clone(),
                 },
-                json!({ "pid": pid, "window_id": hwnd, "keys": ["f5"] }),
+                json!({ "pid": pid, "window_id": hwnd, "key": "f5" }),
             )
             .await,
             timed(
@@ -2040,10 +1935,10 @@ mod unanswered_window_tests {
             )
             .await,
             timed(
-                &HotkeyTool {
+                &PressKeyTool {
                     state: state.clone(),
                 },
-                json!({ "pid": pid, "window_id": hwnd, "keys": ["f5"] }),
+                json!({ "pid": pid, "window_id": hwnd, "key": "f5" }),
             )
             .await,
             timed(

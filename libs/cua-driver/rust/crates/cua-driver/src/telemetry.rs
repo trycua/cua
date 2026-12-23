@@ -408,7 +408,6 @@ pub fn inspect_event(event_name: &str) -> Result<Value, String> {
             ("browser_refusal_count_bucket", Value::String("0".into())),
             ("had_successful_tool", Value::Bool(true)),
             ("had_successful_computer_action", Value::Bool(true)),
-            ("used_page", Value::Bool(false)),
             ("used_browser", Value::Bool(true)),
             ("used_cursor_tools", Value::Bool(false)),
             ("used_recording", Value::Bool(false)),
@@ -522,7 +521,6 @@ struct AgentSessionState {
     browser_refusal_count: u64,
     had_successful_tool: bool,
     had_successful_computer_action: bool,
-    used_page: bool,
     used_browser: bool,
     used_cursor_tools: bool,
     used_recording: bool,
@@ -547,7 +545,6 @@ impl AgentSessionState {
             browser_refusal_count: 0,
             had_successful_tool: false,
             had_successful_computer_action: false,
-            used_page: false,
             used_browser: false,
             used_cursor_tools: false,
             used_recording: false,
@@ -593,16 +590,9 @@ impl AgentSessionState {
             .saturating_add(u64::from(used_browser && refused));
         self.had_successful_tool |= outcome.success;
         self.had_successful_computer_action |= outcome.success && completed_computer_action;
-        self.used_page |= tool_name == "page";
         self.used_browser |= used_browser;
-        self.used_cursor_tools |= matches!(
-            tool_name,
-            "set_agent_cursor_enabled"
-                | "set_agent_cursor_motion"
-                | "set_agent_cursor_theme"
-                | "set_agent_cursor_badge"
-                | "get_agent_cursor_state"
-        );
+        self.used_cursor_tools |=
+            matches!(tool_name, "set_agent_cursor" | "get_agent_cursor_state");
         self.used_recording |= matches!(tool_name, "start_recording" | "stop_recording");
         self.used_config_write |= tool_name == "set_config";
     }
@@ -659,7 +649,6 @@ impl AgentSessionState {
                 "had_successful_computer_action",
                 Value::Bool(self.had_successful_computer_action),
             ),
-            ("used_page", Value::Bool(self.used_page)),
             ("used_browser", Value::Bool(self.used_browser)),
             ("used_cursor_tools", Value::Bool(self.used_cursor_tools)),
             ("used_recording", Value::Bool(self.used_recording)),
@@ -3245,8 +3234,8 @@ mod tests {
             false,
             Some(cua_driver_core::session::CaptureModality::Desktop),
             &ToolCompletionObservation {
-                tool_name: "page".into(),
-                operation: cua_driver_core::server::ToolOperation::QueryDom,
+                tool_name: "get_window_state".into(),
+                operation: cua_driver_core::server::ToolOperation::NotApplicable,
                 computer_action: false,
                 success: false,
                 error_class: ToolErrorClass::InternalError,
@@ -3273,7 +3262,6 @@ mod tests {
         assert_eq!(properties["error_count_bucket"], "1");
         assert_eq!(properties["had_successful_tool"], true);
         assert_eq!(properties["had_successful_computer_action"], true);
-        assert_eq!(properties["used_page"], true);
         assert_eq!(properties["used_browser"], false);
         assert_eq!(properties["browser_refusal_count_bucket"], "0");
         assert_eq!(properties["cursor_theme"], "custom");

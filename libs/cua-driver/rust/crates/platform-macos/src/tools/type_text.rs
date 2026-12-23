@@ -66,8 +66,7 @@ static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 fn def() -> &'static ToolDef {
     DEF.get_or_init(|| ToolDef {
         name: "type_text".into(),
-        description: "Insert at the token or focused element with AXSelectedText. For special keys use press_key \
-            or hotkey. If AX is unsupported or unsafe, use key events within the transport budget. \
+        description: "Insert at the token or focused element with AXSelectedText. For special keys and shortcuts use press_key. If AX is unsupported or unsafe, use key events within the transport budget. \
             Longer inputs return a safe chunk size. target_focus_unconfirmed means no key was sent.\n\
             \n\
             AX echoes cannot confirm web input. Inspect the screenshot for an unverifiable result or \
@@ -295,10 +294,7 @@ impl Tool for TypeTextTool {
                 let wid = window_id.expect("gate ran only with window_id");
                 return super::background_refusal_result(pid, wid, refusal);
             }
-            let from_zoom = args
-                .get("from_zoom")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+
             if let Err(e) = super::focus_by_pixel(
                 &self.state,
                 pid,
@@ -308,7 +304,6 @@ impl Tool for TypeTextTool {
                 delivery_mode.is_foreground(),
                 args.opt_str("session"),
                 args.opt_str("_session_id"),
-                from_zoom,
                 false,
                 _mutation_lease.as_ref(),
             )
@@ -324,7 +319,7 @@ impl Tool for TypeTextTool {
             .map(|(g, idx)| (g.as_ptr(), Some(*idx)));
 
         let electron_background_ax_unsafe = element_ptr.is_some()
-            && crate::browser::electron_js::ElectronJs::is_electron(pid)
+            && crate::browser::is_electron(pid)
             && electron_background_ax_ancestry_is_unsafe(classify_target_web_area(
                 pid,
                 element_ptr,
@@ -500,8 +495,7 @@ impl Tool for TypeTextTool {
                 let verified = verification.verified;
                 let untrusted_web_readback = verification.untrusted_web_readback;
                 let web_rung = advises_web_rung(untrusted_web_readback, is_terminal_target);
-                let electron_web_content =
-                    web_rung && crate::browser::electron_js::ElectronJs::is_electron(pid);
+                let electron_web_content = web_rung && crate::browser::is_electron(pid);
                 let (unconfirmed_note, foreground_next) =
                     unconfirmed_advice(path, is_terminal_target);
 
@@ -568,7 +562,7 @@ impl Tool for TypeTextTool {
                     }
                     if web_rung {
                         // Web-content AXValue read-back. A real browser TAB → the
-                        // `page` tool (drives the DOM via CDP) is the reliable rung;
+                        // browser_cdp route can reach the DOM directly.
                         // an embedded web view (Electron, no CDP) → the element px
                         // action. It's a renderer/DOM-focus problem, never a
                         // foreground one.
@@ -1342,14 +1336,14 @@ pub(super) fn window_focus_is_browser_chrome_field(pid: i32, window_id: u32) -> 
 /// typing rung must activate fully (see the browser branch of the rung).
 pub(super) fn is_browser_pid(pid: i32) -> bool {
     let bundle_id = apps::bundle_id_for_pid(pid).unwrap_or_default();
-    crate::browser::browser_js::BrowserJs::supports(&bundle_id) || is_chromium_identity(&bundle_id)
+    bundle_id == "com.apple.Safari" || is_chromium_identity(&bundle_id)
 }
 
 /// Whether `pid` runs a Chromium renderer: a Chrome-family browser or an
 /// Electron app.
 pub(super) fn is_chromium_embedder(pid: i32) -> bool {
     let bundle_id = apps::bundle_id_for_pid(pid).unwrap_or_default();
-    is_chromium_identity(&bundle_id) || crate::browser::electron_js::ElectronJs::is_electron(pid)
+    is_chromium_identity(&bundle_id) || crate::browser::is_electron(pid)
 }
 
 /// How the CGEvent rung packages text into synthetic Unicode keyboard events

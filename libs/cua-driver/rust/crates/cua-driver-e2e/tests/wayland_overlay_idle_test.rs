@@ -110,8 +110,8 @@ fn no_overlay_flag_never_starts_wayland_overlay_thread() {
     call(
         &mut driver,
         2,
-        "move_cursor",
-        serde_json::json!({"x": 300.0, "y": 240.0}),
+        "click",
+        serde_json::json!({"button":"none", "x": 300.0, "y": 240.0}),
     );
     thread::sleep(Duration::from_millis(300));
     assert_eq!(
@@ -142,14 +142,14 @@ fn wayland_overlay_quiesces_and_recovers_after_capture_and_cursor_activity() {
     call(
         &mut driver,
         3,
-        "set_agent_cursor_motion",
-        serde_json::json!({"glide_duration_ms": 700, "idle_hide_ms": 0}),
+        "set_agent_cursor",
+        serde_json::json!({"motion": {"glide_duration_ms": 700, "idle_hide_ms": 0}}),
     );
     call(
         &mut driver,
         4,
-        "move_cursor",
-        serde_json::json!({"x": 500.0, "y": 360.0}),
+        "click",
+        serde_json::json!({"button":"none", "x": 500.0, "y": 360.0}),
     );
     let tid = wait_for_overlay_tid(pid);
     thread::sleep(Duration::from_secs(2));
@@ -158,7 +158,7 @@ fn wayland_overlay_quiesces_and_recovers_after_capture_and_cursor_activity() {
     call(
         &mut driver,
         5,
-        "set_agent_cursor_enabled",
+        "set_agent_cursor",
         serde_json::json!({"enabled": false}),
     );
     thread::sleep(Duration::from_millis(250));
@@ -167,15 +167,15 @@ fn wayland_overlay_quiesces_and_recovers_after_capture_and_cursor_activity() {
     call(
         &mut driver,
         6,
-        "set_agent_cursor_enabled",
+        "set_agent_cursor",
         serde_json::json!({"enabled": true}),
     );
     let recovery_before = cpu_ticks(pid, tid);
     call(
         &mut driver,
         7,
-        "move_cursor",
-        serde_json::json!({"x": 900.0, "y": 600.0}),
+        "click",
+        serde_json::json!({"button":"none", "x": 900.0, "y": 600.0}),
     );
     thread::sleep(Duration::from_millis(500));
     let recovery_delta = cpu_ticks(pid, tid).saturating_sub(recovery_before);

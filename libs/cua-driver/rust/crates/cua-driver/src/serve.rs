@@ -3415,7 +3415,7 @@ mod permission_gate_tests {
         let probe = |session| {
             request(
                 "call",
-                Some("get_screen_size"),
+                Some("list_windows"),
                 Some(serde_json::json!({})),
                 session,
             )
@@ -3525,7 +3525,7 @@ mod permission_gate_tests {
     async fn a_late_grant_reopens_tool_calls_without_a_restart() {
         let _guard = crate::test_runtime_lock().lock().await;
         let (driver, _sdk, calls) = crate::probe_sdk().await;
-        let call = || driver.call_tool("get_screen_size".into(), "{}".into());
+        let call = || driver.call_tool("list_windows".into(), "{}".into());
         let refused = |result: cua_driver_sdk::ToolResult| {
             let value: serde_json::Value = serde_json::from_str(&result.raw_json).unwrap();
             refusal_code(&value) == Some("permissions_pending")
@@ -3568,7 +3568,7 @@ mod permission_gate_tests {
         let call = || {
             connection
                 .session
-                .call_tool("get_screen_size".into(), "{}".into())
+                .call_tool("list_windows".into(), "{}".into())
         };
 
         driver.set_awaiting_permissions(true);
@@ -3707,11 +3707,7 @@ mod permission_gate_tests {
         );
         assert!(bound.ok, "parent peer must bind: {:?}", bound.error);
 
-        let pending = tool_result(send(
-            "trusted_session_call",
-            Some("get_screen_size"),
-            probe(),
-        ));
+        let pending = tool_result(send("trusted_session_call", Some("list_windows"), probe()));
         assert_eq!(refusal_code(&pending), Some("permissions_pending"));
 
         let mut stdin = child.0.stdin.take().unwrap();
@@ -3719,11 +3715,7 @@ mod permission_gate_tests {
         // A refused call never reaches the tool, so polling keeps the
         // child's exactly-once count meaningful.
         let opened = loop {
-            let result = tool_result(send(
-                "trusted_session_call",
-                Some("get_screen_size"),
-                probe(),
-            ));
+            let result = tool_result(send("trusted_session_call", Some("list_windows"), probe()));
             if refusal_code(&result) != Some("permissions_pending") {
                 break result;
             }

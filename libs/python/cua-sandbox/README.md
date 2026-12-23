@@ -32,13 +32,14 @@ release leaves the range, so the bound is raised, after checking the typed API
 cua-sandbox calls, in the same change as the release.
 
 ```python
-from cua_driver import GetScreenSizeInput
+from cua_driver import GetDesktopStateInput
 
 
 async def observe_guest(sb):
     async with sb.driver.connect() as driver:
-        # The generated cua_driver.CuaDriver, not an MCP facade.
-        return await driver.get_screen_size(GetScreenSizeInput(session=None))
+        return await driver.get_desktop_state(
+            GetDesktopStateInput(session=None, screenshot_out_file=None)
+        )
 ```
 
 ### Carriers

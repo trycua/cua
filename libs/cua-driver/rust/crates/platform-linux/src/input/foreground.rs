@@ -1263,7 +1263,7 @@ impl Activated {
         let drained = super::ping_client(&x.conn, Some(target), Duration::from_millis(60))
             == super::ClientSync::Confirmed;
         let timeout = window_change_timeout();
-        let full = std::env::var(cua_driver_core::step_pacing::BATCH_PACING_ENV)
+        let full = std::env::var(cua_driver_core::pacing::BATCH_PACING_ENV)
             .is_ok_and(|s| s.trim().eq_ignore_ascii_case("full"));
         let wait = if full {
             timeout

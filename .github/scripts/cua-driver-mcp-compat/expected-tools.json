@@ -3,13 +3,12 @@
   "packedTools": [
     "apps",
     "browser",
-    "computer",
-    "recording"
+    "computer"
   ],
   "outputSchemaCountByPlatform": {
-    "darwin": 31,
-    "linux": 35,
-    "win32": 31
+    "darwin": 22,
+    "linux": 23,
+    "win32": 22
   },
   "baseTools": [
     "bring_to_front",
@@ -20,21 +19,17 @@
     "click",
     "clipboard_read",
     "clipboard_write",
-    "double_click",
     "drag",
     "end_session",
     "get_agent_cursor_state",
     "get_browser_state",
     "get_config",
-    "get_cursor_position",
     "get_desktop_state",
     "get_guide",
     "get_recording_state",
-    "get_screen_size",
     "get_session",
     "get_window_state",
     "health_report",
-    "hotkey",
     "install_extension",
     "invoke_menu",
     "kill_app",
@@ -42,18 +37,12 @@
     "list_apps",
     "list_sessions",
     "list_windows",
-    "move_cursor",
-    "page",
     "parse_visual_regions",
     "press_key",
-    "right_click",
     "run_script",
     "run_steps",
     "scroll",
-    "set_agent_cursor_badge",
-    "set_agent_cursor_enabled",
-    "set_agent_cursor_motion",
-    "set_agent_cursor_theme",
+    "set_agent_cursor",
     "set_config",
     "set_value",
     "set_window_frame",
@@ -61,17 +50,13 @@
     "start_session",
     "stop_recording",
     "type_text",
-    "verify_state",
-    "zoom"
+    "verify_state"
   ],
   "platformTools": {
     "darwin": [
       "agent_display"
     ],
     "linux": [
-      "mouse_button_down",
-      "mouse_button_up",
-      "mouse_drag",
       "parallel_mouse_drag"
     ],
     "win32": [

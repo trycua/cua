@@ -221,9 +221,12 @@ Register the standard MCP server:
 claude mcp add --transport stdio cua-driver -- cua-driver mcp
 ```
 
-There is no standalone `screenshot` tool. Use `get_window_state` for a window
-tree plus screenshot, `get_desktop_state` for a full-display screenshot, and
-`zoom` for a cropped region.
+The default MCP tools are `apps`, `browser`, and `computer`. Use
+`cua-driver mcp --legacy-mcp` for the full registry or `cua-driver recording`
+for trajectory recording. In the full registry, `get_window_state` returns a
+window tree and screenshot. `get_desktop_state` captures the full display.
+Pass `metadata_only: "display"` or `"pointer"` to read geometry or pointer
+position without taking a screenshot.
 
 ### Text-only models
 
@@ -237,7 +240,7 @@ claude mcp add --transport stdio cua-driver -- cua-driver mcp --text-only
 
 The MCP process then sends every tool that accepts `include_screenshot` a
 `false` value and replaces any image the driver still returns (for example
-from `zoom` or `get_desktop_state`) with a text note. Text, `snapshot_id`, and
+from `get_desktop_state`) with a text note. Text, `snapshot_id`, and
 `element_token` values are unchanged, so the model works from the
 accessibility tree. `--text-only` cannot be combined with
 `CUA_DRIVER_MCP_ENVELOPES=1`.

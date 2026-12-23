@@ -98,6 +98,16 @@ try {
 In TypeScript, `shutdown()` stops admitting work and awaits admitted calls;
 `uniffiDestroy()` then frees the native handle. Call both, in that order.
 
+### Read geometry without capturing pixels
+
+Import `DesktopMetadata` from the same SDK. On `GetDesktopStateInput`, set
+`metadata_only=DesktopMetadata.DISPLAY` in Python or
+`metadataOnly: DesktopMetadata.Display` in TypeScript for the display width,
+height and scale factor. Use `DesktopMetadata.POINTER` or
+`DesktopMetadata.Pointer` for the current pointer position. These calls
+return structured data without an image. A compositor that hides pointer
+coordinates can report `available: false`.
+
 ## Act on a window and verify it
 
 Find an exact window, snapshot it, click an element by its token, and check
@@ -234,6 +244,21 @@ A complete runnable version that types into a local browser fixture and
 confirms the value through a separate `/state` endpoint lives in
 `libs/cua-driver/examples/agent-sdks` (`fixture_server.py`, then
 `native_driver.py` or `npm run native`).
+
+### Choose the gesture
+
+| Intent | Python | TypeScript |
+| --- | --- | --- |
+| Double click | `count=2` | `count: 2` |
+| Open a context menu | `button=ClickButton.RIGHT` | `button: ClickButton.Right` |
+| Hover at coordinates | `button=ClickButton.NONE` | `button: ClickButton.None` |
+| Keyboard shortcut | `PressKeyInput` with `key` and `modifiers` | `PressKeyInput` with `key` and `modifiers` |
+
+Use a coordinate position for hover and leave the click count unset. A desktop
+target moves the system pointer. For a press, movement and release in one
+gesture, use `drag`. To change a session's cursor, pass its label and any
+combination of `enabled`, `motion`, `theme` and `badge` to `SetAgentCursorInput`.
+The remaining settings keep their values.
 
 ## Constructors
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Parity check for `get_screen_size`.
+//! Parity check for `get_desktop_state (display)`.
 //!
 //! Asserts text matches the Windows wording:
 //!   `"✅ Main display: WxH pixels @ Sx"`
@@ -48,7 +48,7 @@ fn main() {
 
     let resp = req(
         &mut pipe,
-        r#"{"method":"call","name":"get_screen_size","args":{}}"#,
+        r#"{"method":"call","name":"get_desktop_state","args":{"metadata_only":"display"}}"#,
     );
     let v: serde_json::Value = serde_json::from_str(resp.trim()).expect("parse JSON");
     let text = v

@@ -15,7 +15,6 @@
 pub mod badge_glyphs;
 pub mod badge_mode;
 pub mod capture_exclusion;
-pub mod capture_utils;
 pub mod cursor_options;
 pub mod cursor_pose;
 pub mod motion;
@@ -27,6 +26,7 @@ pub mod session_badge;
 pub mod surface_fit;
 pub mod theme;
 pub mod theme_artifact;
+pub mod tools;
 pub mod trajectory;
 /// The `classic` glide's Dubins planner, now in `cua-cursor-motion`.
 pub use cua_cursor_motion::dubins as path_planner;
@@ -387,7 +387,7 @@ pub enum OverlayCommand {
     SetEnabled(bool),
     /// Update the motion/timing config live.
     SetMotion(MotionConfig),
-    /// Apply `set_agent_cursor_motion`-shaped fields on top of the cursor's
+    /// Apply `set_agent_cursor`-shaped fields on top of the cursor's
     /// current motion (the `cursor_motion` of `start_session`). Invalid
     /// values are ignored; the tool boundary already rejected them.
     ApplyMotion(serde_json::Value),

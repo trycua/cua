@@ -602,8 +602,7 @@ fn finish(
 
 /// The token path: check the cached element against its fingerprint.
 /// `pixel` is true when the action is delivered as a pointer event at the
-/// element's centre (button=middle or pixel-routed `AXLink`) rather than an AX
-/// action.
+/// element's centre (middle click, multiple clicks or a pixel-routed AXLink).
 pub(crate) fn guard_element(
     store: &GuardStore,
     pid: i32,

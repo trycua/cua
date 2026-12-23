@@ -16,8 +16,7 @@
 //!   - Advertised-action warning if the element didn't list the requested action.
 //!
 //! * **Pixel path** (`x`, `y`): synthesises CGEvent mouse clicks and posts them to
-//!   the target pid.  `from_zoom=true` translates zoom-crop pixel coordinates back
-//!   to full-window space using the most recent `zoom` context stored per-pid.
+//!   the target pid.
 
 use crate::ax::snapshot::{ClickTarget, RetainedElement};
 use async_trait::async_trait;
@@ -47,23 +46,28 @@ use super::ToolState;
 
 /// The completed dispatch path, not proof of focus or the click's effect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MiddleClickDelivery {
+enum ElementPointerDelivery {
     BackgroundCgEvent,
     ForegroundAssistedCgEvent,
     ForegroundHid,
 }
 
-fn middle_click_result(pid: i32, idx: usize, delivery: MiddleClickDelivery) -> ToolResult {
+fn element_pointer_result(
+    pid: i32,
+    idx: usize,
+    gesture: &str,
+    delivery: ElementPointerDelivery,
+) -> ToolResult {
     let (label, path) = match delivery {
-        MiddleClickDelivery::BackgroundCgEvent => ("background CGEvent", "cgevent"),
-        MiddleClickDelivery::ForegroundAssistedCgEvent => (
+        ElementPointerDelivery::BackgroundCgEvent => ("background CGEvent", "cgevent"),
+        ElementPointerDelivery::ForegroundAssistedCgEvent => (
             "CGEvent with foreground assist; activation not verified",
             "cgevent_fg",
         ),
-        MiddleClickDelivery::ForegroundHid => ("foreground HID", "cgevent_fg"),
+        ElementPointerDelivery::ForegroundHid => ("foreground HID", "cgevent_fg"),
     };
     ToolResult::text(format!(
-        "✅ Posted middle-click to pid {pid} at element [{idx}] center \
+        "✅ Posted {gesture} to pid {pid} at element [{idx}] center \
          ({label}; not driver-verified — confirm via screenshot)."
     ))
     .with_structured(serde_json::json!({
@@ -148,7 +152,7 @@ fn identity_refusal() -> ToolResult {
 }
 
 pub struct ClickTool {
-    state: Arc<ToolState>,
+    pub(super) state: Arc<ToolState>,
 }
 
 impl ClickTool {
@@ -1047,8 +1051,8 @@ fn def() -> &'static ToolDef {
     DEF.get_or_init(|| ToolDef {
         name: "click".into(),
         description: "Use element_token from the latest AX tree for this window. For custom surfaces use visible \
-            window screenshot x/y (from_zoom:true for zoom pixels). Right-click on a token uses \
-            AXShowMenu. Middle-click uses its pixel centre. Use show_alternate_ui for supported hover \
+            window screenshot x/y. Right-click on a token uses \
+            AXShowMenu. A double-click uses AXOpen where advertised, otherwise the element centre. Middle-click uses its centre. Use show_alternate_ui for supported hover \
             controls.\n\
             \n\
             A popup press waits up to 1 s for items and leaves the menu open. Prefer set_value for a \
@@ -1074,24 +1078,16 @@ fn def() -> &'static ToolDef {
                 "x":             { "type": "number",  "description": "X in screenshot pixels (get_window_state PNG, or get_desktop_state PNG for a desktop target)." },
                 "y":             { "type": "number",  "description": "Y in screenshot pixels from the image selected by target." },
                 "action":        { "type": "string",  "description": "AX action: press (default), show_menu, pick, confirm, cancel, open, show_alternate_ui, show_default_ui; or an element's published custom_actions name or raw envelope. show_alternate_ui reveals hover-only controls on an element that lists it, without the pointer." },
-                "button":        {
-                    "type": "string",
-                    "enum": ["left", "right", "middle"],
-                    "description": "Mouse button. Default left."
-                },
-                "count":         { "type": "integer", "description": "Click count (pixel path only). Default 1." },
+                "button": cua_driver_core::tool_schema::click_button_schema(),
+                "count":         { "type": "integer", "description": "Left clicks (1–3). Default 1." },
                 "modifier": {
                     "type": "array",
                     "items": { "type": "string" },
                     "description": "Modifier keys: cmd, shift, option/alt, ctrl."
                 },
-                "from_zoom": {
-                    "type": "boolean",
-                    "description": "x and y are in the last zoom image for this pid."
-                },
                 "debug_image_out": {
                     "type": "string",
-                    "description": "Write a screenshot with a crosshair at (x, y) to this path. Needs window_id; not with from_zoom."
+                    "description": "Write a screenshot with a crosshair at (x, y) to this path. Needs window_id."
                 },
                 "delivery_mode": {
                     "type": "string",
@@ -1120,6 +1116,9 @@ impl Tool for ClickTool {
     }
 
     async fn invoke(&self, args: Value) -> ToolResult {
+        if args["button"] == "none" {
+            return self.hover(args).await;
+        }
         // Fast path (CUA-3102): the guards below leave their check summary
         // here; it lands in the result under `fast_path`. Off by default.
         let mut fast_path = None;
@@ -1188,12 +1187,11 @@ impl ClickTool {
             } else {
                 super::desktop_screenshot_point(sx_shot, sy_shot)
             };
-            let button = match input.button.unwrap_or(ClickButton::Left) {
-                ClickButton::Left => "left",
-                ClickButton::Right => "right",
-                ClickButton::Middle => "middle",
-            }
-            .to_owned();
+            let button = input
+                .button
+                .unwrap_or(ClickButton::Left)
+                .as_str()
+                .to_owned();
             let count = input.count.unwrap_or(1) as usize;
             if count == 0 {
                 return ToolResult::error("click.count must be at least 1.")
@@ -1291,7 +1289,7 @@ impl ClickTool {
         }
         // Surface 5: optional `button` arg, default "left" preserves legacy behaviour.
         // Pixel path: routes to left/right/middle CGEvent primitives.
-        // AX path: "right" delegates to AXShowMenu (same surface as right_click);
+        // AX path: "right" delegates to AXShowMenu;
         // "middle" has no AX equivalent and falls back to a pixel middle-click
         // at the element's screen-space center.
         let button_str = args.str_or("button", "left").to_lowercase();
@@ -1311,7 +1309,12 @@ impl ClickTool {
             button_str
         };
         let count = args.u64_or("count", 1) as usize;
-        let from_zoom = args.bool_or("from_zoom", false);
+        if !(1..=3).contains(&count) || count > 1 && (button_str != "left" || action != "press") {
+            return ToolResult::error(
+                "click.count must be 1–3. Multiple clicks require a left press.",
+            );
+        }
+
         let debug_image_out = args.opt_str("debug_image_out");
         let modifiers: Vec<String> = args.str_array("modifier");
 
@@ -1352,6 +1355,7 @@ impl ClickTool {
                 foreground,
                 action: resolve_element_click_action(&button_str, action),
                 button: button_str,
+                count,
                 modifiers: modifiers.clone(),
                 cursor_key: cursor_key.clone(),
                 prompt,
@@ -1392,7 +1396,7 @@ impl ClickTool {
                             win_local_y: pixel.win_local_y,
                             action: "press".into(),
                             button: "left".into(),
-                            count: 1,
+                            count,
                             modifiers,
                             delivery_mode,
                             cursor_key,
@@ -1409,9 +1413,9 @@ impl ClickTool {
         } else if let (Some(mut cx), Some(mut cy)) = (x, y) {
             // ── Pixel path ─────────────────────────────────────────────────
 
-            if capture_id.is_some() && (from_zoom || debug_image_out.is_some()) {
+            if capture_id.is_some() && debug_image_out.is_some() {
                 return ToolResult::error(
-                    "click.capture_id is incompatible with from_zoom and debug_image_out; \
+                    "click.capture_id is incompatible with debug_image_out; \
                      pass coordinates from the exact source capture directly.",
                 )
                 .with_structured(serde_json::json!({ "code": "invalid_arguments" }));
@@ -1421,12 +1425,6 @@ impl ClickTool {
             // any coordinate translation (so it shows received coords in the same
             // space the caller was reasoning in).
             if let Some(ref dbg_path) = debug_image_out {
-                if from_zoom {
-                    return ToolResult::error(
-                        "debug_image_out is incompatible with from_zoom — \
-                         received (x, y) would be in zoom-crop space, not window-local.",
-                    );
-                }
                 match window_id {
                     None => return ToolResult::error("debug_image_out requires window_id."),
                     Some(wid) => {
@@ -1479,15 +1477,6 @@ impl ClickTool {
                     Ok((action_x, action_y)) => {
                         cx = action_x;
                         cy = action_y;
-                    }
-                    Err(refusal) => return refusal,
-                }
-            } else if from_zoom {
-                match super::zoom_context(&self.state, &args, pid, window_id) {
-                    Ok(ctx) => {
-                        let (wx, wy) = ctx.zoom_to_window(cx, cy);
-                        cx = wx;
-                        cy = wy;
                     }
                     Err(refusal) => return refusal,
                 }
@@ -2459,24 +2448,42 @@ struct ElementClick {
     action: String,
     button: String,
     foreground: bool,
+    count: usize,
     prompt: PromptInput,
     modifiers: Vec<String>,
     cursor_key: String,
 }
 
+fn element_pointer_gesture(button: &str, count: usize, actions: &[String]) -> Option<&'static str> {
+    match (button, count) {
+        ("middle", _) => Some("middle-click"),
+        ("left", 2) if !actions.iter().any(|action| action == "AXOpen") => Some("double-click"),
+        ("left", 3) => Some("triple-click"),
+        _ => None,
+    }
+}
+
 impl ElementClick {
     fn run(
-        &self,
+        mut self,
         state: &ToolState,
         args: &Value,
         fast_path: &mut Option<Value>,
     ) -> ElementClickOutcome {
         let (pid, wid, idx) = (self.pid, self.wid, self.idx);
-        let middle = self.button == "middle";
         let ptr = self.element.as_ptr();
         let element = ptr as AXUIElementRef;
+        let Some(target) = self.element.click_target() else {
+            return ElementClickOutcome::Done(identity_refusal());
+        };
+        // Pick one actuator from the same retained target used by the guard.
+        // A failed AXOpen never retries through a differently gated pointer.
+        let pointer = element_pointer_gesture(&self.button, self.count, &target.actions);
+        if self.count == 2 && pointer.is_none() {
+            self.action = "open".into();
+        }
         if !self.foreground {
-            let action = if middle {
+            let action = if pointer.is_some() {
                 BackgroundAction::WindowPointer
             } else {
                 BackgroundAction::AxSemantic
@@ -2487,10 +2494,6 @@ impl ElementClick {
                 return ElementClickOutcome::Done(refusal);
             }
         }
-
-        let Some(target) = self.element.click_target() else {
-            return ElementClickOutcome::Done(identity_refusal());
-        };
         let center = target
             .frame
             .and_then(crate::ax::bindings::finite_screen_center);
@@ -2511,7 +2514,7 @@ impl ElementClick {
             args,
             ptr,
             &target,
-            middle || route_link_to_pixel,
+            pointer.is_some() || route_link_to_pixel,
         ) {
             crate::fast_path_guard::Outcome::Refuse(refusal) => {
                 return ElementClickOutcome::Done(refusal);
@@ -2605,10 +2608,8 @@ impl ElementClick {
                 },
             });
         }
-        if middle && self.foreground && apps::frontmost_pid() == Some(pid) {
-            if let Err(error) =
-                crate::input::ax_actions::ensure_ax_action_enabled(ptr, "middle_click")
-            {
+        if pointer.is_some() && self.foreground && apps::frontmost_pid() == Some(pid) {
+            if let Err(error) = crate::input::ax_actions::ensure_ax_action_enabled(ptr, "click") {
                 if let Some(refusal) = element_dispatch_refusal(pid, wid, self.foreground, &error) {
                     return ElementClickOutcome::Done(refusal);
                 }
@@ -2625,13 +2626,15 @@ impl ElementClick {
             state.cursor_registry.update_position(key, cx, cy);
             state.cursor_registry.note_press(key, cx, cy);
         }
-        if middle {
+        if let Some(gesture) = pointer {
             let Some((x, y)) = center else {
-                return ElementClickOutcome::Done(ToolResult::error("click(button=middle) on element_token: could not resolve element center for the pixel-middle-click fallback. Pass x, y directly."));
+                return ElementClickOutcome::Done(ToolResult::error(
+                    "Cannot resolve the element centre for a pointer click. Pass x and y directly.",
+                ));
             };
-            return ElementClickOutcome::Done(match self.middle_click(x, y) {
-                Ok(delivery) => middle_click_result(pid, idx, delivery),
-                Err(e) => self.error(e, "Middle-click"),
+            return ElementClickOutcome::Done(match self.pointer_click(x, y) {
+                Ok(delivery) => element_pointer_result(pid, idx, gesture, delivery),
+                Err(e) => self.error(e, gesture),
             });
         }
 
@@ -2670,7 +2673,7 @@ impl ElementClick {
                 // `CUA_DRIVER_WEBKIT_SETTLE_MS` (default 800, the old fixed
                 // wait). The window watch above already used part of it.
                 if needs_webkit_delay {
-                    let total = cua_driver_core::input_pacing::webkit_settle_cap();
+                    let total = cua_driver_core::pacing::webkit_settle_cap();
                     if !total.is_zero() {
                         wait_for_web_focus(&self.element, total.saturating_sub(acted_at.elapsed()));
                     }
@@ -2707,18 +2710,34 @@ impl ElementClick {
             .unwrap_or_else(|| ToolResult::error(format!("{action} failed: {error}")))
     }
 
-    fn middle_click(&self, cx: f64, cy: f64) -> anyhow::Result<MiddleClickDelivery> {
+    fn pointer_click(&self, cx: f64, cy: f64) -> anyhow::Result<ElementPointerDelivery> {
         let (pid, wid, foreground, prompt) = (self.pid, self.wid, self.foreground, self.prompt);
         Dispatch::current().check()?;
         let m: Vec<&str> = self.modifiers.iter().map(String::as_str).collect();
         // AppKit hit-tests the window-local stamp, so an unrouted
         // post never reaches the control (CUA-3797). Same as the
         // pixel path.
-        let routed_middle_click = || {
+        let routed_click = || {
             let (wx, wy) = crate::windows::window_bounds_by_id(wid)
                 .map(|b| (cx - b.x, cy - b.y))
                 .ok_or_else(|| anyhow::anyhow!("cannot resolve bounds for window_id {wid}"))?;
-            crate::input::mouse::middle_click_at_xy_with_window_local(pid, cx, cy, wx, wy, wid, &m)
+            if self.button == "middle" {
+                crate::input::mouse::middle_click_at_xy_with_window_local(
+                    pid, cx, cy, wx, wy, wid, &m,
+                )
+            } else {
+                crate::input::mouse::click_at_xy_with_window_local(
+                    pid,
+                    cx,
+                    cy,
+                    wx,
+                    wy,
+                    wid,
+                    self.count,
+                    &m,
+                    crate::input::mouse::WindowClickDelivery::from_foreground(foreground),
+                )
+            }
         };
         // Re-read after any activation: the early read skips a
         // foreground call into a background app.
@@ -2731,13 +2750,10 @@ impl ElementClick {
             if foreground {
                 crate::input::ax_actions::ensure_ax_action_enabled_after_activation(
                     self.element.as_ptr(),
-                    "middle_click",
+                    "click",
                 )
             } else {
-                crate::input::ax_actions::ensure_ax_action_enabled(
-                    self.element.as_ptr(),
-                    "middle_click",
-                )
+                crate::input::ax_actions::ensure_ax_action_enabled(self.element.as_ptr(), "click")
             }
         };
         if foreground && !m.is_empty() {
@@ -2747,30 +2763,35 @@ impl ElementClick {
                 prepare,
                 || {
                     crate::input::mouse::click_at_xy_desktop_with_modifiers_preserving_cursor(
-                        prompt, cx, cy, 1, "middle", &m,
+                        prompt,
+                        cx,
+                        cy,
+                        self.count,
+                        &self.button,
+                        &m,
                     )
                 },
             )
-            .map(|()| MiddleClickDelivery::ForegroundHid)
+            .map(|()| ElementPointerDelivery::ForegroundHid)
         } else if foreground {
             crate::input::skylight::with_foreground_assist_prepared(
                 pid as libc::pid_t,
                 wid,
                 prepare,
-                routed_middle_click,
+                routed_click,
             )
             .map(|assisted| {
                 // The helper's bool reports its SPI path, not
                 // whether the target's focus was observed.
                 if assisted {
-                    MiddleClickDelivery::ForegroundAssistedCgEvent
+                    ElementPointerDelivery::ForegroundAssistedCgEvent
                 } else {
-                    MiddleClickDelivery::BackgroundCgEvent
+                    ElementPointerDelivery::BackgroundCgEvent
                 }
             })
         } else {
             prepare()?;
-            routed_middle_click().map(|()| MiddleClickDelivery::BackgroundCgEvent)
+            routed_click().map(|()| ElementPointerDelivery::BackgroundCgEvent)
         }
     }
 
@@ -2919,10 +2940,7 @@ fn prime_key_window_for_background_press(
     front: Option<i32>,
 ) -> anyhow::Result<bool> {
     let pid = click.pid;
-    let native = || {
-        !super::type_text::is_browser_pid(pid)
-            && !crate::browser::electron_js::ElectronJs::is_electron(pid)
-    };
+    let native = || !super::type_text::is_browser_pid(pid) && !crate::browser::is_electron(pid);
     if !press_needs_key_window(action, front, pid, native) {
         return Ok(false);
     }
@@ -2981,7 +2999,7 @@ fn wait_for_web_focus(element: &RetainedElement, cap: std::time::Duration) {
     let start = std::time::Instant::now();
     let mut attempts = 0u32;
     let mut last_attempt = None;
-    let _ = cua_driver_core::input_pacing::wait_until_stable(
+    let _ = cua_driver_core::pacing::wait_until_stable(
         cap,
         std::time::Duration::from_millis(4),
         std::time::Duration::from_millis(8),
@@ -3876,25 +3894,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn middle_click_result_reports_dispatch_without_verifying_focus_or_effect() {
+    fn element_multi_clicks_preserve_the_gesture_unless_ax_open_is_advertised() {
+        let open = ["AXOpen".to_owned()];
+        assert_eq!(element_pointer_gesture("left", 2, &open), None);
+        assert_eq!(
+            element_pointer_gesture("left", 2, &[]),
+            Some("double-click")
+        );
+        assert_eq!(
+            element_pointer_gesture("left", 3, &open),
+            Some("triple-click")
+        );
+        assert_eq!(
+            element_pointer_gesture("middle", 1, &open),
+            Some("middle-click")
+        );
+        assert_eq!(element_pointer_gesture("right", 1, &open), None);
+    }
+
+    #[test]
+    fn element_pointer_result_reports_dispatch_without_verifying_focus_or_effect() {
         for (delivery, path, label) in [
             (
-                MiddleClickDelivery::BackgroundCgEvent,
+                ElementPointerDelivery::BackgroundCgEvent,
                 "cgevent",
                 "background CGEvent",
             ),
             (
-                MiddleClickDelivery::ForegroundAssistedCgEvent,
+                ElementPointerDelivery::ForegroundAssistedCgEvent,
                 "cgevent_fg",
                 "CGEvent with foreground assist; activation not verified",
             ),
             (
-                MiddleClickDelivery::ForegroundHid,
+                ElementPointerDelivery::ForegroundHid,
                 "cgevent_fg",
                 "foreground HID",
             ),
         ] {
-            let result = middle_click_result(42, 7, delivery);
+            let result = element_pointer_result(42, 7, "middle-click", delivery);
             let structured = result.structured_content.as_ref().expect("delivery facts");
             assert_eq!(structured["path"], path);
             assert_eq!(structured["verified"], false);

@@ -604,7 +604,7 @@ fn background_unavailable(reason: String) -> ToolResult {
         "{reason}. invoke_menu does not activate a background app: macOS keeps this menu item \
          unavailable while the app is behind the user's window. If the user allows it, call \
          bring_to_front for this window first, then invoke_menu, or send the app's keyboard \
-         shortcut with hotkey and delivery_mode:\"foreground\". A background hotkey does not \
+         shortcut with press_key and delivery_mode:\"foreground\". A background hotkey does not \
          help: the disabled item ignores its shortcut too. Otherwise use the control in the \
          window."
     );
@@ -1487,7 +1487,7 @@ fn document_path_of_window(pid: i32, window_id: u32) -> Option<std::path::PathBu
 pub(super) enum MenuRequest {
     /// `invoke_menu` with a path.
     Path,
-    /// `hotkey` with this combo, which is the item's key equivalent.
+    /// `press_key` with this combo, which is the item's key equivalent.
     KeyEquivalent(String, Combo),
 }
 
@@ -1512,7 +1512,7 @@ impl MenuRequest {
 /// with `background_unavailable`.
 ///
 /// `make_key`: first make `window_id` the app's key window inside the app
-/// (no activation, no raise), as `hotkey` does (CUA-1767), and leave it key,
+/// (no activation, no raise), as `press_key` does (CUA-1767), and leave it key,
 /// as a click on it would. Done in the admitted worker, under the pid's
 /// mutation lease, and skipped when the app has come to the front since the
 /// route was chosen or the window already is the menu context.
@@ -1718,7 +1718,7 @@ pub(super) async fn run_in_background(
 /// whatever it reports otherwise: the menu may still take the next input.
 /// The warning leads the first text block, which a successful action's
 /// public result carries as its summary; a refusal also gets
-/// `menu_may_be_open`, which `hotkey` reads before falling back to keys.
+/// `menu_may_be_open`, which `press_key` reads before falling back to keys.
 fn warn_menu_may_be_open(result: &mut ToolResult, top: &str) {
     let warning = format!(
         "The {top} menu this call opened may still be open: press escape on the window before \

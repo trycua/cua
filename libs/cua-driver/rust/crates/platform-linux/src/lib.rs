@@ -142,10 +142,6 @@ pub mod kwin_registration;
 
 mod routes;
 
-// Pure AT-SPI role / X cursor name tables for presence cursor shapes; tested
-// on every host.
-pub mod pointer_shape_map;
-
 #[cfg(target_os = "linux")]
 pub mod pointer_shape;
 

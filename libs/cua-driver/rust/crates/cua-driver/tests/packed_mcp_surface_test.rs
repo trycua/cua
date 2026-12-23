@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 //! `cua-driver mcp` packs the canonical registry into `apps`, `computer` and
-//! the capability-gated browser batch and recording router. `--legacy-mcp`
+//! the capability-gated browser batch. `--legacy-mcp`
 //! lists the registry itself, and `--pid` serves `computer` alone. Only
 //! ignored desktop tests list windows or send input.
 
@@ -65,6 +65,9 @@ fn names(tools: &[Value]) -> Vec<&str> {
 
 fn assert_clean_surface(value: &str) {
     for stale in [
+        "| `recording` |",
+        "`browser` and `recording`",
+        r#""action":"get_recording_state""#,
         "browser_",
         "get_browser_state",
         "browser.attach(",
@@ -75,7 +78,7 @@ fn assert_clean_surface(value: &str) {
     ] {
         assert!(
             !value.contains(stale),
-            "stale packed browser instruction {stale}"
+            "stale packed MCP instruction {stale}"
         );
     }
 }
@@ -107,17 +110,9 @@ fn packed_mcp_routes_exactly_the_listed_registry() {
 
     let tools = packed.tools();
     let listed = names(&tools);
-    assert_eq!(listed, ["apps", "computer", "browser", "recording"]);
+    assert_eq!(listed, ["apps", "computer", "browser"]);
     assert_clean_surface(&json!(tools).to_string());
     assert!(names(&registry).contains(&"browser_cdp"));
-    let has = |tool: &Value, family: &str| {
-        tool["capabilities"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .any(|cap| cap.starts_with(family))
-    };
     let mut expected = vec!["apps", "computer"];
     if names(&registry).contains(&"browser_cdp") {
         expected.push("browser");
@@ -198,23 +193,11 @@ fn packed_mcp_routes_exactly_the_listed_registry() {
                 .starts_with("Invalid browser request, nothing sent"));
         }
     }
-    let recording = registry
-        .iter()
-        .filter(|t| has(t, "recording."))
-        .filter_map(|t| t["name"].as_str())
-        .collect::<Vec<_>>();
-    if !recording.is_empty() {
-        let schema = &tools[expected.len()]["inputSchema"];
-        assert_eq!(schema["properties"]["action"]["enum"], json!(recording));
-        assert_eq!(schema["required"], json!(["action"]));
-        assert_eq!(schema["additionalProperties"], false);
-        expected.push("recording");
-    }
     let modern: Value = serde_json::from_str(MODERN).unwrap();
     for name in names(&registry)
         .into_iter()
         .filter(|name| name.starts_with("browser_") || *name == "get_browser_state")
-        .chain(["page"])
+        .chain(["page", "recording"])
     {
         for meta in [None, Some(&modern)] {
             let mut params = json!({"name":name,"arguments":{}});
@@ -306,18 +289,9 @@ fn packed_mcp_routes_exactly_the_listed_registry() {
         (-32602, "unknown tool")
     );
 
-    // A routed or unlisted registry call answers exactly as the registry
-    // does, in either protocol era.
-    if listed.contains(&"recording") {
-        assert_eq!(
-            packed.call(
-                "recording",
-                json!({"action":"get_recording_state","arguments":{}})
-            )["result"],
-            legacy.call("get_recording_state", json!({}))["result"]
-        );
-    }
+    // Unlisted registry calls keep their original protocol semantics.
     for (name, arguments) in [
+        ("get_recording_state", json!({})),
         ("get_config", json!({})),
         ("get_config", json!([])),
         ("run_steps", json!({})),
@@ -530,7 +504,7 @@ fn daemon_packed_mcp_stream_serves_packed_surface_and_survives_client_disconnect
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
-    assert_eq!(tool_names, ["apps", "computer", "browser", "recording"]);
+    assert_eq!(tool_names, ["apps", "computer", "browser"]);
 
     let unselected = send_recv(json!({
         "jsonrpc": "2.0",

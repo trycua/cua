@@ -113,20 +113,8 @@ fn semantic_cursor_showcase_records_session_and_action_states() {
 
         call_ok(
             &mut driver,
-            "set_agent_cursor_enabled",
-            serde_json::json!({
-                "session": SESSION,
-                "enabled": true
-            }),
-        );
-        call_ok(
-            &mut driver,
-            "set_agent_cursor_motion",
-            serde_json::json!({
-                "session": SESSION,
-                "glide_duration_ms": 420,
-                "idle_hide_ms": 0
-            }),
+            "set_agent_cursor",
+            serde_json::json!({"session": SESSION, "enabled": true, "motion": {"glide_duration_ms": 420, "idle_hide_ms": 0}}),
         );
 
         let center_x = width * 0.55;
@@ -135,8 +123,8 @@ fn semantic_cursor_showcase_records_session_and_action_states() {
 
         call_ok(
             &mut driver,
-            "move_cursor",
-            serde_json::json!({
+            "click",
+            serde_json::json!({"button":"none",
                 "session": SESSION,
                 "x": center_x - 180.0,
                 "y": center_y - 80.0
@@ -147,16 +135,16 @@ fn semantic_cursor_showcase_records_session_and_action_states() {
         // The verbose session badge stays fully visible for two seconds, so
         // this settle stays inside that window.
         settle(900);
-        // On macOS the pixel oracle reads a recorded `move_cursor` turn's
-        // `after.png`. Because the initial `move_cursor` returns immediately
+        // On macOS the pixel oracle reads a recorded `click(button="none")` turn's
+        // `after.png`. Because the initial `click(button="none")` returns immediately
         // while the 420 ms glide is still starting, issue a zero-distance
         // follow-up move after the settle so the newest `after.png` captures
         // the landed cursor and badge.
         #[cfg(target_os = "macos")]
         call_ok(
             &mut driver,
-            "move_cursor",
-            serde_json::json!({
+            "click",
+            serde_json::json!({"button":"none",
                 "session": SESSION,
                 "x": center_x - 180.0,
                 "y": center_y - 80.0
@@ -340,7 +328,7 @@ impl FirstAction {
 /// A declared session's first recorded actions, a keyboard action, a semantic
 /// accessibility action and a coordinate action, each show its agent cursor
 /// in the recorded MP4, and the first one shows the session badge with it.
-/// No `move_cursor` comes first: the keyboard action is the cursor's first
+/// No `click(button="none")` comes first: the keyboard action is the cursor's first
 /// placement.
 #[test]
 #[ignore]
@@ -389,13 +377,8 @@ fn session_first_actions_show_pointer_and_badge_in_the_video() {
         );
         call_ok(
             &mut driver,
-            "set_agent_cursor_enabled",
-            serde_json::json!({"session": session, "enabled": true}),
-        );
-        call_ok(
-            &mut driver,
-            "set_agent_cursor_motion",
-            serde_json::json!({"session": session, "glide_duration_ms": 420, "idle_hide_ms": 0}),
+            "set_agent_cursor",
+            serde_json::json!({"session": session, "enabled": true, "motion": {"glide_duration_ms": 420, "idle_hide_ms": 0}}),
         );
         let before = agent_cursor_state(&mut driver, &session);
         assert!(
@@ -471,8 +454,8 @@ fn session_first_actions_show_pointer_and_badge_in_the_video() {
         let parking = parking_point((screen_width, screen_height), &places);
         call_ok(
             &mut driver,
-            "move_cursor",
-            serde_json::json!({"session": session, "x": parking.0, "y": parking.1}),
+            "click",
+            serde_json::json!({"button":"none", "session": session, "x": parking.0, "y": parking.1}),
         );
         settle(ACTION_DWELL_MS);
         call_ok(
@@ -873,7 +856,7 @@ fn keyboard_first_session_places_its_cursor_on_the_target_window() {
         );
         call_ok(
             &mut driver,
-            "set_agent_cursor_enabled",
+            "set_agent_cursor",
             serde_json::json!({"session": session, "enabled": true}),
         );
         let before = agent_cursor_state(&mut driver, &session);
@@ -968,7 +951,7 @@ fn session_cursor_follows_a_desktop_scope_keyboard_first_action() {
         );
         call_ok(
             &mut driver,
-            "set_agent_cursor_enabled",
+            "set_agent_cursor",
             serde_json::json!({"session": session, "enabled": true}),
         );
         let before = agent_cursor_state(&mut driver, &session);
@@ -1551,7 +1534,7 @@ fn capture_cursor_oracle_png(driver: &mut McpDriver, width: f64, height: f64) ->
     #[cfg(target_os = "macos")]
     {
         let _ = (width, height);
-        recorded_turn_screenshot(driver, "move_cursor", 2)
+        recorded_turn_screenshot(driver, "click", 2)
     }
 }
 

@@ -2,8 +2,7 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 //! The one place that turns window-local screenshot pixels into screen
-//! coordinates for the pixel rungs (`click`, `double_click`, `right_click`,
-//! `drag`, `scroll`).
+//! coordinates for the pixel rungs (`click`, `drag`, `scroll`).
 //!
 //! Issue #2237: each of those tools carried a byte-identical copy of this
 //! translation, and every copy silently reinterpreted window-local pixels as

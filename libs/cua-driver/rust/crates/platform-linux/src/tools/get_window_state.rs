@@ -435,7 +435,7 @@ mod x11_screenshot_frame_tests {
 
 /// Append ` @(cx,cy) WxH` to each markdown row whose `[N]` has a
 /// `screenshot_frame`: the element's centre and size in the window screenshot's
-/// pixels, the space `move_cursor` / `click` x,y use. `None` when no row has
+/// pixels, the space `click` x,y use. `None` when no row has
 /// one (nothing changes). Rows keep their order and indices.
 fn annotate_markdown_with_frames(
     markdown: &str,
@@ -1370,8 +1370,8 @@ impl Tool for GetWindowStateTool {
                     structured["returned_element_count"] = json!(elements.len());
                     // Row bounds in the default text tree: a text-only model
                     // addresses a hover or pixel target from the row alone,
-                    // in the same window screenshot pixels `move_cursor` and
-                    // `click` take (read from `screenshot_frame`).
+                    // in the same window screenshot pixels that
+                    // `click` takes (read from `screenshot_frame`).
                     // Display-only rows (labels, hot zones, icons) carry a
                     // frame too; their screenshot pixels use the same origin
                     // and scale as the elements', unless the toolkit reports

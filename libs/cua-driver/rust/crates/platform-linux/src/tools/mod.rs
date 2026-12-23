@@ -16,24 +16,13 @@ mod check_permissions;
 #[cfg(target_os = "linux")]
 mod click;
 #[cfg(target_os = "linux")]
-mod cursor_tools;
-#[cfg(target_os = "linux")]
-mod double_click;
-#[cfg(target_os = "linux")]
 mod drag;
-#[cfg(target_os = "linux")]
-#[cfg(target_os = "linux")]
-mod get_config;
-#[cfg(target_os = "linux")]
-mod get_cursor_position;
 #[cfg(target_os = "linux")]
 mod get_desktop_state;
 #[cfg(target_os = "linux")]
-mod get_screen_size;
-#[cfg(target_os = "linux")]
 mod get_window_state;
 #[cfg(target_os = "linux")]
-mod hotkey;
+mod hover;
 #[cfg(target_os = "linux")]
 mod impl_;
 #[cfg(target_os = "linux")]
@@ -47,33 +36,17 @@ mod list_apps;
 #[cfg(target_os = "linux")]
 mod list_windows;
 #[cfg(target_os = "linux")]
-mod mouse_button_down;
-#[cfg(target_os = "linux")]
-mod mouse_button_up;
-#[cfg(target_os = "linux")]
-mod mouse_drag;
-#[cfg(target_os = "linux")]
-mod move_cursor;
-#[cfg(target_os = "linux")]
-pub(crate) mod page;
-#[cfg(target_os = "linux")]
 mod parallel_mouse_drag;
 #[cfg(target_os = "linux")]
 mod press_key;
 #[cfg(target_os = "linux")]
-mod right_click;
-#[cfg(target_os = "linux")]
 mod scroll;
-#[cfg(target_os = "linux")]
-mod set_config;
 #[cfg(target_os = "linux")]
 mod set_value;
 #[cfg(target_os = "linux")]
 mod set_window_frame;
 #[cfg(target_os = "linux")]
 mod type_text;
-#[cfg(target_os = "linux")]
-mod zoom;
 
 pub(crate) fn cursor_overlay_unavailable(
     reason: cua_driver_core::agent_cursor::OverlayUnavailableReason,

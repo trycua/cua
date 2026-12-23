@@ -11,7 +11,7 @@
 //! check_permissions keys, etc.).
 //!
 //! Action delivery (click, double/right click, scroll, type_text, press_key,
-//! hotkey, set_value) is owned by the state-verified fixture suites:
+//! set_value) is owned by the state-verified fixture suites:
 //! `cross_platform_behavior_test` and the `harness_*` tests. Tests here that
 //! dispatch real input or read the real desktop (apps, windows, display,
 //! captures) are `#[ignore]`d and never run under a plain `cargo test`: the
@@ -437,7 +437,7 @@ fn list_windows_structured_content() {
 #[test]
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 #[ignore = "host desktop: reads the real display and cursor; see libs/cua-driver/tests/manual-e2e-allowlist.txt"]
-fn get_screen_size_and_cursor_position() {
+fn desktop_display_and_pointer_metadata() {
     let Some(mut d) = spawn_unrestricted() else {
         return;
     };
@@ -445,15 +445,15 @@ fn get_screen_size_and_cursor_position() {
     d.send(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
     d.recv();
 
-    // get_screen_size
+    // display metadata
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":2,"method":"tools/call",
-        "params":{"name":"get_screen_size","arguments":{}}
+        "params":{"name":"get_desktop_state","arguments":{"metadata_only":"display"}}
     }));
     let resp = d.recv();
     assert!(
         !resp["result"]["isError"].as_bool().unwrap_or(false),
-        "get_screen_size failed: {resp:?}"
+        "display metadata failed: {resp:?}"
     );
     let sc = &resp["result"]["structuredContent"];
     assert!(
@@ -465,15 +465,15 @@ fn get_screen_size_and_cursor_position() {
         "height should be positive"
     );
 
-    // get_cursor_position
+    // pointer metadata
     d.send(&serde_json::json!({
         "jsonrpc":"2.0","id":3,"method":"tools/call",
-        "params":{"name":"get_cursor_position","arguments":{}}
+        "params":{"name":"get_desktop_state","arguments":{"metadata_only":"pointer"}}
     }));
     let resp = d.recv();
     assert!(
         !resp["result"]["isError"].as_bool().unwrap_or(false),
-        "get_cursor_position failed: {resp:?}"
+        "pointer metadata failed: {resp:?}"
     );
     // x and y may be 0,0 or any value — just verify the keys exist and are numbers.
     assert!(

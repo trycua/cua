@@ -80,6 +80,15 @@ pub fn button_schema() -> Value {
     })
 }
 
+/// A buttonless click moves the cursor without pressing or releasing.
+pub fn click_button_schema() -> Value {
+    json!({
+        "type": "string",
+        "enum": ["left", "right", "middle", "none"],
+        "description": "Default left. Use right for a context menu or none to hover at x/y without pressing. A window target uses screenshot pixels. With no target only the agent cursor moves. Explicit desktop scope moves the real pointer."
+    })
+}
+
 /// `scope` — window-local vs desktop-absolute coordinate frame for windowless
 /// pointer actions.
 pub fn scope_schema() -> Value {
@@ -138,6 +147,13 @@ pub fn refresh_window_timeout(schema: &mut Value) {
     }
 }
 
+pub fn desktop_metadata_schema() -> Value {
+    json!({
+        "type":"string", "enum":["display","pointer"],
+        "description":"Read only display dimensions and scale, or OS pointer position. No screenshot is taken. Omit screenshot options."
+    })
+}
+
 /// Shared `get_desktop_state.max_image_dimension`: a long-edge cap whose
 /// downsizing is mapped back for later desktop-scope actions
 /// (`crate::desktop_capture_scale`) and by the capture's `capture_id`.
@@ -170,11 +186,12 @@ pub fn resolve_timeout_ms(value: Option<&Value>) -> u64 {
 /// any param name that is not part of the shared, cross-platform contract —
 /// genuinely platform-specific params (`bundle_id`, `aumid`, …) are simply not
 /// listed and the gate ignores them.
-fn shared_param_canonical(name: &str) -> Option<Value> {
+fn shared_param_canonical(tool: &str, name: &str) -> Option<Value> {
     let v = match name {
         "session" => session_schema(),
         "delivery_mode" => delivery_mode_schema(),
         "modifier" => modifier_schema(),
+        "button" if tool == "click" => click_button_schema(),
         "button" => button_schema(),
         "scope" => scope_schema(),
         "element_token" => element_token_schema(),
@@ -194,12 +211,8 @@ fn required_canonical(tool: &str) -> Option<&'static [&'static str]> {
         // `pid` is conditionally required (validated in code: needed unless a
         // windowless desktop-scope call), so it is intentionally NOT pinned here.
         "click" => &[],
-        // An element_token carries its own pid, so element-addressed tools
-        // never require `pid` in the schema (validated in code for x/y).
-        "double_click" | "right_click" => &[],
         "set_value" => &["value"],
         "scroll" => &["direction"],
-        "zoom" => &["window_id", "x1", "y1", "x2", "y2"],
         _ => return None,
     })
 }
@@ -231,10 +244,7 @@ fn session_guidance_is_exempt(tool_name: &str) -> bool {
             | "end_session"
             | "get_session"
             | "list_sessions"
-            | "set_agent_cursor_enabled"
-            | "set_agent_cursor_motion"
-            | "set_agent_cursor_theme"
-            | "set_agent_cursor_badge"
+            | "set_agent_cursor"
             | "get_agent_cursor_state"
     )
 }
@@ -259,7 +269,7 @@ pub fn shared_schema_violations(tool_name: &str, input_schema: &Value) -> Vec<St
     // 1. Every declared param that IS a shared param must match the canon shape.
     if let Some(props) = input_schema.get("properties").and_then(|p| p.as_object()) {
         for (pname, pschema) in props {
-            if let Some(canon) = shared_param_canonical(pname) {
+            if let Some(canon) = shared_param_canonical(tool_name, pname) {
                 let got = structural(pschema);
                 if got != canon {
                     violations.push(format!(
@@ -404,18 +414,12 @@ mod tests {
 
     #[test]
     fn element_token_tools_must_not_require_pid() {
-        for (tool_name, required) in [
-            ("double_click", json!(["pid"])),
-            ("right_click", json!(["pid"])),
-            ("set_value", json!(["pid", "value"])),
-        ] {
-            let tool = json!({ "type": "object", "required": required, "properties": {} });
-            let v = shared_schema_violations(tool_name, &tool);
-            assert!(
-                v.iter().any(|s| s.contains("required")),
-                "{tool_name}: {v:?}"
-            );
-        }
+        let invalid = json!({ "type": "object", "required": ["pid", "value"], "properties": {} });
+        let violations = shared_schema_violations("set_value", &invalid);
+        assert!(
+            violations.iter().any(|s| s.contains("required")),
+            "{violations:?}"
+        );
         let set_value = json!({ "type": "object", "required": ["value"], "properties": {} });
         assert!(shared_schema_violations("set_value", &set_value).is_empty());
     }

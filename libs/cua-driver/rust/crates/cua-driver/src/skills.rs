@@ -1544,7 +1544,7 @@ mod tests {
 
         for required in [
             "`delivery_mode:\"foreground\"` is a user-visible takeover boundary",
-            "ordinary `move_cursor({x,y})` moves only this synthetic cursor",
+            "ordinary `click({x,y,button:\"none\"})` moves only this synthetic cursor",
             "must not be used unless the user asked for",
             "do not retry automatically",
             "stop with the driver's refusal instead of silently escalating",

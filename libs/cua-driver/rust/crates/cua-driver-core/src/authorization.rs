@@ -239,8 +239,6 @@ const PRIVATE_OBSERVATION_OPERATIONS: &[&str] = &[
     "list_windows",
     "debug_window_info",
     "get_browser_state",
-    "page[action=get_text|query_dom]",
-    "zoom",
     "start_recording",
 ];
 const PRIVATE_OBSERVATION_SCOPE_KEYS: &[&str] = &[
@@ -257,18 +255,11 @@ const PRIVATE_OBSERVATION_SCOPE_KEYS: &[&str] = &[
 
 const DESKTOP_INPUT_OPERATIONS: &[&str] = &[
     "click",
-    "double_click",
-    "right_click",
     "drag",
     "scroll",
-    "move_cursor",
-    "mouse_button_down",
-    "mouse_button_up",
-    "mouse_drag",
     "parallel_mouse_drag",
     "type_text",
     "press_key",
-    "hotkey",
     "set_value",
     "bring_to_front",
     "set_window_frame",
@@ -304,18 +295,6 @@ const FILE_TRANSFER_SCOPE_KEYS: &[&str] = &[
     "user_policy_sha256",
 ];
 
-const UNBOUNDED_SCRIPT_OPERATIONS: &[&str] = &[
-    "page[action=execute_javascript|click_element|insert_text|type_keystrokes|enable_javascript_apple_events]",
-];
-
-const LEGACY_PAGE_MUTATING_ACTIONS: &[&str] = &[
-    "execute_javascript",
-    "click_element",
-    "insert_text",
-    "type_keystrokes",
-    "enable_javascript_apple_events",
-];
-
 const BROWSER_BOUND_INPUT_OPERATIONS: &[&str] = &["browser_cdp"];
 const BROWSER_BOUND_INPUT_SCOPE_KEYS: &[&str] = &[
     "daemon_generation",
@@ -344,17 +323,11 @@ const OS_PERMISSION_PROMPT_OPERATIONS: &[&str] = &["check_permissions[prompt=tru
 /// consent prompt. Pointer moves and window placement answer nothing.
 const OS_SECURITY_PROMPT_OPERATIONS: &[&str] = &[
     "click",
-    "double_click",
-    "right_click",
     "drag",
     "scroll",
-    "mouse_button_down",
-    "mouse_button_up",
-    "mouse_drag",
     "parallel_mouse_drag",
     "type_text",
     "press_key",
-    "hotkey",
     "set_value",
     "invoke_menu",
 ];
@@ -454,23 +427,6 @@ pub const ENFORCEMENT_ADAPTERS: &[EnforcementAdapterDescriptor] = &[
         authorization_source: "built_in_standard; unattended_bounded_profile; trusted_unrestricted_mode; optional_capability_manifest_ceiling",
         enforcement_by_mode: AdapterEnforcement::uniform(RiskEnforcement::Active),
         profile_behavior: AdapterProfileBehavior::Routine,
-    },
-    EnforcementAdapterDescriptor {
-        id: "browser_unbounded_script",
-        operations: UNBOUNDED_SCRIPT_OPERATIONS,
-        state: RiskEnforcement::Active,
-        risk_class: RiskClass::R3,
-        resource_kind: "unbounded_authenticated_page_script",
-        scope_keys: &[],
-        grant_type: Some("trusted_launch_mode_gate"),
-        idle_ttl_seconds: None,
-        absolute_ttl_seconds: None,
-        authorization_requirement: "not_grantable_in_standard_or_bounded",
-        revocation_triggers: &[],
-        refusal_code: Some("unbounded_operation_requires_unrestricted"),
-        authorization_source: "unrestricted_mode_with_trusted_launch_time_risk_acknowledgement",
-        enforcement_by_mode: AdapterEnforcement::uniform(RiskEnforcement::Active),
-        profile_behavior: AdapterProfileBehavior::UnrestrictedOnly,
     },
     EnforcementAdapterDescriptor {
         id: "browser_bound_input",
@@ -707,13 +663,8 @@ pub fn enforcement_adapters_for_call(
             | "list_windows"
             | "debug_window_info"
             | "get_browser_state"
-            | "zoom"
             | "start_recording"
-    ) || (tool == "page"
-        && matches!(
-            args.get("action").and_then(Value::as_str),
-            Some("get_text" | "query_dom")
-        ))
+    ) && !desktop_metadata(tool, args)
     {
         add("private_observation");
     }
@@ -744,15 +695,6 @@ pub fn enforcement_adapters_for_call(
             && args.get("confirm").and_then(Value::as_bool) == Some(true))
     {
         add("file_transfer_and_output");
-    }
-
-    if tool == "page"
-        && args
-            .get("action")
-            .and_then(Value::as_str)
-            .is_some_and(|action| LEGACY_PAGE_MUTATING_ACTIONS.contains(&action))
-    {
-        add("browser_unbounded_script");
     }
 
     if BROWSER_BOUND_INPUT_OPERATIONS.contains(&tool) {
@@ -809,9 +751,7 @@ fn advertised_enforcement_for(tool: &str) -> RiskEnforcement {
 pub fn advertised_risk_for(tool: &str) -> RiskAssessment {
     let class = match tool {
         // Public driver/OS metadata with no user-content payload.
-        "get_screen_size"
-        | "get_cursor_position"
-        | "get_config"
+        "get_config"
         | "get_session"
         | "list_sessions"
         | "get_agent_cursor_state"
@@ -823,18 +763,11 @@ pub fn advertised_risk_for(tool: &str) -> RiskAssessment {
 
         // Local reversible control and lifecycle operations.
         "click"
-        | "double_click"
-        | "right_click"
         | "drag"
         | "scroll"
-        | "move_cursor"
-        | "mouse_button_down"
-        | "mouse_button_up"
-        | "mouse_drag"
         | "parallel_mouse_drag"
         | "type_text"
         | "press_key"
-        | "hotkey"
         | "set_value"
         | "run_steps"
         | "run_script"
@@ -844,18 +777,14 @@ pub fn advertised_risk_for(tool: &str) -> RiskAssessment {
         | "set_window_frame"
         | "start_session"
         | "end_session"
-        | "set_agent_cursor_enabled"
-        | "set_agent_cursor_motion"
-        | "set_agent_cursor_theme"
-        | "set_agent_cursor_badge" => RiskClass::R1,
+        | "set_agent_cursor" => RiskClass::R1,
 
         "clipboard_write" => RiskClass::R1,
 
         // Surfaces that can reveal or control sensitive local/authenticated
         // state. Active adapters still decide their exact resource scope at
         // the canonical registry boundary before platform dispatch.
-        "zoom"
-        | "clipboard_read"
+        "clipboard_read"
         | "list_apps"
         | "list_windows"
         | "debug_window_info"
@@ -878,7 +807,7 @@ pub fn advertised_risk_for(tool: &str) -> RiskAssessment {
         | "space_bash" | "share_tcp_port" | "stop_tcp_share" => RiskClass::R3,
 
         "get_desktop_state" | "get_window_state" | "kill_app" | "stop_recording"
-        | "install_extension" | "page" => RiskClass::R3,
+        | "install_extension" => RiskClass::R3,
 
         _ => RiskClass::Unclassified,
     };
@@ -912,6 +841,18 @@ fn os_permission_prompt_requested(tool: &str, args: &Value) -> bool {
     os_permission_prompt_requested_on(PLATFORM_HAS_OS_PERMISSION_PROMPTS, tool, args)
 }
 
+/// Metadata reads dispatch before capture. A request that also specifies a
+/// screenshot must still pass the observation and file-output gates.
+pub(crate) fn desktop_metadata(tool: &str, args: &Value) -> bool {
+    tool == "get_desktop_state"
+        && matches!(
+            args.get("metadata_only").and_then(Value::as_str),
+            Some("display" | "pointer")
+        )
+        && args.get("screenshot_out_file").is_none()
+        && args.get("max_image_dimension").is_none()
+}
+
 pub fn classify_tool_call(tool: &str, args: &Value) -> RiskAssessment {
     match tool {
         "browser_prepare" => {
@@ -931,24 +872,11 @@ pub fn classify_tool_call(tool: &str, args: &Value) -> RiskAssessment {
                 }
             }
         }
-        "page" => {
-            let class = match args.get("action").and_then(Value::as_str) {
-                Some("get_text" | "query_dom") => RiskClass::R2,
-                _ => RiskClass::R3,
-            };
-            RiskAssessment {
-                class,
-                enforcement: if matches!(
-                    args.get("action").and_then(Value::as_str),
-                    Some("get_text" | "query_dom")
-                ) {
-                    RiskEnforcement::Active
-                } else {
-                    RiskEnforcement::MetadataOnly
-                },
-                operation_sensitive: true,
-            }
-        }
+        "get_desktop_state" if desktop_metadata(tool, args) => RiskAssessment {
+            class: RiskClass::R0,
+            enforcement: RiskEnforcement::Active,
+            operation_sensitive: true,
+        },
         "get_desktop_state" | "get_window_state" => RiskAssessment {
             class: if args
                 .get("screenshot_out_file")
@@ -969,7 +897,7 @@ pub fn classify_tool_call(tool: &str, args: &Value) -> RiskAssessment {
             enforcement: RiskEnforcement::Active,
             operation_sensitive: true,
         },
-        "list_apps" | "list_windows" | "debug_window_info" | "get_browser_state" | "zoom"
+        "list_apps" | "list_windows" | "debug_window_info" | "get_browser_state"
         | "clipboard_read" => RiskAssessment {
             class: RiskClass::R2,
             enforcement: RiskEnforcement::Active,
@@ -1115,19 +1043,15 @@ fn enforce_hard_invariants(
     let process_targeting_tool = matches!(
         tool,
         "click"
-            | "double_click"
-            | "right_click"
             | "drag"
             | "scroll"
             | "type_text"
             | "press_key"
-            | "hotkey"
             | "set_value"
             | "kill_app"
             | "bring_to_front"
             | "get_window_state"
             | "verify_state"
-            | "page"
             | "browser_prepare"
     );
     if process_targeting_tool
@@ -1494,6 +1418,31 @@ mod tests {
     }
 
     #[test]
+    fn only_metadata_reads_can_omit_desktop_capture_authorization() {
+        use serde_json::json;
+        let tool = "get_desktop_state";
+        let observes = |args: &Value| {
+            enforcement_adapters_for_call(tool, args)
+                .iter()
+                .any(|adapter| adapter.id == "private_observation")
+        };
+        for mode in ["display", "pointer"] {
+            let args = json!({"metadata_only": mode});
+            assert_eq!(classify_tool_call(tool, &args).class, RiskClass::R0);
+            assert!(!observes(&args));
+            assert!(crate::tool_args::desktop_state_input(args).is_ok());
+        }
+        for args in [
+            json!({"metadata_only": "unknown"}),
+            json!({"metadata_only": "display", "max_image_dimension": 1}),
+            json!({"metadata_only": "pointer", "screenshot_out_file": "capture.png"}),
+        ] {
+            assert!(observes(&args));
+            assert!(crate::tool_args::desktop_state_input(args).is_err());
+        }
+    }
+
+    #[test]
     fn screenshot_file_output_is_classified_as_egress() {
         for tool in ["get_desktop_state", "get_window_state"] {
             let observation = classify_tool_call(tool, &serde_json::json!({}));
@@ -1635,7 +1584,6 @@ mod tests {
                 "private_observation",
                 "desktop_input",
                 "file_transfer_and_output",
-                "browser_unbounded_script",
                 "browser_bound_input",
                 "process_control",
                 "os_permission_prompt",
@@ -1660,7 +1608,6 @@ mod tests {
                 "private_observation",
                 "desktop_input",
                 "file_transfer_and_output",
-                "browser_unbounded_script",
                 "browser_bound_input",
                 "process_control",
                 "os_permission_prompt",
@@ -1718,10 +1665,6 @@ mod tests {
             ModeBehavior::Deny
         );
         assert_eq!(
-            behavior("browser_unbounded_script", PermissionMode::Bounded),
-            ModeBehavior::Deny
-        );
-        assert_eq!(
             behavior("os_permission_prompt", PermissionMode::Unrestricted),
             ModeBehavior::Deny
         );
@@ -1742,14 +1685,7 @@ mod tests {
                 .map(|adapter| adapter.id)
                 .collect::<Vec<_>>()
         };
-        for tool in [
-            "click",
-            "type_text",
-            "press_key",
-            "hotkey",
-            "drag",
-            "scroll",
-        ] {
+        for tool in ["click", "type_text", "press_key", "drag", "scroll"] {
             assert_eq!(
                 ids(tool),
                 vec!["desktop_input", "os_security_prompt"],
@@ -1757,12 +1693,7 @@ mod tests {
             );
         }
         assert_eq!(ids("invoke_menu"), vec!["os_security_prompt"]);
-        for tool in [
-            "move_cursor",
-            "bring_to_front",
-            "set_window_frame",
-            "get_window_state",
-        ] {
+        for tool in ["bring_to_front", "set_window_frame", "get_window_state"] {
             assert!(!ids(tool).contains(&"os_security_prompt"), "{tool}");
         }
     }
@@ -1826,12 +1757,6 @@ mod tests {
             ),
             vec!["private_observation", "file_transfer_and_output"]
         );
-        assert_eq!(
-            ids("page", serde_json::json!({"action": "execute_javascript"})),
-            vec!["browser_unbounded_script"]
-        );
-        assert!(ids("page", serde_json::json!({})).is_empty());
-        assert!(ids("page", serde_json::json!({"action": "unknown"})).is_empty());
         assert_eq!(
             ids(
                 "browser_prepare",
@@ -1923,7 +1848,6 @@ mod tests {
                 "private_observation",
                 "desktop_input",
                 "file_transfer_and_output",
-                "browser_unbounded_script",
                 "browser_bound_input",
                 "process_control",
                 "os_permission_prompt",
@@ -1948,7 +1872,6 @@ mod tests {
                 "private_observation",
                 "desktop_input",
                 "file_transfer_and_output",
-                "browser_unbounded_script",
                 "browser_bound_input",
                 "process_control",
                 "os_permission_prompt",

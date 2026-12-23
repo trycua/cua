@@ -167,7 +167,7 @@ impl Changes {
         }
         // run_steps keeps only the first line of a receipt. Keep the
         // previous watch's note on that line, including for a live step.
-        if !suffix.is_empty() && cua_driver_core::step_pacing::in_batch() {
+        if !suffix.is_empty() && cua_driver_core::pacing::in_batch() {
             suffix = format!(" {}", suffix.trim_start());
         }
         if self.deferred {
@@ -796,7 +796,7 @@ mod tests {
 
     #[tokio::test]
     async fn quiet_actions_compare_once_and_detach_without_waiting() {
-        use cua_driver_core::step_pacing::{scope, StepPacing};
+        use cua_driver_core::pacing::{scope, StepPacing};
         for step in [StepPacing::Single, StepPacing::Batched] {
             scope(step, async {
                 let _serial = lock(&TAIL_TEST_LOCK);

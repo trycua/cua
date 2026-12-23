@@ -1,81 +1,26 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use async_trait::async_trait;
-use cua_driver_contract::MoveCursorInput;
+//! The buttonless branch of `click`. An overlay move never presses a button.
+
+use super::click::ClickTool;
 use cua_driver_core::{
     action_record::{ActionExecutionRecord, ActionTransport},
     protocol::ToolResult,
-    tool::{Tool, ToolDef},
-    tool_args::parse_typed_projection,
 };
 use serde_json::Value;
-use std::sync::Arc;
 
-use super::ToolState;
-
-pub struct MoveCursorTool {
-    state: Arc<ToolState>,
-}
-
-impl MoveCursorTool {
-    pub fn new(state: Arc<ToolState>) -> Self {
-        Self { state }
-    }
-}
-
-static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
-
-fn def() -> &'static ToolDef {
-    DEF.get_or_init(|| ToolDef {
-        name: "move_cursor".into(),
-        description: "Move a cursor to (x, y). With target {kind: \"window\", pid, window_id}, \
-            x/y are window screenshot pixels (as for click) and only the agent cursor moves \
-            there; in a background app it also hovers through a route that leaves the real \
-            pointer alone where one exists (AXShowAlternateUI on the element under the point, \
-            or an Electron page) and says so. Without a target, moves only the agent cursor \
-            overlay, in screen points. Other macOS hover and tooltips follow the real pointer, \
-            so most background apps see no hover; for a web page in Chrome, Edge or Brave use \
-            browser_cdp with Input.dispatchMouseEvent instead. With scope=desktop, moves the user's real OS pointer \
-            in get_desktop_state screenshot coordinates; over a window of an app that is \
-            not in front it refuses unless delivery_mode is \"foreground\".".into(),
-        input_schema: serde_json::json!({
-            "type": "object",
-            "required": ["x", "y"],
-            "properties": {
-                "session": cua_driver_core::tool_schema::session_schema(),
-                "x": { "type": "number", "description": "Destination X. Window target: window screenshot pixels. No target: screen points for the agent cursor overlay. Desktop scope: get_desktop_state screenshot pixels." },
-                "y": { "type": "number", "description": "Destination Y, in the same space as x." },
-                "scope": { "type": "string", "enum": ["window", "desktop"], "default": "window", "description": "\"window\" (default) moves only the agent cursor overlay; \"desktop\" moves the real OS pointer." },
-                "cursor_id": { "type": "string", "description": "Cursor instance to move. Default: 'default'." },
-                "delivery_mode": cua_driver_core::tool_schema::delivery_mode_schema_with("Desktop scope only. Default \"background\": refuses, before moving anything, when the point is over a window of an app that is not in front, since that would move the user's pointer. \"foreground\": move the real pointer anyway; only when nobody is using this screen or the user agreed.")
-            },
-            "additionalProperties": false
-        }),
-        read_only: false,
-        destructive: false,
-        idempotent: true,
-        open_world: false,
-    })
-}
-
-#[async_trait]
-impl Tool for MoveCursorTool {
-    fn def(&self) -> &ToolDef {
-        def()
-    }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
+impl ClickTool {
+    pub(super) async fn hover(&self, args: Value) -> ToolResult {
+        let (x, y) = match cua_driver_core::tool_args::hover_point(&args) {
+            Ok(point) => point,
+            Err(error) => return error,
+        };
         use cua_driver_core::tool_args::ArgsExt;
         if args.opt_str("scope").as_deref() == Some("desktop") {
-            let input = match parse_typed_projection::<MoveCursorInput>("move_cursor", &args) {
-                Ok(input) => input,
-                Err(result) => return result,
-            };
-            let (x, y) = (input.x, input.y);
             let (x, y) = super::desktop_screenshot_point(x, y);
             if let Some(refusal) =
-                super::desktop_pointer_guard::check("move_cursor", &args, vec![(x, y)]).await
+                super::desktop_pointer_guard::check("hover", &args, vec![(x, y)]).await
             {
                 return refusal;
             }
@@ -106,16 +51,8 @@ impl Tool for MoveCursorTool {
             return self.move_over_window(&args, pid as i32, wid as u32).await;
         }
         if !self.state.cursor_overlay_available {
-            return super::cursor_overlay_unavailable();
+            return self.state.cursor_overlay_unavailable();
         }
-        let x = match args.require_f64("x") {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
-        let y = match args.require_f64("y") {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
         let cursor_id = super::cursor_tools::resolve_cursor_key(&args);
         crate::cursor::overlay::send_command(
             cursor_id.clone(),
@@ -141,7 +78,7 @@ impl Tool for MoveCursorTool {
     }
 }
 
-impl MoveCursorTool {
+impl ClickTool {
     /// `target: {kind: "window", pid, window_id}`: x/y are window-local
     /// screenshot pixels, as for `click`. Moves the agent cursor there. It
     /// sends no input: AppKit derives hover (tracking areas, tooltips) from
@@ -151,7 +88,7 @@ impl MoveCursorTool {
     async fn move_over_window(&self, args: &Value, pid: i32, wid: u32) -> ToolResult {
         use cua_driver_core::tool_args::ArgsExt;
         if !self.state.cursor_overlay_available {
-            return super::cursor_overlay_unavailable();
+            return self.state.cursor_overlay_unavailable();
         }
         let (x, y) = match (args.require_f64("x"), args.require_f64("y")) {
             (Ok(x), Ok(y)) => (x, y),
@@ -172,7 +109,7 @@ impl MoveCursorTool {
             || local_y > frame.bounds.height
         {
             return ToolResult::error(format!(
-                "move_cursor: window-local point ({local_x:.1}, {local_y:.1}) pt lies outside \
+                "hover: window-local point ({local_x:.1}, {local_y:.1}) pt lies outside \
                  window {wid}'s {:.0}×{:.0} pt frame. Re-read coordinates from a fresh \
                  get_window_state screenshot.",
                 frame.bounds.width, frame.bounds.height
@@ -245,12 +182,12 @@ impl MoveCursorTool {
                 args,
             ));
         }
-        if tokio::task::spawn_blocking(move || crate::browser::ElectronJs::is_electron(pid))
+        if tokio::task::spawn_blocking(move || crate::browser::is_electron(pid))
             .await
             .unwrap_or(false)
         {
             let js = crate::input::hover::electron_hover_js(wid, local_x, local_y);
-            if let Ok(reply) = crate::browser::ElectronJs::execute_main(&js, pid).await {
+            if let Ok(reply) = crate::browser::execute_main(&js, pid).await {
                 if crate::input::hover::electron_hover_delivered(&reply) {
                     return ToolResult::text(format!(
                         "Agent cursor '{cursor_id}' moved over window {wid} at ({x:.0}, {y:.0}). \
@@ -298,7 +235,7 @@ fn browser_hover_result(cursor_id: &str, args: &Value, wid: u32, x: f64, y: f64)
 const BROWSER_HOVER_NOTE: &str = "This is a web browser page: hover it with the browser tools, \
      which reach the page without the user's pointer. Call get_browser_state with this pid and \
      window_id, then browser_cdp with Input.dispatchMouseEvent (mouseMoved) and viewport x,y. If get_browser_state refuses, make the browser_prepare call in its \
-     detail.next_call. A desktop-scope move_cursor would move the user's pointer and refuses \
+     detail.next_call. A desktop-scope hover would move the user's pointer and refuses \
      over a background app.";
 
 /// What a window-target move does not do for a background app.
@@ -365,16 +302,6 @@ mod tests {
                 ActionTransport::AgentCursorOverlay,
                 &args
             ))
-        );
-    }
-
-    #[test]
-    fn desktop_scope_advertises_the_foreground_opt_in() {
-        let def = super::def();
-        let mode = &def.input_schema["properties"]["delivery_mode"];
-        assert_eq!(
-            mode["enum"],
-            serde_json::json!(["background", "foreground"])
         );
     }
 

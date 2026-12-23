@@ -589,24 +589,6 @@ pub(crate) fn window_screenshot_error_payload(window_id: u64, error: &anyhow::Er
     })
 }
 
-/// Convert a `screen_locked` capture error into a structured [`ToolResult`] for
-/// capture-only tools such as `zoom`, or return `None` for other errors.
-pub(crate) fn capture_refusal_from_error(error: &anyhow::Error) -> Option<ToolResult> {
-    if !is_screen_locked_error(error) {
-        return None;
-    }
-    let message = error.to_string();
-    let hint = "The Linux session screen is locked or its screensaver is active, so no screenshot \
-                was captured. Unlock the session and retry.";
-    Some(ToolResult::error(message.clone()).with_structured(json!({
-        "code": SCREEN_LOCKED_CODE,
-        "effect": "refused",
-        "reason": message,
-        "detail": message,
-        "hint": hint,
-    })))
-}
-
 /// Outcome of publishing a captured window screenshot while checking for a
 /// concurrent screen lock.
 #[derive(Debug)]
@@ -1527,18 +1509,6 @@ mod tests {
         assert!(parsed.screenshot_file_path.is_none());
         assert_eq!(parsed.element_count, Some(1));
         assert_eq!(structured["elements"][0]["label"], "Count: 505");
-
-        // Capture-only tools (such as zoom) turn the same error into a
-        // structured screen_locked refusal, and leave non-lock errors alone.
-        let refusal = capture_refusal_from_error(&withheld).unwrap();
-        assert_eq!(refusal.is_error, Some(true));
-        let refusal_json = refusal.structured_content.unwrap();
-        assert_eq!(refusal_json["code"], "screen_locked");
-        assert_eq!(refusal_json["effect"], "refused");
-        assert!(refusal_json["hint"]
-            .as_str()
-            .is_some_and(|h| h.contains("no screenshot was captured")));
-        assert!(capture_refusal_from_error(&anyhow::anyhow!("BadWindow")).is_none());
 
         // Ordinary publish failures propagate as Err instead of being withheld.
         let other = publish_or_withhold_locked_screenshot(|| {

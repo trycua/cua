@@ -524,6 +524,32 @@ pub struct ClickTool {
     pub(crate) state: Arc<ToolState>,
 }
 
+impl ClickTool {
+    /// Button presses and overlay-only hovers share the capture bitmap frame.
+    pub(super) fn window_point(
+        &self,
+        args: &Value,
+        pid: u32,
+        hwnd: u64,
+        (x, y): (f64, f64),
+        capture_point: Option<(f64, f64)>,
+    ) -> Result<(i32, i32), ToolResult> {
+        use cua_driver_core::tool_args::ArgsExt;
+        let (px, py) = if let Some((mapped_x, mapped_y)) = capture_point {
+            crate::capture_admission::round_action_point(mapped_x, mapped_y)
+                .map_err(capture_admission_refusal)?
+        } else {
+            let ratio = if args.bool_or("_native_coordinates", false) {
+                1.0
+            } else {
+                screenshot_scale(&self.state, args, pid, Some(hwnd))?
+            };
+            ((x * ratio) as i32, (y * ratio) as i32)
+        };
+        Ok(bitmap_to_screen(hwnd, px, py))
+    }
+}
+
 static CLICK_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 
 #[async_trait]
@@ -538,7 +564,7 @@ impl Tool for ClickTool {
             // `debug_image_out`) apply here.
             description: "Use an element_token from this turn's latest get_window_state for UIA actions, including \
                 on minimized or hidden windows. Use action:\"expand\" for a dropdown. For custom surfaces \
-                use x/y in the visible window's screenshot (from_zoom:true for zoom pixels). Choose \
+                use x/y in the visible window's screenshot. Choose \
                 exactly one addressing mode. Window scope requires pid. Desktop scope omits it.\n\
                 \n\
                 Try background first. Pixel clicks try UIA Invoke before PostMessage. If neither can \
@@ -554,10 +580,9 @@ impl Tool for ClickTool {
                     "capture_id":{"type":"string","minLength":1,"description":"Optional ID from get_window_state or get_desktop_state. When present, x and y are admitted against that exact capture and the ID is consumed before native dispatch."},
                     "x":{"type":"number","description":"X in window-local screenshot pixels — same space as the PNG get_window_state returns. Must be provided together with y."},
                     "y":{"type":"number","description":"Y in window-local screenshot pixels. Must be provided together with x."},
-                    "button": cua_driver_core::tool_schema::button_schema(),
+                    "button": cua_driver_core::tool_schema::click_button_schema(),
                     "count":{"type":"integer","minimum":1,"maximum":3,"description":"Click count — 1 (single), 2 (double), 3 (triple). Default 1."},
                     "modifier": cua_driver_core::tool_schema::modifier_schema(),
-                    "from_zoom":{"type":"boolean","description":"When true, x and y are pixel coordinates in the last `zoom` image for this pid. The driver maps them back to window coords."},
                     "scope":{"type":"string","enum":["window","desktop"],"default":"window","description":"Coordinate frame (default \"window\"). Pass \"desktop\" with x,y and no pid/window_id for a screen-absolute click in get_desktop_state coordinates."},
                     "delivery_mode": crate::input::delivery::delivery_mode_schema()
                 },"additionalProperties":false
@@ -567,6 +592,9 @@ impl Tool for ClickTool {
     }
 
     async fn invoke(&self, args: Value) -> ToolResult {
+        if args["button"] == "none" {
+            return self.hover(args).await;
+        }
         use crate::input::delivery::{DeliveryMode, EventKind};
         use crate::uia::snapshot::SnapshotKind;
         use cua_driver_core::tool_args::ArgsExt;
@@ -782,14 +810,9 @@ impl Tool for ClickTool {
             }
         };
         let capture_point = if args.get("capture_id").is_some() {
-            if elem_idx.is_some()
-                || x.is_none()
-                || y.is_none()
-                || hwnd_opt.is_none()
-                || args.get("from_zoom").and_then(Value::as_bool) == Some(true)
-            {
+            if elem_idx.is_some() || x.is_none() || y.is_none() || hwnd_opt.is_none() {
                 return capture_admission_refusal(anyhow::anyhow!(
-                    "capture_id requires x, y, and an exact window_id; element and zoom coordinates are not capture-bound"
+                    "capture_id requires x, y, and an exact window_id; element actions are not capture-bound"
                 ));
             }
             let Some(bridge) = &self.state.capture_bridge else {
@@ -1335,39 +1358,11 @@ impl Tool for ClickTool {
                 Ok(Err(error)) => ToolResult::error(error.to_string()),
                 Err(error) => ToolResult::error(format!("Task error: {error}")),
             }
-        } else if let (Some(mut px), Some(mut py)) = (x, y) {
-            let from_zoom = args
-                .get("from_zoom")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            if let Some((mapped_x, mapped_y)) = capture_point {
-                let (mapped_x, mapped_y) =
-                    match crate::capture_admission::round_action_point(mapped_x, mapped_y) {
-                        Ok(point) => point,
-                        Err(error) => return capture_admission_refusal(error),
-                    };
-                px = f64::from(mapped_x);
-                py = f64::from(mapped_y);
-            } else if from_zoom {
-                match self.state.zoom_context(&args, pid, Some(hwnd)) {
-                    Ok(ctx) => {
-                        let (wx, wy) = ctx.zoom_to_window(px, py);
-                        px = wx;
-                        py = wy;
-                    }
-                    Err(refusal) => return refusal,
-                }
-            } else if !args.bool_or("_native_coordinates", false) {
-                let ratio = match screenshot_scale(&self.state, &args, pid, Some(hwnd)) {
-                    Ok(ratio) => ratio,
-                    Err(refusal) => return refusal,
-                };
-                px *= ratio;
-                py *= ratio;
-            }
-            // px/py are bitmap pixels — see `bitmap_to_screen` for the
-            // mapping (DWM-frame top-left + 1-px inset, NOT ClientToScreen).
-            let (sx_i, sy_i) = bitmap_to_screen(hwnd, px as i32, py as i32);
+        } else if let (Some(x), Some(y)) = (x, y) {
+            let (sx_i, sy_i) = match self.window_point(&args, pid, hwnd, (x, y), capture_point) {
+                Ok(point) => point,
+                Err(refusal) => return refusal,
+            };
             let (sx, sy) = (sx_i as f64, sy_i as f64);
             if let Some(refusal) =
                 prepare_pixel_click(pid, hwnd, &cursor_key, (sx_i, sy_i), "click").await

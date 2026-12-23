@@ -6,7 +6,22 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-const REMOVED_TOOLS: &[&str] = &["screenshot", "escalate_session", "get_session_state"];
+const REMOVED_TOOLS: &[&str] = &[
+    "screenshot",
+    "escalate_session",
+    "get_session_state",
+    "get_screen_size",
+    "get_cursor_position",
+    "move_cursor",
+    "zoom",
+    "mouse_button_down",
+    "mouse_button_up",
+    "mouse_drag",
+    "set_agent_cursor_badge",
+    "set_agent_cursor_enabled",
+    "set_agent_cursor_theme",
+    "set_agent_cursor_motion",
+];
 
 #[cfg(target_os = "macos")]
 fn live_tool_names() -> HashSet<String> {
@@ -145,9 +160,14 @@ fn lists_tool_with_live_tools(text: &str, tool: &str, live_tools: &HashSet<Strin
 #[test]
 fn maintained_guidance_does_not_advertise_removed_tools() {
     let registered = live_tool_names();
-    for tool in REMOVED_TOOLS {
+    // The packed action and scripting languages may still name gestures.
+    // None of them has a separate RPC in the full registry.
+    for &tool in REMOVED_TOOLS
+        .iter()
+        .chain(&["page", "hotkey", "right_click", "double_click"])
+    {
         assert!(
-            !registered.contains(*tool),
+            !registered.contains(tool),
             "removed tool {tool:?} is still present in the live registry"
         );
     }

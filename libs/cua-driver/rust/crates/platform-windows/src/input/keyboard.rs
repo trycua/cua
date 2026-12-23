@@ -41,7 +41,7 @@ use crate::typing_turn::{restores_previous, ForegroundNotRestored, TypingTurn};
 use crate::unfocused_text::UnfocusedTextProbe;
 use crate::win32::edit::{is_edit_class, ES_READONLY};
 use crate::win32::{foreground_matches_target_or_owned_window, windows::ForegroundTarget};
-use cua_driver_core::type_pacing;
+use cua_driver_core::pacing;
 
 // ── XAML / UWP host detection ────────────────────────────────────────────────
 //
@@ -657,12 +657,12 @@ pub fn post_type_text_to_hwnd_with_delay(hwnd: u64, text: &str, inter_char_ms: u
 
 fn post_text_messages(h: HWND, text: &str, inter_char_ms: u64) -> Result<()> {
     let units = text_units(text);
-    let batched = type_pacing::is_batched(inter_char_ms);
+    let batched = pacing::is_batched(inter_char_ms);
     // Batched: up to BATCH_UNITS posts, then one pump barrier, so the target
     // never holds more than a batch and the call returns with a settled field.
     // Paced: one unit per range, each followed by its pause.
     let ranges = if batched {
-        type_pacing::plan_chunks(&unit_kinds(&units), type_pacing::BATCH_UNITS)
+        pacing::plan_chunks(&unit_kinds(&units), pacing::BATCH_UNITS)
     } else {
         (0..units.len()).map(|i| i..i + 1).collect()
     };
@@ -973,11 +973,11 @@ pub fn send_text_synthesized_after_focus(
     text: &str,
     focus: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    send_text_synthesized_paced_after_focus(hwnd, text, type_pacing::DEFAULT_DELAY_MS, focus)
+    send_text_synthesized_paced_after_focus(hwnd, text, pacing::DEFAULT_DELAY_MS, focus)
 }
 
 /// [`send_text_synthesized_after_focus`] with the `delay_ms` contract: 0 sends
-/// batches of up to [`type_pacing::BATCH_UNITS`] units per SendInput (each
+/// batches of up to [`pacing::BATCH_UNITS`] units per SendInput (each
 /// batch read-confirmed through the drain sentinel), a positive value sends
 /// one unit at a time and pauses `delay_ms` after each.
 pub fn send_text_synthesized_paced_after_focus(
@@ -1007,8 +1007,8 @@ pub fn send_text_synthesized_paced_after_focus(
 
     with_confirmed_foreground(target, "text delivery", focus, |att, ft, turn| unsafe {
         if let Some(att) = att {
-            let ranges = if type_pacing::is_batched(delay_ms) {
-                type_pacing::plan_chunks(&unit_kinds(&units), type_pacing::BATCH_UNITS)
+            let ranges = if pacing::is_batched(delay_ms) {
+                pacing::plan_chunks(&unit_kinds(&units), pacing::BATCH_UNITS)
             } else {
                 (0..n).map(|i| i..i + 1).collect()
             };
@@ -1681,8 +1681,8 @@ enum TextUnit {
 
 /// The planner's view of `units`: a high surrogate stays with its low one,
 /// and Return and Tab are batch boundaries.
-fn unit_kinds(units: &[TextUnit]) -> Vec<type_pacing::UnitKind> {
-    use type_pacing::UnitKind;
+fn unit_kinds(units: &[TextUnit]) -> Vec<pacing::UnitKind> {
+    use pacing::UnitKind;
     units
         .iter()
         .map(|unit| match unit {
@@ -2115,11 +2115,11 @@ mod text_unit_tests {
         let units = text_units(&text);
         let kinds = unit_kinds(&units);
         let mut next = 0;
-        for range in type_pacing::plan_chunks(&kinds, type_pacing::BATCH_UNITS) {
+        for range in pacing::plan_chunks(&kinds, pacing::BATCH_UNITS) {
             assert_eq!(range.start, next);
             next = range.end;
             let batch = &units[range];
-            assert!(batch.len() <= type_pacing::BATCH_UNITS);
+            assert!(batch.len() <= pacing::BATCH_UNITS);
             // A batch holds either one key or only packets, and ends on a
             // pair boundary.
             let keys = batch

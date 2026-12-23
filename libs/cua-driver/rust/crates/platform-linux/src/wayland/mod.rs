@@ -34,7 +34,6 @@ pub mod niri;
 pub use niri::keyboard::call_budget as niri_keyboard_budget;
 pub(crate) use niri::AimedPoint;
 pub mod overlay;
-pub mod persistent_vptr;
 pub(crate) mod portal;
 pub mod portal_screenshot;
 mod primary_seat;
@@ -1949,14 +1948,6 @@ impl VptrSession {
         self.sync()
     }
 
-    /// Hand the connection and the virtual pointer, with its pressed
-    /// buttons, to an owner that keeps them across calls.
-    fn keep(mut self) -> (Connection, ZwlrVirtualPointerV1) {
-        self.done = true;
-        self.held.clear();
-        (self.conn.clone(), self.vptr.clone())
-    }
-
     /// Layout point -> clamped `motion_absolute` coordinates.
     pub fn abs(&self, x: i32, y: i32) -> (u32, u32) {
         pointer_abs(
@@ -2959,17 +2950,6 @@ pub fn click_focused(at: AimedPoint, count: u32, button: u8) -> anyhow::Result<(
     click_vptr(None, at, count, button, None)
 }
 
-/// The niri pointer space now, read on an attested connection, or `None`
-/// off niri.
-fn niri_pointer_space_now() -> anyhow::Result<Option<(i32, i32, u32, u32)>> {
-    if !niri::is_session() {
-        return Ok(None);
-    }
-    niri::pointer_space()
-        .map(Some)
-        .map_err(niri::input_unavailable)
-}
-
 /// Refuse when the compositor's pointer space no longer matches the extent
 /// the session scales `motion_absolute` by: every motion would land elsewhere.
 fn pointer_space_holds(
@@ -3136,7 +3116,7 @@ fn click_vptr(
         },
     )?;
     // Keep the synthetic-cursor registry in sync with the warp we just
-    // performed so a subsequent `get_cursor_position` reflects reality.
+    // performed so a subsequent pointer metadata read reflects reality.
     record_synth_cursor(sess.origin_x + px as i32, sess.origin_y + py as i32);
     sess.finish()
 }
@@ -3337,7 +3317,7 @@ fn scroll_vptr(
 
 /// Last cursor position the agent warped to via `move_cursor_absolute`.
 /// Wayland exposes no protocol for clients to read the real global cursor
-/// position; a Wayland-conformant `get_cursor_position` can therefore only
+/// position; a Wayland-conformant pointer metadata read can therefore only
 /// report what THIS process synthesized. Updated every `motion_absolute`
 /// emitted from `move_cursor_absolute` / `click` / `drag`.
 static SYNTH_CURSOR_POS: std::sync::OnceLock<std::sync::Mutex<Option<(i32, i32)>>> =
@@ -3538,7 +3518,7 @@ fn drag_vptr(
         |sess| sess.release(btn),
     )?;
     // Sync the synthetic-cursor registry with the drag endpoint so a
-    // subsequent `get_cursor_position` reports where we left the pointer.
+    // subsequent pointer metadata read reports where we left the pointer.
     record_synth_cursor(origin_x + tx as i32, origin_y + ty as i32);
     sess.release(btn)?;
     sess.finish()

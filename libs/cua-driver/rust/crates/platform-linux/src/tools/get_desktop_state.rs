@@ -2,11 +2,11 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use async_trait::async_trait;
-use cua_driver_contract::GetDesktopStateInput;
+use cua_driver_contract::DesktopMetadata;
 use cua_driver_core::{
     protocol::ToolResult,
     tool::{Tool, ToolDef},
-    tool_args::parse_typed_input,
+    tool_args::desktop_state_input,
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -33,6 +33,7 @@ impl Tool for GetDesktopStateTool {
             input_schema: json!({"type":"object","properties":{
                 "session": cua_driver_core::tool_schema::session_schema(),
                 "screenshot_out_file":{"type":"string","description":"Write PNG here instead of base64."},
+                "metadata_only": cua_driver_core::tool_schema::desktop_metadata_schema(),
                 "max_image_dimension": cua_driver_core::tool_schema::desktop_max_image_dimension_schema()
             },"additionalProperties":false}),
             read_only: true, destructive: false, idempotent: false, open_world: false,
@@ -41,10 +42,15 @@ impl Tool for GetDesktopStateTool {
 
     async fn invoke(&self, args: Value) -> ToolResult {
         let capture_args = args.clone();
-        let input = match parse_typed_input::<GetDesktopStateInput>("get_desktop_state", args) {
+        let input = match desktop_state_input(args) {
             Ok(input) => input,
             Err(result) => return result,
         };
+        match input.metadata_only {
+            Some(DesktopMetadata::Display) => return display_metadata().await,
+            Some(DesktopMetadata::Pointer) => return pointer_metadata().await,
+            None => {}
+        }
         let out_file = input.screenshot_out_file;
         let max_image_dimension = input.max_image_dimension;
         let capture_service = self.state.capture_service.clone();
@@ -134,7 +140,7 @@ impl Tool for GetDesktopStateTool {
             };
             let (png, shot_w, shot_h, scale_factor) =
                 normalize_desktop_capture_for_action_frame(native_png, screen_w, screen_h)?;
-            // One number for one desktop: get_screen_size reports this too.
+            // Keep this scale consistent with the display metadata.
             let scale_factor = logical_frame.map_or(scale_factor, |frame| frame.scale);
             // Opt-in long-edge cap: the full-size capture is the desktop
             // action frame; a capped image is mapped back at dispatch
@@ -362,6 +368,111 @@ fn desktop_window_lines(windows: &[crate::x11::WindowInfo], frame_scale: f64) ->
     }
     out.push_str("\n→ get_window_state(pid, window_id) lists clickable elements; click/type_text take the same pid (+ window_id for x,y).");
     out
+}
+
+async fn display_metadata() -> ToolResult {
+    let result = tokio::task::spawn_blocking(|| {
+        if crate::wayland::is_wayland() {
+            // Use one attested snapshot for size, layout origin and
+            // powered outputs, even when there is no X11 DISPLAY.
+            let layout = if crate::wayland::hyprland::is_session() {
+                Some(crate::wayland::hyprland::screen_report()?)
+            } else if crate::wayland::niri::is_session() {
+                Some(crate::wayland::niri::screen_report()?)
+            } else if crate::wayland::umbriel_ipc::is_session() {
+                Some(crate::wayland::umbriel_ipc::screen_report()?)
+            } else {
+                crate::wayland::logical_layout::screen_report()?
+            };
+            if let Some((frame, monitors)) = layout {
+                return Ok((
+                    frame.width,
+                    frame.height,
+                    frame.scale,
+                    Some((frame.x, frame.y, monitors)),
+                ));
+            }
+        }
+        // X11 reports pixel dimensions; scale factor on X11 is not
+        // well-defined per-monitor, so report 1.0 (matches DPI-unaware
+        // assumption). Other Wayland compositors retain their existing
+        // limitation; do not infer native metadata support there.
+        let (w, h) = x11_screen_size()?;
+        Ok::<_, anyhow::Error>((w, h, 1.0, None))
+    })
+    .await;
+    match result {
+        Ok(Ok((w, h, scale, Some((x, y, monitors))))) => {
+            // Tell the agent which monitors are actually on: the desktop
+            // frame covers powered monitors only and changes as they turn
+            // on or off, so re-read it after any display change.
+            let describe = |m: &Value| {
+                let name = m["name"].as_str().unwrap_or("?");
+                match (
+                    m["powered"].as_bool(),
+                    m["frame_x"].as_i64(),
+                    m["frame_y"].as_i64(),
+                ) {
+                    (Some(true), Some(x), Some(y)) => format!(
+                        "{name} {}x{} on, at ({x},{y}) in the desktop frame",
+                        m["width"], m["height"]
+                    ),
+                    _ => format!("{name} off (standby), not in the desktop frame"),
+                }
+            };
+            let lines: Vec<String> = monitors
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(describe)
+                .collect();
+            ToolResult::text(format!(
+                    "✅ Desktop frame: {w}x{h} points @ {scale}x, spanning every monitor that is on.\n{}",
+                    lines.join("\n")
+                ))
+                .with_structured(json!({
+                    "width": w, "height": h, "scale_factor": scale, "monitors": monitors,
+                    // Window bounds use compositor layout coordinates. Frame
+                    // pixel (0, 0) can be on an output left of or above (0, 0).
+                    "frame_origin": {"x":x, "y":y},
+                }))
+        }
+        // Matches Swift text format 1:1.
+        Ok(Ok((w, h, scale, None))) => {
+            ToolResult::text(format!("✅ Main display: {w}x{h} points @ {scale}x"))
+                .with_structured(json!({ "width": w, "height": h, "scale_factor": scale }))
+        }
+        Ok(Err(e)) => ToolResult::error(e.to_string()),
+        Err(e) => ToolResult::error(format!("Task error: {e}")),
+    }
+}
+
+async fn pointer_metadata() -> ToolResult {
+    use crate::routes::{CursorReadout, LinuxCursorReadout as _};
+    let result = tokio::task::spawn_blocking(|| crate::routes::routes().cursor_position()).await;
+    match result {
+            Ok(Ok(CursorReadout::Compositor(x, y))) => {
+                ToolResult::text(format!("✅ Cursor at ({x}, {y}) in the desktop frame"))
+                    .with_structured(json!({ "x": x, "y": y, "source": "compositor" }))
+            }
+            Ok(Ok(CursorReadout::Unsupported {
+                last_synthetic: Some((x, y)),
+            })) => ToolResult::text(format!(
+                "✅ Cursor at ({x}, {y}) (synthetic — last pointer move in this process)"
+            ))
+            .with_structured(json!({
+                "x": x, "y": y, "source": "synthetic"
+            })),
+            Ok(Ok(CursorReadout::Unsupported {
+                last_synthetic: None,
+            })) => ToolResult::text(
+                "Cursor position unknown on Wayland — no pointer move has been issued in this process yet.".to_string()
+            ).with_structured(json!({ "source": "synthetic", "available": false })),
+            Ok(Ok(CursorReadout::X11(x, y))) => ToolResult::text(format!("✅ Cursor at ({x}, {y})"))
+                .with_structured(json!({ "x": x, "y": y, "source": "x11" })),
+            Ok(Err(e)) => ToolResult::error(e.to_string()),
+            Err(e) => ToolResult::error(format!("Task error: {e}")),
+        }
 }
 
 #[cfg(test)]

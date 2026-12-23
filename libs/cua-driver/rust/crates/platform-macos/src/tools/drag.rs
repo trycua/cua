@@ -7,8 +7,7 @@
 //! mouseDragged events along the path, mouseUp at (to_x, to_y).
 //!
 //! All coordinates are in window-local screenshot pixels (same space as
-//! `get_window_state` returns). `from_zoom=true` translates from the most
-//! recent zoom crop context, same as click/double_click.
+//! `get_window_state` returns).
 
 use async_trait::async_trait;
 use cua_driver_contract::{ClickButton, DragInput};
@@ -50,7 +49,7 @@ const DELIVERY_MODE_DESCRIPTION: &str = "Window-scoped drag on macOS: \"backgrou
 fn def() -> &'static ToolDef {
     DEF.get_or_init(|| ToolDef {
         name: "drag".into(),
-        description: "Drag between window screenshot points. Use from_zoom:true for zoom pixels. Modifiers stay \
+        description: "Drag between window screenshot points. Modifiers stay \
             held. Increase duration_ms and steps for a slower, smoother drag.\n\
             \n\
             Background window drags leave the physical pointer and frontmost window in place. Electron \
@@ -94,10 +93,6 @@ fn def() -> &'static ToolDef {
                     "type": "string",
                     "enum": ["left", "right", "middle"],
                     "description": "Mouse button used for the drag. Default: left."
-                },
-                "from_zoom": {
-                    "type": "boolean",
-                    "description": "When true, coordinates are in the last zoom image for this pid; driver maps back to window coordinates."
                 },
                 "scope": { "type": "string", "enum": ["window", "desktop"], "default": "window", "description": "Use desktop with no pid/window_id for get_desktop_state screenshot coordinates." },
                 "delivery_mode": cua_driver_core::tool_schema::delivery_mode_schema_with(DELIVERY_MODE_DESCRIPTION)
@@ -147,6 +142,7 @@ impl Tool for DragTool {
                 ClickButton::Left => DragButton::Left,
                 ClickButton::Right => DragButton::Right,
                 ClickButton::Middle => DragButton::Middle,
+                ClickButton::None => return ToolResult::error("drag requires a button"),
             };
             let cursor_for_drag = cursor_key.clone();
             crate::cursor::overlay::send_command(
@@ -242,7 +238,7 @@ impl Tool for DragTool {
         let window_id = Some(wid);
         let duration_ms = args.u64_or("duration_ms", 500).min(10_000);
         let steps = (args.u64_or("steps", 20) as usize).clamp(1, 200);
-        let from_zoom = args.bool_or("from_zoom", false);
+
         let button_str = args.str_or("button", "left");
         let modifiers: Vec<String> = args.str_array("modifier");
 
@@ -257,20 +253,7 @@ impl Tool for DragTool {
             }
         };
 
-        // from_zoom: translate from last zoom crop context.
-        if from_zoom {
-            match super::zoom_context(&self.state, &args, pid, window_id) {
-                Ok(ctx) => {
-                    let (wx, wy) = ctx.zoom_to_window(from_x, from_y);
-                    let (wx2, wy2) = ctx.zoom_to_window(to_x, to_y);
-                    from_x = wx;
-                    from_y = wy;
-                    to_x = wx2;
-                    to_y = wy2;
-                }
-                Err(refusal) => return refusal,
-            }
-        } else {
+        {
             let ratio = match super::screenshot_scale(&self.state, &args, pid, window_id) {
                 Ok(ratio) => ratio,
                 Err(refusal) => return refusal,
@@ -321,7 +304,7 @@ impl Tool for DragTool {
             // its pointer capture and loses the drop. Send the gesture from
             // the app's main process instead, where the held button is part
             // of the event; refuse when that route is unavailable.
-            if crate::browser::ElectronJs::is_electron(pid) {
+            if crate::browser::is_electron(pid) {
                 return self
                     .electron_background_drag(
                         &cursor_key,
@@ -725,7 +708,7 @@ impl DragTool {
             cursor_key.clone(),
             cursor_overlay::OverlayCommand::SetPressed(true),
         );
-        let reply = crate::browser::ElectronJs::execute_main(&electron_drag_js(&spec), pid).await;
+        let reply = crate::browser::execute_main(&electron_drag_js(&spec), pid).await;
         let outcome = match &reply {
             Ok(text) => parse_electron_drag_reply(text),
             Err(_) => None,

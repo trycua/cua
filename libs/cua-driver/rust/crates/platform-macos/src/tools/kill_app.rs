@@ -8,7 +8,7 @@
 //! `kill(pid, SIGKILL)` — same semantics as `kill -9 <pid>`.
 //!
 //! Used as the escalation path when the cooperative quit-app flow
-//! (`hotkey cmd+q` / sending an `NSWorkspaceTerminate` Apple Event)
+//! (`press_key cmd+q` / sending an `NSWorkspaceTerminate` Apple Event)
 //! doesn't actually exit the target — e.g. an app that has caught the
 //! quit handler and is showing a "save before quitting?" dialog the
 //! agent can't interact with.
@@ -30,7 +30,7 @@ fn def() -> &'static ToolDef {
         name: "kill_app".into(),
         description: "Force-terminate a process by pid (kill -9 equivalent on macOS / Linux; \
              taskkill /F equivalent on Windows). Use as escalation when the cooperative \
-             close path (hotkey cmd+q on macOS, click-the-X on Windows) failed to make \
+             close path (press_key cmd+q on macOS, click-the-X on Windows) failed to make \
              the process exit. Unsaved state is lost — prefer the cooperative path first."
             .into(),
         input_schema: serde_json::json!({

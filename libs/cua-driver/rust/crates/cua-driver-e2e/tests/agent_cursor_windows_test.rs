@@ -66,19 +66,12 @@ fn agent_cursor_overlay_obeys_untargeted_and_targeted_z_order() {
 
         for (tool, arguments) in [
             (
-                "set_agent_cursor_enabled",
-                serde_json::json!({"enabled": true}),
+                "set_agent_cursor",
+                serde_json::json!({"enabled": true, "motion": {"glide_duration_ms": 100, "idle_hide_ms": 0}}),
             ),
             (
-                "set_agent_cursor_motion",
-                serde_json::json!({
-                    "glide_duration_ms": 100,
-                    "idle_hide_ms": 0
-                }),
-            ),
-            (
-                "move_cursor",
-                serde_json::json!({
+                "click",
+                serde_json::json!({"button":"none",
                     "x": x,
                     "y": y
                 }),
@@ -264,10 +257,7 @@ fn agent_cursor_overlay_obeys_untargeted_and_targeted_z_order() {
         );
         assert_not_topmost(overlay);
 
-        let disabled = driver.call(
-            "set_agent_cursor_enabled",
-            serde_json::json!({"enabled": false}),
-        );
+        let disabled = driver.call("set_agent_cursor", serde_json::json!({"enabled": false}));
         assert!(
             !disabled.is_error(),
             "failed to disable agent cursor: {}",
@@ -309,10 +299,13 @@ fn agent_cursor_move_does_not_leak_input() {
         *evidence = recording_evidence(driver.recording_dir());
         let sentinel = ForegroundSentinel::launch(&mut driver);
         driver.start_behavior_recording();
-        let screen = driver.call("get_screen_size", serde_json::json!({}));
+        let screen = driver.call(
+            "get_desktop_state",
+            serde_json::json!({"metadata_only":"display"}),
+        );
         assert!(
             !screen.is_error(),
-            "get_screen_size failed: {}",
+            "display metadata failed: {}",
             screen.text()
         );
         let x = screen.structured()["width"].as_f64().unwrap_or(0.0) / 2.0;
@@ -321,19 +314,11 @@ fn agent_cursor_move_does_not_leak_input() {
             .observe_desktop(|| {
                 for (tool, arguments) in [
                     (
-                        "set_agent_cursor_enabled",
-                        serde_json::json!({"enabled": true}),
+                        "set_agent_cursor", serde_json::json!({"enabled": true, "motion": {"glide_duration_ms": 100, "idle_hide_ms": 0}}),
                     ),
                     (
-                        "set_agent_cursor_motion",
-                        serde_json::json!({
-                            "glide_duration_ms": 100,
-                            "idle_hide_ms": 0
-                        }),
-                    ),
-                    (
-                        "move_cursor",
-                        serde_json::json!({
+                        "click",
+                        serde_json::json!({"button":"none",
                             "x": x,
                             "y": y
                         }),

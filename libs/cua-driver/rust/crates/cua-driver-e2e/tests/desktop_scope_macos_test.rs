@@ -448,10 +448,10 @@ fn desktop_scope_hotkey_releases_modifiers() {
         activate_pid(pid);
         driver.start_behavior_recording();
         let hotkey = driver.call(
-            "hotkey",
+            "press_key",
             serde_json::json!({
                 "session": desktop_session, "scope": "desktop",
-                "keys": ["ctrl", "shift", "k"]
+                "key": "k", "modifiers": ["ctrl", "shift"]
             }),
         );
         assert!(

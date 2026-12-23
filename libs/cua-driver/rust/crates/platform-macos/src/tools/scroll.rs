@@ -278,7 +278,7 @@ impl Tool for ScrollTool {
                 ScrollDirection::Left => (0, step),
             };
             let (x, y) = match resolve_desktop_scroll_point(&args, x, y, || {
-                super::get_screen_size::main_screen_size().map_or(1.0, |(_, _, s)| s)
+                super::get_desktop_state::main_screen_size().map_or(1.0, |(_, _, s)| s)
             }) {
                 Ok(point) => point,
                 Err(refusal) => return refusal,
@@ -349,7 +349,7 @@ impl Tool for ScrollTool {
         // in front the wheel still works and also reaches content the
         // accessibility route cannot reveal (canvas and virtualized pages).
         let use_ax_scroll = !delivery_mode.is_foreground()
-            && (crate::browser::ElectronJs::is_electron(pid)
+            && (crate::browser::is_electron(pid)
                 || (chromium_browser && !wheel_reaches_window(pid, window_id)));
         let pre_focus_ptr: Option<usize> = pre_focus_guard.as_ref().map(|g| g.as_ptr());
 
@@ -1788,7 +1788,12 @@ mod tests {
             fn def(&self) -> &ToolDef {
                 &self.def
             }
-            async fn invoke(&self, _args: Value) -> ToolResult {
+            async fn invoke(&self, args: Value) -> ToolResult {
+                if args["metadata_only"] == "display" {
+                    return ToolResult::text("ok").with_structured(json!({
+                        "width": 1512, "height": 982, "scale_factor": 2.0
+                    }));
+                }
                 match self.next.lock().unwrap().clone() {
                     Ok(structured) => ToolResult::text("ok").with_structured(structured),
                     Err(msg) => ToolResult::error(msg),
@@ -1849,7 +1854,7 @@ mod tests {
                 description: "stub desktop".into(),
                 input_schema: json!({
                     "type": "object",
-                    "properties": { "session": { "type": "string" } },
+                    "properties": { "session": { "type": "string" }, "metadata_only": {"type":"string"} },
                 }),
                 read_only: true,
                 destructive: false,
@@ -1881,21 +1886,6 @@ mod tests {
                 "screenshot_width": 1280,
                 "screenshot_height": 737,
             }),
-        }));
-        registry.register(Box::new(StubRead {
-            def: ToolDef {
-                name: "get_screen_size".into(),
-                description: "stub screen".into(),
-                input_schema: json!({
-                    "type": "object",
-                    "properties": { "session": { "type": "string" } },
-                }),
-                read_only: true,
-                destructive: false,
-                idempotent: true,
-                open_world: false,
-            },
-            structured: json!({ "width": 1512, "height": 982, "scale_factor": 2.0 }),
         }));
         registry.register(Box::new(StubDesktopScroll {
             def: def().clone(),
@@ -1961,8 +1951,8 @@ mod tests {
             })
         };
 
-        // 1. Fresh session refuses before get_desktop_state, even after
-        // get_window_state, get_screen_size, and a failed get_desktop_state.
+        // 1. A window observation, display metadata and a failed desktop
+        // capture leave the session without a desktop screenshot.
         let r = call("t-a", "scroll", scroll_args("alpha", 1000.0, 800.0)).await;
         assert_eq!(r.is_error, Some(true));
         assert_eq!(
@@ -1975,7 +1965,12 @@ mod tests {
             json!({"session": "alpha", "pid": 10, "window_id": 20}),
         )
         .await;
-        let _ = call("t-a", "get_screen_size", json!({"session": "alpha"})).await;
+        let _ = call(
+            "t-a",
+            "get_desktop_state",
+            json!({"session": "alpha", "metadata_only": "display"}),
+        )
+        .await;
         let failed = call("t-a", "get_desktop_state", json!({"session": "alpha"})).await;
         assert_eq!(failed.is_error, Some(true));
         let r = call("t-a", "scroll", scroll_args("alpha", 1000.0, 800.0)).await;
@@ -2011,7 +2006,12 @@ mod tests {
             json!({"session": "alpha", "pid": 10, "window_id": 20}),
         )
         .await;
-        let _ = call("t-a", "get_screen_size", json!({"session": "alpha"})).await;
+        let _ = call(
+            "t-a",
+            "get_desktop_state",
+            json!({"session": "alpha", "metadata_only": "display"}),
+        )
+        .await;
         *next_desktop.lock().unwrap() = Err("timed out".into());
         assert_eq!(
             call("t-a", "get_desktop_state", json!({"session": "alpha"}))

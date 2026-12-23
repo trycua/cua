@@ -257,8 +257,8 @@ focus still expires at its own deadline.
 
 ### Skipping the report wait per call (macOS)
 
-`click`, `double_click`, `right_click`, `drag`, `scroll`, `type_text`,
-`press_key`, `hotkey` and `set_value` accept `post_action_wait`.
+`click`, `drag`, `scroll`, `type_text`,
+`press_key` and `set_value` accept `post_action_wait`.
 Omitting it or passing `"default"` keeps the behavior above. Passing
 `"none"` skips the comparison even with full pacing. The result identifies
 the skipped observation with `Window changes not observed: post_action_wait "none"
@@ -269,7 +269,7 @@ Linux and Windows reject this argument with `invalid_arguments`.
 ## Pacing synthesized keystrokes (macOS)
 
 The macOS keyboard adapter waits a fixed gap between each key down and up and
-between consecutive keys. For `type_text`, `press_key`, and `hotkey`, that gap
+between consecutive keys. For `type_text` and `press_key`, that gap
 is most of the call's latency. A host whose targets accept faster input can
 shorten it at trusted launch with one variable, in the same environment as the
 window-observation variables above. `EmbeddedCuaDriverHost` admits it too:
@@ -602,13 +602,13 @@ log("get_window_state(Finder): tree: \(hasTree ? "ok" : "EMPTY"), " +
 
 // 6. Agent-cursor glide: shows the overlay, no real-pointer move.
 log("watch the agent cursor glide now (no real-pointer move)…")
-let cursor1 = call("move_cursor", ["x": 200, "y": 200])
+let cursor1 = call("click", ["button": "none", "x": 200, "y": 200])
 Thread.sleep(forTimeInterval: 2)
-let cursor2 = call("move_cursor", ["x": 900, "y": 500])
+let cursor2 = call("click", ["button": "none", "x": 900, "y": 500])
 Thread.sleep(forTimeInterval: 2)
 let cursorOk = (cursor1["isError"] as? Bool) != true &&
     (cursor2["isError"] as? Bool) != true
-log("move_cursor: \(cursorOk ? "ok" : "FAILED")")
+log("hover: \(cursorOk ? "ok" : "FAILED")")
 
 let pass = identityOk && attribution == "host" && permissionsMatchHost &&
     !images.isEmpty && hasTree && cursorOk

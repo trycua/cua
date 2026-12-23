@@ -260,8 +260,8 @@ pub fn run(backend: &mut dyn Backend) -> Report {
 
     // 3. Move Cua Driver's own pointer (never the real mouse).
     match backend.call(
-        "move_cursor",
-        json!({ "x": 320, "y": 240, "session": backend.session() }),
+        "click",
+        json!({ "button": "none", "x": 320, "y": 240, "session": backend.session() }),
     ) {
         Ok(_) => steps.push(pass("pointer", "Cua Driver moved its own pointer")),
         Err(error) => {
@@ -701,6 +701,10 @@ mod tests {
             Ok(self.perms.clone())
         }
         fn call(&mut self, tool: &str, args: Value) -> Result<Value, String> {
+            if tool == "click" && args["button"] == "none" {
+                self.calls.push("hover".to_owned());
+                return Ok(json!({ "structuredContent": {} }));
+            }
             self.calls.push(tool.to_owned());
             match tool {
                 "get_desktop_state" => {
@@ -711,7 +715,6 @@ mod tests {
                     };
                     Ok(json!({ "content": [{ "type": "image", "data": data }] }))
                 }
-                "move_cursor" => Ok(json!({ "structuredContent": {} })),
                 "launch_app" => {
                     assert_eq!(args["creates_new_application_instance"], true);
                     assert_eq!(args["urls"], json!(["/tmp/scratch.txt"]));
@@ -944,7 +947,7 @@ mod tests {
         let report = run(&mut fake);
         assert_eq!(report.exit_code(), 1);
         assert!(report.to_text().contains("blank picture"));
-        assert!(!fake.calls.contains(&"move_cursor".to_owned()));
+        assert!(!fake.calls.contains(&"hover".to_owned()));
     }
 
     #[test]

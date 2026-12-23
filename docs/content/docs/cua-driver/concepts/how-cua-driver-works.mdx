@@ -15,18 +15,20 @@ model -> agent harness -> Cua Driver (MCP, CLI, or SDK) -> OS accessibility + in
 
 ## Packed MCP and live sessions
 
-On Windows and Linux, bare `cua-driver mcp` serves the **packed surface** by
-default (`apps` to list/select/launch a target app, `computer` to observe and
-execute batches of up to 12 ordered actions on a single-use `view`, plus
-`browser` and `recording` when enabled). `cua-driver mcp --pid PID` serves only
-`computer`, locked to that process. Underneath, `computer` maintains a
-continuous live window watch that verifies window identity, geometry, and
-surface safety before each action in the batch.
+In Cua Driver 0.85.0+, `cua-driver mcp` serves the **packed surface** by
+default on all three platforms. In an interactive desktop session, Windows
+and Linux run it directly and macOS proxies it through `CuaDriver.app`.
+Use `apps` to discover and select a process, `browser` for web pages and
+`computer` for native windows. The runtime's permissions determine whether
+it offers `browser` and the trajectory recorder, `recording`. See the
+[push-to-talk example](/cua-driver/guides/realtime-agent#build-a-push-to-talk-agent).
 
-`--legacy-mcp`, `--socket`, `--text-only`, embedded hosts, and default macOS
-`cua-driver mcp` (proxied to `CuaDriver.app`) advertise the full individual tool
-surface below; on packed connections those legacy tool names remain callable
-unlisted.
+`cua-driver mcp --pid PID` serves only `computer`, locked to that process.
+Each batch takes a single-use `view` and up to 12 ordered actions. A live
+window watch checks identity, geometry and surface safety before each action.
+
+`--legacy-mcp`, `--socket`, `--text-only` and embedded hosts advertise the
+full individual tool surface below.
 
 ## Observe: tree and pixels together
 

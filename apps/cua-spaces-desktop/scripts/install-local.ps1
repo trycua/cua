@@ -174,6 +174,7 @@ function Test-Prerequisites {
 
     if (-not $SkipRustBuild) {
         if (-not (Test-Tool 'cmake')) { Add-Missing 'CMake (the audio codec build needs it): winget install Kitware.CMake' }
+        if (-not (Test-Tool 'go')) { Add-Missing 'Go (the VM network gateway, cua-netgw.exe): winget install GoLang.Go' }
         $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
         $hasMsvc = $false
         if (Test-Path $vswhere) {
@@ -223,7 +224,7 @@ if ($Missing.Count -gt 0) {
 }
 
 if ($SkipRustBuild) {
-    foreach ($f in @('cua_spaces_ffi.dll', 'cua_node_runtime.node', 'cua.exe')) {
+    foreach ($f in @('cua_spaces_ffi.dll', 'cua_node_runtime.node', 'cua.exe', 'cua-netgw.exe')) {
         if (-not (Test-Path (Join-Path $NativeDir $f))) {
             Stop-Install "-SkipRustBuild: there is no $f in $NativeDir. Build it (node scripts\build-native.mjs) or leave out -SkipRustBuild."
         }
@@ -307,12 +308,14 @@ try {
     # (CuaChannel::path_is_local). A copy, not a link: no privilege, and PATH never names cua.exe.
     $nativeCli = Join-Path $StageDir 'resources\native\cua.exe'
     Copy-Item -LiteralPath $nativeCli -Destination (Join-Path $stageBin $Local.CliExeName)
-    # The guest init of Windows microVMs sits next to the CLI too (the daemon looks beside its own executable).
+    # The VM network gateway and the guest init of Windows microVMs sit next to the CLI too (the daemon looks beside its own executable).
+    $nativeNetgw = Join-Path $StageDir 'resources\native\cua-netgw.exe'
+    if (Test-Path $nativeNetgw) { Copy-Item -LiteralPath $nativeNetgw -Destination (Join-Path $stageBin 'cua-netgw.exe') }
     $nativeInit = Join-Path $StageDir 'resources\native\cua-microvm-init'
     if (Test-Path $nativeInit) { Copy-Item -LiteralPath $nativeInit -Destination (Join-Path $stageBin 'cua-microvm-init') }
 
     $problems = @()
-    foreach ($f in @($Local.ExeName, 'resources\app.asar', 'resources\native\cua_spaces_ffi.dll', 'resources\native\cua_node_runtime.node', 'resources\web\index.html', "bin\$($Local.CliExeName)")) {
+    foreach ($f in @($Local.ExeName, 'resources\app.asar', 'resources\native\cua_spaces_ffi.dll', 'resources\native\cua_node_runtime.node', 'resources\native\cua-netgw.exe', 'resources\web\index.html', "bin\$($Local.CliExeName)", 'bin\cua-netgw.exe')) {
         if (-not (Test-Path (Join-Path $StageDir $f))) { $problems += "missing $f" }
     }
     if (Test-Path (Join-Path $StageDir 'resources\app-update.yml')) { $problems += 'it has an update feed (resources\app-update.yml)' }

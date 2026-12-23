@@ -85,6 +85,13 @@ runs:
       uses: actions/setup-node@v4
       with:
         node-version: 22
+    # Windows bundles cua-netgw.exe (Go, CGO_ENABLED=0; libs/cua/netgw) beside
+    # cua.exe so QEMU VMs can run under the secure network default.
+    - if: steps.cache.outputs.cache-hit != 'true' && startsWith(inputs.label, 'win32-')
+      uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5
+      with:
+        go-version-file: libs/cua/netgw/go.mod
+        cache: false
     # The library, its N-API runtime and the bundled cua; Windows links the
     # C runtime statically (build-native.mjs), so no VC++ redistributable.
     - if: steps.cache.outputs.cache-hit != 'true'
@@ -100,6 +107,15 @@ runs:
         pnpm install --frozen-lockfile
         pnpm native -- --target "$TARGET"
         test -d "native/$LABEL" || { echo "::error::pnpm native wrote no native/$LABEL"; exit 1; }
+        if [[ "$LABEL" == win32-* ]]; then
+          gw="native/$LABEL/cua-netgw.exe"
+          test -f "$gw" || { echo "::error::missing $gw after pnpm native"; exit 1; }
+          if [ "${RUNNER_OS:-}" = Windows ]; then
+            want="cua-netgw $(tr -d '[:space:]' < ../../libs/cua/VERSION)"
+            got="$("$gw" -version | tr -d '\r')"
+            test "$got" = "$want" || { echo "::error::unexpected cua-netgw.exe -version: $got (want $want)"; exit 1; }
+          fi
+        fi
     # Linux: the static cua-spacesd the bundled cua injects into images that
     # lack one, next to cua (inject.rs looks there), from the cua-spacesd
     # release libs/cua-spacesd/VERSION pins. Fetched on a cache hit too: the

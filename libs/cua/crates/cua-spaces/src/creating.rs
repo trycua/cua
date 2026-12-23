@@ -47,6 +47,11 @@ pub enum Made {
         name: String,
         /// Nothing had that name before.
         fresh: bool,
+        /// Per-create ownership id recorded on the instance and state file so
+        /// undo never deletes an instance made by another concurrent create.
+        /// `None` on journals written before ownership tracking.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        create_id: Option<String>,
     },
     /// A relay machine the create registered.
     RelayMachine {
@@ -562,26 +567,61 @@ impl Spaces {
         let mut done: Vec<String> = Vec::new();
         let mut failed: Vec<String> = Vec::new();
         let mut local = false;
+        let mut local_deleted = false;
+        let mut not_owned = false;
         for made in j.made.iter().rev() {
             match made {
-                Made::LocalSandbox { name, fresh } => {
+                Made::LocalSandbox {
+                    name,
+                    fresh,
+                    create_id,
+                } => {
                     local = true;
                     if !fresh {
                         done.push(format!("left {name} as it was (it existed before)"));
                         continue;
                     }
                     let sbx = &self.inner.sandboxes;
-                    let r = match sbx.delete(name).await {
-                        Ok(()) => Ok(true),
-                        Err(cua_sandbox_core::Error::NotFound(_)) => {
-                            sbx.delete_local_instance(name).await
-                        }
-                        Err(e) => Err(e),
+                    let owned = create_id.as_deref().filter(|id| !id.is_empty());
+                    let r = match owned {
+                        Some(cid) => sbx.delete_local_instance_owned(name, cid).await,
+                        None => match sbx.delete(name).await {
+                            Ok(()) => Ok(cua_sandbox_core::DeleteOwned::Deleted),
+                            Err(cua_sandbox_core::Error::NotFound(_)) => {
+                                sbx.delete_local_instance(name).await.map(|removed| {
+                                    if removed {
+                                        cua_sandbox_core::DeleteOwned::Deleted
+                                    } else {
+                                        cua_sandbox_core::DeleteOwned::NotFound
+                                    }
+                                })
+                            }
+                            Err(e) => Err(e),
+                        },
                     };
                     match r {
-                        Ok(true) => done.push("removed its VM or container".into()),
-                        Ok(false) => {}
-                        Err(e) => failed.push(format!("{name}: {e}")),
+                        Ok(cua_sandbox_core::DeleteOwned::Deleted) => {
+                            local_deleted = true;
+                            done.push("removed its VM or container".into());
+                        }
+                        Ok(cua_sandbox_core::DeleteOwned::NotFound) => {
+                            if owned.is_some_and(|cid| sbx.take_discarded_create(cid)) {
+                                done.push("removed its VM or container".into());
+                            }
+                            continue;
+                        }
+                        Ok(cua_sandbox_core::DeleteOwned::NotOwned) => {
+                            not_owned = true;
+                            if let Some(cid) = owned {
+                                sbx.take_discarded_create(cid);
+                            }
+                            done.push(format!("left {name} as it was (belongs to another create)"));
+                            continue;
+                        }
+                        Err(e) => {
+                            failed.push(format!("{name}: {e}"));
+                            continue;
+                        }
                     }
                     // Say exactly what is left: the engine is asked again,
                     // so a container it finished making after the delete
@@ -631,7 +671,7 @@ impl Spaces {
             .made
             .iter()
             .any(|m| matches!(m, Made::LocalSandbox { fresh: false, .. }));
-        if !j.id.is_empty() && !borrowed {
+        if !j.id.is_empty() && !borrowed && !not_owned && (j.kind != "local" || local_deleted) {
             let _ = self.inner.registry.remove(&j.id);
         }
         let mut msg = format!("Cancelled {}", display(&j.id, &j.name));
@@ -689,6 +729,7 @@ mod tests {
         let made = Made::LocalSandbox {
             name: "a".into(),
             fresh: true,
+            create_id: None,
         };
         j.record(made.clone());
         j.record(made.clone());

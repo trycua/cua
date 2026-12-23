@@ -487,6 +487,7 @@ impl Sandboxes {
             mounts: vec![],
             forkable: false,
             keep_files: None,
+            create_id: None,
             name: new_name.to_string(),
             image: template
                 .image

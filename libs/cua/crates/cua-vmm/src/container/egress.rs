@@ -132,13 +132,28 @@ pub(crate) fn kept(name: &str) -> Option<Kept> {
     serde_json::from_slice(&bytes).ok()
 }
 
-/// Keeps `k` for container `name` (atomically).
+/// Keeps `k` for container `name` (atomically via a unique sibling temp file).
 pub(crate) fn keep(name: &str, k: &Kept) -> Result<()> {
     std::fs::create_dir_all(dir())?;
-    let tmp = dir().join(format!(".{name}.json.tmp"));
-    std::fs::write(&tmp, serde_json::to_vec_pretty(k)?)?;
-    std::fs::rename(&tmp, path(name))?;
+    let data = serde_json::to_vec_pretty(k)?;
+    host::write_atomic(&path(name), &data)?;
     Ok(())
+}
+
+/// Computes the on-disk [`Kept`] record a fresh create of `spec` should store
+/// once Docker accepts container creation (`None` means no record should stay).
+pub(crate) fn planned_kept(spec: &crate::StartSpec) -> Option<Kept> {
+    if spec.egress.is_empty() && spec.network.is_none() && spec.tree.is_none() {
+        None
+    } else {
+        Some(Kept {
+            policy: spec.egress.clone(),
+            table: None,
+            network: spec.network.clone(),
+            tree: spec.tree.clone(),
+            drop_labels: vec![],
+        })
+    }
 }
 
 /// Forgets what is kept for container `name`.
@@ -183,6 +198,21 @@ pub(crate) fn secure() -> bool {
     Mode::from_env() == Mode::Secure
 }
 
+/// The network settings in force for a container with kept record `k` under the
+/// secure default (`None` under the old open default), without touching disk.
+pub(crate) fn settings_from(k: Option<&Kept>) -> Option<NetworkSettings> {
+    if !secure() {
+        return None;
+    }
+    Some(match k {
+        Some(k) => k
+            .network
+            .clone()
+            .unwrap_or_else(|| NetworkSettings::migrate(&k.policy, false)),
+        None => NetworkSettings::migrate(&EgressPolicy::default(), false),
+    })
+}
+
 /// The network settings in force for `name` under the secure default
 /// (`None` under the old open default): its own, or its old policy
 /// migrated.
@@ -190,19 +220,21 @@ pub(crate) fn settings(name: &str) -> Option<NetworkSettings> {
     if !secure() {
         return None;
     }
-    let k = kept(name).unwrap_or_default();
-    Some(
-        k.network
-            .unwrap_or_else(|| NetworkSettings::migrate(&k.policy, false)),
-    )
+    settings_from(kept(name).as_ref())
+}
+
+/// The tree `name` belongs to given its kept record `k` (without reading
+/// `name`'s own on-disk record).
+pub(crate) fn tree_of_from(name: &str, k: Option<&Kept>) -> String {
+    let tree = k
+        .and_then(|k| k.tree.clone())
+        .unwrap_or_else(|| name.to_string());
+    canonical_tree(&tree, |root| kept(root).and_then(|k| k.tree))
 }
 
 /// The tree `name` belongs to.
 pub(crate) fn tree_of(name: &str) -> String {
-    let tree = kept(name)
-        .and_then(|k| k.tree)
-        .unwrap_or_else(|| name.to_string());
-    canonical_tree(&tree, |root| kept(root).and_then(|k| k.tree))
+    tree_of_from(name, kept(name).as_ref())
 }
 
 /// A tree named by its root Space (`local:<name>`, what a child is told) is the tree the root's container really sits
@@ -528,17 +560,100 @@ const WRITE_RESOLV: &str = r#"mkdir -p /var/lib/cua/resolv && printf '%s' "$1" >
 /// The engine-host script that removes container `$1`'s resolv.conf.
 const REMOVE_RESOLV: &str = r#"rm -f "/var/lib/cua/resolv/$1.conf""#;
 
-/// The bind that mounts container `name`'s resolv.conf (engine host path).
-pub(crate) fn resolv_bind(name: &str) -> String {
-    format!("{RESOLV_DIR}/{name}.conf:{RESOLV_TARGET}")
+/// The bind that mounts the resolv.conf file identified by `key` (engine host path).
+pub(crate) fn resolv_bind(key: &str) -> String {
+    format!("{RESOLV_DIR}/{key}.conf:{RESOLV_TARGET}")
+}
+
+/// A per-attempt resolv.conf key for a fresh create so a racing loser cannot
+/// overwrite a winner's bind-mounted `/etc/resolv.conf` before HTTP 409.
+pub(crate) fn resolv_key_for_fresh(name: &str, create_id: Option<&str>) -> String {
+    let suffix = create_id
+        .filter(|id| !id.is_empty() && id.len() <= 64 && file_name_ok(id))
+        .map(str::to_string)
+        .unwrap_or_else(host::unique_suffix);
+    format!("{name}.{suffix}")
+}
+
+/// Extracts the resolv.conf file key (under [`RESOLV_DIR`]) from `binds`, if any.
+pub(crate) fn resolv_bind_key(binds: Option<&Vec<String>>) -> Option<String> {
+    let prefix = format!("{RESOLV_DIR}/");
+    let suffix = format!(".conf:{RESOLV_TARGET}");
+    binds?.iter().find_map(|b| {
+        let key = b.strip_prefix(&prefix)?.strip_suffix(&suffix)?;
+        file_name_ok(key).then(|| key.to_string())
+    })
 }
 
 /// Whether `binds` mount a resolv.conf of ours.
+#[cfg(test)]
 pub(crate) fn has_resolv_bind(binds: Option<&Vec<String>>) -> bool {
     binds.is_some_and(|b| {
         b.iter()
             .any(|b| b.starts_with(RESOLV_DIR) && b.ends_with(&format!(":{RESOLV_TARGET}")))
     })
+}
+
+/// Removes a freshly written resolv.conf file if the container create fails or
+/// is dropped before returning to the caller.
+pub(crate) struct ResolvGuard {
+    helper: super::snapshot::Helper,
+    key: Option<String>,
+}
+
+impl ResolvGuard {
+    pub(crate) fn new(helper: super::snapshot::Helper, key: String, owned: bool) -> Self {
+        Self {
+            helper,
+            key: owned.then_some(key),
+        }
+    }
+
+    pub(crate) fn disarm(&mut self) -> Option<String> {
+        self.key.take()
+    }
+
+    pub(crate) async fn cleanup_now(&mut self) {
+        if let Some(key) = self.key.take() {
+            remove_resolv_with_helper(&self.helper, &key).await;
+        }
+    }
+}
+
+impl Drop for ResolvGuard {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            let helper = self.helper.clone();
+            crate::cleanup::spawn(async move {
+                remove_resolv_with_helper(&helper, &key).await;
+            });
+        }
+    }
+}
+
+async fn remove_resolv_with_helper(helper: &super::snapshot::Helper, key: &str) {
+    if !file_name_ok(key) {
+        return;
+    }
+    if let Err(e) = helper.ensure().await {
+        tracing::debug!(resolv = key, error = %e, "could not start helper to remove resolv.conf");
+        return;
+    }
+    let argv = [
+        "nsenter",
+        "-t",
+        "1",
+        "-n",
+        "--",
+        "sh",
+        "-c",
+        REMOVE_RESOLV,
+        "sh",
+        key,
+    ];
+    if let Err(e) = helper.run(&argv, HELPER_TIMEOUT).await {
+        tracing::debug!(resolv = key, error = %e, "could not remove a container's resolv.conf");
+    }
 }
 
 /// Whether `name` is safe as a file name on the engine host.
@@ -889,19 +1004,24 @@ impl ContainerRuntime {
 
     /// The `/etc/resolv.conf` mount for a container about to be created
     /// (`None` under the old open default, which keeps Docker's own), with
-    /// the servers it names. The file is on the engine host before the
-    /// container exists, so Docker never makes a directory of the path.
-    pub(crate) async fn prepare_resolv(&self, name: &str) -> Result<Option<(String, Vec<IpAddr>)>> {
+    /// the servers it names. The file is keyed by `key` (per-attempt for fresh
+    /// creates) and written on the engine host before the container exists, so
+    /// Docker never makes a directory of the path.
+    pub(crate) async fn prepare_resolv_for(
+        &self,
+        key: &str,
+        net: Option<&NetworkSettings>,
+    ) -> Result<Option<(String, Vec<IpAddr>)>> {
         if !secure() {
             return Ok(None);
         }
-        if !file_name_ok(name) {
-            return Err(VmmError::invalid(format!("bad container name {name:?}")));
+        if !file_name_ok(key) {
+            return Err(VmmError::invalid(format!("bad container name {key:?}")));
         }
         let ctx = self.dns_context().await?;
-        let servers = guest_servers(settings(name).as_ref(), &ctx);
-        self.write_resolv_file(name, &servers).await?;
-        Ok(Some((resolv_bind(name), servers)))
+        let servers = guest_servers(net, &ctx);
+        self.write_resolv_file(key, &servers).await?;
+        Ok(Some((resolv_bind(key), servers)))
     }
 
     /// What the engine host says about its resolvers (the part of
@@ -933,8 +1053,8 @@ impl ContainerRuntime {
         i: &bollard::models::ContainerInspectResponse,
         servers: &[IpAddr],
     ) -> Result<()> {
-        if has_resolv_bind(i.host_config.as_ref().and_then(|h| h.binds.as_ref())) {
-            return self.write_resolv_file(name, servers).await;
+        if let Some(key) = resolv_bind_key(i.host_config.as_ref().and_then(|h| h.binds.as_ref())) {
+            return self.write_resolv_file(&key, servers).await;
         }
         let running = matches!(Self::status_from(i), crate::Status::Running);
         if !running || !file_name_ok(name) {
@@ -1036,12 +1156,11 @@ impl ContainerRuntime {
             .map(|e| e.to_string())
     }
 
-    /// The Docker network of `name`'s tree, created when missing (a
-    /// bridge with inter-container traffic on: the tree's members reach
-    /// each other directly).
-    pub(crate) async fn ensure_tree_network(&self, name: &str) -> Result<String> {
-        let tree = tree_of(name);
-        let net = tree_network(&super::home_tag(), &tree);
+    /// The Docker network of `tree` (for container `name`), created when
+    /// missing (a bridge with inter-container traffic on: the tree's members
+    /// reach each other directly).
+    pub(crate) async fn ensure_tree_network_for(&self, name: &str, tree: &str) -> Result<String> {
+        let net = tree_network(&super::home_tag(), tree);
         if self.docker.inspect_network(&net, None).await.is_ok() {
             return Ok(net);
         }
@@ -1050,7 +1169,7 @@ impl ContainerRuntime {
         if freed > 0 {
             tracing::info!(freed, "removed tree networks no container was on");
         }
-        let req = tree_network_request(&net, &tree, &super::home_tag());
+        let req = tree_network_request(&net, tree, &super::home_tag());
         match self.docker.create_network(req).await {
             Ok(_) => {
                 note_made(&net);
@@ -1215,8 +1334,19 @@ impl ContainerRuntime {
         &self,
         name: &str,
     ) -> Result<Option<(bollard::models::NetworkingConfig, String)>> {
+        self.mac_config_for(name, &tree_of(name)).await
+    }
+
+    /// Like [`Self::mac_config`], using `tree` instead of reading `name`'s
+    /// on-disk egress record (so a fresh create can build its create body in
+    /// memory before persisting anything).
+    pub(crate) async fn mac_config_for(
+        &self,
+        name: &str,
+        tree: &str,
+    ) -> Result<Option<(bollard::models::NetworkingConfig, String)>> {
         let net = if secure() {
-            self.ensure_tree_network(name).await?
+            self.ensure_tree_network_for(name, tree).await?
         } else {
             let Ok(n) = self.docker.inspect_network(DEFAULT_NETWORK, None).await else {
                 return Ok(None);
@@ -1229,7 +1359,7 @@ impl ContainerRuntime {
         let mac = mac_for(name);
         // On its tree's network, its tree reaches it by name too:
         // `<space>.<tree>` (crate::tree::member_name).
-        let aliases = secure().then(|| vec![tree_alias(name, &tree_of(name))]);
+        let aliases = secure().then(|| vec![tree_alias(name, tree)]);
         let endpoint = bollard::models::EndpointSettings {
             mac_address: Some(mac.clone()),
             aliases,
@@ -1598,9 +1728,9 @@ impl ContainerRuntime {
 
     /// Removes container `name`'s rules from the engine host and forgets
     /// its policy (the container is gone). Its resolv.conf is removed only
-    /// when it was given one (`resolv`): the removal goes through the helper,
-    /// which must not be started for a file that was never written.
-    pub(crate) async fn unpolice(&self, name: &str, resolv: bool) {
+    /// when a file key is given (`resolv_key`): the removal goes through the
+    /// helper, which must not be started for a file that was never written.
+    pub(crate) async fn unpolice(&self, name: &str, resolv_key: Option<&str>) {
         if let Some(t) = kept(name).and_then(|k| k.table)
             && let family = self.engine_bridge_family().await
             && let Err(e) = self
@@ -1609,11 +1739,8 @@ impl ContainerRuntime {
         {
             tracing::warn!(container = name, error = %e, "could not remove a deleted container's egress rules");
         }
-        if resolv
-            && file_name_ok(name)
-            && let Err(e) = self.engine_sh(REMOVE_RESOLV, &[name]).await
-        {
-            tracing::debug!(container = name, error = %e, "could not remove a deleted container's resolv.conf");
+        if let Some(key) = resolv_key {
+            remove_resolv_with_helper(&self.helper(), key).await;
         }
         let tree = tree_of(name);
         egress::forget_counted(name);
@@ -2105,6 +2232,20 @@ mod tests {
             "/a:/b".into(),
             resolv_bind("web")
         ])));
+        assert_eq!(
+            resolv_bind_key(Some(&vec!["/a:/b".into(), resolv_bind("web")])),
+            Some("web".into())
+        );
+        let scoped = resolv_key_for_fresh("web", Some("cid-123"));
+        assert_eq!(scoped, "web.cid-123");
+        assert_eq!(
+            resolv_bind_key(Some(&vec![resolv_bind(&scoped)])),
+            Some("web.cid-123".into())
+        );
+        assert_eq!(
+            resolv_bind_key(Some(&vec!["/a:/etc/resolv.conf".into()])),
+            None
+        );
         assert!(!has_resolv_bind(Some(&vec!["/a:/etc/resolv.conf".into()])));
         assert!(!has_resolv_bind(None));
         assert!(file_name_ok("cua-sb_1.x"));
@@ -2737,6 +2878,7 @@ mod tests {
             runsc_files: tokio::sync::OnceCell::new(),
             podman_version,
             engine_caps: tokio::sync::Mutex::new(None),
+            claimed_creates: std::sync::Mutex::new(std::collections::HashMap::new()),
         };
         assert_eq!(
             rt.resolve_bridge_device("bridge", &inspect).await.unwrap(),

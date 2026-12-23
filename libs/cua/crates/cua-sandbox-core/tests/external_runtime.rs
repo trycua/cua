@@ -133,6 +133,7 @@ fn spec(name: &str, runtime: Option<&str>) -> LocalStartSpec {
         mounts: vec![],
         forkable: false,
         keep_files: None,
+        create_id: None,
     }
 }
 

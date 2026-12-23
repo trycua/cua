@@ -39,6 +39,9 @@ pub enum RuntimeError {
     /// No such instance.
     #[error("instance {0} not found")]
     NotFound(String),
+    /// An instance with this name already exists (e.g. created concurrently).
+    #[error("sandbox '{0}' already exists")]
+    AlreadyExists(String),
     /// The backend cannot do this.
     #[error("{backend} does not support {op}")]
     Unsupported {
@@ -210,6 +213,11 @@ pub struct LocalStartSpec {
     /// external runtime's start request carries it only when set).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keep_files: Option<bool>,
+    /// Per-attempt ownership id (`ai.cua.create`) recorded on the instance at
+    /// creation time so rollback on failure or cancel deletes only the instance
+    /// this attempt created. `None` when reusing or starting an existing instance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub create_id: Option<String>,
 }
 
 /// A readiness probe handed to the local backend.
@@ -646,6 +654,24 @@ pub trait LocalRuntime: Send + Sync {
 
     /// Stops and removes an instance.
     async fn delete(&self, name: &str) -> RuntimeResult<()>;
+
+    /// Stops and removes `name` only when it was created or claimed by the
+    /// create attempt carrying `create_id`.
+    ///
+    /// Returns [`cua_vmm::DeleteOwned::NotOwned`] without modifying `name`
+    /// when it belongs to another create (or carries no create id). Runtimes
+    /// that do not track per-create ownership return [`RuntimeError::Unsupported`].
+    async fn delete_if_owned(
+        &self,
+        name: &str,
+        create_id: &str,
+    ) -> RuntimeResult<cua_vmm::DeleteOwned> {
+        let _ = (name, create_id);
+        Err(RuntimeError::Unsupported {
+            backend: self.backend(),
+            op: "delete_if_owned".into(),
+        })
+    }
 
     /// Endpoints of a running instance.
     async fn endpoints(&self, name: &str) -> RuntimeResult<LocalEndpoints>;

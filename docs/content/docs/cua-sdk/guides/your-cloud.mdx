@@ -32,19 +32,15 @@ sandbox uses one until you delete it.
   - **Google Cloud**: `gcloud auth login` and a project with the Compute Engine
     API enabled.
   - **Hetzner**: a project API token with Read & Write access. Hetzner has no
-    sign-in, so Cua seals the token to your machines (see
+    CLI sign-in, so Cua stores the token locally in this machine's Cua
+    credential store (see
     [Hetzner and Modal tokens](#hetzner-and-modal-tokens-sealed-to-your-machines)).
-  - **Modal**: a profile in `~/.modal.toml` (`modal token new`), or its token
-    sealed to your machines.
-  - **Azure**: nothing on this machine. Azure is always linked through Cua's
-    sign-in, with no key. See
+  - **Modal**: a profile in `~/.modal.toml` (`modal token new`).
+  - **Azure**: currently unavailable. Cua's hosted OIDC issuer has been retired
+    and Azure CLI sign-in is not supported yet. See
     [Link a cloud without a key](/cua-sdk/guides/your-cloud-without-a-key#azure).
 - A cua.ai sign-in (`cua auth login`). Each cloud sandbox joins the relay as a
   machine of your account.
-
-AWS and Google Cloud can also be linked with no key at all, through Cua's
-sign-in. See [Link AWS without a key](#link-aws-without-a-key) and
-[Link a cloud without a key](/cua-sdk/guides/your-cloud-without-a-key).
 
 ## Connect a cloud
 
@@ -103,80 +99,45 @@ how many machines run there.
 
 ### Link AWS without a key
 
-With `--oidc`, Cua stores no AWS credentials, on this machine or anywhere
-else. Cua's issuer (`oidc.cua.ai`) signs a 15-minute token for your Cua
-account each time a machine needs AWS, and your AWS account trusts those tokens
-through one CloudFormation stack, `cua-spaces`. Every signed-in machine, and
-every agent on those machines, can then use the link, so you link the account
-once:
+Cua's hosted OIDC issuer (`--oidc`) has been retired. Connect AWS using your
+local AWS CLI sign-in (`~/.aws` profile, SSO, or assumed role):
 
-```bash test="cli-shape" id="cua-cloud-connect-oidc"
-cua cloud connect aws --oidc --region us-west-2 --budget 200 --max-size 4x16
+```bash test="cli-shape" id="cua-cloud-connect-aws-local"
+cua cloud connect aws --region us-west-2 --budget 200 --max-size 4x16
 ```
 
-The first run returns `needs-trust` and a link to AWS CloudShell with one
-command to paste. That command creates the stack: an OIDC provider for your
-Cua account's issuer and the `cua-spaces` role. The role has the
-[least-privilege policy](/cua-sdk/guides/your-cloud-safety#least-privilege-access)
-plus a read of Cost Explorer. Then run the command again with the account id
-and `--check`. It gets a check token, exchanges it with AWS STS and dry-runs a
-machine:
-
-```bash test="cli-shape" id="cua-cloud-connect-oidc-check"
-cua cloud connect aws --oidc --region us-west-2 --budget 200 --max-size 4x16 --account-id 123456789012 --check
-```
-
-Every run ends with a status, the next step and the command that verifies
-it, so an agent can do this for you. See
-[Connect a cloud (for agents)](/spaces/guides/connect-a-cloud). When an agent makes
-the link or raises a limit, a person approves it in the Cua Spaces app first.
-`cua cloud disconnect aws` stops new tokens at once. To remove the trust as
-well, delete the `cua-spaces` stack.
-
-### Google Cloud and Azure without a key
-
-Google Cloud (`--oidc`) and Azure (always) link the same way, through workload
-identity federation. The first run gives a Cloud Shell link or a Deploy to
-Azure link that sets up the trust. See
+If you previously connected AWS via Cua's hosted OIDC issuer, run
+`cua cloud connect aws` to reconnect with your local AWS CLI credentials, or
+`cua cloud disconnect aws` to remove the link, and delete the `cua-spaces`
+CloudFormation stack in AWS if you no longer need it. See
+[Connect a cloud](/spaces/guides/connect-a-cloud) and
 [Link a cloud without a key](/cua-sdk/guides/your-cloud-without-a-key).
-
-```bash test="cli-shape" id="cua-cloud-connect-gcp-oidc-start"
-cua cloud connect gcp --oidc --project my-project --region us-central1 --budget 200 --max-size 4x16
-```
-
-```bash test="cli-shape" id="cua-cloud-connect-azure-start"
-cua cloud connect azure --region westus2 --budget 200 --max-size 4x16
-```
 
 ### Already connected?
 
-Clouds you linked with an earlier cua keep working after an update, with no
-step to take: the profile, project or environment names, the budget, the
-machines Cua created and their cleanup all carry over. An AWS link through
-the AWS CLI can switch to `--oidc` when you choose; until the check passes,
-the old link stays in force, and its region and limits carry over. If the
-cua daemon that runs is older than the cua you call it from, a link with
-`--oidc` or a budget is refused with a message to update and restart the
-daemon, instead of falling back to the CLI sign-in.
+Clouds you linked with local CLI sign-in or a local Hetzner token keep working
+after an update, with no step to take: the profile, project or environment
+names, the budget, the machines Cua created and their cleanup all carry over.
+Clouds previously linked via Cua's retired hosted OIDC issuer or synced sealed
+tokens show as failed in `cua cloud status` until you reconnect them locally or
+run `cua cloud disconnect <cloud>`.
 
 ### Hetzner and Modal tokens, sealed to your machines
 
-Hetzner and Modal have no OIDC, so they need an API token. Cua seals it to
-your machines, and you give it once for all of them:
+Synced sealed tokens (`--sealed`) were retired along with Cua's hosted OIDC
+issuer.
+
+- **Hetzner**: pass a Read & Write project API token on standard input (or via
+  `HCLOUD_TOKEN` / `hcloud`). Cua checks the token first without creating
+  anything, then saves it locally in this machine's Cua credential store (the
+  system vault on a Cua-signed Mac, a private `0600` file elsewhere).
+- **Modal**: sign in with `modal token new` and connect using your local
+  `~/.modal.toml` profile.
 
 ```bash test="cli-shape" id="cua-cloud-connect-hetzner-sealed"
 cua cloud connect hetzner --token-stdin --region fsn1 --budget 50 --max-size 4x8
-cua cloud connect modal --token-stdin --budget 50
+cua cloud connect modal --budget 50
 ```
-
-Cua checks the token first and creates nothing. Your machine encrypts it with
-your account's pool key, so Cua's servers keep only ciphertext, and any of
-your machines opens it in memory when it calls the cloud. `cua cloud status
-hetzner` lists the devices that can open it. On another device, `cua cloud
-connect hetzner --sealed --budget 50` links the same token without pasting
-it. `--no-sealed` keeps the Hetzner token on this machine only. Replacing,
-revoking and removed machines are covered in
-[Connect a cloud](/spaces/guides/connect-a-cloud#hetzner-and-modal).
 
 ## Create sandboxes and Spaces
 
@@ -316,11 +277,9 @@ its disk.
     **API tokens**, with **Read & Write** access. A read-only token is refused.
   - Give the token to `cua cloud connect hetzner` on standard input
     (`--token-stdin`) or in `HCLOUD_TOKEN`; the `hcloud` CLI's active context
-    also works. Only a token that passes the checks is used. It is
-    [sealed to your machines](#hetzner-and-modal-tokens-sealed-to-your-machines),
-    or with `--no-sealed` saved in this machine's credential store (the system
-    vault on a Cua-signed Mac, a private file in the cua home elsewhere),
-    never in `config.toml`.
+    also works. Only a token that passes the checks is used. It is saved in this
+    machine's credential store (the system vault on a Cua-signed Mac, a private
+    file in the cua home elsewhere), never in `config.toml`.
   - **Container images only.** Hetzner Cloud servers have no `/dev/kvm`, so
     VM images (Windows, Omarchy) are refused with that reason.
   - **Primary IPv4 limit.** Every server takes one primary IPv4 address, and a
@@ -338,9 +297,7 @@ its disk.
     when Hetzner answers 429.
 - **Modal**:
   - One environment per connection (`--environment`) and a `~/.modal.toml`
-    profile (`--profile`), or a token
-    [sealed to your machines](#hetzner-and-modal-tokens-sealed-to-your-machines)
-    (`--token-stdin`, given as `<token id>:<token secret>`).
+    profile (`--profile`).
   - Sandboxes run under gVisor by default. `--runtime microvm` uses Modal's VM
     runtime. Neither has `/dev/kvm`, so only Linux images run.
   - A sandbox cannot be stopped and started, and lives at most 24 hours.

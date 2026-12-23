@@ -431,8 +431,7 @@ export function newSpaceDemoHandlers({ state, wait, emit, step, now }: NewSpaceD
       if (target.profile) p.profile = target.profile;
       if (target.budget_usd_month !== undefined) p.budget_usd_month = target.budget_usd_month;
       if (target.max_size) p.max_size = target.max_size;
-      if (p.name === "hetzner") p.auth = "sealed";
-      else if (p.name !== "aws") p.auth = "cli";
+      p.auth = "cli";
       p.label = where ? `${p.title} · ${where}` : p.title;
       if (makeDefault) {
         state.settings = { ...state.settings, defaultLocation: p.name };

@@ -596,7 +596,7 @@ def graph_decide(*paths):
         "libs/cua/swift/Package.swift",
         "libs/cua-spacesd/CHANGELOG.md",
         "libs/cua/CHANGELOG.md",
-        "libs/cua-spacesd/crates/cua-oidc/src/lib.rs",
+        "libs/cua-spacesd/crates/cua-spacesd-test-apps/src/lib.rs",
     ],
 )
 def test_out_of_closure_files_skip_with_the_graph(path):

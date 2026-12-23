@@ -134,15 +134,10 @@ pub fn pool_sealer() -> Option<Arc<dyn PoolSealer>> {
 /// The issuer slot [`crate::Clouds`] shares.
 pub(crate) type IssuerSlot = Arc<Mutex<Option<Arc<dyn IssuerClient>>>>;
 
-/// The issuer of `slot`: the one set, else from the environment (the
-/// `cua auth login` session and this device's key).
+/// The issuer of `slot`: the one explicitly injected (`None` in production,
+/// since Cua's hosted OIDC issuer has been retired).
 pub(crate) fn issuer_of(slot: &IssuerSlot) -> Option<Arc<dyn IssuerClient>> {
-    let mut s = slot.lock().expect("issuer");
-    if s.is_none() {
-        *s =
-            crate::federation::HttpIssuer::from_env().map(|i| Arc::new(i) as Arc<dyn IssuerClient>);
-    }
-    s.clone()
+    slot.lock().expect("issuer").clone()
 }
 
 /// One opened token, in memory.
@@ -253,7 +248,15 @@ impl SealedTokens {
         let issuer = self.issuer().ok_or_else(|| {
             refused(
                 provider,
-                "this device is not signed in to Cua (run `cua auth login`)",
+                format!(
+                    "{}; reconnect {provider} with {}",
+                    crate::federation::RETIRED_MESSAGE,
+                    if provider == "modal" {
+                        "your local sign-in (`modal token new`, then `cua cloud connect modal`)"
+                    } else {
+                        "a local API token (`cua cloud connect hetzner --token-stdin`)"
+                    }
+                ),
             )
         })?;
         let all = issuer
@@ -299,7 +302,10 @@ impl SealedTokens {
         let issuer = self.issuer().ok_or_else(|| {
             refused(
                 provider,
-                "this device is not signed in to Cua (run `cua auth login`)",
+                format!(
+                    "{}; keep the token on this device instead",
+                    crate::federation::RETIRED_MESSAGE
+                ),
             )
         })?;
         let sealer = self.sealer().ok_or_else(|| {
@@ -403,7 +409,7 @@ impl SecretSource for SealedTokens {
     }
 
     fn sealed(&self, provider: &str) -> bool {
-        self.sealed_conn(provider).is_some()
+        self.issuer().is_some() && self.sealed_conn(provider).is_some()
     }
 }
 

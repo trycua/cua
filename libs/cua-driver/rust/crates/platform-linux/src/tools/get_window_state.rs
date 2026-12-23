@@ -733,7 +733,8 @@ impl Tool for GetWindowStateTool {
                 `@(cx,cy) WxH` and screenshot_frame use the delivered image's pixels for clicks and \
                 hovers. `frame` uses screen coordinates. frame_scale reports resizing (default cap 1568 px \
                 and 1.15 MP). On Wayland, surface_identity_unproven omits the image when the surface \
-                cannot be identified. window_minimized omits stale KWin images.\n\
+                cannot be identified. window_minimized omits stale KWin images. screen_locked omits \
+                stale images while the session screen is locked.\n\
                 \n\
                 For an open context menu or popover, read the click result's `popup.window_id` to get its \
                 item tokens. These windows are absent from list_windows.".into(),
@@ -992,20 +993,24 @@ impl Tool for GetWindowStateTool {
                 let captured = if let Some((png, width, height)) = preview {
                     Ok((CapturedImage::Png(png), Some((width, height)), None))
                 } else if overlays.covers_window {
-                    overlays
-                        .window_rect
-                        .ok_or_else(|| anyhow::anyhow!("window geometry unavailable"))
-                        .and_then(|(x, y, w, h)| {
-                            crate::capture::screenshot_root_region_png_with_overlay_report(
-                                x, y, w, h,
-                            )
-                        })
-                        .map(|(png, report)| (CapturedImage::Png(png), Some(report)))
-                        .or_else(|_| {
+                    crate::screen_lock::capture_with_lock_preserving_fallback(
+                        || {
+                            overlays
+                                .window_rect
+                                .ok_or_else(|| anyhow::anyhow!("window geometry unavailable"))
+                                .and_then(|(x, y, w, h)| {
+                                    crate::capture::screenshot_root_region_png_with_overlay_report(
+                                        x, y, w, h,
+                                    )
+                                })
+                                .map(|(png, report)| (CapturedImage::Png(png), Some(report)))
+                        },
+                        || {
                             crate::routes::routes()
                                 .capture_window_image_with_overlay_report(xid, Some(pid))
-                        })
-                        .map(|(image, report)| (image, None, report))
+                        },
+                    )
+                    .map(|(image, report)| (image, None, report))
                 } else {
                     crate::routes::routes()
                         .capture_window_image_with_overlay_report(xid, Some(pid))
@@ -1013,14 +1018,13 @@ impl Tool for GetWindowStateTool {
                 };
                 match captured {
                     Ok((raw, original_size, report)) => {
-                        overlay_capture = report;
                         let (orig_w, orig_h) = match original_size {
                             Some(size) => size,
                             None => raw.dimensions()?,
                         };
                         // X11 can resize pixels directly. Only the final PNG
                         // is delivered and published as an action frame.
-                        let (png,w,h) = raw.encode(max_dim,ScreenshotEncoding::Png)?;
+                        let (png, w, h) = raw.encode(max_dim, ScreenshotEncoding::Png)?;
                         // An explicit per-call max_image_dimension (0 = native)
                         // is authoritative; the model-safe cap applies otherwise.
                         let cap = if explicit_max_image_dimension {
@@ -1034,30 +1038,49 @@ impl Tool for GetWindowStateTool {
                         };
                         let (w, h) = crate::capture::png_dimensions_pub(&png)?;
                         let original_w = if w < orig_w { Some(orig_w) } else { None };
-                        let (b64, file_path) = if let Some(ref path) = screenshot_out_file {
-                            std::fs::write(path, &png)?;
-                            (None, Some(path.clone()))
-                        } else {
-                            use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-                            (Some(B64.encode(&png)), None)
-                        };
-                        let capture_id = if observation_only {
-                            None
-                        } else {
-                            Some(crate::capture_action_frame::publish_window(
-                                &state_for_capture.capture_service,
-                                &args,
-                                &png,
-                                pid,
-                                xid,
-                                (w, h),
-                                (orig_w, orig_h),
-                            )?)
-                        };
-                        Some((b64, file_path, w, h, original_w, capture_id))
+                        // Publish before writing `screenshot_out_file` so a
+                        // concurrent lock transition never writes a stale PNG
+                        // to disk and keeps the AT-SPI tree intact.
+                        match crate::screen_lock::publish_or_withhold_locked_screenshot(|| {
+                            if observation_only {
+                                Ok(None)
+                            } else {
+                                crate::capture_action_frame::publish_window(
+                                    &state_for_capture.capture_service,
+                                    &args,
+                                    &png,
+                                    pid,
+                                    xid,
+                                    (w, h),
+                                    (orig_w, orig_h),
+                                )
+                                .map(Some)
+                            }
+                        })? {
+                            crate::screen_lock::ScreenshotPublish::Published(capture_id) => {
+                                overlay_capture = report;
+                                let (b64, file_path) = if let Some(ref path) = screenshot_out_file {
+                                    std::fs::write(path, &png)?;
+                                    (None, Some(path.clone()))
+                                } else {
+                                    use base64::{
+                                        engine::general_purpose::STANDARD as B64, Engine as _,
+                                    };
+                                    (Some(B64.encode(&png)), None)
+                                };
+                                Some((b64, file_path, w, h, original_w, capture_id))
+                            }
+                            crate::screen_lock::ScreenshotPublish::WithheldLocked(error) => {
+                                screenshot_error = Some(error);
+                                None
+                            }
+                        }
                     }
-                    Err(error) if crate::wayland::is_surface_identity_unproven(&error)
-                        || error.is::<crate::wayland::kwin_capture::WindowMinimized>() => {
+                    Err(error)
+                        if crate::wayland::is_surface_identity_unproven(&error)
+                            || error.is::<crate::wayland::kwin_capture::WindowMinimized>()
+                            || crate::screen_lock::is_screen_locked_error(&error) =>
+                    {
                         screenshot_error = Some(error);
                         None
                     }
@@ -1400,6 +1423,7 @@ impl Tool for GetWindowStateTool {
                     structured["invalidated_snapshot_ids"] = json!(ids);
                 }
 
+                let has_screenshot = shot_opt.is_some();
                 if let Some((b64_opt, file_path, w, h, orig_w, capture_id)) = shot_opt {
                     // ax mode + screenshot_out_file writes the PNG to disk and
                     // returns b64=None — never embed the image bytes in that case.
@@ -1474,7 +1498,7 @@ impl Tool for GetWindowStateTool {
                 if !overlays.popups.is_empty() {
                     structured["popups"] = json!(overlays.popups);
                 }
-                if overlays.covers_window {
+                if overlays.covers_window && has_screenshot {
                     structured["screenshot_composited"] = json!(true);
                 }
                 if let Some(note) = overlays.follow_up(pid) {
@@ -1491,7 +1515,7 @@ impl Tool for GetWindowStateTool {
                 // often on Wayland, where per-window capture cannot prove surface
                 // identity. Return a structured error rather than a "successful"
                 // response with no content parts.
-                if content.is_empty() {
+                if content.is_empty() || (!want_tree && !has_screenshot) {
                     let reason_note = match &screenshot_error {
                         Some(reason) => format!(" and no screenshot could be captured ({reason})"),
                         None => " and no screenshot was returned".to_string(),
@@ -1583,6 +1607,9 @@ fn describe_tree_source(
 /// One-line, model-facing explanation of a partial tree and what to do about
 /// it. Shared by the text header and the structured `degraded_reason`.
 fn window_capture_error(xid: u64, error: &anyhow::Error) -> Value {
+    if crate::screen_lock::is_screen_locked_error(error) {
+        return crate::screen_lock::window_screenshot_error_payload(xid, error);
+    }
     if error.is::<crate::wayland::kwin_capture::WindowMinimized>() {
         return json!({
             "code": "window_minimized",
@@ -1830,6 +1857,33 @@ mod window_capture_dimension_tests {
         assert_eq!(
             tool.def().input_schema["properties"]["max_image_dimension"]["minimum"],
             0
+        );
+    }
+
+    #[test]
+    fn window_capture_error_reports_screen_locked_separately_from_minimized_and_wayland() {
+        let locked = crate::screen_lock::admit(
+            crate::screen_lock::LockScope::Capture,
+            &crate::screen_lock::LockState::Locked("org.gnome.ScreenSaver active".into()),
+            None,
+        )
+        .unwrap_err();
+        let locked_payload = super::window_capture_error(99, &locked);
+        assert_eq!(locked_payload["code"], "screen_locked");
+        assert_eq!(locked_payload["window_id"], 99);
+        assert!(locked_payload["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("org.gnome.ScreenSaver")));
+
+        let minimized = anyhow::Error::new(crate::wayland::kwin_capture::WindowMinimized);
+        assert_eq!(
+            super::window_capture_error(99, &minimized)["code"],
+            "window_minimized"
+        );
+        let unproven = anyhow::anyhow!("surface identity unproven");
+        assert_eq!(
+            super::window_capture_error(99, &unproven)["code"],
+            "surface_identity_unproven"
         );
     }
 }

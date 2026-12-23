@@ -469,14 +469,14 @@ const NIRI_ROUNDTRIP_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 /// with one (see [`crate::input::action`]).
 const NIRI_POINTER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
 
-/// niri did not answer a bounded round trip in time; its connection may
-/// still work.
+/// A compositor did not answer a bounded round trip in time; its connection
+/// may still work.
 #[derive(Debug)]
-struct RoundTripTimedOut;
+struct RoundTripTimedOut(&'static str);
 
 impl std::fmt::Display for RoundTripTimedOut {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("niri did not answer a Wayland round trip in time")
+        write!(f, "{} did not answer a Wayland round trip in time", self.0)
     }
 }
 
@@ -499,15 +499,28 @@ impl<D: Dispatch<WlCallback, Answered>> Dispatch<WlCallback, Answered, D> for An
     }
 }
 
-/// Send `wl_display.sync` and dispatch until niri answers or `deadline`
+/// Send `wl_display.sync` and dispatch until the compositor answers or `deadline`
 /// (at most [`NIRI_ROUNDTRIP_TIMEOUT`] away) passes. `EventQueue::roundtrip`
-/// blocks until the compositor answers, so a stalled niri would hang the
+/// blocks until the compositor answers, so a stalled compositor would hang the
 /// call and leave a pressed button held.
 fn bounded_roundtrip<D>(
     connection: &Connection,
     queue: &mut wayland_client::EventQueue<D>,
     state: &mut D,
     deadline: std::time::Instant,
+) -> anyhow::Result<()>
+where
+    D: Dispatch<WlCallback, Answered> + 'static,
+{
+    bounded_roundtrip_named(connection, queue, state, deadline, "niri")
+}
+
+fn bounded_roundtrip_named<D>(
+    connection: &Connection,
+    queue: &mut wayland_client::EventQueue<D>,
+    state: &mut D,
+    deadline: std::time::Instant,
+    who: &'static str,
 ) -> anyhow::Result<()>
 where
     D: Dispatch<WlCallback, Answered> + 'static,
@@ -520,15 +533,17 @@ where
     loop {
         queue
             .dispatch_pending(state)
-            .context("niri Wayland dispatch failed")?;
+            .with_context(|| format!("{who} Wayland dispatch failed"))?;
         if answered.0.load(std::sync::atomic::Ordering::SeqCst) {
             return Ok(());
         }
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
-            return Err(RoundTripTimedOut.into());
+            return Err(RoundTripTimedOut(who).into());
         }
-        queue.flush().context("niri Wayland flush failed")?;
+        queue
+            .flush()
+            .with_context(|| format!("{who} Wayland flush failed"))?;
         let Some(guard) = queue.prepare_read() else {
             continue;
         };
@@ -545,7 +560,7 @@ where
             if error.kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
-            return Err(error).context("poll on niri's Wayland socket failed");
+            return Err(error).with_context(|| format!("poll on {who}'s Wayland socket failed"));
         }
         if ready == 0 {
             continue;
@@ -554,7 +569,7 @@ where
             Ok(_) => {}
             Err(wayland_client::backend::WaylandError::Io(error))
                 if error.kind() == std::io::ErrorKind::WouldBlock => {}
-            Err(error) => return Err(error).context("niri Wayland read failed"),
+            Err(error) => return Err(error).with_context(|| format!("{who} Wayland read failed")),
         }
     }
 }

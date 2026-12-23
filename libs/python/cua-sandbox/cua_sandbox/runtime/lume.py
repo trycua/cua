@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 import sys
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Optional
 
 import httpx
@@ -73,6 +75,31 @@ def _resp_detail(resp: "httpx.Response") -> str:
         return str(resp.json())
     except Exception:
         return resp.text
+
+
+def _parse_created_at(vm: dict) -> Optional[float]:
+    """Extract a positive Unix-epoch creation timestamp (seconds) from a Lume VM dict."""
+    raw = vm.get("created_at")
+    if raw is None:
+        raw = vm.get("createdAt")
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        value = float(raw)
+        return value if math.isfinite(value) and value > 0 else None
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        try:
+            dt = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        value = dt.timestamp()
+        return value if math.isfinite(value) and value > 0 else None
+    return None
 
 
 def _has_lume() -> bool:
@@ -159,7 +186,12 @@ class LumeRuntime(NativeRuntime):
                 )
             if vm.get("status") in ("stopped", "suspended"):
                 logger.info(f"Base VM '{base_name}' already exists (stopped) — skipping pull")
-                return CheckpointInfo(name=base_name, runtime_type="lume", created_at=time.time())
+                created_at = _parse_created_at(vm)
+                return CheckpointInfo(
+                    name=base_name,
+                    runtime_type="lume",
+                    created_at=created_at if created_at is not None else 0.0,
+                )
 
         oci_ref = _macos_ref(image)
         logger.info(f"Pulling base image '{oci_ref}' → '{base_name}' (first time only)...")
@@ -173,7 +205,12 @@ class LumeRuntime(NativeRuntime):
                 "organization": parts[1],
             }
         await self._pull_vm(base_name, lume_url, pull_payload)
-        return CheckpointInfo(name=base_name, runtime_type="lume", created_at=time.time())
+        created_at = await self._fetch_created_at(base_name, lume_url)
+        return CheckpointInfo(
+            name=base_name,
+            runtime_type="lume",
+            created_at=created_at if created_at is not None else time.time(),
+        )
 
     async def fork(self, base_name: str, new_name: str, **opts) -> None:
         """Clone a stopped VM *base_name* → *new_name* via APFS clonefile (instant).
@@ -235,25 +272,45 @@ class LumeRuntime(NativeRuntime):
                 logger.info(f"Restarting '{name}' after checkpoint clone")
                 await self._run_vm(name, lume_url, opts)
 
+        created_at = await self._fetch_created_at(checkpoint_name, lume_url)
         return CheckpointInfo(
             name=checkpoint_name,
             runtime_type="lume",
-            created_at=time.time(),
+            created_at=created_at if created_at is not None else time.time(),
             metadata={"source": name},
         )
 
+    async def _fetch_created_at(self, name: str, lume_url: str) -> Optional[float]:
+        """Read a VM's creation timestamp from Lume, or None if unavailable."""
+        try:
+            async with httpx.AsyncClient(timeout=10) as client:
+                resp = await client.get(f"{lume_url}/lume/vms/{name}")
+            if resp.status_code == 200:
+                data = resp.json()
+                if isinstance(data, dict):
+                    return _parse_created_at(data)
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.debug(f"Could not read createdAt for '{name}': {exc}")
+        return None
+
     async def list_checkpoints(self):  # -> list[CheckpointInfo]
         """Return VMs that are checkpoints (cua-base-* or cua-ckpt-* prefix)."""
-        import time
-
         from cua_sandbox.runtime.base import CheckpointInfo
 
         vms = await self.list()
-        return [
-            CheckpointInfo(name=v["name"], runtime_type="lume", created_at=time.time())
-            for v in vms
-            if v["name"].startswith("cua-base-") or v["name"].startswith(self._CHECKPOINT_PREFIX)
-        ]
+        checkpoints = []
+        for v in vms:
+            name = v["name"]
+            if name.startswith("cua-base-") or name.startswith(self._CHECKPOINT_PREFIX):
+                created_at = _parse_created_at(v)
+                checkpoints.append(
+                    CheckpointInfo(
+                        name=name,
+                        runtime_type="lume",
+                        created_at=created_at if created_at is not None else 0.0,
+                    )
+                )
+        return checkpoints
 
     async def delete_checkpoint(self, checkpoint_name: str) -> None:
         """Delete a checkpoint VM. Only operates on cua-base-* / cua-ckpt-* names."""
@@ -564,6 +621,7 @@ class LumeRuntime(NativeRuntime):
                     "runtime_type": "lume",
                     "os_type": "macos",
                     "ip_address": vm.get("ip_address") or vm.get("ipAddress"),
+                    "created_at": _parse_created_at(vm),
                 }
             )
         return result

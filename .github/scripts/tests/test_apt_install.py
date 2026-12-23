@@ -56,7 +56,7 @@ def test_cache_key_stays_compatible_with_sorted_package_lists(tmp_path):
 
 
 # Each named failure fires once. After an interrupted unpack, apt commands
-# stay blocked until dpkg really succeeds, as on the failed shard of #10260.
+# stay blocked until dpkg processes the interruption, as on #10260.
 STUBS = r"""
 read -ra failures <<< "$FAILURES"
 next=0
@@ -75,7 +75,13 @@ sudo() {
         *' --download-only '*) phase=download ;;
         *' --no-download '*) phase=unpack ;;
         *) echo 'unbounded install' >&2; exit 99 ;;
-      esac ;;
+      esac
+      if [[ " $* " == *' --fix-broken '* ]]; then
+        [[ -f broken && " $* " == *' --no-remove '* ]] || exit 95
+        phase="fix-$phase"
+      elif [[ -f broken ]]; then
+        exit 94
+      fi ;;
     'dpkg --configure') [[ "$3" == -a ]] || exit 98; phase=repair ;;
     'apt-get autoclean') echo clean >> trace; return 0 ;;
     'sed -i') echo mirror >> trace; return 0 ;;
@@ -87,6 +93,13 @@ sudo() {
     echo "dpkg was interrupted" >&2
     return 100
   fi
+  if [[ "$phase" == repair && "${failures[next]:-}" == missing-dependency ]]; then
+    next=$((next + 1))
+    rm -f interrupted
+    touch broken
+    return 1
+  fi
+  if [[ "$phase" == fix-unpack ]]; then rm -f broken; fi
   if [[ "$phase" == download ]]; then touch "$DIR/kept.deb"; fi
   if [[ "$phase" == "${failures[next]:-}" ]]; then
     next=$((next + 1))
@@ -107,9 +120,13 @@ def install(tmp_path, failures="", success=True):
     assert result.returncode == (0 if success else 1), result.stdout + result.stderr
     trace = (tmp_path / "trace").read_text().splitlines()
     for line in trace:
-        if line.startswith(("download ", "unpack ")):
+        if line.startswith(("download ", "unpack ", "fix-")):
             assert f"Dir::Cache::Archives={env['DIR']}" in line
-            assert "--no-install-recommends" in line and line.endswith(" libei1 libxi6")
+            assert "--no-install-recommends" in line
+            if line.startswith("fix-"):
+                assert line.endswith(" --fix-broken --no-remove") and "libei1" not in line
+            else:
+                assert line.endswith(" libei1 libxi6")
     return [" ".join(line.split()[:2]) for line in trace], result.stdout
 
 
@@ -131,6 +148,12 @@ def test_interrupted_unpack_recovers_before_next_apt_command(tmp_path):
     assert steps == ["update 300", "download 300", "unpack 900", "repair 900",
                      "repair 900", "update 300", "download 300", "unpack 900", "clean"]
     assert "unpack failed" in output and "dpkg recovery failed" in output
+
+
+def test_missing_dependency_is_repaired_before_repeating_the_install(tmp_path):
+    steps, _ = install(tmp_path, "unpack missing-dependency")
+    assert steps == ["update 300", "download 300", "unpack 900", "repair 900", "update 300",
+                     "fix-download 300", "fix-unpack 900", "download 300", "unpack 900", "clean"]
 
 
 @pytest.mark.parametrize("failure", ["update", "download", "unpack"])

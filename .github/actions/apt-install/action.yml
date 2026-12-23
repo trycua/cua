@@ -81,19 +81,33 @@ runs:
         install=(sudo apt-get install -y --no-install-recommends "${opts[@]}")
         # Keep the mirror deadline away from dpkg. The second invocation uses
         # only local archives, even when a download took nearly five minutes.
+        fetch_and_unpack() {
+          phase=download
+          timeout 300 "${install[@]}" --download-only "${network[@]}" "$@" || return 1
+          phase=unpack
+          timeout 900 "${install[@]}" --no-download "$@"
+        }
         install_packages() {
+          local repair=false
           if (( attempt > 1 )); then
             # An interrupted unpack blocks even --download-only. This is a
             # no-op when nothing was left half configured.
             phase="dpkg recovery"
-            timeout 900 sudo dpkg --configure -a || return 1
+            timeout 900 sudo dpkg --configure -a || {
+              # A dependency may still be waiting to be unpacked. Only let
+              # apt try to resolve a package error, never a timeout or lock.
+              [[ $? == 1 ]] || return 1
+              repair=true
+            }
           fi
           phase=update
           timeout 300 sudo apt-get update "${network[@]}" || return 1
-          phase=download
-          timeout 300 "${install[@]}" --download-only "${network[@]}" "${packages[@]}" || return 1
-          phase=unpack
-          timeout 900 "${install[@]}" --no-download "${packages[@]}"
+          if [[ "$repair" == true ]]; then
+            # Let apt resolve missing dependencies without package arguments
+            # and without removing anything from the runner.
+            fetch_and_unpack --fix-broken --no-remove || return 1
+          fi
+          fetch_and_unpack "${packages[@]}"
         }
         switched=false
         for attempt in 1 2 3; do

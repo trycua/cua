@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.34.9](https://github.com/trycua/cua/compare/cua-sdk-v0.34.8...cua-sdk-v0.34.9) (2026-12-23)
+
+
+### Bug Fixes
+
+* **keyvault:** verify Linux AppImage peers via FUSE mount and bundle pin (CUA-5356) ([#10259](https://github.com/trycua/cua/issues/10259)) ([4cf5e5d](https://github.com/trycua/cua/commit/4cf5e5d46ad7956aba10407a97cf8f5b27dd437f)), closes [#9231](https://github.com/trycua/cua/issues/9231)
+
 ## [0.34.8](https://github.com/trycua/cua/compare/cua-sdk-v0.34.7...cua-sdk-v0.34.8) (2026-12-23)
 
 

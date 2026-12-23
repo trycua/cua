@@ -39,6 +39,9 @@ pub enum Command {
         live: Option<crate::live::Grant>,
         /// `--legacy-mcp`: always serve the full legacy tool surface.
         legacy: bool,
+        /// Optional idle TTL override in seconds (`--session-idle-ttl-secs`)
+        /// for direct MCP runtimes (1..=28800, default 300).
+        session_idle_ttl_secs: Option<String>,
     },
     ListTools,
     Describe(String),
@@ -88,6 +91,9 @@ pub enum Command {
         no_automation_prompts: bool,
         /// Repeatable trusted launch grants.
         grants: Vec<String>,
+        /// Optional session / isolated browser idle TTL in seconds
+        /// (`--session-idle-ttl-secs`, 1..=28800, default 300).
+        session_idle_ttl_secs: Option<String>,
     },
     Stop {
         socket: Option<String>,
@@ -253,6 +259,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--permission-mode",
     "--grant",
     "--capability-manifest",
+    "--session-idle-ttl-secs",
     "--pid-file",
     "--expected-pid",
     "--type",
@@ -602,6 +609,7 @@ fn mcp_command(
     args: &[String],
     socket: Option<String>,
     grants: Vec<String>,
+    session_idle_ttl_secs: Option<String>,
 ) -> Result<Command, String> {
     let has = |flag: &str| args.iter().any(|a| a == flag);
     // `mcp --pid` always parses as a live grant. Never drop it silently.
@@ -628,6 +636,7 @@ fn mcp_command(
             foreground,
         }),
         legacy: has("--legacy-mcp"),
+        session_idle_ttl_secs,
     })
 }
 
@@ -647,6 +656,7 @@ pub fn parse_command() -> Command {
                     text_only: false,
                     live: Some(grant),
                     legacy: false,
+                    session_idle_ttl_secs: None,
                 }
             }
             Err(None) => {
@@ -780,6 +790,11 @@ pub fn parse_command() -> Command {
         );
         println!("  --approve-capability-manifest   Required with --capability-manifest; the trusted launcher asserts");
         println!("                                  that the human reviewed this exact manifest at startup.");
+        println!(
+            "  --session-idle-ttl-secs <secs>  Session and isolated browser idle TTL in seconds"
+        );
+        println!("                                  (default: 300, max: 28800 / 8h; also CUA_DRIVER_SESSION_IDLE_TTL_SECS).");
+        println!("                                  A capability manifest idle_timeout can only narrow this limit.");
         println!();
         println!("authorization revocation:");
         println!("  cua-driver revoke --session <id>  Stop and revoke one session's grants.");
@@ -808,6 +823,11 @@ pub fn parse_command() -> Command {
         println!("  --text-only             Never send image content to this MCP client: request");
         println!("                          tools without screenshots and replace any remaining");
         println!("                          image block with a text note. For text-only models.");
+        println!(
+            "  --session-idle-ttl-secs <secs>  Session and isolated browser idle TTL in seconds"
+        );
+        println!("                          for direct runtimes (default: 300, max: 28800; also");
+        println!("                          CUA_DRIVER_SESSION_IDLE_TTL_SECS).");
         println!();
         println!("agent cursor overlay (serve only — needs the daemon UI runloop):");
         println!("  The overlay is ON by default: every MCP session automatically gets its own");
@@ -873,6 +893,7 @@ pub fn parse_command() -> Command {
     let socket = flag_value(&args, "--socket");
     let approval_session = flag_value(&args, "--session");
     let grants = flag_values(&args, "--grant");
+    let session_idle_ttl_secs = flag_value(&args, "--session-idle-ttl-secs");
 
     // `--embedded` / `--host-bundle-id` export to the environment rather
     // than threading through `Command`: all consumers read
@@ -951,15 +972,22 @@ pub fn parse_command() -> Command {
                 eprintln!("  cua-driver mcp");
                 std::process::exit(0);
             }
-            mcp_command(&args, socket.clone(), grants.clone()).unwrap_or_else(|error| {
+            mcp_command(
+                &args,
+                socket.clone(),
+                grants.clone(),
+                session_idle_ttl_secs.clone(),
+            )
+            .unwrap_or_else(|error| {
                 eprintln!("cua-driver mcp: {error}");
                 process::exit(64);
             })
         }
-        Some("mcp") => mcp_command(&args, socket.clone(), grants.clone()).unwrap_or_else(|error| {
-            eprintln!("cua-driver mcp: {error}");
-            process::exit(64);
-        }),
+        Some("mcp") => mcp_command(&args, socket.clone(), grants.clone(), session_idle_ttl_secs)
+            .unwrap_or_else(|error| {
+                eprintln!("cua-driver mcp: {error}");
+                process::exit(64);
+            }),
         Some("list-tools") => Command::ListTools,
         Some("connect") => Command::Connect {
             clients: flag_values(&args, "--client"),
@@ -984,6 +1012,7 @@ pub fn parse_command() -> Command {
             no_permissions_gate: args.iter().any(|a| a == "--no-permissions-gate"),
             no_automation_prompts: args.iter().any(|a| a == "--no-automation-prompts"),
             grants,
+            session_idle_ttl_secs,
         },
         Some("stop") => Command::Stop {
             socket,
@@ -2258,7 +2287,8 @@ pub fn build_manifest() -> serde_json::Value {
                   { "name": "--grant", "type": "repeatable-string", "description": "Pre-authorize a residual standard-mode boundary for a newly launched runtime. Supported value: existing-profile." },
                   { "name": "--pid", "type": "string", "description": "Serve only the live computer tool, locked to this process." },
                   { "name": "--foreground", "type": "flag", "description": "Allow explicit app focus, foreground input and screen crops." },
-                  { "name": "--legacy-mcp", "type": "flag", "description": "List the full registry, including the individual browser tools." }
+                  { "name": "--legacy-mcp", "type": "flag", "description": "List the full registry, including the individual browser tools." },
+                  { "name": "--session-idle-ttl-secs", "type": "number", "description": "Session and isolated browser idle TTL in seconds for direct runtimes (default: 300, max: 28800; also CUA_DRIVER_SESSION_IDLE_TTL_SECS)." }
               ] },
             { "name": "serve",
               "description": "Run the long-lived daemon — backs the proxy/auto-relaunch path on macOS and the autostart Session 1+ daemon on Windows.",
@@ -2269,6 +2299,7 @@ pub fn build_manifest() -> serde_json::Value {
                   { "name": "--dangerously-bypass-approvals", "type": "flag", "description": "Select unrestricted mode and acknowledge its risk." },
                   { "name": "--capability-manifest", "type": "string", "description": "Optional narrow-only tool/resource ceiling; required in bounded mode." },
                   { "name": "--approve-capability-manifest", "type": "flag", "description": "Trusted-launcher confirmation that the exact capability manifest was reviewed." },
+                  { "name": "--session-idle-ttl-secs", "type": "number", "description": "Session and isolated browser idle TTL in seconds (default: 300, max: 28800; also CUA_DRIVER_SESSION_IDLE_TTL_SECS). Capability manifest idle_timeout can only narrow this limit." },
                   { "name": "--no-permissions-gate", "type": "flag", "description": "Skip the macOS TCC first-launch gate." },
                   { "name": "--no-automation-prompts", "type": "flag", "description": "Refuse scripting actions without granted macOS Automation consent." },
                   { "name": "--embedded", "type": "flag", "description": "Run embedded inside a host app: inherit the host's TCC grants, never prompt or relaunch. Also CUA_DRIVER_EMBEDDED=1." },
@@ -4804,7 +4835,8 @@ fn cli_docs_literal() -> serde_json::Value {
                     {"name":"cursor-theme","short_name":null,"help":"Select an installed cursor theme id.","type":"String","default_value":"cua.default","is_optional":true},
                     {"name":"cursor-reduced-motion","short_name":null,"help":"Follow the OS setting, force still frames, or allow animation: auto, on, or off.","type":"String","default_value":"auto","is_optional":true},
                     {"name":"grant","short_name":null,"help":"Pre-authorize a residual standard-mode boundary for a newly launched runtime. Repeatable; supported value: existing-profile.","type":"String","default_value":null,"is_optional":true,"is_repeatable":true},
-                    {"name":"pid","short_name":null,"help":"Serve only the live computer tool, locked to this process. Owns its runtime on every platform.","type":"Number","default_value":null,"is_optional":true}
+                    {"name":"pid","short_name":null,"help":"Serve only the live computer tool, locked to this process. Owns its runtime on every platform.","type":"Number","default_value":null,"is_optional":true},
+                    {"name":"session-idle-ttl-secs","short_name":null,"help":"Session and isolated browser idle TTL in seconds for direct runtimes (1..=28800; also CUA_DRIVER_SESSION_IDLE_TTL_SECS).","type":"Number","default_value":"300","is_optional":true}
                 ],
                 "flags": [
                     {"name":"direct","short_name":null,"help":"Own the runtime in this MCP process; mutually exclusive with --socket.","default_value":false},
@@ -4859,6 +4891,7 @@ fn cli_docs_literal() -> serde_json::Value {
                     {"name":"permission-mode","short_name":null,"help":"Immutable agent authorization mode: standard, bounded, or unrestricted.","type":"String","default_value":"standard","is_optional":true},
                     {"name":"grant","short_name":null,"help":"Pre-authorize a residual standard-mode boundary. Repeatable; supported value: existing-profile.","type":"String","default_value":null,"is_optional":true,"is_repeatable":true},
                     {"name":"capability-manifest","short_name":null,"help":"Optional narrow-only tool/resource ceiling; required in bounded mode.","type":"Path","default_value":null,"is_optional":true},
+                    {"name":"session-idle-ttl-secs","short_name":null,"help":"Session and isolated browser idle TTL in seconds (1..=28800; also CUA_DRIVER_SESSION_IDLE_TTL_SECS). Capability manifest idle_timeout can only narrow this limit.","type":"Number","default_value":"300","is_optional":true},
                     {"name":"host-bundle-id","short_name":null,"help":"Advisory host bundle id label echoed in check_permissions output (embedded mode).","type":"String","default_value":null,"is_optional":true},
                     {"name":"cursor-theme","short_name":null,"help":"Installed cursor theme id for the agent cursor overlay.","type":"String","default_value":"cua.default","is_optional":true},
                     {"name":"cursor-reduced-motion","short_name":null,"help":"Agent cursor motion: auto follows the OS setting, on forces still frames, off allows animation.","type":"String","default_value":"auto","is_optional":true},
@@ -6525,7 +6558,12 @@ mod tests {
         use crate::live::Grant;
         let parse = |argv: &[&str]| {
             let argv = args(argv);
-            mcp_command(&argv, flag_value(&argv, "--socket"), Vec::new())
+            mcp_command(
+                &argv,
+                flag_value(&argv, "--socket"),
+                Vec::new(),
+                flag_value(&argv, "--session-idle-ttl-secs"),
+            )
         };
         for (argv, live, legacy, direct) in [
             (&["mcp"][..], None, false, false),
@@ -6656,9 +6694,12 @@ mod tests {
             &[
                 "serve",
                 "--no-automation-prompts",
+                "--session-idle-ttl-secs",
+                "1800",
                 "--grant",
                 "existing-profile",
             ],
+            &["serve", "--session-idle-ttl-secs=1800"],
             &["serve", "-psn_0_12345"],
             &[
                 "mcp",
@@ -6668,7 +6709,15 @@ mod tests {
                 "--host-bundle-id",
                 "com.example",
             ],
-            &["mcp", "--direct", "--no-overlay", "--glide-ms", "200"],
+            &[
+                "mcp",
+                "--direct",
+                "--session-idle-ttl-secs",
+                "1800",
+                "--no-overlay",
+                "--glide-ms",
+                "200",
+            ],
             &["--socket", "/s"],
             &["status", "--socket", "/s", "--pid-file", "/p"],
             &["--pid-file=/p", "status", "--socket=/s"],

@@ -23,12 +23,10 @@ use crate::error::status;
 /// Limitation reported when no registry is linked.
 pub const NO_REGISTRY: &str = "this cua-spacesd build has no cua-driver tool registry";
 
-/// How long a driver session may sit unused before it ends (the documented
-/// five minutes; `CUA_DRIVER_RS_SESSION_IDLE_TTL_SECS` overrides it, as it
-/// does for `cua-driver mcp`).
-const SESSION_IDLE_TTL: Duration = Duration::from_secs(300);
-/// How often idle sessions are looked for.
+/// Maximum interval between idle-session sweeps (short TTLs sweep more often).
 const SESSION_SWEEP_EVERY: Duration = Duration::from_secs(30);
+/// Minimum interval between idle-session sweeps so very short TTLs do not spin.
+const MIN_SESSION_SWEEP_EVERY: Duration = Duration::from_millis(200);
 
 /// Ends driver sessions idle past `ttl`, every `every`, until the task is
 /// dropped. The standalone driver and `DriverRuntime` run this sweep; the
@@ -65,12 +63,19 @@ fn start_idle_sweep() {
         return;
     }
     STARTED.call_once(|| {
-        let ttl = std::env::var("CUA_DRIVER_RS_SESSION_IDLE_TTL_SECS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .filter(|v| *v > 0)
-            .map_or(SESSION_IDLE_TTL, Duration::from_secs);
-        drop(spawn_idle_sweep(SESSION_SWEEP_EVERY, ttl));
+        let ttl = match cua_driver_core::session::configured_session_idle_ttl() {
+            Ok(ttl) => ttl,
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    default_secs = cua_driver_core::session::DEFAULT_SESSION_IDLE_TTL.as_secs(),
+                    "invalid session idle TTL configuration; falling back to default"
+                );
+                cua_driver_core::session::DEFAULT_SESSION_IDLE_TTL
+            }
+        };
+        let sweep_every = (ttl / 2).clamp(MIN_SESSION_SWEEP_EVERY, SESSION_SWEEP_EVERY);
+        drop(spawn_idle_sweep(sweep_every, ttl));
     });
 }
 

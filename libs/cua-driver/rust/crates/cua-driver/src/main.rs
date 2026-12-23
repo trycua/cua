@@ -94,7 +94,16 @@ fn configure_startup_permission_mode(
     capability_manifest: Option<&str>,
     approve_capability_manifest: bool,
     grants: &[String],
+    session_idle_ttl_secs: Option<&str>,
 ) -> anyhow::Result<()> {
+    if let Some(raw_ttl) = session_idle_ttl_secs {
+        let ttl = cua_driver_core::session::parse_session_idle_ttl_secs(raw_ttl)
+            .map_err(anyhow::Error::msg)?;
+        std::env::set_var(
+            cua_driver_core::session::SESSION_IDLE_TTL_SECS_ENV,
+            ttl.as_secs().to_string(),
+        );
+    }
     if let Some(mode) = permission_mode {
         std::env::set_var(cua_driver_core::authorization::PERMISSION_MODE_ENV, mode);
     } else if dangerously_bypass_approvals
@@ -609,6 +618,7 @@ fn dispatch() -> i32 {
             no_permissions_gate,
             no_automation_prompts,
             grants,
+            session_idle_ttl_secs,
         } => {
             // Claim the socket before building the desktop runtime, so from
             // here on `stop` and `status` see this launch as starting. A
@@ -622,6 +632,7 @@ fn dispatch() -> i32 {
                 capability_manifest.as_deref(),
                 approve_capability_manifest,
                 &grants,
+                session_idle_ttl_secs.as_deref(),
             ) {
                 eprintln!("cua-driver: authorization startup error: {error}");
                 return Platform::STARTUP_AUTHORIZATION_EXIT;
@@ -779,12 +790,21 @@ fn dispatch() -> i32 {
             text_only,
             live,
             legacy,
+            session_idle_ttl_secs,
         } => {
             // A host-locked process never falls back to another surface.
             if let Some(grant) = live.filter(|grant| grant.pid.is_some()) {
-                return live::main(grant, Vec::new());
+                return live::main(grant, Vec::new(), session_idle_ttl_secs);
             }
-            return match run_mcp(socket, direct, grants, text_only, live, legacy) {
+            return match run_mcp(
+                socket,
+                direct,
+                grants,
+                text_only,
+                live,
+                legacy,
+                session_idle_ttl_secs,
+            ) {
                 Ok(status) => status,
                 Err(e) => {
                     eprintln!("cua-driver-rs: {e}");
@@ -837,6 +857,7 @@ fn run_mcp(
     text_only: bool,
     live: Option<live::Grant>,
     legacy: bool,
+    session_idle_ttl_secs: Option<String>,
 ) -> anyhow::Result<i32> {
     let startup_started = std::time::Instant::now();
     // Typed envelopes are answered or relayed outside the stdio loops that
@@ -857,7 +878,14 @@ fn run_mcp(
     );
     if direct_runtime {
         if !packed && live.is_none() {
-            configure_startup_permission_mode(None, false, None, false, &grants)?;
+            configure_startup_permission_mode(
+                None,
+                false,
+                None,
+                false,
+                &grants,
+                session_idle_ttl_secs.as_deref(),
+            )?;
         }
         telemetry::capture_mcp_startup_completed(
             "sdk_owned_runtime",
@@ -870,31 +898,45 @@ fn run_mcp(
             // `--live` and `--foreground` refuse every legacy selector at
             // parse time, so they always reach this surface.
             let grant = live.unwrap_or_default();
-            return Ok(live::main(grant, grants));
+            return Ok(live::main(grant, grants, session_idle_ttl_secs));
         }
         run_mcp_direct(text_only).map(|()| 0)
-    } else if packed || live.is_some() {
-        let grant = live.unwrap_or_default();
-        cli::run_packed_mcp_via_daemon_proxy(socket, &grants, grant, |daemon, success, reason| {
-            telemetry::capture_mcp_startup_completed(
-                "daemon_proxy",
-                daemon.telemetry_value(),
-                success,
-                reason,
-                startup_started.elapsed(),
-            )
-        })
-        .map(|()| 0)
     } else {
-        cli::run_mcp_via_daemon_proxy(socket, &grants, text_only, |daemon, success, reason| {
-            telemetry::capture_mcp_startup_completed(
-                "daemon_proxy",
-                daemon.telemetry_value(),
-                success,
-                reason,
-                startup_started.elapsed(),
+        if let Some(raw_ttl) = session_idle_ttl_secs.as_deref() {
+            cua_driver_core::session::parse_session_idle_ttl_secs(raw_ttl)
+                .map_err(anyhow::Error::msg)?;
+            anyhow::bail!(
+                "--session-idle-ttl-secs configures the runtime and is supported on `cua-driver serve` and direct `cua-driver mcp --direct`; start `cua-driver serve --session-idle-ttl-secs <seconds>` and connect with `cua-driver mcp --socket <path>`"
+            );
+        }
+        if packed || live.is_some() {
+            let grant = live.unwrap_or_default();
+            cli::run_packed_mcp_via_daemon_proxy(
+                socket,
+                &grants,
+                grant,
+                |daemon, success, reason| {
+                    telemetry::capture_mcp_startup_completed(
+                        "daemon_proxy",
+                        daemon.telemetry_value(),
+                        success,
+                        reason,
+                        startup_started.elapsed(),
+                    )
+                },
             )
-        })
-        .map(|()| 0)
+            .map(|()| 0)
+        } else {
+            cli::run_mcp_via_daemon_proxy(socket, &grants, text_only, |daemon, success, reason| {
+                telemetry::capture_mcp_startup_completed(
+                    "daemon_proxy",
+                    daemon.telemetry_value(),
+                    success,
+                    reason,
+                    startup_started.elapsed(),
+                )
+            })
+            .map(|()| 0)
+        }
     }
 }

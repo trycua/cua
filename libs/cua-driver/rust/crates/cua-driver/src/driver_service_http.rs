@@ -27,6 +27,7 @@ const MAX_BODY: usize = 1024 * 1024;
 const MAX_RESPONSE: usize = 16 * 1024 * 1024;
 const MAX_CONNECTIONS: usize = 64;
 const MAX_EXCHANGES: usize = 32;
+#[cfg(test)]
 const IDLE: Duration = Duration::from_secs(300);
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 type Factory = dyn Fn() -> Result<(Arc<DriverEnvelopeReceiver>, String), String> + Send + Sync;
@@ -93,8 +94,9 @@ impl Service {
     }
 
     pub(crate) fn reap(&self) {
+        let idle_ttl = cua_driver_core::session::default_session_idle_ttl();
         self.entries.lock().unwrap().retain(|_, entry| {
-            if entry.active == 0 && entry.touched.elapsed() >= IDLE {
+            if entry.active == 0 && entry.touched.elapsed() >= idle_ttl {
                 entry.receiver.close();
                 false
             } else {

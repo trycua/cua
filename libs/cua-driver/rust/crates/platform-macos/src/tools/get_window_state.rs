@@ -553,7 +553,9 @@ impl Tool for GetWindowStateTool {
                             .put_image(session_id.as_deref(), pid, read);
                     }
                     if !observation_only {
-                        screenshot_resize_scale = Some(orig_w as f64 / w as f64);
+                        screenshot_resize_scale = Some(
+                            cua_driver_core::element_frame::capture_scale((w, h), (orig_w, orig_h)),
+                        );
                     }
                     Some((png, file_path, w, h, orig_w, orig_h, bounds, scale))
                 }
@@ -575,6 +577,9 @@ impl Tool for GetWindowStateTool {
 
         // Capture screenshot dimensions before consuming.
         let screenshot_dims = screenshot.as_ref().map(|(_, _, w, h, _, _, _, _)| (*w, *h));
+        let screenshot_original_dims = screenshot
+            .as_ref()
+            .map(|(_, _, _, _, orig_w, orig_h, _, _)| (*orig_w, *orig_h));
         let screenshot_file_path = screenshot
             .as_ref()
             .and_then(|(_, fp, _, _, _, _, _, _)| fp.clone());
@@ -953,6 +958,16 @@ impl Tool for GetWindowStateTool {
         if let Some((sw, sh)) = screenshot_dims {
             structured["screenshot_width"] = serde_json::json!(sw);
             structured["screenshot_height"] = serde_json::json!(sh);
+            if let Some(orig) = screenshot_original_dims {
+                cua_driver_core::element_frame::publish_frame_dimensions(
+                    &mut structured,
+                    (sw, sh),
+                    orig,
+                );
+            }
+            if !observation_only {
+                cua_driver_core::element_frame::publish_coordinate_space(&mut structured, sw, sh);
+            }
             // Surface 7: emit an explicit `screenshot_mime_type` on the
             // structured payload so consumers don't have to sniff the magic
             // bytes off the base64 PNG (`iVBOR` = PNG, `/9j/` = JPEG) to
@@ -1026,6 +1041,7 @@ impl Tool for GetWindowStateTool {
                 cua_driver_core::window_inspection::BrowserChromeCaptureCoverage::MayBeIncomplete,
             ),
         );
+        cua_driver_core::element_frame::publish_window_coordinate_frame(&mut structured);
         if display_only {
             cua_driver_core::window_state_view::mark_display_only(&mut structured);
         }

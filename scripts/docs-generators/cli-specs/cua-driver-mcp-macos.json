@@ -563,6 +563,27 @@
       "description": "Optional capture ID from get_window_state or get_desktop_state. With x,y it is consumed atomically; stale or mismatched captures are refused.",
       "type": "string"
      },
+     "coordinate_space": {
+      "additionalProperties": false,
+      "description": "Pixel dimensions of the screenshot image your coordinates were read from, when a host or model client rescaled the image returned by get_window_state or get_desktop_state. Omit when coordinates are already in the returned screenshot's screenshot_width x screenshot_height space. The driver scales each axis from this space into the returned screenshot before applying its own capture scale, preventing drift from host-side resizing.",
+      "properties": {
+       "height": {
+        "description": "Positive height of the rescaled screenshot (or coordinate grid) in which y coordinates are measured.",
+        "minimum": 0,
+        "type": "number"
+       },
+       "width": {
+        "description": "Positive width of the rescaled screenshot (or coordinate grid) in which x coordinates are measured.",
+        "minimum": 0,
+        "type": "number"
+       }
+      },
+      "required": [
+       "width",
+       "height"
+      ],
+      "type": "object"
+     },
      "count": {
       "description": "Click count (pixel path only). Default 1.",
       "type": "integer"
@@ -678,6 +699,27 @@
    "input_schema": {
     "additionalProperties": false,
     "properties": {
+     "coordinate_space": {
+      "additionalProperties": false,
+      "description": "Pixel dimensions of the screenshot image your coordinates were read from, when a host or model client rescaled the image returned by get_window_state or get_desktop_state. Omit when coordinates are already in the returned screenshot's screenshot_width x screenshot_height space. The driver scales each axis from this space into the returned screenshot before applying its own capture scale, preventing drift from host-side resizing.",
+      "properties": {
+       "height": {
+        "description": "Positive height of the rescaled screenshot (or coordinate grid) in which y coordinates are measured.",
+        "minimum": 0,
+        "type": "number"
+       },
+       "width": {
+        "description": "Positive width of the rescaled screenshot (or coordinate grid) in which x coordinates are measured.",
+        "minimum": 0,
+        "type": "number"
+       }
+      },
+      "required": [
+       "width",
+       "height"
+      ],
+      "type": "object"
+     },
      "delivery_mode": {
       "description": "Default \"background\": no fronting or focus steal. \"foreground\": briefly front the target, act, then restore the prior app; the last resort when background did not land.",
       "enum": [
@@ -738,6 +780,27 @@
    "input_schema": {
     "additionalProperties": false,
     "properties": {
+     "coordinate_space": {
+      "additionalProperties": false,
+      "description": "Pixel dimensions of the screenshot image your coordinates were read from, when a host or model client rescaled the image returned by get_window_state or get_desktop_state. Omit when coordinates are already in the returned screenshot's screenshot_width x screenshot_height space. The driver scales each axis from this space into the returned screenshot before applying its own capture scale, preventing drift from host-side resizing.",
+      "properties": {
+       "height": {
+        "description": "Positive height of the rescaled screenshot (or coordinate grid) in which y coordinates are measured.",
+        "minimum": 0,
+        "type": "number"
+       },
+       "width": {
+        "description": "Positive width of the rescaled screenshot (or coordinate grid) in which x coordinates are measured.",
+        "minimum": 0,
+        "type": "number"
+       }
+      },
+      "required": [
+       "width",
+       "height"
+      ],
+      "type": "object"
+     },
      "delivery_mode": {
       "description": "Default \"background\": no fronting or focus steal. \"foreground\": briefly front the target, act, then restore the prior app; the last resort when background did not land.",
       "enum": [
@@ -813,6 +876,27 @@
        "middle"
       ],
       "type": "string"
+     },
+     "coordinate_space": {
+      "additionalProperties": false,
+      "description": "Pixel dimensions of the screenshot image your coordinates were read from, when a host or model client rescaled the image returned by get_window_state or get_desktop_state. Omit when coordinates are already in the returned screenshot's screenshot_width x screenshot_height space. The driver scales each axis from this space into the returned screenshot before applying its own capture scale, preventing drift from host-side resizing.",
+      "properties": {
+       "height": {
+        "description": "Positive height of the rescaled screenshot (or coordinate grid) in which y coordinates are measured.",
+        "minimum": 0,
+        "type": "number"
+       },
+       "width": {
+        "description": "Positive width of the rescaled screenshot (or coordinate grid) in which x coordinates are measured.",
+        "minimum": 0,
+        "type": "number"
+       }
+      },
+      "required": [
+       "width",
+       "height"
+      ],
+      "type": "object"
      },
      "delivery_mode": {
       "description": "Window-scoped drag on macOS: \"background\" (default) posts the press, drag and release to the exact window (window_id required) without moving the pointer, raising the window or taking the user's focus. \"foreground\" briefly fronts the window, drives the physical pointer through the gesture, then restores the prior frontmost app; use it only when a background drag had no effect. Desktop scope ignores this field.",
@@ -942,6 +1026,27 @@
    "input_schema": {
     "additionalProperties": false,
     "properties": {
+     "coordinate_space": {
+      "additionalProperties": false,
+      "description": "Pixel dimensions of the screenshot image your coordinates were read from, when a host or model client rescaled the image returned by get_window_state or get_desktop_state. Omit when coordinates are already in the returned screenshot's screenshot_width x screenshot_height space. The driver scales each axis from this space into the returned screenshot before applying its own capture scale, preventing drift from host-side resizing.",
+      "properties": {
+       "height": {
+        "description": "Positive height of the rescaled screenshot (or coordinate grid) in which y coordinates are measured.",
+        "minimum": 0,
+        "type": "number"
+       },
+       "width": {
+        "description": "Positive width of the rescaled screenshot (or coordinate grid) in which x coordinates are measured.",
+        "minimum": 0,
+        "type": "number"
+       }
+      },
+      "required": [
+       "width",
+       "height"
+      ],
+      "type": "object"
+     },
      "delay_ms": {
       "description": "Ms between characters in the CGEvent fallback. Default 0: characters go in batched key events, fast. Set a positive value for one paced key per character (debounced search boxes).",
       "maximum": 200,
@@ -1059,6 +1164,27 @@
    "input_schema": {
     "additionalProperties": false,
     "properties": {
+     "coordinate_space": {
+      "additionalProperties": false,
+      "description": "Pixel dimensions of the screenshot image your coordinates were read from, when a host or model client rescaled the image returned by get_window_state or get_desktop_state. Omit when coordinates are already in the returned screenshot's screenshot_width x screenshot_height space. The driver scales each axis from this space into the returned screenshot before applying its own capture scale, preventing drift from host-side resizing.",
+      "properties": {
+       "height": {
+        "description": "Positive height of the rescaled screenshot (or coordinate grid) in which y coordinates are measured.",
+        "minimum": 0,
+        "type": "number"
+       },
+       "width": {
+        "description": "Positive width of the rescaled screenshot (or coordinate grid) in which x coordinates are measured.",
+        "minimum": 0,
+        "type": "number"
+       }
+      },
+      "required": [
+       "width",
+       "height"
+      ],
+      "type": "object"
+     },
      "delivery_mode": {
       "description": "Default \"background\": no fronting or focus steal. \"foreground\": briefly front the window, act, restore the prior app; last resort when background did not land.",
       "enum": [
@@ -1173,6 +1299,27 @@
    "input_schema": {
     "additionalProperties": false,
     "properties": {
+     "coordinate_space": {
+      "additionalProperties": false,
+      "description": "Pixel dimensions of the screenshot image your coordinates were read from, when a host or model client rescaled the image returned by get_window_state or get_desktop_state. Omit when coordinates are already in the returned screenshot's screenshot_width x screenshot_height space. The driver scales each axis from this space into the returned screenshot before applying its own capture scale, preventing drift from host-side resizing.",
+      "properties": {
+       "height": {
+        "description": "Positive height of the rescaled screenshot (or coordinate grid) in which y coordinates are measured.",
+        "minimum": 0,
+        "type": "number"
+       },
+       "width": {
+        "description": "Positive width of the rescaled screenshot (or coordinate grid) in which x coordinates are measured.",
+        "minimum": 0,
+        "type": "number"
+       }
+      },
+      "required": [
+       "width",
+       "height"
+      ],
+      "type": "object"
+     },
      "delivery_mode": {
       "description": "Default \"background\": no fronting or focus steal. \"foreground\": briefly front the target, act, then restore the prior app; the last resort when background did not land.",
       "enum": [
@@ -1343,6 +1490,27 @@
        "page"
       ],
       "type": "string"
+     },
+     "coordinate_space": {
+      "additionalProperties": false,
+      "description": "Pixel dimensions of the screenshot image your coordinates were read from, when a host or model client rescaled the image returned by get_window_state or get_desktop_state. Omit when coordinates are already in the returned screenshot's screenshot_width x screenshot_height space. The driver scales each axis from this space into the returned screenshot before applying its own capture scale, preventing drift from host-side resizing.",
+      "properties": {
+       "height": {
+        "description": "Positive height of the rescaled screenshot (or coordinate grid) in which y coordinates are measured.",
+        "minimum": 0,
+        "type": "number"
+       },
+       "width": {
+        "description": "Positive width of the rescaled screenshot (or coordinate grid) in which x coordinates are measured.",
+        "minimum": 0,
+        "type": "number"
+       }
+      },
+      "required": [
+       "width",
+       "height"
+      ],
+      "type": "object"
      },
      "delivery_mode": {
       "description": "Default \"background\": no fronting or focus steal. \"foreground\": briefly front the window, act, restore the prior app; last resort when background did not land.",
@@ -1566,6 +1734,27 @@
    "input_schema": {
     "additionalProperties": false,
     "properties": {
+     "coordinate_space": {
+      "additionalProperties": false,
+      "description": "Pixel dimensions of the screenshot image your coordinates were read from, when a host or model client rescaled the image returned by get_window_state or get_desktop_state. Omit when coordinates are already in the returned screenshot's screenshot_width x screenshot_height space. The driver scales each axis from this space into the returned screenshot before applying its own capture scale, preventing drift from host-side resizing.",
+      "properties": {
+       "height": {
+        "description": "Positive height of the rescaled screenshot (or coordinate grid) in which y coordinates are measured.",
+        "minimum": 0,
+        "type": "number"
+       },
+       "width": {
+        "description": "Positive width of the rescaled screenshot (or coordinate grid) in which x coordinates are measured.",
+        "minimum": 0,
+        "type": "number"
+       }
+      },
+      "required": [
+       "width",
+       "height"
+      ],
+      "type": "object"
+     },
      "cursor_id": {
       "description": "Cursor instance to move. Default: 'default'.",
       "type": "string"
@@ -2124,6 +2313,27 @@
    "input_schema": {
     "additionalProperties": false,
     "properties": {
+     "coordinate_space": {
+      "additionalProperties": false,
+      "description": "Pixel dimensions of the screenshot image your coordinates were read from, when a host or model client rescaled the image returned by get_window_state or get_desktop_state. Omit when coordinates are already in the returned screenshot's screenshot_width x screenshot_height space. The driver scales each axis from this space into the returned screenshot before applying its own capture scale, preventing drift from host-side resizing.",
+      "properties": {
+       "height": {
+        "description": "Positive height of the rescaled screenshot (or coordinate grid) in which y coordinates are measured.",
+        "minimum": 0,
+        "type": "number"
+       },
+       "width": {
+        "description": "Positive width of the rescaled screenshot (or coordinate grid) in which x coordinates are measured.",
+        "minimum": 0,
+        "type": "number"
+       }
+      },
+      "required": [
+       "width",
+       "height"
+      ],
+      "type": "object"
+     },
      "pid": {
       "description": "Optional target pid. When omitted, the driver resolves the unique current snapshot for this session and window.",
       "type": "integer"

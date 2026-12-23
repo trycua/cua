@@ -76,15 +76,56 @@ def test_only_main_full_events_qualify(event):
     {"repository": {"full_name": "different/repo"}}, {"path": ".github/workflows/other.yml"},
     {"html_url": "https://github.com/example/repo/actions/runs/456"},
     {"head_sha": BASE[:7]}, {"head_sha": "0" * 40}, {"id": True}, {"run_attempt": 0},
-    {"status": "in_progress", "conclusion": None}, {"status": "queued", "conclusion": None},
-    {"status": "waiting", "conclusion": None}, {"status": "in_progress"},
-    {"conclusion": "cancelled"}, {"conclusion": "failure"}, {"conclusion": "timed_out"},
+    {"status": None, "conclusion": None}, {"status": "unknown", "conclusion": None},
+    {"status": "in_progress"}, {"conclusion": "failure"}, {"conclusion": "timed_out"},
+    {"conclusion": "action_required"}, {"conclusion": "startup_failure"},
     {"conclusion": "skipped"}, {"conclusion": "neutral"}, {"conclusion": None},
     {"created_at": (NOW + dt.timedelta(minutes=1)).isoformat()},
 ])
-def test_untrusted_red_or_pending_run_never_falls_through_to_older_green(change):
+def test_untrusted_or_red_run_never_falls_through_to_older_green(change):
     with pytest.raises(gate.Refuse):
         find(answers(run(number=122), run(**change)))
+
+
+@pytest.mark.parametrize("status,conclusion", [
+    ("requested", None), ("pending", None), ("queued", None), ("waiting", None), ("in_progress", None),
+    ("completed", "cancelled"),
+])
+def test_redundant_gate_can_only_yield_to_a_full_success_on_unchanged_inputs(status, conclusion):
+    latest = run(event="schedule", status=status, conclusion=conclusion)
+    with pytest.raises(gate.Refuse, match=f"full gate {conclusion or status} at {latest['html_url']}"):
+        find(answers(latest))
+    assert "Full gate 122" in find(answers(run(number=122), latest))
+    data = answers(run(OTHER, number=122), latest)
+    data[f"repos/{REPO}/compare/{OTHER}...{BASE}"] = comparison(".github/actions/spaces-native/action.yml")
+    assert "Full gate 122" in find(data)
+
+
+def test_pending_and_cancelled_runs_cannot_hide_a_failure():
+    failed = run(number=121, conclusion="failure")
+    with pytest.raises(gate.Refuse, match=f"full gate failure at {failed['html_url']}"):
+        find(answers(run(number=120), failed, run(number=122, conclusion="cancelled"),
+                     run(status="in_progress", conclusion=None)))
+
+
+def test_a_gate_that_finishes_red_during_the_lookback_blocks_reuse():
+    data = answers(run(number=122), run(status="queued", conclusion=None))
+    current = data[f"repos/{REPO}/actions/runs/123"]
+    current.update(status="in_progress")
+    assert "Full gate 122" in find(data)
+    current.update(status="completed", conclusion="failure")
+    with pytest.raises(gate.Refuse, match="gate changed"):
+        find(data)
+
+
+def test_stop_at_changed_inputs_and_remember_the_newest_unfinished_gate():
+    latest = run(status="queued", conclusion=None)
+    data = answers(latest, run(number=122, conclusion="cancelled"), run(OTHER, number=121),
+                   run(HEAD, number=120))
+    data[f"repos/{REPO}/compare/{OTHER}...{BASE}"] = comparison("libs/cua-driver/rust/Cargo.lock")
+    # Even if a still older diff would look clean, the changed input ends the search.
+    with pytest.raises(gate.Refuse, match=f"full gate queued at {latest['html_url']}"):
+        find(data)
 
 
 def test_missing_or_expired_needs_a_new_run():
@@ -197,12 +238,60 @@ def test_only_complete_forward_ungated_diff_can_reuse_an_ancestor():
 @pytest.mark.parametrize("path", [
     "libs/cua-driver/rust/crates/mac/src/lib.rs", "libs/cua-driver/rust/Cargo.lock",
     "libs/cua-driver/rust/Cargo.toml", "libs/cua-driver/scripts/install-local.sh",
-    "scripts/ci/macos/run-hosted-rust-e2e.sh", ".github/actions/rust-cache/action.yml",
+    "scripts/ci/macos/run-hosted-rust-e2e.sh", "scripts/ci/summarize-flaky-cases.sh",
+    ".github/actions/rust-cache/action.yml",
     ".github/scripts/cua_driver_certification.py", ".github/scripts/cua_driver_pr_gate.py",
     ".github/workflows/e2e-rust-macos.yml",
 ])
 def test_stop_at_a_changed_gate_input(path):
     assert find_ancestor(comparison(path)) is None
+
+
+def test_desktop_action_inputs_match_the_workflows_and_push_trigger():
+    workflows = [WORKFLOWS / gate.WORKFLOW, *WORKFLOWS.glob("e2e-rust-*.yml"),
+                 *WORKFLOWS.glob("cd-cua-driver*.yml"), WORKFLOWS / "cd-rust-cua-driver.yml"]
+    actions = set()
+
+    def collect(steps):
+        for step in steps:
+            uses = step.get("uses", "")
+            if not uses.startswith("./.github/actions/"):
+                continue
+            action = uses.removeprefix("./").rstrip("/") + "/"
+            if action not in actions:
+                actions.add(action)
+                # A composite action can itself call another local action.
+                collect(yaml.safe_load((ROOT / action / "action.yml").read_text())["runs"].get("steps", []))
+
+    for path in workflows:
+        for job in yaml.safe_load(path.read_text())["jobs"].values():
+            # CD's publication jobs (e.g. the CDN upload) run outside desktop E2E.
+            if path.name == "cd-rust-cua-driver.yml" and not job.get("name", "").startswith("release gate /"):
+                continue
+            collect(job.get("steps", []))
+
+    push = yaml.safe_load((WORKFLOWS / gate.WORKFLOW).read_text())[True]["push"]
+    assert {p for p in push["paths"] if p.startswith(".github/actions/")} == {a + "**" for a in actions}
+    assert set(gate.DESKTOP_ACTIONS) == actions
+    for action in actions | {".github/actions/spaces-native/", ".github/actions/spaces-rust-slice/"}:
+        for file in ("action.yml", "lib/helper.sh"):
+            diff = comparison(action + file)
+            for push_mode in (False, True):
+                verdict = gate.compare_inputs(lambda _: diff, REPO, OTHER, BASE, for_push=push_mode)
+                assert verdict == ("changed" if action in actions else "same"), (action, file, push_mode)
+
+
+def test_main_gate_serializes_full_runs_and_only_cancels_superseded_pr_runs():
+    workflow = yaml.safe_load((WORKFLOWS / gate.WORKFLOW).read_text())
+    assert workflow["concurrency"] == {
+        "group": (
+            "e2e-gate-${{ github.ref == 'refs/heads/main' && 'main' || "
+            "format('{0}-{1}-{2}', github.event_name, github.event.pull_request.number || github.ref, "
+            "(github.event.action == 'labeled' || github.event.action == 'unlabeled') && "
+            "github.event.label.name != 'e2e-gate' && github.run_id || 'main') }}"
+        ),
+        "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
+    }
 
 
 @pytest.mark.parametrize("change", [
@@ -464,12 +553,13 @@ def test_push_looks_past_replaced_pending_and_green_noop_runs_to_full_main():
     delta.update(commits=[{"sha": BASE}, {"sha": HEAD}], total_commits=2, ahead_by=2)
     data[f"repos/{REPO}/compare/{OTHER}...{HEAD}"] = delta
     assert run_decide("push", data, **env)["run"] == "true"
+    # The pending, no-op and cancelled runs cannot cover the driver edit.
+    with pytest.raises(gate.Refuse, match="full gate in_progress"):
+        gate.find(data.__getitem__, REPO, HEAD, NOW)
     delta["files"].pop()
     out = run_decide("push", data, **env)
     assert out["run"] == "false" and OTHER in out["reason"]
-    # A green no-op or cancelled run cannot authorize a release either.
-    with pytest.raises(gate.Refuse):
-        gate.find(data.__getitem__, REPO, HEAD, NOW)
+    assert "Full gate 127" in gate.find(data.__getitem__, REPO, HEAD, NOW)
 
 
 def test_metadata_skip_cannot_cover_an_uncertified_change_before_the_push():

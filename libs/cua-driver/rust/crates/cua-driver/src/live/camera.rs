@@ -14,6 +14,7 @@ use super::{
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use cua_driver_core::image_utils::{png_bytes_to_jpeg, ScreenshotEncoding};
+use image::GenericImageView;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::VecDeque, sync::Arc, time::Duration};
@@ -166,9 +167,45 @@ fn digest(frame: &Value) -> [u8; 32] {
     Sha256::digest(frame["data"].as_str().unwrap_or_default().as_bytes()).into()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Keep the actor's lossless image independent of the rolling preview history.
+struct Anchor {
+    hash: [u8; 32],
+    frame: Arc<Value>,
+}
+
+fn targets_match(anchor: &Value, latest: &Value, points: &[[u32; 2]]) -> bool {
+    // A 65-pixel square in the same image coordinates the actor used.
+    const RADIUS: u32 = 32;
+    let decode = |frame: &Value| {
+        if frame["mimeType"] != "image/png" {
+            return None;
+        }
+        let png = STANDARD.decode(frame["data"].as_str()?).ok()?;
+        image::load_from_memory_with_format(&png, image::ImageFormat::Png).ok()
+    };
+    let (Some(before), Some(after)) = (decode(anchor), decode(latest)) else {
+        return false;
+    };
+    let (width, height) = before.dimensions();
+    before.dimensions() == after.dimensions()
+        && points.iter().all(|&[x, y]| {
+            if x >= width || y >= height {
+                return false;
+            }
+            let left = x.saturating_sub(RADIUS);
+            let top = y.saturating_sub(RADIUS);
+            let w = x.saturating_add(RADIUS + 1).min(width) - left;
+            let h = y.saturating_add(RADIUS + 1).min(height) - top;
+            before.crop_imm(left, top, w, h) == after.crop_imm(left, top, w, h)
+        })
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub enum FrameCheck {
     Anchor,
+    /// Match the image dimensions and each static target. A scroll-only
+    /// plan has no static targets and still needs matching dimensions.
+    Points(Vec<[u32; 2]>),
     #[cfg(feature = "experimental-realtime")]
     WaitForAnchor,
     Surface,
@@ -177,8 +214,8 @@ pub enum FrameCheck {
 impl FrameCheck {
     /// The check compares the view's original pixels before the first input.
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-    pub fn is_anchor(self) -> bool {
-        self != Self::Surface
+    pub fn is_anchor(&self) -> bool {
+        *self != Self::Surface
     }
 }
 
@@ -191,7 +228,7 @@ pub struct Camera {
     lease: watch::Sender<Instant>,
     request: watch::Sender<preview::Demand>,
     // The current view's frame. None until the first view.
-    anchor: Option<[u8; 32]>,
+    anchor: Option<Anchor>,
     // Frames can arrive between reporting the previous film and issuing
     // the next actor view. Account for them without waking that view's wait.
     reported: (u64, u64),
@@ -381,7 +418,12 @@ impl Camera {
     pub fn renew(&mut self, frame: &Value) -> bool {
         self.view_sequence = self.film.borrow().sequence;
         self.lease.send_replace(Instant::now());
-        self.anchor.replace(digest(frame)).is_none()
+        self.anchor
+            .replace(Anchor {
+                hash: digest(frame),
+                frame: Arc::new(frame.clone()),
+            })
+            .is_none()
     }
 
     /// Why the latest capture after this view failed, until a capture succeeds.
@@ -423,25 +465,30 @@ impl Camera {
         }
     }
 
-    pub async fn verify_pixels(&mut self, check: FrameCheck) -> Result<()> {
+    pub async fn verify_pixels(&mut self, check: &FrameCheck) -> Result<()> {
         let start = Instant::now();
         let _reading = Reading::start(&self.request);
         let sample = self
             .film
             .wait_for(|f| f.ended || f.sampled_at.is_some_and(|at| at >= start));
-        let (mut ended, mut fault, mut latest) = {
+        let (mut ended, mut fault, mut latest, image) = {
             let fresh = tokio::time::timeout(Duration::from_millis(1500), sample)
                 .await
                 .context("verification frame timed out")?
                 .context("verification stream closed")?;
-            (fresh.ended, fresh.fault.clone(), fresh.latest)
+            (
+                fresh.ended,
+                fresh.fault.clone(),
+                fresh.latest,
+                fresh.recent.back().map(|(_, image)| image.clone()),
+            )
         };
+        let anchor = self.anchor.as_ref().map(|a| a.hash);
         // A blinking caret may be in its opposite phase. For push clients
         // only, allow one transition back to the *exact* actor frame.
         // Never rebase onto a preview, accept a third image, or retry input.
         #[cfg(feature = "experimental-realtime")]
-        if check == FrameCheck::WaitForAnchor && !ended && fault.is_none() && latest != self.anchor
-        {
+        if *check == FrameCheck::WaitForAnchor && !ended && fault.is_none() && latest != anchor {
             let other = latest;
             let change = self
                 .film
@@ -460,16 +507,27 @@ impl Camera {
         if let Some(reason) = fault {
             anyhow::bail!("{reason}");
         }
-        ensure!(
-            check == FrameCheck::Surface || latest == self.anchor,
-            "pixels changed"
-        );
-        Ok(())
+        if *check == FrameCheck::Surface || (anchor.is_some() && latest == anchor) {
+            return Ok(());
+        }
+        // Decode only on a hash mismatch. Use the exact fresh sample above,
+        // even if the preview advances while the blocking work runs.
+        if let (FrameCheck::Points(points), Some(anchor), Some(image)) =
+            (check, &self.anchor, image)
+        {
+            let before = anchor.frame.clone();
+            let points = points.clone();
+            if tokio::task::spawn_blocking(move || targets_match(&before, &image, &points)).await? {
+                return Ok(());
+            }
+        }
+        anyhow::bail!("pixels changed")
     }
 
     pub async fn wait_for_change(&mut self, duration: Duration) -> bool {
         let _reading = Reading::start(&self.request);
         let from = *self.lease.borrow();
+        let anchor = self.anchor.as_ref().map(|a| a.hash);
         tokio::time::timeout(
             duration,
             self.film.wait_for(|f| {
@@ -477,7 +535,7 @@ impl Camera {
                     || (f.sampled_at.is_some_and(|at| at >= from)
                         && (f.fault.is_some()
                             || f.sequence > self.view_sequence + 1
-                            || f.latest.is_some_and(|hash| Some(hash) != self.anchor)))
+                            || f.latest.is_some_and(|hash| Some(hash) != anchor)))
             }),
         )
         .await
@@ -489,7 +547,7 @@ impl Camera {
     /// satisfied wait_for_change. A repaint is not proof of a correct edit.
     pub async fn response_since(&mut self, start: Instant, until: Instant) -> bool {
         let _reading = Reading::start(&self.request);
-        let anchor = self.anchor;
+        let anchor = self.anchor.as_ref().map(|a| a.hash);
         let response = self.film.wait_for(|film| {
             film.ended
                 || film.recent.back().is_some_and(|(at, _)| {
@@ -575,7 +633,7 @@ mod tests {
         let mut film = Film::default();
         film.push(Instant::now(), matching.clone());
         let (sender, receiver) = watch::channel(film);
-        let camera = Camera {
+        let mut camera = Camera {
             window: 1,
             settings: Capture::default(),
             backend: "sampled",
@@ -585,10 +643,91 @@ mod tests {
             reported: (0, 0),
             view_sequence: 0,
             film: receiver,
-            anchor: Some(digest(matching)),
+            anchor: None,
             worker: tokio::spawn(std::future::pending()),
         };
+        assert!(camera.renew(matching));
         (sender, camera)
+    }
+
+    fn png(width: u32, changed: Option<[u32; 2]>) -> Value {
+        let mut image = image::RgbaImage::from_pixel(width, 100, image::Rgba([0, 0, 0, 255]));
+        if let Some([x, y]) = changed {
+            image.put_pixel(x, y, image::Rgba([1, 0, 0, 255]));
+        }
+        let bytes = cua_driver_core::image_utils::encode_rgba_to_png(&image, width, 100).unwrap();
+        json!({"mimeType":"image/png","data":STANDARD.encode(bytes)})
+    }
+
+    async fn verify_frame(
+        camera: &mut Camera,
+        sender: &watch::Sender<Film>,
+        check: &FrameCheck,
+        frame: Value,
+    ) -> Result<()> {
+        let sample = async {
+            sender.send_modify(|film| {
+                film.push(Instant::now(), frame);
+            });
+        };
+        let (result, ()) = tokio::join!(biased; camera.verify_pixels(check), sample);
+        result
+    }
+
+    #[tokio::test]
+    async fn animation_outside_a_click_does_not_replace_the_actor_frame() {
+        let (sender, mut camera) = camera(&png(200, None));
+        let click = FrameCheck::Points(vec![[50, 50]]);
+        // Roll the original frame out of preview history while the actor thinks.
+        for x in 0..=HISTORY {
+            sender.send_modify(|f| {
+                f.push(Instant::now(), png(200, Some([150 + x as u32, 50])));
+            });
+        }
+        let animated = png(200, Some([150, 50]));
+        verify_frame(&mut camera, &sender, &click, animated.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            verify_frame(&mut camera, &sender, &FrameCheck::Anchor, animated)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "pixels changed"
+        );
+    }
+
+    #[tokio::test]
+    async fn scrolling_allows_motion_under_the_pointer_but_not_a_resize() {
+        let (sender, mut camera) = camera(&png(200, None));
+        let scroll = FrameCheck::Points(vec![]);
+        verify_frame(&mut camera, &sender, &scroll, png(200, Some([50, 50])))
+            .await
+            .unwrap();
+        assert!(verify_frame(&mut camera, &sender, &scroll, png(201, None))
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn a_change_near_any_planned_point_or_a_resize_still_refuses_input() {
+        let (sender, mut camera) = camera(&png(200, None));
+        let clicks = FrameCheck::Points(vec![[50, 50], [199, 99]]);
+        for frame in [
+            png(200, Some([50, 50])),
+            png(200, Some([45, 57])),
+            png(200, Some([199, 99])),
+            png(201, None),
+            json!({"mimeType":"image/png","data":"not a PNG"}),
+        ] {
+            assert_eq!(
+                verify_frame(&mut camera, &sender, &clicks, frame)
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                "pixels changed"
+            );
+        }
     }
 
     #[tokio::test]
@@ -761,7 +900,7 @@ mod tests {
         camera.lease.send_replace(Instant::now());
         assert_eq!(camera.fault(), None);
         {
-            let check = camera.verify_pixels(FrameCheck::Surface);
+            let check = camera.verify_pixels(&FrameCheck::Surface);
             tokio::pin!(check);
             tokio::select! {
                 biased;
@@ -787,7 +926,7 @@ mod tests {
             f.push(Instant::now(), same.clone());
         });
         assert_eq!(camera.fault(), None);
-        let check = camera.verify_pixels(FrameCheck::Anchor);
+        let check = camera.verify_pixels(&FrameCheck::Anchor);
         tokio::pin!(check);
         tokio::select! {
             biased;
@@ -823,7 +962,7 @@ mod tests {
                 });
             };
             let (result, ()) =
-                tokio::join!(biased; camera.verify_pixels(FrameCheck::WaitForAnchor), samples);
+                tokio::join!(biased; camera.verify_pixels(&FrameCheck::WaitForAnchor), samples);
             assert_eq!(result.err().map(|e| e.to_string()).as_deref(), expected);
         }
     }
@@ -832,7 +971,7 @@ mod tests {
     async fn pixel_guard_requires_a_new_sample_even_when_cached_pixels_match() {
         let (sender, mut camera) = camera(&json!({"data":"same"}));
         for check in [FrameCheck::Anchor, FrameCheck::Surface] {
-            let sample = camera.verify_pixels(check);
+            let sample = camera.verify_pixels(&check);
             tokio::pin!(sample);
             tokio::select! {
                 biased;
@@ -851,7 +990,7 @@ mod tests {
         sender.send_modify(|f| f.ended = true);
         assert_eq!(
             camera
-                .verify_pixels(FrameCheck::Surface)
+                .verify_pixels(&FrameCheck::Surface)
                 .await
                 .unwrap_err()
                 .to_string(),

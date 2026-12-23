@@ -134,7 +134,7 @@ pub(in crate::live) fn tool() -> Value {
     let step = |key: &str, properties: Value| json!({"type":"object","properties":properties,"required":[key],"additionalProperties":false});
     json!({
         "name":"browser",
-        "description":"{} attaches to the selected or front browser and shows tabs, CSS controls @(x,y), text and changes. query searches the full page (a|b). image:true adds a screenshot. steps run in order until error: eval JS in page V8 (awaited), cdp e.g. Page.navigate with params.url or trusted Input.*, tab by id.",
+        "description":"Check browser.cdp in apps first. For grant_required or unavailable use computer. For endpoint_required remote debugging must already be enabled. {} attaches to the selected or front browser without launching one and shows tabs, CSS controls @(x,y), text and changes. query searches the full page (a|b). image:true adds a screenshot. steps run in order until error: eval JS in page V8 (awaited), cdp e.g. Page.navigate with params.url or trusted Input.*, tab by id.",
         "annotations":{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":true},
         "inputSchema":{"type":"object","additionalProperties":false,"properties":{
             "steps":{"type":"array","minItems":1,"maxItems":MAX_STEPS,"items":{"oneOf":[

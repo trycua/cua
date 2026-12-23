@@ -6,7 +6,7 @@
 //! session's own delivery and policy, and discards the old app's view,
 //! watch and preview (`models/live_select.tla`, `Select`).
 
-use super::{call, invoke, os, structured, Live};
+use super::{browser, call, invoke, os, structured, Live};
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -33,7 +33,7 @@ pub fn tool(launch: bool, focus: bool, browser: bool) -> Value {
         properties["focus"] = json!({"type":"boolean","description":"Bring selection to front."});
     }
     let description = if browser {
-        "{} lists apps, windows and browser hints. Selection resets the view."
+        "{} lists apps, windows and browser.cdp status. Select a PID for computer. Selection resets the view."
     } else {
         "{} lists apps and windows. Selection resets the view."
     };
@@ -81,7 +81,7 @@ fn visible(data: &Value) -> Result<BTreeMap<u32, App>> {
             || pid == std::process::id()
             || w["is_on_screen"] == false
             || w["window_id"].as_u64().unwrap_or(0) == 0
-            || w["kind"] == cua_driver_contract::WINDOW_KIND_SHARING_INDICATOR
+            || super::auxiliary_window(w)
         {
             continue;
         }
@@ -116,12 +116,12 @@ impl Live {
         (usable && self.driver.target.verify().is_ok()).then_some(self.driver.target.pid)
     }
 
-    async fn list(&self, browser: bool) -> Result<String> {
+    async fn list(&self, browser: Option<&browser::Access>) -> Result<String> {
         let apps = self.visible().await?;
         let mut rows: Vec<_> = apps.iter().collect();
         rows.sort_by(|a, b| b.1.front.0.cmp(&a.1.front.0).then(a.0.cmp(b.0)));
         let mut visible = Vec::new();
-        let mut has_browser = false;
+        let mut hint = "";
         for (&pid, app) in rows.into_iter().take(50) {
             let front = app.front_window().map(|w| w.1);
             let windows: Vec<_> = app
@@ -136,19 +136,14 @@ impl Live {
                 .collect();
             let mut row = json!({"pid":pid,"app":app.name,"windows":windows,
                 "window_id":front,"title":app.front.1});
-            if browser {
+            if let Some(access) = browser {
                 if let Some(class) = os::browser(pid).await {
-                    row["browser"] = self.browser_hint(&class, pid, front, &app.front.1);
-                    has_browser = true;
+                    row["browser"] = self.browser_hint(access, &class, pid, front, &app.front.1);
+                    hint = " Use browser for cdp=available or attached. For endpoint_required the app must already expose CDP. Otherwise use computer.";
                 }
             }
             visible.push(row);
         }
-        let hint = if has_browser {
-            " For web pages use the browser tool."
-        } else {
-            ""
-        };
         Ok(format!(
             "Apps with visible windows, frontmost first: {}. Selected: {}. Select one with {{\"select\":PID}}.{hint}",
             json!(visible),
@@ -225,7 +220,11 @@ impl Live {
         self.select(pid, focus).await
     }
 
-    pub async fn apps(&mut self, request: Request, browser: bool) -> Result<String> {
+    pub async fn apps(
+        &mut self,
+        request: Request,
+        browser: Option<&browser::Access>,
+    ) -> Result<String> {
         let focus = request.focus;
         ensure!(
             !focus || self.driver.foreground,
@@ -251,6 +250,7 @@ mod tests {
         let data = json!({"windows":[
             {"pid":7,"window_id":1,"app_name":"Notes","title":"Back","is_on_screen":true,"z_index":1},
             {"pid":7,"window_id":2,"app_name":"Notes","title":"Front","is_on_screen":true,"z_index":5},
+            {"pid":7,"window_id":8,"title":"","is_on_screen":true,"z_index":6,"kind":"passive_popup"},
             {"pid":8,"window_id":3,"app_name":"Hidden","title":"","is_on_screen":false,"z_index":9},
             {"pid":9,"window_id":4,"app_name":"Shared","title":"","is_on_screen":true,"z_index":9,
              "kind":cua_driver_contract::WINDOW_KIND_SHARING_INDICATOR},

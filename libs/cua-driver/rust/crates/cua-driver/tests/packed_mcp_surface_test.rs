@@ -468,6 +468,12 @@ fn daemon_packed_mcp_stream_serves_packed_surface_and_survives_client_disconnect
         "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "daemon-packed-test", "version": "0"}}
     }));
     assert_eq!(init["result"]["serverInfo"]["name"], "cua-driver", "{init}");
+    let instructions = init["result"]["instructions"].as_str().unwrap();
+    assert!(instructions.contains("apps") && instructions.contains("computer"));
+    assert!(
+        instructions.contains("grant_required")
+            && instructions.contains("--grant existing-profile")
+    );
     let listed =
         send_recv(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}));
     let tool_names: Vec<&str> = listed["result"]["tools"]

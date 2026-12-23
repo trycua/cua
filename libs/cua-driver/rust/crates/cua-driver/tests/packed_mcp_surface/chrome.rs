@@ -101,14 +101,22 @@ fn chrome_streams_verified_tab_commands_across_native_turns() {
     loop {
         let list = client.call("apps", json!({}));
         if text(&list).contains("Browser MCP test") && text(&list).contains(&pid.to_string()) {
+            assert!(text(&list).contains(r#""cdp":"available""#), "{list}");
             break;
         }
         assert!(Instant::now() < deadline, "Chrome window missing: {list}");
         std::thread::sleep(Duration::from_millis(100));
     }
     let mut other = Client::start(&["--direct", "--foreground"]).unwrap();
+    let list = other.call("apps", json!({}));
+    assert!(text(&list).contains(r#""cdp":"grant_required""#), "{list}");
+    assert!(!text(&list).contains(r#""cdp":"available""#), "{list}");
     let denied = other.call("browser", json!({}));
     assert_eq!(denied["result"]["isError"], true, "{denied}");
+    assert!(
+        text(&denied).contains("--grant existing-profile"),
+        "{denied}"
+    );
     assert!(!denied.to_string().contains("ws://"));
     let first = client.call("browser", json!({}));
     assert_eq!(first["result"]["isError"], false, "{first}");

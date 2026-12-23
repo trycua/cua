@@ -49,7 +49,7 @@ struct Recording {
 pub struct Desktop {
     direct: Arc<crate::proxy::DirectTransport>,
     recording: Option<Recording>,
-    browser: bool,
+    browser: Option<browser::Access>,
     // Some for the full registry. Packed sessions are the only ones
     // that expose the live actor, preview and selection tools.
     registry: Option<Registry>,
@@ -85,7 +85,7 @@ impl Desktop {
             direct: Arc::new(crate::proxy::DirectTransport::from_adapter(sdk)),
             registry: Some(registry),
             recording: None,
-            browser: false,
+            browser: None,
         }
     }
 
@@ -101,9 +101,12 @@ impl Desktop {
                 .filter_map(Value::as_str)
                 .any(|cap| cap.starts_with(family))
         };
-        let browser = ["get_browser_state", "browser_cdp"]
-            .iter()
-            .all(|name| tools.iter().any(|t| t["name"] == *name));
+        let lists = |name: &str| tools.iter().any(|t| t["name"] == name);
+        let browser = if lists("get_browser_state") && lists("browser_cdp") {
+            browser::Access::configured(lists("browser_prepare"))
+        } else {
+            None
+        };
         let members: Vec<_> = tools.iter().filter(|t| has(t, "recording.")).collect();
         let recording = (!members.is_empty()).then(|| Recording {
             tool: recording_tool(&members),
@@ -245,10 +248,10 @@ fn tools(live: &Live, desktop: Option<&Desktop>) -> Value {
             apps::tool(
                 desktop.lists("launch_app"),
                 live.driver.foreground && desktop.lists("bring_to_front"),
-                desktop.browser,
+                desktop.browser.is_some(),
             ),
         );
-        if desktop.browser {
+        if desktop.browser.is_some() {
             list.push(browser::tool());
         }
         if let Some(recording) = &desktop.recording {
@@ -267,7 +270,7 @@ fn parse_call(req: &Request, desktop: Option<&Desktop>) -> Result<Call, String> 
         ("apps", Some(_)) => serde_json::from_value(call.args)
             .map(Call::Apps)
             .map_err(|e| format!("Invalid apps request, nothing sent: {e}")),
-        ("browser", Some(d)) if d.browser => browser::Request::parse(&call.args)
+        ("browser", Some(d)) if d.browser.is_some() => browser::Request::parse(&call.args)
             .map(Call::Browser)
             .map_err(|e| format!("Invalid browser request, nothing sent: {e}")),
         (name, Some(desktop)) => desktop.route(req, name, call.args),
@@ -341,7 +344,7 @@ fn answer(
             }
         });
     }
-    let browser_enabled = desktop.is_some_and(|d| d.browser);
+    let browser = desktop.and_then(|d| d.browser.as_ref());
     let desktop = desktop.is_some();
     if desktop && skill_request(req) {
         if let Some(reply) = mcp_skills::handle_packed(req, id.clone()) {
@@ -373,8 +376,8 @@ fn answer(
             if desktop {
                 info["capabilities"] = mcp_wire::server_capabilities();
                 info["capabilities"]["resources"]["subscribe"] = json!(true);
-                info["instructions"] = json!(if browser_enabled {
-                    "Use browser for web pages. For native windows use apps then computer."
+                info["instructions"] = json!(if let Some(access) = browser {
+                    access.instructions()
                 } else {
                     "Select a PID with apps, then use computer."
                 });
@@ -501,7 +504,10 @@ async fn run(
             let desktop = desktop.expect("browser requires desktop surface");
             Box::pin(browser::run(live, desktop, request, log)).await;
         }
-        Call::Apps(request) => match live.apps(request, desktop.is_some_and(|d| d.browser)).await {
+        Call::Apps(request) => match live
+            .apps(request, desktop.and_then(|d| d.browser.as_ref()))
+            .await
+        {
             Ok(message) => log.push(message),
             Err(error) => log.fail(error.to_string()),
         },

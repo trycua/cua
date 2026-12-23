@@ -696,6 +696,103 @@ impl cua_sandbox_core::Provider for CloudSandboxes {
         Ok(())
     }
 
+    /// Removes what a cancelled [`Provider::create`] of `name` made: the
+    /// instances this home recorded for that sandbox (written before the
+    /// cloud call, so they exist even when the create died before it got an
+    /// id back), and what the cloud still shows under the name the record
+    /// chose. Idempotent.
+    async fn abort_create(&self, name: &str) -> Result<()> {
+        self.abort_create_since(name, 0).await
+    }
+
+    /// [`Provider::abort_create`] for a create that began at `since` (unix
+    /// seconds). A record of the same sandbox name written by an earlier
+    /// create is older, and an instance launched from it carries another
+    /// `cua-aws-…` name: neither is this create's to remove.
+    async fn abort_create_since(&self, name: &str, since: u64) -> Result<()> {
+        let conn = self.connection()?;
+        let owner = self.store.owner_id().map_err(Self::io)?;
+        let sandbox = format!("{}:{}", self.api.name(), name);
+        let records: Vec<Resource> = self
+            .store
+            .resources()
+            .map_err(Self::io)?
+            .into_iter()
+            .filter(|r| {
+                r.provider == self.api.name()
+                    && matches!(r.resource_type.as_str(), "instance" | "sandbox")
+                    && r.sandbox == sandbox
+                    && r.created >= since
+            })
+            .collect();
+        let mut made: Vec<Resource> = records
+            .iter()
+            .filter(|r| !r.id.is_empty())
+            .cloned()
+            .collect();
+        // The create died before its record had the instance's id: the cloud
+        // shows it under the name the record chose for it (not under the
+        // Space's name, which another sandbox may share).
+        let pending: Vec<&Resource> = records.iter().filter(|r| r.id.is_empty()).collect();
+        if !pending.is_empty() {
+            match self.api.list_owned(&conn, &owner).await {
+                Ok(listed) => {
+                    for r in listed {
+                        if !matches!(r.resource_type.as_str(), "instance" | "sandbox")
+                            || !model::is_ours(&r.tags, &owner)
+                            || !pending
+                                .iter()
+                                .any(|p| !p.name.is_empty() && p.name == r.name)
+                            || made.iter().any(|m| m.id == r.id)
+                        {
+                            continue;
+                        }
+                        made.push(r);
+                    }
+                }
+                // The record stays: the sweep ends what it cannot confirm.
+                Err(e) => {
+                    tracing::warn!(sandbox = %name, error = %e, "could not list what a cancelled create launched");
+                }
+            }
+            if made.is_empty() {
+                tracing::warn!(sandbox = %name, "its instance is not visible yet; the sweep will end it");
+            }
+        }
+        for r in made {
+            match self.api.delete(&conn, &r, &owner).await {
+                Ok(()) | Err(Error::NotFound(_)) => {}
+                Err(e) => {
+                    self.store.audit(audit::of_resource(
+                        "resource_deleted",
+                        &r,
+                        "user",
+                        "failed",
+                        &e.to_string(),
+                    ));
+                    // Kept, marked: the sweep ends it at once rather than
+                    // after the grace a booting create gets.
+                    let mut failed = r.clone();
+                    failed.state = "failed".into();
+                    let _ = self.store.record(failed);
+                    return Err(e);
+                }
+            }
+            self.store.forget(&r).map_err(Self::io)?;
+            self.store.audit(audit::of_resource(
+                "resource_deleted",
+                &r,
+                "user",
+                "ok",
+                "its create was cancelled",
+            ));
+            if !r.machine.is_empty() {
+                self.forget_machine(&r.machine).await;
+            }
+        }
+        Ok(())
+    }
+
     fn endpoint(&self, instance: &ProviderInstance, _port: u16) -> Result<ServiceEndpoint> {
         let machine = instance
             .details

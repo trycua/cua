@@ -260,6 +260,21 @@ pub trait Provider: Send + Sync + 'static {
         Ok(())
     }
 
+    /// [`Provider::abort_create`], for a create that began at `since` (unix
+    /// seconds): what an earlier sandbox of the same name made is not this
+    /// create's to remove.
+    ///
+    /// The generic interface carries no creation time
+    /// ([`ProviderInstance`] has none), so the default forwards to
+    /// [`Provider::abort_create`] and cannot enforce `since`. A provider
+    /// whose sandbox name is the caller's (reusable) name must override
+    /// this to bound the reconciliation by its own record of the create
+    /// (as `cua-byoc` does); a caller that cannot tell whether the name
+    /// was in use must not call it.
+    async fn abort_create_since(&self, name: &str, _since: u64) -> Result<()> {
+        self.abort_create(name).await
+    }
+
     /// One sandbox by provider id ([`Error::NotFound`] when gone).
     async fn get(&self, id: &str) -> Result<ProviderInstance>;
 

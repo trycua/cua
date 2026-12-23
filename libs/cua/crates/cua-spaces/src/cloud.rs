@@ -121,13 +121,46 @@ impl Spaces {
             .unwrap_or_else(|| "linux".to_string());
         let mut create = CreateOptions::new(ProviderKind::Contrib, image);
         create.contrib = Some(word.to_string());
-        create.name = Some(
-            opts.name
-                .clone()
-                .filter(|n| !n.trim().is_empty())
-                .map(|n| crate::spaces::sanitize_label(&n))
-                .unwrap_or_else(|| self.fresh_name()),
-        );
+        let named = opts.name.as_deref().is_some_and(|n| !n.trim().is_empty());
+        let name = opts
+            .name
+            .clone()
+            .filter(|n| !n.trim().is_empty())
+            .map(|n| crate::spaces::sanitize_label(&n))
+            .unwrap_or_else(|| self.fresh_name());
+        create.name = Some(name.clone());
+        // A name the cloud already shows is another sandbox's, not this
+        // create's: a cancel reconciles the provider by name, so it must
+        // know not to end what was there before. A generated name is
+        // always fresh. A list that cannot be read leaves the name
+        // unchecked rather than guessed: the create proceeds, and a cancel
+        // says it left the sandbox.
+        let fresh = !named
+            || match provider.as_ref() {
+                Some(p) => match cua_sandbox_core::Provider::list(p.as_ref()).await {
+                    Ok(all) => all.iter().all(|i| i.name != name),
+                    Err(e) => {
+                        tracing::warn!(
+                            cloud = %word,
+                            sandbox = %name,
+                            error = %e,
+                            "could not check whether this Space's name is already in use; a cancel will not remove what this create launches"
+                        );
+                        false
+                    }
+                },
+                None => false,
+            };
+        // What this create is about to make is journalled before it is made:
+        // the provider records the instance before its own cloud call, so a
+        // cancel (or a client that dies) reconciles that record and
+        // terminates the instance instead of reporting a cancel that left
+        // it running.
+        crate::creating::record(crate::creating::Made::CloudSandbox {
+            provider: word.to_string(),
+            name: name.clone(),
+            fresh,
+        });
         if opts.kind != Kind::Auto {
             create.kind = opts.kind;
         }

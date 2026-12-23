@@ -331,8 +331,8 @@ pub struct View {
 
 impl View {
     // Earlier actions can repaint the window, so later clicks cannot compare
-    // the entire frame again. Keep the native targets of the points we
-    // already know when the original pixels are verified.
+    // the entire frame again. Bind native recipients when the original pixels
+    // are verified, including the focus click made by typing at a point.
     #[cfg(target_os = "windows")]
     pub fn click_anchors(
         &self,
@@ -345,7 +345,8 @@ impl View {
                 let point = match action {
                     Action::Click(Control::Pixel(point))
                     | Action::DoubleClick(Control::Pixel(point))
-                    | Action::RightClick(Control::Pixel(point)) => *point,
+                    | Action::RightClick(Control::Pixel(point))
+                    | Action::Type((Control::Pixel(point), _)) => *point,
                     _ => return Ok(None),
                 };
                 let (width, _) = self.frame(point)?;
@@ -723,6 +724,61 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn pixel_typing_binds_the_same_native_recipient_as_a_planned_click() {
+        use windows::core::w;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WS_CHILD, WS_POPUP, WS_VISIBLE,
+        };
+
+        let turn: Turn = serde_json::from_value(json!({"view":7,"actions":[
+            {"click":[5,5]}, {"type":{"point":[5,5],"value":"abc"}},
+            {"type":{"name":"Notes","value":"abc"}}, {"insert":"abc"}
+        ]}))
+        .unwrap();
+        // The parent stays hidden. A new child at the same point changes
+        // the native recipient without moving the top-level window.
+        let window = |parent, style| unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!(""),
+                style,
+                0,
+                0,
+                100,
+                60,
+                parent,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let parent = window(None, WS_POPUP);
+        let current = View {
+            pid: std::process::id(),
+            window: parent.0 as u64,
+            bounds: Some(WindowBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 100.0,
+                height: 60.0,
+            }),
+            ..view()
+        };
+        let before = current.click_anchors(&turn.actions);
+        window(Some(parent), WS_CHILD | WS_VISIBLE);
+        let after = current.click_anchors(&turn.actions);
+        unsafe { DestroyWindow(parent) }.unwrap();
+
+        let (before, after) = (before.unwrap(), after.unwrap());
+        assert!(before[0].is_some() && before[1] == before[0]);
+        assert!(after[1] == after[0] && after[1] != before[1]);
+        assert!(before[2].is_none() && before[3].is_none());
     }
 
     #[test]

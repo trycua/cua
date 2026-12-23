@@ -1278,15 +1278,15 @@ impl Spaces {
     pub async fn find(&self, space: &str) -> Result<SpaceInfo> {
         let id = self.resolve(space)?;
         let key = id.to_string();
+        let local = self.registered_provided_local_id(&key);
         if let SpaceId::Relay { machine_id } = &id
+            && local.is_none()
             && self.relay_account().is_some()
             && self.inner.registry.get(&key)?.is_none()
         {
             self.relay_directory(Some(machine_id)).await?;
         }
-        self.list()?
-            .into_iter()
-            .find(|i| i.id == key)
+        Self::pick_listed(self.list()?, &key, local.as_deref())
             .ok_or_else(|| Error::NotFound(format!("Space {key}")))
     }
 
@@ -1305,10 +1305,13 @@ impl Spaces {
             return Ok(id);
         }
         // A durable Space's name is the Space it is now, wherever it is.
-        if let Some((_, now)) = self.durable_of(space)
-            && let Ok(id) = SpaceId::parse(&now)
-        {
-            return Ok(id);
+        // When this host provides it locally, resolve to its local id so it
+        // matches the deduplicated listing and avoids a relay hairpin.
+        if let Some((_, now)) = self.durable_of(space) {
+            let target = self.registered_provided_local_id(&now).unwrap_or(now);
+            if let Ok(id) = SpaceId::parse(&target) {
+                return Ok(id);
+            }
         }
         let records = self.inner.registry.list()?;
         let mut matches: Vec<SpaceId> = records

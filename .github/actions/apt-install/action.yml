@@ -17,8 +17,8 @@ inputs:
     required: true
   install-only:
     description: >-
-      Restore the cache for packages, but install only these packages (e.g.
-      runtime dependencies of a build). Never save the partial cache.
+      Ensure these runtime packages are present. If any are missing, restore
+      the full build cache and install this list. Never save a partial cache.
     default: ""
   save:
     description: "Set to 'false' to restore only."
@@ -42,16 +42,27 @@ runs:
         [ -n "$pkgs" ] || { echo "::error::apt-install: no packages given"; exit 1; }
         sum="$(printf '%s' "$pkgs" | sha256sum | cut -c1-16)"
         prefix="apt-v1-${ImageOS:-$RUNNER_OS}-$RUNNER_ARCH-$sum-"
+        ready=false
         if [ -n "$INSTALL_ONLY" ]; then
           pkgs="$(sorted_packages "$INSTALL_ONLY")"
           [ -n "$pkgs" ] || { echo "::error::apt-install: empty install-only list"; exit 1; }
+          # A hosted image may already have every runtime library. With
+          # pipefail, a missing package still fails even if all others match.
+          read -r -a runtime <<< "$pkgs"
+          if states="$(dpkg-query -W -f='${db:Status-Status}\n' -- "${runtime[@]}" 2>/dev/null | sort -u)" && [[ "$states" == installed ]]; then
+            echo "apt-install: all runtime packages already installed"
+            ready=true
+          fi
         fi
         # Outside the runner's home, which apt's _apt sandbox user cannot
         # enter; owned by the runner so actions/cache can restore into it.
         dir=/var/cache/cua-apt-archives
-        sudo mkdir -p "$dir"
-        sudo chown "$(id -u):$(id -g)" "$dir"
+        if [[ "$ready" == false ]]; then
+          sudo mkdir -p "$dir"
+          sudo chown "$(id -u):$(id -g)" "$dir"
+        fi
         {
+          echo "ready=$ready"
           echo "packages=$pkgs"
           echo "dir=$dir"
           echo "prefix=$prefix"
@@ -59,12 +70,14 @@ runs:
         } >> "$GITHUB_OUTPUT"
     - name: Restore downloaded packages
       id: restore
+      if: steps.plan.outputs.ready != 'true'
       uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
         path: ${{ steps.plan.outputs.dir }}
         key: ${{ steps.plan.outputs.key }}
         restore-keys: ${{ steps.plan.outputs.prefix }}
     - name: Install packages
+      if: steps.plan.outputs.ready != 'true'
       shell: bash
       env:
         DIR: ${{ steps.plan.outputs.dir }}

@@ -15,12 +15,26 @@ PLAN = next(s["run"] for s in STEPS if s.get("id") == "plan")
 INSTALL = next(s["run"] for s in STEPS if s.get("name") == "Install packages")
 
 
-def plan(tmp_path, packages, install_only="", os_name="ubuntu26"):
+PLAN_STUBS = r"""
+sudo() { echo "$*" >> sudo.log; }
+dpkg-query() {
+  echo "$*" >> query.log
+  echo installed
+  case "$STATE" in
+    installed) echo installed ;;
+    unpacked) echo unpacked ;;
+    missing) return 1 ;;
+  esac
+}
+"""
+
+
+def plan(tmp_path, packages, install_only="", os_name="ubuntu26", state="missing"):
     out = tmp_path / "output"
     out.write_text("")
-    env = dict(os.environ, GITHUB_OUTPUT=str(out), RUNNER_ARCH="X64", ImageOS=os_name,
+    env = dict(os.environ, GITHUB_OUTPUT=str(out), RUNNER_ARCH="X64", ImageOS=os_name, STATE=state,
                ImageVersion="20261214.36.1", PACKAGES=packages, INSTALL_ONLY=install_only)
-    subprocess.run(["bash", "-ec", "sudo() { :; }\n" + PLAN], check=True, env=env)
+    subprocess.run(["bash", "-ec", PLAN_STUBS + PLAN], cwd=tmp_path, check=True, env=env)
     return dict(line.split("=", 1) for line in out.read_text().splitlines())
 
 
@@ -40,15 +54,27 @@ def test_runtime_install_uses_the_build_cache_read_only(tmp_path):
     assert build["key"] == runtime["key"] and build["prefix"] == runtime["prefix"]
     assert build["key"] != plan(tmp_path, deps["packages"], os_name="ubuntu24")["key"]
     assert "build-essential" in build["packages"].split()
-    libs = set(runtime["packages"].split())
-    assert {"libx11-6", "libxi6", "libxtst6", "libxkbcommon-x11-0", "libei1", "libpipewire-0.3-0t64"} <= libs
-    assert all(pkg.startswith("lib") and not pkg.endswith("-dev") for pkg in libs)
+    assert set(runtime["packages"].split()) == {
+        "libx11-6", "libxi6", "libxtst6", "libxext6", "libwayland-client0", "libxkbcommon0",
+    }
     save = next(s for s in STEPS if s.get("uses", "").startswith("actions/cache/save@"))
     assert "inputs.install-only == ''" in save["if"] and "inputs.save != 'false'" in save["if"]
 
 
+@pytest.mark.parametrize("state", ["installed", "missing", "unpacked"])
+def test_skip_restore_and_install_only_if_all_runtime_libraries_are_installed(tmp_path, state):
+    build = plan(tmp_path, "libxi-dev libxtst-dev", "libxtst6 libxi6", state=state)
+    assert (tmp_path / "query.log").read_text().strip().endswith(" -- libxi6 libxtst6")
+    assert build["ready"] == ("true" if state == "installed" else "false")
+    assert (tmp_path / "sudo.log").exists() == (state != "installed")
+    for step in STEPS:
+        if step.get("id") == "restore" or step.get("name") == "Install packages":
+            assert step["if"] == "steps.plan.outputs.ready != 'true'"
+
+
 def test_cache_key_stays_compatible_with_sorted_package_lists(tmp_path):
     build = plan(tmp_path, "  musl-tools\n musl-tools  ")
+    assert build["ready"] == "false" and not (tmp_path / "query.log").exists()
     assert build["packages"] == "musl-tools"
     assert build["prefix"] == "apt-v1-ubuntu26-X64-4574c4bd7428dbdd-"
     assert build["key"] == build["prefix"] + "20261214.36.1"

@@ -155,3 +155,70 @@ def test_cua_sdk_windows_rust_leg_keeps_its_compile():
     test = next(s for s in steps if s.get("name", "").startswith("Test (embedded"))
     job = yaml.safe_load((REPO_ROOT / ".github/workflows/ci-cua-sdk.yml").read_text())["jobs"]["rust"]
     assert test["timeout-minutes"] + 15 <= job["timeout-minutes"]
+
+
+def test_nested_spaces_caches_save_the_restored_directory_after_the_build():
+    # The combined cache action lost its path in these nested post steps.
+    for action, build, save_if in (
+        ("spaces-rust-slice", "Build the slice", "${{ inputs.compile-cache == 'seed' }}"),
+        ("spaces-native", "Build the native layer", "${{ github.ref == 'refs/heads/main' }}"),
+    ):
+        path = REPO_ROOT / ".github/actions" / action / "action.yml"
+        inner = yaml.safe_load(path.read_text())["runs"]["steps"]
+        cache, = [s for s in inner if s.get("uses") == "./.github/actions/rust-cache"]
+        save, = [s for s in inner if s.get("uses") == "./.github/actions/rust-cache-save"]
+        compile_step = next(s for s in inner if s.get("name") == build)
+        assert inner.index(cache) < inner.index(compile_step) < inner.index(save)
+        assert cache["with"]["save-if"] == save_if
+        assert cache["with"]["save-always"] == "true"
+        assert save["if"] == f"steps.{cache['id']}.outputs.save == 'true' && env.SCCACHE_DIR != ''"
+        assert save["with"] == {
+            key: f"${{{{ steps.{cache['id']}.outputs.{key} }}}}" for key in ("dir", "key", "exact-hit")
+        }
+
+
+def test_swiftui_dependency_cache_uses_valid_cargo_settings_and_a_fresh_prefix():
+    action = REPO_ROOT / ".github/actions/spaces-rust-slice/action.yml"
+    inner = yaml.safe_load(action.read_text())["runs"]["steps"]
+    deps = next(s for s in inner if s.get("uses", "").startswith("Swatinem/rust-cache@"))
+    # All callers must hash the same values, and cargo metadata parses all four.
+    assert {k: v for k, v in deps["env"].items() if k.startswith("CARGO_")} == {
+        "CARGO_BUILD_JOBS": "4", "CARGO_NET_RETRY": "10",
+        "CARGO_HTTP_TIMEOUT": "120", "CARGO_HTTP_MULTIPLEXING": "false",
+    }
+    assert deps["with"]["prefix-key"] not in ("", "v0-rust")
+    assert deps["with"]["shared-key"] == "swiftui-rust-${{ inputs.triple }}"
+    assert deps["with"]["save-if"] == "${{ github.ref == 'refs/heads/main' }}"
+
+
+def test_driver_release_restores_each_target_and_only_branches_save():
+    cd = yaml.safe_load((REPO_ROOT / ".github/workflows/cd-rust-cua-driver.yml").read_text())
+    # A rebuild dispatched from main is also a tag build.
+    assert cd["env"]["RELEASE_REF"] == "${{ inputs.rebuild_tag && format('refs/tags/{0}', inputs.rebuild_tag) || github.ref }}"
+    branch = "startsWith(env.RELEASE_REF, 'refs/heads/')"
+    assert cd["env"]["DRIVER_RUST_CACHE_PATHS"].splitlines() == [
+        "~/.cargo/registry", "~/.cargo/git", "libs/cua-driver/rust/target",
+    ]
+    for job in cd["jobs"].values():
+        for step in job.get("steps", []):
+            uses = step.get("uses", "").split("@")[0]
+            assert uses != "actions/cache"
+            if uses == "actions/cache/save":
+                assert step["if"] == f"{branch} && steps.rust-cache.outputs.cache-hit != 'true'"
+            if uses == "actions/setup-node":
+                assert step["with"]["cache"] == "${{ " + branch + " && 'npm' || '' }}"
+    for job, platform in (("build-linux", "linux"), ("build-windows", "windows"), ("build-macos-arch", "darwin")):
+        steps = cd["jobs"][job]["steps"]
+        restore, = [s for s in steps if s.get("uses", "").startswith("actions/cache/restore@")]
+        save, = [s for s in steps if s.get("uses", "").startswith("actions/cache/save@")]
+        build = next(s for s in steps if s.get("name") == "Build (release)")
+        assert steps.index(restore) < steps.index(build) < steps.index(save)
+        assert "if" not in restore and restore["id"] == "rust-cache"
+        prefix = f"rust-cua-driver-rs-{platform}-" + "${{ matrix.arch }}-"
+        assert restore["with"]["restore-keys"].strip() == prefix
+        assert restore["with"]["key"].startswith(prefix + "${{ hashFiles(")
+        # The Node runtime shares the target directory and has a separate lockfile.
+        for path in ("rust/Cargo.lock", "rust/**/Cargo.toml", "scripts/node-runtime-Cargo.lock"):
+            assert f"'libs/cua-driver/{path}'" in restore["with"]["key"]
+        assert save["with"]["key"] == "${{ steps.rust-cache.outputs.cache-primary-key }}"
+        assert save["with"]["path"] == restore["with"]["path"] == "${{ env.DRIVER_RUST_CACHE_PATHS }}"

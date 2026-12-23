@@ -38,6 +38,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use cua_driver_core::agent_cursor::{
+    overlay_unavailable_from_try_send, OverlayHostState, OverlayHostTracker,
+    OverlayUnavailableReason, DEFAULT_OVERLAY_STARTUP_TIMEOUT,
+};
 use cursor_overlay::{
     CursorConfig, CursorKey, KeyedOverlayCommand, MotionConfig, MsgOutcome, OverlayCommand,
     OverlayMsg, RenderEntry, RenderStateCore, ScreenFrame, SurfaceGeometry, ZOrderEnforcer,
@@ -84,6 +88,7 @@ static DISPLAY_LAYOUT: Mutex<Option<super::display_layout::DisplayLayout>> = Mut
 /// initializes the overlay but never hands it the main thread has no one to
 /// fire an arrival, so [`animate_cursor_to`] must not wait for one.
 static RENDER_LOOP_RUNNING: AtomicBool = AtomicBool::new(false);
+static OVERLAY_HOST: OverlayHostTracker = OverlayHostTracker::new();
 #[cfg(test)]
 const ARRIVAL_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -542,6 +547,7 @@ pub fn init(cfg: CursorConfig) {
             .expect("cursor overlay sender is initialized exactly once");
         *CMD_RX_CELL.lock().unwrap() = Some(rx);
         *ARRIVAL_TX.lock().unwrap() = Some(HashMap::new());
+        let enabled = cfg.enabled;
         *RENDER.lock().unwrap() = Some(RenderMap::new(
             cfg,
             MacScreen {
@@ -550,6 +556,11 @@ pub fn init(cfg: CursorConfig) {
                 backing_scale: 1.0,
             },
         ));
+        if enabled {
+            OVERLAY_HOST.mark_starting();
+        } else {
+            OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::NotEnabledByHost);
+        }
     });
     cua_driver_core::cursor_events::install_cursor_event_sink(std::sync::Arc::new(
         |event: cua_driver_core::cursor_events::CursorEvent| {
@@ -614,6 +625,57 @@ pub fn send_command(key: CursorKey, cmd: OverlayCommand) {
     if let Some(tx) = CMD_TX.get() {
         let _ = tx.try_send(OverlayMsg::Cmd(KeyedOverlayCommand { key, cmd }));
     }
+}
+
+/// Wait for any in-flight AppKit overlay startup to settle and verify that the
+/// render loop is live.
+pub async fn ensure_ready() -> Result<(), OverlayUnavailableReason> {
+    OVERLAY_HOST
+        .wait_ready_async(DEFAULT_OVERLAY_STARTUP_TIMEOUT)
+        .await?;
+    if !render_loop_running() {
+        OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::RendererStopped);
+        return Err(OverlayUnavailableReason::RendererStopped);
+    }
+    Ok(())
+}
+
+/// Enable or disable `key`'s cursor only when the live render loop accepts the
+/// command.
+pub async fn set_enabled(key: CursorKey, enabled: bool) -> Result<(), OverlayUnavailableReason> {
+    if key.is_empty() {
+        return Err(OverlayUnavailableReason::NotEnabledByHost);
+    }
+    if cua_driver_core::agent_cursor::overlay_suppressed(&key) {
+        return Err(OverlayUnavailableReason::SuppressedForSession);
+    }
+    ensure_ready().await?;
+    let result = set_enabled_with(CMD_TX.get(), &RENDER, key, enabled);
+    if result == Err(OverlayUnavailableReason::RendererStopped) {
+        OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::RendererStopped);
+    }
+    result
+}
+
+fn set_enabled_with(
+    sender: Option<&std::sync::mpsc::SyncSender<OverlayMsg>>,
+    render: &Mutex<Option<RenderMap>>,
+    key: CursorKey,
+    enabled: bool,
+) -> Result<(), OverlayUnavailableReason> {
+    let Some(tx) = sender else {
+        return Err(OverlayUnavailableReason::NotEnabledByHost);
+    };
+    let mut guard = render.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = guard.as_mut() else {
+        return Err(OverlayUnavailableReason::RendererStopped);
+    };
+    overlay_unavailable_from_try_send(tx.try_send(OverlayMsg::Cmd(KeyedOverlayCommand {
+        key: key.clone(),
+        cmd: OverlayCommand::SetEnabled(enabled),
+    })))?;
+    let _ = map.apply_command(key, OverlayCommand::SetEnabled(enabled));
+    Ok(())
 }
 
 /// Convenience for callsites not yet threaded with a session key: drives the
@@ -859,11 +921,15 @@ pub fn run_on_main_thread() {
         let guard = RENDER.lock().unwrap();
         match guard.as_ref() {
             Some(m) => m.template.clone(),
-            None => return,
+            None => {
+                OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::NotEnabledByHost);
+                return;
+            }
         }
     };
 
     if !cfg.enabled {
+        OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::NotEnabledByHost);
         loop {
             std::thread::park();
         }
@@ -881,6 +947,7 @@ pub fn run_on_main_thread() {
             "no Window Server / graphic-session access — skipping cursor \
              overlay and running headless (issue #1724)"
         );
+        OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::NoGraphicAccess);
         loop {
             std::thread::park();
         }
@@ -1093,6 +1160,22 @@ unsafe fn run_appkit(_cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
     use objc2::runtime::AnyObject;
     use objc2::{class, msg_send};
 
+    // Settle OVERLAY_HOST if setup panics/unwinds before `cua-overlay-mac` or
+    // `NSApp.run()` exits. Earlier explicit `mark_unavailable` calls (such as
+    // `NoDisplay`, `SpawnFailed`, or `RendererStopped`) are preserved.
+    struct AppKitRunGuard;
+    impl Drop for AppKitRunGuard {
+        fn drop(&mut self) {
+            let reason = if OVERLAY_HOST.state() == OverlayHostState::Running {
+                OverlayUnavailableReason::RendererStopped
+            } else {
+                OverlayUnavailableReason::InitializationFailed
+            };
+            OVERLAY_HOST.mark_unavailable(reason);
+        }
+    }
+    let _run_guard = AppKitRunGuard;
+
     // ---- NSApplication ----
     // Verify main thread (MainThreadMarker is a zero-size compile-time token).
     let _mtm = objc2_foundation::MainThreadMarker::new()
@@ -1109,14 +1192,39 @@ unsafe fn run_appkit(_cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
     let _: () = msg_send![app, finishLaunching];
 
     let Ok(layout) = super::display_layout::active_layout(0) else {
+        tracing::warn!("macOS cursor overlay: no active display layout; overlay disabled");
+        OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::NoDisplay);
         return;
     };
     let surfaces = rebuild_surfaces(&layout, Vec::new());
-    RENDER_LOOP_RUNNING.store(true, Ordering::Release);
-    std::thread::spawn(move || {
-        render_loop(surfaces, layout, rx);
-        RENDER_LOOP_RUNNING.store(false, Ordering::Release);
-    });
+    let fallback_surfaces = surfaces.clone();
+    let spawn_result = std::thread::Builder::new()
+        .name("cua-overlay-mac".into())
+        .spawn(move || {
+            struct MacRenderLoopGuard;
+            impl Drop for MacRenderLoopGuard {
+                fn drop(&mut self) {
+                    RENDER_LOOP_RUNNING.store(false, Ordering::Release);
+                    if let Ok(mut guard) = RENDER.lock() {
+                        *guard = None;
+                    }
+                    OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::RendererStopped);
+                }
+            }
+            let _guard = MacRenderLoopGuard;
+            RENDER_LOOP_RUNNING.store(true, Ordering::Release);
+            OVERLAY_HOST.mark_running();
+            render_loop(surfaces, layout, rx);
+        });
+    if let Err(error) = spawn_result {
+        tracing::error!("macOS cursor overlay: failed to spawn render loop thread: {error}");
+        for surface in fallback_surfaces {
+            dispose_surface(surface);
+        }
+        OVERLAY_WINDOW_IDS.lock().unwrap().clear();
+        OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::SpawnFailed);
+        return;
+    }
 
     install_activation_repin_observer();
 
@@ -1125,6 +1233,7 @@ unsafe fn run_appkit(_cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
     let _: () = msg_send![app, run];
     drop(_main_loop);
     OVERLAY_WINDOW_IDS.lock().unwrap().clear();
+    OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::RendererStopped);
 }
 
 fn render_loop(
@@ -2808,5 +2917,73 @@ mod tests {
 
         cursor.core.idle_alpha = 0.0;
         assert!(!map.needs_frame_tick(), "a fully hidden cursor must park");
+    }
+
+    #[test]
+    fn set_enabled_with_rejects_unavailable_and_accepts_healthy_renderer() {
+        let render = Mutex::new(Some(RenderMap::new(
+            CursorConfig::default(),
+            MacScreen {
+                win_w: 1440.0,
+                win_h: 900.0,
+                backing_scale: 2.0,
+            },
+        )));
+        assert_eq!(
+            set_enabled_with(None, &render, "s".to_owned(), true),
+            Err(OverlayUnavailableReason::NotEnabledByHost)
+        );
+        assert!(!render
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .cursors
+            .contains_key("s"));
+
+        let (tx, _rx) = std::sync::mpsc::sync_channel::<OverlayMsg>(1);
+        let cleared: Mutex<Option<RenderMap>> = Mutex::new(None);
+        assert_eq!(
+            set_enabled_with(Some(&tx), &cleared, "s".to_owned(), true),
+            Err(OverlayUnavailableReason::RendererStopped)
+        );
+
+        let (tx, rx) = std::sync::mpsc::sync_channel::<OverlayMsg>(1);
+        drop(rx);
+        assert_eq!(
+            set_enabled_with(Some(&tx), &render, "s".to_owned(), false),
+            Err(OverlayUnavailableReason::RendererStopped)
+        );
+        assert!(render.lock().unwrap().as_ref().unwrap().is_enabled("s"));
+
+        let (tx, _rx) = std::sync::mpsc::sync_channel::<OverlayMsg>(1);
+        tx.try_send(OverlayMsg::Wake).unwrap();
+        assert_eq!(
+            set_enabled_with(Some(&tx), &render, "s".to_owned(), false),
+            Err(OverlayUnavailableReason::CommandQueueFull)
+        );
+        assert!(render.lock().unwrap().as_ref().unwrap().is_enabled("s"));
+
+        let (tx, rx) = std::sync::mpsc::sync_channel::<OverlayMsg>(4);
+        set_enabled_with(Some(&tx), &render, "alpha".to_owned(), false).unwrap();
+        assert!(!render.lock().unwrap().as_ref().unwrap().is_enabled("alpha"));
+        assert!(render.lock().unwrap().as_ref().unwrap().is_enabled("beta"));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(OverlayMsg::Cmd(KeyedOverlayCommand {
+                ref key,
+                cmd: OverlayCommand::SetEnabled(false),
+            })) if key == "alpha"
+        ));
+    }
+
+    #[tokio::test]
+    async fn set_enabled_refuses_human_origin_sessions() {
+        use cua_driver_core::agent_cursor::{forget_input_origin, set_input_origin, InputOrigin};
+        let session = "macos-overlay-human-set-enabled";
+        set_input_origin(session, InputOrigin::Human);
+        let result = set_enabled(session.to_owned(), true).await;
+        forget_input_origin(session);
+        assert_eq!(result, Err(OverlayUnavailableReason::SuppressedForSession));
     }
 }

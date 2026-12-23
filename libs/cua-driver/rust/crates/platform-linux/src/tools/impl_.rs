@@ -428,6 +428,8 @@ pub struct ToolState {
     pub mouse_hold: std::sync::Mutex<std::collections::HashMap<String, MouseHoldState>>,
     pub(crate) cold_start: std::sync::Mutex<crate::walk_timeout::ColdStartTracker>,
     pub config: Arc<RwLock<DriverConfig>>,
+    /// Whether this runtime enabled the Linux cursor-overlay renderer.
+    pub(crate) cursor_overlay_enabled: bool,
 }
 
 impl ToolState {}
@@ -445,13 +447,20 @@ impl ToolState {
     /// Test fixture: production registries share one capture service.
     #[cfg(test)]
     pub fn new() -> Arc<Self> {
-        Self::new_with_capture_service(Arc::new(
-            cua_driver_core::capture_runtime::CaptureService::default(),
-        ))
+        Self::new_with_overlay(false)
+    }
+
+    #[cfg(test)]
+    pub(super) fn new_with_overlay(cursor_overlay_enabled: bool) -> Arc<Self> {
+        Self::new_with_capture_service(
+            Arc::new(cua_driver_core::capture_runtime::CaptureService::default()),
+            cursor_overlay_enabled,
+        )
     }
 
     fn new_with_capture_service(
         capture_service: Arc<cua_driver_core::capture_runtime::CaptureService>,
+        cursor_overlay_enabled: bool,
     ) -> Arc<Self> {
         let snapshots = Arc::new(Snapshots::new());
         cua_driver_core::snapshot_store::register_runtime_store(&snapshots);
@@ -462,6 +471,7 @@ impl ToolState {
             mouse_hold: std::sync::Mutex::new(Default::default()),
             cold_start: std::sync::Mutex::new(crate::walk_timeout::ColdStartTracker::new()),
             config: Arc::new(RwLock::new(load_driver_config())),
+            cursor_overlay_enabled,
         })
     }
 
@@ -5376,11 +5386,19 @@ async fn check_permissions_accepts_the_status_prompt_argument() {
 
 // ── registry ─────────────────────────────────────────────────────────────────
 
+#[cfg(test)]
 pub fn build_registry_with_provider(
     provider: Option<std::sync::Arc<dyn cua_driver_core::consent::ProtectedConsentProvider>>,
 ) -> ToolRegistry {
+    build_registry_with_provider_and_overlay(provider, false)
+}
+
+pub(crate) fn build_registry_with_provider_and_overlay(
+    provider: Option<std::sync::Arc<dyn cua_driver_core::consent::ProtectedConsentProvider>>,
+    cursor_overlay_enabled: bool,
+) -> ToolRegistry {
     let mut r = ToolRegistry::new_with_protected_consent_provider(provider);
-    let state = ToolState::new_with_capture_service(r.capture_service());
+    let state = ToolState::new_with_capture_service(r.capture_service(), cursor_overlay_enabled);
     {
         let state = state.clone();
         r.set_token_window_resolver(Arc::new(move |args| state.snapshots.window_for_token(args)));

@@ -70,6 +70,47 @@ mod type_text;
 #[cfg(target_os = "windows")]
 mod zoom;
 
+pub(crate) fn cursor_overlay_unavailable(
+    reason: cua_driver_core::agent_cursor::OverlayUnavailableReason,
+) -> cua_driver_core::protocol::ToolResult {
+    use cua_driver_core::agent_cursor::OverlayUnavailableReason;
+    let detail = match reason {
+        OverlayUnavailableReason::NotEnabledByHost => {
+            "this runtime was started without a cursor overlay renderer (for example an embedded \
+             SDK runtime or `--no-overlay`); use a private worker or daemon-backed host when a \
+             visible agent cursor is required"
+        }
+        OverlayUnavailableReason::NoDisplay => {
+            "the Windows virtual screen reported non-positive bounds (no active display)"
+        }
+        OverlayUnavailableReason::SpawnFailed => "failed to spawn the Windows overlay thread",
+        OverlayUnavailableReason::InitializationFailed => {
+            "the Windows overlay thread could not initialize its layered window or render timer"
+        }
+        OverlayUnavailableReason::RendererNotStarted => {
+            "the Windows overlay thread did not finish starting in time"
+        }
+        OverlayUnavailableReason::RendererStopped => {
+            "the Windows overlay thread or layered window has stopped"
+        }
+        OverlayUnavailableReason::CommandQueueFull => {
+            "the Windows overlay command queue is full and not draining"
+        }
+        OverlayUnavailableReason::SuppressedForSession => {
+            "the agent cursor overlay is suppressed for this human-origin session"
+        }
+        OverlayUnavailableReason::NoGraphicAccess
+        | OverlayUnavailableReason::UnsupportedCompositor => {
+            "no interactive desktop is available to render the cursor overlay"
+        }
+    };
+    cua_driver_core::agent_cursor::cursor_overlay_unavailable(
+        "windows_cursor_overlay",
+        reason,
+        format!("Windows agent cursor overlay is unavailable: {detail}"),
+    )
+}
+
 pub fn build_registry() -> ToolRegistry {
     build_registry_with_provider(None, false, None)
 }
@@ -79,15 +120,39 @@ pub fn build_registry_with_provider(
     host_owns_permission_ux: bool,
     host_bundle_id: Option<String>,
 ) -> ToolRegistry {
+    build_registry_with_provider_and_overlay(
+        provider,
+        host_owns_permission_ux,
+        host_bundle_id,
+        false,
+    )
+}
+
+pub(crate) fn build_registry_with_provider_and_overlay(
+    provider: Option<std::sync::Arc<dyn cua_driver_core::consent::ProtectedConsentProvider>>,
+    host_owns_permission_ux: bool,
+    host_bundle_id: Option<String>,
+    cursor_overlay_enabled: bool,
+) -> ToolRegistry {
     #[cfg(target_os = "windows")]
     {
         cua_driver_core::desktop_state::desktop().install(crate::events::watch);
-        impl_::build_registry_with_provider(provider, host_owns_permission_ux, host_bundle_id)
+        impl_::build_registry_with_provider_and_overlay(
+            provider,
+            host_owns_permission_ux,
+            host_bundle_id,
+            cursor_overlay_enabled,
+        )
     }
 
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (provider, host_owns_permission_ux, host_bundle_id);
+        let _ = (
+            provider,
+            host_owns_permission_ux,
+            host_bundle_id,
+            cursor_overlay_enabled,
+        );
         cua_driver_core::unsupported_platform::registry(
             cua_driver_contract::Platform::Windows,
             "Windows",

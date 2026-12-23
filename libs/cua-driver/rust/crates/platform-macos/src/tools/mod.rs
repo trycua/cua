@@ -2034,6 +2034,9 @@ pub struct ToolState {
     /// explicit cursor-overlay methods must refuse instead of reporting a
     /// successful no-op.
     pub cursor_overlay_available: bool,
+    /// Why `cursor_overlay_available` was computed as `false` at registration.
+    pub(crate) cursor_overlay_unavailable_reason:
+        Option<cua_driver_core::agent_cursor::OverlayUnavailableReason>,
     /// Direct and embedded hosts own TCC request UX. Their runtime may inspect
     /// permission state but must not raise Cua-owned prompts.
     pub host_owns_permission_ux: bool,
@@ -2057,6 +2060,7 @@ impl ToolState {
             Arc::new(cua_driver_core::capture_runtime::CaptureService::default()),
             Arc::new(cua_driver_core::fast_path::store::GuardStore::new()),
             cursor_overlay_available,
+            None,
             host_owns_permission_ux,
             host_bundle_id,
         )
@@ -2066,9 +2070,19 @@ impl ToolState {
         capture_service: Arc<cua_driver_core::capture_runtime::CaptureService>,
         guard_store: Arc<cua_driver_core::fast_path::store::GuardStore>,
         cursor_overlay_available: bool,
+        cursor_overlay_unavailable_reason: Option<
+            cua_driver_core::agent_cursor::OverlayUnavailableReason,
+        >,
         host_owns_permission_ux: bool,
         host_bundle_id: Option<String>,
     ) -> Self {
+        let cursor_overlay_unavailable_reason = if cursor_overlay_available {
+            None
+        } else {
+            Some(cursor_overlay_unavailable_reason.unwrap_or(
+                cua_driver_core::agent_cursor::OverlayUnavailableReason::NotEnabledByHost,
+            ))
+        };
         Self {
             snapshots: Arc::new(Snapshots::new()),
             cursor_registry: Arc::new(CursorRegistry::new()),
@@ -2080,9 +2094,18 @@ impl ToolState {
             session_config: Arc::new(SessionConfigRegistry::new()),
             cdp_sessions: Arc::new(crate::browser::CdpSessionCache::new()),
             cursor_overlay_available,
+            cursor_overlay_unavailable_reason,
             host_owns_permission_ux,
             host_bundle_id,
         }
+    }
+
+    pub(crate) fn cursor_overlay_unavailable(&self) -> cua_driver_core::protocol::ToolResult {
+        cursor_overlay_unavailable_with_reason(
+            self.cursor_overlay_unavailable_reason.unwrap_or(
+                cua_driver_core::agent_cursor::OverlayUnavailableReason::NotEnabledByHost,
+            ),
+        )
     }
 }
 
@@ -2149,23 +2172,78 @@ pub(super) fn zoom_context(
 }
 
 pub(crate) fn cursor_overlay_unavailable() -> cua_driver_core::protocol::ToolResult {
-    let message = "macOS agent cursor overlay is unavailable: this runtime owner has no certified \
-                   AppKit main-thread host adapter or no Window Server graphic-session access; \
-                   use a GUI private worker or standalone service for cursor-overlay controls";
-    cua_driver_core::protocol::ToolResult::error(message).with_structured(serde_json::json!({
-        "status": "refused",
-        "refusal": {
-            "code": "facility_unavailable",
-            "facility": "macos_cursor_overlay",
-            "message": message,
+    cursor_overlay_unavailable_with_reason(
+        cua_driver_core::agent_cursor::OverlayUnavailableReason::NotEnabledByHost,
+    )
+}
+
+pub(crate) fn cursor_overlay_unavailable_with_reason(
+    reason: cua_driver_core::agent_cursor::OverlayUnavailableReason,
+) -> cua_driver_core::protocol::ToolResult {
+    use cua_driver_core::agent_cursor::OverlayUnavailableReason;
+    let detail = match reason {
+        OverlayUnavailableReason::NotEnabledByHost => {
+            "this runtime owner has no certified AppKit main-thread host adapter (or overlay was \
+             disabled with `--no-overlay`); use a GUI private worker or standalone service for \
+             cursor-overlay controls"
         }
-    }))
+        OverlayUnavailableReason::NoGraphicAccess => {
+            "this process has no Window Server graphic-session access; use a GUI private worker \
+             or standalone service for cursor-overlay controls"
+        }
+        OverlayUnavailableReason::NoDisplay => {
+            "no active macOS display layout is available to host the cursor overlay"
+        }
+        OverlayUnavailableReason::SpawnFailed => {
+            "failed to spawn the macOS overlay render loop thread"
+        }
+        OverlayUnavailableReason::RendererNotStarted => {
+            "the macOS AppKit overlay render loop did not start in time (ensure the host calls \
+             run_on_main_thread)"
+        }
+        OverlayUnavailableReason::RendererStopped => {
+            "the macOS overlay render loop or AppKit event loop has stopped"
+        }
+        OverlayUnavailableReason::CommandQueueFull => {
+            "the macOS overlay command queue is full and not draining"
+        }
+        OverlayUnavailableReason::SuppressedForSession => {
+            "the agent cursor overlay is suppressed for this human-origin session"
+        }
+        OverlayUnavailableReason::InitializationFailed
+        | OverlayUnavailableReason::UnsupportedCompositor => {
+            "the macOS overlay renderer failed to initialize"
+        }
+    };
+    cua_driver_core::agent_cursor::cursor_overlay_unavailable(
+        "macos_cursor_overlay",
+        reason,
+        format!("macOS agent cursor overlay is unavailable: {detail}"),
+    )
 }
 
 /// Register all macOS tools into the registry.
 pub fn register_all(
     registry: &mut ToolRegistry,
     cursor_overlay_available: bool,
+    host_owns_permission_ux: bool,
+    host_bundle_id: Option<String>,
+) {
+    register_all_with_overlay_reason(
+        registry,
+        cursor_overlay_available,
+        None,
+        host_owns_permission_ux,
+        host_bundle_id,
+    );
+}
+
+pub(crate) fn register_all_with_overlay_reason(
+    registry: &mut ToolRegistry,
+    cursor_overlay_available: bool,
+    cursor_overlay_unavailable_reason: Option<
+        cua_driver_core::agent_cursor::OverlayUnavailableReason,
+    >,
     host_owns_permission_ux: bool,
     host_bundle_id: Option<String>,
 ) {
@@ -2178,6 +2256,7 @@ pub fn register_all(
         registry.capture_service(),
         registry.guard_store(),
         cursor_overlay_available,
+        cursor_overlay_unavailable_reason,
         host_owns_permission_ux,
         host_bundle_id,
     ));
@@ -2643,10 +2722,55 @@ mod cursor_overlay_facility_tests {
     #[tokio::test]
     async fn cursor_control_refuses_without_main_thread_host_facility() {
         let state = Arc::new(ToolState::new(false, true, None));
-        let result = cursor_tools::SetAgentCursorEnabledTool::new(state)
+        let result = cursor_tools::SetAgentCursorEnabledTool::new(Arc::clone(&state))
             .invoke(serde_json::json!({"enabled": true, "session": "test"}))
             .await;
         assert_facility_unavailable(result);
+        assert!(
+            state.cursor_registry.get("test").is_none(),
+            "refused enable must not mutate cursor_registry"
+        );
+
+        let state_result = cursor_tools::GetAgentCursorStateTool::new(Arc::clone(&state))
+            .invoke(serde_json::json!({"session": "test"}))
+            .await;
+        let refusal = state_result
+            .structured_content
+            .as_ref()
+            .and_then(|value| value.get("refusal"))
+            .expect("structured refusal");
+        assert_eq!(refusal["reason"], "not_enabled_by_host");
+        assert_facility_unavailable(state_result);
+    }
+
+    #[tokio::test]
+    async fn cursor_control_reports_no_graphic_access_reason_when_headless() {
+        use cua_driver_core::agent_cursor::OverlayUnavailableReason;
+        let state = Arc::new(ToolState::new_with_runtime_services(
+            Arc::new(cua_driver_core::capture_runtime::CaptureService::default()),
+            Arc::new(cua_driver_core::fast_path::store::GuardStore::new()),
+            false,
+            Some(OverlayUnavailableReason::NoGraphicAccess),
+            false,
+            None,
+        ));
+        let enabled = cursor_tools::SetAgentCursorEnabledTool::new(Arc::clone(&state))
+            .invoke(serde_json::json!({"enabled": true, "session": "headless"}))
+            .await;
+        assert_eq!(
+            enabled.structured_content.as_ref().unwrap()["refusal"]["reason"],
+            "no_graphic_access"
+        );
+        assert_facility_unavailable(enabled);
+
+        let queried = cursor_tools::GetAgentCursorStateTool::new(state)
+            .invoke(serde_json::json!({"session": "headless"}))
+            .await;
+        assert_eq!(
+            queried.structured_content.as_ref().unwrap()["refusal"]["reason"],
+            "no_graphic_access"
+        );
+        assert_facility_unavailable(queried);
     }
 
     #[tokio::test]

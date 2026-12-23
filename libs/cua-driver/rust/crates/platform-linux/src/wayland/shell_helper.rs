@@ -859,9 +859,9 @@ pub fn set_session_label(label: &str) {
     );
 }
 
-/// Hide the agent cursor.
-pub fn hide_cursor() {
-    let _ = gdbus_call("HideCursor", &[], operation_deadline(CALL_CAP));
+/// Hide the agent cursor. Returns whether the verified helper accepted the call.
+pub fn hide_cursor() -> bool {
+    gdbus_call("HideCursor", &[], operation_deadline(CALL_CAP)).is_some()
 }
 
 #[cfg(test)]

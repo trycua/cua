@@ -140,8 +140,16 @@ pub fn register_tools_with_cursor_and_provider(
 ) -> ToolRegistry {
     #[cfg(target_os = "macos")]
     {
+        let graphic_access = session::has_graphic_access();
+        let cursor_overlay_unavailable_reason = if !cfg.enabled {
+            Some(cua_driver_core::agent_cursor::OverlayUnavailableReason::NotEnabledByHost)
+        } else if !graphic_access {
+            Some(cua_driver_core::agent_cursor::OverlayUnavailableReason::NoGraphicAccess)
+        } else {
+            None
+        };
         let cursor_overlay_available =
-            cursor_overlay_facility_available(cfg.enabled, session::has_graphic_access());
+            cursor_overlay_facility_available(cfg.enabled, graphic_access);
         if cursor_overlay_available {
             cursor::overlay::init(cfg);
         }
@@ -163,9 +171,10 @@ pub fn register_tools_with_cursor_and_provider(
         // display sleep do not lock the session mid-task.
         display_awake::install();
         let mut r = ToolRegistry::new_with_protected_consent_provider(provider);
-        tools::register_all(
+        tools::register_all_with_overlay_reason(
             &mut r,
             cursor_overlay_available,
+            cursor_overlay_unavailable_reason,
             host_owns_permission_ux,
             host_bundle_id,
         );

@@ -75,12 +75,62 @@ mod type_text;
 #[cfg(target_os = "linux")]
 mod zoom;
 
+pub(crate) fn cursor_overlay_unavailable(
+    reason: cua_driver_core::agent_cursor::OverlayUnavailableReason,
+) -> cua_driver_core::protocol::ToolResult {
+    use cua_driver_core::agent_cursor::OverlayUnavailableReason;
+    let detail = match reason {
+        OverlayUnavailableReason::NotEnabledByHost => {
+            "this runtime was started without a cursor overlay renderer (for example an embedded \
+             SDK runtime or `--no-overlay`); use a private worker or daemon-backed host when a \
+             visible agent cursor is required"
+        }
+        OverlayUnavailableReason::NoDisplay => {
+            "no usable X11 display or active Wayland output could be opened for the cursor overlay"
+        }
+        OverlayUnavailableReason::UnsupportedCompositor => {
+            "the active desktop/compositor has no supported overlay backend (for example XWayland \
+             without native Wayland opt-in, or a Wayland compositor without zwlr_layer_shell_v1 \
+             or a supported shell helper)"
+        }
+        OverlayUnavailableReason::SpawnFailed => "failed to spawn the Linux overlay thread",
+        OverlayUnavailableReason::InitializationFailed => {
+            "the Linux overlay backend failed to initialize its display surface or connection"
+        }
+        OverlayUnavailableReason::RendererNotStarted => {
+            "the Linux overlay thread did not finish starting in time"
+        }
+        OverlayUnavailableReason::RendererStopped => "the Linux overlay renderer has stopped",
+        OverlayUnavailableReason::CommandQueueFull => {
+            "the Linux overlay command queue is full and not draining"
+        }
+        OverlayUnavailableReason::SuppressedForSession => {
+            "the agent cursor overlay is suppressed for this human-origin session"
+        }
+        OverlayUnavailableReason::NoGraphicAccess => {
+            "no graphical session is available to render the cursor overlay"
+        }
+    };
+    cua_driver_core::agent_cursor::cursor_overlay_unavailable(
+        "linux_cursor_overlay",
+        reason,
+        format!("Linux agent cursor overlay is unavailable: {detail}"),
+    )
+}
+
 pub fn build_registry() -> ToolRegistry {
     build_registry_with_provider(None)
 }
 
 pub fn build_registry_with_provider(
     provider: Option<std::sync::Arc<dyn cua_driver_core::consent::ProtectedConsentProvider>>,
+) -> ToolRegistry {
+    build_registry_with_provider_and_overlay(provider, false)
+}
+
+pub(crate) fn build_registry_with_provider_and_overlay(
+    provider: Option<std::sync::Arc<dyn cua_driver_core::consent::ProtectedConsentProvider>>,
+    cursor_overlay_enabled: bool,
 ) -> ToolRegistry {
     #[cfg(target_os = "linux")]
     #[allow(clippy::needless_return)] // a cfg-gated early return, not a tail
@@ -96,12 +146,12 @@ pub fn build_registry_with_provider(
             }
         });
         cua_driver_core::cursor_hook::declare_cursor_hook_emitter();
-        return impl_::build_registry_with_provider(provider);
+        return impl_::build_registry_with_provider_and_overlay(provider, cursor_overlay_enabled);
     }
 
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = provider;
+        let _ = (provider, cursor_overlay_enabled);
         cua_driver_core::unsupported_platform::registry(
             cua_driver_contract::Platform::Linux,
             "Linux",

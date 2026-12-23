@@ -3578,6 +3578,12 @@ mod tests {
                 Some("facility_unavailable"),
                 "{tool} returned the wrong structured refusal"
             );
+            let structured: Value =
+                serde_json::from_str(result.structured_json.as_deref().unwrap()).unwrap();
+            assert_eq!(
+                structured["refusal"]["reason"], "not_enabled_by_host",
+                "{tool} returned unexpected refusal reason: {structured}"
+            );
         }
         let permissions = driver
             .call_tool(

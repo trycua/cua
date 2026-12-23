@@ -138,7 +138,7 @@ impl Tool for SetAgentCursorEnabledTool {
 
     async fn invoke(&self, args: Value) -> ToolResult {
         if !self.state.cursor_overlay_available {
-            return super::cursor_overlay_unavailable();
+            return self.state.cursor_overlay_unavailable();
         }
         use cua_driver_core::tool_args::ArgsExt;
         let enabled = match args.require_bool("enabled") {
@@ -146,11 +146,10 @@ impl Tool for SetAgentCursorEnabledTool {
             Err(error) => return error,
         };
         let session = resolve_cursor_key(&args);
+        if let Err(reason) = crate::cursor::overlay::set_enabled(session.clone(), enabled).await {
+            return super::cursor_overlay_unavailable_with_reason(reason);
+        }
         self.state.cursor_registry.set_enabled(&session, enabled);
-        crate::cursor::overlay::send_command(
-            session.clone(),
-            cursor_overlay::OverlayCommand::SetEnabled(enabled),
-        );
         ToolResult::text(format!(
             "Agent cursor for session '{session}' {}.",
             if enabled { "enabled" } else { "disabled" }
@@ -194,7 +193,7 @@ impl Tool for SetAgentCursorMotionTool {
 
     async fn invoke(&self, args: Value) -> ToolResult {
         if !self.state.cursor_overlay_available {
-            return super::cursor_overlay_unavailable();
+            return self.state.cursor_overlay_unavailable();
         }
         let session = resolve_cursor_key(&args);
         let current = crate::cursor::overlay::current_motion(&session);
@@ -260,7 +259,7 @@ impl Tool for SetAgentCursorThemeTool {
 
     async fn invoke(&self, args: Value) -> ToolResult {
         if !self.state.cursor_overlay_available {
-            return super::cursor_overlay_unavailable();
+            return self.state.cursor_overlay_unavailable();
         }
         use cua_driver_core::tool_args::ArgsExt;
         let theme_id = match args.require_str("theme_id") {
@@ -332,7 +331,7 @@ impl Tool for SetAgentCursorBadgeTool {
 
     async fn invoke(&self, args: Value) -> ToolResult {
         if !self.state.cursor_overlay_available {
-            return super::cursor_overlay_unavailable();
+            return self.state.cursor_overlay_unavailable();
         }
         let Some(show_session_label) = args.get("show_session_label").and_then(Value::as_bool)
         else {
@@ -388,9 +387,17 @@ impl Tool for GetAgentCursorStateTool {
 
     async fn invoke(&self, args: Value) -> ToolResult {
         if !self.state.cursor_overlay_available {
-            return super::cursor_overlay_unavailable();
+            return self.state.cursor_overlay_unavailable();
         }
         let session = resolve_cursor_key(&args);
+        if cua_driver_core::agent_cursor::overlay_suppressed(&session) {
+            return super::cursor_overlay_unavailable_with_reason(
+                cua_driver_core::agent_cursor::OverlayUnavailableReason::SuppressedForSession,
+            );
+        }
+        if let Err(reason) = crate::cursor::overlay::ensure_ready().await {
+            return super::cursor_overlay_unavailable_with_reason(reason);
+        }
         let registry_state = self.state.cursor_registry.get(&session);
         let enabled = registry_state
             .as_ref()
@@ -480,5 +487,32 @@ mod tests {
             resolve_cursor_key(&json!({ "cursor_id": "legacy" })),
             "legacy"
         );
+    }
+
+    #[tokio::test]
+    async fn get_agent_cursor_state_refuses_human_origin_sessions() {
+        use super::{GetAgentCursorStateTool, SetAgentCursorEnabledTool, ToolState};
+        use cua_driver_core::agent_cursor::{forget_input_origin, set_input_origin, InputOrigin};
+        use cua_driver_core::tool::Tool;
+        use std::sync::Arc;
+
+        let state = Arc::new(ToolState::new(true, true, None));
+        let session = "macos-cursor-state-human-origin";
+        set_input_origin(session, InputOrigin::Human);
+        let query = GetAgentCursorStateTool::new(Arc::clone(&state))
+            .invoke(json!({ "session": session }))
+            .await;
+        let enable = SetAgentCursorEnabledTool::new(Arc::clone(&state))
+            .invoke(json!({ "session": session, "enabled": true }))
+            .await;
+        forget_input_origin(session);
+
+        assert_eq!(query.is_error, Some(true));
+        let refusal = &query.structured_content.as_ref().unwrap()["refusal"];
+        assert_eq!(refusal["code"], "facility_unavailable");
+        assert_eq!(refusal["facility"], "macos_cursor_overlay");
+        assert_eq!(refusal["reason"], "suppressed_for_session");
+        assert_eq!(query.structured_content, enable.structured_content);
+        assert!(state.cursor_registry.get(session).is_none());
     }
 }

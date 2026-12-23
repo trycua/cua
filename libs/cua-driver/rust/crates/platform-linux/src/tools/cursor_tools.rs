@@ -31,11 +31,15 @@ impl Tool for SetAgentCursorEnabledV2Tool {
             None => return ToolResult::error("Missing required boolean field `enabled`."),
         };
         let session = resolve_cursor_key(&args);
+        if !self.state.cursor_overlay_enabled {
+            return super::cursor_overlay_unavailable(
+                cua_driver_core::agent_cursor::OverlayUnavailableReason::NotEnabledByHost,
+            );
+        }
+        if let Err(reason) = crate::overlay::set_enabled_for(session.clone(), enabled).await {
+            return super::cursor_overlay_unavailable(reason);
+        }
         self.state.cursor_registry.set_enabled(&session, enabled);
-        crate::overlay::send_command_for(
-            session.clone(),
-            cursor_overlay::OverlayCommand::SetEnabled(enabled),
-        );
         ToolResult::text(format!(
             "Agent cursor for session '{session}' {}.",
             if enabled { "enabled" } else { "disabled" }
@@ -209,6 +213,19 @@ impl Tool for GetAgentCursorStateV2Tool {
 
     async fn invoke(&self, args: Value) -> ToolResult {
         let session = resolve_cursor_key(&args);
+        if !self.state.cursor_overlay_enabled {
+            return super::cursor_overlay_unavailable(
+                cua_driver_core::agent_cursor::OverlayUnavailableReason::NotEnabledByHost,
+            );
+        }
+        if cua_driver_core::agent_cursor::overlay_suppressed(&session) {
+            return super::cursor_overlay_unavailable(
+                cua_driver_core::agent_cursor::OverlayUnavailableReason::SuppressedForSession,
+            );
+        }
+        if let Err(reason) = crate::overlay::ensure_ready().await {
+            return super::cursor_overlay_unavailable(reason);
+        }
         let enabled = crate::overlay::is_enabled_for(&session);
         let motion = crate::overlay::current_motion_for(&session);
         let show_session_label = crate::overlay::current_show_session_label_for(&session);
@@ -268,4 +285,65 @@ fn canonical_cursor_def(name: &str) -> ToolDef {
     let contract = cua_driver_contract::tool_contract(name)
         .unwrap_or_else(|| panic!("missing canonical cursor contract for {name}"));
     ToolDef::from_contract(&contract)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn set_enabled_and_get_state_refuse_without_overlay() {
+        let state = ToolState::new();
+        let enable = SetAgentCursorEnabledV2Tool {
+            state: Arc::clone(&state),
+        }
+        .invoke(json!({"session": "embedded", "enabled": true}))
+        .await;
+        assert_eq!(enable.is_error, Some(true));
+        let refusal = &enable.structured_content.unwrap()["refusal"];
+        assert_eq!(refusal["code"], "facility_unavailable");
+        assert_eq!(refusal["facility"], "linux_cursor_overlay");
+        assert_eq!(refusal["reason"], "not_enabled_by_host");
+        assert!(
+            state.cursor_registry.get("embedded").is_none(),
+            "refused enable must not mutate cursor_registry"
+        );
+
+        let query = GetAgentCursorStateV2Tool { state }
+            .invoke(json!({"session": "embedded"}))
+            .await;
+        assert_eq!(query.is_error, Some(true));
+        let refusal = &query.structured_content.unwrap()["refusal"];
+        assert_eq!(refusal["code"], "facility_unavailable");
+        assert_eq!(refusal["facility"], "linux_cursor_overlay");
+        assert_eq!(refusal["reason"], "not_enabled_by_host");
+    }
+
+    #[tokio::test]
+    async fn get_agent_cursor_state_refuses_human_origin_sessions() {
+        use cua_driver_core::agent_cursor::{forget_input_origin, set_input_origin, InputOrigin};
+
+        let state = ToolState::new_with_overlay(true);
+        let session = "linux-cursor-state-human-origin";
+        set_input_origin(session, InputOrigin::Human);
+        let query = GetAgentCursorStateV2Tool {
+            state: Arc::clone(&state),
+        }
+        .invoke(json!({ "session": session }))
+        .await;
+        let enable = SetAgentCursorEnabledV2Tool {
+            state: Arc::clone(&state),
+        }
+        .invoke(json!({ "session": session, "enabled": true }))
+        .await;
+        forget_input_origin(session);
+
+        assert_eq!(query.is_error, Some(true));
+        let refusal = &query.structured_content.as_ref().unwrap()["refusal"];
+        assert_eq!(refusal["code"], "facility_unavailable");
+        assert_eq!(refusal["facility"], "linux_cursor_overlay");
+        assert_eq!(refusal["reason"], "suppressed_for_session");
+        assert_eq!(query.structured_content, enable.structured_content);
+        assert!(state.cursor_registry.get(session).is_none());
+    }
 }

@@ -724,11 +724,21 @@ pub struct ToolState {
     pub cursor_registry: Arc<CursorRegistry>,
     pub config: Arc<RwLock<DriverConfig>>,
     pub(crate) capture_bridge: Option<Arc<crate::capture_admission::WindowsCaptureBridge>>,
+    /// Whether this runtime enabled the Windows cursor-overlay renderer.
+    pub(crate) cursor_overlay_enabled: bool,
 }
 
 impl ToolState {
+    #[cfg(test)]
     pub fn new(
         capture_service: Option<Arc<cua_driver_core::capture_runtime::CaptureService>>,
+    ) -> Arc<Self> {
+        Self::new_with_overlay(capture_service, false)
+    }
+
+    pub(crate) fn new_with_overlay(
+        capture_service: Option<Arc<cua_driver_core::capture_runtime::CaptureService>>,
+        cursor_overlay_enabled: bool,
     ) -> Arc<Self> {
         let snapshots = Arc::new(Snapshots::new());
         // A dialog is its own window but its UIA elements are nested in the
@@ -740,6 +750,7 @@ impl ToolState {
             config: Arc::new(RwLock::new(load_driver_config())),
             capture_bridge: capture_service
                 .map(crate::capture_admission::WindowsCaptureBridge::new),
+            cursor_overlay_enabled,
         })
     }
 
@@ -1379,14 +1390,15 @@ pub(crate) fn physical_screen_size() -> (i32, i32) {
 
 // ── registry builder ──────────────────────────────────────────────────────────
 
-pub fn build_registry_with_provider(
+pub(crate) fn build_registry_with_provider_and_overlay(
     provider: Option<std::sync::Arc<dyn cua_driver_core::consent::ProtectedConsentProvider>>,
     host_owns_permission_ux: bool,
     host_bundle_id: Option<String>,
+    cursor_overlay_enabled: bool,
 ) -> ToolRegistry {
     crate::pin_mta_or_warn();
     let mut r = ToolRegistry::new_with_protected_consent_provider(provider);
-    let state = ToolState::new(Some(r.capture_service()));
+    let state = ToolState::new_with_overlay(Some(r.capture_service()), cursor_overlay_enabled);
     {
         let state = state.clone();
         r.set_token_window_resolver(Arc::new(move |args| state.snapshots.window_for_token(args)));

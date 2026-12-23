@@ -302,6 +302,8 @@ mod element_click_cursor_tests {
                     "tools::click::element_click_cursor_tests::element_click_placement_updates_cursor_and_skips_empty_bounds",
                 ])
                 .env(CHILD, "1")
+                .env_remove("WAYLAND_DISPLAY")
+                .env_remove(crate::desktop::ENABLE_WAYLAND_ENV)
                 .output()
                 .unwrap();
             assert!(output.status.success(), "{output:?}");
@@ -319,7 +321,8 @@ mod element_click_cursor_tests {
             "isolated child process owns the cursor hook"
         );
 
-        let state = ToolState::new();
+        let _overlay_host = crate::overlay::install_test_live_x11_host();
+        let state = ToolState::new_with_overlay(true);
         let state_tool = GetAgentCursorStateV2Tool {
             state: state.clone(),
         };
@@ -339,6 +342,7 @@ mod element_click_cursor_tests {
         reveal_element_click_placement(&state, session, placement, valid.observed.bounds).await;
 
         let report = state_tool.invoke(json!({ "session": session })).await;
+        assert_ne!(report.is_error, Some(true), "{report:?}");
         assert_eq!(
             report.structured_content.as_ref().unwrap()["position"],
             json!({ "x": 1579.0, "y": 736.0 })

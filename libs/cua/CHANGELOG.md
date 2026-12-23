@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.34.10](https://github.com/trycua/cua/compare/cua-sdk-v0.34.9...cua-sdk-v0.34.10) (2026-12-23)
+
+
+### Bug Fixes
+
+* **cua-cli:** clarify which AWS resources receive --tag (CUA-5356) ([#10267](https://github.com/trycua/cua/issues/10267)) ([4b8c778](https://github.com/trycua/cua/commit/4b8c77837acc4cf1922890d20fbbd46e7814ee68)), closes [#8808](https://github.com/trycua/cua/issues/8808)
+
 ## [0.34.9](https://github.com/trycua/cua/compare/cua-sdk-v0.34.8...cua-sdk-v0.34.9) (2026-12-23)
 
 

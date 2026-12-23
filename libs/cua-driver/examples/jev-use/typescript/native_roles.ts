@@ -53,39 +53,40 @@ export const ACTION_KINDS: ReadonlySet<ActionKind> = new Set<ActionKind>([
   'visual_click',
 ]);
 
-export const RAW_ROLES: Readonly<Record<Platform, Readonly<Record<RoleClass, readonly string[]>>>> = {
-  macos: {
-    button: ['AXButton'],
-    toggle: ['AXSwitch'],
-    checkbox: ['AXCheckBox'],
-    radio: ['AXRadioButton'],
-    popup: ['AXPopUpButton', 'AXComboBox', 'AXMenuButton'],
-    menu_item: ['AXMenuItem', 'AXMenuBarItem'],
-    link: ['AXLink'],
-    text_input: ['AXTextField', 'AXTextArea', 'AXSearchField', 'AXSecureTextField'],
-  },
-  // UIA control types; the WPF and WinUI3 harnesses report the same ones.
-  windows: {
-    button: ['Button', 'SplitButton'],
-    toggle: [],
-    checkbox: ['CheckBox'],
-    radio: ['RadioButton'],
-    popup: ['ComboBox'],
-    menu_item: ['MenuItem'],
-    link: ['Hyperlink'],
-    text_input: ['Edit'],
-  },
-  linux: {
-    button: ['push button', 'button'],
-    toggle: ['toggle button', 'switch'],
-    checkbox: ['check box'],
-    radio: ['radio button'],
-    popup: ['combo box'],
-    menu_item: ['menu item', 'check menu item', 'radio menu item'],
-    link: ['link'],
-    text_input: ['entry', 'text', 'password text'],
-  },
-};
+export const RAW_ROLES: Readonly<Record<Platform, Readonly<Record<RoleClass, readonly string[]>>>> =
+  {
+    macos: {
+      button: ['AXButton'],
+      toggle: ['AXSwitch'],
+      checkbox: ['AXCheckBox'],
+      radio: ['AXRadioButton'],
+      popup: ['AXPopUpButton', 'AXComboBox', 'AXMenuButton'],
+      menu_item: ['AXMenuItem', 'AXMenuBarItem'],
+      link: ['AXLink'],
+      text_input: ['AXTextField', 'AXTextArea', 'AXSearchField', 'AXSecureTextField'],
+    },
+    // UIA control types; the WPF and WinUI3 harnesses report the same ones.
+    windows: {
+      button: ['Button', 'SplitButton'],
+      toggle: [],
+      checkbox: ['CheckBox'],
+      radio: ['RadioButton'],
+      popup: ['ComboBox'],
+      menu_item: ['MenuItem'],
+      link: ['Hyperlink'],
+      text_input: ['Edit'],
+    },
+    linux: {
+      button: ['push button', 'button'],
+      toggle: ['toggle button', 'switch'],
+      checkbox: ['check box'],
+      radio: ['radio button'],
+      popup: ['combo box'],
+      menu_item: ['menu item', 'check menu item', 'radio menu item'],
+      link: ['link'],
+      text_input: ['entry', 'text', 'password text'],
+    },
+  };
 
 /** Port of Driver's normalized_role (cua-driver-core/src/expectation.rs). */
 export function normalizedRole(role: string): string {
@@ -106,7 +107,9 @@ function normalizedTable(platform: Platform): ReadonlyMap<string, RoleClass> {
       const key = normalizedRole(raw);
       const existing = table.get(key);
       if (existing !== undefined && existing !== roleClass) {
-        throw new Error(`${platform} roles normalized to ${key} map to both ${existing} and ${roleClass}`);
+        throw new Error(
+          `${platform} roles normalized to ${key} map to both ${existing} and ${roleClass}`
+        );
       }
       table.set(key, roleClass);
     }

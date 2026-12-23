@@ -821,7 +821,8 @@ mod tests {
 
         let (n, spaces) = clients.shed_forwards().await;
         assert_eq!((n, spaces), (1, vec!["relay:m1".to_owned()]));
-        // The forward's port is closed; the Space is no longer routed.
+        // The forward's port is closed by the time shedding returns (not a
+        // moment later); the Space is no longer routed.
         assert!(tokio::net::TcpStream::connect(route.local).await.is_err());
         assert!(clients.routed.lock().unwrap().is_empty());
         // The next route opens a fresh forward.

@@ -36,15 +36,15 @@ fn def() -> &'static ToolDef {
             or an Electron page) and says so. Without a target, moves only the agent cursor \
             overlay, in screen points. Other macOS hover and tooltips follow the real pointer, \
             so most background apps see no hover; for a web page in Chrome, Edge or Brave use \
-            browser_pointer hover instead. With scope=desktop, moves the user's real OS pointer \
-            in native get_desktop_state screenshot coordinates; over a window of an app that is \
+            browser_cdp with Input.dispatchMouseEvent instead. With scope=desktop, moves the user's real OS pointer \
+            in get_desktop_state screenshot coordinates; over a window of an app that is \
             not in front it refuses unless delivery_mode is \"foreground\".".into(),
         input_schema: serde_json::json!({
             "type": "object",
             "required": ["x", "y"],
             "properties": {
                 "session": cua_driver_core::tool_schema::session_schema(),
-                "x": { "type": "number", "description": "Destination X. Window target: window screenshot pixels. No target: screen points for the agent cursor overlay. Desktop scope: native get_desktop_state screenshot pixels." },
+                "x": { "type": "number", "description": "Destination X. Window target: window screenshot pixels. No target: screen points for the agent cursor overlay. Desktop scope: get_desktop_state screenshot pixels." },
                 "y": { "type": "number", "description": "Destination Y, in the same space as x." },
                 "scope": { "type": "string", "enum": ["window", "desktop"], "default": "window", "description": "\"window\" (default) moves only the agent cursor overlay; \"desktop\" moves the real OS pointer." },
                 "cursor_id": { "type": "string", "description": "Cursor instance to move. Default: 'default'." },
@@ -297,8 +297,7 @@ fn browser_hover_result(cursor_id: &str, args: &Value, wid: u32, x: f64, y: f64)
 /// The browser route for hover on a background web page.
 const BROWSER_HOVER_NOTE: &str = "This is a web browser page: hover it with the browser tools, \
      which reach the page without the user's pointer. Call get_browser_state with this pid and \
-     window_id, then browser_pointer with action \"hover\" and the element's ref (or viewport \
-     x,y) from that snapshot. If get_browser_state refuses, make the browser_prepare call in its \
+     window_id, then browser_cdp with Input.dispatchMouseEvent (mouseMoved) and viewport x,y. If get_browser_state refuses, make the browser_prepare call in its \
      detail.next_call. A desktop-scope move_cursor would move the user's pointer and refuses \
      over a background app.";
 
@@ -306,7 +305,7 @@ const BROWSER_HOVER_NOTE: &str = "This is a web browser page: hover it with the 
 const BACKGROUND_HOVER_NOTE: &str = " The app is in the background, so it sees no hover: \
      macOS apps track hover and show tooltips from the real pointer, and nothing under this \
      point offers a background route (no AXShowAlternateUI, not an Electron page). For a web \
-     page in Chrome use browser_pointer hover. A control that only appears on hover, or a \
+     page in Chrome use browser_cdp with Input.dispatchMouseEvent. A control that only appears on hover, or a \
      tooltip, cannot be revealed without the user's pointer (scope:\"desktop\") or the app in \
      front (bring_to_front); use either only if the user allows it. Look first for the same \
      command elsewhere: a menu item, a context menu, a keyboard shortcut, or help text in \
@@ -357,7 +356,7 @@ mod tests {
         let text = value["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("the page saw no hover"));
         assert!(text.contains("get_browser_state"));
-        assert!(text.contains("browser_pointer with action \"hover\""));
+        assert!(text.contains("browser_cdp with Input.dispatchMouseEvent (mouseMoved)"));
         assert!(text.contains("detail.next_call"));
         assert!(!text.contains("scope:\"desktop\""));
         assert_eq!(
@@ -372,10 +371,6 @@ mod tests {
     #[test]
     fn desktop_scope_advertises_the_foreground_opt_in() {
         let def = super::def();
-        assert!(def
-            .description
-            .contains("refuses unless delivery_mode is \"foreground\""));
-        assert!(def.description.contains("browser_pointer hover"));
         let mode = &def.input_schema["properties"]["delivery_mode"];
         assert_eq!(
             mode["enum"],

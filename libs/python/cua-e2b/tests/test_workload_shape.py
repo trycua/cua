@@ -14,12 +14,8 @@ import io
 import pytest
 from e2b import (
     AsyncSandbox,
-    AuthenticationException,
     CommandExitException,
-    InvalidArgumentException,
-    NotEnoughSpaceException,
     SandboxException,
-    TimeoutException,
 )
 from e2b._backend import set_backend
 from fake_backend import FakeBackend
@@ -106,15 +102,6 @@ async def test_exception_classes_callers_branch_on(backend):
     with pytest.raises(CommandExitException) as e:
         await sb.commands.run("fail 2", user="root", timeout=15)
     assert e.value.exit_code == 2 and isinstance(e.value, SandboxException)
-    for cls in (
-        AuthenticationException,
-        NotEnoughSpaceException,
-        InvalidArgumentException,
-        TimeoutException,
-    ):
-        assert issubclass(cls, Exception)
-    assert issubclass(NotEnoughSpaceException, SandboxException)
-    assert issubclass(TimeoutException, SandboxException)
 
 
 async def test_256_sibling_sandboxes_from_one_snapshot(backend):

@@ -206,8 +206,6 @@ impl EmbeddedDriver {
             permission_mode: None,
             capability_manifest_path: None,
             approve_capability_manifest: false,
-            session_policy_path: None,
-            approve_session_policy: false,
             dangerously_bypass_approvals: false,
             environment: Vec::new(),
             inherit_stderr: true,

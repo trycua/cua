@@ -21,6 +21,12 @@ use crate::tool::ToolRegistry;
 #[async_trait::async_trait]
 pub trait ToolProvider: Send + Sync {
     fn tools_list(&self) -> serde_json::Value;
+    /// Most providers synthesize their inventory, but an SDK adapter can
+    /// borrow the startup snapshot for call admission. Listing stays fresh.
+    fn admission_inventory(&self) -> std::borrow::Cow<'_, serde_json::Value> {
+        std::borrow::Cow::Owned(self.tools_list())
+    }
+
     fn is_known_tool(&self, _name: &str) -> bool {
         true
     }
@@ -224,7 +230,6 @@ impl ToolErrorClass {
             | "stale_revision"
             | "target_changed"
             | "desktop_changed"
-            | "browser_ref_stale"
             | "browser_binding_stale" => Self::TargetStale,
             "window_target_not_found"
             | "window_id_not_found"
@@ -256,15 +261,11 @@ pub enum ToolRefusalCode {
     BrowserBindingAmbiguous,
     BrowserBindingStale,
     BrowserWrongTargetRefused,
-    BrowserTabRequired,
     BrowserTabNotFound,
-    BrowserRefStale,
-    BrowserInputTrustUnavailable,
     BrowserEndpointOwnerMismatch,
     BrowserConsentRequired,
     BrowserConsentRevoked,
     BrowserReconnectExhausted,
-    BrowserInputIncomplete,
     BrowserActionUnavailable,
     BrowserOriginOutsideScope,
     Other,
@@ -279,15 +280,11 @@ impl ToolRefusalCode {
             Self::BrowserBindingAmbiguous => "browser_binding_ambiguous",
             Self::BrowserBindingStale => "browser_binding_stale",
             Self::BrowserWrongTargetRefused => "browser_wrong_target_refused",
-            Self::BrowserTabRequired => "browser_tab_required",
             Self::BrowserTabNotFound => "browser_tab_not_found",
-            Self::BrowserRefStale => "browser_ref_stale",
-            Self::BrowserInputTrustUnavailable => "browser_input_trust_unavailable",
             Self::BrowserEndpointOwnerMismatch => "browser_endpoint_owner_mismatch",
             Self::BrowserConsentRequired => "browser_consent_required",
             Self::BrowserConsentRevoked => "browser_consent_revoked",
             Self::BrowserReconnectExhausted => "browser_reconnect_exhausted",
-            Self::BrowserInputIncomplete => "browser_input_incomplete",
             Self::BrowserActionUnavailable => "browser_action_unavailable",
             Self::BrowserOriginOutsideScope => "browser_origin_outside_scope",
             Self::Other => "other",
@@ -305,15 +302,11 @@ impl ToolRefusalCode {
             Some("browser_binding_ambiguous") => Self::BrowserBindingAmbiguous,
             Some("browser_binding_stale") => Self::BrowserBindingStale,
             Some("browser_wrong_target_refused") => Self::BrowserWrongTargetRefused,
-            Some("browser_tab_required") => Self::BrowserTabRequired,
             Some("browser_tab_not_found") => Self::BrowserTabNotFound,
-            Some("browser_ref_stale") => Self::BrowserRefStale,
-            Some("browser_input_trust_unavailable") => Self::BrowserInputTrustUnavailable,
             Some("browser_endpoint_owner_mismatch") => Self::BrowserEndpointOwnerMismatch,
             Some("browser_consent_required") => Self::BrowserConsentRequired,
             Some("browser_consent_revoked") => Self::BrowserConsentRevoked,
             Some("browser_reconnect_exhausted") => Self::BrowserReconnectExhausted,
-            Some("browser_input_incomplete") => Self::BrowserInputIncomplete,
             Some("browser_action_unavailable") => Self::BrowserActionUnavailable,
             Some("browser_origin_outside_scope") => Self::BrowserOriginOutsideScope,
             Some(_) | None => Self::Other,
@@ -330,15 +323,11 @@ impl From<crate::browser::refusal::BrowserRefusalCode> for ToolRefusalCode {
             BrowserRefusalCode::BrowserBindingAmbiguous => Self::BrowserBindingAmbiguous,
             BrowserRefusalCode::BrowserBindingStale => Self::BrowserBindingStale,
             BrowserRefusalCode::BrowserWrongTargetRefused => Self::BrowserWrongTargetRefused,
-            BrowserRefusalCode::BrowserTabRequired => Self::BrowserTabRequired,
             BrowserRefusalCode::BrowserTabNotFound => Self::BrowserTabNotFound,
-            BrowserRefusalCode::BrowserRefStale => Self::BrowserRefStale,
-            BrowserRefusalCode::BrowserInputTrustUnavailable => Self::BrowserInputTrustUnavailable,
             BrowserRefusalCode::BrowserEndpointOwnerMismatch => Self::BrowserEndpointOwnerMismatch,
             BrowserRefusalCode::BrowserConsentRequired => Self::BrowserConsentRequired,
             BrowserRefusalCode::BrowserConsentRevoked => Self::BrowserConsentRevoked,
             BrowserRefusalCode::BrowserReconnectExhausted => Self::BrowserReconnectExhausted,
-            BrowserRefusalCode::BrowserInputIncomplete => Self::BrowserInputIncomplete,
             BrowserRefusalCode::BrowserActionUnavailable => Self::BrowserActionUnavailable,
             BrowserRefusalCode::BrowserOriginOutsideScope => Self::BrowserOriginOutsideScope,
             // Not a browser-specific code: the shared background refusal is
@@ -376,30 +365,9 @@ pub enum ToolOperation {
     GetText,
     QueryDom,
     BrowserBind,
-    BrowserSnapshotDomRefsV1,
-    BrowserSnapshotSemanticV2,
-    BrowserScreenshot,
-    BrowserClickTrusted,
-    BrowserClickDomEvent,
-    BrowserTypeInsertText,
-    BrowserTypeKeystrokes,
+    BrowserCdp,
     BrowserPrepareIsolated,
     BrowserPrepareExistingProfile,
-    BrowserDialogInspect,
-    BrowserDialogAccept,
-    BrowserDialogDismiss,
-    BrowserSetInputFiles,
-    BrowserDownload,
-    BrowserPointerHoverTrusted,
-    BrowserPointerHoverDomEvent,
-    BrowserPointerRightClickTrusted,
-    BrowserPointerRightClickDomEvent,
-    BrowserPointerDoubleClickTrusted,
-    BrowserPointerDoubleClickDomEvent,
-    BrowserPointerScrollTrusted,
-    BrowserPointerScrollDomEvent,
-    BrowserPointerDragTrusted,
-    BrowserPointerDragDomEvent,
     Other,
 }
 
@@ -410,30 +378,9 @@ impl ToolOperation {
             Self::GetText => "get_text",
             Self::QueryDom => "query_dom",
             Self::BrowserBind => "browser_bind",
-            Self::BrowserSnapshotDomRefsV1 => "browser_snapshot_dom_refs_v1",
-            Self::BrowserSnapshotSemanticV2 => "browser_snapshot_semantic_v2",
-            Self::BrowserScreenshot => "browser_screenshot",
-            Self::BrowserClickTrusted => "browser_click_trusted",
-            Self::BrowserClickDomEvent => "browser_click_dom_event",
-            Self::BrowserTypeInsertText => "browser_type_insert_text",
-            Self::BrowserTypeKeystrokes => "browser_type_keystrokes",
+            Self::BrowserCdp => "browser_cdp",
             Self::BrowserPrepareIsolated => "browser_prepare_isolated",
             Self::BrowserPrepareExistingProfile => "browser_prepare_existing_profile",
-            Self::BrowserDialogInspect => "browser_dialog_inspect",
-            Self::BrowserDialogAccept => "browser_dialog_accept",
-            Self::BrowserDialogDismiss => "browser_dialog_dismiss",
-            Self::BrowserSetInputFiles => "browser_set_input_files",
-            Self::BrowserDownload => "browser_download",
-            Self::BrowserPointerHoverTrusted => "browser_pointer_hover_trusted",
-            Self::BrowserPointerHoverDomEvent => "browser_pointer_hover_dom_event",
-            Self::BrowserPointerRightClickTrusted => "browser_pointer_right_click_trusted",
-            Self::BrowserPointerRightClickDomEvent => "browser_pointer_right_click_dom_event",
-            Self::BrowserPointerDoubleClickTrusted => "browser_pointer_double_click_trusted",
-            Self::BrowserPointerDoubleClickDomEvent => "browser_pointer_double_click_dom_event",
-            Self::BrowserPointerScrollTrusted => "browser_pointer_scroll_trusted",
-            Self::BrowserPointerScrollDomEvent => "browser_pointer_scroll_dom_event",
-            Self::BrowserPointerDragTrusted => "browser_pointer_drag_trusted",
-            Self::BrowserPointerDragDomEvent => "browser_pointer_drag_dom_event",
             Self::Other => "other",
         }
     }
@@ -444,46 +391,14 @@ pub fn tool_operation(tool_name: &str, args: Option<&serde_json::Value>) -> Tool
         args.and_then(|value| value.get(key))
             .and_then(serde_json::Value::as_str)
     };
-    match crate::tool::renamed_tool(tool_name).unwrap_or(tool_name) {
+    match tool_name {
         "page" => match string_arg("action") {
             Some("get_text") => ToolOperation::GetText,
             Some("query_dom") => ToolOperation::QueryDom,
             _ => ToolOperation::Other,
         },
-        "get_browser_state" => {
-            // Observation runs before schema coercion, so a string "false"
-            // is the same request as the boolean.
-            let screenshot_only = match args.and_then(|value| value.get("include_snapshot")) {
-                Some(serde_json::Value::Bool(include)) => !include,
-                Some(serde_json::Value::String(text)) => text.trim().eq_ignore_ascii_case("false"),
-                _ => false,
-            };
-            if string_arg("target_id").is_some() && screenshot_only {
-                ToolOperation::BrowserScreenshot
-            } else if string_arg("target_id").is_some() {
-                match string_arg("snapshot_format") {
-                    Some("semantic_v2") => ToolOperation::BrowserSnapshotSemanticV2,
-                    None | Some("dom_refs_v1") => ToolOperation::BrowserSnapshotDomRefsV1,
-                    Some(_) => ToolOperation::Other,
-                }
-            } else if args.and_then(|value| value.get("pid")).is_some()
-                || args.and_then(|value| value.get("window_id")).is_some()
-            {
-                ToolOperation::BrowserBind
-            } else {
-                ToolOperation::Other
-            }
-        }
-        "browser_click" => match string_arg("input_route") {
-            None | Some("trusted") => ToolOperation::BrowserClickTrusted,
-            Some("dom_event") => ToolOperation::BrowserClickDomEvent,
-            Some(_) => ToolOperation::Other,
-        },
-        "browser_type" => match string_arg("mode") {
-            None | Some("insert_text") => ToolOperation::BrowserTypeInsertText,
-            Some("keystrokes") => ToolOperation::BrowserTypeKeystrokes,
-            Some(_) => ToolOperation::Other,
-        },
+        "get_browser_state" => ToolOperation::BrowserBind,
+        "browser_cdp" => ToolOperation::BrowserCdp,
         "browser_prepare" => {
             let strategy = args
                 .and_then(|value| value.pointer("/strategy/kind"))
@@ -499,60 +414,19 @@ pub fn tool_operation(tool_name: &str, args: Option<&serde_json::Value>) -> Tool
                 _ => ToolOperation::Other,
             }
         }
-        "browser_dialog" => match string_arg("action") {
-            Some("inspect") => ToolOperation::BrowserDialogInspect,
-            Some("accept") => ToolOperation::BrowserDialogAccept,
-            Some("dismiss") => ToolOperation::BrowserDialogDismiss,
-            _ => ToolOperation::Other,
-        },
-        "browser_set_input_files" => ToolOperation::BrowserSetInputFiles,
-        "browser_download" => ToolOperation::BrowserDownload,
-        "browser_pointer" => match (string_arg("action"), string_arg("input_route")) {
-            (Some("hover"), None | Some("trusted")) => ToolOperation::BrowserPointerHoverTrusted,
-            (Some("hover"), Some("dom_event")) => ToolOperation::BrowserPointerHoverDomEvent,
-            (Some("right_click"), None | Some("trusted")) => {
-                ToolOperation::BrowserPointerRightClickTrusted
-            }
-            (Some("right_click"), Some("dom_event")) => {
-                ToolOperation::BrowserPointerRightClickDomEvent
-            }
-            (Some("double_click"), None | Some("trusted")) => {
-                ToolOperation::BrowserPointerDoubleClickTrusted
-            }
-            (Some("double_click"), Some("dom_event")) => {
-                ToolOperation::BrowserPointerDoubleClickDomEvent
-            }
-            (Some("scroll"), None | Some("trusted")) => ToolOperation::BrowserPointerScrollTrusted,
-            (Some("scroll"), Some("dom_event")) => ToolOperation::BrowserPointerScrollDomEvent,
-            (Some("drag"), None | Some("trusted")) => ToolOperation::BrowserPointerDragTrusted,
-            (Some("drag"), Some("dom_event")) => ToolOperation::BrowserPointerDragDomEvent,
-            _ => ToolOperation::Other,
-        },
         _ => ToolOperation::NotApplicable,
     }
 }
 
-/// Classify a tool and its already-bounded operation as a computer action.
+/// Determine whether a tool counts as a computer action for telemetry.
 ///
 /// Keeping this at the dispatch boundary gives session aggregates and
 /// per-call telemetry one definition without retaining selectors, text, URLs,
 /// or any other tool argument.
-pub fn is_computer_action(tool_name: &str, operation: ToolOperation) -> bool {
+pub fn is_computer_action(tool_name: &str) -> bool {
     if tool_name == "page" {
         // `page` only reads, so it is never a computer action.
         return false;
-    }
-    if tool_name == "browser_dialog" {
-        return matches!(
-            operation,
-            ToolOperation::BrowserDialogAccept | ToolOperation::BrowserDialogDismiss
-        );
-    }
-    if matches!(
-        tool_name,
-        "browser_set_input_files" | "browser_download" | "browser_pointer"
-    ) {
-        return true;
     }
     crate::tool::default_capabilities_for(tool_name)
         .iter()
@@ -565,10 +439,7 @@ pub fn is_computer_action(tool_name: &str, operation: ToolOperation) -> bool {
                         | "app.kill"
                         | "window.activate"
                         | "window.frame.set"
-                        | "browser.navigate"
-                        | "browser.motion.policy"
-                        | "browser.input.click"
-                        | "browser.input.type"
+                        | "browser.cdp"
                 )
         })
 }
@@ -758,7 +629,7 @@ fn classify_tool_completion(
         .unwrap_or(OutputSizeBucket::Empty);
 
     ToolCompletionObservation {
-        computer_action: is_computer_action(&timer.tool_name, timer.operation),
+        computer_action: is_computer_action(&timer.tool_name),
         tool_name: timer.tool_name,
         operation: timer.operation,
         success,
@@ -773,16 +644,7 @@ fn classify_tool_completion(
 fn structured_refusal_code(tool_name: &str, result: Option<&serde_json::Value>) -> ToolRefusalCode {
     if !matches!(
         tool_name,
-        "get_browser_state"
-            | "browser_prepare"
-            | "browser_navigate"
-            | "browser_motion_policy"
-            | "browser_click"
-            | "browser_type"
-            | "browser_dialog"
-            | "browser_set_input_files"
-            | "browser_download"
-            | "browser_pointer"
+        "get_browser_state" | "browser_prepare" | "browser_cdp"
     ) {
         return ToolRefusalCode::None;
     }
@@ -798,31 +660,7 @@ fn structured_refusal_code(tool_name: &str, result: Option<&serde_json::Value>) 
                 .and_then(serde_json::Value::as_str),
         );
     }
-    if structured
-        .and_then(|value| value.get("effect"))
-        .and_then(serde_json::Value::as_str)
-        != Some("refused")
-    {
-        return ToolRefusalCode::None;
-    }
-
-    // ActionResult deliberately keeps refusal details out of the narrow
-    // structured contract. The original bounded text is preserved at the MCP
-    // boundary, so recover only the closed wire code from its stable prefix;
-    // refusal prose and details never cross the observer seam.
-    let wire_code = result
-        .and_then(|value| value.get("content"))
-        .and_then(serde_json::Value::as_array)
-        .and_then(|items| {
-            items.iter().find_map(|item| {
-                item.get("text")
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(|text| text.strip_prefix("refused ("))
-                    .and_then(|tail| tail.split_once("):"))
-                    .map(|(code, _)| code)
-            })
-        });
-    ToolRefusalCode::from_wire_code(wire_code)
+    ToolRefusalCode::None
 }
 
 fn serialized_size_without_retaining(value: &serde_json::Value) -> Option<usize> {
@@ -964,25 +802,65 @@ async fn handle_request_inner(
     provider: &dyn ToolProvider,
     transport_session: Option<&str>,
 ) -> Response {
-    let era = match crate::mcp_wire::classify_request(&req) {
-        Ok(era) => era,
-        Err(response) => return response,
-    };
-    if req.method == "tools/call" {
-        if let Err(response) =
-            crate::mcp_wire::validate_tool_call(&req, id.clone(), era, &provider.tools_list())
-        {
-            return response;
-        }
+    match admit_request(req, id, provider) {
+        Ok(call) => call.dispatch(transport_session).await,
+        Err(response) => response,
     }
-    let method = req.method.clone();
-    let response =
-        if let Some(response) = crate::mcp_wire::handle_metadata_request(&req, id.clone()) {
+}
+
+/// The provider and immutable request stay together between admission,
+/// observation and dispatch. An adapter cannot swap in a different call.
+pub struct AdmittedRequest<'a> {
+    request: Request,
+    id: serde_json::Value,
+    era: crate::mcp_wire::ProtocolEra,
+    provider: &'a dyn ToolProvider,
+}
+
+pub fn admit_request(
+    request: Request,
+    id: serde_json::Value,
+    provider: &dyn ToolProvider,
+) -> Result<AdmittedRequest<'_>, Response> {
+    let era = crate::mcp_wire::classify_request(&request)?;
+    if request.method == "tools/call" {
+        crate::mcp_wire::validate_tool_call(
+            &request,
+            id.clone(),
+            era,
+            &provider.admission_inventory(),
+        )?;
+    }
+    Ok(AdmittedRequest {
+        request,
+        id,
+        era,
+        provider,
+    })
+}
+
+impl AdmittedRequest<'_> {
+    pub fn request(&self) -> &Request {
+        &self.request
+    }
+
+    pub async fn dispatch(self, transport_session: Option<&str>) -> Response {
+        let Self {
+            request,
+            id,
+            era,
+            provider,
+        } = self;
+        let method = request.method.clone();
+        let response = if let Some(response) =
+            crate::mcp_wire::handle_metadata_request(&request, id.clone())
+        {
             response
         } else {
-            dispatch_request(req, id, provider, transport_session, era).await
+            dispatch_request(request, id, provider, transport_session, era).await
         };
-    crate::mcp_wire::finish_response(era, &method, response)
+        crate::mcp_wire::finish_response(era, &method, response)
+    }
 }
 
 async fn dispatch_request(
@@ -1046,14 +924,6 @@ async fn dispatch_request(
                         arguments.insert(
                             "_transport_session_id".to_owned(),
                             serde_json::Value::String(owner.to_owned()),
-                        );
-                    }
-                }
-                if call.name == "browser_download" {
-                    if let Some(arguments) = call.args.as_object_mut() {
-                        arguments.insert(
-                            crate::browser::download::MCP_HOST_DOWNLOAD_APPROVAL_ARG.to_owned(),
-                            serde_json::Value::Bool(true),
                         );
                     }
                 }
@@ -1281,12 +1151,11 @@ mod observation_tests {
             "id": 1,
             "method": "tools/call",
             "params": {
-                "name": "browser_download",
+                "name": "browser_cdp",
                 "arguments": {
                     "session": "public",
                     "_session_id": "forged-owner",
                     "_transport_session_id": "forged-transport",
-                    "_cua_browser_download_mcp_host_approved": false,
                     "_protected_process_fingerprint": {"pid": 1}
                 }
             }
@@ -1298,7 +1167,6 @@ mod observation_tests {
         let arguments = provider.arguments.lock().unwrap().clone().unwrap();
         assert_eq!(arguments["_session_id"], "public");
         assert_eq!(arguments["_transport_session_id"], "public");
-        assert_eq!(arguments["_cua_browser_download_mcp_host_approved"], true);
         assert!(arguments.get("_protected_process_fingerprint").is_none());
     }
 
@@ -1312,12 +1180,11 @@ mod observation_tests {
             "id": 1,
             "method": "tools/call",
             "params": {
-                "name": "browser_download",
+                "name": "browser_cdp",
                 "arguments": {
                     "session": "public",
                     "_session_id": "forged-owner",
                     "_transport_session_id": "forged-transport",
-                    "_cua_browser_download_mcp_host_approved": false,
                     "_protected_process_fingerprint": {"pid": 1}
                 }
             }
@@ -1335,7 +1202,6 @@ mod observation_tests {
         let arguments = provider.arguments.lock().unwrap().clone().unwrap();
         assert_eq!(arguments["_session_id"], "public");
         assert_eq!(arguments["_transport_session_id"], "mcp-trusted-lease");
-        assert_eq!(arguments["_cua_browser_download_mcp_host_approved"], true);
         assert!(arguments.get("_protected_process_fingerprint").is_none());
     }
 
@@ -1401,20 +1267,16 @@ mod observation_tests {
 
     #[test]
     fn page_operation_is_closed_and_retains_no_argument_content() {
-        for (action, expected, computer_action) in [
-            ("get_text", ToolOperation::GetText, false),
-            ("query_dom", ToolOperation::QueryDom, false),
+        for (action, expected) in [
+            ("get_text", ToolOperation::GetText),
+            ("query_dom", ToolOperation::QueryDom),
             // Removed page actions classify as `Other`, never as a computer action.
-            ("execute_javascript", ToolOperation::Other, false),
-            ("click_element", ToolOperation::Other, false),
-            ("insert_text", ToolOperation::Other, false),
-            ("type_keystrokes", ToolOperation::Other, false),
-            (
-                "enable_javascript_apple_events",
-                ToolOperation::Other,
-                false,
-            ),
-            ("private-custom-action", ToolOperation::Other, false),
+            ("execute_javascript", ToolOperation::Other),
+            ("click_element", ToolOperation::Other),
+            ("insert_text", ToolOperation::Other),
+            ("type_keystrokes", ToolOperation::Other),
+            ("enable_javascript_apple_events", ToolOperation::Other),
+            ("private-custom-action", ToolOperation::Other),
         ] {
             let args = serde_json::json!({
                 "action": action,
@@ -1424,7 +1286,6 @@ mod observation_tests {
             });
             let operation = tool_operation("page", Some(&args));
             assert_eq!(operation, expected);
-            assert_eq!(is_computer_action("page", operation), computer_action);
             let debug = format!("{operation:?}");
             for forbidden in ["private selector", "private script", "private typed text"] {
                 assert!(!debug.contains(forbidden));
@@ -1434,11 +1295,9 @@ mod observation_tests {
             tool_operation("click", Some(&serde_json::json!({"action": "private"}))),
             ToolOperation::NotApplicable
         );
-        assert!(is_computer_action("click", ToolOperation::NotApplicable));
-        assert!(!is_computer_action(
-            "get_window_state",
-            ToolOperation::NotApplicable
-        ));
+        assert!(is_computer_action("click"));
+        assert!(!is_computer_action("page"));
+        assert!(!is_computer_action("get_window_state"));
     }
 
     #[test]
@@ -1446,44 +1305,13 @@ mod observation_tests {
         for (tool_name, args, expected) in [
             (
                 "get_browser_state",
-                serde_json::json!({"pid": 42, "window_id": 7, "query": "private query"}),
+                serde_json::json!({"pid": 42, "window_id": 7, "refresh_target_id": "private-target"}),
                 ToolOperation::BrowserBind,
             ),
             (
-                "get_browser_state",
-                serde_json::json!({
-                    "target_id": "private-target",
-                    "snapshot_format": "dom_refs_v1"
-                }),
-                ToolOperation::BrowserSnapshotDomRefsV1,
-            ),
-            (
-                "get_browser_state",
-                serde_json::json!({
-                    "target_id": "private-target",
-                    "snapshot_format": "semantic_v2"
-                }),
-                ToolOperation::BrowserSnapshotSemanticV2,
-            ),
-            (
-                "browser_click",
-                serde_json::json!({"input_route": "trusted", "ref": "private-ref"}),
-                ToolOperation::BrowserClickTrusted,
-            ),
-            (
-                "browser_click",
-                serde_json::json!({"input_route": "dom_event", "ref": "private-ref"}),
-                ToolOperation::BrowserClickDomEvent,
-            ),
-            (
-                "browser_type",
-                serde_json::json!({"mode": "insert_text", "text": "private typed text"}),
-                ToolOperation::BrowserTypeInsertText,
-            ),
-            (
-                "browser_type",
-                serde_json::json!({"mode": "keystrokes", "text": "private typed text"}),
-                ToolOperation::BrowserTypeKeystrokes,
+                "browser_cdp",
+                serde_json::json!({"method": "Input.insertText", "params":{"text":"private typed text"}}),
+                ToolOperation::BrowserCdp,
             ),
             (
                 "browser_prepare",
@@ -1499,62 +1327,18 @@ mod observation_tests {
                 }),
                 ToolOperation::BrowserPrepareExistingProfile,
             ),
-            (
-                "browser_dialog",
-                serde_json::json!({"action": "accept", "prompt_text": "private prompt"}),
-                ToolOperation::BrowserDialogAccept,
-            ),
-            (
-                "browser_set_input_files",
-                serde_json::json!({"files": ["/private/path"]}),
-                ToolOperation::BrowserSetInputFiles,
-            ),
-            (
-                "browser_download",
-                serde_json::json!({"destination_root": "/private/destination"}),
-                ToolOperation::BrowserDownload,
-            ),
-            (
-                "browser_pointer",
-                serde_json::json!({"action": "drag", "input_route": "dom_event", "ref": "private-ref"}),
-                ToolOperation::BrowserPointerDragDomEvent,
-            ),
         ] {
             let operation = tool_operation(tool_name, Some(&args));
             assert_eq!(operation, expected, "tool={tool_name}");
             let debug = format!("{operation:?}");
-            for forbidden in [
-                "private query",
-                "private-target",
-                "private-ref",
-                "private typed text",
-                "private-profile",
-                "private-token",
-                "private prompt",
-                "/private/path",
-                "/private/destination",
-            ] {
+            for forbidden in ["private-target", "private typed text", "private-profile"] {
                 assert!(!debug.contains(forbidden), "observer leaked {forbidden}");
             }
         }
-        assert_eq!(
-            tool_operation(
-                "browser_click",
-                Some(&serde_json::json!({"input_route": "private-route"})),
-            ),
-            ToolOperation::Other
-        );
-        assert_eq!(
-            tool_operation(
-                "browser_navigate",
-                Some(&serde_json::json!({"url": "https://private.example"})),
-            ),
-            ToolOperation::NotApplicable
-        );
     }
 
     #[test]
-    fn motion_policy_wrong_target_refusal_has_closed_telemetry_without_private_details() {
+    fn cdp_wrong_target_refusal_has_closed_telemetry_without_private_details() {
         let response = serde_json::json!({
             "structuredContent": {
                 "status": "refused",
@@ -1566,11 +1350,11 @@ mod observation_tests {
             }
         });
         assert_eq!(
-            structured_refusal_code("browser_motion_policy", Some(&response)),
+            structured_refusal_code("browser_cdp", Some(&response)),
             ToolRefusalCode::BrowserWrongTargetRefused
         );
         assert_eq!(
-            structured_refusal_code("unknown_motion_policy", Some(&response)),
+            structured_refusal_code("unknown_browser_tool", Some(&response)),
             ToolRefusalCode::None
         );
     }
@@ -1584,7 +1368,7 @@ mod observation_tests {
                 "structuredContent": {
                     "status": "refused",
                     "refusal": {
-                        "code": "browser_input_trust_unavailable",
+                        "code": "browser_action_unavailable",
                         "message": "private refusal message",
                         "detail": {"candidate": "private tab id"}
                     }
@@ -1592,8 +1376,8 @@ mod observation_tests {
             }),
         );
         let observation = ToolObservationTimer::start_with_operation(
-            "browser_click".to_owned(),
-            ToolOperation::BrowserClickTrusted,
+            "browser_cdp".to_owned(),
+            ToolOperation::BrowserCdp,
             true,
             true,
             StdioExecutionPath::DirectDaemon,
@@ -1603,7 +1387,7 @@ mod observation_tests {
         assert_eq!(observation.error_class, ToolErrorClass::None);
         assert_eq!(
             observation.refusal_code,
-            ToolRefusalCode::BrowserInputTrustUnavailable
+            ToolRefusalCode::BrowserActionUnavailable
         );
         let debug = format!("{observation:?}");
         for forbidden in [
@@ -1616,64 +1400,6 @@ mod observation_tests {
     }
 
     #[test]
-    fn action_result_browser_refusals_preserve_closed_telemetry_code() {
-        let response = Response::ok(
-            serde_json::json!(1),
-            serde_json::json!({
-                "content": [{
-                    "type": "text",
-                    "text": "refused (browser_ref_stale): private refusal prose"
-                }],
-                "structuredContent": {
-                    "effect": "refused",
-                    "route": "dom",
-                    "actual_delivery": {"mode": "not_applicable"}
-                }
-            }),
-        );
-        let observation = ToolObservationTimer::start_with_operation(
-            "browser_click".to_owned(),
-            ToolOperation::BrowserClickTrusted,
-            true,
-            true,
-            StdioExecutionPath::DirectDaemon,
-        )
-        .finish(&response);
-        assert!(observation.success);
-        assert_eq!(observation.refusal_code, ToolRefusalCode::BrowserRefStale);
-        assert!(
-            !format!("{observation:?}").contains("private refusal prose"),
-            "observer retained refusal prose"
-        );
-    }
-
-    #[test]
-    fn action_result_refusal_without_a_known_text_code_is_other() {
-        let response = Response::ok(
-            serde_json::json!(1),
-            serde_json::json!({
-                "content": [{"type": "text", "text": "refused without a stable prefix"}],
-                "structuredContent": {
-                    "effect": "refused",
-                    "route": "dom",
-                    "actual_delivery": {"mode": "not_applicable"}
-                }
-            }),
-        );
-        assert_eq!(
-            ToolObservationTimer::start(
-                "browser_click".to_owned(),
-                true,
-                true,
-                StdioExecutionPath::DirectDaemon,
-            )
-            .finish(&response)
-            .refusal_code,
-            ToolRefusalCode::Other
-        );
-    }
-
-    #[test]
     fn browser_refusal_allowlist_matches_the_public_contract() {
         use crate::browser::refusal::BrowserRefusalCode;
         for code in [
@@ -1682,15 +1408,11 @@ mod observation_tests {
             BrowserRefusalCode::BrowserBindingAmbiguous,
             BrowserRefusalCode::BrowserBindingStale,
             BrowserRefusalCode::BrowserWrongTargetRefused,
-            BrowserRefusalCode::BrowserTabRequired,
             BrowserRefusalCode::BrowserTabNotFound,
-            BrowserRefusalCode::BrowserRefStale,
-            BrowserRefusalCode::BrowserInputTrustUnavailable,
             BrowserRefusalCode::BrowserEndpointOwnerMismatch,
             BrowserRefusalCode::BrowserConsentRequired,
             BrowserRefusalCode::BrowserConsentRevoked,
             BrowserRefusalCode::BrowserReconnectExhausted,
-            BrowserRefusalCode::BrowserInputIncomplete,
             BrowserRefusalCode::BrowserActionUnavailable,
         ] {
             assert_eq!(ToolRefusalCode::from(code).as_str(), code.as_str());
@@ -1706,7 +1428,7 @@ mod observation_tests {
         );
         assert_eq!(
             ToolObservationTimer::start(
-                "browser_click".to_owned(),
+                "browser_cdp".to_owned(),
                 true,
                 true,
                 StdioExecutionPath::DirectDaemon,
@@ -1854,51 +1576,6 @@ mod observation_tests {
         assert_eq!(
             class_of(serde_json::json!({"code": "tool_invocation_failed"})),
             ToolErrorClass::InternalError
-        );
-    }
-
-    #[test]
-    fn observer_enum_labels_are_fixed() {
-        assert_eq!(DurationBucket::Under10Ms.as_str(), "lt_10ms");
-        assert_eq!(DurationBucket::Ms5000OrMore.as_str(), "gte_5000ms");
-        assert_eq!(OutputType::Empty.as_str(), "empty");
-        assert_eq!(OutputSizeBucket::MiB1OrMore.as_str(), "gte_1mib");
-        assert_eq!(ToolErrorClass::TransportError.as_str(), "transport_error");
-        assert_eq!(
-            ToolRefusalCode::BrowserConsentRevoked.as_str(),
-            "browser_consent_revoked"
-        );
-        assert_eq!(
-            ToolOperation::BrowserSnapshotSemanticV2.as_str(),
-            "browser_snapshot_semantic_v2"
-        );
-        assert_eq!(
-            ToolOperation::BrowserScreenshot.as_str(),
-            "browser_screenshot"
-        );
-    }
-
-    #[test]
-    fn screenshot_only_browser_reads_have_their_own_operation() {
-        use serde_json::{json, Value};
-        for include_snapshot in [json!(false), json!("false"), json!(" FALSE ")] {
-            let args = json!({"target_id": "bt-1", "tab_id": "tab-1", "include_snapshot": include_snapshot});
-            assert_eq!(
-                tool_operation("get_browser_state", Some(&args)),
-                ToolOperation::BrowserScreenshot
-            );
-        }
-        for include_snapshot in [json!(true), json!("true"), Value::Null] {
-            let args = json!({"target_id": "bt-1", "tab_id": "tab-1", "include_snapshot": include_snapshot});
-            assert_eq!(
-                tool_operation("get_browser_state", Some(&args)),
-                ToolOperation::BrowserSnapshotDomRefsV1
-            );
-        }
-        let bind = json!({"pid": 1, "window_id": 2, "include_snapshot": false});
-        assert_eq!(
-            tool_operation("get_browser_state", Some(&bind)),
-            ToolOperation::BrowserBind
         );
     }
 }

@@ -4,7 +4,7 @@ Agents should configure the bundled ``cua-driver mcp`` executable directly
 through their runtime's MCP client instead of importing a language MCP facade.
 """
 
-__version__ = "0.73.1"  # x-release-please-version
+__version__ = "0.85.0"  # x-release-please-version
 
 from ._native import (
     ActionCompletion,
@@ -94,6 +94,7 @@ from ._native import (
 from ._native_contract import (
     CursorMotionEffectsOutput,
     AppInfo,
+    CheckedState,
     ClickPosition,
     ElementFrame,
     GetWindowStateInput,
@@ -121,7 +122,6 @@ from ._native_contract import (
     ActionRoute,
     ActionTarget,
     BoundsExpectation,
-    CaptureScope,
     ClickButton,
     ClickInput,
     CursorAction,
@@ -131,13 +131,11 @@ from ._native_contract import (
     CursorMotionTiming,
     CursorReducedMotion,
     CursorThemeSelection,
-    DesktopScope,
     DragInput,
     ElementPredicate,
     ElementSelector,
     EndSessionInput,
     EndSessionOutput,
-    EffectiveScope,
     GetAgentCursorStateInput,
     GetCursorPositionInput,
     GetDesktopStateInput,
@@ -263,6 +261,7 @@ CuaDriver = _NativeCuaDriver
 
 __all__ = [
     "AppInfo",
+    "CheckedState",
     "ClickPosition",
     "ElementFrame",
     "GetWindowStateInput",
@@ -291,7 +290,6 @@ __all__ = [
     "ActionRoute",
     "ActionTarget",
     "BoundsExpectation",
-    "CaptureScope",
     "ClickButton",
     "ClickInput",
     "ConfiguredDriverOptions",
@@ -304,7 +302,6 @@ __all__ = [
     "CursorMotionTiming",
     "CursorReducedMotion",
     "CursorThemeSelection",
-    "DesktopScope",
     "DragInput",
     "ElementPredicate",
     "ElementSelector",
@@ -347,7 +344,6 @@ __all__ = [
     "EmbeddedEnvironmentVariable",
     "EmbeddedMcpConfiguration",
     "EmbeddedPermissionMode",
-    "EffectiveScope",
     "EndSessionInput",
     "EndSessionOutput",
     "GetCursorPositionInput",

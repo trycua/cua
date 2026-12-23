@@ -871,6 +871,242 @@ async fn a_durable_space_on_relay_machines_moves_when_its_machine_dies() {
     }
 }
 
+/// On a single-host pool, a durable Space whose host goes down and comes back
+/// must not stay stranded in `pending` forever because `row.node` stays
+/// excluded after `generation` reaches 1; it cleans the old copy and places
+/// the next generation once the host returns (#6257).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_durable_space_on_a_single_host_recovers_after_host_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let exec = FakeExec::new();
+    let mut host = Host::new("a", root.path(), exec, 8).await;
+    let coord = Coordinator::start(config(&root.path().join("c")), Some(links()))
+        .await
+        .unwrap();
+    coord.add_node(host.row()).await.unwrap();
+    wait_for("host up", Duration::from_secs(10), async || {
+        (coord.nodes().iter().any(|n| n.health == "ready")).then_some(())
+    })
+    .await;
+    let first = coord
+        .durable_create("research", DurableSpec::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        (first.state.as_str(), first.generation),
+        ("running", 1),
+        "{first:?}"
+    );
+    let old = host
+        .spaces
+        .0
+        .lock()
+        .unwrap()
+        .spaces
+        .iter()
+        .map(|s| s.local_space.clone())
+        .find(|s| s.starts_with("local:research-"))
+        .expect("first copy");
+
+    // The only host goes down: the Space becomes pending.
+    host.kill();
+    wait_for("pending", Duration::from_secs(30), async || {
+        let v = coord.durable_get("research").await.unwrap();
+        (v.state == "pending").then_some(())
+    })
+    .await;
+
+    // The host comes back: the stale copy is deleted and generation 2 is placed.
+    host.start();
+    let recovered = wait_for("recovered", Duration::from_secs(30), async || {
+        let v = coord.durable_get("research").await.unwrap();
+        (v.state == "running" && v.generation == 2).then_some(v)
+    })
+    .await;
+    assert_eq!(recovered.node, "a");
+    assert_eq!(recovered.restored, "from-scratch");
+    assert_ne!(recovered.space, first.space);
+    assert!(
+        host.spaces.0.lock().unwrap().deleted.contains(&old),
+        "stale copy should be cleaned before or during recovery"
+    );
+    let lease = coord
+        .durable_acquire("research", "agent-1", Duration::from_secs(60))
+        .await
+        .unwrap();
+    assert_eq!(lease.state, "running");
+    assert_eq!(lease.generation, 2);
+
+    coord.durable_delete("research").await.unwrap();
+    coord.stop();
+    host.kill();
+}
+
+/// While a failed stale-copy cleanup entry remains for `row.node`, the
+/// durable loop must not re-place the next generation on that same host; once
+/// cleanup succeeds, recovery proceeds on that host (#6257).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_durable_space_waits_for_stale_cleanup_before_re_placing_on_same_host() {
+    let root = tempfile::tempdir().unwrap();
+    let exec = FakeExec::new();
+    let mut host = Host::new("a", root.path(), exec, 8).await;
+    let coord = Coordinator::start(config(&root.path().join("c")), Some(links()))
+        .await
+        .unwrap();
+    coord.add_node(host.row()).await.unwrap();
+    wait_for("host up", Duration::from_secs(10), async || {
+        (coord.nodes().iter().any(|n| n.health == "ready")).then_some(())
+    })
+    .await;
+    let first = coord
+        .durable_create("research", DurableSpec::default())
+        .await
+        .unwrap();
+    let old = host
+        .spaces
+        .0
+        .lock()
+        .unwrap()
+        .spaces
+        .iter()
+        .map(|s| s.local_space.clone())
+        .find(|s| s.starts_with("local:research-"))
+        .expect("first copy");
+
+    host.spaces.0.lock().unwrap().fail_delete = true;
+    host.kill();
+    wait_for("pending", Duration::from_secs(30), async || {
+        let v = coord.durable_get("research").await.unwrap();
+        (v.state == "pending").then_some(())
+    })
+    .await;
+
+    // Host returns, but deleting the old copy keeps failing.
+    host.start();
+    wait_for("host ready again", Duration::from_secs(15), async || {
+        (coord.nodes().iter().any(|n| n.health == "ready")).then_some(())
+    })
+    .await;
+    host.spaces.0.lock().unwrap().delete_attempts = 0;
+    // Waiting for two cleanup attempts after readiness guarantees at least one
+    // full `durable_loop` tick (clean + place) completed while the host was up.
+    wait_for(
+        "blocked cleanup ticks",
+        Duration::from_secs(15),
+        async || (host.spaces.0.lock().unwrap().delete_attempts >= 2).then_some(()),
+    )
+    .await;
+    let blocked = coord.durable_get("research").await.unwrap();
+    assert_eq!(
+        (blocked.state.as_str(), blocked.generation),
+        ("pending", 1),
+        "{blocked:?}"
+    );
+    {
+        let st = host.spaces.0.lock().unwrap();
+        assert_eq!(st.spaces.len(), 1, "must not double-place while stale");
+        assert_eq!(st.spaces[0].local_space, old);
+        assert!(st.deleted.is_empty());
+    }
+
+    // Allowing cleanup lets the durable loop delete the old copy and place gen 2.
+    host.spaces.0.lock().unwrap().fail_delete = false;
+    let recovered = wait_for("recovered", Duration::from_secs(30), async || {
+        let v = coord.durable_get("research").await.unwrap();
+        (v.state == "running" && v.generation == 2).then_some(v)
+    })
+    .await;
+    assert_eq!(recovered.node, "a");
+    assert_ne!(recovered.space, first.space);
+    {
+        let st = host.spaces.0.lock().unwrap();
+        assert!(st.deleted.contains(&old));
+        assert_eq!(st.spaces.len(), 1);
+    }
+
+    coord.durable_delete("research").await.unwrap();
+    coord.stop();
+    host.kill();
+}
+
+/// Repeated `durable_delete` calls while cleanup fails do not duplicate the
+/// stale entry, and a bare `relay:` id with an empty suffix is not queued.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn durable_delete_deduplicates_stale_and_ignores_empty_relay_id() {
+    let root = tempfile::tempdir().unwrap();
+    let exec = FakeExec::new();
+    let mut host = Host::new("a", root.path(), exec, 8).await;
+    let coord = Coordinator::start(config(&root.path().join("c")), Some(links()))
+        .await
+        .unwrap();
+    coord.add_node(host.row()).await.unwrap();
+    wait_for("host up", Duration::from_secs(10), async || {
+        (coord.nodes().iter().any(|n| n.health == "ready")).then_some(())
+    })
+    .await;
+    coord
+        .durable_create("research", DurableSpec::default())
+        .await
+        .unwrap();
+    let copy = host.spaces.0.lock().unwrap().spaces[0].local_space.clone();
+
+    host.spaces.0.lock().unwrap().fail_delete = true;
+    coord.durable_delete("research").await.unwrap();
+    coord.durable_delete("research").await.unwrap();
+    let stale_json: String = coord
+        .store()
+        .call(|c| {
+            c.query_row(
+                "SELECT stale FROM durable WHERE name = 'research'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())
+        })
+        .await
+        .unwrap();
+    let stale: Vec<(String, String)> = serde_json::from_str(&stale_json).unwrap();
+    assert_eq!(stale, vec![("a".to_string(), copy)]);
+
+    // Seed a deleted row with an empty `relay:` suffix and a sentinel stale
+    // entry so `durable_loop` cannot remove it before `durable_delete` runs;
+    // `durable_delete` must not queue `("a", "relay:")` alongside the sentinel.
+    coord
+        .store()
+        .call(|c| {
+            c.execute(
+                "INSERT INTO durable(name, spec, state, node, local_space, id, stale, created_ms, updated_ms)
+                 VALUES('empty-relay', '{}', 'deleted', 'a', '', 'relay:', '[[\"a\",\"local:keep\"]]', 1, 1)",
+                [],
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+        })
+        .await
+        .unwrap();
+    coord.durable_delete("empty-relay").await.unwrap();
+    let empty_stale_json: String = coord
+        .store()
+        .call(|c| {
+            c.query_row(
+                "SELECT stale FROM durable WHERE name = 'empty-relay'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())
+        })
+        .await
+        .unwrap();
+    let empty_stale: Vec<(String, String)> = serde_json::from_str(&empty_stale_json).unwrap();
+    assert_eq!(
+        empty_stale,
+        vec![("a".to_string(), "local:keep".to_string())]
+    );
+
+    coord.stop();
+    host.kill();
+}
+
 /// A machine that takes over with an empty database rebuilds durable
 /// Spaces from the pool log (found on real machines: the durable table did
 /// not exist yet while the log was replayed, so no machine could take over

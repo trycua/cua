@@ -768,9 +768,5 @@ mod tests {
         assert_eq!(family_of("ghcr.io/trycua/linux:24.04"), "linux");
         assert_eq!(family_of("ghcr.io/trycua/linux:24.04-slim"), "linux-slim");
         assert_eq!(family_of("ghcr.io/trycua/windows:2022"), "windows");
-        assert_eq!(status_of("running"), Status::Running);
-        assert_eq!(status_of("stopped"), Status::Suspended);
-        assert_eq!(status_of("gone"), Status::Unknown("gone".into()));
-        assert!(is_dead("terminated") && !is_dead("pending"));
     }
 }

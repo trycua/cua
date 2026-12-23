@@ -230,8 +230,9 @@ pub unsafe fn copy_url_attr(element: AXUIElementRef) -> Option<String> {
     Some(url.absolute().get_string().to_string())
 }
 
-/// Copy a numeric attribute from an AX element as an `f64`. Returns `None` on
-/// any error or if the attribute is not a `CFNumber`. SwiftUI sliders expose a
+/// Copy a finite numeric attribute from an AX element as an `f64`. Returns
+/// `None` on any error, if the attribute is not a `CFNumber`, or if its value
+/// is non-finite (`NaN` / `±Inf`). SwiftUI sliders expose a
 /// readable numeric `AXValue` even when that value is not settable — this lets
 /// the stepping fallback read the control's current position for feedback.
 ///
@@ -239,20 +240,42 @@ pub unsafe fn copy_url_attr(element: AXUIElementRef) -> Option<String> {
 ///
 /// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
 pub unsafe fn copy_number_attr(element: AXUIElementRef, attr_name: &str) -> Option<f64> {
+    copy_number_attr_checked(element, attr_name).ok()
+}
+
+/// Copy a finite numeric attribute from an AX element while preserving AX
+/// errors. Returns `Err(kAXErrorFailure)` if the attribute succeeds with a null
+/// or non-`CFNumber` value, or one that cannot convert to a finite `f64`
+/// (`NaN` / `±Inf`).
+///
+/// # Safety
+///
+/// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
+pub unsafe fn copy_number_attr_checked(
+    element: AXUIElementRef,
+    attr_name: &str,
+) -> Result<f64, AXError> {
     use core_foundation::number::CFNumber;
     let attr = CFStr::new(attr_name);
     let mut value: CFTypeRef = std::ptr::null();
     let err = AXUIElementCopyAttributeValue(element, attr.as_concrete_TypeRef(), &mut value);
     if err != kAXErrorSuccess || value.is_null() {
-        return None;
+        if !value.is_null() {
+            CFRelease(value);
+        }
+        return Err(if err == kAXErrorSuccess {
+            kAXErrorFailure
+        } else {
+            err
+        });
     }
     let cf_number_type_id = CFNumber::type_id();
     if core_foundation::base::CFGetTypeID(value) != cf_number_type_id {
         CFRelease(value);
-        return None;
+        return Err(kAXErrorFailure);
     }
     let n = CFNumber::wrap_under_create_rule(value as _);
-    n.to_f64()
+    n.to_f64().filter(|v| v.is_finite()).ok_or(kAXErrorFailure)
 }
 
 /// Copy a boolean attribute from an AX element. Returns `None` on any error
@@ -416,70 +439,57 @@ pub unsafe fn copy_action_names(element: AXUIElementRef) -> Vec<String> {
         .collect()
 }
 
+/// Validate an AX screen frame `[x, y, width, height]`, rejecting non-finite
+/// coordinates or dimensions and negative extents while preserving valid
+/// negative multi-monitor origins and zero-extent slivers.
+pub(crate) fn finite_screen_frame(x: f64, y: f64, w: f64, h: f64) -> Option<[f64; 4]> {
+    (x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite() && w >= 0.0 && h >= 0.0)
+        .then_some([x, y, w, h])
+}
+
+/// Validate a non-empty AX screen rect `[x, y, width, height]` with finite
+/// components and extents of at least one point.
+pub(crate) fn finite_screen_rect(x: f64, y: f64, w: f64, h: f64) -> Option<[f64; 4]> {
+    finite_screen_frame(x, y, w, h).filter(|[_, _, w, h]| *w >= 1.0 && *h >= 1.0)
+}
+
+fn finite_screen_center([x, y, w, h]: [f64; 4]) -> Option<(f64, f64)> {
+    let cx = x + w / 2.0;
+    let cy = y + h / 2.0;
+    (cx.is_finite() && cy.is_finite()).then_some((cx, cy))
+}
+
 /// Read the on-screen center of an AX element (AXPosition + AXSize → center).
 /// Returns `(cx, cy)` in screen coordinates, or `None` if either attribute
-/// is unavailable or the element has zero size.
+/// is unavailable, non-finite, or the element is smaller than one point.
 ///
 /// # Safety
 ///
 /// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
 pub unsafe fn element_screen_center(element: AXUIElementRef) -> Option<(f64, f64)> {
-    // AXPosition → CGPoint
-    let pos_attr = CFStr::new("AXPosition");
-    let mut pos_ref: CFTypeRef = std::ptr::null();
-    let err = AXUIElementCopyAttributeValue(element, pos_attr.as_concrete_TypeRef(), &mut pos_ref);
-    if err != kAXErrorSuccess || pos_ref.is_null() {
-        return None;
-    }
-    #[repr(C)]
-    struct CGPoint {
-        x: f64,
-        y: f64,
-    }
-    let mut pos = CGPoint { x: 0.0, y: 0.0 };
-    let ok = AXValueGetValue(
-        pos_ref as AXValueRef,
-        kAXValueCGPointType,
-        &mut pos as *mut _ as *mut std::ffi::c_void,
-    );
-    CFRelease(pos_ref);
-    if !ok {
-        return None;
-    }
-
-    // AXSize → CGSize
-    let sz_attr = CFStr::new("AXSize");
-    let mut sz_ref: CFTypeRef = std::ptr::null();
-    let err2 = AXUIElementCopyAttributeValue(element, sz_attr.as_concrete_TypeRef(), &mut sz_ref);
-    if err2 != kAXErrorSuccess || sz_ref.is_null() {
-        return None;
-    }
-    #[repr(C)]
-    struct CGSize {
-        w: f64,
-        h: f64,
-    }
-    let mut sz = CGSize { w: 0.0, h: 0.0 };
-    let ok2 = AXValueGetValue(
-        sz_ref as AXValueRef,
-        kAXValueCGSizeType,
-        &mut sz as *mut _ as *mut std::ffi::c_void,
-    );
-    CFRelease(sz_ref);
-    if !ok2 || sz.w < 1.0 || sz.h < 1.0 {
-        return None;
-    }
-
-    Some((pos.x + sz.w / 2.0, pos.y + sz.h / 2.0))
+    element_screen_rect(element).and_then(finite_screen_center)
 }
 
 /// Read the on-screen bounding rect of an AX element.
-/// Returns `[x, y, width, height]` in screen coordinates (top-left origin), or `None`.
+/// Returns `[x, y, width, height]` in screen coordinates (top-left origin), or
+/// `None` if either attribute is unavailable, non-finite, or smaller than one
+/// point.
 ///
 /// # Safety
 ///
 /// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
 pub unsafe fn element_screen_rect(element: AXUIElementRef) -> Option<[f64; 4]> {
+    element_screen_frame(element).and_then(|[x, y, w, h]| finite_screen_rect(x, y, w, h))
+}
+
+/// Like [`element_screen_rect`] but keeps an empty frame. Chromium reports
+/// an element scrolled out of its container as a zero-height (or 1 pt)
+/// sliver clamped to the container's edge; reveal scrolling needs those.
+///
+/// # Safety
+///
+/// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
+pub unsafe fn element_screen_frame(element: AXUIElementRef) -> Option<[f64; 4]> {
     // AXPosition → CGPoint
     let pos_attr = CFStr::new("AXPosition");
     let mut pos_ref: CFTypeRef = std::ptr::null();
@@ -522,11 +532,11 @@ pub unsafe fn element_screen_rect(element: AXUIElementRef) -> Option<[f64; 4]> {
         &mut sz as *mut _ as *mut std::ffi::c_void,
     );
     CFRelease(sz_ref);
-    if !ok2 || sz.w < 1.0 || sz.h < 1.0 {
+    if !ok2 {
         return None;
     }
 
-    Some([pos.x, pos.y, sz.w, sz.h])
+    finite_screen_frame(pos.x, pos.y, sz.w, sz.h)
 }
 
 /// Get the focused UI element of a running application by pid.
@@ -986,10 +996,20 @@ pub unsafe fn set_range_attr(
 ///
 /// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
 pub unsafe fn set_bool_attr_true(element: AXUIElementRef, attr_name: &str) -> AXError {
+    set_bool_attr(element, attr_name, true)
+}
+
+/// # Safety
+/// The element must remain live throughout the call.
+pub(crate) unsafe fn set_bool_attr(
+    element: AXUIElementRef,
+    attr_name: &str,
+    value: bool,
+) -> AXError {
     use core_foundation::boolean::CFBoolean;
     let attr = CFStr::new(attr_name);
-    let cf_true = CFBoolean::true_value();
-    AXUIElementSetAttributeValue(element, attr.as_concrete_TypeRef(), cf_true.as_CFTypeRef())
+    let boolean = CFBoolean::from(value);
+    AXUIElementSetAttributeValue(element, attr.as_concrete_TypeRef(), boolean.as_CFTypeRef())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1318,8 +1338,12 @@ fn should_probe_off_space_window(
 }
 
 /// `AXWindows` of `pid`'s application element, plus the requested window when
-/// `AXWindows` does not list it because it is on another Space. Returns
-/// retained elements the caller must release.
+/// `AXWindows` does not list it. Some apps expose an on-screen window only
+/// through `AXChildren`, `AXFocusedWindow` or `AXMainWindow` (LibreOffice
+/// reuses one document frame that way), and macOS drops windows on other
+/// Spaces from the list. See [`find_unlisted_window`] for the lookup order;
+/// every source admits only an `AXWindow` whose `_AXUIElementGetWindow` is
+/// exactly `window_id`. Returns retained elements the caller must release.
 ///
 /// # Safety
 ///
@@ -1344,27 +1368,223 @@ pub unsafe fn copy_ax_windows_including_or_error(
 ) -> (Vec<AXUIElementRef>, Option<AXError>) {
     let (mut windows, error) = match copy_ax_windows_or_error(app) {
         Ok(windows) => (windows, None),
+        // Accessibility is off for this process: every other AX read fails
+        // the same way, so don't spend the deadline proving it again.
+        Err(error) if error == kAXErrorAPIDisabled => return (Vec::new(), Some(error)),
         Err(error) => (Vec::new(), Some(error)),
     };
     let listed = windows
         .iter()
         .any(|&window| ax_get_window_id(window) == Some(window_id));
-    if should_probe_off_space_window(listed, || {
-        crate::windows::window_space_view_by_id(window_id)
-    }) {
-        let deadline = std::time::Instant::now() + REMOTE_TOKEN_PROBE_DEADLINE;
-        windows.extend(
-            copy_app_window_by_attribute(pid, window_id, deadline)
-                .or_else(|| copy_ax_window_by_remote_token(pid, window_id, deadline)),
-        );
-    }
+    let deadline = std::time::Instant::now() + REMOTE_TOKEN_PROBE_DEADLINE;
+    windows.extend(find_unlisted_window(
+        listed,
+        || copy_app_window_by_attribute(pid, window_id, deadline),
+        || {
+            should_probe_off_space_window(false, || {
+                crate::windows::window_space_view_by_id(window_id)
+            })
+        },
+        || copy_ax_window_by_remote_token(pid, window_id, deadline),
+    ));
     (windows, error)
 }
 
-/// The app's focused window, main window, or focused element's window when
-/// it is `window_id`. AX keeps these for a window on another Space, so they
-/// find the usual target (the window the user last worked in) without the
-/// remote-token probe, whose id range and deadline a large app can exceed.
+/// Every `AXWindow` of `pid`'s application: `AXWindows` ∪ `AXChildren` ∪
+/// `AXFocusedWindow` ∪ `AXMainWindow` ∪ the focused element's `AXWindow`,
+/// deduplicated by CGWindowID. When `requested` is given and none of those
+/// sources holds it, the remote-token probe looks for it if it is off-Space
+/// (see [`should_probe_off_space_window`]).
+///
+/// Unlike [`copy_ax_windows_including`], which adds only the requested
+/// window, this keeps every unlisted sibling too, so a caller that counts or
+/// searches windows sees the same top-level set the snapshot walks: an app
+/// may leave several on-screen windows out of `AXWindows` (LibreOffice
+/// reuses one document frame that way). A source other than `AXWindows`
+/// contributes only an element whose role is `AXWindow` and whose
+/// `_AXUIElementGetWindow` resolves. Those reads share one deadline, so an
+/// app that stops answering cannot hold the lookup past it. Returns retained
+/// elements the caller must release; every rejected or duplicate element is
+/// released here. The flag is false when the set may be missing a window:
+/// `AXWindows` or `AXChildren` failed or timed out, or the deadline cut a
+/// read short. A caller counting siblings must treat that as unproven.
+///
+/// # Safety
+///
+/// `app` must be the valid application element of `pid`, and the caller must
+/// release every returned element.
+pub unsafe fn copy_ax_window_union(
+    app: AXUIElementRef,
+    pid: i32,
+    requested: Option<u32>,
+) -> (Vec<AXUIElementRef>, bool) {
+    let complete = std::cell::Cell::new(true);
+    let listed = match copy_ax_windows_or_error(app) {
+        Ok(windows) => windows,
+        // Accessibility is off for this process: every other read fails too.
+        Err(error) if error == kAXErrorAPIDisabled => return (Vec::new(), false),
+        Err(_) => {
+            complete.set(false);
+            Vec::new()
+        }
+    };
+    let deadline = std::time::Instant::now() + REMOTE_TOKEN_PROBE_DEADLINE;
+    // A fresh application element, so capping its messaging timeout to the
+    // deadline leaves the caller's element alone.
+    let reader = AXUIElementCreateApplication(pid);
+    let within_deadline = |element: AXUIElementRef| {
+        let within = cap_messaging_timeout(element, deadline, None);
+        if !within {
+            complete.set(false);
+        }
+        within
+    };
+    if reader.is_null() {
+        complete.set(false);
+    }
+    let read_app = |attribute: &str| {
+        if !reader.is_null() && within_deadline(reader) {
+            copy_element_attr(reader, attribute)
+        } else {
+            None
+        }
+    };
+    let children = || {
+        if reader.is_null() || !within_deadline(reader) {
+            return Vec::new();
+        }
+        match copy_children_checked(reader) {
+            Ok(children) => children,
+            // No children is an answer; a timeout is not.
+            Err(error) => {
+                if error == kAXErrorCannotComplete {
+                    complete.set(false);
+                }
+                Vec::new()
+            }
+        }
+    };
+    let focused_element_window = || {
+        let element = read_app("AXFocusedUIElement")?;
+        let window = if within_deadline(element) {
+            copy_element_attr(element, "AXWindow")
+        } else {
+            None
+        };
+        CFRelease(element as CFTypeRef);
+        window
+    };
+    let exposed = std::iter::once_with(children)
+        .flatten()
+        .chain(std::iter::once_with(|| read_app("AXFocusedWindow")).flatten())
+        .chain(std::iter::once_with(|| read_app("AXMainWindow")).flatten())
+        .chain(std::iter::once_with(focused_element_window).flatten());
+    let exposed_window_id = |&element: &AXUIElementRef| {
+        let id = (within_deadline(element)
+            && copy_string_attr(element, "AXRole").as_deref() == Some("AXWindow")
+            && within_deadline(element))
+        .then(|| ax_get_window_id(element))
+        .flatten();
+        if id.is_some() {
+            // Callers read attributes and subtrees through the element; give
+            // it the system default timeout, as the remote-token probe does.
+            AXUIElementSetMessagingTimeout(element, 0.0);
+        }
+        id
+    };
+    let windows = union_ax_windows(
+        listed,
+        exposed,
+        |&window: &AXUIElementRef| ax_get_window_id(window),
+        exposed_window_id,
+        requested,
+        |window_id| {
+            if should_probe_off_space_window(false, || {
+                crate::windows::window_space_view_by_id(window_id)
+            }) {
+                copy_ax_window_by_remote_token(pid, window_id, deadline)
+            } else {
+                None
+            }
+        },
+        |window: AXUIElementRef| CFRelease(window as CFTypeRef),
+    );
+    if !reader.is_null() {
+        CFRelease(reader as CFTypeRef);
+    }
+    (windows, complete.get())
+}
+
+/// The window set of [`copy_ax_window_union`]: every `listed` element (an
+/// `AXWindows` entry) and every `exposed` element `exposed_window_id` maps,
+/// keeping the first element of each CGWindowID. An `exposed` element it does
+/// not map, and any later element of an id already kept, goes to `release`.
+/// `probe_off_space` runs only when `requested` is given and still missing;
+/// it decides itself whether the window qualifies for the costly probe.
+pub(crate) fn union_ax_windows<E>(
+    listed: Vec<E>,
+    exposed: impl Iterator<Item = E>,
+    listed_window_id: impl Fn(&E) -> Option<u32>,
+    exposed_window_id: impl Fn(&E) -> Option<u32>,
+    requested: Option<u32>,
+    probe_off_space: impl FnOnce(u32) -> Option<E>,
+    release: impl Fn(E),
+) -> Vec<E> {
+    let mut seen = std::collections::HashSet::new();
+    let mut windows = Vec::new();
+    for window in listed {
+        match listed_window_id(&window) {
+            Some(id) if !seen.insert(id) => release(window),
+            _ => windows.push(window),
+        }
+    }
+    for window in exposed {
+        match exposed_window_id(&window) {
+            Some(id) if seen.insert(id) => windows.push(window),
+            _ => release(window),
+        }
+    }
+    if let Some(requested) = requested.filter(|id| !seen.contains(id)) {
+        windows.extend(probe_off_space(requested));
+    }
+    windows
+}
+
+/// The requested window when `AXWindows` did not list it.
+///
+/// The cheap lookup (`AXFocusedWindow`, `AXMainWindow`, the focused element's
+/// window, then the application's `AXChildren`) runs for every unlisted
+/// window: an app may keep an on-screen window out of `AXWindows` while still
+/// exposing it there, and the snapshot already reads `AXChildren`, so input
+/// must resolve the same window the snapshot showed. The remote-token probe
+/// is costly and runs only when `should_probe` says the window is off-Space
+/// (see [`should_probe_off_space_window`]). Each source returns only an
+/// element that is exactly the requested window, so a sibling window is never
+/// returned in its place.
+pub(crate) fn find_unlisted_window<E>(
+    listed: bool,
+    by_reference: impl FnOnce() -> Option<E>,
+    should_probe: impl FnOnce() -> bool,
+    by_remote_token: impl FnOnce() -> Option<E>,
+) -> Option<E> {
+    if listed {
+        return None;
+    }
+    by_reference().or_else(|| {
+        if should_probe() {
+            by_remote_token()
+        } else {
+            None
+        }
+    })
+}
+
+/// The app's focused window, main window, focused element's window, or an
+/// `AXWindow` in the app's `AXChildren`, when it is `window_id`. AX keeps the
+/// first three for a window on another Space, so they find the usual target
+/// (the window the user last worked in) without the remote-token probe, whose
+/// id range and deadline a large app can exceed. `AXChildren` covers an
+/// on-screen window the app lists there but not in `AXWindows`.
 /// It shares the probe's `deadline`: each read waits at most the time left,
 /// so an app that stops answering cannot hold the lookup past it. Returns a
 /// retained element the caller must release.
@@ -1402,11 +1622,14 @@ unsafe fn copy_app_window_by_attribute(
     let candidates = std::iter::once_with(|| read_app("AXFocusedWindow"))
         .chain(std::iter::once_with(|| read_app("AXMainWindow")))
         .chain(std::iter::once_with(focused_element_window));
-    let found = first_matching_window(
-        candidates,
-        |&window| is_window_with_id(window, window_id, deadline, None),
-        |window| CFRelease(window as CFTypeRef),
-    );
+    let is_target = |&window: &AXUIElementRef| is_window_with_id(window, window_id, deadline, None);
+    let release = |window: AXUIElementRef| CFRelease(window as CFTypeRef);
+    let found = first_matching_window(candidates, is_target, release).or_else(|| {
+        if !within_deadline(app) {
+            return None;
+        }
+        first_matching_window_in(copy_children(app), is_target, release)
+    });
     CFRelease(app as CFTypeRef);
     // The snapshot walk reads the whole subtree through this element; give it
     // the system default timeout, as the remote-token probe does.
@@ -1432,12 +1655,131 @@ fn first_matching_window<E>(
     None
 }
 
+/// The one candidate of an already-read list that `is_target` accepts,
+/// releasing every other one, including those after the match.
+pub(crate) fn first_matching_window_in<E>(
+    candidates: Vec<E>,
+    is_target: impl Fn(&E) -> bool,
+    release: impl Fn(E),
+) -> Option<E> {
+    let mut found = None;
+    for candidate in candidates {
+        if found.is_none() && is_target(&candidate) {
+            found = Some(candidate);
+        } else {
+            release(candidate);
+        }
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     use crate::windows::WindowSpaceView;
     use core_foundation::{boolean::CFBoolean, number::CFNumber};
+
+    /// A fake AX element: (AXRole, `_AXUIElementGetWindow`).
+    type Fake = (&'static str, Option<u32>);
+
+    fn union_of(
+        listed: Vec<Fake>,
+        exposed: Vec<Fake>,
+        requested: Option<u32>,
+        probe: Option<Fake>,
+    ) -> (Vec<Fake>, Vec<Fake>, bool) {
+        use std::cell::{Cell, RefCell};
+        let released = RefCell::new(Vec::new());
+        let probed = Cell::new(false);
+        let windows = union_ax_windows(
+            listed,
+            exposed.into_iter(),
+            |w: &Fake| w.1,
+            |w: &Fake| (w.0 == "AXWindow").then_some(w.1).flatten(),
+            requested,
+            |_| {
+                probed.set(true);
+                probe
+            },
+            |w| released.borrow_mut().push(w),
+        );
+        (windows, released.into_inner(), probed.get())
+    }
+
+    /// Every unlisted `AXWindow` the app exposes joins the set, not only the
+    /// requested one, and each CGWindowID appears once. Every element not
+    /// kept is released exactly once.
+    #[test]
+    fn the_union_keeps_every_unlisted_window_once_and_releases_the_rest() {
+        let (windows, released, probed) = union_of(
+            vec![
+                ("AXWindow", Some(3)),
+                ("AXWindow", None),
+                ("AXWindow", Some(3)),
+            ],
+            vec![
+                ("AXMenuBar", None),
+                ("AXWindow", Some(7)),
+                ("AXWindow", Some(3)),
+                ("AXGroup", Some(9)),
+                ("AXWindow", Some(8)),
+                ("AXWindow", None),
+                ("AXWindow", Some(8)),
+            ],
+            Some(7),
+            None,
+        );
+        assert_eq!(
+            windows,
+            [
+                ("AXWindow", Some(3)),
+                ("AXWindow", None),
+                ("AXWindow", Some(7)),
+                ("AXWindow", Some(8)),
+            ]
+        );
+        assert_eq!(
+            released,
+            [
+                ("AXWindow", Some(3)),
+                ("AXMenuBar", None),
+                ("AXWindow", Some(3)),
+                ("AXGroup", Some(9)),
+                ("AXWindow", None),
+                ("AXWindow", Some(8)),
+            ]
+        );
+        assert!(!probed, "a requested window already found is not probed");
+    }
+
+    /// The off-Space probe runs only for a requested window no source holds.
+    #[test]
+    fn the_union_probes_only_for_a_missing_requested_window() {
+        let (windows, _, probed) = union_of(
+            vec![("AXWindow", Some(3))],
+            vec![("AXWindow", Some(8))],
+            Some(7),
+            Some(("AXWindow", Some(7))),
+        );
+        assert!(probed);
+        assert_eq!(
+            windows,
+            [
+                ("AXWindow", Some(3)),
+                ("AXWindow", Some(8)),
+                ("AXWindow", Some(7))
+            ]
+        );
+        let (windows, _, probed) = union_of(
+            vec![("AXWindow", Some(3))],
+            vec![("AXWindow", Some(8))],
+            None,
+            None,
+        );
+        assert!(!probed, "no requested window, no probe");
+        assert_eq!(windows, [("AXWindow", Some(3)), ("AXWindow", Some(8))]);
+    }
 
     /// The lookup takes the first candidate that is the target, releases
     /// every other one it read, and reads no further.
@@ -1562,6 +1904,81 @@ mod tests {
         assert_eq!(&token[12..20], &42u64.to_ne_bytes());
     }
 
+    /// A fake AX element: (AXRole, `_AXUIElementGetWindow`).
+    type FakeElement = (&'static str, Option<u32>);
+
+    fn is_window_7(element: &FakeElement) -> bool {
+        element.0 == "AXWindow" && element.1 == Some(7)
+    }
+
+    /// An on-screen window that `AXWindows` omits but `AXFocusedWindow`,
+    /// `AXMainWindow` or `AXChildren` exposes resolves without the off-Space
+    /// probe: the cheap lookup runs for every unlisted window.
+    #[test]
+    fn an_unlisted_on_screen_window_resolves_through_the_cheap_lookup() {
+        let found = find_unlisted_window(
+            false,
+            || Some(("AXWindow", Some(7))),
+            || false,
+            || panic!("an on-screen window must not pay for the remote-token probe"),
+        );
+        assert_eq!(found, Some(("AXWindow", Some(7))));
+    }
+
+    #[test]
+    fn the_remote_token_probe_runs_only_for_off_space_windows() {
+        let not_off_space: Option<FakeElement> =
+            find_unlisted_window(false, || None, || false, || panic!("probe must not run"));
+        assert_eq!(not_off_space, None);
+        let off_space =
+            find_unlisted_window(false, || None, || true, || Some(("AXWindow", Some(7))));
+        assert_eq!(off_space, Some(("AXWindow", Some(7))));
+        let listed: Option<FakeElement> = find_unlisted_window(
+            true,
+            || panic!("a listed window needs no lookup"),
+            || panic!("a listed window needs no Space view"),
+            || panic!("a listed window needs no probe"),
+        );
+        assert_eq!(listed, None);
+    }
+
+    /// `AXChildren` yields the exact `AXWindow` only; the menu bar, sibling
+    /// windows and a non-window with the same id are released, not returned.
+    #[test]
+    fn app_children_yield_only_the_exact_window() {
+        use std::cell::RefCell;
+        let released = RefCell::new(Vec::new());
+        let children = vec![
+            ("AXMenuBar", None),
+            ("AXWindow", Some(8)),
+            ("AXGroup", Some(7)),
+            ("AXWindow", Some(7)),
+            ("AXWindow", Some(9)),
+        ];
+        let found =
+            first_matching_window_in(children, is_window_7, |e| released.borrow_mut().push(e));
+        assert_eq!(found, Some(("AXWindow", Some(7))));
+        assert_eq!(
+            *released.borrow(),
+            [
+                ("AXMenuBar", None),
+                ("AXWindow", Some(8)),
+                ("AXGroup", Some(7)),
+                ("AXWindow", Some(9)),
+            ]
+        );
+
+        let released = RefCell::new(Vec::new());
+        let siblings = vec![("AXWindow", Some(8)), ("AXWindow", Some(9))];
+        let none =
+            first_matching_window_in(siblings, is_window_7, |e| released.borrow_mut().push(e));
+        assert_eq!(
+            none, None,
+            "a sibling window never stands in for the target"
+        );
+        assert_eq!(released.borrow().len(), 2);
+    }
+
     fn space_view(on_current_space: Option<bool>, is_on_screen: bool) -> WindowSpaceView {
         WindowSpaceView {
             on_current_space,
@@ -1683,5 +2100,49 @@ mod tests {
         let false_result = unsafe { coerce_stringish_value(false_value.as_CFTypeRef()) }.unwrap();
         assert_eq!(false_result.string_value, None);
         assert_eq!(false_result.state_value, "0");
+    }
+
+    #[test]
+    fn screen_frame_and_rect_reject_non_finite_values_and_preserve_valid_geometry() {
+        for bad in [
+            [f64::NAN, 10.0, 80.0, 24.0],
+            [10.0, f64::NAN, 80.0, 24.0],
+            [f64::INFINITY, 10.0, 80.0, 24.0],
+            [10.0, f64::NEG_INFINITY, 80.0, 24.0],
+            [10.0, 20.0, f64::NAN, 24.0],
+            [10.0, 20.0, f64::INFINITY, 24.0],
+            [10.0, 20.0, 80.0, f64::NEG_INFINITY],
+            [10.0, 20.0, -1.0, 24.0],
+            [10.0, 20.0, 80.0, -0.5],
+        ] {
+            assert_eq!(
+                finite_screen_frame(bad[0], bad[1], bad[2], bad[3]),
+                None,
+                "frame must reject {bad:?}"
+            );
+            assert_eq!(
+                finite_screen_rect(bad[0], bad[1], bad[2], bad[3]),
+                None,
+                "rect must reject {bad:?}"
+            );
+        }
+
+        // Negative origins are valid on secondary displays left of or above the primary display.
+        assert_eq!(
+            finite_screen_rect(-1440.0, -200.0, 120.0, 32.0),
+            Some([-1440.0, -200.0, 120.0, 32.0])
+        );
+        // Zero-height slivers are kept by finite_screen_frame for reveal scrolling, not by rect.
+        assert_eq!(
+            finite_screen_frame(10.0, 20.0, 100.0, 0.0),
+            Some([10.0, 20.0, 100.0, 0.0])
+        );
+        assert_eq!(finite_screen_rect(10.0, 20.0, 100.0, 0.0), None);
+        // Center rejects overflow to infinity when x + w/2 exceeds f64::MAX.
+        assert_eq!(finite_screen_center([f64::MAX, 0.0, f64::MAX, 10.0]), None);
+        assert_eq!(
+            finite_screen_center([-100.0, 20.0, 40.0, 10.0]),
+            Some((-80.0, 25.0))
+        );
     }
 }

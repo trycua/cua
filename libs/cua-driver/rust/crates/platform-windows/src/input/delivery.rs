@@ -35,36 +35,7 @@
 
 use serde_json::Value;
 
-/// Family of synthetic input events. Used together with the target HWND
-/// to decide whether PostMessage will be silently dropped.
-#[derive(Copy, Clone, Debug)]
-pub enum EventKind {
-    /// `WM_LBUTTONDOWN/UP`, `WM_RBUTTONDOWN/UP`, `WM_MBUTTONDOWN/UP`.
-    MouseClick,
-    /// `WM_MOUSEMOVE` (also covers drag intermediate steps).
-    MouseMove,
-    /// `WM_VSCROLL` / `WM_HSCROLL`.
-    MouseScroll,
-    /// `WM_KEYDOWN/UP` with no modifiers — plain key tap.
-    Keystroke,
-    /// `WM_KEYDOWN/UP` with modifiers — accelerator candidate (Ctrl+S etc).
-    KeyCombo,
-    /// `WM_CHAR` text input.
-    TextInput,
-}
-
-impl EventKind {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::MouseClick => "mouse_click",
-            Self::MouseMove => "mouse_move",
-            Self::MouseScroll => "mouse_scroll",
-            Self::Keystroke => "keystroke",
-            Self::KeyCombo => "key_combo",
-            Self::TextInput => "text_input",
-        }
-    }
-}
+pub use crate::hybrid_chromium::EventKind;
 
 /// The shared per-call delivery mode; see [`cua_driver_core::delivery`].
 pub use cua_driver_core::delivery::DeliveryMode;
@@ -77,22 +48,10 @@ pub fn delivery_mode_schema() -> Value {
     // builder so it can never drift from the consistency gate, while keeping the
     // Windows-specific prose (UIA Invoke / PostMessage / background_unavailable).
     cua_driver_core::tool_schema::delivery_mode_schema_with(
-        "Input delivery mode. 'background' (default) never swaps foreground: \
-         it routes through UIA Invoke / PostMessage and the window is never \
-         raised. For targets whose input stack silently drops posted events \
-         (Chromium/Electron content, GTK buttons, VCL/LibreOffice accelerators) \
-         the tool returns a structured background_unavailable error rather than \
-         fronting. 'foreground' is the explicit escalation: a brief \
-         SetForegroundWindow swap + SendInput, restoring the prior foreground \
-         afterward. \
-         IMPORTANT: 'background' is not a hint to weigh — it is the mandatory \
-         first attempt. Do NOT pass 'foreground' preemptively because a target \
-         'looks like' GTK/Chromium/Electron; the DRIVER decides when background \
-         is impossible and tells you so via a background_unavailable error (or a \
-         verified no-op). Only THEN re-issue the same action with 'foreground'. \
-         The lists above are the driver's detectors, not a checklist for you to \
-         front on a guess — fronting up-front needlessly steals the user's focus \
-         and is a bug, not a shortcut. Matches the macOS delivery_mode surface.",
+        "Always try background first (default). UIA Invoke or PostMessage keeps the user's \
+         window in front. Only retry with foreground after background_unavailable or a \
+         verified no-op. Never infer this from the app type. Foreground activates the target \
+         for SendInput, then attempts to restore prior focus.",
     )
 }
 
@@ -103,27 +62,30 @@ pub fn delivery_mode_schema() -> Value {
 /// (`gdkWindowToplevel` / `gdkSurfaceToplevel`) detection.
 pub fn would_be_silently_dropped(hwnd: u64, kind: EventKind) -> bool {
     use EventKind::*;
-    if crate::input::is_chromium_target_window(hwnd) {
-        // Chromium's input thread architecture requires SendInput-queue
-        // origin for pointer and keyboard events (#1623). Posted WM_CHAR and
-        // plain key messages can return success while a background renderer
-        // receives nothing, so they must be refused as honestly as chords.
-        return matches!(
-            kind,
-            MouseClick | MouseMove | MouseScroll | Keystroke | KeyCombo | TextInput
-        );
-    }
-    if crate::input::has_chromium_descendant(hwnd) {
-        // Embedded WebView2 hosts retain useful UIA/top-level routes for
-        // clicks and ValuePattern text. Their drag, wheel and modifier-chord
-        // paths still depend on the renderer's system input queue.
-        return matches!(kind, MouseMove | MouseScroll | KeyCombo);
+    // Chromium top-level frames require SendInput-queue origin for all pointer
+    // and keyboard events (#1623). Hybrid native windows (such as Office/Win32/
+    // WPF frames embedding CEF or WebView2 children) retain the existing drag/
+    // wheel drop and click/keystroke/text allow rules; for KeyCombo they defer
+    // to the host window's own toolkit policy (including
+    // `posted_modifiers_are_ignored` below) when focus is confirmed native, and
+    // fail closed otherwise (#9183).
+    match crate::hybrid_chromium::chromium_delivery_decision(
+        kind,
+        crate::input::is_chromium_target_window(hwnd),
+        || crate::input::has_chromium_descendant(hwnd),
+        || crate::input::keyboard::probe_hybrid_focus(hwnd),
+    ) {
+        crate::hybrid_chromium::HybridEventDecision::Drop => return true,
+        crate::hybrid_chromium::HybridEventDecision::Allow => return false,
+        crate::hybrid_chromium::HybridEventDecision::DeferToHost => {}
     }
     if is_wpf_target_window(hwnd) {
         // WPF ignores posted pointer messages unless the live system cursor is
         // over the window. Its InputManager also ignores posted key messages
-        // while another native window owns foreground; PostMessage still
-        // returns success, so both routes need an honest refusal.
+        // while another native window owns foreground, and even when WPF is
+        // foreground, posted modifier keys never update GetKeyState (#7711), so
+        // a posted KeyCombo would land as a bare character. PostMessage still
+        // returns success, so these routes need an honest refusal.
         //
         // Do not classify WM_VSCROLL/WM_HSCROLL here: the scroll tool posts the
         // scrollbar messages directly to the top-level HWND, and WPF hosts that
@@ -154,7 +116,9 @@ pub fn would_be_silently_dropped(hwnd: u64, kind: EventKind) -> bool {
         // flag mouse clicks broadly. Canvas-style drag works in practice;
         // caller can still opt to retry with delivery_mode:"background" on the
         // drag path if the click error wasn't actually load-bearing.
-        return matches!(kind, MouseClick);
+        // GDK reads modifier state from the thread keyboard state, so a posted
+        // chord arrives without its modifiers like any other Win32 target.
+        return matches!(kind, MouseClick) || posted_modifiers_are_ignored(kind);
     }
     if is_vcl_target_window(hwnd) {
         // VCL (LibreOffice / OpenOffice family) routes accelerator keys
@@ -169,12 +133,62 @@ pub fn would_be_silently_dropped(hwnd: u64, kind: EventKind) -> bool {
         // of pretending to succeed.
         return matches!(kind, Keystroke | KeyCombo);
     }
-    false
+    // Every other Win32 target (classic Edit / RichEdit, dialogs, Notepad,
+    // WinForms, Qt, ...) reads modifiers through GetKeyState or
+    // TranslateAccelerator. A posted WM_KEYDOWN(VK_CONTROL) does not update
+    // that state, so Ctrl+Z arrives as a bare `z` and is typed into the
+    // document while PostMessage reports success (#7711).
+    posted_modifiers_are_ignored(kind)
+}
+
+/// Run the synchronous Win32 delivery-drop check and (when
+/// `check_element_target` is true) hybrid-Chromium element-ancestry probe off
+/// the async executor. Fails closed (`true`) if the blocking task does not
+/// finish.
+pub(crate) async fn background_key_would_be_dropped(
+    hwnd: u64,
+    kind: EventKind,
+    check_element_target: bool,
+    admitted: &Option<crate::uia::snapshot::RetainedElement>,
+) -> bool {
+    let admitted = check_element_target.then(|| admitted.clone()).flatten();
+    cua_driver_core::desktop_state::spawn_blocking(move || {
+        would_be_silently_dropped(hwnd, kind)
+            || (check_element_target
+                && hybrid_element_targets_chromium_sync(hwnd, admitted.as_ref()))
+    })
+    .await
+    .unwrap_or(true)
+}
+
+/// Return true when a background `KeyCombo` addressed via `element_token`
+/// inside a hybrid native/Chromium window targets Chromium/web content (or
+/// when its HWND ancestry cannot be verified, fail-closed).
+fn hybrid_element_targets_chromium_sync(
+    hwnd: u64,
+    admitted: Option<&crate::uia::snapshot::RetainedElement>,
+) -> bool {
+    crate::input::has_chromium_descendant(hwnd)
+        && admitted.is_none_or(|element| {
+            let in_chromium = (!element.in_web_content)
+                .then(|| element.nearest_native_window_handle())
+                .flatten()
+                .and_then(|target| crate::input::keyboard::hwnd_in_chromium_ancestry(target, hwnd));
+            crate::hybrid_chromium::element_targets_chromium(element.in_web_content, in_chromium)
+        })
+}
+
+/// A posted modifier key never reaches `GetKeyState`, so a background chord
+/// lands as its bare key on any target not proven to read modifiers from the
+/// message itself. Refuse it rather than type the wrong key.
+fn posted_modifiers_are_ignored(kind: EventKind) -> bool {
+    matches!(kind, EventKind::KeyCombo)
 }
 
 fn wpf_drops_event(kind: EventKind, target_is_foreground: bool) -> bool {
     matches!(kind, EventKind::MouseClick | EventKind::MouseMove)
-        || (!target_is_foreground && matches!(kind, EventKind::Keystroke | EventKind::KeyCombo))
+        || posted_modifiers_are_ignored(kind)
+        || (!target_is_foreground && matches!(kind, EventKind::Keystroke))
 }
 
 fn tk_drops_event(kind: EventKind) -> bool {
@@ -387,9 +401,163 @@ fn refusal_with_cause(
     )
 }
 
+/// Returns true when `hwnd`'s top-level window is a Chromium/Electron frame
+/// (`Chrome_WidgetWin_*` / `CefBrowser*`) that is hidden, minimized, cloaked,
+/// off every display monitor, or has all 5 `WindowFromPoint` samples landing on
+/// other windows.
+///
+/// This is a 5-point `WindowFromPoint` sampling heuristic (reusing
+/// `capture::sample_window_visibility`) rather than full z-order region
+/// subtraction. Windows whose owning process was started with
+/// `--disable-features=CalculateNativeWinOcclusion` (as `launch_app` does) keep
+/// rendering and accepting UIA writes while covered, so they are exempt.
+/// Erring toward occluded is safe because no input is sent and the caller is
+/// told to uncover the window.
+pub fn chromium_window_is_occluded(hwnd: u64) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetAncestor, IsIconic, IsWindowVisible, GA_ROOT,
+    };
+
+    if hwnd == 0 {
+        return false;
+    }
+    let h = HWND(hwnd as *mut _);
+    let root = unsafe { GetAncestor(h, GA_ROOT) };
+    let root = if root.0.is_null() { h } else { root };
+    if !crate::input::is_chromium_target_window(root.0 as u64) {
+        return false;
+    }
+    let occluded = !unsafe { IsWindowVisible(root) }.as_bool()
+        || unsafe { IsIconic(root) }.as_bool()
+        || crate::win32::windows::window_is_cloaked(root) == Some(true)
+        || unsafe { crate::capture::sample_window_visibility(root) }
+            .is_some_and(|(exposed, _)| exposed == 0);
+    occluded && !window_process_disables_native_occlusion(root)
+}
+
+fn window_process_disables_native_occlusion(root: windows::Win32::Foundation::HWND) -> bool {
+    use windows::Wdk::System::Threading::{NtQueryInformationProcess, PROCESSINFOCLASS};
+    use windows::Win32::Foundation::{CloseHandle, UNICODE_STRING};
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+
+    const PROCESS_COMMAND_LINE_INFORMATION: PROCESSINFOCLASS = PROCESSINFOCLASS(60);
+
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(root, Some(&mut pid)) };
+    if pid == 0 {
+        return false;
+    }
+    let Ok(process) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+    else {
+        return false;
+    };
+    let command_line = (|| {
+        let mut needed = 0u32;
+        let _ = unsafe {
+            NtQueryInformationProcess(
+                process,
+                PROCESS_COMMAND_LINE_INFORMATION,
+                std::ptr::null_mut(),
+                0,
+                &mut needed,
+            )
+        };
+        if (needed as usize) < std::mem::size_of::<UNICODE_STRING>() {
+            return None;
+        }
+        let mut buffer = vec![0u64; (needed as usize).div_ceil(8)];
+        let status = unsafe {
+            NtQueryInformationProcess(
+                process,
+                PROCESS_COMMAND_LINE_INFORMATION,
+                buffer.as_mut_ptr().cast(),
+                needed,
+                &mut needed,
+            )
+        };
+        if status.is_err() {
+            return None;
+        }
+        let text = unsafe { &*buffer.as_ptr().cast::<UNICODE_STRING>() };
+        if text.Buffer.is_null() {
+            return None;
+        }
+        let units =
+            unsafe { std::slice::from_raw_parts(text.Buffer.0, usize::from(text.Length) / 2) };
+        Some(String::from_utf16_lossy(units))
+    })();
+    let _ = unsafe { CloseHandle(process) };
+    command_line.is_some_and(|line| {
+        args_disable_native_occlusion(&crate::browser_platform::parse_windows_command_line(&line))
+    })
+}
+
+fn args_disable_native_occlusion(args: &[String]) -> bool {
+    args.iter()
+        .filter_map(|arg| arg.strip_prefix("--disable-features="))
+        .flat_map(|features| features.split(','))
+        .any(|feature| feature.trim() == "CalculateNativeWinOcclusion")
+}
+
+/// Build the structured `background_occluded` refusal for an occluded
+/// Chromium/Electron window before any background UIA write is sent.
+///
+/// `set_value` in `delivery_mode:"foreground"` does not uncover an occluded
+/// Chromium window on its own, so this omits
+/// `escalation.recommended:"foreground"` (avoiding `run_steps`
+/// `foreground_fallback` retrying into the same silent drop) and advises
+/// uncovering the window first.
+pub fn background_occluded_chromium_error(
+    hwnd: u64,
+    action: &str,
+) -> cua_driver_core::protocol::ToolResult {
+    let class = read_class_name(hwnd);
+    let text = format!(
+        "Background {action} refused: target Chromium window class '{class}' is occluded \
+         (covered, minimized, hidden, or off-monitor), so Chromium would silently drop the \
+         UIA write. No input was sent. Uncover the target window, then retry."
+    );
+    cua_driver_core::protocol::ToolResult::error(text).with_structured(serde_json::json!({
+        "effect": "refused",
+        "code": "background_occluded",
+        "hint": "Uncover the target window, then retry.",
+        "suggestion": "Uncover the target window, then retry.",
+        "target_class": class,
+        "action": action,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn occlusion_disabled(command_line: &str) -> bool {
+        args_disable_native_occlusion(&crate::browser_platform::parse_windows_command_line(
+            command_line,
+        ))
+    }
+
+    #[test]
+    fn native_occlusion_exemption_requires_the_exact_disabled_feature() {
+        assert!(occlusion_disabled(
+            "chrome.exe --disable-features=CalculateNativeWinOcclusion"
+        ));
+        assert!(occlusion_disabled(
+            "chrome.exe --disable-features=Foo,CalculateNativeWinOcclusion"
+        ));
+        assert!(occlusion_disabled(
+            r#"chrome.exe "--disable-features=Foo, CalculateNativeWinOcclusion""#
+        ));
+        assert!(!occlusion_disabled("chrome.exe --no-first-run"));
+        assert!(!occlusion_disabled(
+            "chrome.exe --disable-features=CalculateNativeWinOcclusionV2"
+        ));
+        assert!(!occlusion_disabled(
+            "chrome.exe --enable-features=CalculateNativeWinOcclusion"
+        ));
+    }
 
     #[test]
     fn detects_tk_toplevel_classes_without_matching_unrelated_windows() {
@@ -406,9 +574,34 @@ mod tests {
         assert!(wpf_drops_event(EventKind::Keystroke, false));
         assert!(wpf_drops_event(EventKind::KeyCombo, false));
         assert!(!wpf_drops_event(EventKind::Keystroke, true));
-        assert!(!wpf_drops_event(EventKind::KeyCombo, true));
+        assert!(wpf_drops_event(EventKind::KeyCombo, true));
         assert!(!wpf_drops_event(EventKind::TextInput, false));
         assert!(!wpf_drops_event(EventKind::MouseScroll, false));
+    }
+
+    #[test]
+    fn foreground_hybrid_wpf_with_native_focus_drops_key_combo() {
+        // Hybrid WPF + WebView2/CEF defers to the WPF host policy when focus is
+        // confirmed native; even while foreground, raw posted KeyCombo must be
+        // refused so modifiers never drop and type a bare character (#7711).
+        let decision = crate::hybrid_chromium::chromium_delivery_decision(
+            EventKind::KeyCombo,
+            false,
+            || true,
+            || crate::hybrid_chromium::HybridFocus::Native,
+        );
+        assert_eq!(
+            decision,
+            crate::hybrid_chromium::HybridEventDecision::DeferToHost
+        );
+        let dropped = match decision {
+            crate::hybrid_chromium::HybridEventDecision::Drop => true,
+            crate::hybrid_chromium::HybridEventDecision::Allow => false,
+            crate::hybrid_chromium::HybridEventDecision::DeferToHost => {
+                wpf_drops_event(EventKind::KeyCombo, true)
+            }
+        };
+        assert!(dropped);
     }
 
     #[test]
@@ -427,7 +620,6 @@ mod tests {
         let description = schema["description"]
             .as_str()
             .expect("delivery_mode description");
-        assert!(description.contains("Only THEN re-issue the same action with 'foreground'"));
         assert!(!description.contains("bring_to_front"));
     }
 
@@ -487,5 +679,33 @@ mod tests {
             effect(anyhow::anyhow!("target is occluded by another window")).as_deref(),
             Some("refused")
         );
+    }
+
+    #[test]
+    fn background_occluded_chromium_error_carries_refusal_contract() {
+        let mut result = background_occluded_chromium_error(0, "set_value");
+        cua_driver_core::recovery_hint::annotate(
+            "set_value",
+            &cua_driver_core::recovery_hint::Seed::default(),
+            &mut result,
+        );
+        assert_eq!(result.is_error, Some(true));
+        let structured = result.structured_content.as_ref().expect("structured");
+        assert_eq!(structured["effect"], "refused");
+        assert_eq!(structured["code"], "background_occluded");
+        assert_eq!(structured["action"], "set_value");
+        assert_eq!(structured["hint"], "Uncover the target window, then retry.");
+        assert_eq!(
+            structured["suggestion"],
+            "Uncover the target window, then retry."
+        );
+        assert!(structured.get("escalation").is_none());
+        let text = match &result.content[0] {
+            cua_driver_core::protocol::Content::Text { text, .. } => text,
+            _ => panic!("expected text content"),
+        };
+        assert!(text.contains("Uncover the target window"));
+        assert!(!text.contains("delivery_mode:\"foreground\""));
+        assert!(!text.contains("bring_to_front"));
     }
 }

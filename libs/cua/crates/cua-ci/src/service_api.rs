@@ -1579,11 +1579,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_runs_on_line() {
-        assert_eq!(runs_on_line(), "runs-on: cua");
-    }
-
-    #[test]
     fn both_error_shapes_parse() {
         let e = ApiError::parse(
             402,

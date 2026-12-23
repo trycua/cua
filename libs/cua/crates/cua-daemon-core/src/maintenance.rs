@@ -243,6 +243,7 @@ mod tests {
             name: name.into(),
             pid,
             created_at,
+            create_id: None,
         };
         std::fs::write(
             dir.join(format!("{name}.json")),
@@ -387,6 +388,7 @@ mod tests {
                 kind,
                 source: Some(source.into()),
                 created_at: now - pulled_ago,
+                create_id: None,
                 last_used: None,
             };
             let f = owned.dir().join(format!("{name}.json"));

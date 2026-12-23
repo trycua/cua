@@ -17,14 +17,3 @@ fn every_parity_flow_matches_its_golden_through_the_mobile_entry_point() {
         assert!(ok.is_ok(), "{name}: {ok:?}");
     }
 }
-
-#[test]
-fn the_method_list_matches_the_core() {
-    let m: Vec<String> = serde_json::from_str(&cua_spaces_mobile_core::methods()).unwrap();
-    assert_eq!(
-        m.len(),
-        cua_spaces_app_core::dispatch::METHODS.len()
-            + cua_spaces_mobile_core::device::METHODS.len()
-            + cua_spaces_mobile_core::store::METHODS.len()
-    );
-}

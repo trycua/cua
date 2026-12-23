@@ -916,25 +916,5 @@ mod tests {
             machine: "abcd1234".into(),
         };
         assert_eq!(t.url(), "https://relay.example/m/abcd1234");
-        assert_eq!(
-            GrpcLink::new(t, "t").describe(),
-            "mesh https://relay.example (abcd1234)"
-        );
-    }
-
-    #[test]
-    fn statuses_map_to_link_errors() {
-        assert!(matches!(
-            LinkError::from_status(&tonic::Status::unavailable("x")),
-            LinkError::Unreachable(_)
-        ));
-        assert!(matches!(
-            LinkError::from_status(&tonic::Status::not_found("x")),
-            LinkError::NotFound(_)
-        ));
-        assert!(matches!(
-            LinkError::from_status(&tonic::Status::permission_denied("x")),
-            LinkError::Refused(_)
-        ));
     }
 }

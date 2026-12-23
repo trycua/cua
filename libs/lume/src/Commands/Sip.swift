@@ -78,20 +78,33 @@ struct Sip: AsyncParsableCommand {
         let selfExecutable = resolvedSelfExecutable()
         let deadline = SipDeadline(seconds: timeout)
 
-        try await preflightCredentials(
+        let savedRecoveryLanguage = try await preflightCredentials(
             controller: controller, executable: selfExecutable, password: password, deadline: deadline)
-        try await changePolicyInRecovery(
-            controller: controller, executable: selfExecutable, vncdo: vncdo, password: password, deadline: deadline)
+        do {
+            try await changePolicyInRecovery(
+                controller: controller, executable: selfExecutable, vncdo: vncdo, password: password,
+                deadline: deadline)
+        } catch {
+            if let savedRecoveryLanguage {
+                Logger.warning(
+                    "Recovery did not complete; guest NVRAM \(SipRecoveryLanguage.nvramKey) remains set to "
+                        + "\(SipRecoveryLanguage.englishValue)",
+                    metadata: ["vm": name, "restore_command": savedRecoveryLanguage.manualRestoreHint])
+            }
+            throw error
+        }
         try await verifyPolicy(
-            controller: controller, executable: selfExecutable, password: password, deadline: deadline)
+            controller: controller, executable: selfExecutable, password: password,
+            savedRecoveryLanguage: savedRecoveryLanguage, deadline: deadline)
     }
 
     @MainActor private func preflightCredentials(
         controller: LumeController, executable: String, password: String, deadline: SipDeadline
-    ) async throws {
+    ) async throws -> RecoveryLanguageState? {
         Logger.info("Booting normally to validate admin credentials", metadata: ["vm": name])
         let child = try SipChildProcess(
             executable: executable, arguments: runArguments(recovery: false), label: "credential-preflight")
+        var savedRecoveryLanguage: RecoveryLanguageState?
 
         do {
             try child.start()
@@ -115,10 +128,21 @@ struct Sip: AsyncParsableCommand {
             }
 
             Logger.info("Admin credential preflight passed", metadata: ["vm": name])
+            savedRecoveryLanguage = try await SipRecoveryLanguage.ensureEnglish(
+                password: password,
+                timeout: { limit, operation in try deadline.remaining(upTo: limit, operation: operation) },
+                run: { command, limit in try await ssh.execute(command: command, timeout: limit) })
             try await stopNormalBoot(
                 child: child, controller: controller, deadline: deadline, operation: "credential preflight")
             child.cleanup()
+            return savedRecoveryLanguage
         } catch {
+            if let savedRecoveryLanguage {
+                Logger.warning(
+                    "Preflight did not complete; guest NVRAM \(SipRecoveryLanguage.nvramKey) remains set to "
+                        + "\(SipRecoveryLanguage.englishValue)",
+                    metadata: ["vm": name, "restore_command": savedRecoveryLanguage.manualRestoreHint])
+            }
             await child.terminateAndWait()
             child.cleanup()
             throw error
@@ -169,11 +193,13 @@ struct Sip: AsyncParsableCommand {
     }
 
     @MainActor private func verifyPolicy(
-        controller: LumeController, executable: String, password: String, deadline: SipDeadline
+        controller: LumeController, executable: String, password: String,
+        savedRecoveryLanguage: RecoveryLanguageState?, deadline: SipDeadline
     ) async throws {
         Logger.info("Booting normally to verify SIP state")
         let child = try SipChildProcess(
             executable: executable, arguments: runArguments(recovery: false), label: "verification")
+        var pendingLanguageRestore = savedRecoveryLanguage
 
         do {
             try child.start()
@@ -190,6 +216,14 @@ struct Sip: AsyncParsableCommand {
             let matches = result.exitCode == 0 && Self.statusMatches(statusOutput, expected: state)
             print(statusOutput)
 
+            if let saved = pendingLanguageRestore {
+                await SipRecoveryLanguage.restore(
+                    saved, password: password,
+                    timeout: { limit, operation in try deadline.remaining(upTo: limit, operation: operation) },
+                    run: { command, limit in try await ssh.execute(command: command, timeout: limit) })
+                pendingLanguageRestore = nil
+            }
+
             try await stopNormalBoot(
                 child: child, controller: controller, deadline: deadline, operation: "verification")
 
@@ -202,6 +236,12 @@ struct Sip: AsyncParsableCommand {
             print("SIP is \(state == .off ? "disabled" : "enabled").")
             child.cleanup()
         } catch {
+            if let saved = pendingLanguageRestore {
+                Logger.warning(
+                    "Verification did not complete; guest NVRAM \(SipRecoveryLanguage.nvramKey) remains set to "
+                        + "\(SipRecoveryLanguage.englishValue)",
+                    metadata: ["vm": name, "restore_command": saved.manualRestoreHint])
+            }
             await child.terminateAndWait()
             child.cleanup()
             throw error
@@ -428,19 +468,53 @@ struct Sip: AsyncParsableCommand {
         try await driver.waitForFramebuffer(
             minSize: 60_000, deadlineSeconds: try timeout(180, "recovery language selector"), label: "language",
             heartbeat: heartbeat)
-        try driver.key("enter")
-        try await pause(
-            seconds: 45, operation: "recoveryOS main-menu transition", heartbeat: heartbeat, timeout: timeout)
-        try driver.snapshot("02-recoveryOS-menu")
-
-        try driver.click(x: 243, y: 14)
-        try await pause(seconds: 1, operation: "Utilities menu", heartbeat: heartbeat, timeout: timeout)
-        for _ in 0..<3 {
-            try driver.key("down")
-            try await pause(seconds: 0.2, operation: "Utilities menu", heartbeat: heartbeat, timeout: timeout)
+        try heartbeat()
+        // When prev-lang:kbd is set, recoveryOS either defaults the language
+        // chooser to English (requiring Enter) or opens the Recovery main menu
+        // directly. Only press Enter when the Utilities menu is not yet visible.
+        let utilities: VNCTextLocation
+        if let existing = try? driver.locateText(matching: "Utilities", in: VNCOCRGeometry.menuBarRegion) {
+            utilities = existing
+        } else {
+            try driver.key("enter")
+            try await pause(
+                seconds: 3, operation: "recoveryOS main-menu transition", heartbeat: heartbeat, timeout: timeout)
+            do {
+                utilities = try await driver.waitForTextLocation(
+                    matching: "Utilities", in: VNCOCRGeometry.menuBarRegion,
+                    deadlineSeconds: try timeout(90, "recoveryOS menu bar"), label: "Utilities menu",
+                    heartbeat: heartbeat)
+            } catch {
+                try? driver.snapshot("02-recoveryOS-menu")
+                throw error
+            }
         }
-        try driver.snapshot("03-terminal-highlighted")
-        try driver.key("enter")
+        try driver.snapshot("02-recoveryOS-menu")
+        try await pause(seconds: 2, operation: "recoveryOS menu bar settle", heartbeat: heartbeat, timeout: timeout)
+
+        Logger.info(
+            "Opening Recovery Utilities menu",
+            metadata: [
+                "x": "\(utilities.point.x)",
+                "y": "\(utilities.point.y)",
+                "framebuffer": "\(utilities.framebufferSize.width)x\(utilities.framebufferSize.height)",
+            ])
+        try driver.click(x: utilities.point.x, y: utilities.point.y)
+        try await pause(seconds: 1, operation: "Utilities menu", heartbeat: heartbeat, timeout: timeout)
+        try driver.snapshot("03-utilities-menu")
+
+        let terminal = try await driver.waitForTextLocation(
+            matching: "Terminal", in: VNCOCRGeometry.dropdownRegion(below: utilities.normalizedBounds),
+            deadlineSeconds: try timeout(15, "Terminal menu item"), label: "Terminal menu item",
+            heartbeat: heartbeat)
+        Logger.info(
+            "Opening Recovery Terminal",
+            metadata: [
+                "x": "\(terminal.point.x)",
+                "y": "\(terminal.point.y)",
+                "framebuffer": "\(terminal.framebufferSize.width)x\(terminal.framebufferSize.height)",
+            ])
+        try driver.click(x: terminal.point.x, y: terminal.point.y)
         try await pause(seconds: 4, operation: "Terminal launch", heartbeat: heartbeat, timeout: timeout)
         try driver.snapshot("04-terminal-opened")
 
@@ -513,6 +587,235 @@ struct Sip: AsyncParsableCommand {
             remaining -= interval
         }
         try heartbeat()
+    }
+}
+
+/// Prior state of the guest's `prev-lang:kbd` NVRAM variable before `lume sip`
+/// temporarily sets it to English/US for recoveryOS automation.
+enum RecoveryLanguageState: Equatable, Sendable {
+    case unset
+    case value(String)
+
+    var logDescription: String {
+        switch self {
+        case .unset: return "<unset>"
+        case .value(let raw): return raw
+        }
+    }
+
+    var manualRestoreHint: String {
+        switch self {
+        case .unset:
+            return "sudo /usr/sbin/nvram -d \(SipRecoveryLanguage.nvramKey) && sudo /usr/sbin/nvram -s"
+        case .value(let raw):
+            let escaped = SipRecoveryLanguage.shellSingleQuoteEscape("\(SipRecoveryLanguage.nvramKey)=\(raw)")
+            return "sudo /usr/sbin/nvram '\(escaped)' && sudo /usr/sbin/nvram -s"
+        }
+    }
+}
+
+/// Manages `prev-lang:kbd` in the guest's NVRAM around the recoveryOS boot so
+/// Recovery starts in English with a US QWERTY layout regardless of host region,
+/// while restoring the guest's original NVRAM state afterward.
+enum SipRecoveryLanguage {
+    typealias CommandRunner = (String, Double) async throws -> SSHResult
+
+    static let nvramKey = "prev-lang:kbd"
+    static let englishValue = "en-US:0"
+    static let readCommand = "/usr/bin/env LC_ALL=C /usr/sbin/nvram \(nvramKey)"
+
+    // Standard macOS QWERTY keyboard IDs (U.S., British, Australian, Canadian, ABC).
+    private static let qwertyKeyboardIDs: Swift.Set<String> = ["0", "2", "15", "29", "252"]
+
+    static func shellSingleQuoteEscape(_ value: String) -> String {
+        value.replacingOccurrences(of: "'", with: "'\\''")
+    }
+
+    /// Parses the output and exit status of `readCommand`. Returns `nil` when
+    /// `nvram` failed for a reason other than a missing variable or printed an
+    /// unexpected format so callers never overwrite unknown NVRAM state.
+    static func parseReadResult(_ result: SSHResult) -> RecoveryLanguageState? {
+        if result.exitCode == 0 {
+            let prefix = "\(nvramKey)\t"
+            for line in result.output.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
+                let trimmedLine = line.hasSuffix("\r") ? line.dropLast() : line
+                if trimmedLine.hasPrefix(prefix) {
+                    return .value(String(trimmedLine.dropFirst(prefix.count)))
+                }
+            }
+            return nil
+        }
+        if result.output.lowercased().contains("data was not found") { return .unset }
+        return nil
+    }
+
+    /// Returns `true` when `rawValue` already selects an English language
+    /// paired with a standard QWERTY macOS keyboard layout (accepting optional
+    /// `%00` / NUL padding emitted by `nvram`).
+    static func isEnglishQWERTY(_ rawValue: String) -> Bool {
+        let decoded = rawValue.removingPercentEncoding ?? rawValue
+        let trimSet = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\0"))
+        let trimmed = decoded.trimmingCharacters(in: trimSet)
+        let parts = trimmed.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return false }
+        let language = parts[0].lowercased()
+        let isEnglish = language == "en" || language.hasPrefix("en-") || language.hasPrefix("en_")
+        guard isEnglish else { return false }
+        return qwertyKeyboardIDs.contains(String(parts[1]))
+    }
+
+    static func setCommand(value: String, password: String) -> String {
+        let escapedPassword = shellSingleQuoteEscape(password)
+        let escapedAssignment = shellSingleQuoteEscape("\(nvramKey)=\(value)")
+        return "printf '%s\\n' '\(escapedPassword)' | /usr/bin/sudo -S -p '' /usr/sbin/nvram '\(escapedAssignment)'"
+    }
+
+    static func deleteCommand(password: String) -> String {
+        let escapedPassword = shellSingleQuoteEscape(password)
+        let escapedKey = shellSingleQuoteEscape(nvramKey)
+        return "printf '%s\\n' '\(escapedPassword)' | /usr/bin/sudo -S -p '' /usr/sbin/nvram -d '\(escapedKey)'"
+    }
+
+    static func syncCommand(password: String) -> String {
+        let escapedPassword = shellSingleQuoteEscape(password)
+        return "printf '%s\\n' '\(escapedPassword)' | /usr/bin/sudo -S -p '' /usr/sbin/nvram -s"
+    }
+
+    static func restoreCommand(for state: RecoveryLanguageState, password: String) -> String {
+        switch state {
+        case .unset: return deleteCommand(password: password)
+        case .value(let raw): return setCommand(value: raw, password: password)
+        }
+    }
+
+    /// Ensures `prev-lang:kbd` is English/US QWERTY before booting recoveryOS.
+    /// Returns the previous state when a change was written so the caller can
+    /// restore it later, or `nil` when no change was made.
+    @MainActor static func ensureEnglish(
+        password: String,
+        timeout: SipRecoveryAutomator.Timeout,
+        run: CommandRunner
+    ) async throws -> RecoveryLanguageState? {
+        let readTimeout = try timeout(15, "recovery language check")
+        let readResult: SSHResult
+        do {
+            readResult = try await run(readCommand, readTimeout)
+        } catch {
+            Logger.warning(
+                "Could not read guest NVRAM \(nvramKey); continuing without overriding recovery language",
+                metadata: ["error": redacted(error.localizedDescription, secret: password)])
+            return nil
+        }
+
+        guard let current = parseReadResult(readResult) else {
+            Logger.warning(
+                "Unexpected guest NVRAM \(nvramKey) response; continuing without overriding recovery language",
+                metadata: [
+                    "exit_code": "\(readResult.exitCode)",
+                    "output": redacted(readResult.output, secret: password),
+                ])
+            return nil
+        }
+
+        if case .value(let raw) = current, isEnglishQWERTY(raw) {
+            Logger.debug(
+                "Guest NVRAM \(nvramKey) already uses English recovery language",
+                metadata: ["value": raw])
+            return nil
+        }
+
+        let writeTimeout = try timeout(15, "recovery language update")
+        do {
+            let writeResult = try await run(setCommand(value: englishValue, password: password), writeTimeout)
+            guard writeResult.exitCode == 0 else {
+                Logger.warning(
+                    "Could not set guest NVRAM \(nvramKey)=\(englishValue); continuing",
+                    metadata: [
+                        "exit_code": "\(writeResult.exitCode)",
+                        "output": redacted(writeResult.output, secret: password),
+                    ])
+                return nil
+            }
+        } catch {
+            Logger.warning(
+                "Could not set guest NVRAM \(nvramKey)=\(englishValue); continuing",
+                metadata: ["error": redacted(error.localizedDescription, secret: password)])
+            return nil
+        }
+
+        // Flush NVRAM to auxiliary storage immediately: macOS buffers writes
+        // within a 15-minute window, and stopNormalBoot powers the VM off via
+        // VZVirtualMachine.stop() rather than an in-guest shutdown.
+        await sync(password: password, timeout: timeout, run: run)
+        Logger.info(
+            "Temporarily set guest NVRAM \(nvramKey) for English recovery",
+            metadata: ["value": englishValue, "previous": current.logDescription])
+        return current
+    }
+
+    /// Best-effort restoration of a previously saved `prev-lang:kbd` state.
+    /// Never throws so a restore failure cannot mask or undo a verified SIP
+    /// state change.
+    @MainActor static func restore(
+        _ previous: RecoveryLanguageState,
+        password: String,
+        timeout: SipRecoveryAutomator.Timeout,
+        run: CommandRunner
+    ) async {
+        do {
+            let restoreTimeout = try timeout(15, "recovery language restore")
+            let result = try await run(restoreCommand(for: previous, password: password), restoreTimeout)
+            guard result.exitCode == 0 else {
+                Logger.warning(
+                    "Could not restore guest NVRAM \(nvramKey)",
+                    metadata: [
+                        "exit_code": "\(result.exitCode)",
+                        "output": redacted(result.output, secret: password),
+                        "restore_command": previous.manualRestoreHint,
+                    ])
+                return
+            }
+        } catch {
+            Logger.warning(
+                "Could not restore guest NVRAM \(nvramKey)",
+                metadata: [
+                    "error": redacted(error.localizedDescription, secret: password),
+                    "restore_command": previous.manualRestoreHint,
+                ])
+            return
+        }
+
+        await sync(password: password, timeout: timeout, run: run)
+        Logger.info("Restored guest NVRAM \(nvramKey)", metadata: ["value": previous.logDescription])
+    }
+
+    @MainActor private static func sync(
+        password: String,
+        timeout: SipRecoveryAutomator.Timeout,
+        run: CommandRunner
+    ) async {
+        do {
+            let syncTimeout = try timeout(15, "recovery NVRAM sync")
+            let result = try await run(syncCommand(password: password), syncTimeout)
+            if result.exitCode != 0 {
+                Logger.warning(
+                    "Guest NVRAM sync returned non-zero status",
+                    metadata: [
+                        "exit_code": "\(result.exitCode)",
+                        "output": redacted(result.output, secret: password),
+                    ])
+            }
+        } catch {
+            Logger.warning(
+                "Could not sync guest NVRAM",
+                metadata: ["error": redacted(error.localizedDescription, secret: password)])
+        }
+    }
+
+    private static func redacted(_ text: String, secret: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !secret.isEmpty else { return trimmed }
+        return trimmed.replacingOccurrences(of: secret, with: "<redacted>")
     }
 }
 

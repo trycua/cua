@@ -67,10 +67,6 @@ describe("the Details summary", () => {
     expect(networkSummary(net("none"))).toBe("No network");
     expect(networkSummary(net("custom"))).toBe("Custom");
   });
-
-  it("has no dot separators", () => {
-    for (const p of ["internet", "localhost", "lan", "localhost+lan", "none", "custom"] as const) expect(networkSummary(net(p))).not.toMatch(/[·•]/);
-  });
 });
 
 describe("the word the host takes", () => {

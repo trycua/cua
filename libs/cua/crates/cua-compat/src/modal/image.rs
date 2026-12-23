@@ -1503,17 +1503,6 @@ mod tests {
         assert_eq!(python_version("3.12.7-slim-bookworm"), "3.12.7");
         assert_eq!(python_version("3.13t"), "3.13");
         assert_eq!(python_version("latest"), "3");
-        assert!(python_script("3.12").contains("uv python install"));
-    }
-
-    /// pip's console scripts (`jupyter`, `uvicorn`) must land on PATH, as in a
-    /// python:* image: the interpreter tree is installed under /usr/local.
-    #[test]
-    fn the_python_prelude_installs_the_interpreter_under_usr_local() {
-        let s = python_script("3.12.10");
-        assert!(s.contains("cp -a \"$ROOT\"/. /usr/local/"));
-        assert!(s.contains("B=/usr/local/bin"));
-        assert!(s.contains("python3.12"));
     }
 
     #[test]

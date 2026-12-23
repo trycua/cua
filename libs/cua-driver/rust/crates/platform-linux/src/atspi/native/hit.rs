@@ -16,7 +16,10 @@ use atspi::proxy::proxy_ext::ProxyExt;
 use atspi::{CoordType, State};
 use atspi_connection::AccessibilityConnection;
 
-use super::{accessible_for, app_for_pid, call, runtime, shared_connection, RawObjectRef};
+use super::{
+    accessible_for, accessible_role_name, app_for_pid, call, runtime, shared_connection,
+    RawObjectRef,
+};
 use crate::pointer_shape_map::RoleSample;
 
 /// Budget for resolving a pid's application accessible (cached afterwards).
@@ -62,7 +65,7 @@ fn raw_of(acc: &AccessibleProxy<'_>) -> RawObjectRef {
 }
 
 async fn sample(acc: &AccessibleProxy<'_>, coords: CoordType) -> Option<HitNode> {
-    let role = call(acc.get_role_name()).await?.ok()?;
+    let role = accessible_role_name(acc).await?.ok()?;
     let states = call(acc.get_state()).await.and_then(|r| r.ok());
     let editable = states.is_some_and(|s| s.contains(State::Editable));
     let busy = states.is_some_and(|s| s.contains(State::Busy));
@@ -101,13 +104,10 @@ async fn child_under(
     parent_role: &str,
 ) -> Option<RawObjectRef> {
     const MAX_CHILDREN: usize = 64;
-    let children = call(parent.get_children()).await?.ok()?;
+    let children = super::hit_children(conn.connection(), &raw_of(parent)).await?;
     let mut best: Option<(i64, RawObjectRef)> = None;
     let mut selected = None;
-    for child in children.iter().take(MAX_CHILDREN) {
-        let Some(raw) = RawObjectRef::from_atspi(child) else {
-            continue;
-        };
+    for raw in children.into_iter().take(MAX_CHILDREN) {
         let Ok(acc) = accessible_for(conn, &raw).await else {
             continue;
         };

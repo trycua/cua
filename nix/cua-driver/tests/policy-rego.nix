@@ -17,7 +17,7 @@ let
     cat > /tmp/policy/tools.rego <<'POLICY'
     package cua.policy
 
-    allow if input.tool == "screenshot"
+    allow if input.tool == "get_config"
 
     allow if {
       input.tool == "click"
@@ -57,8 +57,8 @@ let
     request '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
     jq -e '.id == 1 and .result != null' <<<"$response" >/dev/null
 
-    request '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"screenshot","arguments":{}}}'
-    jq -e '.id == 2 and .error == null and .result != null' <<<"$response" >/dev/null
+    request '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_config","arguments":{}}}'
+    jq -e '.id == 2 and .error == null and .result != null and .result.isError != true' <<<"$response" >/dev/null
 
     request '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"type_text","arguments":{"text":"blocked"}}}'
     jq -e '.id == 3 and .error == null and .result.isError == true and (.result.content[0].text | startswith("Permission denied:"))' <<<"$response" >/dev/null

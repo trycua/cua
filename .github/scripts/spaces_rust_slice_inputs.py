@@ -19,7 +19,7 @@ script answers it from the code instead of from a list someone has to keep:
             `#[cfg(test)]` and `#[test]` is not part of the library and is
             skipped. Anything it cannot classify counts as a read.
   key       sha256 of the `git ls-files -s` listing of libs/cua (minus the
-            language packages and Markdown, which the build does not read)
+            language packages, integration tests and Markdown)
             plus the reads that fall outside that, plus the cargo configuration
             files Cargo merges into a build under libs/cua.
 
@@ -406,6 +406,11 @@ def _covered_by_base(rel: str) -> bool:
     for excluded in HASHED_OUT:
         if rel == f"{WORKSPACE}/{excluded}" or rel.startswith(f"{WORKSPACE}/{excluded}/"):
             return False
+    # Cargo builds integration tests as separate targets. Keep src/tests.rs
+    # and every runtime module. As for Markdown, extra_inputs adds back any
+    # fixture the library embeds and verify checks the compiler's dep-info.
+    if re.match(rf"{WORKSPACE}/crates/[^/]+/tests/", rel):
+        return False
     return not rel.endswith(".md")
 
 

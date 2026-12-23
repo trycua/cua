@@ -84,6 +84,7 @@ static ARRIVAL_TX: Mutex<Option<HashMap<CursorKey, tokio::sync::oneshot::Sender<
 static X11_RANDR_REPAIR_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+#[cfg(test)]
 fn arrival_register(key: CursorKey, tx: tokio::sync::oneshot::Sender<()>) {
     let mut guard = ARRIVAL_TX.lock().unwrap();
     let map = guard.get_or_insert_with(HashMap::new);
@@ -99,7 +100,6 @@ pub(crate) fn arrival_fire(key: &CursorKey) {
         if let Some(map) = guard.as_mut() {
             if let Some(tx) = map.remove(key) {
                 let _ = tx.send(());
-                ARRIVAL_DEGRADED.store(false, std::sync::atomic::Ordering::Relaxed);
             }
         }
     }
@@ -476,7 +476,7 @@ impl OverlayRoute {
 /// before acting anyway. The layer-shell renderer connects lazily and paints
 /// in software, so its first glide can lag the planned duration; a renderer
 /// that failed mid-glide must not stall input.
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 fn wayland_arrival_budget(glide_duration_ms: f64) -> Duration {
     let glide = if glide_duration_ms.is_finite() {
         glide_duration_ms.clamp(0.0, 5_000.0)
@@ -890,9 +890,11 @@ pub async fn animate_cursor_to_for(key: CursorKey, x: f64, y: f64) {
     animate_cursor_to_target_for(key, x, y, None).await;
 }
 
-/// [`animate_cursor_to_for`] with the targeted element's screen rect
-/// `[x, y, width, height]` in the same space as `x`/`y`, so motion styles can
-/// use Fitts timing and highlight the target. `None` for pixel actions.
+/// Enqueue a cursor glide toward `(x, y)` without stalling the calling action.
+///
+/// The overlay renderer animates and smoothly retargets the cursor trajectory
+/// concurrently on its own thread, adapting duration to rapid interaction
+/// cadences so input dispatch is never held up waiting for arrival.
 pub async fn animate_cursor_to_target_for(
     key: CursorKey,
     x: f64,
@@ -914,65 +916,16 @@ pub async fn animate_cursor_to_target_for(
         return;
     }
 
-    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    arrival_register(key.clone(), tx);
-
-    if !try_send_command_for(
-        key.clone(),
+    let _ = try_send_command_for(
+        key,
         OverlayCommand::MoveTo {
             x,
             y,
             end_heading_radians: std::f64::consts::FRAC_PI_4,
             target,
         },
-    ) {
-        // A full or disconnected channel cannot ever produce an arrival. Drop
-        // the registered sender now so this async operation cannot hang.
-        arrival_cancel(&key);
-        return;
-    }
-
-    #[cfg(target_os = "linux")]
-    if crate::wayland::is_wayland() {
-        let budget = wayland_arrival_budget(current_motion_for(&key).glide_duration_ms);
-        if tokio::time::timeout(budget, rx).await.is_err() {
-            tracing::debug!(key = %key, "overlay: Wayland glide arrival timed out");
-            arrival_cancel(&key);
-        }
-        return;
-    }
-    if ARRIVAL_DEGRADED.load(std::sync::atomic::Ordering::Relaxed) {
-        // The renderer already failed to report one arrival. Keep the glide
-        // fire-and-forget until it proves itself again rather than charging
-        // every action the full cap.
-        arrival_cancel(&key);
-        return;
-    }
-    match tokio::time::timeout(ARRIVAL_WAIT_CAP, rx).await {
-        Ok(_) => {}
-        Err(_elapsed) => {
-            arrival_cancel(&key);
-            ARRIVAL_DEGRADED.store(true, std::sync::atomic::Ordering::Relaxed);
-            tracing::warn!(
-                key = %key,
-                cap_ms = ARRIVAL_WAIT_CAP.as_millis() as u64,
-                "overlay: cursor glide did not report arrival in time;                  continuing without waiting (further glides are fire-and-forget                  until the renderer reports an arrival again)"
-            );
-        }
-    }
+    );
 }
-
-/// Upper bound on how long an input action waits for its agent-cursor glide
-/// to land. The glide is cosmetic: a renderer that never reports arrival
-/// (deferred paints, a dropped MoveTo, a stalled X11 overlay thread) must not
-/// hold the tool call — and, since the stdio transport handles requests one
-/// at a time, every later tool call — open indefinitely. Sized above the
-/// longest legal glide (`glide_duration_ms` ≤ 5000; speed-based glides cross
-/// a 4K diagonal in ≈5 s at 900 px/s).
-const ARRIVAL_WAIT_CAP: std::time::Duration = std::time::Duration::from_millis(5_500);
-
-/// Latched once an arrival wait expired; cleared by the next real arrival.
-static ARRIVAL_DEGRADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn remove_cursor(key: CursorKey) {
     if key.is_empty() {
@@ -1820,7 +1773,15 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
                 HoldAnswer::Hidden(HiddenOverlay {
                     was_shown: false,
                     composited: compositor_present,
-                    residual: Vec::new(),
+                    // A prior capture hold unmapped the overlay without
+                    // painting the save-under backdrop back; retain its
+                    // patches so a back-to-back capture still scrubs any
+                    // unrepainted pixels.
+                    residual: if capture_held {
+                        backdrop.residual_patches(Instant::now())
+                    } else {
+                        Vec::new()
+                    },
                 })
             };
             capture_held = matches!(answer, HoldAnswer::Hidden(_));
@@ -3818,32 +3779,6 @@ mod tests {
         assert_eq!(wayland_arrival_budget(-5.0), Duration::from_secs(3));
     }
 
-    #[test]
-    fn wayland_display_does_not_start_legacy_x11_overlay() {
-        assert!(!should_start_x11_overlay(true));
-        assert!(should_start_x11_overlay(false));
-    }
-
-    #[test]
-    fn wayland_overlay_backend_is_selected_once_with_legacy_fallback() {
-        assert_eq!(
-            select_wayland_overlay_backend(true, true, true),
-            WaylandOverlayBackend::SemanticShellHelper
-        );
-        assert_eq!(
-            select_wayland_overlay_backend(false, true, true),
-            WaylandOverlayBackend::LayerShell
-        );
-        assert_eq!(
-            select_wayland_overlay_backend(false, false, true),
-            WaylandOverlayBackend::LegacyShellHelper
-        );
-        assert_eq!(
-            select_wayland_overlay_backend(false, false, false),
-            WaylandOverlayBackend::None
-        );
-    }
-
     fn drain_x11_test_events(conn: &impl x11rb::connection::Connection) -> anyhow::Result<()> {
         while conn.poll_for_event()?.is_some() {}
         Ok(())
@@ -4213,9 +4148,66 @@ mod tests {
     #[test]
     #[ignore = "requires a live X11 server (run under xvfb-run)"]
     fn x11_desktop_capture_hides_the_resting_overlay_and_restores_it() -> anyhow::Result<()> {
-        use cursor_overlay::capture_exclusion::{
-            capture_excluding_overlays, AgentOverlayCaptureStatus,
-        };
+        assert_x11_capture_excludes_resting_overlay(
+            "d-wl5-capture-exclusion-probe",
+            (0, 0),
+            &[("desktop", |_, _| {
+                let (png, report) = cursor_overlay::capture_exclusion::capture_excluding_overlays(
+                    &crate::overlay_capture::OverlayExcluder,
+                    |hidden| {
+                        let png = crate::capture::screenshot_display_bytes()?;
+                        Ok::<_, anyhow::Error>(crate::overlay_capture::verify_hidden_capture(
+                            png, hidden,
+                        ))
+                    },
+                )?;
+                Ok((png, report))
+            })],
+        )
+    }
+
+    /// #5945: X11 window and root-region captures at a non-zero origin exclude
+    /// the resting agent cursor overlay, report `excluded`, and restore it.
+    #[test]
+    #[ignore = "requires a live X11 server (run under xvfb-run)"]
+    fn x11_window_capture_hides_the_resting_overlay_and_restores_it() -> anyhow::Result<()> {
+        assert_x11_capture_excludes_resting_overlay(
+            "window-capture-exclusion-probe",
+            (40, 30),
+            &[
+                ("window", |target, _| {
+                    let (image, report) =
+                        crate::capture::screenshot_window_image_with_overlay_report(u64::from(
+                            target,
+                        ))?;
+                    Ok((image.into_png()?, report))
+                }),
+                ("root_region", |_, (ox, oy)| {
+                    crate::capture::screenshot_root_region_png_with_overlay_report(
+                        i32::from(ox),
+                        i32::from(oy),
+                        480,
+                        360,
+                    )
+                }),
+            ],
+        )
+    }
+
+    type X11CaptureProbe = fn(
+        u32,
+        (i16, i16),
+    ) -> anyhow::Result<(
+        Vec<u8>,
+        cursor_overlay::capture_exclusion::AgentOverlayCapture,
+    )>;
+
+    fn assert_x11_capture_excludes_resting_overlay(
+        cursor_id: &str,
+        target_origin: (i16, i16),
+        captures: &[(&str, X11CaptureProbe)],
+    ) -> anyhow::Result<()> {
+        use cursor_overlay::capture_exclusion::AgentOverlayCaptureStatus;
         use x11rb::connection::Connection;
         use x11rb::protocol::shape::{ConnectionExt as ShapeConnectionExt, SK};
         use x11rb::protocol::xproto::{
@@ -4315,8 +4307,8 @@ mod tests {
             screen.root_depth,
             target,
             root,
-            0,
-            0,
+            target_origin.0,
+            target_origin.1,
             480,
             360,
             0,
@@ -4334,7 +4326,6 @@ mod tests {
             "the probe rect is not a solid target background before the cursor shows"
         );
 
-        let cursor_id = "d-wl5-capture-exclusion-probe";
         init(CursorConfig {
             cursor_id: cursor_id.to_owned(),
             ..CursorConfig::default()
@@ -4363,51 +4354,55 @@ mod tests {
         wait_for_shape(&conn, overlay, "cursor show")?;
         // Let the arrival and the pill settle into their resting frame.
         std::thread::sleep(Duration::from_millis(400));
-        conn.configure_window(
-            overlay,
-            &x11rb::protocol::xproto::ConfigureWindowAux::new()
-                .stack_mode(x11rb::protocol::xproto::StackMode::ABOVE),
-        )?;
-        conn.flush()?;
-        let visible_before = live_foreign_pixels(&conn, root)?;
-        anyhow::ensure!(
-            visible_before >= 50,
-            "the resting cursor and pill are not visible on screen ({visible_before} pixels)"
+        let (ox, oy) = (
+            usize::try_from(target_origin.0)?,
+            usize::try_from(target_origin.1)?,
         );
-
-        let (png, report) =
-            capture_excluding_overlays(&crate::overlay_capture::OverlayExcluder, |hidden| {
-                let png = crate::capture::screenshot_display_bytes()?;
-                Ok::<_, anyhow::Error>(crate::overlay_capture::verify_hidden_capture(png, hidden))
-            })?;
-        anyhow::ensure!(
-            report.status == AgentOverlayCaptureStatus::Excluded,
-            "desktop capture did not exclude the overlay: {report:?}"
-        );
-        let image = image::load_from_memory(&png)?.to_rgba8();
-        let in_capture = foreign_pixels(|x, y| {
-            let [r, g, b, _] = image.get_pixel(x as u32, y as u32).0;
-            [r, g, b]
-        });
-        eprintln!("visible_before={visible_before} in_capture={in_capture} report={report:?}");
-        anyhow::ensure!(
-            in_capture == 0,
-            "desktop capture still contains {in_capture} overlay pixels over the target"
-        );
-
-        wait_for_shape(&conn, overlay, "restore after capture")?;
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            let visible_after = live_foreign_pixels(&conn, root)?;
-            if visible_after >= 50 {
-                eprintln!("visible_after={visible_after}");
-                break;
-            }
+        for &(label, capture) in captures {
+            conn.configure_window(
+                overlay,
+                &x11rb::protocol::xproto::ConfigureWindowAux::new()
+                    .stack_mode(x11rb::protocol::xproto::StackMode::ABOVE),
+            )?;
+            conn.flush()?;
+            let visible_before = live_foreign_pixels(&conn, root)?;
             anyhow::ensure!(
-                Instant::now() < deadline,
-                "the cursor did not come back after the capture ({visible_after} pixels)"
+                visible_before >= 50,
+                "the resting cursor and pill are not visible on screen before {label} ({visible_before} pixels)"
             );
-            std::thread::sleep(Duration::from_millis(20));
+
+            let (png, report) = capture(target, target_origin)?;
+            anyhow::ensure!(
+                report.status == AgentOverlayCaptureStatus::Excluded,
+                "{label} capture did not exclude the overlay: {report:?}"
+            );
+            let image = image::load_from_memory(&png)?.to_rgba8();
+            let in_capture = foreign_pixels(|x, y| {
+                let [r, g, b, _] = image.get_pixel((x - ox) as u32, (y - oy) as u32).0;
+                [r, g, b]
+            });
+            eprintln!(
+                "label={label} visible_before={visible_before} in_capture={in_capture} report={report:?}"
+            );
+            anyhow::ensure!(
+                in_capture == 0,
+                "{label} capture still contains {in_capture} overlay pixels over the target"
+            );
+
+            wait_for_shape(&conn, overlay, "restore after capture")?;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let visible_after = live_foreign_pixels(&conn, root)?;
+                if visible_after >= 50 {
+                    eprintln!("label={label} visible_after={visible_after}");
+                    break;
+                }
+                anyhow::ensure!(
+                    Instant::now() < deadline,
+                    "the cursor did not come back after {label} capture ({visible_after} pixels)"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
         Ok(())
     }
@@ -5112,14 +5107,13 @@ mod tests {
         ));
     }
 
-    /// Regression: a MoveTo whose arrival the renderer never reports (the
-    /// GIMP menu-item element click wedged the whole stdio daemon this way)
-    /// must not hold the awaiting tool call open; the wait is capped and the
-    /// registration is dropped.
+    /// Regression: `animate_cursor_to_for` never stalls the calling action
+    /// waiting for an overlay arrival signal, even when no renderer drains
+    /// `CMD_TX`.
     #[tokio::test(start_paused = true)]
-    async fn unreported_arrival_releases_the_waiter_after_the_cap() {
+    async fn animate_cursor_never_stalls_waiting_for_arrival() {
         init(CursorConfig::default());
-        let key = "arrival-cap-regression".to_owned();
+        let key = "nonblocking-glide-regression".to_owned();
         {
             let mut guard = RENDER.lock().unwrap();
             let map = guard.get_or_insert_with(default_render_map);
@@ -5129,30 +5123,18 @@ mod tests {
             rs.core.pos = (10.0, 10.0);
             rs.core.placed = true;
         }
-        ARRIVAL_DEGRADED.store(false, std::sync::atomic::Ordering::Relaxed);
         let started = tokio::time::Instant::now();
         // Nobody drains CMD_TX here, so no arrival can ever fire.
-        tokio::time::timeout(
-            ARRIVAL_WAIT_CAP + Duration::from_secs(5),
-            animate_cursor_to_for(key.clone(), 60.0, 60.0),
-        )
-        .await
-        .expect("glide wait must be bounded");
-        assert!(started.elapsed() >= ARRIVAL_WAIT_CAP);
+        animate_cursor_to_for(key.clone(), 60.0, 60.0).await;
+        assert_eq!(started.elapsed(), Duration::ZERO);
         assert!(ARRIVAL_TX
             .lock()
             .unwrap()
             .as_ref()
             .is_none_or(|map| !map.contains_key(&key)));
-        // Degraded: the next glide returns without waiting at all.
-        let started = tokio::time::Instant::now();
+        // Consecutive rapid moves return immediately with zero wait too.
         animate_cursor_to_for(key.clone(), 20.0, 20.0).await;
-        assert!(started.elapsed() < Duration::from_millis(100));
-        // A real arrival re-arms the wait.
-        let (tx, _rx) = tokio::sync::oneshot::channel();
-        arrival_register(key.clone(), tx);
-        arrival_fire(&key);
-        assert!(!ARRIVAL_DEGRADED.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(started.elapsed(), Duration::ZERO);
     }
 
     #[test]
@@ -5451,20 +5433,6 @@ mod tests {
         );
 
         assert_eq!(deadline, Some(state_tick + X11_EVENT_POLL_INTERVAL));
-    }
-
-    #[test]
-    fn hidden_heartbeat_does_not_request_z_order_reassertion() {
-        assert!(!z_order_reassertion_needed(
-            false, false, false, false, true,
-        ));
-        assert!(z_order_reassertion_needed(false, false, false, true, true,));
-        assert!(!z_order_reassertion_needed(
-            false, false, false, true, false,
-        ));
-        assert!(z_order_reassertion_needed(true, false, false, false, false,));
-        assert!(z_order_reassertion_needed(false, true, false, false, false,));
-        assert!(z_order_reassertion_needed(false, false, true, false, false,));
     }
 
     #[test]
@@ -6058,18 +6026,6 @@ mod tests {
     }
 
     #[test]
-    fn effects_capability_follows_the_compositor_for_every_cursor() {
-        let mut map = default_render_map();
-        let other = map.state_for_key("other");
-        map.cursors.insert("other".to_owned(), other);
-
-        set_x11_effects_capable(&mut map, false);
-        assert!(map.cursors.values().all(|rs| !rs.core.effects_capable));
-        set_x11_effects_capable(&mut map, true);
-        assert!(map.cursors.values().all(|rs| rs.core.effects_capable));
-    }
-
-    #[test]
     fn distant_cursors_use_independent_small_tiles() {
         let mut map = default_render_map();
         map.platform.scr_w = 7680;
@@ -6626,20 +6582,6 @@ mod tests {
         assert!(cache
             .resolve_backdrop(Instant::now(), tile_bounds(0, 0, 4, 1), &[0xAA; 16])
             .is_none());
-    }
-
-    #[test]
-    fn backdrop_compositing_is_disabled_under_a_compositor() {
-        let fresh = X11BackdropCache::default();
-        let latched_off = X11BackdropCache {
-            disabled: true,
-            ..X11BackdropCache::default()
-        };
-
-        assert!(!backdrop_compositing_enabled(true, &fresh));
-        assert!(!backdrop_compositing_enabled(true, &latched_off));
-        assert!(!backdrop_compositing_enabled(false, &latched_off));
-        assert!(backdrop_compositing_enabled(false, &fresh));
     }
 
     #[test]

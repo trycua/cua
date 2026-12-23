@@ -1195,8 +1195,19 @@ async fn a_batch_of_files_is_one_write_at_the_owner_and_reaches_the_other_machin
         .await
         .unwrap();
     assert_eq!(metas.len(), 300);
-    eventually("all of it is on the laptop", 20, || async {
-        converged(&sim, &["studio", "laptop"]).await && heads(sim.get("laptop")).await.len() == 300
+    eventually_explained("all of it is on the laptop", 20, || async {
+        let studio = heads(sim.get("studio")).await;
+        let laptop = heads(sim.get("laptop")).await;
+        let converged = studio == laptop;
+        if converged && laptop.len() == 300 {
+            Ok(())
+        } else {
+            Err(format!(
+                "studio heads={}, laptop heads={}, converged={converged}",
+                studio.len(),
+                laptop.len()
+            ))
+        }
     })
     .await;
     for (k, v) in items.iter().step_by(37) {

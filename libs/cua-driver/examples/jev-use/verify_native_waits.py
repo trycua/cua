@@ -156,7 +156,9 @@ async def _execute_trial_inner(
     step_latencies: list[dict[str, Any]] = []
 
     if kind == "counter":
-        oracle = SimulatedAppOracle({"schema": "cua.appkit_task_state_v1", "pid": 42, "counter": 0}, clock)
+        oracle = SimulatedAppOracle(
+            {"schema": "cua.appkit_task_state_v1", "pid": 42, "counter": 0}, clock
+        )
         task = build_simulated_task("counter", oracle)
         cand = Candidate("ax:button:increment", "ax", "press", {"pid": 42})
         history: list[Mapping[str, Any]] = []
@@ -316,14 +318,54 @@ async def _execute_trial_inner(
 def run_corpus(baseline_poll_oracle) -> list[dict[str, Any]]:
     trial_configs = [
         {"kind": "counter", "trial_id": "counter_immediate", "int_delay": 0.0, "term_delay": 0.0},
-        {"kind": "counter", "trial_id": "counter_delayed_150ms", "int_delay": 150.0, "term_delay": 150.0},
-        {"kind": "counter", "trial_id": "counter_delayed_350ms", "int_delay": 350.0, "term_delay": 250.0},
-        {"kind": "choose-size", "trial_id": "choose_size_immediate", "int_delay": 0.0, "term_delay": 0.0},
-        {"kind": "choose-size", "trial_id": "choose_size_delayed_150ms", "int_delay": 150.0, "term_delay": 150.0},
-        {"kind": "choose-size", "trial_id": "choose_size_delayed_350ms", "int_delay": 350.0, "term_delay": 250.0},
-        {"kind": "save-note", "trial_id": "save_note_immediate", "int_delay": 0.0, "term_delay": 0.0},
-        {"kind": "save-note", "trial_id": "save_note_delayed_150ms", "int_delay": 150.0, "term_delay": 150.0},
-        {"kind": "save-note", "trial_id": "save_note_delayed_350ms", "int_delay": 350.0, "term_delay": 250.0},
+        {
+            "kind": "counter",
+            "trial_id": "counter_delayed_150ms",
+            "int_delay": 150.0,
+            "term_delay": 150.0,
+        },
+        {
+            "kind": "counter",
+            "trial_id": "counter_delayed_350ms",
+            "int_delay": 350.0,
+            "term_delay": 250.0,
+        },
+        {
+            "kind": "choose-size",
+            "trial_id": "choose_size_immediate",
+            "int_delay": 0.0,
+            "term_delay": 0.0,
+        },
+        {
+            "kind": "choose-size",
+            "trial_id": "choose_size_delayed_150ms",
+            "int_delay": 150.0,
+            "term_delay": 150.0,
+        },
+        {
+            "kind": "choose-size",
+            "trial_id": "choose_size_delayed_350ms",
+            "int_delay": 350.0,
+            "term_delay": 250.0,
+        },
+        {
+            "kind": "save-note",
+            "trial_id": "save_note_immediate",
+            "int_delay": 0.0,
+            "term_delay": 0.0,
+        },
+        {
+            "kind": "save-note",
+            "trial_id": "save_note_delayed_150ms",
+            "int_delay": 150.0,
+            "term_delay": 150.0,
+        },
+        {
+            "kind": "save-note",
+            "trial_id": "save_note_delayed_350ms",
+            "int_delay": 350.0,
+            "term_delay": 250.0,
+        },
     ]
     all_trials = []
     for cfg in trial_configs:
@@ -390,7 +432,9 @@ def assert_results(trials: list[dict[str, Any]]) -> dict[str, Any]:
         baseline_ms += base["total_virtual_latency_ms"]
         candidate_ms += cand["total_virtual_latency_ms"]
     if verified != EXPECTED_TERMINAL_VERIFIED:
-        raise AssertionError(f"expected {EXPECTED_TERMINAL_VERIFIED} verified terminals, got {verified}")
+        raise AssertionError(
+            f"expected {EXPECTED_TERMINAL_VERIFIED} verified terminals, got {verified}"
+        )
     if baseline_ms != EXPECTED_BASELINE_MS:
         raise AssertionError(f"baseline virtual total {baseline_ms} != {EXPECTED_BASELINE_MS}")
     if candidate_ms != EXPECTED_CANDIDATE_MS:

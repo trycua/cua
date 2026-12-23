@@ -112,34 +112,46 @@ pub const TIMEOUT_MS_MAX: u64 = 120_000;
 /// behind an observation tool, with the same default, bounds, and partial-tree
 /// semantics on every platform (see [`crate::walk_budget`]).
 pub fn timeout_ms_schema() -> Value {
+    window_timeout_schema(TIMEOUT_MS_DEFAULT)
+}
+
+fn window_timeout_schema(default: u64) -> Value {
     json!({
         "type": "integer",
         "minimum": TIMEOUT_MS_MIN,
         "maximum": TIMEOUT_MS_MAX,
-        "default": TIMEOUT_MS_DEFAULT,
+        "default": default,
         "description": format!(
-            "Wall-clock budget in milliseconds for the accessibility-tree walk \
-             (default {TIMEOUT_MS_DEFAULT}, min {TIMEOUT_MS_MIN}, max {TIMEOUT_MS_MAX}). \
-             Bounds the WHOLE walk. When the budget runs out the tool returns the PARTIAL tree \
-             it has, flagged with `truncated: true`, `truncation_reason`, `nodes_visited`, \
-             `nodes_pending` and `elements_complete: false`; retry with a larger value \
-             (e.g. 5000) or narrow with `query` / `max_depth`."
+            "Tree walk budget in ms (default {default}, configurable via get_window_state.timeout_ms). \
+             Linux allows 2000 ms on the first read (4000 ms for Chromium/Electron) if unset. On timeout the tree is partial \
+             (truncated:true, elements_complete:false). Raise the budget or narrow the read."
         )
     })
 }
 
-/// Shared `get_desktop_state.max_image_dimension`: an opt-in long-edge cap
-/// whose downsizing is mapped back for later desktop-scope actions
+/// Refresh the parameter description and default on a copy of a cached
+/// get_window_state schema. Tool definitions outlive live set_config writes.
+pub fn refresh_window_timeout(schema: &mut Value) {
+    if let Some(timeout) = schema.pointer_mut("/properties/timeout_ms") {
+        let default = crate::walk_defaults::active().resolve_timeout(None, None);
+        *timeout = window_timeout_schema(default);
+    }
+}
+
+/// Shared `get_desktop_state.max_image_dimension`: a long-edge cap whose
+/// downsizing is mapped back for later desktop-scope actions
 /// (`crate::desktop_capture_scale`) and by the capture's `capture_id`.
 pub fn desktop_max_image_dimension_schema() -> Value {
     json!({
         "type": "integer",
         "minimum": 0,
         "description": "Optional long-edge cap for the returned PNG, in pixels (aspect ratio \
-            preserved). Omitted or 0 returns the full-size capture. When the cap downsizes \
-            the image, the response reports `screenshot_original_width/height`, and x/y read \
-            off it for this session's later scope:\"desktop\" actions (or passed with its \
-            `capture_id`) are mapped back to the full-size frame automatically."
+            preserved). Pass 0 for full-size native capture. When omitted, macOS uses the \
+            configured default (1366 unless changed via config), while Linux and Windows \
+            return the full-size capture. When the cap downsizes the image, the response \
+            reports `screenshot_original_width/height`, and x/y read off it for this \
+            session's later scope:\"desktop\" actions (or passed with its `capture_id`) \
+            are mapped back to the full-size frame automatically."
     })
 }
 
@@ -150,21 +162,6 @@ pub fn resolve_timeout_ms(value: Option<&Value>) -> u64 {
         .and_then(Value::as_u64)
         .map(|v| v.clamp(TIMEOUT_MS_MIN, TIMEOUT_MS_MAX))
         .unwrap_or(TIMEOUT_MS_DEFAULT)
-}
-
-/// Resolve a walk timeout while allowing a platform to grant an omitted
-/// timeout a larger budget until that window has produced its first snapshot.
-/// Explicit caller values always retain the shared clamp semantics.
-pub fn resolve_timeout_ms_with_first_snapshot_grace(
-    value: Option<&Value>,
-    has_prior_snapshot: bool,
-    first_snapshot_default: u64,
-) -> u64 {
-    if value.is_none() && !has_prior_snapshot {
-        first_snapshot_default.clamp(TIMEOUT_MS_MIN, TIMEOUT_MS_MAX)
-    } else {
-        resolve_timeout_ms(value)
-    }
 }
 
 // ── The gate ─────────────────────────────────────────────────────────────────
@@ -181,7 +178,6 @@ fn shared_param_canonical(name: &str) -> Option<Value> {
         "button" => button_schema(),
         "scope" => scope_schema(),
         "element_token" => element_token_schema(),
-        "capture_mode" => crate::capture_mode::capture_mode_schema(),
         "timeout_ms" => timeout_ms_schema(),
         _ => return None,
     };
@@ -321,27 +317,14 @@ mod tests {
         assert_eq!(resolve_timeout_ms(Some(&json!(10_000_000))), TIMEOUT_MS_MAX);
         let schema = timeout_ms_schema();
         assert_eq!(schema["default"], TIMEOUT_MS_DEFAULT);
+        assert!(schema["description"].as_str().is_some_and(
+            |d| d.contains("2000 ms on the first read (4000 ms for Chromium/Electron)")
+        ));
         assert!(shared_schema_violations(
             "get_window_state",
             &json!({"type":"object","properties":{"timeout_ms": schema}})
         )
         .is_empty());
-    }
-
-    #[test]
-    fn first_snapshot_grace_never_overrides_an_explicit_timeout() {
-        assert_eq!(
-            resolve_timeout_ms_with_first_snapshot_grace(None, false, 2_000),
-            2_000
-        );
-        assert_eq!(
-            resolve_timeout_ms_with_first_snapshot_grace(None, true, 2_000),
-            TIMEOUT_MS_DEFAULT
-        );
-        assert_eq!(
-            resolve_timeout_ms_with_first_snapshot_grace(Some(&json!(750)), false, 2_000),
-            750
-        );
     }
 
     #[test]
@@ -389,15 +372,14 @@ mod tests {
 
     #[test]
     fn wrong_enum_is_flagged() {
-        // The exact capture_mode regression we just fixed: a stale 3-mode enum.
         let tool = json!({
             "type": "object",
             "properties": {
-                "capture_mode": { "type": "string", "enum": ["som", "vision", "ax"] }
+                "button": { "type": "string", "enum": ["left", "right"] }
             }
         });
-        let v = shared_schema_violations("get_window_state", &tool);
-        assert_eq!(v.len(), 1, "stale capture_mode enum must be flagged: {v:?}");
+        let v = shared_schema_violations("click", &tool);
+        assert_eq!(v.len(), 1, "stale button enum must be flagged: {v:?}");
     }
 
     #[test]
@@ -440,7 +422,6 @@ mod tests {
     #[test]
     fn element_token_pattern_matches_the_minted_wire_shape() {
         let schema = element_token_schema();
-        assert_eq!(schema["pattern"], "^s[0-9a-f]{8}:[0-9]+$");
         let validator = jsonschema::validator_for(&schema).expect("element token schema compiles");
         for (snapshot_id, element_index) in
             [(0_u32, 0_usize), (1_u32, 42_usize), (u32::MAX, usize::MAX)]

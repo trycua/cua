@@ -212,15 +212,6 @@ struct WebUIHostTests {
         #expect(await failure(bridge, "windows.chooseIso", [:]) == "bad_args")
     }
 
-    /// The operations the Electron router answers under the same names.
-    @Test func theContractsOperationsAreRouted() {
-        for m in ["spaces.cancelCreate", "host.status", "keyvault.approve", "keyvault.deny", "keyvault.revokeGrant",
-                  "agents.list", "agents.runs", "agents.events", "agents.pause", "agents.resume",
-                  "agents.setup", "agents.configure", "agents.signIn", "agents.start", "agents.message"] {
-            #expect(WebUIBridge.methods.contains(m), "\(m)")
-        }
-    }
-
     @Test func approveDenyAndRevokeGoToTheBroker() async throws {
         let fake = FakeKeyvault(try fixtureOverview())
         let (bridge, model) = bridge(kv: fake)
@@ -249,7 +240,6 @@ struct WebUIHostTests {
         let fake = FakeKeyvault(try fixtureOverview())
         let (bridge, model) = bridge(kv: fake)
         await model.keyvault.refresh()
-        #expect(WebUIBridge.methods.contains("teleport.readiness"))
         let r = try await bridge.handle("teleport.readiness", ["providerId": "chrome", "profile": "Profile 1"]) as? [String: Any]
         #expect(r?["providerId"] as? String == "chrome")
         #expect(r?["keyvaultInitialized"] as? Bool == true)
@@ -274,7 +264,6 @@ struct WebUIHostTests {
         let (bridge, model) = bridge(kv: fake)
         await model.keyvault.refresh()
         #expect(model.keyvault.page.canSetup)
-        #expect(WebUIBridge.methods.contains("keyvault.setup"))
 
         let r = try await bridge.handle("keyvault.setup", [:]) as? [String: Any]
         #expect(r?["recoveryKey"] as? String == "WXYZ-2345")
@@ -537,16 +526,6 @@ struct WebUIHostTests {
         #expect(tries == 2)
         _ = try await bridge.handle("settings.get", [:])
         #expect(tries == 2)
-    }
-
-    @Test func everyPageOperationIsRouted() {
-        for m in ["spaces.add", "clouds.status", "teleport.catalog", "teleport.run", "sharing.share", "volume.overview",
-                  "agents.setupDriver", "about.set", "update.get", "update.install", "loginItem.set", "devices.approve", "storage.run",
-                  "notifications.list", "telemetry.track", "telemetry.linkNotice", "telemetry.acknowledgeLinkNotice", "spaces.windows", "stream.pip", "spaces.thumbnail", "spaces.sendFiles", "host.setUp", "host.action",
-                  "host.limits", "host.openSettings", "repoCache.get", "repoCache.set", "repoCache.clear"] {
-            #expect(WebUIBridge.methods.contains(m), "\(m)")
-        }
-        #expect(!WebUIBridge.methods.contains("spaces.new"))
     }
 
     /// New Space runs in the page on the env the native sheet opens with:

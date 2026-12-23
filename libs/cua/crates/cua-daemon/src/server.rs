@@ -177,13 +177,20 @@ pub async fn home_watchdog(
     if !home.is_dir() {
         return;
     }
+    #[cfg(unix)]
+    let initial_id = crate::target_file_id(&home);
     let mut misses = 0;
     loop {
         tokio::select! {
             _ = shutdown.changed() => return,
             _ = tokio::time::sleep(every) => {}
         }
-        if home.is_dir() {
+        #[cfg(unix)]
+        let intact =
+            home.is_dir() && initial_id.is_none_or(|id| crate::target_file_id(&home) == Some(id));
+        #[cfg(not(unix))]
+        let intact = home.is_dir();
+        if intact {
             misses = 0;
             continue;
         }
@@ -192,6 +199,87 @@ pub async fn home_watchdog(
             tracing::warn!(home = %home.display(), "the daemon's home was removed; stopping");
             let _ = shared_shutdown.send(true);
             return;
+        }
+    }
+}
+
+/// Files a running daemon owns and monitors so an orphan that was superseded
+/// (for instance after a stall or lock-file removal) shuts down cleanly instead
+/// of keeping relay, volume and Space loops running alongside its replacement.
+#[derive(Clone, Debug)]
+pub struct Ownership {
+    /// Discovery file (`daemon.json`) published by this daemon.
+    pub discovery_path: Option<PathBuf>,
+    /// Unix socket path and its `(st_dev, st_ino)` at bind time.
+    #[cfg(unix)]
+    pub socket: Option<(PathBuf, (u64, u64))>,
+    /// Lock file (`daemon.lock`) and its `(st_dev, st_ino)` observed at start.
+    #[cfg(unix)]
+    pub lock: Option<(PathBuf, (u64, u64))>,
+    /// Pid that owns `discovery_path` (normally `std::process::id()`).
+    pub pid: u32,
+}
+
+/// Stops the daemon when `daemon.json` is taken over by another pid, or when
+/// its socket or lock file is removed or replaced (two consecutive misses, so
+/// an in-flight rename is not mistaken for a replacement).
+pub async fn ownership_watchdog(
+    ownership: Ownership,
+    every: Duration,
+    shared_shutdown: watch::Sender<bool>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    #[cfg(unix)]
+    let (mut socket_misses, mut lock_misses) = (0u8, 0u8);
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => return,
+            _ = tokio::time::sleep(every) => {}
+        }
+        if let Some(p) = &ownership.discovery_path
+            && let Some(d) = Discovery::read(p)
+            && d.pid != ownership.pid
+        {
+            tracing::warn!(
+                owner = ownership.pid,
+                replaced_by = d.pid,
+                path = %p.display(),
+                "another cua daemon took over discovery; stopping"
+            );
+            let _ = shared_shutdown.send(true);
+            return;
+        }
+        #[cfg(unix)]
+        if let Some((p, id)) = &ownership.socket {
+            if crate::file_id(p) == Some(*id) {
+                socket_misses = 0;
+            } else {
+                socket_misses += 1;
+                if socket_misses >= 2 {
+                    tracing::warn!(
+                        path = %p.display(),
+                        "the daemon's socket was removed or replaced; stopping"
+                    );
+                    let _ = shared_shutdown.send(true);
+                    return;
+                }
+            }
+        }
+        #[cfg(unix)]
+        if let Some((p, id)) = &ownership.lock {
+            if crate::target_file_id(p) == Some(*id) {
+                lock_misses = 0;
+            } else {
+                lock_misses += 1;
+                if lock_misses >= 2 {
+                    tracing::warn!(
+                        path = %p.display(),
+                        "the daemon's lock file was removed or replaced; stopping"
+                    );
+                    let _ = shared_shutdown.send(true);
+                    return;
+                }
+            }
         }
     }
 }
@@ -327,6 +415,8 @@ pub struct DaemonHandle {
     shared: Arc<Shared>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
     discovery_path: Option<PathBuf>,
+    #[cfg(unix)]
+    socket_id: Option<(u64, u64)>,
 }
 
 impl DaemonHandle {
@@ -424,7 +514,10 @@ impl DaemonHandle {
             }
         }
         let socket = self.socket_path.clone();
+        #[cfg(unix)]
+        let socket_id = self.socket_id;
         let discovery = self.discovery_path.clone();
+        let token = self.token.clone();
         if tokio::time::timeout(grace, self.wait()).await.is_ok() {
             return true;
         }
@@ -432,23 +525,49 @@ impl DaemonHandle {
             ?grace,
             "the daemon's shutdown took too long; exiting without it"
         );
-        cleanup_paths(socket.as_deref(), discovery.as_deref());
+        cleanup_paths(
+            socket.as_deref(),
+            #[cfg(unix)]
+            socket_id,
+            discovery.as_deref(),
+            &token,
+        );
         false
     }
 
     fn cleanup(&self) {
-        cleanup_paths(self.socket_path.as_deref(), self.discovery_path.as_deref());
+        cleanup_paths(
+            self.socket_path.as_deref(),
+            #[cfg(unix)]
+            self.socket_id,
+            self.discovery_path.as_deref(),
+            &self.token,
+        );
     }
 }
 
-/// Removes the daemon's socket, and its discovery file while it names this
-/// process.
-fn cleanup_paths(socket: Option<&std::path::Path>, discovery: Option<&std::path::Path>) {
+/// Removes the daemon's socket while it is still the inode this daemon bound,
+/// and its discovery file while it still names this process and token (so a
+/// superseded daemon winding down never deletes its replacement's files).
+fn cleanup_paths(
+    socket: Option<&std::path::Path>,
+    #[cfg(unix)] socket_id: Option<(u64, u64)>,
+    discovery: Option<&std::path::Path>,
+    token: &str,
+) {
     if let Some(p) = socket {
-        let _ = std::fs::remove_file(p);
+        #[cfg(unix)]
+        let owned = socket_id.is_none_or(|id| crate::file_id(p) == Some(id));
+        #[cfg(not(unix))]
+        let owned = true;
+        if owned {
+            let _ = std::fs::remove_file(p);
+        }
     }
     if let Some(p) = discovery
-        && Discovery::read(p).is_some_and(|d| d.pid == std::process::id())
+        && Discovery::read(p).is_some_and(|d| {
+            d.pid == std::process::id() && d.token.as_deref().is_none_or(|t| t == token)
+        })
     {
         let _ = std::fs::remove_file(p);
     }
@@ -460,14 +579,20 @@ pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 
 /// Resolves on the first stop signal: SIGTERM (`kill`, launchd, systemd, an
 /// app quitting) or SIGINT (Ctrl-C) on Unix, Ctrl-C elsewhere.
-pub async fn stop_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        match (
-            signal(SignalKind::terminate()),
-            signal(SignalKind::interrupt()),
-        ) {
+///
+/// On Unix the handlers are installed when this is called, not when the
+/// future is first polled: call it before the daemon publishes its
+/// discovery file, or a SIGTERM sent as soon as the daemon is visible still
+/// meets the default action and kills the process without a clean stop.
+#[cfg(unix)]
+pub fn stop_signal() -> impl std::future::Future<Output = ()> + Send + 'static {
+    use tokio::signal::unix::{SignalKind, signal};
+    let signals = (
+        signal(SignalKind::terminate()),
+        signal(SignalKind::interrupt()),
+    );
+    async move {
+        match signals {
             (Ok(mut term), Ok(mut int)) => {
                 tokio::select! {
                     _ = term.recv() => tracing::info!("SIGTERM: stopping the daemon"),
@@ -479,10 +604,12 @@ pub async fn stop_signal() {
             }
         }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
+}
+
+/// Resolves on the first Ctrl-C.
+#[cfg(not(unix))]
+pub async fn stop_signal() {
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 impl Drop for DaemonHandle {
@@ -501,14 +628,23 @@ pub async fn start(runtime: Runtime, config: ServerConfig) -> Result<DaemonHandl
             "the daemon needs a socket path or a loopback address".into(),
         ));
     }
-    // A discovery file of another daemon that still accepts connections
-    // wins; one left by a daemon that exited is replaced below (like a
-    // stale socket).
+    // A discovery file of another live daemon wins (whether or not its socket
+    // currently accepts connections, e.g. when stalled or shutting down); one
+    // left by a daemon that exited is replaced below (like a stale socket).
     if let Some(p) = &config.discovery_path
         && let Some(d) = Discovery::read(p)
         && d.pid != std::process::id()
         && crate::pid_alive(d.pid)
-        && d.listening()
+        && {
+            #[cfg(unix)]
+            {
+                d.listening() || crate::is_daemon_process(d.pid)
+            }
+            #[cfg(not(unix))]
+            {
+                d.listening()
+            }
+        }
     {
         return Err(Error::InvalidArgument(format!(
             "a daemon is already running (pid {}, {})",
@@ -698,12 +834,21 @@ pub async fn start(runtime: Runtime, config: ServerConfig) -> Result<DaemonHandl
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut socket_path: Option<PathBuf> = None;
     #[cfg(unix)]
+    let mut socket_id: Option<(u64, u64)> = None;
+    #[cfg(unix)]
     if let Some(path) = &config.socket_path {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
         if path.exists() {
-            if tokio::net::UnixStream::connect(path).await.is_ok() {
+            // `WouldBlock` on a non-blocking Unix connect indicates a full
+            // listen backlog on a live (possibly stopped) listener, never a
+            // stale socket file.
+            let busy = match tokio::net::UnixStream::connect(path).await {
+                Ok(_) => true,
+                Err(e) => e.kind() == std::io::ErrorKind::WouldBlock,
+            };
+            if busy {
                 return Err(Error::InvalidArgument(format!(
                     "a daemon is already listening on {}",
                     path.display()
@@ -713,6 +858,7 @@ pub async fn start(runtime: Runtime, config: ServerConfig) -> Result<DaemonHandl
         }
         let listener = tokio::net::UnixListener::bind(path)?;
         crate::restrict_permissions(path)?;
+        socket_id = crate::file_id(path);
         shared.info.lock().unwrap().socket_path = path.display().to_string();
         socket_path = Some(path.clone());
         let app = app(shared.clone(), false);
@@ -948,6 +1094,33 @@ pub async fn start(runtime: Runtime, config: ServerConfig) -> Result<DaemonHandl
         }
         .write(p)?;
     }
+    #[cfg(unix)]
+    let watched_socket = socket_path.clone().zip(socket_id);
+    #[cfg(unix)]
+    let watched_lock = config.discovery_path.as_deref().and_then(|p| {
+        let lp = p.parent()?.join("daemon.lock");
+        crate::target_file_id(&lp).map(|id| (lp, id))
+    });
+    #[cfg(unix)]
+    let has_ownership =
+        config.discovery_path.is_some() || watched_socket.is_some() || watched_lock.is_some();
+    #[cfg(not(unix))]
+    let has_ownership = config.discovery_path.is_some();
+    if has_ownership {
+        tasks.push(tokio::spawn(ownership_watchdog(
+            Ownership {
+                discovery_path: config.discovery_path.clone(),
+                #[cfg(unix)]
+                socket: watched_socket,
+                #[cfg(unix)]
+                lock: watched_lock,
+                pid: std::process::id(),
+            },
+            HOME_CHECK,
+            shared.shutdown.clone(),
+            shared.shutdown.subscribe(),
+        )));
+    }
     Ok(DaemonHandle {
         loopback_url,
         socket_path,
@@ -955,6 +1128,8 @@ pub async fn start(runtime: Runtime, config: ServerConfig) -> Result<DaemonHandl
         shared,
         tasks,
         discovery_path: config.discovery_path,
+        #[cfg(unix)]
+        socket_id,
     })
 }
 

@@ -3,6 +3,7 @@
 
 use async_trait::async_trait;
 use cua_driver_contract::PressKeyInput;
+use cua_driver_core::desktop_state::spawn_blocking;
 use cua_driver_core::{
     protocol::ToolResult,
     tool::{Tool, ToolDef},
@@ -16,6 +17,15 @@ use super::impl_::{
     position_keyboard_cursor, resolve_onscreen_point_with_scroll, ToolState,
 };
 
+/// Pixel-focused background chords cannot update `GetKeyState` and cannot be
+/// safely routed as window-level shortcuts, matching `hotkey` without gating on
+/// `has_chromium_descendant`. Unmodified pixel-focused keystrokes still flow to
+/// `would_be_silently_dropped` so native and embedded-WebView2 `px/background`
+/// key taps continue working.
+fn px_focus_drops_background_key(px_focus: bool, has_modifiers: bool) -> bool {
+    px_focus && has_modifiers
+}
+
 /// Resolve only the admitted control's native message target. UIA SetFocus
 /// is not a background preparation step: providers can activate their frame.
 fn native_background_key_target(
@@ -23,24 +33,29 @@ fn native_background_key_target(
     owner: u64,
     pid: u32,
 ) -> anyhow::Result<u64> {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsChild};
-
     let target = element.native_window_handle().ok_or_else(|| {
         anyhow::anyhow!("background_unavailable: exact element has no native keyboard target")
     })?;
-    let native = HWND(target as *mut _);
-    let mut target_pid = 0;
-    let thread = unsafe { GetWindowThreadProcessId(native, Some(&mut target_pid)) };
-    if thread == 0
-        || target_pid != pid
-        || (target != owner && !unsafe { IsChild(HWND(owner as *mut _), native).as_bool() })
-    {
+    if !native_target_in_window(target, owner, pid) {
         anyhow::bail!(
             "background_unavailable: exact element's native keyboard target is outside the admitted window"
         );
     }
     Ok(target)
+}
+
+/// Whether `target` is the admitted window `owner` or one of its children,
+/// owned by `pid`.
+pub(super) fn native_target_in_window(target: u64, owner: u64, pid: u32) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsChild};
+
+    let native = HWND(target as *mut _);
+    let mut target_pid = 0;
+    let thread = unsafe { GetWindowThreadProcessId(native, Some(&mut target_pid)) };
+    thread != 0
+        && target_pid == pid
+        && (target == owner || unsafe { IsChild(HWND(owner as *mut _), native).as_bool() })
 }
 
 /// Whether a background element key belongs to an embedded WebView rather
@@ -49,7 +64,7 @@ fn native_background_key_target(
 /// inside a Chromium window proves WebView content; anything else, including
 /// no HWND at all, keeps the exact-HWND route, which refuses what it cannot
 /// address instead of focus-clicking a native control.
-fn element_in_embedded_webview(
+pub(super) fn element_in_embedded_webview(
     native: Option<u64>,
     owner: u64,
     is_chromium: impl Fn(u64) -> bool,
@@ -73,7 +88,7 @@ fn element_in_embedded_webview(
     false
 }
 
-fn native_parent(hwnd: u64) -> u64 {
+pub(super) fn native_parent(hwnd: u64) -> u64 {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_PARENT};
     unsafe { GetAncestor(HWND(hwnd as *mut _), GA_PARENT) }.0 as usize as u64
@@ -96,23 +111,13 @@ impl Tool for PressKeyTool {
     fn def(&self) -> &ToolDef {
         PRESS_DEF.get_or_init(|| ToolDef {
             name: "press_key".into(),
-            // Description ported from Swift `PressKeyTool.swift` with
-            // Windows-specific transport note (PostMessage WM_KEYDOWN/UP).
-            description: "Press and release a single key. Background delivery uses \
-                PostMessage(WM_KEYDOWN/WM_KEYUP) without fronting the target; explicit \
-                foreground delivery uses SendInput.\n\n\
-                Optional `window_id` selects a specific HWND when the pid owns more than one; \
-                without it the first visible top-level window for the pid is used.\n\n\
-                Key vocabulary: return, tab, escape, up/down/left/right, space, delete, home, \
-                end, pageup, pagedown, f1-f12, plus any letter or digit. Optional `modifiers` \
-                array takes ctrl/shift/alt/win. For true combinations (ctrl+c), `hotkey` is a \
-                cleaner surface.\n\n\
-                `element_token` addresses the cached UIA control. Foreground delivery focuses \
-                it before sending the key. Background native-control delivery posts to its \
-                exact HWND without focus preparation, or returns background_unavailable when \
-                no safe exact target exists. Embedded WebView elements retain their background \
-                focus-click route; do not rely on a native background key establishing focus \
-                for later keys without an element_token.".into(),
+            description: "Press and release one key. Specify window_id when the pid owns multiple windows. \
+                Background uses PostMessage. Modifiers require foreground delivery (SendInput). Use hotkey \
+                for chords.\n\
+                \n\
+                With element_token, foreground focuses the control first. Background posts to the exact \
+                native HWND without establishing focus for later keys. WebView targets may use a focus \
+                click. Unsafe background delivery returns background_unavailable.".into(),
             input_schema: json!({
                 "type":"object","required":["key"],"properties":{
                     "session": cua_driver_core::tool_schema::session_schema(),
@@ -150,7 +155,7 @@ impl Tool for PressKeyTool {
             };
             position_keyboard_cursor(&self.state, &args, hwnd, None).await;
             let key_display = key.clone();
-            return match tokio::task::spawn_blocking(move || {
+            return match spawn_blocking(move || {
                 let modifiers: Vec<&str> = mods.iter().map(String::as_str).collect();
                 crate::input::send_key_synthesized(hwnd, &key, &modifiers)
             })
@@ -229,7 +234,7 @@ impl Tool for PressKeyTool {
         let hwnd = match hwnd_opt {
             Some(h) => h,
             None => {
-                let windows = tokio::task::spawn_blocking({
+                let windows = spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
                         let _admission = &admitted;
@@ -251,13 +256,21 @@ impl Tool for PressKeyTool {
 
         // Classify known background drops before touching UIA focus. Focusing
         // first made an honest Chromium refusal transiently activate the target.
-        let event_kind = if mods.is_empty() {
-            EventKind::Keystroke
-        } else {
+        let has_modifiers = !mods.is_empty();
+        let event_kind = if has_modifiers {
             EventKind::KeyCombo
+        } else {
+            EventKind::Keystroke
         };
         if delivery.is_background()
-            && crate::input::delivery::would_be_silently_dropped(hwnd, event_kind)
+            && (px_focus_drops_background_key(px_focus, has_modifiers)
+                || crate::input::delivery::background_key_would_be_dropped(
+                    hwnd,
+                    event_kind,
+                    has_modifiers && elem_idx.is_some(),
+                    &admitted,
+                )
+                .await)
         {
             return crate::input::delivery::background_unavailable_error(hwnd, event_kind);
         }
@@ -280,7 +293,7 @@ impl Tool for PressKeyTool {
         let background_webview_focus = elem_idx.is_some()
             && delivery.is_background()
             && crate::input::has_chromium_descendant(hwnd)
-            && tokio::task::spawn_blocking({
+            && spawn_blocking({
                 let admitted = admitted.clone();
                 move || {
                     let native = admitted
@@ -298,13 +311,11 @@ impl Tool for PressKeyTool {
             .unwrap_or(false);
         // Native controls are addressed directly below; only the existing
         // WebView focus-click route needs an activation guard.
-        let mut noact = if background_webview_focus {
-            Some(crate::input::NoActivateGuard::arm(
-                windows::Win32::Foundation::HWND(hwnd as *mut _),
-            ))
-        } else {
-            None
-        };
+        let mut noact =
+            match super::impl_::background_guard(Some(hwnd), background_webview_focus).await {
+                Ok(guard) => guard,
+                Err(refusal) => return refusal,
+            };
         if let Some(idx) = elem_idx.filter(|_| background_webview_focus) {
             let Some((cx, cy)) = admitted.as_ref().map(|element| element.center) else {
                 return ToolResult::error(format!(
@@ -354,7 +365,7 @@ impl Tool for PressKeyTool {
                 let point = admitted.as_ref().map(|element| element.center);
                 (idx, point)
             });
-            let send_result = tokio::task::spawn_blocking({
+            let send_result = spawn_blocking({
                 let admitted = admitted.clone();
                 move || {
                     let _admission = &admitted;
@@ -376,7 +387,14 @@ impl Tool for PressKeyTool {
                 Err(e)     => ToolResult::error(format!("Task error: {e}")),
             };
         }
-        let result = tokio::task::spawn_blocking({
+        if elem_idx.is_none() && !px_focus {
+            if let Some(refusal) =
+                super::impl_::refuse_if_window_unanswered(hwnd, "press_key").await
+            {
+                return refusal;
+            }
+        }
+        let result = spawn_blocking({
             let admitted = admitted.clone();
             move || {
                 let _admission = &admitted;
@@ -426,7 +444,7 @@ impl Tool for PressKeyTool {
 
 #[cfg(test)]
 mod tests {
-    use super::element_in_embedded_webview;
+    use super::{element_in_embedded_webview, px_focus_drops_background_key};
 
     const OWNER: u64 = 0x100;
     const EDIT: u64 = 0x200;
@@ -492,5 +510,13 @@ mod tests {
             is_chromium,
             parent
         ));
+    }
+
+    #[test]
+    fn px_focus_refuses_background_chords_without_blocking_plain_keys() {
+        assert!(!px_focus_drops_background_key(false, false));
+        assert!(!px_focus_drops_background_key(false, true));
+        assert!(!px_focus_drops_background_key(true, false));
+        assert!(px_focus_drops_background_key(true, true));
     }
 }

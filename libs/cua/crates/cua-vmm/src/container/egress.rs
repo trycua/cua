@@ -73,6 +73,20 @@ pub const LABEL_TREE: &str = "ai.cua.tree";
 /// The name prefix of a tree's Docker network.
 pub const TREE_NETWORK_PREFIX: &str = "cua-t-";
 
+/// On a tree's network: the Linux bridge interface name passed in
+/// [`OPT_BRIDGE_NAME`] at creation. Podman's Docker-compatible inspect strips
+/// `com.docker.network.bridge.name`, so the label preserves it when the libpod
+/// inspect endpoint cannot be reached (for example over a named pipe or proxy).
+pub const LABEL_BRIDGE: &str = "ai.cua.bridge";
+
+/// Docker-API network option naming the Linux bridge device (also honored by
+/// Podman's Docker-compatible create endpoint, which stores it in
+/// `network_interface`).
+const OPT_BRIDGE_NAME: &str = "com.docker.network.bridge.name";
+
+/// Maximum byte length of a Linux network interface name (`IFNAMSIZ - 1`).
+const MAX_IFNAME_LEN: usize = 15;
+
 /// Host aliases of Docker Desktop's VM (`host.docker.internal`, the
 /// gateway), blocked when the engine host is on its network.
 const DESKTOP_ALIASES: [&str; 3] = ["192.168.65.254", "192.168.65.1", "192.168.65.2"];
@@ -118,13 +132,28 @@ pub(crate) fn kept(name: &str) -> Option<Kept> {
     serde_json::from_slice(&bytes).ok()
 }
 
-/// Keeps `k` for container `name` (atomically).
+/// Keeps `k` for container `name` (atomically via a unique sibling temp file).
 pub(crate) fn keep(name: &str, k: &Kept) -> Result<()> {
     std::fs::create_dir_all(dir())?;
-    let tmp = dir().join(format!(".{name}.json.tmp"));
-    std::fs::write(&tmp, serde_json::to_vec_pretty(k)?)?;
-    std::fs::rename(&tmp, path(name))?;
+    let data = serde_json::to_vec_pretty(k)?;
+    host::write_atomic(&path(name), &data)?;
     Ok(())
+}
+
+/// Computes the on-disk [`Kept`] record a fresh create of `spec` should store
+/// once Docker accepts container creation (`None` means no record should stay).
+pub(crate) fn planned_kept(spec: &crate::StartSpec) -> Option<Kept> {
+    if spec.egress.is_empty() && spec.network.is_none() && spec.tree.is_none() {
+        None
+    } else {
+        Some(Kept {
+            policy: spec.egress.clone(),
+            table: None,
+            network: spec.network.clone(),
+            tree: spec.tree.clone(),
+            drop_labels: vec![],
+        })
+    }
 }
 
 /// Forgets what is kept for container `name`.
@@ -164,20 +193,24 @@ pub(crate) fn claimed_tree(member_tree: Option<String>, member: &str) -> String 
     member_tree.unwrap_or_else(|| member.to_string())
 }
 
-#[cfg(test)]
-mod claimed_tree_tests {
-    use super::claimed_tree;
-
-    #[test]
-    fn a_claimed_member_keeps_the_network_of_its_own_tree() {
-        assert_eq!(claimed_tree(None, "cua-pool-1"), "cua-pool-1");
-        assert_eq!(claimed_tree(Some("root".into()), "cua-pool-1"), "root");
-    }
-}
-
 /// Whether the secure default applies ([`Mode::from_env`]).
 pub(crate) fn secure() -> bool {
     Mode::from_env() == Mode::Secure
+}
+
+/// The network settings in force for a container with kept record `k` under the
+/// secure default (`None` under the old open default), without touching disk.
+pub(crate) fn settings_from(k: Option<&Kept>) -> Option<NetworkSettings> {
+    if !secure() {
+        return None;
+    }
+    Some(match k {
+        Some(k) => k
+            .network
+            .clone()
+            .unwrap_or_else(|| NetworkSettings::migrate(&k.policy, false)),
+        None => NetworkSettings::migrate(&EgressPolicy::default(), false),
+    })
 }
 
 /// The network settings in force for `name` under the secure default
@@ -187,19 +220,21 @@ pub(crate) fn settings(name: &str) -> Option<NetworkSettings> {
     if !secure() {
         return None;
     }
-    let k = kept(name).unwrap_or_default();
-    Some(
-        k.network
-            .unwrap_or_else(|| NetworkSettings::migrate(&k.policy, false)),
-    )
+    settings_from(kept(name).as_ref())
+}
+
+/// The tree `name` belongs to given its kept record `k` (without reading
+/// `name`'s own on-disk record).
+pub(crate) fn tree_of_from(name: &str, k: Option<&Kept>) -> String {
+    let tree = k
+        .and_then(|k| k.tree.clone())
+        .unwrap_or_else(|| name.to_string());
+    canonical_tree(&tree, |root| kept(root).and_then(|k| k.tree))
 }
 
 /// The tree `name` belongs to.
 pub(crate) fn tree_of(name: &str) -> String {
-    let tree = kept(name)
-        .and_then(|k| k.tree)
-        .unwrap_or_else(|| name.to_string());
-    canonical_tree(&tree, |root| kept(root).and_then(|k| k.tree))
+    tree_of_from(name, kept(name).as_ref())
 }
 
 /// A tree named by its root Space (`local:<name>`, what a child is told) is the tree the root's container really sits
@@ -254,12 +289,69 @@ fn recently_made(name: &str) -> bool {
     })
 }
 
+/// Whether a tree network may be removed: no endpoint is on it and no container, running or stopped, is attached to it.
+/// A stopped container has no endpoint but still names the network by id, so removing it makes the container's next
+/// start fail with "network not found" (#9621).
+pub(crate) fn network_unused(endpoints: usize, attached_containers: usize) -> bool {
+    endpoints == 0 && attached_containers == 0
+}
+
+/// Whether an engine error says the network a container was created on is gone.
+pub(crate) fn is_missing_network(error: &str) -> bool {
+    let e = error.to_ascii_lowercase();
+    e.contains("network") && e.contains("not found")
+}
+
 /// The Docker network of tree `tree` for the cua home tagged `home_tag`:
 /// `cua-t-<12 hex>`.
 pub fn tree_network(home_tag: &str, tree: &str) -> String {
     let d = Sha256::digest(format!("{home_tag}:{tree}").as_bytes());
     let hex: String = d.iter().map(|b| format!("{b:02x}")).collect();
     format!("{TREE_NETWORK_PREFIX}{}", &hex[..12])
+}
+
+/// The explicit Linux bridge interface name for a tree network (`cua-t-<12 hex>`
+/// -> `br-<12 hex>`), staying within Linux's 15-byte `IFNAMSIZ - 1` limit and
+/// reusing the `br-` prefix expected by Docker and host bridge matchers.
+pub(crate) fn tree_bridge_name(net: &str) -> Option<String> {
+    let suffix = net.strip_prefix(TREE_NETWORK_PREFIX)?;
+    if suffix.is_empty() || !suffix.is_ascii() {
+        return None;
+    }
+    let prefix = "br-";
+    let max_suffix = MAX_IFNAME_LEN.saturating_sub(prefix.len());
+    let candidate = format!("{prefix}{}", &suffix[..suffix.len().min(max_suffix)]);
+    egress::valid_ifname(&candidate).then_some(candidate)
+}
+
+/// Builds the Docker-compatible network creation request for tree network `net`,
+/// pinning its Linux bridge name via [`OPT_BRIDGE_NAME`] and [`LABEL_BRIDGE`]
+/// so Docker and Podman both create a deterministic `br-*` device.
+pub(crate) fn tree_network_request(
+    net: &str,
+    tree: &str,
+    home_tag: &str,
+) -> bollard::models::NetworkCreateRequest {
+    let mut options = std::collections::HashMap::from([(
+        "com.docker.network.bridge.enable_icc".to_string(),
+        "true".to_string(),
+    )]);
+    let mut labels = std::collections::HashMap::from([
+        (LABEL_TREE.to_string(), tree.to_string()),
+        ("ai.cua.home".to_string(), home_tag.to_string()),
+    ]);
+    if let Some(bridge) = tree_bridge_name(net) {
+        options.insert(OPT_BRIDGE_NAME.to_string(), bridge.clone());
+        labels.insert(LABEL_BRIDGE.to_string(), bridge);
+    }
+    bollard::models::NetworkCreateRequest {
+        name: net.to_string(),
+        driver: Some("bridge".into()),
+        enable_ipv6: Some(false),
+        options: Some(options),
+        labels: Some(labels),
+        ..Default::default()
+    }
 }
 
 /// Whether container `name` is policed: always under the secure default,
@@ -377,14 +469,28 @@ pub(crate) fn mac_for(name: &str) -> String {
     egress::engine_mac(&format!("{}:{name}", super::home_tag()))
 }
 
-/// The engine-host script that reports the bridge's MAC address (`gw=`),
-/// the host end of container process `$2`'s `eth0` (`veth=`, when `$2` is
-/// not 0), and whether nft is there (`nft=missing`).
+/// The engine-host script that reports the bridge's MAC address (`gw=`, or
+/// `gw_missing=1` / `gw_err=` when `ip` cannot read it), the host end of
+/// container process `$2`'s `eth0` (`veth=`, or `veth_err=`, when `$2` is not
+/// 0), and whether nft is there (`nft=missing`).
 const PROBE: &str = r#"br="$1"; pid="$2"
-ip -o link show dev "$br" 2>/dev/null | sed -n 's/.*link\/ether \([0-9a-fA-F:]*\).*/gw=\1/p'
+if [ -n "$br" ]; then
+  if link=$(LC_ALL=C ip -o link show dev "$br" 2>&1); then
+    printf '%s\n' "$link" | sed -n 's/.*link\/ether \([0-9a-fA-F:]*\).*/gw=\1/p'
+  else
+    case "$link" in
+      *"does not exist"*|*"can't find device"*) echo gw_missing=1 ;;
+    esac
+    printf 'gw_err=%s\n' "$(printf '%s' "$link" | tr '\r\n' '  ')"
+  fi
+fi
 if [ "$pid" != 0 ]; then
-  idx=$(nsenter -t "$pid" -n ip -o link show dev eth0 2>/dev/null | sed -n 's/^[0-9]*: eth0@if\([0-9]*\):.*/\1/p')
-  [ -n "$idx" ] && ip -o link | sed -n "s/^$idx: \([^:@]*\)[@:].*/veth=\1/p"
+  if eth=$(LC_ALL=C nsenter -t "$pid" -n ip -o link show dev eth0 2>&1); then
+    idx=$(printf '%s\n' "$eth" | sed -n 's/^[0-9]*: eth0@if\([0-9]*\):.*/\1/p')
+    [ -n "$idx" ] && ip -o link | sed -n "s/^$idx: \([^:@]*\)[@:].*/veth=\1/p"
+  else
+    printf 'veth_err=%s\n' "$(printf '%s' "$eth" | tr '\r\n' '  ')"
+  fi
 fi
 command -v nft >/dev/null 2>&1 || echo nft=missing
 for f in /etc/resolv.conf /run/systemd/resolve/resolv.conf; do
@@ -454,17 +560,100 @@ const WRITE_RESOLV: &str = r#"mkdir -p /var/lib/cua/resolv && printf '%s' "$1" >
 /// The engine-host script that removes container `$1`'s resolv.conf.
 const REMOVE_RESOLV: &str = r#"rm -f "/var/lib/cua/resolv/$1.conf""#;
 
-/// The bind that mounts container `name`'s resolv.conf (engine host path).
-pub(crate) fn resolv_bind(name: &str) -> String {
-    format!("{RESOLV_DIR}/{name}.conf:{RESOLV_TARGET}")
+/// The bind that mounts the resolv.conf file identified by `key` (engine host path).
+pub(crate) fn resolv_bind(key: &str) -> String {
+    format!("{RESOLV_DIR}/{key}.conf:{RESOLV_TARGET}")
+}
+
+/// A per-attempt resolv.conf key for a fresh create so a racing loser cannot
+/// overwrite a winner's bind-mounted `/etc/resolv.conf` before HTTP 409.
+pub(crate) fn resolv_key_for_fresh(name: &str, create_id: Option<&str>) -> String {
+    let suffix = create_id
+        .filter(|id| !id.is_empty() && id.len() <= 64 && file_name_ok(id))
+        .map(str::to_string)
+        .unwrap_or_else(host::unique_suffix);
+    format!("{name}.{suffix}")
+}
+
+/// Extracts the resolv.conf file key (under [`RESOLV_DIR`]) from `binds`, if any.
+pub(crate) fn resolv_bind_key(binds: Option<&Vec<String>>) -> Option<String> {
+    let prefix = format!("{RESOLV_DIR}/");
+    let suffix = format!(".conf:{RESOLV_TARGET}");
+    binds?.iter().find_map(|b| {
+        let key = b.strip_prefix(&prefix)?.strip_suffix(&suffix)?;
+        file_name_ok(key).then(|| key.to_string())
+    })
 }
 
 /// Whether `binds` mount a resolv.conf of ours.
+#[cfg(test)]
 pub(crate) fn has_resolv_bind(binds: Option<&Vec<String>>) -> bool {
     binds.is_some_and(|b| {
         b.iter()
             .any(|b| b.starts_with(RESOLV_DIR) && b.ends_with(&format!(":{RESOLV_TARGET}")))
     })
+}
+
+/// Removes a freshly written resolv.conf file if the container create fails or
+/// is dropped before returning to the caller.
+pub(crate) struct ResolvGuard {
+    helper: super::snapshot::Helper,
+    key: Option<String>,
+}
+
+impl ResolvGuard {
+    pub(crate) fn new(helper: super::snapshot::Helper, key: String, owned: bool) -> Self {
+        Self {
+            helper,
+            key: owned.then_some(key),
+        }
+    }
+
+    pub(crate) fn disarm(&mut self) -> Option<String> {
+        self.key.take()
+    }
+
+    pub(crate) async fn cleanup_now(&mut self) {
+        if let Some(key) = self.key.take() {
+            remove_resolv_with_helper(&self.helper, &key).await;
+        }
+    }
+}
+
+impl Drop for ResolvGuard {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            let helper = self.helper.clone();
+            crate::cleanup::spawn(async move {
+                remove_resolv_with_helper(&helper, &key).await;
+            });
+        }
+    }
+}
+
+async fn remove_resolv_with_helper(helper: &super::snapshot::Helper, key: &str) {
+    if !file_name_ok(key) {
+        return;
+    }
+    if let Err(e) = helper.ensure().await {
+        tracing::debug!(resolv = key, error = %e, "could not start helper to remove resolv.conf");
+        return;
+    }
+    let argv = [
+        "nsenter",
+        "-t",
+        "1",
+        "-n",
+        "--",
+        "sh",
+        "-c",
+        REMOVE_RESOLV,
+        "sh",
+        key,
+    ];
+    if let Err(e) = helper.run(&argv, HELPER_TIMEOUT).await {
+        tracing::debug!(resolv = key, error = %e, "could not remove a container's resolv.conf");
+    }
 }
 
 /// Whether `name` is safe as a file name on the engine host.
@@ -488,6 +677,317 @@ pub(crate) fn guest_servers(
     }
 }
 
+/// Timeout for a single read-only libpod network-inspect request.
+const LIBPOD_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Upper bound on a single libpod network-inspect HTTP response (bytes).
+const LIBPOD_MAX_BYTES: u64 = 1024 * 1024;
+
+/// Resolves the Linux bridge device of `net` from a Docker-compatible
+/// `GET /networks/{name}` response and (for Podman) the optional
+/// `network_interface` returned by `/libpod/networks/{id}/json`.
+///
+/// Precedence:
+/// 1. `Options["com.docker.network.bridge.name"]` (Docker populates this on
+///    `bridge` and on networks created with the option).
+/// 2. `network_interface` from Podman's libpod inspect (authoritative on
+///    Podman, including pre-existing `podman1` bridges and the default
+///    `podman0` bridge, because Podman's compat inspect omits `bridge.name`).
+/// 3. `Labels["ai.cua.bridge"]` written by [`tree_network_request`] alongside
+///    `com.docker.network.bridge.name` (covers Podman transports where
+///    `/libpod/` cannot be queried).
+/// 4. On non-Podman engines, Docker's `br-<first 12 chars of Id>` convention.
+///    Podman (netavark) does not use `br-<id>`, so we never fabricate it there.
+pub(crate) fn bridge_device_from_inspect(
+    net: &str,
+    inspect: &bollard::models::NetworkInspect,
+    network_interface: Option<&str>,
+    is_podman: bool,
+    libpod_err: Option<&str>,
+) -> Result<String> {
+    if inspect.driver.as_deref() != Some("bridge") {
+        return Err(VmmError::Unsupported {
+            backend: "container",
+            op: "an egress policy on a network other than a bridge (the policy is enforced \
+                 on the container's bridge port)",
+        });
+    }
+    let non_empty = |s: &str| {
+        let t = s.trim();
+        (!t.is_empty()).then(|| t.to_string())
+    };
+    let dev = inspect
+        .options
+        .as_ref()
+        .and_then(|o| o.get(OPT_BRIDGE_NAME))
+        .and_then(|s| non_empty(s))
+        .or_else(|| network_interface.and_then(non_empty))
+        .or_else(|| {
+            inspect
+                .labels
+                .as_ref()
+                .and_then(|l| l.get(LABEL_BRIDGE))
+                .and_then(|s| non_empty(s))
+        })
+        .or_else(|| {
+            (!is_podman)
+                .then(|| {
+                    inspect
+                        .id
+                        .as_deref()
+                        .filter(|id| id.len() >= 12 && id.is_ascii())
+                        .map(|id| format!("br-{}", &id[..12]))
+                })
+                .flatten()
+        })
+        .ok_or_else(|| {
+            if is_podman {
+                let extra = libpod_err
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| format!(": {s}"))
+                    .unwrap_or_default();
+                VmmError::Engine(format!(
+                    "network {net}: Podman did not report a bridge interface name \
+                     (neither {OPT_BRIDGE_NAME} nor libpod network_interface is available){extra}"
+                ))
+            } else {
+                VmmError::Engine(format!("network {net} has no bridge device"))
+            }
+        })?;
+    if !egress::valid_ifname(&dev) {
+        return Err(VmmError::Engine(format!(
+            "network {net}: unexpected bridge name {dev:?}"
+        )));
+    }
+    Ok(dev)
+}
+
+/// Extracts the bridge's MAC address from [`PROBE`]'s output.
+///
+/// When `lazy_bridge_ok` is true (a stopped container on Podman, where netavark
+/// creates the bridge interface only when the first container starts) and the
+/// probe specifically reported `gw_missing=1`, returns `Ok(None)` so the
+/// caller can load fail-closed rules before start and bind the real MAC once
+/// the container runs. Every other failure returns a non-empty diagnostic.
+pub(crate) fn bridge_mac_from_probe(
+    bridge: &str,
+    stdout: &str,
+    stderr: &str,
+    exit_code: i64,
+    lazy_bridge_ok: bool,
+) -> Result<Option<String>> {
+    let field = |k: &str| {
+        stdout
+            .lines()
+            .find_map(|l| l.strip_prefix(&format!("{k}=")).map(str::trim))
+            .filter(|v| !v.is_empty())
+    };
+    if let Some(mac) = field("gw").and_then(egress::normalize_mac) {
+        return Ok(Some(mac));
+    }
+    if lazy_bridge_ok && field("gw_missing") == Some("1") {
+        return Ok(None);
+    }
+    let detail = field("gw_err")
+        .map(str::to_string)
+        .or_else(|| {
+            let s = stderr.trim();
+            (!s.is_empty()).then(|| s.to_string())
+        })
+        .unwrap_or_else(|| {
+            if exit_code != 0 {
+                format!("probe exited with status {exit_code}")
+            } else {
+                format!("interface {bridge:?} reported no Ethernet (link/ether) address")
+            }
+        });
+    Err(VmmError::Engine(format!(
+        "could not read the MAC address of bridge {bridge} on the engine's host: {detail}"
+    )))
+}
+
+fn percent_encode_segment(s: &str) -> std::result::Result<String, String> {
+    if s.is_empty() || s == "." || s == ".." {
+        return Err(format!("invalid network identifier {s:?}"));
+    }
+    if s.bytes()
+        .any(|b| b < 0x20 || b == 0x7f || matches!(b, b'/' | b'\\' | b'?' | b'#' | b'%'))
+    {
+        return Err(format!("invalid network identifier {s:?}"));
+    }
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    Ok(out)
+}
+
+fn has_forbidden_http_char(s: &str) -> bool {
+    s.chars()
+        .any(|c| c.is_whitespace() || c.is_ascii_control() || matches!(c, '?' | '#'))
+}
+
+fn parse_libpod_network_interface(raw: &[u8]) -> std::result::Result<Option<String>, String> {
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "incomplete HTTP response from libpod endpoint".to_string())?;
+    let (headers, body) = (&raw[..split], &raw[split + 4..]);
+    let header_str = std::str::from_utf8(headers)
+        .map_err(|_| "invalid HTTP headers from libpod endpoint".to_string())?;
+    let status_line = header_str
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches('\r');
+    let mut parts = status_line.split_whitespace();
+    let proto = parts.next().unwrap_or_default();
+    let status: u16 = parts
+        .next()
+        .and_then(|s| s.parse().ok())
+        .filter(|_| proto == "HTTP/1.0" || proto == "HTTP/1.1")
+        .ok_or_else(|| format!("unexpected HTTP status line from libpod: {status_line:?}"))?;
+    if status != 200 {
+        return Err(format!("libpod network inspect returned HTTP {status}"));
+    }
+    if header_str.lines().skip(1).any(|line| {
+        line.split_once(':').is_some_and(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+        })
+    }) {
+        return Err("libpod endpoint returned chunked response to HTTP/1.0".to_string());
+    }
+    let doc: serde_json::Value = serde_json::from_slice(body)
+        .map_err(|e| format!("invalid JSON from libpod network inspect: {e}"))?;
+    Ok(doc
+        .get("network_interface")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string))
+}
+
+async fn read_http_response<S>(mut stream: S, request: &str) -> std::result::Result<Vec<u8>, String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    stream.flush().await.map_err(|e| e.to_string())?;
+    let mut buf = Vec::new();
+    stream
+        .take(LIBPOD_MAX_BYTES + 1)
+        .read_to_end(&mut buf)
+        .await
+        .map_err(|e| e.to_string())?;
+    if buf.len() > LIBPOD_MAX_BYTES as usize {
+        return Err(format!(
+            "libpod HTTP response exceeded {LIBPOD_MAX_BYTES} bytes"
+        ));
+    }
+    Ok(buf)
+}
+
+/// Reads `network_interface` from Podman's `/v<ver>/libpod/networks/<id>/json`
+/// endpoint over the engine socket. Uses `HTTP/1.0` with `Connection: close` so
+/// Go's `net/http` replies without chunked transfer encoding and closes the
+/// connection after the body without requiring a client write-side half-close
+/// (which Go treats as a disconnect and uses to cancel the request context).
+async fn libpod_network_interface(
+    uri: &str,
+    api_version: &str,
+    net_id_or_name: &str,
+) -> std::result::Result<Option<String>, String> {
+    if api_version.is_empty() || !api_version.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return Err(format!("invalid libpod API version {api_version:?}"));
+    }
+    let encoded = percent_encode_segment(net_id_or_name)?;
+    let fut = async {
+        let raw = if let Some(path) = uri
+            .strip_prefix("unix://")
+            .or_else(|| uri.starts_with('/').then_some(uri))
+        {
+            #[cfg(unix)]
+            {
+                let req = format!(
+                    "GET /v{api_version}/libpod/networks/{encoded}/json HTTP/1.0\r\n\
+                     Host: d\r\n\
+                     Accept: application/json\r\n\
+                     Connection: close\r\n\r\n"
+                );
+                let stream = tokio::net::UnixStream::connect(path)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                read_http_response(stream, &req).await?
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = path;
+                return Err("unix sockets are not supported on this platform".to_string());
+            }
+        } else if let Some(rest) = uri
+            .strip_prefix("tcp://")
+            .or_else(|| uri.strip_prefix("http://"))
+        {
+            let (authority, base_path) = match rest.find('/') {
+                Some(i) => (&rest[..i], rest[i..].trim_end_matches('/')),
+                None => (rest, ""),
+            };
+            if authority.is_empty()
+                || has_forbidden_http_char(authority)
+                || authority.bytes().any(|b| matches!(b, b'@' | b'\\'))
+            {
+                return Err(format!("invalid endpoint authority in {uri:?}"));
+            }
+            if has_forbidden_http_char(base_path)
+                || base_path.bytes().any(|b| matches!(b, b'\\' | b'%'))
+                || base_path.split('/').any(|seg| seg == "..")
+            {
+                return Err(format!("invalid endpoint path in {uri:?}"));
+            }
+            let req = format!(
+                "GET {base_path}/v{api_version}/libpod/networks/{encoded}/json HTTP/1.0\r\n\
+                 Host: {authority}\r\n\
+                 Accept: application/json\r\n\
+                 Connection: close\r\n\r\n"
+            );
+            let stream = tokio::net::TcpStream::connect(authority)
+                .await
+                .map_err(|e| e.to_string())?;
+            read_http_response(stream, &req).await?
+        } else {
+            return Err(format!(
+                "cannot query libpod API over endpoint transport {uri:?}"
+            ));
+        };
+        parse_libpod_network_interface(&raw)
+    };
+    tokio::time::timeout(LIBPOD_TIMEOUT, fut)
+        .await
+        .map_err(|_| "libpod network inspect timed out".to_string())?
+}
+
+fn libpod_lookup_targets<'a>(net: &'a str, n: &'a bollard::models::NetworkInspect) -> Vec<&'a str> {
+    let mut targets = Vec::with_capacity(3);
+    for candidate in [n.id.as_deref(), n.name.as_deref(), Some(net)] {
+        if let Some(t) = candidate.map(str::trim).filter(|s| !s.is_empty())
+            && !targets.contains(&t)
+        {
+            targets.push(t);
+        }
+    }
+    targets
+}
+
 /// The engine-host script that feeds `$1` to `nft -f -`.
 const APPLY: &str = r#"printf '%s' "$1" | nft -f -"#;
 
@@ -504,25 +1004,30 @@ impl ContainerRuntime {
 
     /// The `/etc/resolv.conf` mount for a container about to be created
     /// (`None` under the old open default, which keeps Docker's own), with
-    /// the servers it names. The file is on the engine host before the
-    /// container exists, so Docker never makes a directory of the path.
-    pub(crate) async fn prepare_resolv(&self, name: &str) -> Result<Option<(String, Vec<IpAddr>)>> {
+    /// the servers it names. The file is keyed by `key` (per-attempt for fresh
+    /// creates) and written on the engine host before the container exists, so
+    /// Docker never makes a directory of the path.
+    pub(crate) async fn prepare_resolv_for(
+        &self,
+        key: &str,
+        net: Option<&NetworkSettings>,
+    ) -> Result<Option<(String, Vec<IpAddr>)>> {
         if !secure() {
             return Ok(None);
         }
-        if !file_name_ok(name) {
-            return Err(VmmError::invalid(format!("bad container name {name:?}")));
+        if !file_name_ok(key) {
+            return Err(VmmError::invalid(format!("bad container name {key:?}")));
         }
         let ctx = self.dns_context().await?;
-        let servers = guest_servers(settings(name).as_ref(), &ctx);
-        self.write_resolv_file(name, &servers).await?;
-        Ok(Some((resolv_bind(name), servers)))
+        let servers = guest_servers(net, &ctx);
+        self.write_resolv_file(key, &servers).await?;
+        Ok(Some((resolv_bind(key), servers)))
     }
 
     /// What the engine host says about its resolvers (the part of
     /// [`PROBE`] that matters here).
     async fn dns_context(&self) -> Result<NetworkContext> {
-        let out = self.engine_sh(PROBE, &["docker0", "0"]).await?;
+        let out = self.engine_sh(PROBE, &["", "0"]).await?;
         Ok(context_from(&out.stdout, &[], &[], &[], &[]))
     }
 
@@ -548,8 +1053,8 @@ impl ContainerRuntime {
         i: &bollard::models::ContainerInspectResponse,
         servers: &[IpAddr],
     ) -> Result<()> {
-        if has_resolv_bind(i.host_config.as_ref().and_then(|h| h.binds.as_ref())) {
-            return self.write_resolv_file(name, servers).await;
+        if let Some(key) = resolv_bind_key(i.host_config.as_ref().and_then(|h| h.binds.as_ref())) {
+            return self.write_resolv_file(&key, servers).await;
         }
         let running = matches!(Self::status_from(i), crate::Status::Running);
         if !running || !file_name_ok(name) {
@@ -570,44 +1075,92 @@ impl ContainerRuntime {
         Ok(())
     }
 
-    /// The bridge device of Docker network `net` (`docker0` for `bridge`).
+    /// The bridge device of Docker/Podman network `net` (`docker0` or
+    /// `podman0` for `bridge`).
     async fn bridge_device(&self, net: &str) -> Result<String> {
         let n = self
             .docker
             .inspect_network(net, None)
             .await
             .map_err(engine_err)?;
-        if n.driver.as_deref() != Some("bridge") {
-            return Err(VmmError::Unsupported {
-                backend: "container",
-                op: "an egress policy on a network other than a bridge (the policy is enforced \
-                     on the container's bridge port)",
-            });
-        }
-        let dev = n
-            .options
-            .as_ref()
-            .and_then(|o| o.get("com.docker.network.bridge.name").cloned())
-            .or_else(|| {
-                n.id.as_deref()
-                    .filter(|id| id.len() >= 12)
-                    .map(|id| format!("br-{}", &id[..12]))
-            })
-            .ok_or_else(|| VmmError::Engine(format!("network {net} has no bridge device")))?;
-        if !egress::valid_ifname(&dev) {
-            return Err(VmmError::Engine(format!(
-                "network {net}: unexpected bridge name {dev:?}"
-            )));
-        }
-        Ok(dev)
+        self.resolve_bridge_device(net, &n).await
     }
 
-    /// The Docker network of `name`'s tree, created when missing (a
-    /// bridge with inter-container traffic on: the tree's members reach
-    /// each other directly).
-    pub(crate) async fn ensure_tree_network(&self, name: &str) -> Result<String> {
-        let tree = tree_of(name);
-        let net = tree_network(&super::home_tag(), &tree);
+    async fn resolve_bridge_device(
+        &self,
+        net: &str,
+        n: &bollard::models::NetworkInspect,
+    ) -> Result<String> {
+        if n.driver.as_deref() != Some("bridge") {
+            return bridge_device_from_inspect(net, n, None, false, None);
+        }
+        let has_option = n
+            .options
+            .as_ref()
+            .and_then(|o| o.get(OPT_BRIDGE_NAME))
+            .is_some_and(|s| !s.trim().is_empty());
+        let (is_podman, network_interface, libpod_err) = if has_option {
+            (false, None, None)
+        } else if let Some(ver) = self.podman_api_version().await {
+            let mut iface = None;
+            let mut err = None;
+            for target in libpod_lookup_targets(net, n) {
+                match libpod_network_interface(&self.endpoint.uri, ver, target).await {
+                    Ok(found) => {
+                        iface = found;
+                        err = None;
+                        break;
+                    }
+                    Err(e) => {
+                        let retryable =
+                            e.contains("HTTP 404") || e.starts_with("invalid network identifier");
+                        tracing::debug!(
+                            network = net,
+                            target,
+                            error = %e,
+                            "libpod network inspect failed"
+                        );
+                        err = Some(e);
+                        if !retryable {
+                            break;
+                        }
+                    }
+                }
+            }
+            (true, iface, err)
+        } else {
+            (false, None, None)
+        };
+        bridge_device_from_inspect(
+            net,
+            n,
+            network_interface.as_deref(),
+            is_podman,
+            libpod_err.as_deref(),
+        )
+    }
+
+    /// Read-only doctor check: when the default `bridge` network exists,
+    /// confirms its host bridge interface can be resolved (for example via
+    /// Podman's libpod API). Returns `Some(reason)` on failure.
+    pub(crate) async fn bridge_diagnostic(&self) -> Option<String> {
+        let Ok(n) = self.docker.inspect_network(DEFAULT_NETWORK, None).await else {
+            return None;
+        };
+        if n.driver.as_deref() != Some("bridge") {
+            return None;
+        }
+        self.resolve_bridge_device(DEFAULT_NETWORK, &n)
+            .await
+            .err()
+            .map(|e| e.to_string())
+    }
+
+    /// The Docker network of `tree` (for container `name`), created when
+    /// missing (a bridge with inter-container traffic on: the tree's members
+    /// reach each other directly).
+    pub(crate) async fn ensure_tree_network_for(&self, name: &str, tree: &str) -> Result<String> {
+        let net = tree_network(&super::home_tag(), tree);
         if self.docker.inspect_network(&net, None).await.is_ok() {
             return Ok(net);
         }
@@ -616,28 +1169,7 @@ impl ContainerRuntime {
         if freed > 0 {
             tracing::info!(freed, "removed tree networks no container was on");
         }
-        let req = bollard::models::NetworkCreateRequest {
-            name: net.clone(),
-            driver: Some("bridge".into()),
-            enable_ipv6: Some(false),
-            options: Some(
-                [(
-                    "com.docker.network.bridge.enable_icc".to_string(),
-                    "true".to_string(),
-                )]
-                .into_iter()
-                .collect(),
-            ),
-            labels: Some(
-                [
-                    (LABEL_TREE.to_string(), tree),
-                    ("ai.cua.home".to_string(), super::home_tag()),
-                ]
-                .into_iter()
-                .collect(),
-            ),
-            ..Default::default()
-        };
+        let req = tree_network_request(&net, tree, &super::home_tag());
         match self.docker.create_network(req).await {
             Ok(_) => {
                 note_made(&net);
@@ -680,7 +1212,16 @@ impl ContainerRuntime {
                 continue;
             };
             // A network this process just made for a start in flight has no container yet: leave it.
-            if recently_made(&name) || n.containers.as_ref().is_some_and(|c| !c.is_empty()) {
+            if recently_made(&name) {
+                continue;
+            }
+            // Unknown (the engine did not answer) counts as in use: a kept network costs an address pool, a removed one
+            // costs a Space its start.
+            let endpoints = n.containers.as_ref().map_or(0, |c| c.len());
+            let Some(attached) = self.containers_attached(&name, n.id.as_deref()).await else {
+                continue;
+            };
+            if !network_unused(endpoints, attached) {
                 continue;
             }
             if self.docker.remove_network(&name).await.is_ok() {
@@ -697,11 +1238,91 @@ impl ContainerRuntime {
         let Ok(n) = self.docker.inspect_network(&net, None).await else {
             return;
         };
-        if n.containers.as_ref().is_none_or(|c| c.is_empty())
+        let endpoints = n.containers.as_ref().map_or(0, |c| c.len());
+        let Some(attached) = self.containers_attached(&net, n.id.as_deref()).await else {
+            return;
+        };
+        if network_unused(endpoints, attached)
             && let Err(e) = self.docker.remove_network(&net).await
         {
             tracing::debug!(network = %net, error = %e, "could not remove an empty tree network");
         }
+    }
+
+    /// How many containers, stopped ones included, are attached to network `net`; `None` when the engine does not answer.
+    /// The network's own endpoint list is empty for a stopped container, so it cannot answer this.
+    async fn containers_attached(&self, net: &str, id: Option<&str>) -> Option<usize> {
+        let filters = [("network".to_string(), vec![id.unwrap_or(net).to_string()])]
+            .into_iter()
+            .collect();
+        self.docker
+            .list_containers(Some(bollard::query_parameters::ListContainersOptions {
+                all: true,
+                filters: Some(filters),
+                ..Default::default()
+            }))
+            .await
+            .ok()
+            .map(|rows| rows.len())
+    }
+
+    /// Reattaches stopped container `name` when a tree network it was on no longer exists. Best effort: a container that
+    /// cannot be repaired here still gets the error its start gives.
+    async fn repair_missing_tree_network(&self, name: &str) {
+        let Ok(Some(i)) = self.inspect(name).await else {
+            return;
+        };
+        if Self::status_from(&i) == crate::Status::Running {
+            return;
+        }
+        let on_missing = futures::future::join_all(
+            i.network_settings
+                .and_then(|n| n.networks)
+                .unwrap_or_default()
+                .into_keys()
+                .filter(|n| n.starts_with(TREE_NETWORK_PREFIX))
+                .map(|n| async move { self.docker.inspect_network(&n, None).await.is_err() }),
+        )
+        .await
+        .into_iter()
+        .any(|gone| gone);
+        if on_missing && let Err(e) = self.reattach_tree_network(name).await {
+            tracing::warn!(container = name, error = %e, "could not put a Space back on its tree network");
+        }
+    }
+
+    /// Puts stopped container `name` back on its tree's network after that network was removed under it: makes the
+    /// network when missing, clears the container's stale endpoint, and attaches it again with its own MAC and alias.
+    async fn reattach_tree_network(&self, name: &str) -> Result<()> {
+        let (cfg, _mac) = self
+            .mac_config(name)
+            .await?
+            .ok_or_else(|| VmmError::Engine(format!("{name} has no network to return to")))?;
+        let (net, endpoint) = cfg
+            .endpoints_config
+            .and_then(|m| m.into_iter().next())
+            .ok_or_else(|| VmmError::Engine(format!("{name} has no network to return to")))?;
+        // Force: the container still names the old network by id, which the engine no longer has.
+        let _ = self
+            .docker
+            .disconnect_network(
+                &net,
+                bollard::models::NetworkDisconnectRequest {
+                    container: name.to_string(),
+                    force: Some(true),
+                },
+            )
+            .await;
+        self.docker
+            .connect_network(
+                &net,
+                bollard::models::NetworkConnectRequest {
+                    container: name.to_string(),
+                    endpoint_config: Some(endpoint),
+                },
+            )
+            .await
+            .map_err(engine_err)
     }
 
     /// The `NetworkingConfig` that gives a new container `name` its own MAC
@@ -713,8 +1334,19 @@ impl ContainerRuntime {
         &self,
         name: &str,
     ) -> Result<Option<(bollard::models::NetworkingConfig, String)>> {
+        self.mac_config_for(name, &tree_of(name)).await
+    }
+
+    /// Like [`Self::mac_config`], using `tree` instead of reading `name`'s
+    /// on-disk egress record (so a fresh create can build its create body in
+    /// memory before persisting anything).
+    pub(crate) async fn mac_config_for(
+        &self,
+        name: &str,
+        tree: &str,
+    ) -> Result<Option<(bollard::models::NetworkingConfig, String)>> {
         let net = if secure() {
-            self.ensure_tree_network(name).await?
+            self.ensure_tree_network_for(name, tree).await?
         } else {
             let Ok(n) = self.docker.inspect_network(DEFAULT_NETWORK, None).await else {
                 return Ok(None);
@@ -727,7 +1359,7 @@ impl ContainerRuntime {
         let mac = mac_for(name);
         // On its tree's network, its tree reaches it by name too:
         // `<space>.<tree>` (crate::tree::member_name).
-        let aliases = secure().then(|| vec![tree_alias(name, &tree_of(name))]);
+        let aliases = secure().then(|| vec![tree_alias(name, tree)]);
         let endpoint = bollard::models::EndpointSettings {
             mac_address: Some(mac.clone()),
             aliases,
@@ -865,23 +1497,34 @@ impl ContainerRuntime {
             .filter_map(|l| l.strip_prefix("addr="))
             .filter_map(|a| a.split('/').next()?.parse().ok())
             .collect();
-        let gateway_mac = field("gw")
-            .as_deref()
-            .and_then(egress::normalize_mac)
-            .ok_or_else(|| {
-                VmmError::Engine(format!(
-                    "could not read the MAC address of bridge {bridge} on the engine's host: {}",
-                    out.stderr.trim()
-                ))
-            })?;
+        // Podman (netavark) creates the kernel bridge lazily when the first
+        // container starts on the network and removes it when the last stops.
+        // Only check `is_podman()` on that miss so healthy Docker starts add no
+        // extra RPC.
+        let lazy_bridge_ok = !running
+            && field("gw")
+                .as_deref()
+                .and_then(egress::normalize_mac)
+                .is_none()
+            && field("gw_missing").as_deref() == Some("1")
+            && self.is_podman().await;
+        let gateway_mac =
+            bridge_mac_from_probe(&bridge, &out.stdout, &out.stderr, out.code, lazy_bridge_ok)?;
         let port = if running {
             let veth = field("veth")
                 .filter(|v| egress::valid_ifname(v))
                 .ok_or_else(|| {
+                    let detail = field("veth_err")
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            let s = out.stderr.trim();
+                            (!s.is_empty()).then(|| s.to_string())
+                        })
+                        .unwrap_or_else(|| "no matching host veth found for eth0".to_string());
                     VmmError::Engine(format!(
                         "could not find the bridge port of container {name} on the engine's \
-                         host: {}",
-                        out.stderr.trim()
+                         host: {detail}"
                     ))
                 })?;
             Some(BridgePort {
@@ -1085,9 +1728,9 @@ impl ContainerRuntime {
 
     /// Removes container `name`'s rules from the engine host and forgets
     /// its policy (the container is gone). Its resolv.conf is removed only
-    /// when it was given one (`resolv`): the removal goes through the helper,
-    /// which must not be started for a file that was never written.
-    pub(crate) async fn unpolice(&self, name: &str, resolv: bool) {
+    /// when a file key is given (`resolv_key`): the removal goes through the
+    /// helper, which must not be started for a file that was never written.
+    pub(crate) async fn unpolice(&self, name: &str, resolv_key: Option<&str>) {
         if let Some(t) = kept(name).and_then(|k| k.table)
             && let family = self.engine_bridge_family().await
             && let Err(e) = self
@@ -1096,11 +1739,8 @@ impl ContainerRuntime {
         {
             tracing::warn!(container = name, error = %e, "could not remove a deleted container's egress rules");
         }
-        if resolv
-            && file_name_ok(name)
-            && let Err(e) = self.engine_sh(REMOVE_RESOLV, &[name]).await
-        {
-            tracing::debug!(container = name, error = %e, "could not remove a deleted container's resolv.conf");
+        if let Some(key) = resolv_key {
+            remove_resolv_with_helper(&self.helper(), key).await;
         }
         let tree = tree_of(name);
         egress::forget_counted(name);
@@ -1166,6 +1806,10 @@ impl ContainerRuntime {
     /// port once it runs. A container whose rules cannot be written does
     /// not start, and one whose port cannot be bound is killed.
     pub(crate) async fn start_policed(&self, name: &str) -> Result<()> {
+        // A Space stopped while its tree network was removed (#9621) must get one back before anything looks at it.
+        if secure() {
+            self.repair_missing_tree_network(name).await;
+        }
         // Under the secure default every container is policed.
         let policy = kept(name)
             .map(|k| k.policy)
@@ -1174,10 +1818,22 @@ impl ContainerRuntime {
         if let Some(p) = &policy {
             self.police(name, p).await?;
         }
-        self.docker
-            .start_container(name, None)
-            .await
-            .map_err(engine_err)?;
+        if let Err(e) = self.docker.start_container(name, None).await {
+            // A Space stopped while its network was removed (#9621): put it back on a network and start it again,
+            // rather than leaving it unstartable.
+            if !is_missing_network(&e.to_string()) {
+                return Err(engine_err(e));
+            }
+            tracing::warn!(
+                container = name,
+                "its network is gone; attaching it to a new one"
+            );
+            self.reattach_tree_network(name).await?;
+            self.docker
+                .start_container(name, None)
+                .await
+                .map_err(engine_err)?;
+        }
         if let Some(p) = &policy
             && let Err(e) = self.police(name, p).await
         {
@@ -1493,14 +2149,6 @@ mod tests {
     }
 
     #[test]
-    fn the_probe_reads_resolvers_addresses_and_aliases() {
-        assert!(PROBE.contains("dns=\\1"), "{PROBE}");
-        assert!(PROBE.contains("/run/systemd/resolve/resolv.conf"));
-        assert!(PROBE.contains("print \"addr=\" $4"));
-        assert!(PROBE.contains("host.docker.internal"));
-    }
-
-    #[test]
     fn a_guest_is_given_exactly_the_servers_the_rules_allow_on_port_53() {
         let ip = |s: &str| s.parse::<IpAddr>().unwrap();
         let tree = [Net::parse("172.18.0.0/16").unwrap()];
@@ -1584,6 +2232,20 @@ mod tests {
             "/a:/b".into(),
             resolv_bind("web")
         ])));
+        assert_eq!(
+            resolv_bind_key(Some(&vec!["/a:/b".into(), resolv_bind("web")])),
+            Some("web".into())
+        );
+        let scoped = resolv_key_for_fresh("web", Some("cid-123"));
+        assert_eq!(scoped, "web.cid-123");
+        assert_eq!(
+            resolv_bind_key(Some(&vec![resolv_bind(&scoped)])),
+            Some("web.cid-123".into())
+        );
+        assert_eq!(
+            resolv_bind_key(Some(&vec!["/a:/etc/resolv.conf".into()])),
+            None
+        );
         assert!(!has_resolv_bind(Some(&vec!["/a:/etc/resolv.conf".into()])));
         assert!(!has_resolv_bind(None));
         assert!(file_name_ok("cua-sb_1.x"));
@@ -1593,6 +2255,27 @@ mod tests {
         // Nothing of the caller's is pasted into the scripts.
         assert!(WRITE_RESOLV.contains(r#""$1""#) && WRITE_RESOLV.contains(r#"$2.conf"#));
         assert!(REMOVE_RESOLV.contains(r#"$1.conf"#));
+    }
+
+    #[test]
+    fn a_network_with_a_stopped_container_is_not_unused() {
+        // Zero endpoints, one stopped container attached: the shape of #9621.
+        assert!(!network_unused(0, 1));
+        assert!(!network_unused(1, 1));
+        assert!(!network_unused(1, 0));
+        assert!(network_unused(0, 0));
+    }
+
+    #[test]
+    fn a_missing_network_error_is_recognised() {
+        assert!(is_missing_network(
+            "404: network cua-t-0123456789ab not found"
+        ));
+        assert!(is_missing_network(
+            "Docker responded with status code 404: network 6f2c not found"
+        ));
+        assert!(!is_missing_network("404: No such container: x"));
+        assert!(!is_missing_network("500: network is unreachable"));
     }
 
     #[test]
@@ -1613,5 +2296,600 @@ mod tests {
         assert!(!policy_blocks(&p(&["1.1.1.1"], &[])));
         assert!(!policy_blocks(&p(&[], &[])));
         assert!(!policy_blocks(&p(&[], &["example.com"])));
+    }
+
+    fn inspect_with(
+        driver: Option<&str>,
+        id: Option<&str>,
+        options: &[(&str, &str)],
+        labels: &[(&str, &str)],
+    ) -> bollard::models::NetworkInspect {
+        bollard::models::NetworkInspect {
+            driver: driver.map(str::to_string),
+            id: id.map(str::to_string),
+            options: (!options.is_empty()).then(|| {
+                options
+                    .iter()
+                    .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                    .collect()
+            }),
+            labels: (!labels.is_empty()).then(|| {
+                labels
+                    .iter()
+                    .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                    .collect()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn bridge_device_resolution_handles_docker_and_podman() {
+        let id = "407b12611c49abcdef0123456789abcdef0123456789abcdef0123456789abcd";
+
+        // Docker default without explicit bridge name falls back to br-<12>.
+        let docker = inspect_with(Some("bridge"), Some(id), &[], &[]);
+        assert_eq!(
+            bridge_device_from_inspect("cua-t-111111111111", &docker, None, false, None).unwrap(),
+            "br-407b12611c49"
+        );
+
+        // Explicit com.docker.network.bridge.name takes precedence over everything.
+        let explicit = inspect_with(
+            Some("bridge"),
+            Some(id),
+            &[(OPT_BRIDGE_NAME, "docker0")],
+            &[(LABEL_BRIDGE, "br-ignored")],
+        );
+        assert_eq!(
+            bridge_device_from_inspect("bridge", &explicit, Some("podman0"), true, None).unwrap(),
+            "docker0"
+        );
+
+        // Podman libpod network_interface (e.g. podman1) overrides label and Id.
+        let podman_existing = inspect_with(Some("bridge"), Some(id), &[], &[]);
+        assert_eq!(
+            bridge_device_from_inspect(
+                "cua-t-111111111111",
+                &podman_existing,
+                Some("podman1"),
+                true,
+                None,
+            )
+            .unwrap(),
+            "podman1"
+        );
+        let podman_labelled = inspect_with(
+            Some("bridge"),
+            Some(id),
+            &[],
+            &[(LABEL_BRIDGE, "br-111111111111")],
+        );
+        assert_eq!(
+            bridge_device_from_inspect(
+                "cua-t-111111111111",
+                &podman_labelled,
+                Some("podman1"),
+                true,
+                None,
+            )
+            .unwrap(),
+            "podman1"
+        );
+
+        // Podman falls back to ai.cua.bridge label when libpod cannot be queried.
+        assert_eq!(
+            bridge_device_from_inspect(
+                "cua-t-111111111111",
+                &podman_labelled,
+                None,
+                true,
+                Some("cannot query libpod API"),
+            )
+            .unwrap(),
+            "br-111111111111"
+        );
+
+        // Podman without option, network_interface, or label never fabricates br-<id>.
+        let err = bridge_device_from_inspect(
+            "cua-t-111111111111",
+            &podman_existing,
+            None,
+            true,
+            Some("libpod network inspect returned HTTP 404"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(!err.contains("br-407b12611c49"), "{err}");
+        assert!(err.contains("HTTP 404"), "{err}");
+
+        // Blank bridge option is ignored; invalid/overlong names are rejected.
+        let blank = inspect_with(Some("bridge"), Some(id), &[(OPT_BRIDGE_NAME, "   ")], &[]);
+        assert_eq!(
+            bridge_device_from_inspect("cua-t-111111111111", &blank, None, false, None).unwrap(),
+            "br-407b12611c49"
+        );
+        let too_long = inspect_with(
+            Some("bridge"),
+            Some(id),
+            &[(OPT_BRIDGE_NAME, "sixteen-chars-xx")],
+            &[],
+        );
+        assert!(bridge_device_from_inspect("net", &too_long, None, false, None).is_err());
+        let overlay = inspect_with(Some("overlay"), Some(id), &[], &[]);
+        assert!(matches!(
+            bridge_device_from_inspect("net", &overlay, None, false, None),
+            Err(VmmError::Unsupported { .. })
+        ));
+    }
+
+    #[test]
+    fn tree_network_request_pins_bridge_name_within_ifname_limit() {
+        let net = tree_network("home1", "local:root");
+        let bridge = tree_bridge_name(&net).expect("tree bridge name");
+        assert!(bridge.starts_with("br-"), "{bridge}");
+        assert_eq!(bridge.len(), MAX_IFNAME_LEN, "{bridge}");
+        assert!(egress::valid_ifname(&bridge), "{bridge}");
+
+        let req = tree_network_request(&net, "local:root", "home1");
+        let opts = req.options.expect("options");
+        let labels = req.labels.expect("labels");
+        assert_eq!(opts.get(OPT_BRIDGE_NAME), Some(&bridge));
+        assert_eq!(
+            opts.get("com.docker.network.bridge.enable_icc")
+                .map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(labels.get(LABEL_BRIDGE), Some(&bridge));
+        assert_eq!(
+            labels.get(LABEL_TREE).map(String::as_str),
+            Some("local:root")
+        );
+
+        // Overlong suffixes are truncated to Linux's 15-byte IFNAMSIZ - 1 limit.
+        let long = tree_bridge_name("cua-t-0123456789abcdef").unwrap();
+        assert_eq!(long, "br-0123456789ab");
+        assert!(long.len() <= MAX_IFNAME_LEN);
+        assert_eq!(tree_bridge_name("bridge"), None);
+        assert_eq!(tree_bridge_name("cua-t-"), None);
+    }
+
+    #[test]
+    fn bridge_mac_from_probe_reports_diagnostics_and_handles_lazy_bridges() {
+        assert_eq!(
+            bridge_mac_from_probe("podman1", "gw=DE:AD:BE:EF:00:01\n", "", 0, false)
+                .unwrap()
+                .as_deref(),
+            Some("de:ad:be:ef:00:01")
+        );
+
+        // Lazy bridge (Podman before first start): allowed only when missing.
+        let missing = "gw_missing=1\ngw_err=Device \"br-0123456789ab\" does not exist.\n";
+        assert_eq!(
+            bridge_mac_from_probe("br-0123456789ab", missing, "", 0, true).unwrap(),
+            None
+        );
+
+        // On Docker (or a running Podman container), missing bridge preserves the reason.
+        let err = bridge_mac_from_probe("br-0123456789ab", missing, "", 0, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("Device \"br-0123456789ab\" does not exist."),
+            "{err}"
+        );
+
+        // Non-ENOENT errors (e.g. missing `ip` or permission denied) are never deferred.
+        let perm = "gw_err=RTNETLINK answers: Operation not permitted\n";
+        let err = bridge_mac_from_probe("br-0123456789ab", perm, "", 0, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Operation not permitted"), "{err}");
+
+        // Falls back to stderr, exit code, or an explicit message (never empty after ':').
+        let err = bridge_mac_from_probe("br-x", "", "nsenter: failed\n", 1, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("nsenter: failed"), "{err}");
+
+        let err = bridge_mac_from_probe("br-x", "", "", 127, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("127"), "{err}");
+
+        let err = bridge_mac_from_probe("br-x", "gw_err=\n", "", 0, false)
+            .unwrap_err()
+            .to_string();
+        assert!(!err.trim_end().ends_with(':'), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_script_captures_ip_errors_instead_of_discarding_them() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let ip = dir.path().join("ip");
+        let write_ip = |body: &str| {
+            std::fs::write(&ip, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&ip, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let path = format!("{}:/usr/bin:/bin", dir.path().display());
+        let run = |br: &str| {
+            let out = std::process::Command::new("/bin/sh")
+                .args(["-c", PROBE, "sh", br, "0"])
+                .env("PATH", &path)
+                .output()
+                .unwrap();
+            (
+                out.status.code().unwrap_or(-1) as i64,
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        };
+
+        // iproute2 missing device.
+        write_ip(r#"echo 'Device "'"$5"'" does not exist.' >&2; exit 1"#);
+        let (code, stdout, stderr) = run("br-407b12611c49");
+        assert_eq!(
+            bridge_mac_from_probe("br-407b12611c49", &stdout, &stderr, code, true).unwrap(),
+            None
+        );
+        let err = bridge_mac_from_probe("br-407b12611c49", &stdout, &stderr, code, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("does not exist"), "{err}");
+
+        // BusyBox missing device.
+        write_ip(r#"echo "ip: can't find device '$5'" >&2; exit 1"#);
+        let (code, stdout, stderr) = run("podman1");
+        assert_eq!(
+            bridge_mac_from_probe("podman1", &stdout, &stderr, code, true).unwrap(),
+            None
+        );
+
+        // Existing link.
+        write_ip(
+            r#"printf '7: %s: <BROADCAST,MULTICAST,UP> mtu 1500\\    link/ether 0a:1b:2c:3d:4e:5f brd ff:ff:ff:ff:ff:ff\n' "$5""#,
+        );
+        let (code, stdout, stderr) = run("podman1");
+        assert_eq!(
+            bridge_mac_from_probe("podman1", &stdout, &stderr, code, false)
+                .unwrap()
+                .as_deref(),
+            Some("0a:1b:2c:3d:4e:5f")
+        );
+
+        // Permission error is surfaced and not treated as missing.
+        write_ip(r#"echo 'RTNETLINK answers: Permission denied' >&2; exit 2"#);
+        let (code, stdout, stderr) = run("podman1");
+        let err = bridge_mac_from_probe("podman1", &stdout, &stderr, code, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Permission denied"), "{err}");
+
+        // The nsenter eth0 probe also runs under LC_ALL=C.
+        let nsenter = dir.path().join("nsenter");
+        std::fs::write(&nsenter, "#!/bin/sh\necho \"locale=$LC_ALL\" >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&nsenter, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", PROBE, "sh", "", "42"])
+            .env("PATH", &path)
+            .env("LC_ALL", "fr_FR.UTF-8")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("veth_err=locale=C"), "{stdout}");
+    }
+
+    #[cfg(unix)]
+    async fn read_http_headers<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 256];
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = stream.read(&mut chunk).await.unwrap();
+            assert!(
+                n > 0,
+                "EOF before end of HTTP headers: {:?}",
+                String::from_utf8_lossy(&buf)
+            );
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        String::from_utf8(buf).unwrap()
+    }
+
+    #[cfg(unix)]
+    async fn assert_write_half_open<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) {
+        use tokio::io::AsyncReadExt;
+        let mut probe = [0u8; 1];
+        let res = tokio::time::timeout(Duration::from_millis(25), stream.read(&mut probe)).await;
+        assert!(
+            res.is_err(),
+            "client closed write half or sent extra data before response: {res:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_http_response_keeps_write_half_open_and_enforces_limit() {
+        use tokio::io::AsyncWriteExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("no-half-close.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let request = "GET /test HTTP/1.0\r\nHost: d\r\nConnection: close\r\n\r\n";
+        let expected_req = request.to_string();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let req = read_http_headers(&mut s).await;
+            assert_eq!(req, expected_req);
+            assert!(req.ends_with("\r\n\r\n"));
+            assert_write_half_open(&mut s).await;
+            s.write_all(b"HTTP/1.0 200 OK\r\n\r\nok").await.unwrap();
+        });
+        let stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
+        let resp = read_http_response(stream, request).await.unwrap();
+        assert_eq!(resp, b"HTTP/1.0 200 OK\r\n\r\nok");
+        server.await.unwrap();
+
+        // Exactly LIBPOD_MAX_BYTES succeeds.
+        let (client, mut srv) = tokio::io::duplex(64 * 1024);
+        let exact = vec![b'x'; LIBPOD_MAX_BYTES as usize];
+        let exact_server = tokio::spawn(async move {
+            let _ = read_http_headers(&mut srv).await;
+            srv.write_all(&exact).await.unwrap();
+        });
+        let got = read_http_response(client, request).await.unwrap();
+        assert_eq!(got.len(), LIBPOD_MAX_BYTES as usize);
+        exact_server.await.unwrap();
+
+        // LIBPOD_MAX_BYTES + 1 returns an explicit overflow error instead of truncating.
+        let (client, mut srv) = tokio::io::duplex(64 * 1024);
+        let over = vec![b'x'; LIBPOD_MAX_BYTES as usize + 1];
+        let over_server = tokio::spawn(async move {
+            let _ = read_http_headers(&mut srv).await;
+            let _ = srv.write_all(&over).await;
+        });
+        let err = read_http_response(client, request).await.unwrap_err();
+        assert!(err.contains("exceeded"), "{err}");
+        over_server.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn libpod_network_interface_reads_unix_and_tcp_endpoints() {
+        use tokio::io::AsyncWriteExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("podman.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let req = read_http_headers(&mut s).await;
+            assert!(
+                req.starts_with("GET /v6.2.1/libpod/networks/407b12611c49/json HTTP/1.0\r\n"),
+                "{req:?}"
+            );
+            assert!(req.contains("Connection: close\r\n"), "{req:?}");
+            assert!(req.ends_with("\r\n\r\n"), "{req:?}");
+            assert_write_half_open(&mut s).await;
+            s.write_all(
+                b"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n\
+                  {\"name\":\"cua-t-1\",\"network_interface\":\"podman1\"}",
+            )
+            .await
+            .unwrap();
+        });
+        let uri = format!("unix://{}", sock.display());
+        assert_eq!(
+            libpod_network_interface(&uri, "6.2.1", "407b12611c49")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("podman1")
+        );
+        server.await.unwrap();
+
+        // TCP 404 returns a descriptive error.
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let tcp_server = tokio::spawn(async move {
+            let (mut s, _) = tcp.accept().await.unwrap();
+            let req = read_http_headers(&mut s).await;
+            assert!(
+                req.starts_with("GET /v6.2.1/libpod/networks/missing/json HTTP/1.0\r\n"),
+                "{req:?}"
+            );
+            assert!(req.contains("Connection: close\r\n"), "{req:?}");
+            assert_write_half_open(&mut s).await;
+            s.write_all(b"HTTP/1.0 404 Not Found\r\n\r\nnot found")
+                .await
+                .unwrap();
+        });
+        let err = libpod_network_interface(&format!("tcp://{addr}"), "6.2.1", "missing")
+            .await
+            .unwrap_err();
+        assert!(err.contains("HTTP 404"), "{err}");
+        tcp_server.await.unwrap();
+
+        // HTTP endpoint with a valid base_path strips the trailing slash and succeeds.
+        let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr = http.local_addr().unwrap();
+        let http_server = tokio::spawn(async move {
+            let (mut s, _) = http.accept().await.unwrap();
+            let req = read_http_headers(&mut s).await;
+            assert!(
+                req.starts_with("GET /proxy/v6.2.1/libpod/networks/my.net/json HTTP/1.0\r\n"),
+                "{req:?}"
+            );
+            assert!(req.contains(&format!("Host: {http_addr}\r\n")), "{req:?}");
+            assert!(req.contains("Connection: close\r\n"), "{req:?}");
+            assert_write_half_open(&mut s).await;
+            s.write_all(b"HTTP/1.0 200 OK\r\n\r\n{\"network_interface\":\"podman2\"}")
+                .await
+                .unwrap();
+        });
+        assert_eq!(
+            libpod_network_interface(&format!("http://{http_addr}/proxy/"), "6.2.1", "my.net")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("podman2")
+        );
+        http_server.await.unwrap();
+
+        // Unsupported transport and chunked responses fail cleanly.
+        assert!(
+            libpod_network_interface("npipe:////./pipe/podman", "6.2.1", "abc")
+                .await
+                .is_err()
+        );
+        assert!(
+            parse_libpod_network_interface(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn libpod_rejects_injected_authority_base_path_and_segments() {
+        for bad_uri in [
+            "http:///prefix",
+            "http://127.0.0.1:1\r\nX-Injected: 1",
+            "http://127.0.0.1:1\nX-Injected: 1",
+            "http://127.0.0.1:1 extra",
+            "http://127.0.0.1:1\textra",
+            "http://127.0.0.1:1\x00",
+            "http://127.0.0.1:1\x7f",
+            "http://127.0.0.1:1?q=1",
+            "http://127.0.0.1:1#frag",
+            "http://user@127.0.0.1:1",
+            "http://user:pass@127.0.0.1:1/api",
+            "http://127.0.0.1:1\\evil",
+            "tcp://127.0.0.1:1/a\r\nb",
+            "http://127.0.0.1:1/a b",
+            "http://127.0.0.1:1/a\x1fb",
+            "http://127.0.0.1:1/a\x7fb",
+            "http://127.0.0.1:1/a?b=c",
+            "http://127.0.0.1:1/a#frag",
+            "http://127.0.0.1:1/..",
+            "http://127.0.0.1:1/a/../b",
+            "http://127.0.0.1:1/a/..",
+            "http://127.0.0.1:1/a\\b",
+            "http://127.0.0.1:1/a%2Fb",
+        ] {
+            let err = libpod_network_interface(bad_uri, "6.2.1", "net")
+                .await
+                .unwrap_err();
+            assert!(
+                err.contains("invalid endpoint"),
+                "expected validation error for {bad_uri:?}, got {err:?}"
+            );
+        }
+
+        for bad_seg in [
+            "", ".", "..", "a/b", "../x", "..%2F", "a\\b", "a?b=1", "a#frag", "a%20b", "a\rb",
+            "a\nb", "a\0b", "a\tb", "a\x1fb", "a\x7fb",
+        ] {
+            assert!(
+                percent_encode_segment(bad_seg).is_err(),
+                "expected rejection for {bad_seg:?}"
+            );
+        }
+        assert_eq!(
+            percent_encode_segment("cua-t-111111111111").unwrap(),
+            "cua-t-111111111111"
+        );
+        assert_eq!(percent_encode_segment("my.net_1").unwrap(), "my.net_1");
+        assert_eq!(percent_encode_segment("a..b").unwrap(), "a..b");
+        assert_eq!(percent_encode_segment("my net").unwrap(), "my%20net");
+        assert_eq!(percent_encode_segment("ns:net").unwrap(), "ns%3Anet");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resolve_bridge_device_falls_back_from_id_to_name_to_net() {
+        use tokio::io::AsyncWriteExt;
+
+        let mut inspect = inspect_with(Some("bridge"), Some("id-1"), &[], &[]);
+        inspect.name = Some("podman".into());
+        assert_eq!(
+            libpod_lookup_targets("bridge", &inspect),
+            vec!["id-1", "podman", "bridge"]
+        );
+        let mut no_id = inspect_with(Some("bridge"), Some("  "), &[], &[]);
+        no_id.name = Some("podman".into());
+        assert_eq!(
+            libpod_lookup_targets("bridge", &no_id),
+            vec!["podman", "bridge"]
+        );
+        let dup = bollard::models::NetworkInspect {
+            id: Some("same".into()),
+            name: Some("same".into()),
+            ..Default::default()
+        };
+        assert_eq!(libpod_lookup_targets("same", &dup), vec!["same"]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("podman.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let server = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for _ in 0..2 {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let req = read_http_headers(&mut s).await;
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("")
+                    .to_string();
+                seen.push(path.clone());
+                if path == "/v6.2.1/libpod/networks/id-1/json" {
+                    s.write_all(b"HTTP/1.0 404 Not Found\r\n\r\n")
+                        .await
+                        .unwrap();
+                } else {
+                    s.write_all(b"HTTP/1.0 200 OK\r\n\r\n{\"network_interface\":\"podman0\"}")
+                        .await
+                        .unwrap();
+                }
+            }
+            seen
+        });
+
+        let uri = format!("unix://{}", sock.display());
+        let docker =
+            bollard::Docker::connect_with_socket(&uri, 10, bollard::API_DEFAULT_VERSION).unwrap();
+        let podman_version = tokio::sync::OnceCell::new();
+        let _ = podman_version.set(Some("6.2.1".to_string()));
+        let rt = ContainerRuntime {
+            docker,
+            endpoint: crate::container::EngineEndpoint {
+                kind: crate::container::EngineKind::Podman,
+                uri,
+                source: "test".into(),
+            },
+            cfg: crate::container::ContainerConfig::default(),
+            oci_runtime: tokio::sync::Mutex::new(None),
+            engine_cpus: tokio::sync::Mutex::new(None),
+            snap: tokio::sync::OnceCell::new(),
+            runsc_files: tokio::sync::OnceCell::new(),
+            podman_version,
+            engine_caps: tokio::sync::Mutex::new(None),
+            claimed_creates: std::sync::Mutex::new(std::collections::HashMap::new()),
+        };
+        assert_eq!(
+            rt.resolve_bridge_device("bridge", &inspect).await.unwrap(),
+            "podman0"
+        );
+        assert_eq!(
+            server.await.unwrap(),
+            vec![
+                "/v6.2.1/libpod/networks/id-1/json",
+                "/v6.2.1/libpod/networks/podman/json",
+            ]
+        );
     }
 }

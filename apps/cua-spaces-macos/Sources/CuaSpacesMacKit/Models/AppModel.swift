@@ -571,9 +571,25 @@ public final class AppModel {
         return out
     }
 
+    /// Whether `space` is a direct host registered by address that advertises
+    /// `host_spaces` (with no host above it), matching `machines::is_direct_host`.
+    static func isDirectHost(_ space: AppSpace) -> Bool {
+        guard space.provider == .direct,
+              space.host?.isEmpty ?? true,
+              space.id.hasPrefix("direct:"),
+              space.id.count > "direct:".count else { return false }
+        return space.sdk?.features.contains("host_spaces") ?? false
+    }
+
+    private static func directHostId(_ space: AppSpace) -> String? {
+        guard isDirectHost(space) else { return nil }
+        let trimmed = space.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? String(space.id.dropFirst("direct:".count)) : trimmed
+    }
+
     /// Your Spaces: neither This machine nor one of your machines.
     var realSpaces: [AppSpace] {
-        spaces.filter { !$0.id.hasPrefix("relay:") && !detail($0).isHost && !$0.hidden }
+        spaces.filter { !$0.id.hasPrefix("relay:") && !Self.isDirectHost($0) && !detail($0).isHost && !$0.hidden }
     }
 
     /// Where "Add a computer" opens: the New UI's sheet (one row per way to
@@ -967,7 +983,7 @@ public final class AppModel {
             await hostRead
             // Your machines' load for their sidebar lines, every so often
             // (each machine is asked; never holds up the list).
-            if registrySpaces.contains(where: { $0.id.hasPrefix("relay:") }),
+            if registrySpaces.contains(where: { $0.id.hasPrefix("relay:") || Self.isDirectHost($0) }),
                hostsReadAt.map({ Date().timeIntervalSince($0) >= Self.hostsRefreshInterval }) ?? true {
                 hostsReadAt = Date()
                 Task { await refreshHosts() }
@@ -1084,17 +1100,19 @@ public final class AppModel {
     /// seconds even when one of them hangs (New UI's `spaces.createOptions`
     /// must answer before the page stops waiting).
     public func newSpaceEnv() async -> AppWizardEnv {
+        hostsGeneration &+= 1
+        let generation = hostsGeneration
         async let runtimesProbe = backend.localRuntimes()
         async let storageProbe = backend.localStorage()
         async let gpusProbe = backend.gpuChoices()
-        async let hostsProbe = backend.hosts()
+        async let hostsProbe = readHosts()
         async let lumeProbe = backend.lumeSource()
         async let linuxProbe = backend.linuxSource()
         async let macosVmsProbe = backend.runningMacosVms()
         await self.cloud.refresh()
         let (runtimes, storage, gpus) = await (runtimesProbe, storageProbe, gpusProbe)
         (lumeSource, linuxSource) = await (lumeProbe, linuxProbe)
-        hosts = await hostsProbe
+        applyHosts(await hostsProbe, generation: generation)
         // Lume did not answer this time: keep what it said last (a VM that
         // stopped since shows on the next read that answers).
         runningMacosVms = await macosVmsProbe ?? runningMacosVms
@@ -1127,24 +1145,66 @@ public final class AppModel {
     /// Your machines that provide Spaces, as New Space or the sidebar last
     /// read them.
     var hosts: [AppSpaceHost] = []
+    /// Why the last read of your machines that provide Spaces failed, when it
+    /// did (nil when the last read worked).
+    public private(set) var hostsError: String?
     /// When the sidebar last asked for `hosts`.
     @ObservationIgnored private var hostsReadAt: Date?
+    /// Monotonic counter guarding `hosts` and `hostsError` writes so a stale
+    /// in-flight background refresh cannot overwrite a newer foreground read.
+    @ObservationIgnored private var hostsGeneration: UInt64 = 0
     /// How often the sidebar asks your machines how busy they are.
     static let hostsRefreshInterval: TimeInterval = 30
+
+    private nonisolated func readHosts() async -> Result<[AppSpaceHost], Error> {
+        do {
+            return .success(try await backend.hosts())
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    private func applyHosts(_ result: Result<[AppSpaceHost], Error>, generation: UInt64) {
+        guard generation == hostsGeneration else { return }
+        switch result {
+        case .success(let found):
+            hosts = found
+            hostsError = nil
+        case .failure(let error):
+            hostsError = Self.hostsErrorMessage(error)
+        }
+    }
+
+    static func hostsErrorMessage(_ error: Error) -> String {
+        if error is TimeoutError {
+            return "Could not check your other computers within \(Int(LiveSpacesBackend.probeSeconds)) s. Try again."
+        }
+        let detail = LiveSpacesBackend.words(error).trimmingCharacters(in: .whitespacesAndNewlines)
+        if detail.isEmpty {
+            return "Could not load your other computers. Try again."
+        }
+        return "Could not load your other computers: \(detail)"
+    }
 
     /// Reads your machines that provide Spaces again (how busy each is).
     func refreshHosts() async {
         hostsReadAt = Date()
-        hosts = await backend.hosts()
+        hostsGeneration &+= 1
+        let generation = hostsGeneration
+        applyHosts(await readHosts(), generation: generation)
     }
 
     /// The one short line under one of your machines in the sidebar ("3
     /// running · 40% CPU", "Paused"); `nil` for any other row, or while the
     /// machine is offline or reports no load.
     func hostLoadLine(_ rowId: String) -> String? {
-        guard rowId.hasPrefix("relay:") else { return nil }
-        let id = String(rowId.dropFirst("relay:".count))
-        return hosts.first { $0.id == id }.flatMap { appHostLoadText(host: $0) }
+        if rowId.hasPrefix("relay:") {
+            let id = String(rowId.dropFirst("relay:".count))
+            return hosts.first { $0.via == "relay" && $0.id == id }.flatMap { appHostLoadText(host: $0) }
+        }
+        guard let space = spaces.first(where: { $0.id == rowId }),
+              let id = Self.directHostId(space) else { return nil }
+        return hosts.first { $0.via == "direct" && ($0.id == id || $0.id == space.id) }.flatMap { appHostLoadText(host: $0) }
     }
 
     /// Which Lume macOS Spaces run on (`runtime.lume`), once read.
@@ -1286,8 +1346,15 @@ public final class AppModel {
         // that machine's own record of the Space it is creating is not a
         // second row next to this one, and a failure names the machine.
         let machine = args.on.hasPrefix("host:") ? String(args.on.dropFirst("host:".count)) : nil
+        let isDirect = machine.map { id in
+            if let host = hosts.first(where: { $0.id == id }) {
+                return host.via == "direct"
+            }
+            guard hosts.isEmpty || id.hasPrefix("direct:") else { return false }
+            return spaces.contains { Self.isDirectHost($0) && ($0.id == id || Self.directHostId($0) == id) }
+        } ?? false
         sendCreate(.start(id: pendingId, name: args.name ?? "", os: os,
-                          provider: args.on == "local" ? .local : .relay,
+                          provider: args.on == "local" ? .local : (isDirect ? .direct : .relay),
                           now: Self.nowMs(),
                           image: args.image, kind: args.kind, hostArch: Self.hostArch, gpu: args.gpu != nil,
                           host: machine, hostName: machine.flatMap(machineName(of:)), parent: nil))
@@ -1297,10 +1364,12 @@ public final class AppModel {
     }
 
     /// The name of one of your machines, from the Spaces it provides (or its
-    /// own entry on the relay).
+    /// own entry on the relay or direct host list).
     private func machineName(of id: String) -> String? {
         spaces.first { $0.id == "relay:\(id)" }?.name
             ?? spaces.first { $0.host == id && $0.hostName != nil }?.hostName
+            ?? hosts.first { $0.id == id }?.name
+            ?? spaces.first { Self.isDirectHost($0) && ($0.id == id || Self.directHostId($0) == id) }?.name
     }
 
     /// Asks for macOS Local Network access before a macOS Space is created

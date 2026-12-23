@@ -3,7 +3,7 @@
 
 //! The platform-adapter contract for the browser-tool surface.
 //!
-//! Core owns schemas, semantics, CDP handling, the target/ref store,
+//! Core owns schemas, CDP handling, target and tab bindings,
 //! lifecycle cleanup, and correlation. Platform crates own everything
 //! that requires OS identity: process fingerprints, native window
 //! metadata, browser classification, loopback-endpoint ownership, and
@@ -20,6 +20,34 @@ use super::refusal::BrowserRefusal;
 use super::types::{
     BrowserClassification, BrowserProduct, NativeWindowInfo, OwnedEndpoint, ProcessFingerprint,
 };
+
+/// Foreground activity observed while launching a driver-owned isolated
+/// browser, returned just before `browser_prepare` finishes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IsolatedLaunchForeground {
+    /// The browser came to the front (or raised a window above the user's
+    /// frontmost window) during startup, even if the guard restored the prior
+    /// app or another app took the front before the call returned.
+    pub came_forward: bool,
+    /// The platform's launch guard already restored the prior frontmost app
+    /// after the browser came forward.
+    pub restored_frontmost: bool,
+    /// Whether core may still call [`BrowserPlatform::restore_frontmost_app`]
+    /// if the browser is currently frontmost. `false` when the guard stood
+    /// down after a user or driver focus change, or when the platform already
+    /// finished its own bounded restore pass.
+    pub may_restore: bool,
+}
+
+impl Default for IsolatedLaunchForeground {
+    fn default() -> Self {
+        Self {
+            came_forward: false,
+            restored_frontmost: false,
+            may_restore: true,
+        }
+    }
+}
 
 /// Root process of a driver-owned isolated browser that core launched.
 ///
@@ -43,6 +71,15 @@ pub trait IsolatedBrowserProcess: Send {
     fn with_browser_file_authority(&self, work: &mut dyn FnMut()) -> std::io::Result<()> {
         work();
         Ok(())
+    }
+
+    /// Snapshot (and, on platforms with an in-call launch guard, settle and
+    /// finalize) foreground activity observed during startup. `runtime_pid` is
+    /// `Some` with the attested browser pid when startup succeeded (differing
+    /// from [`Self::id`] after a launcher-stub handoff), or `None` when startup
+    /// failed and no settle wait should run.
+    fn finish_launch_foreground(&mut self, _runtime_pid: Option<i64>) -> IsolatedLaunchForeground {
+        IsolatedLaunchForeground::default()
     }
 }
 
@@ -271,42 +308,6 @@ pub enum BrowserConsentOutcome {
     NotPresent,
 }
 
-/// Visual-only feedback for an already-authorized browser mutation.
-///
-/// This is deliberately separate from input delivery: platform adapters may
-/// animate an agent cursor, but must never synthesize input, activate a
-/// browser, or change whether the browser action succeeds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BrowserVisualActionKind {
-    Click,
-    Type,
-    Hover,
-    RightClick,
-    DoubleClick,
-    Scroll,
-    Drag,
-}
-
-#[derive(Debug, Clone)]
-pub struct BrowserVisualAction {
-    pub session: String,
-    pub window_id: u64,
-    /// Real CDP page target that owns this cursor. Platform adapters may use
-    /// it to keep several session cursors associated with separate tabs.
-    pub cdp_target_id: String,
-    /// Live, non-activating page-visibility proof collected immediately
-    /// before the action. False also covers an unavailable proof so visual
-    /// feedback fails closed instead of appearing over the wrong tab.
-    pub tab_is_active: bool,
-    /// Screen coordinates in the platform-normalized device-independent
-    /// space used by [`NativeWindowInfo::bounds`]. Child-frame or
-    /// untrustworthy geometry intentionally produces no visual point while
-    /// still allowing the platform to update active-tab visibility.
-    pub screen_x: Option<f64>,
-    pub screen_y: Option<f64>,
-    pub kind: BrowserVisualActionKind,
-}
-
 /// A live watch from [`BrowserPlatform::watch_browser_foreground`] or
 /// [`BrowserPlatform::guard_background_attach`]. Dropping it stops the watch.
 pub trait BrowserForegroundWatch: Send {
@@ -333,8 +334,9 @@ pub struct PrepareSideEffects {
     pub focused_setup_address_field: bool,
     pub foregrounded_window: bool,
     pub injected_global_input: bool,
-    /// A foreground attachment left the browser in front, and the app that
-    /// was in front before the call was brought back.
+    /// A foreground attachment or isolated browser launch brought the browser
+    /// to the front, and the app that was in front before the call was brought
+    /// back.
     pub restored_frontmost_app: bool,
 }
 
@@ -465,12 +467,6 @@ pub trait BrowserPlatform: Send + Sync {
     fn restore_frontmost_app(&self, _previous_pid: i64, _browser_pid: i64) -> bool {
         false
     }
-
-    /// Best-effort, visual-only feedback for an authorized browser action.
-    /// The default is a no-op so platforms without an agent-cursor overlay do
-    /// not change behavior. Implementations must not deliver input or alter
-    /// focus/z-order; failures are intentionally not part of browser results.
-    async fn visualize_browser_action(&self, _action: BrowserVisualAction) {}
 
     /// Classify `pid`: is it a browser, which engine family, can it do
     /// CDP at all. Must not have side effects.
@@ -683,10 +679,6 @@ mod tests {
                     "the driver launches the isolated browser with its own credentials",
                 ),
                 (
-                    "security_prompt_open",
-                    "isolated launches pass --password-store=basic, so no keyring prompt is raised",
-                ),
-                (
                     "existing_profile_attach_background_limitation",
                     "existing-profile attachment does not bring the browser forward",
                 ),
@@ -746,15 +738,7 @@ mod tests {
                 ),
                 (
                     "watch_browser_foreground",
-                    "not implemented: a foreground attachment leaves the browser in front",
-                ),
-                (
-                    "frontmost_app_pid",
-                    "not implemented: a foreground attachment leaves the browser in front",
-                ),
-                (
-                    "restore_frontmost_app",
-                    "not implemented: a foreground attachment leaves the browser in front",
+                    "not implemented: isolated launches use the spawn guard and end-of-call frontmost checks",
                 ),
             ],
         ),
@@ -809,7 +793,7 @@ mod tests {
             .map(|(name, _)| name.as_str())
             .collect();
         assert!(
-            defaulted.contains("visualize_browser_action")
+            defaulted.contains("standalone_trusted_input_background_limitation")
                 && defaulted.contains("discover_spawned_endpoint"),
             "trait parse lost known defaulted methods: {defaulted:?}"
         );

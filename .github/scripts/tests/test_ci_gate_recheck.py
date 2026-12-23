@@ -13,12 +13,13 @@ import ci_gate_recheck as recheck  # noqa: E402
 
 RECHECK = yaml.safe_load((WORKFLOWS / 'ci-gate-recheck.yml').read_text())
 GATE_TEXT = (WORKFLOWS / 'ci-gate.yml').read_text()
+# The same jq predicate now filters the run list and the queue inventory.
+GATE_EXCLUSIONS = re.compile(re.search(r'scope_jq=.*?test\("([^"]+)"\)', GATE_TEXT).group(1))
 
 
 def gate_waits_on(path: Path) -> bool:
     """Mirror the gate's run filter: pull_request runs, minus the workflows it skips."""
-    skip = re.search(r'test\(\\"(claude-auto-fix[^"]*)\\"\)', GATE_TEXT).group(1).replace('\\\\', '\\')
-    if path.name in ('ci-gate.yml', 'ci-gate-recheck.yml') or re.search(skip, '/' + path.name):
+    if path.name in ('ci-gate.yml', 'ci-gate-recheck.yml') or GATE_EXCLUSIONS.search('/' + path.name):
         return False
     on = yaml.safe_load(path.read_text()).get(True) or {}
     keys = [on] if isinstance(on, str) else list(on)
@@ -87,3 +88,17 @@ def test_a_fork_pull_request_is_found_by_its_owner_and_branch(monkeypatch):
     monkeypatch.setattr(recheck, 'gh', fake)
     recheck.decide('o/r', 'abc123', True, LATER, 'x')
     assert ('GET', 'repos/o/r/pulls?state=open&head=someone:fix&per_page=10') in fake.calls
+
+
+def test_local_ci_arriving_during_the_last_gate_read_is_not_lost(monkeypatch):
+    runs = iter([{**GATE, 'status': 'in_progress'}, GATE])
+    monkeypatch.setattr(recheck, 'newest_gate_run', lambda repo, sha: next(runs))
+    waits = []
+    monkeypatch.setattr(recheck.time, 'sleep', waits.append)
+    monkeypatch.setattr(recheck, 'gh', FakeGitHub(pulls=[PR]))
+    at = recheck.ts(GATE['updated_at']) - 2
+    assert recheck.decide('o/r', 'abc123', True, at, 'local-ci', signoff=True)[1] == 9
+    monkeypatch.setattr(recheck, 'newest_gate_run', lambda repo, sha: GATE)
+    assert recheck.decide('o/r', 'abc123', True, EARLIER, 'local-ci', signoff=True)[1] is None
+    assert recheck.decide('o/r', 'abc123', True, at, 'CI: Quick')[1] is None
+    assert waits == [recheck.SIGNOFF_GRACE]

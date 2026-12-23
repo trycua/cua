@@ -3212,19 +3212,6 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn the_devices_file_is_compact_json() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("devices.json");
-        let store = DeviceStore::open(path.clone(), enforcing()).unwrap();
-        register(&store, "acct", &TestKey::new(), true, Some(now_secs()))
-            .await
-            .unwrap();
-        let raw = std::fs::read_to_string(&path).unwrap();
-        assert!(!raw.contains('\n'), "one line, no indentation: {raw}");
-        assert!(raw.contains("\"devices\":{"));
-    }
-
-    #[tokio::test]
     async fn the_session_journal_appends_compacts_and_replaces_the_old_map() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("devices.json");

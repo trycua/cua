@@ -27,6 +27,21 @@ from pathlib import Path
 
 BENCH = Path(__file__).resolve().parent.parent
 READY_LIMIT = 15.0
+STRIP_ENV = (
+    "WAYLAND_DISPLAY",
+    "AT_SPI_BUS_ADDRESS",
+    "GNOME_KEYRING_CONTROL",
+    "GNOME_KEYRING_PID",
+)
+KEYRING_BUS_NAMES = (
+    "org.freedesktop.secrets",
+    "org.gnome.keyring",
+    "org.gnome.keyring.Prompter",
+    "org.gnome.keyring.PrivatePrompter",
+    "org.gnome.keyring.SystemPrompter",
+    "org.kde.kwalletd5",
+    "org.kde.kwalletd6",
+)
 
 
 class State:
@@ -343,6 +358,52 @@ def _run_session(ev, ledger, log, runtime, command, grace, components) -> int:
 _LEAK: list[int] = []
 
 
+def _session_dbus_conf() -> Path | None:
+    candidates: list[Path] = []
+    daemon = shutil.which("dbus-daemon")
+    if daemon:
+        resolved = Path(daemon).resolve()
+        if len(resolved.parents) >= 2:
+            candidates.append(resolved.parents[1] / "share" / "dbus-1" / "session.conf")
+    candidates.extend([Path("/usr/share/dbus-1/session.conf"), Path("/etc/dbus-1/session.conf")])
+    return next((path for path in candidates if path.is_file()), None)
+
+
+def _write_dbus_config(runtime: Path, base_conf: Path) -> Path:
+    from xml.sax.saxutils import escape
+
+    denies = "\n".join(
+        f'    <deny send_destination="{name}"/>\n    <deny own="{name}"/>'
+        for name in KEYRING_BUS_NAMES
+    )
+    text = (
+        "<busconfig>\n"
+        f"  <include>{escape(str(base_conf))}</include>\n"
+        '  <policy context="default">\n'
+        f"{denies}\n"
+        "  </policy>\n"
+        "</busconfig>\n"
+    )
+    conf = runtime / "dbus-session.conf"
+    conf.write_text(text, encoding="utf-8")
+    return conf
+
+
+def _dbus_argv(runtime: Path, write_fd: int) -> list[str]:
+    base_conf = _session_dbus_conf()
+    mode = (
+        [f"--config-file={_write_dbus_config(runtime, base_conf)}"] if base_conf else ["--session"]
+    )
+    return [
+        "dbus-daemon",
+        *mode,
+        "--nofork",
+        "--nopidfile",
+        f"--address=unix:tmpdir={runtime}",
+        f"--print-address={write_fd}",
+    ]
+
+
 def _start_components(ev, ledger, log, runtime, components):
     def add(role, proc):
         components.append((role, proc))
@@ -352,7 +413,7 @@ def _start_components(ev, ledger, log, runtime, components):
     auth = runtime / "Xauthority"
     _write_cookie(auth)
     base = os.environ.copy()
-    for k in ("WAYLAND_DISPLAY", "AT_SPI_BUS_ADDRESS"):
+    for k in STRIP_ENV:
         base.pop(k, None)
 
     r, w = os.pipe()
@@ -378,8 +439,7 @@ def _start_components(ev, ledger, log, runtime, components):
     r, w = os.pipe()
     try:
         dbus = _start_group(
-            ["dbus-daemon", "--session", "--nofork", "--nopidfile",
-             f"--address=unix:tmpdir={runtime}", f"--print-address={w}"],
+            _dbus_argv(runtime, w),
             log=ev / "dbus.log", env=env, pass_fds=(w,),
         )  # fmt: skip
     except OSError:

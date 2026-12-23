@@ -120,7 +120,7 @@ Windows needs an interactive desktop, native UIA and named-pipe transport; testk
 
 ## Execution status and maintenance
 
-The Linux X11 proof runs in CI: `.github/workflows/e2e-rust-linux.yml`, job "Linux / verification skill proof" (`verify-skill`), on skill and driver pull requests or `workflow_dispatch` with `lane=verify`, with retries off and a 25-minute bound. Its first recorded pass is [run 42399619203](https://github.com/trycua/cua/actions/runs/42399619203), and its `verify-cua-driver-evidence` artifact keeps the evidence even on failure. When the host can't run X11, cite that job at the PR head instead of skipping the lane. See [execution instructions and stand-ins](execution.md). Claim proof only after both click cells deliver and all required evidence survives cleanup; setup logs alone do not prove delivery or owned-process teardown.
+The Linux X11 proof runs in CI: `.github/workflows/e2e-rust-linux.yml`, job "Linux / verification skill proof" (`verify-skill`), on pull requests labeled `e2e-gate`, in the merge queue for applicable skill and driver changes, or via `workflow_dispatch` with `lane=verify`, with retries off and a 25-minute bound. Its first recorded pass is [run 42399619203](https://github.com/trycua/cua/actions/runs/42399619203), and its `verify-cua-driver-evidence` artifact keeps the evidence even on failure. When the host can't run X11, cite that job at the PR head instead of skipping the lane. See [execution instructions and stand-ins](execution.md). Claim proof only after both click cells deliver and all required evidence survives cleanup; setup logs alone do not prove delivery or owned-process teardown.
 
 ## Verdict
 

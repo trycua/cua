@@ -19,9 +19,6 @@ async def exercise(c, fx):
     assert info.labels == {}
     assert [s.labels for s in await spaces.list()] == [{}]
 
-    opts = cua.SpaceCreateOptions(labels={"team": "research", "run": "7"})
-    assert opts.labels == {"team": "research", "run": "7"}
-    assert cua.SpaceCreateOptions().labels == {}
 
     bad = {
         "empty key": {"": "v"},
@@ -30,10 +27,9 @@ async def exercise(c, fx):
         "long value": {"k": "v" * 257},
         "too many": TOO_MANY,
     }
-    for what, labels in bad.items():
+    for labels in bad.values():
         with pytest.raises(cua.CuaError.InvalidArgument):
             await spaces.create(cua.SpaceCreateOptions(on="local", labels=labels))
-        assert what
     # A durable or reused Space cannot take labels.
     for extra in ({"durable": True}, {"reuse": True}):
         with pytest.raises(cua.CuaError.InvalidArgument, match="labels"):

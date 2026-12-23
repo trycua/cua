@@ -373,6 +373,11 @@ final class LumeController {
                     }
                     if live == true {
                         isRunning = true
+                    } else if hasActiveRunLock(vmDir: vmDir) {
+                        isRunning = true
+                        Logger.info(
+                            "VM run lock is held despite unverified VNC-disabled session marker; preserving it",
+                            metadata: ["name": vmName])
                     } else if live == false {
                         vmDir.clearSession()
                         Logger.info(
@@ -389,11 +394,27 @@ final class LumeController {
                     // Parse VNC port from URL like "vnc://:password@127.0.0.1:62295"
                     isRunning = true
                     vncUrl = url
+                } else if hasActiveRunLock(vmDir: vmDir) {
+                    // The exclusive run lock is still held (for example, while
+                    // restoring saved state or if the VNC port probe timed out).
+                    // Preserve the marker without surfacing its unverified URL.
+                    isRunning = true
+                    sessionSuppressesVNCUrl = true
+                    Logger.info(
+                        "VM run lock is held despite unverified VNC session marker; preserving it",
+                        metadata: ["name": vmName])
                 } else {
                     // Stale session file - VNC port not in use, clean it up
                     vmDir.clearSession()
                     Logger.info("Cleaned up stale session file", metadata: ["name": vmName])
                 }
+            } else if hasActiveRunLock(vmDir: vmDir) {
+                // `sessions.json` is missing or unreadable (for example, removed
+                // while another process runs the VM, or before startup writes
+                // it). The exclusive lock on `config.json` still proves an
+                // active run without spawning `lsof` or contacting the daemon.
+                isRunning = true
+                sessionSuppressesVNCUrl = true
             }
         }
 
@@ -427,6 +448,27 @@ final class LumeController {
             ipAddress: ipAddress,
             sshAvailable: sshAvailable
         )
+    }
+
+    /// Returns true when a VM run holds the exclusive `flock` on `config.json`.
+    ///
+    /// Both `VM.run` and `MacDiskResizer` take an exclusive lock on
+    /// `config.json`, while only an offline resize also holds the sibling
+    /// resize guard exclusively (`VM.run` takes it shared) or arms
+    /// `resize.lock.json`. Probing is read-only so `list` and `get` never
+    /// contend with each other or a starting VM.
+    private func hasActiveRunLock(vmDir: VMDirectory) -> Bool {
+        guard RunOwner.lockHeld(vmDir.configPath.url) == true else {
+            return false
+        }
+        guard !vmDir.hasResizeMarker(),
+              RunOwner.lockHeld(vmDir.resizeGuardPath.url) != true else {
+            return false
+        }
+        // Re-check `config.json` after confirming the resize guard is not held
+        // exclusively so a resize that released `config.json` and then its
+        // guard between the two checks cannot be misread as a running VM.
+        return RunOwner.lockHeld(vmDir.configPath.url) == true
     }
 
 
@@ -1118,7 +1160,14 @@ final class LumeController {
                 try? resizeGuard.close()
             }
             try validateNoPendingResize(vmDir, name: normalizedName)
-            
+            // Also guard against deleting a VM whose `config.json` run lock is
+            // held without the resize guard (for example, if the guard file was
+            // removed or an older Lume process owns the VM). We already hold the
+            // resize guard exclusively, so no offline resize can own `config.json`.
+            if RunOwner.lockHeld(vmDir.configPath.url) == true {
+                throw DiskResizeError.vmRunning(normalizedName)
+            }
+
             try vmDir.delete()
             // The guard lives next to the VM directory; unlink it while
             // still holding the exclusive lock so a deleted VM leaves no
@@ -1355,6 +1404,7 @@ final class LumeController {
         forwards: [UInt16] = [],
         hostDevices: HostDeviceOptions = .all,
         guestTimePort: UInt32? = nil,
+        vsockUnixForwards: [VsockUnixForward] = [],
         telemetryTransport: TelemetryTransport = .cli
     ) async throws {
         let normalizedName = normalizeVMName(name: name)
@@ -1385,7 +1435,7 @@ final class LumeController {
                 "usb_storage_devices": "\(usbMassStoragePaths?.count ?? 0)",
                 "additional_disks": "\(additionalDiskPaths?.count ?? 0)",
                 "network_override": networkMode?.description ?? "vm-config",
-                "audio_device": "\(hostDevices.audio)",
+                "audio_device": hostDevices.audio.rawValue,
                 "clipboard_device": "\(hostDevices.clipboard)",
             ])
 
@@ -1523,7 +1573,8 @@ final class LumeController {
                 vncPolicy: vncPolicy,
                 forwards: forwards,
                 hostDevices: hostDevices,
-                guestTimePort: guestTimePort)
+                guestTimePort: guestTimePort,
+                vsockUnixForwards: vsockUnixForwards)
             // `run` returns once the guest has stopped, including when it shut
             // itself down, so the VM no longer runs in this process.
             SharedVM.shared.removeVM(name: normalizedName, ifSame: vm)

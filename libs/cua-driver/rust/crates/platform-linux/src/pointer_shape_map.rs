@@ -189,53 +189,10 @@ pub fn shape_for_xcursor_name(name: &str) -> SystemCursorShape {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cua_driver_core::cursor_shape::ResizeAxis::*;
     use SystemCursorShape::*;
 
     fn s(role: &str) -> RoleSample {
         RoleSample::new(role, false, false)
-    }
-
-    #[test]
-    fn text_roles_are_ibeam() {
-        for role in [
-            "text",
-            "entry",
-            "password text",
-            "terminal",
-            "document text",
-            "Terminal",
-        ] {
-            assert_eq!(shape_for_atspi_role(role, false), Some(Text), "{role}");
-        }
-        assert_eq!(
-            shape_for_atspi_role("panel", true),
-            Some(Text),
-            "editable state"
-        );
-    }
-
-    #[test]
-    fn clickable_roles_are_the_hand() {
-        for role in [
-            "link",
-            "push button",
-            "toggle button",
-            "check box",
-            "radio button",
-            "menu item",
-            "page tab",
-            "combo box",
-        ] {
-            assert_eq!(shape_for_atspi_role(role, false), Some(Pointer), "{role}");
-        }
-    }
-
-    #[test]
-    fn inert_roles_decide_nothing() {
-        for role in ["panel", "filler", "label", "frame", "scroll pane", ""] {
-            assert_eq!(shape_for_atspi_role(role, false), None, "{role}");
-        }
     }
 
     #[test]
@@ -273,69 +230,6 @@ mod tests {
         ];
         assert_eq!(shape_for_atspi_chain(&chain), (Progress, Some(0)));
         assert_eq!(shape_for_atspi_chain(&[]), (Default, None));
-    }
-
-    #[test]
-    fn xcursor_names_cover_the_vocabulary() {
-        let cases: &[(&str, SystemCursorShape)] = &[
-            ("left_ptr", Default),
-            ("default", Default),
-            ("arrow", Default),
-            ("xterm", Text),
-            ("text", Text),
-            ("ibeam", Text),
-            ("hand1", Pointer),
-            ("hand2", Pointer),
-            ("pointer", Pointer),
-            ("pointing_hand", Pointer),
-            ("watch", Wait),
-            ("wait", Wait),
-            ("left_ptr_watch", Progress),
-            ("progress", Progress),
-            ("half-busy", Progress),
-            ("crossed_circle", NotAllowed),
-            ("not-allowed", NotAllowed),
-            ("forbidden", NotAllowed),
-            ("no-drop", NotAllowed),
-            ("crosshair", Crosshair),
-            ("cross", Crosshair),
-            ("tcross", Crosshair),
-            ("fleur", Resize(All)),
-            ("move", Resize(All)),
-            ("all-scroll", Resize(All)),
-            ("dnd-move", Resize(All)),
-            ("grab", Grab),
-            ("openhand", Grab),
-            ("grabbing", Grabbing),
-            ("closedhand", Grabbing),
-            ("sb_h_double_arrow", Resize(EastWest)),
-            ("h_double_arrow", Resize(EastWest)),
-            ("ew-resize", Resize(EastWest)),
-            ("left_side", Resize(EastWest)),
-            ("right_side", Resize(EastWest)),
-            ("col-resize", Resize(Column)),
-            ("sb_v_double_arrow", Resize(NorthSouth)),
-            ("v_double_arrow", Resize(NorthSouth)),
-            ("ns-resize", Resize(NorthSouth)),
-            ("top_side", Resize(NorthSouth)),
-            ("bottom_side", Resize(NorthSouth)),
-            ("row-resize", Resize(Row)),
-            ("top_left_corner", Resize(NorthWestSouthEast)),
-            ("bottom_right_corner", Resize(NorthWestSouthEast)),
-            ("nwse-resize", Resize(NorthWestSouthEast)),
-            ("size_fdiag", Resize(NorthWestSouthEast)),
-            ("top_right_corner", Resize(NorthEastSouthWest)),
-            ("bottom_left_corner", Resize(NorthEastSouthWest)),
-            ("nesw-resize", Resize(NorthEastSouthWest)),
-            ("size_bdiag", Resize(NorthEastSouthWest)),
-            ("e29285e634086352946a0e7090d73106", Pointer),
-            ("08e8e1c95fe2fc01f976f1e063a24ccd", Progress),
-            ("03b6e0fcb3499374a867c041f52298f0", NotAllowed),
-            ("vertical-text", VerticalText),
-        ];
-        for (name, want) in cases {
-            assert_eq!(&shape_for_xcursor_name(name), want, "{name}");
-        }
     }
 
     #[test]

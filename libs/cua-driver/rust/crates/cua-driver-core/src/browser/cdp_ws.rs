@@ -15,6 +15,7 @@
 //! Only loopback `ws://` URLs are accepted: the endpoint is a local
 //! browser the platform adapter proved we own, never a remote service.
 
+use super::state::BrowserState;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
@@ -26,13 +27,16 @@ use serde::Deserialize;
 use serde_json::Value;
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, Mutex};
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{protocol::WebSocketConfig, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(20);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+// Chromium sends each CDP response as one frame. Allow that frame to use the
+// existing 64 MiB message budget instead of tungstenite's smaller 16 MiB default.
+const MAX_CDP_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 /// Upper bound for a first existing-profile dial, whose handshake the browser
 /// holds until its remote-debugging prompt is answered. Longer than the
 /// person-consent bound of `browser_prepare`, which cancels the dial first.
@@ -46,47 +50,83 @@ pub enum CdpMethodPolicy {
     ExistingProfile,
 }
 
-const EXISTING_PROFILE_METHODS: &[&str] = &[
+// This is the entire caller-directed surface. No browser/target management,
+// network interception, storage, debugging, file input, or download commands.
+// Only the driver can send the setup and target-management commands below.
+const TAB_METHODS: &[&str] = &[
+    "Accessibility.getAXNodeAndAncestors",
+    "Accessibility.getChildAXNodes",
     "Accessibility.getFullAXTree",
-    "Browser.getWindowBounds",
-    "Browser.getWindowForTarget",
-    "Browser.setDownloadBehavior",
+    "Accessibility.getPartialAXTree",
+    "Accessibility.getRootAXNode",
+    "Accessibility.queryAXTree",
     "DOM.describeNode",
+    "DOM.disable",
+    "DOM.discardSearchResults",
+    "DOM.enable",
     "DOM.focus",
+    "DOM.getAttributes",
     "DOM.getBoxModel",
+    "DOM.getContentQuads",
     "DOM.getDocument",
+    "DOM.getFrameOwner",
     "DOM.getNodeForLocation",
+    "DOM.getOuterHTML",
+    "DOM.getSearchResults",
+    "DOM.performSearch",
+    "DOM.pushNodesByBackendIdsToFrontend",
+    "DOM.querySelector",
+    "DOM.querySelectorAll",
+    "DOM.requestChildNodes",
+    "DOM.requestNode",
     "DOM.resolveNode",
     "DOM.scrollIntoViewIfNeeded",
-    "DOM.setFileInputFiles",
-    "DOMSnapshot.captureSnapshot",
-    "Emulation.setFocusEmulationEnabled",
+    "Emulation.resetPageScaleFactor",
+    "Emulation.setEmulatedMedia",
+    "Emulation.setPageScaleFactor",
     "Input.dispatchKeyEvent",
     "Input.dispatchMouseEvent",
+    "Input.dispatchTouchEvent",
+    "Input.imeSetComposition",
     "Input.insertText",
     "Page.bringToFront",
     "Page.captureScreenshot",
-    "Page.enable",
     "Page.getFrameTree",
     "Page.getLayoutMetrics",
+    "Page.getNavigationHistory",
     "Page.handleJavaScriptDialog",
     "Page.navigate",
+    "Page.navigateToHistoryEntry",
+    "Page.reload",
     "Runtime.callFunctionOn",
     "Runtime.evaluate",
-    "Target.activateTarget",
+    "Runtime.getProperties",
+    "Runtime.releaseObject",
+    "Runtime.releaseObjectGroup",
+];
+
+const EXISTING_PROFILE_INTERNAL_METHODS: &[&str] = &[
+    "Browser.getWindowBounds",
+    "Browser.getWindowForTarget",
+    "Page.enable",
+    "Page.setLifecycleEventsEnabled",
     "Target.attachToTarget",
-    "Target.detachFromTarget",
     "Target.getTargetInfo",
     "Target.getTargets",
     "Target.setAutoAttach",
 ];
 
 impl CdpMethodPolicy {
+    pub(crate) fn allows_tab_command(method: &str) -> bool {
+        TAB_METHODS.binary_search(&method).is_ok()
+    }
+
     fn allows(self, method: &str) -> bool {
-        match self {
-            Self::Unrestricted => true,
-            Self::ExistingProfile => EXISTING_PROFILE_METHODS.binary_search(&method).is_ok(),
-        }
+        self == Self::Unrestricted
+            || Self::allows_tab_command(method)
+            || EXISTING_PROFILE_INTERNAL_METHODS
+                .binary_search(&method)
+                .is_ok()
     }
 }
 
@@ -132,6 +172,14 @@ pub struct CdpDialogState {
     /// Chromium answers every other session `No dialog is showing`, so the
     /// driver cannot resolve it, yet the page stays blocked until it closes.
     pub detached: bool,
+}
+
+/// A protocol interruption is distinct from an exception thrown by page code.
+#[derive(Debug, thiserror::Error)]
+#[error("CDP {method} failed (-32000): {message}")]
+pub(super) struct ContextGone {
+    method: String,
+    message: String,
 }
 
 /// What the reader routed back for one in-flight call.
@@ -201,14 +249,22 @@ fn leading_reply_id(text: &str) -> Option<u64> {
 struct Demux {
     pending: StdMutex<HashMap<u64, oneshot::Sender<CallOutcome>>>,
     subscribers: StdMutex<Vec<mpsc::UnboundedSender<CdpEvent>>>,
-    session_targets: StdMutex<HashMap<String, String>>,
-    dialogs: StdMutex<HashMap<String, CdpDialogState>>,
-    /// Target id -> the session holding its emulated media override. Chromium
-    /// keeps an `Emulation.*` override only while the session that set it
-    /// stays attached, so clearing it must reuse that session.
-    media_override_sessions: StdMutex<HashMap<String, String>>,
-    next_dialog_generation: AtomicU64,
+    state: BrowserState,
+    // Opaque, session-scoped tab capability -> flattened CDP session.
+    // DOM node ids and remote object handles are local to that attachment.
+    tab_sessions: StdMutex<HashMap<String, String>>,
     closed: AtomicBool,
+}
+
+// An outer deadline (for example, waiting for a renderer to become ready)
+// can drop a call before its own timeout. Remove its reply sender even if
+// that renderer never responds.
+struct PendingCall<'a>(&'a Demux, u64);
+
+impl Drop for PendingCall<'_> {
+    fn drop(&mut self) {
+        self.0.pending.lock().unwrap().remove(&self.1);
+    }
 }
 
 impl Demux {
@@ -218,9 +274,8 @@ impl Demux {
         // error, which `call` reports as a closed socket.
         self.pending.lock().unwrap().clear();
         self.subscribers.lock().unwrap().clear();
-        self.session_targets.lock().unwrap().clear();
-        self.dialogs.lock().unwrap().clear();
-        self.media_override_sessions.lock().unwrap().clear();
+        self.state.close();
+        self.tab_sessions.lock().unwrap().clear();
     }
 }
 
@@ -275,60 +330,16 @@ async fn read_loop(mut read: SplitStream<WsStream>, demux: Arc<Demux>) {
                     .map(str::to_owned),
                 params: v.get("params").cloned().unwrap_or(Value::Null),
             };
-            if let Some(session_id) = event.session_id.as_deref() {
-                let target_id = demux
-                    .session_targets
-                    .lock()
-                    .unwrap()
-                    .get(session_id)
-                    .cloned();
-                match event.method.as_str() {
-                    "Page.javascriptDialogOpening" => {
-                        let kind = match event.params.get("type").and_then(Value::as_str) {
-                            Some("alert") => "alert",
-                            Some("confirm") => "confirm",
-                            Some("prompt") => "prompt",
-                            Some("beforeunload") => "beforeunload",
-                            _ => "other",
-                        };
-                        let generation =
-                            demux.next_dialog_generation.fetch_add(1, Ordering::Relaxed);
-                        if let Some(target_id) = target_id {
-                            demux.dialogs.lock().unwrap().insert(
-                                target_id,
-                                CdpDialogState {
-                                    generation,
-                                    kind: kind.to_owned(),
-                                    session_id: session_id.to_owned(),
-                                    detached: false,
-                                },
-                            );
-                        }
-                    }
-                    "Page.javascriptDialogClosed" => {
-                        if let Some(target_id) = target_id {
-                            demux.dialogs.lock().unwrap().remove(&target_id);
-                        }
-                    }
-                    _ => {}
-                }
-            } else if event.method == "Target.detachedFromTarget" {
-                // A detached session reports nothing more and cannot resolve
-                // its dialog, but the page stays blocked. Keep the record,
-                // marked unresolvable, so callers fail fast; the next attach
-                // subscribes a new session whose close event clears it.
-                if let Some(session_id) = event.params.get("sessionId").and_then(Value::as_str) {
-                    demux.session_targets.lock().unwrap().remove(session_id);
+            // Apply events in wire order before delivering any subsequent
+            // reply. State does not depend on a lagging subscriber task.
+            demux.state.event(&event);
+            if event.method == "Target.detachedFromTarget" && event.session_id.is_none() {
+                if let Some(session_id) = event.params["sessionId"].as_str() {
                     demux
-                        .media_override_sessions
+                        .tab_sessions
                         .lock()
                         .unwrap()
-                        .retain(|_, owner| owner != session_id);
-                    for dialog in demux.dialogs.lock().unwrap().values_mut() {
-                        if dialog.session_id == session_id {
-                            dialog.detached = true;
-                        }
-                    }
+                        .retain(|_, id| id != session_id);
                 }
             }
             demux
@@ -352,9 +363,18 @@ pub struct CdpConnection {
 
 impl Drop for CdpConnection {
     fn drop(&mut self) {
-        self.reader.abort();
-        self.demux.close();
+        self.close();
     }
+}
+
+/// Whether the browser answered the WebSocket upgrade with HTTP 403, Chromium's reply to a connection its approval prompt denied.
+pub(crate) fn handshake_refused(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<tokio_tungstenite::tungstenite::Error>(),
+            Some(tokio_tungstenite::tungstenite::Error::Http(response)) if response.status() == 403
+        )
+    })
 }
 
 impl CdpConnection {
@@ -364,17 +384,23 @@ impl CdpConnection {
 
     async fn connect_within(ws_url: &str, timeout: Duration) -> anyhow::Result<Self> {
         validate_loopback_ws_url(ws_url).map_err(|e| anyhow::anyhow!(e))?;
-        let (ws, _resp) = tokio::time::timeout(timeout, tokio_tungstenite::connect_async(ws_url))
-            .await
-            .map_err(|_| anyhow::anyhow!("CDP connect to {ws_url} timed out"))??;
+        let config = WebSocketConfig {
+            max_frame_size: Some(MAX_CDP_MESSAGE_SIZE),
+            max_message_size: Some(MAX_CDP_MESSAGE_SIZE),
+            ..Default::default()
+        };
+        let (ws, _resp) = tokio::time::timeout(
+            timeout,
+            tokio_tungstenite::connect_async_with_config(ws_url, Some(config), false),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("CDP connect to {ws_url} timed out"))??;
         let (write, read) = ws.split();
         let demux = Arc::new(Demux {
             pending: StdMutex::new(HashMap::new()),
             subscribers: StdMutex::new(Vec::new()),
-            session_targets: StdMutex::new(HashMap::new()),
-            dialogs: StdMutex::new(HashMap::new()),
-            media_override_sessions: StdMutex::new(HashMap::new()),
-            next_dialog_generation: AtomicU64::new(1),
+            state: BrowserState::default(),
+            tab_sessions: StdMutex::new(HashMap::new()),
             closed: AtomicBool::new(false),
         });
         let reader = tokio::spawn(read_loop(read, demux.clone()));
@@ -407,6 +433,12 @@ impl CdpConnection {
         self.demux.closed.load(Ordering::SeqCst)
     }
 
+    /// Abort the reader task and fail any pending callers immediately.
+    pub(crate) fn close(&self) {
+        self.reader.abort();
+        self.demux.close();
+    }
+
     /// Subscribe to unsolicited CDP events. Delivery is in socket
     /// arrival order, and any event the endpoint emitted before a
     /// command's reply is already queued here by the time [`Self::call`]
@@ -418,70 +450,41 @@ impl CdpConnection {
         rx
     }
 
-    /// Associate the one Page-enabled dialog session with its exact target.
-    /// Later calls may use fresh attachment sessions, but dialog events keep
-    /// arriving on this bounded, persistent event session.
+    pub(super) fn tab_session(&self, tab_id: &str) -> Option<String> {
+        self.demux.tab_sessions.lock().unwrap().get(tab_id).cloned()
+    }
+
+    pub(super) fn remember_tab_session(&self, tab_id: &str, session_id: &str) {
+        self.demux
+            .tab_sessions
+            .lock()
+            .unwrap()
+            .insert(tab_id.into(), session_id.into());
+    }
+
+    pub(super) fn browser_state(&self) -> &BrowserState {
+        &self.demux.state
+    }
+
+    /// Associate the one Page-enabled event session with its exact target.
     pub fn register_dialog_session(&self, session_id: &str, target_id: &str) {
-        let mut sessions = self.demux.session_targets.lock().unwrap();
-        sessions.retain(|_, mapped_target| mapped_target != target_id);
-        sessions.insert(session_id.to_owned(), target_id.to_owned());
+        self.browser_state().register(session_id, target_id);
     }
 
     pub fn unregister_dialog_session(&self, session_id: &str, target_id: &str) {
-        let mut sessions = self.demux.session_targets.lock().unwrap();
-        if sessions.get(session_id).map(String::as_str) == Some(target_id) {
-            sessions.remove(session_id);
-        }
-    }
-
-    /// The session holding `target_id`'s emulated media override, if any.
-    pub fn media_override_session(&self, target_id: &str) -> Option<String> {
-        self.demux
-            .media_override_sessions
-            .lock()
-            .unwrap()
-            .get(target_id)
-            .cloned()
-    }
-
-    /// Record `session_id` as the holder of `target_id`'s media override.
-    /// Record it before sending the override, so a detach that lands while
-    /// the command is in flight removes it again.
-    pub fn set_media_override_session(&self, target_id: &str, session_id: &str) {
-        self.demux
-            .media_override_sessions
-            .lock()
-            .unwrap()
-            .insert(target_id.to_owned(), session_id.to_owned());
-    }
-
-    /// Forget `session_id` as `target_id`'s holder, unless another session
-    /// took over.
-    pub fn clear_media_override_session(&self, target_id: &str, session_id: &str) {
-        let mut sessions = self.demux.media_override_sessions.lock().unwrap();
-        if sessions.get(target_id).map(String::as_str) == Some(session_id) {
-            sessions.remove(target_id);
-        }
+        self.browser_state().unregister(session_id, Some(target_id));
     }
 
     pub fn has_dialog_session(&self, target_id: &str) -> bool {
-        self.demux
-            .session_targets
-            .lock()
-            .unwrap()
-            .values()
-            .any(|mapped_target| mapped_target == target_id)
+        self.browser_state().has_page(target_id)
     }
 
     pub fn dialog_state(&self, target_id: &str) -> Option<CdpDialogState> {
-        self.demux.dialogs.lock().unwrap().get(target_id).cloned()
+        self.browser_state().dialog(target_id)
     }
 
     pub fn clear_dialog_state(&self, target_id: &str, generation: u64) {
-        let mut dialogs = self.demux.dialogs.lock().unwrap();
-        if dialogs.get(target_id).map(|state| state.generation) == Some(generation) {
-            dialogs.remove(target_id);
-        }
+        self.browser_state().clear_dialog(target_id, generation);
     }
 
     /// Issue one CDP command and await its `id`-matched reply.
@@ -507,6 +510,35 @@ impl CdpConnection {
         params: Value,
         timeout: Duration,
     ) -> anyhow::Result<Value> {
+        let (_pending, reply) = self.send_command(session_id, method, params).await?;
+        Self::reply(reply, method, timeout).await
+    }
+
+    /// Finish writing before racing the response against a dialog. Even a
+    /// dialog opened by mousePressed must not suppress its matching release.
+    pub(super) async fn call_until_dialog(
+        &self,
+        target: &str,
+        session: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<anyhow::Result<Value>, CdpDialogState> {
+        let (_pending, reply) = match self.send_command(Some(session), method, params).await {
+            Ok(sent) => sent,
+            Err(error) => return Ok(Err(error)),
+        };
+        tokio::select! {
+            replied = Self::reply(reply, method, CALL_TIMEOUT) => Ok(replied),
+            opened = self.browser_state().dialog_opened(target) => Err(opened),
+        }
+    }
+
+    async fn send_command(
+        &self,
+        session_id: Option<&str>,
+        method: &str,
+        params: Value,
+    ) -> anyhow::Result<(PendingCall<'_>, oneshot::Receiver<CallOutcome>)> {
         let policy = self.method_policy();
         if !policy.allows(method) {
             anyhow::bail!(
@@ -519,11 +551,9 @@ impl CdpConnection {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.demux.pending.lock().unwrap().insert(id, tx);
-        // Close can race the initial check. If the reader cleared the
-        // pending map just before this insertion, remove the orphaned
-        // sender now instead of waiting for the call timeout.
+        let pending = PendingCall(&self.demux, id);
+        // Close can race the initial check and clear the map before insertion.
         if self.is_closed() {
-            self.demux.pending.lock().unwrap().remove(&id);
             anyhow::bail!("CDP socket closed before {method}");
         }
 
@@ -536,17 +566,35 @@ impl CdpConnection {
             writer.send(Message::Text(msg.to_string())).await
         };
         if let Err(e) = sent {
-            self.demux.pending.lock().unwrap().remove(&id);
             anyhow::bail!("CDP send failed during {method}: {e}");
         }
 
+        Ok((pending, rx))
+    }
+
+    async fn reply(
+        rx: oneshot::Receiver<CallOutcome>,
+        method: &str,
+        timeout: Duration,
+    ) -> anyhow::Result<Value> {
         match tokio::time::timeout(timeout, rx).await {
-            Err(_) => {
-                self.demux.pending.lock().unwrap().remove(&id);
-                anyhow::bail!("CDP {method} timed out after {timeout:?}")
-            }
+            Err(_) => anyhow::bail!("CDP {method} timed out after {timeout:?}"),
             Ok(Err(_)) => anyhow::bail!("CDP socket closed during {method}"),
             Ok(Ok(CallOutcome::Result(v))) => Ok(v),
+            Ok(Ok(CallOutcome::Error {
+                code: Some(-32000),
+                message,
+            })) if matches!(
+                message.trim_end_matches('.'),
+                "Execution context was destroyed" | "Inspected target navigated or closed"
+            ) =>
+            {
+                Err(ContextGone {
+                    method: method.to_owned(),
+                    message,
+                }
+                .into())
+            }
             Ok(Ok(CallOutcome::Error {
                 code: Some(code),
                 message,
@@ -943,13 +991,34 @@ impl CdpPool {
     /// Drop a (likely dead) unrestricted connection so the next call
     /// redials. Grant-owned sockets are never evicted by the legacy route.
     pub async fn evict(&self, ws_url: &str) {
-        let mut conns = self.inner.conns.lock().await;
-        if conns
-            .get(ws_url)
-            .is_some_and(|entry| entry.shared.is_none())
-        {
-            conns.remove(ws_url);
+        let removed = {
+            let mut conns = self.inner.conns.lock().await;
+            remove_unrestricted(&mut conns, ws_url)
+        };
+        if let Some(entry) = removed {
+            entry.conn.close();
         }
+    }
+
+    /// Synchronously drop and close a cached unrestricted connection when the
+    /// pool lock is uncontended. Returns `true` when the pool was inspected, or
+    /// `false` if the lock was held and callers should schedule [`Self::evict`].
+    pub(crate) fn try_evict(&self, ws_url: &str) -> bool {
+        let removed = {
+            let Ok(mut conns) = self.inner.conns.try_lock() else {
+                return false;
+            };
+            remove_unrestricted(&mut conns, ws_url)
+        };
+        if let Some(entry) = removed {
+            entry.conn.close();
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub(super) async fn lock_for_test(&self) -> TestPoolLock<'_> {
+        TestPoolLock(self.inner.conns.lock().await)
     }
 
     /// Release grant `generation`'s hold on the socket for `ws_url`, closing
@@ -999,6 +1068,22 @@ impl Default for CdpPool {
     }
 }
 
+#[cfg(test)]
+pub(super) struct TestPoolLock<'a>(
+    #[allow(dead_code)] tokio::sync::MutexGuard<'a, HashMap<String, PoolEntry>>,
+);
+
+fn remove_unrestricted(conns: &mut HashMap<String, PoolEntry>, ws_url: &str) -> Option<PoolEntry> {
+    if conns
+        .get(ws_url)
+        .is_some_and(|entry| entry.shared.is_none())
+    {
+        conns.remove(ws_url)
+    } else {
+        None
+    }
+}
+
 fn release_claimed_port(port: u16) {
     let mut global = claimed_ports().lock().unwrap();
     if let Some(count) = global.get_mut(&port) {
@@ -1041,6 +1126,47 @@ mod tests {
         ] {
             assert!(validate_loopback_ws_url(bad).is_err(), "{bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn only_a_403_answer_to_the_handshake_is_a_refusal() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn dial(answer: &'static [u8]) -> anyhow::Error {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 1024];
+                let _ = stream.read(&mut request).await;
+                let _ = stream.write_all(answer).await;
+            });
+            let url = format!("ws://127.0.0.1:{port}/devtools/browser/x");
+            match CdpConnection::connect(&url).await {
+                Ok(_) => panic!("the handshake must fail"),
+                Err(error) => error,
+            }
+        }
+
+        assert!(handshake_refused(
+            &dial(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n").await
+        ));
+        assert!(!handshake_refused(
+            &dial(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n").await
+        ));
+        assert!(!handshake_refused(&dial(b"").await));
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_renderer_call_releases_its_reply_slot() {
+        let server = MockCdpServer::start(StdArc::new(|_| MockReply::hang())).await;
+        let conn = CdpConnection::connect(&server.ws_url()).await.unwrap();
+        {
+            let mut call = Box::pin(conn.call(None, "Runtime.evaluate", json!({})));
+            assert!(futures_util::poll!(&mut call).is_pending());
+            assert_eq!(conn.demux.pending.lock().unwrap().len(), 1);
+        }
+        assert!(conn.demux.pending.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1276,6 +1402,21 @@ mod tests {
         server.abort();
     }
 
+    #[test]
+    fn tab_policy_is_a_strict_subset_of_reviewed_existing_profile_commands() {
+        assert!(TAB_METHODS.windows(2).all(|w| w[0] < w[1]));
+        assert!(EXISTING_PROFILE_INTERNAL_METHODS
+            .windows(2)
+            .all(|w| w[0] < w[1]));
+        for method in TAB_METHODS {
+            assert!(CdpMethodPolicy::ExistingProfile.allows(method), "{method}");
+        }
+        for method in EXISTING_PROFILE_INTERNAL_METHODS {
+            assert!(!CdpMethodPolicy::allows_tab_command(method), "{method}");
+            assert!(CdpMethodPolicy::ExistingProfile.allows(method), "{method}");
+        }
+    }
+
     #[tokio::test]
     async fn existing_profile_policy_rejects_fingerprint_and_interception_methods() {
         let seen = StdArc::new(StdMutex::new(Vec::<String>::new()));
@@ -1289,6 +1430,9 @@ mod tests {
         conn.restrict_to_existing_profile();
 
         for method in [
+            "Browser.setDownloadBehavior",
+            "DOM.setFileInputFiles",
+            "DOMSnapshot.captureSnapshot",
             "Runtime.enable",
             "Target.setDiscoverTargets",
             "Page.addScriptToEvaluateOnNewDocument",
@@ -1460,41 +1604,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_detached_session_stops_holding_its_media_override() {
-        let server = MockCdpServer::start(StdArc::new(|call| match call.method.as_str() {
-            "Target.detachFromTarget" => MockReply::ok(json!({})).with_events(vec![MockEvent {
-                method: "Target.detachedFromTarget".into(),
-                session_id: None,
-                params: json!({ "sessionId": call.params["sessionId"], "targetId": "page-target" }),
-            }]),
-            _ => MockReply::ok(json!({})),
-        }))
-        .await;
-        let conn = CdpConnection::connect(&server.ws_url()).await.unwrap();
-        conn.set_media_override_session("page-target", "tab-session-a");
-        conn.set_media_override_session("other-target", "tab-session-b");
-        conn.call(
-            None,
-            "Target.detachFromTarget",
-            json!({ "sessionId": "tab-session-a" }),
-        )
-        .await
-        .unwrap();
-        assert_eq!(conn.media_override_session("page-target"), None);
-        assert_eq!(
-            conn.media_override_session("other-target").as_deref(),
-            Some("tab-session-b")
-        );
-        // A stale clear leaves a newer holder in place.
-        conn.set_media_override_session("page-target", "tab-session-c");
-        conn.clear_media_override_session("page-target", "tab-session-a");
-        assert_eq!(
-            conn.media_override_session("page-target").as_deref(),
-            Some("tab-session-c")
-        );
-    }
-
-    #[tokio::test]
     async fn a_detached_dialog_session_marks_its_dialog_unresolvable() {
         let server = MockCdpServer::start(StdArc::new(|call| match call.method.as_str() {
             "Dialog.open" => MockReply::ok(json!({})).with_events(vec![MockEvent {
@@ -1575,6 +1684,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn oversized_cdp_frame_is_rejected_before_reading_its_payload() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = ws.next().await;
+            // Advertise a frame above the bound, without allocating or sending
+            // its payload. The reader must reject the header, not await 64 MiB.
+            let mut header = vec![0x81, 127];
+            header.extend_from_slice(&((64_u64 * 1024 * 1024) + 1).to_be_bytes());
+            ws.get_mut().write_all(&header).await.unwrap();
+            let _ = ws.next().await;
+        });
+        let conn = CdpConnection::connect(&format!("ws://127.0.0.1:{port}/devtools/browser/limit"))
+            .await
+            .unwrap();
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            conn.call(None, "DOM.getDocument", json!({})),
+        )
+        .await
+        .expect("an oversized header must not wait for its payload")
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "CDP socket closed during DOM.getDocument"
+        );
+        assert!(conn.is_closed());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn fragmented_cdp_message_keeps_the_aggregate_size_bound() {
+        use tokio_tungstenite::tungstenite::protocol::frame::{
+            coding::{Data, OpCode},
+            Frame,
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = ws.next().await;
+            // Each frame fits, but the complete message exceeds 64 MiB.
+            for (opcode, size, final_frame) in [
+                (Data::Text, 32 * 1024 * 1024, false),
+                (Data::Continue, 32 * 1024 * 1024 + 1, true),
+            ] {
+                let frame = Frame::message(vec![b' '; size], OpCode::Data(opcode), final_frame);
+                if ws.send(Message::Frame(frame)).await.is_err() {
+                    return;
+                }
+            }
+            // Keep the peer open: EOF must not substitute for size rejection.
+            let _ = ws.next().await;
+        });
+        let conn = CdpConnection::connect(&format!("ws://127.0.0.1:{port}/devtools/browser/limit"))
+            .await
+            .unwrap();
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            conn.call(None, "DOM.getDocument", json!({})),
+        )
+        .await
+        .expect("an oversized fragmented message must be rejected")
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "CDP socket closed during DOM.getDocument"
+        );
+        assert!(conn.is_closed());
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn socket_close_fails_pending_calls_and_marks_the_connection() {
         // Raw server: accept, read one request, close without replying.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1612,6 +1800,44 @@ mod tests {
             "pool must redial a closed connection"
         );
         second.call(None, "Ping.pong", json!({})).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn try_evict_closes_unrestricted_entry_respects_contention_and_keeps_shared() {
+        let server = MockCdpServer::start(StdArc::new(|_| MockReply::ok(json!({})))).await;
+        let url = server.ws_url();
+        let pool = CdpPool::new();
+        let conn = pool.get(&url).await.unwrap();
+        let weak = StdArc::downgrade(&conn);
+
+        let guard = pool.lock_for_test().await;
+        assert!(
+            !pool.try_evict(&url),
+            "try_evict must report contention while the pool lock is held"
+        );
+        assert!(!conn.is_closed());
+        drop(guard);
+
+        assert!(pool.try_evict(&url));
+        assert!(
+            conn.is_closed(),
+            "eviction must close the removed connection"
+        );
+        drop(conn);
+        assert!(
+            weak.upgrade().is_none(),
+            "evicted connection must leave the pool immediately"
+        );
+
+        let shared = pool.claim_existing(&url, 1).await.unwrap();
+        assert!(pool.try_evict(&url));
+        assert!(
+            !shared.is_closed(),
+            "try_evict must never evict a grant-owned shared socket"
+        );
+        let retained = pool.get_existing(&url, 1).await.unwrap();
+        assert!(StdArc::ptr_eq(&shared, &retained));
+        pool.release_existing(&url, 1).await;
     }
 
     /// Live check against a real Chrome whose remote debugging was allowed in

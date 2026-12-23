@@ -11,15 +11,16 @@ echo "== deb"
 dpkg-deb -I "$DEB" | sed -n '/Package:/,/Description:/p'
 dpkg -i "$DEB" >/dev/null
 desktop=/usr/share/applications/cua-spaces.desktop
-check "deb installs /opt/Cua Spaces/cua-spaces" '[ -x "/opt/Cua Spaces/cua-spaces" ]'
+check "deb installs /opt/Cua Spaces/cua-spaces-app" '[ -x "/opt/Cua Spaces/cua-spaces-app" ]'
 check "desktop entry at $desktop" '[ -f "$desktop" ]'
 cat "$desktop" 2>/dev/null
 check "desktop entry validates" 'desktop-file-validate "$desktop"'
 check "StartupWMClass=cua-spaces" 'grep -qx "StartupWMClass=cua-spaces" "$desktop"'
-check "hicolor icons installed" 'ls /usr/share/icons/hicolor/*/apps/cua-spaces.png >/dev/null 2>&1'
-ls /usr/share/icons/hicolor/*/apps/cua-spaces.png 2>/dev/null
-check "/usr/bin/cua-spaces link" '[ -e /usr/bin/cua-spaces ]'
-file -L "/opt/Cua Spaces/cua-spaces"
+check "hicolor icons installed" 'ls /usr/share/icons/hicolor/*/apps/cua-spaces*.png >/dev/null 2>&1'
+ls /usr/share/icons/hicolor/*/apps/cua-spaces*.png 2>/dev/null
+check "/usr/bin/cua-spaces-app link" '[ -e /usr/bin/cua-spaces-app ]'
+check "/usr/bin/cua-spaces is free for the CLI" '[ ! -e /usr/bin/cua-spaces ]'
+file -L "/opt/Cua Spaces/cua-spaces-app"
 
 echo "== AppImage window"
 export APPIMAGE_EXTRACT_AND_RUN=1 ELECTRON_DISABLE_SECURITY_WARNINGS=1 NO_AT_BRIDGE=1

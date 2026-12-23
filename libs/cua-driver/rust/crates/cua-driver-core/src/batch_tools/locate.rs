@@ -14,9 +14,10 @@
 //! not remember, so they never become the baseline of the caller's next
 //! `since:"latest"` diff.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{json, Map, Value};
+use tokio::time::Instant;
 
 use crate::{
     protocol::{Content, ToolResult},
@@ -54,6 +55,14 @@ pub(crate) const DEFAULT_EXPECT_TIMEOUT_MS: u64 = 2_000;
 /// Longest wait any single check may ask for.
 pub(crate) const MAX_CHECK_TIMEOUT_MS: u64 = 10_000;
 use crate::expectation::STATE_POLL_INTERVAL as POLL_INTERVAL;
+/// Pauses after the first misses of a wait, before it settles on
+/// [`POLL_INTERVAL`]. A control that appears just after the first read is
+/// then seen within tens of milliseconds instead of a full interval later.
+const EARLY_RETRY_PAUSES: [Duration; 3] = [
+    Duration::from_millis(15),
+    Duration::from_millis(30),
+    Duration::from_millis(60),
+];
 const CANDIDATES_SHOWN: usize = 5;
 /// Most windows of one app a lookup reads per poll.
 const MAX_WINDOWS_SEARCHED: usize = 4;
@@ -712,7 +721,7 @@ impl<'a> Locator<'a> {
                     .await;
             }
         }
-        let state = self
+        let mut state = self
             .call(
                 "get_window_state",
                 json!({
@@ -724,16 +733,16 @@ impl<'a> Locator<'a> {
             )
             .await
             .map_err(|error| Miss::new("read_failed", error).in_window(window))?;
-        let elements = state
-            .get("elements")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let markdown = state
-            .get("tree_markdown")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
+        // Full trees can contain thousands of rows. Move the two fields
+        // the locator consumes instead of cloning the entire projection.
+        let elements = match state.get_mut("elements").map(Value::take) {
+            Some(Value::Array(rows)) => rows,
+            _ => Vec::new(),
+        };
+        let markdown = match state.get_mut("tree_markdown").map(Value::take) {
+            Some(Value::String(text)) => text,
+            _ => String::new(),
+        };
         Ok(Read {
             window: window.clone(),
             elements,
@@ -750,21 +759,31 @@ impl<'a> Locator<'a> {
     ) -> Result<Found, Miss> {
         let started = Instant::now();
         let deadline = (started + timeout).min(self.deadline);
+        let mut misses = 0;
         loop {
+            let before = crate::desktop_state::desktop().snapshot();
+            let read_started = Instant::now();
             let attempt = self.find_once(window, element).await;
             match attempt {
                 Ok(found) => return Ok(found),
                 Err(miss) if !miss.worth_waiting() => return Err(miss),
-                Err(miss) => {
-                    if Instant::now() + POLL_INTERVAL > deadline {
+                Err(mut miss) => {
+                    let now = Instant::now();
+                    let Some(pause) = next_pause(
+                        misses,
+                        now - read_started,
+                        deadline.saturating_duration_since(now),
+                    ) else {
                         let waited = started.elapsed().as_millis();
-                        let mut miss = miss;
                         if waited > 0 {
                             miss.message = format!("{} (waited {waited} ms)", miss.message);
                         }
                         return Err(miss);
-                    }
-                    tokio::time::sleep(POLL_INTERVAL).await;
+                    };
+                    misses += 1;
+                    crate::desktop_state::desktop()
+                        .changed_since(before, pause)
+                        .await;
                 }
             }
         }
@@ -878,26 +897,56 @@ impl<'a> Locator<'a> {
         };
         let started = Instant::now();
         let deadline = (started + check.timeout).min(self.deadline);
+        let mut misses = 0;
         loop {
+            let before = crate::desktop_state::desktop().snapshot();
+            let read_started = Instant::now();
             let outcome = self.check_once(check, &window_spec, started).await;
             match outcome {
                 Ok(checked) => return Ok(checked),
                 Err(miss) if !miss.worth_waiting() => return Err(miss),
-                Err(miss) => {
-                    if Instant::now() + POLL_INTERVAL > deadline {
-                        let mut miss = miss;
+                Err(mut miss) => {
+                    let now = Instant::now();
+                    let Some(pause) = next_pause(
+                        misses,
+                        now - read_started,
+                        deadline.saturating_duration_since(now),
+                    ) else {
                         miss.message = format!(
                             "{} (checked for {} ms)",
                             miss.message,
                             started.elapsed().as_millis()
                         );
                         return Err(miss);
-                    }
-                    tokio::time::sleep(POLL_INTERVAL).await;
+                    };
+                    misses += 1;
+                    crate::desktop_state::desktop()
+                        .changed_since(before, pause)
+                        .await;
                 }
             }
         }
     }
+}
+
+/// How long a wait pauses after its `misses`-th miss before reading again,
+/// or `None` when the next read could not finish before the deadline.
+///
+/// The first pauses come from [`EARLY_RETRY_PAUSES`], later ones are
+/// [`POLL_INTERVAL`]. A pause is never shorter than the last read took (up to
+/// [`POLL_INTERVAL`]), so a large tree is read no more often than at the
+/// fixed cadence. The pause shrinks to fit the time left, so a short timeout
+/// still reads again when one more read of that cost fits.
+fn next_pause(misses: usize, last_read: Duration, remaining: Duration) -> Option<Duration> {
+    let budget = remaining
+        .checked_sub(last_read)
+        .filter(|left| !left.is_zero())?;
+    let pause = EARLY_RETRY_PAUSES
+        .get(misses)
+        .map_or(POLL_INTERVAL, |early| {
+            (*early).max(last_read).min(POLL_INTERVAL)
+        });
+    Some(pause.min(budget))
 }
 
 /// Elements of a read that match `spec`. Exact name matches win over
@@ -1264,7 +1313,7 @@ fn fields_hold(check: &Check, element: &Value) -> bool {
 /// because AXSelected means list selection, not checked. Otherwise the
 /// platform's `selected` flag, else that value.
 fn selected_state(element: &Value) -> Option<bool> {
-    let checked = element
+    let value_checked = element
         .get("value")
         .and_then(Value::as_str)
         .and_then(|value| match value.trim().to_ascii_lowercase().as_str() {
@@ -1277,10 +1326,19 @@ fn selected_state(element: &Value) -> Option<bool> {
         .and_then(Value::as_str)
         .map(role_family)
         .is_some_and(|family| matches!(family.as_str(), "checkbox" | "radiobutton" | "switch"));
-    if toggle && checked.is_some() {
-        return checked;
+    if toggle {
+        if let Some(checked) = element.get("checked") {
+            return checked.as_bool();
+        }
+        if value_checked.is_some() {
+            return value_checked;
+        }
     }
-    element.get("selected").and_then(Value::as_bool).or(checked)
+    element
+        .get("selected")
+        .and_then(Value::as_bool)
+        .or_else(|| element.get("checked").and_then(Value::as_bool))
+        .or(value_checked)
 }
 
 /// Display-only rows (static text and other rows without an element index)
@@ -1575,6 +1633,37 @@ fn role_matches(wanted: &str, actual: &str) -> bool {
 mod tests {
     use super::*;
 
+    const MS: Duration = Duration::from_millis(1);
+
+    #[test]
+    fn early_misses_retry_quickly_then_settle_on_the_poll_interval() {
+        let long = Duration::from_secs(3);
+        let pauses: Vec<_> = (0..5)
+            .map(|misses| next_pause(misses, MS, long).unwrap())
+            .collect();
+        assert_eq!(
+            pauses,
+            [15 * MS, 30 * MS, 60 * MS, POLL_INTERVAL, POLL_INTERVAL]
+        );
+    }
+
+    #[test]
+    fn a_slow_read_keeps_the_fixed_cadence() {
+        let long = Duration::from_secs(3);
+        assert_eq!(next_pause(0, 40 * MS, long), Some(40 * MS));
+        assert_eq!(next_pause(0, 400 * MS, long), Some(POLL_INTERVAL));
+        assert_eq!(next_pause(5, 400 * MS, long), Some(POLL_INTERVAL));
+    }
+
+    #[test]
+    fn a_short_timeout_reads_again_only_when_another_read_fits() {
+        assert_eq!(next_pause(0, 2 * MS, 50 * MS), Some(15 * MS));
+        assert_eq!(next_pause(3, 2 * MS, 50 * MS), Some(48 * MS));
+        assert_eq!(next_pause(0, 20 * MS, 20 * MS), None);
+        assert_eq!(next_pause(0, 30 * MS, 20 * MS), None);
+        assert_eq!(next_pause(0, Duration::ZERO, Duration::ZERO), None);
+    }
+
     fn read(elements: Vec<Value>, markdown: &str) -> Read {
         Read {
             window: Window {
@@ -1643,31 +1732,6 @@ mod tests {
         assert_eq!(pick(&read, &spec).unwrap().element["element_index"], 2);
         assert!(has_word_start("save as…", "as"));
         assert!(!has_word_start("bookmark", "ok"));
-    }
-
-    #[test]
-    fn ambiguity_lists_candidates_and_nth_picks_one() {
-        let read = read(
-            vec![element(4, "AXButton", "OK"), element(9, "AXButton", "OK")],
-            "",
-        );
-        let spec = ElementSpec {
-            role: Some("button".into()),
-            name: Some("OK".into()),
-            ..Default::default()
-        };
-        let miss = pick(&read, &spec).unwrap_err();
-        assert_eq!(miss.code, "ambiguous");
-        assert!(
-            miss.message.contains("nth 1: [9] AXButton \"OK\""),
-            "{}",
-            miss.message
-        );
-        let second = ElementSpec {
-            nth: Some(1),
-            ..spec
-        };
-        assert_eq!(pick(&read, &second).unwrap().element["element_index"], 9);
     }
 
     #[test]
@@ -1894,6 +1958,32 @@ mod tests {
             evaluate(&check, &read).unwrap_err().code,
             "unexpected_state"
         );
+    }
+
+    #[test]
+    fn selected_uses_checked_field_on_toggles() {
+        let mut checkbox = element(4, "check box", "Accept terms");
+        checkbox["checked"] = json!(true);
+        let read_checked = read(vec![checkbox.clone()], "");
+        let want_true = Check::parse(
+            &json!({"role": "checkbox", "name": "Accept terms", "selected": true}),
+            0,
+        )
+        .unwrap();
+        assert!(evaluate(&want_true, &read_checked).is_ok());
+
+        checkbox["checked"] = json!(false);
+        let read_unchecked = read(vec![checkbox.clone()], "");
+        let want_false = Check::parse(
+            &json!({"role": "checkbox", "name": "Accept terms", "selected": false}),
+            0,
+        )
+        .unwrap();
+        assert!(evaluate(&want_false, &read_unchecked).is_ok());
+
+        checkbox["checked"] = json!("mixed");
+        checkbox["selected"] = json!(true);
+        assert_eq!(selected_state(&checkbox), None);
     }
 
     #[test]

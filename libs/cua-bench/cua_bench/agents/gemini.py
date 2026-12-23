@@ -333,11 +333,19 @@ class GeminiAgent(BaseAgent):
         instruction = self._render_instruction(task_description)
 
         # Create client
+        from importlib.metadata import PackageNotFoundError, version
+
+        try:
+            bench_version = version("cua-bench")
+        except PackageNotFoundError:
+            bench_version = "unknown"
+        http_options = {"headers": {"x-goog-api-client": f"cua-bench/{bench_version}"}}
+
         if self.api_key:
-            client = genai.Client(api_key=self.api_key)
+            client = genai.Client(api_key=self.api_key, http_options=http_options)
         else:
             # Vertex AI mode
-            client = genai.Client()
+            client = genai.Client(http_options=http_options)
 
         # Build function declarations
         custom_functions = self._build_custom_function_declarations(types)

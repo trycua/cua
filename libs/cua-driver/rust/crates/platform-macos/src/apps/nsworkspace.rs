@@ -19,9 +19,21 @@
 //!   * `arguments = …`
 //!   * `environment = …` — always set, from the user's account record
 //!     plus caller overrides (see `launch_env`)
+//!
+//! LaunchServices merges the configured environment over the environment
+//! of the process that makes the call; it cannot remove a variable. So the
+//! public entry points never make the call from the driver: they hand the
+//! request to a short-lived helper process whose own environment is exactly
+//! the launch environment (see `launch_helper`), and only the helper calls
+//! [`open_in_this_process`].
 //!   * `appleEvent = oapp|rapp(<bundleId>)` — synthetic `aevt/oapp` or
 //!     `aevt/rapp` AppleEvent so LaunchServices reliably triggers window
 //!     creation on cold launch and reopens a running app's hidden window.
+//!     When a cold-launched regular app finishes launching with zero on-screen
+//!     windows (e.g. macOS Resume suppressing `_doOpenUntitled` under
+//!     `activates = false` after a clean quit with zero restorable windows),
+//!     a single follow-up background `aevt/rapp` asks it to open its initial
+//!     window or panel without activating it.
 //!
 //! The Cocoa completion handler is bridged to a synchronous return value via
 //! `tokio::sync::oneshot` + a 30s timeout. A wedged launch surfaces as an
@@ -32,15 +44,19 @@
 //! selector which `objc2-foundation 0.2.2` does not bind natively — we
 //! hand-roll the binding in [`apple_event`] via `extern_methods!`.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use objc2::rc::Retained;
-use objc2_app_kit::{NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration};
+use objc2_app_kit::{
+    NSApplicationActivationPolicy, NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration,
+};
 use objc2_foundation::{NSAppleEventDescriptor, NSArray, NSDictionary, NSError, NSString, NSURL};
+
+use super::launch_helper::LaunchRequest;
 
 /// FourCharCode helper — packs a 4-byte ASCII tag into a `u32` the same way
 /// Apple's CoreServices headers do (`kCoreEventClass = 'aevt'` etc).
@@ -57,10 +73,11 @@ const K_ANY_TRANSACTION_ID: i32 = 0; // kAnyTransactionID
 /// Caller-friendly launch options. Mirrors the subset of
 /// `NSWorkspaceOpenConfiguration` properties Swift `AppLauncher` sets.
 ///
-/// Always sends `activates = false` + `addsToRecentItems = false`, and
-/// always sets an explicit environment built from the user's account
-/// record with `environment` applied on top. `arguments` and the AppleEvent
-/// are applied only when present.
+/// Always sends `activates = false` + `addsToRecentItems = false`. The
+/// launched app's environment is exactly the one built from the user's
+/// account record with `environment` applied on top; nothing of the
+/// driver's own environment is added. `arguments` and the AppleEvent are
+/// applied only when present.
 #[derive(Default, Debug, Clone)]
 pub struct OpenConfig {
     /// `--args` for the launched process. Passed as argv entries (no shell
@@ -104,8 +121,23 @@ fn application_event(target_already_running: bool, creates_new_instance: bool) -
 /// One-shot timeout for the LaunchServices completion handler. A wedged
 /// `open(...)` call returns `Err(LaunchError::Timeout)` instead of hanging
 /// the calling thread forever.
-const COMPLETION_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const COMPLETION_TIMEOUT: Duration = Duration::from_secs(30);
 const COMPLETION_POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// Bounded grace window given to LaunchServices' completion handler before
+/// reconciliation may settle on a process that was already running.
+///
+/// The clean launch helper exits as soon as `wait_for_completion` returns;
+/// returning a pre-existing PID on the first poll lets the helper exit before
+/// LaunchServices finishes delivering the open or reopen event to the app.
+const EXISTING_TARGET_GRACE: Duration = Duration::from_secs(5);
+/// How long to wait after a cold launch for a regular app to finish launching
+/// (or map an on-screen window) before giving up on the windowless reopen check.
+/// Kept well under `FocusStealPreventer`'s 5s pre-launch lease deadline.
+const COLD_LAUNCH_FINISH_TIMEOUT: Duration = Duration::from_millis(2500);
+/// Brief settle window after `isFinishedLaunching` flips true so WindowServer
+/// can register a window mapped during `applicationDidFinishLaunching:` before
+/// concluding the cold launch left the app windowless.
+const COLD_WINDOW_SETTLE: Duration = Duration::from_millis(500);
 
 /// Errors returned by the NSWorkspace launch helpers.
 #[derive(Debug, thiserror::Error)]
@@ -121,6 +153,29 @@ pub enum LaunchError {
     Timeout,
     #[error("invalid url: {0}")]
     BadUrl(String),
+    #[error("launch helper failed: {0}")]
+    Helper(String),
+}
+
+impl LaunchRequest {
+    /// The request for launching `app` with `cfg`, handing it `urls`.
+    ///
+    /// The environment is complete: the user's launch environment with the
+    /// caller's variables from `cfg.environment` applied last.
+    fn new(app: &str, urls: &[String], cfg: &OpenConfig) -> Self {
+        let environment: BTreeMap<String, String> =
+            super::launch_env::current_user_launch_environment(&cfg.environment)
+                .into_iter()
+                .collect();
+        LaunchRequest {
+            app: app.to_owned(),
+            urls: urls.to_vec(),
+            arguments: cfg.arguments.clone(),
+            environment,
+            creates_new_instance: cfg.creates_new_instance,
+            apple_event_bundle_id: cfg.apple_event_bundle_id.clone(),
+        }
+    }
 }
 
 /// Launch the application bundle at `app_url`, no URL handoff.
@@ -142,10 +197,45 @@ pub enum LaunchError {
 ///     can't be re-opened from its `path()` string),
 ///   * a filesystem path to an `.app` bundle (`/Applications/Foo.app`),
 ///   * a URL string with a scheme (`file:///...`, `http://...`).
-pub fn open_application(
+///
+/// Returns the pid of the launched (or reopened) app. The LaunchServices
+/// call is made by the launch helper, so the app gets exactly the launch
+/// environment and none of the driver's own variables.
+pub fn open_application(app_url: &str, cfg: &OpenConfig) -> Result<i32, LaunchError> {
+    super::launch_helper::launch(&LaunchRequest::new(app_url, &[], cfg))
+}
+
+/// Make the LaunchServices call for `request` from this process.
+///
+/// LaunchServices gives the app this process's environment merged with the
+/// request's, so only the launch helper, whose environment is the request's
+/// environment, may call this.
+pub(crate) fn open_in_this_process(request: &LaunchRequest) -> Result<i32, LaunchError> {
+    let cfg = OpenConfig {
+        arguments: request.arguments.clone(),
+        environment: Default::default(),
+        creates_new_instance: request.creates_new_instance,
+        apple_event_bundle_id: request.apple_event_bundle_id.clone(),
+    };
+    let running = if request.urls.is_empty() {
+        open_application_in_this_process(&request.app, &cfg, &request.environment)?
+    } else {
+        open_urls_with_application_in_this_process(
+            &request.urls,
+            &request.app,
+            &cfg,
+            &request.environment,
+        )?
+    };
+    Ok(unsafe { running.processIdentifier() })
+}
+
+fn open_application_in_this_process(
     app_url: &str,
     cfg: &OpenConfig,
+    environment: &BTreeMap<String, String>,
 ) -> Result<Retained<NSRunningApplication>, LaunchError> {
+    let started = Instant::now();
     let ws = unsafe { NSWorkspace::sharedWorkspace() };
     let url = resolve_application_url(&ws, app_url)?;
     let reconciliation = Reconciliation::new(cfg);
@@ -154,8 +244,31 @@ pub fn open_application(
         cfg.creates_new_instance,
     );
     let reopening = event == ApplicationEvent::Reopen;
-    let config = build_configuration(cfg, event);
+    let config = build_configuration(cfg, event, environment);
 
+    tracing::debug!(target: "platform_macos::apps::nsworkspace",
+        ?app_url, "calling openApplicationAtURL");
+
+    let running =
+        dispatch_open_application(&ws, &url, &config, reconciliation, COMPLETION_TIMEOUT)?;
+    if reopening {
+        unhide_without_activating(&running);
+    } else if let Some(bundle_id) = cold_reopen_bundle_id(
+        cfg.apple_event_bundle_id.as_deref(),
+        cfg.creates_new_instance,
+    ) {
+        reopen_windowless_cold_launch(&ws, &url, &running, bundle_id, environment, started);
+    }
+    Ok(running)
+}
+
+fn dispatch_open_application(
+    ws: &NSWorkspace,
+    url: &NSURL,
+    config: &NSWorkspaceOpenConfiguration,
+    reconciliation: Reconciliation,
+    timeout: Duration,
+) -> Result<Retained<NSRunningApplication>, LaunchError> {
     let (tx, rx) = std::sync::mpsc::sync_channel::<CompletionResult>(1);
     // NSWorkspace may invoke its completion on another thread; retain atomic
     // callback ownership even though objc2 does not mark the retained app Send.
@@ -164,18 +277,212 @@ pub fn open_application(
 
     let block = make_completion_block(tx);
 
-    tracing::debug!(target: "platform_macos::apps::nsworkspace",
-        ?app_url, "calling openApplicationAtURL");
-
     unsafe {
-        ws.openApplicationAtURL_configuration_completionHandler(&url, &config, Some(&block));
+        ws.openApplicationAtURL_configuration_completionHandler(url, config, Some(&block));
     }
 
-    let running = wait_for_completion(rx, reconciliation)?;
-    if reopening {
-        unhide_without_activating(&running);
+    wait_for_completion_within(rx, reconciliation, timeout)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ColdLaunchState {
+    Exited,
+    Launching,
+    FinishedRegular,
+    FinishedBackground,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ColdLaunchProbe {
+    Exited,
+    WindowVisible,
+    Launching,
+    FinishedRegularWindowless,
+    FinishedBackground,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ColdLaunchWindowOutcome {
+    ReadyOrSkip,
+    NeedsReopen,
+}
+
+fn cold_reopen_bundle_id(
+    apple_event_bundle_id: Option<&str>,
+    creates_new_instance: bool,
+) -> Option<&str> {
+    if creates_new_instance {
+        return None;
     }
-    Ok(running)
+    apple_event_bundle_id.filter(|bundle_id| !bundle_id.is_empty())
+}
+
+fn cold_reopen_finish_timeout(remaining: Duration) -> Option<Duration> {
+    remaining
+        .checked_sub(COLD_WINDOW_SETTLE)
+        .filter(|budget| !budget.is_zero())
+        .map(|budget| COLD_LAUNCH_FINISH_TIMEOUT.min(budget))
+}
+
+fn should_send_cold_reopen(pid: i32, running_pids: &HashSet<i32>) -> bool {
+    pid > 0 && running_pids.len() == 1 && running_pids.contains(&pid)
+}
+
+fn wait_for_cold_launch_window(
+    finish_timeout: Duration,
+    settle_after_finish: Duration,
+    poll_interval: Duration,
+    mut probe: impl FnMut() -> ColdLaunchProbe,
+) -> ColdLaunchWindowOutcome {
+    let finish_deadline = Instant::now() + finish_timeout;
+    let mut settle_deadline: Option<Instant> = None;
+
+    loop {
+        match probe() {
+            ColdLaunchProbe::WindowVisible
+            | ColdLaunchProbe::Exited
+            | ColdLaunchProbe::FinishedBackground => {
+                return ColdLaunchWindowOutcome::ReadyOrSkip;
+            }
+            ColdLaunchProbe::FinishedRegularWindowless => {
+                let now = Instant::now();
+                let deadline = *settle_deadline.get_or_insert_with(|| now + settle_after_finish);
+                if now >= deadline {
+                    return ColdLaunchWindowOutcome::NeedsReopen;
+                }
+                std::thread::sleep(poll_interval.min(deadline.saturating_duration_since(now)));
+            }
+            ColdLaunchProbe::Launching => {
+                let now = Instant::now();
+                if now >= finish_deadline {
+                    return ColdLaunchWindowOutcome::ReadyOrSkip;
+                }
+                std::thread::sleep(
+                    poll_interval.min(finish_deadline.saturating_duration_since(now)),
+                );
+            }
+        }
+    }
+}
+
+fn cold_launch_state(pid: i32) -> ColdLaunchState {
+    // Look up a fresh handle on each poll so `isFinishedLaunching` reflects
+    // current LaunchServices state even without a running main run loop.
+    unsafe {
+        let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) else {
+            return ColdLaunchState::Exited;
+        };
+        if app.isTerminated() {
+            return ColdLaunchState::Exited;
+        }
+        if !app.isFinishedLaunching() {
+            return ColdLaunchState::Launching;
+        }
+        if app.activationPolicy() == NSApplicationActivationPolicy::Regular {
+            ColdLaunchState::FinishedRegular
+        } else {
+            ColdLaunchState::FinishedBackground
+        }
+    }
+}
+
+fn probe_cold_launch(pid: i32) -> ColdLaunchProbe {
+    match cold_launch_state(pid) {
+        ColdLaunchState::Exited => ColdLaunchProbe::Exited,
+        ColdLaunchState::FinishedBackground => ColdLaunchProbe::FinishedBackground,
+        ColdLaunchState::Launching => {
+            if crate::windows::pid_has_on_screen_window(pid) {
+                ColdLaunchProbe::WindowVisible
+            } else {
+                ColdLaunchProbe::Launching
+            }
+        }
+        ColdLaunchState::FinishedRegular => {
+            if crate::windows::pid_has_on_screen_window(pid) {
+                ColdLaunchProbe::WindowVisible
+            } else {
+                ColdLaunchProbe::FinishedRegularWindowless
+            }
+        }
+    }
+}
+
+/// On macOS, when Resume (`NSQuitAlwaysKeepsWindows`) is enabled and a
+/// document-based app was quit cleanly with zero restorable windows (for
+/// example, TextEdit showing its non-restorable app-centric Open panel or
+/// after closing its last window), a cold launch with `activates = false`
+/// restores zero windows and suppresses `-[NSApplication _doOpenUntitled]`
+/// even when `aevt/oapp` is sent. Sending `aevt/rapp` as the initial cold
+/// event would fire before window restoration completes and can open a
+/// duplicate window when a document is restored.
+///
+/// Instead, wait for the newly launched regular app to finish launching and
+/// settle; if it is still the sole running instance of `bundle_id` and has no
+/// on-screen window, send one background `aevt/rapp` so AppKit runs
+/// `applicationShouldHandleReopen:hasVisibleWindows:NO` and opens its initial
+/// window or Open panel without activating the app.
+fn reopen_windowless_cold_launch(
+    ws: &NSWorkspace,
+    url: &NSURL,
+    running: &NSRunningApplication,
+    bundle_id: &str,
+    environment: &BTreeMap<String, String>,
+    started: Instant,
+) {
+    let pid = unsafe { running.processIdentifier() };
+    if pid <= 0 {
+        return;
+    }
+    let remaining = COMPLETION_TIMEOUT.saturating_sub(started.elapsed());
+    let Some(finish_timeout) = cold_reopen_finish_timeout(remaining) else {
+        return;
+    };
+    let outcome = wait_for_cold_launch_window(
+        finish_timeout,
+        COLD_WINDOW_SETTLE,
+        COMPLETION_POLL_INTERVAL,
+        || probe_cold_launch(pid),
+    );
+    if outcome != ColdLaunchWindowOutcome::NeedsReopen {
+        return;
+    }
+    let remaining = COMPLETION_TIMEOUT.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        return;
+    }
+    let running_pids = running_pids_for_bundle(bundle_id);
+    if !should_send_cold_reopen(pid, &running_pids) {
+        return;
+    }
+    let reopen_cfg = OpenConfig {
+        apple_event_bundle_id: Some(bundle_id.to_owned()),
+        ..Default::default()
+    };
+    let reopen_config = build_configuration(&reopen_cfg, ApplicationEvent::Reopen, environment);
+    let reconciliation = Reconciliation {
+        bundle_id: Some(bundle_id.to_owned()),
+        pids_before_request: running_pids,
+        require_new_pid: false,
+    };
+    let reopen_timeout = EXISTING_TARGET_GRACE.min(remaining);
+    tracing::debug!(
+        target: "platform_macos::apps::nsworkspace",
+        pid,
+        bundle_id,
+        "cold-launched regular app finished without an on-screen window; sending background reopen"
+    );
+    match dispatch_open_application(ws, url, &reopen_config, reconciliation, reopen_timeout) {
+        Ok(reopened) => unhide_without_activating(&reopened),
+        Err(error) => {
+            tracing::debug!(
+                target: "platform_macos::apps::nsworkspace",
+                pid,
+                bundle_id,
+                %error,
+                "background reopen after windowless cold launch did not complete"
+            );
+        }
+    }
 }
 
 /// A reopen event only asks the app to show a window. Whether a hidden app
@@ -199,14 +506,26 @@ fn unhide_without_activating(running: &NSRunningApplication) {
 /// NSWorkspace.shared.open(urls, withApplicationAt: appURL,
 ///                         configuration: cfg) { app, err in … }
 /// ```
+///
+/// Returns the pid of the app. Like [`open_application`], the call is made
+/// by the launch helper.
 pub fn open_urls_with_application(
     urls: &[String],
     app_url: &str,
     cfg: &OpenConfig,
+) -> Result<i32, LaunchError> {
+    super::launch_helper::launch(&LaunchRequest::new(app_url, urls, cfg))
+}
+
+fn open_urls_with_application_in_this_process(
+    urls: &[String],
+    app_url: &str,
+    cfg: &OpenConfig,
+    environment: &BTreeMap<String, String>,
 ) -> Result<Retained<NSRunningApplication>, LaunchError> {
     let ws = unsafe { NSWorkspace::sharedWorkspace() };
     let url = resolve_application_url(&ws, app_url)?;
-    let config = build_configuration(cfg, ApplicationEvent::Open);
+    let config = build_configuration(cfg, ApplicationEvent::Open, environment);
     let reconciliation = Reconciliation::new(cfg);
 
     let ns_urls: Vec<Retained<NSURL>> = urls
@@ -243,11 +562,12 @@ pub fn open_urls_with_application(
 /// Build an `NSWorkspaceOpenConfiguration` from `cfg`.
 ///
 /// Always sets `activates = false` and `addsToRecentItems = false` to match
-/// Swift's background-launch invariant, and always sets an explicit
-/// environment for the launched app.
+/// Swift's background-launch invariant, and always sets `environment` as
+/// the launched app's environment.
 fn build_configuration(
     cfg: &OpenConfig,
     application_event: ApplicationEvent,
+    environment: &BTreeMap<String, String>,
 ) -> Retained<NSWorkspaceOpenConfiguration> {
     let config = unsafe { NSWorkspaceOpenConfiguration::configuration() };
     unsafe {
@@ -265,14 +585,10 @@ fn build_configuration(
             config.setArguments(&arr);
         }
 
-        // Always set the environment. Left unset, LaunchServices starts the
-        // app with this process's own environment, so a driver running as a
-        // daemon or with a private HOME would hand its HOME and service PATH
-        // to every app. The launch environment is built from the user's
-        // account record instead (see `launch_env`), with the caller's
-        // explicit variables applied last. The driver's environment is never
-        // merged in wholesale: it can carry tokens and API keys.
-        let environment = super::launch_env::current_user_launch_environment(&cfg.environment);
+        // Always set the environment. LaunchServices merges it over this
+        // process's own environment; it cannot remove a variable. This runs
+        // in the launch helper, whose own environment is this same launch
+        // environment, so the merge adds nothing of the driver's.
         let entries: Vec<(&String, &String)> = environment.iter().collect();
         let keys: Vec<Retained<NSString>> =
             entries.iter().map(|(k, _)| NSString::from_str(k)).collect();
@@ -380,6 +696,18 @@ impl Reconciliation {
     fn target_already_running(&self) -> bool {
         !self.pids_before_request.is_empty()
     }
+
+    fn grace(&self) -> Duration {
+        reconciliation_grace(self.target_already_running(), self.require_new_pid)
+    }
+}
+
+fn reconciliation_grace(target_already_running: bool, require_new_pid: bool) -> Duration {
+    if target_already_running && !require_new_pid {
+        EXISTING_TARGET_GRACE
+    } else {
+        Duration::ZERO
+    }
 }
 
 fn running_pids_for_bundle(bundle_id: &str) -> HashSet<i32> {
@@ -461,23 +789,41 @@ fn make_completion_block(
 /// `NSRunningApplication` without delivering the callback to a background
 /// daemon. Treating the callback as the sole success signal turns that state
 /// into a false 30-second timeout. Poll the authoritative running-app state
-/// while retaining the callback as the preferred source of Cocoa errors.
+/// while retaining the callback as the preferred source of Cocoa errors. When
+/// targeting an already-running instance without creating a new one, defer
+/// reconciliation for [`EXISTING_TARGET_GRACE`] so the completion handler can
+/// settle first and deliver the open or reopen event before the helper exits.
 fn wait_for_completion(
     rx: std::sync::mpsc::Receiver<CompletionResult>,
     reconciliation: Reconciliation,
 ) -> Result<Retained<NSRunningApplication>, LaunchError> {
-    wait_for_launch_signal(rx, COMPLETION_TIMEOUT, COMPLETION_POLL_INTERVAL, || {
-        reconciliation.running_application()
-    })
+    wait_for_completion_within(rx, reconciliation, COMPLETION_TIMEOUT)
+}
+
+fn wait_for_completion_within(
+    rx: std::sync::mpsc::Receiver<CompletionResult>,
+    reconciliation: Reconciliation,
+    timeout: Duration,
+) -> Result<Retained<NSRunningApplication>, LaunchError> {
+    wait_for_launch_signal(
+        rx,
+        timeout,
+        COMPLETION_POLL_INTERVAL,
+        reconciliation.grace(),
+        || reconciliation.running_application(),
+    )
 }
 
 fn wait_for_launch_signal<T>(
     rx: std::sync::mpsc::Receiver<Result<T, LaunchError>>,
     timeout: Duration,
     poll_interval: Duration,
+    reconcile_grace: Duration,
     mut reconcile: impl FnMut() -> Option<T>,
 ) -> Result<T, LaunchError> {
-    let deadline = Instant::now() + timeout;
+    let started = Instant::now();
+    let deadline = started + timeout;
+    let reconcile_at = started + reconcile_grace.min(timeout);
     let mut callback_disconnected = false;
 
     loop {
@@ -491,15 +837,22 @@ fn wait_for_launch_signal<T>(
             }
         }
 
-        if let Some(running) = reconcile() {
-            return Ok(running);
+        let mut now = Instant::now();
+        if now >= reconcile_at {
+            if let Some(running) = reconcile() {
+                return Ok(running);
+            }
+            now = Instant::now();
         }
 
-        let now = Instant::now();
         if now >= deadline {
             return Err(LaunchError::Timeout);
         }
-        let wait = poll_interval.min(deadline.saturating_duration_since(now));
+        let wait = if now < reconcile_at {
+            reconcile_at.saturating_duration_since(now)
+        } else {
+            poll_interval.min(deadline.saturating_duration_since(now))
+        };
 
         if callback_disconnected {
             std::thread::sleep(wait);
@@ -519,12 +872,15 @@ fn wait_for_launch_signal<T>(
 #[cfg(test)]
 mod tests {
     use super::{
-        application_event, reconciliation_pid, wait_for_launch_signal, ApplicationEvent,
-        LaunchError, K_AE_OPEN_APPLICATION, K_AE_REOPEN_APPLICATION,
+        application_event, cold_reopen_bundle_id, cold_reopen_finish_timeout, reconciliation_grace,
+        reconciliation_pid, should_send_cold_reopen, wait_for_cold_launch_window,
+        wait_for_launch_signal, ApplicationEvent, ColdLaunchProbe, ColdLaunchWindowOutcome,
+        LaunchError, Reconciliation, COLD_LAUNCH_FINISH_TIMEOUT, COLD_WINDOW_SETTLE,
+        EXISTING_TARGET_GRACE, K_AE_OPEN_APPLICATION, K_AE_REOPEN_APPLICATION,
     };
     use std::collections::HashSet;
     use std::sync::mpsc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn missing_callback_reconciles_registered_process() {
@@ -534,6 +890,7 @@ mod tests {
             rx,
             Duration::from_millis(100),
             Duration::from_millis(1),
+            Duration::ZERO,
             || {
                 polls += 1;
                 (polls == 3).then_some(4242)
@@ -553,6 +910,7 @@ mod tests {
             rx,
             Duration::from_millis(100),
             Duration::from_millis(1),
+            Duration::ZERO,
             || Some(4242),
         );
 
@@ -566,6 +924,7 @@ mod tests {
             rx,
             Duration::from_millis(5),
             Duration::from_millis(1),
+            Duration::ZERO,
             || None,
         );
 
@@ -590,6 +949,233 @@ mod tests {
     }
 
     #[test]
+    fn existing_target_reconciliation_uses_grace_only_when_reusing_running_app() {
+        let existing = Reconciliation {
+            bundle_id: Some("com.example.App".to_owned()),
+            pids_before_request: HashSet::from([100]),
+            require_new_pid: false,
+        };
+        let cold = Reconciliation {
+            bundle_id: Some("com.example.App".to_owned()),
+            pids_before_request: HashSet::new(),
+            require_new_pid: false,
+        };
+        let new_instance = Reconciliation {
+            bundle_id: Some("com.example.App".to_owned()),
+            pids_before_request: HashSet::from([100]),
+            require_new_pid: true,
+        };
+
+        assert!(!EXISTING_TARGET_GRACE.is_zero());
+        assert_eq!(existing.grace(), EXISTING_TARGET_GRACE);
+        assert_eq!(cold.grace(), Duration::ZERO);
+        assert_eq!(new_instance.grace(), Duration::ZERO);
+    }
+
+    #[test]
+    fn reconciliation_waits_for_grace_window_before_settling() {
+        let (_tx, rx) = mpsc::sync_channel(1);
+        let grace = Duration::from_millis(40);
+        let started = Instant::now();
+        let mut polls = 0;
+
+        let result = wait_for_launch_signal(
+            rx,
+            Duration::from_secs(5),
+            Duration::from_millis(5),
+            grace,
+            || {
+                polls += 1;
+                Some(100)
+            },
+        );
+
+        let elapsed = started.elapsed();
+        assert_eq!(result.unwrap(), 100);
+        assert_eq!(polls, 1);
+        assert!(elapsed >= grace);
+        assert!(elapsed < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn cold_launch_and_new_instance_reconcile_without_grace_delay() {
+        let (_tx, rx) = mpsc::sync_channel(1);
+        let mut polls = 0;
+        let cold = wait_for_launch_signal(
+            rx,
+            Duration::from_secs(5),
+            Duration::from_millis(50),
+            reconciliation_grace(false, false),
+            || {
+                polls += 1;
+                Some(100)
+            },
+        );
+        assert_eq!(cold.unwrap(), 100);
+        assert_eq!(polls, 1);
+
+        let (_tx, rx) = mpsc::sync_channel(1);
+        let before = HashSet::from([100]);
+        let mut polls = 0;
+        let new_instance = wait_for_launch_signal(
+            rx,
+            Duration::from_secs(5),
+            Duration::from_millis(1),
+            reconciliation_grace(true, true),
+            || {
+                polls += 1;
+                let current = if polls == 1 {
+                    HashSet::from([100])
+                } else {
+                    HashSet::from([100, 200])
+                };
+                reconciliation_pid(&current, &before, true)
+            },
+        );
+        assert_eq!(new_instance.unwrap(), 200);
+        assert_eq!(polls, 2);
+    }
+
+    #[test]
+    fn callback_arriving_during_grace_window_wins_immediately() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let started = Instant::now();
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            tx.send(Ok(200)).unwrap();
+        });
+        let mut polls = 0;
+
+        let result = wait_for_launch_signal(
+            rx,
+            Duration::from_secs(10),
+            Duration::from_millis(50),
+            EXISTING_TARGET_GRACE,
+            || {
+                polls += 1;
+                Some(100)
+            },
+        );
+        sender.join().unwrap();
+
+        assert_eq!(result.unwrap(), 200);
+        assert_eq!(polls, 0);
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn callback_error_arriving_during_grace_window_wins_over_existing_pid() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let started = Instant::now();
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            tx.send(Err(LaunchError::Cocoa("denied".to_owned())))
+                .unwrap();
+        });
+        let mut polls = 0;
+
+        let result = wait_for_launch_signal(
+            rx,
+            Duration::from_secs(10),
+            Duration::from_millis(50),
+            EXISTING_TARGET_GRACE,
+            || {
+                polls += 1;
+                Some(100)
+            },
+        );
+        sender.join().unwrap();
+
+        assert!(matches!(result, Err(LaunchError::Cocoa(message)) if message == "denied"));
+        assert_eq!(polls, 0);
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn grace_window_clamps_to_shorter_timeout() {
+        let timeout = Duration::from_millis(40);
+
+        let (_tx, rx) = mpsc::sync_channel(1);
+        let started = Instant::now();
+        let mut polls = 0;
+        let running = wait_for_launch_signal(
+            rx,
+            timeout,
+            Duration::from_millis(5),
+            EXISTING_TARGET_GRACE,
+            || {
+                polls += 1;
+                Some(100)
+            },
+        );
+        let elapsed = started.elapsed();
+        assert_eq!(running.unwrap(), 100);
+        assert_eq!(polls, 1);
+        assert!(elapsed >= timeout);
+        assert!(elapsed < Duration::from_secs(2));
+
+        let (_tx, rx) = mpsc::sync_channel::<Result<i32, LaunchError>>(1);
+        let started = Instant::now();
+        let mut polls = 0;
+        let timed_out = wait_for_launch_signal(
+            rx,
+            timeout,
+            Duration::from_millis(5),
+            EXISTING_TARGET_GRACE,
+            || {
+                polls += 1;
+                None
+            },
+        );
+        let elapsed = started.elapsed();
+        assert!(matches!(timed_out, Err(LaunchError::Timeout)));
+        assert_eq!(polls, 1);
+        assert!(elapsed >= timeout);
+        assert!(elapsed < Duration::from_secs(2));
+
+        let (_tx, rx) = mpsc::sync_channel(1);
+        let mut polls = 0;
+        let immediate = wait_for_launch_signal(
+            rx,
+            Duration::ZERO,
+            Duration::from_millis(5),
+            EXISTING_TARGET_GRACE,
+            || {
+                polls += 1;
+                Some(100)
+            },
+        );
+        assert_eq!(immediate.unwrap(), 100);
+        assert_eq!(polls, 1);
+    }
+
+    #[test]
+    fn disconnected_callback_still_waits_for_grace_window() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        drop(tx);
+        let grace = Duration::from_millis(40);
+        let started = Instant::now();
+        let mut polls = 0;
+
+        let result = wait_for_launch_signal(
+            rx,
+            Duration::from_secs(5),
+            Duration::from_millis(5),
+            grace,
+            || {
+                polls += 1;
+                Some(100)
+            },
+        );
+
+        let elapsed = started.elapsed();
+        assert_eq!(result.unwrap(), 100);
+        assert_eq!(polls, 1);
+        assert!(elapsed >= grace);
+        assert!(elapsed < Duration::from_secs(2));
+    }
+
+    #[test]
     fn running_existing_app_uses_reopen_event() {
         let event = application_event(true, false);
         assert_eq!(event, ApplicationEvent::Reopen);
@@ -608,6 +1194,133 @@ mod tests {
         let event = application_event(true, true);
         assert_eq!(event, ApplicationEvent::Open);
         assert_eq!(event.code(), K_AE_OPEN_APPLICATION);
+    }
+
+    #[test]
+    fn cold_reopen_requires_non_empty_bundle_id_and_single_instance_mode() {
+        assert_eq!(
+            cold_reopen_bundle_id(Some("com.apple.TextEdit"), false),
+            Some("com.apple.TextEdit")
+        );
+        assert_eq!(
+            cold_reopen_bundle_id(Some("com.apple.TextEdit"), true),
+            None
+        );
+        assert_eq!(cold_reopen_bundle_id(Some(""), false), None);
+        assert_eq!(cold_reopen_bundle_id(None, false), None);
+    }
+
+    #[test]
+    fn cold_reopen_targets_only_sole_live_launched_pid() {
+        assert!(should_send_cold_reopen(42, &HashSet::from([42])));
+        assert!(!should_send_cold_reopen(42, &HashSet::new()));
+        assert!(!should_send_cold_reopen(42, &HashSet::from([42, 99])));
+        assert!(!should_send_cold_reopen(42, &HashSet::from([99])));
+        assert!(!should_send_cold_reopen(0, &HashSet::from([0])));
+        assert!(!should_send_cold_reopen(-1, &HashSet::from([-1])));
+    }
+
+    #[test]
+    fn cold_reopen_finish_timeout_reserves_settle_window_within_remaining_budget() {
+        assert_eq!(cold_reopen_finish_timeout(Duration::ZERO), None);
+        assert_eq!(cold_reopen_finish_timeout(COLD_WINDOW_SETTLE), None);
+        assert_eq!(
+            cold_reopen_finish_timeout(COLD_WINDOW_SETTLE + Duration::from_millis(100)),
+            Some(Duration::from_millis(100))
+        );
+        assert_eq!(
+            cold_reopen_finish_timeout(Duration::from_secs(30)),
+            Some(COLD_LAUNCH_FINISH_TIMEOUT)
+        );
+    }
+
+    #[test]
+    fn cold_launch_reopens_after_regular_app_finishes_and_settles_windowless() {
+        let mut polls = 0;
+        let settle = Duration::from_millis(25);
+        let started = Instant::now();
+        let outcome = wait_for_cold_launch_window(
+            Duration::from_secs(2),
+            settle,
+            Duration::from_millis(5),
+            || {
+                polls += 1;
+                if polls < 3 {
+                    ColdLaunchProbe::Launching
+                } else {
+                    ColdLaunchProbe::FinishedRegularWindowless
+                }
+            },
+        );
+        assert_eq!(outcome, ColdLaunchWindowOutcome::NeedsReopen);
+        assert!(started.elapsed() >= settle);
+        assert!(polls >= 3);
+    }
+
+    #[test]
+    fn cold_launch_skips_reopen_when_window_appears_during_settle_or_launch() {
+        let mut polls = 0;
+        let during_launch = wait_for_cold_launch_window(
+            Duration::from_secs(2),
+            Duration::from_millis(50),
+            Duration::from_millis(5),
+            || {
+                polls += 1;
+                if polls == 1 {
+                    ColdLaunchProbe::Launching
+                } else {
+                    ColdLaunchProbe::WindowVisible
+                }
+            },
+        );
+        assert_eq!(during_launch, ColdLaunchWindowOutcome::ReadyOrSkip);
+        assert_eq!(polls, 2);
+
+        let mut polls = 0;
+        let during_settle = wait_for_cold_launch_window(
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            Duration::from_millis(5),
+            || {
+                polls += 1;
+                if polls < 3 {
+                    ColdLaunchProbe::FinishedRegularWindowless
+                } else {
+                    ColdLaunchProbe::WindowVisible
+                }
+            },
+        );
+        assert_eq!(during_settle, ColdLaunchWindowOutcome::ReadyOrSkip);
+        assert_eq!(polls, 3);
+    }
+
+    #[test]
+    fn cold_launch_skips_reopen_for_exited_background_or_still_launching_apps() {
+        for terminal in [ColdLaunchProbe::Exited, ColdLaunchProbe::FinishedBackground] {
+            let mut polls = 0;
+            let outcome = wait_for_cold_launch_window(
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                Duration::from_millis(5),
+                || {
+                    polls += 1;
+                    terminal
+                },
+            );
+            assert_eq!(outcome, ColdLaunchWindowOutcome::ReadyOrSkip);
+            assert_eq!(polls, 1);
+        }
+
+        let finish = Duration::from_millis(25);
+        let started = Instant::now();
+        let still_launching = wait_for_cold_launch_window(
+            finish,
+            Duration::from_secs(2),
+            Duration::from_millis(5),
+            || ColdLaunchProbe::Launching,
+        );
+        assert_eq!(still_launching, ColdLaunchWindowOutcome::ReadyOrSkip);
+        assert!(started.elapsed() >= finish);
     }
 }
 

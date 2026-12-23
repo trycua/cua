@@ -96,9 +96,7 @@ RAW_ROLES: Mapping[Platform, Mapping[RoleClass, tuple[str, ...]]] = {
 def normalized_role(role: str) -> str:
     """Port of Driver's ``normalized_role`` (``cua-driver-core/src/expectation.rs``)."""
     normalized = "".join(
-        character.lower()
-        for character in role
-        if character.isascii() and character.isalnum()
+        character.lower() for character in role if character.isascii() and character.isalnum()
     )
     if normalized.startswith("ax"):
         normalized = normalized[2:]

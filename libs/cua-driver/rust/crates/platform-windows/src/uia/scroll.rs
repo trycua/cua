@@ -139,10 +139,19 @@ pub unsafe fn scroll_into_view_and_recenter(
 ///
 /// `element_ptr` must be a live `IUIAutomationElement` pointer that the caller
 /// retains for the duration of the call.
+///
+/// `shield_hwnd` is the host top level to run the `Scroll` calls under the
+/// foreground-steal shield (`fg_bypass::run_with_uwp_bypass`), or `0` for none.
+/// A Chromium/Electron `ScrollPattern.Scroll` reaches the browser's focus path
+/// and self-activates the host exactly like `InvokePattern.Invoke`; the shield
+/// is what keeps that from moving the user's foreground window. The shield also
+/// covers `settle`, because the renderer handles the scroll on a later turn.
 pub unsafe fn scroll_element(
     element_ptr: usize,
     direction: &str,
     amount: u32,
+    shield_hwnd: isize,
+    settle: Duration,
 ) -> anyhow::Result<()> {
     if element_ptr == 0 {
         anyhow::bail!("cached UIA scroll element is null");
@@ -163,16 +172,21 @@ pub unsafe fn scroll_element(
         other => anyhow::bail!("unknown scroll direction {other:?}"),
     };
     let horizontal = matches!(direction, "left" | "right");
-    for _ in 0..amount.max(1) {
-        let result = if horizontal {
-            scroll.Scroll(vertical, ScrollAmount_NoAmount)
-        } else {
-            scroll.Scroll(ScrollAmount_NoAmount, vertical)
-        };
-        result.map_err(|e| anyhow::anyhow!("UIA scroll failed: {e}"))?;
-    }
+    let outcome = crate::uia::fg_bypass::run_with_uwp_bypass(shield_hwnd, || {
+        for _ in 0..amount.max(1) {
+            let result = if horizontal {
+                scroll.Scroll(vertical, ScrollAmount_NoAmount)
+            } else {
+                scroll.Scroll(ScrollAmount_NoAmount, vertical)
+            };
+            result.map_err(|e| anyhow::anyhow!("UIA scroll failed: {e}"))?;
+        }
+        // Keep the shield up while the host handles the queued scroll.
+        sleep(settle);
+        Ok(())
+    });
     std::mem::forget(elem);
-    Ok(())
+    outcome
 }
 
 /// Strategy 1: `ScrollItemPattern::ScrollIntoView` on the element itself.

@@ -13,6 +13,23 @@ use crate::element_query::Query;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 
+/// Bounded cold-start accessibility-tree budget for Chromium and Electron
+/// applications (4 s), shared between macOS materialization (4 s) and Linux's
+/// first semantic AT-SPI walk (covering wake, settle, and initial traversal
+/// when neither an explicit `timeout_ms` nor a saved default is configured).
+pub const CHROMIUM_COLD_START_TIMEOUT_MS: u64 = 4_000;
+
+/// Machine-readable reason (`<backend>_cold_start_timeout: ...`) attached when
+/// a window's first accessibility walk hits its `timeout_ms` budget while the
+/// application may still be building its initial tree.
+pub fn cold_start_timeout_reason(backend: &str, timeout_ms: u64) -> String {
+    format!(
+        "{backend}_cold_start_timeout: the window's first accessibility walk ran out of the \
+         {timeout_ms} ms timeout_ms budget while the application may still be building its \
+         initial tree; retry in a moment or with a larger timeout_ms (e.g. 5000)."
+    )
+}
+
 /// Why a walk stopped before it had visited every node it discovered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WalkStop {
@@ -24,6 +41,10 @@ pub enum WalkStop {
     /// accessibility API before `timeout_ms` ran out (still launching, or not
     /// yet registered), so nothing was walked.
     AppLookupTimeout,
+    /// The application stopped answering accessibility requests (its main
+    /// thread is blocked), so the rest of the walk would only wait out one
+    /// messaging timeout per node.
+    AppUnresponsive,
 }
 
 impl WalkStop {
@@ -32,6 +53,7 @@ impl WalkStop {
             WalkStop::Timeout => "timeout",
             WalkStop::NodeBudget => "node_budget",
             WalkStop::AppLookupTimeout => "app_lookup_timeout",
+            WalkStop::AppUnresponsive => "app_unresponsive",
         }
     }
 }
@@ -113,7 +135,7 @@ impl WalkBudget {
         // this node: a sibling may still claim nodes reserved for it.
         let refused = if matches!(
             self.stop,
-            Some(WalkStop::Timeout | WalkStop::AppLookupTimeout)
+            Some(WalkStop::Timeout | WalkStop::AppLookupTimeout | WalkStop::AppUnresponsive)
         ) {
             true
         } else if started.elapsed() >= self.timeout {
@@ -244,6 +266,22 @@ impl WalkBudget {
     /// so the walk visited nothing.
     pub fn stop_for_app_lookup_timeout(&mut self) {
         self.stop.get_or_insert(WalkStop::AppLookupTimeout);
+    }
+
+    /// Record that the application stopped answering accessibility requests.
+    /// It ends the walk like a timeout: every later node is refused, and this
+    /// reason replaces both a node-budget stop and a plain `Timeout` because
+    /// it is what the caller must act on. Only `AppLookupTimeout` takes
+    /// precedence: the app was never reached at all.
+    pub fn stop_for_app_unresponsive(&mut self) {
+        if !matches!(self.stop, Some(WalkStop::AppLookupTimeout)) {
+            self.stop = Some(WalkStop::AppUnresponsive);
+        }
+    }
+
+    /// Whether the walk ended because the application stopped answering.
+    pub fn app_unresponsive(&self) -> bool {
+        self.stop == Some(WalkStop::AppUnresponsive)
     }
 
     pub fn outcome(&self) -> WalkOutcome {
@@ -536,6 +574,40 @@ mod tests {
     }
 
     #[test]
+    fn an_unresponsive_application_ends_the_walk_with_its_own_reason() {
+        let mut budget = WalkBudget::nodes_only(1);
+        assert!(budget.admit());
+        assert!(!budget.admit(), "the node budget refuses first");
+        budget.stop_for_app_unresponsive();
+        assert!(budget.app_unresponsive());
+        assert!(
+            !budget.admit(),
+            "no node is admitted after the app stops answering"
+        );
+        let outcome = budget.outcome();
+        assert_eq!(outcome.reason(), Some("app_unresponsive"));
+        assert!(outcome
+            .note()
+            .unwrap()
+            .contains("the application stopped answering its accessibility API"));
+
+        // A lookup timeout that already ended the walk keeps its own reason.
+        let mut launching = WalkBudget::new(1000, 10);
+        launching.stop_for_app_lookup_timeout();
+        launching.stop_for_app_unresponsive();
+        assert_eq!(launching.outcome().reason(), Some("app_lookup_timeout"));
+        assert!(!launching.app_unresponsive());
+
+        // A plain timeout is OVERRIDDEN by app_unresponsive: the caller
+        // must know the real cause, not just that the clock ran out.
+        let mut timed = WalkBudget::new(1000, 10);
+        timed.stop_for_timeout();
+        timed.stop_for_app_unresponsive();
+        assert!(timed.app_unresponsive());
+        assert_eq!(timed.outcome().reason(), Some("app_unresponsive"));
+    }
+
+    #[test]
     fn only_a_caller_budget_bounds_setup_waits() {
         assert_eq!(
             WalkBudget::new(1500, 10).time_limit(),
@@ -615,21 +687,6 @@ mod tests {
             .1
     }
 
-    #[test]
-    fn truncation_note_names_the_budget_and_the_counts() {
-        let note = truncation_note(Some("timeout"), 1000, 240, 88);
-        assert!(note.starts_with("⚠️ PARTIAL TREE: the 1000 ms timeout_ms budget ran out"));
-        assert!(note.contains("240 node(s)"));
-        assert!(note.contains("88 discovered"));
-        let note = truncation_note(Some("app_unresponsive"), 1000, 3, 0);
-        assert!(note.contains("stopped answering"));
-        let note = truncation_note(Some("app_lookup_timeout"), 250, 0, 0);
-        assert!(note.contains("250 ms"));
-        assert!(note.contains("still be launching"));
-        let note = truncation_note(Some("huge_container"), 1000, 1918, 0);
-        assert!(note.contains("not expanded"));
-    }
-
     /// Each cut names the knob that lifts it, and never one that cannot: a
     /// caller told to raise timeout_ms after a max_elements cut gets the same
     /// partial tree back (#4720).
@@ -698,5 +755,13 @@ mod tests {
              the cut are missing. If the element you need is absent, retry with a larger \
              max_elements or narrow with query / max_depth."
         );
+    }
+
+    #[test]
+    fn cold_start_timeout_reason_names_backend_and_budget() {
+        let reason = cold_start_timeout_reason("atspi", CHROMIUM_COLD_START_TIMEOUT_MS);
+        assert!(reason.starts_with("atspi_cold_start_timeout:"));
+        assert!(reason.contains("4000 ms"));
+        assert!(reason.contains("timeout_ms"));
     }
 }

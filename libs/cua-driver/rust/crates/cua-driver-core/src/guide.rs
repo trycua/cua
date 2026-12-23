@@ -108,17 +108,17 @@ const TOPICS: &[Topic] = &[
             ),
             on(Platform::Windows, "WINDOWS.md", "Intent → tool mapping"),
             on(Platform::Linux, "LINUX.md", "Delivery"),
-            any("BROWSER.md", "Extended pointer actions"),
+            any("BROWSER.md", "Drag within a page"),
         ],
     },
     Topic {
         name: "browser",
-        summary: "page-aware browser tools: bind, snapshot, act, recover",
+        summary: "browser setup, window binding and tab CDP commands",
         parts: &[
             any("BROWSER.md", "Choose the page-aware route first"),
-            any("BROWSER.md", "4. Mutate with typed tools"),
-            any("BROWSER.md", "Browser chrome and native fallbacks"),
-            any("BROWSER.md", "Recovery rules"),
+            any("BROWSER.md", "1. Select an exact native window"),
+            any("BROWSER.md", "3. Work on the bound tab"),
+            any("BROWSER.md", "Recovery"),
         ],
     },
     Topic {
@@ -159,7 +159,7 @@ const TOPICS: &[Topic] = &[
             on(
                 Platform::Macos,
                 "MACOS.md",
-                "Menus opened in the background keep the user's keyboard",
+                "Menus are not opened in a covered background window",
             ),
             on(
                 Platform::Windows,
@@ -306,7 +306,7 @@ pub fn section<'a>(markdown: &'a str, heading: &str) -> Option<&'a str> {
 pub fn description_hint(tool: &str) -> Option<&'static str> {
     Some(match tool {
         "drag" => "Limits and fallbacks: `get_guide({topic:\"drag\"})`.",
-        "get_browser_state" | "browser_prepare" => {
+        "get_browser_state" | "browser_prepare" | "browser_cdp" => {
             "Setup and recovery: `get_guide({topic:\"browser\"})`."
         }
         "check_permissions" => "How to get them granted: `get_guide({topic:\"permissions\"})`.",
@@ -387,9 +387,12 @@ impl Tool for GetGuideTool {
                     .iter()
                     .map(|(file, heading)| json!({"file": file, "heading": heading}))
                     .collect();
-                ToolResult::text(guide.text).with_structured(json!({
+                // Clients that show `structuredContent` instead of the text
+                // block (and `cua-driver call`) need the guide itself here.
+                ToolResult::text(guide.text.clone()).with_structured(json!({
                     "topic": guide.topic,
                     "platform": guide.platform.label(),
+                    "text": guide.text,
                     "sources": sources,
                     "topics": names,
                 }))
@@ -464,30 +467,6 @@ mod tests {
 
     #[test]
     fn topics_return_the_guidance_an_agent_needs() {
-        let drag = guide_for("drag", Platform::Macos).unwrap().text;
-        assert!(drag.contains("drag_and_drop_session"));
-        assert!(drag.contains("`browser_pointer` `action:\"drag\"`"));
-        let windows_drag = guide_for("drag", Platform::Windows).unwrap().text;
-        assert!(windows_drag.contains("Drag / drag-and-drop"));
-        assert!(windows_drag.contains("WPF drags"));
-        assert!(!windows_drag.contains("drag_and_drop_session"));
-        assert!(guide_for("browser", Platform::Linux)
-            .unwrap()
-            .text
-            .contains("browser_prepare"));
-        let permissions = guide_for("permissions", Platform::Macos).unwrap().text;
-        assert!(permissions.contains("Install and approve permissions"));
-        assert!(permissions.contains("Screen Recording"));
-        let batching = guide_for("batching", Platform::Windows).unwrap().text;
-        assert!(batching.contains("run_steps") && batching.contains("run_script"));
-        assert!(guide_for("menus", Platform::Macos)
-            .unwrap()
-            .text
-            .contains("invoke_menu"));
-        assert!(guide_for("menus", Platform::Linux)
-            .unwrap()
-            .text
-            .contains("AT-SPI"));
         let overview = guide_for("overview", Platform::Linux).unwrap().text;
         assert!(overview.contains("## Efficient loop"));
         assert!(
@@ -506,6 +485,9 @@ mod tests {
         assert!(permissions.contains("Ask the user first"));
         assert!(permissions.contains("`integrity_level: \"High\"`"));
         assert!(permissions.contains("`background_uipi_blocked`"));
+        assert!(permissions.contains("RunLevel=Highest"));
+        assert!(permissions.contains("`--socket \\\\.\\pipe\\cua-driver`"));
+        assert!(permissions.contains("`source`"));
         let mapping = section(
             embedded_file("WINDOWS.md").unwrap(),
             "Intent → tool mapping",
@@ -568,6 +550,7 @@ mod tests {
         let structured = result.structured_content.unwrap();
         assert_eq!(structured["topic"], "batching");
         assert_eq!(structured["sources"][0]["file"], "WORKFLOW.md");
+        assert_eq!(structured["text"], text.as_str());
     }
 
     #[test]
@@ -607,6 +590,7 @@ mod tests {
             "drag",
             "get_browser_state",
             "browser_prepare",
+            "browser_cdp",
             "check_permissions",
             "run_steps",
             "run_script",

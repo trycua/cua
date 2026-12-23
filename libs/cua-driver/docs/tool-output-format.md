@@ -69,3 +69,15 @@ a predicate on display text such as Calculator's result can be satisfied.
 It treats a missing element as absent only when the walk is complete and
 `observations` is present and not truncated; otherwise the result is
 `unknown`. Values are compared exactly, including bidi marks such as U+200E.
+
+Rows in `elements` and `observations` carry `automation_id` when the platform
+reports a stable control id: the UIA `AutomationId` on Windows, `AXIdentifier`
+on macOS. It tells apart display-only rows whose text alone does not, such as
+several labels in one form. Linux omits it.
+
+Rows in `elements` may also carry `checked` (`true`, `false`, or `"mixed"`) and
+`expanded` (`true` or `false`). Both fields are omitted when the platform does
+not expose the state or the control is not checkable or expandable; absence
+never means `false`. On Linux, `checked` comes from AT-SPI `CHECKED` and
+`INDETERMINATE` on `CHECKABLE` controls, `expanded` comes from `EXPANDED` only
+when `EXPANDABLE`, and checkboxes no longer copy `CHECKED` into `selected`.

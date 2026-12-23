@@ -77,7 +77,7 @@ fn launch_textedit_document(driver: &mut McpDriver) -> TextEditDocument {
                     serde_json::json!({
                         "pid": pid,
                         "window_id": window_id,
-                        "capture_mode": "ax"
+
                     }),
                 );
                 state.structured()["elements"]
@@ -132,7 +132,7 @@ fn wait_for_editor_text(
             serde_json::json!({
                 "pid": document.pid,
                 "window_id": document.window_id,
-                "capture_mode": "ax"
+
             }),
         );
         let landed = state.structured()["elements"]
@@ -161,7 +161,7 @@ fn wait_for_editor_text(
 fn editor_text(driver: &mut McpDriver, pid: i64, window_id: u64) -> String {
     let state = driver.call(
         "get_window_state",
-        serde_json::json!({ "pid": pid, "window_id": window_id, "capture_mode": "ax" }),
+        serde_json::json!({ "pid": pid, "window_id": window_id }),
     );
     state.structured()["elements"]
         .as_array()

@@ -218,7 +218,7 @@ fn start(display_id: u32) -> anyhow::Result<Watcher> {
 /// Feed a complete frame's digest and dirty rectangles (frame pixels) to the
 /// signal. Idle frames (nothing changed) carry no image and are skipped.
 fn record_frame(signal: &DamageSignal, sample: &CMSampleBuffer) {
-    if sample.frame_status() != Some(SCFrameStatus::Complete) {
+    if crate::capture::frame_status(sample) != Some(SCFrameStatus::Complete) {
         return;
     }
     let Some(buffer) = sample.image_buffer() else {

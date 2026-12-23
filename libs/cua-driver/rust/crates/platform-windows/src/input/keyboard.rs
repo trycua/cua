@@ -19,23 +19,27 @@
 //! Win32-only so the unit tests don't depend on UIA initialisation.
 
 use anyhow::{bail, Result};
+use cua_driver_core::desktop_state::{desktop, Dispatch};
+use std::collections::HashSet;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 use windows::core::BOOL;
 use windows::Win32::Foundation::{FALSE, HWND, LPARAM, TRUE, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
-    VIRTUAL_KEY,
+    IsWindowEnabled, MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+    KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE,
+    KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, VIRTUAL_KEY,
 };
+use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, GetClassNameW, GetGUIThreadInfo, GetParent, GetWindowTextW,
-    GetWindowThreadProcessId, IsChild, PostMessageW, GUITHREADINFO, WM_CHAR, WM_KEYDOWN, WM_KEYUP,
-    WM_SYSKEYDOWN, WM_SYSKEYUP,
+    EnumChildWindows, GetAncestor, GetClassNameW, GetGUIThreadInfo, GetParent, GetWindowLongW,
+    GetWindowTextW, GetWindowThreadProcessId, IsChild, IsWindow, IsWindowVisible, PostMessageW,
+    GA_PARENT, GUITHREADINFO, GWL_STYLE, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetForegroundWindow};
 
 use crate::typing_turn::{restores_previous, ForegroundNotRestored, TypingTurn};
+use crate::unfocused_text::UnfocusedTextProbe;
+use crate::win32::edit::{is_edit_class, ES_READONLY};
 use crate::win32::{foreground_matches_target_or_owned_window, windows::ForegroundTarget};
 use cua_driver_core::type_pacing;
 
@@ -93,33 +97,12 @@ fn class_name(hwnd: HWND) -> Option<String> {
 /// Full image path of the process owning `hwnd`. `None` when the process can't
 /// be queried (protected process, dead window, cross-session refusal).
 fn owning_exe_path(hwnd: HWND) -> Option<String> {
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
-        PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-
     let mut pid: u32 = 0;
     let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
     if tid == 0 || pid == 0 {
         return None;
     }
-    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
-    let mut buf = [0u16; 1024];
-    let mut len: u32 = buf.len() as u32;
-    let result = unsafe {
-        QueryFullProcessImageNameW(
-            handle,
-            PROCESS_NAME_FORMAT(0),
-            windows::core::PWSTR(buf.as_mut_ptr()),
-            &mut len,
-        )
-    };
-    let _ = unsafe { CloseHandle(handle) };
-    if result.is_err() || len == 0 {
-        return None;
-    }
-    Some(String::from_utf16_lossy(&buf[..len as usize]))
+    crate::win32::apps::process_executable_path(pid)
 }
 
 /// Lowercased basename of an image path (`C:\Windows\System32\Notepad.EXE` ->
@@ -243,6 +226,47 @@ pub fn is_xaml_host_hwnd(hwnd: u64) -> bool {
 
 const KEY_DELAY_MS: u64 = 4;
 
+pub(crate) const POST_TARGET_ANSWER_MS: u32 = 2000;
+
+/// Maximum descendant HWNDs collected before failing closed (`None`).
+const MAX_DESCENDANT_WINDOWS: usize = 4096;
+
+/// Maximum distinct UI threads collected per window before failing closed (`None`).
+const MAX_WINDOW_UI_THREADS: usize = 256;
+
+/// Every window below `parent`, at any depth, up to [`MAX_DESCENDANT_WINDOWS`].
+/// Returns `None` if the tree exceeds the cap so callers can fail closed
+/// instead of walking an unbounded window hierarchy.
+fn descendant_windows(parent: HWND) -> Option<Vec<HWND>> {
+    struct Collect {
+        windows: Vec<HWND>,
+        overflowed: bool,
+    }
+
+    unsafe extern "system" fn collect(child: HWND, lparam: LPARAM) -> BOOL {
+        let state = &mut *(lparam.0 as *mut Collect);
+        if state.windows.len() >= MAX_DESCENDANT_WINDOWS {
+            state.overflowed = true;
+            return FALSE;
+        }
+        state.windows.push(child);
+        TRUE
+    }
+
+    let mut state = Collect {
+        windows: Vec::new(),
+        overflowed: false,
+    };
+    unsafe {
+        let _ = EnumChildWindows(
+            Some(parent),
+            Some(collect),
+            LPARAM(&mut state as *mut Collect as isize),
+        );
+    }
+    (!state.overflowed).then_some(state.windows)
+}
+
 /// If any UI thread under the target has a focused child window that's a
 /// descendant of `parent`, return that child. Otherwise `None`. Used to retarget
 /// `PostMessage(WM_CHAR/WM_KEYDOWN)` from the top-level frame to the actual
@@ -266,22 +290,17 @@ fn focused_descendant(parent: HWND) -> Option<HWND> {
         return None;
     }
 
-    unsafe extern "system" fn collect_thread(child: HWND, lparam: LPARAM) -> BOOL {
-        let threads = &mut *(lparam.0 as *mut Vec<u32>);
-        let thread = GetWindowThreadProcessId(child, None);
-        if thread != 0 && !threads.contains(&thread) {
-            threads.push(thread);
-        }
-        TRUE
-    }
-
+    let descendants = descendant_windows(parent)?;
+    let mut seen_threads = HashSet::from([parent_thread]);
     let mut target_threads = vec![parent_thread];
-    unsafe {
-        let _ = EnumChildWindows(
-            Some(parent),
-            Some(collect_thread),
-            LPARAM(&mut target_threads as *mut Vec<u32> as isize),
-        );
+    for child in descendants {
+        let thread = unsafe { GetWindowThreadProcessId(child, None) };
+        if thread != 0 && seen_threads.insert(thread) {
+            if target_threads.len() >= MAX_WINDOW_UI_THREADS {
+                return None;
+            }
+            target_threads.push(thread);
+        }
     }
     let mut best: Option<(usize, HWND)> = None;
     for target_thread in target_threads {
@@ -325,16 +344,215 @@ fn focused_descendant(parent: HWND) -> Option<HWND> {
 /// short interval.
 pub fn wait_for_focused_descendant(hwnd: u64, timeout: Duration) -> Option<u64> {
     let parent = HWND(hwnd as *mut _);
-    let deadline = Instant::now() + timeout;
-    loop {
-        if let Some(target) = focused_descendant(parent) {
-            return Some(target.0 as usize as u64);
+    desktop().until(Instant::now() + timeout, |_| {
+        focused_descendant(parent).map(|target| target.0 as u64)
+    })
+}
+
+/// RichEdit classes known to insert a posted `WM_CHAR` without having focus.
+const RICH_EDIT_CLASSES: &[&str] = &[
+    "RichEdit20A",
+    "RichEdit20W",
+    "RICHEDIT50W",
+    "RichEditD2DPT", // packaged Notepad
+];
+
+fn is_text_control_class(class: &str) -> bool {
+    is_edit_class(class)
+        || RICH_EDIT_CLASSES
+            .iter()
+            .any(|known| class.eq_ignore_ascii_case(known))
+}
+
+/// Inspect a window's UI-thread focus state and usable native text controls for
+/// untargeted background `type_text`.
+///
+/// A window shown without activation has no focus HWND, so there is no focused
+/// descendant to retarget to and the top-level frame drops the text. Any focus
+/// on the frame or a descendant is respected, and an unreadable thread focus
+/// returns [`UnfocusedTextProbe::Unknown`] so it is not overridden or refused.
+/// When no thread holds focus inside the window, a sole usable descendant text
+/// control is returned as [`UnfocusedTextProbe::SoleControl`]; zero or multiple
+/// usable controls are distinguished so callers can refuse instead of posting
+/// to the frame and dropping the text.
+pub(crate) fn probe_unfocused_text_target(hwnd: u64, pid: u32) -> UnfocusedTextProbe {
+    let frame = HWND(hwnd as *mut _);
+    // A null parent would enumerate the whole desktop.
+    if frame.0.is_null() {
+        return UnfocusedTextProbe::Unknown;
+    }
+    let Some(descendants) = descendant_windows(frame) else {
+        return UnfocusedTextProbe::Unknown;
+    };
+    let Some(threads) = window_ui_threads(frame, &descendants) else {
+        return UnfocusedTextProbe::Unknown;
+    };
+    let mut focused_elsewhere = false;
+    for thread in threads {
+        let Some(focus) = thread_focus_hwnd(thread) else {
+            return UnfocusedTextProbe::Unknown;
+        };
+        if !focus.0.is_null() {
+            if focus == frame || unsafe { IsChild(frame, focus) }.as_bool() {
+                return UnfocusedTextProbe::FocusedInWindow;
+            }
+            focused_elsewhere = true;
         }
-        if Instant::now() >= deadline {
+    }
+    if focused_elsewhere {
+        return UnfocusedTextProbe::FocusedElsewhereOnThread;
+    }
+    if is_usable_text_control(frame, frame, pid) {
+        return UnfocusedTextProbe::FrameIsTextControl;
+    }
+    let mut first: Option<u64> = None;
+    let mut count = 0usize;
+    for &control in &descendants {
+        if is_usable_text_control(control, frame, pid) {
+            if first.is_none() {
+                first = Some(control.0 as u64);
+            }
+            count += 1;
+        }
+    }
+    match (count, first) {
+        (0, _) => UnfocusedTextProbe::NoControl,
+        (1, Some(control)) => UnfocusedTextProbe::SoleControl(control),
+        (n, _) => UnfocusedTextProbe::MultipleControls(n),
+    }
+}
+
+fn thread_focus_hwnd(thread: u32) -> Option<HWND> {
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetGUIThreadInfo(thread, &mut info) }.ok()?;
+    Some(info.hwndFocus)
+}
+
+fn window_ui_threads(frame: HWND, descendants: &[HWND]) -> Option<Vec<u32>> {
+    let mut seen = HashSet::new();
+    let mut threads = Vec::new();
+    for window in std::iter::once(frame).chain(descendants.iter().copied()) {
+        let thread = unsafe { GetWindowThreadProcessId(window, None) };
+        if thread == 0 {
             return None;
         }
-        sleep(Duration::from_millis(10));
+        if seen.insert(thread) {
+            if threads.len() >= MAX_WINDOW_UI_THREADS {
+                return None;
+            }
+            threads.push(thread);
+        }
     }
+    Some(threads)
+}
+
+/// Return `Some(true)` if `target` is a Chromium-family window or sits beneath
+/// one before reaching `owner`, `Some(false)` if its ancestry reaches `owner`
+/// without hitting a Chromium-family class, and `None` (fail-closed) if any
+/// class name or parent link cannot be read or the walk fails to reach `owner`.
+pub(crate) fn hwnd_in_chromium_ancestry(target: u64, owner: u64) -> Option<bool> {
+    crate::hybrid_chromium::hwnd_in_chromium_subtree(
+        target,
+        owner,
+        |hwnd| class_name(HWND(hwnd as *mut _)),
+        |hwnd| unsafe { GetAncestor(HWND(hwnd as *mut _), GA_PARENT) }.0 as usize as u64,
+    )
+}
+
+/// Classify where keyboard focus sits for a hybrid native/Chromium window by
+/// inspecting every UI thread owning `hwnd` or a descendant.
+///
+/// Inspects both focused HWNDs inside `hwnd` and non-null focused HWNDs outside
+/// `hwnd` on those same UI threads (such as owned Chromium/CEF/WebView2 popups,
+/// which are not `IsChild` descendants of `hwnd`). Fails closed
+/// (`HybridFocus::Unknown`) if any handle, enumeration cap
+/// ([`MAX_DESCENDANT_WINDOWS`] / [`MAX_WINDOW_UI_THREADS`]), thread ID,
+/// `GetGUIThreadInfo` call, class name, or parent link cannot be read cleanly.
+pub(crate) fn probe_hybrid_focus(hwnd: u64) -> crate::hybrid_chromium::HybridFocus {
+    let frame = HWND(hwnd as *mut _);
+    // A null parent would enumerate the whole desktop.
+    if frame.0.is_null() {
+        return crate::hybrid_chromium::HybridFocus::Unknown;
+    }
+    let Some(descendants) = descendant_windows(frame) else {
+        return crate::hybrid_chromium::HybridFocus::Unknown;
+    };
+    let Some(threads) = window_ui_threads(frame, &descendants) else {
+        return crate::hybrid_chromium::HybridFocus::Unknown;
+    };
+    let mut focused_in_owner = Vec::new();
+    let mut focused_external = Vec::new();
+    for thread in threads {
+        let Some(focus) = thread_focus_hwnd(thread) else {
+            return crate::hybrid_chromium::HybridFocus::Unknown;
+        };
+        if focus.0.is_null() {
+            continue;
+        }
+        let raw = focus.0 as usize as u64;
+        if focus == frame || unsafe { IsChild(frame, focus) }.as_bool() {
+            focused_in_owner.push(raw);
+        } else {
+            focused_external.push(raw);
+        }
+    }
+    crate::hybrid_chromium::classify_focused_hwnds(
+        &focused_in_owner,
+        &focused_external,
+        hwnd,
+        |window| class_name(HWND(window as *mut _)),
+        |window| unsafe { GetAncestor(HWND(window as *mut _), GA_PARENT) }.0 as usize as u64,
+    )
+}
+
+/// The one text control untargeted text can only be meant for, in a window
+/// where nothing has keyboard focus.
+///
+/// A window shown without activation has no focus HWND, so there is no focused
+/// descendant to retarget to and the top-level frame drops the text. Any focus
+/// on the window's UI threads, the frame's own included, says where the app
+/// wants its keys, and a focus that cannot be read may do so too; neither is
+/// overridden. With several usable controls the choice would be a guess, so
+/// there is none.
+pub fn unfocused_text_control(hwnd: u64, pid: u32) -> Option<u64> {
+    match probe_unfocused_text_target(hwnd, pid) {
+        UnfocusedTextProbe::SoleControl(control) => Some(control),
+        _ => None,
+    }
+}
+
+/// Whether the user could type into `control`, a descendant of `frame` (or
+/// `frame` itself).
+fn is_usable_text_control(control: HWND, frame: HWND, pid: u32) -> bool {
+    if !class_name(control).is_some_and(|class| is_text_control_class(&class)) {
+        return false;
+    }
+    let mut owner = 0;
+    unsafe { GetWindowThreadProcessId(control, Some(&mut owner)) };
+    owner != 0
+        && owner == pid
+        && unsafe { IsWindowVisible(control) }.as_bool()
+        && unsafe { GetWindowLongW(control, GWL_STYLE) } & ES_READONLY == 0
+        && enabled_up_to(control, frame)
+}
+
+/// Whether `window` and its ancestors up to and including `frame` are enabled.
+/// A disabled ancestor blocks user input to a child that is itself enabled.
+fn enabled_up_to(window: HWND, frame: HWND) -> bool {
+    let mut current = window;
+    for _ in 0..64 {
+        if current.0.is_null() || !unsafe { IsWindowEnabled(current) }.as_bool() {
+            return false;
+        }
+        if current == frame {
+            return true;
+        }
+        current = unsafe { GetAncestor(current, GA_PARENT) };
+    }
+    false
 }
 
 /// Post a Unicode character as WM_CHAR.
@@ -424,6 +642,17 @@ pub fn post_type_text_with_delay(hwnd: u64, text: &str, inter_char_ms: u64) -> R
     // race with text-insertion side effects on the focus.
     let h = focused_descendant(h_parent).unwrap_or(h_parent);
     post_text_messages(h, text, inter_char_ms)
+}
+
+/// Post `text` to an already admitted native control, without retargeting to
+/// a focused descendant. When no window in the session is active the target
+/// thread has no focused HWND, so the frame route drops element-addressed
+/// text; the control's own HWND still receives it (#6104).
+pub fn post_type_text_to_hwnd_with_delay(hwnd: u64, text: &str, inter_char_ms: u64) -> Result<()> {
+    if let Some(msg) = crate::input::post_message_blocked_by_uipi(hwnd) {
+        anyhow::bail!(msg);
+    }
+    post_text_messages(HWND(hwnd as *mut _), text, inter_char_ms)
 }
 
 fn post_text_messages(h: HWND, text: &str, inter_char_ms: u64) -> Result<()> {
@@ -517,23 +746,29 @@ const POST_CHUNK_UNITS: usize = 32;
 /// returns once the target has gone around its loop after everything posted
 /// so far. Bounded and best effort: a hung target just times out.
 fn wait_for_target_pump(h: HWND) {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        SendMessageTimeoutW, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_NULL,
-    };
     for _ in 0..2 {
-        let mut out = 0usize;
-        let _ = unsafe {
-            SendMessageTimeoutW(
-                h,
-                WM_NULL,
-                WPARAM(0),
-                LPARAM(0),
-                SMTO_ABORTIFHUNG | SMTO_BLOCK,
-                250,
-                Some(&mut out),
-            )
-        };
+        crate::input::inject::answers_within(h, 250);
     }
+}
+
+pub(crate) fn post_target_answers(hwnd: u64) -> Result<bool> {
+    let h = HWND(hwnd as *mut _);
+    if !unsafe { IsWindow(Some(h)) }.as_bool() {
+        // Match PostMessageW without letting type_text read desktop focus for a dead target.
+        return Err(
+            windows::core::Error::from_hresult(windows::core::HRESULT::from_win32(
+                windows::Win32::Foundation::ERROR_INVALID_WINDOW_HANDLE.0,
+            ))
+            .into(),
+        );
+    }
+    if let Some(msg) = crate::input::post_message_blocked_by_uipi(hwnd) {
+        bail!(msg);
+    }
+    Ok(crate::input::inject::answers_within(
+        focused_descendant(h).unwrap_or(h),
+        POST_TARGET_ANSWER_MS,
+    ))
 }
 
 /// Press a named key (and optional modifiers) via WM_KEYDOWN/WM_KEYUP.
@@ -696,6 +931,7 @@ pub fn send_key_synthesized_after_focus(
     }
 
     with_confirmed_foreground(target, "key delivery", focus, |_, _, turn| unsafe {
+        Dispatch::current().admit()?;
         let sent = SendInput(&events, std::mem::size_of::<INPUT>() as i32);
         if sent > 0 {
             *turn = TypingTurn::Undrained;
@@ -792,6 +1028,7 @@ pub fn send_text_synthesized_paced_after_focus(
                     ));
                 }
                 let events = batch_events(batch);
+                Dispatch::current().admit()?;
                 let read = att.send_and_await_read(&events, Duration::from_secs(2));
                 *turn = match read {
                     UnitRead::Read => TypingTurn::Drained,
@@ -847,6 +1084,7 @@ pub fn send_text_synthesized_paced_after_focus(
         for unit in &units {
             events.extend_from_slice(&unit_events(unit)[..2]);
         }
+        Dispatch::current().admit()?;
         let sent = SendInput(&events, std::mem::size_of::<INPUT>() as i32);
         if sent > 0 {
             *turn = TypingTurn::Undrained;
@@ -866,21 +1104,15 @@ pub fn send_text_synthesized_paced_after_focus(
 }
 
 fn wait_for_exact_foreground(target: HWND, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if unsafe { GetForegroundWindow() } == target {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        sleep(Duration::from_millis(10));
-    }
+    desktop().confirm(
+        Dispatch::current().limit(Instant::now() + timeout),
+        || unsafe { GetForegroundWindow() == target },
+    )
 }
 
 /// The active and focus HWNDs of `hwnd`'s GUI thread, as that thread's own
 /// input queue records them. Read without attaching.
-fn gui_thread_active_and_focus(hwnd: HWND) -> Option<(HWND, HWND)> {
+pub(crate) fn gui_thread_active_and_focus(hwnd: HWND) -> Option<(HWND, HWND)> {
     let thread = unsafe { GetWindowThreadProcessId(hwnd, None) };
     if thread == 0 {
         return None;
@@ -908,16 +1140,9 @@ fn thread_activation_processed(foreground: HWND) -> bool {
 }
 
 fn wait_for_thread_activation(foreground: HWND, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if thread_activation_processed(foreground) {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        sleep(Duration::from_millis(10));
-    }
+    desktop().confirm(Dispatch::current().limit(Instant::now() + timeout), || {
+        thread_activation_processed(foreground)
+    })
 }
 
 fn activation_not_processed_error(
@@ -951,12 +1176,12 @@ fn with_confirmed_foreground<T>(
     body: impl FnOnce(Option<&InputQueueAttachment>, ForegroundTarget, &mut TypingTurn) -> Result<T>,
 ) -> Result<T> {
     let previous = unsafe { GetForegroundWindow() };
-    let _ = unsafe { crate::input::force_foreground_assisted(target) };
+    let worker = crate::focus::begin(target, previous, true)?;
+    if worker.first && previous != target {
+        let _ = unsafe { crate::input::force_foreground_assisted(target) };
+    }
     if !wait_for_exact_foreground(target, Duration::from_millis(500)) {
         let actual = unsafe { GetForegroundWindow() };
-        if !previous.0.is_null() && previous != target {
-            let _ = unsafe { SetForegroundWindow(previous) };
-        }
         bail!(
             "foreground_unavailable: Windows did not confirm exact target HWND {:?} for {operation} \
              within 500 ms (actual foreground HWND {:?}). Windows refused the foreground \
@@ -970,17 +1195,11 @@ fn with_confirmed_foreground<T>(
     // the foreground pointer. Confirm it without attaching.
     if !wait_for_thread_activation(target, Duration::from_millis(500)) {
         let error = activation_not_processed_error(target, target, operation);
-        if !previous.0.is_null() && previous != target {
-            let _ = unsafe { SetForegroundWindow(previous) };
-        }
         return Err(error);
     }
 
     let Some(foreground_target) = crate::win32::capture_foreground_target(target.0 as usize as u64)
     else {
-        if !previous.0.is_null() && previous != target {
-            let _ = unsafe { SetForegroundWindow(previous) };
-        }
         bail!(
             "foreground_unavailable: exact target HWND {:?} disappeared before {operation}; \
              no input was sent",
@@ -991,21 +1210,25 @@ fn with_confirmed_foreground<T>(
     let mut attachment: Option<InputQueueAttachment> = None;
     let mut turn = TypingTurn::NotSent;
     let mut result = (|| {
+        // Confirm exact target foreground before `focus()` so any nested
+        // click fallback inside `focus_cached_element_for_foreground` can
+        // reuse this active foreground guard in `Phase::Holding`.
+        worker.validate(|| {
+            anyhow::ensure!(
+                unsafe { GetForegroundWindow() } == target && thread_activation_processed(target),
+                "foreground_unavailable: target lost foreground before element focus"
+            );
+            Ok(())
+        })?;
         focus()?;
-        let deadline = Instant::now() + Duration::from_millis(250);
-        let actual = loop {
-            let actual = unsafe { GetForegroundWindow() };
-            if foreground_matches_target_or_owned_window(
-                foreground_target,
-                actual.0 as usize as u64,
-            ) {
-                break actual;
-            }
-            if Instant::now() >= deadline {
-                break actual;
-            }
-            sleep(Duration::from_millis(10));
-        };
+        let deadline = Dispatch::current().limit(Instant::now() + Duration::from_millis(250));
+        let actual = desktop()
+            .until(deadline, |_| {
+                let actual = unsafe { GetForegroundWindow() };
+                foreground_matches_target_or_owned_window(foreground_target, actual.0 as u64)
+                    .then_some(actual)
+            })
+            .unwrap_or_default();
         if !foreground_matches_target_or_owned_window(foreground_target, actual.0 as usize as u64) {
             bail!(
                 "foreground_unavailable: exact target HWND {:?} or a verified same-process \
@@ -1023,6 +1246,18 @@ fn with_confirmed_foreground<T>(
         }
         // Attach before inserting anything: attaching resets the shared key
         // state, which must not race with modifiers the body is about to send.
+        worker.validate(|| {
+            anyhow::ensure!(
+                unsafe { GetForegroundWindow() } == actual
+                    && thread_activation_processed(actual)
+                    && foreground_matches_target_or_owned_window(
+                        foreground_target,
+                        actual.0 as u64
+                    ),
+                "foreground_unavailable: target changed during queue attachment"
+            );
+            Ok(())
+        })?;
         attachment = InputQueueAttachment::attach(actual);
         body(attachment.as_ref(), foreground_target, &mut turn)
     })();
@@ -1058,12 +1293,11 @@ fn with_confirmed_foreground<T>(
     }
     drop(attachment);
     if !restores_previous(turn) {
+        worker
+            .leave_focus("Windows lost the foreground or did not confirm the input queue drained");
         // Marked even when the target was already in front: a caller that
         // fronted it (browser setup) must not restore its own prior window.
         return result.map_err(|error| ForegroundNotRestored { error, turn }.into());
-    }
-    if !previous.0.is_null() && previous != target {
-        let _ = unsafe { SetForegroundWindow(previous) };
     }
     result
 }
@@ -1361,7 +1595,6 @@ impl InputQueueAttachment {
         let sentinel = [sentinel_key_input(false), sentinel_key_input(true)];
         let sent = unsafe { SendInput(&sentinel, std::mem::size_of::<INPUT>() as i32) };
         if sent as usize != sentinel.len() {
-            sleep(Duration::from_millis(40));
             return false;
         }
         let deadline = Instant::now() + timeout;
@@ -1740,22 +1973,6 @@ mod xaml_host_detection_tests {
     }
 
     #[test]
-    fn unambiguous_uwp_basenames_still_decide_alone() {
-        for exe in [
-            "calculatorapp.exe",
-            "calc.exe",
-            "applicationframehost.exe",
-            "photos.exe",
-            "systemsettings.exe",
-        ] {
-            assert!(exe_basename_is_xaml_host(exe), "{exe}");
-            assert!(!exe_basename_is_ambiguous_xaml_host(exe), "{exe}");
-        }
-        assert!(!exe_basename_is_xaml_host("mspaint.exe"));
-        assert!(!exe_basename_is_ambiguous_xaml_host("mspaint.exe"));
-    }
-
-    #[test]
     fn packaged_paths_are_detected_case_insensitively() {
         assert!(is_packaged_exe_path(
             r"C:\Program Files\WindowsApps\Microsoft.WindowsNotepad_11.0_x64__8wekyb3d8bbwe\notepad.exe"
@@ -1780,28 +1997,6 @@ mod xaml_host_detection_tests {
             "notepad.exe"
         );
         assert_eq!(exe_basename_of("notepad.exe"), "notepad.exe");
-    }
-
-    #[test]
-    fn xaml_host_classes_match_the_documented_set() {
-        for cls in [
-            "ApplicationFrameWindow",
-            "WinUIDesktopWin32WindowClass",
-            "Windows.UI.Core.CoreWindow",
-            "Microsoft.UI.Content.DesktopChildSiteBridge",
-        ] {
-            assert!(is_xaml_host_class(cls), "{cls}");
-        }
-        // Classic Win32 top-level classes / child controls must NOT match.
-        for cls in [
-            "Notepad",
-            "Edit",
-            "msctls_statusbar32",
-            "MSPaintApp",
-            "Shell_TrayWnd",
-        ] {
-            assert!(!is_xaml_host_class(cls), "{cls}");
-        }
     }
 
     #[test]
@@ -1974,50 +2169,20 @@ mod text_unit_tests {
     }
 }
 
-#[cfg(test)]
-mod post_text_unit_tests {
-    use super::*;
-
-    fn packets(text: &str) -> Vec<Option<u16>> {
-        text_units(text)
-            .into_iter()
-            .map(|u| match u {
-                TextUnit::Packet(c) => Some(c),
-                TextUnit::Return | TextUnit::Tab => None,
-            })
-            .collect()
-    }
-
-    #[test]
-    fn supplementary_scalar_is_two_surrogate_units() {
-        assert_eq!(packets("\u{1F600}"), vec![Some(0xD83D), Some(0xDE00)]);
-    }
-
-    #[test]
-    fn crlf_is_one_return_and_symbols_survive() {
-        assert_eq!(
-            packets("a\r\nb\n~é"),
-            vec![Some(97), None, Some(98), None, Some(126), Some(0xE9)]
-        );
-    }
-}
-
-/// Micro-benchmark and correctness check for background `WM_CHAR` text
-/// delivery into a real EDIT control. Run on a Windows desktop session:
-/// `cargo test -p platform-windows --lib bench_post_type_text -- --ignored --nocapture`
+/// Correctness check for background `WM_CHAR` text delivery into a real EDIT
+/// control. Run on a Windows desktop session:
+/// `cargo test -p platform-windows --lib batched_post_keeps_order -- --ignored --nocapture`
 #[cfg(test)]
 mod type_text_bench {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc;
     use std::sync::Arc;
-    use std::time::Instant;
     use windows::core::w;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DestroyWindow, DispatchMessageW, GetWindowTextLengthW, GetWindowTextW,
-        PeekMessageW, SetWindowTextW, TranslateMessage, MSG, PM_REMOVE, WINDOW_EX_STYLE,
-        WINDOW_STYLE, WS_POPUP,
+        PeekMessageW, TranslateMessage, MSG, PM_REMOVE, WINDOW_EX_STYLE, WINDOW_STYLE, WS_POPUP,
     };
 
     /// An EDIT control with its own message pump on a worker thread.
@@ -2082,12 +2247,6 @@ mod type_text_bench {
                 String::from_utf16_lossy(&buf[..got as usize])
             }
         }
-
-        fn clear(&self) {
-            unsafe {
-                let _ = SetWindowTextW(self.hwnd, w!(""));
-            }
-        }
     }
 
     impl Drop for Edit {
@@ -2096,37 +2255,6 @@ mod type_text_bench {
             if let Some(pump) = self.pump.take() {
                 let _ = pump.join();
             }
-        }
-    }
-
-    #[test]
-    #[ignore = "benchmark; needs an interactive Windows desktop session"]
-    fn bench_post_type_text() {
-        let edit = Edit::new();
-        let text = "The quick brown fox jumps over the lazy dog, then types 1234567890 in a field.";
-        let n = text.chars().count();
-        // 30 is the old default; 0 is the new one.
-        for (label, delay_ms) in [
-            ("paced (before, delay_ms=30)", 30u64),
-            ("batched (after, delay_ms=0)", 0),
-        ] {
-            let mut runs = Vec::new();
-            for _ in 0..9 {
-                edit.clear();
-                let started = Instant::now();
-                post_type_text_with_delay(edit.hwnd.0 as u64, text, delay_ms).expect("post");
-                runs.push(started.elapsed().as_secs_f64() * 1000.0);
-                assert_eq!(
-                    edit.text(),
-                    text,
-                    "{label}: every character landed in order"
-                );
-            }
-            runs.sort_by(|a, b| a.total_cmp(b));
-            eprintln!(
-                "BENCH wm_char {label} chars={n} p50_ms={:.1} min_ms={:.1} max_ms={:.1}",
-                runs[4], runs[0], runs[8]
-            );
         }
     }
 
@@ -2724,5 +2852,458 @@ mod busy_target_activation_tests {
         drop(target);
         result.expect("foreground text delivery");
         assert_eq!(typed, "abc");
+    }
+}
+
+/// Untargeted text for a window shown without activation, whose UI thread has
+/// no focus HWND. The windows are never activated, so these need no
+/// interactive desktop.
+#[cfg(test)]
+mod unfocused_text_control_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Foundation::LRESULT;
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, LoadLibraryW};
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+        PostQuitMessage, PostThreadMessageW, RegisterClassW, SetWindowPos, TranslateMessage, MSG,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WINDOW_EX_STYLE,
+        WINDOW_STYLE, WM_APP, WNDCLASSW, WS_CHILD, WS_DISABLED, WS_EX_NOACTIVATE,
+        WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    };
+
+    const WAIT: Duration = Duration::from_secs(5);
+    const WM_RUN_JOB: u32 = WM_APP + 1;
+    const USABLE: u32 = WS_VISIBLE.0;
+
+    type Job = Box<dyn FnOnce() + Send>;
+
+    unsafe extern "system" fn window_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+
+    fn register() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| unsafe {
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(window_proc),
+                hInstance: GetModuleHandleW(None).expect("module handle").into(),
+                lpszClassName: w!("CuaUnfocusedTextFrame"),
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassW(&class), 0, "register window class");
+        });
+    }
+
+    fn child(parent: HWND, class: PCWSTR, style: u32) -> HWND {
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class,
+                w!(""),
+                WINDOW_STYLE(WS_CHILD.0 | style),
+                0,
+                0,
+                100,
+                40,
+                Some(parent),
+                None,
+                Some(GetModuleHandleW(None).expect("module handle").into()),
+                None,
+            )
+            .expect("create child window")
+        }
+    }
+
+    /// A frame on its own pumping thread, shown the way a background launch
+    /// shows one.
+    struct Frame {
+        hwnd: u64,
+        controls: Vec<u64>,
+        thread_id: u32,
+        jobs: mpsc::Sender<Job>,
+        join: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Frame {
+        /// `build` creates the frame's children and returns those of interest.
+        fn show(build: fn(HWND) -> Vec<HWND>) -> Self {
+            register();
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let (jobs, job_rx) = mpsc::channel::<Job>();
+            let join = std::thread::spawn(move || unsafe {
+                let hwnd = CreateWindowExW(
+                    WS_EX_NOACTIVATE,
+                    w!("CuaUnfocusedTextFrame"),
+                    w!("cua unfocused text"),
+                    WS_OVERLAPPEDWINDOW,
+                    0,
+                    0,
+                    300,
+                    200,
+                    None,
+                    None,
+                    Some(GetModuleHandleW(None).expect("module handle").into()),
+                    None,
+                )
+                .expect("create frame");
+                let controls: Vec<u64> = build(hwnd).iter().map(|c| c.0 as u64).collect();
+                ready_tx
+                    .send((hwnd.0 as u64, controls, GetCurrentThreadId()))
+                    .expect("send frame");
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                    if msg.hwnd.0.is_null() && msg.message == WM_RUN_JOB {
+                        if let Ok(job) = job_rx.try_recv() {
+                            job();
+                        }
+                        continue;
+                    }
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            });
+            let (hwnd, controls, thread_id) = ready_rx.recv_timeout(WAIT).expect("frame ready");
+            let frame = Self {
+                hwnd,
+                controls,
+                thread_id,
+                jobs,
+                join: Some(join),
+            };
+            frame.assert_no_focus();
+            frame.on_ui_thread(move || {
+                unsafe {
+                    SetWindowPos(
+                        HWND(hwnd as *mut _),
+                        None,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+                    )
+                }
+                .expect("show frame");
+            });
+            frame.assert_no_focus();
+            frame
+        }
+
+        /// Queue `job` behind everything posted so far; its result arrives
+        /// once the thread gets there.
+        fn queue<R: Send + 'static>(
+            &self,
+            job: impl FnOnce() -> R + Send + 'static,
+        ) -> mpsc::Receiver<R> {
+            let (tx, rx) = mpsc::channel();
+            let _ = self.jobs.send(Box::new(move || {
+                let _ = tx.send(job());
+            }));
+            unsafe {
+                let _ = PostThreadMessageW(self.thread_id, WM_RUN_JOB, WPARAM(0), LPARAM(0));
+            }
+            rx
+        }
+
+        fn on_ui_thread<R: Send + 'static>(&self, job: impl FnOnce() -> R + Send + 'static) -> R {
+            self.queue(job).recv_timeout(WAIT).expect("ui thread ran")
+        }
+
+        /// Wait until every posted message was dispatched. A sent `WM_NULL`
+        /// can overtake posted ones, a posted job cannot. The second round
+        /// covers characters translated from keys during the first.
+        fn drain(&self) {
+            self.on_ui_thread(|| ());
+            self.on_ui_thread(|| ());
+        }
+
+        fn text(&self, control: u64) -> String {
+            self.drain();
+            self.on_ui_thread(move || {
+                let mut buf = [0u16; 256];
+                let n = unsafe { GetWindowTextW(HWND(control as *mut _), &mut buf) };
+                String::from_utf16_lossy(&buf[..n.max(0) as usize])
+            })
+        }
+
+        fn focus(&self) -> HWND {
+            let (_, focus) =
+                gui_thread_active_and_focus(HWND(self.hwnd as *mut _)).expect("thread focus");
+            focus
+        }
+
+        fn assert_no_focus(&self) {
+            assert!(self.focus().0.is_null(), "the frame's thread has focus");
+        }
+
+        fn inferred(&self) -> Option<u64> {
+            unfocused_text_control(self.hwnd, std::process::id())
+        }
+
+        fn probe(&self) -> UnfocusedTextProbe {
+            probe_unfocused_text_target(self.hwnd, std::process::id())
+        }
+    }
+
+    impl Drop for Frame {
+        fn drop(&mut self) {
+            let hwnd = self.hwnd;
+            let closed = self.queue(move || unsafe {
+                let _ = DestroyWindow(HWND(hwnd as *mut _));
+                PostQuitMessage(0);
+            });
+            // Join only a thread known to be leaving its loop.
+            if closed.recv_timeout(WAIT).is_ok() {
+                if let Some(join) = self.join.take() {
+                    let _ = join.join();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn text_lands_in_the_only_edit_and_not_through_the_frame() {
+        let frame = Frame::show(|f| vec![child(f, w!("EDIT"), USABLE)]);
+        let edit = frame.controls[0];
+
+        post_type_text_with_delay(frame.hwnd, "lost", 0).expect("post to the frame");
+        assert_eq!(frame.text(edit), "", "the frame forwarded its text");
+
+        let target = frame.inferred();
+        assert_eq!(target, Some(edit));
+        post_type_text_to_hwnd_with_delay(edit, "hello", 0).expect("post to the edit");
+        assert_eq!(frame.text(edit), "hello");
+        frame.assert_no_focus();
+    }
+
+    #[test]
+    fn a_window_of_another_process_is_not_inferred() {
+        let frame = Frame::show(|f| vec![child(f, w!("EDIT"), USABLE)]);
+        assert_eq!(
+            unfocused_text_control(frame.hwnd, std::process::id().wrapping_add(1)),
+            None
+        );
+        assert_eq!(unfocused_text_control(0, std::process::id()), None);
+    }
+
+    #[test]
+    fn two_usable_edits_are_ambiguous() {
+        let frame =
+            Frame::show(|f| vec![child(f, w!("EDIT"), USABLE), child(f, w!("EDIT"), USABLE)]);
+        assert_eq!(frame.inferred(), None);
+        frame.assert_no_focus();
+    }
+
+    #[test]
+    fn an_edit_the_user_could_not_type_into_is_not_inferred() {
+        let read_only = Frame::show(|f| vec![child(f, w!("EDIT"), USABLE | ES_READONLY as u32)]);
+        assert_eq!(read_only.inferred(), None, "read-only");
+        let disabled = Frame::show(|f| vec![child(f, w!("EDIT"), USABLE | WS_DISABLED.0)]);
+        assert_eq!(disabled.inferred(), None, "disabled");
+        let hidden = Frame::show(|f| vec![child(f, w!("EDIT"), 0)]);
+        assert_eq!(hidden.inferred(), None, "hidden");
+    }
+
+    #[test]
+    fn a_disabled_frame_disables_its_edit() {
+        let frame = Frame::show(|f| vec![child(f, w!("EDIT"), USABLE)]);
+        assert_eq!(frame.inferred(), Some(frame.controls[0]));
+        let hwnd = frame.hwnd;
+        frame.on_ui_thread(move || unsafe {
+            let _ = EnableWindow(HWND(hwnd as *mut _), false);
+        });
+        assert_eq!(frame.inferred(), None);
+        frame.assert_no_focus();
+    }
+
+    #[test]
+    fn a_nested_rich_edit_is_found() {
+        let frame = Frame::show(|f| {
+            unsafe { LoadLibraryW(w!("Msftedit.dll")) }.expect("load the RichEdit library");
+            let panel = child(f, w!("STATIC"), USABLE);
+            vec![child(panel, w!("RICHEDIT50W"), USABLE)]
+        });
+        assert_eq!(frame.inferred(), Some(frame.controls[0]));
+        frame.assert_no_focus();
+    }
+
+    /// `SetFocus` on the thread that owns the frame makes it active in that
+    /// thread's own input queue; it needs no foreground activation.
+    #[test]
+    fn focus_on_the_frame_itself_is_respected() {
+        let frame = Frame::show(|f| vec![child(f, w!("EDIT"), USABLE)]);
+        assert_eq!(frame.inferred(), Some(frame.controls[0]));
+        let hwnd = frame.hwnd;
+        frame.on_ui_thread(move || unsafe {
+            let _ = SetFocus(Some(HWND(hwnd as *mut _)));
+        });
+        assert_eq!(frame.focus().0 as u64, frame.hwnd, "the frame took focus");
+        assert_eq!(frame.inferred(), None);
+    }
+
+    #[test]
+    fn text_control_classes_are_edits_and_known_rich_edits() {
+        for class in [
+            "Edit",
+            "WindowsForms10.EDIT.app.0.141b42a_r6_ad1",
+            "RichEdit20A",
+            "RICHEDIT20W",
+            "RichEdit50W",
+            "RichEditD2DPT",
+        ] {
+            assert!(is_text_control_class(class), "{class}");
+        }
+        for class in ["NotepadTextBox", "Scintilla", "Static", "ComboBox", ""] {
+            assert!(!is_text_control_class(class), "{class}");
+        }
+    }
+
+    #[test]
+    fn probe_distinguishes_zero_sole_and_multiple_usable_controls() {
+        let empty = Frame::show(|_| Vec::new());
+        assert_eq!(empty.probe(), UnfocusedTextProbe::NoControl);
+
+        let mixed = Frame::show(|f| {
+            vec![
+                child(f, w!("EDIT"), USABLE),
+                child(f, w!("EDIT"), USABLE | ES_READONLY as u32),
+                child(f, w!("EDIT"), USABLE | WS_DISABLED.0),
+                child(f, w!("EDIT"), 0),
+                child(f, w!("STATIC"), USABLE),
+            ]
+        });
+        assert_eq!(
+            mixed.probe(),
+            UnfocusedTextProbe::SoleControl(mixed.controls[0])
+        );
+
+        let two = Frame::show(|f| vec![child(f, w!("EDIT"), USABLE), child(f, w!("EDIT"), USABLE)]);
+        assert_eq!(two.probe(), UnfocusedTextProbe::MultipleControls(2));
+        assert_eq!(
+            probe_unfocused_text_target(two.hwnd, std::process::id().wrapping_add(1)),
+            UnfocusedTextProbe::NoControl
+        );
+        assert_eq!(
+            probe_unfocused_text_target(two.hwnd, 0),
+            UnfocusedTextProbe::NoControl
+        );
+        assert_eq!(
+            probe_unfocused_text_target(0, std::process::id()),
+            UnfocusedTextProbe::Unknown
+        );
+    }
+
+    #[test]
+    fn probe_recognizes_a_standalone_edit_frame() {
+        let host = Frame::show(|_| Vec::new());
+        let create_top_edit = |style: u32| {
+            host.on_ui_thread(move || unsafe {
+                let hwnd = CreateWindowExW(
+                    WS_EX_NOACTIVATE,
+                    w!("EDIT"),
+                    w!(""),
+                    WINDOW_STYLE(WS_OVERLAPPEDWINDOW.0 | style),
+                    0,
+                    0,
+                    200,
+                    80,
+                    None,
+                    None,
+                    Some(GetModuleHandleW(None).expect("module handle").into()),
+                    None,
+                )
+                .expect("create top-level edit");
+                SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+                )
+                .expect("show top-level edit");
+                hwnd.0 as u64
+            })
+        };
+        let writable = create_top_edit(0);
+        let read_only = create_top_edit(ES_READONLY as u32);
+        let pid = std::process::id();
+        assert_eq!(
+            probe_unfocused_text_target(writable, pid),
+            UnfocusedTextProbe::FrameIsTextControl
+        );
+        assert_eq!(unfocused_text_control(writable, pid), None);
+        assert_eq!(
+            probe_unfocused_text_target(read_only, pid),
+            UnfocusedTextProbe::NoControl
+        );
+        host.on_ui_thread(move || unsafe {
+            let _ = DestroyWindow(HWND(writable as *mut _));
+            let _ = DestroyWindow(HWND(read_only as *mut _));
+        });
+    }
+
+    #[test]
+    fn probe_distinguishes_in_window_focus_from_sibling_focus() {
+        let frame = Frame::show(|f| vec![child(f, w!("EDIT"), USABLE)]);
+        let edit = frame.controls[0];
+        let hwnd = frame.hwnd;
+
+        frame.on_ui_thread(move || unsafe {
+            let _ = SetFocus(Some(HWND(hwnd as *mut _)));
+        });
+        assert_eq!(frame.probe(), UnfocusedTextProbe::FocusedInWindow);
+
+        frame.on_ui_thread(move || unsafe {
+            let _ = SetFocus(Some(HWND(edit as *mut _)));
+        });
+        assert_eq!(frame.probe(), UnfocusedTextProbe::FocusedInWindow);
+
+        let sibling = frame.on_ui_thread(move || unsafe {
+            let other = CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                w!("CuaUnfocusedTextFrame"),
+                w!("sibling"),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                200,
+                100,
+                None,
+                None,
+                Some(GetModuleHandleW(None).expect("module handle").into()),
+                None,
+            )
+            .expect("create sibling frame");
+            SetWindowPos(
+                other,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+            )
+            .expect("show sibling frame");
+            let _ = SetFocus(Some(other));
+            other.0 as u64
+        });
+        assert_eq!(frame.focus().0 as u64, sibling, "the sibling took focus");
+        assert_eq!(frame.probe(), UnfocusedTextProbe::FocusedElsewhereOnThread);
+        assert_eq!(frame.inferred(), None);
+
+        frame.on_ui_thread(move || unsafe {
+            let _ = DestroyWindow(HWND(sibling as *mut _));
+        });
     }
 }

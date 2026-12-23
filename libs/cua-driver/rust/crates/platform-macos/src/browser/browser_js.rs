@@ -261,9 +261,13 @@ pub async fn run_osascript(script: &str) -> anyhow::Result<String> {
 
     let out = tokio::time::timeout(
         Duration::from_secs(15),
-        tokio::process::Command::new("/usr/bin/osascript")
-            .arg(&path)
-            .output(),
+        // A `tell application` of a browser that is not running starts it
+        // with osascript's environment; never hand it the driver's.
+        crate::apps::launch_env::isolate_async_command(&mut tokio::process::Command::new(
+            "/usr/bin/osascript",
+        ))
+        .arg(&path)
+        .output(),
     )
     .await
     .context("osascript timed out after 15s")?

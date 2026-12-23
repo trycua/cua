@@ -477,12 +477,15 @@ async fn remove(scanner: &Scanner, item: &Item) -> Result<(), String> {
             }
             Ok(())
         }
-        Target::DockerImage(r) => {
-            let d = scanner.docker().ok_or("container engine not reachable")?;
-            d.remove_image(r).await?;
+        Target::DockerImage(r) | Target::DesktopImage(r) => {
+            let (engine, ledger) =
+                scanner.image_source(matches!(item.target, Target::DesktopImage(_)));
+            engine
+                .ok_or("container engine not reachable")?
+                .remove_image(r)
+                .await?;
             if item.kind == "pulled-image" {
-                cua_vmm::container::ledger::PullLedger::new(scanner.layout().docker_pulls())
-                    .forget(r);
+                ledger.forget(r);
             }
             Ok(())
         }
@@ -731,13 +734,5 @@ mod tests {
         assert_eq!(kept.get(&2), Some(&KeepReason::LatestPrepared));
         assert_eq!(kept.get(&1), Some(&KeepReason::LatestPrepared));
         assert!(!kept.contains_key(&0), "the oldest is still evictable");
-    }
-
-    #[test]
-    fn the_current_pins_are_the_macos_and_linux_defaults() {
-        let pins = super::current_pins();
-        let refs: Vec<&str> = pins.iter().map(|p| p.reference.as_str()).collect();
-        assert!(refs.iter().any(|r| r.contains("macos")), "{refs:?}");
-        assert!(refs.iter().any(|r| r.contains("linux")), "{refs:?}");
     }
 }

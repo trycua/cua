@@ -13,7 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BridgeProvider } from "@/bridge";
 import { createDemoAdapter } from "@/bridge/adapters/demo";
 import { DEMO_THREAD_SPACE, JOIN_LINE_STEPS } from "@/bridge/adapters/demo/thread";
-import { testCore } from "@/bridge/__tests__/testCore";
+import { testCore, wasmBuilt } from "@/bridge/__tests__/testCore";
 import { threadOpAvailable } from "@/bridge/ops/thread";
 import { AddAgentSheet, freeHandle } from "@/components/add-agent/add-agent-sheet";
 import { mountApp, stubBrowserApis } from "./app-harness";
@@ -94,7 +94,8 @@ describe("Add an agent", () => {
 
   // Regression (first run): Start succeeded on a new account, and the first task failed with "Hermes
   // needs a connected provider". The sheet says so before Start, in the core's words; with a key it says nothing.
-  it("says before Start that the agent needs a provider when none is connected", async () => {
+  // The note comes from the core, so without the built wasm core (`node scripts/build-core-wasm.mjs`) this skips.
+  it.skipIf(!wasmBuilt)("says before Start that the agent needs a provider when none is connected", async () => {
     await app({ joinRedeemMs: null, keys: "none" });
     await openSheet("start");
     const note = (await found("[data-start-needs-key]")).textContent ?? "";

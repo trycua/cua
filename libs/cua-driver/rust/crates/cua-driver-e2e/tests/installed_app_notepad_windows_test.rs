@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Foreground `type_text` through packaged Notepad, saved and compared (#4830).
+//! Foreground `type_text` through packaged Notepad, saved and compared (#4830),
+//! and the background key-chord refusal on Notepad's native editor (#7711).
 //!
 //! Manual. Arm A's failure rate was not measured, so this uses the floor of 5 trials.
 
@@ -59,9 +60,58 @@ fn foreground_type_text_round_trips_through_notepad_save() {
     }
 }
 
-fn round_trip(driver: &mut McpDriver, trial: usize, label: &str, text: &str) {
+/// #7711: a posted Ctrl never reaches GetKeyState, so a background Ctrl+Z
+/// used to type a bare `z` into Notepad and report success. It must refuse
+/// with `background_unavailable` and leave the document unchanged.
+#[test]
+#[ignore]
+fn background_key_chord_is_refused_without_typing_the_bare_key() {
+    let mut driver = McpDriver::spawn_named("notepad-background-key-chord")
+        .expect("build cua-driver or set CUA_TEST_DRIVER_BIN");
+    let (_dir, path, pid, hwnd, _kill) = open_notepad(&mut driver, "cua7711");
+    let typed = driver.call(
+        "type_text",
+        serde_json::json!({
+            "pid": pid as i64, "window_id": hwnd, "text": "abc", "delivery_mode": "foreground"
+        }),
+    );
+    assert!(
+        !typed.is_error(),
+        "type_text: {}\n{}",
+        typed.text(),
+        note(hwnd)
+    );
+
+    let chord = driver.call(
+        "press_key",
+        serde_json::json!({
+            "pid": pid as i64, "window_id": hwnd, "key": "z",
+            "modifiers": ["ctrl"], "delivery_mode": "background"
+        }),
+    );
+    assert!(
+        chord.is_error(),
+        "background Ctrl+Z reported success: {}",
+        chord.text()
+    );
+    assert_eq!(
+        chord.structured()["code"].as_str(),
+        Some("background_unavailable"),
+        "{}",
+        chord.text()
+    );
+    assert_eq!(chord.structured()["event_kind"].as_str(), Some("key_combo"));
+
+    save(&mut driver, pid, hwnd, "cua7711");
+    assert_eq!(read_saved(&path, hwnd), "abc", "{}", note(hwnd));
+}
+
+fn open_notepad(
+    driver: &mut McpDriver,
+    stem: &str,
+) -> (tempfile::TempDir, std::path::PathBuf, u32, u64, ChildReaper) {
     let dir = tempfile::tempdir().expect("tempdir");
-    let path = dir.path().join(format!("cua4830-{label}-{trial}.txt"));
+    let path = dir.path().join(format!("{stem}.txt"));
     std::fs::write(&path, "").expect("empty file");
     let mut command = Command::new("notepad.exe");
     command
@@ -71,23 +121,14 @@ fn round_trip(driver: &mut McpDriver, trial: usize, label: &str, text: &str) {
     driver
         .reaper()
         .push(spawn_in_job(&mut command).expect("notepad"));
-    let stem = path.file_name().unwrap().to_string_lossy().into_owned();
-    let (pid, hwnd) = wait_for_title(&stem)
-        .unwrap_or_else(|| panic!("no Notepad window for {stem}\n{}", note(0)));
+    let (pid, hwnd) =
+        wait_for_title(stem).unwrap_or_else(|| panic!("no Notepad window for {stem}\n{}", note(0)));
     let mut kill = ChildReaper::new();
     kill.track_pid(pid);
-    let typed = driver.call(
-        "type_text",
-        serde_json::json!({
-            "pid": pid as i64, "window_id": hwnd, "text": text, "delivery_mode": "foreground"
-        }),
-    );
-    assert!(
-        !typed.is_error(),
-        "{label} type_text: {}\n{}",
-        typed.text(),
-        note(hwnd)
-    );
+    (dir, path, pid, hwnd, kill)
+}
+
+fn save(driver: &mut McpDriver, pid: u32, hwnd: u64, label: &str) {
     // Notepad's Save accelerator is under a closed File menu, so hotkey's UIA walk misses it.
     let saved = driver.call(
         "press_key",
@@ -102,6 +143,23 @@ fn round_trip(driver: &mut McpDriver, trial: usize, label: &str, text: &str) {
         saved.text(),
         note(hwnd)
     );
+}
+
+fn round_trip(driver: &mut McpDriver, trial: usize, label: &str, text: &str) {
+    let (_dir, path, pid, hwnd, _kill) = open_notepad(driver, &format!("cua4830-{label}-{trial}"));
+    let typed = driver.call(
+        "type_text",
+        serde_json::json!({
+            "pid": pid as i64, "window_id": hwnd, "text": text, "delivery_mode": "foreground"
+        }),
+    );
+    assert!(
+        !typed.is_error(),
+        "{label} type_text: {}\n{}",
+        typed.text(),
+        note(hwnd)
+    );
+    save(driver, pid, hwnd, label);
     assert_eq!(
         read_saved(&path, hwnd),
         normalize(text),

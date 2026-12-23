@@ -508,3 +508,51 @@ async fn an_earlier_tab_still_signs_in_after_a_retry() {
     assert!(e.to_string().starts_with(cua_auth::LOGIN_STOPPED), "{e}");
     assert!(s.credentials().unwrap().is_some());
 }
+
+#[cfg(target_os = "windows")]
+#[tokio::test]
+async fn windows_dpapi_browser_login_persists_across_reopen_refresh_and_logout() {
+    let st = Arc::new(Mutex::new(State {
+        pkce_ok: true,
+        ..Default::default()
+    }));
+    let url = issuer(st.clone()).await;
+    let d = tempfile::tempdir().unwrap();
+    let dpapi_dir = d.path().join("dpapi");
+
+    let s = Arc::new(Session::new(
+        Oidc::new(&url, "cua-cli"),
+        Store::Dpapi(dpapi_dir.clone()),
+    ));
+    let p = s.begin_login(Flow::Browser).await.unwrap();
+    let (redirect, state) = redirect_of(&p);
+    let s2 = s.clone();
+    let done = tokio::spawn(async move { s2.finish_login(p).await });
+    let r = reqwest::get(format!("{redirect}?code=code-1&state={state}"))
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let page = r.text().await.unwrap();
+    assert!(page.contains("You're signed in"), "{page}");
+    let id = done.await.unwrap().unwrap();
+    assert_eq!(id.email.as_deref(), Some("t@example.com"));
+
+    // Close and reopen: a brand-new Session reads the DPAPI-protected session.
+    let reopened = Session::new(Oidc::new(&url, "cua-cli"), Store::Dpapi(dpapi_dir.clone()));
+    assert_eq!(
+        reopened.identity().and_then(|i| i.email).as_deref(),
+        Some("t@example.com")
+    );
+    // Forced refresh rotates and persists the new refresh token via DPAPI.
+    reopened.access_token(true).await.unwrap();
+    let rotated = Store::Dpapi(dpapi_dir.clone()).load().unwrap().unwrap();
+    assert_eq!(rotated.refresh_token.as_deref(), Some("rt-1"));
+    assert!(!d.path().join("credentials.json").exists());
+
+    // Logout revokes and deletes the DPAPI blob.
+    assert_eq!(reopened.logout().await.unwrap(), (true, true));
+    assert_eq!(
+        reopened.access_token(false).await.unwrap_err(),
+        cua_auth::Error::NotLoggedIn
+    );
+}

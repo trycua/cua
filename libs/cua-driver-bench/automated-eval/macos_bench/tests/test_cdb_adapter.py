@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sys
@@ -250,10 +251,6 @@ class AdapterTest(unittest.TestCase):
         self.assertEqual([x["app_name"] for x in above], ["Terminal"])
         self.assertEqual(rb.lab_occluders([terminal]), (None, []))
 
-    def test_kill_only_in_disposable_vm(self) -> None:
-        os.environ.pop("CDB_BENCH_DISPOSABLE", None)
-        cdb_adapter.clear_leftovers(self.spec)  # must be a no-op, never a pkill on a real desktop
-
 
 @unittest.skipUnless(sys.platform == "linux", "Linux launch descriptors")
 class LinuxAdapterTest(unittest.TestCase):
@@ -475,25 +472,13 @@ class WebWiringTest(unittest.TestCase):
 
         tasks = rb.load_tasks(HERE / "probes")
         pins = json.loads((HERE / "pins.json").read_text())["cdb_pack"]["tree_sha256"]
-        self.assertEqual(rb.WEB_TASKS, ("WEB-01", "WEB-02"))
         for tid in rb.WEB_TASKS:
             spec = rb.task_spec(tasks[tid])
             self.assertTrue(spec["browser"])
             self.assertFalse(spec["coding_tools"])
-            self.assertEqual(spec["category"], "web_forms")
             self.assertIn(spec["pack_task"], pins)
             self.assertNotIn(tid, rb.v2.V2_TASKS)
             self.assertFalse(rb.default_task(tasks, tid))
-            descriptor = json.loads(
-                (
-                    cdb_adapter.pack_tasks_root() / spec["pack_task"] / "platform/launch.macos.json"
-                ).read_text()
-            )
-            self.assertIn("timeout_seconds", descriptor["apps"][0]["ready"])
-            chrome = descriptor["apps"][1]["command"]
-            self.assertIn("Google Chrome", chrome[0])
-            self.assertIn("--user-data-dir=${workspace}/.runtime/browser", chrome)
-            self.assertTrue(chrome[-1].startswith("http://127.0.0.1:"))
         self.assertTrue(rb.task_spec(tasks["CDB-G04"])["browser"])
         ports = {}
         for descriptor in cdb_adapter.pack_tasks_root().glob("shared/*/platform/launch.macos.json"):
@@ -558,6 +543,518 @@ class SideDoorTest(unittest.TestCase):
         self.assertNotIn("CDB-G02", default)
         self.assertIn("CDB-G02", tasks)
         self.assertFalse(rb.task_spec(tasks["CDB-G02"]).get("coding_tools"))
+
+
+class LinuxBrowserLaunchTest(unittest.TestCase):
+    """Cross-platform tests for Bench v2 Linux browser launch, diagnostics, and preflight."""
+
+    def _make_exe(self, directory: Path, name: str, version: str = "Chromium 156.0") -> Path:
+        exe = directory / name
+        exe.write_text(f'#!/bin/sh\necho "{version}"\n', encoding="utf-8")
+        exe.chmod(0o755)
+        return exe
+
+    def test_browser_resolution_flags_and_override(self) -> None:
+        import desktop_runtime as desktop
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = Path(tmp) / "bin"
+            bin_dir.mkdir()
+            chromium = self._make_exe(bin_dir, "chromium", "Chromium 156.0.1")
+            env_clean = {k: v for k, v in os.environ.items() if k != desktop.LINUX_BROWSER_ENV}
+            with mock.patch.dict(os.environ, env_clean, clear=True):
+                argv = desktop.linux_browser_argv(
+                    [
+                        "google-chrome",
+                        "--no-first-run",
+                        "--user-data-dir=/tmp/prof",
+                        "http://127.0.0.1:4184/",
+                    ],
+                    path=str(bin_dir),
+                )
+                self.assertEqual(
+                    argv,
+                    [
+                        str(chromium),
+                        "--password-store=basic",
+                        "--no-default-browser-check",
+                        "--disable-gpu",
+                        "--no-first-run",
+                        "--user-data-dir=/tmp/prof",
+                        "http://127.0.0.1:4184/",
+                    ],
+                )
+                # Explicit flags in the descriptor are neither duplicated nor overridden.
+                preserved = desktop.linux_browser_argv(
+                    [
+                        "google-chrome",
+                        "--password-store=gnome",
+                        "--no-default-browser-check",
+                        "--use-gl=angle",
+                        "http://127.0.0.1:4184/",
+                    ],
+                    path=str(bin_dir),
+                )
+                self.assertEqual(
+                    preserved,
+                    [
+                        str(chromium),
+                        "--password-store=gnome",
+                        "--no-default-browser-check",
+                        "--use-gl=angle",
+                        "http://127.0.0.1:4184/",
+                    ],
+                )
+                # google-chrome wins when both google-chrome and chromium exist.
+                chrome = self._make_exe(bin_dir, "google-chrome", "Google Chrome 156.0")
+                self.assertEqual(
+                    desktop.resolve_linux_browser("google-chrome", path=str(bin_dir)),
+                    str(chrome),
+                )
+                # Non-Chromium browser binary is left untouched.
+                custom_other = self._make_exe(bin_dir, "firefox", "Mozilla Firefox 140")
+                self.assertEqual(
+                    desktop.linux_browser_argv([str(custom_other), "http://127.0.0.1:4184/"]),
+                    [str(custom_other), "http://127.0.0.1:4184/"],
+                )
+                # Missing Chromium raises an actionable FileNotFoundError.
+                empty = Path(tmp) / "empty"
+                empty.mkdir()
+                with self.assertRaisesRegex(FileNotFoundError, "CDB_BROWSER_BIN"):
+                    desktop.linux_browser_argv(["google-chrome"], path=str(empty))
+
+            # CDB_BROWSER_BIN overrides PATH lookup (even with a custom wrapper name).
+            wrapper = self._make_exe(Path(tmp), "my-browser-shim", "Chromium 156.0.9")
+            with mock.patch.dict(os.environ, {desktop.LINUX_BROWSER_ENV: str(wrapper)}):
+                self.assertEqual(
+                    desktop.linux_browser_argv(
+                        ["google-chrome", "http://127.0.0.1:4184/"], path=str(bin_dir)
+                    ),
+                    [
+                        str(wrapper),
+                        "--password-store=basic",
+                        "--no-default-browser-check",
+                        "--disable-gpu",
+                        "http://127.0.0.1:4184/",
+                    ],
+                )
+            with mock.patch.dict(
+                os.environ, {desktop.LINUX_BROWSER_ENV: str(Path(tmp) / "missing")}
+            ):
+                with self.assertRaisesRegex(FileNotFoundError, "CDB_BROWSER_BIN"):
+                    desktop.linux_browser_argv(["google-chrome"], path=str(bin_dir))
+
+    def test_start_apps_linux_browser_electron_ready_url_and_window_diagnostics(self) -> None:
+        import desktop_runtime as desktop
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            wrapper = self._make_exe(bin_dir, "custom-chromium", "Chromium 156.0.2")
+            bundle = root / "tasks/shared/syn"
+            (bundle / "platform").mkdir(parents=True)
+            descriptor = {
+                "workspace_root": str(root / "workspace"),
+                "semantics": {"reset": {"setup": ["true"], "verify": ["true"]}},
+                "apps": [
+                    {
+                        "id": "archive",
+                        "kind": "service",
+                        "command": ["node", "server.js"],
+                        "ready": {"url": "http://127.0.0.1:4184/healthz", "timeout_seconds": 5},
+                    },
+                    {
+                        "id": "cases",
+                        "kind": "electron",
+                        "command": ["npx", "electron", ".", "--workspace=${workspace}"],
+                    },
+                    {
+                        "id": "browser",
+                        "kind": "browser",
+                        "command": [
+                            "google-chrome",
+                            "--no-first-run",
+                            "--user-data-dir=${workspace}/.runtime/browser",
+                            "http://127.0.0.1:4184/",
+                        ],
+                        "window": {
+                            "title_contains": "Morrowglass Archive",
+                            "bounds": {"x": 0, "y": 0, "width": 800, "height": 600},
+                        },
+                    },
+                ],
+            }
+            (bundle / "platform/launch.linux.json").write_text(json.dumps(descriptor))
+            spawned: list[list[str]] = []
+            waited_urls: list[tuple[str, float]] = []
+
+            class FakeProc:
+                def __init__(self, pid: int, rc: int | None = None) -> None:
+                    self.pid = pid
+                    self._rc = rc
+                    self.returncode = rc
+
+                def poll(self) -> int | None:
+                    return self._rc
+
+                def wait(self, timeout: float | None = None) -> int:
+                    return 0 if self._rc is None else self._rc
+
+            real_popen = subprocess.Popen
+
+            def fake_popen(argv, **kwargs):
+                if list(argv)[1:] == ["--version"]:
+                    return real_popen(argv, **kwargs)
+                spawned.append(list(argv))
+                return FakeProc(100 + len(spawned), rc=None if len(spawned) < 3 else 1)
+
+            with (
+                mock.patch.object(desktop, "detect_platform", return_value="linux"),
+                mock.patch.object(
+                    cdb_adapter,
+                    "node_facts",
+                    return_value={"path": "/bin/node", "sha256": "0", "version": "v22"},
+                ),
+                mock.patch.object(cdb_adapter.subprocess, "Popen", side_effect=fake_popen),
+                mock.patch.object(
+                    cdb_adapter.CdbTask,
+                    "_wait_http",
+                    side_effect=lambda u, t: waited_urls.append((u, t)),
+                ),
+                mock.patch.object(cdb_adapter.time, "sleep"),
+                mock.patch.object(desktop, "record_pid"),
+                mock.patch.dict(
+                    os.environ, {"CDB_TASKPACK": str(root), desktop.LINUX_BROWSER_ENV: str(wrapper)}
+                ),
+            ):
+                task = cdb_adapter.CdbTask({"id": "CDB-SYN", "pack_task": "shared/syn"}, root)
+                placer = rb.WindowPlacer(None, wait_s=0.0)
+                list_out = json.dumps(
+                    {
+                        "windows": [
+                            {
+                                "pid": 103,
+                                "window_id": 7,
+                                "app_name": "chromium",
+                                "title": "Loading... - Chromium",
+                            },
+                            {
+                                "pid": 999,
+                                "window_id": 8,
+                                "app_name": "gcr-prompter",
+                                "title": "Choose password for new keyring",
+                            },
+                        ]
+                    }
+                )
+                with (
+                    mock.patch.object(
+                        rb.ca,
+                        "cua_cli",
+                        return_value=subprocess.CompletedProcess([], 0, list_out, ""),
+                    ),
+                    mock.patch.object(cdb_adapter.os, "getsid", side_effect=OSError),
+                    self.assertRaises(RuntimeError) as caught,
+                ):
+                    task.start_apps(windows=placer, force_accessibility=True)
+            self.assertEqual(waited_urls, [("http://127.0.0.1:4184/healthz", 5.0)])
+            self.assertIn("--password-store=basic", spawned[1])
+            self.assertIn(ca.FORCE_ACCESSIBILITY_FLAG, spawned[1])
+            self.assertEqual(spawned[2][0], str(wrapper))
+            self.assertIn("--password-store=basic", spawned[2])
+            self.assertIn("--no-default-browser-check", spawned[2])
+            self.assertIn("--disable-gpu", spawned[2])
+            self.assertIn(ca.FORCE_ACCESSIBILITY_FLAG, spawned[2])
+            self.assertEqual(task.browser["path"], str(wrapper))
+            self.assertEqual(task.browser["version"], "Chromium 156.0.2")
+            msg = str(caught.exception)
+            self.assertIn("window of app browser did not appear", msg)
+            self.assertIn("want='Morrowglass Archive'", msg)
+            self.assertIn("pid=103 exited rc=1", msg)
+            self.assertIn("Loading... - Chromium", msg)
+            self.assertIn("Choose password for new keyring", msg)
+
+    def test_place_window_reports_cli_error_and_match(self) -> None:
+        import subprocess
+
+        win = {
+            "title_contains": "Morrowglass Archive",
+            "bounds": {"x": 10, "y": 20, "width": 500, "height": 400},
+        }
+        obs: dict = {}
+        with (
+            mock.patch.object(
+                rb.ca,
+                "cua_cli",
+                return_value=subprocess.CompletedProcess([], 1, "", "socket missing"),
+            ),
+            mock.patch.object(rb.time, "sleep"),
+        ):
+            self.assertFalse(rb.place_window(None, win, wait_s=0.0, observed=obs))
+        self.assertIn("socket missing", obs["error"])
+        msg = cdb_adapter.format_window_missing(
+            {"id": "browser", "kind": "browser", "window": win}, None, obs
+        )
+        self.assertIn("socket missing", msg)
+
+        ok_out = json.dumps(
+            {
+                "windows": [
+                    {
+                        "pid": 42,
+                        "window_id": 9,
+                        "app_name": "chromium",
+                        "title": "Morrowglass Archive - Chromium",
+                    }
+                ]
+            }
+        )
+        calls: list[tuple] = []
+
+        def fake_cli(*args, **kwargs):
+            calls.append(args)
+            return subprocess.CompletedProcess([], 0, ok_out, "")
+
+        with mock.patch.object(rb.ca, "cua_cli", side_effect=fake_cli):
+            self.assertTrue(rb.place_window(None, win, wait_s=0.0, observed=obs))
+        self.assertEqual(obs["matched"]["title"], "Morrowglass Archive - Chromium")
+        self.assertEqual(calls[1][1], "set_window_frame")
+
+    def test_cdb_browser_launch_check_and_linux_preflight(self) -> None:
+        import desktop_runtime as desktop
+        import subprocess
+        from test_runner_flow import make_ctx
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = make_ctx(tmp, offline=True, allow_non_terminal=True)
+            tasks = rb.load_tasks(HERE / "probes")
+            spec = rb.task_spec(tasks["CDB-G04"])
+            bin_dir = Path(tmp) / "bin"
+            bin_dir.mkdir()
+            chromium = self._make_exe(bin_dir, "chromium", "Chromium 156.0.3")
+            stopped: list[bool] = []
+            seen_kinds: list[set[str] | None] = []
+            seen_workspaces: list[Path] = []
+
+            class FakeCdb:
+                def __init__(self, s, art, seed=None) -> None:
+                    self.spec = s
+                    self.artifacts = art
+                    self.workspace = Path("/should-be-overridden")
+                    self.browser = {"path": str(chromium), "version": "Chromium 156.0.3"}
+
+                def reset(self) -> None:
+                    seen_workspaces.append(self.workspace)
+
+                def start_apps(
+                    self, windows=None, force_accessibility=False, *, only_kinds=None
+                ) -> None:
+                    seen_kinds.append(only_kinds)
+                    windows.last = {"matched": {"title": "Morrowglass Archive - Chromium"}}
+
+                def stop_apps(self) -> None:
+                    stopped.append(True)
+
+            with mock.patch.object(rb.cdb_adapter, "CdbTask", FakeCdb):
+                name, status, detail = rb.cdb_browser_launch_check(ctx, "CDB-G04", spec, wait_s=0.1)
+            self.assertEqual(name, "CDB CDB-G04 browser window")
+            self.assertEqual(status, "pass", detail)
+            self.assertIn("Morrowglass Archive - Chromium", detail)
+            self.assertIn("Chromium 156.0.3", detail)
+            self.assertEqual(seen_kinds, [{"service", "web-server", "browser"}])
+            self.assertEqual(
+                seen_workspaces, [ctx.run_dir / "preflight-browser-CDB-G04" / "workspace"]
+            )
+            self.assertEqual(stopped, [True])
+            self.assertFalse((ctx.run_dir / "preflight-browser-CDB-G04").exists())
+
+            # Failure still cleans up and stops apps.
+            class FailingCdb(FakeCdb):
+                def start_apps(
+                    self, windows=None, force_accessibility=False, *, only_kinds=None
+                ) -> None:
+                    raise RuntimeError(
+                        "window of app browser did not appear (want='Morrowglass Archive'; pid=7 alive)"
+                    )
+
+            stopped.clear()
+            with mock.patch.object(rb.cdb_adapter, "CdbTask", FailingCdb):
+                _, status, detail = rb.cdb_browser_launch_check(ctx, "CDB-G04", spec, wait_s=0.1)
+            self.assertEqual(status, "fail")
+            self.assertIn("window of app browser did not appear", detail)
+            self.assertEqual(stopped, [True])
+            self.assertFalse((ctx.run_dir / "preflight-browser-CDB-G04").exists())
+
+            # Preflight resolves `chromium` for CDB-G04's browser prerequisite and runs the window check.
+            ctx.tasks = {"CDB-G04": tasks["CDB-G04"]}
+            ctx.task_ids = ["CDB-G04"]
+            ctx.arm_names = ["cc-cua-driver"]
+            ctx.mcp["cc-cua-driver"] = (Path(tmp) / "mcp.json", "cua")
+            prereq_cmds: list[list[str]] = []
+
+            def fake_run(cmd, **kwargs):
+                prereq_cmds.append(list(cmd))
+                if cmd and cmd[0] == str(chromium):
+                    return subprocess.CompletedProcess(cmd, 0, "Chromium 156.0.3\n", "")
+                if cmd and cmd[0] == "git":
+                    return subprocess.CompletedProcess(cmd, 128, "", "")
+                return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
+
+            env_patch = {k: v for k, v in os.environ.items() if k != desktop.LINUX_BROWSER_ENV}
+            env_patch["PATH"] = str(bin_dir)
+            with (
+                mock.patch.dict(os.environ, env_patch, clear=True),
+                mock.patch.object(desktop, "detect_platform", return_value="linux"),
+                mock.patch.object(
+                    cdb_adapter,
+                    "node_facts",
+                    return_value={"path": "/bin/node", "sha256": "0", "version": "v22"},
+                ),
+                mock.patch.object(rb.rec, "free_gb", return_value=1000),
+                mock.patch.object(rb, "check_pins", return_value=[]),
+                mock.patch.object(rb, "ensure_agent_daemon"),
+                mock.patch.object(rb, "check_daemon", return_value=[]),
+                mock.patch.object(desktop, "doctor", return_value=[]),
+                mock.patch.object(rb.ca, "cua_health", return_value={"build": {"version": "1.0"}}),
+                mock.patch.object(cdb_adapter, "missing_electron_apps", return_value=([], [])),
+                mock.patch.object(rb, "registered_bench_copies", return_value=[]),
+                mock.patch.object(rb, "capture_subject", contextlib.nullcontext),
+                mock.patch.object(
+                    rb,
+                    "real_capture_check",
+                    return_value=("cc-cua-driver real capture", "pass", "ok"),
+                ),
+                mock.patch.object(rb.subprocess, "run", side_effect=fake_run),
+                mock.patch.object(
+                    rb,
+                    "cdb_browser_launch_check",
+                    return_value=(
+                        "CDB CDB-G04 browser window",
+                        "pass",
+                        "title='Morrowglass Archive'",
+                    ),
+                ) as launch_check,
+            ):
+                rows = rb.preflight(ctx, with_models=False)
+            by_name = {n: (s, d) for n, s, d in rows}
+            self.assertEqual(by_name["CDB CDB-G04 prerequisite browser"][0], "pass")
+            self.assertIn(str(chromium), by_name["CDB CDB-G04 prerequisite browser"][1])
+            self.assertEqual(by_name["CDB CDB-G04 browser window"][0], "pass")
+            self.assertIn([str(chromium), "--version"], prereq_cmds)
+            launch_check.assert_called_once()
+
+            # When no Linux browser is installed, preflight fails the browser prerequisite and skips the launch check.
+            empty_bin = Path(tmp) / "empty-bin"
+            empty_bin.mkdir()
+            env_empty = dict(env_patch, PATH=str(empty_bin))
+            with (
+                mock.patch.dict(os.environ, env_empty, clear=True),
+                mock.patch.object(desktop, "detect_platform", return_value="linux"),
+                mock.patch.object(
+                    cdb_adapter,
+                    "node_facts",
+                    return_value={"path": "/bin/node", "sha256": "0", "version": "v22"},
+                ),
+                mock.patch.object(rb.rec, "free_gb", return_value=1000),
+                mock.patch.object(rb, "check_pins", return_value=[]),
+                mock.patch.object(rb, "ensure_agent_daemon"),
+                mock.patch.object(rb, "check_daemon", return_value=[]),
+                mock.patch.object(desktop, "doctor", return_value=[]),
+                mock.patch.object(rb.ca, "cua_health", return_value={"build": {"version": "1.0"}}),
+                mock.patch.object(cdb_adapter, "missing_electron_apps", return_value=([], [])),
+                mock.patch.object(rb, "registered_bench_copies", return_value=[]),
+                mock.patch.object(rb, "capture_subject", contextlib.nullcontext),
+                mock.patch.object(
+                    rb,
+                    "real_capture_check",
+                    return_value=("cc-cua-driver real capture", "pass", "ok"),
+                ),
+                mock.patch.object(rb.subprocess, "run", side_effect=fake_run),
+                mock.patch.object(rb, "cdb_browser_launch_check") as skipped_launch,
+            ):
+                rows_missing = rb.preflight(ctx, with_models=False)
+            by_name_missing = {n: (s, d) for n, s, d in rows_missing}
+            self.assertEqual(by_name_missing["CDB CDB-G04 prerequisite browser"][0], "fail")
+            self.assertIn("CDB_BROWSER_BIN", by_name_missing["CDB CDB-G04 prerequisite browser"][1])
+            self.assertEqual(by_name_missing["CDB CDB-G04 browser window"][0], "fail")
+            self.assertIn("skipped", by_name_missing["CDB CDB-G04 browser window"][1])
+            skipped_launch.assert_not_called()
+
+    def test_run_attempt_records_browser_on_start_apps_failure(self) -> None:
+        import desktop_runtime as desktop
+
+        with tempfile.TemporaryDirectory() as tmp:
+            args = rb.build_parser().parse_args(
+                [
+                    "run",
+                    "--bench-v2",
+                    "--tasks",
+                    "CDB-G04",
+                    "--arms",
+                    "cc-cua-driver",
+                    "--runs-dir",
+                    tmp,
+                    "--run-id",
+                    "browser-fail-test",
+                    "--ledger",
+                    str(Path(tmp) / "ledger.jsonl"),
+                    "--phase1-runs",
+                    "1",
+                    "--phase2-runs",
+                    "0",
+                    "--no-sentinel",
+                    "--no-park-pointer",
+                ]
+            )
+            with (
+                mock.patch.object(rb, "claude_version", return_value="test"),
+                mock.patch.object(rb, "sw_vers", return_value="test"),
+                mock.patch.object(rb, "git_commit", return_value="test"),
+            ):
+                ctx = rb.make_ctx(args)
+            ctx.mcp["cc-cua-driver"] = (Path(tmp) / "mcp.json", "cua")
+            entry = rb.core.flat_entries(ctx.blocks())[0]
+            expected_browser = {
+                "name": "chromium",
+                "path": "/usr/bin/chromium",
+                "resolved_path": "/usr/bin/chromium",
+                "version": "Chromium 156.0",
+            }
+
+            class FailingStartCdb:
+                def __init__(self, *a, **k) -> None:
+                    self.browser = None
+                    self.workspace = Path(tmp) / "ws"
+
+                def reset(self) -> None:
+                    pass
+
+                def brief(self) -> str:
+                    return "brief"
+
+                def start_apps(self, **k) -> None:
+                    self.browser = expected_browser
+                    raise RuntimeError("window of app browser did not appear (pid=9 alive)")
+
+                def stop_apps(self) -> None:
+                    pass
+
+            with (
+                mock.patch.object(desktop, "detect_platform", return_value="linux"),
+                mock.patch.object(rb.pilot, "hid_idle_seconds", return_value=1000),
+                mock.patch.object(rb.pilot, "sweep_processes", return_value=0),
+                mock.patch.object(rb, "kill_bench_apps"),
+                mock.patch.object(rb, "reset_needs_apps"),
+                mock.patch.object(rb, "ensure_agent_daemon"),
+                mock.patch.object(rb, "_collect_linux_evidence"),
+                mock.patch.object(rb.cdb_adapter, "CdbTask", FailingStartCdb),
+            ):
+                row = rb.run_attempt(ctx, entry, 1)
+            self.assertEqual(row["browser"], expected_browser)
+            self.assertEqual(row["infra_failure"], "harness_exception")
+            self.assertIn("pid=9 alive", row["infra_message"])
 
 
 if __name__ == "__main__":

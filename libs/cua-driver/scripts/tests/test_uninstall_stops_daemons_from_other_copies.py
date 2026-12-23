@@ -366,7 +366,6 @@ printf "cua-driver\\0mcp\\0--socket\\0/tmp/cua-driver-serve.sock\\0" > "$tmp/pro
 printf "cua-driver\\0update\\0--apply\\0" > "$tmp/proc/102/cmdline"
 printf "cua-driver\\0--host-bundle-id\\0serve\\0mcp\\0" > "$tmp/proc/103/cmdline"
 printf "cua-driver\\0--cursor-theme\\0cua.default\\0serve\\0" > "$tmp/proc/104/cmdline"
-printf "cua-driver\\0--session-policy\\0policy.yaml\\0serve\\0--approve-session-policy\\0" > "$tmp/proc/105/cmdline"
 
 eval "$(declare -f cua_driver_is_serve_process | sed "s|/proc/|$tmp/proc/|g")"
 
@@ -375,7 +374,12 @@ if cua_driver_is_serve_process 101; then exit 2; fi
 if cua_driver_is_serve_process 102; then exit 3; fi
 if cua_driver_is_serve_process 103; then exit 4; fi
 cua_driver_is_serve_process 104 || exit 5
-cua_driver_is_serve_process 105 || exit 6
+for flag in $CUA_DRIVER_VALUE_FLAGS $CUA_DRIVER_REMOVED_VALUE_FLAGS; do
+    printf 'cua-driver\\0%s\\0value\\0serve\\0' "$flag" > "$tmp/proc/105/cmdline"
+    cua_driver_is_serve_process 105 || exit 6
+    printf 'cua-driver\\0%s\\0serve\\0mcp\\0' "$flag" > "$tmp/proc/105/cmdline"
+    if cua_driver_is_serve_process 105; then exit 7; fi
+done
 rm -rf "$tmp"
 """
     result = machine.common_shell(test_sh)

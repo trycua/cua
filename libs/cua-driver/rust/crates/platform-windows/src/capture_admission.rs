@@ -218,13 +218,6 @@ mod tests {
     }
 
     #[test]
-    fn resized_capture_maps_each_axis_into_native_window_pixels() {
-        let geometry = CaptureGeometry::new(800, 450, 1600, 900).unwrap();
-        assert_eq!(geometry.scale_x, 2.0);
-        assert_eq!(geometry.scale_y, 2.0);
-    }
-
-    #[test]
     fn non_uniform_dimensions_preserve_full_affine_scale() {
         let geometry = CaptureGeometry::new(640, 360, 1280, 1080).unwrap();
         assert_eq!(geometry.scale_x, 2.0);

@@ -12,35 +12,42 @@
 //! `selected` field of the structured `elements` entry.
 //!
 //! Uses IUIAutomation COM interface (available Windows 7+).
-//! Uses IUIAutomationCacheRequest to batch-fetch all properties in one RPC
-//! (avoids per-property cross-process calls that make Chrome's 5000-node tree
-//!  take >4s when reading each property individually).
+//! Uses IUIAutomationCacheRequest to batch-fetch each element's properties in
+//! one RPC (avoids per-property cross-process calls that make Chrome's
+//! 5000-node tree take >4s when reading each property individually). The
+//! walk fetches one element per call, never a cached subtree: the target
+//! builds a cached subtree on its own UI thread and cannot be told to stop.
 
 use cua_driver_core::walk_budget::WalkBudget;
 use windows::core::{Interface, HRESULT};
-use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, TRUE};
+use windows::Win32::Foundation::{HWND, RPC_E_CHANGED_MODE, TRUE};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
-use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_BSTR, VT_I4};
+use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_BSTR};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
-    IUIAutomationElementArray, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
-    IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, ToggleState_Off, ToggleState_On,
-    TreeScope, TreeScope_Children, TreeScope_Element, TreeScope_Subtree,
+    IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
+    IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationTreeWalker,
+    ToggleState_Off, ToggleState_On, TreeScope, TreeScope_Children, TreeScope_Element,
     UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId,
     UIA_ExpandCollapsePatternId, UIA_HelpTextPropertyId, UIA_InvokePatternId,
     UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
-    UIA_NamePropertyId, UIA_ProcessIdPropertyId, UIA_RangeValuePatternId, UIA_ScrollPatternId,
-    UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId, UIA_TextPatternId,
-    UIA_TogglePatternId, UIA_ToggleToggleStatePropertyId, UIA_ValuePatternId,
+    UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId, UIA_RangeValuePatternId,
+    UIA_ScrollPatternId, UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId,
+    UIA_TextPatternId, UIA_TogglePatternId, UIA_ToggleToggleStatePropertyId, UIA_ValuePatternId,
     UIA_ValueValuePropertyId,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetWindowLongW, IsChild, IsWindow, IsWindowVisible, BS_3STATE, BS_AUTO3STATE, BS_AUTOCHECKBOX,
+    BS_AUTORADIOBUTTON, BS_CHECKBOX, BS_GROUPBOX, BS_RADIOBUTTON, BS_TYPEMASK, GWL_STYLE,
 };
 
 pub mod fg_bypass;
 pub(crate) mod focused_document;
 pub mod scroll;
 pub mod snapshot;
+mod tooltip;
 pub mod windows_enum;
 pub use snapshot::Snapshots;
 
@@ -146,6 +153,13 @@ impl<'a> WalkState<'a> {
 
     fn mark_incomplete(&mut self) {
         self.complete = false;
+    }
+
+    /// Whether the budget has refused a node, so it will refuse every later
+    /// one at any depth. A node refused for depth alone does not count: its
+    /// parent's siblings may still be walked.
+    fn exhausted(&self) -> bool {
+        self.budget.outcome().truncated()
     }
 }
 
@@ -334,24 +348,41 @@ pub fn walk_tree_bounded(
 }
 
 /// [`walk_tree_bounded`] under a caller's [`WalkBudget`], checked per node of
-/// the cached (and MSAA) walk. The bulk `BuildUpdatedCache` fetch before it is
-/// setup the budget does not cover; the caller's backstop bounds it. Read the
-/// outcome from `budget` afterwards.
+/// the UIA (and MSAA) walk. Each UIA node is fetched by its own call, so the
+/// budget also bounds the work the target does; a single slow call is still
+/// bounded only by the caller's backstop. Read the outcome from `budget`
+/// afterwards.
 pub fn walk_tree_budgeted(
     hwnd: u64,
     query: Option<&str>,
     max_depth: usize,
     budget: &mut WalkBudget,
 ) -> UiaTreeResult {
-    unsafe { walk_tree_unsafe(hwnd, query, max_depth, budget) }
+    unsafe { walk_tree_unsafe(hwnd, query, max_depth, budget, None) }
 }
 
-/// Join this thread to the MTA unless COM is already up on it. The init is
-/// never paired with `CoUninitialize`: retained element pointers in the walk
-/// result outlive the call. `RPC_E_CHANGED_MODE` means the thread is already
-/// an STA, where UIA works and the init took no reference to release.
+/// Only an authorized window-state read can supplement UIA with a popup
+/// outside this window's native subtree. Keep recording and action walks local.
+pub(crate) fn walk_window_state(
+    pid: u32,
+    hwnd: u64,
+    query: Option<&str>,
+    max_depth: usize,
+    budget: &mut WalkBudget,
+) -> UiaTreeResult {
+    unsafe { walk_tree_unsafe(hwnd, query, max_depth, budget, Some(pid)) }
+}
+
+/// Join this thread to the MTA unless COM is already up on it, and pin the
+/// process-wide MTA so direct `uia::*` callers stay protected when worker
+/// threads retire. The init is never paired with `CoUninitialize`: retained
+/// element pointers in the walk result outlive the call. `RPC_E_CHANGED_MODE`
+/// means the thread is already an STA, where UIA works and the init took no
+/// reference to release.
 unsafe fn ensure_com() -> Result<(), String> {
-    com_init_result(CoInitializeEx(None, COINIT_MULTITHREADED))
+    com_init_result(CoInitializeEx(None, COINIT_MULTITHREADED))?;
+    crate::pin_mta_or_warn();
+    Ok(())
 }
 
 fn com_init_result(hr: HRESULT) -> Result<(), String> {
@@ -370,6 +401,7 @@ unsafe fn walk_tree_unsafe(
     query: Option<&str>,
     max_depth: usize,
     budget: &mut WalkBudget,
+    popup_pid: Option<u32>,
 ) -> UiaTreeResult {
     // Layered + noactivate + toolwindow overlays (the Wails floating ball in
     // #5783) have been seen to crash uiautomationcore.dll during the subtree
@@ -406,7 +438,8 @@ unsafe fn walk_tree_unsafe(
             }
         };
 
-    // Build a cache request that fetches everything we need in ONE bulk RPC.
+    // A cache request that fetches one element's properties and patterns in
+    // one RPC.
     let (cache_req, mut cache_request_complete) = match node_cache_request(&automation) {
         Ok(r) => r,
         Err(e) => {
@@ -418,14 +451,26 @@ unsafe fn walk_tree_unsafe(
         }
     };
 
-    // Fetch entire subtree in one call.
-    cache_request_complete &= cache_req.SetTreeScope(TreeScope_Subtree).is_ok();
-
-    // Apply control-view filter (same as ControlViewWalker).
-    cache_request_complete &= automation
-        .ControlViewCondition()
-        .and_then(|condition| cache_req.SetTreeFilter(&condition))
-        .is_ok();
+    // One element per call. A subtree (or children) scope makes the target
+    // build every descendant inside one call on its UI thread. A provider
+    // whose children never end (the list in Paint's "Edit colours" dialog)
+    // then spins there for good, and the target stays hung after the driver
+    // gives up or exits. Fetched one at a time, the walk budget stops it.
+    cache_request_complete &= cache_req.SetTreeScope(TreeScope_Element).is_ok();
+    let walker = match automation.ControlViewWalker() {
+        Ok(w) => w,
+        Err(e) => {
+            return UiaTreeResult {
+                tree_markdown: format!("ControlViewWalker failed: {e}"),
+                nodes: Vec::new(),
+                elements_complete: false,
+            }
+        }
+    };
+    let nav = CachedNav {
+        walker: &walker,
+        cache_req: &cache_req,
+    };
 
     let hwnd_win = windows::Win32::Foundation::HWND(hwnd as *mut _);
 
@@ -476,10 +521,10 @@ unsafe fn walk_tree_unsafe(
     // A single transient provider error (commonly E_FAIL / 0x80004005 from a
     // control rebuilding its automation subtree mid-walk) must not take down
     // the whole snapshot — the same call usually succeeds a beat later. Retry
-    // the bulk cache build a few times with a short backoff before giving up,
+    // the root's cache build a few times with a short backoff before giving up,
     // so one misbehaving provider doesn't force the agent down to pixel mode.
-    // See #1881. (A per-node partial-tree fallback — returning elements=N for
-    // the subtrees that did resolve — remains a larger follow-up.)
+    // See #1881. A later node that fails is skipped and marks the tree
+    // incomplete.
     let root_elem = {
         const MAX_ATTEMPTS: u32 = 3;
         let mut attempt = 0u32;
@@ -517,6 +562,7 @@ unsafe fn walk_tree_unsafe(
     }
 
     walk_cached_bounded(
+        &nav,
         &root_elem,
         0,
         0,
@@ -528,57 +574,47 @@ unsafe fn walk_tree_unsafe(
         &mut walk_state,
     );
 
-    // Fallback for CoreWindow-class apps (Calculator, Settings, older UWPs).
-    // `ElementFromHandle(hwnd)` on a `Windows.UI.Core.CoreWindow` HWND returns
-    // an empty wrapper — the actual XAML tree is registered at the desktop
-    // root as a separate UIA element with the same ProcessId, not as a child
-    // of the hwnd's UIA element. inspect.exe walks from root for these apps;
-    // we mirror that here when the primary path yields nothing actionable.
-    //
-    // Trigger: walk produced zero actionable nodes (the primary path may have
-    // still pushed a wrapper-only node — that's why we filter on
-    // `element_index.is_some()`).
-    //
-    // Stage the fallback walk into fresh accumulators and only swap them in
-    // if the fallback actually finds actionable elements. Otherwise the
-    // wrapper-only node from the primary walk stays the result. Both paths
-    // share the caller's time and node budget.
-    if nodes.iter().filter(|n| n.element_index.is_some()).count() == 0 {
-        // An empty HWND wrapper cannot prove a complete window snapshot. The
-        // fallback may discover controls in other windows of the process, so
-        // it remains discovery evidence rather than an exact-window proof.
+    // A CoreWindow can expose only a wrapper via ElementFromHandle and
+    // register its XAML tree separately under the desktop. Keep the wrapper
+    // unless a root tied to this window supplies actionable controls.
+    if !nodes.iter().any(|n| n.element_index.is_some()) {
         walk_state.mark_incomplete();
-        // SAL windows already returned through the MSAA path above.
-        if !walk_state.budget.expired() {
-            if let Some(target_pid) = pid_from_hwnd(hwnd_win) {
-                let mut fallback_nodes: Vec<UiaNode> = Vec::new();
-                let mut fallback_lines: Vec<(usize, String)> = Vec::new();
-                let mut fallback_counter = 0usize;
-                // The fallback's rows replace the primary walk's, so its
-                // matches start from a full `max_elements`.
-                walk_state.budget.restart_matches();
+        if !walk_state.budget.expired() && IsWindow(Some(hwnd_win)).as_bool() {
+            let mut fallback_nodes: Vec<UiaNode> = Vec::new();
+            let mut fallback_lines: Vec<(usize, String)> = Vec::new();
+            let mut fallback_counter = 0usize;
+            // The fallback's rows replace the primary walk's, so its
+            // matches start from a full `max_elements`.
+            walk_state.budget.restart_matches();
 
-                tracing::debug!(
-                    target: "uia",
-                    "ElementFromHandle returned empty tree for hwnd 0x{hwnd:x}; \
-                     falling back to GetRootElement + filter ProcessId={target_pid}"
-                );
-                walk_root_by_pid(
-                    &automation,
-                    &cache_req,
-                    target_pid,
-                    &mut fallback_nodes,
-                    &mut fallback_lines,
-                    &mut fallback_counter,
-                    &mut walk_state,
-                );
+            tracing::debug!(
+                target: "uia",
+                "ElementFromHandle returned empty tree for hwnd 0x{hwnd:x}; \
+                 falling back to GetRootElement + filter by native window"
+            );
+            walk_window_roots(
+                &automation,
+                &nav,
+                hwnd_win,
+                &mut fallback_nodes,
+                &mut fallback_lines,
+                &mut fallback_counter,
+                &mut walk_state,
+            );
 
-                if fallback_nodes.iter().any(|n| n.element_index.is_some()) {
-                    release_walk_nodes(std::mem::replace(&mut nodes, fallback_nodes));
-                    lines = fallback_lines;
-                } else {
-                    release_walk_nodes(fallback_nodes);
-                }
+            if fallback_nodes.iter().any(|n| n.element_index.is_some()) {
+                release_walk_nodes(std::mem::replace(&mut nodes, fallback_nodes));
+                lines = fallback_lines;
+            } else {
+                release_walk_nodes(fallback_nodes);
+            }
+        }
+    }
+
+    if let Some(pid) = popup_pid {
+        if !walk_state.budget.expired() && !nodes.iter().any(|n| n.control_type == "ToolTip") {
+            if let Some(text) = tooltip::text(pid, hwnd_win) {
+                tooltip::append(text, &mut nodes, &mut lines, &mut walk_state);
             }
         }
     }
@@ -596,33 +632,22 @@ unsafe fn walk_tree_unsafe(
     }
 }
 
-/// Resolve the owning process id of `hwnd` via `GetWindowThreadProcessId`.
-/// Returns `None` if the API fails or the HWND is invalid.
-unsafe fn pid_from_hwnd(hwnd: windows::Win32::Foundation::HWND) -> Option<u32> {
-    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
-    let mut pid: u32 = 0;
-    let tid = GetWindowThreadProcessId(hwnd, Some(&mut pid));
-    if tid == 0 || pid == 0 {
-        None
-    } else {
-        Some(pid)
-    }
+// ApplicationFrameHost can own multiple unrelated frames. A hosted
+// CoreWindow can also run in a different process from its parent frame.
+// Only native window ancestry establishes membership in either case.
+fn root_belongs_to_window(
+    target: HWND,
+    native: Option<HWND>,
+    is_child: impl FnOnce(HWND, HWND) -> bool,
+) -> bool {
+    native.is_some_and(|hwnd| !hwnd.0.is_null() && (hwnd == target || is_child(target, hwnd)))
 }
 
-/// Root-walk UIA fallback for apps whose top-level window is a
-/// `Windows.UI.Core.CoreWindow` (Calculator, Settings, older UWPs).
-///
-/// `ElementFromHandle(CoreWindow_hwnd)` returns an empty wrapper for these —
-/// the actual XAML tree is registered at the desktop root as a sibling
-/// element with the same `ProcessId`. We enumerate the root's children
-/// (filtered by `ProcessId == target_pid`) and walk descendants from there,
-/// reusing the caller's `cache_req` so the same properties + patterns get
-/// pre-fetched as the primary path.
 #[allow(clippy::too_many_arguments)]
-unsafe fn walk_root_by_pid(
+unsafe fn walk_window_roots(
     automation: &IUIAutomation,
-    cache_req: &IUIAutomationCacheRequest,
-    target_pid: u32,
+    nav: &CachedNav<'_>,
+    target: HWND,
     nodes: &mut Vec<UiaNode>,
     lines: &mut Vec<(usize, String)>,
     counter: &mut usize,
@@ -669,46 +694,33 @@ unsafe fn walk_root_by_pid(
                 continue;
             }
         };
-        // Read ProcessId without a cache — root.FindAll didn't use one.
-        // VARIANT for VT_I4 (UIA's ProcessId type) puts the int at
-        // Anonymous.Anonymous.Anonymous.lVal; mirrors the read_cached_bool
-        // pattern below for VT_BOOL.
-        let pid: u32 = match elem.GetCurrentPropertyValue(UIA_ProcessIdPropertyId) {
-            Ok(v) => {
-                if v.vt() != VT_I4 {
-                    walk_state.mark_incomplete();
-                    continue;
-                }
-                v.Anonymous.Anonymous.Anonymous.lVal as u32
-            }
-            Err(e) => {
-                tracing::debug!(target: "uia", "root child {i} ProcessId read failed: {e}");
-                walk_state.mark_incomplete();
-                continue;
-            }
-        };
-        if pid != target_pid {
+        if !root_belongs_to_window(
+            target,
+            elem.CurrentNativeWindowHandle().ok(),
+            |parent, child| IsChild(parent, child).as_bool(),
+        ) {
             continue;
         }
-        // Match — pull a cached subtree from this element using the same
-        // cache_req shape as the primary path so walk_cached_bounded sees the same
-        // properties + patterns.
-        let cached = match elem.BuildUpdatedCache(cache_req) {
+        let cached = match elem.BuildUpdatedCache(nav.cache_req) {
             Ok(e) => e,
             Err(e) => {
-                tracing::debug!(target: "uia", "BuildUpdatedCache on pid={target_pid} match failed: {e}");
+                tracing::debug!(target: "uia", "BuildUpdatedCache on root child {i} failed: {e}");
                 walk_state.mark_incomplete();
                 continue;
             }
         };
         walk_cached_bounded(
-            &cached, 0, 0, None, false, nodes, lines, counter, walk_state,
+            nav, &cached, 0, 0, None, false, nodes, lines, counter, walk_state,
         );
     }
 }
 
+/// Walk `element` and its descendants. Returns `false` when no sibling after
+/// `element` can be visited (see [`visit_siblings`]): the walk refused
+/// `element` itself, or the budget ran out below it.
 #[allow(clippy::too_many_arguments)]
 unsafe fn walk_cached_bounded(
+    nav: &CachedNav<'_>,
     element: &IUIAutomationElement,
     depth: usize,
     logical_depth: usize,
@@ -718,9 +730,9 @@ unsafe fn walk_cached_bounded(
     lines: &mut Vec<(usize, String)>,
     counter: &mut usize,
     walk_state: &mut WalkState<'_>,
-) {
+) -> bool {
     if !walk_state.enter(depth, logical_depth) {
-        return;
+        return false;
     }
 
     let rows_before = lines.len();
@@ -741,51 +753,89 @@ unsafe fn walk_cached_bounded(
     let control_type = emitted.control_type;
     let (child_depth, child_logical_depth) =
         child_depths(depth, logical_depth, emitted.anonymous_wrapper);
+    let child_in_web_content = in_web_content || control_type.eq_ignore_ascii_case("Document");
 
-    let children = match cached_children(element) {
-        Ok(Some(children)) => children,
-        Ok(None) => return,
-        Err(_) => {
-            walk_state.mark_incomplete();
-            return;
-        }
-    };
-    let len = match children.Length() {
-        Ok(len) => len,
-        Err(_) => {
-            walk_state.mark_incomplete();
-            return;
-        }
-    };
-    for i in 0..len {
-        match children.GetElement(i) {
-            Ok(child) => walk_cached_bounded(
-                &child,
+    let walked = visit_siblings(
+        nav.first_child(element),
+        |child| nav.next_sibling(child),
+        |child| {
+            walk_cached_bounded(
+                nav,
+                child,
                 child_depth,
                 child_logical_depth,
                 emitted.parent,
-                in_web_content || control_type.eq_ignore_ascii_case("Document"),
+                child_in_web_content,
                 nodes,
                 lines,
                 counter,
                 walk_state,
-            ),
-            Err(_) => walk_state.mark_incomplete(),
-        }
+            )
+        },
+    );
+    if walked.is_err() {
+        walk_state.mark_incomplete();
     }
+    !walk_state.exhausted()
 }
 
-unsafe fn cached_children(
-    element: &IUIAutomationElement,
-) -> windows::core::Result<Option<IUIAutomationElementArray>> {
-    let mut raw = std::ptr::null_mut();
-    let result =
-        (Interface::vtable(element).GetCachedChildren)(Interface::as_raw(element), &mut raw);
-    result.ok()?;
-    if raw.is_null() {
-        Ok(None)
-    } else {
-        Ok(Some(IUIAutomationElementArray::from_raw(raw)))
+/// Visit `first` and each sibling `next` returns after it, in order, and stop
+/// at the first one for which `visit` returns `false`. A node refused for
+/// depth or budget means every later sibling would be refused too, so the
+/// target is never asked for a sibling the walk cannot use. That bounds a provider whose children never
+/// end. `Err` means a sibling could not be fetched; the siblings after it are
+/// not reached.
+fn visit_siblings<T, E>(
+    first: Result<Option<T>, E>,
+    mut next: impl FnMut(&T) -> Result<Option<T>, E>,
+    mut visit: impl FnMut(&T) -> bool,
+) -> Result<(), E> {
+    let mut current = first?;
+    while let Some(node) = current {
+        if !visit(&node) {
+            return Ok(());
+        }
+        current = next(&node)?;
+    }
+    Ok(())
+}
+
+/// Fetches control-view elements one call each, with the node properties and
+/// patterns cached on each (see [`node_cache_request`]).
+struct CachedNav<'a> {
+    walker: &'a IUIAutomationTreeWalker,
+    cache_req: &'a IUIAutomationCacheRequest,
+}
+
+impl CachedNav<'_> {
+    unsafe fn first_child(
+        &self,
+        element: &IUIAutomationElement,
+    ) -> windows::core::Result<Option<IUIAutomationElement>> {
+        let mut raw = std::ptr::null_mut();
+        (Interface::vtable(self.walker).GetFirstChildElementBuildCache)(
+            Interface::as_raw(self.walker),
+            Interface::as_raw(element),
+            Interface::as_raw(self.cache_req),
+            &mut raw,
+        )
+        .ok()?;
+        Ok((!raw.is_null()).then(|| IUIAutomationElement::from_raw(raw)))
+    }
+
+    unsafe fn next_sibling(
+        &self,
+        element: &IUIAutomationElement,
+    ) -> windows::core::Result<Option<IUIAutomationElement>> {
+        let mut raw = std::ptr::null_mut();
+        (Interface::vtable(self.walker).GetNextSiblingElementBuildCache)(
+            Interface::as_raw(self.walker),
+            Interface::as_raw(element),
+            Interface::as_raw(self.cache_req),
+            &mut raw,
+        )
+        .ok()?;
+        Ok((!raw.is_null()).then(|| IUIAutomationElement::from_raw(raw)))
     }
 }
 
@@ -806,6 +856,7 @@ unsafe fn node_cache_request(
         UIA_IsOffscreenPropertyId,
         UIA_IsPasswordPropertyId,
         UIA_BoundingRectanglePropertyId,
+        UIA_NativeWindowHandlePropertyId,
         UIA_ToggleToggleStatePropertyId,
         UIA_SelectionItemIsSelectedPropertyId,
     ] {
@@ -828,12 +879,11 @@ unsafe fn node_cache_request(
 
 /// Walk only a window's native (non-renderer) accessibility tree.
 ///
-/// [`walk_tree`] fetches the whole subtree in one `BuildUpdatedCache` call,
-/// which includes the active tab's web document. When a Chromium renderer
-/// stops answering UIA, that one call times out and the walk returns no
-/// nodes at all, even though the browser's own tab strip, toolbar and
-/// omnibox are still live (#4121: Edge 153 after a CDP session, about 10 s
-/// per walk). This walker fetches one level per call and never descends
+/// [`walk_tree`] descends into the active tab's web document. When a Chromium
+/// renderer stops answering UIA, a call into that document blocks until it
+/// times out, even though the browser's own tab strip, toolbar and omnibox
+/// are still live (#4121: Edge 153 after a CDP session, about 10 s per
+/// walk). This walker fetches one level per call and never descends
 /// below a `Document`, so browser chrome stays observable. The `Document`
 /// node itself is still reported, so callers can prove which page is
 /// committed without trusting any renderer-owned descendant.
@@ -946,7 +996,15 @@ fn emit_cached_node(
     lines: &mut Vec<(usize, String)>,
     counter: &mut usize,
 ) -> Emitted {
-    let control_type = read_cached_control_type(element);
+    let raw_control_type = read_cached_control_type(element);
+    let projected_hwnd = (!in_web_content
+        && matches!(raw_control_type.as_str(), "Pane" | "Unknown"))
+    .then(|| unsafe { element.CachedNativeWindowHandle() }.ok())
+    .flatten()
+    .map(|h| h.0 as isize)
+    .filter(|&raw| raw != 0);
+    let projected_role = projected_hwnd.and_then(inspect_win32_control_role);
+    let control_type = projected_role.map_or(raw_control_type, str::to_owned);
     let name = read_cached_bstr_name(element);
     let value = read_cached_bstr_value(element);
     let automation_id = read_cached_bstr(element, UIA_AutomationIdPropertyId);
@@ -956,8 +1014,35 @@ fn emit_cached_node(
     // A disabled control is indexed and published with `enabled: false`, as on
     // macOS: enablement is state the caller needs to read, not a reason to hide
     // the row. The token writers refuse it (`tools::impl_::refuse_if_disabled`).
-    let actions = detect_cached_actions(element, &control_type);
-    let is_password = text_entry_is_password(read_cached_is_password(element), &control_type);
+    let mut actions = detect_cached_actions(element, &control_type);
+    if actions.is_empty() {
+        if let Some((role, raw)) = projected_role.zip(projected_hwnd) {
+            if let Some(action) = win32_fallback_action(role, raw) {
+                actions.push(action.to_owned());
+            }
+        }
+    }
+    let win32_password = projected_role == Some("Edit")
+        && projected_hwnd.is_some_and(|raw| crate::win32::edit::edit_for_window(raw).is_none());
+    let is_password = text_entry_is_password(
+        if win32_password {
+            Some(true)
+        } else {
+            read_cached_is_password(element)
+        },
+        &control_type,
+    );
+    let value = if value.is_none()
+        && is_password != Some(true)
+        && projected_role == Some("Edit")
+        && unsafe { element.GetCachedPattern(UIA_ValuePatternId) }.is_err()
+    {
+        projected_hwnd
+            .and_then(read_win32_edit_text)
+            .filter(|s| !s.trim().is_empty())
+    } else {
+        value
+    };
     // Providers are expected to blank Value on password fields, but that is a
     // convention, not something UIA enforces. Never echo it once the element
     // says it is a password field.
@@ -1042,6 +1127,63 @@ fn emit_cached_node(
         parent: emitted_parent,
         anonymous_wrapper,
     }
+}
+
+const EM_GETPASSWORDCHAR: u32 = 0x00D2;
+
+/// Map a standard Win32 child control class/style to its semantic UIA role when
+/// UIA degrades the control to a bare-HWND `Pane`/`Unknown` (e.g. `#32770` file
+/// dialogs). `ComboBoxEx32`, `ComboLBox`, and `BS_GROUPBOX` stay unmapped.
+fn win32_control_role(class: &str, style: i32) -> Option<&'static str> {
+    if crate::win32::edit::is_edit_class(class) {
+        Some("Edit")
+    } else if crate::win32::combo::is_combo_class(class) {
+        Some("ComboBox")
+    } else if class.eq_ignore_ascii_case("Button") {
+        match style & BS_TYPEMASK {
+            BS_CHECKBOX | BS_AUTOCHECKBOX | BS_3STATE | BS_AUTO3STATE => Some("CheckBox"),
+            BS_RADIOBUTTON | BS_AUTORADIOBUTTON => Some("RadioButton"),
+            BS_GROUPBOX => None,
+            _ => Some("Button"),
+        }
+    } else {
+        None
+    }
+}
+
+fn inspect_win32_control_role(raw_hwnd: isize) -> Option<&'static str> {
+    let class = crate::win32::combo::class_name(raw_hwnd);
+    if class.is_empty() {
+        return None;
+    }
+    let style = unsafe { GetWindowLongW(HWND(raw_hwnd as *mut _), GWL_STYLE) };
+    win32_control_role(&class, style)
+}
+
+fn win32_fallback_action(role: &str, raw_hwnd: isize) -> Option<&'static str> {
+    if !unsafe { IsWindowVisible(HWND(raw_hwnd as *mut _)) }.as_bool() {
+        return None;
+    }
+    match role {
+        "Edit" if crate::win32::edit::edit_for_window(raw_hwnd).is_some_and(|e| !e.read_only) => {
+            Some("set_value")
+        }
+        "Button" => Some("invoke"),
+        "CheckBox" => Some("toggle"),
+        "RadioButton" => Some("select"),
+        "ComboBox" => Some("set_value"),
+        _ => None,
+    }
+}
+
+/// Read text from a non-password native Win32 `Edit` control via `WM_GETTEXT`
+/// when UIA `ValuePattern` is unavailable.
+pub(crate) fn read_win32_edit_text(raw_hwnd: isize) -> Option<String> {
+    let edit = crate::win32::edit::edit_for_window(raw_hwnd)?;
+    if crate::win32::combo::send(edit.hwnd, EM_GETPASSWORDCHAR, 0, 0) != Some(0) {
+        return None;
+    }
+    crate::win32::combo::window_text(edit.hwnd)
 }
 
 /// Keep `IsPassword` where it carries information: always when it is true,
@@ -1361,6 +1503,26 @@ fn render_lines(lines: &[(usize, String)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_fallback_excludes_other_frames_in_the_same_host_process() {
+        let settings = HWND(101 as *mut _);
+        let calculator = HWND(102 as *mut _);
+        let settings_core = HWND(103 as *mut _);
+        let calculator_core = HWND(104 as *mut _);
+        let is_child = |parent, child| {
+            (parent, child) == (settings, settings_core)
+                || (parent, child) == (calculator, calculator_core)
+        };
+        let accepts = |native| root_belongs_to_window(settings, native, is_child);
+
+        assert!(!accepts(Some(calculator)));
+        assert!(!accepts(Some(calculator_core)));
+        assert!(!accepts(None));
+        assert!(!accepts(Some(HWND::default())));
+        assert!(accepts(Some(settings)));
+        assert!(accepts(Some(settings_core)));
+    }
 
     #[test]
     fn a_disabled_control_row_says_so() {
@@ -1692,6 +1854,117 @@ mod tests {
         }
     }
 
+    /// Paint's "Edit colours" dialog has a list whose UIA children never
+    /// end. The walk asks the target for one sibling at a time and stops at
+    /// the first sibling the budget refuses, so the target is asked for one
+    /// sibling past the budget and no more.
+    #[test]
+    fn siblings_that_never_end_stop_at_the_budget() {
+        let mut budget = WalkBudget::nodes_only(5);
+        let mut state = WalkState::new(&mut budget, DEFAULT_MAX_DEPTH);
+        let mut fetched = 1;
+        let mut visited = Vec::new();
+
+        let walked = visit_siblings(
+            Ok::<_, ()>(Some(0usize)),
+            |&sibling| {
+                fetched += 1;
+                Ok(Some(sibling + 1))
+            },
+            |&sibling| {
+                let admitted = state.enter(1, 1);
+                if admitted {
+                    visited.push(sibling);
+                }
+                admitted
+            },
+        );
+
+        assert_eq!(walked, Ok(()));
+        assert_eq!(visited, vec![0, 1, 2, 3, 4]);
+        assert_eq!(fetched, 6);
+        assert!(!state.complete);
+        assert_eq!(state.budget.outcome().reason(), Some("node_budget"));
+    }
+
+    /// Once the budget runs out deep in the tree, no ancestor asks the target
+    /// for another sibling. A depth refusal ends only its own level.
+    #[test]
+    fn a_spent_budget_stops_every_level_and_a_depth_refusal_only_its_own() {
+        fn walk(depth: usize, state: &mut WalkState<'_>, fetched: &mut usize) -> bool {
+            if !state.enter(depth, depth) {
+                return false;
+            }
+            let fetches = std::cell::Cell::new(0);
+            let walked = visit_siblings(
+                Ok::<_, ()>(Some(0usize)),
+                |&sibling| {
+                    fetches.set(fetches.get() + 1);
+                    Ok((sibling < 2).then_some(sibling + 1))
+                },
+                |_| walk(depth + 1, state, fetched),
+            );
+            *fetched += fetches.get();
+            assert_eq!(walked, Ok(()));
+            !state.exhausted()
+        }
+
+        // Depths 0 to 3 use up the budget, and the node at depth 4 is refused.
+        let mut budget = WalkBudget::nodes_only(4);
+        let mut state = WalkState::new(&mut budget, DEFAULT_MAX_DEPTH);
+        let mut fetched = 0;
+        assert!(!walk(0, &mut state, &mut fetched));
+        assert_eq!(fetched, 0);
+        assert_eq!(budget.outcome().nodes_pending, 1);
+
+        // Nodes at depth 2 are refused, and all three at depth 1 are walked.
+        let mut budget = WalkBudget::nodes_only(100);
+        let mut state = WalkState::new(&mut budget, 1);
+        let mut fetched = 0;
+        assert!(walk(0, &mut state, &mut fetched));
+        assert_eq!(fetched, 3);
+        assert_eq!(budget.outcome().nodes_visited, 4);
+        assert!(!budget.outcome().truncated());
+    }
+
+    #[test]
+    fn siblings_end_where_the_target_says_or_at_a_failed_fetch() {
+        let mut visited = Vec::new();
+        let walked = visit_siblings(
+            Ok::<_, &str>(Some(0usize)),
+            |&sibling| Ok((sibling < 2).then_some(sibling + 1)),
+            |&sibling| {
+                visited.push(sibling);
+                true
+            },
+        );
+        assert_eq!((walked, visited), (Ok(()), vec![0, 1, 2]));
+
+        let mut visited = Vec::new();
+        let walked = visit_siblings(
+            Ok(Some(0usize)),
+            |&sibling| {
+                if sibling == 1 {
+                    Err("E_FAIL")
+                } else {
+                    Ok(Some(sibling + 1))
+                }
+            },
+            |&sibling| {
+                visited.push(sibling);
+                true
+            },
+        );
+        assert_eq!((walked, visited), (Err("E_FAIL"), vec![0, 1]));
+
+        let walked = visit_siblings(
+            Ok::<Option<usize>, &str>(None),
+            |_| unreachable!(),
+            |_| true,
+        );
+        assert_eq!(walked, Ok(()));
+    }
+
     #[test]
     fn walk_state_keeps_the_callers_budget_across_walks() {
         let mut budget = WalkBudget::nodes_only(2);
@@ -1771,5 +2044,76 @@ mod tests {
         bare.automation_id = None;
         bare.enabled = None;
         assert_eq!(format_node_line(&bare), "- Text \"Agent:\"");
+    }
+
+    #[test]
+    fn win32_control_role_maps_standard_classes() {
+        use windows::Win32::UI::WindowsAndMessaging::{BS_DEFPUSHBUTTON, BS_PUSHBUTTON};
+        for (class, style, expected) in [
+            ("Edit", 0, Some("Edit")),
+            ("ComboBox", 0, Some("ComboBox")),
+            ("ComboBoxEx32", 0, None),
+            ("Button", BS_PUSHBUTTON, Some("Button")),
+            ("Button", BS_DEFPUSHBUTTON, Some("Button")),
+            ("Button", BS_AUTOCHECKBOX, Some("CheckBox")),
+            ("Button", BS_AUTORADIOBUTTON, Some("RadioButton")),
+            ("Button", BS_GROUPBOX, None),
+        ] {
+            assert_eq!(win32_control_role(class, style), expected, "{class}");
+        }
+    }
+
+    #[test]
+    fn win32_edit_readback_handles_plain_and_password_controls() {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE,
+            WM_SETTEXT, WS_CHILD,
+        };
+        struct OwnedHwnd(HWND);
+        impl Drop for OwnedHwnd {
+            fn drop(&mut self) {
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+        let wide = crate::win32::combo::wide;
+        let create = |class: &str, style: u32, parent: Option<HWND>| {
+            let (cls, empty) = (wide(class), wide(""));
+            unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    PCWSTR(cls.as_ptr()),
+                    PCWSTR(empty.as_ptr()),
+                    WINDOW_STYLE(style),
+                    0,
+                    0,
+                    100,
+                    24,
+                    parent,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .expect("create hidden test control")
+        };
+
+        let dialog = OwnedHwnd(create("#32770", 0, None));
+        let edit = create("Edit", WS_CHILD.0, Some(dialog.0));
+        let style_pw = create("Edit", WS_CHILD.0 | 0x0020, Some(dialog.0));
+        let msg_pw = create("Edit", WS_CHILD.0, Some(dialog.0));
+        unsafe { SendMessageW(msg_pw, 0x00CC, Some(WPARAM('*' as usize)), None) };
+
+        let path = wide(r"C:\work\extension.zip");
+        for hwnd in [edit, style_pw, msg_pw] {
+            unsafe { SendMessageW(hwnd, WM_SETTEXT, None, Some(LPARAM(path.as_ptr() as isize))) };
+        }
+        assert_eq!(
+            read_win32_edit_text(edit.0 as isize).as_deref(),
+            Some(r"C:\work\extension.zip")
+        );
+        assert_eq!(read_win32_edit_text(style_pw.0 as isize), None);
+        assert_eq!(read_win32_edit_text(msg_pw.0 as isize), None);
     }
 }

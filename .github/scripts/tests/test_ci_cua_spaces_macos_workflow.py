@@ -8,9 +8,17 @@ tests keep the split honest: every check still runs, none compiles the library
 again, and none waits for `core`.
 """
 
+import os
 from pathlib import Path
+import re
+import subprocess
+import sys
 
+import pytest
 import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import ci_gate_scope as scope
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -24,6 +32,7 @@ CHECKS = {
     "libs/spaces-app-swift/scripts/test.sh": "swift-tests",
     "libs/spaces-notch-swift/scripts/test.sh": "swift-tests",
     "scripts/test.sh\n": "swift-tests",
+    "scripts/tests/install-local-test.sh": "swift-tests",
     "--filter BridgeContractTests": "swift-tests",
     "npx vitest run src/bridge/__tests__/contract.test.ts": "swift-tests",
     "generate-bindings.mjs --check --skip-build": "bindings",
@@ -68,13 +77,6 @@ def test_the_library_is_compiled_once_and_downloaded_by_the_rest():
     assert upload[0]["with"]["if-no-files-found"] == "error"
 
 
-def test_the_jobs_that_load_the_library_stage_it_after_downloading_it():
-    for name in ("swift-tests", "app-bundle"):
-        names = [s.get("name", "") for s in JOBS[name]["steps"]]
-        assert names.index("Stage the Cua Spaces app library") > names.index("Download the Cua Spaces app library")
-        assert "stage-library.sh" in run_text(name)
-
-
 def test_the_swift_checks_do_not_wait_for_core():
     # `core` is a 4 minute Linux job; waiting for it put 4 minutes in front of
     # the 60 minute macOS path. It still runs, and ci-gate still waits for it.
@@ -90,61 +92,112 @@ def test_release_please_pull_requests_still_skip_the_macos_jobs():
     assert "release-please--branches--" in JOBS["core"]["if"]
 
 
-def test_ffi_reuses_main_slice_or_builds_on_main_dependency_cache():
-    steps = {s.get("id"): s for s in JOBS["ffi"]["steps"] if s.get("id")}
-    slice_step = steps["slice"]
-    assert slice_step["uses"] == "./.github/actions/spaces-rust-slice"
-    # Default build: an exact key hit restores main's library; a miss builds
-    # with the producer's command on top of main's Swatinem dependency cache
-    # (never a separate `cargo build` of this job's own, which missed it).
-    # `compile-cache: read` restores the compiled workspace crates main's
-    # producer seeded, and never saves from a pull request.
-    assert slice_step["with"] == {"triple": "aarch64-apple-darwin", "compile-cache": "read"}
-    assert JOBS["ffi"]["env"]["CUA_RELEASE_REPOSITORY"] == "${{ github.repository }}"
-    assert "./.github/actions/rust-cache" not in uses("ffi")
-    copy = next(s for s in JOBS["ffi"]["steps"] if s.get("name") == "Stage the library where the Swift jobs expect it")
-    assert "target/aarch64-apple-darwin/release/libcua_spaces_ffi.dylib" in copy["run"]
+# Read the real fixture inputs, excluding the fake build, Lume and Swift scripts
+# which the test writes under FAKE_REPO itself.
+SCRIPTS = "apps/cua-spaces-macos/scripts/"
+INSTALL_TEST = SCRIPTS + "tests/install-local-test.sh"
+FIXTURE = (ROOT / INSTALL_TEST).read_text()
+EXTERNAL = {
+    "libs/cua-driver/scripts/_local-signing.sh",
+    "apps/cua-spaces-web/scripts/build-core-wasm.mjs",
+    "apps/cua-spaces/rust-toolchain.toml",
+}
+INSTALL_INPUTS = {
+    INSTALL_TEST, ".github/workflows/ci-cua-spaces-macos.yml",
+    *re.findall(r'"\$REPO_ROOT/([^"]+)"', FIXTURE),
+    *(SCRIPTS + p for p in re.findall(r'"\$SCRIPTS_DIR/([^".][^"]*)"', FIXTURE)),
+}
 
 
-def test_only_the_bindings_job_restores_the_sccache_family():
-    rust_cache = [s for s in JOBS["bindings"]["steps"] if s.get("uses") == "./.github/actions/rust-cache"]
-    assert len(rust_cache) == 1 and rust_cache[0]["with"]["save-if"] == "false"
-    for name in ("swift-tests", "app-bundle"):
-        assert "./.github/actions/rust-cache" not in uses(name)
+def test_installer_inputs_reach_the_workflow_and_the_swift_step():
+    cfg, graph = scope.load_map(), scope.load_graph()
+    for path in INSTALL_INPUTS:
+        assert (ROOT / path).is_file()
+        for event in ("pull_request", "push"):
+            assert scope.matches(path, WORKFLOW[True][event]["paths"]), path
+        assert "ci-cua-spaces-macos.yml" not in scope.scope([path], cfg, graph)[1], path
+    for output in ("install_local", "installer_only"):
+        assert JOBS["changes"]["outputs"][output] == "${{ steps.scope.outputs." + output + " }}"
+    assert "changes" in JOBS["swift-tests"]["needs"]
+    step = next(s for s in JOBS["swift-tests"]["steps"] if s.get("run") == "scripts/tests/install-local-test.sh")
+    assert step["if"] == "needs.changes.outputs.install_local != 'false'"
 
 
-def test_snapshot_differences_are_still_uploaded_on_failure():
-    step = next(s for s in JOBS["swift-tests"]["steps"] if s.get("name") == "Upload snapshot differences")
-    assert step["if"] == "failure()"
+def test_external_inputs_use_the_same_runner_without_starting_app_builds():
+    assert EXTERNAL <= INSTALL_INPUTS
+    for job in ("core", "ffi"):
+        assert "changes" in JOBS[job]["needs"]
+        assert "needs.changes.outputs.installer_only != 'true'" in JOBS[job]["if"]
+    for job in ("bindings", "app-bundle"):
+        assert "needs.ffi.result == 'success'" in JOBS[job]["if"]
+    swift = JOBS["swift-tests"]
+    assert "needs.ffi.result == 'success' || needs.changes.outputs.installer_only == 'true'" in swift["if"]
+    assert "release-please--branches--" in swift["if"]
+    for step in swift["steps"]:
+        if step.get("uses", "").startswith("actions/checkout@") or step.get("run") == "scripts/tests/install-local-test.sh":
+            continue
+        assert "needs.ffi.result == 'success'" in step["if"]
 
 
-def test_the_slice_action_builds_by_default_and_restores_only_on_request():
-    action = yaml.safe_load((ROOT / ".github/actions/spaces-rust-slice/action.yml").read_text())
-    assert action["inputs"]["build"]["default"] == "true"
-    steps = action["runs"]["steps"]
-    by_id = {s.get("id"): s for s in steps if s.get("id")}
-    assert by_id["cache"]["uses"].startswith("actions/cache/restore@") and by_id["cache"]["if"] == "inputs.build == 'true'"
-    assert by_id["restore"]["uses"].startswith("actions/cache/restore@")
-    assert by_id["restore"]["if"] == "inputs.build != 'true'"
-    # Nothing compiles unless build is on.
-    for step in steps:
-        if step.get("name") in ("Install protoc", "Build the slice") or str(step.get("uses", "")).startswith(
-            ("dtolnay/rust-toolchain", "Swatinem/rust-cache")
-        ):
-            assert step["if"].startswith("inputs.build == 'true' &&"), step
-    # The producer and the release keep their behaviour: they pass no `build`.
-    # (The main build's consumer stage restores only; its producer is the
-    # ci-cua-spaces-rust-slice.yml stage it calls.)
-    for workflow in ("ci-cua-spaces-rust-slice.yml", "cd-cua-spaces.yml"):
-        text = (ROOT / ".github/workflows" / workflow).read_text()
-        assert "spaces-rust-slice" in text
-        assert 'build: "false"' not in text
-    # Main's producer is the only job that seeds the compiled-crate cache.
-    producer = yaml.safe_load((ROOT / ".github/workflows/ci-cua-spaces-rust-slice.yml").read_text())
-    producer_slice = [
-        s
-        for job in producer["jobs"].values()
-        for s in job.get("steps", [])
-        if s.get("uses") == "./.github/actions/spaces-rust-slice"
-    ]
-    assert producer_slice and all(s["with"]["compile-cache"] == "seed" for s in producer_slice)
+def run_scope(tmp_path, event, new, old=None, base=None):
+    """Run the workflow shell against two real Git trees without network access."""
+    def git(*args, data=""):
+        return subprocess.check_output(["git", *args], cwd=tmp_path, text=True, input=data).strip()
+
+    git("init", "--bare", "--quiet")
+    git("config", "user.name", "Test")
+    git("config", "user.email", "test@example.com")
+    git("config", "uploadpack.allowfilter", "true")
+    git("remote", "add", "origin", ".")
+    blob = git("hash-object", "-w", "--stdin", data="fixture")
+    if old:
+        git("update-index", "--add", "--cacheinfo", f"100644,{blob},{old}")
+    before = git("commit-tree", git("write-tree"), "-m", "before")
+    git("read-tree", "--empty")
+    git("update-index", "--add", "--cacheinfo", f"100644,{blob},{new}")
+    git("update-ref", "HEAD", git("commit-tree", git("write-tree"), "-p", before, "-m", "after"))
+    script = next(s["run"] for s in JOBS["changes"]["steps"] if s.get("id") == "scope")
+    output = tmp_path / "output"
+    env = {**os.environ, "BASE": before if base is None else base, "GITHUB_EVENT_NAME": event,
+           "GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": str(tmp_path / "summary")}
+    subprocess.run(["bash", "-ec", script], cwd=tmp_path, env=env, check=True)
+    return dict(line.split("=") for line in output.read_text().splitlines())
+
+
+@pytest.mark.parametrize("path", sorted(INSTALL_INPUTS))
+def test_each_installer_input_enables_the_test(tmp_path, path):
+    outputs = run_scope(tmp_path, "pull_request", path)
+    assert outputs["install_local"] == "true"
+    assert outputs["installer_only"] == ("true" if path in EXTERNAL else "false")
+
+
+@pytest.mark.parametrize(("event", "path", "packaging"), [
+    ("pull_request", "apps/cua-spaces-macos/Sources/View.swift", "false"),
+    ("pull_request", "libs/cua/crates/cua-home/src/lib.rs", "false"),
+    ("pull_request", "apps/cua-spaces-macos/Package.swift", "true"),
+    ("pull_request", SCRIPTS + "build-app.sh", "true"),
+    ("push", "libs/cua/crates/cua-spaces-ffi/src/lib.rs", "true"),
+    ("merge_group", "libs/spaces-app-swift/Sources/View.swift", "true"),
+])
+def test_unrelated_changes_skip_only_the_installer(tmp_path, event, path, packaging):
+    assert run_scope(tmp_path, event, path) == {
+        "install_local": "false", "installer_only": "false", "packaging": packaging,
+    }
+
+
+def test_renaming_an_installer_away_still_runs_both_checks(tmp_path):
+    assert run_scope(tmp_path, "pull_request", "elsewhere.sh", old=INSTALL_TEST) == {
+        "install_local": "true", "installer_only": "false", "packaging": "true",
+    }
+
+
+def test_mixed_external_and_app_change_runs_both(tmp_path):
+    outputs = run_scope(tmp_path, "push", "libs/cua-driver/scripts/_local-signing.sh", old=SCRIPTS + "build-app.sh")
+    assert outputs == {"install_local": "true", "installer_only": "false", "packaging": "true"}
+
+
+@pytest.mark.parametrize(("event", "base"), [("workflow_dispatch", ""), ("push", "0" * 40), ("pull_request", "a" * 40)])
+def test_no_comparison_keeps_full_coverage(tmp_path, event, base):
+    assert run_scope(tmp_path, event, "elsewhere.sh", base=base) == {
+        "install_local": "true", "installer_only": "false", "packaging": "true",
+    }

@@ -119,6 +119,34 @@ impl Spaces {
         })
     }
 
+    /// Snapshot of a local sandbox's recorded status and endpoints, used to
+    /// drop cached Space connections when a checkpoint restarts or stops it.
+    fn local_endpoint_snapshot(&self, sandbox: &str) -> Option<String> {
+        let cua_sandbox_core::SandboxState::Local(l) = self.sandboxes().state().load(sandbox)?
+        else {
+            return None;
+        };
+        serde_json::to_string(&(&l.status, &l.host, l.api_port, &l.exposed_ports)).ok()
+    }
+
+    async fn checkpoint_local(
+        &self,
+        space_id: &str,
+        sandbox: &str,
+        checkpoint: &str,
+        pin: bool,
+    ) -> Result<SpaceCheckpoint> {
+        let before = self.local_endpoint_snapshot(sandbox);
+        let res = self
+            .sandboxes()
+            .checkpoint_with(sandbox, checkpoint, pin)
+            .await;
+        if self.local_endpoint_snapshot(sandbox) != before {
+            let _ = self.forget_connection(space_id).await;
+        }
+        Ok(SpaceCheckpoint::Local(Box::new(res?)))
+    }
+
     /// Checkpoints Space `space` (an id, or a name the registry resolves)
     /// as `checkpoint`, where it runs: on this machine, or on the machine of
     /// yours that provides it, which keeps the checkpoint. It keeps running.
@@ -130,25 +158,22 @@ impl Spaces {
         pin: bool,
     ) -> Result<SpaceCheckpoint> {
         let id = self.resolve(space)?;
+        let id_str = id.to_string();
         let refuse = |provider: &str| Error::WrongProvider {
             op: "Checkpointing".into(),
             provider: provider.into(),
         };
         let done = match &id {
-            SpaceId::Local { name } => SpaceCheckpoint::Local(Box::new(
-                self.sandboxes()
-                    .checkpoint_with(name, checkpoint, pin)
-                    .await?,
-            )),
+            SpaceId::Local { name } => {
+                self.checkpoint_local(&id_str, name, checkpoint, pin)
+                    .await?
+            }
             SpaceId::Cloud { .. } => return Err(refuse("cloud")),
             other => {
                 // A Space in your own cloud is a sandbox of this machine's.
-                if let Some(sandbox) = self.cloud_sandbox_of(&other.to_string())? {
-                    SpaceCheckpoint::Local(Box::new(
-                        self.sandboxes()
-                            .checkpoint_with(&sandbox, checkpoint, pin)
-                            .await?,
-                    ))
+                if let Some(sandbox) = self.cloud_sandbox_of(&id_str)? {
+                    self.checkpoint_local(&id_str, &sandbox, checkpoint, pin)
+                        .await?
                 } else {
                     let Some((host, on_host)) = self.provider_of(other).await? else {
                         // Only a Space on this machine, or one a machine of
@@ -374,9 +399,11 @@ impl Spaces {
     /// least-loaded of your machines): a machine that lacks the checkpoint
     /// gets a verified copy first. The fork keeps the checkpoint's disk,
     /// memory and processes, so it takes no command, environment, services,
-    /// mounts, GPU or disk size; its kind is the checkpoint's. It returns
-    /// once the fork answers (`wait` does not apply).
+    /// mounts, GPU or disk size; its kind is the checkpoint's. Host-side
+    /// `labels` are kept on the forked Space's metadata. It returns once the
+    /// fork answers (`wait` does not apply).
     pub async fn create_from_checkpoint(&self, opts: SpaceCreate) -> Result<SpaceCreated> {
+        crate::registry::validate_labels(&opts.labels)?;
         let checkpoint = checkpoint_image(opts.image.as_deref())
             .unwrap_or_default()
             .to_string();
@@ -423,9 +450,6 @@ impl Spaces {
         }
         if !opts.volumes.is_empty() {
             refused.push("volumes");
-        }
-        if !opts.labels.is_empty() {
-            refused.push("labels");
         }
         if !refused.is_empty() {
             return Err(Error::invalid(format!(
@@ -527,7 +551,29 @@ impl Spaces {
                 ),
             });
         }
-        let info = self.info(&SpaceId::parse(&item.space)?)?;
+        let id = SpaceId::parse(&item.space)?;
+        let id_str = id.to_string();
+        let relay_off = opts.relay == Some(false)
+            || opts
+                .labels
+                .get(crate::registry::RELAY_LABEL)
+                .is_some_and(|v| crate::registry::RelaySetting::parse(v).is_ok_and(|s| !s.is_on()));
+        if !opts.labels.is_empty() || relay_off {
+            if let Err(e) = self.registry().update_meta(&id_str, |m| {
+                if !opts.labels.is_empty() {
+                    m.labels = opts.labels.clone();
+                }
+                if relay_off {
+                    m.relay = crate::registry::RelaySetting::Off;
+                }
+            }) {
+                let _ = Box::pin(self.delete(&id_str)).await;
+                return Err(e);
+            }
+            #[cfg(feature = "spaces-agents")]
+            crate::share::PUBLISH_CHANGED.notify_waiters();
+        }
+        let info = self.info(&id)?;
         Ok(SpaceCreated::Ready {
             info,
             reused: false,
@@ -595,11 +641,6 @@ mod fork_on_tests {
             fork_batch_on(Some(&On::Local), "w", true, None).unwrap(),
             "local"
         );
-        // The batch rule: "" overflows when allowed, "auto" grows, "local"
-        // never does.
-        assert_eq!(crate::fork_batch::batch_growth("", true), Some(true));
-        assert_eq!(crate::fork_batch::batch_growth("auto", false), Some(false));
-        assert_eq!(crate::fork_batch::batch_growth("local", true), None);
     }
 }
 

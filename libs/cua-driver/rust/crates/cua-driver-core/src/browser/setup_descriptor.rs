@@ -20,6 +20,10 @@ pub struct BrowserSetupDescriptor {
     pub product: BrowserProduct,
     pub product_name: &'static str,
     pub setup_url: &'static str,
+    /// The URI the rendered setup page reports as its document. Brave serves
+    /// `brave://` pages under the `chrome://` scheme, so it differs from
+    /// `setup_url` there.
+    pub document_url: &'static str,
     pub page_titles: &'static [&'static str],
     pub page_heading: &'static str,
     pub checkbox_label: &'static str,
@@ -48,6 +52,7 @@ const CHROME: BrowserSetupDescriptor = BrowserSetupDescriptor {
     product: BrowserProduct::GoogleChrome,
     product_name: "Google Chrome",
     setup_url: "chrome://inspect/#remote-debugging",
+    document_url: "chrome://inspect/#remote-debugging",
     page_titles: CHROME_TITLES,
     page_heading: "Remote debugging",
     checkbox_label: "Allow remote debugging for this browser instance",
@@ -58,6 +63,7 @@ const CHROMIUM: BrowserSetupDescriptor = BrowserSetupDescriptor {
     product: BrowserProduct::Chromium,
     product_name: "Chromium",
     setup_url: "chrome://inspect/#remote-debugging",
+    document_url: "chrome://inspect/#remote-debugging",
     page_titles: CHROMIUM_TITLES,
     page_heading: "Remote debugging",
     checkbox_label: "Allow remote debugging for this browser instance",
@@ -68,6 +74,7 @@ const EDGE: BrowserSetupDescriptor = BrowserSetupDescriptor {
     product: BrowserProduct::MicrosoftEdge,
     product_name: "Microsoft Edge",
     setup_url: "edge://inspect/#remote-debugging",
+    document_url: "edge://inspect/#remote-debugging",
     page_titles: EDGE_TITLES,
     page_heading: "Remote debugging",
     checkbox_label: "Allow remote debugging for this browser instance",
@@ -78,10 +85,27 @@ const BRAVE: BrowserSetupDescriptor = BrowserSetupDescriptor {
     product: BrowserProduct::Brave,
     product_name: "Brave",
     setup_url: "brave://inspect/#remote-debugging",
+    document_url: "chrome://inspect/#remote-debugging",
     page_titles: BRAVE_TITLES,
     page_heading: "Remote debugging",
     checkbox_label: "Allow remote debugging for this browser instance",
     tab_close_labels: BRAVE_TAB_CLOSE_LABELS,
+};
+
+// Dia has no accessible tab strip or omnibox; its macOS adapter opens, proves
+// and closes the tab through Dia's AppleScript instead. Arc shares the same
+// shell but has no Chromium browser window to host the connection prompt, so
+// Chromium denies every connection and Arc gets no descriptor.
+const DIA: BrowserSetupDescriptor = BrowserSetupDescriptor {
+    product: BrowserProduct::Dia,
+    product_name: "Dia",
+    setup_url: "dia://inspect/#remote-debugging",
+    // Only the Linux AT-SPI proof reads this, and Dia ships only on macOS.
+    document_url: "chrome://inspect/#remote-debugging",
+    page_titles: CHROME_TITLES,
+    page_heading: "Remote debugging",
+    checkbox_label: "Allow remote debugging for this browser instance",
+    tab_close_labels: &[],
 };
 
 pub fn existing_profile_setup_descriptor(
@@ -92,6 +116,7 @@ pub fn existing_profile_setup_descriptor(
         BrowserProduct::Chromium => Some(&CHROMIUM),
         BrowserProduct::MicrosoftEdge => Some(&EDGE),
         BrowserProduct::Brave => Some(&BRAVE),
+        BrowserProduct::Dia => Some(&DIA),
         _ => None,
     }
 }
@@ -102,37 +127,29 @@ mod tests {
 
     #[test]
     fn setup_is_limited_to_products_with_exact_descriptors() {
+        for product in [
+            BrowserProduct::GoogleChrome,
+            BrowserProduct::Chromium,
+            BrowserProduct::MicrosoftEdge,
+            BrowserProduct::Brave,
+            BrowserProduct::Dia,
+        ] {
+            assert_eq!(
+                existing_profile_setup_descriptor(product).unwrap().product,
+                product
+            );
+        }
+        let dia = existing_profile_setup_descriptor(BrowserProduct::Dia).unwrap();
+        assert_eq!(dia.setup_url, "dia://inspect/#remote-debugging");
+        assert_eq!(dia.page_titles, ["Inspect with Chrome Developer Tools"]);
+        assert_eq!(dia.page_heading, "Remote debugging");
         assert_eq!(
-            existing_profile_setup_descriptor(BrowserProduct::GoogleChrome)
-                .unwrap()
-                .setup_url,
-            "chrome://inspect/#remote-debugging"
-        );
-        assert_eq!(
-            existing_profile_setup_descriptor(BrowserProduct::MicrosoftEdge)
-                .unwrap()
-                .setup_url,
-            "edge://inspect/#remote-debugging"
-        );
-        assert_eq!(
-            existing_profile_setup_descriptor(BrowserProduct::Chromium)
-                .unwrap()
-                .product,
-            BrowserProduct::Chromium
-        );
-        let brave = existing_profile_setup_descriptor(BrowserProduct::Brave).unwrap();
-        assert_eq!(brave.product, BrowserProduct::Brave);
-        assert_eq!(brave.setup_url, "brave://inspect/#remote-debugging");
-        assert!(brave
-            .page_titles
-            .contains(&"Inspect with Chrome Developer Tools"));
-        assert_eq!(brave.page_heading, "Remote debugging");
-        assert_eq!(
-            brave.checkbox_label,
+            dia.checkbox_label,
             "Allow remote debugging for this browser instance"
         );
-        assert!(brave.tab_close_labels.contains(&"Close"));
         for product in [
+            BrowserProduct::Helium,
+            BrowserProduct::Arc,
             BrowserProduct::Firefox,
             BrowserProduct::Safari,
             BrowserProduct::Electron,

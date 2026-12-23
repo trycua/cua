@@ -472,7 +472,9 @@ impl McpServer {
 fn is_cua_command(cmd: &str, channel: CuaChannel) -> bool {
     let base = cmd.rsplit(['/', '\\']).next().unwrap_or(cmd);
     match channel {
-        CuaChannel::Stable => base == "cua" || base == "cua.exe",
+        CuaChannel::Stable => {
+            matches!(base, "cua" | "cua.exe" | "cua-spaces" | "cua-spaces.exe")
+        }
         CuaChannel::Local => {
             base == "cua-local"
                 || base == "cua-local.exe"

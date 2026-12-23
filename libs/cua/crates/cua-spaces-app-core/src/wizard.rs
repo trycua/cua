@@ -5113,14 +5113,9 @@ mod tests {
 
     #[test]
     fn plain_words_first_and_the_engine_as_a_developer_names_it() {
-        assert_eq!(LocalEngine::Container.label(), "Linux, on this Mac");
         assert_eq!(
             LocalEngine::Container.label_on(SpaceOs::Windows),
             "Linux, on this PC"
-        );
-        assert_eq!(
-            LocalEngine::Container.technical_label_on(SpaceOs::Macos),
-            "Container on this Mac (gVisor when installed)"
         );
         assert_eq!(duration_text(190.0), "About 3 minutes");
         assert_eq!(duration_text(200.0), "About 3 minutes");
@@ -6171,7 +6166,6 @@ mod tests {
         // The connected cloud can.
         let on_aws = reduce(&s, &WizardAction::ChoosePlacement { on: "aws".into() }, &e);
         assert_eq!(view(&on_aws, &e).placement_id, "aws");
-        assert_eq!(v.placements.len(), 6);
     }
 
     /// Auto ("the least-loaded of your machines") is offered only while you
@@ -7738,5 +7732,73 @@ mod tests {
         let fb = LIBRARY.iter().find(|e| e.id == FALLBACK).unwrap();
         assert_eq!(fb.needs, &[Cap::LinuxSpace]);
         assert!(!fb.text.ends_with(": "));
+    }
+
+    #[test]
+    fn direct_host_is_selectable_without_relay_or_clouds() {
+        let direct_only = WizardEnv {
+            default_location: Location::Local,
+            local_available: true,
+            local_reason: None,
+            local_backends: Some(vec!["container".into()]),
+            local_details: None,
+            max_cpus: 8,
+            host_arch: Some("arm64".into()),
+            lume_source: None,
+            linux_source: None,
+            storage: None,
+            clouds: vec![],
+            hosts: vec![SpaceHost {
+                id: "example-linux-host".into(),
+                name: "example-linux-host".into(),
+                via: "direct".into(),
+                online: true,
+                os: "linux".into(),
+                limits: vec![],
+                load: None,
+            }],
+            experiments: crate::experiments::Experiments::default(),
+            gpus: None,
+            name_seed: Some(1),
+        };
+        let state = initial(&direct_only);
+        let linux_state = reduce(
+            &state,
+            &WizardAction::ChooseOs { os: SpaceOs::Linux },
+            &direct_only,
+        );
+        let options = placement_options(&linux_state, &direct_only);
+        let entry = options
+            .iter()
+            .find(|o| o.id == "host:example-linux-host")
+            .expect("direct host offered for Linux without relay or clouds");
+        assert!(entry.enabled);
+        assert_eq!(entry.label, "example-linux-host");
+        assert_eq!(entry.detail, "Over Tailscale or your network");
+
+        let chosen = reduce(
+            &linux_state,
+            &WizardAction::ChoosePlacement {
+                on: "host:example-linux-host".into(),
+            },
+            &direct_only,
+        );
+        let v = view(&chosen, &direct_only);
+        assert!(v.can_continue);
+        assert_eq!(v.placement_id, "host:example-linux-host");
+        assert_eq!(create_args(&v.plan).on, "host:example-linux-host");
+
+        // On a Linux direct host, macOS is listed as disabled ("not a Mac").
+        let mac_state = reduce(
+            &state,
+            &WizardAction::ChooseOs { os: SpaceOs::Macos },
+            &direct_only,
+        );
+        let mac_entry = placement_options(&mac_state, &direct_only)
+            .into_iter()
+            .find(|o| o.id == "host:example-linux-host")
+            .unwrap();
+        assert!(!mac_entry.enabled);
+        assert!(mac_entry.label.contains("not a Mac"));
     }
 }

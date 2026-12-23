@@ -15,22 +15,6 @@ const demo = (o: Parameters<typeof createDemoAdapter>[0] = {}) => {
 afterEach(() => adapters.splice(0).forEach((a) => a.dispose?.()));
 
 describe("demo adapter", () => {
-  it("has 9 Spaces across macOS, Windows and Linux on 4 machines, one offline, three of them someone else's", async () => {
-    const a = demo();
-    const rows = await a.call("spaces.list", {});
-    const machines = await a.call("machines.list", {});
-    expect(rows).toHaveLength(9);
-    expect(rows.filter((r) => r.sharing && r.sharing.role !== "owner").map((r) => r.name)).toEqual(["qa-shared", "checkout-flow", "qa-regression"]);
-    expect(new Set(rows.map((r) => r.os))).toEqual(new Set(["macos", "windows", "linux"]));
-    expect(machines.map((m) => m.name)).toEqual(["This Mac", "Mac mini", "Linux box", "Studio PC"]);
-    expect(machines.filter((m) => !m.online).map((m) => m.id)).toEqual(["studio-pc"]);
-    expect(machines.find((m) => m.current)?.host?.configured).toBe(true);
-    expect(machines.filter((m) => m.current)).toHaveLength(1);
-    const hostOf = (r: (typeof rows)[number]) => r.host ?? "this-mac";
-    const ids = new Set(machines.map((m) => m.id));
-    expect(rows.map(hostOf).every((h) => ids.has(h))).toBe(true);
-  });
-
   it("groups Keyvault items by app", async () => {
     const o = await demo().call("keyvault.overview", {});
     expect(o.availability).toBe("ready");

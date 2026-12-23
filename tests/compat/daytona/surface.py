@@ -47,14 +47,22 @@ PY_CLASSES = {
 }
 
 
-def py_surface() -> dict[str, list[str]]:
+def py_surface(unresolved: list[str] | None = None) -> dict[str, list[str]]:
+    """Each class in PY_CLASSES with its public methods. A class that does not
+    import is left out and, when `unresolved` is given, named there with the
+    reason, so a moved class reads as moved rather than as every method removed."""
     import importlib
 
     out: dict[str, list[str]] = {}
     for key, (mod, cls) in PY_CLASSES.items():
         try:
             c = getattr(importlib.import_module(mod), cls)
-        except (ImportError, AttributeError):
+        except (ImportError, AttributeError) as e:
+            if unresolved is not None:
+                reason = str(e).split(". ")[0]
+                unresolved.append(
+                    f"python {key} ({mod}.{cls}) does not import: {type(e).__name__}: {reason}"
+                )
             continue
         names = []
         for n in dir(c):
@@ -75,8 +83,13 @@ def py_surface() -> dict[str, list[str]]:
     return out
 
 
-def ts_surface() -> dict[str, list[str]]:
-    root = os.path.join(HERE, "ts", "node_modules", "@daytonaio", "sdk", "esm")
+TS_SDK = os.path.join("ts", "node_modules", "@daytonaio", "sdk")
+
+
+def ts_surface(unresolved: list[str] | None = None) -> dict[str, list[str]]:
+    """Each class's public members, read from the SDK's .d.ts files. A missing
+    file is left out and, when `unresolved` is given, named there."""
+    root = os.path.join(HERE, TS_SDK, "esm")
     files = {
         "Daytona": "Daytona.d.ts",
         "Sandbox": "Sandbox.d.ts",
@@ -96,6 +109,10 @@ def ts_surface() -> dict[str, list[str]]:
     for key, f in files.items():
         p = os.path.join(root, f)
         if not os.path.exists(p):
+            if unresolved is not None:
+                unresolved.append(
+                    f"typescript {key}: {os.path.join(TS_SDK, 'esm', f)} does not exist"
+                )
             continue
         text = open(p).read()
         sub_classes = re.findall(
@@ -140,6 +157,21 @@ def ts_surface() -> dict[str, list[str]]:
     return out
 
 
+def sdk_versions() -> dict[str, str]:
+    """The installed `daytona` and `@daytonaio/sdk` versions the surface is read from."""
+    from importlib import metadata
+
+    try:
+        py = metadata.version("daytona")
+    except metadata.PackageNotFoundError:
+        py = "not installed"
+    try:
+        ts = json.load(open(os.path.join(HERE, TS_SDK, "package.json")))["version"]
+    except (OSError, ValueError, KeyError):
+        ts = "not installed"
+    return {"python": py, "typescript": ts}
+
+
 def load_cov() -> dict:
     return json.load(open(os.path.join(HERE, "coverage.json")))
 
@@ -157,10 +189,10 @@ def covered(cov: dict) -> tuple[set[str], set[str]]:
 def check() -> int:
     cov = load_cov()
     cases = {c["id"] for c in json.load(open(os.path.join(HERE, "cases.json")))}
-    problems = []
+    problems: list[str] = []
     py_c, ts_c = covered(cov)
-    ps = py_surface()
-    ts = ts_surface()
+    ps = py_surface(problems)
+    ts = ts_surface(problems)
     for cls, names in ps.items():
         for n in names:
             if f"{cls}.{n}" not in py_c:
@@ -187,7 +219,9 @@ def check() -> int:
                 problems.append(f"row {row['area']}: case {c} does not exist")
     for p in problems:
         print("COVERAGE", p)
+    v = sdk_versions()
     print(
+        f"daytona {v['python']}, @daytonaio/sdk {v['typescript']} (coverage.json: {cov['sdk']}): "
         f"{len(cov['rows'])} rows, {len(known_py)} Python and {len(known_ts)} TypeScript public methods, {len(problems)} problems"
     )
     return 1 if problems else 0

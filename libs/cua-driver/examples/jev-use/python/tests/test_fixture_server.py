@@ -38,7 +38,6 @@ class FixtureServerTest(unittest.TestCase):
         with self.request("/state") as response:
             self.assertEqual(json.loads(response.read()), {"submitted": None})
 
-
     def test_default_page_keeps_the_dom_submit_button(self) -> None:
         with self.request("/") as response:
             page = response.read().decode()

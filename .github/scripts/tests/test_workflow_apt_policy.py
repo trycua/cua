@@ -13,33 +13,28 @@ import re
 import unittest
 from pathlib import Path
 
+import yaml
+
 ROOT = Path(__file__).resolve().parents[3]
-APT = re.compile(r"\bapt(?:-get)?\b(?: +-\S+)* +install\b|\bapt_retry +apt-get\b")
+APT = re.compile(r"\bapt(?:-get)?\b(?: +(?:-o +\S+|-\S+|\$\w+))* +install\b|\bapt_retry +apt-get\b")
 
 ALLOWED = {
     ".github/workflows/bench-streaming.yml": (1, "step also runs other commands; split the step and use the action (follow-up)"),
     ".github/workflows/cd-bench-images.yml": (4, "step also runs other commands; split the step and use the action (follow-up)"),
-    ".github/workflows/cd-cua-perception.yml": (2, "step env and shell; migrate by splitting the step"),
     ".github/workflows/cd-cua-sdk.yml": (3, "debian:11 containers; own bounded retry with snapshot fallback"),
     ".github/workflows/cd-image-linux.yml": (3, "package name computed in shell ($fw)"),
     ".github/workflows/cd-image-runtime-gvisor.yml": (1, "step also runs other commands; split the step and use the action (follow-up)"),
     ".github/workflows/cd-image-windows.yml": (2, "step also runs other commands; split the step and use the action (follow-up)"),
     ".github/workflows/cd-rust-cua-driver.yml": (3, "own bounded retry (apt_retry)"),
     ".github/workflows/cd-swift-lume.yml": (1, "step also runs other commands; split the step and use the action (follow-up)"),
-    ".github/workflows/ci-cua-driver-installer-compat.yml": (1, "step also runs other commands; split the step and use the action (follow-up)"),
     ".github/workflows/ci-cua-driver-preflight.yml": (1, "runs inside a container"),
     ".github/workflows/ci-cua-sandbox-doctor.yml": (1, "runs inside a sandbox"),
     ".github/workflows/ci-cua-spaces-desktop-install-smoke.yml": (1, "installs a local .deb"),
-    ".github/workflows/ci-cua-spaces-web.yml": (1, "step env and working-directory; migrate by splitting the step"),
     ".github/workflows/ci-distro-compat-cua-driver.yml": (3, "runs inside distro containers"),
-    ".github/workflows/ci-hyprland-plugin.yml": (1, "step also runs other commands; split the step and use the action (follow-up)"),
     ".github/workflows/ci-hyprland-plugin-kit.yml": (1, "kernel-version package, best effort"),
     ".github/workflows/ci-installers.yml": (2, "runs inside distro containers"),
     ".github/workflows/ci-vm-density.yml": (1, "step also runs other commands; split the step and use the action (follow-up)"),
     ".github/workflows/e2b-core-nightly.yml": (1, "step also runs other commands; split the step and use the action (follow-up)"),
-    ".github/workflows/e2e-cua-sdk.yml": (1, "step also runs other commands; split the step and use the action (follow-up)"),
-    ".github/workflows/e2e-rust-standalone-browsers.yml": (1, "step also runs other commands; split the step and use the action (follow-up)"),
-    ".github/workflows/monitor-branded-installers.yml": (1, "step also runs other commands; split the step and use the action (follow-up)"),
     ".github/workflows/nightly-build.yml": (1, "step also runs other commands; split the step and use the action (follow-up)"),
     ".github/workflows/nightly-e2b-rollouts.yml": (1, "step also runs other commands; split the step and use the action (follow-up)"),
     ".github/workflows/nightly-hyprland-plugin-requalify.yml": (1, "kernel-version package, best effort"),
@@ -71,6 +66,47 @@ def raw_apt_counts():
 
 
 class AptPolicy(unittest.TestCase):
+    def test_raw_install_with_options_before_the_command(self):
+        self.assertRegex("timeout 300s sudo apt-get $apt_opts install -y $packages", APT)
+        self.assertRegex("sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 install -y xvfb", APT)
+        self.assertNotRegex("sudo apt-get -o Acquire::Retries=3 update", APT)
+
+    def test_desktop_contracts_keep_their_packages_and_platform_guards(self):
+        linux = "runner.os == 'Linux'"
+        clients = "ci-cua-driver-contract-clients"
+        build = (
+            "clang pkg-config libdbus-1-dev libpipewire-0.3-dev libspa-0.2-dev "
+            "libei-dev libxkbcommon-dev libx11-dev libxi-dev libxtst-dev libxext-dev"
+        )
+        runtime = "libx11-6 libxi6 libxtst6 libxext6 libwayland-client0 libxkbcommon0"
+        bench = (
+            "xvfb dbus-x11 at-spi2-core openbox picom python3-gi gir1.2-gtk-3.0 gir1.2-atspi-2.0 "
+            "xdotool x11-utils libxss1 ffmpeg lsof libglib2.0-bin python3-pytest"
+        )
+        for name, job, condition, packages in (
+            ("ci-cua-driver-bench", "linux-desktop", None, bench),
+            (clients, "mcp-client-discovery", linux, build),
+            (clients, "runtime-parity", linux, build),
+            (clients, "verify", None, build),
+            ("ci-cua-driver-valgrind", "memcheck", None, f"valgrind xvfb xauth dbus-x11 {build}"),
+            ("ci-cua-spaces-web", "parity", "matrix.host == 'electron'", "xvfb libnss3 libgbm1 libasound2t64"),
+            ("ci-hyprland-plugin", "unit", None, "clang-18 ninja-build python3-venv libxkbcommon-dev xkb-data"),
+            ("ci-cua-driver-installer-compat", "install", linux, runtime),
+            ("monitor-branded-installers", "canary", linux, runtime),
+            ("cd-cua-perception", "input", f"needs.resolve.outputs.publish != 'true' && {linux}", runtime),
+            ("cd-cua-perception", "verify", linux, runtime),
+        ):
+            with self.subTest(workflow=name, job=job):
+                workflow = yaml.safe_load((ROOT / f".github/workflows/{name}.yml").read_text())
+                steps = workflow["jobs"][job]["steps"]
+                install = next(s for s in steps if s.get("uses") == "./.github/actions/apt-install")
+                self.assertEqual(install.get("if"), condition)
+                self.assertCountEqual(packages.split(), install["with"]["packages"].split())
+                checkout = next(s for s in steps if s.get("uses", "").startswith("actions/checkout@"))
+                sparse = checkout.get("with", {}).get("sparse-checkout")
+                if sparse:
+                    self.assertIn(".github/actions/apt-install", sparse.split())
+
     def test_no_new_raw_apt_install(self):
         counts = raw_apt_counts()
         bad = []

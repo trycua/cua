@@ -205,10 +205,7 @@ def validate_request(value: Any) -> dict[str, Any]:
         compact_history.append(item)
 
     raw_candidates = root["candidates"]
-    if (
-        not isinstance(raw_candidates, list)
-        or not 2 <= len(raw_candidates) <= MAX_CANDIDATES
-    ):
+    if not isinstance(raw_candidates, list) or not 2 <= len(raw_candidates) <= MAX_CANDIDATES:
         raise ValueError(f"candidates must contain between 2 and {MAX_CANDIDATES} items")
     candidates: list[dict[str, str]] = []
     candidate_ids: set[str] = set()
@@ -300,8 +297,7 @@ def choose_request(
             selected_id=selected_id,
             confidence=1.0,
             probabilities={
-                candidate_id: float(candidate_id == selected_id)
-                for candidate_id in criteria
+                candidate_id: float(candidate_id == selected_id) for candidate_id in criteria
             },
             model="mock",
         )

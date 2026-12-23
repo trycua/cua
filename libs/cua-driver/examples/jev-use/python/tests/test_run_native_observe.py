@@ -13,7 +13,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from run import DriverToolError
 from run_native import observe
 
-FIXTURE = Path(__file__).resolve().parents[2] / "fixtures/native/appkit-window-state-initial-v1.json"
+FIXTURE = (
+    Path(__file__).resolve().parents[2] / "fixtures/native/appkit-window-state-initial-v1.json"
+)
 
 
 class FakeDriver:

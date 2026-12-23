@@ -136,8 +136,11 @@ pub fn hostname() -> String {
         .ok()
         .filter(|h| !h.is_empty())
         .or_else(|| {
-            std::process::Command::new("hostname")
-                .output()
+            let mut cmd = std::process::Command::new("hostname");
+            // A console program: no window from the app or daemon (#7641).
+            #[cfg(windows)]
+            std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
+            cmd.output()
                 .ok()
                 .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
         })
@@ -1089,6 +1092,24 @@ pub struct Forward {
     tasks: Vec<tokio::task::JoinHandle<()>>,
     /// Ends the connections it accepted.
     stop: coord::tokio_util_cancel::Token,
+}
+
+impl Forward {
+    /// Stops the forward and waits until its TCP port refuses: dropping it
+    /// only asks its tasks to stop, so the listener can accept for a
+    /// moment after the drop returns. Every task is aborted before the
+    /// first wait, so a caller that gives up early leaks none of them.
+    /// (UDP flows still being read may hold the UDP port a moment longer.)
+    pub async fn close(mut self) {
+        self.stop.cancel();
+        let tasks = std::mem::take(&mut self.tasks);
+        for t in &tasks {
+            t.abort();
+        }
+        for t in tasks {
+            let _ = t.await;
+        }
+    }
 }
 
 impl Drop for Forward {

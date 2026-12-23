@@ -645,7 +645,7 @@ mod tests {
             "{l:?}"
         );
         assert!(l[0].contains("at least one must be online to add a new device"));
-        assert!(l[0].contains("cua devices revoke"));
+        assert!(l[0].contains("cua-spaces devices revoke"));
         // Held here too: the same visibility.
         let k = json!({"gen": 2, "shared_with": ["ada-laptop", "box"],
             "holders": [{"device": "dev_a", "name": "ada-laptop"}, {"device": "dev_c", "name": "box"}]});

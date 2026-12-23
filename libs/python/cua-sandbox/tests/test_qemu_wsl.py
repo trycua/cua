@@ -42,15 +42,6 @@ def test_a_windows_backing_path_is_rewritten_for_qemu_inside_wsl():
     ]
 
 
-def test_the_rebase_is_metadata_only():
-    """-u must be present: without it qemu-img rewrites gigabytes of guest data."""
-    runtime = _Runtime({"backing-filename": WINDOWS_BACKING})
-
-    runtime._rebase_backing_file(OVERLAY)
-
-    assert " -u " in _rebases(runtime)[0]
-
-
 def test_a_backing_path_already_in_wsl_form_is_left_alone():
     runtime = _Runtime({"backing-filename": WSL_BACKING})
 

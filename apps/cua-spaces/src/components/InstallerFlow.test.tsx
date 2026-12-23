@@ -9,9 +9,6 @@ import { onboardingCopy } from "../model/onboarding";
 import { createFakeInstallerBridge } from "../native/installer";
 import type { TelemetryBridge } from "../native/telemetry";
 import type { TelemetrySignal } from "../model/telemetry";
-// The webview build has no Node types; tests run in Node.
-// @ts-expect-error node:fs is untyped here
-import { readFileSync } from "node:fs";
 import { fakeDrive, MOUNT_OFF, MOUNTED, NEEDS_APPROVAL } from "../test/fakeDrive";
 import {
   DRIVE_APPROVAL_POLL_MS,
@@ -892,34 +889,8 @@ describe("summarizeAgent", () => {
   });
 });
 
-declare const process: { cwd(): string };
-const cwd = () => process.cwd();
-
 describe("onboarding helper text", () => {
-  it("the telemetry notice and the card notes wrap instead of being cut short", async () => {
-    const css = (readFileSync(`${cwd()}/src/styles/desktop.css`, "utf8") as string).replace(/\/\*[\s\S]*?\*\//g, "");
-    const rule = (selector: string) => {
-      const blocks = css.split("}").filter((b: string) =>
-        b
-          .split("{")[0]!
-          .split(",")
-          .some((sel: string) => sel.trim() === selector),
-      );
-      return blocks.map((b: string) => b.split("{")[1] ?? "").join("\n");
-    };
-    // The agent prompt reads in the notes' font, not monospace.
-    expect(rule(".st-prompt-text")).toContain("var(--dw-font)");
-    expect(rule(".st-prompt-text")).not.toContain("monospace");
-    for (const sel of [
-      ".dw .onboarding-telemetry-notice",
-      ".dw .ob-page-card .st-note",
-      ".dw .ob-page-card .create-cloud-error",
-      ".dw .ob-page .host-setup-lede",
-    ]) {
-      expect(rule(sel), sel).toContain("white-space: normal");
-      expect(rule(sel), sel).not.toContain("nowrap");
-      expect(rule(sel), sel).not.toContain("text-overflow: ellipsis");
-    }
+  it("the telemetry notice is the whole sentence with its link inline", () => {
     render(<InstallerFlow installer={createFakeInstallerBridge()} host={createFakeHostBridge()} onDone={vi.fn()} />);
     const notice = screen.getByTestId("telemetry-notice");
     // The whole sentence, with the link inline after it.

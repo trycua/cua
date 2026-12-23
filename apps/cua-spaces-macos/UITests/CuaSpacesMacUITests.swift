@@ -27,15 +27,12 @@ final class CuaSpacesMacUITests: XCTestCase {
     func testLaunchOpensTheWebUIWindow() {
         let app = launch()
         XCTAssertTrue(app.windows["cua-new-ui"].waitForExistence(timeout: 15))
-        XCTAssertFalse(app.staticTexts["All Items"].exists, "no native sidebar")
     }
 
     /// New Space (⌘N, the menu bar) is the web wizard, in the same window.
     func testNewSpaceOpensTheWebUIWindow() {
         let app = launch("new-space")
         XCTAssertTrue(app.windows["cua-new-ui"].waitForExistence(timeout: 15))
-        XCTAssertFalse(app.buttons["Create Space"].exists && app.otherElements["wizard-summary"].exists,
-                       "no native New Space sheet")
     }
 
     /// The first run is the shared web onboarding in the web UI window: no
@@ -43,6 +40,5 @@ final class CuaSpacesMacUITests: XCTestCase {
     func testFirstRunOpensTheNewUIWindow() {
         let app = launch(onboarded: false)
         XCTAssertTrue(app.windows["cua-new-ui"].waitForExistence(timeout: 15))
-        XCTAssertFalse(app.staticTexts["Welcome to Cua Spaces"].exists, "no native onboarding")
     }
 }

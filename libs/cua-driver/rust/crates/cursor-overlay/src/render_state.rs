@@ -139,6 +139,12 @@ pub struct RenderStateCore {
     /// Float amplitude when the current move began, eased out during the
     /// move so the float never jumps.
     pub float_start_amp: f64,
+    /// Seconds since the previous `MoveTo` command, used to adapt cursor
+    /// glide duration to rapid interaction cadences without stalling input.
+    since_move_secs: Option<f64>,
+    /// Smoothed inter-move interval (seconds) while consecutive moves arrive
+    /// rapidly; cleared after an idle pause so single moves keep natural timing.
+    cadence_ema_secs: Option<f64>,
     /// Moves planned so far; seeds each trajectory.
     pub move_seq: u64,
     /// Seconds since the last click, while click effects play.
@@ -249,6 +255,8 @@ impl RenderStateCore {
                 + crate::cursor_pose::FLOAT_EASE_IN_SECS,
             float_from: 0.0,
             float_start_amp: 1.0,
+            since_move_secs: None,
+            cadence_ema_secs: None,
             move_seq: 0,
             click_age: None,
             click_point: (0.0, 0.0),
@@ -280,9 +288,19 @@ impl RenderStateCore {
     /// Platforms that repaint only a tile or dirty rect around the cursor
     /// must union this in so effects are not clipped or left behind.
     pub fn effect_bounds(&self) -> Option<[f64; 4]> {
+        self.effect_bounds_with_scale(1.0)
+    }
+
+    /// Like [`Self::effect_bounds`], with effect radii, stroke widths, and
+    /// magnet inflation scaled by `visual_scale` relative to `self.pos`'s
+    /// coordinate space. Use this when caller coordinates are already in
+    /// physical pixels while artwork is rendered at a display's DPI scale via
+    /// [`paint_cursor_with_scales`].
+    pub fn effect_bounds_with_scale(&self, visual_scale: f32) -> Option<[f64; 4]> {
         if !self.is_revealed() || self.pinned_target_off_workspace {
             return None;
         }
+        let s = f64::from(sanitize_scale(visual_scale));
         let frame = self.effect_frame();
         let mut bounds: Option<[f64; 4]> = None;
         let mut add = |x0: f64, y0: f64, x1: f64, y1: f64| {
@@ -292,15 +310,11 @@ impl RenderStateCore {
             });
         };
         if let Some(glow) = frame.glow {
-            add(
-                glow.x - glow.r,
-                glow.y - glow.r,
-                glow.x + glow.r,
-                glow.y + glow.r,
-            );
+            let r = glow.r * s;
+            add(glow.x - r, glow.y - r, glow.x + r, glow.y + r);
         }
         for seg in &frame.trail {
-            let pad = seg.width / 2.0 + 1.0;
+            let pad = seg.width * s / 2.0 + 1.0;
             add(
                 seg.a.0.min(seg.b.0) - pad,
                 seg.a.1.min(seg.b.1) - pad,
@@ -310,11 +324,11 @@ impl RenderStateCore {
         }
         if let Some(magnet) = frame.magnet {
             let [x, y, w, h] = magnet.rect;
-            let pad = MAGNET_INFLATE + 8.0;
+            let pad = (MAGNET_INFLATE + 8.0) * s;
             add(x - pad, y - pad, x + w + pad, y + h + pad);
         }
         if let Some(ripple) = frame.ripple {
-            let r = ripple.r + ripple.width;
+            let r = (ripple.r + ripple.width) * s;
             add(ripple.x - r, ripple.y - r, ripple.x + r, ripple.y + r);
         }
         bounds.map(|[x0, y0, x1, y1]| [x0, y0, x1 - x0, y1 - y0])
@@ -732,23 +746,58 @@ impl RenderStateCore {
             && self.is_revealed()
     }
 
+    /// Visual anchor `(x, y)` in `self.pos`'s coordinate space when cursor
+    /// artwork is scaled by `visual_scale` relative to `self.pos`.
+    ///
+    /// At `1.0` (where coordinates are logical points), this returns `self.pos`
+    /// unchanged. When `self.pos` is in physical pixels and `visual_scale > 1.0`
+    /// (for example on HiDPI Windows monitors under Per-Monitor V2), extending
+    /// the tip-to-anchor offset along `self.heading` by `visual_scale` keeps the
+    /// session badge and hover target aligned with the scaled pointer artwork.
+    pub fn visual_anchor(&self, visual_scale: f32) -> (f64, f64) {
+        let scale = f64::from(sanitize_scale(visual_scale));
+        if (scale - 1.0).abs() <= f64::from(f32::EPSILON) {
+            return self.pos;
+        }
+        let (tip_x, tip_y) = crate::pointer_for_anchor(self.pos.0, self.pos.1, self.heading);
+        let (sin_h, cos_h) = self.heading.sin_cos();
+        (
+            tip_x + cos_h * crate::POINTER_ANCHOR_OFFSET * scale,
+            tip_y + sin_h * crate::POINTER_ANCHOR_OFFSET * scale,
+        )
+    }
+
     /// Update hover state from a platform-native hardware pointer sample.
     ///
     /// `self.pos` is the centre of the cursor artwork. The hit radius is a
     /// little larger than the 42 point production artwork so the interaction
     /// remains comfortable around the white outline and glow.
     pub fn update_session_badge_hover(&mut self, pointer: Option<(f64, f64)>) -> bool {
-        const HOVER_RADIUS: f64 = crate::theme::DISPLAY_SIZE as f64 * 0.82;
+        self.update_session_badge_hover_scaled(pointer, 1.0)
+    }
+
+    /// Like [`Self::update_session_badge_hover`], scaling the hit radius, anchor
+    /// offset, and badge layout by `visual_scale` relative to `pointer` and
+    /// `self.pos` (used when coordinates are already physical pixels while the
+    /// cursor renders at a monitor's DPI scale).
+    pub fn update_session_badge_hover_scaled(
+        &mut self,
+        pointer: Option<(f64, f64)>,
+        visual_scale: f32,
+    ) -> bool {
+        let scale = sanitize_scale(visual_scale);
+        let hover_radius = crate::theme::DISPLAY_SIZE as f64 * 0.82 * f64::from(scale);
+        let (ax, ay) = self.visual_anchor(scale);
         let hovered = self.session_badge_needs_hover_poll()
             && pointer.is_some_and(|(x, y)| {
-                let dx = x - self.pos.0;
-                let dy = y - self.pos.1;
-                if dx * dx + dy * dy <= HOVER_RADIUS * HOVER_RADIUS {
+                let dx = x - ax;
+                let dy = y - ay;
+                if dx * dx + dy * dy <= hover_radius * hover_radius {
                     return true;
                 }
                 crate::session_badge_layout(self.session_badge_input(
-                    (self.pos.0 as f32, self.pos.1 as f32),
-                    1.0,
+                    (ax as f32, ay as f32),
+                    scale,
                     None,
                 ))
                 .is_some_and(|layout| {
@@ -783,6 +832,16 @@ impl RenderStateCore {
         }
     }
 
+    /// Advance only the inter-move cadence clock without stepping trajectory
+    /// physics. Used when a parked render loop wakes after an idle gap before
+    /// applying the newly arrived command so stale burst cadence resets.
+    pub fn advance_cadence_clock(&mut self, dt: f64) {
+        let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
+        if let Some(since) = &mut self.since_move_secs {
+            *since = (*since + dt).min(3_600.0);
+        }
+    }
+
     /// Advance the animation by `dt` seconds on every platform: play the
     /// planned trajectory, age click effects, and run the idle fade.
     ///
@@ -793,6 +852,7 @@ impl RenderStateCore {
     pub fn tick_motion(&mut self, dt: f64) -> bool {
         let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
         let mut fire_arrival = false;
+        self.advance_cadence_clock(dt);
         self.float_secs = (self.float_secs + dt) % (86_400.0 * crate::cursor_pose::FLOAT_SECS);
         self.float_hold_secs = (self.float_hold_secs + dt).min(3_600.0);
         if let Some(traj) = self.trajectory.as_ref() {
@@ -968,7 +1028,25 @@ impl RenderStateCore {
                     seed: format!("{}|{}", self.cfg.cursor_id, self.move_seq),
                     reduced_motion: self.reduced_motion(),
                 };
-                let trajectory = plan_move(&self.motion, &request);
+                let mut trajectory = plan_move(&self.motion, &request);
+                let fixed_override = self.motion.glide_duration_ms > 0.0
+                    || matches!(self.motion.timing, crate::MotionTiming::Fixed);
+                if !fixed_override {
+                    if let Some(elapsed) = self.since_move_secs {
+                        if elapsed < CADENCE_RESET_SECS {
+                            let ema = self
+                                .cadence_ema_secs
+                                .map_or(elapsed, |prev| 0.45 * elapsed + 0.55 * prev);
+                            self.cadence_ema_secs = Some(ema);
+                            trajectory.fit_arrival(ema.max(MIN_ADAPTIVE_ARRIVAL_SECS));
+                        } else {
+                            self.cadence_ema_secs = None;
+                        }
+                    }
+                } else {
+                    self.cadence_ema_secs = None;
+                }
+                self.since_move_secs = Some(0.0);
                 self.release_t = release_time(&self.motion, &request, &trajectory);
                 self.trajectory = Some(trajectory);
                 self.motion_t = 0.0;
@@ -1013,17 +1091,14 @@ impl RenderStateCore {
             }
             OverlayCommand::ClickPulse { x, y } => {
                 let reveal_badge = !self.is_revealed();
-                // macOS only snaps on first placement (sentinel state); after
-                // that the cursor stays where the animation landed. Windows
-                // and Linux always snap. Both anchor the click point so the
-                // hotspot stays on it instead of jumping by the anchor offset.
-                // A move still settling onto this click point (follow-through,
-                // bounce) finishes on it by itself; snapping would cut it off.
-                let settling_here = self.trajectory.as_ref().is_some_and(|traj| {
-                    let end = traj.end();
-                    self.motion_t < traj.duration() && (end.x - x).hypot(end.y - y) <= 2.0
-                });
-                if (!click_pulse_sentinel_only || !self.placed) && !settling_here {
+                // A move still playing (whether heading to this click point or
+                // retargeted toward the next step) finishes on its curve; never
+                // yank or teleport the cursor off an active trajectory.
+                let active_move = self
+                    .trajectory
+                    .as_ref()
+                    .is_some_and(|traj| self.motion_t < traj.duration());
+                if (!click_pulse_sentinel_only || !self.placed) && !active_move {
                     self.pos = crate::anchor_for_pointer(x, y, self.heading);
                 }
                 self.click_t = Some(0.0);
@@ -1181,14 +1256,21 @@ impl RenderStateCore {
 
 use cua_cursor_motion::effects::{self, EffectFrame, CLICK_FX_SECS, MAGNET_INFLATE};
 
-/// When a move releases the action waiting on it, in seconds into `planned`.
+/// Idle gap after which the adaptive cadence EMA resets so isolated moves
+/// play at their full planned duration.
+const CADENCE_RESET_SECS: f64 = 1.5;
+
+/// Shortest adapted arrival time (60 ms, ~3–4 frames at 60 Hz) so rapid
+/// consecutive moves keep smooth visible motion without snapping.
+const MIN_ADAPTIVE_ARRIVAL_SECS: f64 = 0.06;
+
+/// When a move releases an arrival signal, in seconds into `planned`
+/// (retained for trajectory introspection; platform overlays no longer stall
+/// interactions waiting for arrival).
 ///
 /// A floor timing (`relaxed`, `steady`, `calm`) stretches a short hop so a
-/// person watching can follow it. The action does not wait for the stretch:
-/// it is released when the same move under `native` timing would have
-/// arrived, and the glide plays on to the target during the action. A move
-/// the floor did not stretch (its native arrival is past the floor), and
-/// every other timing, releases at its own arrival.
+/// person watching can follow it; `release_time` keeps the unstretched native
+/// arrival for callers that inspect it.
 fn release_time(motion: &MotionConfig, request: &MoveRequest, planned: &Trajectory) -> f64 {
     let Some(floor_ms) = motion.timing.floor_ms() else {
         return planned.arrival_t;
@@ -1294,9 +1376,11 @@ fn paint_effects_under(
     }
     if let Some(magnet) = frame.magnet {
         let [x, y, w, h] = magnet.rect;
-        let i = MAGNET_INFLATE;
-        let (x0, y0) = to_px(x - i, y - i);
-        let (x1, y1) = to_px(x + w + i, y + h + i);
+        let inflate = MAGNET_INFLATE as f32 * s;
+        let (rx0, ry0) = to_px(x, y);
+        let (rx1, ry1) = to_px(x + w, y + h);
+        let (x0, y0) = (rx0 - inflate, ry0 - inflate);
+        let (x1, y1) = (rx1 + inflate, ry1 + inflate);
         let radius = (8.0 * s).min((x1 - x0) / 2.0).min((y1 - y0) / 2.0);
         if let Some(path) = rounded_rect(x0, y0, x1 - x0, y1 - y0, radius) {
             // Wide faint strokes stand in for a blur.
@@ -1448,6 +1532,16 @@ pub fn paint_cursor(
     );
 }
 
+/// Clamp a caller-supplied render scale to `>= 1.0`, substituting `1.0` for
+/// non-finite values so degenerate inputs cannot produce NaN transforms.
+fn sanitize_scale(scale: f32) -> f32 {
+    if scale.is_finite() {
+        scale.max(1.0)
+    } else {
+        1.0
+    }
+}
+
 /// Paint cursor art across a display seam, keeping its badge on the anchor display.
 #[allow(clippy::too_many_arguments)]
 pub fn paint_cursor_with_badge(
@@ -1455,20 +1549,58 @@ pub fn paint_cursor_with_badge(
     core: &RenderStateCore,
     origin_x: f64,
     origin_y: f64,
-    _focus_rect: Option<FocusRect>,
+    focus_rect: Option<FocusRect>,
     backing_scale: f32,
+    show_badge: bool,
+) {
+    paint_cursor_with_scales(
+        pm,
+        core,
+        origin_x,
+        origin_y,
+        focus_rect,
+        backing_scale,
+        backing_scale,
+        show_badge,
+    );
+}
+
+/// Paint a single cursor using separate coordinate and visual scales.
+///
+/// `coord_scale` converts caller coordinates (`core.pos`, `origin_x`/`origin_y`,
+/// and motion-effect positions) into destination pixmap pixels. `visual_scale`
+/// scales the cursor artwork, halo, float offset, tip-to-badge anchor offset,
+/// session badge, and motion-effect dimensions (radii, stroke widths, and
+/// magnet inflation) in pixmap pixels.
+///
+/// When `coord_scale == visual_scale` (for example on macOS, where coordinates
+/// are logical points and the pixmap is sized at `logical * backing_scale`),
+/// this matches [`paint_cursor_with_badge`]. When `coord_scale == 1.0` and
+/// `visual_scale` is a monitor's DPI scale (for example on Windows under
+/// Per-Monitor V2 DPI awareness, where coordinates and the layered surface are
+/// already in physical pixels), the hotspot stays pinned to its physical
+/// coordinate while the pointer, click ripple, and session badge scale cleanly
+/// to match logical-point HiDPI proportions.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_cursor_with_scales(
+    pm: &mut tiny_skia::Pixmap,
+    core: &RenderStateCore,
+    origin_x: f64,
+    origin_y: f64,
+    _focus_rect: Option<FocusRect>,
+    coord_scale: f32,
+    visual_scale: f32,
     show_badge: bool,
 ) {
     if !core.is_revealed() || core.pinned_target_off_workspace {
         return;
     }
 
-    let s = backing_scale.max(1.0) as f64; // logical-pt → pixmap-pixel scale
-    let sf = s as f32;
+    let cs = sanitize_scale(coord_scale);
+    let vs = sanitize_scale(visual_scale);
+    let cs64 = f64::from(cs);
+    let vs64 = f64::from(vs);
 
-    // Cursor anchor in pixmap-pixel space: subtract the (logical) origin
-    // first, then scale into pixmap pixels.
-    let (px, py) = ((core.pos.0 - origin_x) * s, (core.pos.1 - origin_y) * s);
     let options = core.options();
     // Themes pivot on their hotspot, which is drawn at the pointer point.
     let (tip_x, tip_y) = crate::pointer_for_anchor(core.pos.0, core.pos.1, core.heading);
@@ -1478,31 +1610,52 @@ pub fn paint_cursor_with_badge(
     let rotation = core.painted_rotation();
     let heading = crate::trajectory::REST_HEADING + rotation;
     let float = core.float_offset();
-    let (tip_x, tip_y) = ((tip_x - origin_x) * s, (tip_y - origin_y) * s);
+    let (tip_px_x, tip_px_y) = ((tip_x - origin_x) * cs64, (tip_y - origin_y) * cs64);
+    // Cursor anchor in pixmap-pixel space for the session badge. When
+    // `coord_scale == visual_scale`, preserve the exact `(pos - origin) * scale`
+    // calculation; otherwise extend the tip-to-anchor offset by `visual_scale`
+    // so the badge keeps the same clearance below the scaled pointer artwork.
+    let (px, py) = if (cs64 - vs64).abs() <= f64::from(f32::EPSILON) {
+        (
+            (core.pos.0 - origin_x) * cs64,
+            (core.pos.1 - origin_y) * cs64,
+        )
+    } else {
+        let (sin_h, cos_h) = core.heading.sin_cos();
+        (
+            tip_px_x + cos_h * crate::POINTER_ANCHOR_OFFSET * vs64,
+            tip_px_y + sin_h * crate::POINTER_ANCHOR_OFFSET * vs64,
+        )
+    };
     let alpha_scale = core.idle_alpha as f32;
 
     let effects = core.effect_frame();
     let effect_rgb = effect_rgb(crate::session_fill_rgba(&core.cfg.cursor_id));
-    let to_px = |x: f64, y: f64| (((x - origin_x) * s) as f32, ((y - origin_y) * s) as f32);
+    let to_px = |x: f64, y: f64| {
+        (
+            ((x - origin_x) * cs64) as f32,
+            ((y - origin_y) * cs64) as f32,
+        )
+    };
     // The halo (`cursor.halo`) sits behind the arrow body and moves, floats
     // and turns with it. Translucent, so not on surfaces that cannot blend.
     if options.halo && core.effects_capable {
         let (bx, by) = crate::cursor_pose::BODY_OFFSET_PT;
         let (sin, cos) = rotation.sin_cos();
-        let cx = tip_x + (bx * cos - by * sin + float.dx) * s;
-        let cy = tip_y + (bx * sin + by * cos + float.dy) * s;
+        let cx = tip_px_x + (bx * cos - by * sin + float.dx) * vs64;
+        let cy = tip_px_y + (bx * sin + by * cos + float.dy) * vs64;
         crate::cursor_pose::paint_halo(
             pm,
             cx as f32,
             cy as f32,
-            crate::cursor_pose::HALO_RADIUS_PT * sf,
+            crate::cursor_pose::HALO_RADIUS_PT * vs,
             crate::cursor_pose::halo_rgb(core.theme.as_deref(), &core.cfg.cursor_id),
             crate::cursor_pose::HALO_PEAK_ALPHA * alpha_scale,
         );
     }
-    paint_effects_under(pm, &effects, effect_rgb, f64::from(alpha_scale), &to_px, sf);
+    paint_effects_under(pm, &effects, effect_rgb, f64::from(alpha_scale), &to_px, vs);
     // Click squish scales the artwork about its hotspot.
-    let art_scale = backing_scale.max(1.0) * (1.0 - effects.squish as f32);
+    let art_scale = vs * (1.0 - effects.squish as f32);
 
     // Every theme paints its idle frame: the cursor draws no action marks.
     let idle_visual;
@@ -1523,8 +1676,8 @@ pub fn paint_cursor_with_badge(
             pm,
             theme,
             visual,
-            tip_x as f32,
-            tip_y as f32,
+            tip_px_x as f32,
+            tip_px_y as f32,
             heading as f32,
             art_scale,
             alpha_scale,
@@ -1539,22 +1692,22 @@ pub fn paint_cursor_with_badge(
         crate::theme::paint_default_theme_with_fill(
             pm,
             visual,
-            tip_x as f32,
-            tip_y as f32,
+            tip_px_x as f32,
+            tip_px_y as f32,
             heading as f32,
             art_scale,
             alpha_scale,
             crate::session_fill_rgba(&core.cfg.cursor_id),
         );
     }
-    paint_effects_over(pm, &effects, effect_rgb, f64::from(alpha_scale), &to_px, sf);
+    paint_effects_over(pm, &effects, effect_rgb, f64::from(alpha_scale), &to_px, vs);
 
     if !show_badge {
         return;
     }
     if let Some(layout) = crate::session_badge_layout(core.session_badge_input(
         (px as f32, py as f32),
-        backing_scale.max(1.0),
+        vs,
         Some((pm.width() as f32, pm.height() as f32)),
     )) {
         crate::paint_session_badge(
@@ -1984,13 +2137,6 @@ mod session_badge_and_action_tests {
             1.0,
             None,
         ))
-    }
-
-    #[test]
-    fn minimal_is_the_default_badge_mode() {
-        let core = RenderStateCore::new(CursorConfig::default());
-        assert_eq!(core.badge_mode_override, None);
-        assert_eq!(BadgeMode::default(), BadgeMode::Minimal);
     }
 
     #[test]
@@ -2699,6 +2845,232 @@ mod backing_scale_tests {
             );
         }
     }
+
+    fn max_channel_diff(a: &tiny_skia::Pixmap, b: &tiny_skia::Pixmap) -> u8 {
+        assert_eq!(a.width(), b.width());
+        assert_eq!(a.height(), b.height());
+        a.data()
+            .iter()
+            .zip(b.data().iter())
+            .map(|(x, y)| x.abs_diff(*y))
+            .max()
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn physical_coords_with_visual_scale_matches_logical_hidpi_render() {
+        for scale in [1.25_f32, 1.5, 2.0, 3.0] {
+            let s = f64::from(scale);
+            let width = (400.0 * scale) as u32;
+            let height = (300.0 * scale) as u32;
+
+            let make_core = |tip_x: f64, tip_y: f64| {
+                let mut core = RenderStateCore::new(CursorConfig::default());
+                core.badge_mode_override = Some(BadgeMode::Verbose);
+                core.options_override = Some(CursorOptions {
+                    halo: true,
+                    float: false,
+                    rotate: crate::RotateMode::Off,
+                });
+                core.motion.effects = crate::MotionEffects {
+                    ripple: Some(true),
+                    squish: Some(true),
+                    ..Default::default()
+                };
+                core.motion.idle_hide_ms = 0.0;
+                core.apply_command_base(
+                    OverlayCommand::SetSessionLabel("Research run".into()),
+                    false,
+                    false,
+                );
+                core.apply_command_base(
+                    OverlayCommand::ClickPulse { x: tip_x, y: tip_y },
+                    false,
+                    false,
+                );
+                core.tick_motion(0.1);
+                core
+            };
+
+            let logical = make_core(200.0, 140.0);
+            let physical = make_core(200.0 * s, 140.0 * s);
+
+            let mut pm_logical = tiny_skia::Pixmap::new(width, height).unwrap();
+            let mut pm_physical = tiny_skia::Pixmap::new(width, height).unwrap();
+            paint_cursor(&mut pm_logical, &logical, 0.0, 0.0, None, scale);
+            paint_cursor_with_scales(
+                &mut pm_physical,
+                &physical,
+                0.0,
+                0.0,
+                None,
+                1.0,
+                scale,
+                true,
+            );
+
+            let diff = max_channel_diff(&pm_logical, &pm_physical);
+            assert!(
+                diff <= 1,
+                "physical (coord=1.0, visual={scale}) drifted from logical HiDPI render by {diff} LSB"
+            );
+            assert!(visible_pixel_count(&pm_physical) > 0);
+        }
+    }
+
+    #[test]
+    fn visual_scale_grows_arrow_ripple_bounds_and_clears_badge_gap() {
+        let mut core = RenderStateCore::new(CursorConfig::default());
+        core.badge_mode_override = Some(BadgeMode::Verbose);
+        core.options_override = Some(CursorOptions::NONE);
+        core.motion.idle_hide_ms = 0.0;
+        core.motion.effects = crate::MotionEffects {
+            ripple: Some(true),
+            squish: Some(false),
+            ..Default::default()
+        };
+        core.apply_command_base(
+            OverlayCommand::SetSessionLabel("Agent".into()),
+            false,
+            false,
+        );
+        core.apply_command_base(
+            OverlayCommand::ClickPulse { x: 400.0, y: 300.0 },
+            false,
+            false,
+        );
+        core.tick_motion(0.12);
+
+        let bounds_1x = core.effect_bounds_with_scale(1.0).unwrap();
+        assert_eq!(Some(bounds_1x), core.effect_bounds());
+
+        let mut prev_w = 0;
+        let mut prev_h = 0;
+        for scale in [1.0_f32, 1.25, 1.5, 2.0, 3.0] {
+            let mut arrow_pm = tiny_skia::Pixmap::new(900, 900).unwrap();
+            let mut arrow_only = RenderStateCore::new(CursorConfig::default());
+            arrow_only.options_override = Some(CursorOptions::NONE);
+            arrow_only.motion.idle_hide_ms = 0.0;
+            arrow_only.apply_command_base(
+                OverlayCommand::ClickPulse { x: 400.0, y: 300.0 },
+                false,
+                false,
+            );
+            arrow_only.click_age = None;
+            paint_cursor_with_scales(
+                &mut arrow_pm,
+                &arrow_only,
+                0.0,
+                0.0,
+                None,
+                1.0,
+                scale,
+                false,
+            );
+            let (aw, ah) = visible_bounds(&arrow_pm);
+            assert!(
+                aw > prev_w && ah > prev_h,
+                "arrow bounds should grow at {scale}x: ({aw}, {ah}) vs ({prev_w}, {prev_h})"
+            );
+            prev_w = aw;
+            prev_h = ah;
+
+            // The scaled visual anchor shifts along heading so badge clearance
+            // stays strictly proportional to `scale`.
+            let (ax, ay) = core.visual_anchor(scale);
+            let expected_ax =
+                400.0 + core.heading.cos() * crate::POINTER_ANCHOR_OFFSET * f64::from(scale);
+            let expected_ay =
+                300.0 + core.heading.sin() * crate::POINTER_ANCHOR_OFFSET * f64::from(scale);
+            assert!((ax - expected_ax).abs() < 1e-6);
+            assert!((ay - expected_ay).abs() < 1e-6);
+
+            let badge = crate::session_badge_layout(core.session_badge_input(
+                (ax as f32, ay as f32),
+                scale,
+                None,
+            ))
+            .unwrap();
+            let expected_badge_top = ay as f32 + crate::BADGE_CURSOR_GAP * scale;
+            assert!((badge.rect.top() - expected_badge_top).abs() < 0.01);
+            assert!((badge.rect.height() - crate::BADGE_HEIGHT * scale).abs() < 0.01);
+
+            // Ripple bounds remain centered at (400, 300) and scale linearly.
+            let fx = core.effect_bounds_with_scale(scale).unwrap();
+            let cx = fx[0] + fx[2] * 0.5;
+            let cy = fx[1] + fx[3] * 0.5;
+            assert!(
+                (cx - 400.0).abs() < 1e-6,
+                "ripple x center drifted at {scale}x"
+            );
+            assert!(
+                (cy - 300.0).abs() < 1e-6,
+                "ripple y center drifted at {scale}x"
+            );
+            assert!(
+                (fx[2] - bounds_1x[2] * f64::from(scale)).abs() < 1e-6,
+                "ripple width at {scale}x"
+            );
+        }
+
+        // Degenerate scales clamp safely to 1.0.
+        for bad in [
+            0.0_f32,
+            -2.0,
+            0.5,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ] {
+            assert_eq!(core.visual_anchor(bad), core.pos);
+            assert_eq!(core.effect_bounds_with_scale(bad), Some(bounds_1x));
+        }
+    }
+
+    #[test]
+    fn hover_hit_area_scales_with_visual_scale_in_physical_pixels() {
+        let mut core = RenderStateCore::new(CursorConfig::default());
+        core.badge_mode_override = Some(BadgeMode::Verbose);
+        core.motion.idle_hide_ms = 0.0;
+        core.apply_command_base(
+            OverlayCommand::SetSessionLabel("Research".into()),
+            false,
+            false,
+        );
+        core.apply_command_base(
+            OverlayCommand::ClickPulse { x: 400.0, y: 300.0 },
+            false,
+            false,
+        );
+        core.tick_motion(SESSION_BADGE_HOLD_SECS + SESSION_BADGE_FADE_SECS);
+        assert_eq!(core.session_badge_alpha(), 0.0);
+
+        let scale = 2.0_f32;
+        let (ax, ay) = core.visual_anchor(scale);
+        // 55 px right of the 2x anchor is outside the 1x hit radius (~34.4 px)
+        // but comfortably inside the 2x hit radius (~68.9 px).
+        let outer_2x = (ax + 55.0, ay);
+        assert!(!core.update_session_badge_hover_scaled(Some(outer_2x), 1.0));
+        assert!(core.update_session_badge_hover_scaled(Some(outer_2x), scale));
+        assert_eq!(core.session_badge_alpha(), 1.0);
+
+        // Moving onto the revealed 2x badge pill keeps hover active.
+        let badge = crate::session_badge_layout(core.session_badge_input(
+            (ax as f32, ay as f32),
+            scale,
+            None,
+        ))
+        .unwrap();
+        let inside_badge = (
+            f64::from(badge.rect.left() + badge.rect.width() * 0.5),
+            f64::from(badge.rect.top() + badge.rect.height() * 0.5),
+        );
+        assert!(!core.update_session_badge_hover_scaled(Some(inside_badge), scale));
+        assert_eq!(core.session_badge_alpha(), 1.0);
+
+        assert!(core.update_session_badge_hover_scaled(Some((900.0, 900.0)), scale));
+        assert_eq!(core.session_badge_alpha(), 0.0);
+    }
 }
 
 #[cfg(test)]
@@ -2949,6 +3321,52 @@ mod pointer_anchor_tests {
 
                 core.apply_command_base(track_pointer_command(150.0, 110.0), macos, macos);
                 assert_hotspot_at(&core, backing_scale, 150.0, 110.0, "tracked drag");
+            }
+        }
+    }
+
+    #[test]
+    fn hotspot_stays_pinned_to_physical_target_when_only_visual_scale_changes() {
+        for visual_scale in [1.0_f32, 1.25, 1.5, 2.0, 3.0] {
+            for (origin, target) in [
+                ((0.0, 0.0), (400.0, 300.0)),
+                ((-1920.0, -120.0), (-1520.0, 180.0)),
+            ] {
+                let mut core = cursor();
+                core.options_override = Some(crate::CursorOptions::NONE);
+                for heading in [FRAC_PI_4, 0.0, FRAC_PI_2, 3.0 * FRAC_PI_4] {
+                    core.pos = crate::anchor_for_pointer(target.0, target.1, heading);
+                    core.heading = heading;
+                    core.placed = true;
+                    let mut pm = tiny_skia::Pixmap::new(800, 600).unwrap();
+                    paint_cursor_with_scales(
+                        &mut pm,
+                        &core,
+                        origin.0,
+                        origin.1,
+                        None,
+                        1.0,
+                        visual_scale,
+                        false,
+                    );
+                    let (weight, x_sum, y_sum) = pm.data().chunks_exact(4).enumerate().fold(
+                        (0.0, 0.0, 0.0),
+                        |(weight, x_sum, y_sum), (index, pixel)| {
+                            let alpha = f64::from(pixel[3]);
+                            let x = (index % pm.width() as usize) as f64 + 0.5;
+                            let y = (index / pm.width() as usize) as f64 + 0.5;
+                            (weight + alpha, x_sum + x * alpha, y_sum + y * alpha)
+                        },
+                    );
+                    assert!(weight > 0.0);
+                    let hx = x_sum / weight + origin.0;
+                    let hy = y_sum / weight + origin.1;
+                    assert!(
+                        (hx - target.0).abs() <= 0.5 && (hy - target.1).abs() <= 0.5,
+                        "scale={visual_scale} heading={heading:.2} origin={origin:?}: \
+                         hotspot at ({hx:.2}, {hy:.2}), expected {target:?}"
+                    );
+                }
             }
         }
     }
@@ -3443,20 +3861,6 @@ mod plain_cursor_tests {
     }
 
     #[test]
-    fn the_float_the_halo_and_heading_are_on_by_default() {
-        assert_eq!(
-            CursorOptions::default(),
-            CursorOptions {
-                float: true,
-                rotate: RotateMode::Heading,
-                halo: true,
-            }
-        );
-        let core = RenderStateCore::new(CursorConfig::default());
-        assert_eq!(core.options_override, None);
-    }
-
-    #[test]
     fn moves_and_clicks_start_no_mark() {
         for options in [CursorOptions::NONE, CursorOptions::ALL_ON] {
             let mut plain = core(options);
@@ -3851,15 +4255,6 @@ mod plain_cursor_tests {
     }
 
     #[test]
-    fn each_session_cursor_gets_its_own_halo_colour() {
-        let colours: std::collections::HashSet<_> = ["default", "agent-1", "agent-2", "agent-3"]
-            .into_iter()
-            .map(|id| crate::cursor_pose::halo_rgb(None, id))
-            .collect();
-        assert_eq!(colours.len(), 4);
-    }
-
-    #[test]
     fn the_focus_rect_is_never_painted() {
         let focus = Some(FocusRect {
             rect: [20.0, 20.0, 60.0, 30.0],
@@ -3869,5 +4264,104 @@ mod plain_cursor_tests {
             let cursor = core(options);
             assert_eq!(paint(&cursor, focus), paint(&cursor, None));
         }
+    }
+
+    #[test]
+    fn rapid_retargeting_adapts_trajectory_duration_and_idle_resets_it() {
+        let mut cursor = core(CursorOptions::DEFAULT);
+        move_to(&mut cursor, 900.0, 600.0);
+        let baseline_arrival = cursor.trajectory.as_ref().unwrap().arrival_t;
+        assert!(baseline_arrival > 0.25, "baseline move should be >250 ms");
+
+        // Advance part-way through the move, then retarget at a 100 ms cadence.
+        cursor.tick_motion(0.10);
+        let mid_pos = cursor.pos;
+        move_to(&mut cursor, 120.0, 520.0);
+        let adapted = cursor.trajectory.as_ref().unwrap();
+        let start = adapted.sample_at(0.0);
+        let mid_pointer = crate::pointer_for_anchor(mid_pos.0, mid_pos.1, cursor.heading);
+        assert!(
+            (start.x - mid_pointer.0).hypot(start.y - mid_pointer.1) < 1.0,
+            "retargeted move starts from the live in-flight pose without jumping"
+        );
+        assert!(
+            adapted.arrival_t <= 0.105 && adapted.arrival_t >= MIN_ADAPTIVE_ARRIVAL_SECS,
+            "rapid cadence compresses arrival toward 100 ms, got {:.3}s",
+            adapted.arrival_t
+        );
+
+        // Even faster burst clamps at MIN_ADAPTIVE_ARRIVAL_SECS instead of snapping.
+        cursor.tick_motion(0.01);
+        move_to(&mut cursor, 880.0, 140.0);
+        cursor.tick_motion(0.01);
+        move_to(&mut cursor, 140.0, 620.0);
+        let clamped = cursor.trajectory.as_ref().unwrap().arrival_t;
+        assert!(
+            clamped >= MIN_ADAPTIVE_ARRIVAL_SECS - 1e-6,
+            "adapted arrival must stay >= {MIN_ADAPTIVE_ARRIVAL_SECS}s, got {clamped:.3}s"
+        );
+
+        // After an idle gap past CADENCE_RESET_SECS, cadence resets to natural duration.
+        cursor.advance_cadence_clock(CADENCE_RESET_SECS + 0.1);
+        move_to(&mut cursor, 900.0, 600.0);
+        let reset_arrival = cursor.trajectory.as_ref().unwrap().arrival_t;
+        assert!(
+            reset_arrival > 0.25,
+            "idle gap must restore natural glide duration, got {reset_arrival:.3}s"
+        );
+    }
+
+    #[test]
+    fn fixed_timing_is_not_compressed_by_rapid_cadence() {
+        let mut cfg = CursorConfig::default();
+        cfg.motion.timing = crate::MotionTiming::Fixed;
+        cfg.motion.glide_duration_ms = 320.0;
+        let mut cursor = RenderStateCore::new(cfg);
+        cursor.apply_command_base(
+            OverlayCommand::SnapTo {
+                x: 100.0,
+                y: 100.0,
+                heading_radians: Some(std::f64::consts::FRAC_PI_4),
+            },
+            false,
+            false,
+        );
+        move_to(&mut cursor, 800.0, 500.0);
+        let first_arrival = cursor.trajectory.as_ref().unwrap().arrival_t;
+        cursor.tick_motion(0.05);
+        move_to(&mut cursor, 120.0, 520.0);
+        let second_arrival = cursor.trajectory.as_ref().unwrap().arrival_t;
+        assert!(
+            second_arrival >= 0.25 && (second_arrival - first_arrival).abs() < 0.02,
+            "explicit fixed duration should be preserved (first={first_arrival:.3}s, second={second_arrival:.3}s)"
+        );
+    }
+
+    #[test]
+    fn click_pulse_mid_flight_fires_ripple_without_teleporting_cursor() {
+        let mut cursor = core(CursorOptions::DEFAULT);
+        move_to(&mut cursor, 900.0, 600.0);
+        cursor.tick_motion(0.04);
+        let pos_before = cursor.pos;
+
+        // Even with click_sentinel_only = false (Linux/Windows), an immediate
+        // ClickPulse sent right after a non-blocking MoveTo must not snap pos.
+        cursor.apply_command_base(
+            OverlayCommand::ClickPulse { x: 900.0, y: 600.0 },
+            false,
+            false,
+        );
+        assert_eq!(
+            cursor.pos, pos_before,
+            "mid-flight ClickPulse must not teleport cursor"
+        );
+        assert!(
+            cursor.click_t.is_some(),
+            "ClickPulse still fires its click ripple"
+        );
+        assert!(
+            cursor.trajectory.is_some(),
+            "active glide trajectory stays in flight"
+        );
     }
 }

@@ -8,6 +8,7 @@
 import type { Native } from "../src/native/load";
 import type {
   AppCreateSpaceArgs,
+  AppSpaceHost,
   AppTelemetryInput,
   AppTelemetrySignal,
   AppSpaceRow,
@@ -151,8 +152,11 @@ export class FixtureSpacesBackend implements SpacesBackend {
   async gpuChoices() {
     return [];
   }
+  fixtureHosts: AppSpaceHost[] = [];
+  fixtureHostsError: Error | null = null;
   async hosts() {
-    return [];
+    if (this.fixtureHostsError) throw this.fixtureHostsError;
+    return this.fixtureHosts;
   }
   reportedHostname() {
     return null;

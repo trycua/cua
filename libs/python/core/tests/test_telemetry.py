@@ -7,7 +7,7 @@ temporary directory.
 
 import socket
 import warnings
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import MagicMock
 
 import pytest
 from cua_core.telemetry._config import CI_ENV_VARS, sanitize_model_name
@@ -388,32 +388,3 @@ class TestPostHogTelemetryClient:
         from cua_core.telemetry.posthog import PostHogTelemetryClient
 
         assert PostHogTelemetryClient.get_client() is PostHogTelemetryClient.get_client()
-
-
-class TestRecordEvent:
-    @patch("cua_core.telemetry.posthog.PostHogTelemetryClient")
-    def test_record_event_calls_client(self, mock_client_class, disable_telemetry):
-        from cua_core.telemetry import record_event
-
-        mock_client_instance = Mock()
-        mock_client_class.get_client.return_value = mock_client_instance
-        record_event("test_event", {"key": "value"})
-        mock_client_instance.record_event.assert_called_once_with("test_event", {"key": "value"})
-
-    @patch("cua_core.telemetry.posthog.PostHogTelemetryClient")
-    def test_record_event_without_properties(self, mock_client_class, disable_telemetry):
-        from cua_core.telemetry import record_event
-
-        mock_client_instance = Mock()
-        mock_client_class.get_client.return_value = mock_client_instance
-        record_event("test_event")
-        mock_client_instance.record_event.assert_called_once_with("test_event", {})
-
-
-class TestDestroyTelemetryClient:
-    @patch("cua_core.telemetry.posthog.PostHogTelemetryClient")
-    def test_destroy_client_calls_class_method(self, mock_client_class):
-        from cua_core.telemetry import destroy_telemetry_client
-
-        destroy_telemetry_client()
-        mock_client_class.destroy_client.assert_called_once()

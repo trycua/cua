@@ -53,13 +53,13 @@ CUA_DRIVER_VALUE_FLAGS=" --cursor-theme --cursor-reduced-motion --glide-ms --dwe
 --permission-mode --grant --capability-manifest \
 --pid-file --expected-pid --type --host-bundle-id --pid --strategy \
 --window-id --session --profile-mode --profile-name --archive \
---image --capture --experimental-pip-geometry --style --timing \
+--image --capture --style --timing \
 --effects --server --label "
 
 # Value flags the CLI has since removed. A daemon an older release started
 # can still be running with one on its command line, and it must still be
 # found so upgrade and uninstall stop it.
-CUA_DRIVER_REMOVED_VALUE_FLAGS=" --session-policy "
+CUA_DRIVER_REMOVED_VALUE_FLAGS=" --session-policy --experimental-pip-geometry "
 
 # Linux: true when pid runs `cua-driver serve`, judged by its first
 # positional argument so an `mcp` client whose socket path contains

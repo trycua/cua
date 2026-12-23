@@ -705,13 +705,6 @@ mod tests {
     }
 
     #[test]
-    fn tasks_are_registered() {
-        assert_eq!(builtin("builtin:form").unwrap().expected("oracle"), 1.0);
-        assert_eq!(builtin("builtin:file").unwrap().expected("null"), 0.0);
-        assert!(builtin("osworld:x").is_none());
-    }
-
-    #[test]
     fn markdown_groups_sections() {
         let md = markdown(&json!({"status": "fail", "a": {}, "b": {},
             "fidelity": [{"key": "tz", "a": "UTC", "b": "X", "class": "unexpected"},

@@ -10,9 +10,10 @@ those remain owned by each component workflow.
 
 Every package below gets a Release Please release PR, a generated
 `CHANGELOG.md`, an immutable `<component>-v<version>` tag, and a GitHub
-release whose body credits contributors. Release Please only prepares the PR,
-changelog, tag and draft release; each package's own CD workflow (started by
-the tag push) still builds and publishes.
+release whose body credits contributors. Release Please prepares the PR and
+changelog. For Driver the release App tags the merged PR's original head and
+creates its draft there. The squash merge syncs release files onto `main`.
+Each package's own CD workflow builds and publishes on the tag push.
 
 The release body is the same one Cua Driver and Lume use:
 `release_attribution.py collect` builds a pull-request-first manifest of the
@@ -27,8 +28,10 @@ is pushed and replaces only the release body (draft or published), using
 from `release-please-config.json`. On a release PR, `CI: Release metadata`
 runs the same render first, so a changelog or attribution problem fails there
 rather than at release time. If the job fails after tagging, the release keeps
-Release Please's changelog; fix the cause and re-run **Release: Changelog and
-contributor notes** with the tag.
+Release Please's changelog. Both push and manual runs check out the tag.
+A rerun can resolve a transient API failure, but it reads the same tagged
+changelog and scripts. See [Spaces 0.41.49](#spaces-04149-notes-recovery)
+for a missing citation.
 
 | Package | Release Please path | Tag | Builds and publishes |
 |---|---|---|---|
@@ -39,7 +42,6 @@ contributor notes** with the tag.
 | cua SDK and `cua` CLI | `libs/cua` | `cua-sdk-v*` | `cd-cua-sdk.yml` |
 | cua-spacesd | `libs/cua-spacesd` | `cua-spacesd-v*` | `cd-cua-spacesd.yml` |
 | cua-sandbox (PyPI) | `libs/python/cua-sandbox` | `sandbox-v*` | publish the draft; `cd-py-sandbox.yml` |
-| cua-agent (PyPI) | `libs/python/agent` | `agent-v*` | none: deprecated, its CD workflow was removed (CUA-3571) |
 | cua-core (PyPI) | `libs/python/core` | `core-v*` | none: deprecated, its CD workflow was removed (CUA-3571) |
 | cua-bench (PyPI) | `libs/cua-bench` | `bench-v*` | `cd-py-bench.yml` |
 | cua-bench-ui (PyPI) | `libs/python/bench-ui` | `bench-ui-v*` | none: deprecated, its CD workflow was removed (CUA-3571) |
@@ -204,3 +206,39 @@ unreadable state fails closed with a repair command. Product-home overrides must
 relocate the file so installer and updater tests remain isolated. Cua Driver and
 Lume are the reference implementations; [RFC 3101](../../docs/rfcs/3101-persistent-release-channel-selection.md)
 records the full rationale and acceptance matrix.
+
+## Spaces 0.41.49 notes recovery
+
+[Release PR #9119](https://github.com/trycua/cua/pull/9119) was based on
+`a34d795356`. The tag also includes [#9116](https://github.com/trycua/cua/pull/9116),
+which updated the Mac app's Driver pin to 0.72.0. The [notes job](https://github.com/trycua/cua/actions/runs/46878950741/job/143452541230)
+rejected the section listing only #9094. The tagged Spaces renderer does
+not load Driver's changelog addenda.
+
+To prepare a candidate from the repository root with full tag history,
+use a disposable detached worktree and a read-only `GH_TOKEN`. The patch
+adds one citation to the local generator input. Keep the tag unchanged.
+
+```bash
+set -eu
+tag=cua-spaces-v0.41.49
+sha=26923219d9d7ad479f4c1da2e0fb8d136231a61f
+test "$(git rev-parse "refs/tags/$tag^{commit}")" = "$sha"
+scratch=$(mktemp -d)
+git worktree add --detach "$scratch/source" "$sha"
+git -C "$scratch/source" apply "$PWD/.github/releases/$tag.patch"
+(
+  cd "$scratch/source"
+  python3 .github/scripts/release_notes.py render --tag "$tag" --sha "$sha" \
+    --repository trycua/cua --out-dir "$scratch/notes"
+)
+git -C "$scratch/source" restore apps/cua-spaces-macos/CHANGELOG.md
+git worktree remove "$scratch/source"
+echo "$scratch/notes"
+```
+
+Check `release-manifest.json` and `release-body.md` for both #9094 and #9116
+and the comparison from 0.41.48. The manifest hashes the corrected local
+section. Only the release owner should decide whether to update the
+[published body](https://github.com/trycua/cua/releases/tag/cua-spaces-v0.41.49)
+after comparing it with the candidate and preserving any later edits.

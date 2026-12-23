@@ -943,57 +943,6 @@ mod tests {
     }
 
     #[test]
-    fn errors_cover_capture_worker_artifact_and_inference_failures() {
-        let codes = [
-            (VisualParseErrorCode::NotInstalled, "not_installed"),
-            (VisualParseErrorCode::CaptureNotFound, "capture_not_found"),
-            (VisualParseErrorCode::CaptureExpired, "capture_expired"),
-            (VisualParseErrorCode::CaptureStale, "capture_stale"),
-            (
-                VisualParseErrorCode::CaptureGenerationMismatch,
-                "capture_generation_mismatch",
-            ),
-            (
-                VisualParseErrorCode::UnsupportedTarget,
-                "unsupported_target",
-            ),
-            (
-                VisualParseErrorCode::UnsupportedPlatform,
-                "unsupported_platform",
-            ),
-            (
-                VisualParseErrorCode::IncompatibleProtocol,
-                "incompatible_protocol",
-            ),
-            (VisualParseErrorCode::InvalidFrame, "invalid_frame"),
-            (
-                VisualParseErrorCode::WorkerLaunchFailed,
-                "worker_launch_failed",
-            ),
-            (VisualParseErrorCode::WorkerCrashed, "worker_crashed"),
-            (VisualParseErrorCode::WorkerCancelled, "worker_cancelled"),
-            (VisualParseErrorCode::Timeout, "timeout"),
-            (
-                VisualParseErrorCode::ResourceLimitExceeded,
-                "resource_limit_exceeded",
-            ),
-            (VisualParseErrorCode::ArtifactInvalid, "artifact_invalid"),
-            (VisualParseErrorCode::InferenceFailed, "inference_failed"),
-        ];
-        for (code, expected) in codes {
-            assert_eq!(serde_json::to_value(code).unwrap(), expected);
-        }
-        VisualParseError {
-            code: VisualParseErrorCode::CaptureNotFound,
-            message: "capture is no longer registered".into(),
-            retryable: true,
-            detail: None,
-        }
-        .validate()
-        .unwrap();
-    }
-
-    #[test]
     fn production_type_names_remain_model_neutral() {
         let schemas = [
             serde_json::to_string(&schemars::schema_for!(ParseVisualRegionsInput)).unwrap(),

@@ -22,9 +22,9 @@
 //! non-MPX-aware WM never sees a lingering foreign master.
 
 use super::*;
+use crate::x11_mpx_pool::UINPUT_KEYBOARD_SUFFIX;
 use x11rb::protocol::xproto::{ConnectionExt as _, GetKeyboardMappingReply};
 
-const UINPUT_KEYBOARD_SUFFIX: &str = " uinput keyboard";
 /// Structured `path` reported for a delivery through the virtual master keyboard.
 pub const MPX_UINPUT_PATH: &str = "mpx_uinput";
 /// evdev keycodes are X keycodes minus this offset (X reserves 0..=7).
@@ -32,8 +32,6 @@ const X_KEYCODE_OFFSET: u16 = 8;
 /// Highest evdev key code the uinput keyboard advertises (KEY_* range below
 /// the BTN_* block at 0x100, so libinput classifies it as a keyboard only).
 const MAX_EVDEV_KEY: u16 = 0xff;
-/// Unicode keysyms are the codepoint with this bit set (X11 keysym encoding).
-const UNICODE_KEYSYM_BASE: u32 = 0x0100_0000;
 /// How long the server gets to report the awaited key events as raw events
 /// before a confirm gives up.
 const DELIVERY_CONFIRM_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -41,23 +39,43 @@ const UNCONFIRMED_STEPS: usize = 8;
 
 /// A session's plugged-in uinput keyboard and the id the X server gave its
 /// slave device. A session has a keyboard exactly while it is in
-/// [`uinput_keyboards`]: [`plugged_keyboard`] adds it once it is warm, and
-/// [`unplug_keyboard`] removes it. Closing the device makes the kernel
-/// discard whatever the server has not read. `models/virtual_keyboard.md`
-/// charts the lifecycle.
-struct Keyboard {
+/// [`uinput_keyboards`]: [`plugged_keyboard`] adds it once it is warm,
+/// [`unplug_keyboard`] drops it (used when a call ends with unread keys so the
+/// kernel discards whatever the server has not read), and [`park_keyboard`]
+/// moves a clean idle keyboard into the process-local pool in pooling mode so
+/// later sessions reuse it without a hotplug cycle. See
+/// `models/virtual_keyboard.tla`.
+pub(super) struct Keyboard {
     device: Mutex<VirtualDevice>,
     slave_id: i32,
+    device_name: String,
 }
 
 static UINPUT_KEYBOARDS: OnceLock<Mutex<HashMap<String, Arc<Keyboard>>>> = OnceLock::new();
+static POOLED_UINPUT_KEYBOARDS: OnceLock<Mutex<SlavePool<Arc<Keyboard>>>> = OnceLock::new();
 
 fn uinput_keyboards() -> &'static Mutex<HashMap<String, Arc<Keyboard>>> {
     UINPUT_KEYBOARDS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn pooled_uinput_keyboards() -> &'static Mutex<SlavePool<Arc<Keyboard>>> {
+    POOLED_UINPUT_KEYBOARDS.get_or_init(|| Mutex::new(SlavePool::new()))
+}
+
+pub(super) fn take_keyboard(cursor_id: &str) -> Option<Arc<Keyboard>> {
+    uinput_keyboards().lock().unwrap().remove(cursor_id)
+}
+
 pub(super) fn unplug_keyboard(cursor_id: &str) {
-    uinput_keyboards().lock().unwrap().remove(cursor_id);
+    let _ = take_keyboard(cursor_id);
+}
+
+pub(super) fn park_keyboard(keyboard: Arc<Keyboard>) {
+    pooled_uinput_keyboards().lock().unwrap().push(ParkedSlave {
+        slave_id: keyboard.slave_id,
+        device_name: keyboard.device_name.clone(),
+        device: keyboard,
+    });
 }
 
 fn slave_keyboard_name(master_name: &str) -> String {
@@ -92,13 +110,9 @@ pub(super) fn evdev_code_for_x_keycode(keycode: u8) -> Option<u16> {
 
 /// Keysym for a typed character: Latin-1 keysyms are the codepoint, everything
 /// above is the Unicode keysym; `\n` and `\t` become Return and Tab.
+#[cfg(test)]
 pub(super) fn keysym_for_char(ch: char) -> u32 {
-    match ch {
-        '\n' | '\r' => 0xff0d,
-        '\t' => 0xff09,
-        c if (c as u32) < 0x100 => c as u32,
-        c => UNICODE_KEYSYM_BASE | c as u32,
-    }
+    crate::x11_text_plan::keysym_for_char(ch)
 }
 
 /// Press/release steps for one key at `keycode`, wrapped in Shift when the
@@ -136,6 +150,7 @@ fn tap_steps(keycode: u8, needs_shift: bool, shift: Option<u16>, steps: &mut Vec
 /// (an in-map prefix, a character needing remap, more in-map text) keeps its
 /// original order in `steps` — remapping a character never defers it behind
 /// the characters that came after it in `text`.
+#[cfg(test)]
 pub(super) fn plan_text_with_fallback<G>(
     mapping: &GetKeyboardMappingReply,
     shift_x_keycode: Option<u8>,
@@ -149,6 +164,30 @@ pub(super) fn plan_text_with_fallback<G>(
         Ok(())
     })?;
     Ok((steps, guards))
+}
+
+/// Convert one [`crate::x11_text_plan::PlannedBatch`]'s keys into evdev
+/// transitions plus the sorted step indices after which the sender must flush
+/// and pause before crossing an ASCII / non-ASCII (or borrowed-keycode)
+/// boundary.
+fn plan_batch_steps(
+    keys: &[crate::x11_text_plan::PlannedKey],
+    shift_x_keycode: Option<u8>,
+) -> (Vec<KeyStep>, Vec<usize>) {
+    let shift = shift_x_keycode.and_then(evdev_code_for_x_keycode);
+    let mut steps = Vec::with_capacity(keys.len() * 2);
+    let mut boundaries = Vec::new();
+    for key in keys {
+        if key.flush_before {
+            if let Some(last) = steps.len().checked_sub(1) {
+                if boundaries.last() != Some(&last) {
+                    boundaries.push(last);
+                }
+            }
+        }
+        tap_steps(key.keycode, key.needs_shift, shift, &mut steps);
+    }
+    (steps, boundaries)
 }
 
 /// Plan a chord: modifiers pressed in order, the key tapped (with Shift when
@@ -302,9 +341,10 @@ fn create_uinput_keyboard(name: &str) -> Result<VirtualDevice> {
     })
 }
 
-/// The session's plugged-in keyboard, plugging one in first when it has none;
-/// creates the pair (pointer + keyboard master, uinput pointer) through
-/// `ensure_master_pointer` when needed.
+/// The session's plugged-in keyboard, reusing a live parked keyboard from the
+/// process-local pool in pooling mode or plugging a fresh one in when none is
+/// available; creates or claims the master pair through `ensure_master_pointer`
+/// when needed.
 fn plugged_keyboard(cursor_id: &str) -> Result<(MasterPointerIds, Arc<Keyboard>)> {
     let ids = ensure_master_pointer(cursor_id)?;
     if let Some(keyboard) = uinput_keyboards().lock().unwrap().get(cursor_id).cloned() {
@@ -313,14 +353,40 @@ fn plugged_keyboard(cursor_id: &str) -> Result<(MasterPointerIds, Arc<Keyboard>)
 
     let display = open_display()?;
     let result = (|| -> Result<(MasterPointerIds, Arc<Keyboard>)> {
-        // The master keyboard's device name is "<base> keyboard"; recover the
-        // base to derive the slave's name so the reaper can pair them by eye.
-        let base = xi2_query_devices(display)?
-            .into_iter()
-            .find(|(id, _, _)| *id == ids.keyboard_id)
-            .and_then(|(_, _, name)| name.strip_suffix(" keyboard").map(str::to_owned))
-            .ok_or_else(|| anyhow!("master keyboard {} vanished", ids.keyboard_id))?;
-        let device_name = slave_keyboard_name(&base);
+        let devices = xi2_query_devices_info(display)?;
+        if !devices.iter().any(|device| {
+            device.device_id == ids.keyboard_id && device.use_ == x11::xinput2::XIMasterKeyboard
+        }) {
+            bail!("master keyboard {} vanished", ids.keyboard_id);
+        }
+        let reused = if MasterMode::current().takes_from_pool() {
+            pooled_uinput_keyboards().lock().unwrap().take_matching(
+                &devices,
+                x11::xinput2::XISlaveKeyboard,
+                ids.keyboard_id,
+            )
+        } else {
+            None
+        };
+        if let Some((parked, attachment)) = reused {
+            let keyboard = parked.device;
+            if x11_mpx_pool::needs_reattach(attachment, ids.keyboard_id) {
+                attach_slave_to_master(display, keyboard.slave_id, ids.keyboard_id)?;
+                disable_key_repeat(display, keyboard.slave_id)?;
+                warm_up_keyboard(display, cursor_id, keyboard.clone())?;
+            }
+            uinput_keyboards()
+                .lock()
+                .unwrap()
+                .insert(cursor_id.to_owned(), keyboard.clone());
+            return Ok((ids, keyboard));
+        }
+
+        // Derive the slave name from this process's own owner/nonce rather than
+        // the pooled master's name so two processes sharing a pooled master
+        // pair never collide on an already-parked uinput keyboard.
+        let base = master_pointer_name(cursor_id);
+        let device_name = normalize_uinput_device_name(&slave_keyboard_name(&base));
         // A keyboard unplugged by an earlier call can still be listed under
         // this name; never attach it in place of the new one.
         let deadline = crate::interaction::operation_deadline(Duration::from_secs(5));
@@ -342,7 +408,11 @@ fn plugged_keyboard(cursor_id: &str) -> Result<(MasterPointerIds, Arc<Keyboard>)
         )?;
         attach_slave_to_master(display, slave_id, ids.keyboard_id)?;
         disable_key_repeat(display, slave_id)?;
-        let keyboard = Arc::new(Keyboard { device, slave_id });
+        let keyboard = Arc::new(Keyboard {
+            device,
+            slave_id,
+            device_name,
+        });
         warm_up_keyboard(display, cursor_id, keyboard.clone())?;
         uinput_keyboards()
             .lock()
@@ -390,7 +460,7 @@ fn disable_key_repeat(display: *mut x11::xlib::Display, slave_keyboard_id: i32) 
 /// The key a new keyboard taps to warm up: evdev `KEY_UNKNOWN`, `NoSymbol` in
 /// every evdev keymap, so it types nothing anywhere. No text borrows it
 /// (`is_spare_keycode`), so it stays that way.
-pub(super) const WARM_UP_X_KEYCODE: u8 = 248;
+pub(super) const WARM_UP_X_KEYCODE: u8 = crate::x11_text_plan::WARM_UP_X_KEYCODE;
 const WARM_UP_EVDEV_CODE: u16 = WARM_UP_X_KEYCODE as u16 - X_KEYCODE_OFFSET;
 
 /// The first key events of a freshly hot-plugged keyboard were observed to
@@ -673,16 +743,17 @@ impl StepPacing {
 }
 
 /// Deliver `steps` to `target_window` through the session's virtual master
-/// keyboard. The caller holds the session's MPX operation guard. `borrowed`
+/// keyboard. The caller holds the session's MPX operation guard. `client`
 /// keeps any spare-keycode remaps alive until the server has processed the
-/// events.
+/// events and the target has been synced / waited out the idle window.
 fn deliver(
     cursor_id: &str,
     target_window: u64,
     steps: &[KeyStep],
-    mut borrowed: BorrowedKeycodes<'_>,
-    keymap_conn: &RustConnection,
+    boundaries: &[usize],
+    mut client: TextClient<'_>,
     pacing: StepPacing,
+    has_extended: bool,
 ) -> Result<KeyboardDeliveryReport> {
     // The kernel drops a press of a held key and a release of a free one, so
     // the server would never report them and the confirm count would stall.
@@ -731,11 +802,22 @@ fn deliver(
             );
         }
 
-        let confirm_at = confirm_points(steps);
+        let mut confirm_at = confirm_points(steps);
+        for &boundary in boundaries {
+            if boundary + 1 < steps.len() {
+                confirm_at.push(boundary);
+            }
+        }
+        confirm_at.sort_unstable();
+        confirm_at.dedup();
         for (sent, step) in steps.iter().enumerate() {
+            let keycode = step.x_keycode();
+            if step.press {
+                client.record_recipient(keycode);
+            }
             delivery.write(*step)?;
-            borrowed.mark_sent(step.x_keycode());
-            let pacing = if borrowed.contains(step.x_keycode()) {
+            client.borrowed.mark_sent(keycode);
+            let step_pacing = if has_extended || client.borrowed.contains(keycode) {
                 StepPacing {
                     step: pacing.step.max(StepPacing::keys().step),
                     ..pacing
@@ -744,9 +826,9 @@ fn deliver(
                 pacing
             };
             let pause = if step.press {
-                pacing.step
+                step_pacing.step
             } else {
-                pacing.step + pacing.after_release
+                step_pacing.step + step_pacing.after_release
             };
             if !pause.is_zero() {
                 sleep(pause);
@@ -759,13 +841,16 @@ fn deliver(
                     characters(&steps[..=sent])
                 );
             }
+            if !step.press && boundaries.binary_search(&sent).is_ok() {
+                pause_unless_zero(crate::x11_text_plan::boundary_pause(pause));
+            }
         }
         let delivery_confirmed = delivery.read_all();
         // The raw event proves the server consumed the transition; give the
         // toolkit a beat to translate it under any temporary remap before the
         // keymap is restored.
-        sleep(borrowed.idle_left().max(Duration::from_millis(30)));
-        let _ = keymap_conn.get_input_focus()?.reply();
+        sleep(client.borrowed.idle_left().max(Duration::from_millis(30)));
+        let _ = client.conn.get_input_focus()?.reply();
         let virtual_focus_held = xi_get_focus(display, ids.keyboard_id) == Some(window);
         let core_focus_unchanged = core_focus(display) == core_before;
         if !delivery_confirmed {
@@ -789,7 +874,7 @@ fn deliver(
     })();
     // The delivery has ended, and unplugged a keyboard with unread keys, so
     // the server reads none of them under the restored keymap.
-    drop(borrowed);
+    drop(client);
     // The master pair is retained for reuse. Per-call teardown would hot-plug
     // a uinput keyboard and churn the XInput hierarchy on every keystroke
     // batch — enough to crash LibreOffice VCL. The pair is released (pooled, or
@@ -888,25 +973,30 @@ fn keyboard_text(
 ) -> Result<KeyboardDeliveryReport> {
     let (_op, cursor_id) = session_guard(session, target_window)?;
     let keymap = Keymap::load()?;
-    // Characters absent from the keymap (a sparse layout, or a non-Latin
-    // glyph) are hosted on spare keycodes, with a guard that
-    // restores the map after delivery. plan_text_with_fallback resolves each
-    // character in ORIGINAL text order — remapping a character never defers
-    // it behind the characters that came after it, or a mixed-script string
-    // (e.g. an ASCII prefix, a character needing remap, then more ASCII)
-    // would come out with all the in-map characters first, reordering the
-    // typed text relative to what was asked for.
-    let (steps, guards) =
-        plan_text_with_fallback(&keymap.mapping, keymap.shift, text, |ch, mapping| {
-            keycode_for_keysym(&keymap.conn, mapping, keysym_for_char(ch), &ch.to_string())
-        })?;
+    // Characters absent from columns 0 and 1 (a sparse layout, an AltGr-only
+    // glyph, or a non-Latin glyph) are hosted on spare keycodes, with a guard
+    // that restores the map after delivery. plan_single_batch allocates
+    // contiguous spares up front in original text order so all bindings commit
+    // in the fewest ChangeKeyboardMapping calls and settle before typing.
+    let batch = crate::x11_text_plan::plan_single_batch(
+        text,
+        keymap.mapping.keysyms_per_keycode,
+        &keymap.mapping.keysyms,
+    )?;
+    let mut client = TextClient::new(&keymap.conn, Some(target_window as Window));
+    client.bind_batch(keymap.mapping.keysyms_per_keycode, &batch.bindings)?;
+    if !batch.bindings.is_empty() {
+        client.wait_after_bind();
+    }
+    let (steps, boundaries) = plan_batch_steps(&batch.keys, keymap.shift);
     deliver(
         &cursor_id,
         target_window,
         &steps,
-        BorrowedKeycodes::new(guards),
-        &keymap.conn,
+        &boundaries,
+        client,
         StepPacing::for_text(pacing),
+        batch.has_extended,
     )
 }
 
@@ -957,13 +1047,19 @@ fn keyboard_key(
         }
     };
     let steps = plan_chord(&modifier_keycodes, keycode, needs_shift, keymap.shift);
+    let mut client = TextClient::new(&keymap.conn, Some(target_window as Window));
+    client.adopt_guards(guards);
+    if !client.borrowed.is_empty() {
+        client.wait_after_bind();
+    }
     deliver(
         &cursor_id,
         target_window,
         &steps,
-        BorrowedKeycodes::new(guards),
-        &keymap.conn,
+        &[],
+        client,
         StepPacing::keys(),
+        false,
     )
 }
 
@@ -1264,10 +1360,67 @@ mod tests {
     }
 
     #[test]
+    fn batch_steps_for_grosse_preserve_order_and_mark_boundaries() {
+        let mut keymap = mapping();
+        let set = |keysyms: &mut [u32], keycode: usize, syms: [u32; 2]| {
+            let idx = (keycode - 8) * 2;
+            keysyms[idx..idx + 2].copy_from_slice(&syms);
+        };
+        set(&mut keymap.keysyms, 42, [b'g' as u32, b'G' as u32]);
+        set(&mut keymap.keysyms, 27, [b'r' as u32, b'R' as u32]);
+        set(&mut keymap.keysyms, 26, [b'e' as u32, b'E' as u32]);
+        let batch = crate::x11_text_plan::plan_single_batch(
+            "Größe",
+            keymap.keysyms_per_keycode,
+            &keymap.keysyms,
+        )
+        .unwrap();
+        assert!(batch.has_extended);
+        assert_eq!(batch.bindings.len(), 2);
+        let oe = evdev_code_for_x_keycode(batch.bindings[0].keycode).unwrap();
+        let ss = evdev_code_for_x_keycode(batch.bindings[1].keycode).unwrap();
+        let (steps, boundaries) = plan_batch_steps(&batch.keys, Some(50));
+        assert_eq!(
+            steps,
+            vec![
+                step(42, true),
+                step(34, true),
+                step(34, false),
+                step(42, false),
+                step(19, true),
+                step(19, false),
+                step(oe, true),
+                step(oe, false),
+                step(ss, true),
+                step(ss, false),
+                step(18, true),
+                step(18, false),
+            ]
+        );
+        // Flush after 'r' release (index 5) and after 'ß' release (index 9).
+        assert_eq!(boundaries, vec![5, 9]);
+    }
+
+    #[test]
     fn slave_keyboard_name_fits_the_uinput_limit_for_versioned_masters() {
         let owner = mpx_owner::Owner::current().expect("procfs identity");
         let name = slave_keyboard_name(&owner.master_name(u64::MAX));
         assert!(name.len() <= EVDEV_UINPUT_NAME_MAX_BYTES, "{name}");
         assert!(name.ends_with(UINPUT_KEYBOARD_SUFFIX));
+    }
+
+    #[test]
+    fn slave_keyboard_names_from_master_pointer_name_are_unique_and_bounded() {
+        let first = normalize_uinput_device_name(&slave_keyboard_name(&master_pointer_name(
+            &"k".repeat(200),
+        )));
+        let second = normalize_uinput_device_name(&slave_keyboard_name(&master_pointer_name(
+            &"k".repeat(200),
+        )));
+        assert_ne!(first, second);
+        assert!(first.len() <= EVDEV_UINPUT_NAME_MAX_BYTES, "{first}");
+        assert!(first.ends_with(UINPUT_KEYBOARD_SUFFIX), "{first}");
+        assert!(second.len() <= EVDEV_UINPUT_NAME_MAX_BYTES, "{second}");
+        assert!(second.ends_with(UINPUT_KEYBOARD_SUFFIX), "{second}");
     }
 }

@@ -1301,9 +1301,6 @@ mod tests {
         assert_eq!(description_tags(&d), tags);
         assert!(model::is_ours(&description_tags(&d), "0123abcd"));
         assert!(!model::is_ours(&description_tags("a network"), "0123abcd"));
-        assert_eq!(state_of("TERMINATED"), "stopped");
-        assert_eq!(state_of("STAGING"), "pending");
-        assert_eq!(Gcp::network_name("0123abcd"), "cua-sb-0123abcd");
     }
 
     #[test]

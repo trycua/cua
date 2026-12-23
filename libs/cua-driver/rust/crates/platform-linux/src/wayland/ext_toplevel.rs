@@ -66,6 +66,7 @@ struct State {
     capture_globals: [bool; TOPLEVEL_CAPTURE_GLOBALS.len()],
     pending: HashMap<u32, PendingRecord>,
     toplevels: HashMap<u32, ToplevelRecord>,
+    finished: bool,
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for State {
@@ -102,13 +103,16 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
 
 impl Dispatch<ExtForeignToplevelListV1, ()> for State {
     fn event(
-        _: &mut Self,
+        state: &mut Self,
         _: &ExtForeignToplevelListV1,
-        _: ext_list::Event,
+        event: ext_list::Event,
         _: &(),
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
+        if matches!(event, ext_list::Event::Finished) {
+            state.finished = true;
+        }
     }
 
     event_created_child!(State, ExtForeignToplevelListV1, [
@@ -233,7 +237,50 @@ pub fn list_capturable_windows() -> anyhow::Result<Option<Vec<WindowInfo>>> {
     enumerate(true)
 }
 
+struct RawRecords {
+    native: Vec<(u64, ToplevelRecord)>,
+    complete: bool,
+}
+
+/// Enumerate raw ext toplevels without merging AT-SPI metadata, preserving
+/// whether the snapshot completed cleanly with no skipped or pending entries.
+pub(crate) fn list_raw_toplevels(
+    require_capture: bool,
+) -> anyhow::Result<Option<crate::wayland_browser_cardinality::RawToplevelListing>> {
+    let Some(records) = enumerate_records(require_capture)? else {
+        return Ok(None);
+    };
+    let toplevels = records
+        .native
+        .into_iter()
+        .map(
+            |(xid, record)| crate::wayland_browser_cardinality::ForeignToplevel {
+                xid,
+                app_id: record.app_id,
+                title: record.title,
+            },
+        )
+        .collect();
+    Ok(Some(
+        crate::wayland_browser_cardinality::RawToplevelListing {
+            toplevels,
+            complete: records.complete,
+        },
+    ))
+}
+
 fn enumerate(require_capture: bool) -> anyhow::Result<Option<Vec<WindowInfo>>> {
+    let Some(records) = enumerate_records(require_capture)? else {
+        return Ok(None);
+    };
+    Ok(Some(merge_atspi_records(
+        records.native,
+        crate::atspi::list_windows(None),
+        require_capture,
+    )))
+}
+
+fn enumerate_records(require_capture: bool) -> anyhow::Result<Option<RawRecords>> {
     let conn = Connection::connect_to_env()?;
     let mut queue = conn.new_event_queue::<State>();
     let qh = queue.handle();
@@ -242,7 +289,7 @@ fn enumerate(require_capture: bool) -> anyhow::Result<Option<Vec<WindowInfo>>> {
     let mut state = State::default();
     queue.roundtrip(&mut state)?;
     if state.manager.is_none() {
-        anyhow::bail!("compositor does not expose ext_foreign_toplevel_list_v1");
+        return Err(super::ProtocolUnsupported("ext_foreign_toplevel_list_v1").into());
     }
     if require_capture && !state.capture_globals.iter().all(|advertised| *advertised) {
         return Ok(None);
@@ -251,20 +298,18 @@ fn enumerate(require_capture: bool) -> anyhow::Result<Option<Vec<WindowInfo>>> {
         queue.roundtrip(&mut state)?;
     }
 
+    let mut complete = !state.finished && state.pending.is_empty();
     let mut native = Vec::with_capacity(state.toplevels.len());
     for record in state.toplevels.into_values() {
         if record.identifier.is_empty() {
             tracing::warn!("ignoring ext toplevel whose done batch had no identifier");
+            complete = false;
             continue;
         }
         native.push((stable_id(&record.identifier)?, record));
     }
     native.sort_unstable_by_key(|(id, _)| *id);
-    Ok(Some(merge_atspi_records(
-        native,
-        crate::atspi::list_windows(None),
-        require_capture,
-    )))
+    Ok(Some(RawRecords { native, complete }))
 }
 
 /// Pair ext records with AT-SPI windows for pid and geometry. A capturable

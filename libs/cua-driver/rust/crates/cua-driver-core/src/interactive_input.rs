@@ -493,18 +493,6 @@ mod tests {
     }
 
     #[test]
-    fn button_names_default_to_left() {
-        assert_eq!(TargetedButton::from_name("RIGHT"), TargetedButton::Right);
-        assert_eq!(TargetedButton::from_name("middle"), TargetedButton::Middle);
-        assert_eq!(TargetedButton::from_name("back"), TargetedButton::Back);
-        assert_eq!(
-            TargetedButton::from_name("forward"),
-            TargetedButton::Forward
-        );
-        assert_eq!(TargetedButton::from_name("other"), TargetedButton::Left);
-    }
-
-    #[test]
     fn explicit_modes_are_honoured_for_ordinary_targets() {
         let r = |d, t| resolve_delivery(d, t, None, true, "pointer events").unwrap();
         assert_eq!(

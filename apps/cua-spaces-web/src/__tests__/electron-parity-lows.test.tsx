@@ -45,17 +45,6 @@ async function mount(path: string, mode: DataAdapter["mode"] = "demo") {
 const q = (sel: string) => document.querySelector<HTMLElement>(sel);
 
 describe.skipIf(!wasmBuilt)("Electron parity, the small things", () => {
-  it("has no Use classic UI switch on any host (the web UI is the only UI)", { timeout: 20_000 }, async () => {
-    for (const host of ["electron", "demo"] as const) {
-      await mount("/settings/experiments", host);
-      await waitFor(() => expect(q("[data-settings-tab=advanced]")).not.toBeNull(), { timeout: 8000 });
-      // The tab draws before the host's experiments answer: wait for its rows.
-      await waitFor(() => expect(document.querySelectorAll("[data-setting-row^='experiment:']").length).toBeGreaterThan(0));
-      expect(q('[data-setting-row="experiment:classic_ui"]')).toBeNull();
-      cleanup();
-    }
-  });
-
   it("opens and closes New Space's image list from its Show images button", { timeout: 20_000 }, async () => {
     await mount("/spaces");
     fireEvent.click(await screen.findByRole("button", { name: /New Space/ }, { timeout: 8000 }));

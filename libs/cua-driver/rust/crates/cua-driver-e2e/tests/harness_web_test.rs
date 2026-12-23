@@ -175,7 +175,7 @@ fn snapshot(driver: &mut McpDriver, pid: i64, wid: u64) -> ToolResponse {
         serde_json::json!({
             "pid": pid,
             "window_id": wid,
-            "capture_mode": "ax"
+
         }),
     )
 }

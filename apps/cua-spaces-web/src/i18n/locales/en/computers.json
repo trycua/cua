@@ -127,6 +127,7 @@
   "computers.row.not_set_up": "Not set up for access",
   "computers.row.unknown": "Unknown",
   "computers.row.not_sharing": "Not sharing",
+  "computers.row.service_stopped": "Service stopped",
   "computers.row.offline_last_seen": "Offline, last seen {when}",
   "computers.row.offline": "Offline",
   "computers.row.online": "Online",

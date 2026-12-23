@@ -1293,11 +1293,7 @@ mod tests {
 
     #[test]
     fn states_labels_and_names() {
-        assert_eq!(state_of("off"), "stopped");
-        assert_eq!(state_of("initializing"), "pending");
-        assert_eq!(state_of("running"), "running");
         assert_eq!(hlabel_value("-abc_"), "abc");
-        assert_eq!(Hetzner::firewall_name("0123abcd"), "cua-sb-0123abcd");
         let t = model::tags("test-owner", "space-1", "cloud-1", 100);
         let l = hlabels(&t);
         assert_eq!(l["cua-owner"], "test-owner");

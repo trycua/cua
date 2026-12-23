@@ -405,17 +405,48 @@ pub(crate) fn that_machine(os: &str) -> &'static str {
 
 /// The Spaces on a machine: this machine's local Spaces, or the ones
 /// another machine provides. Never a machine's own desktop.
-fn spaces_on<'a>(spaces: &'a [Space], row: &MachinePageRow) -> Vec<&'a Space> {
+fn spaces_on<'a>(
+    spaces: &'a [Space],
+    rows: &[MachinePageRow],
+    row: &MachinePageRow,
+) -> Vec<&'a Space> {
     if row.device_only {
         return vec![];
     }
+    let direct_alias = (row.via == "direct")
+        .then(|| {
+            row.space_id
+                .as_deref()
+                .and_then(|sid| spaces.iter().find(|s| s.id == sid))
+                .and_then(machines::direct_host_id)
+                .filter(|&alias| {
+                    alias != row.id
+                        && !rows.iter().any(|r| r.via == "direct" && r.id == alias)
+                        && spaces
+                            .iter()
+                            .filter(|s| machines::direct_host_id(s) == Some(alias))
+                            .count()
+                            == 1
+                })
+        })
+        .flatten();
     spaces
         .iter()
         .filter(|s| {
             if row.current {
                 s.provider == Some(SpaceProvider::Local) && s.id != crate::host::THIS_MACHINE_ID
             } else {
+                let is_direct = s.provider == Some(SpaceProvider::Direct)
+                    || s.host.as_deref().is_some_and(|h| h.starts_with("direct:"));
+                if (row.via == "direct") != is_direct {
+                    return false;
+                }
                 s.host.as_deref() == Some(row.id.as_str())
+                    || row
+                        .space_id
+                        .as_deref()
+                        .is_some_and(|sid| s.host.as_deref() == Some(sid))
+                    || direct_alias.is_some_and(|alias| s.host.as_deref() == Some(alias))
             }
         })
         .collect()
@@ -580,9 +611,11 @@ pub fn view(input: &MachinesViewInput) -> MachinesView {
         .map(|h| h.cua_version.as_str())
         .filter(|v| !v.is_empty());
     for row in &rows {
-        let relay = input.relay.iter().find(|r| r.id == row.id);
+        let relay = (row.via != "direct")
+            .then(|| input.relay.iter().find(|r| r.id == row.id))
+            .flatten();
         let team = !row.current && relay.is_some_and(|r| !r.role.is_empty() && r.role != "owner");
-        let on = spaces_on(spaces, row);
+        let on = spaces_on(spaces, &rows, row);
         // One status for This Mac, drawn the same in the header, the list
         // and the issues: its host says whether it shares at all and
         // whether the service that shares it runs.
@@ -605,9 +638,15 @@ pub fn view(input: &MachinesViewInput) -> MachinesView {
         } else {
             Switches {
                 provide: !row.device_only
-                    && relay
-                        .and_then(|r| r.provides_spaces)
-                        .unwrap_or(!on.is_empty()),
+                    && relay.and_then(|r| r.provides_spaces).unwrap_or_else(|| {
+                        !on.is_empty()
+                            || own_space.is_some_and(|s| {
+                                crate::spaces::has_feature(
+                                    s,
+                                    crate::spaces::sidebar::HOST_SPACES_FEATURE,
+                                )
+                            })
+                    }),
                 share: own_space
                     .is_some_and(|s| crate::spaces::sidebar::shares_desktop(s) != Some(false)),
             }
@@ -856,7 +895,7 @@ pub fn view(input: &MachinesViewInput) -> MachinesView {
             }
         }
 
-        let remove = if team {
+        let remove = if team || row.via == "direct" {
             None
         } else if row.current {
             host.filter(|s| s.configured).map(|_| MachinesViewRemove {

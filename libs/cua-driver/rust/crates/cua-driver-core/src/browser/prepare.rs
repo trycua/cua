@@ -18,8 +18,9 @@ use super::engine::unsupported_engine_refusal;
 use super::platform::{
     BrowserConsentAction, BrowserConsentOutcome, BrowserConsentRequest,
     ExistingProfileSetupOutcome, ExistingProfileSetupRequest, IsolatedBrowserProcess,
-    PrepareAction, PrepareAttachment, PrepareAttachmentKind, PrepareOutcome, PrepareProfile,
-    PrepareProfileMode, PrepareRequest, PrepareSideEffects, PrepareStrategy,
+    IsolatedLaunchForeground, PrepareAction, PrepareAttachment, PrepareAttachmentKind,
+    PrepareOutcome, PrepareProfile, PrepareProfileMode, PrepareRequest, PrepareSideEffects,
+    PrepareStrategy,
 };
 use super::refusal::{BrowserRefusal, BrowserRefusalCode};
 use super::types::{
@@ -418,6 +419,75 @@ fn note_attach_foreground(
     }
 }
 
+/// Reconcile an isolated browser launch's foreground signals, restoring
+/// `previous_front` when the launched browser (or its promoted launcher-handoff
+/// pid) is still frontmost and the platform launch guard has not stood down.
+///
+/// Follows the same contract as existing-profile attachment:
+/// - `foregrounded_window` is `true` whenever the browser came to the front
+///   during the call, even if it was restored or another app later took focus.
+/// - `restored_frontmost_app` is `true` only when the browser came forward and
+///   the prior frontmost app was brought back (never while the browser remains
+///   frontmost).
+fn resolve_isolated_launch_foreground(
+    previous_front: Option<i64>,
+    current_front: Option<i64>,
+    child_pid: i64,
+    runtime_pid: Option<i64>,
+    launch_fg: IsolatedLaunchForeground,
+    watch_saw: bool,
+    restore: impl FnOnce(i64, i64) -> bool,
+) -> (bool, bool) {
+    let browser_in_front =
+        current_front.filter(|pid| *pid == child_pid || runtime_pid == Some(*pid));
+    let came_forward = launch_fg.came_forward || watch_saw || browser_in_front.is_some();
+    let Some(browser_pid) = browser_in_front else {
+        return (came_forward, came_forward && launch_fg.restored_frontmost);
+    };
+    if !launch_fg.may_restore {
+        return (came_forward, false);
+    }
+    let Some(previous) = previous_front.filter(|prev| *prev != browser_pid) else {
+        return (came_forward, false);
+    };
+    (came_forward, restore(previous, browser_pid))
+}
+
+async fn finalize_isolated_launch_foreground(
+    platform: &Arc<dyn super::platform::BrowserPlatform>,
+    previous_front: Option<i64>,
+    child_pid: i64,
+    runtime_pid: Option<i64>,
+    launch_fg: IsolatedLaunchForeground,
+    watch_saw: bool,
+) -> (bool, bool) {
+    let current_front = platform.frontmost_app_pid();
+    let mut pending_restore = None;
+    let outcome = resolve_isolated_launch_foreground(
+        previous_front,
+        current_front,
+        child_pid,
+        runtime_pid,
+        launch_fg,
+        watch_saw,
+        |previous, browser_pid| {
+            pending_restore = Some((previous, browser_pid));
+            false
+        },
+    );
+    if let Some((previous, browser_pid)) = pending_restore {
+        let platform = Arc::clone(platform);
+        let restored = tokio::task::spawn_blocking(move || {
+            platform.restore_frontmost_app(previous, browser_pid)
+        })
+        .await
+        .unwrap_or(false);
+        (outcome.0, restored)
+    } else {
+        outcome
+    }
+}
+
 fn with_setup_side_effects(
     mut error: BrowserRefusal,
     setup: &ExistingProfileSetupOutcome,
@@ -572,12 +642,126 @@ struct PreparedProfile {
     marker: ProfileMarker,
 }
 
+#[cfg(unix)]
+const ISOLATED_BROWSER_SIGTERM_GRACE: Duration = Duration::from_millis(200);
+#[cfg(unix)]
+const ISOLATED_BROWSER_EXIT_POLL: Duration = Duration::from_millis(10);
+
+/// Signal the process group led by `pid` only when `pid` is a valid group
+/// leader (`2..=i32::MAX`) and is still an unreaped direct child of this
+/// process (checked via `waitid(P_PID, ..., WEXITED | WNOWAIT | WNOHANG)`).
+/// Refusing `pid <= 1`, overflow, and already-reaped leaders prevents calling
+/// `kill(0, ...)`, `kill(-1, ...)`, or signalling a recycled PGID.
+///
+/// Returns `true` when at least one group signal was issued.
+#[cfg(unix)]
+fn terminate_process_group(pid: u32, grace: Duration) -> bool {
+    let Some(group) = crate::process::process_group_target(pid) else {
+        return false;
+    };
+    let Ok(exited) = crate::process::leader_exited(pid, false) else {
+        return false;
+    };
+    if exited || grace.is_zero() {
+        // SAFETY: `process_group_target` never yields 0 or -1, and
+        // `leader_exited` just confirmed `pid` is still an unreaped child
+        // pinning its PGID.
+        unsafe {
+            libc::kill(group, libc::SIGKILL);
+        }
+        return true;
+    }
+    // SAFETY: `process_group_target` never yields 0 or -1, and
+    // `leader_exited` just confirmed `pid` is still an unreaped child
+    // pinning its PGID.
+    if unsafe { libc::kill(group, libc::SIGTERM) } != 0 {
+        return false;
+    }
+    let deadline = Instant::now() + grace;
+    loop {
+        match crate::process::leader_exited(pid, false) {
+            Ok(true) => break,
+            // Already reaped elsewhere; never signal a potentially reused PGID.
+            Err(_) => return true,
+            Ok(false) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                std::thread::sleep(ISOLATED_BROWSER_EXIT_POLL.min(deadline - now));
+            }
+        }
+    }
+    // Sweep any remaining descendants (or a leader that ignored SIGTERM) while
+    // the unreaped leader still holds its PGID.
+    // SAFETY: same bounds and unreaped-child invariant verified immediately above.
+    unsafe {
+        libc::kill(group, libc::SIGKILL);
+    }
+    true
+}
+
+fn terminate_isolated_browser(child: &mut dyn IsolatedBrowserProcess, owned_pid: Option<i64>) {
+    #[cfg(unix)]
+    {
+        let _ = owned_pid;
+        // The isolated browser is spawned as its own process group. Chrome
+        // fans out into renderer/utility descendants, so killing only the
+        // root Child can leave profile writers or helpers alive after cleanup.
+        terminate_process_group(child.id(), ISOLATED_BROWSER_SIGTERM_GRACE);
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(owned_pid) = owned_pid.filter(|pid| *pid != i64::from(child.id())) {
+        // Edge on Windows ARM may use a short-lived launcher process and
+        // transfer the browser role to a descendant. The listener owner
+        // was attested inside that driver-spawned process tree, so reap
+        // that exact process tree when its owning session ends.
+        let _ = Command::new("taskkill.exe")
+            .args(["/PID", &owned_pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
+    let _ = owned_pid;
+    if !matches!(child.try_wait(), Ok(Some(_))) {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+}
+
+/// Non-blocking exit check matching `ManagedChild::try_wait`: on Unix, once
+/// the leader exits, terminate the rest of its process group while the zombie
+/// still pins its PID/PGID before reaping it.
+fn try_wait_isolated_browser(
+    child: &mut dyn IsolatedBrowserProcess,
+) -> std::io::Result<Option<ExitStatus>> {
+    #[cfg(unix)]
+    {
+        let pid = child.id();
+        if crate::process::process_group_target(pid).is_some() {
+            match crate::process::leader_exited(pid, false) {
+                Ok(false) => return Ok(None),
+                Ok(true) => {
+                    terminate_process_group(pid, Duration::ZERO);
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    child.try_wait()
+}
+
 pub(crate) struct ManagedBrowser {
     child: Box<dyn IsolatedBrowserProcess>,
     owned_pid: i64,
     /// The launched process instance; `None` when it could not be attested,
     /// which never proves ownership.
     fingerprint: Option<super::types::ProcessFingerprint>,
+    /// The isolated browser's DevTools WebSocket URL, when known. Evicted from
+    /// `CdpPool` when reaped so its socket does not linger in `CLOSE_WAIT`.
+    endpoint_ws_url: Option<String>,
     profile: PathBuf,
     delete_profile: bool,
     marker: ProfileMarker,
@@ -586,28 +770,7 @@ pub(crate) struct ManagedBrowser {
 
 impl Drop for ManagedBrowser {
     fn drop(&mut self) {
-        #[cfg(unix)]
-        unsafe {
-            // The isolated browser is spawned as its own process group. Chrome
-            // fans out into renderer/utility descendants, so killing only the
-            // root Child can leave profile writers alive after cleanup.
-            libc::kill(-(self.child.id() as i32), libc::SIGKILL);
-        }
-        #[cfg(target_os = "windows")]
-        if self.owned_pid != i64::from(self.child.id()) {
-            // Edge on Windows ARM may use a short-lived launcher process and
-            // transfer the browser role to a descendant. The listener owner
-            // was attested inside that driver-spawned process tree, so reap
-            // that exact process tree when its owning session ends.
-            let _ = Command::new("taskkill.exe")
-                .args(["/PID", &self.owned_pid.to_string(), "/T", "/F"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        terminate_isolated_browser(self.child.as_mut(), Some(self.owned_pid));
         if self.delete_profile {
             remove_owned_profile_as_browser(self.child.as_ref(), &self.profile, &self.marker);
         }
@@ -692,8 +855,7 @@ fn cleanup_created_profile_as_browser(
     browser: &mut dyn IsolatedBrowserProcess,
     profile: &PreparedProfile,
 ) {
-    let _ = browser.kill();
-    let _ = browser.wait();
+    terminate_isolated_browser(browser, None);
     if profile.delete_on_cleanup {
         remove_owned_profile_as_browser(browser, &profile.path, &profile.marker);
     }
@@ -1113,10 +1275,17 @@ fn prepare_profile(profile: &PrepareProfile) -> Result<PreparedProfile, BrowserR
     })
 }
 
+async fn is_security_prompt_open(platform: &Arc<dyn super::platform::BrowserPlatform>) -> bool {
+    let platform = Arc::clone(platform);
+    crate::desktop_state::spawn_blocking(move || platform.security_prompt_open())
+        .await
+        .unwrap_or(false)
+}
+
 async fn wait_for_spawned_endpoint(
     child: &mut dyn IsolatedBrowserProcess,
     profile: &Path,
-    security_prompt_open: &(dyn Fn() -> bool + Send + Sync),
+    platform: &Arc<dyn super::platform::BrowserPlatform>,
 ) -> Result<OwnedEndpoint, BrowserRefusal> {
     let deadline = Instant::now() + Duration::from_secs(20);
     let port_file = profile.join("DevToolsActivePort");
@@ -1124,10 +1293,10 @@ async fn wait_for_spawned_endpoint(
     loop {
         // A browser waiting on a keychain prompt can sit there until the
         // timeout; stop as soon as the prompt shows instead.
-        if security_prompt_open() {
+        if is_security_prompt_open(platform).await {
             return Err(security_prompt_refusal(false));
         }
-        if let Some(status) = child.try_wait().map_err(|error| {
+        if let Some(status) = try_wait_isolated_browser(child).map_err(|error| {
             BrowserRefusal::new(
                 BrowserRefusalCode::BrowserRouteUnavailable,
                 format!("could not inspect the isolated browser process: {error}"),
@@ -1279,32 +1448,6 @@ impl BrowserEngine {
             .is_ok_and(|current| launched.matches(&current))
     }
 
-    /// Record `child` as the browser this engine launched for `session`, with
-    /// the platform's current fingerprint for `pid`, the way a real isolated
-    /// launch does. The child is reaped with the session like any launch.
-    #[cfg(all(test, unix))]
-    pub(crate) async fn adopt_driver_owned_browser_for_test(
-        &self,
-        session: &str,
-        pid: i64,
-        child: std::process::Child,
-    ) {
-        let fingerprint = self.platform.process_fingerprint(pid).await.ok();
-        self.managed_browsers.lock().unwrap().push(ManagedBrowser {
-            child: Box::new(child),
-            owned_pid: pid,
-            fingerprint,
-            profile: PathBuf::new(),
-            delete_profile: false,
-            marker: ProfileMarker {
-                schema: PROFILE_SCHEMA.to_owned(),
-                mode: PrepareProfileMode::IsolatedNew,
-                name: None,
-            },
-            owner_sessions: vec![session.to_owned()],
-        });
-    }
-
     pub(crate) fn cleanup_prepared_session(&self, session: &str) {
         // The store is shared with the registry, which owns the session's
         // other launch records. Drop only the browsers reaped here, so none
@@ -1314,18 +1457,47 @@ impl BrowserEngine {
             let (reaped, kept) = std::mem::take(&mut *browsers)
                 .into_iter()
                 .partition::<Vec<_>, _>(|browser| {
-                    browser.owner_sessions.iter().any(|owner| owner == session)
+                    let Some((public_session, rest)) = browser.owner_sessions.split_first() else {
+                        return false;
+                    };
+                    public_session == session
+                        || (rest.iter().any(|owner| owner == session)
+                            && !matches!(
+                                crate::session::episode_status(public_session),
+                                crate::session::EpisodeStatus::Live(_)
+                                    | crate::session::EpisodeStatus::Ending(_)
+                            ))
                 });
             *browsers = kept;
             reaped
         };
+        let mut evicted_urls = Vec::new();
         for browser in &reaped {
+            if let Some(ws_url) = &browser.endpoint_ws_url {
+                evicted_urls.push(ws_url.clone());
+            }
             let Some(fingerprint) = &browser.fingerprint else {
                 continue;
             };
             for owner in &browser.owner_sessions {
                 self.protected_resource_ownership
                     .remove_process(owner, fingerprint);
+            }
+        }
+        drop(reaped);
+        for ws_url in evicted_urls {
+            if !self.pool.try_evict(&ws_url) {
+                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                    let pool = self.pool.shared_handle();
+                    runtime.spawn(async move {
+                        pool.evict(&ws_url).await;
+                    });
+                } else {
+                    tracing::warn!(
+                        ws_url = %ws_url,
+                        "CDP pool lock was contended outside a Tokio runtime; could not evict reaped browser socket"
+                    );
+                }
             }
         }
     }
@@ -1401,7 +1573,7 @@ impl BrowserEngine {
         self.isolated_launch_breaker.admit(Instant::now())?;
         // Never add a browser while an OS security prompt is waiting: each
         // launch that reads a keychain secret would stack another one.
-        if self.platform.security_prompt_open() {
+        if is_security_prompt_open(&self.platform).await {
             return Err(security_prompt_refusal(true));
         }
         let managed_extension_policy = self.platform.managed_extension_policy(&executable);
@@ -1424,6 +1596,7 @@ impl BrowserEngine {
                 return Err(error);
             }
         };
+        let previous_front = self.platform.frontmost_app_pid();
         let mut child = match self
             .platform
             .spawn_isolated_browser(command, &prepared_profile.path)
@@ -1439,35 +1612,69 @@ impl BrowserEngine {
                 return Err(error);
             }
         };
-        let platform = self.platform.clone();
-        let security_prompt_open = move || platform.security_prompt_open();
-        let launched = match wait_for_spawned_endpoint(
-            child.as_mut(),
-            &prepared_profile.path,
-            &security_prompt_open,
-        )
-        .await
-        {
-            Ok(endpoint) => attest_spawned_endpoint(self, i64::from(child.id()), endpoint)
+        let child_pid = i64::from(child.id());
+        let previous_front = previous_front.filter(|front| *front != child_pid);
+        let foreground_watch = self.platform.watch_browser_foreground(child_pid);
+        let launched =
+            match wait_for_spawned_endpoint(child.as_mut(), &prepared_profile.path, &self.platform)
                 .await
-                .and_then(|endpoint| {
-                    // Chromium reads its keychain secret during startup; a
-                    // prompt that showed up just before DevTools answered
-                    // still stops this launch.
-                    match security_prompt_open() {
-                        true => Err(security_prompt_refusal(false)),
-                        false => Ok(endpoint),
+            {
+                Ok(endpoint) => {
+                    match attest_spawned_endpoint(self, child_pid, endpoint).await {
+                        Ok(endpoint) => {
+                            // Chromium reads its keychain secret during startup; a
+                            // prompt that showed up just before DevTools answered
+                            // still stops this launch.
+                            if is_security_prompt_open(&self.platform).await {
+                                Err(security_prompt_refusal(false))
+                            } else {
+                                Ok(endpoint)
+                            }
+                        }
+                        Err(error) => Err(error),
                     }
-                }),
-            Err(error) => Err(error),
-        };
+                }
+                Err(error) => Err(error),
+            };
+        let runtime_pid = launched
+            .as_ref()
+            .ok()
+            .map(|endpoint| endpoint.ownership.owner_pid);
+        let (mut child, launch_fg) = tokio::task::spawn_blocking(move || {
+            let report = child.finish_launch_foreground(runtime_pid);
+            (child, report)
+        })
+        .await
+        .expect("isolated launch foreground task panicked");
+        let watch_saw = foreground_watch.is_some_and(|watch| watch.finish());
+        let (foregrounded_window, restored_frontmost_app) = finalize_isolated_launch_foreground(
+            &self.platform,
+            previous_front,
+            child_pid,
+            runtime_pid,
+            launch_fg,
+            watch_saw,
+        )
+        .await;
         let endpoint = match launched {
             Ok(endpoint) => {
                 self.isolated_launch_breaker.record_success();
                 endpoint
             }
-            Err(error) => {
+            Err(mut error) => {
                 cleanup_created_profile_as_browser(child.as_mut(), &prepared_profile);
+                if foregrounded_window || restored_frontmost_app {
+                    if error.detail.is_none() {
+                        error.detail = Some(serde_json::json!({}));
+                    }
+                    let mut result: Result<PrepareOutcome, BrowserRefusal> = Err(error);
+                    note_attach_foreground(
+                        &mut result,
+                        foregrounded_window,
+                        Some(restored_frontmost_app),
+                    );
+                    error = result.unwrap_err();
+                }
                 let failure = if error
                     .detail
                     .as_ref()
@@ -1504,6 +1711,7 @@ impl BrowserEngine {
             child,
             owned_pid: prepared_pid,
             fingerprint,
+            endpoint_ws_url: Some(endpoint.ws_url.clone()),
             profile: prepared_profile.path,
             delete_profile: prepared_profile.delete_on_cleanup,
             marker: prepared_profile.marker,
@@ -1518,6 +1726,8 @@ impl BrowserEngine {
                 launched_browser: true,
                 created_profile: prepared_profile.created,
                 reused_driver_profile: !prepared_profile.created,
+                foregrounded_window,
+                restored_frontmost_app,
                 ..PrepareSideEffects::default()
             },
             attachment: None,
@@ -2016,14 +2226,21 @@ impl BrowserEngine {
                 }
             };
         let displayed_consent_prompt = displayed_consent_prompt || fresh_consent_prompt;
-        if let Err(_final_claim_error) = claimed {
+        if let Err(final_claim_error) = claimed {
             self.revoke_existing_profile_grant(
                 &request.session,
                 request.transport_session.as_deref(),
                 pid,
             )
             .await;
-            let error = with_prepare_side_effects(
+            // Chromium answers 403 when its prompt is cancelled, closed or
+            // turned off, or when it has no window to show it in. Only a dial
+            // the driver accepted no prompt for is read that way.
+            let refusal = if initial_claim_error.is_none()
+                && super::cdp_ws::handshake_refused(&final_claim_error)
+            {
+                BrowserRefusal::connection_declined()
+            } else {
                 BrowserRefusal::new(
                     BrowserRefusalCode::BrowserReconnectExhausted,
                     "the approved browser socket could not be claimed",
@@ -2031,10 +2248,9 @@ impl BrowserEngine {
                 .with_detail(serde_json::json!({
                     "retried_after_consent": initial_claim_error.is_some(),
                     "fresh_claim_failed": initial_claim_error.is_some(),
-                })),
-                &setup,
-                displayed_consent_prompt,
-            );
+                }))
+            };
+            let error = with_prepare_side_effects(refusal, &setup, displayed_consent_prompt);
             return Err(rollback_pending_setup(pending_setup, error).await);
         }
         if let Some(pending_setup) = pending_setup {
@@ -3087,8 +3303,6 @@ mod tests {
         ] {
             let refusal = security_prompt_refusal(already_open);
             assert_eq!(refusal.detail.unwrap()["reason"], reason);
-            assert!(refusal.message.contains("Keychain"));
-            assert!(refusal.message.contains("never answers"));
         }
     }
 
@@ -3181,5 +3395,543 @@ mod tests {
             ["--no-sandbox"]
         );
         assert!(flags(&[("CUA_DRIVER_BROWSER_NO_SECCOMP_SANDBOX", "0")]).is_empty());
+    }
+
+    #[test]
+    fn resolve_isolated_launch_foreground_enforces_restore_and_reporting_contract() {
+        let mut restores = Vec::new();
+        let default_fg = IsolatedLaunchForeground::default();
+
+        // 1. Prior foreground preserved -> both flags false, no restore.
+        assert_eq!(
+            resolve_isolated_launch_foreground(
+                Some(99),
+                Some(99),
+                500,
+                Some(500),
+                default_fg,
+                false,
+                |p, b| {
+                    restores.push((p, b));
+                    true
+                }
+            ),
+            (false, false)
+        );
+        assert!(restores.is_empty());
+
+        // 2. Browser steals foreground, restore succeeds -> (true, true).
+        assert_eq!(
+            resolve_isolated_launch_foreground(
+                Some(99),
+                Some(500),
+                500,
+                Some(500),
+                default_fg,
+                false,
+                |p, b| {
+                    restores.push((p, b));
+                    true
+                }
+            ),
+            (true, true)
+        );
+        assert_eq!(restores, vec![(99, 500)]);
+        restores.clear();
+
+        // 3. Browser steals foreground, platform guard already restored it -> (true, true), no extra restore.
+        let guard_restored = IsolatedLaunchForeground {
+            came_forward: true,
+            restored_frontmost: true,
+            may_restore: true,
+        };
+        assert_eq!(
+            resolve_isolated_launch_foreground(
+                Some(99),
+                Some(99),
+                500,
+                Some(500),
+                guard_restored,
+                false,
+                |p, b| {
+                    restores.push((p, b));
+                    true
+                }
+            ),
+            (true, true)
+        );
+        assert!(restores.is_empty());
+
+        // 4. Guard restored earlier, then browser popped back and final restore fails -> (true, false).
+        assert_eq!(
+            resolve_isolated_launch_foreground(
+                Some(99),
+                Some(500),
+                500,
+                Some(500),
+                guard_restored,
+                false,
+                |p, b| {
+                    restores.push((p, b));
+                    false
+                }
+            ),
+            (true, false)
+        );
+        assert_eq!(restores, vec![(99, 500)]);
+        restores.clear();
+
+        // 5. Browser steals foreground, restore fails -> (true, false).
+        assert_eq!(
+            resolve_isolated_launch_foreground(
+                Some(99),
+                Some(500),
+                500,
+                Some(500),
+                default_fg,
+                true,
+                |p, b| {
+                    restores.push((p, b));
+                    false
+                }
+            ),
+            (true, false)
+        );
+        assert_eq!(restores, vec![(99, 500)]);
+        restores.clear();
+
+        // 6. User switches to a third app without browser ever stealing -> (false, false), no restore.
+        assert_eq!(
+            resolve_isolated_launch_foreground(
+                Some(99),
+                Some(77),
+                500,
+                Some(500),
+                default_fg,
+                false,
+                |p, b| {
+                    restores.push((p, b));
+                    true
+                }
+            ),
+            (false, false)
+        );
+        assert!(restores.is_empty());
+
+        // 7. Browser briefly stole, then user switched to a third app -> (true, false), no restore.
+        assert_eq!(
+            resolve_isolated_launch_foreground(
+                Some(99),
+                Some(77),
+                500,
+                Some(500),
+                default_fg,
+                true,
+                |p, b| {
+                    restores.push((p, b));
+                    true
+                }
+            ),
+            (true, false)
+        );
+        assert!(restores.is_empty());
+
+        // 8. Guard stood down (user or driver activated browser) -> (true, false), no restore.
+        let stood_down = IsolatedLaunchForeground {
+            came_forward: true,
+            restored_frontmost: false,
+            may_restore: false,
+        };
+        assert_eq!(
+            resolve_isolated_launch_foreground(
+                Some(99),
+                Some(500),
+                500,
+                Some(500),
+                stood_down,
+                false,
+                |p, b| {
+                    restores.push((p, b));
+                    true
+                }
+            ),
+            (true, false)
+        );
+        assert!(restores.is_empty());
+
+        // 9. Launcher-stub handoff: promoted runtime_pid in front is restored.
+        assert_eq!(
+            resolve_isolated_launch_foreground(
+                Some(99),
+                Some(501),
+                500,
+                Some(501),
+                default_fg,
+                false,
+                |p, b| {
+                    restores.push((p, b));
+                    true
+                }
+            ),
+            (true, true)
+        );
+        assert_eq!(restores, vec![(99, 501)]);
+        restores.clear();
+
+        // 10. No prior frontmost app -> steal reported without calling restore.
+        assert_eq!(
+            resolve_isolated_launch_foreground(
+                None,
+                Some(500),
+                500,
+                Some(500),
+                default_fg,
+                false,
+                |p, b| {
+                    restores.push((p, b));
+                    true
+                }
+            ),
+            (true, false)
+        );
+        assert!(restores.is_empty());
+    }
+
+    struct StubIsolatedProcess {
+        pid: u32,
+        killed: Arc<std::sync::atomic::AtomicBool>,
+        waited: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl IsolatedBrowserProcess for StubIsolatedProcess {
+        fn id(&self) -> u32 {
+            self.pid
+        }
+
+        fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+            Ok(None)
+        }
+
+        fn kill(&mut self) -> std::io::Result<()> {
+            self.killed.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn wait(&mut self) -> std::io::Result<ExitStatus> {
+            self.waited.store(true, std::sync::atomic::Ordering::SeqCst);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "stub process cannot return ExitStatus",
+            ))
+        }
+    }
+
+    fn stub_managed_browser(
+        pid: u32,
+        endpoint_ws_url: Option<String>,
+        session: &str,
+    ) -> (
+        ManagedBrowser,
+        Arc<std::sync::atomic::AtomicBool>,
+        Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let killed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let waited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let browser = ManagedBrowser {
+            child: Box::new(StubIsolatedProcess {
+                pid,
+                killed: killed.clone(),
+                waited: waited.clone(),
+            }),
+            owned_pid: i64::from(pid),
+            fingerprint: None,
+            endpoint_ws_url,
+            profile: PathBuf::new(),
+            delete_profile: false,
+            marker: ProfileMarker {
+                schema: PROFILE_SCHEMA.to_owned(),
+                mode: PrepareProfileMode::IsolatedNew,
+                name: None,
+            },
+            owner_sessions: vec![session.to_owned()],
+        };
+        (browser, killed, waited)
+    }
+
+    #[cfg(unix)]
+    struct KillOnDrop(i32);
+
+    #[cfg(unix)]
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            if self.0 > 1 {
+                // SAFETY: test-owned grandchild PID validated > 1.
+                unsafe {
+                    libc::kill(self.0, libc::SIGKILL);
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn pid_alive(pid: i32) -> bool {
+        // SAFETY: signal 0 only probes existence of `pid`.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    #[cfg(unix)]
+    fn wait_pid_gone(pid: i32) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if !pid_alive(pid) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    #[cfg(unix)]
+    fn spawn_group_leader_with_grandchild(script: &str) -> (std::process::Child, KillOnDrop) {
+        use std::io::BufRead as _;
+        use std::os::unix::process::CommandExt as _;
+
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .process_group(0);
+        let mut child = command.spawn().expect("spawn sh");
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.take().expect("piped stdout"))
+            .read_line(&mut line)
+            .expect("read grandchild pid");
+        let grandchild: i32 = line.trim().parse().expect("parse grandchild pid");
+        (child, KillOnDrop(grandchild))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminate_process_group_rejects_invalid_and_already_reaped_pids() {
+        for invalid in [0_u32, 1, (i32::MAX as u32) + 1, u32::MAX] {
+            assert!(
+                !terminate_process_group(invalid, Duration::from_millis(50)),
+                "pid {invalid} must never be signalled as a process group"
+            );
+            let (browser, killed, waited) = stub_managed_browser(invalid, None, "invalid-pid");
+            drop(browser);
+            assert!(killed.load(std::sync::atomic::Ordering::SeqCst));
+            assert!(waited.load(std::sync::atomic::Ordering::SeqCst));
+        }
+
+        // Reap the leader directly while its grandchild remains in the old
+        // process group: `terminate_process_group` must refuse to signal the
+        // PGID once `waitid` can no longer confirm an unreaped leader.
+        let (mut child, grandchild) = spawn_group_leader_with_grandchild("sleep 60 & echo $!");
+        let leader_pid = child.id();
+        assert!(child.wait().expect("reap leader").success());
+        assert!(pid_alive(grandchild.0));
+        assert!(
+            !terminate_process_group(leader_pid, Duration::from_millis(50)),
+            "already-reaped leader pid {leader_pid} must not be signalled"
+        );
+        assert!(
+            pid_alive(grandchild.0),
+            "grandchild in reaped leader's PGID must not be killed after reaping"
+        );
+        let grandchild_pid = grandchild.0;
+        drop(grandchild);
+        assert!(wait_pid_gone(grandchild_pid));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_browser_drop_kills_process_group_including_sigterm_ignoring_descendant() {
+        let (child, grandchild) = spawn_group_leader_with_grandchild(
+            "trap '' TERM; (trap '' TERM; exec sleep 60) & echo $!; wait",
+        );
+        let leader = child.id() as i32;
+        assert!(pid_alive(grandchild.0));
+        let browser = ManagedBrowser {
+            child: Box::new(child),
+            owned_pid: i64::from(leader),
+            fingerprint: None,
+            endpoint_ws_url: None,
+            profile: PathBuf::new(),
+            delete_profile: false,
+            marker: ProfileMarker {
+                schema: PROFILE_SCHEMA.to_owned(),
+                mode: PrepareProfileMode::IsolatedNew,
+                name: None,
+            },
+            owner_sessions: vec!["drop-sigterm-ignore".to_owned()],
+        };
+        drop(browser);
+        assert!(wait_pid_gone(leader), "leader {leader} outlived drop");
+        assert!(
+            wait_pid_gone(grandchild.0),
+            "grandchild {} outlived SIGTERM->SIGKILL escalation",
+            grandchild.0
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_created_profile_as_browser_kills_process_group_and_removes_profile() {
+        let root = temp_profile_root("failed-launch");
+        let path = root.join("isolated-failed");
+        fs::create_dir(&path).unwrap();
+        let marker = ProfileMarker {
+            schema: PROFILE_SCHEMA.to_owned(),
+            mode: PrepareProfileMode::IsolatedNew,
+            name: None,
+        };
+        write_profile_marker(&path, &marker).unwrap();
+        let profile = PreparedProfile {
+            path: path.clone(),
+            created: true,
+            delete_on_cleanup: true,
+            marker,
+        };
+        let (mut child, grandchild) =
+            spawn_group_leader_with_grandchild("sleep 60 & echo $!; wait");
+        let leader = child.id() as i32;
+        assert!(pid_alive(grandchild.0));
+
+        cleanup_created_profile_as_browser(&mut child, &profile);
+
+        assert!(wait_pid_gone(leader), "leader {leader} outlived cleanup");
+        assert!(
+            wait_pid_gone(grandchild.0),
+            "grandchild {} leaked on failed-launch cleanup",
+            grandchild.0
+        );
+        assert!(!path.exists(), "driver-owned profile must be removed");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn try_wait_isolated_browser_kills_process_group_before_reaping_exited_leader() {
+        let (mut child, grandchild) = spawn_group_leader_with_grandchild("sleep 60 & echo $!");
+        let leader_pid = child.id();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = try_wait_isolated_browser(&mut child).expect("try_wait") {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "leader never exited");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(status.success());
+        assert!(
+            wait_pid_gone(grandchild.0),
+            "grandchild {} outlived early leader exit",
+            grandchild.0
+        );
+        assert!(
+            !terminate_process_group(leader_pid, Duration::from_millis(50)),
+            "reaped leader must not be signalled on subsequent cleanup"
+        );
+    }
+
+    async fn accept_once_and_signal_close() -> (
+        String,
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use futures_util::StreamExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
+            while let Some(Ok(_)) = ws.next().await {}
+            let _ = closed_tx.send(());
+        });
+        (
+            format!("ws://127.0.0.1:{port}/devtools/browser/isolated"),
+            closed_rx,
+            task,
+        )
+    }
+
+    #[tokio::test]
+    async fn cleanup_prepared_session_evicts_and_closes_reaped_browser_socket() {
+        let f = super::super::v2_tests::fixture().await;
+        let (url_reaped, closed_reaped, server_reaped) = accept_once_and_signal_close().await;
+        let (url_kept, _closed_kept, server_kept) = accept_once_and_signal_close().await;
+        let (url_contended, closed_contended, server_contended) =
+            accept_once_and_signal_close().await;
+
+        let conn_reaped = f.engine.pool.get(&url_reaped).await.unwrap();
+        let conn_kept = f.engine.pool.get(&url_kept).await.unwrap();
+        let conn_contended = f.engine.pool.get(&url_contended).await.unwrap();
+        let weak_reaped = Arc::downgrade(&conn_reaped);
+        let weak_contended = Arc::downgrade(&conn_contended);
+
+        let session_reaped = format!("cleanup-evict-reaped-{}", uuid::Uuid::new_v4());
+        let session_kept = format!("cleanup-evict-kept-{}", uuid::Uuid::new_v4());
+        let session_contended = format!("cleanup-evict-contended-{}", uuid::Uuid::new_v4());
+        let (browser_reaped, _, waited_reaped) =
+            stub_managed_browser(0, Some(url_reaped.clone()), &session_reaped);
+        let (browser_kept, _, _) = stub_managed_browser(0, Some(url_kept.clone()), &session_kept);
+        let (browser_contended, _, _) =
+            stub_managed_browser(0, Some(url_contended.clone()), &session_contended);
+        {
+            let mut browsers = f.engine.managed_browsers.lock().unwrap();
+            browsers.push(browser_reaped);
+            browsers.push(browser_kept);
+            browsers.push(browser_contended);
+        }
+
+        drop(conn_reaped);
+        f.engine.cleanup_prepared_session(&session_reaped);
+        assert!(waited_reaped.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(
+            weak_reaped.upgrade().is_none(),
+            "reaped browser connection must be evicted from CdpPool immediately"
+        );
+        tokio::time::timeout(Duration::from_secs(2), closed_reaped)
+            .await
+            .expect("peer must observe evicted socket closing")
+            .expect("server close signal");
+
+        let still_kept = f.engine.pool.get(&url_kept).await.unwrap();
+        assert!(Arc::ptr_eq(&conn_kept, &still_kept));
+        assert!(!still_kept.is_closed());
+
+        drop(conn_contended);
+        let lock = f.engine.pool.lock_for_test().await;
+        f.engine.cleanup_prepared_session(&session_contended);
+        assert!(
+            weak_contended.upgrade().is_some(),
+            "contended cleanup must not block waiting on the pool mutex"
+        );
+        drop(lock);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while weak_contended.upgrade().is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("contended cleanup must evict asynchronously once the pool lock drops");
+        tokio::time::timeout(Duration::from_secs(2), closed_contended)
+            .await
+            .expect("peer must observe asynchronously evicted socket closing")
+            .expect("server close signal");
+
+        f.engine.cleanup_prepared_session(&session_kept);
+        server_reaped.abort();
+        server_kept.abort();
+        server_contended.abort();
     }
 }

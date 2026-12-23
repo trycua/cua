@@ -86,19 +86,19 @@ pub fn schema_properties() -> Value {
         "tree_format": {
             "type": "string",
             "enum": ["markdown", "elements", "both"],
-            "description": "Which tree representation to return. Default \"markdown\": the compact `tree_markdown` only, where a row `[N]` is addressed with element_token `<snapshot_id>:N`. \"elements\": the structured `elements` array only (per-element element_token, frame, parent_index, value), plus `observations`: display-only rows such as static text, with role, label, value and frame but no element_token, for reading and verify_state only. \"both\": the two together, as before; roughly doubles the size."
+            "description": "Default \"markdown\" lists rows [N] in tree_markdown. \"elements\" returns structured rows with tokens, frames, parents and values, plus display-only observations (no tokens). \"both\" returns both formats."
         },
         "since": {
             "type": "string",
-            "description": "A `snapshot_id` from an earlier get_window_state of the same window, or \"latest\" for this window's most recent read with the same query/max_elements/max_depth. Use it on every re-read after acting. Returns only what changed against that snapshot: `+` added rows, `~` changed rows, `-` removed rows (removed ids are the old snapshot's), or `no change`. Falls back to a full read when the snapshot is unknown, expired, belongs to another window, or was read with a different query/max_elements/max_depth; `since_status` says which. The response still carries a NEW snapshot_id and its element_tokens; rows not listed keep their previous [N] unless a `reindexed:` line says otherwise. Every tree read also returns the window's `ui_tree_revision`: it stays the same while reads of the same view see the same rows, and grows when they change. Pass it as `ui_tree_revision` on an action to have the action refused with `stale_revision`, before any input, when a later read saw the tree change."
+            "description": "Diff against a snapshot_id or \"latest\" for the same window, query and limits. + added, ~ changed, - removed (old indices). Use the new snapshot_id even for unchanged rows. Indices persist unless reindexed. since_status explains a full read if the baseline is unavailable or incompatible. Pass ui_tree_revision on actions to refuse stale_revision before input if a later read saw changes."
         },
         "verbose": {
             "type": "boolean",
-            "description": "Default false. Set true to include the `_note` string and the full `background_input` capability report (macOS), which are omitted by default to save context."
+            "description": "Include _note and the full macOS background_input report. Default false."
         },
         "full_output": {
             "type": "boolean",
-            "description": "Default false. Set true to restore the previous full response: both `elements` and `tree_markdown`, all metadata, and the platform's own walk limits unless max_elements / max_depth are passed. Does not combine with `since`."
+            "description": "Both trees, all metadata and platform walk limits unless overridden. Incompatible with since. Default false."
         },
         "display_only": {
             "type": "boolean",
@@ -161,6 +161,13 @@ pub fn extend_input_schema(mut schema: Value) -> Value {
 }
 
 impl ViewOptions {
+    /// Whether the public response keeps the advisory background input report.
+    pub fn retains_background_input(&self, structured: &Value) -> bool {
+        self.full_output
+            || self.verbose
+            || structured.get("degraded").and_then(Value::as_bool) == Some(true)
+    }
+
     pub fn from_args(args: &Value) -> Result<Self, ToolResult> {
         let full_output = args.get("full_output").and_then(Value::as_bool) == Some(true);
         let tree_format = match args.get("tree_format") {
@@ -327,22 +334,34 @@ pub fn apply(
     // capture-only read that has no snapshot_id and no tree revision.
     let capture_id = registered_capture_id(structured);
     let sid = structured.get("snapshot_id").and_then(Value::as_str);
-    if sid.is_some() || revision.is_some() || capture_id.is_some() {
-        let mut identity = String::new();
-        if let Some(sid) = sid {
-            identity.push_str(&format!(" snapshot_id={sid}"));
-        }
-        if let Some(revision) = revision {
-            identity.push_str(&format!(" ui_tree_revision={revision}"));
-        }
-        if let Some(capture_id) = &capture_id {
-            identity.push_str(&format!(" capture_id={capture_id}"));
-        }
+    let shot_size = structured
+        .get("screenshot_width")
+        .and_then(Value::as_u64)
+        .zip(structured.get("screenshot_height").and_then(Value::as_u64))
+        .filter(|&(w, h)| w > 0 && h > 0);
+    if sid.is_some() || revision.is_some() || shot_size.is_some() || capture_id.is_some() {
         for part in content.iter_mut() {
             if let Content::Text { text, .. } = part {
                 if text.starts_with("window_id=") {
                     let end = text.find('\n').unwrap_or(text.len());
-                    text.insert_str(end, &identity);
+                    let mut identity = String::new();
+                    if let Some((w, h)) = shot_size {
+                        if !text[..end].contains(" size=") {
+                            identity.push_str(&format!(" size={w}x{h}"));
+                        }
+                    }
+                    if let Some(sid) = sid {
+                        identity.push_str(&format!(" snapshot_id={sid}"));
+                    }
+                    if let Some(revision) = revision {
+                        identity.push_str(&format!(" ui_tree_revision={revision}"));
+                    }
+                    if let Some(capture_id) = &capture_id {
+                        identity.push_str(&format!(" capture_id={capture_id}"));
+                    }
+                    if !identity.is_empty() {
+                        text.insert_str(end, &identity);
+                    }
                     break;
                 }
             }
@@ -683,14 +702,14 @@ fn trim_metadata(opts: &ViewOptions, structured: &mut Value) {
     if opts.verbose {
         return;
     }
-    let degraded = structured.get("degraded").and_then(Value::as_bool) == Some(true);
+    let keep_report = opts.retains_background_input(structured);
     if let Some(obj) = structured.as_object_mut() {
         obj.remove("_note");
         // Linux restates the pixel-coordinate convention on every read; the
         // tool description already carries it.
         obj.remove("frame_note");
 
-        if !degraded {
+        if !keep_report {
             obj.remove("background_input");
         }
     }
@@ -1021,7 +1040,7 @@ fn parse_rows(md: &str) -> Vec<Row> {
                 indent,
                 index,
                 identity: identity_of(indent, after),
-                key: after.to_owned(),
+                key: strip_bounds(after).to_owned(),
                 text: rest.to_owned(),
             });
         } else if let Some(last) = rows.last_mut() {
@@ -1029,13 +1048,37 @@ fn parse_rows(md: &str) -> Vec<Row> {
                 // Continuation of a multi-line row (an action name with a
                 // newline in it).
                 last.key.push('\n');
-                last.key.push_str(line);
+                last.key.push_str(strip_bounds(line));
                 last.text.push('\n');
                 last.text.push_str(line);
             }
         }
     }
     rows
+}
+
+/// Drop a trailing ` @(cx,cy) WxH` row-bounds suffix (the Linux text tree
+/// appends the element's centre and size). Geometry shifts on a scroll, a move
+/// or a relayout without the row's content changing, so the diff compares
+/// rows without it; the rendered row text keeps it.
+fn strip_bounds(s: &str) -> &str {
+    let Some(at) = s.rfind(" @(") else { return s };
+    let tail = &s[at + 3..];
+    let ok = (|| {
+        let (cx, rest) = tail.split_once(',')?;
+        let (cy, rest) = rest.split_once(") ")?;
+        let (w, h) = rest.split_once('x')?;
+        let num = |t: &str| {
+            let t = t.strip_prefix('-').unwrap_or(t);
+            !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit())
+        };
+        Some(num(cx) && num(cy) && num(w) && num(h))
+    })();
+    if ok == Some(true) {
+        &s[..at]
+    } else {
+        s
+    }
 }
 
 fn identity_of(indent: usize, after_index: &str) -> String {
@@ -1262,9 +1305,13 @@ mod tests {
     }
 
     #[test]
-    fn display_only_is_advertised_in_every_backend_schema() {
-        let schema = extend_input_schema(json!({"type": "object", "properties": {}}));
-        assert_eq!(schema["properties"]["display_only"]["type"], "boolean");
+    fn background_input_is_only_needed_when_retained() {
+        let normal = opts(json!({}));
+        assert!(!normal.retains_background_input(&json!({})));
+        assert!(!normal.retains_background_input(&json!({"degraded": false})));
+        assert!(normal.retains_background_input(&json!({"degraded": true})));
+        assert!(opts(json!({"verbose": true})).retains_background_input(&json!({})));
+        assert!(opts(json!({"full_output": true})).retains_background_input(&json!({})));
     }
 
     #[test]
@@ -1349,6 +1396,47 @@ mod tests {
     }
 
     #[test]
+    fn row_bounds_moving_is_not_a_change() {
+        // The Linux text tree ends rows with ` @(cx,cy) WxH`; a scroll or
+        // relayout shifts every one without any row's content changing.
+        let at = |dy: i64, count: &str| {
+            let mut md = String::from("- [0] frame \"W\" @(300,200) 600x400\n");
+            for i in 1..=15 {
+                md.push_str(&format!(
+                    "  - [{i}] push button \"B{i}\" [actions=[click]] @(100,{}) 80x20\n",
+                    40 + i * 21 + dy
+                ));
+            }
+            md.push_str(&format!(
+                "  - label = \"Count: {count}\" @(210,{}) 404x17\n",
+                20 + dy
+            ));
+            md
+        };
+        let old = at(0, "1");
+        let moved = at(-63, "1");
+        assert!(diff_markdown(&old, &moved).unwrap().is_empty());
+        let report = diff_markdown(&old, &at(-63, "2")).unwrap();
+        assert_eq!(
+            (
+                report.added.len(),
+                report.changed.len(),
+                report.removed.len()
+            ),
+            (0, 1, 0)
+        );
+        assert!(report
+            .render("sA", Some("sB"), None)
+            .contains("~ label = \"Count: 2\" @(210,"));
+        // Small enough that `since` returns the diff, not `too_much_changed`.
+        let new = at(-63, "2");
+        assert!(report.render_len() * 100 <= new.len() * DIFF_MAX_PERCENT_OF_FULL);
+        // Only a whole trailing suffix is dropped.
+        assert_eq!(strip_bounds("a \"x @(1,2) 3x4\" y"), "a \"x @(1,2) 3x4\" y");
+        assert_eq!(strip_bounds("a @(-1,2) 3x4"), "a");
+    }
+
+    #[test]
     fn multiline_action_rows_stay_one_row() {
         let md = "- [0] AXWindow\n  - [1] AXButton \"x\" [actions=[press,name:move\ntarget:0x0\nselector:(null)]]\n  - [2] AXButton \"y\"";
         assert_eq!(parse_rows(md).len(), 3);
@@ -1385,10 +1473,12 @@ mod tests {
         max_depth: None,
     };
     const NONE_SAVED: WalkDefaults = WalkDefaults {
+        timeout_ms: None,
         max_elements: None,
         max_depth: None,
     };
     const SAVED: WalkDefaults = WalkDefaults {
+        timeout_ms: None,
         max_elements: Some(800),
         max_depth: Some(10),
     };
@@ -1641,6 +1731,33 @@ mod tests {
             summary,
             "desktop screenshot 10x10 px (screen 20x20 px) capture_id=cap_00000001\nVisible windows:"
         );
+    }
+
+    #[test]
+    fn header_appends_screenshot_size_only_when_missing() {
+        let mut content = vec![Content::text(format!(
+            "window_id=7 pid=9 elements=4\n\n{OLD}"
+        ))];
+        let mut s = json!({
+            "window_id": 7, "pid": 9, "snapshot_id": "s000000b1",
+            "tree_markdown": OLD,
+            "screenshot_width": 1099, "screenshot_height": 696,
+            "element_count": 4,
+        });
+        apply(&opts(json!({})), &ctx(7002), &mut content, &mut s);
+        let revision = s["ui_tree_revision"].as_u64().unwrap();
+        let text = text_of(&content);
+        assert!(text.starts_with(&format!(
+            "window_id=7 pid=9 elements=4 size=1099x696 snapshot_id=s000000b1 ui_tree_revision={revision}\n"
+        )));
+
+        // Already carrying `size=` (macOS) does not duplicate it.
+        let (mut content, mut s) = payload("s000000b2", OLD);
+        s["screenshot_width"] = json!(10);
+        s["screenshot_height"] = json!(10);
+        apply(&opts(json!({})), &ctx(7003), &mut content, &mut s);
+        let text = text_of(&content);
+        assert_eq!(text.matches("size=10x10").count(), 1, "{text}");
     }
 
     #[test]

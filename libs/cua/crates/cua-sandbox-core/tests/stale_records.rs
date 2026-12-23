@@ -174,6 +174,11 @@ async fn a_vm_stopped_by_a_reboot_is_listed_stopped() {
     let list = sbx.list().await.unwrap();
     assert_eq!(status_of(&list, "cua-e2e-mac"), Status::Stopped);
     assert_eq!(
+        sbx.power_state("cua-e2e-mac"),
+        Some(cua_sandbox_core::PowerState::Stopped),
+        "listing reconciles the stale state file for readers of power_state"
+    );
+    assert_eq!(
         sbx.get("cua-e2e-mac").await.unwrap().status,
         Status::Stopped
     );

@@ -74,7 +74,7 @@ fn strip_prefix_ignore_ascii_case<'a>(value: &'a str, prefix: &str) -> Option<&'
 /// Network, device, volume-GUID, relative, and drive-relative paths return
 /// `None`, as do paths with `.` or `..` components, so a redirect can never
 /// leave the local drive namespace or escape its claimed layout.
-fn drive_components(path: &str) -> Option<Vec<String>> {
+pub(crate) fn drive_components(path: &str) -> Option<Vec<String>> {
     let plain = plain_windows_path(path)?;
     let bytes = plain.as_bytes();
     if bytes.len() < 3
@@ -114,7 +114,7 @@ fn same_component(left: &str, right: &str) -> bool {
     left == right || left.to_lowercase() == right.to_lowercase()
 }
 
-fn same_components(left: &[String], right: &[String]) -> bool {
+pub(crate) fn same_components(left: &[String], right: &[String]) -> bool {
     left.len() == right.len()
         && left
             .iter()

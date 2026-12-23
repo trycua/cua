@@ -438,12 +438,7 @@ async fn handle_request(
             }
         }
         "call" => {
-            let raw = req.name.as_deref().unwrap_or("").to_owned();
-            let tool_name = if raw == "type_text_chars" {
-                "type_text".to_owned()
-            } else {
-                raw
-            };
+            let tool_name = req.name.unwrap_or_default();
             let args = req
                 .args
                 .unwrap_or(serde_json::Value::Object(serde_json::Map::new()));

@@ -25,7 +25,18 @@ for color in [(1, 0, 0), (0, 0, 1)]:
     text.get_buffer().set_text('no semantic action')
     text.set_halign(Gtk.Align.START)
     text.set_valign(Gtk.Align.START)
-    panel.add(text)
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+    bar = Gtk.MenuBar()
+    menu = Gtk.MenuItem(label="Fixture")
+    choices = Gtk.Menu()
+    command = Gtk.MenuItem(label="Mark")
+    command.connect("activate", lambda _, target=text: target.get_buffer().set_text("marked no semantic action"))
+    choices.append(command)
+    menu.set_submenu(choices)
+    bar.append(menu)
+    box.pack_start(bar, False, False, 0)
+    box.pack_start(text, False, False, 0)
+    panel.add(box)
     window.add(panel)
     window.show_all()
     window.fullscreen()
@@ -33,6 +44,7 @@ for color in [(1, 0, 0), (0, 0, 1)]:
 def command(source, condition):
     line = sys.stdin.readline().strip()
     if line == 'close-first': windows[0].destroy()
+    elif line == 'rename-second': windows[1].set_title('Blue KWin fixture')
     elif line == 'minimize-second': windows[1].iconify()
     elif line == 'resize-second': windows[1].unfullscreen(); windows[1].resize(400, 240)
     elif line == 'raise-first': windows[0].present()
@@ -83,10 +95,21 @@ fn set_kwin_capture(driver: &McpDriver, value: &str) {
     std::fs::write(dir.join("kwin-window-capture"), value).unwrap();
 }
 
-/// A capture that returned the tree with the typed soft refusal, no pixels.
-fn capture_unproven(response: &cua_driver_testkit::ToolResponse) -> bool {
-    !response.is_error()
-        && response.structured()["screenshot_error"]["code"] == "surface_identity_unproven"
+fn assert_no_capture(response: &cua_driver_testkit::ToolResponse, code: &str) {
+    let data = response.structured();
+    assert_eq!(
+        data["screenshot_error"]["code"],
+        code,
+        "{}",
+        response.text()
+    );
+    assert_eq!(data["screenshot_frame_valid"], false);
+    assert!(data.get("capture_id").is_none());
+    assert!(response.raw["result"]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|item| item["type"] != "image"));
 }
 
 /// A refusal with exactly this code: some routes report it as a structured
@@ -235,7 +258,6 @@ fn same_pid_same_title_windows_capture_exact_surfaces_without_a_helper() {
     for (tool, mut request) in [
         ("press_key", json!({"key": "a"})),
         ("type_text", json!({"text": "a"})),
-        ("type_text_chars", json!({"text": "a"})),
         ("hotkey", json!({"keys": ["ctrl", "a"]})),
         ("click", point.clone()),
         ("right_click", point.clone()),
@@ -260,11 +282,67 @@ fn same_pid_same_title_windows_capture_exact_surfaces_without_a_helper() {
         );
         assert_eq!(z_index(&mut driver), covered_z, "{tool} raised the window");
     }
-    // An element with no semantic action has no pointer fallback on this handle.
-    let state = driver.call(
+    let ambiguous = driver.call(
         "get_window_state",
         json!({"pid": pid, "window_id": covered["window_id"], "include_screenshot": false}),
     );
+    assert_eq!(ambiguous.structured()["degraded"], true);
+    assert!(ambiguous.structured().get("snapshot_id").is_none());
+    assert_eq!(ambiguous.structured()["element_count"], 0);
+    let menu_args = json!({
+        "pid": pid, "window_id": covered["window_id"],
+        "path": ["Fixture", "Mark"], "delivery_mode": "background"
+    });
+    let refused = driver.call("invoke_menu", menu_args.clone());
+    assert!(refused.is_error(), "{}", refused.text());
+    assert_eq!(z_index(&mut driver), covered_z);
+    writeln!(input, "rename-second").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let response = driver.call("list_windows", json!({"pid": pid}));
+        if response.structured()["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["window_id"] == covered["window_id"] && w["title"] == "Blue KWin fixture")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "fixture rename: {}",
+            response.text()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let menu = driver.call("invoke_menu", menu_args);
+    assert!(!menu.is_error(), "{}", menu.text());
+    assert_eq!(
+        menu.structured()["delivery"]["mode"],
+        "background",
+        "{}",
+        menu.raw
+    );
+    assert_eq!(z_index(&mut driver), covered_z);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let state = loop {
+        let response = driver.call(
+            "get_window_state",
+            json!({"pid": pid, "window_id": covered["window_id"], "include_screenshot": false}),
+        );
+        if response.structured()["tree_markdown"]
+            .as_str()
+            .is_some_and(|tree| tree.contains("marked no semantic action"))
+        {
+            break response;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "menu effect: {}",
+            response.text()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
     let snapshot = state.structured()["snapshot_id"]
         .as_str()
         .unwrap()
@@ -332,7 +410,8 @@ fn same_pid_same_title_windows_capture_exact_surfaces_without_a_helper() {
     let closed = driver.call("get_window_state", json!({
         "pid": pid, "window_id": windows[first]["window_id"], "include_accessibility_tree": false,
     }));
-    assert!(capture_unproven(&closed), "{}", closed.text());
+    assert!(closed.is_error());
+    assert_no_capture(&closed, "surface_identity_unproven");
     let remaining = driver.call("list_windows", json!({"pid": pid}));
     assert_eq!(
         remaining.structured()["windows"].as_array().unwrap().len(),
@@ -368,7 +447,8 @@ fn same_pid_same_title_windows_capture_exact_surfaces_without_a_helper() {
             "pid": pid, "window_id": resized["window_id"], "include_accessibility_tree": false,
         }),
     );
-    assert!(capture_unproven(&off), "{}", off.text());
+    assert!(off.is_error());
+    assert_no_capture(&off, "surface_identity_unproven");
     set_kwin_capture(&driver, "on");
     assert_eq!(capture(&mut driver, pid, &resized), [0, 0, 255, 255]);
     writeln!(input, "minimize-second").unwrap();
@@ -384,6 +464,20 @@ fn same_pid_same_title_windows_capture_exact_surfaces_without_a_helper() {
             response.text()
         );
         std::thread::sleep(Duration::from_millis(100));
+    }
+    for tree in [true, false] {
+        let response = driver.call(
+            "get_window_state",
+            json!({"pid": pid, "window_id": resized["window_id"], "include_accessibility_tree": tree}),
+        );
+        assert_eq!(response.is_error(), !tree, "{}", response.text());
+        assert_no_capture(&response, "window_minimized");
+        if tree {
+            assert!(response.structured()["tree_markdown"]
+                .as_str()
+                .unwrap()
+                .contains("no semantic action"));
+        }
     }
     writeln!(input, "quit").unwrap();
 }

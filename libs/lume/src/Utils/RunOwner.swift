@@ -32,14 +32,27 @@ struct RunOwner: Codable, Equatable {
         if Self.load(url) == self { try? FileManager.default.removeItem(at: url) }
     }
 
+    /// Reports whether an exclusive advisory lock is currently held on `url`
+    /// without acquiring or modifying any lock.
+    ///
+    /// Probes with `F_OFD_GETLK` and `F_RDLCK` so shared `flock` holders and
+    /// concurrent status queries neither report false positives nor contend
+    /// with a starting `VM.run` calling `flock(LOCK_EX | LOCK_NB)`. On macOS
+    /// `F_OFD_GETLK` sees `flock(2)` locks (including on another open file
+    /// description in the same process), and closing the probe descriptor
+    /// leaves `flock` locks on other descriptors intact.
     static func lockHeld(_ url: URL) -> Bool? {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
-        defer { try? handle.close() }
-        if flock(handle.fileDescriptor, LOCK_EX | LOCK_NB) == 0 {
-            flock(handle.fileDescriptor, LOCK_UN)
-            return false
-        }
-        return errno == EWOULDBLOCK ? true : nil
+        let fd = Darwin.open(url.path, O_RDONLY | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+        var query = Darwin.flock()
+        query.l_start = 0
+        query.l_len = 0
+        query.l_pid = 0
+        query.l_type = Int16(F_RDLCK)
+        query.l_whence = Int16(SEEK_SET)
+        guard Darwin.fcntl(fd, F_OFD_GETLK, &query) != -1 else { return nil }
+        return query.l_type != Int16(F_UNLCK)
     }
 
     func verified(record: URL, config: URL, probe: any RunLockProbe) -> Bool {

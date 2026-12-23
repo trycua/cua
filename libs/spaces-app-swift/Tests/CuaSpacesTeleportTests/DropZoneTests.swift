@@ -10,12 +10,6 @@ import Testing
 @testable import CuaSpacesTeleport
 
 @Suite(.serialized) @MainActor final class DropZoneTests {
-    @Test func testDropZoneWording() {
-        XCTAssertEqual(TeleportDropZone.caption, "Drop a file or window")
-        XCTAssertEqual(TeleportDropZone.sendFileTitle, "Send file\u{2026}")
-        XCTAssertEqual(TeleportDropZone.teleportAppTitle, "Teleport an app\u{2026}")
-    }
-
     @Test func testDropZoneRoutesFilesWithoutTeleport() {
         let file = URL(fileURLWithPath: "/tmp/report.pdf")
         XCTAssertEqual(TeleportDropZone.route([file], teleport: nil), .files([file]))

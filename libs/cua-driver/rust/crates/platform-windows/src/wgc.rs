@@ -21,13 +21,15 @@
 //!   device — could be optimized later, but a single-shot screenshot
 //!   tool isn't the place to fight that.
 
+pub mod live;
+
 use anyhow::{bail, Context, Result};
 use std::time::Duration;
 
 use windows::{
     core::Interface,
     Graphics::{
-        Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem},
+        Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession},
         DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat},
     },
     Win32::{
@@ -65,10 +67,23 @@ pub fn screenshot_window_via_wgc_software(hwnd: u64) -> Result<(Vec<u8>, u32, u3
     unsafe { wgc_capture_impl(HWND(hwnd as *mut _), D3D_DRIVER_TYPE_WARP) }
 }
 
-unsafe fn wgc_capture_impl(
-    hwnd: HWND,
-    driver_type: D3D_DRIVER_TYPE,
-) -> Result<(Vec<u8>, u32, u32)> {
+struct WindowCapture {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    pool: Direct3D11CaptureFramePool,
+    session: GraphicsCaptureSession,
+}
+
+impl Drop for WindowCapture {
+    fn drop(&mut self) {
+        let _ = self.session.Close();
+        let _ = self.pool.Close();
+    }
+}
+
+// Resolve the exact HWND before creating a D3D device. An unsupported
+// surface cannot be made capturable by switching from hardware to WARP.
+unsafe fn capture_item(hwnd: HWND) -> Result<GraphicsCaptureItem> {
     if IsIconic(hwnd).as_bool() {
         bail!(
             "WGC cannot capture a minimized window (no rendered content). \
@@ -77,6 +92,34 @@ unsafe fn wgc_capture_impl(
              UIA tree for a minimized window (the screenshot is reported \
              unavailable)."
         );
+    }
+
+    let interop_factory: IGraphicsCaptureItemInterop =
+        windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+            .context("IGraphicsCaptureItemInterop activation factory")?;
+    interop_factory.CreateForWindow(hwnd).context(
+        "IGraphicsCaptureItemInterop::CreateForWindow failed — \
+             requires Win10 1903+ and the target window must exist",
+    )
+}
+
+unsafe fn create_capture(
+    item: &GraphicsCaptureItem,
+    driver_type: D3D_DRIVER_TYPE,
+    continuous: bool,
+) -> Result<WindowCapture> {
+    let item_size = item.Size().context("GraphicsCaptureItem::Size")?;
+    if item_size.Width <= 0 || item_size.Height <= 0 {
+        bail!(
+            "WGC item size is {}x{} — target may be hidden/cloaked. \
+             Try restoring the window or use UIA.",
+            item_size.Width,
+            item_size.Height
+        );
+    }
+
+    if continuous && i64::from(item_size.Width) * i64::from(item_size.Height) > 4096 * 2160 {
+        bail!("window exceeds live frame pool budget");
     }
 
     // 1. D3D11 device — feature level 11.0 + BGRA support (required by WGC).
@@ -110,25 +153,7 @@ unsafe fn wgc_capture_impl(
         .cast()
         .context("CreateDirect3D11DeviceFromDXGIDevice → IDirect3DDevice cast")?;
 
-    // 3. GraphicsCaptureItem for our target HWND.
-    let interop_factory: IGraphicsCaptureItemInterop =
-        windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
-            .context("IGraphicsCaptureItemInterop activation factory")?;
-    let item: GraphicsCaptureItem = interop_factory.CreateForWindow(hwnd).context(
-        "IGraphicsCaptureItemInterop::CreateForWindow failed — \
-             requires Win10 1903+ and the target window must exist",
-    )?;
-    let item_size = item.Size().context("GraphicsCaptureItem::Size")?;
-    if item_size.Width <= 0 || item_size.Height <= 0 {
-        bail!(
-            "WGC item size is {}x{} — target may be hidden/cloaked. \
-             Try restoring the window or use UIA.",
-            item_size.Width,
-            item_size.Height
-        );
-    }
-
-    // 4. Frame pool + capture session.
+    // 3. Frame pool + capture session.
     //    `CreateFreeThreaded` (not `Create`) — `Create` requires the
     //    calling thread to have a CoreDispatcher/event loop running
     //    for FrameArrived to fire, which we don't have inside a
@@ -149,16 +174,35 @@ unsafe fn wgc_capture_impl(
     )
     .context("Direct3D11CaptureFramePool::CreateFreeThreaded")?;
     let session = pool
-        .CreateCaptureSession(&item)
+        .CreateCaptureSession(item)
         .context("Direct3D11CaptureFramePool::CreateCaptureSession")?;
 
-    // 5. Hide the WGC capture indicator (yellow border) if the build
+    // 4. Hide the WGC capture indicator (yellow border) if the build
     //    supports it. Available since Win11 (IsBorderRequired property).
     //    Best-effort — older Win10 won't have the setter; ignore failure.
-    let _ = session.SetIsBorderRequired(false);
+    if !continuous {
+        let _ = session.SetIsBorderRequired(false);
+    }
     let _ = session.SetIsCursorCaptureEnabled(false);
 
-    // 6. Start capture, then poll TryGetNextFrame until a frame is
+    Ok(WindowCapture {
+        device: d3d_device,
+        context: d3d_context,
+        session,
+        pool,
+    })
+}
+
+unsafe fn wgc_capture_impl(
+    hwnd: HWND,
+    driver_type: D3D_DRIVER_TYPE,
+) -> Result<(Vec<u8>, u32, u32)> {
+    let item = capture_item(hwnd)?;
+    let capture = create_capture(&item, driver_type, false)?;
+    let d3d_device = &capture.device;
+    let d3d_context = &capture.context;
+    let pool = &capture.pool;
+    // 5. Start capture, then poll TryGetNextFrame until a frame is
     //    available or we time out. We tried FrameArrived events first
     //    (both `Create` and `CreateFreeThreaded` pool variants) but
     //    the event never fired in our daemon's thread environment —
@@ -168,7 +212,8 @@ unsafe fn wgc_capture_impl(
     //    NULL until one's available. 50 ms polling interval keeps the
     //    "frame finally arrived" detection latency low without burning
     //    CPU on a tight spin.
-    session
+    capture
+        .session
         .StartCapture()
         .context("GraphicsCaptureSession::StartCapture")?;
 
@@ -195,7 +240,7 @@ unsafe fn wgc_capture_impl(
         )
     })?;
 
-    // 8. Pull the underlying ID3D11Texture2D out of the WinRT frame
+    // 6. Pull the underlying ID3D11Texture2D out of the WinRT frame
     //    surface via the IDirect3DDxgiInterfaceAccess shim.
     let surface = frame.Surface().context("frame.Surface")?;
     let access: IDirect3DDxgiInterfaceAccess = surface
@@ -205,7 +250,7 @@ unsafe fn wgc_capture_impl(
         .GetInterface()
         .context("IDirect3DDxgiInterfaceAccess::GetInterface(ID3D11Texture2D)")?;
 
-    // 9. Create a staging texture we can map for CPU read, copy frame in.
+    // 7. Create a staging texture we can map for CPU read, copy frame in.
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     frame_texture.GetDesc(&mut desc);
     desc.Usage = D3D11_USAGE_STAGING;
@@ -219,7 +264,7 @@ unsafe fn wgc_capture_impl(
     let staging = staging.context("CreateTexture2D returned a None texture")?;
     d3d_context.CopyResource(&staging, &frame_texture);
 
-    // 10. Map the staging texture, copy BGRA out row-by-row (RowPitch may
+    // 8. Map the staging texture, copy BGRA out row-by-row (RowPitch may
     //     be padded — can't just copy `Width * 4 * Height` straight).
     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
     d3d_context
@@ -238,12 +283,6 @@ unsafe fn wgc_capture_impl(
         );
     }
     d3d_context.Unmap(&staging, 0);
-
-    // 11. Cleanup: close the session and pool explicitly. RAII would
-    //     handle this but being explicit makes the lifetimes easier to
-    //     audit. (No FrameArrived to unhook — we polled instead.)
-    let _ = session.Close();
-    let _ = pool.Close();
 
     Ok((bgra, desc.Width, desc.Height))
 }

@@ -26,6 +26,17 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 keyring = { version = "3", default-features = false, features = ["apple-native", "windows-native"] }
 
+# Windows DPAPI (`CryptProtectData` / `CryptUnprotectData`, current-user scope)
+# for `CUA_CREDENTIAL_STORE=dpapi` and automatic fallback when Credential
+# Manager refuses a write (such as Win32 error 8, ERROR_NOT_ENOUGH_MEMORY).
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_System_Memory",
+] }
+zeroize = "1"
+
 # Checks this process's own code signature: only Cua-signed builds use the
 # macOS keychain (an ad-hoc build is a new app to macOS on every rebuild).
 [target.'cfg(target_os = "macos")'.dependencies]

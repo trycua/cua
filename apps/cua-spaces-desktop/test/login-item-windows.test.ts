@@ -50,7 +50,7 @@ vi.mock("electron", () => ({
   shell: { openExternal: vi.fn(), openPath: vi.fn() },
 }));
 
-const { WindowsLoginItem, windowsLoginOptions, WINDOWS_RUN_NAME, HIDDEN_ARG } = await import("../src/login-item");
+const { WindowsLoginItem, windowsLoginOptions, HIDDEN_ARG } = await import("../src/login-item");
 
 describe("launch at login on Windows", () => {
   beforeEach(() => {
@@ -70,7 +70,6 @@ describe("launch at login on Windows", () => {
   });
 
   it("names the entry after the AppUserModelID, the name Electron reads it under", () => {
-    expect(WINDOWS_RUN_NAME).toBe(AUMID);
     expect(windowsLoginOptions(EXE)).toEqual({ name: AUMID, path: `"${EXE}"`, args: [HIDDEN_ARG] });
   });
 

@@ -33,9 +33,7 @@ def request() -> DecisionRequest:
             "capture_id": "cap-1",
             "snapshot_id": "snap-1",
             "regions": [],
-            "elements": [
-                {"role_class": "button", "label": "Submit", "state": "enabled"}
-            ],
+            "elements": [{"role_class": "button", "label": "Submit", "state": "enabled"}],
             "progress": [{"step": "fill field", "done": 1, "required": 1}],
             "history": [{"selected_id": "type-value"}],
             "candidates": [
@@ -233,13 +231,15 @@ class ModelTest(unittest.TestCase):
     def test_wire_reconstruction_keeps_candidates_and_progress(self) -> None:
         wire = decision_request_wire(request())
         self.assertEqual(wire["schema"], REQUEST_SCHEMA_V2)
-        self.assertEqual([item["id"] for item in wire["candidates"]], [
-            "submit",
-            "reobserve",
-            "abstain",
-        ])
+        self.assertEqual(
+            [item["id"] for item in wire["candidates"]],
+            [
+                "submit",
+                "reobserve",
+                "abstain",
+            ],
+        )
         self.assertEqual(wire["progress"][0]["required"], 1)
-
 
 
 class _Loopback:
@@ -292,9 +292,7 @@ class _Loopback:
 
 class LoopbackHttpTest(unittest.TestCase):
     def _model(self, server: _Loopback) -> OpenJevDecisionModel:
-        return OpenJevDecisionModel(
-            OpenJevConfig(server.base_url, timeout_ms=2_000)
-        )
+        return OpenJevDecisionModel(OpenJevConfig(server.base_url, timeout_ms=2_000))
 
     def test_valid_loopback_response_selects_supplied_id(self) -> None:
         server = _Loopback("ok", json.dumps(good_response()).encode())
@@ -364,6 +362,7 @@ class LoopbackHttpTest(unittest.TestCase):
         self.assertEqual(caught.exception.code, "response_too_large")
         self.assertEqual(server.hits, ["/v1/systemone"])
 
+
 class CliLoopbackHttpTest(unittest.TestCase):
     """Exercise the supported CLI, not an injected adapter transport."""
 
@@ -383,11 +382,8 @@ class CliLoopbackHttpTest(unittest.TestCase):
             OPENJEV_TIMEOUT_MS="2000",
         )
         return subprocess.run(
-            [sys.executable, str(BASE / "python/choose_decision.py"),
-             "--model", "openjev"],
-            input=json.dumps(
-                decision_request_wire(request()) if value is None else value
-            ),
+            [sys.executable, str(BASE / "python/choose_decision.py"), "--model", "openjev"],
+            input=json.dumps(decision_request_wire(request()) if value is None else value),
             text=True,
             capture_output=True,
             check=False,
@@ -409,9 +405,7 @@ class CliLoopbackHttpTest(unittest.TestCase):
         self.assertEqual(result["model"], "openjev-fixture")
         self.assertEqual(server.hits, ["/v1/systemone"])
         self.assertEqual(server.requests[0]["model"], "cli-loopback")
-        self.assertEqual(
-            server.requests[0]["state"], decision_request_wire(request())
-        )
+        self.assertEqual(server.requests[0]["state"], decision_request_wire(request()))
         self.assertEqual(
             server.requests[0]["questions"]["candidate"]["criteria"],
             request().criteria,

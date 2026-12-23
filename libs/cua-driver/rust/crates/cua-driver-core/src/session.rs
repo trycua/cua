@@ -28,8 +28,6 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-use cua_driver_contract::CaptureScope;
-
 pub const DEFAULT_SESSION_IDLE_TTL: Duration = Duration::from_secs(5 * 60);
 
 type SessionEndHook = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
@@ -113,6 +111,18 @@ pub enum SessionClientKind {
     TypescriptSdk,
 }
 
+impl SessionClientKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cli => "cli",
+            Self::Direct => "direct",
+            Self::Mcp => "mcp",
+            Self::PythonSdk => "python_sdk",
+            Self::TypescriptSdk => "typescript_sdk",
+        }
+    }
+}
+
 pub fn infer_transport_metadata(owner: &str) -> (SessionTransport, SessionClientKind) {
     if owner.contains(":http-") {
         (SessionTransport::McpHttp, SessionClientKind::Mcp)
@@ -131,13 +141,11 @@ pub struct SessionStartObservation {
     pub revived: bool,
     pub transport: SessionTransport,
     pub client_kind: SessionClientKind,
-    pub capture_scope: CaptureScope,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionObservationState {
     pub ended: bool,
-    pub capture_scope: CaptureScope,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -748,22 +756,7 @@ impl Lifecycle {
     /// Forget closed owners past [`CLOSED_OWNER_GRACE`] that no labelled
     /// episode, live or ended, names.
     fn forget_closed_owners(&mut self, now: Instant) {
-        if self
-            .closed_transports
-            .values()
-            .all(|closed_at| now.saturating_duration_since(*closed_at) < CLOSED_OWNER_GRACE)
-        {
-            return;
-        }
-        let named = self
-            .episodes
-            .iter()
-            .filter_map(|(id, episode)| episode.owner().filter(|owner| *owner != id.as_str()))
-            .collect::<HashSet<_>>();
-        self.closed_transports.retain(|owner, closed_at| {
-            now.saturating_duration_since(*closed_at) < CLOSED_OWNER_GRACE
-                || named.contains(owner.as_str())
-        });
+        forget_closed_owners_in(&self.episodes, &mut self.closed_transports, now);
     }
 
     /// Ids whose episode is live or ending and passes `keep`.
@@ -785,6 +778,31 @@ impl Lifecycle {
             .map(|(id, _)| id.clone())
             .collect()
     }
+}
+
+/// Forget closed owners in `closed` past [`CLOSED_OWNER_GRACE`] that no
+/// labelled episode in `episodes`, live or ended, names. Split from
+/// [`Lifecycle::forget_closed_owners`] so a test can prune its own copy
+/// instead of the process-global set that parallel tests share.
+fn forget_closed_owners_in(
+    episodes: &HashMap<String, Episode>,
+    closed: &mut HashMap<String, Instant>,
+    now: Instant,
+) {
+    if closed
+        .values()
+        .all(|closed_at| now.saturating_duration_since(*closed_at) < CLOSED_OWNER_GRACE)
+    {
+        return;
+    }
+    let named = episodes
+        .iter()
+        .filter_map(|(id, episode)| episode.owner().filter(|owner| *owner != id.as_str()))
+        .collect::<HashSet<_>>();
+    closed.retain(|owner, closed_at| {
+        now.saturating_duration_since(*closed_at) < CLOSED_OWNER_GRACE
+            || named.contains(owner.as_str())
+    });
 }
 
 #[derive(Debug, Clone)]
@@ -1054,25 +1072,15 @@ pub fn activate_or_revive_session_for_owner(
     transport: SessionTransport,
     client_kind: SessionClientKind,
     idle_ttl: Option<Duration>,
-) -> Result<bool, &'static str> {
-    let refused = |refusal: DispatchRefusal| match refusal {
-        DispatchRefusal::CleanupIncomplete => {
-            "session cleanup is incomplete; retry end_session before revival"
-        }
-        _ => "session is not available to this transport",
-    };
-    let claimed = lifecycle()
-        .claim(session_id, owner_transport, Claim::Start)
-        .map_err(refused)?;
+) -> Result<bool, DispatchRefusal> {
+    let claimed = lifecycle().claim(session_id, owner_transport, Claim::Start)?;
     if claimed == Claimed::Replaces && !retry_session_cleanup(session_id).complete {
-        return Err(refused(DispatchRefusal::CleanupIncomplete));
+        return Err(DispatchRefusal::CleanupIncomplete);
     }
     let mut lifecycle = lifecycle();
-    let claimed = lifecycle
-        .claim(session_id, owner_transport, Claim::Start)
-        .map_err(refused)?;
+    let claimed = lifecycle.claim(session_id, owner_transport, Claim::Start)?;
     if claimed == Claimed::Replaces && lifecycle.cleanup_pending(session_id) {
-        return Err(refused(DispatchRefusal::CleanupIncomplete));
+        return Err(DispatchRefusal::CleanupIncomplete);
     }
     lifecycle.bind(
         claimed,
@@ -1364,17 +1372,6 @@ pub fn begin_tool_call_with_state(
         return None;
     }
 
-    let capture_scope = if is_start {
-        args.get("capture_scope")
-            .cloned()
-            .and_then(|value| serde_json::from_value(value).ok())
-            .unwrap_or_default()
-    } else {
-        observed_state
-            .map(|state| state.capture_scope)
-            .or_else(|| crate::capture_scope::get_session(session_id).map(|state| state.policy))
-            .unwrap_or_default()
-    };
     let capture_modality = capture_modality_for(tool_name, args);
     if !is_end {
         if let Some(observer) = SESSION_OBSERVER.get() {
@@ -1389,7 +1386,6 @@ pub fn begin_tool_call_with_state(
                     revived,
                     transport,
                     client_kind,
-                    capture_scope,
                 },
             );
         }
@@ -1398,10 +1394,7 @@ pub fn begin_tool_call_with_state(
     SESSION_OBSERVER.get().map(|_| SessionToolContext {
         session_id: session_id.to_owned(),
         transport,
-        computer_action: crate::server::is_computer_action(
-            tool_name,
-            crate::server::tool_operation(tool_name, Some(args)),
-        ),
+        computer_action: crate::server::is_computer_action(tool_name),
         capture_modality,
     })
 }
@@ -1843,9 +1836,6 @@ pub fn retry_session_cleanup(session_id: &str) -> SessionCleanupReport {
         )
     };
 
-    // Part of the tracked cleanup, so a revival waiting on it cannot have
-    // its new capture policy cleared by this end.
-    crate::capture_scope::clear_session(session_id);
     let mut successes = Vec::new();
     let mut failures = Vec::new();
     let mut lifecycle = loop {
@@ -1978,19 +1968,15 @@ fn revoke_sessions_matching(keep: impl Fn(&str) -> bool) -> usize {
 /// otherwise an operator revocation could be bypassed by reusing the same
 /// public session label on another transport.
 pub fn forget_ended_sessions_with_prefix(prefix: &str) -> usize {
-    let forgotten = {
-        let mut lifecycle = lifecycle();
-        let before = lifecycle.episodes.len();
-        lifecycle
-            .episodes
-            .retain(|session, episode| !session.starts_with(prefix) || episode.live().is_some());
-        lifecycle
-            .closed_transports
-            .retain(|owner, _| !owner.starts_with(prefix));
-        before - lifecycle.episodes.len()
-    };
-    crate::capture_scope::clear_sessions_with_prefix(prefix);
-    forgotten
+    let mut lifecycle = lifecycle();
+    let before = lifecycle.episodes.len();
+    lifecycle
+        .episodes
+        .retain(|session, episode| !session.starts_with(prefix) || episode.live().is_some());
+    lifecycle
+        .closed_transports
+        .retain(|owner, _| !owner.starts_with(prefix));
+    before - lifecycle.episodes.len()
 }
 
 /// Whether `fire_session_end` has already run for this `session_id`. The
@@ -2281,6 +2267,56 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Barrier};
 
+    #[test]
+    fn session_metadata_spellings_match_the_contract_serialization() {
+        use cua_driver_contract::{SessionClientKindOutput, SessionTransportOutput};
+        let transports = [
+            (SessionTransport::Cli, SessionTransportOutput::Cli, "cli"),
+            (
+                SessionTransport::Daemon,
+                SessionTransportOutput::Daemon,
+                "daemon",
+            ),
+            (
+                SessionTransport::McpStdio,
+                SessionTransportOutput::McpStdio,
+                "mcp_stdio",
+            ),
+            (
+                SessionTransport::McpHttp,
+                SessionTransportOutput::McpHttp,
+                "mcp_http",
+            ),
+        ];
+        for (transport, output, spelling) in transports {
+            assert_eq!(transport.as_str(), spelling);
+            assert_eq!(serde_json::to_value(output).unwrap(), spelling);
+        }
+        let client_kinds = [
+            (SessionClientKind::Cli, SessionClientKindOutput::Cli, "cli"),
+            (
+                SessionClientKind::Direct,
+                SessionClientKindOutput::Direct,
+                "direct",
+            ),
+            (SessionClientKind::Mcp, SessionClientKindOutput::Mcp, "mcp"),
+            (
+                SessionClientKind::PythonSdk,
+                SessionClientKindOutput::PythonSdk,
+                "python_sdk",
+            ),
+            (
+                SessionClientKind::TypescriptSdk,
+                SessionClientKindOutput::TypescriptSdk,
+                "typescript_sdk",
+            ),
+        ];
+        for (kind, output, spelling) in client_kinds {
+            assert_eq!(kind.as_str(), spelling);
+            assert_eq!(serde_json::to_value(output).unwrap(), spelling);
+        }
+    }
+
     /// A slow session-end hook (the browser hook turning remote debugging back
     /// off) must not stall the daemon's runtime: on a multi-thread runtime
     /// whose only worker runs `end_session`, a timer task spawned meanwhile
@@ -2385,44 +2421,10 @@ mod tests {
     }
 
     #[test]
-    fn browser_mutations_are_computer_actions_but_reads_and_prepare_are_not() {
-        let args = serde_json::json!({"session": "test-session"});
-        for tool_name in [
-            "browser_navigate",
-            "browser_motion_policy",
-            "browser_click",
-            "browser_type",
-            "browser_set_input_files",
-            "browser_download",
-            "browser_pointer",
-        ] {
-            let operation = crate::server::tool_operation(tool_name, Some(&args));
-            assert!(
-                crate::server::is_computer_action(tool_name, operation),
-                "tool={tool_name}"
-            );
-        }
-        for tool_name in ["get_browser_state", "browser_prepare"] {
-            let operation = crate::server::tool_operation(tool_name, Some(&args));
-            assert!(
-                !crate::server::is_computer_action(tool_name, operation),
-                "tool={tool_name}"
-            );
-        }
-        for action in ["accept", "dismiss"] {
-            let args = serde_json::json!({"action": action});
-            let operation = crate::server::tool_operation("browser_dialog", Some(&args));
-            assert!(crate::server::is_computer_action(
-                "browser_dialog",
-                operation
-            ));
-        }
-        let inspect = serde_json::json!({"action": "inspect"});
-        let operation = crate::server::tool_operation("browser_dialog", Some(&inspect));
-        assert!(!crate::server::is_computer_action(
-            "browser_dialog",
-            operation
-        ));
+    fn cdp_counts_as_a_computer_action_but_binding_and_preparing_do_not() {
+        assert!(crate::server::is_computer_action("browser_cdp"));
+        assert!(!crate::server::is_computer_action("get_browser_state"));
+        assert!(!crate::server::is_computer_action("browser_prepare"));
     }
 
     #[test]
@@ -2617,6 +2619,44 @@ mod tests {
     }
 
     #[test]
+    fn atomic_start_reports_the_live_holder_without_mutating_its_session() {
+        for holder in [
+            SessionTransport::McpStdio,
+            SessionTransport::McpHttp,
+            SessionTransport::Cli,
+        ] {
+            let sid = format!("test-atomic-live-owner-7813-{}", holder.as_str());
+            let start = |owner, ttl| {
+                activate_or_revive_session_for_owner(
+                    &sid,
+                    Some("shared-label"),
+                    owner,
+                    false,
+                    holder,
+                    SessionClientKind::Mcp,
+                    ttl,
+                )
+            };
+            let live = || lifecycle().episodes[sid.as_str()].live().unwrap().clone();
+            assert_eq!(start("owner", Some(Duration::from_secs(120))), Ok(false));
+            let before = live();
+            assert_eq!(
+                start("foreign", Some(Duration::from_secs(1))),
+                Err(DispatchRefusal::OwnedByOtherTransport(holder))
+            );
+            let after = live();
+            assert_eq!(after.owner_transport, before.owner_transport);
+            assert_eq!(after.last_activity, before.last_activity);
+            assert_eq!(after.idle_ttl, before.idle_ttl);
+            assert_eq!(start("owner", None), Ok(false));
+            assert!(end_session_for_owner(&sid, "owner"));
+            assert_eq!(start("foreign", None), Err(DispatchRefusal::Ended));
+            assert_eq!(start("owner", None), Ok(true));
+            assert!(end_session_for_owner(&sid, "owner"));
+        }
+    }
+
+    #[test]
     fn atomic_start_cannot_transfer_an_ended_label_to_another_transport() {
         let sid = "test-atomic-owner-revival-B1C2D3";
         let owner_a = "test-atomic-owner-a";
@@ -2757,10 +2797,7 @@ mod tests {
             begin(ended_label, owner_a).err(),
             Some(DispatchRefusal::Ended)
         );
-        assert_eq!(
-            start(ended_label, owner_b),
-            Err("session is not available to this transport")
-        );
+        assert_eq!(start(ended_label, owner_b), Err(DispatchRefusal::Ended));
 
         assert_eq!(
             end_sessions_for_owner(owner_a, SessionEndReason::ProcessExit),
@@ -2778,7 +2815,7 @@ mod tests {
         assert_eq!(begin(owner_a, owner_b).err(), Some(DispatchRefusal::Ended));
         assert_eq!(
             start(ended_label, owner_a),
-            Err("session is not available to this transport"),
+            Err(DispatchRefusal::TransportClosed),
             "the closed transport cannot start_session its old label either"
         );
         assert_eq!(
@@ -2852,7 +2889,6 @@ mod tests {
         drop(begin(released, owner_a).unwrap());
         for label in &explicit {
             drop(begin(label, owner_a).unwrap());
-            crate::capture_scope::bind_session(label, None).unwrap();
             assert!(end_session_for_owner(label, owner_a));
         }
         drop(begin(owner_b, owner_b).unwrap());
@@ -2892,11 +2928,6 @@ mod tests {
             assert!(is_session_ended(label), "{label}");
             assert!(!recreates_on_next_call(label, owner_b));
             assert_eq!(begin(label, owner_b).err(), Some(DispatchRefusal::Ended));
-            assert_eq!(
-                crate::capture_scope::bind_session(label, None).err(),
-                Some(crate::capture_scope::BindError::Ended)
-            );
-            assert!(crate::capture_scope::get_session(label).is_none());
         }
         // A's late call is still refused, since its ended labels name it.
         assert_eq!(
@@ -3120,10 +3151,7 @@ mod tests {
             0
         );
         assert_eq!(begin(owner_a).err(), Some(DispatchRefusal::TransportClosed));
-        assert_eq!(
-            start(owner_a),
-            Err("session is not available to this transport")
-        );
+        assert_eq!(start(owner_a), Err(DispatchRefusal::TransportClosed));
         assert!(!recreates_on_next_call(label, owner_a));
 
         // The label stays free for every other transport.
@@ -3227,14 +3255,22 @@ mod tests {
         );
 
         {
-            let mut lifecycle = lifecycle();
+            let lifecycle = lifecycle();
+            // Prune a copy: pruning the shared set past the grace would
+            // forget owners that tests running in parallel just closed.
+            let mut closed = lifecycle
+                .closed_transports
+                .iter()
+                .filter(|(owner, _)| [idle, labelled].contains(&owner.as_str()))
+                .map(|(owner, closed_at)| (owner.clone(), *closed_at))
+                .collect::<HashMap<_, _>>();
             let now = Instant::now();
-            lifecycle.forget_closed_owners(now);
-            assert!(lifecycle.is_closed(idle) && lifecycle.is_closed(labelled));
-            lifecycle.forget_closed_owners(now + CLOSED_OWNER_GRACE);
-            assert!(!lifecycle.is_closed(idle), "nothing names it");
+            forget_closed_owners_in(&lifecycle.episodes, &mut closed, now);
+            assert!(closed.contains_key(idle) && closed.contains_key(labelled));
+            forget_closed_owners_in(&lifecycle.episodes, &mut closed, now + CLOSED_OWNER_GRACE);
+            assert!(!closed.contains_key(idle), "nothing names it");
             assert!(
-                lifecycle.is_closed(labelled),
+                closed.contains_key(labelled),
                 "its ended episode still names it"
             );
         }
@@ -3675,7 +3711,7 @@ mod tests {
     }
 
     #[test]
-    fn a_revival_during_a_slow_end_keeps_its_capture_policy() {
+    fn a_revival_during_a_slow_end_stays_active() {
         let sid = "__cua_runtime_slow-end:named";
         let owner = "slow-end-owner";
         let start = || {
@@ -3704,13 +3740,12 @@ mod tests {
         let end = std::thread::spawn(|| end_session(sid));
         entered_rx.recv().unwrap();
         // The end is waiting on a cursor reader; a revival in that window
-        // runs the cleanup itself and then binds its new policy.
+        // runs the cleanup itself before activating the new episode.
         assert_eq!(start(), Ok(true));
-        crate::capture_scope::bind_session(sid, Some(CaptureScope::Desktop)).unwrap();
         release_tx.send(()).unwrap();
         end.join().unwrap();
 
-        assert!(crate::capture_scope::get_session(sid).is_some());
+        assert!(has_session_activity(sid));
         drop(reader);
         end_session(sid);
     }
@@ -3849,11 +3884,11 @@ mod tests {
         assert!(pointer.computer_action);
 
         let page_write = begin_tool_call(
-            "browser_type",
+            "browser_cdp",
             &serde_json::json!({
                 "session": "test-action-page-write-CD34",
-                "mode": "insert_text",
-                "text": "not retained"
+                "method": "Input.insertText",
+                "params": {"text": "not retained"}
             }),
             true,
             SessionTransport::McpHttp,
@@ -3916,7 +3951,7 @@ mod tests {
         let explicit = "test-observer-explicit-IJ90";
         begin_tool_call(
             "start_session",
-            &serde_json::json!({"session": explicit, "capture_scope": "desktop"}),
+            &serde_json::json!({"session": explicit}),
             true,
             SessionTransport::McpStdio,
             SessionClientKind::Mcp,
@@ -3965,10 +4000,7 @@ mod tests {
             true,
             SessionTransport::Daemon,
             SessionClientKind::Direct,
-            Some(SessionObservationState {
-                ended: false,
-                capture_scope: CaptureScope::Window,
-            }),
+            Some(SessionObservationState { ended: false }),
         )
         .unwrap();
 
@@ -3978,7 +4010,6 @@ mod tests {
                 && observation.declaration == SessionDeclaration::StartSession
                 && !observation.revived
                 && observation.client_kind == SessionClientKind::Mcp
-                && observation.capture_scope == CaptureScope::Desktop
         }));
         assert!(starts.iter().any(|(id, observation)| {
             id == idle
@@ -3991,7 +4022,6 @@ mod tests {
         assert!(starts.iter().any(|(id, observation)| {
             id == runtime_owned
                 && observation.declaration == SessionDeclaration::ImplicitFirstAction
-                && observation.capture_scope == CaptureScope::Window
         }));
         drop(starts);
 

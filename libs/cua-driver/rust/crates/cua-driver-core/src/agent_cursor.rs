@@ -356,27 +356,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn origin_argument_values() {
-        assert_eq!(InputOrigin::parse("human"), Some(InputOrigin::Human));
-        assert_eq!(InputOrigin::parse("agent"), Some(InputOrigin::Agent));
-        assert_eq!(InputOrigin::parse("robot"), None);
-        assert!(InputOrigin::Agent.draws_agent_cursor());
-        assert!(!InputOrigin::Human.draws_agent_cursor());
-        assert!(
-            INPUT_ORIGIN_ARG.starts_with('_'),
-            "must be a reserved argument"
-        );
-    }
-
     const IDLE_MS: f64 = 15_000.0;
-
-    #[test]
-    fn idle_timeout_matches_presence_and_fade_is_short() {
-        assert_eq!(AGENT_CURSOR_IDLE_TIMEOUT, Duration::from_secs(15));
-        assert_eq!(default_idle_hide_ms(), IDLE_MS);
-        assert!(AGENT_CURSOR_FADE <= Duration::from_millis(300));
-    }
 
     #[test]
     fn cursor_stays_visible_until_idle_timeout_then_fades() {

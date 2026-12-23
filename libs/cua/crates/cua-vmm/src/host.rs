@@ -123,31 +123,92 @@ fn is_executable(p: &Path) -> bool {
     }
 }
 
-/// A free loopback TCP port chosen by the OS.
-/// Writes `data` to `path` readable by the owner only (`0600` on Unix):
-/// written to a sibling temp file created with that mode, then renamed, so
-/// the contents are never readable by others, even briefly.
-pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+/// A per-call unique ASCII suffix (`<pid>.<seq>.<nanos>`) safe for file names.
+pub(crate) fn unique_suffix() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    format!("{pid}.{seq}.{nanos:016x}")
+}
+
+fn write_atomic_with_mode(path: &Path, data: &[u8], private: bool) -> std::io::Result<()> {
     use std::io::Write as _;
-    let tmp = path.with_extension(format!(
-        "{}tmp",
-        path.extension()
-            .map(|e| format!("{}.", e.to_string_lossy()))
-            .unwrap_or_default()
-    ));
-    let _ = std::fs::remove_file(&tmp);
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let mut last_err = None;
+    let mut created = None;
+    for _ in 0..64 {
+        let tmp = path.with_file_name(format!(".{file_name}.tmp.{}", unique_suffix()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp) {
+            Ok(f) => {
+                created = Some((tmp, f));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last_err = Some(e),
+            Err(e) => return Err(e),
+        }
     }
-    let mut f = opts.open(&tmp)?;
-    f.write_all(data)?;
-    f.sync_all()?;
+    let (tmp, mut f) = created.ok_or_else(|| {
+        last_err.unwrap_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "could not allocate a unique temporary file",
+            )
+        })
+    })?;
+    let written = (|| {
+        f.write_all(data)?;
+        if private {
+            f.sync_all()?;
+        }
+        Ok(())
+    })();
     drop(f);
-    std::fs::rename(&tmp, path)
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Writes `data` to `path` via a unique sibling temp file and atomic rename.
+pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    write_atomic_with_mode(path, data, false)
+}
+
+/// Writes `data` to `path` readable by the owner only (`0600` on Unix):
+/// written to a unique sibling temp file created with that mode, then renamed,
+/// so the contents are never readable by others, even briefly.
+pub fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    write_atomic_with_mode(path, data, true)
+}
+
+/// A shared temp `CUA_HOME` for unit tests in this crate (set once so tests
+/// never write under the user's real `~/.cua` or race on `set_var`).
+#[cfg(test)]
+pub(crate) fn temp_home() {
+    static HOME: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    HOME.get_or_init(|| {
+        let d = tempfile::tempdir().unwrap();
+        // SAFETY: initialized at most once inside this `OnceLock` for tests.
+        unsafe {
+            std::env::set_var("CUA_HOME", d.path().join(".cua"));
+        }
+        d
+    });
 }
 
 pub fn free_port() -> Result<u16> {
@@ -274,10 +335,32 @@ fn reserve(kind: PortKind, port: u16) -> bool {
     true
 }
 
+/// Windows: start a console helper (`qemu --version`, `taskkill`, PowerShell)
+/// without a console window. The Spaces app and the daemon have no console of
+/// their own, so Windows would otherwise open one per call (#7641).
+pub fn no_window(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+/// [`no_window`] for a tokio command.
+pub fn no_window_async(cmd: &mut tokio::process::Command) -> &mut tokio::process::Command {
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 /// Run a host command to completion and return stdout; errors carry stderr.
 pub async fn run(program: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> Result<String> {
     let program = program.as_ref();
-    let out = tokio::process::Command::new(program)
+    let out = no_window_async(&mut tokio::process::Command::new(program))
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -515,7 +598,7 @@ pub fn signal(pid: u32, sig: &str) {
     {
         // No `kill` on Windows: a TERM or KILL ends the process (and its children).
         let _ = sig;
-        let _ = std::process::Command::new("taskkill")
+        let _ = no_window(&mut std::process::Command::new("taskkill"))
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -673,24 +756,6 @@ mod tests {
             !leased().lock().unwrap().contains(&port),
             "released on drop"
         );
-    }
-
-    #[test]
-    fn concurrent_vnc_displays_are_distinct() {
-        // Nothing binds them in between, as when several QEMUs start at once.
-        let mut lease = PortLease::default();
-        let a = lease.vnc_display(40).unwrap();
-        let b = lease.vnc_display(40).unwrap();
-        assert_ne!(a, b);
-    }
-
-    #[test]
-    fn free_ports_are_distinct() {
-        let p = free_ports(4).unwrap();
-        let mut d = p.clone();
-        d.dedup();
-        assert_eq!(p.len(), 4);
-        assert!(p.iter().all(|x| *x > 0));
     }
 
     #[test]

@@ -558,7 +558,7 @@ const fn file_store_reason() -> &'static str {
     if cfg!(target_os = "macos") {
         "this build of cua keeps credentials in a file, and agent keys are only kept in the Keychain (a Cua-signed build of Cua Spaces does). Set the key for the Cua daemon instead"
     } else if cfg!(target_os = "windows") {
-        "cua is set to keep credentials in a file (CUA_CREDENTIAL_STORE=file), and agent keys are only kept in Windows Credential Manager. Set the key for the Cua daemon instead"
+        "cua is set to keep credentials in a file (CUA_CREDENTIAL_STORE=file), and agent keys are only kept in Windows Credential Manager or the Windows DPAPI store. Set the key for the Cua daemon instead"
     } else {
         "cua has no secure place to keep agent keys on this computer yet, and they are never saved to a file. Set the key for the Cua daemon instead"
     }
@@ -578,7 +578,7 @@ impl AgentKeys {
     /// credentials, and [`AgentKeys::insecure`] says so.
     pub fn new_for(store: cua_auth::Store, channel: cua_home::channel::CuaChannel) -> Self {
         let mut insecure = None;
-        let store = if store.kind() == "keychain" {
+        let store = if store.is_os_protected() {
             Some(store)
         } else if let (true, cua_auth::Store::File(p)) =
             (channel.allows_insecure_dev_store(), &store)
@@ -2358,6 +2358,24 @@ mod tests {
         );
         assert!(keys.available() && keys.insecure().is_none());
         let _ = std::fs::remove_dir_all(&vault);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_dpapi_store_holds_agent_keys_without_insecure_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let dpapi = cua_auth::Store::Dpapi(dir.path().join("dpapi"));
+        let keys = AgentKeys::new_for(dpapi.clone(), cua_home::channel::CuaChannel::Stable);
+        assert!(keys.available());
+        assert!(keys.insecure().is_none());
+        keys.set("anthropic", None, "sk-ant-dpapi-test-4321")
+            .unwrap();
+        let reopened = AgentKeys::new_for(dpapi, cua_home::channel::CuaChannel::Stable);
+        let r = reopened.report().unwrap();
+        assert!(r.available && r.unavailable.is_none() && r.insecure.is_none());
+        assert_eq!(r.keys.len(), 1);
+        assert_eq!(r.keys[0].last4, "4321");
+        assert!(reopened.remove("ANTHROPIC_API_KEY").unwrap());
     }
 
     #[test]

@@ -455,12 +455,34 @@ static bool cua_motion(struct tinywl_server *server, struct tinywl_toplevel *t, 
 	return true;
 }
 /* Resolve an output-layout point through the compositor scene, preserving
- * subsurface offsets and output scaling. This is the desktop-scope path. */
-static struct tinywl_toplevel *cua_desktop_motion(struct tinywl_server *server, double x, double y) {
+ * subsurface offsets and output scaling. This is the desktop-scope path.
+ * Returns the toplevel under the point. With no toplevel there, it returns
+ * NULL and sets *empty: the pointer leaves every surface, so a following
+ * button or wheel reaches no client, as on a bare X11 root window. A NULL
+ * without *empty means the client under the point bound no wl_pointer.
+ * While a desktop button is held on a surface, motion stays on that surface
+ * (an implicit grab), so a drag that leaves it still delivers its release. */
+static struct tinywl_toplevel *g_desktop_grab;
+static struct wlr_surface *g_desktop_grab_surface;
+static double g_desktop_grab_ox, g_desktop_grab_oy;
+static struct tinywl_toplevel *cua_desktop_motion(struct tinywl_server *server, double x, double y, bool *empty) {
 	double sx = 0, sy = 0;
 	struct wlr_surface *surface = NULL;
+	struct wlr_seat_pointer_state *ps = &server->seat->pointer_state;
+	if (ps->button_count > 0 && g_desktop_grab && cua_ptr[0].entered
+		&& cua_ptr[0].entered == g_desktop_grab_surface && ps->focused_surface == g_desktop_grab_surface) {
+		*empty = false;
+		wlr_seat_pointer_notify_motion(server->seat, cua_now_ms(), x - g_desktop_grab_ox, y - g_desktop_grab_oy);
+		wlr_seat_pointer_notify_frame(server->seat);
+		return g_desktop_grab;
+	}
 	struct tinywl_toplevel *t = desktop_toplevel_at(server, x, y, &surface, &sx, &sy);
-	if (!t || !surface) return NULL;
+	*empty = !t || !surface;
+	if (*empty) {
+		wlr_seat_pointer_notify_clear_focus(server->seat);
+		cua_ptr[0].entered = NULL;
+		return NULL;
+	}
 	struct wlr_seat_client *sc = wlr_seat_client_for_wl_client(server->seat, wl_resource_get_client(surface->resource));
 	if (!sc || wl_list_empty(&sc->pointers)) return NULL;
 	/* Desktop scope also uses logical device 0. Keep wlroots' seat pointer
@@ -471,6 +493,8 @@ static struct tinywl_toplevel *cua_desktop_motion(struct tinywl_server *server, 
 	wlr_seat_pointer_notify_motion(server->seat, cua_now_ms(), sx, sy);
 	wlr_seat_pointer_notify_frame(server->seat);
 	cua_ptr[0].entered = surface;
+	g_desktop_grab = t; g_desktop_grab_surface = surface;
+	g_desktop_grab_ox = x - sx; g_desktop_grab_oy = y - sy;
 	return t;
 }
 static bool cua_button(struct tinywl_server *server, struct tinywl_toplevel *t, int idx, uint32_t button, bool pressed) {
@@ -708,8 +732,10 @@ static const char *cua_handle_cmd(struct tinywl_server *server, char *line) {
 	struct tinywl_toplevel *t;
 	if (!strcmp(cmd, "d")) {
 		double x, y; unsigned count, btn;
+		bool empty;
 		if (sscanf(line, "d %lf %lf %u %u", &x, &y, &count, &btn) != 4) return "bad-args";
-		if (!(t = cua_desktop_motion(server, x, y))) return "no-surface-at-point";
+		/* A click on empty desktop is delivered to nothing, not refused. */
+		if (!(t = cua_desktop_motion(server, x, y, &empty))) return empty ? NULL : "no-pointer-resource";
 		for (unsigned i = 0; i < (count ? count : 1); i++) {
 			if (!cua_button(server, t, 0, btn, true)) return "no-pointer-resource";
 			if (!cua_button(server, t, 0, btn, false)) return "no-pointer-resource";
@@ -718,11 +744,28 @@ static const char *cua_handle_cmd(struct tinywl_server *server, char *line) {
 	} else if (!strcmp(cmd, "e")) {
 		/* Desktop wheel: the scene hit-test picks the surface under the point,
 		 * as for `d`. The driver cannot know the stacking order itself. */
-		double x, y, value; unsigned axis;
+		double x, y, value; unsigned axis; bool empty;
 		if (sscanf(line, "e %lf %lf %u %lf", &x, &y, &axis, &value) != 4 || axis > 1
 			|| !isfinite(x) || !isfinite(y) || !isfinite(value) || value == 0) return "bad-args";
-		if (!(t = cua_desktop_motion(server, x, y))) return "no-surface-at-point";
+		if (!(t = cua_desktop_motion(server, x, y, &empty))) return empty ? NULL : "no-pointer-resource";
 		if (!cua_axis(server, t, 0, axis, value)) return "no-pointer-resource";
+		return NULL;
+	} else if (!strcmp(cmd, "n") || !strcmp(cmd, "p")) {
+		/* Desktop drag pieces: `n <x> <y>` moves the desktop pointer and
+		 * `p <x> <y> <button> <pressed>` presses or releases there. Like `d`,
+		 * the scene picks the surface, and empty desktop takes the input. The
+		 * button reaches the seat even then, so its held state stays true. */
+		double x, y; unsigned btn = 0, pr = 0; bool empty;
+		int want = cmd[0] == 'n' ? 2 : 4;
+		if ((cmd[0] == 'n' ? sscanf(line, "n %lf %lf", &x, &y)
+				: sscanf(line, "p %lf %lf %u %u", &x, &y, &btn, &pr)) != want
+			|| !isfinite(x) || !isfinite(y)) return "bad-args";
+		if (!cua_desktop_motion(server, x, y, &empty) && !empty) return "no-pointer-resource";
+		if (cmd[0] == 'p') {
+			wlr_seat_pointer_notify_button(server->seat, cua_now_ms(), btn,
+				pr ? WLR_BUTTON_PRESSED : WLR_BUTTON_RELEASED);
+			wlr_seat_pointer_notify_frame(server->seat);
+		}
 		return NULL;
 	} else if (!strcmp(cmd, "m")) {
 		int idx; double x, y;

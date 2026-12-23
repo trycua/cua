@@ -15,9 +15,9 @@ exclusive: a change that touches two areas runs both.
 | You changed | Workflows that run |
 |---|---|
 | `libs/cua/**` (Rust core: SDK, daemon, CLI, spaces crates) | CI: cua SDK (rust lint, rust test, spaces e2e, bindings drift, python/node/browser smoke, kotlin; macOS and Windows legs with the `ci:full` label), CI: Cua Spaces (frontend + Rust tests; installer bundles only with the `ci:full` label), CI: Test Python, CI: openkoalabot-example (TypeScript and Tauri; its Swift job only for the rows below), CI: cua contrib providers, CI: cua your-cloud providers, CI: Check Docs |
-| `libs/cua/swift/**`, `libs/spaces-sdk-swift/**`, `libs/spaces-app-swift/**`, `libs/cua/crates/cua-sdk/**`, `libs/cua/crates/cua-sdk-native/**`, `libs/cua/proto/**`, the Rust workspace manifest, lockfile and toolchain pin, `.github/actions/setup-protoc/**`, `.github/actions/rust-cache/**`, or the Swift samples (`examples/infinite-canvas-swift/**`, `examples/openkoalabot-example-swift/**` and the files its tests read) | CI: infinite-canvas (Swift) and the Swift job of CI: openkoalabot-example, each 28 to 33 macOS minutes. The full list is in `.github/scripts/ci_swift_samples_scope.py`. Other `libs/cua/**` changes skip them. Both workflows start a cheap scope job on every pull request and push; it decides, so main, the nightly schedule and the `ci:full` label build them every time. Release-please branches skip them as before |
+| `libs/cua/swift/**`, `libs/spaces-sdk-swift/**`, `libs/spaces-app-swift/**`, `libs/cua/crates/cua-sdk/**`, `libs/cua/crates/cua-sdk-native/**`, `libs/cua/proto/**`, the Rust workspace manifest, lockfile and toolchain pin, `.github/actions/setup-protoc/**`, `.github/actions/rust-cache/**`, or the Swift samples (`examples/infinite-canvas-swift/**`, `examples/openkoalabot-example-swift/**` and the files its tests read) | CI: infinite-canvas (Swift) and the Swift job of CI: openkoalabot-example, each 28 to 33 macOS minutes. The full list is in `.github/scripts/ci_swift_samples_scope.py`. Other `libs/cua/**` changes skip them. Both workflows scope pull requests and pushes to main by changed paths. The nightly schedule, manual runs, `ci:full` label and incomplete comparisons run the full builds. Release-please branches skip them as before |
 | `libs/cua-spacesd/**` | CI: cua-spacesd (3 OS + relay e2e), CI: Image doctor, CD: Image linux (build and gates only; amd64 slim only on a PR that leaves the image definitions and build scripts alone), CI: Images on the current cua-spacesd, openkoalabot (Tauri) |
-| `libs/cua-driver/**` | CI: Rust Linux / macOS / Windows unit, CI: Nix Linux Rust source, CI: cua-driver contract clients, driver quick feedback, Image doctor, CI: cua-spacesd |
+| `libs/cua-driver/**` | CI: Rust Linux / macOS / Windows unit, CI: Nix Linux Rust source, CI: cua-driver contract clients, driver quick feedback, Image doctor, CI: cua-spacesd. Ready PRs run the [affected desktop lanes](../../scripts/ci/README.md#cua-driver-desktop-e2e) alongside CI. Add `e2e-gate` for extra coverage or quick checks on drafts. |
 | `apps/cua-spaces/src/**` (web frontend only) | CI: Cua Spaces: vitest + typecheck and the Rust command-layer tests. The installer bundles (a Tauri app that does not ship) are not built on pull requests; add the `ci:full` label to build them, and then the Windows and macOS bundles run only when something other than `src/`, `public/`, `e2e/`, `tests/`, `docs/` or markdown changed |
 | `apps/cua-spaces/src-tauri/**` or anything native | CI: Cua Spaces (Rust command-layer tests compile and test the Tauri crate; all three bundles with the `ci:full` label) |
 | `apps/cua-spaces-macos/**` | CI: Cua Spaces for macOS (SwiftUI) |
@@ -29,15 +29,14 @@ exclusive: a change that touches two areas runs both.
 | markdown, comments only | metadata checks only (Release metadata, SPDX, link checks) |
 
 Main runs every workflow above on its own paths too (the Rust ones warm the
-build cache, below), and the nightly schedules cover the rest. The Cua Spaces
-Tauri installer bundles are the one thing pull requests skip by default: they
-build on main pushes, manual runs and `ci:full` pull requests.
+build cache, below), and the nightly schedules cover the rest. Cua Spaces
+Tauri installer bundles build on main pushes, manual runs and `ci:full` pull requests.
 
 ## Required checks
 
 Staging has no required status checks. trycua/cua requires `ci-gate`,
-`contributor-attribution` and `validate`; none of those are renamed or removed
-here. `contributor-attribution` is informational: it always passes and reports
+`contributor-attribution`, `validate` and `E2E gate / result`.
+`contributor-attribution` always passes and reports
 unresolved attribution as a warning. A workflow skipped by `paths:` never reports, so do not add a path-gated
 check to the required list without a gate job that always runs.
 
@@ -56,6 +55,16 @@ workflow.
   and build jobs of the same workspace use separate families because they
   compile different units; jobs of the same shape share one on purpose, so one
   main run warms all of them. The `key` input is ignored.
+* Keep the same `CARGO_*` environment on every reader and writer of a family.
+  Even a release profile override can invalidate debug compiles. The
+  `fast-link` and `dev-debug` inputs use Cargo configuration so only the
+  affected compiler arguments change. The family and writer checks live in
+  `.github/scripts/tests/test_rust_cache_families.py`.
+* MCP discovery seeds `cua-driver-fast` on main for the native docs checks,
+  live smoke tests and quick E2E driver builds. Mixed jobs can restore an
+  additional family with `preload: "true"` before starting sccache. They
+  must leave the combined directory read-only in Actions. The post-merge
+  E2E gate and Swift linker probe still link the shipping profile.
 * The cache key is `sccache-v2-<OS>-<arch>-<family>_<UTC date>`. The `_` cannot
   occur in a family, so a family is never a prefix of another (`libs-cua` used
   to restore `libs-cua-build-fixtures`' entry). Bump `v2` to start every
@@ -96,6 +105,10 @@ workflow.
 * When sccache cannot start, cargo compiles normally.
 * sccache hashes the rustc version into every object key, so a toolchain bump
   simply misses until main re-seeds, and the cap ages the old objects out.
+
+The Nix Linux workflow shares this cache budget. Only its scheduled run
+saves a store, with a garbage collection target of 2 GiB per matrix entry.
+Pull requests and pushes restore the latest matching store.
 
 ## Rust tests: build once, run in shards
 

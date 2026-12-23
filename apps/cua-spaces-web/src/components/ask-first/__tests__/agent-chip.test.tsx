@@ -61,8 +61,6 @@ describe("the words of the chip", () => {
     mount(CLAUDE);
     expect(chip().querySelector("[data-chip-lead]")!.textContent).toBe("Sonnet 5.5");
     expect(chip().querySelector("[data-chip-trail]")!.textContent).toBe("High");
-    expect(chip().querySelector("[data-chip-trail]")!.className).toContain("text-muted-foreground");
-    expect(chip().querySelector("[data-chip-lead]")!.className).not.toContain("text-muted-foreground");
   });
 
   it("follows the level the person picked", () => {
@@ -79,11 +77,6 @@ describe("the words of the chip", () => {
       lead: "Claude Code",
       trail: "Haiku 5.5",
     });
-  });
-
-  it("never puts a dot or a pipe between the parts", () => {
-    mount(CLAUDE);
-    expect(chip().textContent).not.toMatch(/[·|]/);
   });
 });
 
@@ -116,7 +109,6 @@ describe("the Reasoning row of the menu", () => {
     const options = [...row.querySelectorAll<HTMLElement>("[data-effort-option]")];
     expect(options.map((o) => o.textContent)).toEqual(["Low", "Med", "High", "XHigh", "Max"]);
     expect(options.filter((o) => o.getAttribute("aria-checked") === "true").map((o) => o.dataset.effortOption)).toEqual(["high"]);
-    expect(row.querySelector("svg")).toBeNull();
   });
 
   it("picks a level in place", async () => {

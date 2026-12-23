@@ -1,5 +1,100 @@
 # Changelog
 
+## [0.22.5](https://github.com/trycua/cua/compare/cua-spacesd-v0.22.4...cua-spacesd-v0.22.5) (2026-12-23)
+
+
+### Bug Fixes
+
+* **cua-driver:** export Linux AT-SPI checked and expanded element states ([#10164](https://github.com/trycua/cua/issues/10164)) ([177cff4](https://github.com/trycua/cua/commit/177cff466d74a7f033b28fa9c7e940d345204671))
+
+## [0.22.4](https://github.com/trycua/cua/compare/cua-spacesd-v0.22.3...cua-spacesd-v0.22.4) (2026-12-23)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** fall back when VideoToolbox rejects ConstrainedBaseline ([#10166](https://github.com/trycua/cua/issues/10166)) ([dd61822](https://github.com/trycua/cua/commit/dd6182287e479b068cb7f3ddb37cbd551db9a2d1)), closes [#7087](https://github.com/trycua/cua/issues/7087)
+
+## [0.22.3](https://github.com/trycua/cua/compare/cua-spacesd-v0.22.2...cua-spacesd-v0.22.3) (2026-12-22)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** declare no frame reordering in the macOS H.264 SPS ([#10128](https://github.com/trycua/cua/issues/10128)) ([d4daf0c](https://github.com/trycua/cua/commit/d4daf0c8abc7c9ca33d7666fd35b908a1b8af703))
+
+## [0.22.2](https://github.com/trycua/cua/compare/cua-spacesd-v0.22.1...cua-spacesd-v0.22.2) (2026-12-22)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** track clipboard writes in generation state ([#10087](https://github.com/trycua/cua/issues/10087)) ([2943182](https://github.com/trycua/cua/commit/29431825aa9b199f55a30d0d40b9af0f012b236d))
+
+## [0.22.1](https://github.com/trycua/cua/compare/cua-spacesd-v0.22.0...cua-spacesd-v0.22.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **deps:** bump rustls, cookie, and patchable Rust security deps ([#10042](https://github.com/trycua/cua/issues/10042)) ([adae146](https://github.com/trycua/cua/commit/adae146406f66b59243fe5e0803ceddd49150b6c))
+
+## [0.22.0](https://github.com/trycua/cua/compare/cua-spacesd-v0.21.0...cua-spacesd-v0.22.0) (2026-12-22)
+
+
+### Features
+
+* **cua-relay:** add pinned CORS and Cua Live companion phone routes ([#9987](https://github.com/trycua/cua/issues/9987)) ([053a8be](https://github.com/trycua/cua/commit/053a8be47daa2f89797cba39cd8fc9274dbd6b32))
+
+## [0.21.0](https://github.com/trycua/cua/compare/cua-spacesd-v0.20.0...cua-spacesd-v0.21.0) (2026-12-21)
+
+
+### ⚠ BREAKING CHANGES
+
+* **cua-driver:** remove deprecated tools, Computer History, and obsolete options ([#9903](https://github.com/trycua/cua/issues/9903))
+
+### Features
+
+* **cua-driver:** remove deprecated tools, Computer History, and obsolete options ([#9903](https://github.com/trycua/cua/issues/9903)) ([cac33bb](https://github.com/trycua/cua/commit/cac33bb5539dcc09d25b077e517ff92372b89ab2))
+
+## [0.20.0](https://github.com/trycua/cua/compare/cua-spacesd-v0.19.5...cua-spacesd-v0.20.0) (2026-12-19)
+
+
+### Features
+
+* **cua-driver:** unify local daemon transport with two-lane control stream and shared-memory frame ring ([#9829](https://github.com/trycua/cua/issues/9829)) ([00a34d0](https://github.com/trycua/cua/commit/00a34d0baf6a56c460b29d846f3fdcb7a6a5f2c5))
+
+## [0.19.5](https://github.com/trycua/cua/compare/cua-spacesd-v0.19.4...cua-spacesd-v0.19.5) (2026-12-12)
+
+
+### Bug Fixes
+
+* **cua-driver:** restore parked macOS windows when agent displays close ([#9515](https://github.com/trycua/cua/issues/9515)) ([d653ece](https://github.com/trycua/cua/commit/d653ece4b4c7183967b751119abfd923858b3b19))
+
+## [0.19.4](https://github.com/trycua/cua/compare/cua-spacesd-v0.19.3...cua-spacesd-v0.19.4) (2026-12-12)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** detect abstract-only X11 displays on Linux ([#9478](https://github.com/trycua/cua/issues/9478)) ([cabaaf9](https://github.com/trycua/cua/commit/cabaaf9ad8ee8592a8694e90db23cdb38c16bccd))
+
+## [0.19.3](https://github.com/trycua/cua/compare/cua-spacesd-v0.19.2...cua-spacesd-v0.19.3) (2026-12-12)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** use the published x64 executable on Windows ARM64 ([#9477](https://github.com/trycua/cua/issues/9477)) ([6889bcf](https://github.com/trycua/cua/commit/6889bcf91d38a4307ae05a933d000069175e7347))
+
+## [0.19.2](https://github.com/trycua/cua/compare/cua-spacesd-v0.19.1...cua-spacesd-v0.19.2) (2026-12-12)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** resolve the focused macOS window for GetTree and Find ([#9455](https://github.com/trycua/cua/issues/9455)) ([762689d](https://github.com/trycua/cua/commit/762689d73b27db15b52cac27539360b03b45a687))
+
+## [0.19.1](https://github.com/trycua/cua/compare/cua-spacesd-v0.19.0...cua-spacesd-v0.19.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* **cua-auth:** fall back to Windows DPAPI when Credential Manager refuses writes ([#9312](https://github.com/trycua/cua/issues/9312)) ([651eb0a](https://github.com/trycua/cua/commit/651eb0adfe3591d39092d8d32ace8aac2dfe90a3))
+
 ## [0.19.0](https://github.com/trycua/cua/compare/cua-spacesd-v0.18.2...cua-spacesd-v0.19.0) (2026-12-02)
 
 

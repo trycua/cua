@@ -25,6 +25,9 @@ struct Ui {
     bubble_open: bool,
     /// Reads left before the "Finish" button appears on screen 2.
     finish_delay_reads: u32,
+    /// One-shot wall-clock stall on the next `get_window_state` call, simulating
+    /// host preemption without advancing Tokio's paused clock.
+    read_stall: Option<Duration>,
     snapshot: u32,
     /// Element labels of the latest read, by element index.
     last_labels: Vec<(String, String)>,
@@ -104,6 +107,9 @@ impl Tool for Fake {
                 "apps": [{"pid": 42, "name": "Demo", "bundle_id": "com.example.demo", "running": true, "active": false}]
             })),
             "get_window_state" => {
+                if let Some(stall) = ui.read_stall.take() {
+                    std::thread::sleep(stall);
+                }
                 let window_id = args["window_id"].as_u64().unwrap_or(7);
                 ui.snapshot += 1;
                 let snapshot = ui.snapshot;
@@ -360,6 +366,99 @@ async fn a_named_target_that_appears_late_is_waited_for() {
         .await;
     assert_ne!(result.is_error, Some(true), "{}", text(&result));
     assert_eq!(harness.calls("click").len(), 1);
+}
+
+#[tokio::test]
+async fn short_wait_rechecks_a_transition_but_zero_timeout_reads_once() {
+    for timeout in [0, 90] {
+        let harness = Harness::new();
+        {
+            let mut ui = harness.ui.lock().unwrap();
+            ui.screen = 1;
+            ui.finish_delay_reads = 1;
+        }
+        let result = harness
+            .run(json!({"steps": [
+                {"wait_for": {"app": "Demo", "name": "Finish", "timeout_ms": timeout}}
+            ]}))
+            .await;
+        let report = result.structured_content.unwrap();
+        if timeout == 0 {
+            assert_eq!(report["steps"][0]["code"], "not_found");
+            assert_eq!(harness.calls("get_window_state").len(), 1);
+        } else {
+            assert_eq!(report["steps"][0]["wait_for"]["ok"], true);
+            assert_eq!(harness.calls("get_window_state").len(), 2);
+        }
+    }
+}
+
+// The paused clock moves only when the batch sleeps, so a slow first call in
+// the process cannot push the elapsed time past the upper bound.
+#[tokio::test(start_paused = true)]
+async fn a_target_that_appears_just_after_the_first_read_is_found_within_a_short_timeout() {
+    let harness = Harness::new();
+    harness.ui.lock().unwrap().screen = 1;
+    // Warm the batch path: a process's first read can outlast the 50 ms budget (#9706).
+    harness
+        .run(json!({"steps": [{"wait_for": {"app": "Demo", "text": "Step 2"}}]}))
+        .await;
+    harness.ui.lock().unwrap().finish_delay_reads = 1;
+    let started = tokio::time::Instant::now();
+    let result = harness
+        .run(json!({"steps": [
+            {"click": {"app": "Demo", "role": "button", "name": "Finish"}, "timeout_ms": 50}
+        ]}))
+        .await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    assert_eq!(harness.calls("click").len(), 1);
+    assert!(
+        started.elapsed() < Duration::from_millis(100),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn locator_deadlines_follow_paused_tokio_clock_across_wall_clock_stalls() {
+    // Advance virtual time past MAX_BATCH_MS before starting so the batch
+    // deadline would already be expired if it were read from std::time::Instant.
+    tokio::time::advance(Duration::from_millis(super::MAX_BATCH_MS + 1_000)).await;
+    for step in [
+        json!({"click": {"app": "Demo", "role": "button", "name": "Finish"}, "timeout_ms": 50}),
+        json!({"wait_for": {"app": "Demo", "name": "Finish", "timeout_ms": 50}}),
+    ] {
+        let harness = Harness::new();
+        {
+            let mut ui = harness.ui.lock().unwrap();
+            ui.screen = 1;
+            ui.finish_delay_reads = 1;
+            ui.read_stall = Some(Duration::from_millis(60));
+        }
+        let started = tokio::time::Instant::now();
+        let result = harness.run(json!({"steps": [step]})).await;
+        assert_ne!(result.is_error, Some(true), "{}", text(&result));
+        assert_eq!(harness.calls("get_window_state").len(), 2);
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_missing_target_is_read_a_bounded_number_of_times() {
+    let harness = Harness::new();
+    let result = harness
+        .run(json!({"steps": [
+            {"click": {"app": "Demo", "role": "button", "name": "Submit"}, "timeout_ms": 1_000}
+        ]}))
+        .await;
+    assert_eq!(result.is_error, Some(true));
+    let reads = harness.calls("get_window_state").len();
+    // Three early retries on top of the 100 ms cadence (about ten reads).
+    assert!(reads <= 14, "{reads} reads");
 }
 
 #[tokio::test]

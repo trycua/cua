@@ -47,15 +47,6 @@ strict no-foreground:
 > `delivery_mode:"foreground"` (the rung where fronting is explicitly opted
 > into). A `background` call will never raise, restack, flash, or steal focus.
 
-> **Removed: the legacy `"auto"` mode.** Earlier builds had a third
-> Windows-only `dispatch:"auto"` mode (silent SendInput fallback on
-> known-problematic targets). It was removed in the macOS-alignment pass
-> because it could front the target _without the caller opting in_:
-> breaking the no-foreground contract macOS guarantees. Any unrecognised
-> value (including a stray `"auto"`) now resolves to `"background"`. If you
-> have notes/snippets that pass `dispatch:"auto"`, switch to an explicit
-> `delivery_mode:"foreground"` for the cases that need fronting.
-
 ### Always try `delivery_mode:"background"` first
 
 The hit-test fallback above means **`delivery_mode:"background"` is the correct
@@ -264,19 +255,20 @@ best-effort: `SetForegroundWindow` from non-UIAccess processes is subject
 to Windows' foreground-lock and may silently no-op: failures are logged
 at `tracing::trace!` and not surfaced as errors.
 
-**`hotkey` modifier dispatch on Chromium/Electron (Windows).** When
-the target is detected as a Chromium-family window (`Chrome_WidgetWin_*`
-class, covering every Chromium browser AND every Electron app: Chrome,
-Edge, Brave, Arc, Vivaldi, Slack, VS Code, Discord, Teams, Notion),
-`hotkey` with modifiers routes through `PostMessage(WM_KEYDOWN/UP)`
-instead of `SendInput`: no foreground swap. Chromium's
-`Browser::HandleKeyboardEvent` reads modifier state from the WM_KEYDOWN
-LPARAM bits, NOT from `GetKeyState`, so PostMessage delivery works for
-real accelerators (Ctrl+T, Ctrl+W, Ctrl+L, Ctrl+Shift+B, etc.). The
-SendInput-swap path (`send_key_synthesized`) remains the dispatch for
-**non-Chromium Win32 + modifiers**: classic apps (LibreOffice, FAR,
-classic Notepad) use `TranslateAccelerator` which requires the system
-modifier state updated, and PostMessage can't do that.
+**Background shortcuts on Windows.** For a classic Win32 menu shortcut,
+pass `pid` and `window_id` to `hotkey` without an element or coordinates.
+For example, `"keys":["ctrl","s"]` can invoke an enabled Save item that
+displays Ctrl+S. The driver matches Ctrl with an optional Shift and one
+ASCII letter or digit. It posts the unique menu command without opening
+the menu. Verify the effect from fresh state before retrying.
+
+Posting modifier keys leaves `GetKeyState` unchanged, so a chord can land
+as a bare key (Ctrl+Z typing `z` into classic Notepad). When no background
+route is available, `hotkey` and `press_key` with modifiers return
+`background_unavailable` (`event_kind:"key_combo"`). Retry with
+`delivery_mode:"foreground"` only if the user allows the window to come
+forward. XAML/UWP `hotkey` targets keep their UIA accelerator route, and a
+WPF window that already holds foreground keeps the posted route.
 
 **`modifier` on a _background_ click is a Windows residual.** A
 backgrounded click delivers through UIA `Invoke` or `PostMessage`, and
@@ -393,13 +385,10 @@ When a cua-driver surprises you, diagnose cua-driver first:
   element px action (x,y clicks off the screenshot) on visible content
   (acceptable for exploration; pair with screenshots).
 - **Empty tree, or a snapshot with no image?** `get_window_state`
-  returns **both** the UIA tree and a screenshot by default: there is no
-  capture mode to pick. If the tree came back empty, the response is
+  returns **both** the UIA tree and a screenshot by default.
+  If the tree came back empty, the response is
   `degraded` (no UIA provider: retry once for lazy trees, see the note
-  above); act by **px** off the screenshot in the same response. The
-  `capture_mode` param is **deprecated and ignored**: it's still accepted
-  so old callers don't error, but both the tree and the image come back
-  regardless of what you pass.
+  above). Act by **px** off the screenshot in the same response.
 - **Need full-display capture?** Use `get_desktop_state` only for a desktop
   coordinate loop. To verify a specific window, use
   `get_window_state(pid, window_id)` instead; it works while backgrounded.
@@ -475,9 +464,10 @@ your prior tool calls earned.
    needs:
    - No admin elevation for normal use (UIA, PostMessage, UWP
      activation all work from a standard user token).
-   - UAC elevation **only** for `autostart` registration if a
-     system-wide scheduled task is requested (per-user task is
-     non-elevated and the default).
+   - Registering the default per-user autostart task requires an
+     elevated process because the task uses `RunLevel=Highest`.
+     When `install.ps1` reaches registration in an unelevated shell,
+     it requests UAC elevation to run `cua-driver autostart enable`.
    - SmartScreen: on a fresh install, Windows Defender SmartScreen
      may flag the unsigned binary on first run. Click "More info →
      Run anyway" once.
@@ -513,6 +503,35 @@ The Driver cannot start such a program for you. The route is:
    Medium integrity cannot send it input (background actions return
    `background_uipi_blocked`) and may not be able to read it either. Tell
    the user instead of retrying.
+
+### Elevation across `call`, `mcp`, and the daemon
+
+`cua-driver.exe` does not drop privileges (`requestedExecutionLevel` is
+`asInvoker`). It runs at the integrity level of whichever process owns the
+runtime:
+
+- **`cua-driver call` and `cua-driver mcp --socket <pipe>`** execute inside
+  the running `cua-driver serve` daemon (default `\\.\pipe\cua-driver`). The
+  autostart task (`cua-driver autostart enable`) registers that daemon with
+  `RunLevel=Highest`, so on an administrator account it runs at High
+  integrity (`0x3000`). A daemon started manually with `cua-driver serve`
+  inherits the launching shell's token instead.
+- **Bare `cua-driver mcp` (and `--direct`) in an interactive session** owns
+  a direct in-process runtime and inherits the integrity level of the shell
+  or MCP client that spawned it (typically Medium, `0x2000`, from a standard
+  terminal or IDE). From Session 0 (such as SSH), bare `cua-driver mcp`
+  auto-proxies to the default daemon when one is listening.
+
+Because `call` and bare interactive `mcp` run in different processes,
+`check_permissions` can legitimately report different integrity levels across
+the two surfaces (for example High via `call` against the autostart daemon
+and Medium via bare `mcp` from a non-elevated client). Read the `source`
+object (`attribution`, `direct_runtime`, `embedded`, `pid`, `parent_pid`,
+`session_id`, `executable`, `note`) to see which process answered. To run an
+elevated MCP session, either connect MCP to the elevated daemon with
+`--socket \\.\pipe\cua-driver` (which uses the daemon's permission mode and
+serves the full legacy tool list) or launch the MCP client or host elevated
+so its direct runtime inherits High integrity.
 
 ## Using cua-driver from the shell
 
@@ -735,16 +754,13 @@ Get-StartApps | Where-Object Name -like "*Calculator*"
 
 ## Browsers and embedded webviews on Windows
 
-Use the typed, exact-binding workflow in `BROWSER.md` for Chrome and Edge page
+Use the exact-binding workflow in `BROWSER.md` for Chrome and Edge page
 content. Windows has validated trusted background browser clicks when the
 driver runs in an interactive user desktop. A daemon in Session 0 cannot
 provide representative UIA, capture, focus, or browser evidence.
 
-Ref- and coordinate-targeted browser mutations also drive the declared
-session's agent cursor. The adapter converts the live CDP page point into the
-bound window's DPI-aware screen coordinates, pins the overlay above that
-window, and keeps only the selected tab's session cursor visible. This visual
-feedback never moves the physical pointer or changes browser input delivery.
+CDP pointer commands take viewport CSS coordinates in the chosen tab.
+They do not move the system pointer.
 
 Keep browser chrome and native dialogs on the normal UIA/PX ladder in this
 file. This includes tabs, the address bar, menus, permission prompts,
@@ -753,11 +769,10 @@ switching shortcuts, `Start-Process`, and shell activation paths when the user
 expects background operation.
 
 WebView2 inside a non-browser host is not automatically equivalent to a
-standalone Edge target. Use typed browser mutation only when
-`get_browser_state` returns an exact binding and `mutation_allowed:true` for
+standalone Edge target. Use CDP commands only when
+[browser inspection](BROWSER.md) confirms an exact, writable binding for
 the selected `(pid, window_id)`. Otherwise use the native UIA/PX route or
-accept the structured refusal. Firefox page mutation is not supported by the
-typed browser tools yet.
+accept the structured refusal. Use native tools for Firefox.
 
 ## Common failure modes (Windows-specific)
 
@@ -833,7 +848,7 @@ typed browser tools yet.
 - Daemon version and install paths
 - Current session ID (must be ≥1)
 - COM apartment status (STA / MTA / uninitialized)
-- UIA reachability (can we create `CUIAutomation` and enumerate desktop children?)
+- UIA reachability (can we create `CUIAutomation` and read the cached desktop root element?)
 - AppX broker reachability (for packaged-app activation)
 - PATH state (is `cua-driver` actually on PATH?)
 - Autostart Scheduled Task status

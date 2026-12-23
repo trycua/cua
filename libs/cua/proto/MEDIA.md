@@ -19,10 +19,6 @@ Anything not mentioned here is unchanged from v1:
 - Codec, geometry and target epochs.
 - Latest-frame flow control, actions and lifecycle events.
 
-Each change is tagged with the entry in
-[`FRICTION-rcdp.md`](../../spaces-app-swift/Sources/CuaSpacesStreaming/FRICTION-rcdp.md)
-it fixes, written as (F*n*).
-
 Only cua-spacesd speaks v2. It does not accept v1 connections.
 
 ## 1. Session setup moves to gRPC
@@ -42,7 +38,7 @@ its acknowledgement, `Action`, `ActionResult`, `ActionFrameCorrelation`,
 `GetWindowState`, `SetWindowGeometry`, `GetStats`, preferences and keyframe
 requests, and `Error`.
 
-## 2. Ticket authentication (F3, F4)
+## 2. Ticket authentication
 
 - The root token never goes on the media socket. `OpenMedia` returns:
   - an opaque `ticket` of at least 128 random bits, base64url;
@@ -99,7 +95,7 @@ when the driver supports audio.
 v1's `Hello` negotiation is gone. A client that needs a capability that is
 not advertised must close the socket.
 
-## 4. Desktop targets (F5)
+## 4. Desktop targets
 
 - A session's target is a window or a whole display, as chosen by
   `MediaTarget` in `OpenMedia`.
@@ -120,7 +116,7 @@ not advertised must close the socket.
 - Linux provides desktop capture with XShm plus XDamage. A frame is produced
   only when damage occurs, subject to `max_fps`.
 
-## 5. Keyframe on attach (F8)
+## 5. Keyframe on attach
 
 - The first video packet delivered on every newly attached socket is a
   keyframe of the current `codec_epoch`. On attach the server forces an IDR,
@@ -130,7 +126,7 @@ not advertised must close the socket.
 - Clients must not need to send `RequestKeyframe` to start decoding. They may
   still send it after losing packets.
 
-## 6. Sequence numbers start anywhere (F1, F2)
+## 6. Sequence numbers start anywhere
 
 - **Video.** `FrameSequence` counts per target, not per session. The first
   frame a socket receives may carry any value. After that, sequences strictly
@@ -148,7 +144,7 @@ not advertised must close the socket.
   whenever `delivered` is false. Clients should model the ack as a result
   type.
 
-## 7. Geometry authority (F7, F13)
+## 7. Geometry authority
 
 - `WindowInfo.bounds` from `WindowsService` and `StreamService.ListTargets`
   is advisory.
@@ -158,7 +154,7 @@ not advertised must close the socket.
 - The SDK publishes this as one observable value, which is what its
   coordinate helpers read.
 
-## 8. Health counters (F9)
+## 8. Health counters
 
 `Stats` gains the following fields. Clients should judge liveness from these,
 not from fps. A static window legitimately produces about 0 fps.

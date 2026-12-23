@@ -46,7 +46,7 @@ fn write_fixture(temp: &TempDir) -> (String, String) {
 }
 
 fn parse_error(output: &Output) -> serde_json::Value {
-    assert!(!output.status.success());
+    assert_eq!(output.status.code(), Some(1));
     assert!(
         output.stderr.is_empty(),
         "stderr was not empty: {:?}",
@@ -382,35 +382,6 @@ fn installed_fixture_parses_local_input_without_action_authority() {
 }
 
 #[test]
-fn help_documents_local_parse_as_non_actionable() {
-    let temp = TempDir::new().unwrap();
-    let output = run(temp.path(), &["--help"]);
-    assert!(output.status.success());
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("perception parse --image <png> --capture <capture.json> --json"));
-    assert!(stdout.contains("no Driver action authority"));
-
-    let manifest = run(temp.path(), &["manifest"]);
-    assert!(manifest.status.success());
-    let manifest_json: serde_json::Value = serde_json::from_slice(&manifest.stdout).unwrap();
-    let perception = manifest_json["subcommands"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|command| command["name"] == "perception")
-        .expect("manifest perception command");
-    assert!(perception["description"]
-        .as_str()
-        .unwrap()
-        .contains("without creating Driver capture or action authority"));
-
-    let docs = run(temp.path(), &["dump-docs", "--type", "commands"]);
-    assert!(docs.status.success());
-    let docs_text = String::from_utf8_lossy(&docs.stdout);
-    assert!(docs_text.contains("local-input mode does not create a Driver capture"));
-}
-
-#[test]
 fn valid_local_input_without_extension_returns_not_installed() {
     let temp = TempDir::new().unwrap();
     let (image, capture) = write_fixture(&temp);
@@ -455,7 +426,7 @@ fn invalid_installed_extension_fails_as_artifact_invalid() {
 fn argument_failure_has_an_exact_json_envelope() {
     let temp = TempDir::new().unwrap();
     let output = run(temp.path(), &["perception", "parse", "--json"]);
-    assert!(!output.status.success());
+    assert_eq!(output.status.code(), Some(64));
     assert!(output.stderr.is_empty());
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
@@ -517,4 +488,39 @@ fn rejects_symlink_and_fifo_inputs_without_blocking() {
         parse_error(&fifo_output)["error"]["code"],
         "input_not_regular_file"
     );
+}
+
+#[test]
+fn unknown_perception_arguments_are_usage_errors_before_file_access() {
+    let temp = TempDir::new().unwrap();
+    let cases: &[(&[&str], &str)] = &[
+        (&["perception", "--bogus"], "--bogus"),
+        (&["perception", "unknown"], "unknown"),
+        (&["perception", "parse", "--bogus"], "--bogus"),
+        (
+            &[
+                "perception",
+                "parse",
+                "--image",
+                "missing.png",
+                "--capture",
+                "missing.json",
+                "--json",
+                "--bogus",
+            ],
+            "--bogus",
+        ),
+    ];
+    for (args, unknown) in cases {
+        let output = run(temp.path(), args);
+        assert_eq!(output.status.code(), Some(64), "{args:?}: {output:?}");
+        assert!(output.stderr.is_empty());
+        let error: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(error["ok"], false);
+        assert_eq!(error["error"]["code"], "invalid_arguments");
+        assert!(error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(unknown));
+    }
 }

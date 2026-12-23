@@ -59,6 +59,7 @@
 //! queue's own thread regardless of run-loop state.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -85,6 +86,14 @@ const JANITOR_TICK: Duration = Duration::from_secs(1);
 #[derive(Copy, Clone, Debug, Hash, Eq, PartialEq)]
 pub struct SuppressionHandle(Uuid);
 
+/// Shared flags recorded when a suppression entry matches an activation and
+/// when the follow-up activation request to `restore_to` succeeds.
+#[derive(Clone, Debug)]
+struct SuppressionFlags {
+    came_forward: Arc<AtomicBool>,
+    restored: Arc<AtomicBool>,
+}
+
 /// Dispatcher-internal entry shape.
 #[derive(Debug)]
 struct Entry {
@@ -108,6 +117,8 @@ struct Entry {
     /// The action's right to undo; a driver activation since it was armed,
     /// or a user switch, is never undone ([`UndoWatch::decide`]).
     watch: UndoWatch,
+    /// Optional observation flags updated when this entry matches and restores.
+    observed: Option<SuppressionFlags>,
     /// Provenance for tracing — e.g. `"LaunchAppTool.pre"`.
     #[allow(dead_code)]
     origin: &'static str,
@@ -160,10 +171,43 @@ impl FocusStealPreventer {
         origin: &'static str,
         watch: UndoWatch,
     ) -> SuppressionLease {
+        Self::begin_suppression_with_flags(target_pid, restore_to, origin, watch, None)
+    }
+
+    /// [`Self::begin_suppression_for`] that also sets `came_forward` when an
+    /// activation matches and `restored` when re-activating `restore_to`
+    /// succeeds.
+    pub(crate) fn begin_suppression_for_observed(
+        target_pid: Option<i32>,
+        restore_to: i32,
+        origin: &'static str,
+        watch: UndoWatch,
+        came_forward: Arc<AtomicBool>,
+        restored: Arc<AtomicBool>,
+    ) -> SuppressionLease {
+        Self::begin_suppression_with_flags(
+            target_pid,
+            restore_to,
+            origin,
+            watch,
+            Some(SuppressionFlags {
+                came_forward,
+                restored,
+            }),
+        )
+    }
+
+    fn begin_suppression_with_flags(
+        target_pid: Option<i32>,
+        restore_to: i32,
+        origin: &'static str,
+        watch: UndoWatch,
+        observed: Option<SuppressionFlags>,
+    ) -> SuppressionLease {
         let shared = Self::shared();
         let handle = shared
             .dispatcher
-            .add_entry(target_pid, None, restore_to, origin, watch);
+            .add_entry(target_pid, None, restore_to, origin, watch, observed);
         SuppressionLease {
             handle,
             dispatcher: Arc::clone(&shared.dispatcher),
@@ -188,6 +232,7 @@ impl FocusStealPreventer {
             restore_to,
             origin,
             UndoWatch::arm(),
+            None,
         );
         SuppressionLease {
             handle,
@@ -241,6 +286,25 @@ pub struct SuppressionLease {
 }
 
 impl SuppressionLease {
+    /// Native callbacks prune expired entries before deciding to restore.
+    /// Shortening an entry never renews it or an earlier undo decision.
+    pub(crate) fn limit(&self, deadline: Instant) {
+        if let Some(e) = self
+            .dispatcher
+            .entries
+            .lock()
+            .unwrap()
+            .get_mut(&self.handle.0)
+        {
+            e.deadline = e.deadline.min(deadline);
+        }
+    }
+
+    pub(crate) fn expire_after(mut self, grace: Duration) {
+        self.limit(Instant::now() + grace);
+        self.released = true;
+    }
+
     /// Explicit release. Useful if the caller wants to drop the lease
     /// before its scope ends without taking the `Drop` path.
     pub fn release(mut self) {
@@ -298,7 +362,7 @@ impl Dispatcher {
         restore_to: i32,
         origin: &'static str,
     ) -> SuppressionHandle {
-        self.add_entry(target_pid, None, restore_to, origin, UndoWatch::arm())
+        self.add_entry(target_pid, None, restore_to, origin, UndoWatch::arm(), None)
     }
 
     /// Add a wildcard entry that ignores one intentional target activation.
@@ -315,6 +379,7 @@ impl Dispatcher {
             restore_to,
             origin,
             UndoWatch::arm(),
+            None,
         )
     }
 
@@ -325,6 +390,7 @@ impl Dispatcher {
         restore_to: i32,
         origin: &'static str,
         watch: UndoWatch,
+        observed: Option<SuppressionFlags>,
     ) -> SuppressionHandle {
         let id = Uuid::new_v4();
         let entry = Entry {
@@ -333,6 +399,7 @@ impl Dispatcher {
             restore_to,
             deadline: Instant::now() + ENTRY_DEADLINE,
             watch,
+            observed,
             origin,
         };
         {
@@ -360,15 +427,15 @@ impl Dispatcher {
         }
     }
 
-    /// Snapshot the entries (cloned to a small Vec) — used by tests
-    /// and the activation handler to evaluate matches without holding
-    /// the lock across the restore call. A matching entry restores only when
-    /// `may_undo` allows it for the entry's watch.
-    fn snapshot_matches(
+    /// Snapshot matching entries (cloned to a small Vec) — used by the
+    /// activation handler to evaluate matches without holding the lock across
+    /// the restore call. A matching entry restores only when `may_undo` allows
+    /// it for the entry's watch.
+    fn snapshot_match_targets(
         &self,
         activated_pid: i32,
         may_undo: impl Fn(&UndoWatch) -> bool,
-    ) -> Vec<i32> {
+    ) -> Vec<(i32, Option<SuppressionFlags>)> {
         let mut guard = self.entries.lock().unwrap();
         // Reap expired entries first — keeps the dispatcher honest even
         // if the janitor hasn't ticked yet.
@@ -387,9 +454,26 @@ impl Dispatcher {
                     // prior frontmost).
                     None => activated_pid != e.restore_to,
                 };
+                if matched {
+                    if let Some(flags) = &e.observed {
+                        flags.came_forward.store(true, Ordering::SeqCst);
+                    }
+                }
                 matched && may_undo(&e.watch)
             })
-            .map(|e| e.restore_to)
+            .map(|e| (e.restore_to, e.observed.clone()))
+            .collect()
+    }
+
+    #[cfg(test)]
+    fn snapshot_matches(
+        &self,
+        activated_pid: i32,
+        may_undo: impl Fn(&UndoWatch) -> bool,
+    ) -> Vec<i32> {
+        self.snapshot_match_targets(activated_pid, may_undo)
+            .into_iter()
+            .map(|(pid, _)| pid)
             .collect()
     }
 
@@ -557,21 +641,50 @@ fn handle_activation(dispatcher: &Arc<Dispatcher>, note: &objc2_foundation::NSNo
         pid as i32
     };
 
+    cua_driver_core::desktop_state::desktop().publish(
+        cua_driver_core::desktop_state::Event::Focus(cua_driver_core::desktop_state::Window {
+            pid: activated_pid as u32,
+            id: 0,
+        }),
+    );
     note_activation(activated_pid);
-    let restore_pids =
-        dispatcher.snapshot_matches(activated_pid, |watch| watch.decide() == Decision::Undo);
-    for pid in restore_pids {
-        restore_focus(pid);
+    dispatch_matches(
+        dispatcher,
+        activated_pid,
+        |watch| watch.decide() == Decision::Undo,
+        restore_focus,
+    );
+}
+
+fn dispatch_matches(
+    dispatcher: &Dispatcher,
+    activated_pid: i32,
+    may_undo: impl Fn(&UndoWatch) -> bool,
+    restore: impl Fn(i32) -> bool,
+) {
+    for (pid, observed) in dispatcher.snapshot_match_targets(activated_pid, may_undo) {
+        let did_restore = restore(pid);
+        if let Some(flags) = observed {
+            flags.restored.store(did_restore, Ordering::SeqCst);
+        }
     }
 }
 
 /// Re-activate `pid` if it's still running. Safe to call from any
 /// thread — Apple documents `activateWithOptions:` as thread-safe.
-fn restore_focus(pid: i32) {
+/// Activations of a background target undone since the daemon started.
+static RESTORES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many activations this observer has undone since the daemon started.
+pub fn restores() -> u64 {
+    RESTORES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn restore_focus(pid: i32) -> bool {
+    RESTORES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     unsafe {
-        if let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) {
-            let _ = app.activateWithOptions(NSApplicationActivationOptions(0));
-        }
+        NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+            .is_some_and(|app| app.activateWithOptions(NSApplicationActivationOptions(0)))
     }
 }
 
@@ -766,6 +879,7 @@ mod tests {
                     restore_to: 7,
                     deadline: Instant::now() - Duration::from_secs(1),
                     watch: UndoWatch::arm(),
+                    observed: None,
                     origin: "test.leak",
                 },
             );
@@ -838,5 +952,57 @@ mod tests {
         // Set equality — order is HashMap-dependent.
         assert!(matches.contains(&1));
         assert!(matches.contains(&2));
+    }
+
+    #[test]
+    fn observed_suppression_tracks_match_and_restore_outcome() {
+        let d = Arc::new(Dispatcher::new());
+        let came_forward = Arc::new(AtomicBool::new(false));
+        let restored = Arc::new(AtomicBool::new(false));
+        let _h = d.add_entry(
+            Some(42),
+            None,
+            7,
+            "test.obs",
+            UndoWatch::arm(),
+            Some(SuppressionFlags {
+                came_forward: Arc::clone(&came_forward),
+                restored: Arc::clone(&restored),
+            }),
+        );
+        // Unrelated pid leaves both flags false.
+        dispatch_matches(&d, 99, ANY, |_| true);
+        assert!(!came_forward.load(Ordering::SeqCst));
+        assert!(!restored.load(Ordering::SeqCst));
+
+        // Target matched but watch disallowed undo: came_forward is recorded,
+        // restored stays false, and restore callback does not run.
+        let restore_calls = std::sync::atomic::AtomicUsize::new(0);
+        dispatch_matches(
+            &d,
+            42,
+            |_| false,
+            |_| {
+                restore_calls.fetch_add(1, Ordering::SeqCst);
+                true
+            },
+        );
+        assert!(came_forward.load(Ordering::SeqCst));
+        assert!(!restored.load(Ordering::SeqCst));
+        assert_eq!(restore_calls.load(Ordering::SeqCst), 0);
+
+        // Target matched and restore failed: restored stays false.
+        dispatch_matches(&d, 42, ANY, |pid| {
+            assert_eq!(pid, 7);
+            false
+        });
+        assert!(!restored.load(Ordering::SeqCst));
+
+        // Target matched and restore succeeded: restored flips true.
+        dispatch_matches(&d, 42, ANY, |pid| {
+            assert_eq!(pid, 7);
+            true
+        });
+        assert!(restored.load(Ordering::SeqCst));
     }
 }

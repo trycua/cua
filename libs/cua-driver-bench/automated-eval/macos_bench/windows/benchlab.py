@@ -353,7 +353,18 @@ class Lab:
         event.Skip()
         token = self.crossing + 1
         self.crossing = token
-        wx.CallLater(40, lambda: self.crossing == token and self.inside and self.hover_set(False))
+
+        def confirm_leave() -> None:
+            if self.crossing != token or not self.inside:
+                return
+            # A button can send a late leave on mouse capture release while the
+            # pointer is still over it. Hiding it then uncovers the zone, which
+            # shows the button again and starts an endless enter/leave cycle.
+            target, _ = wx.FindWindowAtPointer()
+            if target is None or (target is not self.zone and not self.zone.IsDescendant(target)):
+                self.hover_set(False)
+
+        wx.CallLater(40, confirm_leave)
 
     def hover_set(self, entered: bool) -> None:
         self.inside = entered

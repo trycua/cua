@@ -41,6 +41,7 @@
 //! notice. So the guard also taps each guarded target and drops the notices
 //! whose thief is the driver itself; the menu stays open through the lookup.
 
+use cua_driver_core::desktop_state::desktop;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -131,11 +132,75 @@ pub fn target_window_above_front(target: i32, front: i32) -> bool {
     target_above_front(target, front)
 }
 
+/// Whether opening a menu in `window_id` of the background app `pid` would
+/// raise that window over another app's window.
+///
+/// A menu that opens in an app that is not frontmost (a popup button, a
+/// `<select>`) makes WindowServer order the menu's window group to the front,
+/// and that group includes the window the menu belongs to. [`restore_order_now`]
+/// puts the user's window back about 20 ms later, but the raise is on screen
+/// for a frame or two first, so a background action must not open such a
+/// menu. Nothing is raised when the app is frontmost or when no other app's
+/// window sits above `window_id`.
+pub fn menu_open_would_raise(pid: i32, window_id: u32) -> bool {
+    if crate::apps::frontmost_pid() == Some(pid) {
+        return false;
+    }
+    window_below_another_app(
+        &crate::windows::on_screen_windows_any_layer(),
+        pid,
+        window_id,
+    )
+}
+
+fn window_below_another_app(
+    windows: &[crate::windows::WindowInfo],
+    pid: i32,
+    window_id: u32,
+) -> bool {
+    let Some(target) = windows
+        .iter()
+        .find(|w| w.window_id == window_id && w.pid == pid && w.is_on_screen)
+    else {
+        return false;
+    };
+    windows.iter().any(|w| {
+        w.pid != pid
+            && w.layer == 0
+            && w.is_on_screen
+            && w.bounds.width > 1.0
+            && w.bounds.height > 1.0
+            && w.z_index > target.z_index
+    })
+}
+
+/// How often the guard has undone a background target's raise or
+/// self-activation since the daemon started. An action compares these before
+/// and after to tell the caller that the user's window was disturbed and put
+/// back.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Undone {
+    /// The target's window was raised over the user's window and put back.
+    pub raises: u64,
+    /// The target activated itself and the user's app was made active again.
+    pub activations: u64,
+}
+
+pub fn undone() -> Undone {
+    Undone {
+        raises: RESTORED.load(Ordering::Relaxed),
+        activations: REVERTED.load(Ordering::Relaxed) + crate::focus_steal::restores(),
+    }
+}
+
 fn restore_front_if_raised(target: i32, front: i32) -> bool {
     if crate::apps::frontmost_pid() != Some(front) || !target_above_front(target, front) {
         return false;
     }
     let restored = put_front_window_back(front);
+    if restored {
+        crate::cursor::overlay::request_repin();
+    }
     RESTORED.fetch_add(1, Ordering::Relaxed);
     tracing::debug!(
         target,
@@ -207,10 +272,13 @@ fn revert_self_activation(target: i32, front: i32, watch: &UndoWatch) -> bool {
 /// can raise a window a moment after the call that caused it returns (a
 /// banner, a sheet, or a menu that a renderer process opens later).
 const ORDER_WATCH: Duration = Duration::from_millis(2500);
+/// WindowServer Z-order raises (`orderFront` without activation) emit neither
+/// NSWorkspace nor AXObserver notifications; wake on desktop events and keep
+/// a bounded fallback cadence well below the 100 ms background z-order contract.
 const ORDER_POLL: Duration = Duration::from_millis(20);
 const MAX_RESTORES_PER_WATCH: u32 = 3;
 
-/// One target's watch after a guarded action.
+/// One target's watch during and after a guarded action.
 #[derive(Clone)]
 struct Watch {
     until: Instant,
@@ -220,90 +288,338 @@ struct Watch {
     order: bool,
     /// The action's right to undo the target's changes.
     undo: UndoWatch,
+    /// Live [`Lease`] guards currently covering this target. While non-zero,
+    /// the watch stays alive past `until` so blocking actions remain covered.
+    active_leases: usize,
+    /// Monotonic token incremented whenever a new action arms or extends this
+    /// watch, so the watcher thread resets its restore and revert budgets.
+    generation: u64,
+    /// Whether a watcher thread currently owns polling this target.
+    running: bool,
+}
+
+impl Watch {
+    fn is_live(&self, now: Instant) -> bool {
+        self.active_leases > 0 || now < self.until
+    }
+
+    /// Whether this watch is actively restoring `(target, front)` in `epoch`.
+    fn is_restoring(&self, front: i32, now: Instant, epoch: Epoch) -> bool {
+        self.front == front
+            && self.order
+            && self.is_live(now)
+            && !self.undo.has_left()
+            && self.undo.epoch() == epoch
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WatchBegin {
+    /// Effective `order` flag after preserving any active restore for `(target, front)`.
+    order: bool,
+    /// Whether the caller must spawn a watcher thread for `target`.
+    spawn: bool,
+}
+
+/// Pure state machine for per-target order/activation watches, tested without
+/// spawning threads or querying WindowServer.
+#[derive(Default)]
+struct WatchTable {
+    watches: HashMap<i32, Watch>,
+    next_generation: u64,
+}
+
+impl WatchTable {
+    fn alloc_generation(&mut self) -> u64 {
+        self.next_generation = self.next_generation.wrapping_add(1);
+        if self.next_generation == 0 {
+            self.next_generation = 1;
+        }
+        self.next_generation
+    }
+
+    fn get(&self, target: i32) -> Option<Watch> {
+        self.watches.get(&target).cloned()
+    }
+
+    fn is_restoring(&self, target: i32, front: i32, now: Instant, epoch: Epoch) -> bool {
+        self.watches
+            .get(&target)
+            .is_some_and(|w| w.is_restoring(front, now, epoch))
+    }
+
+    /// Start or extend a watch when a guarded action begins. Preserves
+    /// `order == true` when an active watch is already restoring
+    /// `(target, front)` in `current_epoch`, and bumps `generation` so the
+    /// watcher thread refreshes its restore/revert budget.
+    fn begin(
+        &mut self,
+        target: i32,
+        front: i32,
+        order: bool,
+        undo: UndoWatch,
+        now: Instant,
+        current_epoch: Epoch,
+    ) -> WatchBegin {
+        let generation = self.alloc_generation();
+        let tail = now + ORDER_WATCH;
+        let (effective_order, active_leases, until, running) = match self.watches.get(&target) {
+            Some(existing) if existing.front == front => {
+                let preserved = existing.is_restoring(front, now, current_epoch);
+                (
+                    order || preserved,
+                    existing.active_leases.saturating_add(1),
+                    existing.until.max(tail),
+                    existing.running,
+                )
+            }
+            Some(existing) => (
+                order,
+                existing.active_leases.saturating_add(1),
+                tail,
+                existing.running,
+            ),
+            None => (order, 1, tail, false),
+        };
+        let spawn = !running;
+        self.watches.insert(
+            target,
+            Watch {
+                until,
+                front,
+                order: effective_order,
+                undo,
+                active_leases,
+                generation,
+                running: true,
+            },
+        );
+        WatchBegin {
+            order: effective_order,
+            spawn,
+        }
+    }
+
+    /// Release one lease when its action ends and extend the post-action tail
+    /// without bumping `generation` (so a single action's re-raising popup
+    /// stays capped at [`MAX_RESTORES_PER_WATCH`] across the action and tail).
+    /// Returns whether the caller must spawn a watcher thread.
+    fn finish(
+        &mut self,
+        target: i32,
+        front: i32,
+        order: bool,
+        undo: UndoWatch,
+        now: Instant,
+    ) -> bool {
+        let tail = now + ORDER_WATCH;
+        if let Some(existing) = self.watches.get_mut(&target) {
+            existing.active_leases = existing.active_leases.saturating_sub(1);
+            if existing.front == front {
+                existing.until = existing.until.max(tail);
+            }
+            if !existing.running && existing.is_live(now) {
+                existing.running = true;
+                return true;
+            }
+            return false;
+        }
+        let generation = self.alloc_generation();
+        self.watches.insert(
+            target,
+            Watch {
+                until: tail,
+                front,
+                order,
+                undo,
+                active_leases: 0,
+                generation,
+                running: true,
+            },
+        );
+        true
+    }
+
+    /// Record that spawning the watcher thread failed. Keep the entry while a
+    /// lease is still live so sticky `order` and `active_leases` remain intact;
+    /// remove it once no lease remains.
+    fn spawn_failed(&mut self, target: i32) {
+        if let Some(existing) = self.watches.get_mut(&target) {
+            existing.running = false;
+            if existing.active_leases == 0 {
+                self.watches.remove(&target);
+            }
+        }
+    }
+
+    /// Compute the next wait deadline for `target`'s watcher, or remove it and
+    /// return `None` when no lease is live and the post-action tail has ended.
+    fn poll_deadline(&mut self, target: i32, now: Instant) -> Option<Instant> {
+        let existing = self.watches.get(&target)?;
+        if existing.active_leases == 0 && now >= existing.until {
+            self.watches.remove(&target);
+            return None;
+        }
+        Some(if existing.active_leases > 0 {
+            now + ORDER_POLL
+        } else {
+            existing.until.min(now + ORDER_POLL)
+        })
+    }
+}
+
+/// Per-generation restore and revert counters inside the watcher thread.
+#[derive(Debug, Default)]
+struct WatchBudget {
+    generation: u64,
+    restores: u32,
+    reverts: u32,
+}
+
+impl WatchBudget {
+    fn sync_generation(&mut self, generation: u64) {
+        if self.generation != generation {
+            self.generation = generation;
+            self.restores = 0;
+            self.reverts = 0;
+        }
+    }
+
+    fn can_restore(&self) -> bool {
+        self.restores < MAX_RESTORES_PER_WATCH
+    }
+
+    fn record_restore(&mut self) {
+        self.restores = self.restores.saturating_add(1);
+    }
+
+    fn can_revert(&self) -> bool {
+        self.reverts < MAX_RESTORES_PER_WATCH
+    }
+
+    fn record_revert(&mut self) {
+        self.reverts = self.reverts.saturating_add(1);
+    }
+}
+
+fn watch_table() -> &'static Mutex<WatchTable> {
+    static WATCHING: OnceLock<Mutex<WatchTable>> = OnceLock::new();
+    WATCHING.get_or_init(|| Mutex::new(WatchTable::default()))
+}
+
+fn has_restoring_watch(target: i32, front: i32, epoch: Epoch) -> bool {
+    watch_table()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_restoring(target, front, Instant::now(), epoch)
 }
 
 /// Keep restoring the user's window above `target`, and undoing the target's
-/// self-activation, for a short while after the action. One watcher per
-/// target; a later action extends it.
-fn watch_order_after_action(target: i32, front: i32, order: bool, undo: UndoWatch) {
-    static WATCHING: OnceLock<Mutex<HashMap<i32, Watch>>> = OnceLock::new();
-    let watching = WATCHING.get_or_init(|| Mutex::new(HashMap::new()));
-    let watch = Watch {
-        until: Instant::now() + ORDER_WATCH,
-        front,
-        order,
-        undo,
-    };
-    {
-        let mut map = watching
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let running = map.contains_key(&target);
-        map.insert(target, watch);
-        if running {
-            return;
-        }
+/// self-activation, while the action runs and for [`ORDER_WATCH`] after it
+/// ends. One watcher per target; a later action extends it and refreshes its
+/// restore budget. Returns the effective `order` flag after preserving any
+/// active restore for `(target, front)`.
+fn begin_order_watch(target: i32, front: i32, order: bool, undo: UndoWatch) -> bool {
+    let watching = watch_table();
+    let epoch = undo.epoch();
+    let started = watching
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .begin(target, front, order, undo, Instant::now(), epoch);
+    if started.spawn {
+        spawn_order_watcher(watching, target);
     }
+    started.order
+}
+
+/// Release a lease's hold on `target`'s order watch and keep watching for
+/// [`ORDER_WATCH`] after the action ends.
+fn finish_order_watch(target: i32, front: i32, order: bool, undo: UndoWatch) {
+    let watching = watch_table();
+    let spawn = watching
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .finish(target, front, order, undo, Instant::now());
+    if spawn {
+        spawn_order_watcher(watching, target);
+    }
+}
+
+fn step_order_watch(
+    current: &Watch,
+    budget: &mut WatchBudget,
+    epoch_current: bool,
+    revert: impl FnOnce() -> bool,
+    restore: impl FnOnce() -> bool,
+) {
+    budget.sync_generation(current.generation);
+    if budget.can_revert() && revert() {
+        budget.record_revert();
+    }
+    if current.order && budget.can_restore() && epoch_current && restore() {
+        budget.record_restore();
+    }
+}
+
+fn spawn_order_watcher(watching: &'static Mutex<WatchTable>, target: i32) {
     let spawned = std::thread::Builder::new()
         .name("cua-order-watch".into())
         .spawn(move || {
             // Some apps re-raise right after each restore (a Chromium popup
-            // that stays open); cap the restores so the user's app is not
-            // re-activated in a loop.
-            let mut restores = 0;
-            let mut reverts = 0;
+            // that stays open); cap the restores per action generation so the
+            // user's app is not re-activated in a loop, while giving each later
+            // action that extends the watch a fresh budget.
+            let mut budget = WatchBudget::default();
             loop {
-                std::thread::sleep(ORDER_POLL);
+                // Record the cursor before reading window order. A raise
+                // racing the read must wake us even if it already finished.
+                let epoch = desktop().snapshot().epoch;
                 let current = watching
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .get(&target)
-                    .cloned();
+                    .get(target);
                 let Some(current) = current else { return };
-                if reverts < MAX_RESTORES_PER_WATCH
-                    && revert_self_activation(target, current.front, &current.undo)
-                {
-                    reverts += 1;
-                }
-                if current.order
-                    && restores < MAX_RESTORES_PER_WATCH
-                    && current.undo.epoch().is_current()
-                    && restore_front_if_raised(target, current.front)
-                {
-                    restores += 1;
-                }
-                let mut map = watching
+                step_order_watch(
+                    &current,
+                    &mut budget,
+                    current.undo.epoch().is_current(),
+                    || revert_self_activation(target, current.front, &current.undo),
+                    || restore_front_if_raised(target, current.front),
+                );
+                let next = watching
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if map
-                    .get(&target)
-                    .is_none_or(|watch| Instant::now() >= watch.until)
-                {
-                    map.remove(&target);
-                    return;
-                }
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .poll_deadline(target, Instant::now());
+                let Some(next) = next else { return };
+                desktop().until(next, |s| (s.epoch != epoch).then_some(()));
             }
         });
     if spawned.is_err() {
         watching
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&target);
+            .spawn_failed(target);
     }
 }
 
 /// Wait until `pid` shows a menu-level window, or `budget` runs out.
 fn wait_for_menu_window(pid: i32, budget: Duration) {
     let deadline = Instant::now() + budget;
-    while Instant::now() < deadline {
-        // `visible_windows` lists layer 0 only; a menu is at layer 101.
+    loop {
+        // A menu is above the layer-zero windows in the regular list.
         if crate::windows::all_windows_any_layer()
             .iter()
             .any(|w| w.pid == pid && w.layer >= POPUP_MENU_LAYER && w.is_on_screen)
         {
             return;
         }
-        std::thread::sleep(Duration::from_millis(1));
+        let now = Instant::now();
+        if now >= deadline {
+            return;
+        }
+        let epoch = desktop().snapshot().epoch;
+        let next = deadline.min(now + Duration::from_millis(5));
+        desktop().until(next, |s| (s.epoch != epoch).then_some(()));
     }
 }
 
@@ -404,13 +720,17 @@ pub fn stats() -> Stats {
 }
 
 /// While alive, key-focus thefts by the guarded pid are handed back to the
-/// user's frontmost app. Dropping it starts a short tail (see [`TAIL`]).
+/// user's frontmost app and z-order watch coverage is active. Dropping it
+/// starts a short tail (see [`TAIL`] and [`ORDER_WATCH`]).
 pub struct Lease {
     pid: i32,
     front: i32,
     /// A target window already sat above the user's window when the action
     /// started (the user arranged it so); then nothing is restored.
     above_before: bool,
+    /// Whether [`begin_order_watch`] was called for this lease (false if
+    /// [`protect`] returned early after failing to install the front tap).
+    watch_armed: bool,
     /// The action's right to undo. If the driver activated an app itself
     /// since, or the user switched, the target's activation is not reverted.
     undo: UndoWatch,
@@ -418,11 +738,13 @@ pub struct Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        revert_self_activation(self.pid, self.front, &self.undo);
-        if !self.above_before && self.undo.epoch().is_current() {
-            restore_front_if_raised(self.pid, self.front);
+        if self.watch_armed {
+            revert_self_activation(self.pid, self.front, &self.undo);
+            if !self.above_before && self.undo.epoch().is_current() {
+                restore_front_if_raised(self.pid, self.front);
+            }
+            finish_order_watch(self.pid, self.front, !self.above_before, self.undo.clone());
         }
-        watch_order_after_action(self.pid, self.front, !self.above_before, self.undo.clone());
         let mut st = lock();
         if let Some((leases, until, _)) = st.guarded.get_mut(&self.pid) {
             *leases = leases.saturating_sub(1);
@@ -468,11 +790,12 @@ pub fn protect(target_pid: i32) -> Option<Lease> {
         entry.1 = Instant::now() + TAIL;
         entry.2 = epoch;
     }
-    let lease = Lease {
+    let mut lease = Lease {
         pid: target_pid,
         front,
-        above_before: target_above_front(target_pid, front),
-        undo,
+        above_before: true,
+        watch_armed: false,
+        undo: undo.clone(),
     };
     // Do not touch key focus here. This runs before every background action
     // while the user may be typing, and any key event that reaches
@@ -485,6 +808,16 @@ pub fn protect(target_pid: i32) -> Option<Lease> {
     if !ensure_target_tap(target_pid) {
         tracing::warn!(target_pid, "key-focus guard: target event tap unavailable");
     }
+    // If an active watch is already restoring `(target_pid, front)` in this
+    // epoch, keep `above_before = false` so a transient raise from an earlier
+    // step is not mistaken for the user's resting window order.
+    let observed_above = !has_restoring_watch(target_pid, front, undo.epoch())
+        && target_above_front(target_pid, front);
+    // Start z-order watch coverage now so raises during blocking actions are
+    // restored while the lease is held, not only after `Lease::drop`.
+    let order = begin_order_watch(target_pid, front, !observed_above, undo);
+    lease.above_before = !order;
+    lease.watch_armed = true;
     Some(lease)
 }
 
@@ -845,6 +1178,21 @@ mod tests {
         assert!(!target_above_front_in(&[win(42, 0, 9)], 42, 7));
     }
 
+    #[test]
+    fn a_menu_would_raise_a_window_that_another_app_covers() {
+        // The target's window 3 sits under the user's window 5.
+        let covered = [win(42, 0, 3), win(7, 0, 5)];
+        assert!(window_below_another_app(&covered, 42, 3));
+        // Already in front of every other app's window: nothing moves.
+        let on_top = [win(7, 0, 3), win(42, 0, 5)];
+        assert!(!window_below_another_app(&on_top, 42, 5));
+        // The target's own windows, menus and the menu bar do not count.
+        let own_and_menus = [win(42, 0, 3), win(42, 0, 4), win(7, 101, 6), win(7, 25, 7)];
+        assert!(!window_below_another_app(&own_and_menus, 42, 3));
+        // A window that is not on screen is not judged here.
+        assert!(!window_below_another_app(&covered, 42, 99));
+    }
+
     /// The target's tap hides only the driver's own id lookup: AppKit closes
     /// an open menu when its app is told it lost key focus (0.35.3 release
     /// gate: popup click, popup set_value and context menu all closed).
@@ -964,5 +1312,277 @@ mod tests {
         for call in ["steal_key_focus", "calibrate", "release_target_theft"] {
             assert!(!protect.contains(call), "protect() must not call {call}");
         }
+    }
+
+    #[test]
+    fn sticky_order_survives_overlapping_and_tail_watches_for_same_pair() {
+        let mut table = WatchTable::default();
+        let t0 = Instant::now();
+        let undo1 = UndoWatch::arm();
+        let epoch = undo1.epoch();
+
+        // Action 1 starts with target below front (`order = true`).
+        assert_eq!(
+            table.begin(42, 7, true, undo1.clone(), t0, epoch),
+            WatchBegin {
+                order: true,
+                spawn: true,
+            }
+        );
+        assert!(table.is_restoring(42, 7, t0, epoch));
+        assert!(!table.is_restoring(42, 9, t0, epoch));
+
+        // Action 2 starts while Action 1's lease is live and sees target above
+        // front (`order = false`) due to an unrestored transient raise.
+        let t1 = t0 + Duration::from_millis(20);
+        let undo2 = UndoWatch::arm();
+        assert_eq!(
+            table.begin(42, 7, false, undo2.clone(), t1, epoch),
+            WatchBegin {
+                order: true,
+                spawn: false,
+            }
+        );
+        assert!(table.get(42).unwrap().order);
+        assert_eq!(table.get(42).unwrap().active_leases, 2);
+
+        // Both leases finish; watch remains restoring during the 2.5 s tail.
+        assert!(!table.finish(42, 7, true, undo1, t1 + Duration::from_millis(10)));
+        assert!(!table.finish(42, 7, true, undo2, t1 + Duration::from_millis(20)));
+        let t_tail = t1 + Duration::from_millis(500);
+        let undo3 = UndoWatch::arm();
+        assert_eq!(
+            table.begin(42, 7, false, undo3.clone(), t_tail, epoch),
+            WatchBegin {
+                order: true,
+                spawn: false,
+            }
+        );
+        assert!(!table.finish(42, 7, true, undo3, t_tail));
+
+        // A different front app does not inherit sticky `order = true`.
+        let t_other = t_tail + Duration::from_millis(50);
+        let undo_other = UndoWatch::arm();
+        assert_eq!(
+            table.begin(42, 9, false, undo_other.clone(), t_other, epoch),
+            WatchBegin {
+                order: false,
+                spawn: false,
+            }
+        );
+        assert!(!table.finish(42, 9, false, undo_other, t_other));
+
+        // After the tail expires (even before the watcher removes the entry),
+        // `order = true` is no longer inherited.
+        let mut expired_table = WatchTable::default();
+        let u = UndoWatch::arm();
+        let e = u.epoch();
+        expired_table.begin(42, 7, true, u.clone(), t0, e);
+        expired_table.finish(42, 7, true, u, t0);
+        let past_tail = t0 + ORDER_WATCH + Duration::from_millis(1);
+        assert!(!expired_table.is_restoring(42, 7, past_tail, e));
+        assert_eq!(
+            expired_table.begin(42, 7, false, UndoWatch::arm(), past_tail, e),
+            WatchBegin {
+                order: false,
+                spawn: false,
+            }
+        );
+
+        // An intentional activation (advanced epoch) or a user switch (`leave`)
+        // ends sticky restoration.
+        let mut epoch_table = WatchTable::default();
+        let u = UndoWatch::arm();
+        let e = u.epoch();
+        epoch_table.begin(42, 7, true, u.clone(), t0, e);
+        assert!(!epoch_table.is_restoring(42, 7, t0, e.next()));
+        assert!(
+            !epoch_table
+                .begin(42, 7, false, UndoWatch::arm(), t0, e.next())
+                .order
+        );
+
+        let mut left_table = WatchTable::default();
+        let u = UndoWatch::arm();
+        let e = u.epoch();
+        left_table.begin(42, 7, true, u.clone(), t0, e);
+        u.leave();
+        assert!(!left_table.is_restoring(42, 7, t0, e));
+        assert!(
+            !left_table
+                .begin(42, 7, false, UndoWatch::arm(), t0, e)
+                .order
+        );
+
+        // A watch that started with `order = false` stays false until a step
+        // observes the target below front, and a stale finish from an earlier
+        // `(42, 7)` lease cannot flip a newer `(42, 7)` `order = false` watch.
+        let mut switch_table = WatchTable::default();
+        let l1 = UndoWatch::arm();
+        let e = l1.epoch();
+        assert!(switch_table.begin(42, 7, true, l1.clone(), t0, e).order);
+        let l2 = UndoWatch::arm();
+        assert!(!switch_table.begin(42, 9, false, l2.clone(), t0, e).order);
+        let l3 = UndoWatch::arm();
+        assert!(!switch_table.begin(42, 7, false, l3.clone(), t0, e).order);
+        switch_table.finish(42, 7, true, l1, t0);
+        assert!(!switch_table.get(42).unwrap().order);
+        switch_table.finish(42, 9, false, l2, t0);
+        switch_table.finish(42, 7, false, l3, t0);
+        assert!(
+            switch_table
+                .begin(42, 7, true, UndoWatch::arm(), t0, e)
+                .order
+        );
+    }
+
+    #[test]
+    fn restore_and_revert_budgets_reset_on_new_action_extension() {
+        let mut table = WatchTable::default();
+        let mut budget = WatchBudget::default();
+        let t0 = Instant::now();
+        let undo1 = UndoWatch::arm();
+        let epoch = undo1.epoch();
+
+        let started = table.begin(42, 7, true, undo1.clone(), t0, epoch);
+        assert!(started.spawn);
+        let gen1 = table.get(42).unwrap().generation;
+
+        // Within a single generation, restores and reverts stop at MAX_RESTORES_PER_WATCH.
+        let mut restores = 0;
+        let mut reverts = 0;
+        for _ in 0..(MAX_RESTORES_PER_WATCH + 2) {
+            let current = table.get(42).unwrap();
+            step_order_watch(
+                &current,
+                &mut budget,
+                true,
+                || {
+                    reverts += 1;
+                    true
+                },
+                || {
+                    restores += 1;
+                    true
+                },
+            );
+        }
+        assert_eq!(restores, MAX_RESTORES_PER_WATCH);
+        assert_eq!(reverts, MAX_RESTORES_PER_WATCH);
+
+        // Finishing the same lease extends the tail without refreshing the
+        // budget, so one persistently re-raising popup stays capped.
+        let t_drop = t0 + Duration::from_millis(100);
+        assert!(!table.finish(42, 7, true, undo1, t_drop));
+        assert_eq!(table.get(42).unwrap().generation, gen1);
+        assert_eq!(table.get(42).unwrap().until, t_drop + ORDER_WATCH);
+        let current = table.get(42).unwrap();
+        step_order_watch(
+            &current,
+            &mut budget,
+            true,
+            || {
+                reverts += 1;
+                true
+            },
+            || {
+                restores += 1;
+                true
+            },
+        );
+        assert_eq!(restores, MAX_RESTORES_PER_WATCH);
+        assert_eq!(reverts, MAX_RESTORES_PER_WATCH);
+
+        // Back-to-back subsequent actions within the 2.5 s tail bump the
+        // generation without spawning a second thread, refreshing both budgets.
+        for step in 1..=3 {
+            let t = t_drop + Duration::from_millis(100 * step);
+            let u = UndoWatch::arm();
+            assert_eq!(
+                table.begin(42, 7, true, u.clone(), t, epoch),
+                WatchBegin {
+                    order: true,
+                    spawn: false,
+                }
+            );
+            let current = table.get(42).unwrap();
+            assert_ne!(current.generation, gen1);
+            step_order_watch(
+                &current,
+                &mut budget,
+                true,
+                || {
+                    reverts += 1;
+                    true
+                },
+                || {
+                    restores += 1;
+                    true
+                },
+            );
+            table.finish(42, 7, true, u, t);
+        }
+        assert_eq!(restores, MAX_RESTORES_PER_WATCH + 3);
+        assert_eq!(reverts, MAX_RESTORES_PER_WATCH + 3);
+    }
+
+    #[test]
+    fn order_watch_starts_before_drop_and_outlives_blocking_actions() {
+        let mut table = WatchTable::default();
+        let mut budget = WatchBudget::default();
+        let t0 = Instant::now();
+        let undo = UndoWatch::arm();
+        let epoch = undo.epoch();
+
+        // Watch activates immediately on `begin`, before `finish` (`Lease::drop`).
+        assert_eq!(
+            table.begin(42, 7, true, undo.clone(), t0, epoch),
+            WatchBegin {
+                order: true,
+                spawn: true,
+            }
+        );
+        let mut restored_during_action = 0;
+        let current = table.get(42).unwrap();
+        step_order_watch(
+            &current,
+            &mut budget,
+            true,
+            || false,
+            || {
+                restored_during_action += 1;
+                true
+            },
+        );
+        assert_eq!(restored_during_action, 1);
+
+        // Even well past `ORDER_WATCH`, a live lease keeps the watch alive.
+        let blocking_now = t0 + ORDER_WATCH + Duration::from_secs(10);
+        assert_eq!(
+            table.poll_deadline(42, blocking_now),
+            Some(blocking_now + ORDER_POLL)
+        );
+        assert!(table.get(42).is_some());
+
+        // Once the lease finishes, the watch stays alive for the full tail and
+        // exits only after `t_end + ORDER_WATCH`.
+        let t_end = blocking_now + Duration::from_secs(1);
+        assert!(!table.finish(42, 7, true, undo, t_end));
+        assert_eq!(table.get(42).unwrap().active_leases, 0);
+        let near_end = t_end + ORDER_WATCH - Duration::from_millis(5);
+        assert_eq!(table.poll_deadline(42, near_end), Some(t_end + ORDER_WATCH));
+        assert_eq!(table.poll_deadline(42, t_end + ORDER_WATCH), None);
+        assert!(table.get(42).is_none());
+
+        // If thread spawn fails while a lease is live, sticky order is kept and
+        // `finish` retries spawning; if spawn fails with no live lease, the
+        // entry is removed instead of leaking.
+        let u = UndoWatch::arm();
+        assert!(table.begin(99, 7, true, u.clone(), t0, epoch).spawn);
+        table.spawn_failed(99);
+        assert!(table.is_restoring(99, 7, t0, epoch));
+        assert!(table.finish(99, 7, true, u, t0));
+        table.spawn_failed(99);
+        assert!(table.get(99).is_none());
     }
 }

@@ -3,6 +3,7 @@
 
 use async_trait::async_trait;
 use cua_driver_contract::HotkeyInput;
+use cua_driver_core::desktop_state::spawn_blocking;
 use cua_driver_core::{
     protocol::ToolResult,
     tool::{Tool, ToolDef},
@@ -70,41 +71,15 @@ impl Tool for HotkeyTool {
     fn def(&self) -> &ToolDef {
         HOTKEY_DEF.get_or_init(|| ToolDef {
             name: "hotkey".into(),
-            // Description ported from Swift `HotkeyTool.swift` with the
-            // Windows-specific dispatch (UIA accelerator for XAML; SendInput
-            // for legacy Win32 with modifiers per #1614 / #1618; PostMessage
-            // for modifier-less keys).
-            description: "Press a combination of keys simultaneously — e.g. `[\"ctrl\", \"c\"]` \
-                for Copy, `[\"ctrl\", \"shift\", \"t\"]` for reopen-closed-tab. Dispatch is \
-                target-aware:\n\n\
-                - **Modern XAML / WinUI / UWP targets** in background delivery route through UI \
-                Automation: the driver walks the target's accessibility subtree, finds a descendant \
-                whose AcceleratorKey (or `(Ctrl+X)`-style name hint) matches the combo, and \
-                invokes it. No focus steal, no system-queue input. When no element advertises the \
-                combo (e.g. Save behind a closed File menu), the call returns a structured \
-                `background_unavailable` refusal; retry with `delivery_mode:\"foreground\"` to \
-                send the chord through `SendInput`.\n\n\
-                - **Legacy Win32 targets with modifiers** (Ctrl+S, Alt+Tab, etc.) route through \
-                `SendInput` against the system input queue, with a brief `SetForegroundWindow` \
-                swap so the events land on the target. This path is necessary because \
-                PostMessage(WM_KEYDOWN, VK_CONTROL) does NOT update the OS-wide modifier state \
-                visible to `GetKeyState` / `TranslateAccelerator`, so Win32 apps that bind \
-                accelerators via `TranslateAccelerator` (LibreOffice, FAR, classic Notepad, etc.) \
-                never see the combo as a real accelerator on the PostMessage-only path. \
-                Trade-off: brief foreground swap (mitigated by restoring the previous foreground \
-                after the keystrokes flush). Requires the daemon to have UIAccess integrity so \
-                `SetForegroundWindow` is permitted — the MCP proxy auto-prefers the \
-                `cua-driver-uia.exe` worker pipe when both daemons are running.\n\n\
-                - **Legacy Win32 targets without modifiers** (plain `enter`, `tab`, `f5`, etc.) \
-                route through `PostMessage(WM_KEYDOWN/UP)` — no focus steal, no need to update \
-                modifier state.\n\n\
-                The target does NOT need to be frontmost in any branch.\n\n\
-                **`window_id`** (optional): explicit HWND when the pid owns more than one \
-                window; otherwise the pid's first visible window is used.\n\n\
-                Recognized modifiers: ctrl/control, shift, alt, win/windows. Non-modifier \
-                keys use the same vocabulary as `press_key` (return, tab, escape, \
-                up/down/left/right, space, delete, home, end, pageup, pagedown, f1-f12, \
-                letters, digits). Order: modifiers first, one non-modifier last.".into(),
+            description: "Send a shortcut such as [\"ctrl\",\"c\"]. Put modifiers (ctrl/control, shift, alt, \
+                win/windows) before the key. Use window_id to select an HWND when the pid has multiple \
+                windows.\n\
+                \n\
+                In background, XAML, WinUI and UWP use a matching UIA accelerator. With an explicit \
+                window_id, a classic Win32 menu can handle an advertised Ctrl shortcut. Other targets \
+                use PostMessage where supported. Missing shortcuts and unsupported posted modifiers return \
+                background_unavailable. Explicit foreground uses SendInput and may briefly switch focus. \
+                Check the current state before retrying a chord.".into(),
             input_schema: json!({
                 "type":"object","required":["keys"],"properties":{
                     "session": cua_driver_core::tool_schema::session_schema(),
@@ -160,7 +135,7 @@ impl Tool for HotkeyTool {
             };
             position_keyboard_cursor(&self.state, &args, hwnd, None).await;
             let key_display = full_keys.join("+");
-            return match tokio::task::spawn_blocking(move || {
+            return match spawn_blocking(move || {
                 let modifiers: Vec<&str> = mods.iter().map(String::as_str).collect();
                 crate::input::send_key_synthesized(hwnd, &key, &modifiers)
             })
@@ -230,7 +205,7 @@ impl Tool for HotkeyTool {
             Some(h) => h,
             None => {
                 let pid2 = pid;
-                let windows = tokio::task::spawn_blocking({
+                let windows = spawn_blocking({
                     let admitted = admitted.clone();
                     move || {
                         let _admission = &admitted;
@@ -317,7 +292,7 @@ impl Tool for HotkeyTool {
             // `try_invoke_accelerator_in_window` bounds the cross-process
             // subtree walk, so a hung provider ends in the refusal below
             // instead of blocking the daemon.
-            let result = tokio::task::spawn_blocking({
+            let result = spawn_blocking({
                 let admitted = admitted.clone();
                 move || {
                     let _admission = &admitted;
@@ -351,52 +326,55 @@ impl Tool for HotkeyTool {
             };
         }
 
-        // Non-XAML target. Three routing decisions:
-        //   1. PostMessage WM_KEYDOWN/UP — no foreground swap, no focus
-        //      theft. Modifier state is encoded in the LPARAM bits, not
-        //      in GetKeyState, so apps that read modifier state directly
-        //      from the message (Chromium's `Browser::HandleKeyboardEvent`,
-        //      Chromium renderer's input handler, every web app) see
-        //      Ctrl+X correctly. Apps that consult `GetKeyState` via
-        //      `TranslateAccelerator` (LibreOffice, FAR, classic Notepad)
-        //      DON'T fire the accelerator — the modifier looks unset to
-        //      them.
-        //   2. SendInput synthesized hotkey — pushes events onto the
-        //      *system input queue*. Updates GetKeyState system-wide, so
-        //      TranslateAccelerator-based apps see Ctrl+S as a real
-        //      accelerator. Trade-off: brief foreground swap so SendInput
-        //      lands on the right HWND. **This is the only path that
-        //      violates the no-foreground contract** — we minimise its
-        //      use to apps that genuinely require it.
-        //
-        // Routing:
-        //   - No modifiers → PostMessage (no accelerator concern).
-        //   - Modifiers + Chromium-family target → PostMessage. Chromium
-        //     processes accelerators in `Browser::HandleKeyboardEvent`,
-        //     which reads modifier state from the WM_KEYDOWN LPARAM
-        //     directly (not via GetKeyState). Every Chromium browser
-        //     (Chrome/Edge/Brave/Arc/Vivaldi) AND every Electron app
-        //     (Slack/VS Code/Discord/Teams/Notion) detects as Chromium
-        //     via `is_chromium_target_window` and gets the no-foreground
-        //     path.
-        //   - Modifiers + non-Chromium Win32 → SendInput (the
-        //     TranslateAccelerator path). The foreground swap stays.
+        // A posted modifier doesn't update GetKeyState. The bare key could
+        // land in the document (#7711), so never post a refused chord.
         let has_modifiers = !mods.is_empty();
         // delivery_mode:"background" — refuse if PostMessage of the key combo
-        // would be silently dropped on this target (Chromium with modifiers).
+        // would be silently dropped on this target.
         let event_kind = if has_modifiers {
             EventKind::KeyCombo
         } else {
             EventKind::Keystroke
         };
         if delivery.is_background()
-            && (px_focus || crate::input::delivery::would_be_silently_dropped(hwnd, event_kind))
+            && (px_focus
+                || crate::input::delivery::background_key_would_be_dropped(
+                    hwnd,
+                    event_kind,
+                    has_modifiers && elem_idx.is_some(),
+                    &admitted,
+                )
+                .await)
         {
-            // macOS-aligned: a `background` hotkey never fronts. This combo would
-            // be silently dropped (VCL/classic-Win32 TranslateAccelerator, or
-            // Chromium key-combos) and only a foreground/focus grab lands it —
-            // which background must not do. Surface background_unavailable; the
-            // agent escalates to delivery_mode:"foreground".
+            // A menu command applies to the entire window. Never substitute
+            // it for input aimed at a control or a guessed window of the PID.
+            if has_modifiers
+                && elem_idx.is_none()
+                && args.get("x").is_none()
+                && args.get("y").is_none()
+                && matches!(
+                    args.get("scope").and_then(Value::as_str),
+                    None | Some("window")
+                )
+                && args.opt_u64("window_id") == Some(hwnd)
+                && raw_pid == i64::from(pid)
+            {
+                let posted = spawn_blocking(move || {
+                    crate::input::menu_shortcut::try_post(pid, hwnd, &full_keys)
+                })
+                .await;
+                match posted {
+                    Ok(Some(())) => {
+                        return ToolResult::text(format!(
+                            "Posted the menu command for {key_display} to window {hwnd}. \
+                             Verify its effect from fresh state."
+                        ))
+                        .with_structured(json!({"path": "PostMessage", "effect": "unverifiable"}));
+                    }
+                    Ok(None) => {}
+                    Err(e) => return ToolResult::error(format!("Task error: {e}")),
+                }
+            }
             return crate::input::delivery::background_unavailable_error(hwnd, event_kind);
         }
         // delivery_mode:"foreground" — explicit SendInput swap (the path that
@@ -409,11 +387,16 @@ impl Tool for HotkeyTool {
         // global modifier state, so Chromium never observes Ctrl+Shift+H as a
         // chord even though the renderer control is focused.
         let use_send_input = delivery == DeliveryMode::Foreground;
+        if !use_send_input && elem_idx.is_none() {
+            if let Some(refusal) = super::impl_::refuse_if_window_unanswered(hwnd, "hotkey").await {
+                return refusal;
+            }
+        }
         let focus_target = elem_idx.map(|idx| {
             let point = admitted.as_ref().map(|element| element.center);
             (idx, point)
         });
-        let result = tokio::task::spawn_blocking({
+        let result = spawn_blocking({
             let admitted = admitted.clone();
             move || {
                 let _admission = &admitted;

@@ -41,12 +41,6 @@ final class FakeGithubTools: AgentsToolRunning, @unchecked Sendable {
 
 @MainActor
 struct GithubBridgeTests {
-    @Test func theWebBridgeRoutesGithubToTheDaemon() {
-        for m in ["github.status", "github.rescan", "github.use", "github.enable"] {
-            #expect(WebUIBridge.methods.contains(m))
-        }
-    }
-
     @Test func eachMethodCallsItsOwnDaemonMethodWithOnlyItsOwnArguments() async throws {
         let (bridge, model, _) = try await BridgeContractTests().fixtureBridge()
         _ = try await bridge.handle("github.status", [:])

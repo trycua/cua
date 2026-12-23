@@ -10,10 +10,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from mcp import ClientSession, StdioServerParameters
-from mcp.client.stdio import stdio_client
-
-from driver_env import driver_environment
+from browser_provider import BACKENDS, browser_decision_request
 from core import (
     Candidate,
     VisualDelivery,
@@ -23,13 +20,15 @@ from core import (
     parse_visual_regions,
     validate_choice,
 )
+from driver_env import DRIVER_ARGS, driver_environment
 from guarded_completion import (
     GuardedCompletionPlan,
     plan_guarded_completion,
     resolve_guarded_completion,
 )
-from browser_provider import BACKENDS, browser_decision_request
 from jev_adapter import choose_live_for_task, choose_mock_for_task
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
 from s1_service import choose_s1_service, s1_service_url
 from tasks import (
     FixtureFormTask,
@@ -105,7 +104,8 @@ class Driver:
             # not turn an invalid/session target into a legacy foreground hint.
             recommended = (
                 escalation.get("target", escalation.get("recommended"))
-                if isinstance(escalation, dict) else None
+                if isinstance(escalation, dict)
+                else None
             )
             message = (
                 f"{name} failed: {getattr(result, 'content', None)}"
@@ -233,9 +233,7 @@ async def optional_visual_observation(
     available_tools: set[str],
     capture_bound_click: bool,
 ) -> VisualObservation | None:
-    visual, _ = await observe_visual(
-        driver, pid, window_id, available_tools, capture_bound_click
-    )
+    visual, _ = await observe_visual(driver, pid, window_id, available_tools, capture_bound_click)
     return visual
 
 
@@ -376,6 +374,51 @@ def decision_timing_fields(
     }
 
 
+FIXTURE_CONTROLS = (Path(__file__).resolve().parents[1] / "fixture_controls.js").read_text()
+
+
+async def observe_fixture(driver: Driver, target_id: str, tab_id: str, url: str) -> dict[str, Any]:
+    """Read only the loopback fixture, invalidating handles from the previous step."""
+    target = {"target_id": target_id, "tab_id": tab_id}
+
+    async def cdp(method: str, **params: Any) -> dict[str, Any]:
+        reply = await driver.call("browser_cdp", {**target, "method": method, "params": params})
+        return reply["result"]
+
+    await cdp("Runtime.releaseObjectGroup", objectGroup="jev-fixture")
+    result = await cdp(
+        "Runtime.evaluate",
+        expression=f"location.href === {json.dumps(url)} && (\n{FIXTURE_CONTROLS}\n)",
+        objectGroup="jev-fixture",
+    )
+    object_id = result["result"].get("objectId")
+    if not object_id:
+        raise RuntimeError("the tab is no longer on the requested fixture")
+    props = await cdp("Runtime.getProperties", objectId=object_id, ownProperties=True)
+    values = {item["name"]: item.get("value", {}) for item in props["result"]}
+    controls = []
+    for key, value in values.items():
+        if value.get("subtype") != "node" or not value.get("objectId"):
+            continue
+        if key == "field":
+            controls.append(
+                {
+                    "role": "textbox",
+                    "name": "verification value",
+                    "objectId": value["objectId"],
+                    "value": values["value"].get("value"),
+                }
+            )
+        elif key.startswith("submit"):
+            controls.append({"role": "button", "name": "Submit", "objectId": value["objectId"]})
+    return {
+        **target,
+        "controls": controls,
+        "page": {"title": values.get("title", {}).get("value"), "url": url},
+        "outline": values.get("text", {}).get("value", ""),
+    }
+
+
 async def run(args: argparse.Namespace) -> str:
     token = args.token or f"jev-{uuid.uuid4().hex[:10]}"
     task: Task = FixtureFormTask(token, args.fixture_url, args.max_steps)
@@ -391,7 +434,9 @@ async def run(args: argparse.Namespace) -> str:
     task.reset()
 
     params = StdioServerParameters(
-        command=os.getenv("CUA_DRIVER_BIN", "cua-driver"), args=["mcp"], env=driver_environment()
+        command=os.getenv("CUA_DRIVER_BIN", "cua-driver"),
+        args=DRIVER_ARGS,
+        env=driver_environment(),
     )
     async with stdio_client(params) as (read, write):
         async with ClientSession(read, write) as session:
@@ -412,8 +457,13 @@ async def run(args: argparse.Namespace) -> str:
             target_id = bound["target_id"]
             tab_id = select_tab_id(bound["tabs"])
             await driver.call(
-                "browser_navigate",
-                {"target_id": target_id, "tab_id": tab_id, "url": args.fixture_url},
+                "browser_cdp",
+                {
+                    "target_id": target_id,
+                    "tab_id": tab_id,
+                    "method": "Page.navigate",
+                    "params": {"url": args.fixture_url},
+                },
             )
 
             for step in range(1, task.max_steps + 1):
@@ -424,14 +474,7 @@ async def run(args: argparse.Namespace) -> str:
 
                 started = time.perf_counter()
                 phase_started = time.perf_counter()
-                snapshot = await driver.call(
-                    "get_browser_state",
-                    {
-                        "target_id": target_id,
-                        "tab_id": tab_id,
-                        "snapshot_format": "semantic_v2",
-                    },
-                )
+                snapshot = await observe_fixture(driver, target_id, tab_id, args.fixture_url)
                 semantic_observe_ms = round((time.perf_counter() - phase_started) * 1000, 2)
                 candidate_phase: dict[str, float] = {}
                 candidates, sources, visual_record = await task_candidates_for_step(
@@ -449,7 +492,12 @@ async def run(args: argparse.Namespace) -> str:
                 if not candidates:
                     write_event(
                         log_path,
-                        {"event": "outcome", "outcome": "abstained", "step": step, "visual": visual_record},
+                        {
+                            "event": "outcome",
+                            "outcome": "abstained",
+                            "step": step,
+                            "visual": visual_record,
+                        },
                     )
                     return "abstained"
 
@@ -598,7 +646,7 @@ async def run(args: argparse.Namespace) -> str:
                     action_started = time.perf_counter()
                     try:
                         assert candidate.tool is not None
-                        await driver.call(candidate.tool, candidate.arguments)
+                        await driver.call(candidate.tool, candidate.wire_arguments())
                     except Exception as error:
                         refusal = background_refusal_code(candidate, error)
                         if refusal is not None:
@@ -615,7 +663,9 @@ async def run(args: argparse.Namespace) -> str:
                                 "decision_route": decision_route,
                                 "backend": backend,
                                 **guarded_record,
-                                "action_ms": round((time.perf_counter() - action_started) * 1000, 2),
+                                "action_ms": round(
+                                    (time.perf_counter() - action_started) * 1000, 2
+                                ),
                                 "total_step_ms": round((time.perf_counter() - started) * 1000, 2),
                                 "dry_run": args.dry_run,
                                 "tool": candidate.tool,
@@ -676,9 +726,7 @@ async def run(args: argparse.Namespace) -> str:
                     for _ in range(20):
                         outcome = task.classify(task.read_oracle(), steps=step)
                         if outcome in {"verified", "refuted"}:
-                            write_event(
-                                log_path, {"event": "outcome", "outcome": outcome}
-                            )
+                            write_event(log_path, {"event": "outcome", "outcome": outcome})
                             return outcome
                         await asyncio.sleep(0.1)
 
@@ -706,7 +754,7 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help=(
             "after a provider-selected fixture mutation, skip one later provider "
-            "decision only when a fresh semantic snapshot uniquely re-proves the "
+            "decision only when fresh fixture controls uniquely confirm the "
             "session-bound completion target"
         ),
     )

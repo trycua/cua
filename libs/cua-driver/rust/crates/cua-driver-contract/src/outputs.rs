@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use crate::{schema_settings, CaptureScope, Platform};
+use crate::{schema_settings, Platform};
 use schemars::JsonSchema;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -169,34 +169,10 @@ fn strip_schema_titles(value: &mut Value) {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, uniffi::Enum)]
-#[serde(rename_all = "snake_case")]
-pub enum EffectiveScope {
-    Window,
-    Desktop,
-}
-
-impl EffectiveScope {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Window => "window",
-            Self::Desktop => "desktop",
-        }
-    }
-}
-
-/// Capture-scope state carried by the `start_session` result.
+/// Public session identity returned by `start_session`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq, uniffi::Record)]
 pub struct SessionStateOutput {
     pub session: String,
-    pub capture_scope: CaptureScope,
-    pub effective_scope: EffectiveScope,
-    /// Whether this session is authorized to use desktop-scope capture and
-    /// actions. This does not report the operating system's lock-screen state.
-    pub desktop_capture_authorized: bool,
-    /// Compatibility field: this reports whether this session has unlocked
-    /// desktop capture scope. It is not an operating-system lock-screen probe.
-    pub desktop_unlocked: bool,
 }
 
 impl ToolOutput for SessionStateOutput {}

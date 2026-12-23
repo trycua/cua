@@ -80,7 +80,41 @@ fn is_a_client(active: &[Window], clients: &[Window]) -> Option<bool> {
 
 /// List top-level windows, optionally filtered by pid.
 pub fn list_windows(filter_pid: Option<u32>) -> Vec<WindowInfo> {
-    list_windows_inner(filter_pid).unwrap_or_default()
+    list_windows_checked(filter_pid).unwrap_or_default()
+}
+
+/// Fallible top-level window enumeration over X11, returning an error when
+/// connecting to the X server or querying its window list fails.
+pub fn list_windows_checked(filter_pid: Option<u32>) -> Result<Vec<WindowInfo>> {
+    list_windows_inner(filter_pid)
+}
+
+/// Launchers share the same native subscription as input. Only window
+/// inventory changes (not cursor movement or title edits) end the wait.
+pub struct ClientListWatch(std::sync::atomic::AtomicU64);
+
+impl ClientListWatch {
+    pub fn open() -> Option<Self> {
+        crate::input::focus_guard::events::start().ok()?;
+        Some(Self(
+            cua_driver_core::desktop_state::desktop()
+                .snapshot()
+                .windows_epoch
+                .into(),
+        ))
+    }
+
+    pub fn wait(&self, timeout: std::time::Duration) {
+        use std::sync::atomic::Ordering;
+        let seen = self.0.load(Ordering::Relaxed);
+        if let Some(epoch) = cua_driver_core::desktop_state::desktop()
+            .until(std::time::Instant::now() + timeout, |s| {
+                (s.windows_epoch > seen).then_some(s.windows_epoch)
+            })
+        {
+            self.0.fetch_max(epoch, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Whether the X server still knows a window by this id.
@@ -103,13 +137,12 @@ pub fn window_exists(xid: u64) -> bool {
 /// PID after the original application exits. The XID owner binds the two parts
 /// of a `get_window_state` target and fails closed when either is stale.
 pub fn window_belongs_to_pid(xid: u64, pid: u32) -> bool {
-    let Ok(xid) = u32::try_from(xid) else {
-        return false;
-    };
-    let Ok((conn, _)) = RustConnection::connect(None) else {
-        return false;
-    };
-    window_owner_matches(OwnerResolver::new(&conn).owner_pid(xid), pid)
+    RustConnection::connect(None).is_ok_and(|(conn, _)| window_belongs_to_pid_on(&conn, xid, pid))
+}
+
+pub(crate) fn window_belongs_to_pid_on(conn: &RustConnection, xid: u64, pid: u32) -> bool {
+    u32::try_from(xid)
+        .is_ok_and(|id| window_owner_matches(OwnerResolver::new(conn).owner_pid(id), pid))
 }
 
 fn window_owner_matches(owner: Option<u32>, requested_pid: u32) -> bool {
@@ -118,39 +151,67 @@ fn window_owner_matches(owner: Option<u32>, requested_pid: u32) -> bool {
 
 fn list_windows_inner(filter_pid: Option<u32>) -> Result<Vec<WindowInfo>> {
     let (conn, screen_num) = RustConnection::connect(None)?;
-    let screen = &conn.setup().roots[screen_num];
-    let root = screen.root;
+    list_windows_on(&conn, conn.setup().roots[screen_num].root, filter_pid)
+}
 
+pub(crate) fn list_windows_on(
+    conn: &RustConnection,
+    root: Window,
+    filter_pid: Option<u32>,
+) -> Result<Vec<WindowInfo>> {
     // Prefer _NET_CLIENT_LIST_STACKING; an unordered client list reports null z_index.
-    let (windows, source) = get_window_list(&conn, root)?;
+    let (windows, source) = get_window_list(conn, root)?;
 
-    let owners = OwnerResolver::new(&conn);
+    // Resolve these atoms once per inventory. Queue all ownership reads
+    // before waiting, without looking up titles on filtered-out windows.
+    let pid = conn.intern_atom(false, b"_NET_WM_PID")?;
+    let name = conn.intern_atom(false, b"_NET_WM_NAME")?;
+    let utf8 = conn.intern_atom(false, b"UTF8_STRING")?;
+    let pid = pid.reply()?.atom;
+    let titles = (name.reply()?.atom, utf8.reply()?.atom);
+    let owners = OwnerResolver::new(conn);
+    let pending: Vec<_> = windows
+        .into_iter()
+        .map(|w| {
+            (
+                w,
+                conn.get_property(false, w, pid, AtomEnum::CARDINAL, 0, 1),
+            )
+        })
+        .collect();
     let mut result = Vec::new();
-    for xid in windows {
-        let pid = owners.owner_pid(xid);
+    for (xid, pending_pid) in pending {
+        let pid = pending_pid
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| owners.resolve(xid, r));
         if let Some(fp) = filter_pid {
             if pid != Some(fp) {
                 continue;
             }
         }
 
-        let title = get_window_title(&conn, xid).unwrap_or_default();
+        let title = window_title_on(conn, xid, titles).unwrap_or_default();
         if !window_is_listable(source, &title) {
             continue;
         }
-        let app_name = get_window_class(&conn, xid)
+        // These replies are independent. Queue them before waiting for
+        // the class to avoid a round trip per field on every live check.
+        let attributes = conn.get_window_attributes(xid)?;
+        let geometry = conn.get_geometry(xid)?;
+        let translated = conn.translate_coordinates(xid, root, 0, 0)?;
+        let app_name = get_window_class(conn, xid)
             .map(|(instance, class)| if class.is_empty() { instance } else { class })
             .unwrap_or_default();
-        let is_on_screen = conn
-            .get_window_attributes(xid)
+        let is_on_screen = attributes
+            .reply()
             .ok()
-            .and_then(|cookie| cookie.reply().ok())
             .is_some_and(|attributes| attributes.map_state == MapState::VIEWABLE);
 
-        let geom = conn.get_geometry(xid)?.reply().ok();
+        let geom = geometry.reply().ok();
         let (x, y, w, h) = if let Some(g) = geom {
             // Translate to root coordinates.
-            let trans = conn.translate_coordinates(xid, root, 0, 0)?.reply().ok();
+            let trans = translated.reply().ok();
             let (rx, ry) = trans
                 .map(|t| (t.dst_x as i32, t.dst_y as i32))
                 .unwrap_or((0, 0));
@@ -464,6 +525,10 @@ pub fn transient_for(xid: u64) -> Option<u64> {
     let xid = u32::try_from(xid).ok()?;
     let (conn, screen_num) = RustConnection::connect(None).ok()?;
     let root = conn.setup().roots[screen_num].root;
+    transient_for_on(&conn, root, xid)
+}
+
+fn transient_for_on(conn: &RustConnection, root: Window, xid: Window) -> Option<u64> {
     let reply = conn
         .get_property(
             false,
@@ -478,6 +543,21 @@ pub fn transient_for(xid: u64) -> Option<u64> {
         .ok()?;
     let owner = reply.value32()?.next()?;
     (owner != 0 && owner != root).then_some(u64::from(owner))
+}
+
+/// Read one inventory for a surface observation. Resolve cross-process
+/// transients on the same connection, keeping the existing owner-chain rule.
+pub(crate) fn observation_windows(
+    conn: &RustConnection,
+    root: Window,
+    pid: u32,
+) -> Result<Vec<WindowInfo>> {
+    let all = list_windows_on(conn, root, None)?;
+    let mut windows: Vec<_> = all.iter().filter(|w| w.pid == Some(pid)).cloned().collect();
+    windows.extend(list_cross_pid_transient_windows_with(pid, all, |id| {
+        transient_for_on(conn, root, u32::try_from(id).ok()?)
+    }));
+    Ok(windows)
 }
 
 /// Windows NOT owned by `pid` whose `WM_TRANSIENT_FOR` chain (bounded to
@@ -700,11 +780,16 @@ pub fn window_pid(xid: u64) -> Option<u32> {
 }
 
 pub(crate) fn get_window_pid(conn: &RustConnection, window: Window) -> Result<Option<u32>> {
+    Ok(pid_property(conn, window)?
+        .value32()
+        .and_then(|mut i| i.next()))
+}
+
+fn pid_property(conn: &RustConnection, window: Window) -> Result<GetPropertyReply> {
     let atom = get_atom(conn, "_NET_WM_PID")?;
-    let reply = conn
+    Ok(conn
         .get_property(false, window, atom, AtomEnum::CARDINAL, 0, 1)?
-        .reply()?;
-    Ok(reply.value32().and_then(|mut i| i.next()))
+        .reply()?)
 }
 
 /// Why an X11 toplevel can be listed with no owner pid.
@@ -733,11 +818,16 @@ impl<'c> OwnerResolver<'c> {
     }
 
     fn owner_pid(&self, window: Window) -> Option<u32> {
-        match get_window_pid(self.conn, window) {
-            Ok(Some(pid)) => Some(pid),
-            Ok(None) => self.xres_pid(window),
-            Err(_) => None,
-        }
+        self.resolve(window, pid_property(self.conn, window).ok()?)
+    }
+
+    // Only a successful property reply can fall through to XRes. A lookup
+    // error (e.g. BadWindow) must leave the owner unknown.
+    fn resolve(&self, window: Window, reply: GetPropertyReply) -> Option<u32> {
+        reply
+            .value32()
+            .and_then(|mut i| i.next())
+            .or_else(|| self.xres_pid(window))
     }
 
     fn xres_pid(&self, window: Window) -> Option<u32> {
@@ -820,17 +910,22 @@ fn get_client_machine(conn: &RustConnection, window: Window) -> Result<Option<St
 }
 
 pub(crate) fn get_window_title(conn: &RustConnection, window: Window) -> Result<String> {
-    // Try _NET_WM_NAME (UTF-8) first.
-    if let Ok(atom) = get_atom(conn, "_NET_WM_NAME") {
-        if let Ok(utf8_atom) = get_atom(conn, "UTF8_STRING") {
-            if let Ok(reply) = conn
-                .get_property(false, window, atom, utf8_atom, 0, 1024)?
-                .reply()
-            {
-                if !reply.value.is_empty() {
-                    return Ok(String::from_utf8_lossy(&reply.value).into_owned());
-                }
-            }
+    let name = conn.intern_atom(false, b"_NET_WM_NAME")?;
+    let utf8 = conn.intern_atom(false, b"UTF8_STRING")?;
+    window_title_on(conn, window, (name.reply()?.atom, utf8.reply()?.atom))
+}
+
+fn window_title_on(
+    conn: &RustConnection,
+    window: Window,
+    (name, utf8): (Atom, Atom),
+) -> Result<String> {
+    if let Ok(reply) = conn
+        .get_property(false, window, name, utf8, 0, 1024)?
+        .reply()
+    {
+        if !reply.value.is_empty() {
+            return Ok(String::from_utf8_lossy(&reply.value).into_owned());
         }
     }
     // Fallback: WM_NAME (latin-1 / ASCII).
@@ -894,8 +989,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn empty_present_client_list_allows_tree_fallback() {
-        assert_eq!(client_list_property(1, &[]), None);
+    #[ignore = "requires a live X11 server (run under xvfb-run)"]
+    fn only_a_client_list_change_ends_a_watch_wait() -> Result<()> {
+        use x11rb::wrapper::ConnectionExt as _;
+
+        let tick = std::time::Duration::from_millis(200);
+        let watch = ClientListWatch::open().expect("an X server");
+        let (conn, screen_num) = RustConnection::connect(None)?;
+        let root = conn.setup().roots[screen_num].root;
+        let started = std::time::Instant::now();
+        watch.wait(tick);
+        assert!(started.elapsed() >= tick);
+
+        conn.change_property8(
+            PropMode::REPLACE,
+            root,
+            AtomEnum::WM_NAME,
+            AtomEnum::STRING,
+            b"x",
+        )?
+        .check()?;
+        let started = std::time::Instant::now();
+        watch.wait(tick);
+        assert!(started.elapsed() >= tick);
+
+        let list = get_atom(&conn, "_NET_CLIENT_LIST")?;
+        conn.change_property32(PropMode::REPLACE, root, list, AtomEnum::WINDOW, &[])?
+            .check()?;
+        let started = std::time::Instant::now();
+        watch.wait(std::time::Duration::from_secs(5));
+        assert!(started.elapsed() < tick);
+        conn.delete_property(root, AtomEnum::WM_NAME.into())?
+            .check()?;
+        conn.delete_property(root, list)?.check()?;
+        Ok(())
     }
 
     #[test]
@@ -992,11 +1119,6 @@ mod tests {
     }
 
     #[test]
-    fn absent_client_list_allows_query_tree_fallback() {
-        assert_eq!(client_list_property(x11rb::NONE, &[]), None);
-    }
-
-    #[test]
     fn stale_or_reused_pid_window_owner_fails_closed() {
         assert!(window_owner_matches(Some(42), 42));
         assert!(!window_owner_matches(Some(43), 42));
@@ -1013,28 +1135,6 @@ mod tests {
             "Save Changes"
         ));
         assert!(!window_is_listable(WindowSource::RootChildren, " "));
-    }
-
-    #[test]
-    fn only_the_unordered_client_list_lacks_stacking_order() {
-        assert!(WindowSource::ClientList.is_stacked());
-        assert!(WindowSource::RootChildren.is_stacked());
-        assert!(!WindowSource::UnorderedClientList.is_stacked());
-    }
-
-    #[test]
-    fn query_tree_fallback_only_lists_viewable_windows() {
-        assert!(fallback_window_is_listable(MapState::VIEWABLE));
-        assert!(!fallback_window_is_listable(MapState::UNMAPPED));
-        assert!(!fallback_window_is_listable(MapState::UNVIEWABLE));
-    }
-
-    #[test]
-    fn moveresize_requests_static_gravity_and_all_frame_fields() {
-        let flags = moveresize_window_flags();
-        assert_eq!(flags & 0xff, 10);
-        assert_eq!(flags & 0x0f00, 0x0f00);
-        assert_eq!(flags & !0x0fff, 0);
     }
 
     fn win(xid: u64, pid: Option<u32>, title: &str) -> WindowInfo {

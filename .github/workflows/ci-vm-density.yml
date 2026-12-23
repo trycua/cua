@@ -48,7 +48,6 @@ env:
   DO_NOT_TRACK: "1"
   CARGO_TERM_COLOR: always
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
-  CARGO_BUILD_JOBS: "4"
 
 jobs:
   quick:
@@ -81,14 +80,16 @@ jobs:
           shared-key: libs-cua-vmm
       - name: Accounting, admission, QEMU arguments, profiles, placement
         run: >
-          cargo test --locked -p cua-vmm --lib -- density:: qemu::
-          && cargo test --locked -p cua-sandbox-core --lib profile
-          && cargo test --locked -p cua-cluster
+          cargo test --jobs 4 --locked -p cua-vmm --lib -- density:: qemu::
+          && cargo test --jobs 4 --locked -p cua-sandbox-core --lib profile
+          && cargo test --jobs 4 --locked -p cua-cluster
       - name: Bench scripts parse
         run: bash -n bench/spaces-startup/bench.sh && python3 -m py_compile bench/spaces-startup/sample_host.py
 
   kvm:
     name: nightly KVM (density tests + bench guard)
+    env:
+      CARGO_BUILD_JOBS: "4"
     # Also on a pull request labelled ci:vm-density.
     needs: quick
     if: ${{ !failure() && !cancelled() && (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci:vm-density')) && needs.quick.outputs.skip != 'true' }}
@@ -105,7 +106,7 @@ jobs:
           workspaces: |
             libs/cua
             libs/cua-spacesd
-          shared-key: libs-cua-qemu-tests
+          shared-key: libs-cua-qemu-density
       - name: Set up pasta (secure network)
         uses: ./.github/actions/setup-pasta
       - name: QEMU, KVM and the Linux reference disk

@@ -109,9 +109,11 @@ impl Tool for AgentDisplayTool {
                 }
             }
             "list" => {
+                let journal = super::set_window_frame::parking::lock();
                 let displays: Vec<Value> = virtual_display::list().iter().map(info_json).collect();
-                ToolResult::text(format!("{} virtual display(s).", displays.len()))
-                    .with_structured(json!({ "displays": displays }))
+                let mut text = format!("{} virtual display(s).", displays.len());
+                journal.describe(&mut text);
+                ToolResult::text(text).with_structured(json!({ "displays": displays }))
             }
             "remove" => match args
                 .get("display_id")

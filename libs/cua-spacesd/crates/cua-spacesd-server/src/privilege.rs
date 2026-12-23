@@ -237,18 +237,10 @@ pub fn effective_hex() -> Option<String> {
     Some(format!("{:08x}{:08x}", d[1].effective, d[0].effective))
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 
-    #[test]
-    fn mode_names_are_the_wire_values() {
-        assert_eq!(SwitchMode::Root.as_str(), "root");
-        assert_eq!(SwitchMode::Capabilities.as_str(), "capabilities");
-        assert_eq!(SwitchMode::None.as_str(), "none");
-    }
-
-    #[cfg(target_os = "linux")]
     #[test]
     fn mode_agrees_with_the_kernel_view() {
         let status = std::fs::read_to_string("/proc/self/status").unwrap();

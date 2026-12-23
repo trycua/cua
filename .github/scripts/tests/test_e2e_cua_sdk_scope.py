@@ -9,6 +9,7 @@ as passed.
 import glob
 import importlib.util
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -175,6 +176,7 @@ def test_docs_files_that_are_not_pages_skip(path):
         "tests/e2e/browse/server.py",
         "docs/code-block-policy.json",
         "scripts/images/install-gvisor.sh",
+        "scripts/ci/lib/docker-sccache.sh",
         ".github/actions/linux-rust-prep/action.yml",
         ".github/actions/setup-protoc/action.yml",
         ".github/actions/rust-cache/action.yml",
@@ -373,6 +375,48 @@ def test_workflow_wiring():
     assert live["needs"] == "quick"  # the quick stage only; not behind the scope job
     assert "github.event_name == 'schedule'" in live["if"] and "needs.changes" not in live["if"]
     assert set(WORKFLOW[True]) == {"pull_request", "merge_group", "schedule", "workflow_dispatch"}
+
+
+def test_static_spacesd_is_built_and_shipped_with_the_rust_tests(tmp_path):
+    jobs = WORKFLOW["jobs"]
+    rust = jobs["build-rust-tests"]["steps"]
+    fixtures = jobs["build-fixtures"]["steps"]
+    target = "x86_64-unknown-linux-musl"
+    binary = f"target/{target}/static/cua-spacesd"
+    static = f"libs/cua-spacesd/{binary}"
+    assert target not in str(fixtures) and "--profile static" not in str(fixtures)
+    assert any(step.get("with", {}).get("targets") == target for step in rust)
+    assert any(step.get("with", {}).get("packages") == "musl-tools" for step in rust)
+    build = next(step for step in rust if "--profile static" in step.get("run", ""))
+    assert build["working-directory"] == "libs/cua-spacesd"
+    assert f"--target {target} -p cua-spacesd --bin cua-spacesd" in build["run"]
+    assert f"check-static-binary.sh {binary}" in build["run"]
+    shard = next(step for step in jobs["shard"]["steps"] if "CUA_SPACESD_STATIC" in step.get("env", {}))
+    assert shard["env"]["CUA_SPACESD_STATIC"] == "${{ github.workspace }}/" + static
+
+    # Run the packer in a minimal tree: fixtures must pack without a daemon,
+    # and unpacking the Rust job's archive must supply it at the shard path.
+    script = Path("tests/e2e/cua-sdk/ci-artifacts.sh")
+    (tmp_path / script).parent.mkdir(parents=True)
+    shutil.copy(ROOT / script, tmp_path / script)
+    out = tmp_path / "archives"
+    unpacked = tmp_path / "unpacked"
+    unpacked.mkdir()
+    for name, steps, paths in (
+        ("fixtures", fixtures, ["libs/cua/target/debug/cua-test-fixtures"]),
+        ("rust-tests", rust, ["tests/e2e/cua-sdk/rust/prebuilt/manifest.json", static]),
+    ):
+        assert any(f"ci-artifacts.sh pack {name} " in step.get("run", "") for step in steps)
+        for path in paths:
+            file = tmp_path / path
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(path)
+            file.chmod(0o755)
+        subprocess.run(["bash", script, "pack", name, out], cwd=tmp_path, check=True)
+        subprocess.run(["tar", "--zstd", "-xf", out / f"cua-e2e-build-{name}.tar.zst", "-C", unpacked], check=True)
+        for path in paths:
+            assert (unpacked / path).read_text() == path
+    assert os.access(unpacked / static, os.X_OK)
 
 
 # --- git: the real change list --------------------------------------------------

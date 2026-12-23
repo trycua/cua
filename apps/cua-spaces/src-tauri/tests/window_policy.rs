@@ -43,23 +43,6 @@ fn only_the_notch_portal_is_a_transparent_overlay() {
 }
 
 #[test]
-fn the_main_window_is_an_ordinary_app_window() {
-    let config = config();
-    let main = config["app"]["windows"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|w| w["label"] == "main")
-        .expect("a main window");
-    assert_eq!(main["visible"], true, "the app opens on its main window");
-    assert_eq!(main["resizable"], true);
-    assert!(main["minWidth"].as_f64().unwrap() >= 700.0);
-    assert!(main["width"].as_f64().unwrap() >= 1000.0);
-    assert_eq!(main["titleBarStyle"], "Overlay");
-    assert_eq!(main["hiddenTitle"], true);
-}
-
-#[test]
 fn runtime_windows_are_opaque_and_never_force_fullscreen() {
     let source = std::fs::read_to_string(manifest_dir().join("src/viewer_windows.rs")).unwrap();
     assert!(

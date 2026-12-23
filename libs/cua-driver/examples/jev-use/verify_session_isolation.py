@@ -2,7 +2,7 @@
 
 The proof uses one Driver MCP process, two named Cua sessions, two independently
 owned isolated Chromium profiles, and two independent loopback fixture journals.
-A cross-session target/ref must refuse before it can mutate the other fixture.
+A cross-session target/handle must refuse before it can mutate the other fixture.
 Ending session A must revoke A without making session B unusable.
 """
 
@@ -20,11 +20,11 @@ from typing import Any
 BASE = Path(__file__).resolve().parent
 sys.path.insert(0, str(BASE / "python"))
 
+from driver_env import DRIVER_ARGS, driver_environment
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
-
-from driver_env import driver_environment
-from run import Driver, select_tab_id, wait_for_window
+from run import Driver, observe_fixture, select_tab_id, wait_for_window
+from sources import fixture_action
 from tasks import fixture_state, reset_fixture
 from verify_setup import fixture
 
@@ -37,47 +37,38 @@ class BrowserBinding:
     window_id: int
     target_id: str
     tab_id: str
-    field_ref: str
-    submit_ref: str
+    field_handle: str
+    submit_handle: str
 
 
-def _refs(snapshot: dict[str, Any]) -> tuple[str, str]:
-    refs = snapshot.get("refs") or []
+def _handles(snapshot: dict[str, Any]) -> tuple[str, str]:
+    refs = snapshot.get("controls") or []
     fields = [
         ref
         for ref in refs
         if ref.get("role") == "textbox"
         and ref.get("name") == "verification value"
-        and ref.get("ref")
+        and ref.get("objectId")
     ]
     submits = [
         ref
         for ref in refs
-        if ref.get("role") == "button"
-        and ref.get("name") == "Submit"
-        and ref.get("ref")
+        if ref.get("role") == "button" and ref.get("name") == "Submit" and ref.get("objectId")
     ]
     if len(fields) != 1 or len(submits) != 1:
         raise RuntimeError(
-            f"expected one field and one Submit ref, got {len(fields)} / {len(submits)}"
+            f"expected one field and one Submit handle, got {len(fields)} / {len(submits)}"
         )
-    return str(fields[0]["ref"]), str(submits[0]["ref"])
+    return str(fields[0]["objectId"]), str(submits[0]["objectId"])
 
 
 async def _snapshot(binding: BrowserBinding) -> dict[str, Any]:
-    return await binding.driver.call(
-        "get_browser_state",
-        {
-            "target_id": binding.target_id,
-            "tab_id": binding.tab_id,
-            "snapshot_format": "semantic_v2",
-        },
-    )
+    return await observe_fixture(binding.driver, binding.target_id, binding.tab_id, binding.url)
 
 
-async def _refresh_refs(binding: BrowserBinding) -> None:
+async def _refresh_handles(binding: BrowserBinding) -> None:
     snapshot = await _snapshot(binding)
-    binding.field_ref, binding.submit_ref = _refs(snapshot)
+    binding.field_handle, binding.submit_handle = _handles(snapshot)
 
 
 async def _prepare(driver: Driver, url: str) -> BrowserBinding:
@@ -95,18 +86,16 @@ async def _prepare(driver: Driver, url: str) -> BrowserBinding:
     target_id = str(state["target_id"])
     tab_id = select_tab_id(state["tabs"])
     await driver.call(
-        "browser_navigate",
-        {"target_id": target_id, "tab_id": tab_id, "url": url},
-    )
-    snapshot = await driver.call(
-        "get_browser_state",
+        "browser_cdp",
         {
             "target_id": target_id,
             "tab_id": tab_id,
-            "snapshot_format": "semantic_v2",
+            "method": "Page.navigate",
+            "params": {"url": url},
         },
     )
-    field_ref, submit_ref = _refs(snapshot)
+    snapshot = await observe_fixture(driver, target_id, tab_id, url)
+    field_handle, submit_handle = _handles(snapshot)
     return BrowserBinding(
         driver=driver,
         url=url,
@@ -114,8 +103,8 @@ async def _prepare(driver: Driver, url: str) -> BrowserBinding:
         window_id=window_id,
         target_id=target_id,
         tab_id=tab_id,
-        field_ref=field_ref,
-        submit_ref=submit_ref,
+        field_handle=field_handle,
+        submit_handle=submit_handle,
     )
 
 
@@ -136,11 +125,7 @@ async def _expect_refusal(
     refusal = refusal if isinstance(refusal, dict) else {}
     action_error = structured.get("error")
     action_error = action_error if isinstance(action_error, dict) else {}
-    code = (
-        structured.get("code")
-        or refusal.get("code")
-        or action_error.get("code")
-    )
+    code = structured.get("code") or refusal.get("code") or action_error.get("code")
     refused = (
         getattr(result, "isError", False)
         or structured.get("status") == "refused"
@@ -148,13 +133,10 @@ async def _expect_refusal(
         or bool(refusal)
     )
     if not refused:
-        raise RuntimeError(
-            f"{tool} unexpectedly succeeded; expected refusal {expected_code!r}"
-        )
+        raise RuntimeError(f"{tool} unexpectedly succeeded; expected refusal {expected_code!r}")
     if code != expected_code:
         raise RuntimeError(
-            f"{tool} refused for the wrong reason: {code!r}; "
-            f"expected {expected_code!r}"
+            f"{tool} refused for the wrong reason: {code!r}; expected {expected_code!r}"
         )
     return str(code)
 
@@ -172,37 +154,26 @@ async def _expect_foreign_refusal(
     )
 
 
-def _type_args(binding: BrowserBinding, ref: str, text: str) -> dict[str, Any]:
-    return {
-        "target_id": binding.target_id,
-        "tab_id": binding.tab_id,
-        "ref": ref,
-        "text": text,
-        "replace": True,
-    }
+def _type_args(binding: BrowserBinding, handle: str, text: str) -> dict[str, Any]:
+    return fixture_action(binding.target_id, binding.tab_id, handle, text)
 
 
-def _click_args(binding: BrowserBinding, ref: str) -> dict[str, Any]:
-    return {
-        "target_id": binding.target_id,
-        "tab_id": binding.tab_id,
-        "ref": ref,
-        "input_route": "dom_event",
-    }
+def _click_args(binding: BrowserBinding, handle: str) -> dict[str, Any]:
+    return fixture_action(binding.target_id, binding.tab_id, handle)
 
 
 async def _type_own(binding: BrowserBinding, token: str) -> None:
     await binding.driver.call(
-        "browser_type",
-        _type_args(binding, binding.field_ref, token),
+        "browser_cdp",
+        _type_args(binding, binding.field_handle, token),
     )
-    await _refresh_refs(binding)
+    await _refresh_handles(binding)
 
 
 async def _submit_own(binding: BrowserBinding) -> None:
     await binding.driver.call(
-        "browser_click",
-        _click_args(binding, binding.submit_ref),
+        "browser_cdp",
+        _click_args(binding, binding.submit_handle),
     )
 
 
@@ -216,7 +187,7 @@ async def run(output: Path) -> dict[str, Any]:
     }
     params = StdioServerParameters(
         command=os.getenv("CUA_DRIVER_BIN", "cua-driver"),
-        args=["mcp"],
+        args=DRIVER_ARGS,
         env=driver_environment(),
     )
 
@@ -234,27 +205,27 @@ async def run(output: Path) -> dict[str, Any]:
 
                     # Pre-mutation capability cross-use: try to type into A
                     # through B's Cua session and vice versa. Then use the
-                    # owner's Submit ref as a target-owned journal probe. If
+                    # owner's Submit handle as a target-owned journal probe. If
                     # the foreign type landed, the fixture would submit it.
                     code_b_to_a = await _expect_foreign_refusal(
                         driver_b,
-                        "browser_type",
-                        _type_args(a, a.field_ref, "foreign-b-to-a"),
+                        "browser_cdp",
+                        _type_args(a, a.field_handle, "foreign-b-to-a"),
                     )
                     await _submit_own(a)
                     state_a = fixture_state(url_a)
                     if state_a != {"submitted": None}:
-                        raise RuntimeError(f"B mutated A through A's ref: {state_a}")
+                        raise RuntimeError(f"B mutated A through A's control: {state_a}")
 
                     code_a_to_b = await _expect_foreign_refusal(
                         driver_a,
-                        "browser_type",
-                        _type_args(b, b.field_ref, "foreign-a-to-b"),
+                        "browser_cdp",
+                        _type_args(b, b.field_handle, "foreign-a-to-b"),
                     )
                     await _submit_own(b)
                     state_b = fixture_state(url_b)
                     if state_b != {"submitted": None}:
-                        raise RuntimeError(f"A mutated B through B's ref: {state_b}")
+                        raise RuntimeError(f"A mutated B through B's control: {state_b}")
 
                     summary["cross_pre_mutation"] = {
                         "a_to_b_refusal": code_a_to_b,
@@ -265,10 +236,10 @@ async def run(output: Path) -> dict[str, Any]:
 
                     # Re-snapshot after those owner clicks, perform the first
                     # mutation in each owning session, then deliberately cross
-                    # the freshly minted completion refs. The independent
+                    # the freshly minted completion handles. The independent
                     # fixture journals must remain unsubmitted.
-                    await _refresh_refs(a)
-                    await _refresh_refs(b)
+                    await _refresh_handles(a)
+                    await _refresh_handles(b)
                     token_a = "session-a-owned"
                     token_b = "session-b-owned"
                     await _type_own(a, token_a)
@@ -276,13 +247,13 @@ async def run(output: Path) -> dict[str, Any]:
 
                     code_b_to_a_fresh = await _expect_foreign_refusal(
                         driver_b,
-                        "browser_click",
-                        _click_args(a, a.submit_ref),
+                        "browser_cdp",
+                        _click_args(a, a.submit_handle),
                     )
                     code_a_to_b_fresh = await _expect_foreign_refusal(
                         driver_a,
-                        "browser_click",
-                        _click_args(b, b.submit_ref),
+                        "browser_cdp",
+                        _click_args(b, b.submit_handle),
                     )
                     if fixture_state(url_a) != {"submitted": None}:
                         raise RuntimeError("foreign fresh A completion mutated fixture A")
@@ -307,7 +278,7 @@ async def run(output: Path) -> dict[str, Any]:
                         "cross_mutation_count": 0,
                     }
 
-                    # Ending A must revoke A's old target/ref namespace without
+                    # Ending A must revoke A's old target/handle namespace without
                     # retiring B. Reset A's target-owned journal first so a
                     # replay would be externally visible.
                     reset_fixture(url_a)
@@ -318,8 +289,8 @@ async def run(output: Path) -> dict[str, Any]:
 
                     ended_a_refusal = await _expect_refusal(
                         driver_a,
-                        "browser_click",
-                        _click_args(a, a.submit_ref),
+                        "browser_cdp",
+                        _click_args(a, a.submit_handle),
                         "session_ended",
                     )
                     if fixture_state(url_a) != {"submitted": None}:
@@ -327,15 +298,15 @@ async def run(output: Path) -> dict[str, Any]:
 
                     # Re-open the same public label as a new lifecycle episode.
                     # The dispatch gate should now admit the session, but the
-                    # old browser target/tab/ref namespace must still be gone.
+                    # old browser target/tab/handle namespace must still be gone.
                     restarted = await driver_a.call("start_session", {})
                     a_ended = False
                     if restarted.get("active") is not True:
                         raise RuntimeError(f"session A did not restart: {restarted}")
                     old_a_capability_refusal = await _expect_foreign_refusal(
                         driver_a,
-                        "browser_click",
-                        _click_args(a, a.submit_ref),
+                        "browser_cdp",
+                        _click_args(a, a.submit_handle),
                     )
                     if fixture_state(url_a) != {"submitted": None}:
                         raise RuntimeError(
@@ -346,14 +317,15 @@ async def run(output: Path) -> dict[str, Any]:
                     # prepared browser. This is the isolation property.
                     reset_fixture(url_b)
                     await driver_b.call(
-                        "browser_navigate",
+                        "browser_cdp",
                         {
                             "target_id": b.target_id,
                             "tab_id": b.tab_id,
-                            "url": url_b,
+                            "method": "Page.navigate",
+                            "params": {"url": url_b},
                         },
                     )
-                    await _refresh_refs(b)
+                    await _refresh_handles(b)
                     token_b_after = "session-b-after-a-end"
                     await _type_own(b, token_b_after)
                     await _submit_own(b)

@@ -18,11 +18,6 @@ private func runSh(_ env: SpacesdClient, _ script: String) async throws -> ExitI
 }
 
 @Suite(.serialized) struct ProcessSignalTests {
-    @Test func signalFieldsDefaultToNil() {
-        let info = ExitInfo(code: 0, signal: nil, timedOut: false, error: nil, success: true)
-        #expect(info.signalNumber == nil && info.signalName == nil)
-    }
-
     @Test func signalDeathsCarryNumberAndName() async throws {
         guard let fx = try Fixtures.start() else { return }
         defer { fx.stop() }

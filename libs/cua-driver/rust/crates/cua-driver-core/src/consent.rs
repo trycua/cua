@@ -995,7 +995,7 @@ mod tests {
         (provider, grants)
     }
 
-    fn ask_history(
+    fn ask_profile_access(
         grants: &Arc<ProtectedResourceGrants>,
         context: &Arc<crate::session_authorization::EffectiveAuthorizationContext>,
         caller: &DispatchIdentity,
@@ -1007,11 +1007,11 @@ mod tests {
             grants
                 .authorize(
                     &context,
-                    "computer_history",
+                    "browser_prepare.existing_profile",
                     RiskClass::R2,
                     &caller,
-                    serde_json::json!({"kind": "history"}),
-                    "Read history",
+                    serde_json::json!({"kind": "existing_profile", "browser_product": "chrome"}),
+                    "Use browser profile",
                     Duration::from_secs(60),
                     Duration::from_secs(120),
                 )
@@ -1041,7 +1041,7 @@ mod tests {
         let session = caller.lifecycle().unwrap().to_owned();
         assert!(!start_episode(&session));
 
-        let pending = tokio::spawn(ask_history(&grants, &context, &caller));
+        let pending = tokio::spawn(ask_profile_access(&grants, &context, &caller));
         while provider.requests.load(Ordering::SeqCst) == 0 {
             tokio::task::yield_now().await;
         }
@@ -1053,7 +1053,7 @@ mod tests {
         // The label's next episode is asked again instead of reusing it.
         assert!(start_episode(&session));
         provider.gate.add_permits(1);
-        let next = ask_history(&grants, &context, &caller)
+        let next = ask_profile_access(&grants, &context, &caller)
             .await
             .unwrap()
             .expect("a fresh approval");
@@ -1075,11 +1075,11 @@ mod tests {
         assert!(!start_episode(&session));
 
         // Another session's prompt holds admission; this call waits behind it.
-        let first = tokio::spawn(ask_history(&grants, &context, &other_caller));
+        let first = tokio::spawn(ask_profile_access(&grants, &context, &other_caller));
         while provider.requests.load(Ordering::SeqCst) == 0 {
             tokio::task::yield_now().await;
         }
-        let queued = tokio::spawn(ask_history(&grants, &context, &caller));
+        let queued = tokio::spawn(ask_profile_access(&grants, &context, &caller));
         for _ in 0..16 {
             tokio::task::yield_now().await;
         }
@@ -1093,7 +1093,7 @@ mod tests {
         // Its next episode is asked again.
         assert!(start_episode(&session));
         provider.gate.add_permits(1);
-        assert!(ask_history(&grants, &context, &caller)
+        assert!(ask_profile_access(&grants, &context, &caller)
             .await
             .unwrap()
             .is_some());
@@ -1118,11 +1118,11 @@ mod tests {
             assert!(grants
                 .authorize(
                     &context,
-                    "computer_history",
+                    "browser_prepare.existing_profile",
                     RiskClass::R2,
                     &caller,
-                    serde_json::json!({"kind": "history"}),
-                    "Read history",
+                    serde_json::json!({"kind": "existing_profile", "browser_product": "chrome"}),
+                    "Use browser profile",
                     Duration::from_secs(60),
                     Duration::from_secs(120),
                 )
@@ -1145,11 +1145,11 @@ mod tests {
         let ask = || {
             grants.authorize(
                 &context,
-                "computer_history",
+                "browser_prepare.existing_profile",
                 RiskClass::R2,
                 &caller,
-                serde_json::json!({"kind": "history"}),
-                "Read history",
+                serde_json::json!({"kind": "existing_profile", "browser_product": "chrome"}),
+                "Use browser profile",
                 Duration::from_secs(60),
                 Duration::from_secs(120),
             )
@@ -1182,17 +1182,17 @@ mod tests {
                 grants
                     .authorize(
                         &context,
-                        "computer_history",
+                        "browser_prepare.existing_profile",
                         RiskClass::R2,
                         &identity,
-                        serde_json::json!({"scope": "history"}),
-                        "Read Computer History",
+                        serde_json::json!({"kind": "existing_profile", "browser_product": "chrome"}),
+                        "Use browser profile",
                         Duration::from_secs(30),
                         Duration::from_secs(60),
                     )
                     .await
                     .unwrap()
-                    .expect("standard history access needs a grant")
+                    .expect("using an existing browser profile needs a grant")
             }
         };
         let a_over_one = identity_over(&context, "a", Some("transport-1"));
@@ -1232,11 +1232,11 @@ mod tests {
         grants
             .authorize(
                 &context,
-                "computer_history",
+                "browser_prepare.existing_profile",
                 RiskClass::R2,
                 &victim,
-                serde_json::json!({"scope": "history"}),
-                "Read Computer History",
+                serde_json::json!({"kind": "existing_profile", "browser_product": "chrome"}),
+                "Use browser profile",
                 Duration::from_secs(30),
                 Duration::from_secs(60),
             )
@@ -1260,11 +1260,11 @@ mod tests {
         grants
             .authorize(
                 &context,
-                "computer_history",
+                "browser_prepare.existing_profile",
                 RiskClass::R2,
                 &forged,
-                serde_json::json!({"scope": "history"}),
-                "Read Computer History",
+                serde_json::json!({"kind": "existing_profile", "browser_product": "chrome"}),
+                "Use browser profile",
                 Duration::from_secs(30),
                 Duration::from_secs(60),
             )

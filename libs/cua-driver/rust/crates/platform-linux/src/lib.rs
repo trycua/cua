@@ -34,6 +34,19 @@ pub mod x11;
 #[cfg(any(target_os = "linux", test))]
 mod x11_client_pid;
 
+#[cfg(any(target_os = "linux", test))]
+mod x11_fallback;
+
+// Pure X11 spare-keycode planning, contiguous keymap-run batching, and
+// non-ASCII typing pacing; un-gated so its unit tests run on every host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod x11_text_plan;
+
+// Pure X11 MPX master/uinput-slave pooling and hotplug-guard decisions;
+// un-gated so its unit tests run on every host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod x11_mpx_pool;
+
 #[cfg(target_os = "linux")]
 pub mod input;
 
@@ -42,9 +55,6 @@ pub mod tty;
 
 #[cfg(target_os = "linux")]
 pub mod proc_fs;
-
-#[cfg(target_os = "linux")]
-pub mod history;
 
 #[cfg(target_os = "linux")]
 pub mod browser_platform;
@@ -69,6 +79,21 @@ mod interaction;
 #[cfg(target_os = "linux")]
 pub mod atspi;
 
+// Pure AT-SPI checked/expanded/selected state derivation and formatting;
+// un-gated so its unit tests run on every host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod atspi_state;
+
+// Pure Linux cold-start walk-timeout selection, Chromium/Electron identity
+// matching, and process-lifetime tracking; un-gated so unit tests run on every
+// host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod walk_timeout;
+
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod atspi_bounds;
+
 #[cfg(any(target_os = "linux", test))]
 mod snapshot_queries;
 
@@ -77,6 +102,8 @@ pub mod a11y;
 
 #[cfg(target_os = "linux")]
 pub mod recording_hooks;
+#[cfg(target_os = "linux")]
+pub mod security_prompt;
 
 #[cfg(target_os = "linux")]
 pub mod video_wayland;
@@ -84,7 +111,28 @@ pub mod video_wayland;
 #[cfg(target_os = "linux")]
 pub mod wayland;
 
+// Pure WAYLAND_DISPLAY validation and missing-display diagnostics; un-gated so
+// their unit tests run on every host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod wayland_display;
+
+// Pure generic-Wayland foreign-toplevel browser cardinality rules; un-gated so
+// their unit tests run on every host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod wayland_browser_cardinality;
+
+// Pure generic wlroots foreign-toplevel target selection, ownership checks,
+// activation confirmation, and focus-restore decisions; un-gated so unit tests
+// run on every host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod wlr_foreign_toplevel;
+
 pub mod desktop;
+
+// Pure KWin desktop-entry registration diagnostics; un-gated so their unit
+// tests run on every host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub mod kwin_registration;
 
 mod routes;
 
@@ -118,6 +166,27 @@ pub mod terminal;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod at_point_policy;
 
+// Pure post-write AT-SPI type_text read-back classification, settling, and
+// result formatting; un-gated so its unit tests run on every host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod type_text_readback;
+
+// Pure screen-lock probe ordering, session matching, admission decisions, and
+// guard wrapper; un-gated so their unit tests run on every host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod screen_lock;
+
+// Pure X11 foreground keyboard focus-readiness policy and state machine;
+// un-gated so its unit tests run on every host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod x11_focus_ready;
+
+// Pure KWin Wayland foreground keyboard readiness, gate-verdict, and
+// focus-guarded read-back state machines; un-gated so unit tests run on every
+// host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod kwin_input_ready;
+
 #[cfg(target_os = "linux")]
 pub mod xauth;
 
@@ -133,6 +202,13 @@ pub(crate) mod test_env {
     use std::sync::{Mutex, MutexGuard};
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
+    static X11_FOCUS_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Serialize live-X11 unit tests that share the process `DISPLAY` and
+    /// mutate input focus, window mapping, or root EWMH properties.
+    pub(crate) fn x11_focus_lock() -> &'static tokio::sync::Mutex<()> {
+        &X11_FOCUS_LOCK
+    }
 
     pub(crate) struct DisplayOverride {
         display: Option<OsString>,
@@ -235,19 +311,16 @@ pub fn no_display_hint() -> String {
 pub fn register_tools() -> ToolRegistry {
     #[cfg(target_os = "linux")]
     wayland::ensure_nested_session();
-    tools::build_registry(false)
+    tools::build_registry()
 }
 
-/// `compat` is a legacy Claude Code compatibility flag with no current
-/// tool-surface effect. It remains accepted for launch compatibility.
-pub fn register_tools_with_cursor(cfg: cursor_overlay::CursorConfig, compat: bool) -> ToolRegistry {
-    register_tools_with_cursor_and_provider(None, cfg, compat)
+pub fn register_tools_with_cursor(cfg: cursor_overlay::CursorConfig) -> ToolRegistry {
+    register_tools_with_cursor_and_provider(None, cfg)
 }
 
 pub fn register_tools_with_cursor_and_provider(
     provider: Option<std::sync::Arc<dyn cua_driver_core::consent::ProtectedConsentProvider>>,
     cfg: cursor_overlay::CursorConfig,
-    compat: bool,
 ) -> ToolRegistry {
     #[cfg(target_os = "linux")]
     wayland::ensure_nested_session();
@@ -257,7 +330,7 @@ pub fn register_tools_with_cursor_and_provider(
         overlay::init(cfg.clone());
         overlay::run_on_thread();
     }
-    tools::build_registry_with_provider(compat, provider)
+    tools::build_registry_with_provider(provider)
 }
 
 /// Standalone daemon startup recovery. Keep this out of registry construction:

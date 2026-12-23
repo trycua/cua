@@ -151,18 +151,16 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout: |
+            .github/actions/apt-install
             .github/release-state
             libs/cua-driver/scripts
 
       - name: Install Linux runtime libraries
         if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          # libpipewire-0.3-0 is left out on purpose: cua-driver loads it only
-          # when a portal ScreenCast recording starts, so the install and
-          # --version must work without it.
-          sudo apt-get install -y --no-install-recommends \
-            libx11-6 libxi6 libxtst6 libxext6 libwayland-client0 libxkbcommon0
+        uses: ./.github/actions/apt-install
+        with:
+          # The installer and --version must still work without libpipewire-0.3-0.
+          packages: libx11-6 libxi6 libxtst6 libxext6 libwayland-client0 libxkbcommon0
 
       - name: Run the canonical macOS/Linux installer with default resolution
         if: runner.os != 'Windows'
@@ -178,7 +176,7 @@ jobs:
           export CUA_DRIVER_RS_HOME="$CANARY/home/.cua-driver"
           export CUA_DRIVER_RS_INSTALL_DIR="$CANARY/bin"
           export CUA_DRIVER_RS_NO_MODIFY_PATH=1
-          unset CUA_DRIVER_RS_VERSION CUA_DRIVER_VERSION GH_TOKEN GITHUB_TOKEN
+          unset CUA_DRIVER_RS_VERSION GH_TOKEN GITHUB_TOKEN
           if [[ -n "${CANARY_PIN:-}" ]]; then
             echo "::notice::Diagnostics run pinned to ${CANARY_PIN}; this is not default resolution."
             export CUA_DRIVER_RS_VERSION="$CANARY_PIN"
@@ -208,12 +206,59 @@ jobs:
             /usr/libexec/PlistBuddy -c Print:CFBundleIdentifier "$APP/Contents/Info.plist" |
               grep -Fx com.trycua.driver
             codesign --verify --deep --strict --verbose=2 "$APP"
-            # Gatekeeper is what blocks a user's first launch; require the
-            # notarized Developer ID assessment, not just a valid signature.
-            ASSESSMENT=$(spctl -a -vvv -t exec "$APP" 2>&1)
-            echo "$ASSESSMENT"
-            grep -Fqx "source=Notarized Developer ID" <<< "$ASSESSMENT"
-            grep -Eq '^origin=Developer ID Application: .+ \(YCK386LBJ7\)$' <<< "$ASSESSMENT"
+            # Gatekeeper is what blocks a user's first launch; require a valid
+            # stapled notarization ticket and a notarized Developer ID
+            # assessment, not just a valid signature.
+            # Validate the stapled ticket first so an unnotarized or broken
+            # release fails immediately with its full output instead of retrying.
+            STAPLE_RC=0
+            STAPLE_OUTPUT=$(xcrun stapler validate "$APP" 2>&1) || STAPLE_RC=$?
+            printf '%s\n' "$STAPLE_OUTPUT"
+            if [[ "$STAPLE_RC" -ne 0 ]]; then
+              echo "::error::Stapled notarization ticket validation failed for $APP (exit $STAPLE_RC)"
+              exit 1
+            fi
+            # spctl exits 3 when it denies an assessment. Capture its status so
+            # `set -e` does not exit before printing the Gatekeeper reason, and
+            # retry transient exit-3 denials with bounded backoff. Wrong team
+            # origins, missing notarization source, and other exit codes fail
+            # immediately without retrying.
+            MAX_SPCTL_ATTEMPTS=4
+            ORIGIN_RE='^origin=Developer ID Application: .+ \(YCK386LBJ7\)$'
+            ACCEPTED=0
+            for ((attempt = 1; attempt <= MAX_SPCTL_ATTEMPTS; attempt++)); do
+              SPCTL_RC=0
+              ASSESSMENT=$(spctl -a -vvv -t exec "$APP" 2>&1) || SPCTL_RC=$?
+              echo "spctl attempt ${attempt}/${MAX_SPCTL_ATTEMPTS} (exit ${SPCTL_RC}):"
+              printf '%s\n' "$ASSESSMENT"
+              if [[ "$SPCTL_RC" -eq 0 ]]; then
+                if grep -Fqx "source=Notarized Developer ID" <<< "$ASSESSMENT" \
+                  && grep -Eq "$ORIGIN_RE" <<< "$ASSESSMENT"; then
+                  ACCEPTED=1
+                  break
+                fi
+                echo "::error::Gatekeeper accepted $APP without expected source=Notarized Developer ID and team YCK386LBJ7 origin"
+                exit 1
+              fi
+              if [[ "$SPCTL_RC" -ne 3 ]]; then
+                echo "::error::spctl failed for $APP with non-transient exit code ${SPCTL_RC}"
+                exit 1
+              fi
+              if grep -q '^origin=' <<< "$ASSESSMENT" \
+                && ! grep -Eq "$ORIGIN_RE" <<< "$ASSESSMENT"; then
+                echo "::error::Gatekeeper denied $APP with unexpected signing origin (expected team YCK386LBJ7)"
+                exit 1
+              fi
+              if [[ "$attempt" -lt "$MAX_SPCTL_ATTEMPTS" ]]; then
+                DELAY=$((attempt * 15))
+                echo "::warning::spctl attempt ${attempt}/${MAX_SPCTL_ATTEMPTS} denied $APP (exit ${SPCTL_RC}); retrying in ${DELAY}s"
+                sleep "$DELAY"
+              fi
+            done
+            if [[ "$ACCEPTED" -ne 1 ]]; then
+              echo "::error::Gatekeeper denied $APP after ${MAX_SPCTL_ATTEMPTS} attempts (spctl exit ${SPCTL_RC})"
+              exit 1
+            fi
           fi
 
       - name: Run the canonical Windows installer with default resolution

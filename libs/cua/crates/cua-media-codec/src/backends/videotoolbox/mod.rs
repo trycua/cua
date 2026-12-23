@@ -631,7 +631,15 @@ unsafe fn sample_to_annex_b(codec: VideoCodec, sample: *mut c_void) -> Option<(V
             return None;
         }
         out.extend_from_slice(&[0, 0, 0, 1]);
-        out.extend_from_slice(unsafe { std::slice::from_raw_parts(ptr, size) });
+        let parameter_set = unsafe { std::slice::from_raw_parts(ptr, size) };
+        if codec == VideoCodec::H264 {
+            // VideoToolbox omits VUI bitstream_restriction (even when it writes
+            // a VUI for BT.709 color tags), so it never states that this
+            // session does not reorder; see h264_low_latency_sps.
+            out.extend_from_slice(&crate::bitstream::h264_low_latency_sps(parameter_set));
+        } else {
+            out.extend_from_slice(parameter_set);
+        }
     }
     out.extend_from_slice(&body);
     Some((out, true))

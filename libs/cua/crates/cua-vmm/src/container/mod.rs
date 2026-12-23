@@ -184,6 +184,10 @@ pub struct ContainerRuntime {
     snap: tokio::sync::OnceCell<snapshot::Support>,
     /// Whether the engine's `runsc` keeps a Space's files ([`gvisor::keeps_files`]), probed once.
     runsc_files: tokio::sync::OnceCell<bool>,
+    /// If the engine is Podman, its `major.minor.patch` libpod API version,
+    /// cached once `GET /version` succeeds (or defaulted when the socket path
+    /// names Podman). `None` for Docker and other engines.
+    podman_version: tokio::sync::OnceCell<Option<String>>,
     /// What the engine host's nftables supports, with when it was asked
     /// ([`egress::EngineCaps`]).
     engine_caps: tokio::sync::Mutex<Option<(std::time::Instant, egress::EngineCaps)>>,
@@ -354,11 +358,43 @@ impl ContainerRuntime {
             snap: tokio::sync::OnceCell::new(),
             engine_caps: tokio::sync::Mutex::new(None),
             runsc_files: tokio::sync::OnceCell::new(),
+            podman_version: tokio::sync::OnceCell::new(),
         })
     }
 
     pub fn endpoint(&self) -> &EngineEndpoint {
         &self.endpoint
+    }
+
+    /// If the connected engine is Podman, returns its `major.minor.patch`
+    /// libpod API version (cached once `GET /version` succeeds; transient
+    /// errors return the endpoint-kind fallback without poisoning the cache).
+    /// Works even when Podman serves a Docker-compatible `/var/run/docker.sock`.
+    pub(crate) async fn podman_api_version(&self) -> Option<&str> {
+        let is_podman_kind = self.endpoint.kind == engine::EngineKind::Podman;
+        match self
+            .podman_version
+            .get_or_try_init(|| async {
+                let v = self.docker.version().await?;
+                Ok::<Option<String>, bollard::errors::Error>(
+                    engine::podman_api_version(&v)
+                        .or_else(|| is_podman_kind.then(|| "4.0.0".to_string())),
+                )
+            })
+            .await
+        {
+            Ok(cached) => cached.as_deref(),
+            Err(e) => {
+                tracing::debug!(error = %e, "GET /version failed; not caching Podman detection");
+                is_podman_kind.then_some("4.0.0")
+            }
+        }
+    }
+
+    /// Whether the connected engine is Podman (including on a Docker-compatible
+    /// socket such as `/var/run/docker.sock`).
+    pub async fn is_podman(&self) -> bool {
+        self.podman_api_version().await.is_some()
     }
 
     /// Pulls belong to the engine that received them.
@@ -517,7 +553,12 @@ impl ContainerRuntime {
         if self.runtimes().await?.iter().any(|r| r == "runsc") {
             return Ok("runsc".into());
         }
-        let plan = gvisor::install_plan(&self.endpoint.kind);
+        let kind = if self.endpoint.kind != EngineKind::Podman && self.is_podman().await {
+            EngineKind::Podman
+        } else {
+            self.endpoint.kind.clone()
+        };
+        let plan = gvisor::install_plan(&kind);
         if self.cfg.allow_install_runsc {
             match &plan {
                 Ok(plan) => {
@@ -4265,5 +4306,140 @@ mod tests {
         let ep = ContainerRuntime::endpoints_from(&i);
         assert_eq!(ep.ports, BTreeMap::from([(8080, 32768)]));
         assert_eq!(ep.container_id.as_deref(), Some("abc"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn podman_api_version_retries_after_transient_error_and_decide_runtime_uses_podman_plan()
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncReadExt;
+
+        let make_rt = |uri: String, kind: EngineKind, require_gvisor: bool| {
+            let docker = Docker::connect_with_socket(&uri, 10, bollard::API_DEFAULT_VERSION)
+                .expect("connect mock socket");
+            ContainerRuntime {
+                docker,
+                endpoint: EngineEndpoint {
+                    kind,
+                    uri,
+                    source: "test".into(),
+                },
+                cfg: ContainerConfig {
+                    prefer_gvisor: true,
+                    allow_install_runsc: false,
+                    require_gvisor,
+                    ..ContainerConfig::default()
+                },
+                oci_runtime: Mutex::new(None),
+                engine_cpus: Mutex::new(None),
+                snap: tokio::sync::OnceCell::new(),
+                runsc_files: tokio::sync::OnceCell::new(),
+                podman_version: tokio::sync::OnceCell::new(),
+                engine_caps: tokio::sync::Mutex::new(None),
+            }
+        };
+
+        let spawn_mock = |sock: std::path::PathBuf,
+                          version_calls: Arc<AtomicUsize>,
+                          version_body: &'static str,
+                          fail_status: &'static str| {
+            let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut c, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let calls = Arc::clone(&version_calls);
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 512];
+                        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            let Ok(n) = c.read(&mut chunk).await else {
+                                return;
+                            };
+                            if n == 0 {
+                                return;
+                            }
+                            buf.extend_from_slice(&chunk[..n]);
+                        }
+                        let req = String::from_utf8_lossy(&buf);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("");
+                        let (status, body) = if path.ends_with("/version") {
+                            let n = calls.fetch_add(1, Ordering::SeqCst);
+                            if n == 0 {
+                                (fail_status, r#"{"message":"transient error"}"#)
+                            } else {
+                                ("200 OK", version_body)
+                            }
+                        } else if path.ends_with("/info") {
+                            ("200 OK", r#"{"Runtimes":{"crun":{}}}"#)
+                        } else {
+                            ("404 Not Found", r#"{"message":"not found"}"#)
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = c.write_all(resp.as_bytes()).await;
+                    });
+                }
+            })
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // Non-Podman socket kind (e.g. Podman serving /var/run/docker.sock):
+        // transient 503 returns None without caching; next call succeeds and is cached.
+        let docker_sock = dir.path().join("docker.sock");
+        let docker_calls = Arc::new(AtomicUsize::new(0));
+        let docker_srv = spawn_mock(
+            docker_sock.clone(),
+            Arc::clone(&docker_calls),
+            r#"{"Components":[{"Name":"Podman Engine","Version":"6.2.1"}]}"#,
+            "503 Service Unavailable",
+        );
+        let rt = make_rt(
+            format!("unix://{}", docker_sock.display()),
+            EngineKind::NativeLinux,
+            true,
+        );
+        assert_eq!(rt.podman_api_version().await, None);
+        assert_eq!(rt.podman_api_version().await, Some("6.2.1"));
+        assert_eq!(rt.podman_api_version().await, Some("6.2.1"));
+        assert_eq!(docker_calls.load(Ordering::SeqCst), 2);
+        // decide_runtime uses EngineKind::Podman instead of the Docker NativeLinux plan.
+        let err = rt.resolve_oci_runtime().await.unwrap_err().to_string();
+        assert!(
+            err.contains("Podman") && err.contains("containers.conf"),
+            "{err}"
+        );
+        assert!(!err.contains("allow_install_runsc"), "{err}");
+        docker_srv.abort();
+
+        // Podman socket kind: transient 500 returns "4.0.0" fallback without caching;
+        // next call returns the real version and caches it.
+        let podman_sock = dir.path().join("podman.sock");
+        let podman_calls = Arc::new(AtomicUsize::new(0));
+        let podman_srv = spawn_mock(
+            podman_sock.clone(),
+            Arc::clone(&podman_calls),
+            r#"{"Components":[{"Name":"Podman Engine","Version":"5.4.0"}]}"#,
+            "500 Internal Server Error",
+        );
+        let rt = make_rt(
+            format!("unix://{}", podman_sock.display()),
+            EngineKind::Podman,
+            false,
+        );
+        assert_eq!(rt.podman_api_version().await, Some("4.0.0"));
+        assert_eq!(rt.podman_api_version().await, Some("5.4.0"));
+        assert_eq!(rt.podman_api_version().await, Some("5.4.0"));
+        assert_eq!(podman_calls.load(Ordering::SeqCst), 2);
+        podman_srv.abort();
     }
 }

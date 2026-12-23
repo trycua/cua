@@ -254,7 +254,7 @@ impl MacOsBrowserPlatform {
                     method: EndpointOwnershipMethod::ListeningSocketPid,
                     owner_pid: pid,
                     listener_pid: None,
-                    detail: Some("lsof loopback listener owner plus /json/version".to_owned()),
+                    detail: Some("loopback listener owner plus /json/version".to_owned()),
                 },
             };
             if !existing_profile {
@@ -973,33 +973,23 @@ pub(super) fn parse_loopback_lsof_ports(text: &str) -> Vec<u16> {
 }
 
 async fn loopback_ports_for_pid(pid: i64) -> Result<Vec<u16>, BrowserRefusal> {
-    let output = tokio::process::Command::new(super::lsof_program())
-        .args([
-            "-a",
-            // Numeric addresses: never block on DNS while enumerating listeners.
-            "-n",
-            "-p",
-            &pid.to_string(),
-            "-iTCP",
-            "-sTCP:LISTEN",
-            "-Fn",
-            "-P",
-        ])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .await
-        .map_err(|error| {
-            cua_driver_core::browser::refusal::inspection_spawn_refusal(
-                "could not inspect browser listeners",
-                "lsof",
-                Some(pid),
-                &error,
-            )
-        })?;
-    Ok(parse_loopback_lsof_ports(&String::from_utf8_lossy(
-        &output.stdout,
-    )))
+    let listeners = super::listeners::tcp_listeners(pid).map_err(|error| {
+        BrowserRefusal::new(
+            BrowserRefusalCode::BrowserRouteUnavailable,
+            format!("could not inspect browser listeners: {error}"),
+        )
+    })?;
+    let mut ports = listeners
+        .into_iter()
+        .filter(|address| {
+            address.ip() == std::net::Ipv4Addr::LOCALHOST
+                || address.ip() == std::net::Ipv6Addr::LOCALHOST
+        })
+        .map(|address| address.port())
+        .collect::<Vec<_>>();
+    ports.sort_unstable();
+    ports.dedup();
+    Ok(ports)
 }
 
 /// macOS 27 and later answer EPERM when an app without Full Disk Access or a
@@ -1066,7 +1056,7 @@ async fn active_port_endpoint_with_relative_fallback(
             owner_pid: pid,
             listener_pid: None,
             detail: Some(
-                "exact default-profile DevToolsActivePort path plus lsof loopback listener owner"
+                "exact default-profile DevToolsActivePort path plus loopback listener owner"
                     .to_owned(),
             ),
         },
@@ -1486,7 +1476,7 @@ impl BrowserPlatform for MacOsBrowserPlatform {
                 method: EndpointOwnershipMethod::ListeningSocketPid,
                 owner_pid: pid,
                 listener_pid: None,
-                detail: Some("lsof owner of exact approved endpoint".to_owned()),
+                detail: Some("listener owner of exact approved endpoint".to_owned()),
             },
         }))
     }
@@ -1565,7 +1555,7 @@ impl BrowserPlatform for MacOsBrowserPlatform {
             let mut endpoints = Vec::new();
             for port in &ports {
                 if let Some(ws_url) = browser_websocket_url(*port).await {
-                    endpoints.push((*port, ws_url, "lsof owner plus /json/version"));
+                    endpoints.push((*port, ws_url, "listener owner plus /json/version"));
                 }
             }
             if endpoints.is_empty() {
@@ -2428,7 +2418,7 @@ mod tests {
                 if case != "absolute" {
                     assert_eq!(
                         endpoint.ownership.detail.as_deref(),
-                        Some("lsof loopback listener owner plus /json/version")
+                        Some("loopback listener owner plus /json/version")
                     );
                 }
             }

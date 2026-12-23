@@ -79,6 +79,11 @@ mod interaction;
 #[cfg(target_os = "linux")]
 pub mod atspi;
 
+// Pure AT-SPI checked/expanded/selected state derivation and formatting;
+// un-gated so its unit tests run on every host.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod atspi_state;
+
 #[cfg(any(target_os = "linux", test))]
 mod snapshot_queries;
 

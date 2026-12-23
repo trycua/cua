@@ -1313,7 +1313,7 @@ fn fields_hold(check: &Check, element: &Value) -> bool {
 /// because AXSelected means list selection, not checked. Otherwise the
 /// platform's `selected` flag, else that value.
 fn selected_state(element: &Value) -> Option<bool> {
-    let checked = element
+    let value_checked = element
         .get("value")
         .and_then(Value::as_str)
         .and_then(|value| match value.trim().to_ascii_lowercase().as_str() {
@@ -1326,10 +1326,19 @@ fn selected_state(element: &Value) -> Option<bool> {
         .and_then(Value::as_str)
         .map(role_family)
         .is_some_and(|family| matches!(family.as_str(), "checkbox" | "radiobutton" | "switch"));
-    if toggle && checked.is_some() {
-        return checked;
+    if toggle {
+        if let Some(checked) = element.get("checked") {
+            return checked.as_bool();
+        }
+        if value_checked.is_some() {
+            return value_checked;
+        }
     }
-    element.get("selected").and_then(Value::as_bool).or(checked)
+    element
+        .get("selected")
+        .and_then(Value::as_bool)
+        .or_else(|| element.get("checked").and_then(Value::as_bool))
+        .or(value_checked)
 }
 
 /// Display-only rows (static text and other rows without an element index)
@@ -1949,6 +1958,32 @@ mod tests {
             evaluate(&check, &read).unwrap_err().code,
             "unexpected_state"
         );
+    }
+
+    #[test]
+    fn selected_uses_checked_field_on_toggles() {
+        let mut checkbox = element(4, "check box", "Accept terms");
+        checkbox["checked"] = json!(true);
+        let read_checked = read(vec![checkbox.clone()], "");
+        let want_true = Check::parse(
+            &json!({"role": "checkbox", "name": "Accept terms", "selected": true}),
+            0,
+        )
+        .unwrap();
+        assert!(evaluate(&want_true, &read_checked).is_ok());
+
+        checkbox["checked"] = json!(false);
+        let read_unchecked = read(vec![checkbox.clone()], "");
+        let want_false = Check::parse(
+            &json!({"role": "checkbox", "name": "Accept terms", "selected": false}),
+            0,
+        )
+        .unwrap();
+        assert!(evaluate(&want_false, &read_unchecked).is_ok());
+
+        checkbox["checked"] = json!("mixed");
+        checkbox["selected"] = json!(true);
+        assert_eq!(selected_state(&checkbox), None);
     }
 
     #[test]

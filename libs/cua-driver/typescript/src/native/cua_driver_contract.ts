@@ -6360,6 +6360,44 @@ const FfiConverterTypeVisualParseError = (() => {
     return new FFIConverter();
 })();
 
+/**
+ * Tri-state checked value reported for a checkable control.
+ *
+ * Serializes on the wire as `true`, `false`, or `"mixed"`. Absent when a
+ * control is not checkable or the platform does not report its state.
+ */
+export enum CheckedState {
+    Checked,
+    Unchecked,
+    Mixed
+}
+
+const FfiConverterTypeCheckedState = (() => {
+    const ordinalConverter = FfiConverterInt32;
+    type TypeName = CheckedState;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        read(from: RustBuffer): TypeName {
+            switch (ordinalConverter.read(from)) {
+                case 1: return CheckedState.Checked;
+                case 2: return CheckedState.Unchecked;
+                case 3: return CheckedState.Mixed;
+                default: throw new UniffiInternalError.UnexpectedEnumCase();
+            }
+        }
+        write(value: TypeName, into: RustBuffer): void {
+            switch (value) {
+                case CheckedState.Checked: return ordinalConverter.write(1, into);
+                case CheckedState.Unchecked: return ordinalConverter.write(2, into);
+                case CheckedState.Mixed: return ordinalConverter.write(3, into);
+            }
+        }
+        allocationSize(value: TypeName): number {
+            return ordinalConverter.allocationSize(0);
+        }
+    }
+    return new FFIConverter();
+})();
+
 export type WindowElement = {
     elementIndex: bigint,
     role: string,
@@ -6375,6 +6413,19 @@ export type WindowElement = {
     valueDescription?: string,
     enabled?: boolean,
     selected?: boolean,
+    /**
+     * Checked state for checkable controls: `true`, `false`, or `"mixed"`
+     * (indeterminate). Currently reported on Linux from AT-SPI `CHECKABLE`
+     * together with `CHECKED` and `INDETERMINATE`; absent when unknown or not
+     * checkable, never `false`.
+     */
+    checked?: CheckedState,
+    /**
+     * Whether an expandable control is expanded. Currently reported on Linux
+     * from AT-SPI `EXPANDED` only when `EXPANDABLE`; absent when unknown or
+     * not expandable, never `false`.
+     */
+    expanded?: boolean,
     /**
      * Whether the element is a password field. Windows reports it from UIA
      * `IsPassword`: `false` only on `Edit` controls, absent when unknown.
@@ -6429,6 +6480,8 @@ const FfiConverterTypeWindowElement = (() => {
                 valueDescription: FfiConverterOptionalString.read(from),
                 enabled: FfiConverterOptionalBoolean.read(from),
                 selected: FfiConverterOptionalBoolean.read(from),
+                checked: FfiConverterOptionalTypeCheckedState.read(from),
+                expanded: FfiConverterOptionalBoolean.read(from),
                 isPassword: FfiConverterOptionalBoolean.read(from),
                 inWebContent: FfiConverterOptionalBoolean.read(from),
                 actions: FfiConverterOptionalSequenceString.read(from),
@@ -6451,6 +6504,8 @@ const FfiConverterTypeWindowElement = (() => {
             FfiConverterOptionalString.write(value.valueDescription, into);
             FfiConverterOptionalBoolean.write(value.enabled, into);
             FfiConverterOptionalBoolean.write(value.selected, into);
+            FfiConverterOptionalTypeCheckedState.write(value.checked, into);
+            FfiConverterOptionalBoolean.write(value.expanded, into);
             FfiConverterOptionalBoolean.write(value.isPassword, into);
             FfiConverterOptionalBoolean.write(value.inWebContent, into);
             FfiConverterOptionalSequenceString.write(value.actions, into);
@@ -6472,6 +6527,8 @@ const FfiConverterTypeWindowElement = (() => {
              FfiConverterOptionalString.allocationSize(value.valueDescription) +
              FfiConverterOptionalBoolean.allocationSize(value.enabled) +
              FfiConverterOptionalBoolean.allocationSize(value.selected) +
+             FfiConverterOptionalTypeCheckedState.allocationSize(value.checked) +
+             FfiConverterOptionalBoolean.allocationSize(value.expanded) +
              FfiConverterOptionalBoolean.allocationSize(value.isPassword) +
              FfiConverterOptionalBoolean.allocationSize(value.inWebContent) +
              FfiConverterOptionalSequenceString.allocationSize(value.actions) +
@@ -6918,6 +6975,9 @@ const FfiConverterSequenceTypeStatePredicate = new FfiConverterArray(FfiConverte
 // FfiConverter for Array<PredicateOutcome>
 const FfiConverterSequenceTypePredicateOutcome = new FfiConverterArray(FfiConverterTypePredicateOutcome);
 
+// FfiConverter for CheckedState | undefined
+const FfiConverterOptionalTypeCheckedState = new FfiConverterOptional(FfiConverterTypeCheckedState);
+
 // FfiConverter for Array<ElementCustomAction>
 const FfiConverterSequenceTypeElementCustomAction = new FfiConverterArray(FfiConverterTypeElementCustomAction);
 
@@ -6986,6 +7046,7 @@ export default Object.freeze({
     FfiConverterTypeActionTarget,
     FfiConverterTypeAppInfo,
     FfiConverterTypeBoundsExpectation,
+    FfiConverterTypeCheckedState,
     FfiConverterTypeClickButton,
     FfiConverterTypeClickInput,
     FfiConverterTypeClickPosition,

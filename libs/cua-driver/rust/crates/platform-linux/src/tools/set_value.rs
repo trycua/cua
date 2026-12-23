@@ -744,6 +744,7 @@ mod set_value_tests {
             name: None,
             value: None,
             checked: None,
+            expanded: None,
             enabled: Some(true),
             selected: None,
             focused: None,

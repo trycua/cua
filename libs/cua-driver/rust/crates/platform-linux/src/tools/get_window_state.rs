@@ -608,12 +608,9 @@ fn build_element_entry(
     if let Some(value) = n.value.clone().filter(|v| !v.is_empty()) {
         entry["value"] = json!(value);
     }
-    if let Some(enabled) = n.enabled {
-        entry["enabled"] = json!(enabled);
-    }
-    if let Some(selected) = n.selected {
-        entry["selected"] = json!(selected);
-    }
+    crate::atspi_state::write_state_fields(
+        &mut entry, n.enabled, n.selected, n.checked, n.expanded,
+    );
     let actions: Vec<String> = n
         .actions
         .iter()
@@ -1627,6 +1624,7 @@ mod get_window_state_actions_tests {
             name: Some("ok".to_owned()),
             value: None,
             checked: None,
+            expanded: None,
             enabled: Some(true),
             selected: None,
             focused: None,
@@ -1647,6 +1645,42 @@ mod get_window_state_actions_tests {
         let n = node(Vec::new());
         let entry = build_element_entry(&n, None, None).unwrap();
         assert!(entry.get("actions").is_none());
+        assert!(entry.get("checked").is_none());
+        assert!(entry.get("expanded").is_none());
+        assert!(entry.get("selected").is_none());
+    }
+
+    #[test]
+    fn element_entry_exports_checked_and_expanded_states_without_conflating_selected() {
+        use cua_driver_contract::CheckedState;
+
+        for (checked, expected) in [
+            (Some(CheckedState::Checked), Some(json!(true))),
+            (Some(CheckedState::Unchecked), Some(json!(false))),
+            (Some(CheckedState::Mixed), Some(json!("mixed"))),
+            (None, None),
+        ] {
+            let mut n = node(vec!["click".to_owned()]);
+            n.role = "check box".to_owned();
+            n.checked = checked;
+            let entry = build_element_entry(&n, None, None).unwrap();
+            assert_eq!(entry.get("checked").cloned(), expected);
+            assert!(entry.get("selected").is_none());
+            assert!(entry.get("expanded").is_none());
+        }
+
+        for (expanded, expected) in [
+            (Some(true), Some(json!(true))),
+            (Some(false), Some(json!(false))),
+            (None, None),
+        ] {
+            let mut n = node(vec!["expand or contract".to_owned()]);
+            n.role = "tree item".to_owned();
+            n.expanded = expanded;
+            let entry = build_element_entry(&n, None, None).unwrap();
+            assert_eq!(entry.get("expanded").cloned(), expected);
+            assert!(entry.get("checked").is_none());
+        }
     }
 
     #[test]

@@ -17,6 +17,7 @@ use cua_driver_core::browser::{
 use crate::atspi::AtspiNode;
 use crate::interaction::{session_policy, with_target_foreground};
 use crate::routes::LinuxPointer as _;
+use cua_driver_contract::CheckedState;
 
 fn field_equals(node: &AtspiNode, expected: &str) -> bool {
     [
@@ -433,7 +434,9 @@ impl SetupUiHandle {
             exact_setup_checkbox(&tree.nodes, self.descriptor, self.trusted_setup_navigation)
                 .ok()
                 .flatten()
-                .filter(|node| node.checked == Some(true) && node.element_index.is_some())
+                .filter(|node| {
+                    node.checked == Some(CheckedState::Checked) && node.element_index.is_some()
+                })
                 .is_some_and(|node| {
                     crate::atspi::perform_action_walked(self.pid, self.window_id, node).is_ok()
                 });
@@ -620,7 +623,7 @@ fn set_remote_debugging(
             Err(error) => return Err(handle.abort(error)),
         };
         match exact_setup_checkbox(&tree.nodes, descriptor, handle.trusted_setup_navigation) {
-            Ok(Some(node)) => match node.checked {
+            Ok(Some(node)) => match node.checked.and_then(CheckedState::as_bool) {
                 Some(state) if state == desired_enabled => {
                     if desired_enabled && handle.enable_attempted {
                         handle.enabled_remote_debugging = true;
@@ -668,10 +671,14 @@ fn set_remote_debugging(
                                 "the exact Microsoft Edge remote-debugging checkbox became stale before the trusted click"
                             )
                         })?;
-                            if checkbox.checked == Some(desired_enabled) {
+                            if checkbox.checked.and_then(CheckedState::as_bool)
+                                == Some(desired_enabled)
+                            {
                                 return Ok(false);
                             }
-                            if checkbox.checked != Some(!desired_enabled) {
+                            if checkbox.checked.and_then(CheckedState::as_bool)
+                                != Some(!desired_enabled)
+                            {
                                 anyhow::bail!(
                                 "the exact Microsoft Edge remote-debugging checkbox had an unknown state before the trusted click"
                             );
@@ -788,6 +795,7 @@ mod tests {
             name: Some(name.to_owned()),
             value: value.map(str::to_owned),
             checked: None,
+            expanded: None,
             enabled: None,
             selected: None,
             focused: None,
@@ -806,7 +814,7 @@ mod tests {
     #[test]
     fn checkbox_requires_exact_url_heading_and_unique_action() {
         let mut checkbox = node("check box", descriptor().checkbox_label, None, &["toggle"]);
-        checkbox.checked = Some(false);
+        checkbox.checked = Some(CheckedState::Unchecked);
         let nodes = vec![
             node(
                 "entry",
@@ -823,7 +831,7 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .checked,
-            Some(false)
+            Some(CheckedState::Unchecked)
         );
 
         let titleless = vec![nodes[0].clone(), nodes[2].clone(), nodes[3].clone()];
@@ -950,7 +958,7 @@ mod tests {
         let mut document = node("document web", descriptor().page_titles[0], None, &[]);
         document.document_uri = Some(document_uri.to_owned());
         let mut checkbox = node("check box", descriptor().checkbox_label, None, &["check"]);
-        checkbox.checked = Some(false);
+        checkbox.checked = Some(CheckedState::Unchecked);
         vec![
             node(
                 "entry",

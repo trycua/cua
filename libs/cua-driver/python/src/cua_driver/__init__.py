@@ -94,6 +94,7 @@ from ._native import (
 from ._native_contract import (
     CursorMotionEffectsOutput,
     AppInfo,
+    CheckedState,
     ClickPosition,
     ElementFrame,
     GetWindowStateInput,
@@ -260,6 +261,7 @@ CuaDriver = _NativeCuaDriver
 
 __all__ = [
     "AppInfo",
+    "CheckedState",
     "ClickPosition",
     "ElementFrame",
     "GetWindowStateInput",

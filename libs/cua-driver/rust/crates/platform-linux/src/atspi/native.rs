@@ -714,7 +714,8 @@ struct Visited<'a> {
     description: String,
     value: Option<String>,
     document_uri: Option<String>,
-    checked: Option<bool>,
+    checked: Option<cua_driver_contract::CheckedState>,
+    expanded: Option<bool>,
     enabled: Option<bool>,
     selected: Option<bool>,
     selectable: bool,
@@ -3289,50 +3290,21 @@ async fn collect_visited_bounded_opts<'a>(
         // document's own URI names the rendered page, so read it there alone.
         let has_document = ifaces.contains(Interface::Document)
             && matches!(role_lower.as_str(), "document web" | "document frame");
-        let checked = if role_lower.contains("check") {
-            state_r
-                .as_ref()
-                .and_then(|state| state.as_ref().ok())
-                .filter(|state| !state.contains(State::Indeterminate))
-                .map(|state| state.contains(State::Checked))
-        } else {
-            None
-        };
-        let enabled = state_r
-            .as_ref()
-            .and_then(|state| state.as_ref().ok())
-            .map(is_enabled_state);
-        let selectable = state_r
-            .as_ref()
-            .and_then(|state| state.as_ref().ok())
-            .is_some_and(|state| state.contains(State::Selectable));
-        let editable_state = state_r
-            .as_ref()
-            .and_then(|state| state.as_ref().ok())
-            .is_some_and(|state| state.contains(State::Editable));
-        let (showing, offscreen) = state_r
-            .as_ref()
-            .and_then(|state| state.as_ref().ok())
-            .map_or((true, false), |state| listing_state(&role_lower, state));
-        let expanded = state_r
-            .as_ref()
-            .and_then(|state| state.as_ref().ok())
-            .is_some_and(|state| state.contains(State::Expanded));
+        let state = state_r.as_ref().and_then(|state| state.as_ref().ok());
+        let state_flags = state.map(atspi_state_flags);
+        let control_states = crate::atspi_state::resolve_control_states(&role_lower, state_flags);
+        let checked = control_states.checked;
+        let expanded = control_states.expanded;
+        let selected = control_states.selected;
+        let enabled = state.map(is_enabled_state);
+        let selectable = state_flags.is_some_and(|flags| flags.selectable);
+        let editable_state = state.is_some_and(|state| state.contains(State::Editable));
+        let (showing, offscreen) =
+            state.map_or((true, false), |state| listing_state(&role_lower, state));
+        // Menu descent reads raw `State::Expanded` even if a toolkit omits
+        // `State::Expandable`, while the exported `expanded` field requires it.
+        let menu_expanded = state_flags.is_some_and(|flags| flags.expanded);
         let under_menubar = menubar_children.remove(&(oref.name.clone(), oref.path.clone()));
-        let selected = if role_lower.contains("check") {
-            checked
-        } else if role_lower.contains("radio")
-            || role_lower.contains("list item")
-            || role_lower.contains("menu item")
-            || matches!(role_lower.as_str(), "tab" | "page tab" | "tab item")
-        {
-            state_r
-                .as_ref()
-                .and_then(|state| state.as_ref().ok())
-                .map(|state| state.contains(State::Selected) || state.contains(State::Checked))
-        } else {
-            None
-        };
 
         // Collect action names, numeric value, and (crucially) Text-interface
         // content. Only touch `proxies` when an interface is actually present,
@@ -3480,7 +3452,7 @@ async fn collect_visited_bounded_opts<'a>(
         // each. Open menus (expanded / showing popup contents) still descend.
         let mut closed_menu = !walk_closed_menus
             && role_lower == "menu"
-            && (!showing || (under_menubar && !expanded));
+            && (!showing || (under_menubar && !menu_expanded));
         if closed_menu && showing && under_menubar {
             // LibreOffice VCL never sets EXPANDED on an open menubar menu; its
             // items are simply SHOWING. gail (GTK2, e.g. GIMP 2.10) never sets
@@ -3596,6 +3568,7 @@ async fn collect_visited_bounded_opts<'a>(
             value,
             document_uri,
             checked,
+            expanded,
             enabled,
             selected,
             selectable,
@@ -3943,6 +3916,7 @@ fn render(visited: &[Visited<'_>], only_frame: Option<usize>) -> Rendered {
                 },
                 value: v.value.clone().filter(|s| !s.is_empty()),
                 checked: v.checked,
+                expanded: v.expanded,
                 enabled: v.enabled,
                 selected: v.selected,
                 focused: Some(v.focused),
@@ -3985,12 +3959,14 @@ fn render(visited: &[Visited<'_>], only_frame: Option<usize>) -> Rendered {
 /// An indexed row after its `[N]`: role, name, description, value and
 /// attributes. Shared by [`render`] and the walk's query count, so both see
 /// the same text.
+#[allow(clippy::too_many_arguments)]
 fn indexed_row_body(
     role: &str,
     name: &str,
     description: &str,
     value: Option<&str>,
-    checked: Option<bool>,
+    checked: Option<cua_driver_contract::CheckedState>,
+    expanded: Option<bool>,
     enabled: Option<bool>,
     actions: &[String],
 ) -> String {
@@ -4004,12 +3980,9 @@ fn indexed_row_body(
     } else {
         String::new()
     };
-    let check = match checked {
-        Some(true) => " checked=true",
-        Some(false) => " checked=false",
-        None => "",
-    };
-    format!("{role} \"{name}\"{desc}{val_part}{check} [{attrs}]")
+    let check = crate::atspi_state::checked_markdown(checked);
+    let expand = crate::atspi_state::expanded_markdown(expanded);
+    format!("{role} \"{name}\"{desc}{val_part}{check}{expand} [{attrs}]")
 }
 
 /// A display-only row as [`render`] prints it, without its indent.
@@ -4067,6 +4040,7 @@ fn indexed_row(
         &v.description,
         v.value.as_deref(),
         v.checked,
+        v.expanded,
         v.enabled,
         &v.actions,
     );
@@ -4203,6 +4177,20 @@ const MENU_PEEK_CHILDREN: usize = 3;
 /// (e.g. `1.0`), so `value="..."` fields stay byte-compatible.
 fn format_value(v: f64) -> String {
     format!("{v:?}")
+}
+
+/// Project a native AT-SPI [`StateSet`] into the pure flags consumed by
+/// [`crate::atspi_state::resolve_control_states`].
+fn atspi_state_flags(state: &StateSet) -> crate::atspi_state::AtspiStateFlags {
+    crate::atspi_state::AtspiStateFlags {
+        checkable: state.contains(State::Checkable),
+        checked: state.contains(State::Checked),
+        indeterminate: state.contains(State::Indeterminate),
+        expandable: state.contains(State::Expandable),
+        expanded: state.contains(State::Expanded),
+        selectable: state.contains(State::Selectable),
+        selected: state.contains(State::Selected),
+    }
 }
 
 /// Interpret the positive AT-SPI states that establish user operability.
@@ -12204,7 +12192,7 @@ mod coord_tests {
     use super::parse_gtk_frame_extents;
     use super::OP_DEADLINE;
     use super::{
-        activation_index, before_snapshot_deadline, bounded_blocking,
+        activation_index, atspi_state_flags, before_snapshot_deadline, bounded_blocking,
         combine_wayland_content_offsets, counts_as_showing, descend_into_children, display_row,
         hyprland_document_top_inset, indexed_row_attrs, indexed_row_body, indexed_row_line,
         is_activation_action, is_anonymous_wrapper, is_indexable_capabilities, listing_state,
@@ -12460,10 +12448,94 @@ mod coord_tests {
 
     #[test]
     fn checkbox_state_is_distinct_from_the_action_catalogue() {
-        let row = |checked| indexed_row_body("check box", "Save", "", None, checked, None, &[]);
-        assert!(row(Some(true)).contains(" checked=true [actions="));
-        assert!(row(Some(false)).contains(" checked=false [actions="));
-        assert!(!row(None).contains("checked="));
+        use cua_driver_contract::CheckedState;
+
+        let row = |checked, expanded| {
+            indexed_row_body("check box", "Save", "", None, checked, expanded, None, &[])
+        };
+        assert!(row(Some(CheckedState::Checked), None).contains(" checked=true [actions="));
+        assert!(row(Some(CheckedState::Unchecked), None).contains(" checked=false [actions="));
+        assert!(row(Some(CheckedState::Mixed), None).contains(" checked=mixed [actions="));
+        assert!(!row(None, None).contains("checked="));
+        assert!(row(None, Some(true)).contains(" expanded=true [actions="));
+        assert!(row(None, Some(false)).contains(" expanded=false [actions="));
+        assert!(!row(None, None).contains("expanded="));
+    }
+
+    #[test]
+    fn atspi_state_flags_reads_checked_expanded_and_selected_bits() {
+        use crate::atspi_state::{resolve_control_states, ControlStates};
+        use cua_driver_contract::CheckedState;
+
+        let resolve = |role, set| resolve_control_states(role, Some(atspi_state_flags(&set)));
+        assert_eq!(
+            resolve(
+                "check box",
+                StateSet::new(State::Checkable | State::Checked)
+            ),
+            ControlStates {
+                checked: Some(CheckedState::Checked),
+                expanded: None,
+                selected: None,
+            }
+        );
+        assert_eq!(
+            resolve("check box", StateSet::new(State::Checkable)),
+            ControlStates {
+                checked: Some(CheckedState::Unchecked),
+                expanded: None,
+                selected: None,
+            }
+        );
+        assert_eq!(
+            resolve(
+                "check box",
+                StateSet::new(State::Checkable | State::Indeterminate)
+            ),
+            ControlStates {
+                checked: Some(CheckedState::Mixed),
+                expanded: None,
+                selected: None,
+            }
+        );
+        assert_eq!(
+            resolve(
+                "check box",
+                StateSet::new(State::Checkable | State::Selected)
+            ),
+            ControlStates {
+                checked: Some(CheckedState::Unchecked),
+                expanded: None,
+                selected: Some(true),
+            }
+        );
+        assert_eq!(
+            resolve("push button", StateSet::new(State::Enabled)),
+            ControlStates::default()
+        );
+        assert_eq!(
+            resolve(
+                "tree item",
+                StateSet::new(State::Expandable | State::Expanded)
+            ),
+            ControlStates {
+                checked: None,
+                expanded: Some(true),
+                selected: None,
+            }
+        );
+        assert_eq!(
+            resolve("tree item", StateSet::new(State::Expandable)),
+            ControlStates {
+                checked: None,
+                expanded: Some(false),
+                selected: None,
+            }
+        );
+        assert_eq!(
+            resolve("tree item", StateSet::new(State::Expanded)),
+            ControlStates::default()
+        );
     }
 
     /// A query walk counts the row `render` prints, index and notes
@@ -12475,6 +12547,7 @@ mod coord_tests {
             "menu",
             "File",
             "Apply the changes",
+            None,
             None,
             None,
             Some(true),

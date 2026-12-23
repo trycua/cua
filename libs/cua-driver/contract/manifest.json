@@ -1582,6 +1582,22 @@
                     "null"
                   ]
                 },
+                "checked": {
+                  "anyOf": [
+                    {
+                      "type": "boolean"
+                    },
+                    {
+                      "enum": [
+                        "mixed"
+                      ],
+                      "type": "string"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "custom_actions": {
                   "items": {
                     "properties": {
@@ -1618,6 +1634,12 @@
                   ]
                 },
                 "enabled": {
+                  "type": [
+                    "boolean",
+                    "null"
+                  ]
+                },
+                "expanded": {
                   "type": [
                     "boolean",
                     "null"

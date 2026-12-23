@@ -54,7 +54,20 @@ pub(crate) trait LinuxCapture {
     fn capture_display(&self) -> anyhow::Result<Vec<u8>>;
     /// One window. On Wayland, `pid` lets a compositor tie the
     /// capture to the process that owns `xid`.
-    fn capture_window_image(&self, xid: u64, pid: Option<u32>) -> anyhow::Result<CapturedImage>;
+    fn capture_window_image(&self, xid: u64, pid: Option<u32>) -> anyhow::Result<CapturedImage> {
+        self.capture_window_image_with_overlay_report(xid, pid)
+            .map(|(image, _)| image)
+    }
+    /// One window together with how the capture handled the Driver's own
+    /// agent-cursor overlay (`None` for routes without an exclusion report).
+    fn capture_window_image_with_overlay_report(
+        &self,
+        xid: u64,
+        pid: Option<u32>,
+    ) -> anyhow::Result<(
+        CapturedImage,
+        Option<cursor_overlay::capture_exclusion::AgentOverlayCapture>,
+    )>;
     fn capture_window(&self, xid: u64, pid: Option<u32>) -> anyhow::Result<Vec<u8>> {
         self.capture_window_image(xid, pid)?.into_png()
     }
@@ -370,9 +383,16 @@ impl LinuxCapture for LinuxRoutes {
         first_route("display capture", &self.display_capture, DisplayRoute::run)
     }
 
-    fn capture_window_image(&self, xid: u64, pid: Option<u32>) -> anyhow::Result<CapturedImage> {
+    fn capture_window_image_with_overlay_report(
+        &self,
+        xid: u64,
+        pid: Option<u32>,
+    ) -> anyhow::Result<(
+        CapturedImage,
+        Option<cursor_overlay::capture_exclusion::AgentOverlayCapture>,
+    )> {
         first_route("window capture", &self.window_capture, |route| {
-            route.run(xid, pid)
+            route.run_with_overlay_report(xid, pid)
         })
     }
 }

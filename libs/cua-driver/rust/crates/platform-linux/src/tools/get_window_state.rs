@@ -971,6 +971,7 @@ impl Tool for GetWindowStateTool {
             // binding must identify the bytes returned to the caller, including
             // any max-dimension resize, rather than the backend's raw frame.
             let mut screenshot_error = None;
+            let mut overlay_capture = None;
             // Same-pid popups (menus, combo lists) and transient dialogs mapped
             // over this window: listed for the caller, and when one overlaps
             // the window the screenshot is taken from the screen, since the
@@ -989,24 +990,30 @@ impl Tool for GetWindowStateTool {
                     None
                 };
                 let captured = if let Some((png, width, height)) = preview {
-                    Ok((CapturedImage::Png(png), Some((width, height))))
+                    Ok((CapturedImage::Png(png), Some((width, height)), None))
                 } else if overlays.covers_window {
                     overlays
                         .window_rect
                         .ok_or_else(|| anyhow::anyhow!("window geometry unavailable"))
                         .and_then(|(x, y, w, h)| {
-                            crate::capture::screenshot_root_region_png(x, y, w, h)
+                            crate::capture::screenshot_root_region_png_with_overlay_report(
+                                x, y, w, h,
+                            )
                         })
-                        .map(CapturedImage::Png)
-                        .or_else(|_| crate::routes::routes().capture_window_image(xid, Some(pid)))
-                        .map(|image| (image, None))
+                        .map(|(png, report)| (CapturedImage::Png(png), Some(report)))
+                        .or_else(|_| {
+                            crate::routes::routes()
+                                .capture_window_image_with_overlay_report(xid, Some(pid))
+                        })
+                        .map(|(image, report)| (image, None, report))
                 } else {
                     crate::routes::routes()
-                        .capture_window_image(xid, Some(pid))
-                        .map(|image| (image, None))
+                        .capture_window_image_with_overlay_report(xid, Some(pid))
+                        .map(|(image, report)| (image, None, report))
                 };
                 match captured {
-                    Ok((raw, original_size)) => {
+                    Ok((raw, original_size, report)) => {
+                        overlay_capture = report;
                         let (orig_w, orig_h) = match original_size {
                             Some(size) => size,
                             None => raw.dimensions()?,
@@ -1077,6 +1084,7 @@ impl Tool for GetWindowStateTool {
                 screenshot,
                 bounds,
                 screenshot_error,
+                overlay_capture,
                 (overlays, window_meta),
                 binds_window,
             ))
@@ -1089,6 +1097,7 @@ impl Tool for GetWindowStateTool {
                 shot_opt,
                 bounds,
                 screenshot_error,
+                overlay_capture,
                 (overlays, window_meta),
                 binds_window,
             ))) => {
@@ -1419,6 +1428,14 @@ impl Tool for GetWindowStateTool {
                     }
                     if let Some(fp) = file_path {
                         structured["screenshot_file_path"] = json!(fp);
+                    }
+                    if let Some(report) = &overlay_capture {
+                        if let Some(note) = crate::overlay_capture::publish_window_overlay_report(
+                            &mut structured,
+                            report,
+                        ) {
+                            content.push(cua_driver_core::protocol::Content::text(note));
+                        }
                     }
                 }
                 if let Some(error) = &screenshot_error {

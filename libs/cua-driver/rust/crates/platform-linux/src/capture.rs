@@ -51,32 +51,33 @@ pub fn screenshot_window_bytes(xid: u64) -> Result<Vec<u8>> {
 /// overlay via [`crate::overlay_capture::OverlayExcluder`] around on-screen
 /// window capture when the window is not redirected.
 pub(crate) fn screenshot_window_image(xid: u64) -> Result<CapturedImage> {
-    if let Some(image) = capture_via_xshm_offscreen(xid) {
-        return Ok(image);
-    }
-    let origin = crate::x11::window_info(xid).map(|w| (w.x, w.y));
-    let (image, _report) = cursor_overlay::capture_exclusion::capture_excluding_overlays(
+    screenshot_window_image_with_overlay_report(xid).map(|(image, _)| image)
+}
+
+/// Like [`screenshot_window_image`], returning how this capture treated the
+/// Driver's own X11 agent-cursor overlay.
+pub(crate) fn screenshot_window_image_with_overlay_report(
+    xid: u64,
+) -> Result<(
+    CapturedImage,
+    cursor_overlay::capture_exclusion::AgentOverlayCapture,
+)> {
+    let overlay_live = crate::overlay::x11_overlay_live();
+    crate::overlay_capture::capture_window_excluding_overlay(
         &crate::overlay_capture::OverlayExcluder,
-        |hidden| {
-            let image = capture_window_with_backends(
+        overlay_live,
+        || capture_via_xshm_offscreen(xid),
+        || crate::x11::window_info(xid).map(|w| (w.x, w.y)),
+        || {
+            capture_window_with_backends(
                 xid,
                 capture_via_xshm,
                 capture_via_persistent_xgetimage,
                 capture_via_import,
-            )?;
-            let image = match origin {
-                Some((wx, wy)) => {
-                    crate::overlay_capture::scrub_captured_image_region(image, wx, wy, hidden)
-                }
-                None => image,
-            };
-            Ok::<_, anyhow::Error>((
-                image,
-                cursor_overlay::capture_exclusion::ResidualCheck::Clean,
-            ))
+            )
         },
-    )?;
-    Ok(image)
+        crate::overlay_capture::verify_hidden_image_region,
+    )
 }
 
 /// Capture a window by X11 XID. Returns (base64_png, width, height).
@@ -1501,10 +1502,24 @@ fn paint_layers(screen_w: u32, screen_h: u32, layers: &[(Rect, Vec<u8>)]) -> Vec
 /// window whose own drawable would hide the menu or dialog open over it.
 /// The rectangle is clipped to the screen.
 pub fn screenshot_root_region_png(x: i32, y: i32, width: u32, height: u32) -> Result<Vec<u8>> {
+    screenshot_root_region_png_with_overlay_report(x, y, width, height).map(|(png, _)| png)
+}
+
+/// Like [`screenshot_root_region_png`], returning how this capture treated the
+/// Driver's own X11 agent-cursor overlay.
+pub(crate) fn screenshot_root_region_png_with_overlay_report(
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+) -> Result<(
+    Vec<u8>,
+    cursor_overlay::capture_exclusion::AgentOverlayCapture,
+)> {
     use x11rb::connection::Connection;
     use x11rb::protocol::xproto::*;
     use x11rb::rust_connection::RustConnection;
-    let (png, _report) = cursor_overlay::capture_exclusion::capture_excluding_overlays(
+    cursor_overlay::capture_exclusion::capture_excluding_overlays(
         &crate::overlay_capture::OverlayExcluder,
         |hidden| {
             let (conn, screen_num) = RustConnection::connect(None)
@@ -1542,21 +1557,13 @@ pub fn screenshot_root_region_png(x: i32, y: i32, width: u32, height: u32) -> Re
                 let (b, g, r) = (chunk[0], chunk[1], chunk[2]);
                 rgba.extend_from_slice(&[r, g, b, 255]);
             }
-            if let Some(hidden) = hidden.filter(|h| !h.residual.is_empty()) {
-                crate::overlay_capture::scrub_residual_overlay_region(
-                    &mut rgba,
-                    x0,
-                    y0,
-                    w as usize,
-                    h as usize,
-                    &hidden.residual,
-                );
-            }
+            let check = crate::overlay_capture::verify_hidden_rgba_region(
+                &mut rgba, x0, y0, w as usize, h as usize, hidden,
+            );
             let png = cua_driver_core::image_utils::encode_rgba_to_png(&rgba, w, h)?;
-            Ok::<_, anyhow::Error>((png, cursor_overlay::capture_exclusion::ResidualCheck::Clean))
+            Ok::<_, anyhow::Error>((png, check))
         },
-    )?;
-    Ok(png)
+    )
 }
 
 /// Capture the primary display, returning (base64_png, width, height).

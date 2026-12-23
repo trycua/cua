@@ -1375,7 +1375,14 @@ impl WindowRoute {
     /// Capture window `xid` on this route. Wayland crops output pixels only
     /// when compositor metadata proves that the requested surface is
     /// currently rendered; otherwise it fails closed.
-    pub(crate) fn run(self, xid: u64, pid: Option<u32>) -> Outcome<CapturedImage> {
+    pub(crate) fn run_with_overlay_report(
+        self,
+        xid: u64,
+        pid: Option<u32>,
+    ) -> Outcome<(
+        CapturedImage,
+        Option<cursor_overlay::capture_exclusion::AgentOverlayCapture>,
+    )> {
         let png = match self {
             WindowRoute::KWin => {
                 if !kwin_capture::knows_window(xid) {
@@ -1422,10 +1429,14 @@ impl WindowRoute {
                 crate::routes::routes().capture_display()
             })
             .into(),
-            WindowRoute::X11 => return crate::capture::screenshot_window_image(xid).into(),
+            WindowRoute::X11 => {
+                return crate::capture::screenshot_window_image_with_overlay_report(xid)
+                    .map(|(image, report)| (image, Some(report)))
+                    .into();
+            }
         };
         match png {
-            Outcome::Done(bytes) => Outcome::Done(CapturedImage::Png(bytes)),
+            Outcome::Done(bytes) => Outcome::Done((CapturedImage::Png(bytes), None)),
             Outcome::NotApplicable => Outcome::NotApplicable,
             Outcome::Refused(error) => Outcome::Refused(error),
         }

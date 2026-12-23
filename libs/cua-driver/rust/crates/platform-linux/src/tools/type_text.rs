@@ -12,7 +12,8 @@ use serde_json::{json, Value};
 use std::{fs, sync::Arc};
 
 use crate::type_text_readback::{
-    type_text_structured, type_text_verdict_result, AxTypeContext, ReadbackVerdict,
+    type_text_key_events_verdict_result, type_text_structured, type_text_verdict_result,
+    AxTypeContext, ReadbackVerdict,
 };
 
 use super::impl_::{
@@ -136,6 +137,82 @@ fn wayland_focused_paced(text: &str, pacing: crate::input::TypePacing) -> anyhow
 /// Extra call time a paced `type_text` needs on top of [`text_typing_budget`].
 fn paced_extra(chars: usize, pacing: crate::input::TypePacing) -> std::time::Duration {
     std::time::Duration::from_millis(pacing.delay_ms.saturating_mul(chars as u64))
+}
+
+fn bounded_step(cap: std::time::Duration) -> std::time::Duration {
+    crate::interaction::operation_deadline(cap).saturating_duration_since(std::time::Instant::now())
+}
+
+struct KwinReadbackHost<'a> {
+    window_id: u64,
+    object_ref: &'a crate::atspi::native::ObjectRef,
+    deadline: std::time::Instant,
+}
+
+impl crate::kwin_input_ready::ReadbackHost for KwinReadbackHost<'_> {
+    fn remaining(&mut self) -> std::time::Duration {
+        self.deadline
+            .saturating_duration_since(std::time::Instant::now())
+    }
+
+    fn read(&mut self, timeout: std::time::Duration) -> crate::type_text_readback::ReadbackValue {
+        crate::atspi::read_readback_ref(self.object_ref, timeout)
+    }
+
+    fn still_focused(&mut self, timeout: std::time::Duration) -> bool {
+        crate::wayland::kwin_gate::holds_focus_for(self.window_id, timeout)
+    }
+
+    fn sleep(&mut self, duration: std::time::Duration) {
+        std::thread::sleep(duration);
+    }
+}
+
+/// Wait for a KWin foreground keystroke sequence to be observed by the input
+/// gate and (when a writable editable was snapshotted before typing) reflected
+/// in AT-SPI while `window_id` still holds focus, before the prior window is
+/// restored.
+fn verify_kwin_typed(
+    window_id: u64,
+    text: &str,
+    target: Option<&crate::atspi::WrittenEditable>,
+    frame: Option<&crate::atspi::native::ObjectRef>,
+) -> anyhow::Result<ReadbackVerdict> {
+    use crate::kwin_input_ready::{
+        format_focus_lost_after_send, poll_readback_guarded, GateDrain, KEY_READBACK_BUDGET,
+        POST_SEND_SYNC_TIMEOUT,
+    };
+    match crate::wayland::kwin_gate::drain_expected_input(window_id) {
+        GateDrain::Ready => {}
+        GateDrain::Dropped | GateDrain::Incomplete => {
+            // `kwin_gate::gated` disarms right after this body returns and
+            // reports `input_interrupted` or `input_unverified` from the gate.
+            return Ok(ReadbackVerdict::Unverifiable);
+        }
+    }
+    if let Some(written) = target {
+        let mut host = KwinReadbackHost {
+            window_id,
+            object_ref: &written.object_ref,
+            deadline: crate::interaction::operation_deadline(KEY_READBACK_BUDGET),
+        };
+        let guarded = poll_readback_guarded(text, &written.before, &mut host);
+        if guarded.focus_lost && !matches!(guarded.verdict, ReadbackVerdict::Confirmed { .. }) {
+            anyhow::bail!(
+                "{}",
+                format_focus_lost_after_send(window_id, text.chars().count())
+            );
+        }
+        return Ok(guarded.verdict);
+    }
+    // No readable editable was snapshotted (for example an empty window,
+    // password field, or terminal). When the window is registered on AT-SPI,
+    // perform one bounded state query so the client's main loop completes a
+    // round-trip before focus is restored, without a blind sleep.
+    if let Some(frame) = frame {
+        crate::atspi::sync_kwin_frame(frame, bounded_step(POST_SEND_SYNC_TIMEOUT));
+    }
+    Ok(ReadbackVerdict::Unverifiable)
 }
 
 /// Poll the written AT-SPI accessible briefly (so async toolkits such as
@@ -695,6 +772,16 @@ impl Tool for TypeTextTool {
                     "type_text",
                     text_typing_budget(&text_w) + paced_extra(text_w.chars().count(), pacing),
                     move || {
+                        let kwin_target = crate::wayland::is_kwin_window(xid);
+                        let kwin_frame = kwin_target
+                            .then(|| {
+                                crate::atspi::kwin_window_frame(
+                                    pid,
+                                    xid,
+                                    bounded_step(crate::kwin_input_ready::FRAME_RESOLVE_BUDGET),
+                                )
+                            })
+                            .flatten();
                         crate::interaction::with_target_foreground(
                             pid,
                             xid,
@@ -702,25 +789,43 @@ impl Tool for TypeTextTool {
                             || {
                                 if !crate::atspi::focus_token(pid, &element)? {
                                     anyhow::bail!(
-                                    "AT-SPI Component.GrabFocus returned false for element {idx}"
-                                );
+                                        "AT-SPI Component.GrabFocus returned false for element {idx}"
+                                    );
                                 }
-                                crate::wayland::keyboard_route::tracked(|| {
+                                if kwin_target {
+                                    crate::wayland::kwin_gate::confirm_keyboard_ready(
+                                        xid,
+                                        kwin_frame.as_ref(),
+                                    )?;
+                                    crate::wayland::kwin_gate::ensure_still_focused(xid)?;
+                                }
+                                let ((), route) = crate::wayland::keyboard_route::tracked(|| {
                                     wayland_focused_paced(&text_w, pacing)
-                                })
+                                })?;
+                                if kwin_target && !text_w.is_empty() {
+                                    let verdict =
+                                        verify_kwin_typed(xid, &text_w, None, kwin_frame.as_ref())?;
+                                    return Ok((route, Some(verdict)));
+                                }
+                                Ok((route, None))
                             },
                         )
                     },
                 )
                 .await;
                 return match result {
-                    Ok(Ok(((), route))) => ToolResult::text(format!(
+                    Ok(Ok((route, Some(verdict)))) => type_text_key_events_verdict_result(
+                        text_len,
+                        &crate::wayland::keyboard_route::via(route),
+                        verdict,
+                    ),
+                    Ok(Ok((route, None))) => ToolResult::text(format!(
                         "Typed {text_len} character(s){}.",
                         crate::wayland::keyboard_route::via(route)
                     ))
                     .with_structured(type_text_structured("key_events", text_len, false)),
                     Ok(Err(error)) => stale_observed_element("type_text", idx, &error)
-                        .unwrap_or_else(|| ToolResult::error(error.to_string())),
+                        .unwrap_or_else(|| input_error_result(error)),
                     Err(error) => ToolResult::error(format!("Task error: {error}")),
                 };
             }
@@ -790,10 +895,24 @@ impl Tool for TypeTextTool {
             }
             let text_w = text.clone();
             let element = token.clone();
+            let chromium_or_webkit = is_chromium_embedder(pid) || is_webkitgtk_embedder(pid);
             let result = spawn_blocking_bounded(
                 "type_text",
                 text_typing_budget(&text_w) + paced_extra(text_w.chars().count(), pacing),
                 move || {
+                    let kwin_target = crate::wayland::is_kwin_window(xid);
+                    // Resolve the unique AT-SPI frame before activation so the
+                    // shared focus tracker is subscribed before KWin sends the
+                    // focus-enter event.
+                    let kwin_frame = kwin_target
+                        .then(|| {
+                            crate::atspi::kwin_window_frame(
+                                pid,
+                                xid,
+                                bounded_step(crate::kwin_input_ready::FRAME_RESOLVE_BUDGET),
+                            )
+                        })
+                        .flatten();
                     crate::interaction::with_target_foreground(
                         pid,
                         xid,
@@ -807,16 +926,59 @@ impl Tool for TypeTextTool {
                                     );
                                 }
                             }
-                            crate::wayland::keyboard_route::tracked(|| {
+                            if kwin_target {
+                                crate::wayland::kwin_gate::confirm_keyboard_ready(
+                                    xid,
+                                    kwin_frame.as_ref(),
+                                )?;
+                            }
+                            let readback_target = if kwin_target
+                                && !chromium_or_webkit
+                                && crate::kwin_input_ready::supports_key_readback(&text_w)
+                            {
+                                let budget =
+                                    bounded_step(crate::kwin_input_ready::FOCUS_SNAPSHOT_BUDGET);
+                                match &element {
+                                    Some(element) => crate::atspi::snapshot_token_editable(
+                                        element, &text_w, budget,
+                                    ),
+                                    None => kwin_frame.as_ref().and_then(|frame| {
+                                        crate::atspi::snapshot_focused_editable_in_frame(
+                                            frame, &text_w, budget,
+                                        )
+                                    }),
+                                }
+                            } else {
+                                None
+                            };
+                            if kwin_target {
+                                crate::wayland::kwin_gate::ensure_still_focused(xid)?;
+                            }
+                            let ((), route) = crate::wayland::keyboard_route::tracked(|| {
                                 wayland_focused_paced(&text_w, pacing)
-                            })
+                            })?;
+                            if kwin_target && !text_w.is_empty() {
+                                let verdict = verify_kwin_typed(
+                                    xid,
+                                    &text_w,
+                                    readback_target.as_ref(),
+                                    kwin_frame.as_ref(),
+                                )?;
+                                return Ok((route, Some(verdict)));
+                            }
+                            Ok((route, None))
                         },
                     )
                 },
             )
             .await;
             return match result {
-                Ok(Ok(((), route))) => ToolResult::text(format!(
+                Ok(Ok((route, Some(verdict)))) => type_text_key_events_verdict_result(
+                    text_len,
+                    &crate::wayland::keyboard_route::via(route),
+                    verdict,
+                ),
+                Ok(Ok((route, None))) => ToolResult::text(format!(
                     "Typed {text_len} character(s){}.",
                     crate::wayland::keyboard_route::via(route)
                 ))
@@ -827,7 +989,7 @@ impl Tool for TypeTextTool {
                 )),
                 Ok(Err(e)) => resolved_elem_idx
                     .and_then(|idx| stale_observed_element("type_text", idx, &e))
-                    .unwrap_or_else(|| ToolResult::error(e.to_string())),
+                    .unwrap_or_else(|| input_error_result(e)),
                 Err(e) => ToolResult::error(format!("Task error: {e}")),
             };
         }

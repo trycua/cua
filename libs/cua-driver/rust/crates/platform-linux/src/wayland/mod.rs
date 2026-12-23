@@ -4351,38 +4351,64 @@ fn libei_type_text(text: &str) -> anyhow::Result<()> {
     if text.is_empty() {
         return Ok(());
     }
-    libei::type_text(text).inspect(|()| note_route(KeyboardVia::Libei))
+    let baseline = kwin_gate::passed_baseline();
+    libei::type_text_counted(text).map(|presses| {
+        kwin_gate::note_expected_key_presses(baseline, presses);
+        note_route(KeyboardVia::Libei);
+    })
 }
 
 #[cfg(feature = "portal-input")]
 fn libei_press_key(key: &str) -> anyhow::Result<()> {
     let keycode = key_to_evdev(key)
         .ok_or_else(|| anyhow::anyhow!("no evdev keycode mapping for key '{key}' (libei path)"))?;
-    libei::press_key(keycode).inspect(|()| note_route(KeyboardVia::Libei))
+    let baseline = kwin_gate::passed_baseline();
+    libei::press_key(keycode).inspect(|()| {
+        kwin_gate::note_expected_key_presses(baseline, 1);
+        note_route(KeyboardVia::Libei);
+    })
 }
 
 #[cfg(feature = "portal-input")]
-fn libei_hotkey(mods: &[String], key: &str) -> anyhow::Result<()> {
+fn libei_hotkey_transitions(
+    mods: &[String],
+    key: &str,
+) -> anyhow::Result<(Vec<libei::KeyTransition>, u64)> {
     use libei::KeyTransition::{Press, Release};
 
     let mut modifier_codes = Vec::with_capacity(mods.len());
     for modifier in mods {
-        modifier_codes.push(match modifier.as_str() {
+        let code = match modifier.as_str() {
             "ctrl" => 29,
             "shift" => 42,
             "alt" => 56,
             "logo" => 125,
             other => anyhow::bail!("no evdev keycode mapping for modifier '{other}'"),
-        });
+        };
+        if !modifier_codes.contains(&code) {
+            modifier_codes.push(code);
+        }
     }
     let keycode = key_to_evdev(key)
         .ok_or_else(|| anyhow::anyhow!("no evdev keycode mapping for key '{key}' (libei path)"))?;
+    modifier_codes.retain(|&code| code != keycode);
     let mut transitions = Vec::with_capacity(modifier_codes.len() * 2 + 2);
     transitions.extend(modifier_codes.iter().copied().map(Press));
     transitions.push(Press(keycode));
     transitions.push(Release(keycode));
     transitions.extend(modifier_codes.iter().rev().copied().map(Release));
-    libei::key_sequence(&transitions).inspect(|()| note_route(KeyboardVia::Libei))
+    let presses = (modifier_codes.len() as u64).saturating_add(1);
+    Ok((transitions, presses))
+}
+
+#[cfg(feature = "portal-input")]
+fn libei_hotkey(mods: &[String], key: &str) -> anyhow::Result<()> {
+    let (transitions, presses) = libei_hotkey_transitions(mods, key)?;
+    let baseline = kwin_gate::passed_baseline();
+    libei::key_sequence(&transitions).inspect(|()| {
+        kwin_gate::note_expected_key_presses(baseline, presses);
+        note_route(KeyboardVia::Libei);
+    })
 }
 
 /// Map cua key names to Linux evdev keycodes for the libei `press_key` path
@@ -6829,6 +6855,63 @@ mod tests {
         for shifted in ["?", ":", "+"] {
             assert_eq!(key_to_evdev(shifted), None);
         }
+    }
+
+    #[cfg(feature = "portal-input")]
+    #[test]
+    fn libei_hotkey_deduplicates_modifiers_and_excludes_final_keycode() {
+        use super::libei::KeyTransition::{Press, Release};
+
+        let keys: Vec<String> = ["ctrl", "control", "c"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let (mods, key) = partition_modifiers(&keys).unwrap();
+        let (transitions, presses) = super::libei_hotkey_transitions(&mods, &key).unwrap();
+        assert_eq!(
+            transitions,
+            vec![Press(29), Press(46), Release(46), Release(29)]
+        );
+        assert_eq!(presses, 2);
+
+        let ordered_keys: Vec<String> = [
+            "ctrl", "shift", "control", "alt", "shift", "super", "meta", "c",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let (mods, key) = partition_modifiers(&ordered_keys).unwrap();
+        let (transitions, presses) = super::libei_hotkey_transitions(&mods, &key).unwrap();
+        assert_eq!(
+            transitions,
+            vec![
+                Press(29),
+                Press(42),
+                Press(56),
+                Press(125),
+                Press(46),
+                Release(46),
+                Release(125),
+                Release(56),
+                Release(42),
+                Release(29),
+            ]
+        );
+        assert_eq!(presses, 5);
+
+        let dup_final_mods: Vec<String> = ["ctrl", "shift", "ctrl"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let (transitions, presses) =
+            super::libei_hotkey_transitions(&dup_final_mods, "ctrl").unwrap();
+        assert_eq!(
+            transitions,
+            vec![Press(42), Press(29), Release(29), Release(42)]
+        );
+        assert_eq!(presses, 2);
+
+        assert!(super::libei_hotkey_transitions(&["unknown".into()], "c").is_err());
     }
 
     fn window(xid: u64, pid: Option<u32>, title: &str) -> WindowInfo {

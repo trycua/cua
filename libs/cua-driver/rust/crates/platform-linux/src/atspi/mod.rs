@@ -926,6 +926,48 @@ pub(crate) fn verify_typed(
     native::verify_typed_ref(&written.object_ref, text, &written.before)
 }
 
+pub(crate) fn kwin_window_frame(
+    pid: u32,
+    xid: u64,
+    budget: std::time::Duration,
+) -> Option<native::ObjectRef> {
+    native::resolve_kwin_frame_ref(pid, xid, budget)
+}
+
+pub(crate) fn probe_kwin_frame_focus(
+    frame: &native::ObjectRef,
+    budget: std::time::Duration,
+) -> crate::kwin_input_ready::ClientFocus {
+    native::probe_kwin_frame_focus(frame, budget)
+}
+
+pub(crate) fn sync_kwin_frame(frame: &native::ObjectRef, budget: std::time::Duration) {
+    native::sync_kwin_frame(frame, budget);
+}
+
+pub(crate) fn snapshot_focused_editable_in_frame(
+    frame: &native::ObjectRef,
+    text: &str,
+    budget: std::time::Duration,
+) -> Option<WrittenEditable> {
+    native::snapshot_focused_editable_in_frame(frame, text, budget)
+}
+
+pub(crate) fn snapshot_token_editable(
+    token: &TokenElement,
+    text: &str,
+    budget: std::time::Duration,
+) -> Option<WrittenEditable> {
+    native::snapshot_editable_ref(token.object().ok()?, text, budget)
+}
+
+pub(crate) fn read_readback_ref(
+    object_ref: &native::ObjectRef,
+    budget: std::time::Duration,
+) -> crate::type_text_readback::ReadbackValue {
+    native::read_readback_ref(object_ref, budget)
+}
+
 /// [`set_value`] on the token's element. `Err` messages starting with
 /// [`native::NO_VALUE_ROUTE`] mean the element has no accessibility write
 /// route at all.

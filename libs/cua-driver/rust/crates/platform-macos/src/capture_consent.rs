@@ -145,7 +145,7 @@ pub fn capture_blocked_reason_within(timeout: Duration) -> Option<String> {
         evidence.as_ref(),
         read_timeout,
     ) {
-        ConsentState::Recorded | ConsentState::Unknown => {
+        ConsentState::Recorded | ConsentState::Unknown | ConsentState::AccessDenied => {
             answers().allowed = true;
             return None;
         }
@@ -164,27 +164,39 @@ pub fn capture_blocked_reason_within(timeout: Duration) -> Option<String> {
 /// (an unknown macOS version, a bare binary, an unreadable approvals file,
 /// the alert override) is no, for optional captures the user never asked for.
 pub fn direct_capture_consented() -> bool {
+    direct_capture_state() == ConsentState::Recorded
+}
+
+pub(crate) fn window_stream_consented(verified_preview: impl FnOnce() -> bool) -> bool {
+    direct_capture_state().allows_window_stream(
+        crate::tools::embedded_host_is_responsible(),
+        verified_preview,
+    )
+}
+
+fn direct_capture_state() -> ConsentState {
     if answers().consented {
-        return true;
+        return ConsentState::Recorded;
     }
     let before_alert = crate::tools::macos_product_version()
         .and_then(|version| version.split('.').next()?.parse::<u32>().ok())
         .is_some_and(|major| major < 15);
-    let consented = before_alert
-        || own_app_bundle().is_some_and(|bundle| {
-            approvals_path().is_some_and(|approvals| {
-                consent_state(
-                    &approvals,
-                    &bundle,
-                    crate::tools::main_bundle_identifier().as_deref(),
-                    crate::tools::driver_daemon_direct_capture_evidence_store().as_ref(),
-                ) == ConsentState::Recorded
-            })
-        });
-    if consented {
+    let state = if before_alert {
+        ConsentState::Recorded
+    } else if let Some((bundle, approvals)) = own_app_bundle().zip(approvals_path()) {
+        consent_state(
+            &approvals,
+            &bundle,
+            crate::tools::main_bundle_identifier().as_deref(),
+            crate::tools::driver_daemon_direct_capture_evidence_store().as_ref(),
+        )
+    } else {
+        ConsentState::Unknown
+    };
+    if state == ConsentState::Recorded {
         answers().consented = true;
     }
-    consented
+    state
 }
 
 /// Where `replayd` keeps its approvals for this user, or `None` when neither
@@ -237,6 +249,7 @@ fn unreadable_message_for(timeout: Duration) -> String {
 enum ConsentState {
     Recorded,
     Missing,
+    AccessDenied,
     /// The file exists but could not be read or parsed: do not block on a
     /// format this code does not understand.
     Unknown,
@@ -245,11 +258,23 @@ enum ConsentState {
     TimedOut,
 }
 
+impl ConsentState {
+    fn allows_window_stream(
+        self,
+        embedded_host: bool,
+        verified_preview: impl FnOnce() -> bool,
+    ) -> bool {
+        self == Self::Recorded
+            || (self == Self::AccessDenied && embedded_host && verified_preview())
+    }
+}
+
 /// Outcome of one bounded read of a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum BoundedRead {
     Bytes(Vec<u8>),
     NotFound,
+    AccessDenied,
     Failed,
     TimedOut,
 }
@@ -317,6 +342,9 @@ impl BoundedFileReader {
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                         BoundedRead::NotFound
                     }
+                    Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                        BoundedRead::AccessDenied
+                    }
                     Err(_) => BoundedRead::Failed,
                 };
                 // Publish and free the slot together, under the slot lock: a
@@ -372,6 +400,7 @@ fn consent_state_within(
     let bytes = match APPROVALS_READER.read(approvals, timeout) {
         BoundedRead::Bytes(bytes) => bytes,
         BoundedRead::NotFound => return ConsentState::Missing,
+        BoundedRead::AccessDenied => return ConsentState::AccessDenied,
         BoundedRead::Failed => return ConsentState::Unknown,
         BoundedRead::TimedOut => return ConsentState::TimedOut,
     };
@@ -478,6 +507,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_verified_host_preview_only_covers_a_denied_approvals_read() {
+        use ConsentState::*;
+        assert!(AccessDenied.allows_window_stream(true, || true));
+        assert!(!AccessDenied.allows_window_stream(true, || false));
+        assert!(!AccessDenied.allows_window_stream(false, || panic!("no host")));
+        assert!(Recorded.allows_window_stream(false, || panic!("already recorded")));
+        for state in [Missing, Unknown, TimedOut] {
+            assert!(!state.allows_window_stream(true, || panic!("no fallback")));
+        }
+    }
+
+    #[test]
     fn app_bundle_is_found_only_for_bundled_executables() {
         assert_eq!(
             app_bundle_of(Path::new(
@@ -580,6 +621,14 @@ mod tests {
             consent_state(&file, bundle, id, None),
             ConsentState::Unknown
         );
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+            assert_eq!(
+                consent_state(&file, bundle, id, None),
+                ConsentState::AccessDenied
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

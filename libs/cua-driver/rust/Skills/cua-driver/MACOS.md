@@ -539,8 +539,9 @@ Send these steps in plain words:
        requests yourself or **At Any Time** for unattended access.
        Click **Done** if shown.
        See [Apple's guide to per-app access](https://support.apple.com/en-us/149699).
-   - **Earlier versions of macOS** — Open **Accessibility**. If CuaDriver
-     isn't listed, click **+** and select `/Applications/CuaDriver.app`.
+   - **Otherwise, including earlier versions of macOS** — Open
+     **Accessibility**. If CuaDriver isn't listed, click **+** and select
+     `/Applications/CuaDriver.app`.
      Turn on **CuaDriver**.
 4. In **Privacy & Security**, open **Screen & System Audio Recording**.
    If CuaDriver isn't listed, click **+** and select `/Applications/CuaDriver.app`.

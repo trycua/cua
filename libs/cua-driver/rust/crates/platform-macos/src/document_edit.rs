@@ -9,10 +9,11 @@
 //! change, and closing or saving keeps the old content on disk (Bench v2
 //! DS-07). Key events do go through the edit model.
 //!
-//! After an AX write that changed the text of a document window (one with an
-//! `AXDocument` URL), this sends one net-zero edit as key events (a space and
-//! a backspace), which registers the change with the document without
-//! changing its content, and checks that the text did not move. There is no
+//! After an AX write that changed the text body of a document window (an
+//! `AXTextArea` outside web content, in a window whose `AXDocument` is a
+//! `file://` URL), this sends one net-zero edit as key events (a space and a
+//! backspace), which registers the change with the document without changing
+//! its content, and checks that the text did not move. There is no
 //! accessibility readback of the edited state: `AXEdited` on the close button
 //! stays false for autosave-in-place documents even after a typed edit (VM
 //! check, TextEdit, 11 Oct 2026); TextEdit's autosave writing the new text is
@@ -70,18 +71,36 @@ struct CfRange {
     length: isize,
 }
 
-/// Whether `element` sits in a document window (its window has an
-/// `AXDocument` URL).
+/// The raw `AXDocument` attribute of `element`'s enclosing window, if any.
 ///
 /// # Safety
 /// `element` must be a live `AXUIElementRef`.
-unsafe fn in_document_window(element: AXUIElementRef) -> bool {
-    let Some(window) = copy_element_attr(element, "AXWindow") else {
-        return false;
-    };
+unsafe fn window_document_url(element: AXUIElementRef) -> Option<String> {
+    let window = copy_element_attr(element, "AXWindow")?;
     let document = copy_string_attr(window, "AXDocument");
     core_foundation::base::CFRelease(window as _);
-    document.is_some_and(|url| !url.is_empty())
+    document
+}
+
+/// The file behind an element that is a document's text body, or `None` when
+/// the element is anything else.
+///
+/// `AXDocument` alone does not make a window a document: browsers put the
+/// active tab's URL there and terminals the working directory. The key edit
+/// is not harmless there: a backspace that lands without its space eats the
+/// last character (#10308).
+/// `in_web_content` walks the element's ancestors, so it is asked last.
+fn document_body_path(
+    role: Option<&str>,
+    ax_document: Option<&str>,
+    bundle_id: Option<&str>,
+    in_web_content: impl FnOnce() -> bool,
+) -> Option<std::path::PathBuf> {
+    if role != Some("AXTextArea") || bundle_id.is_some_and(crate::terminal::is_terminal_bundle_id) {
+        return None;
+    }
+    let path = crate::apple_events::file_url_to_path(ax_document?)?;
+    (!in_web_content()).then_some(path)
 }
 
 /// Whether the app's key window (its `AXFocusedWindow`) is the element's
@@ -111,9 +130,15 @@ pub unsafe fn ensure_marked_after_ax_write(
     element: AXUIElementRef,
     caret_to_end: bool,
 ) -> DocumentEdited {
-    if !in_document_window(element) {
+    let bundle_id = crate::apps::bundle_id_for_pid(pid);
+    let Some(path) = document_body_path(
+        copy_string_attr(element, "AXRole").as_deref(),
+        window_document_url(element).as_deref(),
+        bundle_id.as_deref(),
+        || crate::input::ax_actions::element_in_web_content(element),
+    ) else {
         return DocumentEdited::NotADocument;
-    }
+    };
     if keys_reach_element_window(pid, element) {
         return send_net_zero_edit(pid, element, caret_to_end);
     }
@@ -127,10 +152,7 @@ pub unsafe fn ensure_marked_after_ax_write(
     let Some(own) = element_window_id(element) else {
         return DocumentEdited::NotMarked;
     };
-    let Some(path) = document_path(element) else {
-        return DocumentEdited::NotMarked;
-    };
-    let Some(bundle_id) = crate::apps::bundle_id_for_pid(pid) else {
+    let Some(bundle_id) = bundle_id else {
         return DocumentEdited::NotMarked;
     };
     // A document that already has unsaved changes autosaves its whole text,
@@ -157,17 +179,6 @@ pub unsafe fn ensure_marked_after_ax_write(
     } else {
         DocumentEdited::NotMarked
     }
-}
-
-/// The file behind the element's document window.
-///
-/// # Safety
-/// `element` must be a live `AXUIElementRef`.
-unsafe fn document_path(element: AXUIElementRef) -> Option<std::path::PathBuf> {
-    let window = copy_element_attr(element, "AXWindow")?;
-    let url = copy_string_attr(window, "AXDocument");
-    core_foundation::base::CFRelease(window as _);
-    crate::apple_events::file_url_to_path(&url?)
 }
 
 /// Type a space and a backspace into `element` and check the text did not
@@ -225,5 +236,63 @@ unsafe fn caret_to_end_of(element: AXUIElementRef) {
         let attr = CFString::new("AXSelectedTextRange");
         let _ = AXUIElementSetAttributeValue(element, attr.as_concrete_TypeRef(), value as _);
         core_foundation::base::CFRelease(value as _);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn is_body(role: &str, ax_document: Option<&str>, bundle_id: &str, in_web: bool) -> bool {
+        document_body_path(Some(role), ax_document, Some(bundle_id), || in_web).is_some()
+    }
+
+    #[test]
+    fn a_text_area_backed_by_a_file_is_a_document_body() {
+        // .rtfd and .pages documents are directories on disk.
+        for url in [
+            "file:///tmp/my%20draft.rtf",
+            "file:///tmp/rich_note.rtfd/",
+            "file:///tmp/report.pages",
+        ] {
+            assert!(
+                is_body("AXTextArea", Some(url), "com.apple.TextEdit", false),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn browser_fields_are_not_document_bodies() {
+        // #10308: Chrome puts the active tab's URL in the window's AXDocument.
+        let chrome = "com.google.Chrome";
+        for (role, url, in_web) in [
+            ("AXTextField", "https://example.com/", true),
+            ("AXTextField", "https://example.com/", false),
+            ("AXTextArea", "https://example.com/", true),
+            ("AXTextField", "file:///tmp/page.html", false),
+            ("AXTextArea", "file:///tmp/page.html", true),
+        ] {
+            assert!(
+                !is_body(role, Some(url), chrome, in_web),
+                "{role} {url} in_web={in_web}"
+            );
+        }
+    }
+
+    #[test]
+    fn terminals_and_windows_without_a_file_are_not_document_bodies() {
+        assert!(!is_body(
+            "AXTextArea",
+            Some("file:///tmp/project/"),
+            "com.apple.Terminal",
+            false
+        ));
+        for url in [None, Some(""), Some("about:blank")] {
+            assert!(
+                !is_body("AXTextArea", url, "com.example.App", false),
+                "{url:?}"
+            );
+        }
     }
 }

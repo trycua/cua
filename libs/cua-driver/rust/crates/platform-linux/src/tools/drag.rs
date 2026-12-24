@@ -6,8 +6,6 @@ use cua_driver_core::protocol::ToolResult;
 use cua_driver_core::tool::Tool;
 use serde_json::json;
 
-use crate::routes::LinuxPointer as _;
-
 use super::impl_::{
     coordinate_scale, desktop_frame_requested, desktop_frame_unmapped, desktop_input_space,
     desktop_to_window_local, foreground_budget, foreground_hyprland_refusal, hyprland_foreground,
@@ -193,9 +191,10 @@ impl super::backend::Native {
             let result = spawn_blocking_bounded(
                 "desktop drag",
                 foreground_budget(steps) + std::time::Duration::from_millis(duration_ms),
-                move || {
+                move |req| {
                     let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
-                    crate::routes::routes().drag_desktop(
+                    crate::desktop::desktop().drag_desktop(
+                        req,
                         &space,
                         crate::routes::DesktopDrag {
                             from: (from_x.round() as i32, from_y.round() as i32),
@@ -503,23 +502,25 @@ impl super::backend::Native {
             let drag_result = spawn_blocking_bounded(
                 "drag",
                 foreground_budget(steps) + std::time::Duration::from_millis(duration_ms),
-                move || {
+                move |req| {
                     if inject {
                         return crate::wayland::inject_drag(
+                            req,
                             pid,
-                            xid,
                             (from_x, from_y),
                             (to_x, to_y),
                             steps,
-                            button as u32,
+                            button,
                         );
                     }
                     crate::interaction::with_target_foreground(
+                        req,
                         pid,
                         xid,
                         crate::interaction::session_policy().gesture,
-                        || {
+                        |req| {
                             crate::wayland::drag(
+                                req,
                                 xid,
                                 from_aimed,
                                 to_aimed,
@@ -575,14 +576,16 @@ impl super::backend::Native {
             let drag_result = spawn_blocking_bounded(
                 "foreground drag",
                 foreground_budget(steps) + std::time::Duration::from_millis(duration_ms),
-                move || {
+                move |req| {
                     let modifier_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
                     crate::interaction::with_x11_foreground(
+                        req,
                         xid,
                         crate::input::ForegroundOptions::pointer(),
                         crate::interaction::session_policy().gesture,
-                        || {
+                        |req| {
                             crate::input::send_drag_xtest_desktop_with_modifiers(
+                                req,
                                 screen_from_x.round() as i32,
                                 screen_from_y.round() as i32,
                                 screen_to_x.round() as i32,
@@ -650,24 +653,29 @@ impl super::backend::Native {
             let drag_result = spawn_blocking_bounded(
                 "drag",
                 foreground_budget(steps) + std::time::Duration::from_millis(duration_ms),
-                move || {
-                    let (outcome, guard) = crate::input::focus_guard::guarded(Some(pid), || {
-                        let drag = crate::input::VirtualPointerDrag {
-                            target_window: xid,
-                            button,
-                            path: vec![
-                                (sfx.round() as i32, sfy.round() as i32),
-                                (stx.round() as i32, sty.round() as i32),
-                            ],
-                            duration_ms,
-                            steps,
-                        };
-                        Ok(if gtk3_drag {
-                            crate::input::send_gtk3_drag(pid, &cursor_id_for_task, &drag)
-                        } else {
-                            crate::input::send_virtual_pointer_drag(&cursor_id_for_task, &drag)
-                        })
-                    })?;
+                move |req| {
+                    let (outcome, guard) =
+                        crate::input::focus_guard::guarded(req, Some(pid), || {
+                            let drag = crate::input::VirtualPointerDrag {
+                                target_window: xid,
+                                button,
+                                path: vec![
+                                    (sfx.round() as i32, sfy.round() as i32),
+                                    (stx.round() as i32, sty.round() as i32),
+                                ],
+                                duration_ms,
+                                steps,
+                            };
+                            Ok(if gtk3_drag {
+                                crate::input::send_gtk3_drag(req, pid, &cursor_id_for_task, &drag)
+                            } else {
+                                crate::input::send_virtual_pointer_drag(
+                                    req,
+                                    &cursor_id_for_task,
+                                    &drag,
+                                )
+                            })
+                        })?;
                     outcome.map(|mut effect| {
                         effect.focus_guard = guard;
                         effect
@@ -717,16 +725,18 @@ impl super::backend::Native {
         );
         let press_result = press_x11_drag_start(
             foreground_budget(0),
-            move || {
+            move |req| {
                 crate::input::send_button_down(
+                    req,
                     xid,
                     from_x.round() as i32,
                     from_y.round() as i32,
                     button,
                 )
             },
-            move || {
+            move |req| {
                 crate::input::send_button_up(
+                    req,
                     xid,
                     from_x.round() as i32,
                     from_y.round() as i32,
@@ -752,8 +762,9 @@ impl super::backend::Native {
                 let ix = from_x + (to_x - from_x) * t;
                 let iy = from_y + (to_y - from_y) * t;
                 let motion_result =
-                    spawn_blocking_bounded("drag", foreground_budget(0), move || {
+                    spawn_blocking_bounded("drag", foreground_budget(0), move |req| {
                         crate::input::send_motion(
+                            req,
                             xid,
                             ix.round() as i32,
                             iy.round() as i32,
@@ -796,8 +807,8 @@ impl super::backend::Native {
 
         // XSendEvent does not read the call's action, so the release still
         // goes out if the call ends first.
-        let release_result = spawn_blocking_bounded("drag", foreground_budget(0), move || {
-            crate::input::send_button_up(xid, to_x.round() as i32, to_y.round() as i32, button)
+        let release_result = spawn_blocking_bounded("drag", foreground_budget(0), move |req| {
+            crate::input::send_button_up(req, xid, to_x.round() as i32, to_y.round() as i32, button)
         })
         .await;
         if result.is_ok() {

@@ -83,31 +83,15 @@ impl Dispatch<WlSeat, ()> for State {
     }
 }
 
-impl Dispatch<ZwpVirtualKeyboardManagerV1, ()> for State {
-    fn event(
-        _: &mut Self,
-        _: &ZwpVirtualKeyboardManagerV1,
-        _: <ZwpVirtualKeyboardManagerV1 as Proxy>::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
+wayland_client::delegate_noop!(State: ignore ZwpVirtualKeyboardManagerV1);
 
-impl Dispatch<ZwpVirtualKeyboardV1, ()> for State {
-    fn event(
-        _: &mut Self,
-        _: &ZwpVirtualKeyboardV1,
-        _: <ZwpVirtualKeyboardV1 as Proxy>::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
+wayland_client::delegate_noop!(State: ignore ZwpVirtualKeyboardV1);
 
-pub(super) fn hotkey(modifiers: &[String], key: &str) -> anyhow::Result<()> {
+pub(super) fn hotkey(
+    req: crate::input::Request<'_>,
+    modifiers: &[String],
+    key: &str,
+) -> anyhow::Result<()> {
     let transitions = hotkey_transitions(modifiers, key)?;
     let conn = Connection::connect_to_env()?;
     let mut queue = conn.new_event_queue::<State>();
@@ -132,10 +116,11 @@ pub(super) fn hotkey(modifiers: &[String], key: &str) -> anyhow::Result<()> {
 
     // A harmless Shift tap absorbs the first-event loss seen on fresh
     // headless wlroots seats without changing the requested chord.
-    send_key(&keyboard, &mut queue, &mut state, 42, KEY_PRESSED)?;
-    send_key(&keyboard, &mut queue, &mut state, 42, KEY_RELEASED)?;
+    send_key(req, &keyboard, &mut queue, &mut state, 42, KEY_PRESSED)?;
+    send_key(req, &keyboard, &mut queue, &mut state, 42, KEY_RELEASED)?;
     for transition in transitions {
         send_key(
+            req,
             &keyboard,
             &mut queue,
             &mut state,
@@ -155,15 +140,16 @@ pub(super) fn hotkey(modifiers: &[String], key: &str) -> anyhow::Result<()> {
 }
 
 fn send_key(
+    req: crate::input::Request<'_>,
     keyboard: &ZwpVirtualKeyboardV1,
     queue: &mut wayland_client::EventQueue<State>,
     state: &mut State,
     keycode: u32,
     key_state: u32,
 ) -> anyhow::Result<()> {
-    keyboard.key(super::event_time_ms(), keycode, key_state);
+    req.admit(|| keyboard.key(super::event_time_ms(), keycode, key_state))?;
     queue.roundtrip(state)?;
-    crate::interaction::pause(std::time::Duration::from_millis(4));
+    req.pause(std::time::Duration::from_millis(4));
     Ok(())
 }
 

@@ -4,7 +4,6 @@
 //! The buttonless branch of `click`. An overlay move never presses a button.
 
 use super::backend::Native;
-use crate::routes::LinuxPointer as _;
 use cua_driver_core::{
     action_record::{ActionExecutionRecord, ActionTransport},
     protocol::ToolResult,
@@ -39,14 +38,14 @@ impl Native {
                     return self.desktop_hover_x11(&args, (xi, yi), dwell).await;
                 }
             }
-            let result = spawn_blocking_bounded("hover", foreground_budget(0), move || {
+            let result = spawn_blocking_bounded("hover", foreground_budget(0), move |req| {
                 // Only the Wayland routes read the input space.
                 let space = if wayland {
                     crate::wayland::DesktopInputSpace::current()?
                 } else {
                     crate::wayland::DesktopInputSpace::default()
                 };
-                crate::routes::routes().move_cursor_desktop(&space, (xi, yi))
+                crate::desktop::desktop().move_cursor_desktop(req, &space, (xi, yi))
             })
             .await;
             return match result {
@@ -170,8 +169,8 @@ impl Native {
             dwell_ms: crate::input::clamp_hover_dwell(Some(dwell_ms)),
         };
         let budget = foreground_budget(0) + std::time::Duration::from_millis(hover.dwell_ms);
-        let observed = spawn_blocking_bounded("hover", budget, move || {
-            crate::input::send_real_pointer_hover(&hover)
+        let observed = spawn_blocking_bounded("hover", budget, move |req| {
+            crate::input::send_real_pointer_hover(req, &hover)
         })
         .await;
         match observed {
@@ -214,7 +213,12 @@ impl Native {
         let observed = spawn_blocking_bounded(
             "hover",
             foreground_budget(0) + std::time::Duration::from_millis(dwell),
-            move || crate::input::send_virtual_pointer_hover(&cursor_id, &hover),
+            move |req| {
+                crate::input::focus_guard::guarded(req, Some(pid), || {
+                    crate::input::send_virtual_pointer_hover(req, &cursor_id, &hover)
+                })
+                .map(|(observation, _)| observation)
+            },
         )
         .await;
         let obs = match observed {

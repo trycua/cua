@@ -100,9 +100,10 @@ fn hyprland_is_only_owned_window(
 fn run_existing_profile_cleanup<T: Send + 'static>(
     cleanup: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, BrowserRefusal> {
+    let dispatch = cua_driver_core::desktop_state::Dispatch::current();
     std::thread::Builder::new()
         .name("cua-browser-cleanup".into())
-        .spawn(cleanup)
+        .spawn(move || dispatch.run(cleanup))
         .map_err(|error| {
             BrowserRefusal::new(
                 BrowserRefusalCode::BrowserRouteUnavailable,
@@ -890,11 +891,16 @@ impl BrowserPlatform for LinuxBrowserPlatform {
                     });
                 }
             }
-            if let Some(window) = crate::wayland::sway_ipc::window_for_id(window_id) {
+            if let Some(window) = crate::wayland::window_tree::by_id(window_id) {
+                use crate::wayland::window_tree::Surface;
+                let name = match window.surface {
+                    Surface::Sway { .. } => "Sway",
+                    Surface::Umbriel { .. } => "Umbriel",
+                };
                 if window.pid != pid_u32 {
                     return Err(BrowserRefusal::new(
                         BrowserRefusalCode::BrowserWrongTargetRefused,
-                        format!("Sway window {window_id} is not owned by pid {pid}"),
+                        format!("{name} window {window_id} is not owned by pid {pid}"),
                     ));
                 }
                 return Ok(NativeWindowInfo {
@@ -911,33 +917,7 @@ impl BrowserPlatform for LinuxBrowserPlatform {
                     ownership: NativeOwnershipProof {
                         method: NativeOwnershipMethod::WindowServerOwner,
                         owner_pid: pid,
-                        detail: Some("Sway IPC pid and rect".to_owned()),
-                    },
-                    title_shape: NativeTitleShape::Full,
-                });
-            }
-            if let Some(window) = crate::wayland::umbriel_ipc::window_for_id(window_id) {
-                if window.pid != pid_u32 {
-                    return Err(BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserWrongTargetRefused,
-                        format!("Umbriel window {window_id} is not owned by pid {pid}"),
-                    ));
-                }
-                return Ok(NativeWindowInfo {
-                    pid,
-                    window_id,
-                    title: window.title,
-                    bounds: Rect::new(
-                        f64::from(window.x),
-                        f64::from(window.y),
-                        f64::from(window.width),
-                        f64::from(window.height),
-                    ),
-                    geometry_exact: true,
-                    ownership: NativeOwnershipProof {
-                        method: NativeOwnershipMethod::WindowServerOwner,
-                        owner_pid: pid,
-                        detail: Some("Umbriel IPC pid and rect".to_owned()),
+                        detail: Some(format!("{name} IPC pid and rect")),
                     },
                     title_shape: NativeTitleShape::Full,
                 });
@@ -1060,15 +1040,7 @@ impl BrowserPlatform for LinuxBrowserPlatform {
                     .collect();
                 return Ok(Some(owned.len() == 1 && owned[0].id == window_id));
             }
-            if let Some(windows) = crate::wayland::umbriel_ipc::list_windows() {
-                let owned = windows
-                    .into_iter()
-                    .filter(|window| window.pid == pid_u32)
-                    .map(|window| window.id)
-                    .collect::<Vec<_>>();
-                return Ok(Some(owned.len() == 1 && owned[0] == window_id));
-            }
-            let Some(windows) = crate::wayland::sway_ipc::list_windows() else {
+            let Some(windows) = crate::wayland::window_tree::snapshot() else {
                 if let Some(owned) =
                     crate::wayland::shell_helper::trusted_window_ids_for_pid(pid_u32)
                 {

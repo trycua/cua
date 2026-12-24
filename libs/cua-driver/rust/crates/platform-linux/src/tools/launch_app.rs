@@ -494,7 +494,8 @@ pub(super) async fn launch(launch: cua_driver_core::os_backend::Launch) -> ToolR
     let Some(focus_wait) = focus_wait else {
         return outcome;
     };
-    let focus_guard = restore_launch_focus(focus, focus_wait).await;
+    let until = (!focus_wait.is_zero()).then(|| crate::interaction::operation_deadline(focus_wait));
+    let focus_guard = restore_launch_focus(focus, until).await;
     attach_launch_focus_guard(outcome, focus_guard.as_ref())
 }
 
@@ -526,14 +527,9 @@ fn launch_focus_wait(
 
 async fn restore_launch_focus(
     focus: Option<crate::input::FocusSnapshot>,
-    wait: std::time::Duration,
+    wait_until: Option<std::time::Instant>,
 ) -> Option<crate::input::FocusGuardReport> {
     let snapshot = focus?;
-    // `operation_deadline` reads task-local `Dispatch` and thread-local `Action`
-    // state, so resolve the wait deadline and capture both bindings before
-    // crossing into `spawn_blocking` (also keeping `MAPPING_GUARD` bounded).
-    let wait_until = (!wait.is_zero()).then(|| crate::interaction::operation_deadline(wait));
-    let action = crate::input::action::current();
     // Pass `None` as `target_pid` on every launch: `launch_app` is always a
     // background operation, so even a second window of an already-focused
     // single-instance app (same pid) must not be treated as `SameAppDialog`
@@ -544,7 +540,6 @@ async fn restore_launch_focus(
     // `restored`. `user_switched`, `PriorClosed`, and `ModalOfPrior` do not
     // depend on `target_pid`.
     cua_driver_core::desktop_state::spawn_blocking(move || {
-        let _bound = action.map(crate::input::action::bind);
         snapshot.restore_if_changed_until(None, wait_until)
     })
     .await
@@ -1012,13 +1007,13 @@ mod launch_focus_tests {
 
     #[tokio::test]
     async fn restore_launch_focus_without_snapshot_returns_none() {
-        assert!(restore_launch_focus(None, std::time::Duration::ZERO)
-            .await
-            .is_none());
+        assert!(restore_launch_focus(None, None).await.is_none());
         let started = std::time::Instant::now();
-        assert!(restore_launch_focus(None, XDG_OPEN_FOCUS_WAIT)
-            .await
-            .is_none());
+        assert!(
+            restore_launch_focus(None, Some(std::time::Instant::now() + XDG_OPEN_FOCUS_WAIT))
+                .await
+                .is_none()
+        );
         assert!(started.elapsed() < std::time::Duration::from_millis(200));
     }
 
@@ -1442,7 +1437,7 @@ mod launch_focus_tests {
             .check()?;
         assert_eq!(conn.get_input_focus()?.reply()?.focus, second);
 
-        let report = restore_launch_focus(Some(snapshot), std::time::Duration::ZERO)
+        let report = restore_launch_focus(Some(snapshot), None)
             .await
             .expect("focus guard report");
         let restored_focus = conn.get_input_focus()?.reply()?.focus;
@@ -1488,9 +1483,12 @@ mod launch_focus_tests {
         });
 
         let started = std::time::Instant::now();
-        let report = restore_launch_focus(Some(snapshot), XDG_OPEN_FOCUS_WAIT)
-            .await
-            .expect("focus guard report");
+        let report = restore_launch_focus(
+            Some(snapshot),
+            Some(std::time::Instant::now() + XDG_OPEN_FOCUS_WAIT),
+        )
+        .await
+        .expect("focus guard report");
         let elapsed = started.elapsed();
         stealer.join().expect("stealer thread")?;
 
@@ -1606,9 +1604,12 @@ mod launch_focus_tests {
         });
 
         let started = std::time::Instant::now();
-        let report = restore_launch_focus(Some(snapshot), XDG_OPEN_FOCUS_WAIT)
-            .await
-            .expect("focus guard report");
+        let report = restore_launch_focus(
+            Some(snapshot),
+            Some(std::time::Instant::now() + XDG_OPEN_FOCUS_WAIT),
+        )
+        .await
+        .expect("focus guard report");
         let elapsed = started.elapsed();
         stealer.join().expect("stealer thread")?;
 
@@ -1719,9 +1720,12 @@ mod launch_focus_tests {
         conn.set_input_focus(InputFocus::PARENT, browser, x11rb::CURRENT_TIME)?
             .check()?;
 
-        let report = restore_launch_focus(Some(snapshot), XDG_OPEN_FOCUS_WAIT)
-            .await
-            .expect("focus guard report");
+        let report = restore_launch_focus(
+            Some(snapshot),
+            Some(std::time::Instant::now() + XDG_OPEN_FOCUS_WAIT),
+        )
+        .await
+        .expect("focus guard report");
         let restored_focus = conn.get_input_focus()?.reply()?.focus;
         let restored_active = read_window_prop32(&conn, root, active_atom);
         drop(_wm);
@@ -1763,8 +1767,9 @@ mod launch_focus_tests {
         let action = crate::input::action::Action::new(std::time::Duration::from_millis(80));
         let started = std::time::Instant::now();
         let report = {
-            let _bound = crate::input::action::bind(action);
-            restore_launch_focus(Some(snapshot), std::time::Duration::from_secs(5))
+            let until =
+                crate::input::Request::new(&action).deadline(std::time::Duration::from_secs(5));
+            restore_launch_focus(Some(snapshot), Some(until))
                 .await
                 .expect("focus guard report")
         };

@@ -53,6 +53,27 @@ pub(in crate::desktop_state) struct Owner {
     failure: OnceLock<FocusCleanupError>,
 }
 
+impl Owner {
+    fn check(self: &Arc<Self>, mode: DesktopMode) -> Result<()> {
+        if mode == DesktopMode::Background {
+            if let Some(Some(hub)) = self.lane.get() {
+                if let Some(loan) = hub
+                    .lock()
+                    .loan
+                    .as_mut()
+                    .filter(|l| Arc::ptr_eq(self, &l.owner))
+                {
+                    loan.expire(Instant::now());
+                }
+            }
+        }
+        if let Some(why) = self.stopped.get() {
+            bail!("input interrupted: {why}");
+        }
+        Ok(())
+    }
+}
+
 /// Only a returned restore error proves that the native worker and any
 /// outstanding releases drained and the restore callback finished normally.
 #[derive(Clone, Debug, thiserror::Error)]
@@ -395,26 +416,9 @@ impl Dispatch {
     /// Check cancellation without extending the native input idle deadline.
     /// An activation can race the deadline worker while still Acquiring.
     pub fn check(&self) -> Result<()> {
-        let Some(owner) = &self.owner else {
-            return Ok(());
-        };
-        if self.mode == DesktopMode::Foreground {
-            return owner.stopped.get().map_or(Ok(()), |why| {
-                Err(anyhow::anyhow!("input interrupted: {why}"))
-            });
-        }
-        if let Some(loan) = desktop()
-            .lock()
-            .loan
-            .as_mut()
-            .filter(|l| Arc::ptr_eq(owner, &l.owner))
-        {
-            loan.expire(Instant::now());
-        }
-        if let Some(why) = owner.stopped.get() {
-            bail!("input interrupted: {why}");
-        }
-        Ok(())
+        self.owner
+            .as_ref()
+            .map_or(Ok(()), |owner| owner.check(self.mode))
     }
 
     /// Optional reads and activation attempts share the hard input budget.
@@ -677,6 +681,13 @@ impl Worker {
             single: false,
             first: true,
         })
+    }
+
+    /// Check the actual loan, including standalone workers, without admitting
+    /// input or moving the validation ticket. Use this after a native wait
+    /// before starting another operation with the remaining budget.
+    pub fn check(&self) -> Result<()> {
+        self.owner.check(self.mode)
     }
 
     /// Native helpers used outside the registry (e.g. an OS setup wizard)

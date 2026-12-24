@@ -8,8 +8,8 @@
 //! so [`super::ext_screencopy::screenshot_toplevel`] can copy that exact
 //! toplevel on a connection of its own.
 
+use super::identity::{windows as ids, Source};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, OnceLock};
 
 use wayland_client::{
     event_created_child, protocol::wl_registry, Connection, Dispatch, Proxy, QueueHandle,
@@ -22,23 +22,6 @@ use wayland_protocols::ext::foreign_toplevel_list::v1::client::{
 };
 
 use crate::x11::WindowInfo;
-
-/// Synthetic ext-toplevel IDs are a registry slot under [`EXT_ID_HIGH_BITS`].
-/// Slots stay in a high, nonzero u32 range, so a `window_id as u32` X11 path
-/// still sees an id no X server issues, and `u32::MAX` is reserved as an
-/// exhaustion sentinel rather than emitted.
-const EXT_ID_NAMESPACE_START: u32 = 0xF000_0000;
-const EXT_ID_NAMESPACE_END: u32 = 0xFFFF_FFFE;
-
-/// Lifts every ext window_id above the AT-SPI ids (`pid << 16 | ordinal`, so
-/// below 2^48 for any u32 pid), which share a listing with ext windows. Capture
-/// copies the ext toplevel an id names, so the two id spaces must not meet.
-/// The result stays below 2^53 for JSON clients.
-const EXT_ID_HIGH_BITS: u64 = 1 << 48;
-
-fn window_id(slot: u32) -> u64 {
-    EXT_ID_HIGH_BITS | u64::from(slot)
-}
 
 /// Globals a per-toplevel copy needs besides the list itself.
 const TOPLEVEL_CAPTURE_GLOBALS: [&str; 2] = [
@@ -163,72 +146,16 @@ impl Dispatch<ExtForeignToplevelHandleV1, ()> for State {
     }
 }
 
-struct IdRegistry {
-    by_identifier: HashMap<String, u32>,
-    by_id: HashMap<u32, String>,
-    next: Option<u32>,
-}
-
-impl Default for IdRegistry {
-    fn default() -> Self {
-        Self {
-            by_identifier: HashMap::new(),
-            by_id: HashMap::new(),
-            next: Some(EXT_ID_NAMESPACE_START),
-        }
-    }
-}
-
-impl IdRegistry {
-    fn id_for(&mut self, identifier: &str) -> anyhow::Result<u64> {
-        if let Some(id) = self.by_identifier.get(identifier) {
-            if self.by_id.get(id).is_some_and(|known| known == identifier) {
-                return Ok(window_id(*id));
-            }
-            anyhow::bail!("ext toplevel id registry collision for identifier {identifier:?}");
-        }
-
-        let mut id = self
-            .next
-            .ok_or_else(|| anyhow::anyhow!("ext toplevel numeric id space exhausted"))?;
-        while self.by_id.contains_key(&id) {
-            id = id
-                .checked_add(1)
-                .filter(|candidate| *candidate <= EXT_ID_NAMESPACE_END)
-                .ok_or_else(|| anyhow::anyhow!("ext toplevel numeric id space exhausted"))?;
-        }
-        self.next = (id < EXT_ID_NAMESPACE_END).then_some(id + 1);
-        self.by_identifier.insert(identifier.to_owned(), id);
-        self.by_id.insert(id, identifier.to_owned());
-        Ok(window_id(id))
-    }
-
-    fn identifier(&self, id: u64) -> Option<String> {
-        let slot = u32::try_from(id.checked_sub(EXT_ID_HIGH_BITS)?).ok()?;
-        self.by_id.get(&slot).cloned()
-    }
-}
-
-fn id_registry() -> &'static Mutex<IdRegistry> {
-    static REGISTRY: OnceLock<Mutex<IdRegistry>> = OnceLock::new();
-    REGISTRY.get_or_init(|| Mutex::new(IdRegistry::default()))
-}
-
-fn stable_id(identifier: &str) -> anyhow::Result<u64> {
-    id_registry()
-        .lock()
-        .map_err(|_| anyhow::anyhow!("ext toplevel id registry lock poisoned"))?
-        .id_for(identifier)
-}
-
 /// The ext toplevel `identifier` a window_id from this module stands for.
 pub fn identifier_for(id: u64) -> Option<String> {
-    id_registry().lock().ok()?.identifier(id)
+    ids().ext(id)
 }
 
 #[cfg(test)]
 pub(super) fn test_register_identifier(identifier: &str) -> u64 {
-    stable_id(identifier).expect("register test ext toplevel identifier")
+    ids()
+        .assign(identifier, Source::Ext)
+        .expect("register test ext toplevel identifier")
 }
 
 /// Enumerate ext toplevels and enrich them with AT-SPI pid and geometry data.
@@ -534,6 +461,7 @@ pub(crate) fn correlate_unmatched_wlr_windows(
 }
 
 fn enumerate_records(require_capture: bool) -> anyhow::Result<Option<RawRecords>> {
+    let started = std::time::Instant::now();
     let conn = Connection::connect_to_env()?;
     let mut queue = conn.new_event_queue::<State>();
     let qh = queue.handle();
@@ -559,7 +487,10 @@ fn enumerate_records(require_capture: bool) -> anyhow::Result<Option<RawRecords>
             complete = false;
             continue;
         }
-        native.push((stable_id(&record.identifier)?, record));
+        native.push((ids().assign(&record.identifier, Source::Ext)?, record));
+    }
+    if complete {
+        ids().retire(crate::routes::Backend::Ext, started);
     }
     native.sort_unstable_by_key(|(id, _)| *id);
     Ok(Some(RawRecords { native, complete }))
@@ -698,54 +629,14 @@ mod tests {
         }
     }
 
-    #[test]
-    fn id_registry_is_stable_and_bijective() {
-        let mut registry = IdRegistry::default();
-        let first = registry.id_for("opaque-a").unwrap();
-        let second = registry.id_for("opaque-b").unwrap();
-        assert_eq!(registry.id_for("opaque-a").unwrap(), first);
-        assert_ne!(first, second);
-        assert_eq!(
-            registry
-                .by_id
-                .get(&u32::try_from(first - EXT_ID_HIGH_BITS).unwrap())
-                .map(String::as_str),
-            Some("opaque-a")
-        );
-        assert_eq!(
-            registry
-                .by_id
-                .get(&u32::try_from(second - EXT_ID_HIGH_BITS).unwrap())
-                .map(String::as_str),
-            Some("opaque-b")
-        );
-    }
-
-    #[test]
-    fn id_registry_maps_issued_ids_back_to_their_identifier() {
-        let mut registry = IdRegistry::default();
-        let id = registry.id_for("opaque-a").unwrap();
-        assert_eq!(registry.identifier(id).as_deref(), Some("opaque-a"));
-        assert_eq!(registry.identifier(id + 1), None);
-        assert_eq!(registry.identifier(id - EXT_ID_HIGH_BITS), None);
-        assert_eq!(registry.identifier(u64::MAX), None);
-    }
+    use crate::wayland::identity::EXT;
 
     #[test]
     fn merge_recovers_metadata_and_preserves_unmatched_records() {
         let native = vec![
-            (
-                window_id(EXT_ID_NAMESPACE_START),
-                record("a", "Editor", "org.editor"),
-            ),
-            (
-                window_id(EXT_ID_NAMESPACE_START + 1),
-                record("b", "Other", "org.viewer"),
-            ),
-            (
-                window_id(EXT_ID_NAMESPACE_START + 2),
-                record("c", "Native only", "org.native"),
-            ),
+            (EXT, record("a", "Editor", "org.editor")),
+            (EXT + 1, record("b", "Other", "org.viewer")),
+            (EXT + 2, record("c", "Native only", "org.native")),
         ];
         let merged = merge_atspi_records(
             native,
@@ -760,7 +651,7 @@ mod tests {
         assert_eq!(merged.len(), 4);
         assert_eq!(
             (merged[0].xid, merged[0].pid, merged[0].x),
-            (window_id(EXT_ID_NAMESPACE_START), Some(101), 10)
+            (EXT, Some(101), 10)
         );
         assert_eq!(merged[1].pid, Some(202));
         assert_eq!(merged[2].pid, None);
@@ -770,10 +661,7 @@ mod tests {
     #[test]
     fn merge_does_not_guess_ambiguous_app_ids() {
         let merged = merge_atspi_records(
-            vec![(
-                window_id(EXT_ID_NAMESPACE_START),
-                record("a", "", "org.same"),
-            )],
+            vec![(EXT, record("a", "", "org.same"))],
             vec![
                 atspi(11, 101, "One", "org.same", 10),
                 atspi(12, 202, "Two", "org.same", 30),
@@ -790,14 +678,8 @@ mod tests {
     fn merge_pairs_repeated_exact_titles_one_to_one() {
         let merged = merge_atspi_records(
             vec![
-                (
-                    window_id(EXT_ID_NAMESPACE_START),
-                    record("a", "Document", ""),
-                ),
-                (
-                    window_id(EXT_ID_NAMESPACE_START + 1),
-                    record("b", "Document", ""),
-                ),
+                (EXT, record("a", "Document", "")),
+                (EXT + 1, record("b", "Document", "")),
             ],
             vec![
                 atspi(11, 101, "Document", "first", 10),
@@ -814,26 +696,11 @@ mod tests {
     fn capturable_merge_refuses_repeated_titles_and_app_ids() {
         let merged = merge_atspi_records(
             vec![
-                (
-                    window_id(EXT_ID_NAMESPACE_START),
-                    record("a", "Document", "org.first"),
-                ),
-                (
-                    window_id(EXT_ID_NAMESPACE_START + 1),
-                    record("b", "Document", "org.second"),
-                ),
-                (
-                    window_id(EXT_ID_NAMESPACE_START + 2),
-                    record("c", "", "org.same"),
-                ),
-                (
-                    window_id(EXT_ID_NAMESPACE_START + 3),
-                    record("d", "", "org.same"),
-                ),
-                (
-                    window_id(EXT_ID_NAMESPACE_START + 4),
-                    record("e", "Unique", "org.unique"),
-                ),
+                (EXT, record("a", "Document", "org.first")),
+                (EXT + 1, record("b", "Document", "org.second")),
+                (EXT + 2, record("c", "", "org.same")),
+                (EXT + 3, record("d", "", "org.same")),
+                (EXT + 4, record("e", "Unique", "org.unique")),
             ],
             vec![
                 atspi(11, 101, "Document", "first", 10),
@@ -853,22 +720,10 @@ mod tests {
     fn capturable_merge_counts_windows_an_earlier_record_claimed() {
         let merged = merge_atspi_records(
             vec![
-                (
-                    window_id(EXT_ID_NAMESPACE_START),
-                    record("a", "Untitled", "org.editor"),
-                ),
-                (
-                    window_id(EXT_ID_NAMESPACE_START + 1),
-                    record("b", "Shared", "org.other"),
-                ),
-                (
-                    window_id(EXT_ID_NAMESPACE_START + 2),
-                    record("c", "Viewer A", "org.c"),
-                ),
-                (
-                    window_id(EXT_ID_NAMESPACE_START + 3),
-                    record("d", "Unlisted", "org.viewer"),
-                ),
+                (EXT, record("a", "Untitled", "org.editor")),
+                (EXT + 1, record("b", "Shared", "org.other")),
+                (EXT + 2, record("c", "Viewer A", "org.c")),
+                (EXT + 3, record("d", "Unlisted", "org.viewer")),
             ],
             vec![
                 atspi(11, 101, "Shared", "org.editor", 10),
@@ -886,45 +741,9 @@ mod tests {
     }
 
     #[test]
-    fn ext_ids_sit_above_every_atspi_window_id() {
-        let mut registry = IdRegistry::default();
-        let first = registry.id_for("opaque-a").unwrap();
-        let highest_atspi = crate::atspi::native::accessibility_window_id(u32::MAX, 0xFFFF);
-        assert!(first > highest_atspi);
-        assert_eq!(
-            registry.identifier(crate::atspi::native::accessibility_window_id(0xF000, 0)),
-            None
-        );
-        assert!(first < 1 << 53);
-        assert_eq!(first as u32, EXT_ID_NAMESPACE_START);
-    }
-
-    #[test]
-    fn id_registry_skips_collisions_and_reports_exhaustion() {
-        let mut registry = IdRegistry::default();
-        registry
-            .by_id
-            .insert(EXT_ID_NAMESPACE_START, "already-used".to_owned());
-        assert_eq!(
-            registry.id_for("next").unwrap(),
-            window_id(EXT_ID_NAMESPACE_START + 1)
-        );
-
-        registry.next = Some(EXT_ID_NAMESPACE_END);
-        assert_eq!(
-            registry.id_for("last").unwrap(),
-            window_id(EXT_ID_NAMESPACE_END)
-        );
-        assert!(registry.id_for("exhausted").is_err());
-    }
-
-    #[test]
     fn apply_matches_deduplicates_unclaimed_atspi_sharing_step3_or_4_pid() {
         use crate::foreign_toplevel_pid::{ExactAtspiResult, ToplevelMatch};
-        let native = vec![(
-            window_id(EXT_ID_NAMESPACE_START),
-            record("a", "Terminal", "com.system76.CosmicTerm"),
-        )];
+        let native = vec![(EXT, record("a", "Terminal", "com.system76.CosmicTerm"))];
         let atspi_list = vec![
             atspi(11, 500, "Other Title", "cosmic-term", 10),
             atspi(12, 600, "Separate App", "org.other", 20),
@@ -935,7 +754,7 @@ mod tests {
         };
         let out = apply_matches(native, atspi_list, resolved);
         assert_eq!(out.len(), 2);
-        assert_eq!(out[0].xid, window_id(EXT_ID_NAMESPACE_START));
+        assert_eq!(out[0].xid, EXT);
         assert_eq!(out[0].pid, Some(500));
         assert_eq!(out[1].xid, 12);
         assert_eq!(out[1].pid, Some(600));

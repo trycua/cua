@@ -86,6 +86,12 @@ impl Dispatch {
         context
     }
 
+    /// Reuse the calling action's lane. Native operations outside the
+    /// registry can also take an idle lane without queuing behind a worker.
+    pub fn try_lease(&self) -> Option<DesktopLease> {
+        self.call.clone().or_else(DesktopLease::try_claim)
+    }
+
     pub(crate) fn for_tool(mut self, name: &str, args: &serde_json::Value) -> Self {
         if args["delivery_mode"] == "background" {
             self.mode = DesktopMode::Background;

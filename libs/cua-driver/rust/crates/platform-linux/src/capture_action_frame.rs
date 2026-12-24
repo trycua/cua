@@ -161,7 +161,6 @@ fn admit_with_live_dimensions(
 
 #[cfg(target_os = "linux")]
 fn live_action_dimensions(target: &CaptureTarget) -> anyhow::Result<NativeActionDimensions> {
-    use crate::routes::LinuxCapture as _;
     let dimensions = match target {
         CaptureTarget::Window { pid, window_id } => {
             let identity_matches = if crate::wayland::is_wayland() {
@@ -173,13 +172,14 @@ fn live_action_dimensions(target: &CaptureTarget) -> anyhow::Result<NativeAction
                 identity_matches,
                 "native window identity changed after capture"
             );
-            let png = crate::routes::routes().capture_window(*window_id, Some(*pid))?;
-            crate::capture::png_dimensions_pub(&png)?
+            crate::desktop::desktop()
+                .capture_window_image_with_overlay_report(*window_id, Some(*pid))?
+                .0
+                .dimensions()?
         }
         CaptureTarget::PrimaryDesktop => {
-            let png = crate::capture::screenshot_display_bytes()?;
-            let native = crate::capture::png_dimensions_pub(&png)?;
-            desktop_action_dimensions(native)?
+            let image = crate::desktop::desktop().capture_display()?.0;
+            desktop_action_dimensions(image.dimensions()?)?
         }
     };
     Ok(NativeActionDimensions::new(dimensions.0, dimensions.1)?)
@@ -192,11 +192,8 @@ fn live_action_dimensions(_target: &CaptureTarget) -> anyhow::Result<NativeActio
 
 #[cfg(target_os = "linux")]
 pub(crate) fn desktop_action_dimensions(native: (u32, u32)) -> anyhow::Result<(u32, u32)> {
-    let logical = if crate::wayland::is_wayland() {
-        crate::wayland::compositor_logical_frame().transpose()?
-    } else {
-        None
-    };
+    let logical =
+        crate::wayland::desktop_layout()?.map(|plan| (plan.frame.width, plan.frame.height));
     select_desktop_action_dimensions(native, logical)
 }
 

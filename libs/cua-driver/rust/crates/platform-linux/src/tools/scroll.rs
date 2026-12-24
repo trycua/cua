@@ -4,8 +4,6 @@
 use cua_driver_core::protocol::ToolResult;
 use serde_json::{json, Value};
 
-use crate::routes::LinuxPointer as _;
-
 use super::impl_::{
     desktop_frame_requested, desktop_frame_unmapped, desktop_input_space, desktop_to_window_local,
     explicit_keyboard_cursor_target, foreground_budget, foreground_hyprland_refusal,
@@ -280,8 +278,15 @@ impl super::backend::Native {
             let result = spawn_blocking_bounded(
                 "desktop scroll",
                 foreground_budget(ticks as usize),
-                move || {
-                    crate::routes::routes().scroll_desktop(&space, (x, y), direction, ticks, amount)
+                move |req| {
+                    crate::desktop::desktop().scroll_desktop(
+                        req,
+                        &space,
+                        (x, y),
+                        direction,
+                        ticks,
+                        amount,
+                    )
                 },
             )
             .await;
@@ -475,7 +480,14 @@ impl super::backend::Native {
                 );
             };
             let result = cua_driver_core::desktop_state::spawn_blocking(move || {
-                crate::wayland::inject_scroll(pid, xid, x, y, direction, amount as u32)
+                crate::wayland::inject_scroll(
+                    crate::input::Request::default(),
+                    pid,
+                    x,
+                    y,
+                    direction,
+                    amount as u32,
+                )
             })
             .await;
             return match result {
@@ -531,12 +543,13 @@ impl super::backend::Native {
             };
             let ticks = wheel_ticks(amount, by, crate::wayland::niri::is_session());
             let result =
-                spawn_blocking_bounded("scroll", foreground_budget(ticks as usize), move || {
+                spawn_blocking_bounded("scroll", foreground_budget(ticks as usize), move |req| {
                     crate::interaction::with_target_foreground(
+                        req,
                         pid,
                         xid,
                         crate::interaction::session_policy().gesture,
-                        || crate::wayland::scroll_at(xid, output_point, direction, ticks),
+                        |req| crate::wayland::scroll_at(req, xid, output_point, direction, ticks),
                     )
                 })
                 .await;
@@ -598,13 +611,14 @@ impl super::backend::Native {
         let result = spawn_blocking_bounded(
             "scroll",
             foreground_budget(amount_u32 as usize),
-            move || -> anyhow::Result<()> {
+            move |req| -> anyhow::Result<()> {
                 if crate::wayland::is_wayland() {
                     return crate::interaction::with_target_foreground(
+                        req,
                         pid,
                         xid,
                         crate::interaction::session_policy().gesture,
-                        || crate::wayland::scroll(xid, direction, amount_u32),
+                        |req| crate::wayland::scroll(req, xid, direction, amount_u32),
                     );
                 }
                 // foreground: activate the window, then scroll, then restore — for
@@ -629,6 +643,7 @@ impl super::backend::Native {
                                 _ => -(amount as i32), // 5 (down) and 6 (left)
                             };
                             match crate::input::send_virtual_pointer_scroll(
+                                req,
                                 &cursor_id_for_task,
                                 &crate::input::VirtualPointerScroll {
                                     target_window: xid,
@@ -657,7 +672,14 @@ impl super::backend::Native {
                     }
                     let (local_x, local_y) =
                         element_point.map(|(local, _)| local).unwrap_or((0.0, 0.0));
-                    crate::input::send_click(xid, local_x as i32, local_y as i32, amount, button)
+                    crate::input::send_click(
+                        req,
+                        xid,
+                        local_x as i32,
+                        local_y as i32,
+                        amount,
+                        button,
+                    )
                 };
                 if delivery.is_foreground() {
                     let point = element_point
@@ -671,11 +693,13 @@ impl super::backend::Native {
                             anyhow::anyhow!("could not resolve foreground scroll point")
                         })?;
                     crate::interaction::with_x11_foreground(
+                        req,
                         xid,
                         crate::input::ForegroundOptions::pointer(),
                         crate::interaction::session_policy().gesture,
-                        || {
+                        |req| {
                             crate::input::send_click_xtest_desktop(
+                                req,
                                 point.0 as i32,
                                 point.1 as i32,
                                 button,
@@ -685,7 +709,7 @@ impl super::backend::Native {
                     )
                     .map(|(value, _report)| value)
                 } else {
-                    crate::input::focus_guard::guarded(Some(pid), x11_scroll).map(|((), _)| ())
+                    crate::input::focus_guard::guarded(req, Some(pid), x11_scroll).map(|((), _)| ())
                 }
             },
         )

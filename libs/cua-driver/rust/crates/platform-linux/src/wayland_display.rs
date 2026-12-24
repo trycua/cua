@@ -102,7 +102,7 @@ pub(crate) fn resolve_socket_path(
 }
 
 /// Wayland compositor with an IPC socket attested against `WAYLAND_DISPLAY`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum WaylandCompositor {
     Niri,
     Hyprland,
@@ -120,7 +120,7 @@ impl WaylandCompositor {
         }
     }
 
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Niri => "niri",
             Self::Hyprland => "Hyprland",
@@ -129,7 +129,7 @@ impl WaylandCompositor {
         }
     }
 
-    fn socket_env_var(self) -> &'static str {
+    pub(crate) fn socket_env_var(self) -> &'static str {
         match self {
             Self::Niri => "NIRI_SOCKET",
             Self::Hyprland => "HYPRLAND_INSTANCE_SIGNATURE",

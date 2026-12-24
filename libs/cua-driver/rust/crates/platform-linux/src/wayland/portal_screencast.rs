@@ -6,7 +6,7 @@
 //! Reaches GNOME/Mutter and KDE/KWin, which expose no wlroots capture
 //! protocols to ordinary clients. Two primitives share one consent path:
 //!
-//! - [`ScreencastSession`] owns the portal side: create the session, select
+//! - [`capture_monitor`] owns the portal side: create the session, select
 //!   sources, wait for the user's consent (or reuse a persisted restore
 //!   token), start the cast, and hand out the PipeWire remote fd plus node id.
 //! - [`run_frame_stream`] owns the PipeWire side: connect to the remote,
@@ -17,15 +17,15 @@
 
 use std::cell::RefCell;
 use std::ffi::{c_char, c_int, c_void, CStr};
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::os::fd::{IntoRawFd, OwnedFd};
 use std::ptr;
 use std::time::{Duration, Instant};
 
 use ashpd::desktop::screencast::{
     CursorMode, OpenPipeWireRemoteOptions, Screencast, SelectSourcesOptions, SourceType,
-    StartCastOptions, Streams,
+    StartCastOptions,
 };
-use ashpd::desktop::{CreateSessionOptions, PersistMode, Session};
+use ashpd::desktop::{CreateSessionOptions, PersistMode};
 use ashpd::enumflags2::BitFlags;
 use libspa::buffer::{ChunkFlags, Data};
 use libspa::param::format::{FormatProperties, MediaSubtype, MediaType};
@@ -56,32 +56,13 @@ fn portal_unresponsive(step: &str) -> anyhow::Error {
     )
 }
 
-/// A live portal ScreenCast session. The portal tears the cast down when the
-/// owning D-Bus connection goes away, so the session keeps its own runtime
-/// alive (one worker thread keeps the zbus connection driven, see #2105).
-pub struct ScreencastSession {
-    runtime: tokio::runtime::Runtime,
-    session: Session<Screencast>,
-    streams: Streams,
-    fd: OwnedFd,
-}
-
-impl ScreencastSession {
-    /// Open a ScreenCast session for `sources`. When `restore` is given, the
-    /// persisted token is offered so the desktop can skip its consent dialog,
-    /// and the token the portal returns is persisted for the next session.
-    pub fn open(
-        sources: BitFlags<SourceType>,
-        restore: Option<RestoreToken>,
-        consent_timeout: Duration,
-    ) -> anyhow::Result<Self> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .map_err(|e| anyhow::anyhow!("failed to build tokio runtime for ashpd: {e}"))?;
-        let (session, streams, fd) = runtime.block_on(async {
-            let saved_token = restore.and_then(RestoreToken::read);
+/// Keep the consent session alive for exactly the lifetime of the stream.
+/// PipeWire consumes the owned portal descriptor on the recorder thread.
+pub(crate) fn capture_monitor<S: FrameSink>(options: StreamOptions, sink: S) -> anyhow::Result<S> {
+    let runtime = crate::session_bus::runtime();
+    let (session, streams, fd) = runtime.block_on(async {
+            let restore = RestoreToken::ScreencastVideo;
+            let saved_token = restore.read();
             let setup = tokio::time::timeout(PORTAL_CALL_TIMEOUT, async {
                 let connection = super::portal::fresh_session_connection().await?;
                 let proxy = Screencast::with_connection(connection).await.map_err(|e| {
@@ -96,7 +77,7 @@ impl ScreencastSession {
                     .map_err(|e| anyhow::anyhow!("portal create_session failed: {e}"))?;
 
                 let mut select_opts = SelectSourcesOptions::default()
-                    .set_sources(sources)
+                    .set_sources(BitFlags::from(SourceType::Monitor))
                     .set_multiple(false)
                     .set_cursor_mode(CursorMode::Embedded)
                     .set_persist_mode(PersistMode::ExplicitlyRevoked);
@@ -118,7 +99,7 @@ impl ScreencastSession {
             // `start` resolves only once the user answers the consent dialog
             // (or the restore token skips it); bound that wait here.
             let start = proxy.start(&session, None, StartCastOptions::default());
-            let streams = match tokio::time::timeout(consent_timeout, start).await {
+            let streams = match tokio::time::timeout(CONSENT_TIMEOUT, start).await {
                 Ok(request) => request
                     .map_err(|e| anyhow::anyhow!("portal start failed: {e}"))?
                     .response()
@@ -131,11 +112,11 @@ impl ScreencastSession {
                     let _ = session.close().await;
                     anyhow::bail!(
                         "portal ScreenCast consent was not granted within {}s",
-                        consent_timeout.as_secs()
+                        CONSENT_TIMEOUT.as_secs()
                     );
                 }
             };
-            if let (Some(restore), Some(token)) = (restore, streams.restore_token()) {
+            if let Some(token) = streams.restore_token() {
                 if saved_token.as_deref() != Some(token) {
                     if let Err(error) = restore.write(token) {
                         tracing::warn!("could not persist portal ScreenCast restore token: {error}");
@@ -153,41 +134,15 @@ impl ScreencastSession {
             };
             anyhow::Ok((session, streams, fd))
         })?;
-        Ok(Self {
-            runtime,
-            session,
-            streams,
-            fd,
-        })
-    }
-
-    /// PipeWire node id of the first stream the portal published.
-    pub fn node_id(&self) -> anyhow::Result<u32> {
-        self.streams
-            .streams()
-            .first()
-            .map(|stream| stream.pipe_wire_node_id())
-            .ok_or_else(|| anyhow::anyhow!("portal advertised no ScreenCast streams"))
-    }
-
-    /// An independently owned duplicate of the PipeWire remote fd, suitable for
-    /// `pw_context_connect_fd`, which consumes its fd.
-    pub fn pipewire_fd(&self) -> anyhow::Result<OwnedFd> {
-        let dup_fd = unsafe { libc::dup(self.fd.as_raw_fd()) };
-        if dup_fd < 0 {
-            anyhow::bail!(
-                "dup of portal PipeWire fd failed: {}",
-                std::io::Error::last_os_error()
-            );
-        }
-        Ok(unsafe { OwnedFd::from_raw_fd(dup_fd) })
-    }
-
-    /// End the cast. The compositor stops streaming as soon as the portal
-    /// session closes, so callers should stop consuming frames first.
-    pub fn close(self) {
-        let _ = self.runtime.block_on(self.session.close());
-    }
+    let result = streams
+        .streams()
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("portal advertised no ScreenCast streams"))
+        .and_then(|stream| run_frame_stream(fd, stream.pipe_wire_node_id(), options, sink));
+    runtime.block_on(async {
+        let _ = tokio::time::timeout(PORTAL_CALL_TIMEOUT, session.close()).await;
+    });
+    result
 }
 
 /// The packed 32-bit layouts [`run_frame_stream`] offers during format

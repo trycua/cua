@@ -31,12 +31,11 @@
 
 use std::sync::Once;
 
-use anyhow::{anyhow, Context};
 use atspi::zbus;
 
 /// Well-known session-bus name of the freedesktop accessibility-bus launcher,
 /// which also carries the session's accessibility status.
-const ACCESSIBILITY_BUS_SERVICE: &str = "org.a11y.Bus";
+pub(crate) const ACCESSIBILITY_BUS_SERVICE: &str = "org.a11y.Bus";
 /// Object on [`ACCESSIBILITY_BUS_SERVICE`] exposing `org.a11y.Status`.
 const ACCESSIBILITY_BUS_OBJECT: &str = "/org/a11y/bus";
 /// Interface holding the session's accessibility-enabled / screen-reader flags.
@@ -78,31 +77,13 @@ pub fn ensure_chromium_accessibility_enabled() {
             );
             return;
         }
-        if let Err(error) = advertise_accessibility_to_session(mode) {
+        if let Err(error) = crate::session_bus::run(advertise_accessibility(mode)) {
             tracing::debug!(
                 "skipped advertising accessibility to the session \
                  (Chromium/Electron trees may stay empty): {error:#}"
             );
         }
     });
-}
-
-fn advertise_accessibility_to_session(mode: AdvertiseMode) -> anyhow::Result<()> {
-    // The daemon's tokio runtime is already driving this thread when the tool
-    // registry is built, and `block_on` panics if called from within a runtime.
-    // Run the one-shot bus work on a dedicated OS thread that owns a small
-    // runtime of its own, then join it — no nesting, torn down once it returns.
-    std::thread::Builder::new()
-        .name("cua-a11y-advertise".into())
-        .spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?;
-            runtime.block_on(advertise_accessibility(mode))
-        })
-        .context("spawning the accessibility-advertise thread")?
-        .join()
-        .map_err(|_| anyhow!("accessibility-advertise thread panicked"))?
 }
 
 async fn advertise_accessibility(mode: AdvertiseMode) -> anyhow::Result<()> {

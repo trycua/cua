@@ -252,7 +252,11 @@ fn has_web_content_ancestor<E>(
     true
 }
 
-unsafe fn element_in_web_content(element: AXUIElementRef) -> bool {
+/// [`has_web_content_ancestor`] for a live element.
+///
+/// # Safety
+/// `element` must be a live `AXUIElementRef`.
+pub(crate) unsafe fn element_in_web_content(element: AXUIElementRef) -> bool {
     struct AxRef {
         ptr: AXUIElementRef,
         owned: bool,

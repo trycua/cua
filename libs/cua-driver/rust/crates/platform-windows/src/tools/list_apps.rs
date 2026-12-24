@@ -32,6 +32,8 @@ impl Tool for ListAppsTool {
                     * uwp: `shell:appsFolder\\{PackageFamilyName}!{AppId}` where `{AppId}` \
                       falls back to `App` when the package manifest does not expose a \
                       specific Application.Id.\n\
+                    * running process with no installed match: the full image path of \
+                      the running executable, or null when it cannot be read.\n\
                 - last_used: RFC3339 mtime of the launcher (`.lnk` for desktop, \
                 package install location for UWP), when readable.\n\n\
                 Running apps are derived from visible top-level windows + the foreground \
@@ -68,7 +70,8 @@ impl Tool for ListAppsTool {
         //    entry with running=true and that launch_path. Remaining
         //    installed entries are emitted with running=false, pid=0.
         //    Remaining running pids (no installed-app match) are emitted as
-        //    running=true with launch_path=null.
+        //    running=true with launch_path set to the process image path, so
+        //    two programs sharing an executable name stay distinguishable.
         let apps = tokio::task::spawn_blocking(|| -> Vec<serde_json::Value> {
             use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
             use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
@@ -154,7 +157,14 @@ impl Tool for ListAppsTool {
                             a.last_used.clone(),
                         )
                     }
-                    None => (name, None, None, Some("desktop".to_owned()), None),
+                    None => (
+                        name,
+                        None,
+                        crate::history::process_executable_path(pid)
+                            .map(|path| path.to_string_lossy().into_owned()),
+                        Some("desktop".to_owned()),
+                        None,
+                    ),
                 };
                 out.push(json!({
                     "pid":         pid,

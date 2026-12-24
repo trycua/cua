@@ -11,12 +11,12 @@
 
 use std::time::{Duration, Instant};
 
-use async_trait::async_trait;
 use core_graphics::display::CGDisplay;
+#[cfg(test)]
+use cua_driver_core::tool::Tool;
 use cua_driver_core::{
-    desktop_state::{desktop, DesktopSnapshot, Window},
-    protocol::ToolResult,
-    tool::{DesktopLease, Tool, ToolDef},
+    desktop_state::desktop, desktop_state::DesktopSnapshot, desktop_state::Window,
+    protocol::ToolResult, tool::DesktopLease,
 };
 use objc2::rc::Retained;
 use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
@@ -25,10 +25,6 @@ use serde_json::{json, Value};
 use super::process_exists;
 use crate::ax::bindings::raise_exact_window_of_pid;
 use crate::windows::{overlap_area, WindowBounds, WindowInfo};
-
-pub struct BringToFrontTool;
-
-static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 
 const VERIFY_TIMEOUT: Duration = Duration::from_millis(900);
 const VERIFY_POLL: Duration = Duration::from_millis(20);
@@ -104,41 +100,6 @@ fn await_application<T>(
         }
         std::thread::sleep(poll);
     }
-}
-
-fn def() -> &'static ToolDef {
-    DEF.get_or_init(|| ToolDef {
-        name: "bring_to_front".into(),
-        description: "Persistently activate an app and leave it in the foreground. Most input \
-             does not need this; use it only for a focus-proxy surface that must remain \
-             foreground across interactions. With window_id, success means the exact ordinary \
-             macOS window was independently verified as the frontmost process's focused window \
-             and the front window of that process on the display it sits on. \
-             `exact_window_effect.frontmost_ordinary` additionally reports whether it is first \
-             in the global WindowServer layer-0 order; another application (an always-raised \
-             utility window, another display's front window) can hold that spot without the \
-             requested window losing keyboard focus, so it is reported and not required. \
-             `exact_window_effect.unobstructed` is false when another ordinary (layer-0) window \
-             lies over part of the target, and `observed.occluding_window` names the frontmost \
-             one. It may intercept desktop pointer input at a covered point, even after a \
-             verified activation. Request acceptance alone is reported as a partial \
-             result, never as activation. This DOES steal foreground and does NOT restore the \
-             previously frontmost application."
-            .into(),
-        input_schema: json!({
-            "type": "object",
-            "required": ["pid"],
-            "properties": {
-                "pid": { "type": "integer", "description": "Process ID of the app to activate." },
-                "window_id": { "type": "integer", "description": "CGWindowID to verify as the focused, frontmost window. Omit to activate the app only." }
-            },
-            "additionalProperties": false,
-        }),
-        read_only: false,
-        destructive: false,
-        idempotent: true,
-        open_world: false,
-    })
 }
 
 /// The frontmost window that lies over part of the target.
@@ -565,51 +526,18 @@ fn exact_result(
     }
 }
 
-#[async_trait]
-impl Tool for BringToFrontTool {
-    fn def(&self) -> &ToolDef {
-        def()
-    }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
-        crate::focus_arbiter::note_intentional();
-        let pid = match args.get("pid").and_then(Value::as_i64) {
-            Some(p) => match libc::pid_t::try_from(p) {
-                Ok(pid) => pid,
-                Err(_) => {
-                    return ToolResult::error(format!(
-                        "bring_to_front: `pid` {p} is out of range for a process identifier."
-                    ))
-                    .with_structured(json!({
-                        "code": "bring_to_front_pid_out_of_range",
-                        "pid": p,
-                    }));
-                }
-            },
-            None => return ToolResult::error("Missing required integer field: pid"),
-        };
-        let window_id = match args.get("window_id") {
-            Some(value) => match value.as_i64().and_then(|value| u32::try_from(value).ok()) {
-                Some(window_id) if window_id != 0 => Some(window_id),
-                _ => {
-                    return ToolResult::error("bring_to_front: window_id is out of range")
-                        .with_structured(json!({
-                            "code": "bring_to_front_window_id_out_of_range",
-                            "pid": pid,
-                            "window_id": value,
-                            "activated": false,
-                            "request_accepted": false,
-                        }));
-                }
-            },
-            None => None,
-        };
+use cua_driver_core::os_backend::ActivateWindow;
+impl super::backend::Native {
+    pub(super) async fn bring_to_front(&self, target: ActivateWindow) -> ToolResult {
+        cua_driver_core::desktop_state::desktop().note_activation();
+        let pid = target.pid as i32;
+        let window_id = target.window_id.map(|id| id as u32);
 
         // Activation, the own-process main-queue raise and the verification
         // poll all block; keep them off the async worker. The worker keeps the
         // desktop lease, so a cancelled call cannot hand the lane on early.
         let lease = DesktopLease::current();
-        tokio::task::spawn_blocking(move || {
+        cua_driver_core::desktop_state::spawn_blocking(move || {
             let _lease = lease;
             Self::activate_blocking(pid, window_id)
         })
@@ -620,7 +548,7 @@ impl Tool for BringToFrontTool {
     }
 }
 
-impl BringToFrontTool {
+impl super::backend::Native {
     fn activate_blocking(pid: i32, window_id: Option<u32>) -> ToolResult {
         let app = match running_application(pid) {
             Ok(app) => app,
@@ -831,7 +759,7 @@ mod tests {
         let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
         let pid = child.id() as i32;
         child.wait().unwrap();
-        let result = BringToFrontTool::activate_blocking(pid, None);
+        let result = super::super::backend::Native::activate_blocking(pid, None);
         assert_eq!(result.is_error, Some(true));
         let structured = result.structured_content.expect("structured refusal");
         assert_eq!(structured["code"], "bring_to_front_pid_not_found");
@@ -973,7 +901,10 @@ mod tests {
                 }
             });
             let started = Instant::now();
-            let result = BringToFrontTool.invoke(json!({ "pid": pid })).await;
+            let result = std::sync::Arc::new(crate::tools::ToolState::new(false, false, None))
+                .tool(cua_driver_core::os_backend::Operation::Activate)
+                .invoke(json!({ "pid": pid }))
+                .await;
             let elapsed = started.elapsed();
             let ticks_during = ticks.load(Ordering::Relaxed);
             ticker.abort();
@@ -991,7 +922,9 @@ mod tests {
         // worker stops.
         let lane_wait = runtime.block_on(async {
             let call = cua_driver_core::tool::DesktopCall::acquire().await.unwrap();
-            let invoke = call.scope(BringToFrontTool.invoke(json!({ "pid": pid })));
+            let activate = std::sync::Arc::new(crate::tools::ToolState::new(false, false, None))
+                .tool(cua_driver_core::os_backend::Operation::Activate);
+            let invoke = call.scope(activate.invoke(json!({ "pid": pid })));
             assert!(tokio::time::timeout(Duration::from_millis(100), invoke)
                 .await
                 .is_err());

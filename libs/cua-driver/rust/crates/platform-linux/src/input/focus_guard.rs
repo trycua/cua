@@ -1272,7 +1272,7 @@ fn guarded_on<T>(
     // Native Wayland sessions do not expose desktop focus over X11. Opening
     // XWayland here would validate XWayland state against native Wayland
     // window ids and revoke `Dispatch` on any mismatch or action miss.
-    if wayland {
+    if wayland || cua_driver_core::desktop_state::DesktopMode::foreground() {
         return Ok((body()?, None));
     }
     let x = match open() {

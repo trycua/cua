@@ -133,6 +133,7 @@ impl Drop for RetainedElement {
     }
 }
 
+#[derive(Default)]
 pub struct AxSnapshot {
     pub elements: Vec<usize>,
     /// One per entry of `elements`. An element without one never passes

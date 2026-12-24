@@ -261,19 +261,29 @@ fn click_at_xy_desktop_inner(
     let _ = warp_cursor(point);
     // Re-couple cursor + mouse-delta so the synthesized click hit-tests at the
     // warped point, not the pre-warp one.
-    unsafe { CGAssociateMouseAndMouseCursorPosition(true) };
-    // A synchronous Quartz location read normally observes the warp at once,
-    // so the press goes ahead on the first read at the target. A display that
-    // updates the location later is polled up to the old 40 ms bound.
-    let started = std::time::Instant::now();
-    let _ = cua_driver_core::pacing::wait_until_stable(
-        WARP_SETTLE_CAP,
-        WARP_POLL,
-        std::time::Duration::ZERO,
-        || CGEvent::new(source.clone()).is_ok_and(|event| cursor_at(event.location(), point)),
-        || started.elapsed(),
-        std::thread::sleep,
-    );
+    #[cfg(test)]
+    let intercepted = post_sink::skylight_override().is_some();
+    #[cfg(not(test))]
+    let intercepted = false;
+    if !intercepted {
+        unsafe { CGAssociateMouseAndMouseCursorPosition(true) };
+    }
+    // An isolated foreground step may need to restore another pointer.
+    // A direct HID gesture uses the coordinates stamped on its own events.
+    if !cua_driver_core::desktop_state::DesktopMode::foreground() {
+        // A synchronous Quartz location read normally observes the warp at once,
+        // so the press goes ahead on the first read at the target. A display that
+        // updates the location later is polled up to the old 40 ms bound.
+        let started = std::time::Instant::now();
+        let _ = cua_driver_core::pacing::wait_until_stable(
+            WARP_SETTLE_CAP,
+            WARP_POLL,
+            std::time::Duration::ZERO,
+            || CGEvent::new(source.clone()).is_ok_and(|event| cursor_at(event.location(), point)),
+            || started.elapsed(),
+            std::thread::sleep,
+        );
+    }
     let result = super::keyboard::with_global_modifier_keys(modifiers, |flags| {
         // The warp posts no mouse event, so a view that arms a control on
         // pointer movement (Blender's buttons, other hover-gated custom views)
@@ -2394,6 +2404,41 @@ mod tests {
     use super::post_sink::{Capture, Posted};
     use super::*;
 
+    /// Measures Quartz event construction and pacing with the native sink
+    /// intercepted. No cursor warp, event injection or application is needed.
+    #[tokio::test]
+    #[ignore = "local dispatch microbenchmark"]
+    async fn desktop_click_dispatch_timing() {
+        use cua_driver_core::desktop_state::DesktopMode;
+        for mode in [DesktopMode::Background, DesktopMode::Foreground] {
+            mode.scope(async {
+                let mut samples = Vec::new();
+                for i in 0..105 {
+                    let capture = Capture::start(false);
+                    let position =
+                        CGEvent::new(super::super::source::agent_event_source().unwrap())
+                            .unwrap()
+                            .location();
+                    let start = std::time::Instant::now();
+                    click_at_xy_desktop(PromptInput::Allow, position.x, position.y, 1, "left")
+                        .unwrap();
+                    let elapsed = start.elapsed();
+                    assert_eq!(capture.warps(), 1);
+                    assert_eq!(capture.posted().len(), 3);
+                    if i >= 5 {
+                        samples.push(elapsed);
+                    }
+                }
+                samples.sort_unstable();
+                eprintln!(
+                    "{mode:?} Quartz click with captured posts, n=100 p50={:?} p95={:?} p99={:?}",
+                    samples[49], samples[94], samples[98]
+                );
+            })
+            .await;
+        }
+    }
+
     #[test]
     fn a_revoked_drag_releases_at_the_last_admitted_point() {
         use ForegroundDragEventKind::*;
@@ -2496,6 +2541,7 @@ mod tests {
                 height: 460.0,
             },
             scale: 2.0,
+            native_size: (1520, 920),
         };
         let capture_local = (394.0, 310.0);
         let admitted_native = (capture_local.0 * frame.scale, capture_local.1 * frame.scale);

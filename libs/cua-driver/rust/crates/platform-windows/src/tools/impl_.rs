@@ -17,6 +17,9 @@ use async_trait::async_trait;
 /// No-op when the overlay is disabled or `key` is empty (a direct platform
 /// call without lifecycle metadata); the render thread drops the command.
 pub(crate) fn pin_overlay_above(key: &str, hwnd: u64) {
+    if key.is_empty() {
+        return;
+    }
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_ROOT};
     let root = unsafe { GetAncestor(HWND(hwnd as *mut _), GA_ROOT) };
@@ -69,7 +72,7 @@ pub(crate) async fn position_keyboard_cursor(
         pin_overlay_above(&cursor_key, hwnd);
     }
     overlay_glide_to(&cursor_key, x, y).await;
-    state.cursor_registry.update_position(&cursor_key, x, y);
+    state.cursor_registry.remember_position(&cursor_key, x, y);
 }
 
 fn pointer_position() -> Option<(f64, f64)> {
@@ -472,14 +475,7 @@ use std::sync::{Arc, RwLock};
 use crate::uia::Snapshots;
 use cursor_overlay::CursorRegistry;
 
-use super::{
-    bring_to_front::BringToFrontTool, check_permissions::CheckPermissionsTool, click::ClickTool,
-    debug_window_info::DebugWindowInfoTool, drag::DragTool, get_desktop_state::GetDesktopStateTool,
-    get_window_state::GetWindowStateTool, invoke_menu::InvokeMenuTool, kill_app::KillAppTool,
-    launch_app::LaunchAppTool, list_apps::ListAppsTool, list_windows::ListWindowsTool,
-    press_key::PressKeyTool, scroll::ScrollTool, set_value::SetValueTool,
-    set_window_frame::SetWindowFrameTool, type_text::TypeTextTool,
-};
+use super::{check_permissions::CheckPermissionsTool, debug_window_info::DebugWindowInfoTool};
 
 fn window_target_candidates_for_pid(
     windows: impl IntoIterator<Item = crate::win32::WindowInfo>,
@@ -627,9 +623,10 @@ fn token_pid_resolver(state: Arc<ToolState>) -> cua_driver_core::window_target::
 
 /// Cursor sentinel for a direct platform call without lifecycle metadata.
 /// Normal runtime dispatch supplies either a named or implicit session key.
+#[cfg(test)]
 pub(crate) const NO_CURSOR: &str = "";
 
-/// Resolve the cursor key for a tool invocation, or [`NO_CURSOR`] (`""`) for an
+/// Resolve the cursor key for a tool invocation, or `NO_CURSOR` (`""`) for an
 /// anonymous call.
 ///
 /// A cursor is tied to the lifecycle session selected at the trusted dispatch
@@ -637,27 +634,7 @@ pub(crate) const NO_CURSOR: &str = "";
 /// then the legacy `cursor_id` alias. A direct platform invocation that has no
 /// lifecycle metadata remains cursor-less.
 pub(crate) fn resolve_cursor_key(args: &Value) -> String {
-    cua_driver_core::tool_args::session_key(args).unwrap_or_else(|| NO_CURSOR.to_owned())
-}
-
-/// Returns `true` when a click/scroll invocation should take the **window-less
-/// screen-absolute** branch: the caller gave numeric `x` AND `y`, gave NO `pid`
-/// and NO `window_id`, and explicitly selected `scope="desktop"`.
-///
-/// Pure + arg-shape agnostic (works for both click and scroll args) so it's
-/// unit-testable without Win32. When this returns `false` but `x,y` are present
-/// with no pid/window_id, the caller returns a coordinate-scope error.
-pub(crate) fn is_windowless_desktop_action(args: &serde_json::Value) -> bool {
-    if args.get("scope").and_then(Value::as_str) != Some("desktop") {
-        return false;
-    }
-    let has_pid = args.get("pid").map(|v| !v.is_null()).unwrap_or(false);
-    let has_window_id = args.get("window_id").map(|v| !v.is_null()).unwrap_or(false);
-    if has_pid || has_window_id {
-        return false;
-    }
-    let has_num = |k: &str| args.get(k).map(|v| v.is_number()).unwrap_or(false);
-    has_num("x") && has_num("y")
+    cua_driver_core::agent_cursor::input_cursor_key(args, cua_driver_contract::Platform::Windows)
 }
 
 pub(super) fn cursor_controls(state: &ToolState) -> cursor_overlay::tools::SessionCursors {
@@ -667,7 +644,7 @@ pub(super) fn cursor_controls(state: &ToolState) -> cursor_overlay::tools::Sessi
     SessionCursors {
         disabled: (!state.cursor_overlay_enabled)
             .then_some(cua_driver_core::agent_cursor::OverlayUnavailableReason::NotEnabledByHost),
-        unavailable: super::cursor_overlay_unavailable,
+        platform: cua_driver_contract::Platform::Windows,
         ensure_ready: || Box::pin(overlay::ensure_ready()),
         set_enabled: |key, enabled| Box::pin(overlay::set_enabled(key, enabled)),
         read: Box::new(move |key| {
@@ -819,233 +796,44 @@ pub(crate) fn is_chromium_browser_target(target: &str) -> bool {
     )
 }
 
-/// Async polling restore of the prior foreground window, used by
-/// `LaunchAppTool` to mirror the macOS `FocusRestoreGuard` for the legacy
-/// `ShellExecuteExW` launch path. The UWP/AUMID branch has its own
-/// synchronous restoration in `launch_uwp::restore_foreground_best_effort`
-/// and is NOT routed through here.
-///
-/// Approach:
-/// 1. Try a short `WaitForInputIdle` on the spawned pid (if the handle
-///    is openable) — this gets us past the worst of the new app's
-///    window-creation window before we start sampling foreground state.
-/// 2. Poll every 100ms for up to ~3s; when `GetForegroundWindow()` is no
-///    longer the prior foreground (i.e. the spawned app actually grabbed
-///    focus), call `SetForegroundWindow(prior)`. We avoid restoring
-///    eagerly so we don't race the new app's own activation and lose.
-///
-/// `SetForegroundWindow` from non-UIAccess processes is restricted by
-/// Windows' foreground-lock; the call may silently fail. We log the
-/// failure at trace level and proceed — no error is surfaced, the launch
-/// itself already succeeded.
-///
-/// Note: `prior_foreground_addr` is the raw HWND value as `usize` (rather
-/// than `HWND` directly) because `HWND` wraps `*mut c_void` which is
-/// `!Send` and would prevent this future from being scheduled on the
-/// multi-threaded tokio runtime.
-pub(crate) async fn restore_foreground_polling_best_effort(
-    prior_foreground_addr: usize,
-    spawned_pid: u32,
-) {
-    use windows::Win32::Foundation::{CloseHandle, HWND};
-    use windows::Win32::System::Threading::{
-        OpenProcess, WaitForInputIdle, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-    };
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowThreadProcessId, IsWindow, SetForegroundWindow,
-    };
-
-    if prior_foreground_addr == 0 {
-        tracing::trace!(
-            target: "launch_app.focus_restore",
-            "no prior foreground HWND to restore — skipping"
-        );
-        return;
+/// Resolve one HWND for both the optional focus click and the keystrokes.
+pub(super) async fn keyboard_target(
+    os: &super::backend::Native,
+    pid: u32,
+    window_id: Option<u64>,
+    point: Option<(f64, f64)>,
+    parent: &Value,
+    foreground: bool,
+) -> Result<u64, ToolResult> {
+    let hwnd = input_window(pid, window_id).await?;
+    if let Some(point) = point {
+        cua_driver_core::os_backend::FocusClick {
+            pid,
+            window_id: Some(hwnd),
+            point,
+            parent,
+            native: false,
+        }
+        .send(os, foreground)
+        .await?;
     }
+    Ok(hwnd)
+}
 
-    // Without a captured spawned pid we have no ownership signal — any
-    // foreground change during the 3 s window might be the user
-    // legitimately Alt-Tabbing, and we shouldn't yank focus back. Skip
-    // the entire guard. This is the launcher-stub fallback case
-    // (rare for fresh launches).
-    if spawned_pid == 0 {
-        tracing::trace!(
-            target: "launch_app.focus_restore",
-            "no spawned pid captured — skipping focus-restore guard (no ownership signal)"
-        );
-        return;
+pub(super) async fn input_window(pid: u32, hwnd_opt: Option<u64>) -> Result<u64, ToolResult> {
+    if let Some(hwnd) = hwnd_opt {
+        return Ok(hwnd);
     }
-
-    // Phase 1: best-effort wait for the spawned process to finish initial
-    // window creation. WaitForInputIdle returns when the process pumps
-    // its first message — that's typically when the main window has
-    // registered. Capped at 1s; the polling loop below covers the rest.
-    if spawned_pid != 0 {
-        // PROCESS_SYNCHRONIZE is required by WaitForInputIdle;
-        // PROCESS_QUERY_LIMITED_INFORMATION is a no-op extra that some
-        // antivirus filters tolerate better than QUERY_INFORMATION.
-        // OpenProcess result is also `!Send` (HANDLE), so do the open +
-        // wait + close in one blocking task.
-        let _ = tokio::task::spawn_blocking(move || unsafe {
-            if let Ok(handle) = OpenProcess(
-                PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
-                false,
-                spawned_pid,
-            ) {
-                if !handle.is_invalid() {
-                    let _ = WaitForInputIdle(handle, 1000);
-                }
-                // Always close the handle, even if `is_invalid()` (cheap;
-                // matches the OpenProcess pairing convention used elsewhere
-                // in this crate).
-                let _ = CloseHandle(handle);
-            }
-            // Silently no-op if OpenProcess failed (target may have already
-            // exited; rare for a fresh launch but not impossible for a
-            // launcher-stub).
+    cua_driver_core::desktop_state::spawn_blocking(move || crate::win32::list_windows(Some(pid)))
+        .await
+        .unwrap_or_default()
+        .first()
+        .map(|w| w.hwnd)
+        .ok_or_else(|| {
+            ToolResult::error(format!(
+                "No windows found for pid {pid}. Provide window_id."
+            ))
         })
-        .await;
-    }
-
-    // Phase 2: poll for "spawned app became foreground", then flip back.
-    // Reconstruct HWND only inside synchronous probes so the future state
-    // never holds an `!Send` value across an await point.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    loop {
-        if std::time::Instant::now() >= deadline {
-            tracing::trace!(
-                target: "launch_app.focus_restore",
-                "spawned pid {} did not steal foreground within deadline — no restore needed",
-                spawned_pid
-            );
-            return;
-        }
-        // Only restore when the current foreground window is owned by
-        // the spawned pid — otherwise the user may have legitimately
-        // Alt-Tabbed during the polling window and we'd be yanking
-        // focus away from them. Resolves fg_now's owning PID via
-        // GetWindowThreadProcessId and compares against spawned_pid.
-        let activated_then_restored: Option<bool> = {
-            let prior = HWND(prior_foreground_addr as *mut _);
-            let fg_now = unsafe { GetForegroundWindow() };
-            if fg_now == prior {
-                None
-            } else {
-                let mut fg_pid: u32 = 0;
-                let _ = unsafe { GetWindowThreadProcessId(fg_now, Some(&mut fg_pid)) };
-                if fg_pid != spawned_pid {
-                    // Foreground changed but to something we didn't
-                    // spawn (e.g. user Alt-Tabbed). Don't touch it.
-                    None
-                } else if !unsafe { IsWindow(Some(prior)) }.as_bool() {
-                    tracing::trace!(
-                        target: "launch_app.focus_restore",
-                        "prior foreground HWND no longer valid — skipping restore (spawned pid {} owns fg)",
-                        spawned_pid
-                    );
-                    Some(true)
-                } else {
-                    let ok = unsafe { SetForegroundWindow(prior) }.as_bool();
-                    if !ok {
-                        tracing::trace!(
-                            target: "launch_app.focus_restore",
-                            "SetForegroundWindow returned FALSE — likely foreground-lock denial; \
-                             prior HWND 0x{:x}, spawned pid {}",
-                            prior_foreground_addr,
-                            spawned_pid
-                        );
-                    } else {
-                        tracing::debug!(
-                            target: "launch_app.focus_restore",
-                            "restored prior foreground HWND 0x{:x} after spawned pid {} activated",
-                            prior_foreground_addr,
-                            spawned_pid
-                        );
-                    }
-                    Some(ok)
-                }
-            }
-        };
-        if activated_then_restored.is_some() {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-}
-
-/// For `type_text` and `press_key`, click the pixel
-/// at (x,y) to establish real renderer focus before a keystroke — the *element px
-/// action* form of a keyboard tool. Reuses ClickTool's exact coordinate
-/// translation + delivery_mode (UIA hit-test → PostMessage fallback), so it lands
-/// on the same pixel a px-click would. `Ok(())` on success; `Err(ToolResult)`
-/// short-circuits the caller. Mirrors macOS `tools::focus_by_pixel`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn focus_by_pixel_click_args(
-    pid: u32,
-    window_id: Option<u64>,
-    x: f64,
-    y: f64,
-    foreground: bool,
-    session: Option<String>,
-    session_id: Option<String>,
-    native_coordinates: bool,
-) -> Value {
-    let mut click_args = json!({
-        "pid": pid, "x": x, "y": y,
-        "delivery_mode": if foreground { "foreground" } else { "background" },
-    });
-    if let Some(wid) = window_id {
-        click_args["window_id"] = json!(wid);
-    }
-    if let Some(s) = session {
-        click_args["session"] = json!(s);
-    }
-    if let Some(s) = session_id {
-        click_args["_session_id"] = json!(s);
-    }
-    if native_coordinates {
-        click_args["_native_coordinates"] = json!(true);
-    }
-    click_args
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn focus_by_pixel(
-    state: &Arc<ToolState>,
-    pid: u32,
-    window_id: Option<u64>,
-    x: f64,
-    y: f64,
-    foreground: bool,
-    session: Option<String>,
-    session_id: Option<String>,
-    native_coordinates: bool,
-) -> Result<(), ToolResult> {
-    let click_args = focus_by_pixel_click_args(
-        pid,
-        window_id,
-        x,
-        y,
-        foreground,
-        session,
-        session_id,
-        native_coordinates,
-    );
-    let focus = ClickTool {
-        state: state.clone(),
-    }
-    .invoke(click_args)
-    .await;
-    if focus.is_error == Some(true) {
-        // Preserve the click tool's structured background refusal (for example
-        // background_occluded / background_uipi_blocked). Re-wrapping it as a
-        // text-only error made keyboard-family PX calls lose the actionable
-        // capability result produced by the actual actuator.
-        return Err(focus);
-    }
-    // Brief settle so the renderer registers focus before the keystrokes.
-    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-    Ok(())
 }
 
 fn wait_for_cached_element_keyboard_focus(
@@ -1176,7 +964,7 @@ where
 /// which the `EnableWindow` UWP bypass does NOT gate (measured: a bare double
 /// Invoke stole foreground). We therefore hold the frame **non-activatable**
 /// (`WS_EX_NOACTIVATE`, via `NoActivateGuard`) for the whole burst, which is
-/// what makes Windows refuse the self-activation — the same guard ClickTool
+/// what makes Windows refuse the self-activation — the same guard the click handler
 /// already relies on for single-click. Runs blocking COM, so call inside
 /// `spawn_blocking`. Returns `Some(Ok)` on success, `Some(Err)` if Invoke
 /// failed, `None` if the element isn't cached or has no InvokePattern.
@@ -1324,166 +1112,38 @@ pub(crate) fn build_registry_with_provider_and_overlay(
             .collect();
         (!pids.is_empty()).then_some(pids)
     }));
-    let cursor_outcome_reader = {
-        let cursor_registry = state.cursor_registry.clone();
-        cua_driver_core::session::register_scoped_cursor_outcome_reader(std::sync::Arc::new(
-            move |session_id| {
-                let state = cursor_registry.get(session_id);
-                let motion_customized = state.is_some()
-                    && crate::overlay::current_motion(session_id)
-                        != cursor_overlay::MotionConfig::default();
-                let active_cursor_count = cursor_registry
-                    .all_states()
-                    .iter()
-                    .filter(|state| state.config.cursor_id != "default")
-                    .count()
-                    .max(1);
-                match state {
-                    Some(state) => cua_driver_core::session::bounded_cursor_outcome(
-                        true,
-                        state.config.enabled,
-                        crate::overlay::is_visible_for_session(session_id),
-                        Some(state.config.theme_id.as_str()),
-                        motion_customized,
-                        active_cursor_count,
-                    ),
-                    None => cua_driver_core::session::bounded_cursor_outcome(
-                        false,
-                        false,
-                        false,
-                        None,
-                        false,
-                        active_cursor_count,
-                    ),
-                }
-            },
-        ))
-    };
+    cursor_overlay::tools::bind_sessions(
+        &mut r,
+        state.cursor_registry.clone(),
+        crate::overlay::is_visible_for_session,
+        crate::overlay::current_motion,
+        crate::overlay::remove_cursor,
+        crate::overlay::revive_cursor,
+    );
     // Share the element cache with the recording-hook layer so it can
     // resolve element_index → window-local screenshot coords for click.png.
     crate::recording_hooks::set_snapshots(state.snapshots.clone());
     crate::recording_hooks::install();
 
-    // Drop a session's owned cursor on `session_end` (explicit end_session, the
-    // CLI `session end` verb, or the daemon idle-TTL sweep). The session id IS
-    // the cursor key (caller-declared `session`), so this prunes the metadata
-    // registry AND stops the overlay painting that session's cursor. Both paths
-    // guard "default" so the anonymous / one-shot cursor survives. The scoped
-    // registration lets each direct runtime clean up its own cursor state and
-    // deregisters when that runtime's registry is dropped. Mirrors the macOS
-    // `register_all` session_end hook (platform-macos/src/tools/mod.rs).
-    let cursor_registry = state.cursor_registry.clone();
-    let snapshots = state.snapshots.clone();
-    let session_end_hook =
-        cua_driver_core::session::register_scoped_session_end_hook(move |session_id| {
-            snapshots.retire_session_screenshots(session_id);
-            cursor_registry.remove(session_id);
-            crate::overlay::remove_cursor(session_id.to_owned());
-        });
-    let session_revive_hook =
-        cua_driver_core::session::register_scoped_session_revive_hook(move |session_id| {
-            crate::overlay::revive_cursor(session_id.to_owned());
-        });
-
-    r.retain_cursor_outcome_reader(cursor_outcome_reader);
-    r.retain_session_end_hook(session_end_hook);
-    r.retain_session_revive_hook(session_revive_hook);
-    if let Some(runtime_scope) = cua_driver_core::tool::current_dispatch_runtime_scope() {
-        let prefix = format!("__cua_runtime_{runtime_scope}:");
-        let cursor_registry = state.cursor_registry.clone();
-        r.retain_runtime_cleanup(move || {
-            for cursor in cursor_registry
-                .all_states()
-                .into_iter()
-                .filter(|cursor| cursor.config.cursor_id.starts_with(&prefix))
-            {
-                cursor_registry.remove(&cursor.config.cursor_id);
-                crate::overlay::remove_cursor(cursor.config.cursor_id);
-            }
-        });
-    }
-    r.register(Box::new(ListAppsTool));
-    r.register(Box::new(ListWindowsTool));
-    r.register(Box::new(GetWindowStateTool {
-        state: state.clone(),
-    }));
-    r.register(Box::new(
-        cua_driver_core::expectation::VerifyStateTool::new(std::sync::Arc::new(
-            cua_driver_core::expectation::ToolObservationProvider::new(
-                std::sync::Arc::new(ListWindowsTool),
-                std::sync::Arc::new(GetWindowStateTool {
-                    state: state.clone(),
-                }),
-            ),
-        )),
-    ));
-    r.register(Box::new(LaunchAppTool));
-    r.register(Box::new(KillAppTool));
     let pid_window_candidates: PidWindowGuardParts = (
         Arc::new(pid_window_target_candidates),
         token_pid_resolver(state.clone()),
     );
-    r.register(pid_window_guarded(BringToFrontTool, &pid_window_candidates));
-    r.register(Box::new(SetWindowFrameTool));
-    r.register(Box::new(InvokeMenuTool));
-    r.register(Box::new(DebugWindowInfoTool));
-    r.register(pid_window_guarded(
-        ClickTool {
-            state: state.clone(),
-        },
-        &pid_window_candidates,
-    ));
-    r.register(pid_window_guarded(
-        DragTool {
-            state: state.clone(),
-        },
-        &pid_window_candidates,
-    ));
-    r.register(pid_window_guarded(
-        TypeTextTool {
-            state: state.clone(),
-        },
-        &pid_window_candidates,
-    ));
-    r.register(pid_window_guarded(
-        PressKeyTool {
-            state: state.clone(),
-        },
-        &pid_window_candidates,
-    ));
-    r.register(pid_window_guarded(
-        SetValueTool {
-            state: state.clone(),
-        },
-        &pid_window_candidates,
-    ));
-    r.register(pid_window_guarded(
-        ScrollTool {
-            state: state.clone(),
-        },
-        &pid_window_candidates,
-    ));
-    cua_driver_core::clipboard::register_clipboard_tools(
+    use cua_driver_core::os_backend::{self, Operation::*};
+    os_backend::register(
         &mut r,
+        super::backend::Native {
+            state: state.clone(),
+        },
         Arc::new(crate::clipboard::WindowsClipboard::new()),
+        (Menu, Box::new(DebugWindowInfoTool)),
+        |tool| match tool.operation {
+            Activate | Click | Drag | TypeText | PressKey | SetValue | Scroll => {
+                pid_window_guarded(tool, &pid_window_candidates)
+            }
+            _ => Box::new(tool),
+        },
     );
-    // The standalone screenshot tools were removed from the tool surface.
-    // `get_window_state` is the canonical path for a window screenshot and
-    // `get_desktop_state` handles explicit full-display capture. Reasons:
-    //   1. One entry point means callers always have a window_id context,
-    //      which `screenshot` made ambiguous (whole-display fallback
-    //      always picked the wrong thing for headless agent workflows).
-    //   2. `get_window_state` always returns a PNG alongside the tree
-    //      — there's no information `screenshot` exposed that's not in
-    //      `get_window_state`.
-    //   3. Claude Code's vision pipeline can be retargeted at
-    //      `get_window_state` via its tool-anchor config — no need for
-    //      a dedicated "screenshot" name.
-    // The `capture::*` functions remain the underlying screenshot machinery.
-    r.register(Box::new(GetDesktopStateTool {
-        state: state.clone(),
-    }));
-    cursor_controls(&state).register(&mut r);
     r.register(Box::new(CheckPermissionsTool::new(
         host_owns_permission_ux,
         host_bundle_id,
@@ -1685,14 +1345,13 @@ mod modal_glide_tests {
         let hwnd = window.0 as u64;
         let expected = super::bitmap_to_screen(hwnd, 12, 15);
         let state = super::ToolState::new(None);
-        let result = super::ClickTool {
-            state: state.clone(),
-        }
-        .invoke(serde_json::json!({
-            "pid":std::process::id(), "window_id":hwnd, "session":"hover-test",
-            "button":"none", "x":12, "y":15, "_native_coordinates":true
-        }))
-        .await;
+        let result = state
+            .tool(cua_driver_core::os_backend::Operation::Click)
+            .invoke(serde_json::json!({
+                "pid":std::process::id(), "window_id":hwnd, "session":"hover-test",
+                "button":"none", "x":12, "y":15, "_native_coordinates":true
+            }))
+            .await;
         unsafe { DestroyWindow(window).unwrap() };
         assert_ne!(expected, (12, 15));
         assert_ne!(result.is_error, Some(true));
@@ -1790,7 +1449,7 @@ mod unanswered_window_tests {
         WINDOW_EX_STYLE, WM_CHAR, WM_KEYDOWN, WM_SYSKEYDOWN, WS_POPUP,
     };
 
-    use super::{PressKeyTool, ToolState, TypeTextTool};
+    use super::ToolState;
 
     const HANG: Duration = Duration::from_secs(10);
 
@@ -1854,23 +1513,17 @@ mod unanswered_window_tests {
 
         let hung = [
             timed(
-                &PressKeyTool {
-                    state: state.clone(),
-                },
+                &state.tool(cua_driver_core::os_backend::Operation::PressKey),
                 json!({ "pid": pid, "window_id": hwnd, "key": "a" }),
             )
             .await,
             timed(
-                &PressKeyTool {
-                    state: state.clone(),
-                },
+                &state.tool(cua_driver_core::os_backend::Operation::PressKey),
                 json!({ "pid": pid, "window_id": hwnd, "key": "f5" }),
             )
             .await,
             timed(
-                &TypeTextTool {
-                    state: state.clone(),
-                },
+                &state.tool(cua_driver_core::os_backend::Operation::TypeText),
                 json!({ "pid": pid, "window_id": hwnd, "text": "hi" }),
             )
             .await,
@@ -1878,7 +1531,7 @@ mod unanswered_window_tests {
         wait_until(HANG * 2, || awake.load(Ordering::SeqCst));
         let received_while_hung = keys.load(Ordering::SeqCst);
         let (answered, _) = timed(
-            &PressKeyTool { state },
+            &state.tool(cua_driver_core::os_backend::Operation::PressKey),
             json!({ "pid": pid, "window_id": hwnd, "key": "a" }),
         )
         .await;
@@ -1928,21 +1581,17 @@ mod unanswered_window_tests {
 
         for (result, _) in [
             timed(
-                &PressKeyTool {
-                    state: state.clone(),
-                },
+                &state.tool(cua_driver_core::os_backend::Operation::PressKey),
                 json!({ "pid": pid, "window_id": hwnd, "key": "a" }),
             )
             .await,
             timed(
-                &PressKeyTool {
-                    state: state.clone(),
-                },
+                &state.tool(cua_driver_core::os_backend::Operation::PressKey),
                 json!({ "pid": pid, "window_id": hwnd, "key": "f5" }),
             )
             .await,
             timed(
-                &TypeTextTool { state },
+                &state.tool(cua_driver_core::os_backend::Operation::TypeText),
                 json!({ "pid": pid, "window_id": hwnd, "text": "hi" }),
             )
             .await,

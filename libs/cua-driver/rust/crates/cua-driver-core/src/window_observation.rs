@@ -6,7 +6,7 @@
 //! action can mention a later structural event without crediting either
 //! input. See cua-driver/models/desktop_state.tla.
 
-use crate::desktop_state::{desktop, DesktopState, Dispatch, Event};
+use crate::desktop_state::{desktop, DesktopMode, DesktopState, Dispatch, Event};
 use crate::pacing::{self, StepPacing, BATCH_PACING_ENV};
 use crate::post_action_wait::{self, PostActionWait};
 use std::future::Future;
@@ -75,12 +75,19 @@ impl Dispatch {
         }
     }
 
+    /// Foreground input has no implicit before/after inventory. Hosts can
+    /// still request full reports or use an explicit verify_state step.
+    pub fn sample_windows(&self) -> bool {
+        self.mode == DesktopMode::Background
+            || pacing::full(std::env::var(BATCH_PACING_ENV).ok().as_deref())
+    }
+
     pub fn macos_report(&self, timeout: Duration) -> MacReport {
         self.mac_report(timeout, std::env::var(BATCH_PACING_ENV).ok().as_deref())
     }
 
     fn mac_report(&self, timeout: Duration, env: Option<&str>) -> MacReport {
-        if timeout.is_zero() {
+        if timeout.is_zero() || (self.mode == DesktopMode::Foreground && !pacing::full(env)) {
             MacReport::Disabled
         } else if self.wait == PostActionWait::None {
             MacReport::Deferred
@@ -142,6 +149,12 @@ impl ActionCursor {
         pid: Option<u64>,
         action: impl Future<Output = crate::protocol::ToolResult>,
     ) -> crate::protocol::ToolResult {
+        if DesktopMode::foreground() {
+            // A later isolated action cannot attribute a prior open across
+            // a foreground handoff.
+            self.0.lock().unwrap_or_else(|p| p.into_inner()).take();
+            return action.await;
+        }
         let timeout = window_change_timeout();
         self.record(desktop(), owner, pid, timeout, action).await
     }

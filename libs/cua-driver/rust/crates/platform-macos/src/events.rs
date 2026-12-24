@@ -666,7 +666,7 @@ unsafe extern "C" fn changed(
 
 pub(crate) fn watch(target: Window) {
     static ACTIVE: Mutex<Option<(u32, CFRunLoop)>> = Mutex::new(None);
-    crate::focus_steal::FocusStealPreventer::shared();
+    crate::focus_steal::observe();
     let pid = target.pid;
     if pid == 0 || pid > i32::MAX as u32 || !unsafe { bindings::AXIsProcessTrusted() } {
         return;

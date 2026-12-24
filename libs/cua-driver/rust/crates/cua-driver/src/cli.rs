@@ -804,7 +804,7 @@ pub fn parse_command() -> Command {
         println!("  Use recording to record the session when available.");
         println!("  --pid <pid>             Serve only computer, locked to this process.");
         println!("  --allow-foreground      Allow app focus and browser activation, keeping background input.");
-        println!("  --foreground            Allow focus changes and real pointer movement.");
+        println!("  --foreground            Use the real pointer and leave focus with the target.");
         println!("  --image-format <fmt>    Default screenshot format for computer and browser (png or jpeg).");
         println!("  --image-quality <n>     Default JPEG quality (1 to 95).");
         println!("  --legacy-mcp            Serve the full legacy tool surface.");

@@ -1,20 +1,13 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use async_trait::async_trait;
-use cua_driver_contract::PressKeyInput;
 use cua_driver_core::desktop_state::spawn_blocking;
-use cua_driver_core::{
-    protocol::ToolResult,
-    tool::{Tool, ToolDef},
-    tool_args::parse_typed_projection,
-};
+use cua_driver_core::protocol::ToolResult;
 use serde_json::{json, Value};
-use std::sync::Arc;
 
 use super::impl_::{
-    bitmap_to_screen, focus_by_pixel, focus_cached_element_for_foreground,
-    position_keyboard_cursor, resolve_onscreen_point_with_scroll, ToolState,
+    bitmap_to_screen, focus_cached_element_for_foreground, position_keyboard_cursor,
+    resolve_onscreen_point_with_scroll,
 };
 
 /// Background refusal for a XAML shortcut that no UIA element could carry.
@@ -124,55 +117,26 @@ fn screen_to_bitmap(hwnd: u64, sx: i32, sy: i32) -> (i32, i32) {
     (sx - origin_x, sy - origin_y)
 }
 
-// ── press_key ─────────────────────────────────────────────────────────────────
-
-pub struct PressKeyTool {
-    pub(crate) state: Arc<ToolState>,
-}
-static PRESS_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
-
-#[async_trait]
-impl Tool for PressKeyTool {
-    fn def(&self) -> &ToolDef {
-        PRESS_DEF.get_or_init(|| ToolDef {
-            name: "press_key".into(),
-            description: "Press and release one key. Specify window_id when the pid owns multiple windows. \
-                Background uses PostMessage or a matching UIA accelerator for XAML shortcuts. Use modifiers for chords.\n\
-                \n\
-                With element_token, foreground focuses the control first. Background posts to the exact \
-                native HWND without establishing focus for later keys. WebView targets may use a focus \
-                click. Unsafe background delivery returns background_unavailable.".into(),
-            input_schema: json!({
-                "type":"object","required":["key"],"properties":{
-                    "session": cua_driver_core::tool_schema::session_schema(),
-                    "scope":{"type":"string","enum":["window","desktop"],"description":"Use desktop with no pid/window_id to send the key to the current foreground application."},
-                    "pid":{"type":"integer","description":"Target process ID."},
-                    "key":{"type":"string","description":"Key name (return, tab, escape, up, down, left, right, space, delete, home, end, pageup, pagedown, f1-f12, letter, digit)."},
-                    "modifiers":{"type":"array","items":{"type":"string"},"description":"Optional modifier names held while the key is pressed (ctrl/shift/alt/win)."},
-                    "element_token": cua_driver_core::tool_schema::element_token_schema(),
-                    "x":{"type":"number","description":"Window-local screenshot-pixel X — the element px action form: pixel-click there to focus, then send the key. Use when the key must go to a Chromium/Electron surface the UIA path can't focus. Pass with y, no element_token."},
-                    "y":{"type":"number","description":"Window-local screenshot-pixel Y (see x)."},
-                    "window_id":{"type":"integer","description":"HWND for the target window. Omit when element_token is supplied; otherwise auto-resolves the pid's first visible window."},
-                    "delivery_mode": crate::input::delivery::delivery_mode_schema()
-                },"additionalProperties":false
-            }),
-            read_only: false, destructive: true, idempotent: false, open_world: true,
-        })
-    }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
-        use crate::input::delivery::{DeliveryMode, EventKind};
+impl super::backend::Native {
+    pub(super) async fn deliver_press_key(
+        &self,
+        input: cua_driver_core::os_backend::Input<Self, cua_driver_core::os_backend::Key>,
+    ) -> ToolResult {
         use cua_driver_core::tool_args::ArgsExt;
-        if args.get("scope").and_then(Value::as_str) == Some("desktop")
-            && args.get("pid").is_none()
-            && args.get("window_id").is_none()
-        {
-            let input = match parse_typed_projection::<PressKeyInput>("press_key", &args) {
-                Ok(input) => input,
-                Err(result) => return result,
-            };
-            let key = input.key;
-            let mods = input.modifiers.unwrap_or_default();
+        let cua_driver_core::os_backend::Input {
+            args,
+            action,
+            desktop,
+            pid,
+            window_id,
+            element: resolved,
+            point,
+            delivery,
+        } = input;
+        let cua_driver_core::os_backend::Key { key, modifiers } = action;
+        use crate::input::delivery::EventKind;
+        if desktop {
+            let mods = modifiers;
             let hwnd = match crate::input::mouse::foreground_window() {
                 Ok(hwnd) => hwnd,
                 Err(error) => return ToolResult::error(error.to_string()),
@@ -196,82 +160,23 @@ impl Tool for PressKeyTool {
                 Err(error) => ToolResult::error(format!("desktop key task failed: {error}")),
             };
         }
-        let key = match args.require_str("key") {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
-        let mods: Vec<String> = args.str_array("modifiers");
-        let raw_pid = match args.require_i64("pid") {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
-        let pid = raw_pid as u32;
-        let resolved = match self.state.snapshots.resolve(pid as i32, &args) {
-            Ok(r) => r,
-            Err(e) => return e,
-        };
-        let (elem_idx, hwnd_opt, admitted) = resolved.into_parts(args.opt_u64("window_id"));
-        let delivery = DeliveryMode::from_args(&args);
-        // Swift requires window_id when element_index is supplied — ports the
-        // same validation.
+        let mods = modifiers;
+        use crate::input::delivery::DeliveryMode;
+        let (elem_idx, hwnd_opt, admitted) = resolved.into_parts(window_id);
 
-        // px form: pixel-click to focus, then the key goes to the focused element.
-        // Reuses click's translation + delivery_mode; after it, deliver via the
-        // plain background post path (the focus-click already handled fronting if
-        // foreground), so skip the background_unavailable check + foreground swap
-        // below. Mirrors macOS press_key.
-        let px_focus = {
-            let px = args.get("x").and_then(|v| v.as_f64());
-            let py = args.get("y").and_then(|v| v.as_f64());
-            if let (Some(cx), Some(cy)) = (px, py) {
-                if elem_idx.is_some() {
-                    return ToolResult::error(
-                        "Pass either element_token (ax) or x,y (px) to press_key, not both.",
-                    );
-                }
-
-                if let Err(e) = focus_by_pixel(
-                    &self.state,
-                    pid,
-                    hwnd_opt,
-                    cx,
-                    cy,
-                    delivery.is_foreground(),
-                    args.opt_str("session"),
-                    args.opt_str("_session_id"),
-                    false,
-                )
-                .await
-                {
-                    return e;
-                }
-                true
-            } else {
-                false
-            }
-        };
-
-        let hwnd = match hwnd_opt {
-            Some(h) => h,
-            None => {
-                let windows = spawn_blocking({
-                    let admitted = admitted.clone();
-                    move || {
-                        let _admission = &admitted;
-                        crate::win32::list_windows(Some(pid))
-                    }
-                })
-                .await
-                .unwrap_or_default();
-                match windows.first() {
-                    Some(w) => w.hwnd,
-                    None => {
-                        return ToolResult::error(format!(
-                            "No windows found for pid {pid}. Provide window_id."
-                        ))
-                    }
-                }
-            }
+        let px_focus = point.is_some();
+        let hwnd = match super::impl_::keyboard_target(
+            self,
+            pid,
+            hwnd_opt,
+            point,
+            &args,
+            delivery.is_foreground(),
+        )
+        .await
+        {
+            Ok(hwnd) => hwnd,
+            Err(error) => return error,
         };
 
         // Classify known background drops before touching UIA focus. Focusing
@@ -305,7 +210,7 @@ impl Tool for PressKeyTool {
             .await;
             return match result {
                 Ok(Ok((true, _))) => ToolResult::text(format!(
-                    "✅ Pressed {key_display_for_result} on pid {raw_pid} via UIA \
+                    "✅ Pressed {key_display_for_result} on pid {pid} via UIA \
                      InvokePattern/TogglePattern (XAML / UWP target)."
                 )),
                 Ok(Ok((false, scanned))) => xaml_background_unavailable(
@@ -351,7 +256,6 @@ impl Tool for PressKeyTool {
                     None | Some("window")
                 )
                 && args.opt_u64("window_id") == Some(hwnd)
-                && raw_pid == i64::from(pid)
             {
                 let mut full_keys = mods;
                 full_keys.push(key);
@@ -434,32 +338,28 @@ impl Tool for PressKeyTool {
                 Err(result) => return result,
             };
             let (px, py) = screen_to_bitmap(hwnd, cx, cy);
-            // Release the outer guard before the shared pixel helper. ClickTool
+            // Release the outer guard before the shared pixel helper. The click handler
             // owns a guard around the click itself, then releases it before its
             // renderer settle period. This is the exact route already proven by
             // the PX background cell, including targeted injection fallback.
             drop(noact.take());
-            if let Err(error) = focus_by_pixel(
-                &self.state,
+            let click = cua_driver_core::os_backend::FocusClick {
                 pid,
-                Some(hwnd),
-                px as f64,
-                py as f64,
-                false,
-                args.opt_str("session"),
-                args.opt_str("_session_id"),
-                true,
-            )
-            .await
-            {
+                window_id: Some(hwnd),
+                point: (px as f64, py as f64),
+                parent: &args,
+                native: true,
+            };
+            if let Err(error) = click.send(self, false).await {
                 return error;
             }
         }
         let key_display = key.clone();
-        // Foreground: send_key_synthesized takes the SetForegroundWindow path.
-        // Skipped when px-focus already fronted/clicked the target — the key then
-        // goes via the plain background post path below.
-        if !px_focus && delivery == DeliveryMode::Foreground {
+        // A borrowed focus click has already handed focus back. A direct
+        // click leaves the target active for the following SendInput.
+        if delivery == DeliveryMode::Foreground
+            && (!px_focus || cua_driver_core::desktop_state::DesktopMode::foreground())
+        {
             let focus_target = elem_idx.map(|idx| {
                 let point = admitted.as_ref().map(|element| element.center);
                 (idx, point)
@@ -480,10 +380,10 @@ impl Tool for PressKeyTool {
             .await;
             return match send_result {
                 Ok(Ok(())) => ToolResult::text(format!(
-                    "✅ Sent {key_display} via SendInput on pid {raw_pid} (delivery_mode:foreground)."
+                    "✅ Sent {key_display} via SendInput on pid {pid} (delivery_mode:foreground)."
                 )),
                 Ok(Err(e)) => crate::typing_turn::foreground_input_error(e),
-                Err(e)     => ToolResult::error(format!("Task error: {e}")),
+                Err(e) => ToolResult::error(format!("Task error: {e}")),
             };
         }
         if elem_idx.is_none() && !px_focus {
@@ -512,7 +412,7 @@ impl Tool for PressKeyTool {
         .await;
         match result {
             Ok(Ok(())) => ToolResult::text(format!(
-                "📨 Sent {key_display} to pid {raw_pid} via PostMessage (not verified). \
+                "📨 Sent {key_display} to pid {pid} via PostMessage (not verified). \
                  If it didn't land, retry with delivery_mode:\"foreground\"."
             ))
             .with_structured(serde_json::json!({

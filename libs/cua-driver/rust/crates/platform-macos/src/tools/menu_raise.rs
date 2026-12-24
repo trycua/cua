@@ -128,7 +128,7 @@ fn defer_menu_button(
         return None;
     }
     let policy = user_activity::Policy::DEFAULT;
-    match user_activity::wait_until_idle(&policy, crate::focus_arbiter::user_activity) {
+    match user_activity::wait_until_idle(&policy, crate::focus_guard::user_activity) {
         user_activity::Outcome::Idle { .. } => None,
         user_activity::Outcome::Busy { waited } => Some(user_activity::busy_result(
             &format!(

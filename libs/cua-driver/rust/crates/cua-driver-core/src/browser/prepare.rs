@@ -3,6 +3,7 @@
 
 //! Acting `browser_prepare` implementation for driver-owned Chromium profiles.
 
+use crate::desktop_state::DesktopMode;
 use std::fs::{self, OpenOptions};
 use std::future::Future;
 use std::io::Write;
@@ -1597,7 +1598,7 @@ impl BrowserEngine {
                 return Err(error);
             }
         };
-        let previous_front = self.platform.frontmost_app_pid();
+        let previous_front = DesktopMode::prior(|| self.platform.frontmost_app_pid());
         let mut child = match self
             .platform
             .spawn_isolated_browser(command, &prepared_profile.path)
@@ -1615,7 +1616,8 @@ impl BrowserEngine {
         };
         let child_pid = i64::from(child.id());
         let previous_front = previous_front.filter(|front| *front != child_pid);
-        let foreground_watch = self.platform.watch_browser_foreground(child_pid);
+        let foreground_watch =
+            DesktopMode::prior(|| self.platform.watch_browser_foreground(child_pid));
         let launched =
             match wait_for_spawned_endpoint(child.as_mut(), &prepared_profile.path, &self.platform)
                 .await
@@ -1641,12 +1643,16 @@ impl BrowserEngine {
             .as_ref()
             .ok()
             .map(|endpoint| endpoint.ownership.owner_pid);
-        let (mut child, launch_fg) = tokio::task::spawn_blocking(move || {
-            let report = child.finish_launch_foreground(runtime_pid);
-            (child, report)
-        })
-        .await
-        .expect("isolated launch foreground task panicked");
+        let (mut child, launch_fg) = if DesktopMode::foreground() {
+            (child, IsolatedLaunchForeground::default())
+        } else {
+            tokio::task::spawn_blocking(move || {
+                let report = child.finish_launch_foreground(runtime_pid);
+                (child, report)
+            })
+            .await
+            .expect("isolated launch foreground task panicked")
+        };
         let watch_saw = foreground_watch.is_some_and(|watch| watch.finish());
         let (foregrounded_window, restored_frontmost_app) = finalize_isolated_launch_foreground(
             &self.platform,
@@ -1774,6 +1780,9 @@ impl BrowserEngine {
         &self,
         request: PrepareRequest,
     ) -> Result<PrepareOutcome, BrowserRefusal> {
+        if DesktopMode::foreground() && request.foreground {
+            return self.attach_existing_profile_checked(request, false).await;
+        }
         let browser_pid = request.pid;
         // Where the platform can guard it (macOS: the browser window is on
         // another Space), attach in the background under the guard instead of

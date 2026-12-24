@@ -1142,7 +1142,11 @@ pub fn activate(xid: u64, opts: ForegroundOptions, may_activate: bool) -> Result
         }
     };
     let target_pid = x.window_pid(target).or(opts.target_pid);
-    let windows_before = pid_window_set(&x, target_pid);
+    let windows_before = if Dispatch::current().sample_windows() {
+        pid_window_set(&x, target_pid)
+    } else {
+        Vec::new()
+    };
     Ok(Activated {
         x,
         keyboard_grabbed,
@@ -1257,6 +1261,19 @@ impl Activated {
             outcome,
             windows_before,
         } = self;
+        let mut report = ForegroundReport {
+            already_active: outcome.already_active,
+            retried_activation: outcome.retried,
+            confirm_ms: outcome.elapsed.as_millis() as u64,
+            focus_after: FocusAfter::Unknown,
+            window_change_owned: false,
+            window_change: None,
+            menu_open: None,
+            keyboard_grabbed,
+        };
+        if !Dispatch::current().sample_windows() {
+            return report;
+        }
         // The ping goes behind input in the toolkit queue. Its reply is
         // never delivery evidence. Only an independently observed window
         // change can provide that. A non-cooperating app gets an event wait.
@@ -1287,16 +1304,10 @@ impl Activated {
         if focus_after != FocusAfter::Target {
             Dispatch::current().interrupt("focus changed after input");
         }
-        ForegroundReport {
-            already_active: outcome.already_active,
-            retried_activation: outcome.retried,
-            confirm_ms: outcome.elapsed.as_millis() as u64,
-            focus_after,
-            window_change_owned: window_change.as_ref().is_some_and(|c| c.owned),
-            window_change: window_change.map(|c| c.summary),
-            menu_open: None,
-            keyboard_grabbed,
-        }
+        report.focus_after = focus_after;
+        report.window_change_owned = window_change.as_ref().is_some_and(|c| c.owned);
+        report.window_change = window_change.map(|c| c.summary);
+        report
     }
 }
 

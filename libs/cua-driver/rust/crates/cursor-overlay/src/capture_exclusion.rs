@@ -136,19 +136,7 @@ impl<X: OverlayCaptureExcluder> Drop for RestoreOnDrop<'_, X> {
     }
 }
 
-/// Append the one-line caveat an agent reading only the text content needs:
-/// nothing for a clean capture, the reason when overlay pixels may be present.
-pub fn append_summary_note(summary: &mut String, report: &AgentOverlayCapture) {
-    if report.is_clean() {
-        return;
-    }
-    summary.push_str("; the Driver's agent cursor overlay may appear in this image");
-    if let Some(reason) = &report.reason {
-        summary.push_str(" (");
-        summary.push_str(reason);
-        summary.push(')');
-    }
-}
+pub use cua_driver_core::os_backend::append_summary_note;
 
 /// Excluder for builds and platforms with no overlay window at all.
 pub struct NoOverlay;

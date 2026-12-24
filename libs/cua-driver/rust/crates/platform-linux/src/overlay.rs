@@ -7621,9 +7621,8 @@ mod overlay_availability_tests {
         assert!(render.lock().unwrap().as_ref().unwrap().is_enabled("alpha"));
         apply_enabled_in_render(&cleared, "alpha".to_owned(), true);
 
-        let refusal = crate::tools::cursor_overlay_unavailable(
-            OverlayUnavailableReason::UnsupportedCompositor,
-        );
+        let refusal = OverlayUnavailableReason::UnsupportedCompositor
+            .refusal(cua_driver_contract::Platform::Linux);
         assert_eq!(refusal.is_error, Some(true));
         let body = refusal.structured_content.unwrap();
         assert_eq!(body["refusal"]["code"], "facility_unavailable");

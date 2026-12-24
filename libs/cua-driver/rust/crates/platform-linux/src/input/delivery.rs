@@ -30,28 +30,8 @@
 //!   The agent's explicit last resort; a brief focus swap unless the target was
 //!   already active. Matches the macOS / Windows `foreground` rung.
 
-use serde_json::Value;
-
 /// The shared per-call delivery mode; see [`cua_driver_core::delivery`].
 pub use cua_driver_core::delivery::DeliveryMode;
-
-/// JSON-schema fragment for the `delivery_mode` field. Include this in every
-/// input tool's `input_schema.properties.delivery_mode`. Two modes, matching
-/// the macOS / Windows surface.
-pub fn delivery_mode_schema() -> Value {
-    // Source the SHAPE (`type` + `enum`) from the shared canon so it can't drift
-    // from macOS / Windows, while keeping the Linux-specific Wayland/X11 prose
-    // (the gate compares shape only — descriptions may vary per platform). The
-    // `default` advertisement is additive on top of the canon shape.
-    let mut v = cua_driver_core::tool_schema::delivery_mode_schema_with(
-        "Background (default) avoids raising the window. X11 uses XTEST or a separate \
-         XInput2 pointer. Wayland portal input goes to compositor focus and cannot target \
-         an unfocused window. Missing libei returns background_unavailable. Explicit \
-         foreground activates the target, sends input and attempts to restore prior focus.",
-    );
-    v["default"] = serde_json::json!("background");
-    v
-}
 
 /// Reason a `background` delivery cannot be performed on Wayland.
 #[derive(Copy, Clone, Debug)]
@@ -183,7 +163,10 @@ mod tests {
 
     #[test]
     fn delivery_mode_schema_advertises_two_modes() {
-        let s = delivery_mode_schema();
+        let s = cua_driver_core::os_backend::Operation::Click
+            .definition(cua_driver_contract::Platform::Linux)
+            .input_schema["properties"]["delivery_mode"]
+            .clone();
         let en: Vec<&str> = s["enum"]
             .as_array()
             .unwrap()

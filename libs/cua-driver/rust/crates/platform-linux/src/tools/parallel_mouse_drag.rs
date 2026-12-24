@@ -257,7 +257,7 @@ impl Tool for ParallelMouseDragTool {
             let start = path[0];
             self.state
                 .cursor_registry
-                .update_position(session, start.0 as f64, start.1 as f64);
+                .remember_position(session, start.0 as f64, start.1 as f64);
             crate::overlay::send_command_for(
                 session.to_owned(),
                 cursor_overlay::OverlayCommand::PinAbove(xid),
@@ -306,9 +306,11 @@ impl Tool for ParallelMouseDragTool {
                     let n = drag.path.len();
                     let end = drag.path[n - 1];
                     let prev = drag.path[n.saturating_sub(2)];
-                    self.state
-                        .cursor_registry
-                        .update_position(session, end.0 as f64, end.1 as f64);
+                    self.state.cursor_registry.remember_position(
+                        session,
+                        end.0 as f64,
+                        end.1 as f64,
+                    );
                     crate::overlay::send_command_for(
                         session.to_owned(),
                         cursor_overlay::OverlayCommand::SnapTo {

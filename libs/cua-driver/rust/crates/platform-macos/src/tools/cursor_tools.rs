@@ -3,27 +3,54 @@
 
 //! Session-owned agent cursor controls.
 
-use serde_json::Value;
-
 use super::ToolState;
+use crate::ax::{
+    bindings::{element_screen_rect, finite_screen_center, AXUIElementRef},
+    snapshot::RetainedElement,
+};
+use serde_json::Value;
 
 /// Resolve the cursor identity from the current session. The removed
 /// `cursor_id` alias is intentionally not accepted by the new contract.
 pub(crate) fn resolve_cursor_key(args: &Value) -> String {
-    use cua_driver_core::tool_args::ArgsExt;
-    for key in ["session", "_session_id"] {
-        if let Some(value) = args.opt_str(key) {
-            if !value.is_empty() {
-                return value;
-            }
-        }
+    cua_driver_core::agent_cursor::input_cursor_key(args, cua_driver_contract::Platform::Macos)
+}
+
+async fn element_rect(element: &RetainedElement) -> Option<[f64; 4]> {
+    let retained = element.clone();
+    cua_driver_core::desktop_state::spawn_blocking(move || unsafe {
+        element_screen_rect(retained.as_ptr() as AXUIElementRef)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+pub(super) async fn position_element_cursor(
+    state: &ToolState,
+    args: &Value,
+    window_id: u32,
+    element: &RetainedElement,
+) {
+    let key = resolve_cursor_key(args);
+    if !crate::cursor::overlay::draws_cursor(&key) {
+        return;
     }
-    default_cursor_session()
+    let frame = element_rect(element).await;
+    let Some((x, y)) = frame.and_then(finite_screen_center) else {
+        return;
+    };
+    crate::cursor::overlay::send_command(
+        key.clone(),
+        cursor_overlay::OverlayCommand::PinAbove(window_id.into()),
+    );
+    crate::cursor::overlay::animate_cursor_to_target(key.clone(), x, y, frame);
+    state.cursor_registry.update_position(&key, x, y);
 }
 
 /// Place and reveal a named session's cursor before keyboard or text input.
 ///
-/// `explicit` is the targeted element's screen centre when the action has
+/// Use the targeted element's screen centre when the action has
 /// one. Without it the cursor reuses its remembered position, then falls back
 /// to the target window's centre, so the first keyboard action of a session
 /// is visible, and last to the hardware pointer. Anonymous calls keep their
@@ -33,15 +60,19 @@ pub(crate) async fn position_keyboard_cursor(
     state: &ToolState,
     args: &Value,
     window_id: Option<u32>,
-    explicit: Option<(f64, f64)>,
+    element: Option<&RetainedElement>,
 ) {
     let Some(cursor_key) = cursor_overlay::named_session_cursor_key(args) else {
         return;
     };
+    let explicit = match element {
+        Some(element) => element_rect(element).await.and_then(finite_screen_center),
+        None => None,
+    };
     let remembered = state
         .cursor_registry
         .get(&cursor_key)
-        .and_then(|cursor| cursor.position.map(|position| (position.x, position.y)));
+        .and_then(|cursor| cursor.x.zip(cursor.y));
     let (window_center, pointer) =
         if cursor_overlay::keyboard_cursor_target(explicit, remembered, None, None).is_none() {
             tokio::task::spawn_blocking(move || {
@@ -102,46 +133,25 @@ pub(crate) fn pointer_location() -> Option<(f64, f64)> {
     Some((location.x, location.y))
 }
 
-fn default_cursor_session() -> String {
-    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    ID.get_or_init(|| format!("auto-{:x}", std::process::id()))
-        .clone()
-}
-
 pub(super) fn controls(state: &ToolState) -> cursor_overlay::tools::SessionCursors {
     use crate::cursor::overlay;
-    use cursor_overlay::OverlayCommand;
     let reader = state.cursor_registry.clone();
-    let writer = reader.clone();
+
     cursor_overlay::tools::SessionCursors {
         disabled: state.cursor_overlay_unavailable_reason,
-        unavailable: super::cursor_overlay_unavailable_with_reason,
+        platform: cua_driver_contract::Platform::Macos,
         ensure_ready: || Box::pin(overlay::ensure_ready()),
         set_enabled: |key, enabled| Box::pin(overlay::set_enabled(key, enabled)),
         read: Box::new(move |key| {
             let cursor = reader.get(key);
             let enabled = cursor.as_ref().is_none_or(|c| c.config.enabled);
-            let point = cursor.and_then(|c| c.position.map(|point| (point.x, point.y)));
+            let point = cursor.and_then(|c| c.x.zip(c.y));
             (enabled, point)
         }),
-        send: Box::new(move |session, command| {
-            match &command {
-                OverlayCommand::SetEnabled(enabled) => {
-                    return writer.set_enabled(&session, *enabled)
-                }
-                OverlayCommand::SetTheme {
-                    theme_id,
-                    reduced_motion,
-                } => {
-                    let mut state = writer.get_or_create(&session);
-                    state.config.theme_id.clone_from(theme_id);
-                    state.config.reduced_motion = *reduced_motion;
-                    writer.update_config(state.config);
-                }
-                _ => {}
-            }
-            overlay::send_command(session, command);
-        }),
+        send: cursor_overlay::tools::registry_sender(
+            state.cursor_registry.clone(),
+            overlay::send_command,
+        ),
         motion: overlay::current_motion,
         label_visible: overlay::current_show_session_label,
         theme: overlay::current_theme_state,
@@ -186,16 +196,20 @@ mod tests {
 
     #[tokio::test]
     async fn get_agent_cursor_state_refuses_human_origin_sessions() {
-        use super::{controls, ToolState};
+        use super::ToolState;
         use cua_driver_core::agent_cursor::{forget_input_origin, set_input_origin, InputOrigin};
+        use cua_driver_core::{os_backend::Operation, tool::Tool};
 
-        let state = ToolState::new(true, true, None);
+        let state = std::sync::Arc::new(ToolState::new(true, true, None));
         let session = "macos-cursor-state-human-origin";
         set_input_origin(session, InputOrigin::Human);
-        let controls = controls(&state);
-        let query = controls.get(&json!({ "session": session })).await;
-        let enable = controls
-            .set(json!({ "session": session, "enabled": true }))
+        let query = state
+            .tool(Operation::CursorState)
+            .invoke(json!({"session":session}))
+            .await;
+        let enable = state
+            .tool(Operation::SetCursor)
+            .invoke(json!({"session":session,"enabled":true}))
             .await;
         forget_input_origin(session);
 

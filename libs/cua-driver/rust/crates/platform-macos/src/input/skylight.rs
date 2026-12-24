@@ -278,7 +278,7 @@ const KEY_RECORD_SETTLE: std::time::Duration = std::time::Duration::from_millis(
 /// Returns `true` when every record was posted. Whether the app acted on them
 /// is for the caller to confirm.
 pub fn post_window_key_records(pid: pid_t, current: Option<u32>, target: u32) -> bool {
-    crate::focus_arbiter::end_detached();
+    cua_driver_core::desktop_state::desktop().end_detached();
     let Some(post) = post_event_record_to_fn() else {
         return false;
     };
@@ -1234,7 +1234,7 @@ pub fn activate_without_raise_with(
     target_wid: u32,
     defocus_front: bool,
 ) -> bool {
-    crate::focus_arbiter::end_detached();
+    cua_driver_core::desktop_state::desktop().end_detached();
     let post_fn = match post_event_record_to_fn() {
         Some(f) => f,
         None => return false,
@@ -1481,7 +1481,7 @@ pub fn front_process_matches(target_pid: libc::pid_t, target_wid: u32) -> Option
 /// Returns `true` only when the target PSN resolved and WindowServer accepted
 /// `SLPSSetFrontProcessWithOptions`.
 pub fn set_front_process_persistently(target_pid: libc::pid_t, target_wid: u32) -> bool {
-    crate::focus_arbiter::note_intentional();
+    cua_driver_core::desktop_state::desktop().note_activation();
     let Some(set_front) = set_front_process_fn() else {
         return false;
     };
@@ -1515,7 +1515,7 @@ fn make_key_window_record(window_id: u32, event_kind: u8) -> [u8; 0xF8] {
 /// make-key records for the requested WindowServer id, then let the caller
 /// raise the matching AX window. No other application window is addressed.
 pub fn make_exact_window_key(target_pid: libc::pid_t, target_wid: u32) -> bool {
-    crate::focus_arbiter::note_intentional();
+    cua_driver_core::desktop_state::desktop().note_activation();
     exact_window_key(target_pid, target_wid)
 }
 
@@ -1588,7 +1588,7 @@ pub fn foreground_turn_active() -> bool {
 fn foreground_turn() -> ForegroundTurn {
     // Watchers armed before this, including the previous action's detached
     // window watch, no longer undo an activation.
-    crate::focus_arbiter::note_intentional();
+    cua_driver_core::desktop_state::desktop().note_activation();
     if HOLDS_FOREGROUND_LOCK.with(std::cell::Cell::get) {
         return ForegroundTurn { _guard: None };
     }
@@ -1794,12 +1794,10 @@ fn with_activation(
 ) -> anyhow::Result<bool> {
     use crate::ax::bindings::{focused_window_id_of_pid, inline_editor_open};
     use std::time::{Duration, Instant};
-    let turn = foreground_turn();
     let context = Dispatch::current();
     context.check()?;
-    // Stand down any active background order/focus-steal watcher from an
-    // immediately preceding background call before taking foreground focus.
-    crate::focus_arbiter::note_intentional();
+    let direct = cua_driver_core::desktop_state::DesktopMode::foreground();
+    let turn = (!direct).then(foreground_turn);
     let mut psn = [0; 8];
     let (Some(set), Some(previous), true) = (
         set_front_process_fn(),
@@ -1821,7 +1819,28 @@ fn with_activation(
     };
     let current_key = focused();
     let exact = preserves_exact_existing_focus(true, previous, psn, current_key, wid);
-    if turn._guard.is_none() {
+    if direct {
+        // No handback, process inventory, previous key-window query or
+        // polling. A global HID event still needs an exact destination.
+        if !exact {
+            let key = current_key.filter(|w| w.is(wid)).map_or(wid, |w| w.own);
+            anyhow::ensure!(
+                exact_window_key(pid, key),
+                "WindowServer rejected foreground activation"
+            );
+        }
+        prepare()?;
+        context.admit()?;
+        if !exact && hid {
+            anyhow::ensure!(
+                front_psn() == Some(psn) && focused().is_some_and(|w| w.is(wid)),
+                "exact target window did not become focused for foreground delivery"
+            );
+        }
+        deliver_then_repin_overlay(action)?;
+        return Ok(true);
+    }
+    if turn.as_ref().is_some_and(|turn| turn._guard.is_none()) {
         anyhow::ensure!(exact, "nested foreground action changed window");
         prepare()?;
         context.admit()?;

@@ -59,14 +59,28 @@ macro_rules! once {
     };
 }
 
-once!(
-    mouse_primer_settle,
-    mouse_gap_from_env(MOUSE_PRIMER_ENV, DEFAULT_MOUSE_PRIMER)
-);
-once!(
-    click_gap,
-    mouse_gap_from_env(CLICK_GAP_ENV, DEFAULT_CLICK_GAP)
-);
+// Keep independent caches. A protected click and a foreground click can
+// run in either order in the same host. Explicit host timings win in both.
+fn mouse_timing(
+    name: &str,
+    normal: Duration,
+    slots: &'static [std::sync::OnceLock<Duration>; 2],
+) -> Duration {
+    let direct = crate::desktop_state::DesktopMode::foreground();
+    *slots[usize::from(direct)]
+        .get_or_init(|| mouse_gap_from_env(name, if direct { MIN_MOUSE_GAP } else { normal }))
+}
+
+pub fn mouse_primer_settle() -> Duration {
+    static TIMES: [std::sync::OnceLock<Duration>; 2] = [const { std::sync::OnceLock::new() }; 2];
+    mouse_timing(MOUSE_PRIMER_ENV, DEFAULT_MOUSE_PRIMER, &TIMES)
+}
+
+pub fn click_gap() -> Duration {
+    static TIMES: [std::sync::OnceLock<Duration>; 2] = [const { std::sync::OnceLock::new() }; 2];
+    mouse_timing(CLICK_GAP_ENV, DEFAULT_CLICK_GAP, &TIMES)
+}
+
 once!(
     multi_click_gap,
     mouse_gap_from_env(MULTI_CLICK_GAP_ENV, DEFAULT_MULTI_CLICK_GAP)

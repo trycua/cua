@@ -33,27 +33,10 @@
 //! not have the same per-framework silent-drop problem). Tools call into
 //! this helper instead of inlining the class checks.
 
-use serde_json::Value;
-
 pub use crate::hybrid_chromium::EventKind;
 
 /// The shared per-call delivery mode; see [`cua_driver_core::delivery`].
 pub use cua_driver_core::delivery::DeliveryMode;
-
-/// JSON-schema fragment for the `delivery_mode` field. Include this in every
-/// input tool's `input_schema.properties.delivery_mode`. Two modes, matching
-/// the macOS surface.
-pub fn delivery_mode_schema() -> Value {
-    // Borrow the canonical SHAPE (type/enum) from the shared cross-platform
-    // builder so it can never drift from the consistency gate, while keeping the
-    // Windows-specific prose (UIA Invoke / PostMessage / background_unavailable).
-    cua_driver_core::tool_schema::delivery_mode_schema_with(
-        "Always try background first (default). UIA Invoke or PostMessage keeps the user's \
-         window in front. Only retry with foreground after background_unavailable or a \
-         verified no-op. Never infer this from the app type. Foreground activates the target \
-         for SendInput, then attempts to restore prior focus.",
-    )
-}
 
 /// Returns true if PostMessage on `hwnd` for this `event_kind` is empirically
 /// known to be silently dropped by the target's input stack.
@@ -616,7 +599,10 @@ mod tests {
 
     #[test]
     fn delivery_mode_schema_keeps_persistent_activation_out_of_the_input_ladder() {
-        let schema = delivery_mode_schema();
+        let schema = cua_driver_core::os_backend::Operation::Click
+            .definition(cua_driver_contract::Platform::Windows)
+            .input_schema["properties"]["delivery_mode"]
+            .clone();
         let description = schema["description"]
             .as_str()
             .expect("delivery_mode description");

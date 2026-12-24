@@ -101,15 +101,17 @@ impl MacCaptureBindings {
         args: &serde_json::Value,
         pid: i32,
         window_id: u32,
-        x: f64,
-        y: f64,
+        native: (u32, u32),
+        point: (f64, f64),
     ) -> Result<(f64, f64), ToolResult> {
         let target = CaptureTarget::Window {
             pid: u32::try_from(pid)
                 .map_err(|_| capture_error("invalid_target", "pid is negative"))?,
             window_id: u64::from(window_id),
         };
-        self.admit(capture_id, args, target, x, y)
+        let current = NativeActionDimensions::new(native.0, native.1)
+            .map_err(|error| capture_error("capture_target_mismatch", error))?;
+        self.admit_with_live_dimensions(capture_id, args, target, current, point.0, point.1)
     }
 
     pub(super) fn admit_desktop_click(
@@ -119,23 +121,23 @@ impl MacCaptureBindings {
         x: f64,
         y: f64,
     ) -> Result<(f64, f64), ToolResult> {
-        self.admit(capture_id, args, CaptureTarget::PrimaryDesktop, x, y)
-    }
-
-    fn admit(
-        &self,
-        capture_id: &str,
-        args: &serde_json::Value,
-        target: CaptureTarget,
-        x: f64,
-        y: f64,
-    ) -> Result<(f64, f64), ToolResult> {
-        let current_native_action_dimensions = live_action_dimensions(&target)?;
+        let (width, height, _) = super::get_desktop_state::main_screen_size().ok_or_else(|| {
+            capture_error("capture_target_mismatch", "primary display is unavailable")
+        })?;
+        let native = NativeActionDimensions::new(
+            u32::try_from(width).map_err(|_| {
+                capture_error("capture_target_mismatch", "display width is out of range")
+            })?,
+            u32::try_from(height).map_err(|_| {
+                capture_error("capture_target_mismatch", "display height is out of range")
+            })?,
+        )
+        .map_err(|error| capture_error("capture_target_mismatch", error))?;
         self.admit_with_live_dimensions(
             capture_id,
             args,
-            target,
-            current_native_action_dimensions,
+            CaptureTarget::PrimaryDesktop,
+            native,
             x,
             y,
         )
@@ -177,54 +179,6 @@ impl MacCaptureBindings {
     pub(super) fn retire_runtime(&self) {
         self.service.retire_runtime();
     }
-}
-
-fn live_action_dimensions(target: &CaptureTarget) -> Result<NativeActionDimensions, ToolResult> {
-    let (width, height) = match target {
-        CaptureTarget::Window { pid, window_id } => {
-            let pid = i32::try_from(*pid)
-                .map_err(|_| capture_error("capture_target_mismatch", "pid is out of range"))?;
-            let window_id = u32::try_from(*window_id).map_err(|_| {
-                capture_error("capture_target_mismatch", "window id is out of range")
-            })?;
-            if crate::windows::resolve_window_owner(pid, window_id)
-                != crate::windows::WindowOwner::SamePid
-            {
-                return Err(capture_error(
-                    "capture_target_mismatch",
-                    "native window identity changed after capture",
-                ));
-            }
-            let png = crate::capture::screenshot_window_bytes(window_id).map_err(|error| {
-                capture_error(
-                    "capture_target_mismatch",
-                    format!("live window capture failed: {error}"),
-                )
-            })?;
-            crate::capture::png_dimensions(&png).map_err(|error| {
-                capture_error(
-                    "capture_target_mismatch",
-                    format!("live window dimensions failed: {error}"),
-                )
-            })?
-        }
-        CaptureTarget::PrimaryDesktop => {
-            let (width, height, _) =
-                super::get_desktop_state::main_screen_size().ok_or_else(|| {
-                    capture_error("capture_target_mismatch", "primary display is unavailable")
-                })?;
-            (
-                u32::try_from(width).map_err(|_| {
-                    capture_error("capture_target_mismatch", "display width is out of range")
-                })?,
-                u32::try_from(height).map_err(|_| {
-                    capture_error("capture_target_mismatch", "display height is out of range")
-                })?,
-            )
-        }
-    };
-    NativeActionDimensions::new(width, height)
-        .map_err(|error| capture_error("capture_target_mismatch", error))
 }
 
 fn scale_transform(

@@ -79,6 +79,14 @@ cua-driver/observation.tla	observation_first_read.cfg	ScopedReport
 cua-driver/observation.tla	observation_seal_late.cfg	LateReported
 cua-driver/observation.tla	observation_skip_sample.cfg	CurrentSample
 cua-driver/observation.tla	observation_wait_quiet.cfg	QuietReturns
+cua-driver/desktop_mode.tla	desktop_mode.cfg	pass
+cua-driver/desktop_mode.tla	desktop_mode_escalate.cfg	IsolatedByHost
+cua-driver/desktop_mode.tla	desktop_mode_skip_drain.cfg	NoLoan
+cua-driver/desktop_mode.tla	desktop_mode_guard_direct.cfg	NoLoan
+cua-driver/desktop_mode.tla	desktop_mode_always_draw.cfg	OptInOnly
+cua-driver/desktop_mode.tla	desktop_mode_keep_undo.cfg	NoLateUndo
+cua-driver/desktop_mode.tla	desktop_mode_ignore_user.cfg	UserWins
+cua-driver/desktop_mode.tla	desktop_mode_ignore_stop.cfg	StopWins
 cua-driver/desktop_state.tla	desktop_state.cfg	pass
 cua-driver/desktop_state.tla	desktop_state_skip_event.cfg	MonotoneEpoch
 cua-driver/desktop_state.tla	desktop_state_skip_recheck.cfg	FreshAtSend

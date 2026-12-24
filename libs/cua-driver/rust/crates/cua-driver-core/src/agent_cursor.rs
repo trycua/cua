@@ -71,26 +71,29 @@ impl InputOrigin {
     }
 }
 
-fn origins() -> &'static Mutex<HashMap<String, InputOrigin>> {
-    static ORIGINS: OnceLock<Mutex<HashMap<String, InputOrigin>>> = OnceLock::new();
+#[derive(Default)]
+struct CursorPolicy {
+    origin: InputOrigin,
+    explicit: bool,
+}
+
+fn origins() -> &'static Mutex<HashMap<String, CursorPolicy>> {
+    static ORIGINS: OnceLock<Mutex<HashMap<String, CursorPolicy>>> = OnceLock::new();
     ORIGINS.get_or_init(Default::default)
 }
 
 /// Record the origin of the input a cursor key (a driver session) carries.
 /// The registry calls this for each call with trusted origin evidence; an
-/// `Agent` origin forgets the key, so the map holds only human sessions.
+/// `Agent` origin clears a previous human mark without enabling a cursor.
 pub fn set_input_origin(cursor_key: &str, origin: InputOrigin) {
     if cursor_key.is_empty() || cursor_key == "default" {
         return;
     }
     let mut origins = origins().lock().unwrap_or_else(|e| e.into_inner());
-    match origin {
-        InputOrigin::Human => {
-            origins.insert(cursor_key.to_owned(), origin);
-        }
-        InputOrigin::Agent => {
-            origins.remove(cursor_key);
-        }
+    if origin == InputOrigin::Agent && !origins.get(cursor_key).is_some_and(|p| p.explicit) {
+        origins.remove(cursor_key);
+    } else {
+        origins.entry(cursor_key.to_owned()).or_default().origin = origin;
     }
 }
 
@@ -101,14 +104,67 @@ pub fn input_origin(cursor_key: &str) -> InputOrigin {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(cursor_key)
-        .copied()
+        .map(|p| p.origin)
         .unwrap_or_default()
+}
+
+/// Only a successful live cursor command opts a session into foreground
+/// visualization. A saved style or an identity alone does not.
+pub fn set_explicit_cursor(session: &str, enabled: bool) {
+    let mut policies = origins().lock().unwrap_or_else(|e| e.into_inner());
+    if enabled {
+        policies.entry(session.to_owned()).or_default().explicit = true;
+    } else if let Some(policy) = policies.get_mut(session) {
+        policy.explicit = false;
+        if policy.origin == InputOrigin::Agent {
+            policies.remove(session);
+        }
+    }
+}
+
+pub fn cursor_session(args: &serde_json::Value) -> Option<&str> {
+    ["session", "_session_id"]
+        .into_iter()
+        .find_map(|k| args.get(k)?.as_str().filter(|s| !s.is_empty()))
+}
+
+/// An empty key suppresses native placement, animation and render commands
+/// before any work is scheduled. Cursor identity on the isolated route
+/// keeps each platform's anonymous and legacy-session behavior.
+pub fn input_cursor_key(
+    args: &serde_json::Value,
+    platform: cua_driver_contract::Platform,
+) -> String {
+    use cua_driver_contract::Platform;
+    if !crate::desktop_state::Dispatch::draw_cursor() {
+        return String::new();
+    }
+    match platform {
+        Platform::Linux => crate::tool_args::resolve_session_key(args),
+        Platform::Windows => crate::tool_args::session_key(args).unwrap_or_default(),
+        Platform::Macos => cursor_session(args).map(str::to_owned).unwrap_or_else(|| {
+            static ID: OnceLock<String> = OnceLock::new();
+            ID.get_or_init(|| format!("auto-{:x}", std::process::id()))
+                .clone()
+        }),
+    }
+}
+
+pub(crate) fn explicit_cursor(args: &serde_json::Value) -> bool {
+    let Some(key) = cursor_session(args) else {
+        return false;
+    };
+    origins()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(key)
+        .is_some_and(|p| p.explicit && p.origin.draws_agent_cursor())
 }
 
 /// Whether the overlay must drop every command for this cursor key. Each
 /// platform overlay's command entry point calls this; see the module docs.
 pub fn overlay_suppressed(cursor_key: &str) -> bool {
-    !input_origin(cursor_key).draws_agent_cursor()
+    !crate::desktop_state::Dispatch::draw_cursor() || !input_origin(cursor_key).draws_agent_cursor()
 }
 
 /// Forget a session's origin (its session ended).
@@ -369,6 +425,52 @@ pub enum OverlayUnavailableReason {
 }
 
 impl OverlayUnavailableReason {
+    pub fn refusal(self, platform: cua_driver_contract::Platform) -> crate::protocol::ToolResult {
+        use cua_driver_contract::Platform::{Linux, Macos, Windows};
+        use OverlayUnavailableReason::*;
+        let (facility, system) = match platform {
+            Linux => ("linux_cursor_overlay", "Linux"),
+            Windows => ("windows_cursor_overlay", "Windows"),
+            Macos => ("macos_cursor_overlay", "macOS"),
+        };
+        let detail=match (self,platform) {
+            (NotEnabledByHost,Macos) => "this runtime owner has no certified AppKit main-thread host adapter (or overlay was \
+                disabled with `--no-overlay`); use a GUI private worker or standalone service for \
+                cursor-overlay controls",
+            (NotEnabledByHost,_) => "this runtime was started without a cursor overlay renderer (for example an embedded \
+                SDK runtime or `--no-overlay`); use a private worker or daemon-backed host when a \
+                visible agent cursor is required",
+            (SuppressedForSession,_)=>"the agent cursor overlay is suppressed for this human-origin session",
+            (CommandQueueFull,_)=>&format!("the {system} overlay command queue is full and not draining"),
+            (NoDisplay,Linux)=>"no usable X11 display or active Wayland output could be opened for the cursor overlay",
+            (NoDisplay,Macos)=>"no active macOS display layout is available to host the cursor overlay",
+            (NoDisplay,Windows)=>"the Windows virtual screen reported non-positive bounds (no active display)",
+            (NoGraphicAccess,Linux)=>"no graphical session is available to render the cursor overlay",
+            (NoGraphicAccess,Macos)=>"this process has no Window Server graphic-session access; use a GUI private worker \
+                or standalone service for cursor-overlay controls",
+            (NoGraphicAccess | UnsupportedCompositor,Windows)=>"no interactive desktop is available to render the cursor overlay",
+            (UnsupportedCompositor,Linux)=>"the active desktop/compositor has no supported overlay backend (for example XWayland \
+                without native Wayland opt-in, or a Wayland compositor without zwlr_layer_shell_v1 \
+                or a supported shell helper)",
+            (SpawnFailed,Macos)=>"failed to spawn the macOS overlay render loop thread",
+            (SpawnFailed,_)=>&format!("failed to spawn the {system} overlay thread"),
+            (RendererNotStarted,Macos)=>"the macOS AppKit overlay render loop did not start in time (ensure the host calls \
+                run_on_main_thread)",
+            (RendererNotStarted,_)=>&format!("the {system} overlay thread did not finish starting in time"),
+            (RendererStopped,Linux)=>"the Linux overlay renderer has stopped",
+            (RendererStopped,Windows)=>"the Windows overlay thread or layered window has stopped",
+            (RendererStopped,Macos)=>"the macOS overlay render loop or AppKit event loop has stopped",
+            (InitializationFailed,Linux)=>"the Linux overlay backend failed to initialize its display surface or connection",
+            (InitializationFailed,Windows)=>"the Windows overlay thread could not initialize its layered window or render timer",
+            (InitializationFailed | UnsupportedCompositor,Macos)=>"the macOS overlay renderer failed to initialize",
+        };
+        cursor_overlay_unavailable(
+            facility,
+            self,
+            format!("{system} agent cursor overlay is unavailable: {detail}"),
+        )
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::NotEnabledByHost => "not_enabled_by_host",

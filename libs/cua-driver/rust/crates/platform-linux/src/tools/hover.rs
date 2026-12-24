@@ -3,7 +3,7 @@
 
 //! The buttonless branch of `click`. An overlay move never presses a button.
 
-use super::click::ClickTool;
+use super::backend::Native;
 use crate::routes::LinuxPointer as _;
 use cua_driver_core::{
     action_record::{ActionExecutionRecord, ActionTransport},
@@ -17,27 +17,18 @@ use super::impl_::{
     spawn_isolated_hyprland,
 };
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum CursorControlScope {
-    Agent,
-    Desktop,
-}
-
-fn cursor_control_scope(args: &Value) -> CursorControlScope {
-    match args.get("scope").and_then(Value::as_str) {
-        Some("desktop") => CursorControlScope::Desktop,
-        _ => CursorControlScope::Agent,
-    }
-}
-
-impl ClickTool {
-    pub(super) async fn hover(&self, args: Value) -> ToolResult {
-        let (x, y) = match cua_driver_core::tool_args::hover_point(&args) {
-            Ok(point) => point,
-            Err(error) => return error,
-        };
-        use cua_driver_core::tool_args::ArgsExt;
-        if cursor_control_scope(&args) == CursorControlScope::Desktop {
+impl Native {
+    pub(super) async fn move_pointer(
+        &self,
+        hover: cua_driver_core::os_backend::Hover,
+    ) -> ToolResult {
+        let cua_driver_core::os_backend::Hover {
+            args,
+            point: (x, y),
+            desktop,
+            window,
+        } = hover;
+        if desktop {
             let xi = x.round() as i32;
             let yi = y.round() as i32;
             let wayland = crate::wayland::is_wayland();
@@ -70,11 +61,10 @@ impl ClickTool {
                 Err(error) => ToolResult::error(format!("Task error: {error}")),
             };
         }
-        if let (Some(pid), Some(xid)) = (args.opt_u64("pid"), args.opt_u64("window_id")) {
-            let Ok(pid) = u32::try_from(pid) else {
-                return ToolResult::error("hover: pid out of range");
-            };
-            return self.move_over_window(&args, pid, xid).await;
+        if let Some(window) = window {
+            return self
+                .move_over_window(&args, window.pid, window.id, (x, y))
+                .await;
         }
         let cursor_id = resolve_cursor_key(&args);
         crate::overlay::send_command_for(cursor_id.clone(), cursor_overlay::OverlayCommand::Unpin);
@@ -94,17 +84,18 @@ impl ClickTool {
     }
 }
 
-impl ClickTool {
+impl Native {
     /// `target: {kind: "window", pid, window_id}`: x/y are window screenshot
     /// pixels, as for `click`. Moves the agent cursor over that point and, on
     /// Hyprland, hovers the app there through the lane's agent seat (`HOVER`),
     /// which never touches the user's pointer, focus or stacking.
-    async fn move_over_window(&self, args: &Value, pid: u32, xid: u64) -> ToolResult {
-        use cua_driver_core::tool_args::ArgsExt;
-        let (mut x, mut y) = match (args.require_f64("x"), args.require_f64("y")) {
-            (Ok(x), Ok(y)) => (x, y),
-            (Err(error), _) | (_, Err(error)) => return error,
-        };
+    async fn move_over_window(
+        &self,
+        args: &Value,
+        pid: u32,
+        xid: u64,
+        (mut x, mut y): (f64, f64),
+    ) -> ToolResult {
         let (shot_x, shot_y) = (x, y);
         match screenshot_scale(&self.state, args, pid, Some(xid)) {
             Ok(scale) => {
@@ -551,22 +542,7 @@ mod window_hover_result_tests {
 #[cfg(test)]
 mod session_cursor_target_tests {
     use super::super::impl_::ToolState;
-    use super::{cursor_control_scope, reveal_pointer_action_for, CursorControlScope};
-    use serde_json::json;
-
-    #[test]
-    fn real_pointer_control_requires_explicit_desktop_scope() {
-        assert_eq!(cursor_control_scope(&json!({})), CursorControlScope::Agent);
-        assert_eq!(
-            cursor_control_scope(&json!({"scope": "window"})),
-            CursorControlScope::Agent
-        );
-        assert_eq!(
-            cursor_control_scope(&json!({"scope": "desktop"})),
-            CursorControlScope::Desktop
-        );
-    }
-
+    use super::reveal_pointer_action_for;
     #[tokio::test]
     async fn pointer_position_survives_an_unavailable_overlay() {
         let state = ToolState::new();

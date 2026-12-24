@@ -25,7 +25,7 @@
 #![cfg(target_os = "macos")]
 
 use cua_driver_core::cursor_hook::{set_cursor_hook_fn, CursorHookEvent};
-use platform_macos::cursor::state::CursorRegistry;
+use platform_macos::cursor::CursorRegistry;
 use std::sync::{Arc, Mutex};
 
 #[test]
@@ -136,6 +136,13 @@ fn cursor_events_are_emitted_from_exactly_one_place_in_this_adapter() {
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
     rs_files(&src, &mut files);
+    let shared = src
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("cursor-overlay/src");
+    rs_files(&shared, &mut files);
     assert!(!files.is_empty(), "expected to find adapter sources");
 
     let mut offenders = Vec::new();
@@ -150,7 +157,7 @@ fn cursor_events_are_emitted_from_exactly_one_place_in_this_adapter() {
             if line.contains("push_cursor_event") {
                 let _ = i;
                 offenders.push(
-                    file.strip_prefix(&src)
+                    file.strip_prefix(&shared)
                         .unwrap_or(file)
                         .display()
                         .to_string(),
@@ -161,7 +168,7 @@ fn cursor_events_are_emitted_from_exactly_one_place_in_this_adapter() {
 
     assert_eq!(
         offenders,
-        vec!["cursor/state.rs".to_string()],
+        vec!["lib.rs".to_string()],
         "cursor events must be pushed only from CursorRegistry::emit_cursor_event. \
          A direct push_cursor_event call elsewhere bypasses the empty-id and \
          session_end resurrection guards, which is the exact regression \

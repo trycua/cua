@@ -28,6 +28,26 @@ within a phase, including a worker draining after cancellation. Only the
 terminal state has an explicit self-loop. A timeout releases the lane with
 an unconfirmed outcome.
 
+## Choosing a desktop mode
+
+The host selects a desktop policy for the request. On an isolated desktop,
+foreground delivery borrows focus and hands it back. On a foreground desktop,
+an action explicitly requesting background delivery still takes the guarded
+route. Dispatch drains an earlier loan before direct input, even for the same
+target. A direct action invalidates earlier activation watches. Cursor
+visualization on that route requires an explicit session opt-in.
+
+The `desktop_mode` model covers two actions on one target, either host policy,
+three delivery choices, cursor opt-in, cancellation, user intervention and
+a delayed compensation decision. It abstracts a native restore to admission
+of the request, with no guarantee that the window manager will honor it.
+The models below cover native loan lifecycle, events and timeouts separately.
+
+EveryState and TLC reached 458 distinct states with no deadlocks. Seven
+negative controls cover a wire override of host policy, skipping handback,
+arming a foreground loan, drawing an unsolicited cursor, accepting a stale
+watch, ignoring a user switch and sending after cancellation.
+
 ## Verification history
 
 Both EveryState 0.3.1 and Java TLC 2.19 (tla2tools 1.7.4) ran with
@@ -184,12 +204,13 @@ each manifest row.
 ```bash
 set -eu
 skill=.cursor/skills/formally-verify-cua-driver
+"$skill/scripts/check-models.sh" desktop_mode
 "$skill/scripts/check-models.sh" desktop_state
 "$skill/scripts/check-models.sh" desktop_watch
 "$skill/scripts/check-models.sh" desktop_handback
 while IFS=$'\t' read -r spec cfg expected; do
     case "$spec" in
-        cua-driver/desktop_state.tla|cua-driver/desktop_watch.tla|cua-driver/desktop_handback.tla) ;;
+        cua-driver/desktop_mode.tla|cua-driver/desktop_state.tla|cua-driver/desktop_watch.tla|cua-driver/desktop_handback.tla) ;;
         *) continue ;;
     esac
     log=$(mktemp)

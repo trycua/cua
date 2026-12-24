@@ -19,17 +19,11 @@
 //!   the target pid.
 
 use crate::ax::snapshot::{ClickTarget, RetainedElement};
-use async_trait::async_trait;
-use cua_driver_contract::ClickButton;
+
 use cua_driver_core::background_input::BackgroundAction;
 use cua_driver_core::desktop_state::{desktop, spawn_blocking, Dispatch};
-use cua_driver_core::{
-    protocol::ToolResult,
-    tool::{Tool, ToolDef},
-    tool_args::parse_legacy_click_input,
-};
+use cua_driver_core::protocol::ToolResult;
 use serde_json::Value;
-use std::sync::Arc;
 
 use crate::apps;
 use crate::ax::bindings::{
@@ -150,18 +144,6 @@ fn identity_refusal() -> ToolResult {
         "status": "refused", "refusal": { "code": "stale_element_token", "message": message }
     }))
 }
-
-pub struct ClickTool {
-    pub(super) state: Arc<ToolState>,
-}
-
-impl ClickTool {
-    pub fn new(state: Arc<ToolState>) -> Self {
-        Self { state }
-    }
-}
-
-static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 
 /// Focus posture for the raw pixel transport after AX hit-testing has failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -967,7 +949,7 @@ fn background_pixel_restore_pid(
 /// different app here; the wildcard suppression lease handles genuine side
 /// effects.
 pub(super) async fn restore_user_focus_after_background_pixel(
-    undo: crate::focus_arbiter::UndoWatch,
+    undo: cua_driver_core::desktop_state::UndoWatch,
     pid: i32,
     prior_front: Option<i32>,
     prior_key_wid: Option<u32>,
@@ -984,8 +966,10 @@ pub(super) async fn restore_user_focus_after_background_pixel(
         pid,
         apps::frontmost_pid(),
     )
-    .filter(|_| undo.decide() == crate::focus_arbiter::Decision::Undo)
-    {
+    .filter(|_| {
+        undo.decide(crate::focus_guard::user_switched_recently)
+            == cua_driver_core::desktop_state::Decision::Undo
+    }) {
         let _ = apps::reactivate_app(previous_pid);
         wait_until_frontmost(previous_pid, std::time::Duration::from_millis(300)).await;
         true
@@ -1047,123 +1031,47 @@ async fn wait_until_frontmost(pid: i32, budget: std::time::Duration) -> bool {
     }
 }
 
-fn def() -> &'static ToolDef {
-    DEF.get_or_init(|| ToolDef {
-        name: "click".into(),
-        description: "Use element_token from the latest AX tree for this window. For custom surfaces use visible \
-            window screenshot x/y. Right-click on a token uses \
-            AXShowMenu. A double-click uses AXOpen where advertised, otherwise the element centre. Middle-click uses its centre. Use show_alternate_ui for supported hover \
-            controls.\n\
-            \n\
-            A popup press waits up to 1 s for items and leaves the menu open. Prefer set_value for a \
-            known choice. Background presses that would raise a web select or covered popup are \
-            refused (select_menu_would_raise_window or background_unavailable with \
-            popup_menu_would_raise_window). A menu button can raise its window. It waits for 3 s of \
-            keyboard and button inactivity and 0.5 s of pointer inactivity. After 8 s, user_busy means \
-            nothing was sent.".into(),
-        input_schema: serde_json::json!({
-            "type": "object",
-            // `pid` is conditionally required — needed for window/element clicks
-            // but omitted for windowless `scope:"desktop"` clicks — so it is NOT
-            // in `required`; the code validates it with a clear error when needed.
-            // (Keeps the contract consistent across platforms; see
-            // cua_driver_core::tool_schema.)
-            "required": [],
-            "properties": {
-                "session": cua_driver_core::tool_schema::session_schema(),
-                "pid":           { "type": "integer", "description": "Target process ID. Optional with element_token (it carries the pid)." },
-                "window_id":     { "type": "integer", "description": "Target window ID. Omit with element_token." },
-                "element_token": cua_driver_core::tool_schema::element_token_schema(),
-                "capture_id": { "type": "string", "description": "Optional capture ID from get_window_state or get_desktop_state. With x,y it is consumed atomically; stale or mismatched captures are refused." },
-                "x":             { "type": "number",  "description": "X in screenshot pixels (get_window_state PNG, or get_desktop_state PNG for a desktop target)." },
-                "y":             { "type": "number",  "description": "Y in screenshot pixels from the image selected by target." },
-                "action":        { "type": "string",  "description": "AX action: press (default), show_menu, pick, confirm, cancel, open, show_alternate_ui, show_default_ui; or an element's published custom_actions name or raw envelope. show_alternate_ui reveals hover-only controls on an element that lists it, without the pointer." },
-                "button": cua_driver_core::tool_schema::click_button_schema(),
-                "count":         { "type": "integer", "description": "Left clicks (1–3). Default 1." },
-                "modifier": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "description": "Modifier keys: cmd, shift, option/alt, ctrl."
-                },
-                "debug_image_out": {
-                    "type": "string",
-                    "description": "Write a screenshot with a crosshair at (x, y) to this path. Needs window_id."
-                },
-                "delivery_mode": {
-                    "type": "string",
-                    "enum": ["background", "foreground"],
-                    "description": "Default \"background\" (no fronting). \"foreground\" briefly fronts the window, acts, then restores the prior app; needs window_id and is required for modified clicks. Escalate in order: AX element_token, background pixel, foreground, checking state between rungs; a click has no read-back except list-row selection."
-                },
-                "scope": {
-                    "type": "string",
-                    "enum": ["window", "desktop"],
-                    "description": "Default \"window\". \"desktop\": x,y with no pid/window_id are get_desktop_state screenshot pixels."
-                }
-            },
-            "additionalProperties": false
-        }),
-        read_only:   false,
-        destructive: true,
-        idempotent:  false,
-        open_world:  true,
-    })
-}
-
-#[async_trait]
-impl Tool for ClickTool {
-    fn def(&self) -> &ToolDef {
-        def()
-    }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
-        if args["button"] == "none" {
-            return self.hover(args).await;
-        }
+impl super::backend::Native {
+    pub(super) async fn deliver_click(
+        &self,
+        input: cua_driver_core::os_backend::Input<Self, cua_driver_core::os_backend::Click>,
+    ) -> ToolResult {
         // Fast path (CUA-3102): the guards below leave their check summary
         // here; it lands in the result under `fast_path`. Off by default.
         let mut fast_path = None;
-        let mut result = self.invoke_guarded(args, &mut fast_path).await;
+        let mut result = self.invoke_guarded(input, &mut fast_path).await;
         crate::fast_path_guard::annotate(&mut result, fast_path);
         result
     }
 }
 
-impl ClickTool {
-    async fn invoke_guarded(&self, args: Value, fast_path: &mut Option<Value>) -> ToolResult {
+impl super::backend::Native {
+    async fn invoke_guarded(
+        &self,
+        input: cua_driver_core::os_backend::Input<Self, cua_driver_core::os_backend::Click>,
+        fast_path: &mut Option<Value>,
+    ) -> ToolResult {
+        use cua_driver_core::os_backend::{Click, Input};
         use cua_driver_core::tool_args::ArgsExt;
-
-        // ── Window-less screen-absolute branch (scope="desktop") ──────
-        // x,y given with NO pid and NO window_id → the coordinates are TRUE
-        // SCREEN pixels. This is the foreground, vision-driven desktop-scope
-        // path. Require an explicit desktop target for screen coordinates.
-        let has_pid = args.get("pid").map(|v| !v.is_null()).unwrap_or(false);
-        let has_window_id = args.get("window_id").map(|v| !v.is_null()).unwrap_or(false);
-        let has_xy = args.get("x").map(|v| v.is_number()).unwrap_or(false)
-            && args.get("y").map(|v| v.is_number()).unwrap_or(false);
-        let capture_id = args.opt_str("capture_id");
-        if capture_id.is_some() && !has_xy {
-            return ToolResult::error("click.capture_id requires pixel coordinates x and y.")
-                .with_structured(serde_json::json!({ "code": "invalid_arguments" }));
-        }
-        if has_xy && !has_pid && !has_window_id {
-            let scope = args.str_or("scope", "window");
-            if scope != "desktop" {
-                return ToolResult::error(
-                    "click requires a window target for window pixels. For screen pixels from \
-                     get_desktop_state, pass a desktop target with display_id=\"primary\".",
-                )
-                .with_structured(serde_json::json!({
-                    "code": "desktop_scope_disabled",
-                    "scope": scope,
-                    "suggestion": "pass target={\"kind\":\"desktop\",\"display_id\":\"primary\"}",
-                }));
-            }
-            let input = match parse_legacy_click_input(&args) {
-                Ok(input) => input,
-                Err(result) => return result,
-            };
-            let sx_shot = input.x;
-            let sy_shot = input.y;
+        let Input {
+            args,
+            desktop,
+            pid,
+            window_id,
+            element: resolved,
+            point,
+            delivery,
+            action:
+                Click {
+                    button,
+                    count,
+                    modifiers,
+                    action,
+                    capture_id,
+                },
+        } = input;
+        if desktop {
+            let (sx_shot, sy_shot) = point.expect("desktop click requires a point");
             // ── Desktop-screenshot pixels → logical screen points ──────────────
             // The vision invariant: the pixel an agent reads off the screenshot it
             // was handed is the pixel that gets clicked. `get_desktop_state`
@@ -1187,33 +1095,24 @@ impl ClickTool {
             } else {
                 super::desktop_screenshot_point(sx_shot, sy_shot)
             };
-            let button = input
-                .button
-                .unwrap_or(ClickButton::Left)
-                .as_str()
-                .to_owned();
-            let count = input.count.unwrap_or(1) as usize;
-            if count == 0 {
-                return ToolResult::error("click.count must be at least 1.")
-                    .with_structured(serde_json::json!({ "code": "invalid_arguments" }));
-            }
             if let Some(refusal) =
                 super::desktop_pointer_guard::check("click", &args, vec![(sx, sy)]).await
             {
                 return refusal;
             }
             // Glide the session's agent cursor to the screen point for visibility.
-            let cursor_key = super::cursor_tools::resolve_cursor_key(&args);
-            crate::cursor::overlay::animate_cursor_to(cursor_key.clone(), sx, sy).await;
-            self.state
-                .cursor_registry
-                .update_position(&cursor_key, sx, sy);
-            // Press edge for the agent-cursor overlay (renders a click pulse on
-            // viewers via the cursor hook).
-            self.state.cursor_registry.note_press(&cursor_key, sx, sy);
-
+            if Dispatch::draw_cursor() {
+                let cursor_key = super::cursor_tools::resolve_cursor_key(&args);
+                crate::cursor::overlay::animate_cursor_to(cursor_key.clone(), sx, sy).await;
+                self.state
+                    .cursor_registry
+                    .update_position(&cursor_key, sx, sy);
+                // Press edge for the agent-cursor overlay (renders a click pulse on
+                // viewers via the cursor hook).
+                self.state.cursor_registry.note_press(&cursor_key, sx, sy);
+            }
             let btn = button.clone();
-            let desktop_modifiers: Vec<String> = args.str_array("modifier");
+            let desktop_modifiers = modifiers;
             let prompt = PromptInput::from_args(&args);
             let result = spawn_blocking(move || -> anyhow::Result<()> {
                 // Desktop scope is explicitly foreground and vision-driven: post
@@ -1251,72 +1150,22 @@ impl ClickTool {
             };
         }
 
-        let pid = match super::target_pid(&self.state, &args) {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
-        // Resolve this action's cursor key so its click-pulse / glide land on
-        // the calling session's cursor, not the shared "default" one.
+        let pid = pid as i32;
         let cursor_key = super::cursor_tools::resolve_cursor_key(&args);
-
-        let window_id_arg = args.opt_u64("window_id");
-        let resolved = match self.state.snapshots.resolve(pid, &args) {
-            Ok(r) => r,
-            Err(e) => return e,
-        };
-        let (element_index, window_id, element_guard) = resolved.into_parts(window_id_arg);
-        if capture_id.is_some() && element_guard.is_some() {
-            return ToolResult::error(
-                "click.capture_id is valid only for the pixel x,y path, not element actions.",
-            )
-            .with_structured(serde_json::json!({ "code": "invalid_arguments" }));
-        }
+        let (element_index, window_id, element_guard) = resolved.into_parts(window_id);
         let window_id = match super::native_window_id(window_id) {
             Ok(window_id) => window_id,
             Err(error) => return error,
         };
-        let x = args
-            .opt_f64("x")
-            .or_else(|| args.opt_i64("x").map(|i| i as f64));
-        let y = args
-            .opt_f64("y")
-            .or_else(|| args.opt_i64("y").map(|i| i as f64));
-        let action = args.str_or("action", "press");
+        let (x, y) = point.unzip();
         if element_guard.is_none() {
             if let Err(error) = validate_click_action(&action, None) {
                 return ToolResult::error(format!("click: {error}"));
             }
         }
-        // Surface 5: optional `button` arg, default "left" preserves legacy behaviour.
-        // Pixel path: routes to left/right/middle CGEvent primitives.
-        // AX path: "right" delegates to AXShowMenu;
-        // "middle" has no AX equivalent and falls back to a pixel middle-click
-        // at the element's screen-space center.
-        let button_str = args.str_or("button", "left").to_lowercase();
-        // delivery_mode: per-call ladder rung. Foreground briefly activates the
-        // target for both AX and pixel paths, then restores the prior app.
-        let delivery_mode = super::DeliveryMode::parse(args.opt_str("delivery_mode").as_deref());
-        // Reject unknown buttons explicitly so silent left-click fall-through can't
-        // mask a typo. Keep "" → default left for old clients that never sent the field.
-        if !matches!(button_str.as_str(), "" | "left" | "right" | "middle") {
-            return ToolResult::error(format!(
-                "click: unknown button \"{button_str}\" — expected one of left, right, middle."
-            ));
-        }
-        let button_str = if button_str.is_empty() {
-            "left".to_string()
-        } else {
-            button_str
-        };
-        let count = args.u64_or("count", 1) as usize;
-        if !(1..=3).contains(&count) || count > 1 && (button_str != "left" || action != "press") {
-            return ToolResult::error(
-                "click.count must be 1–3. Multiple clicks require a left press.",
-            );
-        }
-
+        let button_str = button;
+        let delivery_mode = delivery;
         let debug_image_out = args.opt_str("debug_image_out");
-        let modifiers: Vec<String> = args.str_array("modifier");
 
         // PID-routed key transitions can look correct for one AX poll and then
         // collapse to a plain click once AppKit resolves the gesture. Refuse
@@ -1459,77 +1308,54 @@ impl ClickTool {
                 }
             }
 
-            if let Some(ref capture_id) = capture_id {
-                let wid = match window_id {
-                    Some(window_id) => window_id,
-                    None => {
-                        return ToolResult::error(
-                            "window capture_id requires the matching pid and window_id.",
-                        )
-                        .with_structured(serde_json::json!({ "code": "invalid_arguments" }));
-                    }
-                };
-                match self
-                    .state
-                    .capture_bindings
-                    .admit_window_click(capture_id, &args, pid, wid, cx, cy)
-                {
-                    Ok((action_x, action_y)) => {
-                        cx = action_x;
-                        cy = action_y;
-                    }
-                    Err(refusal) => return refusal,
-                }
-            } else {
+            if capture_id.is_none() {
                 let ratio = match super::screenshot_scale(&self.state, &args, pid, window_id) {
                     Ok(ratio) => ratio,
                     Err(refusal) => return refusal,
                 };
-                // Coordinates are in the downscaled image space; scale back to native pixels.
                 cx *= ratio;
                 cy *= ratio;
             }
 
-            // ── Window-local → screen coordinate translation ──────────────────
-            // `click_at_xy` accepts screen-space coordinates (top-left origin).
-            // Callers supply window-local screenshot pixels; `px_frame` adds the
-            // window's screen-origin (and divides out the Retina backing scale)
-            // to produce the final screen position, or refuses when the window
-            // has no live frame — see px_frame's module docs for why there is
-            // no screen-absolute fallback.
-            //
-            // win_local_x/y: window-local logical-pixel coords used when the
-            // Chromium recipe falls back to public PID posting. Its SkyLight
-            // route uses the translated screen coordinates instead.
+            // One exact-owner lookup and one set of dimensions for admission
+            // and translation. Neither step can independently recapture.
             let (screen_x, screen_y, win_local_x, win_local_y) = if let Some(wid) = window_id {
-                match super::px_frame::resolve_or_refuse(wid).await {
-                    Ok(frame) => {
-                        let (sx, sy, lx, ly) = frame.to_screen(cx, cy);
-                        // A window-local point outside the live frame would
-                        // dispatch onto whatever occupies that screen point —
-                        // the same wrong-surface misclick class as #2237.
-                        // Refuse in background, where the caller cannot see
-                        // what is actually under the translated point.
-                        if !delivery_mode.is_foreground()
-                            && (lx < 0.0
-                                || ly < 0.0
-                                || lx > frame.bounds.width
-                                || ly > frame.bounds.height)
-                        {
-                            return ToolResult::error(format!(
-                                "click: window-local point ({lx:.1}, {ly:.1}) pt lies outside \
-                                 window {wid}'s {:.0}×{:.0} pt frame; background delivery \
-                                 refused. Re-read coordinates from a fresh get_window_state \
-                                 screenshot.",
-                                frame.bounds.width, frame.bounds.height
-                            ));
-                        }
-                        (sx, sy, lx, ly)
-                    }
+                let frame = match super::px_frame::resolve_or_refuse(pid, wid).await {
+                    Ok(frame) => frame,
                     Err(refusal) => return refusal,
+                };
+                if let Some(id) = &capture_id {
+                    (cx, cy) = match self.state.capture_bindings.admit_window_click(
+                        id,
+                        &args,
+                        pid,
+                        wid,
+                        frame.native_size,
+                        (cx, cy),
+                    ) {
+                        Ok(point) => point,
+                        Err(refusal) => return refusal,
+                    }
                 }
+                let (sx, sy, lx, ly) = frame.to_screen(cx, cy);
+                if !delivery_mode.is_foreground()
+                    && (lx < 0. || ly < 0. || lx > frame.bounds.width || ly > frame.bounds.height)
+                {
+                    return ToolResult::error(format!(
+                        "click: window-local point ({lx:.1}, {ly:.1}) pt lies outside \
+                         window {wid}'s {:.0}×{:.0} pt frame; background delivery \
+                         refused. Re-read coordinates from a fresh get_window_state \
+                         screenshot.",
+                        frame.bounds.width, frame.bounds.height
+                    ));
+                }
+                (sx, sy, lx, ly)
+            } else if capture_id.is_some() {
+                return ToolResult::error(
+                    "window capture_id requires the matching pid and window_id.",
+                )
+                .with_structured(serde_json::json!({"code":"invalid_arguments"}));
             } else {
-                // No window_id → treat x,y as screen coordinates (legacy behaviour).
                 (cx, cy, cx, cy)
             };
 
@@ -1540,8 +1366,9 @@ impl ClickTool {
             // hit-test or routed events land on a same-process sibling. Gate
             // BEFORE the AX hit-test backend and any cursor/dispatch work.
             // delivery_mode:"foreground" stays the explicit last resort.
-            let mutation_lease_held = crate::background_mutation::held_by_current_task(pid);
-            let mutation_lease = if !delivery_mode.is_foreground() && !mutation_lease_held {
+            let mutation_lease = if !delivery_mode.is_foreground()
+                && !crate::background_mutation::held_by_current_task(pid)
+            {
                 if let Some(wid) = window_id {
                     match super::gate_background_window_action(
                         pid,
@@ -1658,7 +1485,7 @@ impl ClickTool {
         // the cursor is already sandwiched correctly while it glides in.
         // Both PX deliveries below (AX hit-test and routed events) share
         // this glide, so the cursor shows whichever one lands the click.
-        if let Some(wid) = window_id {
+        if let Some(wid) = window_id.filter(|_| Dispatch::draw_cursor()) {
             crate::cursor::overlay::send_command(
                 cursor_key.clone(),
                 cursor_overlay::OverlayCommand::PinAbove(wid as u64),
@@ -1690,14 +1517,16 @@ impl ClickTool {
                 return refusal;
             }
         }
-        crate::cursor::overlay::animate_cursor_to(cursor_key.clone(), screen_x, screen_y).await;
-        // Keep the registry in sync with the overlay (see AX path above).
-        self.state
-            .cursor_registry
-            .update_position(&cursor_key, screen_x, screen_y);
-        self.state
-            .cursor_registry
-            .note_press(&cursor_key, screen_x, screen_y);
+        if Dispatch::draw_cursor() {
+            crate::cursor::overlay::animate_cursor_to(cursor_key.clone(), screen_x, screen_y).await;
+            // Keep the registry in sync with the overlay (see AX path above).
+            self.state
+                .cursor_registry
+                .update_position(&cursor_key, screen_x, screen_y);
+            self.state
+                .cursor_registry
+                .note_press(&cursor_key, screen_x, screen_y);
+        }
 
         // A background PX action can still use an accessibility delivery
         // backend after resolving the requested screen point. This keeps
@@ -1729,7 +1558,7 @@ impl ClickTool {
                     // actionable target so hit-test misses fall through to
                     // the raw pixel path without double-suppression or an
                     // observation wait.
-                    let prior_front = apps::frontmost_pid();
+                    let prior_front = focus_guard::prior_front();
                     hit_test_prior_front = prior_front;
                     let snapshot = WindowChangeDetector::snapshot(prior_front);
                     let watch_page = watches_page_after_press();
@@ -1833,8 +1662,9 @@ impl ClickTool {
         // A pixel click can land on a "Sign In" button that opens a sheet
         // or a Safari link that activates a new tab — same side-effect
         // shape as the AX path, so we wrap identically.
-        let prior_front = effective_prior_front(hit_test_prior_front, apps::frontmost_pid(), pid);
-        let undo = crate::focus_arbiter::UndoWatch::arm();
+        let prior_front =
+            effective_prior_front(hit_test_prior_front, focus_guard::prior_front(), pid);
+        let undo = cua_driver_core::desktop_state::UndoWatch::arm();
         let snapshot = match activation_policy {
             PixelActivationPolicy::SuppressTarget => WindowChangeDetector::snapshot(prior_front),
             PixelActivationPolicy::AllowTargetWithoutRaise => {
@@ -2230,7 +2060,7 @@ fn apply_shadow_occlusion(fast_path: &mut Option<Value>, summary: Value) {
 }
 
 /// Translate a pixel-delivery failure into its tool result, preserving the
-/// occlusion refusal's own `fast_path` payload so `ClickTool::invoke` does not
+/// occlusion refusal's own `fast_path` payload so the click handler does not
 /// overwrite it with the stale pre-activation `guard_pixel` summary.
 fn pixel_delivery_error_result(
     error: &anyhow::Error,
@@ -2616,7 +2446,7 @@ impl ElementClick {
             }
         }
 
-        if let Some((cx, cy)) = center {
+        if let Some((cx, cy)) = center.filter(|_| !self.cursor_key.is_empty()) {
             let key = &self.cursor_key;
             crate::cursor::overlay::send_command(
                 key.clone(),
@@ -2638,7 +2468,7 @@ impl ElementClick {
             });
         }
 
-        let prior = apps::frontmost_pid();
+        let prior = focus_guard::prior_front();
         let snapshot = if self.foreground {
             WindowChangeDetector::snapshot_without_suppression(prior)
         } else {
@@ -4395,7 +4225,8 @@ mod tests {
 
     #[test]
     fn schema_advertises_button_enum() {
-        let d = def();
+        let d = cua_driver_core::os_backend::Operation::Click
+            .definition(cua_driver_contract::Platform::Macos);
         let props = d.input_schema.get("properties").expect("properties");
         let button = props.get("button").expect("button field present");
         let kind = button.get("type").and_then(|v| v.as_str());

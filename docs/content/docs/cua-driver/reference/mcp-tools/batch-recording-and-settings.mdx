@@ -44,6 +44,11 @@ a 64 KiB script. It is on by default. Whoever runs the driver turns it off with
 (`CUA_DRIVER_EXPERIMENTAL_SCRIPT=0` and `"experimental_script": false` also work); `set_config` cannot
 change it.
 
+`app.query(...)` returns an array of at most 50 matches across the app's queried windows, including
+addressable elements and matching display-only text rows. More matches throw a `CuaError` with
+`code: "query_limit"` instead of returning a partial list. Narrow the selector with `role`, `name`,
+or `text`; scripts may catch the error and issue a narrower query.
+
 ### `run_steps`
 
 Batch up to 64 known actions or checks in order (60 s total). Each action uses the same arguments and safeguards as a direct call. Results list each step and stop at the first failed lookup, action or check. Add `observe:{}` for a final window diff, even with one action. A blocking dialog may be read on failure. Intermediate reads are skipped. A final get_window_state becomes the observation.
@@ -79,7 +84,7 @@ Effect: destructive. Platforms: macOS, Linux, Windows.
 Run an async JavaScript function body for loops, branches or checks between actions. For a fixed sequence use run_steps. Await calls and return a JSON value. The sandbox provides `cua` only (no filesystem, network, process, timers or environment). Normal session, permission and approval checks apply. Failed calls throw CuaError.
 
 `cua.getApp(nameOrBundleId | {pid,windowId})` follows the frontmost window unless pinned. Also available are launch(nameOrBundleId), listApps(), listWindows(&#123;pid?&#125;), sleep(ms) and computer.target.
-`app.getState(opts?)` accepts get_window_state options. `app.query({role?,name?,text?})` returns matching elements across windows then display-only text rows. Use waitFor(&#123;role?,name?,text?,gone?,value?,timeout_ms?&#125;) or verify(predicate | predicates) for checks.
+`app.getState(opts?)` accepts get_window_state options. `app.query({role?,name?,text?})` returns matching elements across windows then display-only text rows. More than 50 matches throw CuaError with code query_limit. Use waitFor(&#123;role?,name?,text?,gone?,value?,timeout_ms?&#125;) or verify(predicate | predicates) for checks.
 Use app.click(t), doubleClick(t), rightClick(t), typeText(text,t?), pressKey(key,t?), hotkey(keys), scroll(t,direction,amount?), setValue(t,value), drag([x,y],[x,y]). Target `t` can be &#123;role,name,nth?&#125; (fresh lookup, 3 s), an element token, a row from app.getState() or window pixels [x,y]. `cua.call(tool,args)` runs allowed driver tools.
 
 Returns the value, console output and call log. Errors include the line, call and reason. Heap limit 32 MiB.

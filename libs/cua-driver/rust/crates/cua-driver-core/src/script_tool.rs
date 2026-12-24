@@ -63,6 +63,7 @@ const THREAD_STACK_BYTES: usize = 16 * 1024 * 1024;
 const RETURN_TEXT_LIMIT: usize = 8_000;
 const CALL_TEXT_LIMIT: usize = 12_000;
 const IMAGES_KEPT: usize = 2;
+const MAX_QUERY_MATCHES: usize = 50;
 /// Extra time the engine thread gets to notice a deadline or cancel.
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(1_500);
 
@@ -162,7 +163,8 @@ impl Tool for RunScriptTool {
                 Also available are launch(nameOrBundleId), listApps(), listWindows({pid?}), sleep(ms) and \
                 computer.target.\n\
                 `app.getState(opts?)` accepts get_window_state options. `app.query({role?,name?,text?})` \
-                returns matching elements across windows then display-only text rows. Use \
+                returns matching elements across windows then display-only text rows. \
+                More than 50 matches throw CuaError with code query_limit. Use \
                 waitFor({role?,name?,text?,gone?,value?,timeout_ms?}) or verify(predicate | predicates) \
                 for checks.\n\
                 Use app.click(t), doubleClick(t), rightClick(t), typeText(text,t?), pressKey(key,t?), \
@@ -587,6 +589,19 @@ impl<'a> Api<'a> {
                 .await
                 .map_err(|miss| HostError::new(miss.message, miss.code))?;
             let window_json = json!({"window_id": resolved.window_id, "title": resolved.title});
+            let mut append = |mut row: Value| -> Result<(), HostError> {
+                if found.len() >= MAX_QUERY_MATCHES {
+                    return Err(HostError::new(
+                        format!(
+                            "app.query found more than {MAX_QUERY_MATCHES} matches; narrow the selector with role, name, or text"
+                        ),
+                        "query_limit",
+                    ));
+                }
+                row["window"] = window_json.clone();
+                found.push(row);
+                Ok(())
+            };
             if spec.text.is_none() {
                 for element in locate::matches(&read, &spec) {
                     let mut out = Map::new();
@@ -603,19 +618,13 @@ impl<'a> Api<'a> {
                             out.insert(key.to_owned(), value.clone());
                         }
                     }
-                    out.insert("window".into(), window_json.clone());
-                    found.push(Value::Object(out));
+                    append(Value::Object(out))?;
                 }
             }
-            for mut row in locate::display_rows(&read, &spec) {
-                row["window"] = window_json.clone();
-                found.push(row);
-            }
-            if found.len() >= 50 {
-                break;
+            for row in locate::display_rows(&read, &spec) {
+                append(row)?;
             }
         }
-        found.truncate(50);
         Ok(Value::Array(found))
     }
 

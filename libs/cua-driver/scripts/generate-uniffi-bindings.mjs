@@ -58,7 +58,9 @@ function buildNativeLibrary() {
   // Use this build's artifact, not a guessed target directory or a stale library.
   // Cargo already resolves config files, environment overrides and target triples.
   const libraries = new Set()
-  for (const line of result.stdout.split("\n").filter(Boolean)) {
+  for (const line of result.stdout.split("\n")) {
+    // Procedural macros can write ordinary text alongside Cargo's JSON messages.
+    if (!line.startsWith("{")) continue
     const artifact = JSON.parse(line)
     if (
       artifact.reason !== "compiler-artifact"

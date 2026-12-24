@@ -85,12 +85,15 @@ childProcess.spawnSync = (command, args, options) => {
     if (process.env.CUA_TEST_MODE === "ambiguous") {
       messages.push({ ...artifact, filenames: [process.env.CUA_TEST_LIBRARY + ".other.dll"] });
     }
+    let stdout = messages.map(message => JSON.stringify(message)).join("\n") + "\n";
+    if (process.env.CUA_TEST_MODE === "noisy") {
+      stdout = "hello from a proc macro\n" + stdout + "proc macro finished\n";
+    }
     return {
       status: process.env.CUA_TEST_MODE === "signalled" ? null
         : process.env.CUA_TEST_MODE === "failed" ? 1 : 0,
       signal: process.env.CUA_TEST_MODE === "signalled" ? "SIGTERM" : null,
-      stdout: process.env.CUA_TEST_MODE === "malformed" ? "not JSON\n"
-        : messages.map(message => JSON.stringify(message)).join("\n") + "\n",
+      stdout: process.env.CUA_TEST_MODE === "malformed" ? "{invalid JSON}\n" : stdout,
     };
   }
   assert.equal(args[args.indexOf("--library") + 1], process.env.CUA_TEST_LIBRARY);
@@ -191,7 +194,7 @@ def test_windows_generator_preserves_paths_and_canonical_normalization(tmp_path:
 
 
 @pytest.mark.parametrize("platform", ["darwin", "linux", "win32"])
-@pytest.mark.parametrize("mode", ["fresh", "cached"])
+@pytest.mark.parametrize("mode", ["fresh", "cached", "noisy"])
 def test_both_generators_use_the_reported_artifact(
     tmp_path: Path, platform: str, mode: str
 ) -> None:
@@ -227,6 +230,8 @@ def test_bad_build_never_falls_back_to_a_stale_library(tmp_path: Path, mode: str
         library.unlink()
     result = _run_generator(script, environment)
     assert result.returncode != 0
+    if mode == "malformed":
+        assert "SyntaxError" in result.stderr
     assert len(calls.read_text().splitlines()) == 1
     assert not (script.parent.parent / "python" / "src").exists()
     assert not (script.parent.parent / "typescript" / "src").exists()

@@ -68,6 +68,9 @@ final class TelemetryClient: @unchecked Sendable {
     static let requestTimeout: TimeInterval = 3
     static let flushTimeout: TimeInterval = 1.5
     static let lifecycleRetryBackoff: TimeInterval = 15 * 60
+    static let dailyQuotaLockTimeout: Duration = .milliseconds(50)
+    static let dailyQuotaLockRetryInterval: Duration = .milliseconds(2)
+    static let maxDailyQuotaFileBytes = 4_096
     static let schemaVersion = 3
     static let processSessionId = UUID().uuidString
     static let allowedInstallChannels: Swift.Set<String> = [
@@ -849,7 +852,9 @@ final class TelemetryClient: @unchecked Sendable {
         return false
       }
 
-      var state = loadDailyQuotaState(defaultDay: today)
+      guard var state = loadDailyQuotaState(defaultDay: today) else {
+        return false
+      }
       if state.day != today {
         state = DailyQuotaState(day: today, count: 0)
       }
@@ -882,27 +887,104 @@ final class TelemetryClient: @unchecked Sendable {
       return nil
     }
 
-    let descriptor = Darwin.open(dailyQuotaLockURL.path, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
+    let descriptor = Darwin.open(
+      dailyQuotaLockURL.path,
+      O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK,
+      S_IRUSR | S_IWUSR
+    )
     guard descriptor >= 0 else {
       debugLog("Failed to open daily quota lock file")
       return nil
     }
+    var lockAcquired = false
     defer {
-      _ = flock(descriptor, LOCK_UN)
-      close(descriptor)
+      if lockAcquired {
+        _ = flock(descriptor, LOCK_UN)
+      }
+      _ = close(descriptor)
     }
 
-    while flock(descriptor, LOCK_EX) != 0 {
-      if errno == EINTR { continue }
-      debugLog("Failed to acquire daily quota lock")
+    var statInfo = stat()
+    guard fstat(descriptor, &statInfo) == 0, (statInfo.st_mode & S_IFMT) == S_IFREG else {
+      debugLog("Daily quota lock path is not a regular file")
       return nil
     }
+
+    let clock = ContinuousClock()
+    let deadline = clock.now.advanced(by: Constants.dailyQuotaLockTimeout)
+    while flock(descriptor, LOCK_EX | LOCK_NB) != 0 {
+      let code = errno
+      if code == EINTR {
+        if clock.now < deadline { continue }
+        debugLog("Interrupted while acquiring daily quota lock")
+        return nil
+      }
+      guard code == EWOULDBLOCK || code == EAGAIN else {
+        debugLog("Failed to acquire daily quota lock")
+        return nil
+      }
+      let now = clock.now
+      guard now < deadline else {
+        debugLog("Timed out waiting for daily quota lock")
+        return nil
+      }
+      let sleepDuration = min(now.duration(to: deadline), Constants.dailyQuotaLockRetryInterval)
+      let (seconds, attoseconds) = sleepDuration.components
+      var interval = timespec(tv_sec: Int(seconds), tv_nsec: Int(attoseconds / 1_000_000_000))
+      if interval.tv_sec > 0 || interval.tv_nsec > 0 {
+        _ = nanosleep(&interval, nil)
+      }
+    }
+    lockAcquired = true
 
     return body()
   }
 
-  private func loadDailyQuotaState(defaultDay: String) -> DailyQuotaState {
-    guard let data = try? Data(contentsOf: dailyQuotaURL),
+  /// Returns `nil` when the quota file cannot be opened safely (for example,
+  /// when it is a symlink or non-regular file) so callers fail closed.
+  private func loadDailyQuotaState(defaultDay: String) -> DailyQuotaState? {
+    let descriptor = Darwin.open(
+      dailyQuotaURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+    guard descriptor >= 0 else {
+      if errno == ENOENT {
+        return DailyQuotaState(day: defaultDay, count: 0)
+      }
+      debugLog("Failed to open daily quota state file safely")
+      return nil
+    }
+    defer { _ = close(descriptor) }
+
+    var statInfo = stat()
+    guard fstat(descriptor, &statInfo) == 0, (statInfo.st_mode & S_IFMT) == S_IFREG else {
+      debugLog("Daily quota state path is not a regular file")
+      return nil
+    }
+
+    var data = Data()
+    var buffer = [UInt8](repeating: 0, count: 512)
+    var exceededLimit = false
+    while true {
+      let bytesRead = buffer.withUnsafeMutableBytes { rawBuffer -> Int in
+        guard let baseAddress = rawBuffer.baseAddress else { return 0 }
+        return Darwin.read(descriptor, baseAddress, rawBuffer.count)
+      }
+      if bytesRead > 0 {
+        data.append(contentsOf: buffer.prefix(bytesRead))
+        if data.count > Constants.maxDailyQuotaFileBytes {
+          exceededLimit = true
+          break
+        }
+      } else if bytesRead == 0 {
+        break
+      } else if errno == EINTR {
+        continue
+      } else {
+        debugLog("Failed to read daily quota state file")
+        return nil
+      }
+    }
+
+    guard !exceededLimit,
       let decoded = try? JSONDecoder().decode(DailyQuotaState.self, from: data),
       decoded.count >= 0
     else {
@@ -912,14 +994,98 @@ final class TelemetryClient: @unchecked Sendable {
   }
 
   private func saveDailyQuotaState(_ state: DailyQuotaState) -> Bool {
+    guard Self.isAbsentOrRegularFile(atPath: dailyQuotaURL.path) else {
+      debugLog("Daily quota state path is not a regular file")
+      return false
+    }
+
+    let data: Data
     do {
-      let data = try JSONEncoder().encode(state)
-      try data.write(to: dailyQuotaURL, options: .atomic)
-      return true
+      data = try JSONEncoder().encode(state)
     } catch {
       debugLog("Failed to persist daily quota state: \(error.localizedDescription)")
       return false
     }
+
+    let tempURL = homeDirectory.appendingPathComponent(
+      "\(Constants.dailyQuotaFileName).\(UUID().uuidString).tmp")
+    let tempDescriptor = Darwin.open(
+      tempURL.path,
+      O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC,
+      S_IRUSR | S_IWUSR
+    )
+    guard tempDescriptor >= 0 else {
+      debugLog("Failed to create temporary daily quota file")
+      return false
+    }
+
+    var renamed = false
+    defer {
+      if !renamed {
+        _ = unlink(tempURL.path)
+      }
+    }
+
+    var descriptorClosed = false
+    defer {
+      if !descriptorClosed {
+        _ = close(tempDescriptor)
+      }
+    }
+
+    guard fchmod(tempDescriptor, S_IRUSR | S_IWUSR) == 0 else {
+      debugLog("Failed to set permissions on temporary daily quota file")
+      return false
+    }
+
+    let wroteAll = data.withUnsafeBytes { rawBuffer -> Bool in
+      guard !rawBuffer.isEmpty else { return true }
+      guard let baseAddress = rawBuffer.baseAddress else { return false }
+      var totalWritten = 0
+      while totalWritten < rawBuffer.count {
+        let written = Darwin.write(
+          tempDescriptor, baseAddress.advanced(by: totalWritten), rawBuffer.count - totalWritten)
+        if written > 0 {
+          totalWritten += written
+        } else if written < 0 && errno == EINTR {
+          continue
+        } else {
+          return false
+        }
+      }
+      return true
+    }
+    guard wroteAll else {
+      debugLog("Failed to write temporary daily quota file")
+      return false
+    }
+
+    descriptorClosed = true
+    guard close(tempDescriptor) == 0 else {
+      debugLog("Failed to close temporary daily quota file")
+      return false
+    }
+
+    guard Self.isAbsentOrRegularFile(atPath: dailyQuotaURL.path) else {
+      debugLog("Daily quota state path is not a regular file")
+      return false
+    }
+
+    guard Darwin.rename(tempURL.path, dailyQuotaURL.path) == 0 else {
+      debugLog("Failed to persist daily quota state")
+      return false
+    }
+
+    renamed = true
+    return true
+  }
+
+  private static func isAbsentOrRegularFile(atPath path: String) -> Bool {
+    var statInfo = stat()
+    if lstat(path, &statInfo) != 0 {
+      return errno == ENOENT
+    }
+    return (statInfo.st_mode & S_IFMT) == S_IFREG
   }
 
   private static func utcDayString(for date: Date) -> String {

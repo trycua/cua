@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Testing
 
@@ -843,4 +844,155 @@ func processPersonProfileIsAlwaysFalse() async throws {
   #expect(await client.flush())
   #expect(await recorder.count() == 4)
   #expect(await recorder.allHaveNoPersonProfile())
+}
+
+@Test("daily quota lock rejects symlinks and non-regular files by failing closed")
+func dailyQuotaLockSymlinkFailsClosed() async throws {
+  let home = try telemetryTempDirectory()
+  defer { try? FileManager.default.removeItem(at: home) }
+  let targetDir = try telemetryTempDirectory()
+  defer { try? FileManager.default.removeItem(at: targetDir) }
+
+  let lockURL = home.appendingPathComponent(".telemetry_daily_quota.lock")
+  let quotaURL = home.appendingPathComponent(".telemetry_daily_quota")
+
+  // Symlink pointing to an existing regular file must not be followed.
+  let existingTarget = targetDir.appendingPathComponent("existing-target")
+  try "sentinel".write(to: existingTarget, atomically: true, encoding: .utf8)
+  try FileManager.default.createSymbolicLink(at: lockURL, withDestinationURL: existingTarget)
+
+  let recorder = TelemetryRequestRecorder()
+  let client = makeTestClient(home: home, recorder: recorder)
+  client.record(event: TelemetryEvent.run)
+  #expect(await client.flush())
+  #expect(await recorder.count() == 0)
+  #expect(!FileManager.default.fileExists(atPath: quotaURL.path))
+  #expect(try String(contentsOf: existingTarget, encoding: .utf8) == "sentinel")
+
+  // Dangling symlink must fail closed without creating its target.
+  try FileManager.default.removeItem(at: lockURL)
+  let missingTarget = targetDir.appendingPathComponent("missing-target")
+  try FileManager.default.createSymbolicLink(at: lockURL, withDestinationURL: missingTarget)
+
+  client.record(event: TelemetryEvent.run)
+  #expect(await client.flush())
+  #expect(await recorder.count() == 0)
+  #expect(!FileManager.default.fileExists(atPath: missingTarget.path))
+  #expect(!FileManager.default.fileExists(atPath: quotaURL.path))
+
+  // Non-regular entry (directory) at the lock path also fails closed.
+  try FileManager.default.removeItem(at: lockURL)
+  try FileManager.default.createDirectory(at: lockURL, withIntermediateDirectories: false)
+
+  client.record(event: TelemetryEvent.run)
+  #expect(await client.flush())
+  #expect(await recorder.count() == 0)
+  #expect(!FileManager.default.fileExists(atPath: quotaURL.path))
+
+  // A FIFO succeeds on non-blocking open and is rejected by the fstat regular-file check.
+  try FileManager.default.removeItem(at: lockURL)
+  try #require(mkfifo(lockURL.path, S_IRUSR | S_IWUSR) == 0)
+
+  client.record(event: TelemetryEvent.run)
+  #expect(await client.flush())
+  #expect(await recorder.count() == 0)
+  #expect(!FileManager.default.fileExists(atPath: quotaURL.path))
+}
+
+@Test("contended daily quota lock fails closed within a bounded window without hanging")
+func dailyQuotaLockContentionFailsClosed() async throws {
+  let home = try telemetryTempDirectory()
+  defer { try? FileManager.default.removeItem(at: home) }
+
+  let lockURL = home.appendingPathComponent(".telemetry_daily_quota.lock")
+  let descriptor = Darwin.open(
+    lockURL.path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, S_IRUSR | S_IWUSR)
+  try #require(descriptor >= 0)
+  try #require(flock(descriptor, LOCK_EX | LOCK_NB) == 0)
+  var released = false
+  defer {
+    if !released {
+      _ = flock(descriptor, LOCK_UN)
+      _ = close(descriptor)
+    }
+  }
+
+  let recorder = TelemetryRequestRecorder()
+  let client = makeTestClient(home: home, recorder: recorder)
+
+  let clock = ContinuousClock()
+  let started = clock.now
+  client.record(event: TelemetryEvent.run)
+  let elapsed = started.duration(to: clock.now)
+
+  #expect(await client.flush())
+  #expect(await recorder.count() == 0)
+  #expect(elapsed < .seconds(2))
+
+  // Once contention clears, subsequent events are recorded normally.
+  _ = flock(descriptor, LOCK_UN)
+  _ = close(descriptor)
+  released = true
+
+  client.record(event: TelemetryEvent.run)
+  #expect(await client.flush())
+  #expect(await recorder.count() == 1)
+}
+
+@Test("daily quota file uses 0600 permissions atomically and rejects symlinks")
+func dailyQuotaFilePermissionsAndSymlinkRejection() async throws {
+  let home = try telemetryTempDirectory()
+  defer { try? FileManager.default.removeItem(at: home) }
+  let targetDir = try telemetryTempDirectory()
+  defer { try? FileManager.default.removeItem(at: targetDir) }
+
+  let quotaURL = home.appendingPathComponent(".telemetry_daily_quota")
+  let recorder = TelemetryRequestRecorder()
+  let client = makeTestClient(home: home, recorder: recorder)
+
+  client.record(event: TelemetryEvent.run)
+  #expect(await client.flush())
+  #expect(await recorder.count() == 1)
+
+  var statInfo = stat()
+  #expect(lstat(quotaURL.path, &statInfo) == 0)
+  #expect((statInfo.st_mode & S_IFMT) == S_IFREG)
+  #expect((statInfo.st_mode & 0o777) == 0o600)
+
+  // A pre-existing file with looser permissions is tightened to 0600 on update.
+  try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: quotaURL.path)
+  client.record(event: TelemetryEvent.run)
+  #expect(await client.flush())
+  #expect(await recorder.count() == 2)
+  #expect(lstat(quotaURL.path, &statInfo) == 0)
+  #expect((statInfo.st_mode & 0o777) == 0o600)
+
+  // No temporary atomic-write files are left behind.
+  let entries = try FileManager.default.contentsOfDirectory(atPath: home.path)
+  #expect(entries.allSatisfy { !$0.hasSuffix(".tmp") })
+
+  // Symlink pointing to an existing file fails closed and leaves the target untouched.
+  try FileManager.default.removeItem(at: quotaURL)
+  let existingTarget = targetDir.appendingPathComponent("quota-target")
+  try #"{"day":"2025-12-24","count":0}"#.write(
+    to: existingTarget, atomically: true, encoding: .utf8)
+  try FileManager.default.createSymbolicLink(at: quotaURL, withDestinationURL: existingTarget)
+
+  client.record(event: TelemetryEvent.run)
+  #expect(await client.flush())
+  #expect(await recorder.count() == 2)
+  #expect(lstat(quotaURL.path, &statInfo) == 0)
+  #expect((statInfo.st_mode & S_IFMT) == S_IFLNK)
+  #expect(
+    try String(contentsOf: existingTarget, encoding: .utf8) == #"{"day":"2025-12-24","count":0}"#)
+
+  // Dangling symlink fails closed without creating its target.
+  try FileManager.default.removeItem(at: quotaURL)
+  let missingTarget = targetDir.appendingPathComponent("missing-quota-target")
+  try FileManager.default.createSymbolicLink(at: quotaURL, withDestinationURL: missingTarget)
+
+  client.record(event: TelemetryEvent.run)
+  #expect(await client.flush())
+  #expect(await recorder.count() == 2)
+  #expect(!FileManager.default.fileExists(atPath: missingTarget.path))
 }

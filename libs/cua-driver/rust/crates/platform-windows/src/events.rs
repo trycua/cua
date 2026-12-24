@@ -3,7 +3,7 @@
 
 //! Out-of-context WinEvents are delivered on the installing thread.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(target_os = "windows")]
 use std::sync::{mpsc, Mutex, OnceLock};
 
@@ -20,16 +20,48 @@ use windows::Win32::{
 
 type RectBounds = (i32, i32, i32, i32);
 
+/// Win32 `OBJID_CLIENT` (`-4`), kept target-independent so `FilterState` unit
+/// tests run on non-Windows hosts.
+const CLIENT_OBJECT_ID: i32 = -4;
+/// Bound the unpaired suppressed-menu ledger if a client emits
+/// `EVENT_SYSTEM_MENUSTART` without a matching `EVENT_SYSTEM_MENUEND`.
+const MAX_SUPPRESSED_CLIENT_MENUS: usize = 64;
+
+#[cfg(target_os = "windows")]
+const _: () = assert!(CLIENT_OBJECT_ID == OBJID_CLIENT.0);
+
+/// Whether a WinEvent targets a client-area MSAA/IAccessible2 descendant
+/// (`OBJID_CLIENT` with a negative unique child ID).
+///
+/// Chromium and Electron emit these via `AXPlatformNodeWin` using
+/// `-GetUniqueId()`. Electron's `AutofillPopupView` fires
+/// `EVENT_SYSTEM_MENUSTART` followed synchronously by `EVENT_SYSTEM_MENUEND`
+/// on an empty suggestion list whenever text is appended at the end of a field
+/// or an already-focused `<input>` is clicked, even though no menu enters menu
+/// mode and no popup remains open.
+///
+/// Native Win32 menus use `OBJID_MENU`, `OBJID_SYSMENU`, or `OBJID_WINDOW`
+/// with `CHILDID_SELF` (`0`) and set `GUI_INMENUMODE` / `GUI_POPUPMENUMODE` /
+/// `GUI_SYSTEMMENUMODE`. Real Chromium Views menus and ARIA menus still emit
+/// `EVENT_SYSTEM_MENUPOPUPSTART` / `EVENT_SYSTEM_MENUPOPUPEND`, which are
+/// never filtered here.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn is_client_descendant_menu(object: i32, child: i32) -> bool {
+    object == CLIENT_OBJECT_ID && child < 0
+}
+
 #[derive(Default)]
 struct FilterState {
     bounds: HashMap<u64, RectBounds>,
     known_visible: HashSet<u64>,
+    suppressed_client_menus: VecDeque<(u64, i32)>,
 }
 
 impl FilterState {
     fn seed(&mut self, initial: impl IntoIterator<Item = (u64, Option<RectBounds>)>) {
         self.bounds.clear();
         self.known_visible.clear();
+        self.suppressed_client_menus.clear();
         for (id, rect) in initial {
             if id != 0 {
                 self.known_visible.insert(id);
@@ -64,6 +96,41 @@ impl FilterState {
     fn record_hide(&mut self, id: u64) {
         self.known_visible.remove(&id);
         self.bounds.remove(&id);
+        self.suppressed_client_menus.retain(|&(win, _)| win != id);
+    }
+
+    /// Return `true` only when an `EVENT_SYSTEM_MENUSTART` should be published.
+    /// Suppresses client-area MSAA descendant notifications (`OBJID_CLIENT`,
+    /// `child < 0`) while the thread is not in Win32 menu mode, and remembers
+    /// `(id, child)` so its matching `EVENT_SYSTEM_MENUEND` is dropped too.
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    fn record_menu_start(&mut self, id: u64, object: i32, child: i32, in_menu_mode: bool) -> bool {
+        if is_client_descendant_menu(object, child) && !in_menu_mode {
+            if self.suppressed_client_menus.len() >= MAX_SUPPRESSED_CLIENT_MENUS {
+                self.suppressed_client_menus.pop_front();
+            }
+            self.suppressed_client_menus.push_back((id, child));
+            return false;
+        }
+        true
+    }
+
+    /// Return `true` only when an `EVENT_SYSTEM_MENUEND` should be published.
+    /// Drops only ends paired with a suppressed start; never gates on
+    /// `GetGUIThreadInfo`, because Win32 clears menu mode as a menu closes.
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    fn record_menu_end(&mut self, id: u64, object: i32, child: i32) -> bool {
+        if is_client_descendant_menu(object, child) {
+            if let Some(pos) = self
+                .suppressed_client_menus
+                .iter()
+                .rposition(|&entry| entry == (id, child))
+            {
+                self.suppressed_client_menus.remove(pos);
+                return false;
+            }
+        }
+        true
     }
 
     /// Return `true` only when a visible window's bounding rectangle changed
@@ -107,6 +174,20 @@ fn visible_window_bounds(hwnd: HWND) -> Option<RectBounds> {
         return None;
     }
     raw_window_bounds(hwnd).filter(|&(_, _, w, h)| w >= 2 && h >= 2)
+}
+
+#[cfg(target_os = "windows")]
+fn thread_in_menu_mode(hwnd: HWND) -> bool {
+    let tid = unsafe { GetWindowThreadProcessId(hwnd, None) };
+    if tid == 0 {
+        return false;
+    }
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetGUIThreadInfo(tid, &mut info) }.is_ok()
+        && (info.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE)).0 != 0
 }
 
 #[cfg(target_os = "windows")]
@@ -189,6 +270,18 @@ unsafe extern "system" fn changed(
         hwnd
     };
     let id = hwnd.0 as u64;
+    if kind == EVENT_SYSTEM_MENUSTART {
+        let in_menu_mode = is_client_descendant_menu(object, child) && thread_in_menu_mode(hwnd);
+        let mut state = filter_state().lock().unwrap_or_else(|p| p.into_inner());
+        if !state.record_menu_start(id, object, child, in_menu_mode) {
+            return;
+        }
+    } else if kind == EVENT_SYSTEM_MENUEND {
+        let mut state = filter_state().lock().unwrap_or_else(|p| p.into_inner());
+        if !state.record_menu_end(id, object, child) {
+            return;
+        }
+    }
     let window = Window {
         id,
         pid: crate::win32::window_owner_pid(id).unwrap_or_default(),
@@ -268,7 +361,7 @@ pub(crate) fn watch(_: Window) {
 
 #[cfg(test)]
 mod tests {
-    use super::FilterState;
+    use super::{FilterState, CLIENT_OBJECT_ID, MAX_SUPPRESSED_CLIENT_MENUS};
 
     #[test]
     fn filter_state_suppresses_hidden_tiny_duplicate_opens_and_non_geometric_moves() {
@@ -294,5 +387,63 @@ mod tests {
         // Hiding/destroying clears tracking so a later show emits again.
         state.record_hide(30);
         assert!(state.record_open(30, Some((200, 200, 400, 300))));
+    }
+
+    #[test]
+    fn filter_state_suppresses_non_menu_mode_client_descendant_menu_events() {
+        let mut state = FilterState::default();
+        const OBJID_WINDOW: i32 = 0;
+        const OBJID_SYSMENU: i32 = -1;
+        const OBJID_MENU: i32 = -3;
+
+        // Native Win32 menu-bar, system-menu, and popup-menu notifications
+        // pass regardless of cached thread menu-mode flags.
+        for object in [OBJID_WINDOW, OBJID_SYSMENU, OBJID_MENU] {
+            assert!(state.record_menu_start(100, object, 0, false));
+            assert!(state.record_menu_end(100, object, 0));
+        }
+
+        // Non-negative child IDs on OBJID_CLIENT also pass through.
+        for child in [0, 1] {
+            assert!(state.record_menu_start(100, CLIENT_OBJECT_ID, child, false));
+            assert!(state.record_menu_end(100, CLIENT_OBJECT_ID, child));
+        }
+
+        // Chromium/Electron client-area MSAA descendant events (negative IA2
+        // child ID) outside Win32 menu mode are suppressed as matched pairs.
+        assert!(!state.record_menu_start(100, CLIENT_OBJECT_ID, -42, false));
+        assert!(!state.record_menu_end(100, CLIENT_OBJECT_ID, -42));
+        // Once the suppressed pair is consumed, an unrelated later end passes.
+        assert!(state.record_menu_end(100, CLIENT_OBJECT_ID, -42));
+
+        // Nested/repeated starts with the same (hwnd, child) pair one-for-one.
+        assert!(!state.record_menu_start(100, CLIENT_OBJECT_ID, -9, false));
+        assert!(!state.record_menu_start(100, CLIENT_OBJECT_ID, -9, false));
+        assert!(!state.record_menu_end(100, CLIENT_OBJECT_ID, -9));
+        assert!(!state.record_menu_end(100, CLIENT_OBJECT_ID, -9));
+        assert!(state.record_menu_end(100, CLIENT_OBJECT_ID, -9));
+
+        // When the thread is genuinely in Win32 menu mode, both start and the
+        // closing end (after Win32 clears menu mode) are published.
+        assert!(state.record_menu_start(100, CLIENT_OBJECT_ID, -7, true));
+        assert!(state.record_menu_end(100, CLIENT_OBJECT_ID, -7));
+
+        // Hiding a window discards only that window's pending suppressed menu.
+        assert!(!state.record_menu_start(100, CLIENT_OBJECT_ID, -11, false));
+        assert!(!state.record_menu_start(200, CLIENT_OBJECT_ID, -11, false));
+        state.record_hide(100);
+        assert!(state.record_menu_end(100, CLIENT_OBJECT_ID, -11));
+        assert!(!state.record_menu_end(200, CLIENT_OBJECT_ID, -11));
+
+        // Ledger is bounded: overflowing evicts the oldest entry and keeps the newest.
+        for i in 1..=(MAX_SUPPRESSED_CLIENT_MENUS as i32 + 5) {
+            assert!(!state.record_menu_start(300, CLIENT_OBJECT_ID, -i, false));
+        }
+        assert!(state.record_menu_end(300, CLIENT_OBJECT_ID, -1));
+        assert!(!state.record_menu_end(
+            300,
+            CLIENT_OBJECT_ID,
+            -(MAX_SUPPRESSED_CLIENT_MENUS as i32 + 5),
+        ));
     }
 }

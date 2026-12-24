@@ -27,6 +27,7 @@ use tokio::{
 
 const FALLBACK: Duration = Duration::from_millis(160);
 const MIN_PERIOD: Duration = Duration::from_millis(80);
+const CARET_BLINK_WAIT: Duration = Duration::from_millis(1200);
 pub(super) const FIRST_FRAME: Duration = Duration::from_millis(450);
 
 /// Keep native anchors lossless. Only transcode the image sent to the caller,
@@ -169,7 +170,78 @@ struct Anchor {
     frame: Arc<Value>,
 }
 
-fn targets_match(anchor: &Value, latest: &Value, points: &[[u32; 2]]) -> bool {
+#[derive(Debug, PartialEq, Eq)]
+enum TargetMatch {
+    Match,
+    /// Only a single narrow, vertically contiguous caret-shaped bar differed
+    /// inside each mismatched target crop. Carries a digest of the mismatched
+    /// crops so `verify_pixels` waits for the exact original pixels to return
+    /// without accepting a third state inside any target crop.
+    CaretBlink([u8; 32]),
+    Changed,
+}
+
+fn crop_caret_shaped(
+    before: &image::DynamicImage,
+    after: &image::DynamicImage,
+    left: u32,
+    top: u32,
+    w: u32,
+    h: u32,
+) -> Option<bool> {
+    // Standard 1 px carets (up to 3 px for HiDPI scaling or thicker cursor
+    // settings). Allow a 2 px stub when a neighboring field's caret is clipped
+    // by the crop's top or bottom edge; otherwise require at least 6 px so
+    // isolated 1x1 pixels and tiny changes fail immediately.
+    const MAX_CARET_WIDTH: u32 = 3;
+    const MIN_CARET_HEIGHT: u32 = 6;
+    const MIN_EDGE_CARET_HEIGHT: u32 = 2;
+    const MAX_CARET_HEIGHT: u32 = 48;
+
+    let mut min_x = u32::MAX;
+    let mut max_x = 0u32;
+    let mut min_y = u32::MAX;
+    let mut max_y = 0u32;
+    let mut rows_with_diff = 0u32;
+
+    for y in top..top + h {
+        let mut row_changed = false;
+        for x in left..left + w {
+            if before.get_pixel(x, y) != after.get_pixel(x, y) {
+                row_changed = true;
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                if max_x - min_x + 1 > MAX_CARET_WIDTH {
+                    return None;
+                }
+            }
+        }
+        if row_changed {
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+            rows_with_diff += 1;
+            if max_y - min_y + 1 != rows_with_diff || rows_with_diff > MAX_CARET_HEIGHT {
+                return None;
+            }
+        }
+    }
+
+    if rows_with_diff == 0 {
+        return Some(false);
+    }
+    let touches_edge = min_y == top || max_y + 1 == top + h;
+    let min_height = if touches_edge {
+        MIN_EDGE_CARET_HEIGHT
+    } else {
+        MIN_CARET_HEIGHT
+    };
+    if rows_with_diff < min_height {
+        return None;
+    }
+    Some(true)
+}
+
+fn compare_targets(anchor: &Value, latest: &Value, points: &[[u32; 2]]) -> TargetMatch {
     // A 65-pixel square in the same image coordinates the actor used.
     const RADIUS: u32 = 32;
     let decode = |frame: &Value| {
@@ -180,20 +252,47 @@ fn targets_match(anchor: &Value, latest: &Value, points: &[[u32; 2]]) -> bool {
         image::load_from_memory_with_format(&png, image::ImageFormat::Png).ok()
     };
     let (Some(before), Some(after)) = (decode(anchor), decode(latest)) else {
-        return false;
+        return TargetMatch::Changed;
     };
     let (width, height) = before.dimensions();
-    before.dimensions() == after.dimensions()
-        && points.iter().all(|&[x, y]| {
-            if x >= width || y >= height {
-                return false;
+    if before.dimensions() != after.dimensions() {
+        return TargetMatch::Changed;
+    }
+    let mut any_caret = false;
+    for &[x, y] in points {
+        if x >= width || y >= height {
+            return TargetMatch::Changed;
+        }
+        let left = x.saturating_sub(RADIUS);
+        let top = y.saturating_sub(RADIUS);
+        let w = x.saturating_add(RADIUS + 1).min(width) - left;
+        let h = y.saturating_add(RADIUS + 1).min(height) - top;
+        match crop_caret_shaped(&before, &after, left, top, w, h) {
+            Some(false) => {}
+            Some(true) => any_caret = true,
+            None => return TargetMatch::Changed,
+        }
+    }
+    if !any_caret {
+        return TargetMatch::Match;
+    }
+    let mut hasher = Sha256::new();
+    for &[x, y] in points {
+        let left = x.saturating_sub(RADIUS);
+        let top = y.saturating_sub(RADIUS);
+        let w = x.saturating_add(RADIUS + 1).min(width) - left;
+        let h = y.saturating_add(RADIUS + 1).min(height) - top;
+        hasher.update(left.to_le_bytes());
+        hasher.update(top.to_le_bytes());
+        hasher.update(w.to_le_bytes());
+        hasher.update(h.to_le_bytes());
+        for py in top..top + h {
+            for px in left..left + w {
+                hasher.update(after.get_pixel(px, py).0);
             }
-            let left = x.saturating_sub(RADIUS);
-            let top = y.saturating_sub(RADIUS);
-            let w = x.saturating_add(RADIUS + 1).min(width) - left;
-            let h = y.saturating_add(RADIUS + 1).min(height) - top;
-            before.crop_imm(left, top, w, h) == after.crop_imm(left, top, w, h)
-        })
+        }
+    }
+    TargetMatch::CaretBlink(hasher.finalize().into())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -509,13 +608,86 @@ impl Camera {
         }
         // Decode only on a hash mismatch. Use the exact fresh sample above,
         // even if the preview advances while the blocking work runs.
-        if let (FrameCheck::Points(points), Some(anchor), Some(image)) =
+        if let (FrameCheck::Points(points), Some(anchor_data), Some(image)) =
             (check, &self.anchor, image)
         {
-            let before = anchor.frame.clone();
-            let points = points.clone();
-            if tokio::task::spawn_blocking(move || targets_match(&before, &image, &points)).await? {
-                return Ok(());
+            let before = anchor_data.frame.clone();
+            let pts = points.clone();
+            match tokio::task::spawn_blocking(move || compare_targets(&before, &image, &pts))
+                .await?
+            {
+                TargetMatch::Match => return Ok(()),
+                TargetMatch::Changed => {}
+                TargetMatch::CaretBlink(first_patch_hash) => {
+                    // A blinking caret inside or adjacent to a target crop may
+                    // be in its opposite phase. Wait briefly for the exact
+                    // original crop pixels to return; never accept a third crop
+                    // state, rebase onto a preview, or retry input.
+                    let deadline = Instant::now() + CARET_BLINK_WAIT;
+                    let mut seen_hash = latest;
+                    let mut next_nudge = Instant::now() + FALLBACK;
+                    loop {
+                        let now = Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        let wait_end = deadline.min(next_nudge);
+                        let sample = {
+                            match tokio::time::timeout_at(
+                                wait_end,
+                                self.film.wait_for(|f| {
+                                    f.ended || f.fault.is_some() || f.latest != seen_hash
+                                }),
+                            )
+                            .await
+                            {
+                                Ok(Ok(fresh)) => Some((
+                                    fresh.ended,
+                                    fresh.fault.clone(),
+                                    fresh.latest,
+                                    fresh.recent.back().map(|(_, img)| img.clone()),
+                                )),
+                                Ok(Err(_)) => anyhow::bail!("verification stream closed"),
+                                Err(_) => None,
+                            }
+                        };
+                        let Some((ended, fault, latest, image)) = sample else {
+                            let now = Instant::now();
+                            if now < deadline {
+                                // If the capture backend did not signal a
+                                // caret repaint, request a fresh sample at
+                                // the fallback cadence.
+                                self.request.send_modify(|d| d.actor = Some(now));
+                                next_nudge = now + FALLBACK;
+                                continue;
+                            }
+                            break;
+                        };
+                        ensure!(!ended, "verification stream ended");
+                        if let Some(reason) = fault {
+                            anyhow::bail!("{reason}");
+                        }
+                        if anchor.is_some() && latest == anchor {
+                            return Ok(());
+                        }
+                        let Some(image) = image else {
+                            break;
+                        };
+                        let before = anchor_data.frame.clone();
+                        let pts = points.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            compare_targets(&before, &image, &pts)
+                        })
+                        .await?
+                        {
+                            TargetMatch::Match => return Ok(()),
+                            TargetMatch::CaretBlink(hash) if hash == first_patch_hash => {
+                                seen_hash = latest;
+                            }
+                            TargetMatch::CaretBlink(_) | TargetMatch::Changed => break,
+                        }
+                    }
+                }
             }
         }
         anyhow::bail!("pixels changed")
@@ -726,6 +898,157 @@ mod tests {
                 "pixels changed"
             );
         }
+    }
+
+    fn png_with_pixels(width: u32, pixels: &[[u32; 2]]) -> Value {
+        let mut image = image::RgbaImage::from_pixel(width, 100, image::Rgba([0, 0, 0, 255]));
+        for &[x, y] in pixels {
+            image.put_pixel(x, y, image::Rgba([255, 255, 255, 255]));
+        }
+        let bytes = cua_driver_core::image_utils::encode_rgba_to_png(&image, width, 100).unwrap();
+        json!({"mimeType":"image/png","data":STANDARD.encode(bytes)})
+    }
+
+    #[tokio::test]
+    async fn caret_blink_inside_target_crop_waits_for_exact_return() {
+        let anchor = png_with_pixels(200, &[]);
+        let caret_pixels: Vec<[u32; 2]> = (45..58).map(|y| [40, y]).collect();
+        let caret = png_with_pixels(200, &caret_pixels);
+        let mut caret_plus_outside = caret_pixels;
+        caret_plus_outside.push([180, 10]);
+        let caret_outside = png_with_pixels(200, &caret_plus_outside);
+        let anchor_outside = png_with_pixels(200, &[[180, 10]]);
+        let target = FrameCheck::Points(vec![[50, 50]]);
+
+        // Direct return to the exact anchor frame (e.g. Win32 caret blink back).
+        let (sender, mut cam) = camera(&anchor);
+        let samples = async {
+            sender.send_modify(|f| {
+                f.push(Instant::now(), caret.clone());
+            });
+            tokio::task::yield_now().await;
+            sender.send_modify(|f| {
+                f.push(Instant::now(), anchor.clone());
+            });
+        };
+        let (res, ()) = tokio::join!(biased; cam.verify_pixels(&target), samples);
+        res.unwrap();
+
+        // Unrelated paint outside the crop produces the exact same target-crop
+        // caret digest, does not break the wait, and succeeds once the crop
+        // itself matches the anchor bit-for-bit.
+        assert_eq!(
+            compare_targets(&anchor, &caret, &[[50, 50]]),
+            compare_targets(&anchor, &caret_outside, &[[50, 50]]),
+        );
+        let (sender, mut cam) = camera(&anchor);
+        let samples = async {
+            sender.send_modify(|f| {
+                f.push(Instant::now(), caret.clone());
+            });
+            tokio::task::yield_now().await;
+            sender.send_modify(|f| {
+                f.push(Instant::now(), caret_outside);
+            });
+            tokio::task::yield_now().await;
+            sender.send_modify(|f| {
+                f.push(Instant::now(), anchor_outside);
+            });
+        };
+        let (res, ()) = tokio::join!(biased; cam.verify_pixels(&target), samples);
+        res.unwrap();
+
+        // A caret stub clipped by the top edge of the 65x65 crop (top = 18 for
+        // target y = 50, matching a neighboring text box above a button) also
+        // waits for exact return.
+        let clipped_caret = png_with_pixels(200, &[[40, 18], [40, 19], [40, 20]]);
+        let (sender, mut cam) = camera(&anchor);
+        let samples = async {
+            sender.send_modify(|f| {
+                f.push(Instant::now(), clipped_caret);
+            });
+            tokio::task::yield_now().await;
+            sender.send_modify(|f| {
+                f.push(Instant::now(), anchor.clone());
+            });
+        };
+        let (res, ()) = tokio::join!(biased; cam.verify_pixels(&target), samples);
+        res.unwrap();
+    }
+
+    #[tokio::test]
+    async fn non_caret_changes_third_crop_state_and_faults_fail_closed() {
+        let anchor = png_with_pixels(200, &[]);
+        let target = FrameCheck::Points(vec![[50, 50]]);
+
+        // 4 px wide bar and vertically gapped bar fail immediately as Changed.
+        let wide_bar: Vec<[u32; 2]> = (45..55)
+            .flat_map(|y| (40..44).map(move |x| [x, y]))
+            .collect();
+        let gapped_bar: Vec<[u32; 2]> = (45..50).chain(52..57).map(|y| [40, y]).collect();
+        for frame in [
+            png_with_pixels(200, &wide_bar),
+            png_with_pixels(200, &gapped_bar),
+        ] {
+            assert_eq!(
+                compare_targets(&anchor, &frame, &[[50, 50]]),
+                TargetMatch::Changed
+            );
+        }
+
+        // A third distinct state inside the crop fails immediately.
+        let caret = png_with_pixels(200, &(45..58).map(|y| [40, y]).collect::<Vec<_>>());
+        let shifted = png_with_pixels(200, &(45..58).map(|y| [45, y]).collect::<Vec<_>>());
+        for (next, expected) in [(Some(shifted), "pixels changed"), (None, "modal")] {
+            let (sender, mut cam) = camera(&anchor);
+            let samples = async {
+                sender.send_modify(|f| {
+                    f.push(Instant::now(), caret.clone());
+                });
+                tokio::task::yield_now().await;
+                sender.send_modify(|f| match next {
+                    Some(frame) => {
+                        f.push(Instant::now(), frame);
+                    }
+                    None => f.fail(Instant::now(), "modal".into()),
+                });
+            };
+            let (res, ()) = tokio::join!(biased; cam.verify_pixels(&target), samples);
+            assert_eq!(res.unwrap_err().to_string(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn permanent_caret_shaped_change_times_out_and_nudges_capture() {
+        let anchor = png_with_pixels(200, &[]);
+        let caret = png_with_pixels(200, &(45..58).map(|y| [40, y]).collect::<Vec<_>>());
+        let target = FrameCheck::Points(vec![[50, 50]]);
+        let (sender, mut cam) = camera(&anchor);
+        let mut demand = cam.request.subscribe();
+        let samples = async {
+            let initial_actor = demand.borrow_and_update().actor;
+            sender.send_modify(|f| {
+                f.push(Instant::now(), caret);
+            });
+            // Observe at least one fallback nudge after Reading::start.
+            let mut nudged = false;
+            let _ = tokio::time::timeout(CARET_BLINK_WAIT + FALLBACK, async {
+                while demand.changed().await.is_ok() {
+                    if let (Some(first), Some(later)) = (initial_actor, demand.borrow().actor) {
+                        if later > first {
+                            nudged = true;
+                            break;
+                        }
+                    }
+                }
+            })
+            .await;
+            nudged
+        };
+        let (res, nudged) = tokio::join!(biased; cam.verify_pixels(&target), samples);
+        assert_eq!(res.unwrap_err().to_string(), "pixels changed");
+        assert!(nudged, "expected fallback capture nudge during caret wait");
+        assert!(cam.request.borrow().actor.is_none());
     }
 
     #[tokio::test]

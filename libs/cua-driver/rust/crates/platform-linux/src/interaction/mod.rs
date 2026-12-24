@@ -422,12 +422,18 @@ pub fn with_x11_foreground<T>(
     )?;
     // Never re-activate after a loss, even between two SDK calls.
     let may_activate = worker.first && saved.id != xid;
-    let activated = foreground::activate(xid, opts, may_activate)?;
+    let activated = foreground::activate(xid, opts, may_activate);
+    // A revoked loan has no remaining probe budget. Surface its reason even
+    // when activation itself timed out or a notification races the probe.
+    worker.check()?;
+    let activated = activated?;
     // Re-check after activation (in case the screen locked while waiting for
     // focus). `LockState::Unknown` (an owned screensaver or live probe failed)
     // still refuses even though `activate` confirmed X11 focus, while
     // `LockState::Unavailable` (headless Xvfb) requires this confirmed focus.
-    admit_lock(policy::Scope::WindowInput, facts::Fact::Known(true))?;
+    let admission = admit_lock(policy::Scope::WindowInput, facts::Fact::Known(true));
+    worker.check()?;
+    admission?;
     activated.validate(&worker)?;
     let value = worker.run(body)?;
     let mut report = activated.report();

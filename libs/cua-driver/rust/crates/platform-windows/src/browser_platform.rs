@@ -69,8 +69,7 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, CREATE_NO_WINDOW,
-    PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetProcessTimes, OpenProcess, CREATE_NO_WINDOW, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
@@ -1227,20 +1226,9 @@ fn process_identity(pid: u32) -> Result<(u64, Option<String>), BrowserRefusal> {
     let mut user = FILETIME::default();
     let times =
         unsafe { GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) };
-    let mut path_buf = [0u16; 1024];
-    let mut path_len = path_buf.len() as u32;
-    let path = unsafe {
-        QueryFullProcessImageNameW(
-            handle,
-            PROCESS_NAME_FORMAT(0),
-            windows::core::PWSTR(path_buf.as_mut_ptr()),
-            &mut path_len,
-        )
-    }
-    .ok()
-    .filter(|_| path_len > 0)
-    .map(|_| String::from_utf16_lossy(&path_buf[..path_len as usize]))
-    .map(canonical_process_executable);
+    let path = crate::win32::apps::image_path(handle, &mut [0; 1024])
+        .map(String::from_utf16_lossy)
+        .map(canonical_process_executable);
     let _ = unsafe { CloseHandle(handle) };
     times.map_err(|error| {
         BrowserRefusal::new(
@@ -2163,13 +2151,9 @@ impl BrowserPlatform for WindowsBrowserPlatform {
     async fn classify_browser(&self, pid: i64) -> Result<BrowserClassification, BrowserRefusal> {
         let pid_u32 = profile::native_pid(pid)?;
         let (name, electron_app) = tokio::task::spawn_blocking(move || {
-            let name = crate::win32::list_processes()
-                .into_iter()
-                .find(|process| process.pid == pid_u32)
-                .map(|process| process.name)?;
-            let electron_app = process_identity(pid_u32)
-                .ok()
-                .and_then(|(_, executable)| executable)
+            let (name, path) = crate::win32::apps::process_name_and_path(pid_u32)?;
+            let electron_app = path
+                .map(canonical_process_executable)
                 .is_some_and(|executable| {
                     is_electron_app_layout(std::path::Path::new(&executable))
                 });

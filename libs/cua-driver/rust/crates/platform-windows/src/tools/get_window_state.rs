@@ -217,10 +217,18 @@ impl super::backend::Native {
         // probed through Win32 first; the desktop-wide UIA union (2 s deadline)
         // is consulted only on a miss (#4416).
         use crate::win32::PidWindowLookup;
-        let lookup =
-            tokio::task::spawn_blocking(move || crate::win32::lookup_window_for_pid(pid, hwnd))
-                .await
-                .unwrap_or(PidWindowLookup::Missing);
+        let (lookup, app_name) = tokio::task::spawn_blocking(move || {
+            let lookup = crate::win32::lookup_window_for_pid(pid, hwnd);
+            let name = match &lookup {
+                PidWindowLookup::Found(_) => {
+                    crate::win32::apps::process_name_and_path(pid).map(|(name, _)| name)
+                }
+                _ => None,
+            };
+            (lookup, name)
+        })
+        .await
+        .unwrap_or((PidWindowLookup::Missing, None));
         let window = match lookup {
             PidWindowLookup::Found(window) => window,
             PidWindowLookup::OtherPid(owner) => {
@@ -247,15 +255,6 @@ impl super::backend::Native {
             window.width,
             window.height,
         ));
-        let app_name = tokio::task::spawn_blocking(move || {
-            crate::win32::list_processes()
-                .into_iter()
-                .find(|p| p.pid == pid)
-                .map(|p| p.name)
-        })
-        .await
-        .ok()
-        .flatten();
         let state = self.state.clone();
         let q = view.key.query.clone();
         let out_file = screenshot_out_file.clone();

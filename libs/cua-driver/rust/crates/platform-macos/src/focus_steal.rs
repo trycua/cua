@@ -146,17 +146,19 @@ impl ActivationRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use objc2::{msg_send, runtime::AnyObject};
+    use objc2::{class, msg_send, runtime::AnyObject};
     use std::time::{Duration, Instant};
 
     #[test]
     fn activation_record_keeps_a_brief_activation_of_its_pid() {
         // AppKit's own notification, for this process, which has no windows.
+        // `NSProcessInfo` stands in for the application: NSRunningApplication
+        // gives this process pid -1 until it connects to the window server.
         let own = std::process::id() as i32;
         let activate = || unsafe {
-            let app = NSRunningApplication::currentApplication();
+            let app: *mut AnyObject = msg_send![class!(NSProcessInfo), processInfo];
             let info = objc2_foundation::NSMutableDictionary::<AnyObject, AnyObject>::new();
-            let _: () = msg_send![&*info, setObject: &*app, forKey: NSWorkspaceApplicationKey];
+            let _: () = msg_send![&*info, setObject: app, forKey: NSWorkspaceApplicationKey];
             NSWorkspace::sharedWorkspace()
                 .notificationCenter()
                 .postNotificationName_object_userInfo(

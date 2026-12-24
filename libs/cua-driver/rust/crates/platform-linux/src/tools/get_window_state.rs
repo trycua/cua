@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use cua_driver_contract::Platform;
-use cua_driver_core::accessibility::{Frame, Node, Projection};
+use cua_driver_core::accessibility::Projection;
 use cua_driver_core::os_backend::WindowImage;
 
 use crate::input::focus_guard::X as X11;
@@ -553,36 +553,6 @@ mod row_bounds_tests {
             annotate_markdown_with_frames("- [1] a\n", &[json!({"element_index": 1})], &[]),
             None
         );
-    }
-}
-
-impl crate::atspi::AtspiNode {
-    fn row(&self, bounds: Option<(i32, i32, u32, u32)>) -> Node<'_> {
-        // A sibling ordinal disambiguates otherwise unnamed value controls.
-        // Neither the ordinal nor the numeric value is the control's name.
-        let description = self.description.as_deref();
-        let unlabelled = self.name.is_none()
-            && description
-                .is_some_and(|d| d.starts_with(crate::atspi::native::UNLABELLED_NOTE_PREFIX));
-        Node {
-            index: self.element_index,
-            discovery_only: self.snapshot_address().is_none(),
-            role: &self.role,
-            depth: self.depth,
-            parent: self.parent_element_index,
-            in_web_content: self.in_web_content,
-            label: self.name.as_deref().or(description.filter(|_| !unlabelled)),
-            unlabelled,
-            description: description.filter(|d| !d.is_empty()),
-            value: self.value.as_deref(),
-            enabled: self.enabled,
-            selected: self.selected,
-            checked: self.checked,
-            expanded: self.expanded,
-            actions: &self.actions,
-            frame: bounds.map(|(x, y, w, h)| Frame::Pixels(x, y, w, h)),
-            ..Default::default()
-        }
     }
 }
 

@@ -3,10 +3,16 @@
 
 //! Exact macOS handling for Chrome's browser-owned remote-debugging consent.
 
+use cua_driver_contract::Platform;
+use cua_driver_core::browser::consent::{
+    self, Actions as ConsentActions, Button as StructuralButton,
+};
 use std::time::{Duration, Instant};
+
 use std::{collections::HashSet, iter};
 
-use core_foundation::base::{CFEqual, CFRelease, CFTypeRef};
+use super::BrowserTree;
+use core_foundation::base::{CFEqual, CFTypeRef};
 use cua_driver_core::browser::{
     BrowserConsentOutcome, BrowserConsentRequest, BrowserRefusal, BrowserRefusalCode,
 };
@@ -51,12 +57,6 @@ fn distinct_elements(mut elements: Vec<usize>) -> Vec<usize> {
         }
     }
     distinct
-}
-
-fn release_actionable_nodes(nodes: &[AXNode]) {
-    for node in nodes.iter().filter(|node| node.element_index.is_some()) {
-        unsafe { CFRelease(node.element_ptr as CFTypeRef) };
-    }
 }
 
 /// Whether a window title is Chrome's own remote-debugging prompt.
@@ -137,19 +137,6 @@ fn dia_sheet(sheet: &[AXNode]) -> bool {
     sheet.iter().any(|node| has_text(node, DIA_PROMPT))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ConsentActions {
-    allow: usize,
-    cancel: usize,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct StructuralButton {
-    element_ptr: usize,
-    rect: [f64; 4], // [left, top, right, bottom]
-    focused: bool,
-}
-
 fn ax_node_is_focused(node: &AXNode) -> bool {
     node.element_ptr != 0
         && unsafe {
@@ -183,19 +170,6 @@ fn valid_rect(frame: [f64; 4]) -> Option<[f64; 4]> {
     let right = x + width;
     let bottom = y + height;
     (right.is_finite() && bottom.is_finite()).then_some([x, y, right, bottom])
-}
-
-fn edge_gap(first: [f64; 4], second: [f64; 4]) -> Option<f64> {
-    if (first[1] - second[1]).abs() > 2.0 || (first[3] - second[3]).abs() > 2.0 {
-        return None;
-    }
-    if first[2] <= second[0] {
-        Some(second[0] - first[2])
-    } else if second[2] <= first[0] {
-        Some(first[0] - second[2])
-    } else {
-        None
-    }
 }
 
 fn non_web_sheets(nodes: &[AXNode]) -> impl Iterator<Item = &[AXNode]> {
@@ -279,7 +253,7 @@ fn structural_sheet_actions(
             continue;
         };
         let button = StructuralButton {
-            element_ptr: node.element_ptr,
+            element: node.element_ptr,
             rect,
             focused: is_focused(node),
         };
@@ -299,59 +273,7 @@ fn structural_sheet_actions(
     let [(_, extra), (_, cancel), (_, allow)] = candidates.as_slice() else {
         return Ok(None);
     };
-
-    let (Some(extra_to_cancel), Some(cancel_to_allow), Some(_)) = (
-        edge_gap(extra.rect, cancel.rect),
-        edge_gap(cancel.rect, allow.rect),
-        edge_gap(extra.rect, allow.rect),
-    ) else {
-        return Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserWrongTargetRefused,
-            "the native Chromium consent buttons did not form one non-overlapping row",
-        ));
-    };
-
-    let center_x = |button: &StructuralButton| (button.rect[0] + button.rect[2]) * 0.5;
-    let cancel_between = (center_x(extra) < center_x(cancel) && center_x(cancel) < center_x(allow))
-        || (center_x(allow) < center_x(cancel) && center_x(cancel) < center_x(extra));
-    if !cancel_between {
-        return Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserWrongTargetRefused,
-            "the native Chromium consent buttons did not place cancel between extra and allow",
-        ));
-    }
-
-    let cancel_width = cancel.rect[2] - cancel.rect[0];
-    let allow_width = allow.rect[2] - allow.rect[0];
-    if cancel_to_allow >= extra_to_cancel
-        || cancel_to_allow > cancel_width.max(allow_width)
-        || extra_to_cancel < cancel_to_allow * 2.0
-    {
-        return Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserWrongTargetRefused,
-            "the native Chromium consent prompt had no uniquely separated standard button pair",
-        ));
-    }
-
-    let focused: Vec<_> = [extra, cancel, allow]
-        .into_iter()
-        .filter(|button| button.focused)
-        .collect();
-    match focused.as_slice() {
-        [] => {}
-        [button] if button.element_ptr == cancel.element_ptr => {}
-        _ => {
-            return Err(BrowserRefusal::new(
-                BrowserRefusalCode::BrowserWrongTargetRefused,
-                "the native Chromium consent prompt focus contradicted its structural cancel button",
-            ));
-        }
-    }
-
-    Ok(Some(ConsentActions {
-        allow: allow.element_ptr,
-        cancel: cancel.element_ptr,
-    }))
+    consent::actions(&[*extra, *cancel, *allow], Platform::Macos).map(Some)
 }
 
 fn remote_debugging_sheet_present_with_focus(
@@ -449,12 +371,12 @@ fn exact_cancel_button(nodes: &[AXNode]) -> Result<Option<usize>, BrowserRefusal
     exact_button_with_focus(nodes, false, &|_| false)
 }
 
-struct ConsentTrees(Vec<Vec<AXNode>>);
+struct ConsentTrees(Vec<BrowserTree>);
 
 impl ConsentTrees {
     fn push(&mut self, tree: TreeWalkResult) -> Result<(), BrowserRefusal> {
         let incomplete = tree.truncated || tree.walk.truncated();
-        self.0.push(tree.nodes);
+        self.0.push(BrowserTree(tree));
         if incomplete {
             return Err(BrowserRefusal::new(
                 BrowserRefusalCode::BrowserWrongTargetRefused,
@@ -463,13 +385,22 @@ impl ConsentTrees {
         }
         Ok(())
     }
-}
 
-impl Drop for ConsentTrees {
-    fn drop(&mut self) {
-        for nodes in &self.0 {
-            release_actionable_nodes(nodes);
+    fn present(&self) -> bool {
+        self.0
+            .iter()
+            .any(|tree| remote_debugging_sheet_present_with_focus(&tree.nodes, &ax_node_is_focused))
+    }
+
+    fn buttons(&self, allow: bool) -> Result<Vec<usize>, BrowserRefusal> {
+        let mut candidates = Vec::new();
+        for tree in &self.0 {
+            if let Some(element) = exact_button_with_focus(&tree.nodes, allow, &ax_node_is_focused)?
+            {
+                candidates.push(element);
+            }
         }
+        Ok(distinct_elements(candidates))
     }
 }
 
@@ -524,21 +455,12 @@ pub fn dismiss(pid: i32, approved_window_id: u32) -> Result<bool, BrowserRefusal
     let mut dismissed = false;
     loop {
         let trees = read_consent_trees(pid, approved_window_id)?;
-        let prompt_present = trees
-            .0
-            .iter()
-            .any(|nodes| remote_debugging_sheet_present_with_focus(nodes, &ax_node_is_focused));
+        let prompt_present = trees.present();
         if !prompt_present {
             return Ok(dismissed);
         }
 
-        let mut candidates = Vec::new();
-        for nodes in &trees.0 {
-            if let Some(element) = exact_button_with_focus(nodes, false, &ax_node_is_focused)? {
-                candidates.push(element);
-            }
-        }
-        let candidates = distinct_elements(candidates);
+        let candidates = trees.buttons(false)?;
         let pressed = match candidates.as_slice() {
             [element] => unsafe { perform_action(*element as AXUIElementRef, "AXPress") },
             [] => {
@@ -599,10 +521,7 @@ pub async fn handle(
                     format!("could not inspect the browser consent UI: {error}"),
                 )
             })??;
-        let prompt_present = trees
-            .0
-            .iter()
-            .any(|nodes| remote_debugging_sheet_present_with_focus(nodes, &ax_node_is_focused));
+        let prompt_present = trees.present();
         saw_prompt |= prompt_present;
         if let Some(outcome) = settled_after_scan(
             accepted_prompt,
@@ -612,13 +531,7 @@ pub async fn handle(
         )? {
             return Ok(outcome);
         }
-        let mut candidates = Vec::new();
-        for nodes in &trees.0 {
-            if let Some(element) = exact_button_with_focus(nodes, true, &ax_node_is_focused)? {
-                candidates.push(element);
-            }
-        }
-        let candidates = distinct_elements(candidates);
+        let candidates = trees.buttons(true)?;
         if let [element] = candidates.as_slice() {
             // AXPress is a synchronous cross-process call that can block for
             // seconds on a busy browser. Run it as one blocking section, with
@@ -711,6 +624,24 @@ mod tests {
         }
     }
 
+    fn sample_tree(button: AXNode, truncated: bool) -> TreeWalkResult {
+        use cua_driver_core::walk_budget::WalkBudget;
+        let mut budget = WalkBudget::nodes_only(1);
+        if truncated {
+            budget.stop_for_timeout();
+        }
+        TreeWalkResult {
+            nodes: vec![button],
+            tree_markdown: String::new(),
+            truncated: false,
+            depth_truncated: false,
+            walk: budget.outcome(),
+            window_scope: None,
+            ax_enumeration: None,
+            launch_wait_ms: 0,
+        }
+    }
+
     #[tokio::test]
     async fn cancelled_scan_releases_late_blocking_result() {
         use core_foundation::base::{CFGetRetainCount, CFRetain, TCFType};
@@ -731,7 +662,7 @@ mod tests {
         let scan = tokio::task::spawn_blocking(move || {
             let mut element = node("AXButton", 0, Some("Allow"), &["AXPress"]);
             element.element_ptr = unsafe { CFRetain(ptr as CFTypeRef) } as usize;
-            let owned = ConsentTrees(vec![vec![element]]);
+            let owned = ConsentTrees(vec![BrowserTree(sample_tree(element, false))]);
             ready_tx.send(()).unwrap();
             finish_rx.recv().unwrap();
             // Tuple fields drop in order: release the native reference before signalling.
@@ -973,7 +904,6 @@ mod tests {
             base::{CFGetRetainCount, CFRetain, TCFType},
             string::CFString,
         };
-        use cua_driver_core::walk_budget::WalkBudget;
         let value = CFArray::from_CFTypes(&[CFString::new("owned")]);
         let ptr = value.as_CFTypeRef();
         let baseline = unsafe { CFGetRetainCount(ptr) };
@@ -985,20 +915,7 @@ mod tests {
                 }
                 let mut button = node("AXButton", 1, Some("Allow"), &["AXPress"]);
                 button.element_ptr = ptr as usize;
-                let mut budget = WalkBudget::nodes_only(1);
-                if truncated {
-                    budget.stop_for_timeout();
-                }
-                trees.push(TreeWalkResult {
-                    nodes: vec![button],
-                    tree_markdown: String::new(),
-                    truncated: false,
-                    depth_truncated: false,
-                    walk: budget.outcome(),
-                    window_scope: None,
-                    ax_enumeration: None,
-                    launch_wait_ms: 0,
-                })?;
+                trees.push(sample_tree(button, truncated))?;
             }
             Ok::<_, BrowserRefusal>(())
         })();

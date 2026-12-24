@@ -3,11 +3,12 @@
 
 //! Exact Windows UIA handling for Chromium's browser-owned debugging consent.
 
-use std::time::{Duration, Instant};
-
+use cua_driver_contract::Platform;
+use cua_driver_core::browser::consent::{self, Button, NativeTree};
 use cua_driver_core::browser::{
     BrowserConsentOutcome, BrowserConsentRequest, BrowserRefusal, BrowserRefusalCode,
 };
+use std::time::{Duration, Instant};
 use windows::core::Interface;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Accessibility::{
@@ -15,58 +16,12 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 
-use crate::uia::UiaNode;
+use crate::uia::{UiaNode, WalkNodes};
+
+type PromptTree<'a> = NativeTree<'a, UiaNode>;
 
 const PROMPT_CLOSE_BOUND: Duration = Duration::from_secs(2);
 const CHROMIUM_DIALOG_BUTTON_CLASS: &str = "MdTextButton";
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ConsentButtonCandidate {
-    element_ptr: usize,
-    rect: (i32, i32, i32, i32),
-    has_keyboard_focus: bool,
-}
-
-fn release_nodes(nodes: &[UiaNode]) {
-    for node in nodes.iter().filter(|node| node.element_ptr != 0) {
-        unsafe { drop(IUIAutomationElement::from_raw(node.element_ptr as *mut _)) };
-    }
-}
-
-// Own references before crossing the blocking-task boundary, including cancellation.
-struct ConsentNodes(Vec<UiaNode>);
-
-impl Drop for ConsentNodes {
-    fn drop(&mut self) {
-        release_nodes(&self.0);
-    }
-}
-
-fn is_in_web_content(nodes: &[UiaNode], node: &UiaNode) -> bool {
-    let mut parent = node.parent_element_index;
-    for _ in 0..nodes.len() {
-        let Some(parent_index) = parent else {
-            return false;
-        };
-        let Some(parent_node) = nodes
-            .iter()
-            .find(|candidate| candidate.element_index == Some(parent_index))
-        else {
-            return false;
-        };
-        if parent_node.control_type.eq_ignore_ascii_case("Document") {
-            return true;
-        }
-        parent = parent_node.parent_element_index;
-    }
-    true
-}
-
-fn is_trusted_prompt_node(nodes: &[UiaNode], node: &UiaNode) -> bool {
-    !node.in_web_content
-        && !node.control_type.eq_ignore_ascii_case("Document")
-        && !is_in_web_content(nodes, node)
-}
 
 fn node_name(node: &UiaNode) -> Option<&str> {
     node.name
@@ -85,17 +40,15 @@ fn subtree_end(nodes: &[UiaNode], root_index: usize) -> usize {
         .map_or(nodes.len(), |(index, _)| index)
 }
 
-fn has_matching_pane_ancestor(nodes: &[UiaNode], window_index: usize, name: &str) -> bool {
-    let mut descendant_depth = nodes[window_index].depth;
-    for ancestor in nodes[..window_index].iter().rev() {
+fn has_matching_pane_ancestor(tree: &PromptTree, window_index: usize, name: &str) -> bool {
+    let mut descendant_depth = tree.nodes[window_index].depth;
+    for i in (0..window_index).rev() {
+        let ancestor = &tree.nodes[i];
         if ancestor.depth >= descendant_depth {
             continue;
         }
         descendant_depth = ancestor.depth;
-        if is_trusted_prompt_node(nodes, ancestor)
-            && ancestor.control_type == "Pane"
-            && node_name(ancestor) == Some(name)
-        {
+        if tree.trusted(i) && ancestor.control_type == "Pane" && node_name(ancestor) == Some(name) {
             return true;
         }
     }
@@ -111,46 +64,55 @@ fn has_matching_pane_ancestor(nodes: &[UiaNode], window_index: usize, name: &str
 /// inside the pane repeats the pane's own accessible name and that the pane
 /// does not wrap another native window (which would be the Window-rooted
 /// topology or an unrelated surface).
-fn has_pane_rooted_title_binding(nodes: &[UiaNode], pane_index: usize, name: &str) -> bool {
-    let end = subtree_end(nodes, pane_index);
-    let descendants = &nodes[(pane_index + 1)..end];
-    let has_title = descendants.iter().any(|node| {
-        is_trusted_prompt_node(nodes, node)
-            && node.control_type == "Text"
-            && node_name(node) == Some(name)
-    });
-    let has_nested_window = descendants
-        .iter()
-        .any(|node| is_trusted_prompt_node(nodes, node) && node.control_type == "Window");
-    has_title && !has_nested_window
+fn has_pane_rooted_title_binding(
+    tree: &PromptTree,
+    pane_index: usize,
+    end: usize,
+    name: &str,
+) -> bool {
+    let mut has_title = false;
+    for i in (pane_index + 1)..end {
+        if !tree.trusted(i) {
+            continue;
+        }
+        let node = &tree.nodes[i];
+        if node.control_type == "Window" {
+            return false;
+        }
+        has_title |= node.control_type == "Text" && node_name(node) == Some(name);
+    }
+    has_title
 }
 
-fn native_prompt_surfaces(nodes: &[UiaNode]) -> Vec<(usize, usize)> {
+fn native_prompt_surfaces(tree: &PromptTree) -> Vec<(usize, usize)> {
+    let nodes = tree.nodes;
     nodes
         .iter()
         .enumerate()
         .filter_map(|(root_index, root)| {
-            if !is_trusted_prompt_node(nodes, root) || root.depth == 0 {
+            if !tree.trusted(root_index) || root.depth == 0 {
                 return None;
             }
             let name = node_name(root)?;
             let end = subtree_end(nodes, root_index);
             match root.control_type.as_str() {
                 "Window" => {
-                    if !has_matching_pane_ancestor(nodes, root_index, name) {
+                    if !has_matching_pane_ancestor(tree, root_index, name) {
                         return None;
                     }
-                    nodes[(root_index + 1)..end]
-                        .iter()
-                        .any(|node| {
-                            is_trusted_prompt_node(nodes, node)
+                    ((root_index + 1)..end)
+                        .any(|i| {
+                            let node = &nodes[i];
+                            tree.trusted(i)
                                 && node.control_type == "Text"
                                 && node_name(node) == Some(name)
                         })
                         .then_some((root_index, end))
                 }
-                "Pane" if root.depth > 1 => has_pane_rooted_title_binding(nodes, root_index, name)
-                    .then_some((root_index, end)),
+                "Pane" if root.depth > 1 => {
+                    has_pane_rooted_title_binding(tree, root_index, end, name)
+                        .then_some((root_index, end))
+                }
                 _ => None,
             }
         })
@@ -158,7 +120,9 @@ fn native_prompt_surfaces(nodes: &[UiaNode]) -> Vec<(usize, usize)> {
 }
 
 fn native_button_properties(element_ptr: usize) -> Result<(String, bool), BrowserRefusal> {
-    let element = unsafe { IUIAutomationElement::from_raw(element_ptr as *mut _) };
+    let element = unsafe {
+        std::mem::ManuallyDrop::new(IUIAutomationElement::from_raw(element_ptr as *mut _))
+    };
     let properties = unsafe {
         element.CurrentClassName().and_then(|class_name| {
             element
@@ -166,7 +130,7 @@ fn native_button_properties(element_ptr: usize) -> Result<(String, bool), Browse
                 .map(|focused| (class_name.to_string(), focused.as_bool()))
         })
     };
-    std::mem::forget(element);
+
     properties.map_err(|error| {
         BrowserRefusal::new(
             BrowserRefusalCode::BrowserWrongTargetRefused,
@@ -175,138 +139,26 @@ fn native_button_properties(element_ptr: usize) -> Result<(String, bool), Browse
     })
 }
 
-fn edge_gap(first: (i32, i32, i32, i32), second: (i32, i32, i32, i32)) -> Option<i64> {
-    let (first_left, first_top, first_right, first_bottom) = first;
-    let (second_left, second_top, second_right, second_bottom) = second;
-    let same_row = first_top == second_top && first_bottom == second_bottom;
-    if !same_row {
-        return None;
-    }
-    if first_right <= second_left {
-        Some(i64::from(second_left) - i64::from(first_right))
-    } else if second_right <= first_left {
-        Some(i64::from(first_left) - i64::from(second_right))
-    } else {
-        None
-    }
-}
-
-fn select_language_independent_actions(
-    candidates: &[ConsentButtonCandidate],
-) -> Result<(usize, usize), BrowserRefusal> {
-    // Chromium builds this modal from one separated extra action plus the
-    // standard OK/Cancel pair. Accessible names are localized, and the whole
-    // footer mirrors for RTL locales, but adjacency and separation are stable.
-    // Cancel focus is additional contradiction evidence when the browser is
-    // active; an inactive browser legitimately reports no focused button.
-    if candidates.len() != 3 {
-        return Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserWrongTargetRefused,
-            "the native Chromium consent prompt did not expose exactly three distinct dialog buttons",
-        ));
-    }
-    let focused_indices = candidates
-        .iter()
-        .enumerate()
-        .filter(|(_, candidate)| candidate.has_keyboard_focus)
-        .map(|(index, _)| index)
-        .collect::<Vec<_>>();
-    if focused_indices.len() > 1 {
-        return Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserWrongTargetRefused,
-            "the native Chromium consent prompt exposed multiple focused dialog buttons",
-        ));
-    }
-
-    let mut pairwise_gaps = Vec::new();
-    for first in 0..candidates.len() {
-        for second in (first + 1)..candidates.len() {
-            if let Some(gap) = edge_gap(candidates[first].rect, candidates[second].rect) {
-                pairwise_gaps.push((gap, first, second));
-            }
-        }
-    }
-    pairwise_gaps.sort_by_key(|(gap, _, _)| *gap);
-    let [(standard_gap, first_standard, second_standard), (extra_gap, _, _), _] =
-        pairwise_gaps.as_slice()
-    else {
-        return Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserWrongTargetRefused,
-            "the native Chromium consent buttons did not form one exact non-overlapping dialog row",
-        ));
-    };
-    let first_width = i64::from(candidates[*first_standard].rect.2)
-        - i64::from(candidates[*first_standard].rect.0);
-    let second_width = i64::from(candidates[*second_standard].rect.2)
-        - i64::from(candidates[*second_standard].rect.0);
-    if *standard_gap >= *extra_gap
-        || *standard_gap > first_width.max(second_width)
-        || *extra_gap < standard_gap.saturating_mul(2)
-    {
-        return Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserWrongTargetRefused,
-            "the native Chromium consent prompt had no uniquely separated standard button pair",
-        ));
-    }
-
-    let extra_index = (0..candidates.len())
-        .find(|index| index != first_standard && index != second_standard)
-        .expect("three candidates and a two-button pair");
-    let first_to_extra = edge_gap(
-        candidates[*first_standard].rect,
-        candidates[extra_index].rect,
-    );
-    let second_to_extra = edge_gap(
-        candidates[*second_standard].rect,
-        candidates[extra_index].rect,
-    );
-    let allow_index = match (first_to_extra, second_to_extra) {
-        (Some(first_gap), Some(second_gap)) if first_gap < second_gap => *first_standard,
-        (Some(first_gap), Some(second_gap)) if second_gap < first_gap => *second_standard,
-        _ => {
-            return Err(BrowserRefusal::new(
-                BrowserRefusalCode::BrowserWrongTargetRefused,
-                "the native Chromium consent prompt had no unique standard button adjacent to the extra action",
-            ));
-        }
-    };
-    let cancel_index = if allow_index == *first_standard {
-        *second_standard
-    } else {
-        *first_standard
-    };
-    if focused_indices
-        .first()
-        .is_some_and(|focused| *focused != cancel_index)
-    {
-        return Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserWrongTargetRefused,
-            "the native Chromium consent prompt focus contradicted the structural cancel button",
-        ));
-    }
-    Ok((
-        candidates[allow_index].element_ptr,
-        candidates[cancel_index].element_ptr,
-    ))
-}
-
 fn dialog_buttons<F>(
-    nodes: &[UiaNode],
+    tree: &PromptTree,
     (start, end): (usize, usize),
     properties: &mut F,
-) -> Result<Vec<ConsentButtonCandidate>, BrowserRefusal>
+) -> Result<Vec<Button>, BrowserRefusal>
 where
     F: FnMut(usize) -> Result<(String, bool), BrowserRefusal>,
 {
     let mut candidates = Vec::new();
-    for node in nodes[(start + 1)..end].iter().filter(|node| {
-        is_trusted_prompt_node(nodes, node)
-            && node.control_type == "Button"
-            && node.actions.iter().any(|action| action == "invoke")
-            && node.enabled != Some(false)
-            && node.element_ptr != 0
-            && node.rect.is_some()
-    }) {
+    for node in ((start + 1)..end)
+        .filter(|&i| tree.trusted(i))
+        .map(|i| &tree.nodes[i])
+        .filter(|node| {
+            node.control_type == "Button"
+                && node.actions.iter().any(|action| action == "invoke")
+                && node.enabled != Some(false)
+                && node.element_ptr != 0
+                && node.rect.is_some()
+        })
+    {
         let (class_name, has_keyboard_focus) = properties(node.element_ptr)?;
         if class_name != CHROMIUM_DIALOG_BUTTON_CLASS {
             continue;
@@ -315,17 +167,13 @@ where
         if rect.0 >= rect.2 || rect.1 >= rect.3 {
             continue;
         }
-        if candidates
+        let button = Button::pixels(node.element_ptr, rect, has_keyboard_focus);
+        if !candidates
             .iter()
-            .any(|candidate: &ConsentButtonCandidate| candidate.rect == rect)
+            .any(|other: &Button| other.rect == button.rect)
         {
-            continue;
+            candidates.push(button)
         }
-        candidates.push(ConsentButtonCandidate {
-            element_ptr: node.element_ptr,
-            rect,
-            has_keyboard_focus,
-        });
     }
     Ok(candidates)
 }
@@ -345,17 +193,18 @@ fn exact_consent_actions_with<F>(
 where
     F: FnMut(usize) -> Result<(String, bool), BrowserRefusal>,
 {
+    let tree = NativeTree::new(nodes, UiaNode::row);
     let mut matches = Vec::new();
-    for (start, end) in native_prompt_surfaces(nodes) {
-        let candidates = dialog_buttons(nodes, (start, end), &mut properties)?;
+    for (start, end) in native_prompt_surfaces(&tree) {
+        let candidates = dialog_buttons(&tree, (start, end), &mut properties)?;
         if candidates.len() != 3 {
             continue;
         }
-        let (allow, cancel) = select_language_independent_actions(&candidates)?;
+        let consent::Actions { allow, cancel } = consent::actions(&candidates, Platform::Windows)?;
         let rect_of = |ptr: usize| {
             candidates
                 .iter()
-                .find(|candidate| candidate.element_ptr == ptr)
+                .find(|candidate| candidate.element == ptr)
                 .map(|candidate| candidate.rect)
         };
         let Some(title) = node_name(&nodes[start]) else {
@@ -401,12 +250,13 @@ where
 // original native surface by title, even while its buttons are changing.
 // Never issue another Allow while a person may be answering the prompt.
 fn prompt_still_open(nodes: &[UiaNode], title: &str) -> bool {
-    nodes.iter().any(|node| {
+    let tree = NativeTree::new(nodes, UiaNode::row);
+    let open = tree.rows().any(|node| {
         matches!(node.control_type.as_str(), "Window" | "Pane")
             && node.depth > 0
-            && is_trusted_prompt_node(nodes, node)
             && node_name(node) == Some(title)
-    })
+    });
+    open
 }
 
 async fn confirm_closed<F>(
@@ -441,12 +291,13 @@ fn exact_cancel_button(nodes: &[UiaNode]) -> Result<Option<usize>, BrowserRefusa
 }
 
 unsafe fn invoke(element_ptr: usize) -> Result<(), BrowserRefusal> {
-    let element = IUIAutomationElement::from_raw(element_ptr as *mut _);
+    let element =
+        std::mem::ManuallyDrop::new(IUIAutomationElement::from_raw(element_ptr as *mut _));
     let result = element
         .GetCurrentPattern(UIA_InvokePatternId)
         .and_then(|pattern| pattern.cast::<IUIAutomationInvokePattern>())
         .and_then(|pattern| pattern.Invoke());
-    std::mem::forget(element);
+
     result.map_err(|error| {
         BrowserRefusal::new(
             BrowserRefusalCode::BrowserWrongTargetRefused,
@@ -473,17 +324,12 @@ pub fn dismiss(pid: u32, hwnd: u64) -> Result<bool, BrowserRefusal> {
     let mut dismissed = false;
     loop {
         prove_window_owner(hwnd, pid)?;
-        let tree = crate::uia::walk_tree(hwnd, None);
-        let invoked = match exact_cancel_button(&tree.nodes) {
-            Ok(Some(element)) => unsafe { invoke(element) },
-            Ok(None) => {
-                release_nodes(&tree.nodes);
-                return Ok(dismissed);
-            }
-            Err(error) => Err(error),
+        let nodes = WalkNodes::read(hwnd);
+        let Some(element) = exact_cancel_button(&nodes)? else {
+            return Ok(dismissed);
         };
-        release_nodes(&tree.nodes);
-        invoked?;
+        unsafe { invoke(element)? };
+        drop(nodes);
         dismissed = true;
         if Instant::now() >= deadline {
             return Err(BrowserRefusal::new(
@@ -509,53 +355,45 @@ pub async fn handle(
     loop {
         prove_window_owner(request.window_id, pid)?;
         let hwnd = request.window_id;
-        let tree = tokio::task::spawn_blocking(move || {
-            ConsentNodes(crate::uia::walk_tree(hwnd, None).nodes)
-        })
-        .await
-        .map_err(|error| {
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserRouteUnavailable,
-                format!("could not inspect the browser consent UI: {error}"),
-            )
-        })?;
-        match exact_consent_actions_with(&tree.0, native_button_properties) {
-            Ok(Some(actions)) => {
-                let title = actions.title.to_owned();
-                // UIA Invoke is a synchronous cross-process call that can
-                // block for seconds on a busy browser; keep the runtime
-                // running meanwhile, with no await between the declared
-                // consent boundary and the invoke.
-                let invoked = cua_driver_core::blocking::run_blocking_section(|| {
-                    request.action.perform(|| unsafe { invoke(actions.allow) })
-                });
-                drop(tree);
-                invoked?;
-                return confirm_closed(|| async {
-                    prove_window_owner(hwnd, pid)?;
-                    let nodes = tokio::task::spawn_blocking(move || {
-                        crate::uia::walk_native_tree(hwnd).map(ConsentNodes)
-                    })
-                    .await
-                    .map_err(|error| error.to_string())
-                    .and_then(|result| result)
-                    .map_err(|error| {
-                        BrowserRefusal::new(
-                            BrowserRefusalCode::BrowserRouteUnavailable,
-                            format!("could not recheck the browser consent UI: {error}"),
-                        )
-                    })?;
-                    prove_window_owner(hwnd, pid)?;
-                    Ok(prompt_still_open(&nodes.0, &title))
+        let tree = tokio::task::spawn_blocking(move || WalkNodes::read(hwnd))
+            .await
+            .map_err(|error| {
+                BrowserRefusal::new(
+                    BrowserRefusalCode::BrowserRouteUnavailable,
+                    format!("could not inspect the browser consent UI: {error}"),
+                )
+            })?;
+        if let Some(actions) = exact_consent_actions_with(&tree, native_button_properties)? {
+            let title = actions.title.to_owned();
+            // UIA Invoke is a synchronous cross-process call that can
+            // block for seconds on a busy browser; keep the runtime
+            // running meanwhile, with no await between the declared
+            // consent boundary and the invoke.
+            let invoked = cua_driver_core::blocking::run_blocking_section(|| {
+                request.action.perform(|| unsafe { invoke(actions.allow) })
+            });
+            drop(tree);
+            invoked?;
+            return confirm_closed(|| async {
+                prove_window_owner(hwnd, pid)?;
+                let nodes = tokio::task::spawn_blocking(move || {
+                    crate::uia::walk_native_tree(hwnd).map(WalkNodes)
                 })
-                .await;
-            }
-            Ok(None) => drop(tree),
-            Err(error) => {
-                drop(tree);
-                return Err(error);
-            }
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|result| result)
+                .map_err(|error| {
+                    BrowserRefusal::new(
+                        BrowserRefusalCode::BrowserRouteUnavailable,
+                        format!("could not recheck the browser consent UI: {error}"),
+                    )
+                })?;
+                prove_window_owner(hwnd, pid)?;
+                Ok(prompt_still_open(&nodes, &title))
+            })
+            .await;
         }
+        drop(tree);
         if Instant::now() >= deadline {
             return Err(BrowserRefusal::new(
                 BrowserRefusalCode::BrowserWrongTargetRefused,
@@ -731,7 +569,7 @@ mod tests {
             }));
             let mut element = node("Button", "Allow", &["Invoke"]);
             element.element_ptr = ptr as usize;
-            let owned = ConsentNodes(vec![element]);
+            let owned = WalkNodes(vec![element]);
             ready_tx.send(()).unwrap();
             finish_rx.recv().unwrap();
             owned

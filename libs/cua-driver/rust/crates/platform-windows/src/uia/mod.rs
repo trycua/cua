@@ -202,6 +202,31 @@ fn exact_menu_path_matches(nodes: &[UiaNode], path: &[String]) -> Vec<usize> {
     )
 }
 
+/// Short-lived menus and browser reads keep the walk's references until
+/// the exact native action finishes. This also covers a cancelled waiter.
+#[derive(Default)]
+pub(crate) struct WalkNodes(pub(crate) Vec<UiaNode>);
+
+impl WalkNodes {
+    pub(crate) fn read(hwnd: u64) -> Self {
+        Self(walk_tree(hwnd, None).nodes)
+    }
+}
+
+impl std::ops::Deref for WalkNodes {
+    type Target = [UiaNode];
+
+    fn deref(&self) -> &[UiaNode] {
+        &self.0
+    }
+}
+
+impl Drop for WalkNodes {
+    fn drop(&mut self) {
+        unsafe { release_walk_nodes(std::mem::take(&mut self.0)) }
+    }
+}
+
 unsafe fn release_walk_nodes(nodes: Vec<UiaNode>) {
     use windows::Win32::UI::Accessibility::IAccessible;
     for node in nodes {
@@ -251,20 +276,18 @@ unsafe fn invoke_menu_element(element_ptr: usize, final_segment: bool) -> Result
 /// every hop. No cached element index survives a menu mutation.
 pub fn invoke_menu_path(hwnd: u64, path: &[String]) -> Result<(), String> {
     for depth in 0..path.len() {
-        let result = walk_tree(hwnd, None);
-        let matches = exact_menu_path_matches(&result.nodes, &path[..=depth]);
+        let nodes = WalkNodes::read(hwnd);
+        let matches = exact_menu_path_matches(&nodes, &path[..=depth]);
         let target_index = match matches.as_slice() {
             [index] => *index,
             [] => {
-                unsafe { release_walk_nodes(result.nodes) };
                 return Err(format!("menu path segment {depth} was not found"));
             }
             _ => {
-                unsafe { release_walk_nodes(result.nodes) };
                 return Err(format!("menu path segment {depth} is ambiguous"));
             }
         };
-        let target = &result.nodes[target_index];
+        let target = &nodes[target_index];
         let error = if target.enabled == Some(false) {
             Some(format!("menu path segment {depth} is disabled"))
         } else if target.msaa_role.is_some() {
@@ -274,7 +297,7 @@ pub fn invoke_menu_path(hwnd: u64, path: &[String]) -> Result<(), String> {
         } else {
             unsafe { invoke_menu_element(target.element_ptr, depth + 1 == path.len()) }.err()
         };
-        unsafe { release_walk_nodes(result.nodes) };
+        drop(nodes);
         if let Some(error) = error {
             return Err(format!("menu path segment {depth}: {error}"));
         }

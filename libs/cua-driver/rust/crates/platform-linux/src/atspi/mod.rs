@@ -14,6 +14,7 @@
 
 use self::snapshot as cache;
 use anyhow::Result;
+use cua_driver_core::accessibility::{Frame, Node};
 
 pub mod native;
 pub mod snapshot;
@@ -111,6 +112,41 @@ pub struct AtspiNode {
 }
 
 impl AtspiNode {
+    pub(crate) fn role_is(&self, accepted: &[&str]) -> bool {
+        let role = self.role.trim();
+        accepted
+            .iter()
+            .any(|candidate| role.eq_ignore_ascii_case(candidate))
+    }
+
+    pub(crate) fn row(&self, bounds: Option<(i32, i32, u32, u32)>) -> Node<'_> {
+        // A sibling ordinal disambiguates otherwise unnamed value controls.
+        // Neither the ordinal nor the numeric value is the control's name.
+        let description = self.description.as_deref();
+        let unlabelled = self.name.is_none()
+            && description
+                .is_some_and(|d| d.starts_with(crate::atspi::native::UNLABELLED_NOTE_PREFIX));
+        Node {
+            index: self.element_index,
+            discovery_only: self.snapshot_address().is_none(),
+            role: &self.role,
+            depth: self.depth,
+            parent: self.parent_element_index,
+            in_web_content: self.in_web_content,
+            label: self.name.as_deref().or(description.filter(|_| !unlabelled)),
+            unlabelled,
+            description: description.filter(|d| !d.is_empty()),
+            value: self.value.as_deref(),
+            enabled: self.enabled,
+            selected: self.selected,
+            checked: self.checked,
+            expanded: self.expanded,
+            actions: &self.actions,
+            frame: bounds.map(|(x, y, w, h)| Frame::Pixels(x, y, w, h)),
+            ..Default::default()
+        }
+    }
+
     /// Index and proven AT-SPI identity required for membership in
     /// [`snapshot::AtspiSnapshot`]. Nodes missing either (such as X11 property
     /// fallback rows or AT-SPI nodes whose well-known bus owner could not be

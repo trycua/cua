@@ -749,7 +749,11 @@ impl BrowserEngine {
             }
             let reproved = match self
                 .platform
-                .reprove_existing_profile_endpoint(pid, &grant.endpoint_ws_url)
+                .reprove_existing_profile_endpoint(
+                    pid,
+                    grant.browser_product,
+                    &grant.endpoint_ws_url,
+                )
                 .await
             {
                 Ok(Some(endpoint)) if endpoint.ownership.owner_pid == pid => Ok(endpoint),
@@ -942,11 +946,12 @@ impl BrowserEngine {
     async fn existing_profile_endpoint(
         &self,
         pid: i64,
+        product: super::BrowserProduct,
         expected_ws_url: &str,
     ) -> Result<OwnedEndpoint, BrowserRefusal> {
         let endpoint = self
             .platform
-            .reprove_existing_profile_endpoint(pid, expected_ws_url)
+            .reprove_existing_profile_endpoint(pid, product, expected_ws_url)
             .await?
             .ok_or_else(|| {
                 refuse(
@@ -972,7 +977,7 @@ impl BrowserEngine {
         grant: &ExistingProfileGrant,
     ) -> Result<OwnedEndpoint, BrowserRefusal> {
         match self
-            .existing_profile_endpoint(grant.pid, &grant.endpoint_ws_url)
+            .existing_profile_endpoint(grant.pid, grant.browser_product, &grant.endpoint_ws_url)
             .await
         {
             Err(refusal) if endpoint_lost(&refusal) => Err(self

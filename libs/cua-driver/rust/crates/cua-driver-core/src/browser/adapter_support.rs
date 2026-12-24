@@ -7,6 +7,72 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use super::{BrowserRefusal, BrowserRefusalCode};
+use std::path::PathBuf;
+
+pub fn has_process_type<T: AsRef<[u8]>>(args: &[T]) -> bool {
+    args.iter().any(|arg| {
+        arg.as_ref()
+            .strip_prefix(b"--type=")
+            .is_some_and(|kind| !kind.is_empty())
+    })
+}
+
+/// Keep argument boundaries. An embedded switch in a URL or file name
+/// cannot nominate a profile. Unix paths need not be valid UTF-8.
+pub fn user_data_dir_arguments<T: AsRef<[u8]>>(args: &[T]) -> Vec<PathBuf> {
+    args.iter()
+        .enumerate()
+        .filter_map(|(i, arg)| {
+            let arg = arg.as_ref();
+            let bytes = if arg == b"--user-data-dir" {
+                args.get(i + 1)?.as_ref()
+            } else {
+                arg.strip_prefix(b"--user-data-dir=")?
+            };
+            if bytes.is_empty() {
+                return None;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt;
+                Some(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+            }
+            #[cfg(not(unix))]
+            {
+                Some(PathBuf::from(std::str::from_utf8(bytes).ok()?))
+            }
+        })
+        .collect()
+}
+
+pub fn unique_profile(mut candidates: Vec<PathBuf>) -> Result<Option<PathBuf>, BrowserRefusal> {
+    candidates.dedup();
+    if candidates.len() > 1 {
+        return Err(BrowserRefusal::new(
+            BrowserRefusalCode::BrowserBindingAmbiguous,
+            "browser process has multiple distinct --user-data-dir arguments",
+        ));
+    }
+    Ok(candidates.pop())
+}
+
+pub fn absolute_profile<T: AsRef<[u8]>>(
+    args: &[T],
+    default: Option<PathBuf>,
+    allow_relative_fallback: bool,
+) -> Result<Option<PathBuf>, BrowserRefusal> {
+    match unique_profile(user_data_dir_arguments(args))? {
+        None => Ok(default),
+        Some(path) if path.is_absolute() => Ok(Some(path)),
+        Some(_) if allow_relative_fallback => Ok(None),
+        Some(_) => Err(BrowserRefusal::new(
+            BrowserRefusalCode::BrowserRouteUnavailable,
+            "the browser uses a relative --user-data-dir that cannot be attested without its launch working directory",
+        ))
+    }
+}
+
 /// Parse Chromium's `DevToolsActivePort` file.
 ///
 /// The file must hold exactly two non-empty lines: the listener port and one

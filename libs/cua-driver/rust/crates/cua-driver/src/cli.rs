@@ -353,7 +353,7 @@ static FINITE: Mutex<Option<FiniteCommand>> = Mutex::new(None);
 pub fn complete(code: i32) -> bool {
     let command = FINITE.lock().unwrap_or_else(|p| p.into_inner()).take();
     let Some(command) = command else { return false };
-    crate::telemetry::spawn_cli_completion_worker(
+    crate::telemetry::record_cli_completed(
         command.name,
         command.tool.as_deref(),
         command.computer_action,
@@ -645,7 +645,6 @@ pub fn parse_command() -> Command {
     crate::broken_pipe::install_for_finite_command(&args);
     if !crate::telemetry::is_wrapped_cli_child() {
         if let Some(command) = FiniteCommand::from_args(&args) {
-            crate::telemetry::spawn_first_run_registration_worker();
             *FINITE.lock().unwrap_or_else(|p| p.into_inner()) = Some(command);
         }
     }

@@ -38,6 +38,8 @@ def test_unix_local_uninstall_removes_owned_links_and_preserves_release(tmp_path
         ".telemetry_identity.lock",
         ".telemetry_lifecycle.lock",
         ".telemetry_retry_after",
+        ".telemetry_rollup.lock",
+        "telemetry_rollup.json",
     ):
         (local_home / runtime_file).write_text("local runtime state\n", encoding="utf-8")
     release_marker = local_home / ".release_installed/0.23.1"

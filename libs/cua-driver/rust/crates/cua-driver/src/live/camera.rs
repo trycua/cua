@@ -900,6 +900,24 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_drag_is_refused_only_for_changes_near_either_end() {
+        let drag: crate::live::program::Action =
+            serde_json::from_value(json!({"drag":[40, 50, 260, 50]})).unwrap();
+        let drag = FrameCheck::Points(drag.check_points().unwrap());
+        let (sender, mut camera) = camera(&png(400, None));
+        // On the path between the ends, and far from both.
+        for away in [[150, 50], [390, 10]] {
+            verify_frame(&mut camera, &sender, &drag, png(400, Some(away)))
+                .await
+                .unwrap();
+        }
+        for near in [[40, 50], [60, 70], [260, 50], [240, 30]] {
+            let changed = verify_frame(&mut camera, &sender, &drag, png(400, Some(near))).await;
+            assert_eq!(changed.unwrap_err().to_string(), "pixels changed", "{near:?}");
+        }
+    }
+
     fn png_with_pixels(width: u32, pixels: &[[u32; 2]]) -> Value {
         let mut image = image::RgbaImage::from_pixel(width, 100, image::Rgba([0, 0, 0, 255]));
         for &[x, y] in pixels {

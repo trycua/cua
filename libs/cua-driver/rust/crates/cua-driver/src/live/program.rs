@@ -295,19 +295,24 @@ impl Action {
         }
     }
 
-    pub fn static_point(&self) -> Option<[u32; 2]> {
+    /// The points that must still look as they did in the view. None have to
+    /// for a scroll, whose content may move under the pointer. `None` means
+    /// the action names no point, so nothing short of the whole frame will do.
+    pub fn check_points(&self) -> Option<Vec<[u32; 2]>> {
         match self {
             Self::Click(Control::Pixel(p))
             | Self::DoubleClick(Control::Pixel(p))
             | Self::RightClick(Control::Pixel(p))
             | Self::Type((Control::Pixel(p), _))
-            | Self::Hover(p) => Some(*p),
+            | Self::Hover(p) => Some(vec![*p]),
+            Self::Drag([x1, y1, x2, y2]) => Some(vec![[*x1, *y1], [*x2, *y2]]),
+            Self::Scroll(_) | Self::Expect(_) => Some(vec![]),
             _ => None,
         }
     }
 
     pub fn uses_pixels(&self) -> bool {
-        self.static_point().is_some() || matches!(self, Self::Drag(_) | Self::Scroll(_))
+        !matches!(self, Self::Expect(_)) && self.check_points().is_some()
     }
 }
 

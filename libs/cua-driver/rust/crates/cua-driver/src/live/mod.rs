@@ -426,15 +426,13 @@ fn frame_check(actions: &[program::Action], i: usize) -> Option<FrameCheck> {
         && actions[..i].iter().all(|a| matches!(a, Action::Expect(_)))
         && actions.iter().any(Action::uses_pixels)
     {
-        // A scroll needs the same surface and dimensions, but content can
-        // move under the pointer. Check every static target even if the plan
-        // starts with a scroll. Drags and mixed plans need the full frame.
+        // Check every planned point, even if the plan starts with a scroll.
+        // A plan that also types or uses rows needs the full frame.
         let points = actions
             .iter()
-            .filter(|a| !matches!(a, Action::Expect(_) | Action::Scroll(_)))
-            .map(Action::static_point)
+            .map(Action::check_points)
             .collect::<Option<Vec<_>>>();
-        Some(points.map_or(FrameCheck::Anchor, FrameCheck::Points))
+        Some(points.map_or(FrameCheck::Anchor, |p| FrameCheck::Points(p.concat())))
     } else if action.uses_pixels() || action.is_text_block() {
         Some(FrameCheck::Surface)
     } else {
@@ -1602,7 +1600,7 @@ mod tests {
         let turn: Turn = serde_json::from_value(json!({"actions":[
             {"expect":"Ready"}, {"right_click":[1,2]}, {"double_click":{"point":[3,4]}},
             {"scroll":{"x":5,"y":6,"direction":"up","amount":1}}, {"hover":[7,8]},
-            {"drag":[1,2,3,4]}
+            {"drag":[1,2,3,4]}, {"key":"tab"}
         ]}))
         .unwrap();
         assert_eq!(
@@ -1617,7 +1615,15 @@ mod tests {
             frame_check(&turn.actions[3..5], 0),
             Some(FrameCheck::Points(vec![[7, 8]]))
         );
-        assert_eq!(frame_check(&turn.actions, 1), Some(FrameCheck::Anchor));
+        // A drag is checked at both ends, alone or among other points.
+        assert_eq!(
+            frame_check(&turn.actions[5..6], 0),
+            Some(FrameCheck::Points(vec![[1, 2], [3, 4]]))
+        );
+        assert_eq!(
+            frame_check(&turn.actions[4..6], 0),
+            Some(FrameCheck::Points(vec![[7, 8], [1, 2], [3, 4]]))
+        );
         assert_eq!(frame_check(&turn.actions[5..], 0), Some(FrameCheck::Anchor));
     }
 

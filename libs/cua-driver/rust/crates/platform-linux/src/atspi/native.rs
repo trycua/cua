@@ -1732,12 +1732,21 @@ fn resolve_kwin_xwayland_client(
         }
         xwayland_frame_fits(window, || *surface, frame).then_some(KwinOrigin::Screen { scale })
     };
-    // As is first: a small logical frame could also fit scaled down, but a
-    // physical one is too large to fit as is.
-    fit(frame, None).or_else(|| {
-        let scale = display_scale()?;
-        fit(unscale_extents(frame, scale)?, Some(scale))
-    })
+    let as_is = fit(frame, None);
+    // A frame that knows its place, or that the helper attests, can't be a
+    // physical one by chance.
+    let inferred = matches!(as_is, Some(KwinOrigin::Surface { .. })) && surface.is_none();
+    if as_is.is_some() && !inferred {
+        return as_is;
+    }
+    let scale = display_scale()?;
+    let scaled = unscale_extents(frame, scale).and_then(|frame| fit(frame, Some(scale)));
+    // By size alone, a small window can fit both ways, with narrow borders or
+    // with wide ones.
+    match (as_is, scaled) {
+        (Some(_), Some(_)) => None,
+        (as_is, scaled) => as_is.or(scaled),
+    }
 }
 
 /// Whether KWin puts a client's `frame` where the client says it is: inside
@@ -2384,14 +2393,25 @@ mod kwin_surface_origin_tests {
                 surface_at(origin, Some(1.25))
             );
         }
+        // Without a helper the first of them could be in logical pixels too.
+        let ambiguous = ((552, 336, 160, 152), (0, 0, 160, 125));
+        assert_eq!(place(ambiguous.0, ambiguous.1, None, 1.25, gate), None);
         // Chromium's shadow in the screen's corner isn't GTK 4 scaled down.
         assert_eq!(
             place((16, 10, 400, 400), (0, 0, 432, 442), None, 1.25, gate),
             screen(None)
         );
-        // A small dialog in logical pixels on a scaled display stays as it is.
+        // A small dialog in logical pixels on a scaled display needs the helper,
+        // and a large one doesn't.
+        let dialog = ((300, 200, 240, 136), (0, 0, 240, 100));
+        let surface = Some((300, 236, 240, 100));
         assert_eq!(
-            place((300, 200, 240, 136), (0, 0, 240, 100), None, 1.25, gate),
+            place(dialog.0, dialog.1, surface, 1.25, gate),
+            surface_at((300, 236), None)
+        );
+        assert_eq!(place(dialog.0, dialog.1, None, 1.25, gate), None);
+        assert_eq!(
+            place((300, 200, 800, 636), (0, 0, 800, 600), None, 1.25, gate),
             surface_at((300, 236), None)
         );
 

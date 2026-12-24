@@ -737,3 +737,108 @@ def test_no_valid_push_baseline_means_full_desktop_checks(change):
     env = dict(GITHUB_RUN_ID="124", PUSH_BEFORE=OTHER, PUSH_AFTER=BASE)
     with pytest.raises(gate.Refuse):
         gate.push_skip(data.__getitem__, REPO, env, NOW)
+
+
+def test_local_checkout_compare_handles_more_than_300_files_without_compare_api(tmp_path, monkeypatch):
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "-c", "user.name=CI", "-c", "user.email=ci@example.org",
+             "-c", "commit.gpgsign=false", *args],
+            cwd=tmp_path, text=True,
+        ).strip()
+
+    def no_compare_api(path):
+        raise AssertionError(f"unexpected GitHub API call: {path}")
+
+    git("init", "-q", "-b", "main")
+    version = tmp_path / release.VERSION_FILE
+    version.parent.mkdir(parents=True)
+    version.write_text("1.2.2\n")
+    marker = tmp_path / gate.PIN_MARKER
+    marker.parent.mkdir(parents=True)
+    marker.write_text("# marker\n")
+    driver_file = tmp_path / "libs/cua-driver/rust/crates/driver/src/lib.rs"
+    driver_file.parent.mkdir(parents=True)
+    driver_file.write_text("pub fn v1() {}\n")
+    git("add", ".")
+    git("commit", "-qm", "base")
+    base_sha = git("rev-parse", "HEAD")
+
+    # 350 unrelated docs files exceed GitHub's 300-file Compare API cap.
+    docs_dir = tmp_path / "a-docs"
+    docs_dir.mkdir()
+    for i in range(350):
+        (docs_dir / f"file-{i:03d}.md").write_text(f"doc {i}\n")
+    git("add", ".")
+    git("commit", "-qm", "docs: add 350 files")
+    docs_sha = git("rev-parse", "HEAD")
+
+    # Add a driver change past index 300 in sorted diff order.
+    driver_file.write_text("pub fn v2() {}\n")
+    git("add", ".")
+    git("commit", "-qm", "fix(cua-driver): update after 350 docs")
+    driver_sha = git("rev-parse", "HEAD")
+
+    # Empty commit keeps the exact same tree.
+    git("commit", "-qm", "empty", "--allow-empty")
+    empty_sha = git("rev-parse", "HEAD")
+
+    # Rename a driver file to an unrelated path; --no-renames still catches it.
+    moved = tmp_path / "docs/moved.txt"
+    moved.parent.mkdir(parents=True)
+    git("mv", "libs/cua-driver/rust/crates/driver/src/lib.rs", "docs/moved.txt")
+    git("commit", "-qm", "refactor: move driver file")
+    rename_sha = git("rev-parse", "HEAD")
+
+    # Diverged branch from base.
+    git("switch", "-qc", "side", base_sha)
+    (tmp_path / "side.md").write_text("side\n")
+    git("add", ".")
+    git("commit", "-qm", "side")
+    side_sha = git("rev-parse", "HEAD")
+
+    monkeypatch.chdir(tmp_path)
+    assert gate.compare_inputs(no_compare_api, REPO, base_sha, docs_sha, checkout=True) == "same"
+    assert gate.compare_inputs(no_compare_api, REPO, docs_sha, base_sha, checkout=True) == "newer"
+    assert gate.same_inputs(no_compare_api, REPO, docs_sha, base_sha, checkout=True)
+    assert gate.compare_inputs(no_compare_api, REPO, base_sha, driver_sha, checkout=True) == "changed"
+    assert not gate.same_inputs(no_compare_api, REPO, base_sha, driver_sha, checkout=True)
+    assert gate.compare_inputs(no_compare_api, REPO, driver_sha, empty_sha, checkout=True) == "same"
+    assert gate.compare_inputs(no_compare_api, REPO, empty_sha, rename_sha, checkout=True) == "changed"
+
+    # End-to-end newest_certified(..., checkout=True) with >300-file diffs and no compare stubs.
+    data_same = answers(run(docs_sha, number=124, conclusion="failure"), run(base_sha, number=123))
+    assert gate.newest_certified(data_same.__getitem__, REPO, docs_sha, NOW, checkout=True) is None
+    data_changed = answers(run(driver_sha, number=124, conclusion="failure"), run(base_sha, number=123))
+    assert gate.newest_certified(data_changed.__getitem__, REPO, driver_sha, NOW, checkout=True) == base_sha
+
+    # Fail closed on missing local commits and diverged history.
+    with pytest.raises(gate.Refuse, match="unverified main history"):
+        gate.compare_inputs(no_compare_api, REPO, base_sha, OTHER, checkout=True)
+    with pytest.raises(gate.Refuse, match="unverified main history"):
+        gate.compare_inputs(no_compare_api, REPO, docs_sha, side_sha, checkout=True)
+
+
+@pytest.mark.parametrize("failure", ["merge-base-128", "diff-128", "oserror", "no-nul", "empty-for-diff"])
+def test_local_checkout_compare_fails_closed_on_git_errors(checkout, monkeypatch, failure):
+    workspace, _, _, parent = checkout
+    monkeypatch.chdir(workspace)
+    later = subprocess.check_output(["git", "rev-parse", "main"], text=True).strip()
+    real_run = subprocess.run
+
+    def fake_run(cmd, *args, **kwargs):
+        if failure == "oserror" and cmd[:2] == ["git", "diff"]:
+            raise OSError("git missing")
+        if failure == "merge-base-128" and cmd[:2] == ["git", "merge-base"]:
+            return subprocess.CompletedProcess(cmd, 128, b"", b"fatal")
+        if failure == "diff-128" and cmd[:2] == ["git", "diff"]:
+            return subprocess.CompletedProcess(cmd, 128, b"", b"fatal")
+        if failure == "no-nul" and cmd[:2] == ["git", "diff"]:
+            return subprocess.CompletedProcess(cmd, 0, b"docs/a.md", b"")
+        if failure == "empty-for-diff" and cmd[:2] == ["git", "diff"]:
+            return subprocess.CompletedProcess(cmd, 0, b"", b"")
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    with pytest.raises(gate.Refuse):
+        gate.compare_inputs(lambda path: pytest.fail(path), REPO, parent, later, checkout=True)

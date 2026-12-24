@@ -44,6 +44,15 @@ fn px_focus_drops_background_key(px_focus: bool, has_modifiers: bool) -> bool {
     px_focus && has_modifiers
 }
 
+/// Explicit foreground key delivery always uses `SendInput`, even after a pixel
+/// focus click and regardless of `DesktopMode`. `PostMessageW` does not update
+/// Win32 `GetKeyState`, so Electron and Tauri/WebView2 drop modifier state
+/// (such as `Ctrl+Shift`) on foreground pixel-focused chords even though the
+/// renderer control is focused.
+fn uses_send_input(delivery: crate::input::delivery::DeliveryMode, _px_focus: bool) -> bool {
+    delivery == crate::input::delivery::DeliveryMode::Foreground
+}
+
 /// Resolve only the admitted control's native message target. UIA SetFocus
 /// is not a background preparation step: providers can activate their frame.
 fn native_background_key_target(
@@ -161,7 +170,6 @@ impl super::backend::Native {
             };
         }
         let mods = modifiers;
-        use crate::input::delivery::DeliveryMode;
         let (elem_idx, hwnd_opt, admitted) = resolved.into_parts(window_id);
 
         let px_focus = point.is_some();
@@ -355,11 +363,10 @@ impl super::backend::Native {
             }
         }
         let key_display = key.clone();
-        // A borrowed focus click has already handed focus back. A direct
-        // click leaves the target active for the following SendInput.
-        if delivery == DeliveryMode::Foreground
-            && (!px_focus || cua_driver_core::desktop_state::DesktopMode::foreground())
-        {
+        // Foreground is an explicit request for system-queue delivery, even
+        // after a pixel focus click under DesktopMode::Background (where the
+        // focus click has already restored the prior foreground window).
+        if uses_send_input(delivery, px_focus) {
             let focus_target = elem_idx.map(|idx| {
                 let point = admitted.as_ref().map(|element| element.center);
                 (idx, point)
@@ -443,7 +450,7 @@ impl super::backend::Native {
 
 #[cfg(test)]
 mod tests {
-    use super::{element_in_embedded_webview, px_focus_drops_background_key};
+    use super::{element_in_embedded_webview, px_focus_drops_background_key, uses_send_input};
 
     const OWNER: u64 = 0x100;
     const EDIT: u64 = 0x200;
@@ -529,5 +536,28 @@ mod tests {
         assert!(!px_focus_drops_background_key(false, true));
         assert!(!px_focus_drops_background_key(true, false));
         assert!(px_focus_drops_background_key(true, true));
+    }
+
+    #[test]
+    fn foreground_delivery_uses_send_input_with_and_without_px_focus() {
+        use crate::input::delivery::DeliveryMode;
+        use cua_driver_core::desktop_state::DesktopMode;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("current-thread tokio runtime");
+        for mode in [DesktopMode::Background, DesktopMode::Foreground] {
+            rt.block_on(mode.scope(async {
+                assert_eq!(DesktopMode::current(), mode);
+                for px_focus in [false, true] {
+                    assert!(uses_send_input(DeliveryMode::Foreground, px_focus));
+                    assert!(!uses_send_input(
+                        DeliveryMode::BackgroundPreferred,
+                        px_focus
+                    ));
+                    assert!(!uses_send_input(DeliveryMode::BackgroundStrict, px_focus));
+                }
+            }));
+        }
     }
 }

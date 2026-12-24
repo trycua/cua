@@ -13,7 +13,7 @@
 //! the system input queue, not posted messages. This module exposes
 //! [`is_xaml_host_hwnd`] so callers (e.g. the `type_text` tool) can route
 //! around the PostMessage path for those targets — see CUA-543 and
-//! `tools::type_text::TypeTextTool` for the routing logic. The actual UIA
+//! `tools::type_text` for the routing logic. The actual UIA
 //! `ValuePattern.SetValue` injection lives in the tools layer alongside
 //! the existing `set_value` tool; this module deliberately stays
 //! Win32-only so the unit tests don't depend on UIA initialisation.
@@ -1261,6 +1261,12 @@ fn with_confirmed_foreground<T>(
         attachment = InputQueueAttachment::attach(actual);
         body(attachment.as_ref(), foreground_target, &mut turn)
     })();
+
+    if cua_driver_core::desktop_state::DesktopMode::foreground() {
+        // No pending handback can redirect a queued event. Text still
+        // verifies each paced unit and retains its own partial-send error.
+        return result;
+    }
 
     // Keep the target foreground until its thread has read every inserted
     // event; restoring earlier hands the unread tail to another window (#4477).

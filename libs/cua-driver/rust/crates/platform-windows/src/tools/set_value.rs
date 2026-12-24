@@ -1,74 +1,29 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use async_trait::async_trait;
-use cua_driver_core::{
-    protocol::ToolResult,
-    tool::{Tool, ToolDef},
-};
+use cua_driver_core::protocol::ToolResult;
 use serde_json::{json, Value};
-use std::sync::Arc;
 
 use super::impl_::{
-    element_target_rect, overlay_glide_to_target, pin_overlay_above, resolve_cursor_key, ToolState,
+    element_target_rect, overlay_glide_to_target, pin_overlay_above, resolve_cursor_key,
 };
 
-// ── set_value ─────────────────────────────────────────────────────────────────
-
-pub struct SetValueTool {
-    pub(crate) state: Arc<ToolState>,
-}
-
-static SET_VALUE_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
-
-#[async_trait]
-impl Tool for SetValueTool {
-    fn def(&self) -> &ToolDef {
-        SET_VALUE_DEF.get_or_init(|| ToolDef {
-            name: "set_value".into(),
-            // Description ported from Swift `SetValueTool.swift` with the
-            // Windows transport (UIA ValuePattern instead of AXValue).
-            // Native Win32 combo boxes are handled by crate::win32::combo
-            // (the analogue of Swift's AXPopUpButton special case).
-            description: "Set the token's UIA ValuePattern. Native Win32 edits use EM_SETSEL and EM_REPLACESEL to \
-                notify the app (EN_CHANGE) without taking focus. Multiline edits store CR LF. Use \
-                type_text for inputs requiring keystrokes.\n\
-                \n\
-                Native Win32 combos select matching text and send CBN_SELENDOK and CBN_SELCHANGE. Editable \
-                combos accept typed text. Missing list options are refused with available choices. For \
-                other combos a UIA write may leave selection unchanged.".into(),
-            input_schema: json!({
-                "type":"object","required":["value"],"properties":{
-                    "session": cua_driver_core::tool_schema::session_schema(),
-                    "pid":{"type":"integer","description":"Target process ID. Optional with element_token (the token carries the pid)."},
-                    "window_id":{"type":"integer","description":"HWND of the window. Omit when element_token is supplied (the token carries it)."},
-                    "element_token": cua_driver_core::tool_schema::element_token_schema(),
-                    "value":{"type":"string","description":"New value. UIA will coerce to the element's native type."},
-                    "delivery_mode": crate::input::delivery::delivery_mode_schema()
-                },"additionalProperties":false
-            }),
-            // Swift: idempotent: true (setting same value twice is idempotent).
-            read_only: false, destructive: true, idempotent: true, open_world: true,
-        })
-    }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
+impl super::backend::Native {
+    pub(super) async fn deliver_set_value(
+        &self,
+        input: cua_driver_core::os_backend::Input<Self, String>,
+    ) -> ToolResult {
+        let cua_driver_core::os_backend::Input {
+            args,
+            action: value,
+            pid,
+            element: resolved,
+            delivery,
+            ..
+        } = input;
         let cursor_key = resolve_cursor_key(&args);
-        let raw_pid = args.get("pid").and_then(|v| v.as_i64());
-        if raw_pid.is_none() {
-            return ToolResult::error("Missing required integer field pid.");
-        }
-        let pid = raw_pid.unwrap() as u32;
-        let value = match args.get("value").and_then(|v| v.as_str()) {
-            Some(v) => v.to_owned(),
-            None => return ToolResult::error("Missing required string field value."),
-        };
-        let resolved = match self.state.snapshots.resolve(pid as i32, &args) {
-            Ok(r) => r,
-            Err(e) => return e,
-        };
         let (index, window_id, admitted) = resolved.into_parts(None);
-        let delivery = crate::input::delivery::DeliveryMode::from_args(&args);
+
         if let (Some(hwnd), Some(_), Some(elem)) = (window_id, index, admitted.as_ref()) {
             if elem.is_uia()
                 && delivery.is_background()
@@ -132,7 +87,7 @@ impl Tool for SetValueTool {
         }
 
         let value_for_task = value.clone();
-        let result = tokio::task::spawn_blocking({
+        let result = cua_driver_core::desktop_state::spawn_blocking({
             move || -> anyhow::Result<SetValueRoute> {
                 let value = value_for_task;
                 let _noact = _noact;

@@ -12,7 +12,7 @@
 //! disabled in the background.
 
 use core_foundation::base::{CFRelease, CFTypeRef};
-use cua_driver_core::{protocol::ToolResult, tool_args::ArgsExt};
+use cua_driver_core::protocol::ToolResult;
 use serde_json::Value;
 
 use crate::apps;
@@ -413,8 +413,7 @@ pub(super) struct BackgroundMenuTarget<'a> {
     pub modifiers: &'a [String],
     pub key: &'a str,
     pub key_display: String,
-    pub px: Option<f64>,
-    pub py: Option<f64>,
+    pub point: Option<(f64, f64)>,
     pub element_guard: Option<crate::ax::snapshot::RetainedElement>,
     pub element_index: Option<usize>,
 }
@@ -479,14 +478,11 @@ where
     // element in web content (where AXFocused can be acknowledged without
     // moving the page's focus), is focused with the pixel focus click (#5355).
     let element_ptr = target.element_guard.as_ref().map(|guard| guard.as_ptr());
-    let focus_xy = match (target.px, target.py) {
-        (Some(x), Some(y)) => Some((x, y, false)),
-        (None, None) => {
-            web_ax_focus_point(pid, wid, target.element_guard.clone(), target.element_index)
-                .await
-                .map(|(x, y)| (x, y, true))
-        }
-        _ => None,
+    let focus_xy = match target.point {
+        Some((x, y)) => Some((x, y, false)),
+        None => web_ax_focus_point(pid, wid, target.element_guard.clone(), target.element_index)
+            .await
+            .map(|(x, y)| (x, y, true)),
     };
     let mut focused = match (target.element_index, focus_xy) {
         (Some(index), _) => Some(format!("element [{index}]")),
@@ -508,38 +504,17 @@ where
             Err(refusal) => return BackgroundMenuDispatch::Handled(refusal),
         };
 
-        let focus_result = match target.element_guard.as_ref().filter(|_| native_pixels) {
-            Some(element) => super::focus_element_with_pixel_fallback(
-                target.state,
-                pid,
-                Some(wid),
-                element,
-                x,
-                y,
-                false,
-                target.args.opt_str("session"),
-                target.args.opt_str("_session_id"),
-                true,
-                Some(&lease),
-            )
-            .await
-            .map(super::PixelFocusOutcome::acted),
-            None => {
-                super::focus_by_pixel(
-                    target.state,
-                    pid,
-                    Some(wid),
-                    x,
-                    y,
-                    false,
-                    target.args.opt_str("session"),
-                    target.args.opt_str("_session_id"),
-                    native_pixels,
-                    Some(&lease),
-                )
-                .await
-            }
+        let click = cua_driver_core::os_backend::FocusClick {
+            pid: pid as u32,
+            window_id: Some(wid.into()),
+            point: (x, y),
+            native: native_pixels,
+            parent: target.args,
         };
+        let element = target.element_guard.as_ref().filter(|_| native_pixels);
+        let focus_result = super::focus_by_pixel(target.state, click, false, Some(&lease), element)
+            .await
+            .map(super::PixelFocusOutcome::acted);
         match focus_result {
             Ok(true) => {}
             Ok(false) => focused = None,

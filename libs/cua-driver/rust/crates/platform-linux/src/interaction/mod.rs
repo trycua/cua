@@ -350,7 +350,8 @@ pub fn with_x11_foreground<T>(
 ) -> Result<(T, ForegroundReport)> {
     use crate::input::{focus_guard::FocusSnapshot, foreground};
     use cua_driver_core::desktop_state::{Dispatch, Mode, Release, Window, Worker};
-    let _transaction = (mode == RestoreMode::RestorePrevious)
+    let direct = cua_driver_core::desktop_state::DesktopMode::foreground();
+    let _transaction = (!direct && mode == RestoreMode::RestorePrevious)
         .then(hold_transaction)
         .transpose()?;
     // Refuse before capturing or changing X11 focus so a locked screen (or a
@@ -360,6 +361,13 @@ pub fn with_x11_foreground<T>(
         policy::Scope::TargetBoundInput,
         facts::Fact::Unknown("checked before activating the target".into()),
     )?;
+    if direct {
+        let worker = Worker::direct()?;
+        let activated = foreground::activate(xid, opts, true)?;
+        admit_lock(policy::Scope::WindowInput, facts::Fact::Known(true))?;
+        activated.validate(&worker)?;
+        return Ok((worker.run(body)?, activated.report()));
+    }
     let target_pid = crate::x11::window_pid(xid).or(opts.target_pid);
     let target = Window {
         pid: target_pid.unwrap_or_default(),
@@ -475,11 +483,15 @@ pub(crate) fn transaction<A, S, T>(
     body: impl FnOnce() -> Result<T>,
     restore: impl FnOnce(&mut A, S, Instant) -> Result<()>,
 ) -> Result<T> {
-    let _transaction = hold_transaction()?;
+    let direct = cua_driver_core::desktop_state::DesktopMode::foreground();
+    let _transaction = (!direct).then(hold_transaction).transpose()?;
     let Some(saved) = save(adapter)? else {
         return body();
     };
     let result = focus(adapter, &saved).and_then(|()| body());
+    if direct {
+        return result;
+    }
     let cleanup = Instant::now() + CLEANUP_CAP;
     match (result, restore(adapter, saved, cleanup)) {
         (Ok(value), Ok(())) => Ok(value),

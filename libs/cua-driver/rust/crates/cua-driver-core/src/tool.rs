@@ -1051,7 +1051,8 @@ fn schema_accepts_delivery_mode(input_schema: &Value) -> bool {
 }
 
 /// Normalize delivery before policy, authorization, recording and execution.
-/// Only an explicit foreground request opts into foreground delivery.
+/// A trusted foreground host supplies the default. A strict background
+/// action overrides that default before authorization.
 fn normalize_delivery_mode_args(tool: &ToolDef, args: &mut Value) {
     if !schema_accepts_delivery_mode(&tool.input_schema) {
         return;
@@ -1061,6 +1062,9 @@ fn normalize_delivery_mode_args(tool: &ToolDef, args: &mut Value) {
     };
 
     let Some(supplied) = arguments.get("delivery_mode") else {
+        if crate::desktop_state::DesktopMode::foreground() {
+            arguments.insert("delivery_mode".into(), Value::String("foreground".into()));
+        }
         return;
     };
     let mode = if supplied
@@ -2556,7 +2560,12 @@ impl ToolRegistry {
             None
         };
         let start_ms = now_ms();
-        let cursor_event = crate::cursor_events::begin_tool(name, &args);
+        let dispatch = crate::desktop_state::Dispatch::current().for_tool(name, &args);
+        let cursor_event = if dispatch.cursor_enabled() {
+            crate::cursor_events::begin_tool(name, &args)
+        } else {
+            None
+        };
 
         // Reserve and capture the turn before dispatch so recorded evidence
         // shows the application immediately before the action changed it.
@@ -2573,7 +2582,6 @@ impl ToolRegistry {
                     | "end_session"
             );
         let private_turn = name == "browser_cdp" || is_existing_profile_prepare(name, &args);
-        let dispatch = crate::desktop_state::Dispatch::current();
         let target = crate::desktop_state::Window {
             pid: args["pid"]
                 .as_u64()
@@ -2670,7 +2678,7 @@ impl ToolRegistry {
         }
         let invoke = async {
             if is_physical_desktop_action(name) {
-                crate::desktop_state::desktop().watch(target);
+                dispatch.start_action(target);
             } else if name == "get_window_state" {
                 crate::desktop_state::desktop().observe_target(target);
             }
@@ -7936,6 +7944,31 @@ mod capability_tests {
                      the typo in default_capabilities_for()"
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn foreground_selects_delivery_at_dispatch_without_changing_the_catalog() {
+        use crate::{desktop_state::DesktopMode, os_backend::Operation};
+        use cua_driver_contract::Platform;
+        for os in [Platform::Linux, Platform::Windows, Platform::Macos] {
+            let click = Operation::Click.definition(os);
+            DesktopMode::Foreground
+                .scope(async {
+                    let mut args = serde_json::json!({});
+                    super::normalize_delivery_mode_args(&click, &mut args);
+                    assert_eq!(args["delivery_mode"], "foreground");
+                    for value in ["background", "unknown"] {
+                        args["delivery_mode"] = serde_json::json!(value);
+                        super::normalize_delivery_mode_args(&click, &mut args);
+                        assert_eq!(args["delivery_mode"], "background");
+                    }
+                    assert_eq!(
+                        click.input_schema,
+                        Operation::Click.definition(os).input_schema
+                    );
+                })
+                .await;
         }
     }
 

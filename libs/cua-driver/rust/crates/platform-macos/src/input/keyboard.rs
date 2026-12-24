@@ -414,6 +414,9 @@ pub(super) fn with_global_modifier_keys<T>(
     modifiers: &[&str],
     gesture: impl FnOnce(CGEventFlags) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
+    if modifiers.is_empty() {
+        return gesture(CGEventFlags::CGEventFlagNull);
+    }
     let source = agent_event_source()?;
     let mut active_flags = CGEventFlags::CGEventFlagNull;
     let mut pressed = Vec::new();

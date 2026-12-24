@@ -4,6 +4,7 @@
 //! MCP tool implementations for macOS.
 
 mod agent_display;
+mod backend;
 mod bring_to_front;
 mod calc_cell;
 mod capture_binding;
@@ -20,7 +21,6 @@ mod hover;
 mod invoke_menu;
 mod kill_app;
 mod launch_app;
-mod list_apps;
 mod list_windows;
 mod menu_equivalent;
 mod menu_raise;
@@ -39,7 +39,7 @@ use cua_driver_core::{
 };
 use std::sync::Arc;
 
-use crate::{ax::snapshot::Snapshots, cursor::state::CursorRegistry};
+use crate::{ax::snapshot::Snapshots, cursor::CursorRegistry};
 
 /// Whether the kernel has `pid`. `EPERM` still proves the process exists.
 fn process_exists(pid: i32) -> bool {
@@ -901,14 +901,6 @@ pub(crate) async fn gate_background_keys(
     Ok((lease, under_lock))
 }
 
-/// Schema of the `locked_input` argument of the keyboard tools.
-pub(crate) fn locked_input_schema() -> serde_json::Value {
-    serde_json::json!({
-        "type": "boolean",
-        "description": "Send the keys even while the screen is locked, when window_id is its app's only on-screen window and neither an element nor x,y is addressed. The lock hides the window from accessibility, so the keys go unverified. Default false: a locked screen refuses."
-    })
-}
-
 /// Under `locked_input`: the session is still locked and `window_id` is still
 /// its pid's sole on-screen window, as the gate found it. Checked before every
 /// key goes out, since a window can open or the Mac unlock mid-call.
@@ -998,101 +990,23 @@ fn decide_ax_focus_followup(ax_written: bool, foreground: bool) -> AxFocusFollow
     }
 }
 
-/// For `type_text` and `press_key`, focus the
-/// element at (x,y) before a keystroke — the *element px action* form of a
-/// keyboard tool. When the exact window's focused element already covers the
-/// point, nothing is clicked, so a Cmd+A selection survives a follow-up
-/// type_text or Cmd+V. Otherwise prefer non-destructive AX focus; the
-/// foreground rung falls back to a real pixel click when needed.
-/// Reuses ClickTool's exact coordinate translation and delivery mode.
-/// `Ok(false)` when the point's element already held the focus, `Ok(true)` when a focus action ran; `Err(ToolResult)` short-circuits the caller.
-#[allow(clippy::too_many_arguments)]
+/// Keep an existing selection when the exact target already has focus.
+/// A retained web element avoids Chromium's cached hit-test of an enclosing
+/// web area. Only foreground delivery may fall back to a real click.
 pub(crate) async fn focus_by_pixel(
     state: &Arc<ToolState>,
-    pid: i32,
-    window_id: Option<u32>,
-    x: f64,
-    y: f64,
+    click: cua_driver_core::os_backend::FocusClick<'_>,
     foreground: bool,
-    session: Option<String>,
-    session_id: Option<String>,
-    native_pixels: bool,
-    mutation_lease: Option<&BackgroundMutationLease>,
-) -> Result<bool, cua_driver_core::protocol::ToolResult> {
-    focus_target_with_pixel(
-        state,
-        pid,
-        window_id,
-        x,
-        y,
-        foreground,
-        session,
-        session_id,
-        native_pixels,
-        mutation_lease,
-        None,
-    )
-    .await
-    .map(PixelFocusOutcome::acted)
-}
-
-/// Like [`focus_by_pixel`] when the caller already holds the resolved web
-/// `AXUIElement` (from `element_token`) alongside its native-window-pixel
-/// center. Checks and writes `AXFocused` directly on `target` instead of
-/// round-tripping through `AXUIElementCopyElementAtPosition`, which Chromium's
-/// `CachingAsyncHitTest` can satisfy with a cached `AXWebArea` spanning the
-/// entire viewport after `flush_pending_web_updates` hit-tests empty page
-/// space (#9747). Falls back to a real foreground click at `(x, y)` only when
-/// `foreground` is true and direct AX focus is rejected or does not land on
-/// `target`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn focus_element_with_pixel_fallback(
-    state: &Arc<ToolState>,
-    pid: i32,
-    window_id: Option<u32>,
-    target: &crate::ax::snapshot::RetainedElement,
-    x: f64,
-    y: f64,
-    foreground: bool,
-    session: Option<String>,
-    session_id: Option<String>,
-    native_pixels: bool,
-    mutation_lease: Option<&BackgroundMutationLease>,
-) -> Result<PixelFocusOutcome, cua_driver_core::protocol::ToolResult> {
-    focus_target_with_pixel(
-        state,
-        pid,
-        window_id,
-        x,
-        y,
-        foreground,
-        session,
-        session_id,
-        native_pixels,
-        mutation_lease,
-        Some(target),
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn focus_target_with_pixel(
-    state: &Arc<ToolState>,
-    pid: i32,
-    window_id: Option<u32>,
-    x: f64,
-    y: f64,
-    foreground: bool,
-    session: Option<String>,
-    session_id: Option<String>,
-    native_pixels: bool,
     mutation_lease: Option<&BackgroundMutationLease>,
     target: Option<&crate::ax::snapshot::RetainedElement>,
 ) -> Result<PixelFocusOutcome, cua_driver_core::protocol::ToolResult> {
-    use cua_driver_core::tool::Tool;
-    let mut click_args = focus_click_args(pid, x, y, "background", "focus", native_pixels);
+    let pid = click.pid as i32;
+    let window_id = click.window_id.map(|id| id as u32);
+    let (x, y) = click.point;
+    let os = backend::Native {
+        state: state.clone(),
+    };
     if let Some(wid) = window_id {
-        click_args["window_id"] = serde_json::json!(wid);
         if let Some(lease) = mutation_lease {
             let (gate_element, gate_action) = match target {
                 Some(element) => (
@@ -1126,8 +1040,8 @@ async fn focus_target_with_pixel(
         // Suppress any reflexive self-activation during the background AX focus
         // write so a subsequent foreground activation still records the true
         // prior frontmost app and restores it afterward (matching
-        // `ClickTool`'s background hit-test focus rung).
-        let prior_front = crate::apps::frontmost_pid();
+        // the click handler's background hit-test focus rung).
+        let prior_front = crate::focus_guard::prior_front();
         let write_target = element.clone();
         let ax_written = crate::focus_guard::with_focus_suppressed(
             Some(pid),
@@ -1166,58 +1080,23 @@ async fn focus_target_with_pixel(
             AxFocusFollowup::DoneBackground => return Ok(PixelFocusOutcome::FocusedAx),
             AxFocusFollowup::ClickNow => {}
         }
-    } else {
-        if let Some(ref s) = session {
-            click_args["session"] = serde_json::json!(s);
-        }
-        if let Some(ref s) = session_id {
-            click_args["_session_id"] = serde_json::json!(s);
-        }
-        let click_tool = click::ClickTool::new(state.clone());
-        let click = click_tool.invoke(click_args);
+    } else if !foreground || !cua_driver_core::desktop_state::DesktopMode::foreground() {
+        let focus = click.send(&os, false);
         let focus = if let Some(lease) = mutation_lease {
-            crate::background_mutation::with_held_lease(lease.pid, click).await
+            crate::background_mutation::with_held_lease(lease.pid, focus).await
         } else {
-            click.await
+            focus.await
         };
-        if focus.is_error != Some(true) {
-            // AXFocused is non-destructive: unlike a second real click, it keeps a
-            // Cmd+A selection intact before a follow-up type_text or Cmd+V.
-            // A background focus-click is `effect:"unverifiable"` by construction:
-            // it cannot prove the renderer moved its first responder. Returning on
-            // "it didn't error" therefore skipped the real-click fallback below
-            // whenever the click was a silent no-op — advancing on transport
-            // success alone, which is exactly what the ladder forbids. Confirm the
-            // focus actually moved before claiming this rung worked.
-            if await_pixel_focus(pid, window_id, x, y).await || !foreground {
-                return Ok(PixelFocusOutcome::FocusedAx);
+        // A successful AX write alone cannot confirm renderer focus.
+        match focus {
+            Ok(()) if await_pixel_focus(pid, window_id, x, y).await || !foreground => {
+                return Ok(PixelFocusOutcome::FocusedAx)
             }
-        } else if !foreground {
-            // Keep ClickTool's refusal code, reason, and recovery guidance.
-            return Err(focus);
+            Err(refusal) if !foreground => return Err(refusal),
+            _ => {}
         }
     }
-
-    // Some renderer surfaces do not expose a usable AX focus action. The
-    // explicit foreground rung retains its real-click fallback for them.
-    let mut click_args = focus_click_args(pid, x, y, "foreground", "press", native_pixels);
-    if let Some(wid) = window_id {
-        click_args["window_id"] = serde_json::json!(wid);
-    }
-    if let Some(ref s) = session {
-        click_args["session"] = serde_json::json!(s);
-    }
-    if let Some(ref s) = session_id {
-        click_args["_session_id"] = serde_json::json!(s);
-    }
-    let focus = click::ClickTool::new(state.clone())
-        .invoke(click_args)
-        .await;
-    if focus.is_error == Some(true) {
-        // Keep ClickTool's refusal code, reason, and recovery guidance.
-        return Err(focus);
-    }
-    // Let the renderer register focus before the keystrokes.
+    click.send(&os, true).await?;
     match target {
         Some(element) => {
             await_element_focus(pid, window_id, element, foreground).await;
@@ -1227,29 +1106,6 @@ async fn focus_target_with_pixel(
         }
     }
     Ok(PixelFocusOutcome::Clicked)
-}
-
-/// The ClickTool arguments for one rung of [`focus_by_pixel`]. A point that is
-/// already in native window pixels (a web element's AX centre) is marked so
-/// ClickTool does not rescale it by the last screenshot's ratio (#9155);
-/// caller pixels stay in screenshot space.
-fn focus_click_args(
-    pid: i32,
-    x: f64,
-    y: f64,
-    delivery_mode: &str,
-    action: &str,
-    native_pixels: bool,
-) -> serde_json::Value {
-    let mut args = serde_json::json!({
-        "pid": pid, "x": x, "y": y,
-        "delivery_mode": delivery_mode,
-        "action": action,
-    });
-    if native_pixels {
-        args[cua_driver_core::snapshot_store::NATIVE_WINDOW_PIXELS_ARG] = serde_json::json!(true);
-    }
-    args
 }
 
 #[cfg(test)]
@@ -1336,8 +1192,12 @@ mod pixel_focus_refusal_tests {
             },
             state: state.clone(),
         }));
-        registry.register(Box::new(click::ClickTool::new(state.clone())));
-        registry.register(Box::new(type_text::TypeTextTool::new(state)));
+        registry.register(Box::new(
+            state.tool(cua_driver_core::os_backend::Operation::Click),
+        ));
+        registry.register(Box::new(
+            state.tool(cua_driver_core::os_backend::Operation::TypeText),
+        ));
         registry
     }
 
@@ -1349,7 +1209,8 @@ mod pixel_focus_refusal_tests {
         let pid = i32::MAX;
         let wid = u32::MAX;
         for foreground in [false, true] {
-            let expected = click::ClickTool::new(state.clone())
+            let expected = state
+                .tool(cua_driver_core::os_backend::Operation::Click)
                 .invoke(serde_json::json!({
                     "pid": pid, "window_id": wid, "x": 12, "y": 34,
                     "delivery_mode": if foreground { "foreground" } else { "background" },
@@ -1365,14 +1226,15 @@ mod pixel_focus_refusal_tests {
             assert_eq!(structured["reason"], "window_never_read");
             let actual = focus_by_pixel(
                 &state,
-                pid,
-                Some(wid),
-                12.0,
-                34.0,
+                cua_driver_core::os_backend::FocusClick {
+                    pid: pid as u32,
+                    window_id: Some(wid.into()),
+                    point: (12.0, 34.0),
+                    parent: &serde_json::json!({"session":"pixel-focus-refusal"}),
+                    native: false,
+                },
                 foreground,
-                Some("pixel-focus-refusal".into()),
                 None,
-                false,
                 None,
             )
             .await
@@ -1400,7 +1262,8 @@ mod pixel_focus_refusal_tests {
                 "session": "pixel-focus-refusal-native",
             });
             click_args[NATIVE_WINDOW_PIXELS_ARG] = serde_json::json!(true);
-            let expected = click::ClickTool::new(state.clone())
+            let expected = state
+                .tool(cua_driver_core::os_backend::Operation::Click)
                 .invoke(click_args)
                 .await;
             let structured = expected
@@ -1410,14 +1273,15 @@ mod pixel_focus_refusal_tests {
             assert_eq!(structured["code"], "px_window_not_found");
             let actual = focus_by_pixel(
                 &state,
-                pid,
-                Some(wid),
-                12.0,
-                34.0,
+                cua_driver_core::os_backend::FocusClick {
+                    pid: pid as u32,
+                    window_id: Some(wid.into()),
+                    point: (12.0, 34.0),
+                    parent: &serde_json::json!({"session":"pixel-focus-refusal-native"}),
+                    native: true,
+                },
                 foreground,
-                Some("pixel-focus-refusal-native".into()),
                 None,
-                true,
                 None,
             )
             .await
@@ -1501,7 +1365,7 @@ mod pixel_focus_refusal_tests {
             );
         }
 
-        // Once a screenshot frame exists for the session, ClickTool refuses
+        // Once a screenshot frame exists for the session, a click refuses
         // with px_window_not_found; keeping that structured payload intact lets
         // ToolRegistry attach both hint and next_call.
         let session = "pixel-focus-type-missing-window";
@@ -1934,11 +1798,9 @@ impl ToolState {
     }
 
     pub(crate) fn cursor_overlay_unavailable(&self) -> cua_driver_core::protocol::ToolResult {
-        cursor_overlay_unavailable_with_reason(
-            self.cursor_overlay_unavailable_reason.unwrap_or(
-                cua_driver_core::agent_cursor::OverlayUnavailableReason::NotEnabledByHost,
-            ),
-        )
+        self.cursor_overlay_unavailable_reason
+            .unwrap_or(cua_driver_core::agent_cursor::OverlayUnavailableReason::NotEnabledByHost)
+            .refusal(cua_driver_contract::Platform::Macos)
     }
 }
 
@@ -1991,51 +1853,6 @@ pub(super) fn screenshot_scale(
         .screenshot_scale(pid, window_id.map(u64::from), args)
 }
 
-pub(crate) fn cursor_overlay_unavailable_with_reason(
-    reason: cua_driver_core::agent_cursor::OverlayUnavailableReason,
-) -> cua_driver_core::protocol::ToolResult {
-    use cua_driver_core::agent_cursor::OverlayUnavailableReason;
-    let detail = match reason {
-        OverlayUnavailableReason::NotEnabledByHost => {
-            "this runtime owner has no certified AppKit main-thread host adapter (or overlay was \
-             disabled with `--no-overlay`); use a GUI private worker or standalone service for \
-             cursor-overlay controls"
-        }
-        OverlayUnavailableReason::NoGraphicAccess => {
-            "this process has no Window Server graphic-session access; use a GUI private worker \
-             or standalone service for cursor-overlay controls"
-        }
-        OverlayUnavailableReason::NoDisplay => {
-            "no active macOS display layout is available to host the cursor overlay"
-        }
-        OverlayUnavailableReason::SpawnFailed => {
-            "failed to spawn the macOS overlay render loop thread"
-        }
-        OverlayUnavailableReason::RendererNotStarted => {
-            "the macOS AppKit overlay render loop did not start in time (ensure the host calls \
-             run_on_main_thread)"
-        }
-        OverlayUnavailableReason::RendererStopped => {
-            "the macOS overlay render loop or AppKit event loop has stopped"
-        }
-        OverlayUnavailableReason::CommandQueueFull => {
-            "the macOS overlay command queue is full and not draining"
-        }
-        OverlayUnavailableReason::SuppressedForSession => {
-            "the agent cursor overlay is suppressed for this human-origin session"
-        }
-        OverlayUnavailableReason::InitializationFailed
-        | OverlayUnavailableReason::UnsupportedCompositor => {
-            "the macOS overlay renderer failed to initialize"
-        }
-    };
-    cua_driver_core::agent_cursor::cursor_overlay_unavailable(
-        "macos_cursor_overlay",
-        reason,
-        format!("macOS agent cursor overlay is unavailable: {detail}"),
-    )
-}
-
 /// Register all macOS tools into the registry.
 pub fn register_all(
     registry: &mut ToolRegistry,
@@ -2080,148 +1897,49 @@ pub(crate) fn register_all_with_overlay_reason(
             state.snapshots.window_for_token(args)
         }));
     }
-    let cursor_outcome_reader = {
-        let cursor_registry = state.cursor_registry.clone();
-        cua_driver_core::session::register_scoped_cursor_outcome_reader(std::sync::Arc::new(
-            move |session_id| {
-                let state = cursor_registry.get(session_id);
-                let motion_customized = state.is_some()
-                    && crate::cursor::overlay::current_motion(session_id)
-                        != cursor_overlay::MotionConfig::default();
-                let active_cursor_count = cursor_registry
-                    .all_states()
-                    .iter()
-                    .filter(|state| state.config.cursor_id != "default")
-                    .count()
-                    .max(1);
-                match state {
-                    Some(state) => cua_driver_core::session::bounded_cursor_outcome(
-                        true,
-                        state.config.enabled,
-                        crate::cursor::overlay::is_visible_for_session(session_id),
-                        Some(state.config.theme_id.as_str()),
-                        motion_customized,
-                        active_cursor_count,
-                    ),
-                    None => cua_driver_core::session::bounded_cursor_outcome(
-                        false,
-                        false,
-                        false,
-                        None,
-                        false,
-                        active_cursor_count,
-                    ),
-                }
-            },
-        ))
-    };
-    registry.retain_cursor_outcome_reader(cursor_outcome_reader);
-    if let Some(runtime_scope) = cua_driver_core::tool::current_dispatch_runtime_scope() {
-        let prefix = format!("__cua_runtime_{runtime_scope}:");
-        let cursor_registry = state.cursor_registry.clone();
-        let capture_bindings = state.capture_bindings.clone();
-        registry.retain_runtime_cleanup(move || {
-            capture_bindings.retire_runtime();
-            for cursor in cursor_registry
-                .all_states()
-                .into_iter()
-                .filter(|cursor| cursor.config.cursor_id.starts_with(&prefix))
-            {
-                cursor_registry.remove(&cursor.config.cursor_id);
-                crate::cursor::overlay::remove_cursor(cursor.config.cursor_id);
-            }
-        });
+    cursor_overlay::tools::bind_sessions(
+        registry,
+        state.cursor_registry.clone(),
+        crate::cursor::overlay::is_visible_for_session,
+        crate::cursor::overlay::current_motion,
+        crate::cursor::overlay::remove_cursor,
+        crate::cursor::overlay::revive_cursor,
+    );
+    if cua_driver_core::tool::current_dispatch_runtime_scope().is_some() {
+        let bindings = state.capture_bindings.clone();
+        registry.retain_runtime_cleanup(move || bindings.retire_runtime());
     }
     // Share the element cache with the recording-hook layer so it can
     // resolve element_index → window-local screenshot coords for click.png.
     cua_driver_core::snapshot_store::register_runtime_store(&state.snapshots);
     crate::recording_hooks::install();
 
-    // Drop a disconnecting session's config overrides + owned cursor on
-    // `session_end`. The daemon fans the session id out to this hook;
-    // recording ownership is handled separately on the core RecordingSession.
-    {
-        let session_config = state.session_config.clone();
-        let snapshots = state.snapshots.clone();
-        let cursor_registry = state.cursor_registry.clone();
-        let capture_bindings = state.capture_bindings.clone();
-        let registration =
-            cua_driver_core::session::register_scoped_session_end_hook(move |session_id| {
-                session_config.clear(session_id);
-                snapshots.retire_session_screenshots(session_id);
-                capture_bindings.retire_session(session_id);
-                // Per-session agent cursor: the session_id is the cursor key when
-                // the caller gave no explicit cursor_id, so dropping it here both
-                // prunes the metadata registry and stops the overlay painting that
-                // session's cursor. Both paths guard "default" so the anonymous /
-                // one-shot cursor survives. Anonymous sessions that never created a
-                // cursor are a harmless no-op.
-                cursor_registry.remove(session_id);
-                crate::cursor::overlay::remove_cursor(session_id.to_owned());
-            });
-        registry.retain_session_end_hook(registration);
-        let revive_registration =
-            cua_driver_core::session::register_scoped_session_revive_hook(move |session_id| {
-                crate::cursor::overlay::revive_cursor(session_id.to_owned());
-            });
-        registry.retain_session_revive_hook(revive_registration);
-    }
+    let sessions = state.session_config.clone();
+    let bindings = state.capture_bindings.clone();
+    registry.retain_session_end_hook(cua_driver_core::session::register_scoped_session_end_hook(
+        move |id| {
+            sessions.clear(id);
+            bindings.retire_session(id);
+        },
+    ));
 
-    registry.register(Box::new(list_apps::ListAppsTool));
-    registry.register(Box::new(list_windows::ListWindowsTool));
-    registry.register(Box::new(get_window_state::GetWindowStateTool::new(
-        state.clone(),
-    )));
-    registry.register(Box::new(
-        cua_driver_core::expectation::VerifyStateTool::new(Arc::new(
-            cua_driver_core::expectation::ToolObservationProvider::new(
-                Arc::new(list_windows::ListWindowsTool),
-                Arc::new(get_window_state::GetWindowStateTool::new(state.clone())),
-            ),
-        )),
-    ));
-    registry.register(Box::new(launch_app::LaunchAppTool));
-    registry.register(Box::new(kill_app::KillAppTool));
-    registry.register(Box::new(agent_display::AgentDisplayTool));
     let pid_window_candidates: WindowTargetCandidates = Arc::new(pid_window_target_candidates);
-    registry.register(pid_window_guarded(
-        bring_to_front::BringToFrontTool,
-        &pid_window_candidates,
-    ));
-    registry.register(Box::new(set_window_frame::SetWindowFrameTool));
-    registry.register(Box::new(invoke_menu::InvokeMenuTool));
-    registry.register(pid_window_guarded(
-        click::ClickTool::new(state.clone()),
-        &pid_window_candidates,
-    ));
-    registry.register(pid_window_guarded(
-        drag::DragTool::new(state.clone()),
-        &pid_window_candidates,
-    ));
-    registry.register(pid_keyboard_guarded(
-        type_text::TypeTextTool::new(state.clone()),
-        &pid_window_candidates,
-    ));
-    registry.register(pid_keyboard_guarded(
-        press_key::PressKeyTool::new(state.clone()),
-        &pid_window_candidates,
-    ));
-    registry.register(pid_window_guarded(
-        set_value::SetValueTool::new(state.clone()),
-        &pid_window_candidates,
-    ));
-    registry.register(pid_window_guarded(
-        scroll::ScrollTool::new(state.clone()),
-        &pid_window_candidates,
-    ));
-    cua_driver_core::clipboard::register_clipboard_tools(
+    use cua_driver_core::os_backend::{self, Operation::*};
+    os_backend::register(
         registry,
+        backend::Native {
+            state: state.clone(),
+        },
         Arc::new(clipboard::MacosClipboard::new()),
+        (Kill, Box::new(agent_display::AgentDisplayTool)),
+        |tool| match tool.operation {
+            TypeText | PressKey => pid_keyboard_guarded(tool, &pid_window_candidates),
+            Activate | Click | Drag | SetValue | Scroll => {
+                pid_window_guarded(tool, &pid_window_candidates)
+            }
+            _ => Box::new(tool),
+        },
     );
-    registry.register(Box::new(get_desktop_state::GetDesktopStateTool::new(
-        state.clone(),
-    )));
-    cursor_tools::controls(&state).register(registry);
     registry.register(Box::new(check_permissions::CheckPermissionsTool::new(
         state.clone(),
     )));
@@ -2360,37 +2078,37 @@ mod security_prompt_target_tests {
         vec![
             (
                 "click",
-                Box::new(click::ClickTool::new(state.clone())),
+                Box::new(state.tool(cua_driver_core::os_backend::Operation::Click)),
                 serde_json::json!({"pid": pid, "window_id": 1, "x": 5, "y": 5}),
             ),
             (
                 "scroll",
-                Box::new(scroll::ScrollTool::new(state.clone())),
+                Box::new(state.tool(cua_driver_core::os_backend::Operation::Scroll)),
                 serde_json::json!({"pid": pid, "window_id": 1, "direction": "down"}),
             ),
             (
                 "drag",
-                Box::new(drag::DragTool::new(state.clone())),
+                Box::new(state.tool(cua_driver_core::os_backend::Operation::Drag)),
                 serde_json::json!({"pid": pid, "window_id": 1, "from_x": 1, "from_y": 1, "to_x": 2, "to_y": 2}),
             ),
             (
                 "type_text",
-                Box::new(type_text::TypeTextTool::new(state.clone())),
+                Box::new(state.tool(cua_driver_core::os_backend::Operation::TypeText)),
                 serde_json::json!({"pid": pid, "window_id": 1, "text": "x"}),
             ),
             (
                 "press_key",
-                Box::new(press_key::PressKeyTool::new(state.clone())),
+                Box::new(state.tool(cua_driver_core::os_backend::Operation::PressKey)),
                 serde_json::json!({"pid": pid, "window_id": 1, "key": "return"}),
             ),
             (
                 "set_value",
-                Box::new(set_value::SetValueTool::new(state.clone())),
+                Box::new(state.tool(cua_driver_core::os_backend::Operation::SetValue)),
                 serde_json::json!({"pid": pid, "window_id": 1, "element_index": 0, "value": "x"}),
             ),
             (
                 "invoke_menu",
-                Box::new(invoke_menu::InvokeMenuTool),
+                Box::new(state.tool(cua_driver_core::os_backend::Operation::Menu)),
                 serde_json::json!({"pid": pid, "window_id": 1, "path": ["File", "Close"]}),
             ),
         ]
@@ -2454,8 +2172,9 @@ mod cursor_overlay_facility_tests {
     #[tokio::test]
     async fn cursor_control_refuses_without_main_thread_host_facility() {
         let state = Arc::new(ToolState::new(false, true, None));
-        let result = cursor_tools::controls(&state)
-            .set(serde_json::json!({"enabled": true, "session": "test"}))
+        let result = state
+            .tool(cua_driver_core::os_backend::Operation::SetCursor)
+            .invoke(serde_json::json!({"enabled": true, "session": "test"}))
             .await;
         assert_facility_unavailable(result);
         assert!(
@@ -2463,8 +2182,9 @@ mod cursor_overlay_facility_tests {
             "refused enable must not mutate cursor_registry"
         );
 
-        let state_result = cursor_tools::controls(&state)
-            .get(&serde_json::json!({"session": "test"}))
+        let state_result = state
+            .tool(cua_driver_core::os_backend::Operation::CursorState)
+            .invoke(serde_json::json!({"session": "test"}))
             .await;
         let refusal = state_result
             .structured_content
@@ -2486,8 +2206,9 @@ mod cursor_overlay_facility_tests {
             false,
             None,
         ));
-        let enabled = cursor_tools::controls(&state)
-            .set(serde_json::json!({"enabled": true, "session": "headless"}))
+        let enabled = state
+            .tool(cua_driver_core::os_backend::Operation::SetCursor)
+            .invoke(serde_json::json!({"enabled": true, "session": "headless"}))
             .await;
         assert_eq!(
             enabled.structured_content.as_ref().unwrap()["refusal"]["reason"],
@@ -2495,8 +2216,9 @@ mod cursor_overlay_facility_tests {
         );
         assert_facility_unavailable(enabled);
 
-        let queried = cursor_tools::controls(&state)
-            .get(&serde_json::json!({"session": "headless"}))
+        let queried = state
+            .tool(cua_driver_core::os_backend::Operation::CursorState)
+            .invoke(serde_json::json!({"session": "headless"}))
             .await;
         assert_eq!(
             queried.structured_content.as_ref().unwrap()["refusal"]["reason"],
@@ -2508,7 +2230,8 @@ mod cursor_overlay_facility_tests {
     #[tokio::test]
     async fn window_cursor_move_refuses_without_main_thread_host_facility() {
         let state = Arc::new(ToolState::new(false, true, None));
-        let result = click::ClickTool::new(state)
+        let result = state
+            .tool(cua_driver_core::os_backend::Operation::Click)
             .invoke(serde_json::json!({"x": 10, "y": 20, "button":"none", "session": "test"}))
             .await;
         assert_facility_unavailable(result);
@@ -2517,22 +2240,40 @@ mod cursor_overlay_facility_tests {
 
 #[cfg(test)]
 mod focus_click_args_tests {
-    use super::focus_click_args;
     use crate::ax::snapshot::AxSnapshot;
+    use cua_driver_core::os_backend::FocusClick;
     use cua_driver_core::snapshot_store::{SnapshotStore, NATIVE_WINDOW_PIXELS_ARG};
 
     #[test]
     fn a_web_element_point_is_not_rescaled_by_the_screenshot_ratio() {
         // #9155: web_ax_focus_point returns native window pixels. Without the
-        // marker, ClickTool multiplied them by the last screenshot's downscale
+        // marker, the driver multiplied them by the last screenshot's downscale
         // ratio (a miss), or refused when the latest read had no screenshot.
         for (delivery, action) in [("background", "focus"), ("foreground", "press")] {
             let store = SnapshotStore::new();
             store.publish(1, 2, AxSnapshot::from_nodes(&[]));
-            let native = focus_click_args(1, 280.0, 510.0, delivery, action, true);
+            let click = FocusClick {
+                pid: 1,
+                window_id: Some(2),
+                point: (280.0, 510.0),
+                parent: &serde_json::Value::Null,
+                native: true,
+            };
+            let native = click.arguments(
+                cua_driver_contract::Platform::Macos,
+                delivery == "foreground",
+            );
+            assert_eq!(native["action"], action);
             assert_eq!(native[NATIVE_WINDOW_PIXELS_ARG], serde_json::json!(true));
             assert_eq!(store.screenshot_scale(1, Some(2), &native).unwrap(), 1.0);
-            let caller = focus_click_args(1, 280.0, 510.0, delivery, action, false);
+            let caller = FocusClick {
+                native: false,
+                ..click
+            }
+            .arguments(
+                cua_driver_contract::Platform::Macos,
+                delivery == "foreground",
+            );
             assert!(caller.get(NATIVE_WINDOW_PIXELS_ARG).is_none());
             let refusal = store.screenshot_scale(1, Some(2), &caller).unwrap_err();
             assert_eq!(

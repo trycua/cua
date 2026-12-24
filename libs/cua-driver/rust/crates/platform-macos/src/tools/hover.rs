@@ -3,21 +3,25 @@
 
 //! The buttonless branch of `click`. An overlay move never presses a button.
 
-use super::click::ClickTool;
+use super::backend::Native;
 use cua_driver_core::{
     action_record::{ActionExecutionRecord, ActionTransport},
     protocol::ToolResult,
 };
 use serde_json::Value;
 
-impl ClickTool {
-    pub(super) async fn hover(&self, args: Value) -> ToolResult {
-        let (x, y) = match cua_driver_core::tool_args::hover_point(&args) {
-            Ok(point) => point,
-            Err(error) => return error,
-        };
-        use cua_driver_core::tool_args::ArgsExt;
-        if args.opt_str("scope").as_deref() == Some("desktop") {
+impl Native {
+    pub(super) async fn move_pointer(
+        &self,
+        hover: cua_driver_core::os_backend::Hover,
+    ) -> ToolResult {
+        let cua_driver_core::os_backend::Hover {
+            args,
+            point: (x, y),
+            desktop,
+            window,
+        } = hover;
+        if desktop {
             let (x, y) = super::desktop_screenshot_point(x, y);
             if let Some(refusal) =
                 super::desktop_pointer_guard::check("hover", &args, vec![(x, y)]).await
@@ -47,8 +51,10 @@ impl ClickTool {
                 Err(error) => ToolResult::error(format!("desktop pointer task failed: {error}")),
             };
         }
-        if let (Some(pid), Some(wid)) = (args.opt_i64("pid"), args.opt_u64("window_id")) {
-            return self.move_over_window(&args, pid as i32, wid as u32).await;
+        if let Some(window) = window {
+            return self
+                .move_over_window(&args, window.pid as i32, window.id as u32, (x, y))
+                .await;
         }
         if !self.state.cursor_overlay_available {
             return self.state.cursor_overlay_unavailable();
@@ -78,27 +84,28 @@ impl ClickTool {
     }
 }
 
-impl ClickTool {
+impl Native {
     /// `target: {kind: "window", pid, window_id}`: x/y are window-local
     /// screenshot pixels, as for `click`. Moves the agent cursor there. It
     /// sends no input: AppKit derives hover (tracking areas, tooltips) from
     /// the real pointer, and pointer-move events posted to a background app
     /// do not reach its tracking areas (VM check, 11 Oct 2026: BenchLab saw no
     /// hover through the SkyLight, public or both routes).
-    async fn move_over_window(&self, args: &Value, pid: i32, wid: u32) -> ToolResult {
-        use cua_driver_core::tool_args::ArgsExt;
+    async fn move_over_window(
+        &self,
+        args: &Value,
+        pid: i32,
+        wid: u32,
+        (x, y): (f64, f64),
+    ) -> ToolResult {
         if !self.state.cursor_overlay_available {
             return self.state.cursor_overlay_unavailable();
         }
-        let (x, y) = match (args.require_f64("x"), args.require_f64("y")) {
-            (Ok(x), Ok(y)) => (x, y),
-            (Err(e), _) | (_, Err(e)) => return e,
-        };
         let ratio = match super::screenshot_scale(&self.state, args, pid, Some(wid)) {
             Ok(ratio) => ratio,
             Err(refusal) => return refusal,
         };
-        let frame = match super::px_frame::resolve_or_refuse(wid).await {
+        let frame = match super::px_frame::resolve_or_refuse(pid, wid).await {
             Ok(frame) => frame,
             Err(refusal) => return refusal,
         };

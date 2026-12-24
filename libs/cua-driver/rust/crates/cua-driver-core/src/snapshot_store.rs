@@ -27,6 +27,14 @@ pub trait SnapshotPayload: Send + Sync + 'static {
     fn retain(&self, index: usize) -> Option<Self::Element>;
 }
 
+/// Changes made by one window observation, including any token invalidations.
+#[derive(Default)]
+pub struct SnapshotUpdate {
+    pub id: Option<u32>,
+    pub refreshed: bool,
+    pub invalidated: Vec<u32>,
+}
+
 struct Snapshot<S> {
     id: u32,
     window_id: u64,
@@ -571,14 +579,15 @@ impl<S: SnapshotPayload> SnapshotStore<S> {
         session: Option<&str>,
         screenshot_scale: Option<f64>,
     ) -> Option<(u32, Vec<u32>)> {
-        self.publish_snapshot(
+        Some(Self::replace_snapshot(
+            self.lock_session(session)?,
             pid,
             window_id,
             payload,
             session,
             (screenshot_scale, None),
             true,
-        )
+        ))
     }
 
     /// [`Self::publish_for_session`] that also records the window's size in
@@ -601,39 +610,74 @@ impl<S: SnapshotPayload> SnapshotStore<S> {
         screenshot_scale: Option<f64>,
         window_size: Option<(f64, f64)>,
     ) -> Option<(u32, Vec<u32>)> {
-        self.publish_snapshot(
+        Some(Self::replace_snapshot(
+            self.lock_session(session)?,
             pid,
             window_id,
             payload,
             session,
             (screenshot_scale, window_size),
             true,
-        )
+        ))
     }
 
-    /// Refresh the screenshot frame of the window's current snapshot in place,
-    /// keeping its id, its elements and their tokens. Used by a
-    /// screenshot-only read (no tree walk): it adds a new image but no new
-    /// element indices, so the tokens the caller holds stay valid. Returns the
-    /// kept snapshot id, or `None` when this session has no snapshot of the
-    /// window with elements (the caller then publishes a new one).
-    pub fn refresh_screenshot_for_session(
+    fn lock_session(
+        &self,
+        session: Option<&str>,
+    ) -> Option<std::sync::MutexGuard<'_, SnapshotState<S>>> {
+        let inner = self.inner.lock().unwrap();
+        (!session.is_some_and(crate::session::is_session_ended)).then_some(inner)
+    }
+
+    /// Publish a walk, refresh a screenshot in place, or record a first
+    /// capture. Choose while holding the lane lock so a concurrent tree
+    /// publication cannot be replaced by an empty capture between checks.
+    pub(crate) fn record_read(
         &self,
         pid: i32,
         window_id: u64,
         session: Option<&str>,
-        screenshot_scale: f64,
-        window_size: Option<(f64, f64)>,
-    ) -> Option<u32> {
-        let mut inner = self.inner.lock().unwrap();
-        if session.is_some_and(crate::session::is_session_ended) {
-            return None;
+        tree: Option<S>,
+        scale: Option<f64>,
+        size: Option<(f64, f64)>,
+    ) -> SnapshotUpdate
+    where
+        S: Default,
+    {
+        if tree.is_none() && scale.is_none() {
+            return SnapshotUpdate::default();
         }
-        let snapshot = inner
-            .snapshot_mut(pid, window_id, session)
-            .filter(|snapshot| snapshot.semantic && !snapshot.payload.is_empty())?;
-        snapshot.frame = Some(ScreenshotFrame::new(screenshot_scale, window_size));
-        Some(snapshot.id)
+        let Some(mut inner) = self.lock_session(session) else {
+            return SnapshotUpdate::default();
+        };
+        if let (None, Some(scale)) = (&tree, scale) {
+            if let Some(snapshot) = inner
+                .snapshot_mut(pid, window_id, session)
+                .filter(|s| s.semantic && !s.payload.is_empty())
+            {
+                snapshot.frame = Some(ScreenshotFrame::new(scale, size));
+                return SnapshotUpdate {
+                    id: Some(snapshot.id),
+                    refreshed: true,
+                    invalidated: Vec::new(),
+                };
+            }
+        }
+        let semantic = tree.is_some();
+        let (id, invalidated) = Self::replace_snapshot(
+            inner,
+            pid,
+            window_id,
+            tree.unwrap_or_default(),
+            session,
+            (scale, size),
+            semantic,
+        );
+        SnapshotUpdate {
+            id: Some(id),
+            refreshed: false,
+            invalidated,
+        }
     }
 
     /// Publish screenshot/capture state without claiming that an accessibility
@@ -646,18 +690,19 @@ impl<S: SnapshotPayload> SnapshotStore<S> {
         session: Option<&str>,
         screenshot_scale: Option<f64>,
     ) -> Option<(u32, Vec<u32>)> {
-        self.publish_snapshot(
+        Some(Self::replace_snapshot(
+            self.lock_session(session)?,
             pid,
             window_id,
             payload,
             session,
             (screenshot_scale, None),
             false,
-        )
+        ))
     }
 
-    fn publish_snapshot(
-        &self,
+    fn replace_snapshot(
+        mut inner: std::sync::MutexGuard<'_, SnapshotState<S>>,
         pid: i32,
         window_id: u64,
         payload: S,
@@ -666,12 +711,8 @@ impl<S: SnapshotPayload> SnapshotStore<S> {
         // at this read.
         (screenshot_scale, window_size): (Option<f64>, Option<(f64, f64)>),
         semantic: bool,
-    ) -> Option<(u32, Vec<u32>)> {
-        let (id, retired) = {
-            let mut inner = self.inner.lock().unwrap();
-            if session.is_some_and(crate::session::is_session_ended) {
-                return None;
-            }
+    ) -> (u32, Vec<u32>) {
+        let (id, retired, invalidated) = {
             // The new snapshot replaces this session's current one of the
             // window, so the lane borrow has to end before the bookkeeping
             // below. Other sessions' snapshots of the window stay current.
@@ -731,11 +772,11 @@ impl<S: SnapshotPayload> SnapshotStore<S> {
                 read.snapshot_id = id;
                 read.reads = read.reads.saturating_add(1);
             }
-            (id, retired_here)
+            (id, retired_here, invalidated)
         };
-        let invalidated = retired.iter().map(|snapshot| snapshot.id).collect();
+        drop(inner);
         drop(retired);
-        Some((id, invalidated))
+        (id, invalidated)
     }
 
     /// Resolve the screenshot transform from the same authoritative latest
@@ -1692,19 +1733,18 @@ mod tests {
     #[test]
     fn screenshot_only_read_refreshes_the_frame_and_keeps_tokens() {
         let cache = SnapshotStore::new();
-        assert_eq!(
-            cache.refresh_screenshot_for_session(10, 20, Some("a"), 1.0, None),
-            None,
-            "nothing to refresh"
-        );
+        let first = cache.record_read(10, 20, Some("a"), None, Some(1.0), None);
+        assert!(first.id.is_some());
+        assert!(!first.refreshed);
+        assert!(!cache.contains_semantic_window(10, 20));
+        assert_eq!(scale(&cache, 20, "a"), Some(1.0));
         let (id, _) = cache
             .publish_sized_for_session(10, 20, Payload(vec![5, 6, 7]), Some("a"), None, None)
             .unwrap();
         assert_eq!(scale(&cache, 20, "a"), None);
-        assert_eq!(
-            cache.refresh_screenshot_for_session(10, 20, Some("a"), 2.0, Some((10.0, 10.0))),
-            Some(id)
-        );
+        let update = cache.record_read(10, 20, Some("a"), None, Some(2.0), Some((10.0, 10.0)));
+        assert!(update.refreshed && update.invalidated.is_empty());
+        assert_eq!(update.id, Some(id));
         assert_eq!(scale(&cache, 20, "a"), Some(2.0));
         let token = serde_json::json!({ "element_token": token_for(id, 2) });
         assert!(matches!(
@@ -1712,12 +1752,13 @@ mod tests {
             ResolvedElement::Element { element: 7, .. }
         ));
 
-        // A capture-only snapshot has no rows to keep: publish a new one.
-        cache.publish_sized_for_session(10, 21, Payload(vec![]), Some("a"), Some(1.0), None);
-        assert_eq!(
-            cache.refresh_screenshot_for_session(10, 21, Some("a"), 1.0, None),
-            None
-        );
+        // A capture-only snapshot has no rows to keep.
+        let old = cache.record_read(10, 21, Some("a"), None, Some(1.0), None);
+        let new = cache.record_read(10, 21, Some("a"), None, Some(2.0), None);
+        assert!(!new.refreshed);
+        assert_ne!(old.id, new.id);
+        assert_eq!(new.invalidated, [old.id.unwrap()]);
+        assert!(!cache.contains_semantic_window(10, 21));
     }
 
     #[test]
@@ -1965,7 +2006,9 @@ mod tests {
 
         // b's screenshot-only refresh updates b's frame, not a's snapshot.
         assert_eq!(
-            cache.refresh_screenshot_for_session(10, 100, Some("b"), 3.0, None),
+            cache
+                .record_read(10, 100, Some("b"), None, Some(3.0), None)
+                .id,
             Some(theirs)
         );
         assert_eq!(scale(&cache, 100, "b"), Some(3.0));

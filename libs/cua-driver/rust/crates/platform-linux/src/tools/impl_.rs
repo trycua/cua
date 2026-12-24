@@ -19,14 +19,7 @@ pub(crate) use crate::input::action::spawn_blocking_bounded;
 pub(crate) use crate::wayland::AimedPoint;
 use cursor_overlay::CursorRegistry;
 
-use super::{
-    bring_to_front::BringToFrontTool, check_permissions::CheckPermissionsTool, click::ClickTool,
-    drag::DragTool, get_desktop_state::GetDesktopStateTool, get_window_state::GetWindowStateTool,
-    invoke_menu::InvokeMenuTool, kill_app::KillAppTool, launch_app::LaunchAppTool,
-    list_apps::ListAppsTool, list_windows::ListWindowsTool,
-    parallel_mouse_drag::ParallelMouseDragTool, press_key::PressKeyTool, scroll::ScrollTool,
-    set_value::SetValueTool, set_window_frame::SetWindowFrameTool, type_text::TypeTextTool,
-};
+use super::{check_permissions::CheckPermissionsTool, parallel_mouse_drag::ParallelMouseDragTool};
 
 fn window_target_candidates_for_pid(
     windows: impl IntoIterator<Item = crate::x11::WindowInfo>,
@@ -319,16 +312,7 @@ fn screen_lock_guarded<T: Tool + 'static>(tool: T) -> Box<dyn Tool> {
     Box::new(crate::screen_lock::ScreenLockGuardTool::new(tool))
 }
 
-fn input_guarded_validated<T: Tool + Send + Sync + 'static>(
-    tool: T,
-    validate: crate::security_prompt::ArgValidator<T>,
-    parts: &PidWindowGuardParts,
-) -> Box<dyn Tool> {
-    screen_lock_guarded(pid_window_guarded_tool(
-        crate::security_prompt::SecurityPromptGuardTool::new(tool).with_arg_validator(validate),
-        parts,
-    ))
-}
+impl crate::security_prompt::PromptTarget for ParallelMouseDragTool {}
 
 /// The pid an `element_token` was minted for, so a token-only action (no
 /// `pid`) reaches its tool with the pid the token carries.
@@ -356,7 +340,7 @@ pub(super) fn cursor_controls(state: &ToolState) -> cursor_overlay::tools::Sessi
     SessionCursors {
         disabled: (!state.cursor_overlay_enabled)
             .then_some(cua_driver_core::agent_cursor::OverlayUnavailableReason::NotEnabledByHost),
-        unavailable: super::cursor_overlay_unavailable,
+        platform: cua_driver_contract::Platform::Linux,
         ensure_ready: || Box::pin(overlay::ensure_ready()),
         set_enabled: |key, enabled| Box::pin(overlay::set_enabled_for(key, enabled)),
         read: Box::new(move |key| {
@@ -869,16 +853,6 @@ pub(crate) fn element_screen_center_and_rect(
         .ok_or_else(|| anyhow::anyhow!("element [{}] reports empty screen bounds", token.index))
 }
 
-/// Shared schema for the optional `coordinate_frame` of pointer tools.
-pub(crate) fn coordinate_frame_schema() -> Value {
-    json!({
-        "type": "string",
-        "enum": ["window", "desktop"],
-        "description": "Use get_window_state pixels (default) or \"desktop\" for get_desktop_state \
-            pixels translated to the target window. scope:\"desktop\" with pid/window_id also translates."
-    })
-}
-
 pub(crate) fn coordinate_frame_is_desktop(args: &Value) -> bool {
     args.get("coordinate_frame").and_then(Value::as_str) == Some("desktop")
 }
@@ -1053,11 +1027,6 @@ fn a_niri_desktop_frame_window_refusal_is_structured() {
         .starts_with("Drop pid and window_id"));
 }
 
-/// Clamp `drag` to 1..=200 motions before pressing the button.
-pub(crate) fn drag_steps(args: &Value) -> usize {
-    args.u64_or("steps", 20).clamp(1, 200) as usize
-}
-
 #[cfg(test)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_timed_out_call_holds_the_desktop_until_its_late_cleanup_is_done() {
@@ -1168,16 +1137,6 @@ async fn a_late_x11_drag_press_is_followed_by_its_release() {
     let events = events.lock().unwrap();
     assert!(events.contains(&"press"), "{events:?}");
     assert_eq!(events.last(), Some(&"release"), "{events:?}");
-}
-
-#[cfg(test)]
-#[test]
-fn drag_steps_stay_within_the_advertised_bounds() {
-    // Without the bound, steps = u32::MAX holds the button through about
-    // 4.3 billion motions.
-    assert_eq!(drag_steps(&json!({ "steps": u32::MAX })), 200);
-    assert_eq!(drag_steps(&json!({ "steps": 0 })), 1);
-    assert_eq!(drag_steps(&json!({ "steps": 20 })), 20);
 }
 
 /// The press of an X11 step-by-step drag. A press that goes down after its
@@ -1540,27 +1499,7 @@ pub(crate) fn apply_foreground_report(v: &mut Value, report: &crate::input::Fore
     v["evidence"] = json!(items);
 }
 
-/// Typed refusal for a pointer tool whose arguments name neither an element
-/// nor a complete point. Before this check a call with only a pid was
-/// executed at window-local (0, 0) — the top-left corner, i.e. the File menu.
-pub(crate) fn invalid_pointer_arguments(tool: &str, detail: &str) -> ToolResult {
-    let accepted = [
-        "pid + element_token from get_window_state",
-        "pid/window_id + x + y (window-local pixels of window_id; coordinate_frame:\"desktop\" for screen pixels)",
-        "x + y + scope:\"desktop\" (screen pixels, no pid)",
-    ];
-    ToolResult::error(format!(
-        "{tool}: invalid arguments: {detail}. Accepted forms: {}. No input was sent.",
-        accepted.join("; ")
-    ))
-    .with_structured(json!({
-        "code": "invalid_arguments",
-        "tool": tool,
-        "effect": "refused",
-        "detail": detail,
-        "accepted_forms": accepted,
-    }))
-}
+pub(crate) use cua_driver_core::os_backend::invalid_pointer_arguments;
 
 /// `Some(refusal)` when a pointer tool reached its coordinate path without
 /// both `x` and `y` (and, by construction, without an element).
@@ -4219,7 +4158,7 @@ fn uinput_failure_has_a_stable_structured_code() {
 }
 
 pub(crate) fn resolve_cursor_key(args: &Value) -> String {
-    cua_driver_core::tool_args::resolve_session_key(args)
+    cua_driver_core::agent_cursor::input_cursor_key(args, cua_driver_contract::Platform::Linux)
 }
 
 /// Return the cursor key only for a lifecycle-owned session. Cursor positioning
@@ -4269,6 +4208,9 @@ pub(crate) async fn overlay_glide_to_for(cursor_id: &str, sx: f64, sy: f64) {
 /// [`overlay_glide_to_for`] with the targeted element's screen rect
 /// `[x, y, width, height]` (same space as `sx`/`sy`); `None` for pixel actions.
 async fn overlay_glide_to_target_for(cursor_id: &str, sx: f64, sy: f64, target: Option<[f64; 4]>) {
+    if cursor_id.is_empty() {
+        return;
+    }
     // Input always revives its agent cursor. Hiding it is useful while idle,
     // but a hidden cursor must not make pointer or keyboard control invisible.
     crate::overlay::send_command_for(
@@ -4482,42 +4424,22 @@ pub(crate) async fn reveal_pointer_action_target_for(
     click_pulse: bool,
     target: Option<[f64; 4]>,
 ) {
+    if cursor_id.is_empty() {
+        return;
+    }
     if !sx.is_finite() || !sy.is_finite() {
         return;
     }
     state.cursor_registry.set_enabled(cursor_id, true);
     state.cursor_registry.update_position(cursor_id, sx, sy);
-    emit_cursor_hook(cursor_id, sx, sy, false);
     overlay_glide_to_target_for(cursor_id, sx, sy, target).await;
     if click_pulse {
-        emit_cursor_hook(cursor_id, sx, sy, true);
+        CursorRegistry::emit_cursor_event(cursor_id, sx, sy, true);
         crate::overlay::send_command_for(
             cursor_id.to_owned(),
             cursor_overlay::OverlayCommand::ClickPulse { x: sx, y: sy },
         );
     }
-}
-
-/// Report a commanded cursor move (or a press) to the embedder's cursor
-/// hook, with the same guards as macOS's `CursorRegistry::emit_cursor_event`:
-/// nothing is built unless a hook is registered, and an ended session never
-/// reaches it. Emitted from the logical cursor write path, so it works with
-/// no overlay renderer (a headless Xvfb session).
-pub(crate) fn emit_cursor_hook(cursor_id: &str, x: f64, y: f64, pressed: bool) {
-    if !cua_driver_core::cursor_hook::cursor_hook_enabled() {
-        return;
-    }
-    if cursor_id.is_empty() || cua_driver_core::session::is_session_ended(cursor_id) {
-        return;
-    }
-    cua_driver_core::cursor_hook::push_cursor_event(
-        cua_driver_core::cursor_hook::CursorHookEvent {
-            cursor_id: cursor_id.to_owned(),
-            x,
-            y,
-            pressed,
-        },
-    );
 }
 
 pub(crate) fn keyboard_window_center(xid: u64) -> Option<(f64, f64)> {
@@ -4588,7 +4510,9 @@ pub(crate) async fn announce_keyboard_target(
     element: Option<crate::atspi::TokenElement>,
     pixel_target: Option<(f64, f64)>,
 ) {
-    if !cua_driver_core::cursor_hook::cursor_hook_enabled() {
+    if !cua_driver_core::desktop_state::Dispatch::draw_cursor()
+        || !cua_driver_core::cursor_hook::cursor_hook_enabled()
+    {
         return;
     }
     let cursor_id = resolve_cursor_key(args);
@@ -4600,7 +4524,7 @@ pub(crate) async fn announce_keyboard_target(
     .ok()
     .flatten();
     if let Some((x, y)) = target {
-        emit_cursor_hook(&cursor_id, x, y, false);
+        CursorRegistry::emit_cursor_event(&cursor_id, x, y, false);
     }
 }
 
@@ -4613,6 +4537,9 @@ pub(crate) async fn position_named_session_keyboard_cursor(
     pixel_target: Option<(f64, f64)>,
     preserve_legacy_element_visual: bool,
 ) {
+    if !cua_driver_core::desktop_state::Dispatch::draw_cursor() {
+        return;
+    }
     let named_cursor_id = named_session_cursor_key(args);
     let cursor_id = match named_cursor_id {
         Some(ref cursor_id) => cursor_id.clone(),
@@ -4796,52 +4723,95 @@ pub(crate) fn capture_admission_error(error: anyhow::Error) -> ToolResult {
 
 // ── px-focus helper (keyboard family) ───────────────────────────────────────
 
-/// For `type_text` and `press_key`, click the pixel
-/// at (x,y) to establish real renderer focus before a keystroke — the *element px
-/// action* form of a keyboard tool. Reuses ClickTool's exact coordinate
-/// translation + delivery_mode so it lands on the same pixel a px-click would.
-/// `Ok(())` on success; `Err(ToolResult)` short-circuits the caller.
-///
-/// Retains the parent's authenticated session admission for the nested click.
-/// `point` is the window-local pixel to click for focus.
+pub(super) async fn keyboard_window(
+    pid: u32,
+    window: Option<u64>,
+) -> Result<(u32, u64), ToolResult> {
+    let (pid, xid) = input_window(pid, window).await?;
+    if let Some(refused) = keys_refused_while_action_runs(pid, xid).await {
+        return Err(refused);
+    }
+    Ok((pid, xid))
+}
+
+pub(super) async fn input_window(
+    mut pid: u32,
+    xid_opt: Option<u64>,
+) -> Result<(u32, u64), ToolResult> {
+    let xid = match xid_opt {
+        Some(x) => x,
+        None => {
+            let windows = cua_driver_core::desktop_state::spawn_blocking(move || {
+                crate::x11::list_windows(if pid == 0 { None } else { Some(pid) })
+            })
+            .await
+            .unwrap_or_default();
+            // pid omitted: the keys go to the active window, like a
+            // physical keyboard would, and the action adopts its pid.
+            let chosen = if pid == 0 {
+                let active = crate::x11::active_window();
+                windows
+                    .iter()
+                    .find(|w| Some(w.xid) == active && w.pid.is_some())
+                    .or_else(|| windows.iter().find(|w| w.is_on_screen && w.pid.is_some()))
+            } else {
+                // The pid's active window, else its largest on-screen
+                // toplevel: LibreOffice and GIMP own hidden/utility
+                // toplevels that a plain `first()` could pick, and an
+                // unmapped window cannot take the virtual keyboard focus.
+                let active = crate::x11::active_window();
+                windows
+                    .iter()
+                    .find(|w| Some(w.xid) == active)
+                    .or_else(|| {
+                        windows
+                            .iter()
+                            .filter(|w| w.is_on_screen)
+                            .max_by_key(|w| u64::from(w.width) * u64::from(w.height))
+                    })
+                    .or_else(|| windows.first())
+            };
+            match chosen {
+                Some(w) => {
+                    if pid == 0 {
+                        pid = w.pid.unwrap_or(0);
+                    }
+                    w.xid
+                }
+                None => {
+                    return Err(ToolResult::error(format!(
+                        "No windows found for pid {pid}. Provide window_id."
+                    )));
+                }
+            }
+        }
+    };
+    Ok((pid, xid))
+}
+
 pub(crate) async fn focus_by_pixel(
     state: &Arc<ToolState>,
     pid: u32,
     window_id: Option<u64>,
-    (x, y): (f64, f64),
+    point: (f64, f64),
     foreground: bool,
-    parent_args: &Value,
+    parent: &Value,
 ) -> Result<(), ToolResult> {
-    let mut click_args = json!({
-        "pid": pid, "x": x, "y": y,
-        "delivery_mode": if foreground { "foreground" } else { "background" },
-    });
-    if let Some(wid) = window_id {
-        click_args["window_id"] = json!(wid);
-    }
-    for field in [
-        "session",
-        "_session_id",
-        "_transport_session_id",
-        "cursor_id",
-        "scope",
-        "coordinate_frame",
-    ] {
-        if let Some(value) = parent_args.get(field) {
-            click_args[field] = value.clone();
-        }
-    }
-    let focus = ClickTool {
-        state: state.clone(),
-    }
-    .invoke(click_args)
-    .await;
-    if focus.is_error == Some(true) {
-        return Err(focus);
-    }
-    // Brief settle so the renderer registers focus before the keystrokes.
-    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-    // The click may itself have run an element action that opened a dialog.
+    let click = cua_driver_core::os_backend::FocusClick {
+        pid,
+        window_id,
+        point,
+        parent,
+        native: false,
+    };
+    click
+        .send(
+            &super::backend::Native {
+                state: state.clone(),
+            },
+            foreground,
+        )
+        .await?;
     match keys_refused_while_action_runs(pid, window_id.unwrap_or(0)).await {
         Some(refusal) => Err(refusal),
         None => Ok(()),
@@ -5043,95 +5013,27 @@ pub(crate) fn build_registry_with_provider_and_overlay(
                 crate::recording_hooks::hyprland_pixel_recording_point(window_id, pid, x, y)
             });
     }
-    let cursor_outcome_reader = {
-        let cursor_registry = state.cursor_registry.clone();
-        cua_driver_core::session::register_scoped_cursor_outcome_reader(std::sync::Arc::new(
-            move |session_id| {
-                let state = cursor_registry.get(session_id);
-                let motion_customized = state.is_some()
-                    && crate::overlay::current_motion_for(session_id)
-                        != cursor_overlay::MotionConfig::default();
-                let active_cursor_count = cursor_registry
-                    .all_states()
-                    .iter()
-                    .filter(|state| state.config.cursor_id != "default")
-                    .count()
-                    .max(1);
-                match state {
-                    Some(state) => cua_driver_core::session::bounded_cursor_outcome(
-                        true,
-                        state.config.enabled,
-                        crate::overlay::is_visible_for_session(session_id),
-                        Some(state.config.theme_id.as_str()),
-                        motion_customized,
-                        active_cursor_count,
-                    ),
-                    None => cua_driver_core::session::bounded_cursor_outcome(
-                        false,
-                        false,
-                        false,
-                        None,
-                        false,
-                        active_cursor_count,
-                    ),
-                }
-            },
-        ))
-    };
-    let session_end_hook = {
-        let cursor_registry = state.cursor_registry.clone();
-        let state_for_session_end = state.clone();
-        cua_driver_core::session::register_scoped_session_end_hook(move |session_id| {
-            state_for_session_end
-                .snapshots
-                .retire_session_screenshots(session_id);
-            cursor_registry.remove(session_id);
-            crate::overlay::remove_cursor(session_id.to_owned());
-            crate::input::forget_master_pointer(session_id);
-            crate::wayland::hyprland_input::cleanup_session(session_id);
-        })
-    };
-    let session_revive_hook =
-        cua_driver_core::session::register_scoped_session_revive_hook(move |session_id| {
-            crate::overlay::revive_cursor(session_id.to_owned());
-        });
-    r.retain_cursor_outcome_reader(cursor_outcome_reader);
-    r.retain_session_end_hook(session_end_hook);
-    r.retain_session_revive_hook(session_revive_hook);
-    if let Some(runtime_scope) = cua_driver_core::tool::current_dispatch_runtime_scope() {
-        let prefix = format!("__cua_runtime_{runtime_scope}:");
-        let cursor_registry = state.cursor_registry.clone();
-        let capture_service = state.capture_service.clone();
+    cursor_overlay::tools::bind_sessions(
+        &mut r,
+        state.cursor_registry.clone(),
+        crate::overlay::is_visible_for_session,
+        crate::overlay::current_motion_for,
+        crate::overlay::remove_cursor,
+        crate::overlay::revive_cursor,
+    );
+    r.retain_session_end_hook(cua_driver_core::session::register_scoped_session_end_hook(
+        |id| {
+            crate::input::forget_master_pointer(id);
+            crate::wayland::hyprland_input::cleanup_session(id);
+        },
+    ));
+    if let Some(scope) = cua_driver_core::tool::current_dispatch_runtime_scope() {
+        let service = state.capture_service.clone();
         r.retain_runtime_cleanup(move || {
-            crate::capture_action_frame::retire_runtime(&capture_service);
-            crate::wayland::hyprland_input::cleanup_runtime(&prefix);
-            for cursor in cursor_registry
-                .all_states()
-                .into_iter()
-                .filter(|cursor| cursor.config.cursor_id.starts_with(&prefix))
-            {
-                cursor_registry.remove(&cursor.config.cursor_id);
-                crate::overlay::remove_cursor(cursor.config.cursor_id);
-            }
+            crate::capture_action_frame::retire_runtime(&service);
+            crate::wayland::hyprland_input::cleanup_runtime(&format!("__cua_runtime_{scope}:"));
         });
     }
-    r.register(Box::new(ListAppsTool));
-    r.register(Box::new(ListWindowsTool));
-    r.register(Box::new(GetWindowStateTool {
-        state: state.clone(),
-    }));
-    r.register(Box::new(
-        cua_driver_core::expectation::VerifyStateTool::new(std::sync::Arc::new(
-            cua_driver_core::expectation::ToolObservationProvider::new(
-                std::sync::Arc::new(ListWindowsTool),
-                std::sync::Arc::new(GetWindowStateTool {
-                    state: state.clone(),
-                }),
-            ),
-        )),
-    ));
-    r.register(Box::new(LaunchAppTool));
-    r.register(Box::new(KillAppTool));
     let pid_window_candidates: PidWindowGuardParts = (
         Arc::new(pid_window_target_candidates),
         desktop_point_window_resolver(),
@@ -5139,69 +5041,33 @@ pub(crate) fn build_registry_with_provider_and_overlay(
         snapshot_window_resolver(state.clone()),
         token_pid_resolver(state.clone()),
     );
-    r.register(pid_window_guarded(BringToFrontTool, &pid_window_candidates));
-    r.register(Box::new(SetWindowFrameTool));
-    r.register(screen_lock_guarded(
-        crate::security_prompt::SecurityPromptGuardTool::new(InvokeMenuTool)
-            .with_arg_validator(InvokeMenuTool::validate_args),
-    ));
-    r.register(input_guarded_validated(
-        ClickTool {
-            state: state.clone(),
-        },
-        ClickTool::validate_args,
-        &pid_window_candidates,
-    ));
-    r.register(input_guarded_validated(
-        DragTool {
-            state: state.clone(),
-        },
-        DragTool::validate_args,
-        &pid_window_candidates,
-    ));
-    r.register(screen_lock_guarded(
-        crate::security_prompt::SecurityPromptGuardTool::new(ParallelMouseDragTool {
-            state: state.clone(),
-        }),
-    ));
-    r.register(input_guarded_validated(
-        TypeTextTool {
-            state: state.clone(),
-        },
-        TypeTextTool::validate_args,
-        &pid_window_candidates,
-    ));
-    r.register(input_guarded_validated(
-        PressKeyTool {
-            state: state.clone(),
-        },
-        PressKeyTool::validate_args,
-        &pid_window_candidates,
-    ));
-    r.register(input_guarded_validated(
-        SetValueTool {
-            state: state.clone(),
-        },
-        SetValueTool::validate_args,
-        &pid_window_candidates,
-    ));
-    r.register(input_guarded_validated(
-        ScrollTool {
-            state: state.clone(),
-        },
-        ScrollTool::validate_args,
-        &pid_window_candidates,
-    ));
-    cua_driver_core::clipboard::register_clipboard_tools(
+    use cua_driver_core::os_backend::{self, Operation::*};
+    os_backend::register(
         &mut r,
+        super::backend::Native {
+            state: state.clone(),
+        },
         Arc::new(crate::clipboard::LinuxClipboard::new()),
+        (
+            Drag,
+            screen_lock_guarded(crate::security_prompt::SecurityPromptGuardTool::new(
+                ParallelMouseDragTool {
+                    state: state.clone(),
+                },
+            )),
+        ),
+        |tool| match tool.operation {
+            Activate => pid_window_guarded(tool, &pid_window_candidates),
+            Menu => screen_lock_guarded(crate::security_prompt::SecurityPromptGuardTool::new(tool)),
+            Click | Drag | TypeText | PressKey | SetValue | Scroll => {
+                screen_lock_guarded(pid_window_guarded_tool(
+                    crate::security_prompt::SecurityPromptGuardTool::new(tool),
+                    &pid_window_candidates,
+                ))
+            }
+            _ => Box::new(tool),
+        },
     );
-    // Standalone screenshot capture is intentionally absent. Use
-    // `get_window_state` for a window or `get_desktop_state` for the display.
-    r.register(Box::new(GetDesktopStateTool {
-        state: state.clone(),
-    }));
-    cursor_controls(&state).register(&mut r);
     r.register(Box::new(CheckPermissionsTool));
     // `health_report` — single-call cross-platform driver diagnostics.
     // Stable schema_version="1" contract for downstream consumers. Linux skips
@@ -5514,8 +5380,8 @@ mod visibility_tests {
 
 #[cfg(test)]
 mod cursor_hook_emission_tests {
-    use super::emit_cursor_hook;
     use cua_driver_core::cursor_hook::{set_cursor_hook_fn, CursorHookEvent};
+    use cursor_overlay::CursorRegistry;
     use std::sync::{Arc, Mutex};
 
     /// Linux pointer actions report the agent cursor to an embedder's hook
@@ -5529,9 +5395,9 @@ mod cursor_hook_emission_tests {
             // Another test in this binary owns the process-wide hook.
             return;
         }
-        emit_cursor_hook("agent-7", 10.0, 20.0, false);
-        emit_cursor_hook("agent-7", 10.0, 20.0, true);
-        emit_cursor_hook("", 1.0, 1.0, false);
+        CursorRegistry::emit_cursor_event("agent-7", 10.0, 20.0, false);
+        CursorRegistry::emit_cursor_event("agent-7", 10.0, 20.0, true);
+        CursorRegistry::emit_cursor_event("", 1.0, 1.0, false);
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 2);
         assert_eq!(

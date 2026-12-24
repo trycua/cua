@@ -131,6 +131,9 @@ static REPIN_REQUESTED: AtomicBool = AtomicBool::new(false);
 /// for input: the raise puts it over the normal-level overlay, and a resting
 /// cursor's parked render loop would otherwise leave it covered.
 pub(crate) fn request_repin() {
+    if !cua_driver_core::desktop_state::Dispatch::draw_cursor() {
+        return;
+    }
     REPIN_REQUESTED.store(true, Ordering::Release);
     if let Some(tx) = CMD_TX.get() {
         let _ = tx.try_send(OverlayMsg::Wake);
@@ -834,7 +837,7 @@ pub async fn animate_cursor_to(key: CursorKey, x: f64, y: f64) {
 /// dispatch never waits on visual arrival.
 pub fn animate_cursor_to_target(key: CursorKey, x: f64, y: f64, target: Option<[f64; 4]>) {
     // Empty key is the explicit no-cursor sentinel → nothing to animate.
-    if key.is_empty() {
+    if !draws_cursor(&key) {
         return;
     }
     // Seed a sentinel cursor on-screen so the MoveTo below glides instead of

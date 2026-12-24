@@ -99,6 +99,7 @@ pub mod interactive_input;
 pub mod ipc;
 pub mod launch_guard;
 pub mod mcp_result;
+pub mod os_backend;
 pub mod pacing;
 pub mod paths;
 pub mod perception_client;

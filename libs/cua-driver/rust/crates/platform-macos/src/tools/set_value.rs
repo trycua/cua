@@ -22,16 +22,9 @@
 //! * **Everything else**: Write `AXValue` directly (sliders, steppers, search
 //!   fields whose `AXConfirm` is the commit, web inputs).
 
-use async_trait::async_trait;
 use cua_driver_contract::ActionCommit;
-use cua_driver_core::{
-    protocol::ToolResult,
-    tool::{Tool, ToolDef},
-};
-use serde_json::Value;
-use std::sync::Arc;
+use cua_driver_core::protocol::ToolResult;
 
-use crate::apps;
 use crate::ax::bindings::{
     copy_action_names, copy_bool_attr, copy_children, copy_children_checked, copy_number_attr,
     copy_string_attr, copy_url_attr, kAXErrorSuccess, perform_action, set_number_attr,
@@ -41,120 +34,56 @@ use crate::focus_guard;
 use crate::window_change_detector::WindowChangeDetector;
 use core_foundation::base::{CFEqual, CFRelease, CFTypeRef};
 
-use super::ToolState;
-
-pub struct SetValueTool {
-    state: Arc<ToolState>,
-}
-
-impl SetValueTool {
-    pub fn new(state: Arc<ToolState>) -> Self {
-        Self { state }
-    }
-}
-
-static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
-
-fn def() -> &'static ToolDef {
-    DEF.get_or_init(|| ToolDef {
-        name: "set_value".into(),
-        description: "Replace a token's value. Native non-secure single-line fields receive a typed replacement \
-            and end editing. Other fields use AXValue, which web inputs may ignore. Check `committed` \
-            for committed, not_committed or unproven. A committed edit does not prove a disk save.\n\
-            \n\
-            Choose a popup option by title or value (case-insensitive). Unknown values list options. A \
-            native menu may briefly open. Covered background popups use closed type-select with \
-            readback and may activate the app internally while the user keeps keyboard focus. If \
-            unavailable, background_unavailable reports popup_menu_would_raise_window and type_select. \
-            Check user_disturbance for focus or stacking changes.\n\
-            \n\
-            For a Calc cell the Name Box receives the address, then the cell receives one entry and \
-            Return. Empty clears it. Tabs and returns are refused. Check cell_value. On the Name Box \
-            itself, the value navigates to a cell.\n\
-            \n\
-            For a Finder file name cell pass the full name including extension. Renaming uses \
-            scripting and disk readback and may prompt for Automation consent. With \
-            --no-automation-prompts missing consent returns automation_consent_required. Get Info's \
-            Name field returns file_name_needs_rename.".into(),
-        input_schema: serde_json::json!({
-            "type": "object",
-            "required": ["value"],
-            "properties": {
-                "session": cua_driver_core::tool_schema::session_schema(),
-                "pid": { "type": "integer", "description": "Target process ID. Optional with element_token (the token carries the pid)." },
-                "window_id": {
-                    "type": "integer",
-                    "description": "Window ID. Omit with element_token."
-                },
-                "element_token": cua_driver_core::tool_schema::element_token_schema(),
-                "value": {
-                    "type": "string",
-                    "description": "New value, coerced to the element's type."
-                }
-            },
-            "additionalProperties": false
-        }),
-        read_only:   false,
-        destructive: true,
-        idempotent:  true,
-        open_world:  true,
-    })
-}
-
-#[async_trait]
-impl Tool for SetValueTool {
-    fn def(&self) -> &ToolDef {
-        def()
-    }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
-        use cua_driver_core::tool_args::ArgsExt;
-        let pid = match super::target_pid(&self.state, &args) {
-            Ok(v) => v,
-            Err(e) => return e,
+impl super::backend::Native {
+    pub(super) async fn deliver_set_value(
+        &self,
+        input: cua_driver_core::os_backend::Input<Self, String>,
+    ) -> ToolResult {
+        let cua_driver_core::os_backend::Input {
+            args,
+            action: value,
+            pid,
+            element: resolved,
+            ..
+        } = input;
+        let pid = pid as i32;
+        let cua_driver_core::element_token::ResolvedElement::Element {
+            window_id,
+            element_index,
+            element: element_guard,
+        } = resolved
+        else {
+            unreachable!("set_value validates element_token")
         };
-        let value = match args.require_str("value") {
-            Ok(v) => v,
-            Err(e) => return e,
+        let Ok(window_id) = u32::try_from(window_id) else {
+            return ToolResult::error("window_id is out of range for macOS.");
         };
-
-        let (element_index, window_id, element_guard) =
-            match self.state.snapshots.resolve(pid, &args) {
-                Ok(cua_driver_core::element_token::ResolvedElement::None) => {
-                    return ToolResult::error(
-                        "set_value requires element_token to address the target element.",
-                    )
-                }
-                Ok(cua_driver_core::element_token::ResolvedElement::Element {
-                    window_id,
-                    element_index,
-                    element,
-                }) => match u32::try_from(window_id) {
-                    Ok(window_id) => (element_index, window_id, element),
-                    Err(_) => return ToolResult::error("window_id is out of range for macOS."),
-                },
-                Err(refusal) => return refusal,
-            };
-
         let element_ptr = element_guard.as_ptr();
 
         // set_value is an always-background semantic AX mutation. Re-prove
         // that the retained element still belongs to the requested exact
         // window immediately before any cursor or AX work; a cache hit alone
         // is not delivery proof after a window lifecycle or Space change.
-        let _mutation_lease = match super::gate_background_window_action(
-            pid,
-            window_id,
-            Some(element_ptr),
-            cua_driver_core::background_input::BackgroundAction::AxSemantic,
-        )
-        .await
-        {
-            Ok(lease) => lease,
-            Err(refusal_result) => return refusal_result,
+        let direct = cua_driver_core::desktop_state::DesktopMode::foreground();
+        let _mutation_lease = if direct {
+            None
+        } else {
+            Some(
+                match super::gate_background_window_action(
+                    pid,
+                    window_id,
+                    Some(element_ptr),
+                    cua_driver_core::background_input::BackgroundAction::AxSemantic,
+                )
+                .await
+                {
+                    Ok(lease) => lease,
+                    Err(refusal_result) => return refusal_result,
+                },
+            )
         };
         if let Some(refusal) =
-            super::refuse_if_disabled(pid, window_id, &element_guard, "set_value", false).await
+            super::refuse_if_disabled(pid, window_id, &element_guard, "set_value", direct).await
         {
             return refusal;
         }
@@ -166,7 +95,7 @@ impl Tool for SetValueTool {
         // instead, with Finder left in the background, and read back from
         // disk.
         let name_guard = element_guard.clone();
-        let name_target = tokio::task::spawn_blocking(move || unsafe {
+        let name_target = cua_driver_core::desktop_state::spawn_blocking(move || unsafe {
             let element = name_guard.as_ptr() as AXUIElementRef;
             if file_name_cell(element) {
                 let finder =
@@ -194,7 +123,7 @@ impl Tool for SetValueTool {
             Some(NameTarget::FinderItem(path)) => {
                 let new_name = value.clone();
                 let rename_path = path.clone();
-                let renamed = tokio::task::spawn_blocking(move || {
+                let renamed = cua_driver_core::desktop_state::spawn_blocking(move || {
                     crate::apple_events::finder_rename(&rename_path, &new_name)
                 })
                 .await;
@@ -206,7 +135,7 @@ impl Tool for SetValueTool {
         // A LibreOffice Calc cell ignores the AX write: go to it through the
         // Name Box with keys posted to its window and type the value.
         let calc_guard = element_guard.clone();
-        let calc_target = tokio::task::spawn_blocking(move || unsafe {
+        let calc_target = cua_driver_core::desktop_state::spawn_blocking(move || unsafe {
             super::calc_cell::target_of(pid, calc_guard.as_ptr() as AXUIElementRef)
         })
         .await
@@ -214,7 +143,7 @@ impl Tool for SetValueTool {
         .flatten();
         if let Some(target) = calc_target {
             return calc_set_value(
-                &_mutation_lease,
+                _mutation_lease.as_ref(),
                 pid,
                 window_id,
                 element_index,
@@ -225,32 +154,9 @@ impl Tool for SetValueTool {
             .await;
         }
 
-        let cursor_key = super::cursor_tools::resolve_cursor_key(&args);
-        let center_guard = element_guard.clone();
-        if let Ok((Some((screen_x, screen_y)), target_rect)) =
-            tokio::task::spawn_blocking(move || unsafe {
-                let el = center_guard.as_ptr() as AXUIElementRef;
-                (
-                    crate::ax::bindings::element_screen_center(el),
-                    crate::ax::bindings::element_screen_rect(el),
-                )
-            })
-            .await
-        {
-            crate::cursor::overlay::send_command(
-                cursor_key.clone(),
-                cursor_overlay::OverlayCommand::PinAbove(window_id as u64),
-            );
-            crate::cursor::overlay::animate_cursor_to_target(
-                cursor_key.clone(),
-                screen_x,
-                screen_y,
-                target_rect,
-            );
-            self.state
-                .cursor_registry
-                .update_position(&cursor_key, screen_x, screen_y);
-        }
+        super::cursor_tools::position_element_cursor(&self.state, &args, window_id, &element_guard)
+            .await;
+
         // An AXValue read-back is not ground truth for web content. Chromium,
         // WebKit, and Electron can echo the write through accessibility while
         // the renderer never observes it. Reuse type_text's bounded ancestor
@@ -268,7 +174,7 @@ impl Tool for SetValueTool {
         let webkit_field = ax_echo_surface && !super::type_text::is_chromium_embedder(pid);
 
         let plan = match resolve_write_plan(
-            &_mutation_lease,
+            _mutation_lease.as_ref(),
             window_id,
             element_guard.clone(),
             &value,
@@ -285,7 +191,7 @@ impl Tool for SetValueTool {
         // AXValue writes on popups / sliders can cause reflex activations
         // in Chromium-based apps; the AXPopUpButton path also AXPresses a
         // child option which can trigger app activation in some setups.
-        let prior_front = apps::frontmost_pid();
+        let prior_front = focus_guard::prior_front();
         let snapshot = WindowChangeDetector::snapshot(prior_front);
         // The mutation lease is shared with the worker, which takes and
         // restores the key window: a cancelled call keeps it until the worker
@@ -301,7 +207,7 @@ impl Tool for SetValueTool {
             prior_front,
             "set_value.AXValue",
             || async move {
-                tokio::task::spawn_blocking(move || {
+                cua_driver_core::desktop_state::spawn_blocking(move || {
                     let lease = worker_lease;
                     let key_scope = take_key_window(pid, window_id, &plan)?;
                     let outcome = set_value_blocking(
@@ -412,7 +318,7 @@ const CALC_MULTI_ENTRY: &str = "A cell takes one entry: the value has a Tab or R
 /// `set_value` on a Calc cell (or its Name Box) through keys posted to its
 /// window: Name Box, address, Return, then the value and Return.
 async fn calc_set_value(
-    lease: &super::BackgroundMutationLease,
+    lease: Option<&super::BackgroundMutationLease>,
     pid: i32,
     window_id: u32,
     element_index: usize,
@@ -437,23 +343,25 @@ async fn calc_set_value(
             (address.clone(), Some(value.clone()))
         }
     };
-    if let Err(refusal) = lease
-        .gate_again(
-            window_id,
-            None,
-            super::window_keyboard_action(
-                cua_driver_core::background_input::BackgroundAction::GenericKey,
-            ),
-        )
-        .await
-    {
-        return refusal;
+    if let Some(lease) = lease {
+        if let Err(refusal) = lease
+            .gate_again(
+                window_id,
+                None,
+                super::window_keyboard_action(
+                    cua_driver_core::background_input::BackgroundAction::GenericKey,
+                ),
+            )
+            .await
+        {
+            return refusal;
+        }
     }
     let _key_scope = match super::acquire_key_scope(pid, Some(window_id), false).await {
         Ok(scope) => scope,
         Err(refusal) => return refusal,
     };
-    let prior_front = apps::frontmost_pid();
+    let prior_front = focus_guard::prior_front();
     let snapshot = WindowChangeDetector::snapshot(prior_front);
     let typed_address = address.clone();
     let result = focus_guard::with_focus_suppressed(
@@ -461,7 +369,7 @@ async fn calc_set_value(
         prior_front,
         "set_value.calc_cell",
         || async move {
-            tokio::task::spawn_blocking(move || {
+            cua_driver_core::desktop_state::spawn_blocking(move || {
                 super::calc_cell::go_to_and_type(pid, &typed_address, text.as_deref())?;
                 Ok::<_, anyhow::Error>(text.map(|text| unsafe {
                     super::calc_cell::read_back(element_guard.as_ptr() as AXUIElementRef, &text)
@@ -853,7 +761,7 @@ fn write_plan(role: &str, subrole: &str, advertised: &[String], value: &str) -> 
 }
 
 async fn resolve_write_plan(
-    lease: &super::BackgroundMutationLease,
+    lease: Option<&super::BackgroundMutationLease>,
     window_id: u32,
     element_guard: crate::ax::snapshot::RetainedElement,
     value: &str,
@@ -868,15 +776,16 @@ async fn resolve_write_plan(
                 .to_owned(),
         ));
     }
-    let Ok((role, subrole, advertised)) = tokio::task::spawn_blocking(move || unsafe {
-        let element = element_guard.as_ptr() as AXUIElementRef;
-        (
-            copy_string_attr(element, "AXRole").unwrap_or_default(),
-            copy_string_attr(element, "AXSubrole").unwrap_or_default(),
-            copy_action_names(element),
-        )
-    })
-    .await
+    let Ok((role, subrole, advertised)) =
+        cua_driver_core::desktop_state::spawn_blocking(move || unsafe {
+            let element = element_guard.as_ptr() as AXUIElementRef;
+            (
+                copy_string_attr(element, "AXRole").unwrap_or_default(),
+                copy_string_attr(element, "AXSubrole").unwrap_or_default(),
+                copy_action_names(element),
+            )
+        })
+        .await
     else {
         return Ok(WritePlan::Blocked(
             "the element stopped answering AX reads before the write".to_owned(),
@@ -886,6 +795,7 @@ async fn resolve_write_plan(
     if !matches!(plan, WritePlan::ValueThenKey(_) | WritePlan::Retype(_)) {
         return Ok(plan);
     }
+    let Some(lease) = lease else { return Ok(plan) };
     let Err(refusal) = lease
         .gate_again(
             window_id,

@@ -41,8 +41,6 @@ mod events;
 #[cfg(target_os = "macos")]
 pub mod fast_path_guard;
 #[cfg(target_os = "macos")]
-pub mod focus_arbiter;
-#[cfg(target_os = "macos")]
 pub mod focus_guard;
 #[cfg(target_os = "macos")]
 pub mod focus_steal;
@@ -159,7 +157,7 @@ pub fn register_tools_with_cursor_and_provider(
             cursor::shape::install();
         }
         // This adapter drives `push_cursor_event` from the cursor write path in
-        // `cursor::state`, so declare cursor tracking as supported. The Windows
+        // the shared cursor registry, so declare cursor tracking as supported. The Windows
         // adapter makes no such declaration, which is how an embedder
         // learns it must publish the limitation instead of waiting for events
         // that will never arrive. Unconditional: emission depends on the

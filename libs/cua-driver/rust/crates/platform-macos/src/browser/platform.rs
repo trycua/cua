@@ -312,7 +312,7 @@ impl SelfActivationGuard {
                     &flag,
                     &seen,
                     None,
-                    crate::focus_arbiter::UndoWatch::arm(),
+                    cua_driver_core::desktop_state::UndoWatch::arm(),
                     true,
                 );
             }
@@ -393,7 +393,7 @@ struct GuardedIsolatedBrowserChild {
     child: std::process::Child,
     state: Arc<IsolatedLaunchGuardState>,
     prior_front: Option<i32>,
-    watch: Option<crate::focus_arbiter::UndoWatch>,
+    watch: Option<cua_driver_core::desktop_state::UndoWatch>,
 }
 
 impl IsolatedBrowserProcess for GuardedIsolatedBrowserChild {
@@ -450,10 +450,10 @@ fn watch_self_activation(
     stop: &std::sync::atomic::AtomicBool,
     came_forward: &std::sync::atomic::AtomicBool,
     restore: Option<SelfActivationRestore<'_>>,
-    mut undo: crate::focus_arbiter::UndoWatch,
+    mut undo: cua_driver_core::desktop_state::UndoWatch,
     rearm: bool,
 ) {
-    use crate::focus_arbiter::{Decision, UndoWatch};
+    use cua_driver_core::desktop_state::{Decision, UndoWatch};
     use std::sync::atomic::Ordering;
     use std::time::Instant;
     // Read before anything happens: after a key loss the user's app may
@@ -488,7 +488,7 @@ fn watch_self_activation(
             let front_now = crate::input::skylight::front_process_pid();
             if front_now == Some(pid) {
                 // Not when the user switched to Chrome themselves.
-                if undo.decide() == Decision::Undo {
+                if undo.decide(crate::focus_guard::user_switched_recently) == Decision::Undo {
                     came_forward.store(true, Ordering::SeqCst);
                     if !rekey() {
                         crate::key_focus_guard::revert_now(pid, front, &undo);
@@ -1119,34 +1119,40 @@ impl BrowserPlatform for MacOsBrowserPlatform {
         // self-activation watcher across cold launch so the user's frontmost
         // window keeps key focus and z-order. Only the child is suppressed:
         // it cannot activate before spawn returns its pid.
-        let prior_front = crate::apps::frontmost_pid();
+        let prior_front = crate::focus_guard::prior_front();
         // Armed before spawn, so a driver activation during spawn is not
         // undone.
-        let watch = crate::focus_arbiter::UndoWatch::arm();
+        let watch = cua_driver_core::desktop_state::UndoWatch::arm();
         let child = command.spawn().map_err(|error| {
             BrowserRefusal::new(
                 BrowserRefusalCode::BrowserRouteUnavailable,
                 format!("could not launch an isolated browser process: {error}"),
             )
         })?;
+        if cua_driver_core::desktop_state::DesktopMode::foreground() {
+            return Ok(Box::new(child));
+        }
         let state = Arc::new(IsolatedLaunchGuardState::default());
         let mut child_watch = None;
         if let (Some(prior), Ok(child_pid)) = (prior_front, i32::try_from(child.id())) {
             let front_moved = crate::input::skylight::front_process_pid()
                 .is_some_and(|front| front != prior && front != child_pid);
-            if prior == child_pid || !watch.epoch().is_current() || front_moved {
+            if prior == child_pid || !watch.current() || front_moved {
                 state
                     .stood_down
                     .store(true, std::sync::atomic::Ordering::SeqCst);
             } else {
                 child_watch = Some(watch.clone());
-                let lease = crate::focus_steal::FocusStealPreventer::begin_suppression_for_observed(
+                let lease = crate::focus_steal::suppress(
                     Some(child_pid),
+                    None,
                     prior,
-                    "BrowserPrepare.isolated",
+                    "browser_prepare.isolated",
                     watch.clone(),
-                    Arc::clone(&state.came_forward),
-                    Arc::clone(&state.restored),
+                    Some(cua_driver_core::desktop_state::SuppressionFlags {
+                        came_forward: Arc::clone(&state.came_forward),
+                        restored: Arc::clone(&state.restored),
+                    }),
                 );
                 let guard_state = Arc::clone(&state);
                 std::thread::spawn(move || {
@@ -1709,7 +1715,7 @@ impl BrowserPlatform for MacOsBrowserPlatform {
         })?;
         // Turning remote debugging back off reopens Chrome's setup page,
         // which brings Chrome to the front; hand the front back afterwards.
-        let previous_front = crate::apps::frontmost_pid().filter(|front| *front != pid);
+        let previous_front = crate::focus_guard::prior_front().filter(|front| *front != pid);
         // Chrome on another Space: the same guarded background routes as the
         // attach, so the cleanup does not bring Chrome forward either.
         let _guard = previous_front

@@ -3220,8 +3220,8 @@ mod tests {
             })) if key == "alpha"
         ));
 
-        let refusal =
-            crate::tools::cursor_overlay_unavailable(OverlayUnavailableReason::NotEnabledByHost);
+        let refusal = OverlayUnavailableReason::NotEnabledByHost
+            .refusal(cua_driver_contract::Platform::Windows);
         assert_eq!(refusal.is_error, Some(true));
         let body = refusal.structured_content.unwrap();
         assert_eq!(body["refusal"]["code"], "facility_unavailable");

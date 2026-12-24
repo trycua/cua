@@ -2349,11 +2349,16 @@ impl BrowserPlatform for WindowsBrowserPlatform {
         if let BrowserLaunchContext::StandardUser(token) = &context {
             require_profile_writable(token, profile)?;
         }
-        let prior = current_foreground_window();
-        let foreground_lock = crate::input::ForegroundLockGuard::acquire();
+        let isolation = (!cua_driver_core::desktop_state::DesktopMode::foreground()).then(|| {
+            (
+                current_foreground_window(),
+                crate::input::ForegroundLockGuard::acquire(),
+            )
+        });
         let child: Box<dyn IsolatedBrowserProcess> = match context {
             BrowserLaunchContext::Driver => {
-                let can_use_no_activate = command.get_envs().next().is_none()
+                let can_use_no_activate = isolation.is_some()
+                    && command.get_envs().next().is_none()
                     && command.get_current_dir().is_none()
                     && std::env::var_os("CUA_E2E_BROWSER_STDERR").is_none();
                 if can_use_no_activate {
@@ -2394,6 +2399,9 @@ impl BrowserPlatform for WindowsBrowserPlatform {
                         )
                     })?
             }
+        };
+        let Some((prior, foreground_lock)) = isolation else {
+            return Ok(child);
         };
         Ok(Box::new(GuardedWindowsBrowserProcess::start(
             child,

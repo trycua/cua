@@ -89,14 +89,23 @@ async fn invoke(driver: &Driver, name: &str, mut args: Value) -> Result<ToolResu
     // SDK futures contain the platform dispatch tree. Keep it out of the
     // enclosing turn, watch and select futures on the daemon worker stack.
     // The actor still owns the call and drops it synchronously on Stop.
-    Ok(match &driver.transport {
-        Some(transport) => {
-            scope_label(&mut args, &driver.scope, transport);
-            crate::proxy::stamp_direct_session_identity(&mut args, transport);
-            Box::pin(driver.sdk.call_tool_from_trusted_adapter(name, args)).await?
-        }
-        None => Box::pin(driver.sdk.call_tool(name.into(), args.to_string())).await?,
+    use cua_driver_core::desktop_state::DesktopMode;
+    let mode = if driver.foreground {
+        DesktopMode::Foreground
+    } else {
+        DesktopMode::Background
+    };
+    mode.scope(async {
+        Ok(match &driver.transport {
+            Some(transport) => {
+                scope_label(&mut args, &driver.scope, transport);
+                crate::proxy::stamp_direct_session_identity(&mut args, transport);
+                Box::pin(driver.sdk.call_tool_from_trusted_adapter(name, args)).await?
+            }
+            None => Box::pin(driver.sdk.call_tool(name.into(), args.to_string())).await?,
+        })
     })
+    .await
 }
 
 async fn call(driver: &Driver, name: &str, args: Value) -> Result<ToolResult> {

@@ -2,8 +2,8 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 import { describe, expect, it } from "vitest";
-import type { MachineRow } from "../contracts/host";
-import { toMachines } from "../derive";
+import type { HostStatus, MachineRow } from "../contracts/host";
+import { isHostServiceStopped, toMachines } from "../derive";
 import { wizardEnv, wizardInitial, wizardView } from "../new-space";
 import { notSharingOf, realLimits, stoppedSharingLine, withNotSharing } from "../sharing";
 import { DEMO_NEW_SPACE_OPTIONS } from "../adapters/demo/new-space";
@@ -36,6 +36,31 @@ describe("a machine online but not sharing", () => {
     expect(machines[0]).toMatchObject({ online: true, notSharing: LINE, detail: LINE, limits: [] });
     const plain = toMachines([row({ id: "m2", name: "Mac mini" })], []);
     expect(plain[0]).not.toHaveProperty("notSharing");
+  });
+
+  it("marks the current machine serviceStopped when configured to share with a stopped installed service", () => {
+    const base: HostStatus = {
+      configured: true,
+      mode: "relay",
+      sharing: true,
+      shareDesktop: true,
+      provideSpaces: false,
+      service: { installed: true, running: false, kind: "windows-task" },
+      clients: [],
+      permissions: [],
+    };
+    expect(isHostServiceStopped(base)).toBe(true);
+    expect(isHostServiceStopped({ ...base, shareDesktop: false, provideSpaces: true })).toBe(true);
+    expect(isHostServiceStopped({ ...base, service: { installed: true, running: true, kind: "windows-task" } })).toBe(false);
+    expect(isHostServiceStopped({ ...base, service: { installed: false, running: false, kind: "windows-task" } })).toBe(false);
+    expect(isHostServiceStopped({ ...base, sharing: false })).toBe(false);
+    expect(isHostServiceStopped({ ...base, pausedSignedOut: true })).toBe(false);
+    expect(isHostServiceStopped({ ...base, shareDesktop: false, provideSpaces: false })).toBe(false);
+    expect(isHostServiceStopped({ ...base, configured: false })).toBe(false);
+
+    const [here] = toMachines([row({ id: "this-mac", name: "This PC", via: "local", os: "windows", current: true, status: "Online", host: base })], []);
+    // Keeps `online: true` for `machines_view` row parity while surfacing `serviceStopped` + status text.
+    expect(here).toMatchObject({ online: true, serviceStopped: true, status: "Service stopped" });
   });
 });
 

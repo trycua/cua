@@ -97,7 +97,7 @@ def wire_candidates(candidates: list) -> list[dict[str, Any]]:
             "id": candidate.id,
             "description": candidate.description,
             "tool": candidate.tool,
-            "arguments": json.loads(json.dumps(dict(candidate.arguments))),
+            "arguments": candidate.wire_arguments(),
             "capture_id": candidate.capture_id,
             "screenshot_reference": candidate.screenshot_reference,
         }
@@ -162,7 +162,7 @@ def replay(
 
 def with_field_value(snapshot: dict[str, Any], value: str | None) -> dict[str, Any]:
     changed = copy.deepcopy(snapshot)
-    for ref in changed["refs"]:
+    for ref in changed["controls"]:
         if ref.get("role") == "textbox" and ref.get("name") == "verification value":
             ref["value"] = value
     return changed
@@ -170,7 +170,7 @@ def with_field_value(snapshot: dict[str, Any], value: str | None) -> dict[str, A
 
 def without_button(snapshot: dict[str, Any]) -> dict[str, Any]:
     changed = copy.deepcopy(snapshot)
-    changed["refs"] = [ref for ref in changed["refs"] if ref.get("role") != "button"]
+    changed["controls"] = [ref for ref in changed["controls"] if ref.get("role") != "button"]
     return changed
 
 
@@ -185,7 +185,7 @@ def single_requests(build: Build, choose: Choose) -> dict[str, Any]:
     no_submit = replace(visual, regions=tuple(r for r in visual.regions if r.text != "Submit"))
     submit = next(r for r in visual.regions if r.text == "Submit")
     duplicated = replace(visual, regions=visual.regions + (replace(submit, id="dup"),))
-    empty = {"target_id": "target", "tab_id": "tab", "refs": []}
+    empty = {"target_id": "target", "tab_id": "tab", "controls": []}
     cases = {
         "page_other_value": (
             with_field_value(page_before, "other"),

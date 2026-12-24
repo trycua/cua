@@ -159,6 +159,13 @@ pub fn extend_input_schema(mut schema: Value) -> Value {
 }
 
 impl ViewOptions {
+    /// Whether the public response keeps the advisory background input report.
+    pub fn retains_background_input(&self, structured: &Value) -> bool {
+        self.full_output
+            || self.verbose
+            || structured.get("degraded").and_then(Value::as_bool) == Some(true)
+    }
+
     pub fn from_args(args: &Value) -> Result<Self, ToolResult> {
         let full_output = args.get("full_output").and_then(Value::as_bool) == Some(true);
         let tree_format = match args.get("tree_format") {
@@ -322,19 +329,31 @@ pub fn apply(
     // Publish identity even for full_output and empty trees. It comes from the
     // completed structured result, never a guessed or not-yet-published id.
     let sid = structured.get("snapshot_id").and_then(Value::as_str);
-    if sid.is_some() || revision.is_some() {
-        let mut identity = String::new();
-        if let Some(sid) = sid {
-            identity.push_str(&format!(" snapshot_id={sid}"));
-        }
-        if let Some(revision) = revision {
-            identity.push_str(&format!(" ui_tree_revision={revision}"));
-        }
+    let shot_size = structured
+        .get("screenshot_width")
+        .and_then(Value::as_u64)
+        .zip(structured.get("screenshot_height").and_then(Value::as_u64))
+        .filter(|&(w, h)| w > 0 && h > 0);
+    if sid.is_some() || revision.is_some() || shot_size.is_some() {
         for part in content.iter_mut() {
             if let Content::Text { text, .. } = part {
                 if text.starts_with("window_id=") {
                     let end = text.find('\n').unwrap_or(text.len());
-                    text.insert_str(end, &identity);
+                    let mut identity = String::new();
+                    if let Some((w, h)) = shot_size {
+                        if !text[..end].contains(" size=") {
+                            identity.push_str(&format!(" size={w}x{h}"));
+                        }
+                    }
+                    if let Some(sid) = sid {
+                        identity.push_str(&format!(" snapshot_id={sid}"));
+                    }
+                    if let Some(revision) = revision {
+                        identity.push_str(&format!(" ui_tree_revision={revision}"));
+                    }
+                    if !identity.is_empty() {
+                        text.insert_str(end, &identity);
+                    }
                     break;
                 }
             }
@@ -645,14 +664,14 @@ fn trim_metadata(opts: &ViewOptions, structured: &mut Value) {
     if opts.verbose {
         return;
     }
-    let degraded = structured.get("degraded").and_then(Value::as_bool) == Some(true);
+    let keep_report = opts.retains_background_input(structured);
     if let Some(obj) = structured.as_object_mut() {
         obj.remove("_note");
         // Linux restates the pixel-coordinate convention on every read; the
         // tool description already carries it.
         obj.remove("frame_note");
 
-        if !degraded {
+        if !keep_report {
             obj.remove("background_input");
         }
     }
@@ -1248,6 +1267,16 @@ mod tests {
     }
 
     #[test]
+    fn background_input_is_only_needed_when_retained() {
+        let normal = opts(json!({}));
+        assert!(!normal.retains_background_input(&json!({})));
+        assert!(!normal.retains_background_input(&json!({"degraded": false})));
+        assert!(normal.retains_background_input(&json!({"degraded": true})));
+        assert!(opts(json!({"verbose": true})).retains_background_input(&json!({})));
+        assert!(opts(json!({"full_output": true})).retains_background_input(&json!({})));
+    }
+
+    #[test]
     fn display_only_requires_a_screenshot_only_read() {
         assert_eq!(display_only(&json!({})).ok(), Some(false));
         assert_eq!(
@@ -1578,6 +1607,33 @@ mod tests {
         assert!(text.contains("row [1] is \"s000000a1:1\""));
         assert!(!text.contains("this read stops at row"));
         assert!(text.ends_with(OLD));
+    }
+
+    #[test]
+    fn header_appends_screenshot_size_only_when_missing() {
+        let mut content = vec![Content::text(format!(
+            "window_id=7 pid=9 elements=4\n\n{OLD}"
+        ))];
+        let mut s = json!({
+            "window_id": 7, "pid": 9, "snapshot_id": "s000000b1",
+            "tree_markdown": OLD,
+            "screenshot_width": 1099, "screenshot_height": 696,
+            "element_count": 4,
+        });
+        apply(&opts(json!({})), &ctx(7002), &mut content, &mut s);
+        let revision = s["ui_tree_revision"].as_u64().unwrap();
+        let text = text_of(&content);
+        assert!(text.starts_with(&format!(
+            "window_id=7 pid=9 elements=4 size=1099x696 snapshot_id=s000000b1 ui_tree_revision={revision}\n"
+        )));
+
+        // Already carrying `size=` (macOS) does not duplicate it.
+        let (mut content, mut s) = payload("s000000b2", OLD);
+        s["screenshot_width"] = json!(10);
+        s["screenshot_height"] = json!(10);
+        apply(&opts(json!({})), &ctx(7003), &mut content, &mut s);
+        let text = text_of(&content);
+        assert_eq!(text.matches("size=10x10").count(), 1, "{text}");
     }
 
     #[test]

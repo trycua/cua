@@ -11,6 +11,7 @@
 //! | platform | prefix | key |
 //! |----------|--------|-----|
 //! | macOS    | `v10`  | PBKDF2-HMAC-SHA1(`Chrome Safe Storage` Keychain secret, `saltysalt`, 1003 rounds, 16 bytes) |
+//! | macOS    | `v11`  | PBKDF2-HMAC-SHA1(the same Keychain secret, `pepper`, 1003 rounds, 16 bytes) |
 //! | Linux    | `v10`  | PBKDF2-HMAC-SHA1(`peanuts`, `saltysalt`, 1 round, 16 bytes) |
 //! | Linux    | `v11`  | PBKDF2-HMAC-SHA1(the libsecret `chrome` secret, `saltysalt`, 1 round, 16 bytes) |
 //!

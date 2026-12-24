@@ -11,7 +11,7 @@ needs to run inside the image besides cua-spacesd, which the Cua images ship.
 
 | Language | Install | Agent code pulled in |
 | --- | --- | --- |
-| Python | `pip install cua-sandbox` | None. `cua-agent` comes only with the `cua[agent]` extra |
+| Python | `pip install cua-sandbox` | None |
 | TypeScript | `npm install @trycua/cua` | None |
 | Rust | `cua-sdk` crate, a git dependency for now ([Rust crates](/cua-sdk/reference/rust)) | None |
 | Anything else | gRPC client generated from the `.proto` files | None |
@@ -166,7 +166,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-cua-sdk = { git = "https://github.com/trycua/cua", tag = "cua-sdk-v0.32.0" }
+cua-sdk = { git = "https://github.com/trycua/cua", tag = "cua-sdk-v0.34.10" }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
 ```

@@ -229,10 +229,10 @@ export CARGO_TARGET_DIR="$BUILD_TARGET_DIR"
 echo "${BOLD}Building cua-driver ($BUILD_CONFIG)...${NORMAL}"
 cd "$REPO_ROOT"
 if [ -n "${CUA_E2E_DESKTOP:-}" ]; then
-    if [ "$OS" != Darwin ] || [ "$BUILD_CONFIG" != release ] ||
+    if [ "$BUILD_CONFIG" != release ] || { [ "$OS" = Darwin ] && [ "$CUA_DRIVER_REQUIRE_STABLE_SIGNING" != 1 ]; } ||
         [ "${GITHUB_ACTIONS:-}" != true ] || [ "${RUNNER_ENVIRONMENT:-}" != github-hosted ] ||
-        [ "$CUA_DRIVER_REQUIRE_STABLE_SIGNING" != 1 ] || [ "$CUA_DRIVER_SOURCE_SHA" != "${CUA_E2E_SOURCE_SHA:-}" ]; then
-        echo "Desktop build transfer requires an exact hosted macOS release install" >&2
+        [ "$CUA_DRIVER_SOURCE_SHA" != "${CUA_E2E_SOURCE_SHA:-}" ]; then
+        echo "Desktop build transfer requires an exact hosted release install (stable signing on macOS)" >&2
         exit 1
     fi
     python3 "$REPO_ROOT/../../../scripts/ci/lib/desktop_e2e.py" restore driver

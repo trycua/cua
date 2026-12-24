@@ -188,6 +188,15 @@ impl FrameWriter {
 }
 
 impl FrameReader {
+    #[cfg(all(windows, test))]
+    pub(super) fn open_from_session(handle: &os::ReadHandle, client_session: u32) -> Result<Self> {
+        ensure!(
+            cfg!(target_pointer_width = "64"),
+            "frame ring requires 64-bit loads"
+        );
+        Ok(Self(os::open_for_client_session(handle, client_session)?))
+    }
+
     pub(super) fn open(handle: &os::ReadHandle) -> Result<Self> {
         // Relaxed loads up to a machine word are defined on read-only
         // mappings on the supported 64-bit desktop architectures.

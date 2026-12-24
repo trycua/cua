@@ -462,6 +462,24 @@ pub fn is_pool_member(name: &str) -> bool {
     name.starts_with(POOL_MEMBER_PREFIX)
 }
 
+/// Label / metadata key identifying the single create attempt that created an
+/// instance (`ai.cua.create`). Rollback after a failed or cancelled create
+/// deletes an instance only when its create id matches, so it never removes an
+/// instance created by another concurrent attempt.
+pub const LABEL_CREATE: &str = "ai.cua.create";
+
+/// Outcome of [`crate::Runtime::delete_if_owned`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeleteOwned {
+    /// The instance matched `create_id` and was removed.
+    Deleted,
+    /// No instance with that name existed.
+    NotFound,
+    /// An instance existed under that name, but belonged to another create (or
+    /// carried no create id) and was left untouched.
+    NotOwned,
+}
+
 /// What a claimed warm-pool member receives ([`crate::Runtime::claim`]):
 /// everything that makes a Space its own. A backend that restores or forks
 /// memory also re-seeds the guest's entropy, sets its clock and renews its
@@ -472,6 +490,9 @@ pub struct ClaimIdentity {
     pub token: Option<String>,
     /// Hostname (default: the Space's name).
     pub hostname: Option<String>,
+    /// Create attempt id ([`LABEL_CREATE`]) that claimed this member, so a
+    /// failed or cancelled create can roll back only the instance it claimed.
+    pub create_id: Option<String>,
 }
 
 impl std::fmt::Debug for ClaimIdentity {
@@ -479,6 +500,7 @@ impl std::fmt::Debug for ClaimIdentity {
         f.debug_struct("ClaimIdentity")
             .field("token", &self.token.as_ref().map(|_| "<redacted>"))
             .field("hostname", &self.hostname)
+            .field("create_id", &self.create_id)
             .finish()
     }
 }

@@ -24,17 +24,16 @@ class Session:
 class DriverRefusalTest(unittest.IsolatedAsyncioTestCase):
     async def check_refusal(self, flag, data, code=None, recommended=None):
         session = Session(SimpleNamespace(isError=flag, structuredContent=data, content=[]))
+        command = {"target_id": "target", "tab_id": "tab", "method": "Page.getFrameTree"}
         with self.assertRaises(DriverToolError) as caught:
-            await Driver(session, "owned").call(
-                "browser_click", {"session": "foreign", "ref": "p1:0"}
-            )
+            await Driver(session, "owned").call("browser_cdp", {**command, "session": "foreign"})
         self.assertEqual(caught.exception.code, code)
         self.assertEqual(caught.exception.recommended_delivery, recommended)
-        self.assertEqual(session.calls, [("browser_click", {"session": "owned", "ref": "p1:0"})])
+        self.assertEqual(session.calls, [("browser_cdp", {**command, "session": "owned"})])
 
     async def test_effect_refused_without_error_flag(self):
         await self.check_refusal(
-            None, {"effect": "refused", "code": "browser_ref_stale"}, "browser_ref_stale"
+            None, {"effect": "refused", "code": "browser_tab_not_found"}, "browser_tab_not_found"
         )
 
     async def test_effect_refused_with_false_error_flag(self):
@@ -96,13 +95,13 @@ class DriverRefusalTest(unittest.IsolatedAsyncioTestCase):
     async def test_confirmed_returned_unchanged(self):
         data = {"effect": "confirmed", "result": {"count": 1}}
         session = Session(SimpleNamespace(isError=False, structuredContent=data))
-        self.assertIs(await Driver(session, "owned").call("browser_click", {}), data)
+        self.assertIs(await Driver(session, "owned").call("browser_cdp", {}), data)
         self.assertEqual(len(session.calls), 1)
 
     async def test_unverifiable_is_not_refusal_or_retry_permission(self):
         data = {"effect": "unverifiable", "escalation": {"recommended": "verify_state"}}
         session = Session(SimpleNamespace(isError=False, structuredContent=data))
-        self.assertIs(await Driver(session, "owned").call("browser_click", {}), data)
+        self.assertIs(await Driver(session, "owned").call("browser_cdp", {}), data)
         self.assertEqual(len(session.calls), 1)
 
     async def test_observation_returned_unchanged(self):
@@ -261,7 +260,7 @@ class LegacyRefusalMetadataTest(unittest.IsolatedAsyncioTestCase):
         for tool, delivery in (
             ("click", "foreground"),
             ("type_text", "background"),
-            ("browser_click", "background"),
+            ("browser_cdp", "background"),
         ):
             with self.subTest(tool=tool, delivery=delivery):
                 candidate = SimpleNamespace(tool=tool, arguments={"delivery_mode": delivery})

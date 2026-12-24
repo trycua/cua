@@ -163,6 +163,7 @@ enum APIDocExtractor {
                     APIFieldDoc(name: "ipAddress", type: "string", required: false, description: "IP address if running", defaultValue: nil),
                     APIFieldDoc(name: "locationName", type: "string", required: true, description: "Storage location name", defaultValue: nil),
                     APIFieldDoc(name: "savedState", type: "boolean", required: false, description: "The VM has a saved machine state (suspend) that its next run resumes", defaultValue: nil),
+                    APIFieldDoc(name: "createdAt", type: "number", required: false, description: "VM creation time as seconds since the Unix epoch", defaultValue: nil),
                     APIFieldDoc(name: "downloadProgress", type: "number", required: false, description: "While an async pull runs (status \"pulling\"): downloaded percent, 0 to 100", defaultValue: nil),
                     APIFieldDoc(name: "downloadedBytes", type: "integer", required: false, description: "While an async pull runs: bytes downloaded so far", defaultValue: nil),
                     APIFieldDoc(name: "totalBytes", type: "integer", required: false, description: "While an async pull runs: total bytes to download (0 until known)", defaultValue: nil),

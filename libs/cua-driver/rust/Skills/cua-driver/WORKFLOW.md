@@ -43,7 +43,7 @@ By default the tree comes back **once**, as compact `tree_markdown` (`tree_forma
 
 - Use `query` to project matching rows plus ancestors without renumbering their indices. It is a case-insensitive substring; `a|b` matches rows containing either. A query that matches nothing says `0 of N elements match query "…"`: change the words rather than repeating it.
 - A read walks at most 250 nodes by default, or the saved `get_window_state.max_elements` (`cua-driver config get get_window_state.max_elements`). When it stops there the response says `Tree truncated at max_elements=…` (`truncated:true`, `truncation_hint`). Pass a larger `max_elements`, or narrow with `query` / `max_depth`. Truncation does not prove absence.
-- If the tree stops with `truncation_reason:"timeout"`, pass `timeout_ms` or save a budget with `cua-driver config set get_window_state.timeout_ms 5000` (100 to 120000 ms). The saved budget applies even to the first read, `run_steps` observations and `run_script` calls to `getState`. A per-call value wins. Set 0 to restore 1000 ms (2000 for the first Linux read).
+- If the tree stops with `truncation_reason:"timeout"`, pass `timeout_ms` or save a budget with `cua-driver config set get_window_state.timeout_ms 5000` (100 to 120000 ms). The saved budget applies even to the first read, `run_steps` observations and `run_script` calls to `getState`. A per-call value wins. Set 0 to restore 1000 ms (2000 for the first Linux read, 4000 for Chromium/Electron).
 - After the first read, pass `since:"latest"` (or `since:<snapshot_id>`) to get only what changed. `latest` is this window's most recent read with the same `query`, `max_elements` and `max_depth`. You get: `+` added, `~` changed, `-` removed rows (removed ids are the old snapshot's), or `no change since …; focused element is …` (focus is reported on macOS only). The response carries a new `snapshot_id`: use it in tokens (`<new id>:N`). Rows not listed keep their `[N]` unless a `reindexed:` line says otherwise. An unknown, expired, other-window, or differently-scoped `since` returns a full read, and `since_status` says why. A diff reads the rendered tree rows only; it does not prove the screenshot is unchanged.
 - `_note`, `background_input`, and (Linux) `frame_note` are omitted unless `verbose:true`; a degraded snapshot keeps `background_input`.
 - `include_screenshot:false` returns the tree only. On macOS the window keeps the pixel frame of its last screenshot while its size is unchanged, so `x,y` read off that screenshot still work; elsewhere, and after a resize, take a new screenshot before a pixel action.
@@ -66,11 +66,11 @@ cua-driver click '{"target":{"kind":"window","pid":844,"window_id":10725},"eleme
 | Intent                          | Arguments in addition to exact target/session                                  |
 | ------------------------------- | ------------------------------------------------------------------------------ |
 | Activate a control              | `click` with `element_token`                                                   |
-| Double/right click              | `double_click` / `right_click`; inspect the host schema and delivery result    |
+| Double/right click              | `click` with `count:2` or `button:"right"`                                        |
 | Insert text                     | `type_text` with `element_token` and `text`                                    |
 | Focus a visible field and type  | `type_text` with `x,y,text`, when that form is advertised                      |
 | Replace an exposed native value | `set_value` with `pid,element_token,value` (its own schema, no `target`)       |
-| Send a key or combination       | `press_key` with `key`, or `hotkey` with `keys`                                |
+| Send a key or combination       | `press_key` with `key` and optional `modifiers`, e.g. `["ctrl"]`                  |
 | Scroll / drag                   | `scroll` takes `direction` and `amount` (wheel notches); signed `dx`/`dy` is converted (positive `dy` is down; up to 50 is notches, more is pixels at 100 px per notch). Inspect `describe drag` |
 
 Text insertion and value replacement are different intents. Setting a field does not prove a form submission, navigation, or rename committed. Open a collapsed search/input control and reobserve before typing into it; one focus-click may not both open and focus it. Inspect the existing value/selection before replacing content.
@@ -101,7 +101,7 @@ cua-driver run_steps '{"session":"run-1","pid":844,"window_id":10725,"steps":[
  ],"observe":{}}'
 ```
 
-- `tool` is one of `click`, `double_click`, `right_click`, `set_value`, `type_text`, `press_key`, `hotkey`, `scroll`, `drag`, `move_cursor` (`press` and `type` are accepted for `press_key` and `type_text`, `triple_click` is a click with `count:3`, and a key name such as `down` as the tool is a `press_key`); `args` are exactly that tool's arguments. Observation tools do not run inside a batch: a read between actions is skipped (it could not change the later steps), a `get_window_state` as the last step is the observation (merged with `observe`), and a trailing `zoom` runs after it. Run `describe run_steps` and `describe <tool>` for schemas. Up to 64 steps. `delivery_mode` on `run_steps` is the default for steps that set none.
+- `tool` is one of `click`, `set_value`, `type_text`, `press_key`, `scroll`, `drag` (`press` and `type` are accepted for `press_key` and `type_text`, `triple_click` is a click with `count:3`, and a key name such as `down` as the tool is a `press_key`); `args` are exactly that tool's arguments. Observation tools do not run inside a batch: a read between actions is skipped (it could not change the later steps), a `get_window_state` as the last step is the observation (merged with `observe`). Run `describe run_steps` and `describe <tool>` for schemas. Up to 64 steps. `delivery_mode` on `run_steps` is the default for steps that set none.
 - Name the window once: `pid` and `window_id` (or `app`/`window`) on `run_steps` itself are the default for every step that names none.
 - A step whose `element_token` went stale because an earlier step re-rendered the window is retried once on the element with the same role and label in a fresh read, when exactly one matches; the step's line says so.
 - Every step is validated before the first runs, so a malformed step changes nothing. Each step then passes the same session, permission, capability-manifest and approval checks as a direct call; a batch grants nothing a single call lacks, and a refused step ends the batch like any other failure.
@@ -129,7 +129,7 @@ Ground window actions on the PNG from that exact `get_window_state`; ground desk
 
 The harness may downsample the displayed preview independently of the returned PNG. Use the returned dimensions and the original file. If measuring on a resized preview, account for its exact scale in both axes; do not assume the preview is native resolution. Do not guess from accessibility frames or another app's geometry.
 
-After movement, resize, navigation, or a competing desktop interaction, reobserve. `zoom` takes a region as corners, `x1,y1` (top-left) to `x2,y2` (bottom-right); `x,y,width,height` is converted. Preserve the `from_zoom` mapping on the supported follow-up action. A manually cropped image requires its crop offset; an untracked crop is not an action coordinate source.
+After movement, resize, navigation, or a competing desktop interaction, reobserve. For small details, request a new screenshot with `max_image_dimension:0` and take coordinates from the returned image. If you crop it locally, add the crop offset back before acting.
 
 For tiny targets, inspect at full resolution or annotate a copy without changing its dimensions. Keep the raw evidence unmodified. `debug_image_out`, where advertised, captures an action diagnostic; it is not a pre-action approval step.
 
@@ -166,7 +166,7 @@ Action facts are not task outcomes:
 | `unverifiable`       | Delivery cannot prove effect; observe before retrying                                                 |
 | `suspected_noop`     | Available evidence suggests no useful change                                                          |
 | `refused`            | The route deliberately did not deliver                                                                |
-| `route`              | Public actuator class: `accessibility`, `synthetic_events`, `global_input`, `dom`, or `trusted_input` |
+| `route`              | Public actuator class: `accessibility`, `synthetic_events`, `global_input`, `system_api`, or `trusted_input` |
 | `escalation`         | Suggested next route/reason, never authorization or an automatic retry                                |
 | `hint`               | One sentence on what to do next; see [Refusals and hints](#refusals-and-hints)                        |
 | `next_call`          | `{tool, arguments}` safe to run as is; see [Refusals and hints](#refusals-and-hints)                  |
@@ -178,7 +178,7 @@ Successful action escalation uses `target` (`pixel`, `foreground`, or `page`) an
 A refusal, an `unverifiable` action and a `suspected_noop` carry two fields that say what to try next, on every tool:
 
 - `hint`: one short sentence. Read it before you give up or reach for pixels.
-- `next_call`: `{tool, arguments}`, a call that is safe to run as is. It is a read (`get_window_state`, `list_windows`, `get_browser_state`, `check_permissions`) or a call that keeps the user's window where it is. Make it, then decide.
+- `next_call`: `{tool, arguments}`, a call that is safe to run as is. It is a read (`get_window_state`, `list_windows`, `check_permissions`) or a call that keeps the user's window where it is. Make it, then decide.
 
 A foreground retry is never a `next_call`. When the `hint` names `delivery_mode:"foreground"`, it comes with a condition: only if the user allows the window to come forward. Without that, the step is blocked: say so and why; do not force it.
 
@@ -225,9 +225,8 @@ When the requested postcondition is an exact value on the system clipboard,
 rather than the literal gesture of selecting and copying it, keep the operation
 semantic. Read the value from the narrowest typed source, call
 `clipboard_write`, then prove the real clipboard state with `clipboard_read`.
-For browser content, this means reading the page with `get_browser_state` and
-writing the exact observed text; a passive page-text ref does not need to be
-clicked first.
+For browser content, this means reading the [bound page](BROWSER.md) and
+writing the exact observed text.
 
 Use visual selection followed by the platform copy hotkey only when the user
 explicitly asks for that gesture, the source cannot expose the value

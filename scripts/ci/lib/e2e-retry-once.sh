@@ -3,7 +3,7 @@
 #
 #   cua_e2e_run_case NAME LOG_FILE WORK_DIR CMD [ARGS...]
 #
-# Runs CMD in WORK_DIR, teeing output to LOG_FILE, and returns its exit code.
+# Runs CMD in WORK_DIR, saving output to LOG_FILE, and returns its exit code.
 # When CUA_E2E_RETRY_ONCE=1 a failed case is rerun exactly once:
 #   - pass on the rerun: the case is "flaky". It is appended to
 #     ${CUA_E2E_FLAKY_FILE} (default: <results dir>/flaky-cases.jsonl) and the
@@ -16,6 +16,22 @@
 #
 # Environment (set by the harness scripts): CUA_E2E_RESULTS_FILE,
 # CUA_E2E_DECLARATIONS_FILE, CUA_E2E_RECORDINGS_ROOT.
+
+cua_e2e_attempt() {
+  local log="$1" workdir="$2" code
+  shift 2
+  if [[ "${CUA_E2E_LOG_TO_FILE:-0}" == 1 ]]; then
+    # macOS browser updaters inherit stderr and can keep tee waiting for EOF
+    # long after libtest exits. Keep their diagnostics in the case log while
+    # only waiting for the foreground command. Replay it at case completion.
+    (cd "${workdir}" && "$@") > "${log}" 2>&1
+    code=$?
+    cat "${log}"
+    return "${code}"
+  fi
+  (cd "${workdir}" && "$@") 2>&1 | tee "${log}"
+  return "${PIPESTATUS[0]}"
+}
 
 cua_e2e_run_case() {
   local name="$1" log="$2" workdir="$3"
@@ -36,8 +52,8 @@ cua_e2e_run_case() {
 
   local code
   set +e
-  (cd "${workdir}" && "$@") 2>&1 | tee "${log}"
-  code=${PIPESTATUS[0]}
+  cua_e2e_attempt "${log}" "${workdir}" "$@"
+  code=$?
   set -e
   if [[ "${code}" == 0 || "${retry}" != 1 || -z "${base_dir}" ]]; then
     return "${code}"
@@ -46,7 +62,8 @@ cua_e2e_run_case() {
   echo "[RETRY] ${name} failed (exit ${code}); rerunning once"
   local quarantine="${base_dir}/retried-attempts/${name//[^a-zA-Z0-9._-]/_}"
   mkdir -p "${quarantine}/recordings"
-  cp "${log}" "${quarantine}/attempt1.log"
+  # Move the inode so late writes stay with the failed attempt.
+  mv "${log}" "${quarantine}/attempt1.log"
   tail -n +"$((results_lines + 1))" "${results}" > "${quarantine}/results.jsonl" || true
   awk -v n="${results_lines}" 'NR <= n' "${results}" > "${results}.keep" && mv "${results}.keep" "${results}"
   if [[ -n "${decls}" ]]; then
@@ -63,8 +80,8 @@ cua_e2e_run_case() {
 
   local code2
   set +e
-  (cd "${workdir}" && export CUA_E2E_VIDEO=always && "$@") 2>&1 | tee "${log}"
-  code2=${PIPESTATUS[0]}
+  CUA_E2E_VIDEO=always cua_e2e_attempt "${log}" "${workdir}" "$@"
+  code2=$?
   set -e
   if [[ "${code2}" == 0 ]]; then
     local flaky_file="${CUA_E2E_FLAKY_FILE:-${base_dir}/flaky-cases.jsonl}"

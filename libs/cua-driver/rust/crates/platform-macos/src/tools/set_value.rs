@@ -33,9 +33,9 @@ use std::sync::Arc;
 
 use crate::apps;
 use crate::ax::bindings::{
-    copy_action_names, copy_bool_attr, copy_children, copy_number_attr, copy_string_attr,
-    copy_url_attr, kAXErrorSuccess, perform_action, set_number_attr, set_range_attr,
-    set_string_attr, AXUIElementRef,
+    copy_action_names, copy_bool_attr, copy_children, copy_children_checked, copy_number_attr,
+    copy_string_attr, copy_url_attr, kAXErrorSuccess, perform_action, set_number_attr,
+    set_range_attr, set_string_attr, AXUIElementRef, AXUIElementSetMessagingTimeout,
 };
 use crate::focus_guard;
 use crate::window_change_detector::WindowChangeDetector;
@@ -246,8 +246,7 @@ impl Tool for SetValueTool {
                 screen_x,
                 screen_y,
                 target_rect,
-            )
-            .await;
+            );
             self.state
                 .cursor_registry
                 .update_position(&cursor_key, screen_x, screen_y);
@@ -288,7 +287,6 @@ impl Tool for SetValueTool {
         // child option which can trigger app activation in some setups.
         let prior_front = apps::frontmost_pid();
         let snapshot = WindowChangeDetector::snapshot(prior_front);
-        let settle_guard = element_guard.clone();
         // The mutation lease is shared with the worker, which takes and
         // restores the key window: a cancelled call keeps it until the worker
         // is done, and a finished one keeps it through cleanup and the
@@ -329,20 +327,9 @@ impl Tool for SetValueTool {
             Err(error) => Err(error),
         };
 
-        // A native text write the read-back confirmed is done once the field
-        // holds the value; the result need not wait out the window-change
-        // report window for it. Web content's AX echo proves nothing, so it
-        // keeps the full wait.
-        let changes = match &result {
-            Ok(Ok(outcome)) if !ax_echo_surface && outcome.verified == Some(true) => {
-                let settled = watch_field_settle(settle_guard, outcome.value.clone());
-                snapshot.detect_async_until(settled).await
-            }
-            _ => {
-                drop(settle_guard);
-                snapshot.detect_async().await
-            }
-        };
+        // Value verification is part of the write. Window observations
+        // neither delay it nor turn a web accessibility echo into proof.
+        let changes = snapshot.detect_async().await;
         let disturbance = disturbance_note(undone_before, crate::key_focus_guard::undone());
 
         match result {
@@ -356,7 +343,6 @@ impl Tool for SetValueTool {
                 apply_verification_label(&mut outcome);
                 let committed = outcome.committed;
                 let mut msg = outcome.detail;
-                msg.push_str(&changes.result_suffix());
                 let verified = outcome.verified.unwrap_or(false);
                 let mut structured = serde_json::json!({
                     "path": outcome.path,
@@ -383,11 +369,11 @@ impl Tool for SetValueTool {
                     structured["escalation"] = serde_json::json!({
                         "recommended": "px",
                         "reason": "AXValue read-back is not trusted for web content. Verify \
-                                   through the renderer; use browser page tools for a tab or \
+                                   through the renderer; use browser tools for a tab or \
                                    manipulate the control through its pixel action."
                     });
                 }
-                ToolResult::text(msg).with_structured(structured)
+                changes.result(msg, structured)
             }
             Ok(Err(e)) => match e.downcast_ref::<PopupMenuWouldRaise>() {
                 Some(refused) => {
@@ -485,7 +471,7 @@ async fn calc_set_value(
         },
     )
     .await;
-    let changes = super::finish_window_observation(snapshot).await;
+    let changes = snapshot.detect_async().await;
     let shown = match result {
         Ok(Ok(shown)) => shown,
         Ok(Err(error)) => {
@@ -525,9 +511,8 @@ async fn calc_set_value(
     if let Some(Some(shown)) = shown {
         structured["cell_value"] = serde_json::json!(shown);
     }
-    changes.add_window_identity(&mut structured);
-    ToolResult::text(format!("{detail}{}", changes.result_suffix()))
-        .with_structured(structured)
+    changes
+        .result(detail, structured)
         .with_action_record(calc_cell_record(verified))
 }
 
@@ -739,7 +724,7 @@ fn finder_rename_result(
 const LIST_RENAME_ROUTE: &str = "This is a file's name as the list shows it. Writing its AXValue \
     changes only what the list shows, never the file, so nothing was written. To rename the \
     file: click this element to select the item, then with Finder frontmost send press_key \
-    return, hotkey cmd+a (Finder selects the name without its extension), type_text the full \
+    return, press_key cmd+a (Finder selects the name without its extension), type_text the full \
     new name, and press_key return, each with scope:\"desktop\". Then check the new name in a \
     fresh get_window_state.";
 
@@ -747,7 +732,7 @@ const GET_INFO_RENAME_ROUTE: &str = "This is the Name & Extension field of Finde
     window. Writing its AXValue changes only what the field shows, never the file, so nothing \
     was written. To rename the file in the background, call set_value with the new name on the \
     file's name cell in a Finder window that lists it. Otherwise take a fresh get_window_state \
-    of this window and click the field's centre in its screenshot pixels (pass its capture_id), then hotkey cmd+a, type_text \
+    of this window and click the field's centre in its screenshot pixels (pass its capture_id), then press_key cmd+a, type_text \
     the full new name with its extension, and press_key return, each with \
     delivery_mode:\"foreground\" on this window. A changed extension makes Finder ask for \
     confirmation in a dialog first. Then check the new name in a fresh listing of the folder; \
@@ -952,6 +937,9 @@ fn refused_keystroke_plan(plan: &WritePlan, advertised: &[String]) -> Option<Wri
 /// AppKit can clobber an accepted `AXFocused` write with the window's
 /// remembered first responder.
 fn take_keyboard_focus(pid: i32, element_ptr: usize) -> bool {
+    if crate::input::ax_actions::is_element_focused(pid, element_ptr) {
+        return true;
+    }
     for _ in 0..2 {
         let _ = crate::input::ax_actions::focus_element(element_ptr);
         std::thread::sleep(FOCUS_SETTLE);
@@ -1179,8 +1167,6 @@ fn judge_commit(
 /// it — the same trap `type_text` already documents.
 struct SetValueOutcome {
     detail: String,
-    /// The field's value as read back after the write, when readable.
-    value: Option<String>,
     verified: Option<bool>,
     /// `Some(false)` when the element already held the requested value, so the
     /// write was a no-op. Lets callers distinguish "idempotent" from "applied".
@@ -1226,7 +1212,7 @@ fn apply_surface_trust(outcome: &mut SetValueOutcome, ax_echo_surface: bool) {
         outcome.changed = None;
         outcome.detail.push_str(
             " AXValue read-back is not trusted for web content; verify the \
-             renderer via screenshot or use the browser page tools.",
+             renderer via screenshot or use the browser tools.",
         );
     }
 }
@@ -1268,7 +1254,6 @@ fn set_value_blocking(
         )
         .map(|choice| SetValueOutcome {
             detail: choice.detail,
-            value: None,
             verified: choice.verified,
             changed: choice.changed,
             not_applied: false,
@@ -1428,7 +1413,6 @@ fn set_value_blocking(
                     },
                     document.note()
                 ),
-                value: after,
                 verified,
                 changed,
                 // A secure text field reads back empty or masked, so its
@@ -1451,7 +1435,6 @@ fn set_value_blocking(
                     detail: format!(
                         "✅ Set AXValue on [{element_index}] {role} via AXIncrement/AXDecrement stepping."
                     ),
-                    value: after,
                     verified,
                     changed,
                     not_applied: false,
@@ -1469,77 +1452,6 @@ fn set_value_blocking(
         }
     }
 }
-
-/// How long a written field must keep its read-back value before the result
-/// returns without waiting out the window-change report window.
-const FIELD_QUIET: std::time::Duration = std::time::Duration::from_millis(150);
-
-/// Whether a written field has settled: it has held the value its read-back
-/// confirmed for [`FIELD_QUIET`] since the write. A field that reads anything
-/// else even once (a later change, a rejection, an unreadable or lost element)
-/// never settles, and the result waits the usual report window instead.
-struct FieldSettle {
-    expected: Option<String>,
-    written_at: std::time::Instant,
-}
-
-impl FieldSettle {
-    fn new(expected: Option<String>, written_at: std::time::Instant) -> Self {
-        Self {
-            expected,
-            written_at,
-        }
-    }
-
-    /// False once a read has ruled settling out.
-    fn can_settle(&self) -> bool {
-        self.expected.is_some()
-    }
-
-    /// Record one read of the field at `now`; true once it has settled.
-    fn observe(&mut self, now: std::time::Instant, current: Option<&str>) -> bool {
-        if self.expected.is_none() || current != self.expected.as_deref() {
-            self.expected = None;
-            return false;
-        }
-        now.duration_since(self.written_at) >= FIELD_QUIET
-    }
-}
-
-/// Watch a written field on its own thread and return a check that is true
-/// once it has settled. The detector's poll loop only reads the flag, so an
-/// app that stops answering accessibility calls stalls this thread, never the
-/// window-change watch or its focus-steal lease. The thread ends when the
-/// field settles or reads anything else, or when the detector drops the check.
-fn watch_field_settle(
-    element: crate::ax::snapshot::RetainedElement,
-    expected: Option<String>,
-) -> impl FnMut() -> bool + Send + 'static {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let settled = Arc::new(AtomicBool::new(false));
-    let flag = Arc::downgrade(&settled);
-    let mut settle = FieldSettle::new(expected, std::time::Instant::now());
-    let _ = std::thread::Builder::new()
-        .name("cua-field-settle".into())
-        .spawn(move || loop {
-            std::thread::sleep(FIELD_POLL);
-            if flag.strong_count() == 0 {
-                return;
-            }
-            let current =
-                unsafe { copy_string_attr(element.as_ptr() as AXUIElementRef, "AXValue") };
-            let done = settle.observe(std::time::Instant::now(), current.as_deref());
-            match flag.upgrade() {
-                Some(flag) if done => return flag.store(true, Ordering::Release),
-                Some(_) if settle.can_settle() => {}
-                _ => return,
-            }
-        });
-    move || settled.load(Ordering::Acquire)
-}
-
-/// How often [`watch_field_settle`] re-reads the field.
-const FIELD_POLL: std::time::Duration = std::time::Duration::from_millis(25);
 
 /// A terminal that commits `AXValue` writes to its pty (kitty) reads blank
 /// while unfocused, so a blank read-back there proves nothing. Terminal.app
@@ -1577,7 +1489,7 @@ fn not_applied_result(element_index: usize, vcl: bool) -> ToolResult {
     let route = if vcl {
         "LibreOffice ignores accessibility value writes and background pointer input, \
          but takes keys posted to its window: pass window_id, go to the cell with the \
-         Name Box (hotkey cmd+shift+f5, then the address and return), then type_text the \
+         Name Box (press_key cmd+shift+f5, then the address and return), then type_text the \
          value and return."
     } else {
         "Try the control's own input route instead: click it, then type_text, or use a \
@@ -1695,7 +1607,6 @@ fn retype_blocking(
         detail: format!(
             "{gesture} through the app's own editing pipeline.{delivery}{commit_detail}"
         ),
-        value: after,
         verified,
         changed,
         committed,
@@ -1829,11 +1740,29 @@ const POPUP_OPEN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis
 const POPUP_STABLE_POLLS: u32 = 3;
 /// How long a dismissed menu may take to close before Escape is sent.
 const POPUP_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(300);
+/// How long to wait for a popup's menu to finish closing after an option
+/// accepts `AXPress`. AppKit returns from both the opening `AXPress` and the
+/// menu item's `AXPress` before the selection highlight and fade-out animation
+/// finish, and only dispatches `NSPopUpButton`'s target-action once the menu
+/// closes.
+const POPUP_SELECT_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
 const POPUP_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
 /// AX messaging timeout while opening the menu. The target app enters its
 /// menu-tracking loop inside the AXPress, so the call would otherwise block
 /// for the full default timeout (~1.5 s) with the menu already open.
 const POPUP_PRESS_TIMEOUT_SECONDS: f32 = 0.5;
+/// Per-IPC AX messaging timeout while inspecting a Chromium popup's direct
+/// children, matching the other bounded probes in this crate.
+const POPUP_CHILD_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+/// Positive floor for `AXUIElementSetMessagingTimeout`: macOS treats `0.0` as
+/// resetting to the process/system default timeout.
+const MIN_POPUP_CHILD_READ_TIMEOUT_SECONDS: f32 = 0.01;
+/// Total wall-clock budget for `popup_has_menu_children`. Exhausting it fails
+/// closed so a stalled renderer cannot block the caller or bypass the refusal.
+const POPUP_CHILD_PROBE_BUDGET: std::time::Duration = std::time::Duration::from_secs(1);
+/// Maximum direct children inspected before failing closed as a native menu.
+/// Page-drawn dropdown triggers carry only a small set of label/icon children.
+const MAX_POPUP_CHILDREN: usize = 128;
 
 /// One selectable entry of a popup: the retained AX element plus the title
 /// and value it reports.
@@ -1950,10 +1879,265 @@ fn dismiss_popup_menu(popup: AXUIElementRef, pid: i32) {
     }
 }
 
-/// Whether pressing `element` would open a Chromium or Electron `<select>`
-/// menu: an `AXPopUpButton` inside web content of a Chromium renderer. The
-/// browser's own toolbar popups have no web-area ancestor and do not match.
-pub(super) fn is_chromium_web_select(pid: i32, window_id: u32, element: AXUIElementRef) -> bool {
+/// Which WindowServer menu windows must disappear before a popup selection is
+/// considered dismissed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MenuWindowWatch {
+    /// Menu was closed before this call; wait for any menu windows not in
+    /// `before` to disappear.
+    OpenedSince(Vec<u32>),
+    /// Menu was already open before this call; wait for the tracked menu window
+    /// IDs to disappear.
+    AlreadyOpen(Vec<u32>),
+}
+
+impl MenuWindowWatch {
+    /// Build a watch for a menu that was already open before `AXPress`.
+    /// An empty snapshot means the popup renders outside the menu layer (for
+    /// example a custom popup) and needs no window-layer wait. An unreadable
+    /// snapshot (`None`) falls back to tracking every menu window of the
+    /// process, matching the closed-popup open path so dismissal is never
+    /// claimed falsely.
+    fn for_already_open(snapshot: Option<Vec<u32>>) -> Option<Self> {
+        match snapshot {
+            Some(ids) if ids.is_empty() => None,
+            Some(ids) => Some(Self::AlreadyOpen(ids)),
+            None => Some(Self::OpenedSince(Vec::new())),
+        }
+    }
+
+    /// Count tracked menu windows still present in `current`, or `None` when
+    /// WindowServer's window list could not be read.
+    fn remaining(&self, current: Option<&[u32]>) -> Option<usize> {
+        let current = current?;
+        Some(match self {
+            Self::OpenedSince(before) => current.iter().filter(|id| !before.contains(id)).count(),
+            Self::AlreadyOpen(tracked) => tracked.iter().filter(|id| current.contains(id)).count(),
+        })
+    }
+}
+
+/// Observed dismissal state of a popup's menu after an option accepts `AXPress`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PopupCloseState {
+    /// The popup's `AXMenu` still lists items, or a tracked menu window is
+    /// still on screen.
+    Open,
+    /// When tracked, no tracked menu window remains on screen, and no open
+    /// `AXMenu` child remains.
+    Closed,
+    /// No open `AXMenu` child remains, but WindowServer's window list could not
+    /// be read to confirm tracked menu windows left the screen.
+    Unknown,
+}
+
+/// Classify popup dismissal from the AX child probe and the optional tracked
+/// remaining menu window count (`None` when no menu window is tracked;
+/// `Some(None)` when WindowServer's window list could not be read).
+fn classify_popup_close(
+    ax_open: bool,
+    remaining_menu_windows: Option<Option<usize>>,
+) -> PopupCloseState {
+    if ax_open {
+        return PopupCloseState::Open;
+    }
+    match remaining_menu_windows {
+        None | Some(Some(0)) => PopupCloseState::Closed,
+        Some(Some(_)) => PopupCloseState::Open,
+        Some(None) => PopupCloseState::Unknown,
+    }
+}
+
+/// Single dismissal probe: check tracked WindowServer menu windows first so a
+/// fading menu window short-circuits as [`PopupCloseState::Open`] without
+/// unnecessary AX IPC, and so `ax_is_open` acts as a synchronous main-thread
+/// round-trip barrier in the target app after `[menuWindow orderOut:]`.
+fn probe_popup_close(
+    watch: Option<&MenuWindowWatch>,
+    read_menu_windows: impl FnOnce() -> Option<Vec<u32>>,
+    ax_is_open: impl FnOnce() -> bool,
+) -> PopupCloseState {
+    let remaining_menus = watch.map(|w| w.remaining(read_menu_windows().as_deref()));
+    if matches!(remaining_menus, Some(Some(n)) if n > 0) {
+        return PopupCloseState::Open;
+    }
+    classify_popup_close(ax_is_open(), remaining_menus)
+}
+
+/// Wait until `probe` stops reporting [`PopupCloseState::Open`] or `deadline`
+/// elapses. Snapshots `state`'s structural `epoch` before each probe so an
+/// `AXMenuClosed` notice racing the probe wakes immediately without sleeping
+/// out `poll`, while capping each wait to `poll` (and `deadline`) so missing or
+/// coalesced notifications still finish promptly.
+fn wait_until_popup_closed(
+    state: &cua_driver_core::desktop_state::DesktopState,
+    deadline: std::time::Instant,
+    poll: std::time::Duration,
+    mut probe: impl FnMut() -> PopupCloseState,
+) -> PopupCloseState {
+    loop {
+        let before = state.snapshot().epoch;
+        let close_state = probe();
+        if close_state != PopupCloseState::Open {
+            return close_state;
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return PopupCloseState::Open;
+        }
+        state.until(deadline.min(now + poll), |snapshot| {
+            (snapshot.epoch != before).then_some(())
+        });
+    }
+}
+
+/// Wait for a popup's menu to finish closing after an item accepts `AXPress`.
+/// Does not send `AXCancel` or Escape on timeout, because doing so would risk
+/// cancelling an in-flight selection on a slow host.
+fn wait_for_popup_menu_closed(
+    popup: AXUIElementRef,
+    pid: i32,
+    menu_watch: Option<&MenuWindowWatch>,
+    deadline: std::time::Instant,
+) -> PopupCloseState {
+    wait_until_popup_closed(
+        cua_driver_core::desktop_state::desktop(),
+        deadline,
+        POPUP_POLL_INTERVAL,
+        || {
+            probe_popup_close(
+                menu_watch,
+                || crate::windows::menu_window_ids(pid),
+                || popup_menu_is_open(popup),
+            )
+        },
+    )
+}
+
+fn popup_selection_suffix(opened_menu: bool, close_state: PopupCloseState) -> &'static str {
+    if !opened_menu {
+        return "";
+    }
+    match close_state {
+        PopupCloseState::Closed => {
+            " (the popup's menu was opened for the selection and closed again)"
+        }
+        PopupCloseState::Open => {
+            " (the popup's menu was opened for the selection; it was still closing when the wait timed out)"
+        }
+        PopupCloseState::Unknown => {
+            " (the popup's menu was opened for the selection; could not confirm whether its menu window closed)"
+        }
+    }
+}
+
+/// Restores a borrowed `AXUIElementRef` to the standard walker messaging
+/// timeout on drop so a short probe budget never lingers past the read.
+struct RestoreMessagingTimeout(AXUIElementRef);
+
+impl Drop for RestoreMessagingTimeout {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = AXUIElementSetMessagingTimeout(
+                self.0,
+                crate::ax::tree::AX_MESSAGING_TIMEOUT_SECONDS,
+            );
+        }
+    }
+}
+
+/// Owns a list of +1 retained AX children and releases every element on drop,
+/// even when inspection returns early or exits via panic.
+struct RetainedChildren(Vec<AXUIElementRef>);
+
+impl Drop for RetainedChildren {
+    fn drop(&mut self) {
+        for child in self.0.drain(..) {
+            unsafe { CFRelease(child as _) };
+        }
+    }
+}
+
+/// Per-element AX timeout in seconds clamped to the remaining deadline while
+/// staying strictly positive so macOS never resets to the default timeout.
+/// Returns `None` once the deadline has passed.
+fn popup_probe_timeout_seconds(
+    deadline: std::time::Instant,
+    now: std::time::Instant,
+) -> Option<f32> {
+    let remaining = deadline.checked_duration_since(now)?;
+    if remaining.is_zero() {
+        return None;
+    }
+    Some(
+        remaining
+            .min(POPUP_CHILD_READ_TIMEOUT)
+            .as_secs_f32()
+            .max(MIN_POPUP_CHILD_READ_TIMEOUT_SECONDS),
+    )
+}
+
+/// Whether a popup button carries its options as AX children. A `<select>`
+/// does, open or closed. A page-drawn dropdown (`<button aria-haspopup>`) is
+/// also an `AXPopUpButton` in Chromium but has none: its list is ordinary page
+/// content, so opening it raises nothing. Unreadable or oversized child lists,
+/// unreadable or empty child roles, and exhausted probe budgets all count as
+/// menu children so a `<select>` is never missed.
+// shortcut: a <select> with no <option> looks page-drawn here; add a DOM check if that ever matters.
+fn popup_has_menu_children(popup: AXUIElementRef) -> bool {
+    let deadline = std::time::Instant::now() + POPUP_CHILD_PROBE_BUDGET;
+    let bound = |element: AXUIElementRef| {
+        let timeout = popup_probe_timeout_seconds(deadline, std::time::Instant::now())?;
+        let status = unsafe { AXUIElementSetMessagingTimeout(element, timeout) };
+        (status == kAXErrorSuccess).then_some(())
+    };
+    let children = {
+        if bound(popup).is_none() {
+            return true;
+        }
+        let _restore = RestoreMessagingTimeout(popup);
+        let Ok(children) = (unsafe { copy_children_checked(popup) }) else {
+            return true;
+        };
+        RetainedChildren(children)
+    };
+    popup_children_count_as_menu(&children.0, MAX_POPUP_CHILDREN, |&child| {
+        bound(child)?;
+        unsafe { copy_string_attr(child, "AXRole") }
+    })
+}
+
+fn is_menu_child_role(role: &str) -> bool {
+    matches!(role, "AXMenu" | "AXMenuItem")
+}
+
+/// Whether a child's `AXRole` read should count as a native menu child.
+/// Unreadable (`None`) and empty roles fail closed so a failed or timed-out AX
+/// read never lets a `<select>` pass as page-drawn.
+fn popup_child_role_counts_as_menu(role: Option<&str>) -> bool {
+    role.is_none_or(|role| role.is_empty() || is_menu_child_role(role))
+}
+
+/// Whether `children` indicate a native menu or cannot be safely cleared as
+/// page-drawn. Stops reading as soon as a child matches or fails to read, and
+/// fails closed without reading any child when `max_children` is exceeded.
+fn popup_children_count_as_menu<T>(
+    children: &[T],
+    max_children: usize,
+    mut read_role: impl FnMut(&T) -> Option<String>,
+) -> bool {
+    if children.len() > max_children {
+        return true;
+    }
+    children
+        .iter()
+        .any(|child| popup_child_role_counts_as_menu(read_role(child).as_deref()))
+}
+
+/// Whether `element` is an `AXPopUpButton` inside web content of a Chromium or
+/// Electron renderer: a `<select>`, or a page-drawn dropdown. The browser's own
+/// toolbar popups have no web-area ancestor and do not match.
+fn is_chromium_web_popup(pid: i32, window_id: u32, element: AXUIElementRef) -> bool {
     unsafe { copy_string_attr(element, "AXRole") }.as_deref() == Some("AXPopUpButton")
         && super::type_text::is_chromium_embedder(pid)
         && super::type_text::target_in_web_area(
@@ -2022,23 +2206,18 @@ impl std::error::Error for PopupMenuWouldRaise {}
 /// Refusal for a background press or show-menu on `element` when it would
 /// open a popup menu that raises the window: a Chromium `<select>` always
 /// (its window stays raised), any other popup button while another app's
-/// window covers its window.
+/// window covers its window. A Chromium page-drawn dropdown is never refused.
 pub(super) fn background_popup_open_refusal(
     pid: i32,
     window_id: u32,
     element_index: Option<usize>,
     element: AXUIElementRef,
 ) -> Option<cua_driver_core::protocol::ToolResult> {
-    if unsafe { copy_string_attr(element, "AXRole") }.as_deref() != Some("AXPopUpButton") {
-        return None;
-    }
-    if is_chromium_web_select(pid, window_id, element) {
-        return Some(chromium_select_open_refusal(
-            pid,
-            window_id,
-            element_index,
-            element,
-        ));
+    if is_chromium_web_popup(pid, window_id, element) {
+        // A page-drawn dropdown opens its list in the page, which raises no
+        // window even when another app's window covers the browser.
+        return popup_has_menu_children(element)
+            .then(|| chromium_select_open_refusal(pid, window_id, element_index, element));
     }
     if popup_menu_is_open(element) || !crate::key_focus_guard::menu_open_would_raise(pid, window_id)
     {
@@ -2171,24 +2350,10 @@ const ACTIVATION_HIDE_GRACE: std::time::Duration = std::time::Duration::from_mil
 /// (not because of the activation) appeared while it was being posted.
 const ACTIVATION_ATTEMPTS: usize = 2;
 
-/// The timing of [`ensure_counts_itself_active`].
-#[derive(Clone, Copy)]
-struct ActivationTiming {
-    settle: std::time::Duration,
-    poll: std::time::Duration,
-    hide_grace: std::time::Duration,
-}
-
-const ACTIVATION_TIMING: ActivationTiming = ActivationTiming {
-    settle: ACTIVATION_SETTLE,
-    poll: ACTIVATION_POLL,
-    hide_grace: ACTIVATION_HIDE_GRACE,
-};
-
 /// Have AppKit count the app as active before anything is typed. An app that
 /// already does needs nothing (`Ok(None)`). Otherwise `activate` posts the
 /// in-app activation and returns its guard, and `is_active` is read until it
-/// is true or `timing.settle` has passed. The guard undoes the activation when
+/// is true or `ACTIVATION_SETTLE` has passed. The guard undoes the activation when
 /// it is dropped, which happens here when the app never reports itself active
 /// or a window it showed has to be undone.
 ///
@@ -2207,7 +2372,8 @@ fn ensure_counts_itself_active<G>(
     mut is_active: impl FnMut() -> bool,
     mut activate: impl FnMut() -> Option<G>,
     mut on_screen: impl FnMut() -> Vec<u32>,
-    timing: ActivationTiming,
+    now: impl Fn() -> std::time::Instant,
+    sleep: impl Fn(std::time::Duration),
 ) -> Result<Option<G>, TypeSelectMiss> {
     if is_active() {
         return Ok(None);
@@ -2217,13 +2383,13 @@ fn ensure_counts_itself_active<G>(
         let Some(guard) = activate() else {
             return Err(TypeSelectMiss::AppNotActive);
         };
-        let deadline = std::time::Instant::now() + timing.settle;
+        let deadline = now() + ACTIVATION_SETTLE;
         while !is_active() {
-            if std::time::Instant::now() >= deadline {
+            if now() >= deadline {
                 drop(guard);
                 return Err(TypeSelectMiss::AppNotActive);
             }
-            std::thread::sleep(timing.poll);
+            sleep(ACTIVATION_POLL);
         }
         let shown: Vec<u32> = on_screen()
             .into_iter()
@@ -2233,7 +2399,7 @@ fn ensure_counts_itself_active<G>(
             return Ok(Some(guard));
         }
         drop(guard);
-        if !shown_while_inactive(&shown, &mut is_active, &mut on_screen, timing) {
+        if !shown_while_inactive(&shown, &mut is_active, &mut on_screen, &now, &sleep) {
             return Err(TypeSelectMiss::ActivationShowedWindows);
         }
         before = on_screen();
@@ -2242,17 +2408,18 @@ fn ensure_counts_itself_active<G>(
 }
 
 /// After the activation was undone: whether every window in `shown` is still
-/// on screen `timing.hide_grace` after the app counts itself inactive again,
+/// on screen `ACTIVATION_HIDE_GRACE` after the app counts itself inactive again,
 /// so the app showed it by itself. `false` as soon as one of them is gone (the
 /// activation showed it), and when the app still counts itself active after
-/// `timing.settle` (it cannot be told).
+/// `ACTIVATION_SETTLE` (it cannot be told).
 fn shown_while_inactive(
     shown: &[u32],
     is_active: &mut impl FnMut() -> bool,
     on_screen: &mut impl FnMut() -> Vec<u32>,
-    timing: ActivationTiming,
+    now: &impl Fn() -> std::time::Instant,
+    sleep: &impl Fn(std::time::Duration),
 ) -> bool {
-    let deadline = std::time::Instant::now() + timing.settle;
+    let deadline = now() + ACTIVATION_SETTLE;
     let mut inactive_since: Option<std::time::Instant> = None;
     loop {
         let now_on_screen = on_screen();
@@ -2261,17 +2428,16 @@ fn shown_while_inactive(
         }
         if is_active() {
             inactive_since = None;
-        } else if inactive_since
-            .get_or_insert_with(std::time::Instant::now)
-            .elapsed()
-            >= timing.hide_grace
-        {
-            return true;
+        } else {
+            let at = now();
+            if at.duration_since(*inactive_since.get_or_insert(at)) >= ACTIVATION_HIDE_GRACE {
+                return true;
+            }
         }
-        if std::time::Instant::now() >= deadline {
+        if now() >= deadline {
             return false;
         }
-        std::thread::sleep(timing.poll);
+        sleep(ACTIVATION_POLL);
     }
 }
 
@@ -2358,7 +2524,8 @@ fn select_appkit_popup_by_type_select(
         || app_counts_itself_active(pid),
         || crate::input::skylight::InAppActivation::enter(pid, window_id),
         on_screen,
-        ACTIVATION_TIMING,
+        std::time::Instant::now,
+        std::thread::sleep,
     )?;
     let popup_address = popup as usize;
     let previous_focus =
@@ -2380,6 +2547,12 @@ fn select_appkit_popup_by_type_select(
             return Err(TypeSelectMiss::NotFocused);
         }
     };
+    // A background press can leave its app active with no key window. AppKit
+    // ignores type-select then, while Accessibility still names the window as
+    // focused.
+    if activation.is_none() && !scope.as_ref().is_some_and(|scope| scope.posted_records()) {
+        crate::input::skylight::post_window_key_records(pid, None, window_id);
+    }
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
     loop {
         let _ = crate::input::ax_actions::focus_element(popup_address);
@@ -2517,6 +2690,7 @@ fn select_popup_option(
     }
     let mut options = popup_options(element);
     let mut opened_menu = false;
+    let mut menu_watch = None;
     let mut press_thread = None;
 
     if matching_option(&option_pairs(&options), value).is_none() {
@@ -2581,10 +2755,15 @@ fn select_popup_option(
             option_pairs(&options)
         };
         release_options(&options);
-        opened_menu = true;
+        opened_menu = !already_open;
         // A menu left open by an earlier click is already showing its items;
         // pressing again would close it.
         if !already_open {
+            // Unreadable now counts every later menu window as this call's, so
+            // dismissal is never claimed while a menu window stays on screen.
+            menu_watch = Some(MenuWindowWatch::OpenedSince(
+                crate::windows::menu_window_ids(pid).unwrap_or_default(),
+            ));
             let popup_address = element as usize;
             press_thread = Some(std::thread::spawn(move || unsafe {
                 let popup = popup_address as AXUIElementRef;
@@ -2625,7 +2804,9 @@ fn select_popup_option(
             std::thread::sleep(POPUP_POLL_INTERVAL);
         }
         if options.is_empty() {
-            dismiss_popup_menu(element, pid);
+            if opened_menu {
+                dismiss_popup_menu(element, pid);
+            }
             if let Some(press) = press_thread.take() {
                 let _ = press.join();
             }
@@ -2640,6 +2821,10 @@ fn select_popup_option(
     let result = match matching_option(&option_pairs(&options), value) {
         Some(i) => {
             let option = &options[i];
+            if menu_watch.is_none() && popup_menu_is_open(element) {
+                menu_watch =
+                    MenuWindowWatch::for_already_open(crate::windows::menu_window_ids(pid));
+            }
             let err = unsafe { perform_action(option.element, "AXPress") };
             if err == kAXErrorSuccess {
                 let label = if option.title.is_empty() {
@@ -2647,14 +2832,22 @@ fn select_popup_option(
                 } else {
                     &option.title
                 };
+                let pressed_at = std::time::Instant::now();
+                // Wait for the opening AXPress (and its timeout reset) before
+                // probing the popup for dismissal.
+                if let Some(press) = press_thread.take() {
+                    let _ = press.join();
+                }
+                let close_state = wait_for_popup_menu_closed(
+                    element,
+                    pid,
+                    menu_watch.as_ref(),
+                    pressed_at + POPUP_SELECT_CLOSE_TIMEOUT,
+                );
                 Ok(PopupChoice::sent(format!(
                     "✅ Selected '{label}' in AXPopUpButton [{element_index}] \
                      \"{element_title}\" via AX menu item AXPress{}.",
-                    if opened_menu {
-                        " (the popup's menu was opened for the selection and closed again)"
-                    } else {
-                        ""
-                    }
+                    popup_selection_suffix(opened_menu, close_state)
                 )))
             } else {
                 if opened_menu {
@@ -2733,13 +2926,14 @@ mod type_select_tests {
     }
 
     fn choose(popup: &FakePopup, wanted: &str) -> Result<String, TypeSelectMiss> {
+        // FakePopup applies all posted keys on its first read.
         run_type_select(
             wanted,
             &type_select_keys(wanted),
             |key| popup.press(key),
             || popup.read(),
-            Duration::from_millis(30),
-            Duration::from_millis(5),
+            Duration::ZERO,
+            Duration::ZERO,
         )
     }
 
@@ -2824,8 +3018,8 @@ mod type_select_tests {
             &type_select_keys("High"),
             |_| anyhow::bail!("post failed"),
             || popup.read(),
-            Duration::from_millis(30),
-            Duration::from_millis(5),
+            Duration::ZERO,
+            Duration::ZERO,
         );
         assert_eq!(
             result,
@@ -2856,6 +3050,7 @@ mod type_select_tests {
         posted: Cell<u32>,
         undone: Cell<u32>,
         window_reads: Cell<u32>,
+        elapsed: Cell<Duration>,
     }
 
     struct FakeActivation(std::rc::Rc<FakeState>);
@@ -2911,6 +3106,10 @@ mod type_select_tests {
         }
 
         fn ensure(&self) -> Result<Option<FakeActivation>, TypeSelectMiss> {
+            // Advance time only when the activation loop polls. The scheduler
+            // cannot exhaust the deadline between two reads of the fake app.
+            let start = std::time::Instant::now();
+            let elapsed = &self.state.elapsed;
             super::ensure_counts_itself_active(
                 || self.is_active(),
                 || {
@@ -2922,11 +3121,8 @@ mod type_select_tests {
                     Some(FakeActivation(self.state.clone()))
                 },
                 || self.on_screen(),
-                super::ActivationTiming {
-                    settle: Duration::from_millis(40),
-                    poll: Duration::from_millis(2),
-                    hide_grace: Duration::from_millis(6),
-                },
+                || start + elapsed.get(),
+                |poll| elapsed.set(elapsed.get() + poll),
             )
         }
     }
@@ -2944,6 +3140,7 @@ mod type_select_tests {
         let app = FakeApp::new(false, Some(2));
         let guard = app.ensure().expect("activated");
         assert!(guard.is_some());
+        assert_eq!(app.state.elapsed.get(), 2 * super::ACTIVATION_POLL);
         assert_eq!(app.state.posted.get(), 1);
         // Still active while the guard (the typing) lasts.
         assert_eq!(app.state.undone.get(), 0);
@@ -2955,6 +3152,7 @@ mod type_select_tests {
     fn an_app_that_stays_inactive_is_handed_back_and_refused() {
         let app = FakeApp::new(false, None);
         assert!(matches!(app.ensure(), Err(TypeSelectMiss::AppNotActive)));
+        assert_eq!(app.state.elapsed.get(), super::ACTIVATION_SETTLE);
         assert_eq!(app.state.posted.get(), 1);
         assert_eq!(app.state.undone.get(), 1);
     }
@@ -2997,6 +3195,10 @@ mod type_select_tests {
         app.own_after = Some(1);
         let guard = app.ensure().expect("activated on the second try");
         assert!(guard.is_some());
+        assert_eq!(
+            app.state.elapsed.get(),
+            2 * super::ACTIVATION_POLL + super::ACTIVATION_HIDE_GRACE
+        );
         assert_eq!(app.state.posted.get(), 2);
         assert_eq!(app.state.undone.get(), 1);
         assert!(app.state.active.get());
@@ -3170,16 +3372,437 @@ fn hex_digit(n: u8) -> char {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_menu_roles_mark_a_popup_as_a_native_select() {
+        assert!(super::is_menu_child_role("AXMenu"));
+        assert!(super::is_menu_child_role("AXMenuItem"));
+        assert!(!super::is_menu_child_role("AXStaticText"));
+        assert!(!super::is_menu_child_role(""));
+    }
+
+    #[test]
+    fn unreadable_and_empty_popup_child_roles_fail_closed() {
+        assert!(super::popup_child_role_counts_as_menu(Some("AXMenu")));
+        assert!(super::popup_child_role_counts_as_menu(Some("AXMenuItem")));
+        assert!(super::popup_child_role_counts_as_menu(None));
+        assert!(super::popup_child_role_counts_as_menu(Some("")));
+        assert!(!super::popup_child_role_counts_as_menu(Some(
+            "AXStaticText"
+        )));
+        assert!(!super::popup_child_role_counts_as_menu(Some("AXImage")));
+        assert!(!super::popup_child_role_counts_as_menu(Some("AXGroup")));
+        assert!(!super::popup_child_role_counts_as_menu(Some("AXUnknown")));
+    }
+
+    #[test]
+    fn popup_children_scan_short_circuits_and_respects_cap() {
+        let mut reads = 0;
+        let empty: &[Option<&str>] = &[];
+        assert!(!super::popup_children_count_as_menu(empty, 4, |_| {
+            reads += 1;
+            None
+        }));
+        assert_eq!(reads, 0);
+
+        let page_drawn = [Some("AXStaticText"), Some("AXImage"), Some("AXGroup")];
+        assert!(!super::popup_children_count_as_menu(
+            &page_drawn,
+            3,
+            |role| {
+                reads += 1;
+                role.map(str::to_string)
+            }
+        ));
+        assert_eq!(reads, 3);
+
+        reads = 0;
+        let native = [
+            Some("AXStaticText"),
+            Some("AXMenu"),
+            Some("AXStaticText"),
+            Some("AXImage"),
+        ];
+        assert!(super::popup_children_count_as_menu(&native, 8, |role| {
+            reads += 1;
+            role.map(str::to_string)
+        }));
+        assert_eq!(reads, 2);
+
+        reads = 0;
+        let unreadable = [Some("AXStaticText"), None, Some("AXStaticText")];
+        assert!(super::popup_children_count_as_menu(
+            &unreadable,
+            8,
+            |role| {
+                reads += 1;
+                role.map(str::to_string)
+            }
+        ));
+        assert_eq!(reads, 2);
+
+        reads = 0;
+        let empty_role = [Some(""), Some("AXStaticText")];
+        assert!(super::popup_children_count_as_menu(
+            &empty_role,
+            8,
+            |role| {
+                reads += 1;
+                role.map(str::to_string)
+            }
+        ));
+        assert_eq!(reads, 1);
+
+        reads = 0;
+        let oversized = [Some("AXStaticText"); 5];
+        assert!(super::popup_children_count_as_menu(&oversized, 4, |role| {
+            reads += 1;
+            role.map(str::to_string)
+        }));
+        assert_eq!(reads, 0);
+    }
+
+    #[test]
+    fn popup_probe_timeout_is_bounded_and_strictly_positive() {
+        use std::time::Duration;
+        let now = std::time::Instant::now();
+        assert_eq!(super::popup_probe_timeout_seconds(now, now), None);
+        assert_eq!(
+            super::popup_probe_timeout_seconds(now, now + Duration::from_millis(1)),
+            None
+        );
+        assert_eq!(
+            super::popup_probe_timeout_seconds(now + Duration::from_secs(5), now),
+            Some(super::POPUP_CHILD_READ_TIMEOUT.as_secs_f32())
+        );
+        let mid = super::popup_probe_timeout_seconds(now + Duration::from_millis(100), now)
+            .expect("mid budget");
+        assert!((mid - 0.1).abs() < 1e-6);
+        assert_eq!(
+            super::popup_probe_timeout_seconds(now + Duration::from_nanos(1), now),
+            Some(super::MIN_POPUP_CHILD_READ_TIMEOUT_SECONDS)
+        );
+    }
+
+    #[test]
+    fn popup_close_classification_requires_both_ax_and_menu_window_dismissal() {
+        use super::{classify_popup_close, PopupCloseState};
+        for tracked in [None, Some(Some(0)), Some(Some(2)), Some(None)] {
+            assert_eq!(classify_popup_close(true, tracked), PopupCloseState::Open);
+        }
+        assert_eq!(
+            classify_popup_close(false, Some(Some(1))),
+            PopupCloseState::Open
+        );
+        assert_eq!(
+            classify_popup_close(false, Some(Some(0))),
+            PopupCloseState::Closed
+        );
+        assert_eq!(classify_popup_close(false, None), PopupCloseState::Closed);
+        assert_eq!(
+            classify_popup_close(false, Some(None)),
+            PopupCloseState::Unknown
+        );
+    }
+
+    #[test]
+    fn menu_window_watch_counts_remaining_windows_for_opened_and_already_open() {
+        use super::MenuWindowWatch;
+
+        let opened = MenuWindowWatch::OpenedSince(vec![10, 20]);
+        assert_eq!(opened.remaining(Some(&[10, 20])), Some(0));
+        assert_eq!(opened.remaining(Some(&[10])), Some(0));
+        assert_eq!(opened.remaining(Some(&[10, 20, 30, 40])), Some(2));
+        assert_eq!(opened.remaining(Some(&[30])), Some(1));
+        assert_eq!(opened.remaining(None), None);
+
+        let already = MenuWindowWatch::AlreadyOpen(vec![20, 30]);
+        assert_eq!(already.remaining(Some(&[20, 30])), Some(2));
+        assert_eq!(already.remaining(Some(&[20, 99])), Some(1));
+        assert_eq!(already.remaining(Some(&[99])), Some(0));
+        assert_eq!(already.remaining(Some(&[])), Some(0));
+        assert_eq!(already.remaining(None), None);
+
+        assert_eq!(MenuWindowWatch::for_already_open(Some(vec![])), None);
+        assert_eq!(
+            MenuWindowWatch::for_already_open(Some(vec![7, 8])),
+            Some(MenuWindowWatch::AlreadyOpen(vec![7, 8]))
+        );
+        let unreadable = MenuWindowWatch::for_already_open(None);
+        assert_eq!(unreadable, Some(MenuWindowWatch::OpenedSince(vec![])));
+        let unreadable = unreadable.unwrap();
+        assert_eq!(unreadable.remaining(Some(&[7])), Some(1));
+        assert_eq!(unreadable.remaining(Some(&[])), Some(0));
+        assert_eq!(unreadable.remaining(None), None);
+    }
+
+    #[test]
+    fn popup_close_probe_checks_menu_windows_before_ax_and_short_circuits() {
+        use super::{probe_popup_close, MenuWindowWatch, PopupCloseState};
+        use std::cell::RefCell;
+
+        let opened = MenuWindowWatch::OpenedSince(vec![10]);
+        let already = MenuWindowWatch::AlreadyOpen(vec![20]);
+
+        for (watch, windows) in [(&opened, vec![10, 20]), (&already, vec![20])] {
+            let order = RefCell::new(Vec::new());
+            let got = probe_popup_close(
+                Some(watch),
+                || {
+                    order.borrow_mut().push("windows");
+                    Some(windows.clone())
+                },
+                || {
+                    order.borrow_mut().push("ax");
+                    false
+                },
+            );
+            assert_eq!(got, PopupCloseState::Open);
+            assert_eq!(*order.borrow(), vec!["windows"]);
+        }
+
+        for (watch, windows, ax_open, expected) in [
+            (
+                Some(&opened),
+                Some(vec![10]),
+                false,
+                PopupCloseState::Closed,
+            ),
+            (Some(&opened), Some(vec![10]), true, PopupCloseState::Open),
+            (
+                Some(&already),
+                Some(vec![99]),
+                false,
+                PopupCloseState::Closed,
+            ),
+            (Some(&already), Some(vec![99]), true, PopupCloseState::Open),
+            (Some(&opened), None, false, PopupCloseState::Unknown),
+            (Some(&opened), None, true, PopupCloseState::Open),
+            (Some(&already), None, false, PopupCloseState::Unknown),
+            (Some(&already), None, true, PopupCloseState::Open),
+        ] {
+            let order = RefCell::new(Vec::new());
+            let got = probe_popup_close(
+                watch,
+                || {
+                    order.borrow_mut().push("windows");
+                    windows.clone()
+                },
+                || {
+                    order.borrow_mut().push("ax");
+                    ax_open
+                },
+            );
+            assert_eq!(got, expected);
+            assert_eq!(*order.borrow(), vec!["windows", "ax"]);
+        }
+
+        for (ax_open, expected) in [
+            (false, PopupCloseState::Closed),
+            (true, PopupCloseState::Open),
+        ] {
+            let order = RefCell::new(Vec::new());
+            let got = probe_popup_close(
+                None,
+                || {
+                    order.borrow_mut().push("windows");
+                    Some(vec![20])
+                },
+                || {
+                    order.borrow_mut().push("ax");
+                    ax_open
+                },
+            );
+            assert_eq!(got, expected);
+            assert_eq!(*order.borrow(), vec!["ax"]);
+        }
+    }
+
+    #[test]
+    fn popup_selection_suffix_reports_actual_dismissal_state() {
+        use super::{popup_selection_suffix, PopupCloseState};
+        for state in [
+            PopupCloseState::Closed,
+            PopupCloseState::Open,
+            PopupCloseState::Unknown,
+        ] {
+            assert_eq!(popup_selection_suffix(false, state), "");
+        }
+        assert_eq!(
+            popup_selection_suffix(true, PopupCloseState::Closed),
+            " (the popup's menu was opened for the selection and closed again)"
+        );
+        let timed_out = popup_selection_suffix(true, PopupCloseState::Open);
+        assert!(!timed_out.contains("and closed again"), "{timed_out}");
+        assert!(timed_out.contains("timed out"), "{timed_out}");
+        let unknown = popup_selection_suffix(true, PopupCloseState::Unknown);
+        assert!(!unknown.contains("and closed again"), "{unknown}");
+        assert!(unknown.contains("could not confirm"), "{unknown}");
+    }
+
+    #[test]
+    fn popup_close_wait_returns_immediately_when_closed_or_unknown() {
+        use super::{wait_until_popup_closed, PopupCloseState};
+        use cua_driver_core::desktop_state::DesktopState;
+        use std::time::{Duration, Instant};
+
+        let state = DesktopState::default();
+        let expired = Instant::now() - Duration::from_millis(1);
+        for expected in [PopupCloseState::Closed, PopupCloseState::Unknown] {
+            let mut probes = 0;
+            let got = wait_until_popup_closed(&state, expired, Duration::from_secs(5), || {
+                probes += 1;
+                expected
+            });
+            assert_eq!(got, expected);
+            assert_eq!(probes, 1);
+        }
+    }
+
+    #[test]
+    fn popup_close_wait_wakes_immediately_on_menu_closed_event() {
+        use super::{wait_until_popup_closed, PopupCloseState};
+        use cua_driver_core::desktop_state::{DesktopState, Event, Window};
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        use std::time::{Duration, Instant};
+
+        let state = Arc::new(DesktopState::default());
+        let closed = Arc::new(AtomicBool::new(false));
+        let notifier_state = Arc::clone(&state);
+        let notifier_closed = Arc::clone(&closed);
+        let notifier = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            notifier_closed.store(true, Ordering::Release);
+            notifier_state.publish(Event::Menu(Window { pid: 42, id: 7 }, false));
+        });
+
+        let started = Instant::now();
+        let poll = Duration::from_secs(5);
+        let got = wait_until_popup_closed(&state, started + poll, poll, || {
+            if closed.load(Ordering::Acquire) {
+                PopupCloseState::Closed
+            } else {
+                PopupCloseState::Open
+            }
+        });
+        notifier.join().unwrap();
+        assert_eq!(got, PopupCloseState::Closed);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "waited {:?} instead of waking on AXMenuClosed",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn popup_close_wait_catches_menu_closed_event_racing_a_probe() {
+        use super::{wait_until_popup_closed, PopupCloseState};
+        use cua_driver_core::desktop_state::{DesktopState, Event, Window};
+        use std::time::{Duration, Instant};
+
+        let state = DesktopState::default();
+        let started = Instant::now();
+        let poll = Duration::from_secs(5);
+        let mut probes = 0;
+        let got = wait_until_popup_closed(&state, started + poll, poll, || {
+            probes += 1;
+            if probes == 1 {
+                state.publish(Event::Menu(Window { pid: 42, id: 7 }, false));
+                PopupCloseState::Open
+            } else {
+                PopupCloseState::Closed
+            }
+        });
+        assert_eq!(got, PopupCloseState::Closed);
+        assert_eq!(probes, 2);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "lost racing AXMenuClosed wakeup and waited {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn popup_close_wait_ignores_paint_and_cursor_events_and_falls_back_to_polling() {
+        use super::{wait_until_popup_closed, PopupCloseState};
+        use cua_driver_core::desktop_state::{DesktopState, Event};
+        use std::time::{Duration, Instant};
+
+        let state = DesktopState::default();
+        let started = Instant::now();
+        let poll = Duration::from_millis(20);
+        let mut probes = 0;
+        let got = wait_until_popup_closed(&state, started + Duration::from_secs(2), poll, || {
+            probes += 1;
+            if probes == 1 {
+                state.publish(Event::Paint(7));
+                state.publish(Event::Cursor);
+            }
+            if probes >= 3 {
+                PopupCloseState::Closed
+            } else {
+                PopupCloseState::Open
+            }
+        });
+        assert_eq!(got, PopupCloseState::Closed);
+        assert_eq!(probes, 3);
+        assert!(
+            started.elapsed() >= poll * 2,
+            "non-structural event woke popup close wait early: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn popup_close_wait_returns_open_at_deadline_and_leaves_room_after_open_press_timeout() {
+        use super::{
+            wait_until_popup_closed, PopupCloseState, POPUP_PRESS_TIMEOUT_SECONDS,
+            POPUP_SELECT_CLOSE_TIMEOUT,
+        };
+        use cua_driver_core::desktop_state::DesktopState;
+        use std::time::{Duration, Instant};
+
+        assert!(POPUP_SELECT_CLOSE_TIMEOUT > Duration::from_secs_f32(POPUP_PRESS_TIMEOUT_SECONDS));
+
+        let state = DesktopState::default();
+        let mut probes = 0;
+        let got = wait_until_popup_closed(
+            &state,
+            Instant::now() + Duration::from_millis(25),
+            Duration::from_millis(10),
+            || {
+                probes += 1;
+                PopupCloseState::Open
+            },
+        );
+        assert_eq!(got, PopupCloseState::Open);
+        assert!(probes >= 2, "expected re-probe before timing out: {probes}");
+
+        let mut expired_probes = 0;
+        let got = wait_until_popup_closed(
+            &state,
+            Instant::now() - Duration::from_millis(1),
+            Duration::from_secs(5),
+            || {
+                expired_probes += 1;
+                PopupCloseState::Open
+            },
+        );
+        assert_eq!(got, PopupCloseState::Open);
+        assert_eq!(expired_probes, 1);
+    }
+
     use super::{
         apply_surface_trust, apply_verification_label, blank_ax_value_terminal, calc_cell_record,
         classify_write, commit_written_value, file_name_needs_rename, honest_verdict,
         is_file_name_cell, is_get_info_name_field, judge_commit, keystrokes_for_host,
         needs_clear_first, not_applied_result, refused_keystroke_plan, text_field_host,
-        write_not_applied, write_plan, FieldSettle, SetValueOutcome, TextFieldHost, WritePlan,
-        FIELD_QUIET, GET_INFO_RENAME_ROUTE, LIST_RENAME_ROUTE,
+        write_not_applied, write_plan, SetValueOutcome, TextFieldHost, WritePlan,
+        GET_INFO_RENAME_ROUTE, LIST_RENAME_ROUTE,
     };
     use cua_driver_contract::ActionCommit;
-    use std::time::Duration;
 
     #[test]
     fn a_listed_file_name_is_a_file_name_cell() {
@@ -3443,7 +4066,6 @@ mod tests {
     ) -> SetValueOutcome {
         SetValueOutcome {
             detail: detail.to_owned(),
-            value: None,
             verified,
             changed: Some(true),
             committed,
@@ -3732,36 +4354,6 @@ mod tests {
             classify_write(None, Some("25.0"), "25", true),
             (Some(true), None)
         );
-    }
-
-    #[test]
-    fn a_field_that_keeps_its_value_settles_after_the_quiet_period() {
-        let t0 = std::time::Instant::now();
-        let mut settle = FieldSettle::new(Some("hello".into()), t0);
-        assert!(!settle.observe(t0 + Duration::from_millis(25), Some("hello")));
-        assert!(!settle.observe(t0 + Duration::from_millis(125), Some("hello")));
-        assert!(settle.can_settle());
-        assert!(settle.observe(t0 + FIELD_QUIET, Some("hello")));
-    }
-
-    #[test]
-    fn a_field_that_changes_after_the_write_never_settles() {
-        let t0 = std::time::Instant::now();
-        let mut settle = FieldSettle::new(Some("hello".into()), t0);
-        assert!(!settle.observe(t0 + Duration::from_millis(50), Some("HELLO")));
-        // Changing back does not restart the clock: the field is not quiet.
-        assert!(!settle.observe(t0 + Duration::from_millis(400), Some("hello")));
-    }
-
-    #[test]
-    fn an_unreadable_or_unknown_field_never_settles() {
-        let t0 = std::time::Instant::now();
-        let mut lost = FieldSettle::new(Some("hello".into()), t0);
-        assert!(!lost.observe(t0 + Duration::from_millis(50), None));
-        assert!(!lost.observe(t0 + Duration::from_millis(400), Some("hello")));
-        assert!(!lost.can_settle());
-        let mut unknown = FieldSettle::new(None, t0);
-        assert!(!unknown.observe(t0 + Duration::from_millis(400), None));
     }
 
     #[test]

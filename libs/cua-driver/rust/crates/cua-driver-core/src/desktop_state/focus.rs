@@ -88,6 +88,7 @@ pub(super) struct Loan {
     releases: usize,
     started: Instant,
     last_input: Instant,
+    ended: Instant,
     ticket: u64,
     restore: Option<Restore>,
     release: Release,
@@ -100,10 +101,10 @@ impl Loan {
         }
         (self.mode == Mode::Borrowed).then(|| {
             let wall = self.started + MAX_BORROW_DURATION;
-            if self.phase == Phase::Acquiring {
+            if self.phase == Phase::Acquiring || self.busy {
                 wall
             } else {
-                wall.min(self.last_input + MAX_IDLE_GAP)
+                wall.min(self.last_input.max(self.ended) + MAX_IDLE_GAP)
             }
         })
     }
@@ -275,10 +276,11 @@ pub struct Dispatch {
     owner: Option<Arc<Owner>>,
     call: Option<DesktopLease>,
     target: Window,
-    pub(crate) step: Option<crate::step_pacing::StepPacing>,
+    pub(crate) step: Option<crate::pacing::StepPacing>,
     pub(crate) observer: bool,
     pub(crate) step_result: Option<Arc<OnceLock<cua_driver_contract::ActionResult>>>,
     pub(crate) previous_open: Option<Window>,
+    pub(crate) report_end: Option<Arc<crate::window_observation::ReportEnd>>,
     pub(crate) wait: crate::post_action_wait::PostActionWait,
 }
 
@@ -654,6 +656,7 @@ impl Worker {
                 phase: Phase::Acquiring,
                 started: now,
                 last_input: now,
+                ended: now,
                 ticket: epoch,
                 busy: true,
                 releases: 0,
@@ -744,6 +747,7 @@ impl Drop for Worker {
         let mut state = hub.lock();
         let loan = state.loan.as_mut().expect("drain before release");
         loan.busy = false;
+        loan.ended = Instant::now();
         if loan.mode == Mode::Background {
             loan.last_input = Instant::now();
         }
@@ -953,6 +957,7 @@ mod tests {
             releases: 0,
             started: start,
             last_input: start,
+            ended: start,
             ticket: 0,
             restore: None,
             release: Release::Request,
@@ -1257,6 +1262,46 @@ mod tests {
                 .unwrap();
             assert!(restored >= before + MAX_IDLE_GAP);
             assert!(Dispatch::current().admit().is_err());
+        })
+        .await
+        .unwrap();
+
+        request(async {
+            let worker = Worker::begin(TARGET, PRIOR, Mode::Borrowed, |_| Ok(())).unwrap();
+            worker.checked(desktop().snapshot().epoch).unwrap();
+            worker
+                .run(|| {
+                    std::thread::sleep(Duration::from_millis(200));
+                    Ok(())
+                })
+                .unwrap();
+            drop(worker);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            Dispatch::current()
+                .check()
+                .expect("a borrowed idle gap starts when its worker ends");
+            let next = Worker::begin(TARGET, PRIOR, Mode::Borrowed, |_| Ok(())).map(|w| w.first);
+            assert!(matches!(next, Ok(false)), "{next:?}");
+        })
+        .await
+        .unwrap();
+
+        request(async {
+            let worker = Worker::begin(TARGET, PRIOR, Mode::Borrowed, |_| Ok(())).unwrap();
+            worker.checked(desktop().snapshot().epoch).unwrap();
+            worker
+                .run(|| {
+                    std::thread::sleep(MAX_IDLE_GAP + Duration::from_millis(50));
+                    Ok(())
+                })
+                .unwrap();
+            drop(worker);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            Dispatch::current()
+                .check()
+                .expect("a busy worker pauses the borrowed idle clock");
+            let next = Worker::begin(TARGET, PRIOR, Mode::Borrowed, |_| Ok(())).map(|w| w.first);
+            assert!(matches!(next, Ok(false)), "{next:?}");
         })
         .await
         .unwrap();

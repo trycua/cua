@@ -57,7 +57,6 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  CARGO_PROFILE_DEV_DEBUG: line-tables-only
   CARGO_BUILD_JOBS: "4"
   CUA_TELEMETRY: "0"
   DO_NOT_TRACK: "1"

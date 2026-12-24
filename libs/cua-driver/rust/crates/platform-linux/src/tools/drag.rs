@@ -14,28 +14,18 @@ use std::sync::Arc;
 use crate::routes::LinuxPointer as _;
 
 use super::impl_::{
-    coordinate_frame_schema, desktop_frame_requested, desktop_frame_unmapped, desktop_input_space,
-    desktop_to_window_local, drag_steps, foreground_budget, foreground_hyprland_refusal,
-    hyprland_foreground, hyprland_input_result, input_error_result, invalid_pointer_arguments,
-    isolated_hyprland_background, isolated_hyprland_refusal, isolated_hyprland_result,
-    isolated_hyprland_task_error, named_session_cursor_key, overlay_glide_to_for,
-    overlay_snap_to_for, parse_mouse_button, press_x11_drag_start, resolve_cursor_key,
-    screenshot_scale, spawn_blocking_bounded, spawn_isolated_hyprland,
-    synthetic_pointer_is_dropped, unavailable_chromium_background,
+    coordinate_frame_schema, coordinate_scale, desktop_frame_requested, desktop_frame_unmapped,
+    desktop_input_space, desktop_to_window_local, drag_steps, foreground_budget,
+    foreground_hyprland_refusal, hyprland_foreground, hyprland_input_result, input_error_result,
+    invalid_pointer_arguments, isolated_hyprland_background, isolated_hyprland_refusal,
+    isolated_hyprland_result, isolated_hyprland_task_error,
+    keys_refused_for_focused_app_while_action_runs, keys_refused_while_action_runs,
+    named_session_cursor_key, overlay_glide_to_for, overlay_snap_to_for, parse_mouse_button,
+    press_x11_drag_start, resolve_cursor_key, screenshot_scale, spawn_blocking_bounded,
+    spawn_isolated_hyprland, synthetic_pointer_is_dropped, unavailable_chromium_background,
     unavailable_synthetic_pointer_background, unavailable_wayland_focused_input_background,
-    unavailable_webkit_background, window_local_to_screen, CoordinateContext, PointerRoute,
-    ToolState,
+    unavailable_webkit_background, window_local_to_screen, PointerRoute, ToolState,
 };
-
-fn coordinate_drag_context(
-    native_refusal: Option<ToolResult>,
-    resolve_context: impl FnOnce() -> Result<CoordinateContext, ToolResult>,
-) -> Result<CoordinateContext, ToolResult> {
-    if let Some(refusal) = native_refusal {
-        return Err(refusal);
-    }
-    resolve_context()
-}
 
 #[cfg(test)]
 #[test]
@@ -46,9 +36,9 @@ fn coordinate_drag_keeps_wayland_background_refusal_ahead_of_screenshot_context(
     let native_refusal = crate::input::delivery::background_unavailable_error(
         crate::input::delivery::BackgroundUnavailable::FocusedInputOnly,
     );
-    let result = coordinate_drag_context(Some(native_refusal), || {
+    let result = coordinate_scale(Some(native_refusal), || {
         resolved.store(true, Ordering::SeqCst);
-        Ok(CoordinateContext::Screenshot(7.35))
+        Ok(7.35)
     })
     .expect_err("unsupported Wayland background delivery must refuse drag");
 
@@ -173,6 +163,23 @@ pub struct DragTool {
 }
 static DRAG_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 
+impl DragTool {
+    pub(super) fn validate_args(&self, args: &Value) -> Result<(), ToolResult> {
+        if args.opt_str("scope").as_deref() == Some("desktop")
+            && args.get("pid").is_none()
+            && args.get("window_id").is_none()
+        {
+            parse_typed_projection::<DragInput>("drag", args)?;
+            return Ok(());
+        }
+        args.require_u32("pid")?;
+        if args.opt_u64("window_id").is_none() {
+            return Err(ToolResult::error("window_id is required on Linux."));
+        }
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl Tool for DragTool {
     fn has_independent_input_lane(&self, args: &Value) -> bool {
@@ -191,9 +198,9 @@ impl Tool for DragTool {
         DRAG_DEF.get_or_init(|| ToolDef {
             name: "drag".into(),
             description: "Drag between window screenshot points. The X11 background virtual pointer (mpx_pointer) \
-                holds the button through the path. Another app covering the point causes target_occluded. \
-                A covering dialog in this app can receive the gesture. Headless X11 may use XSendEvent or \
-                refuse with background_unavailable if the app drops synthetic input.".into(),
+                holds the button through the path. A covering app causes target_occluded. A dialog in this app \
+                can receive the drag. GTK3 on Xvfb with Openbox or Xfwm4 supports unmodified left drags. \
+                Unsupported background input returns background_unavailable.".into(),
             input_schema: json!({"type":"object","required":["from_x","from_y","to_x","to_y"],"properties":{
                 "session": cua_driver_core::tool_schema::session_schema(),
                 "cursor_id":{"type":"string","description":"Optional multi-cursor instance id. Default: 'default'."},
@@ -207,7 +214,6 @@ impl Tool for DragTool {
                 "steps":{"type":"integer","minimum":1,"maximum":200,"description":"Intermediate MotionNotify events. Default: 20."},
                 "modifier": cua_driver_core::tool_schema::modifier_schema(),
                 "button": cua_driver_core::tool_schema::button_schema(),
-                "from_zoom":{"type":"boolean","description":"Set true after a zoom call to auto-translate zoom-image pixel coordinates back to full-window space."},
                 "scope":{"type":"string","enum":["window","desktop"],"default":"window","description":"Use \"desktop\" with no pid/window_id for get_desktop_state screen coordinates. Default \"window\"."},
                 "coordinate_frame": coordinate_frame_schema(),
                 "delivery_mode": crate::input::delivery::delivery_mode_schema()
@@ -235,6 +241,11 @@ impl Tool for DragTool {
             let wayland = crate::wayland::is_wayland();
             if wayland && !modifiers.is_empty() {
                 return wayland_modified_drag_refusal();
+            }
+            if !modifiers.is_empty() {
+                if let Some(refusal) = keys_refused_for_focused_app_while_action_runs().await {
+                    return refusal;
+                }
             }
             let path = if wayland { "wayland_desktop" } else { "xtest" };
             let space = match desktop_input_space().await {
@@ -299,7 +310,18 @@ impl Tool for DragTool {
             None => return ToolResult::error("window_id is required on Linux."),
         };
         let delivery = crate::input::delivery::DeliveryMode::from_args(&args);
+        // A foreground drag presses its modifiers as real keys.
+        if delivery.is_foreground() && !modifiers.is_empty() {
+            if let Some(refusal) = keys_refused_while_action_runs(pid, xid).await {
+                return refusal;
+            }
+        }
         let isolated_background = isolated_hyprland_background(delivery);
+        let gtk3_drag = !delivery.is_foreground()
+            && modifiers.is_empty()
+            && args.str_or("button", "left") == "left"
+            && crate::input::gtk3_drag_available()
+            && crate::input::targeted::synthetic_input_ignored_by(pid) == Some("GTK3");
         let native_refusal = if !isolated_background {
             if crate::wayland::is_wayland() && !modifiers.is_empty() {
                 return wayland_modified_drag_refusal();
@@ -310,30 +332,25 @@ impl Tool for DragTool {
             if let Some(refusal) = unavailable_webkit_background(pid, delivery) {
                 return refusal;
             }
-            if let Some(refusal) = unavailable_synthetic_pointer_background(pid, delivery) {
-                return refusal;
+            if !gtk3_drag {
+                if let Some(refusal) = unavailable_synthetic_pointer_background(pid, delivery) {
+                    return refusal;
+                }
             }
             unavailable_wayland_focused_input_background(delivery, true)
         } else {
             None
         };
 
-        let from_zoom = args.bool_or("from_zoom", false);
         let desktop_frame = desktop_frame_requested(&args);
-        let context = match coordinate_drag_context(native_refusal, || {
+        let scale = match coordinate_scale(native_refusal, || {
             if desktop_frame {
-                // Desktop pixels: no zoom/screenshot scaling; translated below.
-                Ok(CoordinateContext::Screenshot(1.0))
-            } else if from_zoom {
-                self.state
-                    .zoom_context(&args, pid, Some(xid))
-                    .map(CoordinateContext::Zoom)
+                Ok(1.0)
             } else {
                 screenshot_scale(&self.state, &args, pid, Some(xid))
-                    .map(CoordinateContext::Screenshot)
             }
         }) {
-            Ok(context) => context,
+            Ok(scale) => scale,
             Err(refusal) => return refusal,
         };
 
@@ -372,18 +389,10 @@ impl Tool for DragTool {
         let steps = drag_steps(&args);
         let button_str = args.str_or("button", "left");
         let button = parse_mouse_button(button_str.as_str());
-        match context {
-            CoordinateContext::Zoom(context) => {
-                (from_x, from_y) = context.zoom_to_window(from_x, from_y);
-                (to_x, to_y) = context.zoom_to_window(to_x, to_y);
-            }
-            CoordinateContext::Screenshot(scale) => {
-                from_x *= scale;
-                from_y *= scale;
-                to_x *= scale;
-                to_y *= scale;
-            }
-        }
+        from_x *= scale;
+        from_y *= scale;
+        to_x *= scale;
+        to_y *= scale;
         if desktop_frame {
             let mapped = tokio::task::spawn_blocking(move || {
                 Ok::<_, anyhow::Error>((
@@ -726,12 +735,10 @@ impl Tool for DragTool {
             };
         }
 
-        // Background X11 drag. With a real Xorg server and /dev/uinput the
-        // gesture is a held press + interpolated motion + release on the
-        // session's MPX virtual master pointer (GTK/VCL/Qt/Chromium drop the
-        // synthetic XSendEvent gesture below); the target's screen points are
-        // resolved once and the agent cursor tracks the glide.
-        if crate::input::real_pointer_input_available() {
+        // Both X11 routes use a separate master pointer. Xorg uses a
+        // uinput slave. GTK3 on a supported Xvfb desktop can instead read
+        // XI2-only events from that master's own XTEST slave.
+        if gtk3_drag || crate::input::real_pointer_input_available() {
             let screen_points = tokio::task::spawn_blocking(move || {
                 Ok::<_, anyhow::Error>((
                     window_local_to_screen(xid, from_x, from_y)?,
@@ -754,19 +761,21 @@ impl Tool for DragTool {
                 foreground_budget(steps) + std::time::Duration::from_millis(duration_ms),
                 move || {
                     let (outcome, guard) = crate::input::focus_guard::guarded(Some(pid), || {
-                        Ok(crate::input::send_virtual_pointer_drag(
-                            &cursor_id_for_task,
-                            &crate::input::VirtualPointerDrag {
-                                target_window: xid,
-                                button,
-                                path: vec![
-                                    (sfx.round() as i32, sfy.round() as i32),
-                                    (stx.round() as i32, sty.round() as i32),
-                                ],
-                                duration_ms,
-                                steps,
-                            },
-                        ))
+                        let drag = crate::input::VirtualPointerDrag {
+                            target_window: xid,
+                            button,
+                            path: vec![
+                                (sfx.round() as i32, sfy.round() as i32),
+                                (stx.round() as i32, sty.round() as i32),
+                            ],
+                            duration_ms,
+                            steps,
+                        };
+                        Ok(if gtk3_drag {
+                            crate::input::send_gtk3_drag(pid, &cursor_id_for_task, &drag)
+                        } else {
+                            crate::input::send_virtual_pointer_drag(&cursor_id_for_task, &drag)
+                        })
                     })?;
                     outcome.map(|mut effect| {
                         effect.focus_guard = guard;
@@ -934,6 +943,45 @@ impl Tool for DragTool {
             ))
             .with_structured(route.structured("background")),
             Err(e) => input_error_result(e),
+        }
+    }
+}
+
+#[cfg(test)]
+mod held_app_tests {
+    use super::{DragTool, Tool};
+    use crate::tools::click::ClickTool;
+    use crate::tools::impl_::ToolState;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn a_foreground_gesture_with_modifiers_is_refused_while_an_action_runs() {
+        let pid = u32::MAX - 40;
+        let (end, ended) = tokio::sync::oneshot::channel::<()>();
+        crate::atspi::native::hold_app(pid, async move {
+            let _ = ended.await;
+        });
+        let state = ToolState::new();
+        let click = ClickTool {
+            state: state.clone(),
+        }
+        .invoke(json!({
+            "pid": pid, "window_id": 1, "x": 1, "y": 1,
+            "modifier": ["shift"], "delivery_mode": "foreground",
+        }))
+        .await;
+        let drag = DragTool { state }
+            .invoke(json!({
+                "pid": pid, "window_id": 1, "from_x": 1, "from_y": 1, "to_x": 2, "to_y": 2,
+                "modifier": ["shift"], "delivery_mode": "foreground",
+            }))
+            .await;
+        drop(end);
+        for refused in [click, drag] {
+            assert_eq!(
+                refused.structured_content.unwrap()["code"],
+                "app_running_element_action"
+            );
         }
     }
 }

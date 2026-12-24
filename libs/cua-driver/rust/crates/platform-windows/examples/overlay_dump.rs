@@ -48,11 +48,11 @@ fn main() {
     );
     req(
         &mut pipe,
-        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"set_agent_cursor_enabled","arguments":{"enabled":true}}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"set_agent_cursor","arguments":{"session":"overlay","enabled":true}}}"#,
     );
     req(
         &mut pipe,
-        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"move_cursor","arguments":{"x":700.0,"y":500.0}}}"#,
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"click","arguments":{"button":"none","session":"overlay","x":700.0,"y":500.0}}}"#,
     );
 
     std::thread::sleep(Duration::from_millis(1500));

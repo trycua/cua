@@ -16,6 +16,8 @@ pub use cua_driver_contract::{
 };
 
 pub const DEFAULT_THEME_ID: &str = "cua.default";
+/// Upper bound on [`CursorVisualState::elapsed_secs`].
+pub(crate) const MAX_VISUAL_ELAPSED_SECS: f64 = 86_400.0;
 pub const DEFAULT_THEME_VERSION: &str = "2.0.0";
 pub const THEME_PROFILE: &str = "cua-driver-actions-v2";
 pub const CANVAS_SIZE: f32 = 128.0;
@@ -146,7 +148,7 @@ impl CursorVisualState {
 
     pub fn tick(&mut self, dt: f64) {
         let dt = dt.max(0.0);
-        self.elapsed_secs = (self.elapsed_secs + dt).min(86_400.0);
+        self.elapsed_secs = (self.elapsed_secs + dt).min(MAX_VISUAL_ELAPSED_SECS);
         if let Some(remaining) = self.ending_secs {
             if remaining <= dt {
                 self.to_idle();

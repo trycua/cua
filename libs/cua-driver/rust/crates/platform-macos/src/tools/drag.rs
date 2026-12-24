@@ -7,8 +7,7 @@
 //! mouseDragged events along the path, mouseUp at (to_x, to_y).
 //!
 //! All coordinates are in window-local screenshot pixels (same space as
-//! `get_window_state` returns). `from_zoom=true` translates from the most
-//! recent zoom crop context, same as click/double_click.
+//! `get_window_state` returns).
 
 use async_trait::async_trait;
 use cua_driver_contract::{ClickButton, DragInput};
@@ -50,13 +49,13 @@ const DELIVERY_MODE_DESCRIPTION: &str = "Window-scoped drag on macOS: \"backgrou
 fn def() -> &'static ToolDef {
     DEF.get_or_init(|| ToolDef {
         name: "drag".into(),
-        description: "Drag between window screenshot points. Use from_zoom:true for zoom pixels. Modifiers stay \
+        description: "Drag between window screenshot points. Modifiers stay \
             held. Increase duration_ms and steps for a slower, smoother drag.\n\
             \n\
             Background window drags leave the physical pointer and frontmost window in place. Electron \
             uses the app’s main process for pointer capture and HTML5 drops. An unresolved native drag \
             session returns background_unavailable (drag_and_drop_session). For an already bound \
-            browser tab use browser_pointer with action:\"drag\" and page refs. Check the image or AX \
+            browser tab use browser_cdp with Input.dispatchMouseEvent. Check the image or AX \
             tree before retrying. Retry in foreground only if nothing changed. This fronts the window \
             and moves the physical pointer.".into(),
         input_schema: serde_json::json!({
@@ -95,11 +94,7 @@ fn def() -> &'static ToolDef {
                     "enum": ["left", "right", "middle"],
                     "description": "Mouse button used for the drag. Default: left."
                 },
-                "from_zoom": {
-                    "type": "boolean",
-                    "description": "When true, coordinates are in the last zoom image for this pid; driver maps back to window coordinates."
-                },
-                "scope": { "type": "string", "enum": ["window", "desktop"], "default": "window", "description": "Use desktop with no pid/window_id for native get_desktop_state screenshot coordinates." },
+                "scope": { "type": "string", "enum": ["window", "desktop"], "default": "window", "description": "Use desktop with no pid/window_id for get_desktop_state screenshot coordinates." },
                 "delivery_mode": cua_driver_core::tool_schema::delivery_mode_schema_with(DELIVERY_MODE_DESCRIPTION)
             },
             "additionalProperties": false
@@ -147,6 +142,7 @@ impl Tool for DragTool {
                 ClickButton::Left => DragButton::Left,
                 ClickButton::Right => DragButton::Right,
                 ClickButton::Middle => DragButton::Middle,
+                ClickButton::None => return ToolResult::error("drag requires a button"),
             };
             let cursor_for_drag = cursor_key.clone();
             crate::cursor::overlay::send_command(
@@ -242,7 +238,7 @@ impl Tool for DragTool {
         let window_id = Some(wid);
         let duration_ms = args.u64_or("duration_ms", 500).min(10_000);
         let steps = (args.u64_or("steps", 20) as usize).clamp(1, 200);
-        let from_zoom = args.bool_or("from_zoom", false);
+
         let button_str = args.str_or("button", "left");
         let modifiers: Vec<String> = args.str_array("modifier");
 
@@ -257,20 +253,7 @@ impl Tool for DragTool {
             }
         };
 
-        // from_zoom: translate from last zoom crop context.
-        if from_zoom {
-            match super::zoom_context(&self.state, &args, pid, window_id) {
-                Ok(ctx) => {
-                    let (wx, wy) = ctx.zoom_to_window(from_x, from_y);
-                    let (wx2, wy2) = ctx.zoom_to_window(to_x, to_y);
-                    from_x = wx;
-                    from_y = wy;
-                    to_x = wx2;
-                    to_y = wy2;
-                }
-                Err(refusal) => return refusal,
-            }
-        } else {
+        {
             let ratio = match super::screenshot_scale(&self.state, &args, pid, window_id) {
                 Ok(ratio) => ratio,
                 Err(refusal) => return refusal,
@@ -321,7 +304,7 @@ impl Tool for DragTool {
             // its pointer capture and loses the drop. Send the gesture from
             // the app's main process instead, where the held button is part
             // of the event; refuse when that route is unavailable.
-            if crate::browser::ElectronJs::is_electron(pid) {
+            if crate::browser::is_electron(pid) {
                 return self
                     .electron_background_drag(
                         &cursor_key,
@@ -533,7 +516,7 @@ impl Tool for DragTool {
             .await;
         }
 
-        let changes = super::finish_window_observation(snapshot).await;
+        let changes = snapshot.detect_async().await;
 
         crate::cursor::overlay::send_command(
             cursor_key.clone(),
@@ -578,30 +561,31 @@ impl Tool for DragTool {
             Ok(Ok(BackgroundDrag::SessionOpen)) => {
                 drag_and_drop_session_result(pid, wid, changes.result_suffix())
             }
-            Ok(Ok(outcome)) => ToolResult::text(format!(
-                "✅ Posted drag{btn_suffix}{mod_suffix} to pid {pid} window {wid} \
+            Ok(Ok(outcome)) => changes.result(
+                format!(
+                    "✅ Posted drag{btn_suffix}{mod_suffix} to pid {pid} window {wid} \
                  from window-pixel ({}, {}) → ({}, {}), \
                  screen ({}, {}) → ({}, {}) \
                  in {duration_ms}ms / {steps} steps ({route_note}; not driver-verified — \
-                 confirm via screenshot).{session_note}{}",
-                from_x as i64,
-                from_y as i64,
-                to_x as i64,
-                to_y as i64,
-                from_sx as i64,
-                from_sy as i64,
-                to_sx as i64,
-                to_sy as i64,
-                changes.result_suffix(),
-            ))
-            .with_structured(serde_json::json!({
-                "path": path,
-                "delivery_mode": if fg { "foreground" } else { "background" },
-                "verified": false,
-                "effect": "unverifiable",
-                "drag_session": outcome == BackgroundDrag::SessionDropped,
-                "focus_without_raise": focus_without_raise
-            })),
+                 confirm via screenshot).{session_note}",
+                    from_x as i64,
+                    from_y as i64,
+                    to_x as i64,
+                    to_y as i64,
+                    from_sx as i64,
+                    from_sy as i64,
+                    to_sx as i64,
+                    to_sy as i64,
+                ),
+                serde_json::json!({
+                    "path": path,
+                    "delivery_mode": if fg { "foreground" } else { "background" },
+                    "verified": false,
+                    "effect": "unverifiable",
+                    "drag_session": outcome == BackgroundDrag::SessionDropped,
+                    "focus_without_raise": focus_without_raise
+                }),
+            ),
             Ok(Err(e)) => crate::security_prompt::tool_result(&e)
                 .unwrap_or_else(|| ToolResult::error(format!("drag failed: {e}"))),
             Err(e) => ToolResult::error(format!("Task error: {e}")),
@@ -724,7 +708,7 @@ impl DragTool {
             cursor_key.clone(),
             cursor_overlay::OverlayCommand::SetPressed(true),
         );
-        let reply = crate::browser::ElectronJs::execute_main(&electron_drag_js(&spec), pid).await;
+        let reply = crate::browser::execute_main(&electron_drag_js(&spec), pid).await;
         let outcome = match &reply {
             Ok(text) => parse_electron_drag_reply(text),
             Err(_) => None,
@@ -760,8 +744,7 @@ impl DragTool {
                     from_local.0, from_local.1, to_local.0, to_local.1,
                 ))
                 .with_structured(serde_json::json!({
-                    // Chromium trusted input (CDP Input or sendInputEvent), the
-                    // same public route as browser_pointer.
+                    // Chromium trusted input via CDP Input or sendInputEvent.
                     "path": "trusted",
                     "electron_route": route,
                     "drag_intercepted": drag_intercepted,
@@ -812,8 +795,16 @@ enum BackgroundDrag {
 /// settle briefly. A drag that started no session returns almost at once.
 fn await_drag_session_end(pid: i32) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while !drag_image_windows(pid).is_empty() && std::time::Instant::now() < deadline {
+    // The HID release has already had its own 100 ms to drain.
+    // Only a visible drag image needs the additional drop settle.
+    if drag_image_windows(pid).is_empty() {
+        return;
+    }
+    while std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(50));
+        if drag_image_windows(pid).is_empty() {
+            break;
+        }
     }
     std::thread::sleep(std::time::Duration::from_millis(150));
 }

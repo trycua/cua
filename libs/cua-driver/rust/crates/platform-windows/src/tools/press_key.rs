@@ -17,6 +17,40 @@ use super::impl_::{
     position_keyboard_cursor, resolve_onscreen_point_with_scroll, ToolState,
 };
 
+/// Background refusal for a XAML shortcut that no UIA element could carry.
+/// Posted key messages never reach these targets, so the honest answer is the
+/// shared `background_unavailable` signal: the caller retries with
+/// `delivery_mode:"foreground"`, which sends the chord through SendInput.
+fn xaml_background_unavailable(hwnd: u64, keys: &str, cause: &str) -> ToolResult {
+    let text = format!(
+        "Background delivery of {keys} is not available on this modern XAML / UWP \
+         target (hwnd {hwnd}): {cause}. Posted WM_KEYDOWN/UP is ignored by this \
+         target. Retry with delivery_mode:\"foreground\" to send the chord through \
+         SendInput, or `click` the matching element from get_window_state."
+    );
+    cua_driver_core::delivery::background_unavailable_result(
+        text,
+        "background_unavailable",
+        "this XAML target exposes no UIA element for the chord; retry this \
+         action with delivery_mode:\"foreground\".",
+        json!({
+            "target_class": crate::input::delivery::read_class_name(hwnd),
+            "event_kind": crate::input::delivery::EventKind::KeyCombo.name(),
+            "cause": cause,
+            "effect": "refused",
+        }),
+    )
+}
+
+/// Pixel-focused background chords cannot update `GetKeyState` and cannot be
+/// safely routed as window-level shortcuts. This does not depend on
+/// `has_chromium_descendant`. Unmodified pixel-focused keystrokes still flow to
+/// `would_be_silently_dropped` so native and embedded-WebView2 `px/background`
+/// key taps continue working.
+fn px_focus_drops_background_key(px_focus: bool, has_modifiers: bool) -> bool {
+    px_focus && has_modifiers
+}
+
 /// Resolve only the admitted control's native message target. UIA SetFocus
 /// is not a background preparation step: providers can activate their frame.
 fn native_background_key_target(
@@ -103,8 +137,7 @@ impl Tool for PressKeyTool {
         PRESS_DEF.get_or_init(|| ToolDef {
             name: "press_key".into(),
             description: "Press and release one key. Specify window_id when the pid owns multiple windows. \
-                Background uses PostMessage. Modifiers require foreground delivery (SendInput). Use hotkey \
-                for chords.\n\
+                Background uses PostMessage or a matching UIA accelerator for XAML shortcuts. Use modifiers for chords.\n\
                 \n\
                 With element_token, foreground focuses the control first. Background posts to the exact \
                 native HWND without establishing focus for later keys. WebView targets may use a focus \
@@ -196,10 +229,7 @@ impl Tool for PressKeyTool {
                         "Pass either element_token (ax) or x,y (px) to press_key, not both.",
                     );
                 }
-                let from_zoom = args
-                    .get("from_zoom")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
+
                 if let Err(e) = focus_by_pixel(
                     &self.state,
                     pid,
@@ -209,7 +239,6 @@ impl Tool for PressKeyTool {
                     delivery.is_foreground(),
                     args.opt_str("session"),
                     args.opt_str("_session_id"),
-                    from_zoom,
                     false,
                 )
                 .await
@@ -247,14 +276,102 @@ impl Tool for PressKeyTool {
 
         // Classify known background drops before touching UIA focus. Focusing
         // first made an honest Chromium refusal transiently activate the target.
-        let event_kind = if mods.is_empty() {
-            EventKind::Keystroke
-        } else {
+        let has_modifiers = !mods.is_empty();
+        // A posted chord cannot reach XAML controls. Use an advertised
+        // accelerator only for background window shortcuts.
+        if has_modifiers
+            && delivery.is_background()
+            && !px_focus
+            && elem_idx.is_none()
+            && crate::input::is_xaml_host_hwnd(hwnd)
+        {
+            let mut accelerator_keys = mods.clone();
+            accelerator_keys.push(key.clone());
+            let accelerator_combo = accelerator_keys.join("+");
+            let key_display_for_result = accelerator_combo.clone();
+            // `try_invoke_accelerator_in_window` bounds the cross-process
+            // subtree walk, so a hung provider ends in the refusal below
+            // instead of blocking the daemon.
+            let result = spawn_blocking({
+                let admitted = admitted.clone();
+                move || {
+                    let _admission = &admitted;
+                    crate::uia::windows_enum::try_invoke_accelerator_in_window(
+                        hwnd as isize,
+                        &accelerator_combo,
+                    )
+                }
+            })
+            .await;
+            return match result {
+                Ok(Ok((true, _))) => ToolResult::text(format!(
+                    "✅ Pressed {key_display_for_result} on pid {raw_pid} via UIA \
+                     InvokePattern/TogglePattern (XAML / UWP target)."
+                )),
+                Ok(Ok((false, scanned))) => xaml_background_unavailable(
+                    hwnd,
+                    &key_display_for_result,
+                    &format!(
+                        "no UIA AcceleratorKey or `(Ctrl+X)`-style name hint matches \
+                         `{key_display_for_result}` (scanned {scanned} element(s)); the \
+                         action may sit behind a closed menu"
+                    ),
+                ),
+                Ok(Err(e)) => xaml_background_unavailable(
+                    hwnd,
+                    &key_display_for_result,
+                    &format!("the UIA accelerator route failed: {e}"),
+                ),
+                Err(e) => ToolResult::error(format!("Task error: {e}")),
+            };
+        }
+        let event_kind = if has_modifiers {
             EventKind::KeyCombo
+        } else {
+            EventKind::Keystroke
         };
         if delivery.is_background()
-            && crate::input::delivery::would_be_silently_dropped(hwnd, event_kind)
+            && (px_focus_drops_background_key(px_focus, has_modifiers)
+                || crate::input::delivery::background_key_would_be_dropped(
+                    hwnd,
+                    event_kind,
+                    has_modifiers && elem_idx.is_some(),
+                    &admitted,
+                )
+                .await)
         {
+            // A menu command applies to the entire window. Never substitute
+            // it for input aimed at a control or a guessed window of the PID.
+            if has_modifiers
+                && elem_idx.is_none()
+                && args.get("x").is_none()
+                && args.get("y").is_none()
+                && matches!(
+                    args.get("scope").and_then(Value::as_str),
+                    None | Some("window")
+                )
+                && args.opt_u64("window_id") == Some(hwnd)
+                && raw_pid == i64::from(pid)
+            {
+                let mut full_keys = mods;
+                full_keys.push(key);
+                let key_display = full_keys.join("+");
+                let posted = spawn_blocking(move || {
+                    crate::input::menu_shortcut::try_post(pid, hwnd, &full_keys)
+                })
+                .await;
+                match posted {
+                    Ok(Some(())) => {
+                        return ToolResult::text(format!(
+                            "Posted the menu command for {key_display} to window {hwnd}. \
+                             Verify its effect from fresh state."
+                        ))
+                        .with_structured(json!({"path": "PostMessage", "effect": "unverifiable"}));
+                    }
+                    Ok(None) => {}
+                    Err(e) => return ToolResult::error(format!("Task error: {e}")),
+                }
+            }
             return crate::input::delivery::background_unavailable_error(hwnd, event_kind);
         }
 
@@ -331,7 +448,6 @@ impl Tool for PressKeyTool {
                 false,
                 args.opt_str("session"),
                 args.opt_str("_session_id"),
-                false,
                 true,
             )
             .await
@@ -427,7 +543,7 @@ impl Tool for PressKeyTool {
 
 #[cfg(test)]
 mod tests {
-    use super::element_in_embedded_webview;
+    use super::{element_in_embedded_webview, px_focus_drops_background_key};
 
     const OWNER: u64 = 0x100;
     const EDIT: u64 = 0x200;
@@ -493,5 +609,25 @@ mod tests {
             is_chromium,
             parent
         ));
+    }
+
+    #[test]
+    fn xaml_background_miss_is_a_background_unavailable_refusal() {
+        let result = super::xaml_background_unavailable(0, "ctrl+s", "no element matches");
+        assert_eq!(result.is_error, Some(true));
+        let structured = result.structured_content.expect("structured refusal");
+        assert_eq!(structured["code"], "background_unavailable");
+        assert_eq!(structured["effect"], "refused");
+        assert_eq!(structured["event_kind"], "key_combo");
+        assert_eq!(structured["escalation"]["recommended"], "foreground");
+        assert_eq!(structured["cause"], "no element matches");
+    }
+
+    #[test]
+    fn px_focus_refuses_background_chords_without_blocking_plain_keys() {
+        assert!(!px_focus_drops_background_key(false, false));
+        assert!(!px_focus_drops_background_key(false, true));
+        assert!(!px_focus_drops_background_key(true, false));
+        assert!(px_focus_drops_background_key(true, true));
     }
 }

@@ -42,7 +42,8 @@ from cua_driver import (
     CursorReducedMotion,
     EndSessionInput,
     GetDesktopStateInput,
-    SetAgentCursorThemeInput,
+    CursorThemeSelection,
+    SetAgentCursorInput,
     StartSessionInput,
 )
 
@@ -55,11 +56,13 @@ async def main() -> None:
         )
     )
     try:
-        await driver.set_agent_cursor_theme(
-            SetAgentCursorThemeInput(
+        await driver.set_agent_cursor(
+            SetAgentCursorInput(
                 session="demo",
-                theme_id="cua.default",
-                reduced_motion=CursorReducedMotion.AUTO,
+                theme=CursorThemeSelection(
+                    theme_id="cua.default",
+                    reduced_motion=CursorReducedMotion.AUTO,
+                ),
             )
         )
         desktop = await driver.get_desktop_state(
@@ -85,7 +88,7 @@ end, or five minutes of inactivity. Use a named session when application code
 needs to configure or inspect that run explicitly.
 
 The agent cursor is session-owned and initializes on the first cursor-bearing
-action, including `move_cursor`. Its default theme and custom dotLottie
+action, including `click` with `ClickButton.NONE`. Its default theme and custom dotLottie
 authoring workflow are documented in
 [`docs/cursor-themes.md`](../docs/cursor-themes.md). Custom source is compiled
 and installed with the local CLI; SDK and MCP tools select only an installed

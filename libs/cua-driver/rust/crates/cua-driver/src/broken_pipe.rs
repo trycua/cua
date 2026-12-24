@@ -13,9 +13,8 @@
 //! the CLI silently when an internal socket or worker pipe closes, hiding the
 //! diagnostics those paths already report. Instead, finite commands install a
 //! panic hook that recognises only a broken pipe on the process's own stdout or
-//! stderr and terminates the way a conventional pipeline stage does: on Unix
-//! the process dies from `SIGPIPE` (status 141 in shells), and on Windows it
-//! exits with the same status code 141. Every other panic keeps the previous
+//! stderr and reports shell status 141 (SIGPIPE on Unix for commands without
+//! a completion event). Every other panic keeps the previous
 //! hook's behavior.
 //!
 //! Long-lived transports (`mcp`, `serve`, and bare invocation, which runs MCP)
@@ -28,9 +27,8 @@ use std::io::ErrorKind;
 pub const BROKEN_PIPE_EXIT_CODE: i32 = 128 + 13;
 
 /// Install the broken-pipe hook when argv names a finite command.
-pub fn install_for_finite_command_from_argv() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if crate::cli::is_long_lived_transport_command(&args) {
+pub fn install_for_finite_command(args: &[String]) {
+    if crate::cli::is_long_lived_transport_command(args) {
         return;
     }
     let previous = std::panic::take_hook();
@@ -67,24 +65,12 @@ pub fn is_broken_pipe_print_panic(message: &str) -> bool {
     std::io::Error::from_raw_os_error(code).kind() == ErrorKind::BrokenPipe
 }
 
-/// Map a child's exit status to the status a shell would report, so the
-/// telemetry wrapper preserves a signal death such as `SIGPIPE` as `128 + n`
-/// instead of collapsing it to a generic failure.
-pub fn shell_exit_code(status: std::process::ExitStatus) -> i32 {
-    if let Some(code) = status.code() {
-        return code;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::ExitStatusExt;
-        if let Some(signal) = status.signal() {
-            return 128 + signal;
-        }
-    }
-    1
-}
-
 fn terminate_for_broken_pipe() -> ! {
+    // Keep the shell-visible exit code of an observed command. Unobserved
+    // commands (including children of older launchers) retain SIGPIPE.
+    if crate::cli::complete(BROKEN_PIPE_EXIT_CODE) {
+        std::process::exit(BROKEN_PIPE_EXIT_CODE);
+    }
     #[cfg(unix)]
     // SAFETY: restoring the default disposition and raising a signal on the
     // current process are async-signal-safe libc calls with no Rust invariants.
@@ -132,15 +118,5 @@ mod tests {
             "called `Result::unwrap()` on an `Err` value: Broken pipe (os error 32)"
         ));
         assert!(!is_broken_pipe_print_panic("failed printing to stdout"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn wrapper_reports_signal_deaths_like_a_shell() {
-        use std::os::unix::process::ExitStatusExt;
-        let status = std::process::ExitStatus::from_raw(libc::SIGPIPE);
-        assert_eq!(shell_exit_code(status), BROKEN_PIPE_EXIT_CODE);
-        let status = std::process::ExitStatus::from_raw(3 << 8);
-        assert_eq!(shell_exit_code(status), 3);
     }
 }

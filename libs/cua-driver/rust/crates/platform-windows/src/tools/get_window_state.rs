@@ -316,7 +316,7 @@ impl Tool for GetWindowStateTool {
                 Cross-check the image. Click in delivered screenshot pixels (centre of screenshot_frame). \
                 `frame` uses desktop coordinates and frame_scale reports resizing. Browser permission \
                 bubbles can lie outside the window. Check capture_coverage. For page dialogs use \
-                browser_dialog. After an ineffective action, use a fresh get_desktop_state only if \
+                browser_cdp with Page.handleJavaScriptDialog. After an ineffective action, use a fresh get_desktop_state only if \
                 authorized for desktop input, then verify with another desktop snapshot.".into(),
             input_schema: cua_driver_core::window_state_view::extend_input_schema(json!({"type":"object","required":["pid","window_id"],"properties":{
                 "session": cua_driver_core::tool_schema::session_schema(),
@@ -463,9 +463,10 @@ impl Tool for GetWindowStateTool {
         let state = self.state.clone();
         let q = query.clone();
         let out_file = screenshot_out_file.clone();
-        // The tree walk runs under `timeout_ms`. UIA's bulk BuildUpdatedCache
-        // cannot be interrupted (Chrome's provider can block indefinitely on
-        // property reads), so when the walk task itself outlives the budget
+        // The tree walk runs under `timeout_ms`, checked before each element. A
+        // single UIA call cannot be interrupted (Chrome's provider can block
+        // indefinitely on property reads), so when the walk task itself outlives
+        // the budget
         // the response carries an empty tree flagged `truncated` instead of an
         // error, and the screenshot below still comes back.
         let walk = async move {
@@ -478,6 +479,7 @@ impl Tool for GetWindowStateTool {
                 let mut budget =
                     cua_driver_core::walk_budget::WalkBudget::new(timeout_ms, max_elements);
                 let iconic_before = crate::input::window_is_iconic(hwnd);
+                let chromium_occluded = crate::input::delivery::chromium_window_is_occluded(hwnd);
                 let mut tree =
                     crate::uia::walk_window_state(pid, hwnd, q.as_deref(), max_depth, &mut budget);
                 let kind = if tree.nodes.iter().any(|node| node.msaa_role.is_some()) {
@@ -489,7 +491,7 @@ impl Tool for GetWindowStateTool {
                     .with_read_while_minimized(
                         iconic_before || crate::input::window_is_iconic(hwnd),
                     );
-                (tree, payload, budget.outcome())
+                (tree, payload, budget.outcome(), chromium_occluded)
             });
             match tree_task.await {
                 Ok(Some(tree)) => Ok(Some(tree)),
@@ -514,7 +516,7 @@ impl Tool for GetWindowStateTool {
                         &mut [],
                         crate::uia::snapshot::SnapshotKind::Uia,
                     );
-                    Ok(Some((tree, payload, walk)))
+                    Ok(Some((tree, payload, walk, false)))
                 }
             }
         };
@@ -528,17 +530,21 @@ impl Tool for GetWindowStateTool {
             // upstream agents saw an empty response with no signal.
             let mut frame = None;
             let (screenshot, screenshot_err, composited) = if do_shot {
-                match crate::capture::screenshot_window_bytes_with_source(hwnd) {
+                match crate::capture::screenshot_window_image_with_source(hwnd) {
                     Ok((raw, source, geometry)) => {
-                        let (native_w, native_h) = crate::capture::png_dimensions_pub(&raw)?;
+                        let (native_w, native_h) = raw.dimensions()?;
                         // Preserve the exact source crop. DWM can inset both
                         // edges, and another HWND read can race a resize.
                         frame = geometry.filter(|g| {
                             u32::try_from(g.width) == Ok(native_w)
                                 && u32::try_from(g.height) == Ok(native_h)
                         });
-                        let png = crate::capture::resize_png_if_needed(&raw, max_dim)?;
-                        let (w, h) = crate::capture::png_dimensions_pub(&png)?;
+                        // Resize and encode once from the raw pixels instead of
+                        // encoding a full-size PNG, decoding it, and re-encoding.
+                        let (png, w, h) = raw.encode(
+                            max_dim,
+                            cua_driver_core::image_utils::ScreenshotEncoding::Png,
+                        )?;
                         // `screenshot_out_file` set (any mode) → write to disk and
                         // surface the path, never embed bytes. Otherwise (vision,
                         // no out_file) → embed base64.
@@ -590,13 +596,19 @@ impl Tool for GetWindowStateTool {
             Ok((screenshot_opt, screenshot_err, composited, frame)) => {
                 let mut content = Vec::new();
                 let mut structured = json!({ "window_id": hwnd, "pid": pid });
-                let screenshot_scale = screenshot_opt
-                    .as_ref()
-                    .map(|(_, _, w, _, native_w, _, _)| *native_w as f64 / *w as f64);
+                let screenshot_scale =
+                    screenshot_opt
+                        .as_ref()
+                        .map(|(_, _, w, h, native_w, native_h, _)| {
+                            cua_driver_core::element_frame::capture_scale(
+                                (*w, *h),
+                                (*native_w, *native_h),
+                            )
+                        });
                 let mut published_snapshot = false;
                 let mut invalidated = Vec::new();
 
-                if let Some((tr, payload, walk)) = tree_result {
+                if let Some((tr, payload, walk, chromium_occluded)) = tree_result {
                     let is_msaa = tr.nodes.iter().any(|node| node.msaa_role.is_some());
                     let count = tr
                         .nodes
@@ -607,6 +619,12 @@ impl Tool for GetWindowStateTool {
                     if let Some(note) = walk.note() {
                         header.push_str(&note);
                         header.push('\n');
+                    }
+                    if chromium_occluded {
+                        header.push_str(
+                            "Note: this Chromium window is occluded, so its UIA tree may be stale; \
+                             uncover it before re-snapshotting for fresh values or sending UIA writes.\n",
+                        );
                     }
                     header.push('\n');
                     content.push(cua_driver_core::protocol::Content::text(
@@ -655,11 +673,14 @@ impl Tool for GetWindowStateTool {
                     // bitmap origin (the inverse of the pixel tools'
                     // `bitmap_to_screen`), downsized by delivered/native.
                     let elements = match (screenshot_opt.as_ref(), frame) {
-                        (Some((_, _, w, _, native_w, _, _)), Some(crop)) => {
+                        (Some((_, _, w, h, native_w, native_h, _)), Some(crop)) => {
                             cua_driver_core::element_frame::with_screenshot_frames(
                                 elements,
                                 (f64::from(crop.left), f64::from(crop.top)),
-                                f64::from(*w) / f64::from(*native_w),
+                                cua_driver_core::element_frame::delivered_scale(
+                                    (*w, *h),
+                                    (*native_w, *native_h),
+                                ),
                             )
                         }
                         _ => elements,
@@ -703,6 +724,14 @@ impl Tool for GetWindowStateTool {
                     } else if let (0, Some(note)) = (count, walk.note()) {
                         structured["degraded"] = json!(true);
                         structured["degraded_reason"] = json!(note);
+                    } else if chromium_occluded {
+                        structured["degraded"] = json!(true);
+                        structured["degraded_reason"] = json!(
+                            "chromium_occluded_possibly_stale: this Chromium/Electron window is \
+                             occluded (covered, minimized, hidden, or off-monitor), so Chromium \
+                             may serve a stale UIA tree. Uncover the window before re-snapshotting \
+                             for fresh values or sending UIA writes."
+                        );
                     } else if count == 0 {
                         structured["degraded"] = json!(true);
                         structured["degraded_reason"] = json!(
@@ -823,11 +852,18 @@ impl Tool for GetWindowStateTool {
                     structured["screenshot_width"] = json!(w);
                     structured["screenshot_height"] = json!(h);
                     structured["screenshot_frame_valid"] = json!(frame.is_some());
-                    cua_driver_core::element_frame::publish_frame_scale(
+                    cua_driver_core::element_frame::publish_frame_dimensions(
                         &mut structured,
-                        w,
-                        native_w,
+                        (w, h),
+                        (native_w, native_h),
                     );
+                    if !observation_only {
+                        cua_driver_core::element_frame::publish_coordinate_space(
+                            &mut structured,
+                            w,
+                            h,
+                        );
+                    }
                     // Surface 7: mirror the MCP image part's `mimeType` onto
                     // the structured payload so consumers don't have to sniff
                     // magic bytes off the base64 to know the format.

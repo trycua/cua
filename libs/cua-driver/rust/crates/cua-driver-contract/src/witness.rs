@@ -250,7 +250,7 @@ mod tests {
 
     fn passing_probe() -> ProbeWitness {
         ProbeWitness {
-            tool: "get_screen_size".into(),
+            tool: "get_desktop_state".into(),
             capabilities: vec!["screen.dimensions".into()],
             read_only: true,
             outcome: ProbeOutcome::Pass,
@@ -313,7 +313,7 @@ mod tests {
         );
         assert_eq!(
             witness.validate(),
-            Err("runtime witness v0 refuses acting probe get_screen_size".into())
+            Err("runtime witness v0 refuses acting probe get_desktop_state".into())
         );
     }
 
@@ -354,7 +354,7 @@ mod tests {
         assert_eq!(
             witness.validate(),
             Err(
-                "runtime witness probe get_screen_size claims capability clipboard.read it does not publish"
+                "runtime witness probe get_desktop_state claims capability clipboard.read it does not publish"
                     .into()
             )
         );
@@ -363,7 +363,7 @@ mod tests {
     #[test]
     fn v0_refuses_tool_outside_portable_contract() {
         let mut probe = passing_probe();
-        probe.tool = "browser_set_input_files".into();
+        probe.tool = "browser_cdp".into();
         let witness = RuntimeWitnessV0::new(
             "0.14.0",
             None,
@@ -377,8 +377,7 @@ mod tests {
         assert_eq!(
             witness.validate(),
             Err(
-                "runtime witness v0 refuses probe browser_set_input_files outside the portable contract"
-                    .into()
+                "runtime witness v0 refuses probe browser_cdp outside the portable contract".into()
             )
         );
     }
@@ -400,7 +399,7 @@ mod tests {
         );
         assert_eq!(
             witness.validate(),
-            Err("Timeout probe get_screen_size must not claim output schema validation".into())
+            Err("Timeout probe get_desktop_state must not claim output schema validation".into())
         );
     }
 }
@@ -420,7 +419,7 @@ mod ordering_tests {
             WitnessHealthOverall::Unknown,
             false,
             vec![ProbeWitness {
-                tool: "get_screen_size".into(),
+                tool: "get_desktop_state".into(),
                 capabilities: vec!["screen.dimensions".into()],
                 read_only: true,
                 outcome: ProbeOutcome::Pass,
@@ -447,7 +446,7 @@ mod ordering_tests {
             false,
             vec![
                 ProbeWitness {
-                    tool: "get_screen_size".into(),
+                    tool: "get_desktop_state".into(),
                     capabilities: vec!["screen.dimensions".into()],
                     read_only: true,
                     outcome: ProbeOutcome::Pass,
@@ -456,7 +455,7 @@ mod ordering_tests {
                     diagnostic_code: None,
                 },
                 ProbeWitness {
-                    tool: "get_screen_size".into(),
+                    tool: "get_desktop_state".into(),
                     capabilities: vec!["screen.dimensions".into()],
                     read_only: true,
                     outcome: ProbeOutcome::Pass,
@@ -468,7 +467,7 @@ mod ordering_tests {
         );
         assert_eq!(
             duplicate.validate(),
-            Err("runtime witness contains duplicate probe get_screen_size".into())
+            Err("runtime witness contains duplicate probe get_desktop_state".into())
         );
 
         let unsorted_capabilities = RuntimeWitnessV0::new(
@@ -480,7 +479,7 @@ mod ordering_tests {
             WitnessHealthOverall::Unknown,
             false,
             vec![ProbeWitness {
-                tool: "get_screen_size".into(),
+                tool: "get_desktop_state".into(),
                 capabilities: vec!["z".into(), "a".into()],
                 read_only: true,
                 outcome: ProbeOutcome::Pass,
@@ -492,7 +491,7 @@ mod ordering_tests {
         assert_eq!(
             unsorted_capabilities.validate(),
             Err(
-                "runtime witness probe get_screen_size capabilities must be sorted and unique"
+                "runtime witness probe get_desktop_state capabilities must be sorted and unique"
                     .into()
             )
         );

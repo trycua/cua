@@ -24,8 +24,16 @@ env:
   DO_NOT_TRACK: "1"
 
 jobs:
+  driver-release:
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/ci-driver-release-pr.yml
+
   focused:
     name: "Linux / focused contracts (not desktop certification)"
+    needs: driver-release
+    if: ${{ !failure() && !cancelled() && needs.driver-release.outputs.metadata_only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:

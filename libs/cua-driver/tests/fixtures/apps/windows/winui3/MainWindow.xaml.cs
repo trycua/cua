@@ -86,6 +86,11 @@ public sealed partial class MainWindow : Window
         ScheduleFixtureStatePublish();
     }
 
+    private void OnSelectableSelectionChanged(object sender, RoutedEventArgs e)
+    {
+        ScheduleFixtureStatePublish();
+    }
+
     private void ScheduleFixtureStatePublish()
     {
         if (_fixtureStateTimer is not { } timer) return;
@@ -101,6 +106,7 @@ public sealed partial class MainWindow : Window
         {
             ["txt-input"] = new { text = TxtInput?.Text ?? "" },
             ["txt-multiline-input"] = new { text = TxtMultilineInput?.Text ?? "" },
+            ["txt-selectable-selection"] = new { text = TxtSelectable?.SelectedText ?? "" },
         };
         try
         {

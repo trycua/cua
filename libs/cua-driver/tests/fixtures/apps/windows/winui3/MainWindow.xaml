@@ -53,6 +53,17 @@
                    FontFamily="Consolas" TextWrapping="Wrap"
                    Text="HARNESS_TEXT_MARKER_v1 — WinUI3 text body for get_window_state."/>
 
+        <!-- Selectable text for pointer drag-selection. The fixture state
+             publishes SelectedText, so a drag test observes the selection the
+             app itself made rather than the driver's own report. -->
+        <TextBlock x:Name="TxtSelectable"
+                   auto:AutomationProperties.AutomationId="txt-selectable"
+                   IsTextSelectionEnabled="True"
+                   HorizontalAlignment="Left"
+                   FontSize="13" LineHeight="20"
+                   SelectionChanged="OnSelectableSelectionChanged"
+                   Text="SELECTABLE_TEXT_MARKER_v1 alpha bravo charlie delta echo foxtrot golf hotel"/>
+
         <!-- TextBox + mirror -->
         <StackPanel Orientation="Vertical" Spacing="4">
             <TextBox x:Name="TxtInput"

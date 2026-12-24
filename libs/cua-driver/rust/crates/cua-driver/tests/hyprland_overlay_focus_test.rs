@@ -283,22 +283,13 @@ fn native_overlay_never_maps_an_active_hyprland_client() {
     daemon_call(&socket, "start_session", json!({"session": SESSION}));
     daemon_call(
         &socket,
-        "set_agent_cursor_motion",
-        json!({
-            "session": SESSION,
-            "glide_duration_ms": 250,
-            "idle_hide_ms": 0
-        }),
+        "set_agent_cursor",
+        serde_json::json!({"session": SESSION, "enabled": true, "motion": {"glide_duration_ms": 250, "idle_hide_ms": 0}}),
     );
     daemon_call(
         &socket,
-        "set_agent_cursor_enabled",
-        json!({"session": SESSION, "enabled": true}),
-    );
-    daemon_call(
-        &socket,
-        "move_cursor",
-        json!({"session": SESSION, "x": 500.0, "y": 500.0}),
+        "click",
+        json!({"button":"none", "session": SESSION, "x": 500.0, "y": 500.0}),
     );
     thread::sleep(Duration::from_secs(1));
 

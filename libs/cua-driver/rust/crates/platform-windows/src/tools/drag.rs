@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use super::impl_::{
     bitmap_to_screen, overlay_glide_to, pin_overlay_above, resolve_cursor_key, screenshot_scale,
-    winui3_background_gesture, ToolState,
+    ToolState,
 };
 
 async fn track_overlay_drag(
@@ -58,7 +58,7 @@ impl Tool for DragTool {
     fn def(&self) -> &ToolDef {
         DRAG_DEF.get_or_init(|| ToolDef {
             name: "drag".into(),
-            description: "Drag between window screenshot points. Use from_zoom:true for zoom pixels. Background \
+            description: "Drag between window screenshot points. Background \
                 title-bar moves, border resizes and modified drags return background_unavailable. \
                 Foreground activates the window and refuses with foreground_unavailable if the start is \
                 still covered. Foreground and desktop drags use SendInput to hold modifiers through \
@@ -76,7 +76,6 @@ impl Tool for DragTool {
                 "steps":{"type":"integer","minimum":1,"maximum":200,"description":"Number of intermediate WM_MOUSEMOVE events. Default: 20."},
                 "modifier": cua_driver_core::tool_schema::modifier_schema(),
                 "button": cua_driver_core::tool_schema::button_schema(),
-                "from_zoom":{"type":"boolean","description":"When true, coordinates are in the last zoom image for this pid."},
                 "delivery_mode": crate::input::delivery::delivery_mode_schema()
             },"additionalProperties":false}),
             read_only: false, destructive: true, idempotent: false, open_world: true,
@@ -196,21 +195,8 @@ impl Tool for DragTool {
         let duration_ms = args.u64_or("duration_ms", 500);
         let steps = args.u64_or("steps", 20) as usize;
         let button = args.str_or("button", "left");
-        let from_zoom = args.bool_or("from_zoom", false);
 
-        if from_zoom {
-            match self.state.zoom_context(&args, pid, hwnd_opt) {
-                Ok(ctx) => {
-                    let (wx, wy) = ctx.zoom_to_window(from_x, from_y);
-                    let (wx2, wy2) = ctx.zoom_to_window(to_x, to_y);
-                    from_x = wx;
-                    from_y = wy;
-                    to_x = wx2;
-                    to_y = wy2;
-                }
-                Err(refusal) => return refusal,
-            }
-        } else {
+        {
             let ratio = match screenshot_scale(&self.state, &args, pid, hwnd_opt) {
                 Ok(ratio) => ratio,
                 Err(refusal) => return refusal,
@@ -252,9 +238,18 @@ impl Tool for DragTool {
         // the structured error so the caller retries with delivery_mode:foreground
         // (a WinUI3 Slider can also be set with the set_value tool, which uses
         // UIA RangeValuePattern and holds the contract).
+        // The refusal names the drag's own event kind (mouse_move), not the
+        // click kind the shared click/double-click gate reports.
         if delivery.is_background() {
-            if let Some(r) = winui3_background_gesture(&None, pid, hwnd, None, 1, &button).await {
-                return r;
+            let is_winui3 =
+                spawn_blocking(move || crate::input::delivery::is_winui3_target_window(hwnd))
+                    .await
+                    .unwrap_or(false);
+            if is_winui3 {
+                return crate::input::delivery::background_unavailable_error(
+                    hwnd,
+                    EventKind::MouseMove,
+                );
             }
         }
 

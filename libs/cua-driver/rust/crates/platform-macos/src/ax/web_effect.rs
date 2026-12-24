@@ -24,9 +24,7 @@ use std::time::{Duration, Instant};
 use core_foundation::base::{CFRelease, CFTypeRef};
 
 use super::batch::{NodeAttr, NodeAttributes};
-use super::bindings::{
-    copy_element_attr, copy_string_attr, AXUIElementRef, AXUIElementSetMessagingTimeout,
-};
+use super::bindings::{AXUIElementRef, AXUIElementSetMessagingTimeout};
 use super::menu_reads::{children_read_for, is_native_menu_subtree_root, may_read_children};
 use super::snapshot::RetainedElement;
 
@@ -40,7 +38,6 @@ const MAX_NODES: usize = 4_000;
 /// Time budget for one read of the window.
 const READ_BUDGET: Duration = Duration::from_millis(250);
 const MESSAGING_TIMEOUT_SECONDS: f32 = 0.25;
-const MAX_ANCESTRY: usize = 40;
 
 /// What the page did after the press.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,22 +56,16 @@ pub(crate) struct PageProbe {
 }
 
 impl PageProbe {
-    /// Read the window that holds `element`. `None` when the element is not
-    /// web content, is a text input (a press there only moves focus, which the
-    /// tree does not show), or the window could not be read completely.
-    ///
-    /// # Safety
-    ///
-    /// `element` must be a valid, live `AXUIElementRef` of `pid`.
-    pub(crate) unsafe fn before_press(pid: i32, element: AXUIElementRef) -> Option<Self> {
+    /// Reuse the web window found by the sheet guard. A text press only
+    /// moves focus, which the digest deliberately excludes.
+    pub(crate) fn before_press(pid: i32, role: &str, window: RetainedElement) -> Option<Self> {
         if matches!(
-            copy_string_attr(element, "AXRole").as_deref(),
-            Some("AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField")
+            role,
+            "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField"
         ) {
             return None;
         }
-        let window = web_window_containing(element)?;
-        let before = read_window(pid, window.as_ptr() as AXUIElementRef)?;
+        let before = unsafe { read_window(pid, window.as_ptr() as AXUIElementRef)? };
         Some(Self {
             pid,
             window,
@@ -115,26 +106,6 @@ fn watch(
         }
         sleep(POLL.min(left));
     }
-}
-
-/// The `AXWindow` above `element`, retained, when an `AXWebArea` lies between
-/// them.
-unsafe fn web_window_containing(element: AXUIElementRef) -> Option<RetainedElement> {
-    let mut current = RetainedElement::retain(element as usize);
-    let mut in_web_area = false;
-    for _ in 0..MAX_ANCESTRY {
-        let el = current.as_ptr() as AXUIElementRef;
-        match copy_string_attr(el, "AXRole").as_deref() {
-            Some("AXWebArea") => in_web_area = true,
-            Some("AXWindow") => return in_web_area.then_some(current),
-            Some("AXApplication") | None => return None,
-            Some(_) => {}
-        }
-        let parent = copy_element_attr(el, "AXParent")?;
-        current = RetainedElement::retain(parent as usize);
-        CFRelease(parent as CFTypeRef);
-    }
-    None
 }
 
 /// The state of one node the digest covers. Focus is left out: the press

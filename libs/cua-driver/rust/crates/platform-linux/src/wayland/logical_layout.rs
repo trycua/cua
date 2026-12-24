@@ -140,11 +140,7 @@ impl Dispatch<wl_output::WlOutput, usize> for Report {
                 height,
                 ..
             } => {
-                let current = matches!(
-                    flags,
-                    wayland_client::WEnum::Value(f) if f.contains(wl_output::Mode::Current)
-                );
-                if current {
+                if super::is_current_output_mode(flags) {
                     rect.mode_width = width;
                     rect.mode_height = height;
                 }
@@ -325,7 +321,7 @@ pub(crate) struct DesktopLayout {
 }
 
 /// `major.minor` and the full version from KWin's support report.
-fn reported_version(support: &str) -> Option<((u32, u32), String)> {
+pub(crate) fn reported_version(support: &str) -> Option<((u32, u32), String)> {
     let (_, rest) = support.split_once("KWin version: ")?;
     let end = rest
         .find(|c: char| !c.is_ascii_digit() && c != '.')
@@ -381,7 +377,7 @@ pub(crate) fn desktop_layout() -> anyhow::Result<Option<DesktopLayout>> {
     }))
 }
 
-/// The frame plus the monitor list `get_screen_size` reports, both from one
+/// The frame plus the monitor list `get_desktop_state` reports, both from one
 /// read of the layout, in the shape the Hyprland and niri adapters publish.
 pub(crate) fn screen_report() -> anyhow::Result<Option<(DesktopFrame, serde_json::Value)>> {
     let Some((compositor, outputs)) = query()? else {

@@ -52,14 +52,11 @@ jobs:
       - name: Test Valgrind runner shutdown
         run: python3 -m unittest -v scripts/ci/linux/test_run_valgrind_e2e.py
       - name: Install Linux build and Memcheck dependencies
-        run: |
-          if [[ -f /etc/apt/apt-mirrors.txt ]]; then
-            sudo sed -i 's#http://azure.archive.ubuntu.com/ubuntu#https://archive.ubuntu.com/ubuntu#g' /etc/apt/apt-mirrors.txt
-          fi
-          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 update
-          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 install -y --no-install-recommends \
-            valgrind xvfb xauth dbus-x11 clang pkg-config libdbus-1-dev \
-            libpipewire-0.3-dev libspa-0.2-dev libei-dev libxkbcommon-dev \
+        uses: ./.github/actions/apt-install
+        with:
+          packages: >-
+            valgrind xvfb xauth dbus-x11 clang pkg-config libdbus-1-dev
+            libpipewire-0.3-dev libspa-0.2-dev libei-dev libxkbcommon-dev
             libx11-dev libxi-dev libxtst-dev libxext-dev
       - name: Build cua-driver
         working-directory: libs/cua-driver/rust

@@ -263,6 +263,101 @@ const GATEWAY_HOST_IP: &str = "10.0.3.2";
 const GATEWAY_MAC: &str = "5a:94:ef:e4:0c:de";
 /// The address the gateway's DHCP gives the guest (by its MAC).
 const GUEST_IP: &str = "10.0.3.15";
+/// The login account of cua's macOS images (the one `lume ssh` uses).
+const MACOS_GUEST_USER: &str = "lume";
+const MACOS_GUEST_PASSWORD: &str = "lume";
+
+/// An SSH login to a macOS guest through its gateway's loopback forward of
+/// port 22; `None` when the gateway forwards no SSH.
+fn ssh_over_gateway(gw: &LumeGateway) -> Option<crate::exec::SshExec> {
+    let port = *gw.ports.get(&22)?;
+    Some(
+        crate::exec::SshExec::new("127.0.0.1", port, MACOS_GUEST_USER)
+            .password(MACOS_GUEST_PASSWORD),
+    )
+}
+
+/// The gateway the VM in `dir` (`<root>/<name>`) was last given.
+fn read_gateway(dir: &std::path::Path) -> Option<LumeGateway> {
+    std::fs::read(dir.join(GATEWAY_FILE))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+}
+
+/// Writes [`GATEWAY_FILE`] into `dir` atomically via a temporary file and
+/// rename (matching [`crate::netgw::write_rules_named`]) so concurrent readers
+/// never see a half-written record.
+fn write_gateway(dir: &std::path::Path, gw: &LumeGateway) -> Result<()> {
+    let path = dir.join(GATEWAY_FILE);
+    let tmp = dir.join(format!("{GATEWAY_FILE}.tmp"));
+    std::fs::write(&tmp, serde_json::to_vec_pretty(gw)?)?;
+    std::fs::rename(&tmp, &path)
+        .map_err(|e| VmmError::other(format!("write the gateway record {}: {e}", path.display())))
+}
+
+/// Guest commands in a macOS VM behind its gateway
+/// ([`LumeRuntime::gateway_ssh`]). Every command resolves the login afresh
+/// ([`Self::login`]), so a channel kept across retries never dials the
+/// forward of a gateway that has ended (its loopback port may since be
+/// another VM's gateway's) and follows a replaced gateway to its new port.
+#[derive(Clone, Debug)]
+struct GatewaySshExec {
+    /// `<root>/<name>`: the VM's gateway files.
+    dir: PathBuf,
+    vm: String,
+}
+
+impl GatewaySshExec {
+    /// The login to the gateway's current forward of port 22; an error,
+    /// and nothing dialled, when the gateway is not running or forwards no
+    /// SSH.
+    fn login(&self) -> Result<crate::exec::SshExec> {
+        // Running first, then the port, so a gateway replaced between
+        // commands is dialled on its new port. While one is being replaced
+        // (new pid file written, its gateway.json not yet) there is no
+        // record at all: the old one is removed before the new gateway
+        // starts, so this fails and the caller retries.
+        if !crate::netgw::gateway_running(&self.dir) {
+            return Err(VmmError::NotRunning {
+                what: format!("the network gateway of VM {}", self.vm),
+                hint: "its SSH forward is not dialled while it is down; restart the VM".into(),
+            });
+        }
+        read_gateway(&self.dir)
+            .as_ref()
+            .and_then(ssh_over_gateway)
+            .ok_or_else(|| {
+                VmmError::Other(format!(
+                    "the network gateway of VM {} forwards no SSH port",
+                    self.vm
+                ))
+            })
+    }
+}
+
+#[async_trait]
+impl GuestExec for GatewaySshExec {
+    async fn exec(&self, req: crate::exec::ExecRequest) -> Result<crate::exec::ExecOutput> {
+        self.login()?.exec(req).await
+    }
+
+    async fn exec_streaming(
+        &self,
+        req: crate::exec::ExecRequest,
+        sink: tokio::sync::mpsc::Sender<crate::exec::ExecChunk>,
+    ) -> Result<i64> {
+        self.login()?.exec_streaming(req, sink).await
+    }
+}
+
+/// A channel for background commands in a macOS guest
+/// ([`LumeRuntime::macos_command_exec`]).
+struct MacosCommandExec {
+    exec: Arc<dyn GuestExec>,
+    /// Whether the channel forwards stdin (the gateway's SSH does, `lume
+    /// ssh` does not), so a script can travel there instead of on argv.
+    over_stdin: bool,
+}
 
 /// Whether a VM with `settings` runs behind a gateway: under the secure
 /// default, unless the user chose No protection.
@@ -426,15 +521,18 @@ pub fn warm_vm_names(base: &str) -> [String; 2] {
 }
 
 /// Sets the macOS guest `vm`'s host names (computer, local and DNS) to
-/// `name` ([`macos_hostname`]) in the background, through `lume ssh` and
-/// the image's `lume` account: a VM resumed from a state other VMs share
-/// (a warm state, a checkpoint) or a claimed pool member would otherwise
-/// keep the name it was saved with. Bounded retries while SSH comes up;
-/// failures are logged, never fatal.
-fn set_macos_hostname_later(lume: Option<LumeCmd>, vm: &str, name: &str) {
-    let Some(lume) = lume else { return };
+/// `name` ([`macos_hostname`]) in the background, through `exec`
+/// ([`LumeRuntime::macos_command_exec`]) and the image's `lume` account: a
+/// VM resumed from a state other VMs share (a warm state, a checkpoint) or
+/// a claimed pool member would otherwise keep the name it was saved with.
+/// Bounded retries while SSH comes up; failures are logged, never fatal.
+/// The script (it hands `sudo` the password) goes on stdin when the channel
+/// takes it ([`MacosCommandExec::over_stdin`]).
+fn set_macos_hostname_later(exec: Option<MacosCommandExec>, vm: &str, name: &str) {
+    let Some(MacosCommandExec { exec, over_stdin }) = exec else {
+        return;
+    };
     let host = macos_hostname(name);
-    let exec = lume_ssh_prefix(&lume, vm);
     let vm = vm.to_string();
     crate::cleanup::spawn(async move {
         let script = format!(
@@ -446,13 +544,17 @@ fn set_macos_hostname_later(lume: Option<LumeCmd>, vm: &str, name: &str) {
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_secs(3)).await;
             }
-            let req = crate::exec::ExecRequest::sh(script.clone()).timeout(Duration::from_secs(30));
+            let req = macos_script_request(&script, over_stdin, Duration::from_secs(30));
             match exec.exec(req).await {
                 Ok(out) if out.exit_code == 0 => {
                     tracing::info!(%vm, %host, "set the guest's hostname");
                     return;
                 }
                 Ok(out) => tracing::debug!(%vm, code = out.exit_code, "hostname not set yet"),
+                Err(e @ VmmError::NotRunning { .. }) => {
+                    tracing::debug!(%vm, error = %e, "stopping hostname retries");
+                    return;
+                }
                 Err(e) => tracing::debug!(%vm, error = %e, "hostname not set yet"),
             }
         }
@@ -544,15 +646,22 @@ struct CloneGuard {
     client: LumeClient,
     name: String,
     root: PathBuf,
+    create_id: Option<String>,
     finished: bool,
 }
 
 impl CloneGuard {
-    fn new(client: LumeClient, name: &str, root: &std::path::Path) -> Self {
+    fn new(
+        client: LumeClient,
+        name: &str,
+        root: &std::path::Path,
+        create_id: Option<String>,
+    ) -> Self {
         Self {
             client,
             name: name.into(),
             root: root.to_path_buf(),
+            create_id,
             finished: false,
         }
     }
@@ -567,18 +676,34 @@ impl Drop for CloneGuard {
         if self.finished {
             return;
         }
-        let (client, name, dir) = (
+        let still_owned = |name: &str, create_id: Option<&str>| {
+            create_id.is_none_or(|cid| OwnedVms::default().create_id(name).as_deref() == Some(cid))
+        };
+        if !still_owned(&self.name, self.create_id.as_deref()) {
+            return;
+        }
+        let (client, name, dir, create_id) = (
             self.client.clone(),
             self.name.clone(),
             self.root.join(&self.name),
+            self.create_id.clone(),
         );
         crate::cleanup::spawn(async move {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
             loop {
+                if !still_owned(&name, create_id.as_deref()) {
+                    return;
+                }
                 match client.get(&name).await {
                     Ok(Some(vm)) if vm.status != "provisioning" => {
+                        if !still_owned(&name, create_id.as_deref()) {
+                            return;
+                        }
                         if vm.status == "running" {
                             let _ = client.stop_for_delete(&name).await;
+                        }
+                        if !still_owned(&name, create_id.as_deref()) {
+                            return;
                         }
                         match client.delete(&name).await {
                             Ok(()) => tracing::info!(vm = %name, "deleted a cancelled clone"),
@@ -591,6 +716,14 @@ impl Drop for CloneGuard {
                     _ if tokio::time::Instant::now() >= deadline => break,
                     _ => tokio::time::sleep(Duration::from_millis(250)).await,
                 }
+            }
+            if !still_owned(&name, create_id.as_deref()) {
+                return;
+            }
+            crate::netgw::stop(&dir).await;
+            let _ = std::fs::remove_dir_all(gateway_run_dir(&dir));
+            if !still_owned(&name, create_id.as_deref()) {
+                return;
             }
             OwnedVms::default().forget(&name);
             let _ = std::fs::remove_dir_all(dir);
@@ -1143,9 +1276,9 @@ impl LumeRuntime {
             None if vm.os == "macOS" || vm.os == "macos" => Some(SshEndpoint {
                 host: ip.clone(),
                 port: 22,
-                user: "lume".into(),
+                user: MACOS_GUEST_USER.into(),
                 private_key: None,
-                password: Some("lume".into()),
+                password: Some(MACOS_GUEST_PASSWORD.into()),
             }),
             None => None,
         };
@@ -1240,9 +1373,47 @@ impl LumeRuntime {
     }
 
     fn load_gateway(&self, name: &str) -> Option<LumeGateway> {
-        std::fs::read(self.gateway_file(name))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
+        read_gateway(&self.cfg.root.join(name))
+    }
+
+    /// Guest commands in the macOS VM `name` when it runs behind its
+    /// gateway: an SSH login to the gateway's loopback forward of the
+    /// guest's port 22, as the image's `lume` account. `lume ssh` cannot
+    /// serve such a VM: it looks the guest up in vmnet's DHCP leases (the
+    /// gateway hands out its own), and the guest's address is not
+    /// reachable from the host anyway. `None` for a VM on Apple's NAT,
+    /// which keeps using `lume ssh`. Whenever the VM has kept protected
+    /// network settings or a `gateway.json` record (even if `gateway.json` is
+    /// transiently absent or omits port 22), this returns `Some` so commands
+    /// fail closed rather than falling back to `lume ssh`. Each command checks
+    /// that the gateway still runs and reads its port then
+    /// ([`GatewaySshExec`]): one that has ended fails the command rather than
+    /// falling back to `lume ssh` or dialling its old port, which may since be
+    /// another VM's.
+    fn gateway_ssh(&self, name: &str) -> Option<GatewaySshExec> {
+        if self.kept_network(name).is_none() && self.load_gateway(name).is_none() {
+            return None;
+        }
+        Some(GatewaySshExec {
+            dir: self.cfg.root.join(name),
+            vm: name.to_string(),
+        })
+    }
+
+    /// The channel for background guest commands in the macOS VM `name`
+    /// (its host names): [`Self::gateway_ssh`] behind a gateway, else
+    /// `lume ssh`; `None` when neither is available (logged).
+    fn macos_command_exec(&self, name: &str) -> Option<MacosCommandExec> {
+        if let Some(ssh) = self.gateway_ssh(name) {
+            return Some(MacosCommandExec {
+                exec: Arc::new(ssh),
+                over_stdin: true,
+            });
+        }
+        self.lume_or_log().map(|l| MacosCommandExec {
+            exec: Arc::new(lume_ssh_prefix(&l, name)),
+            over_stdin: false,
+        })
     }
 
     /// `ep` as the host reaches a VM behind its gateway: on loopback,
@@ -1285,15 +1456,26 @@ impl LumeRuntime {
         guest
     }
 
+    /// Stops any running network gateway for VM `name` and removes its
+    /// per-run `gateway.json` and socket directory.
+    async fn stop_gateway(&self, name: &str) {
+        let dir = self.cfg.root.join(name);
+        crate::netgw::stop(&dir).await;
+        let _ = std::fs::remove_file(self.gateway_file(name));
+        let _ = std::fs::remove_dir_all(gateway_run_dir(&dir));
+    }
+
     /// Starts the gateway of VM `name` for one run and returns its
     /// `gateway:<socket>` network, when the VM's network is protected
     /// ([`Self::keep_network`]); `None` for a VM on Apple's NAT. The gateway
     /// enforces the VM's compiled settings, hands the guest a fixed address
     /// by DHCP, and forwards the VM's published ports (and SSH) from the
-    /// host's loopback; it ends when the VM disconnects.
+    /// host's loopback. Because `vfkit` uses a connectionless `unixgram`
+    /// socket, any previous gateway for `name` is stopped before starting a
+    /// new one so a duplicate process cannot remain behind.
     async fn gateway_network(&self, name: &str) -> Result<Option<String>> {
         let Some(settings) = self.kept_network(name) else {
-            let _ = std::fs::remove_file(self.gateway_file(name));
+            self.stop_gateway(name).await;
             return Ok(None);
         };
         let vm = self
@@ -1315,6 +1497,9 @@ impl LumeRuntime {
         let bin = crate::netgw::bin().ok_or_else(crate::netgw::missing)?;
         let dir = self.cfg.root.join(name);
         std::fs::create_dir_all(&dir)?;
+        // Stop any gateway left from an earlier run and wait for it to exit
+        // before replacing its socket directory, config, and pid file.
+        self.stop_gateway(name).await;
         let (rules, domains) = crate::network::compile_named(
             &settings,
             &gateway_context(),
@@ -1373,12 +1558,20 @@ impl LumeRuntime {
             dir.join(crate::netgw::CONFIG_FILE),
             serde_json::to_vec_pretty(&config)?,
         )?;
+        // The previous gateway's ports are free again, maybe for another
+        // VM's gateway: drop its record before the new one runs, so no
+        // reader pairs the new gateway with the old forward of port 22
+        // ([`GatewaySshExec::login`]).
+        let _ = std::fs::remove_file(self.gateway_file(name));
         crate::netgw::start(&bin, &dir, Duration::from_secs(15)).await?;
         let gw = LumeGateway {
             network: format!("gateway:{}", sock.display()),
             ports,
         };
-        std::fs::write(self.gateway_file(name), serde_json::to_vec_pretty(&gw)?)?;
+        if let Err(e) = write_gateway(&dir, &gw) {
+            self.stop_gateway(name).await;
+            return Err(e);
+        }
         Ok(Some(gw.network))
     }
 
@@ -1470,7 +1663,11 @@ impl LumeRuntime {
             args.push("--network".into());
             args.push(network);
         }
-        cli_run(&lume, &args).await
+        if let Err(e) = cli_run(&lume, &args).await {
+            self.stop_gateway(name).await;
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// The macOS setup share: a read-only host directory mounted in the guest
@@ -1828,12 +2025,14 @@ impl LumeRuntime {
     /// Installs the start spec's workload environment in a booted macOS
     /// guest ([`apply_macos_env`]), or clears one an earlier start installed.
     /// Nothing happens (no SSH round trip) when neither applies. `exec` is
-    /// `None` when the `lume` binary is missing.
+    /// `None` when the `lume` binary is missing; `over_stdin` as in
+    /// [`apply_macos_env`].
     async fn sync_macos_env(
         &self,
         name: &str,
         env: &std::collections::BTreeMap<String, String>,
         exec: Option<&dyn GuestExec>,
+        over_stdin: bool,
     ) -> Result<()> {
         let env = crate::cloudinit::workload_env(env);
         let marker = self.cfg.root.join(name).join(MACOS_ENV_MARKER);
@@ -1846,7 +2045,15 @@ impl LumeRuntime {
                 "needed to set a macOS guest's environment (`lume ssh`)",
             )
         })?;
-        apply_macos_env(exec, name, &env, MACOS_ENV_BUDGET, MACOS_ENV_RETRY).await?;
+        apply_macos_env(
+            exec,
+            over_stdin,
+            name,
+            &env,
+            MACOS_ENV_BUDGET,
+            MACOS_ENV_RETRY,
+        )
+        .await?;
         if env.is_empty() {
             let _ = std::fs::remove_file(&marker);
         } else {
@@ -2079,7 +2286,8 @@ const MACOS_ENV_BUDGET: Duration = Duration::from_secs(180);
 const MACOS_ENV_RETRY: Duration = Duration::from_secs(3);
 
 /// The script that installs a workload environment in a macOS guest, run as
-/// the login user through `lume ssh` (no agent in the image needed):
+/// the login user through `lume ssh` or the gateway's SSH forward (no agent
+/// in the image needed):
 ///
 /// - `~/.cua/env.sh` (`0600`, `export K='v'` lines), sourced from
 ///   `~/.zshenv` and `~/.profile`, so every shell (Terminal, `ssh <cmd>`,
@@ -2088,8 +2296,9 @@ const MACOS_ENV_RETRY: Duration = Duration::from_secs(3);
 ///   it), re-applied at every login by the `ai.cua.env` LaunchAgent;
 /// - the previous variables are unset first, so an empty `env` clears them.
 ///
-/// The contents travel base64-encoded inside the script (`lume ssh` does not
-/// forward stdin); values are plain environment, not secrets.
+/// The contents travel base64-encoded inside the script, which needs no stdin
+/// of its own (`lume ssh` forwards none); over SSH the script itself goes on
+/// stdin ([`macos_env_request`]), off the host's command lines.
 pub fn macos_env_script(env: &std::collections::BTreeMap<String, String>) -> Result<String> {
     use base64::Engine as _;
     crate::cloudinit::validate_guest_env(env)?;
@@ -2129,11 +2338,37 @@ pub fn macos_env_script(env: &std::collections::BTreeMap<String, String>) -> Res
     ))
 }
 
-/// Runs [`macos_env_script`] through `exec`, retrying (bounded by `budget`)
-/// while the guest's sshd is not up yet. Fails loudly: an environment the
-/// caller asked for is never dropped.
+/// The request that runs `script` in a macOS guest: with `over_stdin`, the
+/// script goes on stdin to `/bin/sh -s`, so what it carries (env values, the
+/// `sudo` password) is on no host command line (`ssh`'s argv is visible to
+/// every local user); otherwise inline, for a channel that forwards no stdin
+/// (`lume ssh`).
+fn macos_script_request(
+    script: &str,
+    over_stdin: bool,
+    timeout: Duration,
+) -> crate::exec::ExecRequest {
+    let req = if over_stdin {
+        crate::exec::ExecRequest::sh("exec /bin/sh -s").stdin(script.as_bytes())
+    } else {
+        crate::exec::ExecRequest::sh(script)
+    };
+    req.timeout(timeout)
+}
+
+/// The request that runs the env `script` ([`macos_env_script`]):
+/// [`macos_script_request`].
+fn macos_env_request(script: &str, over_stdin: bool) -> crate::exec::ExecRequest {
+    macos_script_request(script, over_stdin, Duration::from_secs(60))
+}
+
+/// Runs [`macos_env_script`] through `exec` ([`macos_env_request`]: on its
+/// stdin with `over_stdin`), retrying (bounded by `budget`) while the
+/// guest's sshd is not up yet. Fails loudly: an environment the caller
+/// asked for is never dropped.
 pub async fn apply_macos_env(
     exec: &dyn GuestExec,
+    over_stdin: bool,
     name: &str,
     env: &std::collections::BTreeMap<String, String>,
     budget: Duration,
@@ -2144,10 +2379,11 @@ pub async fn apply_macos_env(
     let max_attempts = (budget.as_millis() / retry.as_millis().max(1)).max(1) as usize + 1;
     let mut last = String::new();
     for _ in 0..max_attempts {
-        let req = crate::exec::ExecRequest::sh(script.clone()).timeout(Duration::from_secs(60));
-        match exec.exec(req).await {
+        match exec.exec(macos_env_request(&script, over_stdin)).await {
             Ok(out) if out.success() && out.stdout_str().contains("cua-env-ok") => return Ok(()),
             Ok(out) => last = crate::exec::tail(&out.stderr_str(), 500),
+            // The gateway is gone: no retry brings it back.
+            Err(e @ VmmError::NotRunning { .. }) => return Err(e),
             Err(e) => last = e.to_string(),
         }
         if tokio::time::Instant::now() + retry > deadline {
@@ -2158,7 +2394,7 @@ pub async fn apply_macos_env(
     Err(VmmError::Timeout {
         name: name.to_string(),
         secs: budget.as_secs(),
-        detail: format!("could not set the sandbox environment over `lume ssh`: {last}"),
+        detail: format!("could not set the sandbox environment over SSH: {last}"),
     })
 }
 
@@ -2354,6 +2590,17 @@ impl LumeRuntime {
             spec
         };
         let existing = self.client.get(&spec.name).await?;
+        let create_id = spec
+            .labels
+            .get(LABEL_CREATE)
+            .filter(|v| !v.is_empty())
+            .cloned();
+        if existing.is_some()
+            && let Some(ref want) = create_id
+            && OwnedVms::default().create_id(&spec.name).as_deref() != Some(want.as_str())
+        {
+            return Err(VmmError::AlreadyExists(spec.name.clone()));
+        }
         // A stopped VM with a saved state (a fork of a checkpoint, a
         // suspended Space) resumes with the host name it was saved with.
         let resumes_state = existing
@@ -2361,8 +2608,11 @@ impl LumeRuntime {
             .is_some_and(|vm| vm.saved_state && vm.status != "running");
         let mut macos_booted = false;
         match (&existing, &spec.image) {
-            (Some(vm), _) if vm.status == "running" => {}
+            (Some(vm), _) if vm.status == "running" => {
+                crate::tree::assign(&tree_key(&spec.name), spec.tree.as_deref())?;
+            }
             (Some(_), _) => {
+                crate::tree::assign(&tree_key(&spec.name), spec.tree.as_deref())?;
                 // Stopped VM (fork/clone or earlier run): boot it again.
                 match self.linux_state(&spec.name) {
                     Some((disk, mut seed)) => {
@@ -2377,9 +2627,7 @@ impl LumeRuntime {
                             .await?
                     }
                     None => {
-                        let run = self.protected_run(&spec.name, Some(spec)).await?;
-                        self.before_macos_boot(&spec.name).await?;
-                        self.client.run(&spec.name, &run).await?;
+                        self.launch_macos(&spec.name, Some(spec), true).await?;
                         if resumes_state {
                             self.wait_restored(&spec.name).await;
                         }
@@ -2409,14 +2657,36 @@ impl LumeRuntime {
                     crate::progress::report(crate::progress::Progress::phase(
                         crate::progress::Phase::Creating,
                     ));
-                    let mut made = CloneGuard::new(self.client.clone(), &spec.name, &self.cfg.root);
-                    self.client
-                        .clone_vm_with_state(&warm, &spec.name)
-                        .await
-                        .inspect_err(|_| made.done())?;
+                    let client = self.client.clone();
+                    let undo_client = self.client.clone();
+                    let warm_name = warm.clone();
+                    let vm_name = spec.name.clone();
+                    let undo_name = spec.name.clone();
+                    let undo_root = self.cfg.root.clone();
+                    crate::cleanup::complete_or_undo(
+                        async move { client.clone_vm_with_state(&warm_name, &vm_name).await },
+                        move |()| async move {
+                            let _ = undo_client.delete(&undo_name).await;
+                            let _ = std::fs::remove_dir_all(undo_root.join(&undo_name));
+                        },
+                    )
+                    .await?;
                     *created = true;
-                    OwnedVms::default().mark(&spec.name, OwnedKind::Instance, Some(&base));
+                    OwnedVms::default().mark_with_create(
+                        &spec.name,
+                        OwnedKind::Instance,
+                        Some(&base),
+                        create_id.as_deref(),
+                    );
+                    let mut made = CloneGuard::new(
+                        self.client.clone(),
+                        &spec.name,
+                        &self.cfg.root,
+                        create_id.clone(),
+                    );
                     OwnedVms::default().touch(&base);
+                    crate::tree::assign(&tree_key(&spec.name), spec.tree.as_deref())
+                        .inspect_err(|_| made.done())?;
                     let run = self
                         .protected_run(&spec.name, Some(spec))
                         .await
@@ -2424,15 +2694,20 @@ impl LumeRuntime {
                     crate::progress::report(crate::progress::Progress::phase(
                         crate::progress::Phase::Booting,
                     ));
-                    self.client
-                        .run(&spec.name, &run)
-                        .await
-                        .inspect_err(|_| made.done())?;
+                    if let Err(e) = self.client.run(&spec.name, &run).await {
+                        self.stop_gateway(&spec.name).await;
+                        made.done();
+                        return Err(e);
+                    }
                     made.done();
                     self.wait_restored(&spec.name).await;
                     tracing::info!(vm = %spec.name, warm = %warm, "resumed a new Space from the image's warm state");
                     let inst = self.finish_start(spec, true).await?;
-                    set_macos_hostname_later(self.lume_or_log(), &spec.name, &spec.name);
+                    set_macos_hostname_later(
+                        self.macos_command_exec(&spec.name),
+                        &spec.name,
+                        &spec.name,
+                    );
                     return Ok(inst);
                 }
                 // APFS clonefile: copy-on-write, so the clone costs only what
@@ -2440,18 +2715,36 @@ impl LumeRuntime {
                 crate::progress::report(crate::progress::Progress::phase(
                     crate::progress::Phase::Creating,
                 ));
-                // From here the VM exists in Lume (a clone Lume finishes even
-                // when the request is dropped): a create cut off before it
-                // booted deletes it again.
-                let mut made = CloneGuard::new(self.client.clone(), &spec.name, &self.cfg.root);
-                // An error is Lume's answer (no clone made); only a create
-                // cut off mid-request leaves the guard to clean up.
-                self.client
-                    .clone_vm(&base, &spec.name)
-                    .await
-                    .inspect_err(|_| made.done())?;
+                // Complete or undo the clone so a dropped request deletes the
+                // VM only if `lume serve` actually created it (never an
+                // existing VM when the clone fails due to a name conflict).
+                let client = self.client.clone();
+                let undo_client = self.client.clone();
+                let base_name = base.clone();
+                let vm_name = spec.name.clone();
+                let undo_name = spec.name.clone();
+                let undo_root = self.cfg.root.clone();
+                crate::cleanup::complete_or_undo(
+                    async move { client.clone_vm(&base_name, &vm_name).await },
+                    move |()| async move {
+                        let _ = undo_client.delete(&undo_name).await;
+                        let _ = std::fs::remove_dir_all(undo_root.join(&undo_name));
+                    },
+                )
+                .await?;
                 *created = true;
-                OwnedVms::default().mark(&spec.name, OwnedKind::Instance, Some(&base));
+                OwnedVms::default().mark_with_create(
+                    &spec.name,
+                    OwnedKind::Instance,
+                    Some(&base),
+                    create_id.as_deref(),
+                );
+                let mut made = CloneGuard::new(
+                    self.client.clone(),
+                    &spec.name,
+                    &self.cfg.root,
+                    create_id.clone(),
+                );
                 OwnedVms::default().touch(&base);
                 // A clone inherits the base's CPU, memory and disk: apply the
                 // requested ones before the first boot.
@@ -2464,6 +2757,11 @@ impl LumeRuntime {
                 if spec.gpu.is_some() {
                     self.gpu().enable(&spec.name).inspect_err(|_| made.done())?;
                 }
+                self.before_macos_boot(&spec.name)
+                    .await
+                    .inspect_err(|_| made.done())?;
+                crate::tree::assign(&tree_key(&spec.name), spec.tree.as_deref())
+                    .inspect_err(|_| made.done())?;
                 let run = self
                     .protected_run(&spec.name, Some(spec))
                     .await
@@ -2471,13 +2769,11 @@ impl LumeRuntime {
                 crate::progress::report(crate::progress::Progress::phase(
                     crate::progress::Phase::Booting,
                 ));
-                self.before_macos_boot(&spec.name)
-                    .await
-                    .inspect_err(|_| made.done())?;
-                self.client
-                    .run(&spec.name, &run)
-                    .await
-                    .inspect_err(|_| made.done())?;
+                if let Err(e) = self.client.run(&spec.name, &run).await {
+                    self.stop_gateway(&spec.name).await;
+                    made.done();
+                    return Err(e);
+                }
                 made.done();
                 macos_booted = true;
             }
@@ -2502,7 +2798,13 @@ impl LumeRuntime {
                     })
                     .await?;
                 *created = true;
-                OwnedVms::default().mark(&spec.name, OwnedKind::Instance, None);
+                OwnedVms::default().mark_with_create(
+                    &spec.name,
+                    OwnedKind::Instance,
+                    None,
+                    create_id.as_deref(),
+                );
+                crate::tree::assign(&tree_key(&spec.name), spec.tree.as_deref())?;
                 // Creation is asynchronous; wait until the VM shell exists.
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
                 loop {
@@ -2524,7 +2826,7 @@ impl LumeRuntime {
         }
         let inst = self.finish_start(spec, macos_booted).await?;
         if resumes_state && macos_booted {
-            set_macos_hostname_later(self.lume_or_log(), &spec.name, &spec.name);
+            set_macos_hostname_later(self.macos_command_exec(&spec.name), &spec.name, &spec.name);
         }
         Ok(inst)
     }
@@ -2537,13 +2839,20 @@ impl LumeRuntime {
         ));
         let vm = self.wait_for_ip(&spec.name).await?;
         if macos_booted {
-            let exec = self.lume()?.map(|l| lume_ssh_prefix(&l, &spec.name));
-            self.sync_macos_env(
-                &spec.name,
-                &spec.env,
-                exec.as_ref().map(|e| e as &dyn GuestExec),
-            )
-            .await?;
+            // Over the gateway's SSH the script goes on stdin, off the host's
+            // command lines; `lume ssh` forwards no stdin.
+            let (exec, over_stdin): (Option<Box<dyn GuestExec>>, bool) = match self
+                .gateway_ssh(&spec.name)
+            {
+                Some(ssh) => (Some(Box::new(ssh)), true),
+                None => (
+                    self.lume()?
+                        .map(|l| Box::new(lume_ssh_prefix(&l, &spec.name)) as Box<dyn GuestExec>),
+                    false,
+                ),
+            };
+            self.sync_macos_env(&spec.name, &spec.env, exec.as_deref(), over_stdin)
+                .await?;
         }
         // Remember the published guest ports: a later process reattaching
         // by name (`endpoints`) must still see e.g. cua-spacesd's 3211.
@@ -2664,19 +2973,34 @@ impl LumeRuntime {
 
     async fn stop_vm(&self, name: &str) -> Result<()> {
         self.ensure_serving().await?;
-        match self.client.get(name).await? {
-            None => Err(VmmError::NotFound(name.into())),
+        let res = match self.client.get(name).await? {
+            None => return Err(VmmError::NotFound(name.into())),
             Some(vm) if vm.status == "stopped" => Ok(()),
             Some(_) => self.client.stop(name).await,
+        };
+        if res.is_ok() {
+            self.stop_gateway(name).await;
         }
+        res
     }
 
     /// Deletes `name`, which this start created and failed to bring up
     /// with `why`. Best effort: a failure to delete is logged.
-    async fn discard_failed(&self, name: &str, why: &VmmError) {
-        match Runtime::delete(self, name).await {
-            Ok(()) | Err(VmmError::NotFound(_)) => {
+    async fn discard_failed(&self, name: &str, create_id: Option<&str>, why: &VmmError) {
+        let removed = match create_id {
+            Some(cid) => Runtime::delete_if_owned(self, name, cid).await,
+            None => match Runtime::delete(self, name).await {
+                Ok(()) => Ok(DeleteOwned::Deleted),
+                Err(VmmError::NotFound(_)) => Ok(DeleteOwned::NotFound),
+                Err(e) => Err(e),
+            },
+        };
+        match removed {
+            Ok(DeleteOwned::Deleted | DeleteOwned::NotFound) => {
                 tracing::info!(vm = name, error = %why, "deleted a VM whose create failed")
+            }
+            Ok(DeleteOwned::NotOwned) => {
+                tracing::warn!(vm = name, error = %why, "start failed; VM belongs to another create and was retained")
             }
             Err(e) => {
                 tracing::warn!(vm = name, error = %e, "could not delete a VM whose create failed")
@@ -2830,15 +3154,165 @@ impl LumeRuntime {
         Ok(())
     }
 
+    /// Checks boot preconditions (when `check_boot`), starts the VM's network
+    /// gateway (stopping any prior one first), and asks Lume to run `name`.
+    /// A failed `run` request stops the newly started gateway before returning.
+    async fn launch_macos(
+        &self,
+        name: &str,
+        spec: Option<&StartSpec>,
+        check_boot: bool,
+    ) -> Result<()> {
+        if check_boot {
+            self.before_macos_boot(name).await?;
+        }
+        let run = self.protected_run(name, spec).await?;
+        if let Err(e) = self.client.run(name, &run).await {
+            self.stop_gateway(name).await;
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Waits (bounded) until Lume reports `name` as `stopped` (for example,
+    /// after `suspend` while the previous `VM.run` task finishes releasing its
+    /// config lock).
+    async fn wait_stopped(&self, name: &str, timeout: Duration) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        while tokio::time::Instant::now() < deadline {
+            match self.client.get(name).await {
+                Ok(Some(vm)) if vm.status != "stopped" => {}
+                _ => return,
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// After `POST /lume/vms/:name/run` (which `lume serve` accepts with HTTP
+    /// 202 and executes asynchronously), waits until Lume reports `name` as
+    /// `running` (and, when `expect_restore`, until its saved state has been
+    /// consumed). Fails if the VM stops while starting or stays `stopped` past
+    /// `never_ran_after`.
+    async fn wait_started(
+        &self,
+        name: &str,
+        expect_restore: bool,
+        never_ran_after: Duration,
+        timeout: Duration,
+    ) -> Result<VmDetails> {
+        let start = tokio::time::Instant::now();
+        let deadline = start + timeout;
+        let mut saw_active = false;
+        loop {
+            match self.client.get(name).await? {
+                Some(vm) => match vm.status.as_str() {
+                    "running" => {
+                        saw_active = true;
+                        if !expect_restore || !vm.saved_state {
+                            return Ok(vm);
+                        }
+                    }
+                    "starting" | "provisioning" => {
+                        saw_active = true;
+                    }
+                    "stopped" => {
+                        if saw_active {
+                            return Err(VmmError::other(format!(
+                                "lume VM '{name}' stopped while resuming{}",
+                                self.run_log_tail(name)
+                            )));
+                        }
+                        if start.elapsed() >= never_ran_after {
+                            return Err(VmmError::other(format!(
+                                "lume VM '{name}' did not resume ({}s after `lume run`){}",
+                                never_ran_after.as_secs(),
+                                self.run_log_tail(name)
+                            )));
+                        }
+                    }
+                    _ => {}
+                },
+                None => return Err(VmmError::NotFound(name.into())),
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(VmmError::Timeout {
+                    name: name.into(),
+                    secs: timeout.as_secs(),
+                    detail: format!(
+                        "lume VM '{name}' did not finish resuming{}",
+                        self.run_log_tail(name)
+                    ),
+                });
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Restarts (or resumes from saved state) `name` after a checkpoint clone
+    /// and verifies Lume actually brought it back to `running`. When restoring
+    /// a saved state and the first async `run` leaves the VM `stopped` with its
+    /// saved state intact (the previous `VM.run` task had not yet released its
+    /// `config.json` lock when `suspend` returned), retries once after stopping
+    /// the gateway.
+    async fn restart_macos_after_checkpoint(&self, name: &str, expect_restore: bool) -> Result<()> {
+        let attempts = if expect_restore { 2 } else { 1 };
+        let timeout = self.cfg.ip_timeout.min(Duration::from_secs(180));
+        for attempt in 0..attempts {
+            self.launch_macos(name, None, true).await?;
+            let grace = if expect_restore && attempt == 0 {
+                Duration::from_secs(5)
+            } else {
+                Duration::from_secs(45)
+            };
+            let never_ran_after = self.cfg.ip_timeout.min(grace);
+            match self
+                .wait_started(name, expect_restore, never_ran_after, timeout)
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err(e) => {
+                    self.stop_gateway(name).await;
+                    let can_retry = attempt + 1 < attempts
+                        && expect_restore
+                        && self
+                            .client
+                            .get(name)
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some_and(|vm| vm.status == "stopped" && vm.saved_state);
+                    if can_retry {
+                        tracing::debug!(
+                            vm = name,
+                            error = %e,
+                            "retrying resume after checkpoint while saved state is still present"
+                        );
+                        tokio::time::sleep(Duration::from_millis(500).min(self.cfg.ip_timeout / 4))
+                            .await;
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        unreachable!("attempts is always 1 or 2")
+    }
+
     /// After `lume run` of a VM with a saved state: waits (bounded) until
     /// Lume has restored it, which it reports by dropping the state (or
     /// booting instead, when the state did not restore). Until then the
     /// guest is paused, so probes against it would only time out.
     async fn wait_restored(&self, name: &str) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+        let start = tokio::time::Instant::now();
+        let deadline = start + Duration::from_secs(180);
+        let start_grace = self.cfg.ip_timeout.min(Duration::from_secs(5));
+        let mut saw_active = false;
         while tokio::time::Instant::now() < deadline {
             match self.client.get(name).await {
-                Ok(Some(vm)) if vm.saved_state && vm.status != "stopped" => {}
+                Ok(Some(vm)) if vm.saved_state && vm.status != "stopped" => {
+                    saw_active = true;
+                }
+                Ok(Some(vm)) if vm.saved_state && !saw_active && start.elapsed() < start_grace => {}
                 _ => return,
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -2849,24 +3323,39 @@ impl LumeRuntime {
     /// memory: Lume saves its state and stops it (`suspend`), the state is
     /// cloned with the disk (copy-on-write) into `checkpoint`, and `name`
     /// resumes from its own state. `name` keeps running whatever happens
-    /// after the save: it is resumed even when the clone fails.
-    /// [`VmmError::Unsupported`] (nothing done) from a Lume without saved
-    /// states.
+    /// after the save: it is resumed even when the clone fails. If the resume
+    /// itself fails, the new gateway is stopped and the unrecorded clone is
+    /// removed. [`VmmError::Unsupported`] (nothing done) from a Lume without
+    /// saved states.
     async fn checkpoint_running(&self, name: &str, checkpoint: &str) -> Result<CheckpointInfo> {
         if self.client.get(checkpoint).await?.is_some() {
             return Err(VmmError::AlreadyExists(checkpoint.into()));
         }
         let started = std::time::Instant::now();
         self.client.suspend(name).await?;
+        self.stop_gateway(name).await;
+        self.wait_stopped(name, self.cfg.ip_timeout.min(Duration::from_secs(15)))
+            .await;
         let saved = started.elapsed();
         let cloned = self.client.clone_vm_with_state(name, checkpoint).await;
         if cloned.is_ok() {
             OwnedVms::default().mark(checkpoint, OwnedKind::Checkpoint, Some(name));
         }
-        let run = self.protected_run(name, None).await?;
-        self.before_macos_boot(name).await?;
-        self.client.run(name, &run).await?;
+        let resumed = self.restart_macos_after_checkpoint(name, true).await;
+        if let Err(ref e) = resumed {
+            if cloned.is_ok() {
+                let _ = self.delete_checkpoint(checkpoint).await;
+            } else {
+                tracing::warn!(
+                    vm = name,
+                    checkpoint,
+                    error = %e,
+                    "could not resume VM after failed checkpoint clone"
+                );
+            }
+        }
         cloned?;
+        resumed?;
         tracing::info!(
             vm = name,
             checkpoint,
@@ -2913,8 +3402,6 @@ impl Runtime for LumeRuntime {
     }
 
     async fn start(&self, spec: &StartSpec) -> Result<Instance> {
-        // Its tree (the start spec's), for its tree address and members.
-        crate::tree::assign(&tree_key(&spec.name), spec.tree.as_deref())?;
         let mut created = false;
         match self.start_vm(spec, &mut created).await {
             Ok(inst) => Ok(inst),
@@ -2925,7 +3412,12 @@ impl Runtime for LumeRuntime {
                 // GB and its name, so the next create would boot the
                 // broken one instead of a new one.
                 if created {
-                    self.discard_failed(&spec.name, &e).await;
+                    let create_id = spec
+                        .labels
+                        .get(LABEL_CREATE)
+                        .filter(|v| !v.is_empty())
+                        .map(String::as_str);
+                    self.discard_failed(&spec.name, create_id, &e).await;
                 }
                 Err(self.name_old_lume(e))
             }
@@ -2956,7 +3448,11 @@ impl Runtime for LumeRuntime {
         if vm.status == "running" && self.linux_state(name).is_none() {
             match self.client.suspend(name).await {
                 Err(VmmError::Unsupported { .. }) => {}
-                other => return other,
+                Ok(()) => {
+                    self.stop_gateway(name).await;
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
             }
         }
         self.stop(name).await
@@ -2981,9 +3477,7 @@ impl Runtime for LumeRuntime {
                         .await?
                 }
                 None => {
-                    let run = self.protected_run(name, None).await?;
-                    self.before_macos_boot(name).await?;
-                    self.client.run(name, &run).await?;
+                    self.launch_macos(name, None, true).await?;
                     if vm.saved_state {
                         self.wait_restored(name).await;
                     }
@@ -3033,7 +3527,12 @@ impl Runtime for LumeRuntime {
         let owned = OwnedVms::default();
         let source = owned.get(member).and_then(|r| r.source);
         owned.forget(member);
-        owned.mark(new_name, OwnedKind::Instance, source.as_deref());
+        owned.mark_with_create(
+            new_name,
+            OwnedKind::Instance,
+            source.as_deref(),
+            identity.create_id.as_deref(),
+        );
         let vm = self
             .client
             .get(new_name)
@@ -3041,7 +3540,7 @@ impl Runtime for LumeRuntime {
             .ok_or_else(|| VmmError::NotFound(new_name.into()))?;
         if vm.os.eq_ignore_ascii_case("macos") {
             set_macos_hostname_later(
-                self.lume_or_log(),
+                self.macos_command_exec(new_name),
                 new_name,
                 identity.hostname.as_deref().unwrap_or(new_name),
             );
@@ -3123,22 +3622,33 @@ impl Runtime for LumeRuntime {
         }
         if was_running {
             self.client.stop(name).await?;
+            self.stop_gateway(name).await;
+            self.wait_stopped(name, self.cfg.ip_timeout.min(Duration::from_secs(15)))
+                .await;
         }
         let res = self.fork(name, checkpoint).await;
         if was_running {
-            match self.linux_state(name) {
-                Some((disk, seed)) => {
-                    self.run_linux_detached(name, &disk, seed.as_deref())
-                        .await?
-                }
-                None => {
-                    let run = self.protected_run(name, None).await?;
-                    self.before_macos_boot(name).await?;
-                    self.client.run(name, &run).await?
+            let restarted = match self.linux_state(name) {
+                Some((disk, seed)) => self.run_linux_detached(name, &disk, seed.as_deref()).await,
+                None => self.restart_macos_after_checkpoint(name, false).await,
+            };
+            if let Err(ref e) = restarted {
+                if res.is_ok() {
+                    let _ = self.delete_checkpoint(checkpoint).await;
+                } else {
+                    tracing::warn!(
+                        vm = name,
+                        checkpoint,
+                        error = %e,
+                        "could not restart VM after failed checkpoint clone"
+                    );
                 }
             }
+            res?;
+            restarted?;
+        } else {
+            res?;
         }
-        res?;
         Ok(CheckpointInfo::now(
             checkpoint,
             BackendKind::Lume,
@@ -3192,6 +3702,7 @@ impl Runtime for LumeRuntime {
         let Some(vm) = self.client.get(name).await? else {
             // A create cut off before Lume had the VM may have left cua's
             // own state for it.
+            self.stop_gateway(name).await;
             if dir.exists() {
                 std::fs::remove_dir_all(&dir)?;
                 self.forget_gpu(name);
@@ -3201,6 +3712,7 @@ impl Runtime for LumeRuntime {
         if vm.status == "running" {
             let _ = self.client.stop_for_delete(name).await;
         }
+        self.stop_gateway(name).await;
         self.client.delete(name).await?;
         OwnedVms::default().forget(name);
         if dir.exists() {
@@ -3208,6 +3720,25 @@ impl Runtime for LumeRuntime {
         }
         self.forget_gpu(name);
         Ok(())
+    }
+
+    async fn delete_if_owned(&self, name: &str, create_id: &str) -> Result<DeleteOwned> {
+        if create_id.is_empty() {
+            return Ok(DeleteOwned::NotOwned);
+        }
+        if OwnedVms::default().create_id(name).as_deref() != Some(create_id) {
+            // Check status without starting `lume serve`.
+            return match self.status(name).await {
+                Err(VmmError::NotFound(_)) => Ok(DeleteOwned::NotFound),
+                Ok(_) => Ok(DeleteOwned::NotOwned),
+                Err(e) => Err(e),
+            };
+        }
+        match self.delete(name).await {
+            Ok(()) => Ok(DeleteOwned::Deleted),
+            Err(VmmError::NotFound(_)) => Ok(DeleteOwned::NotFound),
+            Err(e) => Err(e),
+        }
     }
 
     async fn network_events(&self, name: &str) -> Result<Vec<crate::egress::NetworkEvent>> {
@@ -3263,10 +3794,11 @@ impl Runtime for LumeRuntime {
         ))
     }
 
-    /// [`LumeSshExec`] (`lume ssh <vm>`) for macOS guests (password auth
-    /// handled by lume; stdout and stderr kept apart, no stdin);
-    /// Linux disk VMs use the SSH endpoint from their spec, so callers should
-    /// build an [`crate::SshExec`] from `Instance::endpoints.ssh`.
+    /// For macOS guests: an SSH login through the VM's gateway when it runs
+    /// behind one ([`Self::gateway_ssh`]), else [`LumeSshExec`] (`lume ssh
+    /// <vm>`, password auth handled by lume; stdout and stderr kept apart,
+    /// no stdin). Linux disk VMs use the SSH endpoint from their spec, so
+    /// callers should build an [`crate::SshExec`] from `Instance::endpoints.ssh`.
     async fn guest_exec(&self, name: &str) -> Result<Option<Arc<dyn GuestExec>>> {
         self.ensure_serving().await?;
         let vm = self
@@ -3275,6 +3807,12 @@ impl Runtime for LumeRuntime {
             .await?
             .ok_or_else(|| VmmError::NotFound(name.into()))?;
         if vm.os.eq_ignore_ascii_case("macos") {
+            // As in `endpoints`: a gateway that ended is restarted first, so
+            // its forward is the VM's own.
+            self.mend_gateway(name, vm).await?;
+            if let Some(ssh) = self.gateway_ssh(name) {
+                return Ok(Some(Arc::new(ssh)));
+            }
             let lume = self
                 .lume()?
                 .ok_or_else(|| VmmError::missing("lume", "needed for `lume ssh`"))?;
@@ -3739,7 +4277,7 @@ mod tests {
     use std::sync::Mutex;
 
     /// A `GuestExec` that fails `fail_first` times, then succeeds, recording
-    /// every script.
+    /// every script it runs (read from stdin when it is sent there).
     struct FakeExec {
         fail_first: Mutex<u32>,
         scripts: Mutex<Vec<String>>,
@@ -3757,7 +4295,14 @@ mod tests {
     #[async_trait]
     impl GuestExec for FakeExec {
         async fn exec(&self, req: crate::exec::ExecRequest) -> Result<crate::exec::ExecOutput> {
-            self.scripts.lock().unwrap().push(req.script);
+            let script = match req.stdin {
+                Some(s) => {
+                    assert_eq!(req.script, "exec /bin/sh -s");
+                    String::from_utf8(s).unwrap()
+                }
+                None => req.script,
+            };
+            self.scripts.lock().unwrap().push(script);
             let mut f = self.fail_first.lock().unwrap();
             if *f > 0 {
                 *f -= 1;
@@ -3825,6 +4370,7 @@ mod tests {
         let exec = FakeExec::new(2);
         apply_macos_env(
             &exec,
+            false,
             "m",
             &env,
             Duration::from_secs(5),
@@ -3836,6 +4382,7 @@ mod tests {
         let never = FakeExec::new(u32::MAX);
         let err = apply_macos_env(
             &never,
+            true,
             "m",
             &env,
             Duration::from_millis(50),
@@ -4407,6 +4954,292 @@ mod tests {
         assert_eq!(ep.addr(3211).as_deref(), Some("127.0.0.1:50211"));
     }
 
+    #[test]
+    fn a_macos_guest_behind_its_gateway_runs_commands_over_the_ssh_forward() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = LumeRuntime::new(LumeConfig {
+            root: dir.path().to_path_buf(),
+            ..LumeConfig::default()
+        });
+        // On Apple's NAT (no gateway): `lume ssh` stays the guest channel.
+        assert!(rt.gateway_ssh("m").is_none());
+        // A gateway without an SSH forward still stays on the gateway channel
+        // so commands fail closed instead of falling back to `lume ssh`.
+        std::fs::create_dir_all(dir.path().join("m")).unwrap();
+        let only_spacesd = LumeGateway {
+            network: "gateway:/x".into(),
+            ports: [(3211, 50211)].into(),
+        };
+        write_gateway(&dir.path().join("m"), &only_spacesd).unwrap();
+        assert!(rt.gateway_ssh("m").is_some());
+        assert!(ssh_over_gateway(&only_spacesd).is_none());
+        // Behind the gateway the guest is reached only on the host's
+        // loopback forward of its port 22, with the image's password login
+        // (`lume ssh` finds no address there: #8262).
+        let gw = LumeGateway {
+            network: "gateway:/x".into(),
+            ports: [(22, 50022), (3211, 50211)].into(),
+        };
+        write_gateway(&dir.path().join("m"), &gw).unwrap();
+        // The gateway is the channel even while it is not running (no live
+        // `cua-netgw` pid): its commands fail then, never falling back to
+        // `lume ssh` (see the per-command test below).
+        assert!(rt.gateway_ssh("m").is_some());
+        let ssh = ssh_over_gateway(&gw).unwrap();
+        assert_eq!((ssh.host.as_str(), ssh.port), ("127.0.0.1", 50022));
+        assert_eq!(ssh.user, "lume");
+        assert_eq!(ssh.login_password(), Some("lume"));
+        assert!(ssh.private_key.is_none());
+    }
+
+    #[test]
+    fn a_script_for_the_gateway_ssh_stays_off_the_host_command_line() {
+        // The hostname script hands `sudo` the image's password.
+        let script = "printf '%s\\n' lume | sudo -S -p '' scutil --set HostName h";
+        let req = macos_script_request(script, true, Duration::from_secs(30));
+        assert_eq!(req.script, "exec /bin/sh -s");
+        assert_eq!(req.stdin.as_deref(), Some(script.as_bytes()));
+        let ssh = crate::exec::SshExec::new("127.0.0.1", 50022, "lume").password("lume");
+        let argv = ssh.argv(&req);
+        assert!(!argv.iter().any(|a| a.contains("sudo")), "{argv:?}");
+        // `lume ssh` forwards no stdin: the script stays inline there.
+        let inline = macos_script_request(script, false, Duration::from_secs(30));
+        assert_eq!(inline.script, script);
+        assert!(inline.stdin.is_none());
+    }
+
+    /// A live process named `cua-netgw` (a symlink to `sleep`, since a copied
+    /// `/bin/sleep` is killed on Apple Silicon macOS for its SSV `arm64e`
+    /// signature), recorded as the gateway of the VM in `dir`:
+    /// [`crate::netgw::gateway_running`]. Ended when dropped, so a failed
+    /// assertion leaves no process behind.
+    #[cfg(unix)]
+    fn fake_running_gateway(dir: &std::path::Path) -> FakeGateway {
+        let bin = dir.join("cua-netgw");
+        let _ = std::fs::remove_file(&bin);
+        std::os::unix::fs::symlink("/bin/sleep", &bin).unwrap();
+        let child = std::process::Command::new(&bin).arg("60").spawn().unwrap();
+        std::fs::write(dir.join(crate::netgw::PID_FILE), child.id().to_string()).unwrap();
+        FakeGateway(child)
+    }
+
+    #[test]
+    fn gateway_ssh_fails_closed_when_kept_network_has_no_gateway_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = LumeRuntime::new(LumeConfig {
+            root: dir.path().to_path_buf(),
+            ..LumeConfig::default()
+        });
+        rt.keep_network("m", &crate::network::NetworkSettings::internet())
+            .unwrap();
+        assert!(!rt.gateway_file("m").exists());
+        let exec = rt.gateway_ssh("m").expect("protected VM must fail closed");
+        #[cfg(not(unix))]
+        let _ = exec;
+        #[cfg(unix)]
+        {
+            assert!(matches!(exec.login(), Err(VmmError::NotRunning { .. })));
+            let _gateway = fake_running_gateway(&dir.path().join("m"));
+            let err = exec.login().unwrap_err();
+            assert!(err.to_string().contains("forwards no SSH port"), "{err}");
+        }
+    }
+
+    #[test]
+    fn write_gateway_replaces_record_without_leaving_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = LumeGateway {
+            network: "gateway:/a".into(),
+            ports: [(22, 50022)].into(),
+        };
+        let second = LumeGateway {
+            network: "gateway:/b".into(),
+            ports: [(22, 50023), (3211, 50211)].into(),
+        };
+        write_gateway(dir.path(), &first).unwrap();
+        write_gateway(dir.path(), &second).unwrap();
+        assert!(!dir.path().join(format!("{GATEWAY_FILE}.tmp")).exists());
+        let loaded = read_gateway(dir.path()).unwrap();
+        assert_eq!(loaded.network, "gateway:/b");
+        assert_eq!(loaded.ports, second.ports);
+    }
+
+    #[tokio::test]
+    async fn set_macos_hostname_later_stops_on_not_running() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct NotRunningExec(Arc<AtomicUsize>);
+        #[async_trait]
+        impl GuestExec for NotRunningExec {
+            async fn exec(
+                &self,
+                _req: crate::exec::ExecRequest,
+            ) -> Result<crate::exec::ExecOutput> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err(VmmError::NotRunning {
+                    what: "the network gateway of VM m".into(),
+                    hint: "restart".into(),
+                })
+            }
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        set_macos_hostname_later(
+            Some(MacosCommandExec {
+                exec: Arc::new(NotRunningExec(Arc::clone(&calls))),
+                over_stdin: true,
+            }),
+            "m",
+            "m",
+        );
+        assert!(crate::cleanup::settle(Duration::from_secs(5)).await);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(unix)]
+    struct FakeGateway(std::process::Child);
+
+    #[cfg(unix)]
+    impl Drop for FakeGateway {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_gateway_channel_rechecks_the_gateway_for_every_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let rt = LumeRuntime::new(LumeConfig {
+            root: dir.path().to_path_buf(),
+            ..LumeConfig::default()
+        });
+        let vm_dir = dir.path().join("m");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let write_gw = |port: u16| {
+            let gw = LumeGateway {
+                network: "gateway:/x".into(),
+                ports: [(22, port)].into(),
+            };
+            std::fs::write(rt.gateway_file("m"), serde_json::to_vec(&gw).unwrap()).unwrap();
+        };
+        write_gw(50022);
+        let exec = rt.gateway_ssh("m").unwrap();
+        // Not running: every command fails with a clear error before any
+        // `ssh` runs (a dial would be an `ExecOutput`, not an error).
+        let not_running = |e: &VmmError| {
+            matches!(e, VmmError::NotRunning { .. })
+                && e.to_string()
+                    .contains("network gateway of VM m is not running")
+        };
+        let err = exec
+            .exec(crate::exec::ExecRequest::sh("true"))
+            .await
+            .unwrap_err();
+        assert!(not_running(&err), "{err}");
+        let env: BTreeMap<String, String> = [("FOO".to_string(), "1".to_string())].into();
+        let err = apply_macos_env(
+            &exec,
+            true,
+            "m",
+            &env,
+            Duration::from_millis(50),
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap_err();
+        // At once, not after the budget: no retry brings a gateway back.
+        assert!(not_running(&err), "{err}");
+        // Running: the same channel reads the port at each command, so it
+        // follows a replaced gateway to its new forward.
+        let gateway = fake_running_gateway(&vm_dir);
+        assert_eq!(exec.login().unwrap().port, 50022);
+        write_gw(50023);
+        assert_eq!(exec.login().unwrap().port, 50023);
+        // Ended again: its port is never dialled, the old one neither.
+        drop(gateway);
+        assert!(not_running(&exec.login().unwrap_err()));
+        // No SSH forward any more: a clear error too.
+        let _gateway = fake_running_gateway(&vm_dir);
+        let only_spacesd = LumeGateway {
+            network: "gateway:/x".into(),
+            ports: [(3211, 50211)].into(),
+        };
+        std::fs::write(
+            rt.gateway_file("m"),
+            serde_json::to_vec(&only_spacesd).unwrap(),
+        )
+        .unwrap();
+        let err = exec.login().unwrap_err();
+        assert!(err.to_string().contains("forwards no SSH port"), "{err}");
+    }
+
+    #[test]
+    fn the_env_script_goes_on_stdin_over_ssh_and_inline_over_lume_ssh() {
+        let env: BTreeMap<String, String> =
+            [("FOO".to_string(), "s3cret-value".to_string())].into();
+        let script = macos_env_script(&env).unwrap();
+        // Over SSH: `/bin/sh -s` reads the script; ssh's argv (visible to
+        // every local user) carries none of it.
+        let req = macos_env_request(&script, true);
+        assert_eq!(req.script, "exec /bin/sh -s");
+        assert_eq!(req.stdin.as_deref(), Some(script.as_bytes()));
+        let argv = crate::exec::SshExec::new("127.0.0.1", 50022, "lume")
+            .password("lume")
+            .argv(&req);
+        assert_eq!(argv.last().unwrap(), "/bin/sh -c 'exec /bin/sh -s'");
+        let base64_env = &script[script.find("printf %s '").unwrap() + 11..][..16];
+        assert!(
+            !argv
+                .iter()
+                .any(|a| a.contains(base64_env) || a.contains("cua-env-ok")),
+            "{argv:?}"
+        );
+        // `lume ssh` forwards no stdin: the script stays inline there.
+        let req = macos_env_request(&script, false);
+        assert_eq!(req.script, script);
+        assert!(req.stdin.is_none());
+    }
+
+    /// The env script as the guest runs it from stdin (`/bin/sh -s`), in a
+    /// private `HOME` with a no-op `launchctl`: it writes the files and
+    /// prints the marker [`apply_macos_env`] checks.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_env_script_read_from_stdin_reports_success() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let home = tempfile::tempdir().unwrap();
+        let bin = home.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("launchctl"), "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(
+            bin.join("launchctl"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        let guest = PrefixExec {
+            program: "/usr/bin/env".into(),
+            prefix: vec![
+                format!("HOME={}", home.path().display()),
+                format!("PATH={}:/usr/bin:/bin", bin.display()),
+                "/bin/sh".into(),
+                "-c".into(),
+            ],
+        };
+        let env: BTreeMap<String, String> = [("FOO".to_string(), "bar baz".to_string())].into();
+        apply_macos_env(
+            &guest,
+            true,
+            "m",
+            &env,
+            Duration::from_secs(5),
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
+        let env_sh = std::fs::read_to_string(home.path().join(".cua/env.sh")).unwrap();
+        assert!(env_sh.contains("export FOO='bar baz'\n"), "{env_sh}");
+    }
+
     #[tokio::test]
     async fn macos_env_sync_skips_clean_guests_and_clears_after_env() {
         let dir = tempfile::tempdir().unwrap();
@@ -4418,12 +5251,16 @@ mod tests {
         // Token-only env: nothing to do, no SSH round trip.
         let token: BTreeMap<String, String> =
             [(crate::cloudinit::ENV_TOKEN_VAR.to_string(), "t".to_string())].into();
-        rt.sync_macos_env("m", &token, Some(&exec)).await.unwrap();
+        rt.sync_macos_env("m", &token, Some(&exec), true)
+            .await
+            .unwrap();
         assert!(exec.scripts.lock().unwrap().is_empty());
         // Workload env: applied (the token stays out of it), marker written.
         let mut env = token.clone();
         env.insert("FOO".into(), "1".into());
-        rt.sync_macos_env("m", &env, Some(&exec)).await.unwrap();
+        rt.sync_macos_env("m", &env, Some(&exec), true)
+            .await
+            .unwrap();
         {
             let scripts = exec.scripts.lock().unwrap();
             assert_eq!(scripts.len(), 1);
@@ -4433,13 +5270,17 @@ mod tests {
         }
         assert!(dir.path().join("m").join(MACOS_ENV_MARKER).exists());
         // A later start without env clears it once.
-        rt.sync_macos_env("m", &token, Some(&exec)).await.unwrap();
+        rt.sync_macos_env("m", &token, Some(&exec), true)
+            .await
+            .unwrap();
         assert_eq!(exec.scripts.lock().unwrap().len(), 2);
         assert!(!dir.path().join("m").join(MACOS_ENV_MARKER).exists());
-        rt.sync_macos_env("m", &token, Some(&exec)).await.unwrap();
+        rt.sync_macos_env("m", &token, Some(&exec), true)
+            .await
+            .unwrap();
         assert_eq!(exec.scripts.lock().unwrap().len(), 2);
         // No lume binary: a clear error, never a silent drop.
-        let err = rt.sync_macos_env("m", &env, None).await.unwrap_err();
+        let err = rt.sync_macos_env("m", &env, None, false).await.unwrap_err();
         assert!(matches!(err, VmmError::Missing { .. }), "{err}");
     }
 

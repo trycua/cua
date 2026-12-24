@@ -228,6 +228,59 @@ print(json.dumps(dict(type='turn.completed')))
         self.assertTrue(XS.title_matches({"title_contains": "mail"}, "Copperfield Mail"))
         self.assertFalse(XS.title_matches({}, "anything"))
 
+    def test_linux_cdb_browser_kill_names_and_window_error(self) -> None:
+        self.assertIn("chromium", XS.LinuxCdbTask.KILL_NAMES)
+        self.assertIn("chromium-browse", XS.LinuxCdbTask.KILL_NAMES)
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            chromium = bin_dir / "chromium"
+            chromium.write_text('#!/bin/sh\necho "Chromium 156.0"\n', encoding="utf-8")
+            chromium.chmod(0o755)
+            task = XS.LinuxCdbTask(XS.hs.task_spec("CDB-G04"), root)
+            task.workspace = root / "ws"
+            spawned: list[list[str]] = []
+
+            class FakeProc:
+                def __init__(self, pid: int, rc: int | None = None) -> None:
+                    self.pid = pid
+                    self.returncode = rc
+
+                def poll(self) -> int | None:
+                    return self.returncode
+
+            real_popen = subprocess.Popen
+
+            def fake_popen(argv, **kwargs):
+                if list(argv)[1:] == ["--version"]:
+                    return real_popen(argv, **kwargs)
+                spawned.append(list(argv))
+                return FakeProc(200 + len(spawned), rc=None)
+
+            env = {k: v for k, v in os.environ.items() if k != XS.desktop.LINUX_BROWSER_ENV}
+            env["PATH"] = str(bin_dir)
+            with (
+                patch.dict(os.environ, env, clear=True),
+                patch.object(XS.subprocess, "Popen", side_effect=fake_popen),
+                patch.object(XS.LinuxCdbTask, "_wait_http"),
+                patch.object(XS.time, "sleep"),
+            ):
+                task.start_apps()
+            browser_argv = spawned[-1]
+            self.assertEqual(browser_argv[0], str(chromium))
+            self.assertIn("--password-store=basic", browser_argv)
+            self.assertIn("--disable-gpu", browser_argv)
+            self.assertEqual(task.browser["version"], "Chromium 156.0")
+            with (
+                patch.object(XS.X, "visible", return_value=[11]),
+                patch.object(XS.X, "title", return_value="Loading... - Chromium"),
+                self.assertRaises(RuntimeError) as caught,
+            ):
+                task.place_windows(limit=0.0)
+            self.assertIn("pid=", str(caught.exception))
+            self.assertIn("Loading... - Chromium", str(caught.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

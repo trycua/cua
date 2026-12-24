@@ -1977,15 +1977,15 @@ mod tests {
 
     #[tokio::test]
     async fn observation_is_carried_to_only_the_watched_native_operation() {
-        use cua_driver_core::step_pacing::{self, StepPacing};
+        use cua_driver_core::pacing::{self, StepPacing};
         use cua_driver_core::window_observation::with_observer;
         let dispatch = |expected| async move {
             let (sender, receiver) = oneshot::channel();
             let context = Box::into_raw(Box::new(CallbackContext { sender })).cast::<c_void>();
             let mut operation = spawn_completion(
                 abi_executor().unwrap().handle().clone(),
-                step_pacing::scope(StepPacing::Single, async move {
-                    Ok((step_pacing::current() == expected).to_string())
+                pacing::scope(StepPacing::Single, async move {
+                    Ok((pacing::current() == expected).to_string())
                 }),
                 rust_completion,
                 context,

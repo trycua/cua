@@ -61,12 +61,15 @@ struct VMDetails: Codable {
     /// Guest port to host loopback port (`127.0.0.1`), once the guest agent
     /// answers over vsock; absent before that and for VMs without forwards.
     let forwards: [String: UInt16]?
+    /// VM creation time as seconds since the Unix epoch; absent when the
+    /// underlying filesystem does not report a creation date.
+    let createdAt: Double?
 
     enum CodingKeys: String, CodingKey {
         case name, os, cpuCount, memorySize, diskSize, display, status
         case provisioningOperation, vncUrl, ipAddress, sshAvailable, locationName, sharedDirectories
         case networkMode, downloadProgress, machineIdentifier, macAddress, savedState
-        case vsock, forwards
+        case vsock, forwards, createdAt
     }
 
     init(
@@ -89,7 +92,8 @@ struct VMDetails: Codable {
         macAddress: String? = nil,
         savedState: Bool? = nil,
         vsock: Bool? = nil,
-        forwards: [String: UInt16]? = nil
+        forwards: [String: UInt16]? = nil,
+        createdAt: Double? = nil
     ) {
         self.name = name
         self.os = os
@@ -111,6 +115,7 @@ struct VMDetails: Codable {
         self.savedState = savedState
         self.vsock = vsock
         self.forwards = forwards
+        self.createdAt = createdAt
     }
 
     // Custom encoder to always include optional fields (even when nil)
@@ -136,5 +141,6 @@ struct VMDetails: Codable {
         try container.encode(savedState ?? false, forKey: .savedState)
         try container.encodeIfPresent(vsock, forKey: .vsock)
         try container.encodeIfPresent(forwards, forKey: .forwards)
+        try container.encodeIfPresent(createdAt, forKey: .createdAt)
     }
 }

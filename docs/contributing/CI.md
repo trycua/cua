@@ -44,7 +44,7 @@ bin/ci --only rust-fmt,lockfiles
 to `git` (set `CUA_CI_BASH` to another `bash.exe`). It never uses `bash` from `PATH`: there that is usually
 `C:\Windows\System32\bash.exe`, which is WSL, and would run the checks inside a Linux distribution.
 It runs in UTF-8 mode and gives the checks a `python3`. Cargo checks need the MSVC toolchain; on a shared PC
-use `--quick`. The sign-off is the same (`python bin\ci --signoff`; its description ends with `(win32)`).
+use `--quick`. The sign-off is the same (`python bin\ci --quick --signoff`; its description ends with `(win32)`).
 
 ### Disk safety
 
@@ -87,22 +87,27 @@ Agent machines install the hook; for everyone else it is opt-in. The hook goes i
 whether it does. Prefer `CUA_SKIP_LOCAL_CI=1` to `git push --no-verify`, which also skips every other
 pre-push hook. `CUA_LOCAL_CI_ARGS="--quick"` changes what the hook runs.
 
-### Local sign-off: `bin/ci --signoff`
+### Local sign-off with `bin/ci --quick --signoff`
 
-After a green run on a clean tree, `bin/ci --signoff` sets the `local-ci` commit status on `HEAD` through
-`gh api`. If the commit is not on GitHub yet, push and run it again: it reuses the green run. It refuses to
-sign off a run that failed, or that skipped a check because this machine could not run it (a missing tool, low disk).
-`bin/ci --quick --signoff` is the normal sign-off: `--quick` leaves the build tier (cargo builds, generated bindings)
-to GitHub CI on purpose, so those checks do not block it; the status description says how many were left to CI.
-`--full` has no such allowance: every check must run. Sign off again after every new commit.
+Push the commit, then run `bin/ci --quick --signoff` in a clean checkout. This runs the quick checks and
+posts the `local-ci` commit status on `HEAD`. The status description counts the builds left to GitHub CI.
+A failure or a skipped check due to a missing tool or low disk blocks sign-off. With `--full` every check
+must run. A filtered run (`--only`) cannot sign off a commit.
 
-`ci-gate` requires a sign-off on the head commit of **every pull request**, whoever opens it. For pull
-requests that people and agents open, the author, labels and commit trailers are not read.
+If you already ran the checks, `bin/ci --signoff` can reuse the last unfiltered run in the same checkout
+for the same clean commit and comparison base, including a quick run. Without a matching run it
+runs the quick checks. Use `bin/ci --full --signoff` to run every check before signing off.
 
-- **A branch of this repository** (members and agents): a successful `local-ci` status. Our Mac runner sets
-  it after `bin/ci --quick` (`ci-remote-sweep` starts that run for each such PR), or you set it with
-  `bin/ci --signoff`. When it is missing the gate says "Run bin/ci --quick and bin/ci --signoff on this head
-  commit."
+The gate determines the required sign-off from the pull request's source.
+
+- **A branch of this repository** (members and agents) needs a successful `local-ci` status. Our Mac runner
+  can post it after `bin/ci --quick` (`ci-remote-sweep` starts that run for each such PR). You can also
+  post it yourself with `bin/ci --quick --signoff`.
+  A two-parent merge of `main` can reuse the first parent's green status only if the head has no
+  `local-ci` status and passed `CI: Quick`. The second parent must be on `main`, and the PR's entire
+  change against it must match the signed change against the common ancestor, including file modes
+  and blob IDs. Overlapping edits, conflict resolutions, missing history and any other new changes
+  require a new sign-off. A pending or failed status on the head always takes precedence.
 - **A fork** (community): fork code never runs on our Macs. The sign-off is a successful `CI: Quick` run
   (`ci-quick.yml`, which runs `bin/ci --quick`) on the head commit in GitHub Actions: a `pull_request` job
   with a read-only token and no secrets. A first-time contributor's run needs a maintainer to approve it.
@@ -129,16 +134,13 @@ requests that people and agents open, the author, labels and commit trailers are
 
 The `agent` label is only for filtering; it does not change the gate.
 
-The requirement is **report-only** at first: the gate prints that line as a warning and passes. Setting the
-repository variable `REQUIRE_LOCAL_CI` to `true` makes it blocking. It is the only switch. When blocking, the
-gate polls for the status for five minutes, so signing off right after the push is enough; after a failure,
-sign off and rerun the gate job.
+The repository variable `REQUIRE_LOCAL_CI=true` makes the requirement blocking. Otherwise the gate
+reports a warning. The gate checks for failures early and decides as soon as the other required workflows
+finish. A successful sign-off posted later automatically triggers a recheck of a failed pull request gate
+as long as the pull request is still open, on the same commit and off hold.
 
-How it authenticates: `bin/ci --signoff` calls `gh api` with whatever credential `gh` uses on that machine
-(`gh auth login` or `GH_TOKEN`), which needs permission to write commit statuses on the repository. It
-reads the result of the last green run from `.git/bin-ci/last-run.json` in that checkout, so run `bin/ci`
-and `bin/ci --signoff` in the same checkout. The status is an ordinary commit status (context `local-ci`)
-on a commit SHA, so another machine or credential can set it, as long as the checks passed on that commit.
+`bin/ci --quick --signoff` uses the credentials of the GitHub CLI (`gh auth login` or `GH_TOKEN`).
+They need permission to write commit statuses on this repository.
 
 ## Quick stage
 
@@ -148,18 +150,16 @@ locally, so the two cannot drift (`bin/ci --verify-sync` covers the rest). It ne
 nothing, so it is deterministic. A check that needs a package's `node_modules` is skipped there; that
 package's own workflow still runs it.
 
-The heavy workflows (Rust, macOS and Swift, Nix, containers, SDK and end-to-end) start with a `quick` job
-that calls it, and every job in them waits for it (`needs: quick`). A pull request that fails a cheap check
-stops in about a minute instead of spending runner minutes on builds. The jobs use
-`if: ${{ !failure() && !cancelled() }}` so they still run on pushes and manual runs, where `quick` is
-skipped. `ci-quick.yml` also runs on its own on every pull request, so the gate sees a quick failure even
-when no heavy workflow starts. A failed `quick` fails its workflow run; the jobs it skipped are not read as
-passed. It runs once per commit: the first `quick` that passes saves a cache marker (`ci-quick-pass-<sha>`) and the
-others restore it and finish in seconds. Jobs that start before the marker exists run the checks themselves.
-When you add a heavy workflow, add the `quick` job and the `needs` the same way.
+One standalone run supplies the result for each pull request head. The merge gate requires
+the latest run and its `quick` job to succeed, even with a local sign-off. When
+`CI_QUEUE_RUNS=true` it also requires a pass on the merge group commit.
 
-The stage also decides whether the calling workflow runs at all (its `scope` job; see the next section). Every
-job of a heavy workflow lists `quick` in its `needs` and adds `needs.quick.outputs.skip != 'true'` to its `if`.
+The heavy workflows call the same file for its trusted `scope` job. They can start selected
+builds while the standalone checks run. A scope failure blocks that workflow. A Quick failure
+blocks the gate even if those builds pass. Pushes and manual runs skip the scope call.
+
+When you add a heavy workflow, keep the reusable call named `quick`. Each job that follows
+must list `quick` in its `needs` and include `needs.quick.outputs.skip != 'true'` in its `if`.
 `test_ci_gate_workflow.py` checks both.
 
 ## Path-scoped gate and checks
@@ -206,9 +206,9 @@ Rules, in order:
    still requires it. For example, a change to `cua-spaces-app-core` runs the Rust, web and app lanes that build
    it or its dependents, but not `CI: Test Python` (which builds only `cua-sdk`) or the openkoalabot examples.
 
-`ci-gate` is the only required check, so nothing else needs a placeholder status. Main pushes, nightly and
-manual runs are not scoped: `quick` is skipped there, so each workflow runs in full on its own `push` and
-`schedule` triggers.
+Branch protection requires `ci-gate`, `contributor-attribution`, `validate` and
+`E2E gate / result`. Main pushes, nightly and manual runs skip `quick` and use each
+workflow's own triggers.
 
 **A pull request cannot narrow its own gate.** The gate checks out the map and both scripts from the base
 commit, not from the pull request. It reads the pull request's manifests only to add the dependency edges the
@@ -217,29 +217,42 @@ and `.github/` changes need a code owner's review.
 
 If the scope step fails for any reason, the gate fails. It never skips on error.
 
+### Cua Driver pull requests
+
+Ready pull requests run affected Linux and Windows desktop checks alongside
+other CI. Add `e2e-gate` for extra coverage or to request quick checks on a
+draft. See the [desktop test matrix](../../scripts/ci/README.md#cua-driver-desktop-e2e).
+
+A [verified driver release](../../.github/scripts/cua_driver_release_pr_skip.py)
+can skip the reference builds, OCI images, OIDC, Linux portability and focused
+driver build on its pull request. Script CI retains the release wiring, version,
+workflow sync and Release Please checks. Each workflow uses the base commit's
+check for release bot identity, exact branch, labels, head SHA and complete
+release file list. Mixed changes or unreadable metadata keep the usual checks.
+See [daily driver releases and overrides](../release-hold.md).
+
 ### Merge queue
 
-Every workflow with the `quick` stage also starts on `merge_group`. In the queue the scope is the diff between
-the queue's base and the queue commit, so the lanes that the queued pull requests touch run on the merged
-result. That is cheaper than running everything, and it is the same rule as a pull request, applied to what
-will land on `main`. In a `merge_group` run, `github.event_name` is not `pull_request`, so those lanes run their
-`main` jobs too.
-
-Only the workflows listed under `queue` in `.github/ci-areas.json` (read from the queue's base commit) run in
-the queue, and each runs there only its push-only jobs that fit the queue's 60-minute timeout. The pull
-request already ran the rest. Every other `merge_group` run skips, and the gate reads that workflow's pull
-request run.
+Every workflow with the `quick` stage also starts on `merge_group`. The selector
+compares the queue's base with its merged commit. Only the workflows listed
+under `queue` in the base commit's `.github/ci-areas.json` run their selected
+jobs within the queue's 60-minute timeout. The gate reads the pull request
+results for the other workflows.
 
 | Workflow | Runs in the queue | Waits for the run after merge |
 | --- | --- | --- |
-| `E2E: Cua Driver release gate` (gated paths) | every Linux lane; Windows native, capture and installer | Windows shared Electron + Tauri (the PR's quick lane ran its Electron cells), hosted macOS, standalone browsers |
+| `E2E: Cua Driver release gate` (gated paths) | Verify successful desktop coverage for the exact PR head. Run affected checks for batches or missing coverage on a green PR | Windows shared Electron and Tauri, hosted macOS, standalone browsers |
 
 `CI: cua SDK` is not in the list: its Windows rust leg takes longer than the queue's timeout (its long test step
 compiles for 26 to 31 minutes and runs for about 17), so it runs after merge.
 
-The gate judges each queue run in addition to the pull request's run, never instead of it, so a queue run whose
-jobs were all skipped cannot hide a failing pull request run. The repository variable `CI_QUEUE_RUNS` set to
-`true` runs every workflow the change reaches instead of only the `queue` list.
+`ci-gate` waits at least 30 seconds for the queue runs to appear and requires
+every in-scope workflow triggered by `merge_group` to report. It waits for
+two identical listings of completed runs. Pull requests retain a 120-second
+minimum because path filters can suppress entire workflows. The gate judges
+PR and queue runs separately. Skipped queue jobs cannot hide a failing PR run.
+Set the repository variable `CI_QUEUE_RUNS` to `true` to run every workflow
+the change reaches.
 
 ### When a rerun turns green
 
@@ -250,8 +263,8 @@ queue this drops a failing entry within about a minute, so the entries behind it
 [`ci-gate-recheck.yml`](../../.github/workflows/ci-gate-recheck.yml) reruns the gate when a workflow it waits for
 completes green (a first run or a rerun) or the `local-ci` sign-off turns green, if the newest gate run for that
 commit failed before that result arrived and the commit is still the head of an open pull request without a
-hold label. So rerunning a failed job is enough: the gate turns green by itself when everything is green. The
-rerun keeps the check name `ci-gate`, so branch protection and auto-merge are unchanged. The recheck's list of
+hold label. For a sign-off that arrives as the gate finishes, the listener allows 30 seconds for job teardown.
+The rerun keeps the check name `ci-gate`, so branch protection and auto-merge are unchanged. The recheck's list of
 workflows must name every workflow the gate waits for; `test_ci_gate_recheck.py` fails when one is missing.
 
 To see what a change affects locally: `printf '%s\n' <files> | python3 .github/scripts/ci_gate_scope.py`.
@@ -270,8 +283,8 @@ Any file outside every area below also counts as shared.
 |---|---|---|---|
 | `relay` | `libs/cua-spacesd/crates/cua-relay/**` | 5 (narrowed by hand) | `ci-cua-relay-image`, `ci-cua-spacesd` |
 | `spacesd` | `libs/cua-spacesd/**` | 19 | `cd-image-linux`, `ci-cua-oci-spacesd`, `ci-cua-relay-image`, `ci-cua-sandbox-doctor`, `ci-cua-sdk`, `ci-cua-spacesd`, `ci-openkoalabot-example-tauri`, `ci-test-python`, `e2e-cua-sdk` |
-| `driver-rust` | `libs/cua-driver/rust/**` | 30 | `ci-check-docs`, `ci-cua-sandbox-doctor`, `ci-cua-spacesd`, `ci-rust-linux`, `ci-rust-macos`, `ci-rust-windows`, `e2e-cua-sdk`, `e2e-rust-linux` |
-| `driver` | `libs/cua-driver/**`, `libs/cua-driver-bench/**` | 35 | `ci-check-docs`, `ci-cua-sandbox-doctor`, `ci-cua-spacesd`, `ci-rust-linux`, `ci-rust-macos`, `ci-rust-windows`, `e2e-cua-sdk`, `e2e-rust-linux` |
+| `driver-rust` | `libs/cua-driver/rust/**` | 26 | `ci-check-docs`, `ci-cua-sandbox-doctor`, `ci-cua-spacesd`, `ci-rust-linux`, `ci-rust-macos`, `ci-rust-windows`, `e2e-cua-sdk` |
+| `driver` | `libs/cua-driver/**`, `libs/cua-driver-bench/**` | 33 | `ci-check-docs`, `ci-cua-sandbox-doctor`, `ci-cua-spacesd`, `ci-rust-linux`, `ci-rust-macos`, `ci-rust-windows`, `e2e-cua-sdk` |
 | `cua` | `libs/cua/**`, `tests/e2e/**` | 44 | `cd-image-linux`, `ci-check-docs`, `ci-cua-oci-spacesd`, `ci-cua-relay-image`, `ci-cua-sandbox-doctor`, `ci-cua-sdk`, `ci-cua-spaces-macos`, `ci-cua-spaces-web`, `ci-cua-spaces`, `ci-cua-spacesd`, `ci-openkoalabot-example-tauri`, `ci-test-python`, `e2b-bindings`, `e2e-cua-sdk` |
 | `images` | `libs/images/**`, `scripts/images/**` | 19 | `cd-image-linux`, `ci-check-docs`, `ci-cua-spaces-macos`, `ci-cua-spacesd`, `e2e-cua-sdk` |
 | `spaces-web` | `apps/cua-spaces-web/**`, `apps/cua-spaces-desktop/**` | 7 | `ci-cua-spaces-macos`, `ci-cua-spaces-web` |
@@ -344,10 +357,8 @@ The nightly **Flaky job scan** files a `flaky` issue for each job that failed an
   (`.github/scripts/ci_weekly_report.py`): push to green, green to merged, the `ci-gate` tail split into
   "waiting for the `local-ci` sign-off" and "other", release-PR wait, CD time per workflow, and the slowest
   test files. Run it by hand with `gh workflow run ci-weekly-report.yml`.
-- **The gate tail.** After the last other workflow finishes, `ci-gate` needs one confirming listing (10 s once
-  everything is complete) and then the `local-ci` sign-off, polled every 15 s for up to 75 minutes. A long tail is
-  almost always the sign-off queue on the Mac runner or a quarantined-flake rerun, not a poll interval; the
-  weekly report shows which.
+- **The gate tail.** After the last required workflow finishes, `ci-gate` confirms the list of runs and
+  checks the sign-off. It does not hold a runner waiting for the Mac sign-off queue.
 
 ## Urgent-fix lane
 

@@ -32,12 +32,18 @@
 //! variants of MoveTo / ClickPulse — see the wrapper around
 //! `apply_command_base` below.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
+use std::hash::{Hash, Hasher};
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use cua_driver_core::agent_cursor::{
+    overlay_unavailable_from_try_send, OverlayHostState, OverlayHostTracker,
+    OverlayUnavailableReason, DEFAULT_OVERLAY_STARTUP_TIMEOUT,
+};
 use cursor_overlay::{
     CursorConfig, CursorKey, KeyedOverlayCommand, MotionConfig, MsgOutcome, OverlayCommand,
     OverlayMsg, RenderEntry, RenderStateCore, ScreenFrame, SurfaceGeometry, ZOrderEnforcer,
@@ -84,6 +90,7 @@ static DISPLAY_LAYOUT: Mutex<Option<super::display_layout::DisplayLayout>> = Mut
 /// initializes the overlay but never hands it the main thread has no one to
 /// fire an arrival, so [`animate_cursor_to`] must not wait for one.
 static RENDER_LOOP_RUNNING: AtomicBool = AtomicBool::new(false);
+static OVERLAY_HOST: OverlayHostTracker = OverlayHostTracker::new();
 #[cfg(test)]
 const ARRIVAL_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -161,7 +168,6 @@ fn install_activation_repin_observer() {
         NSWorkspace, NSWorkspaceApplicationKey, NSWorkspaceDidActivateApplicationNotification,
     };
     use objc2_foundation::{NSNotification, NSOperationQueue};
-    use std::ptr::NonNull;
 
     let own_pid = std::process::id() as i32;
     let block = RcBlock::new(move |note: NonNull<NSNotification>| {
@@ -311,10 +317,9 @@ fn paint_surface<'a>(
 }
 
 /// The global region `[left, top, right, bottom]`, in whole points, that
-/// this frame paints: each drawn cursor's tile grown by its motion effects
-/// and focus rect, clamped to the screen. A custom theme may paint past the
-/// tile, so a drawn cursor with one takes the whole screen. `None` when
-/// nothing paints.
+/// this frame paints: each drawn cursor's tile grown by its theme artwork
+/// bounds, motion effects, and laid-out session badge, clamped to the screen.
+/// `None` when nothing paints.
 #[cfg(test)]
 fn paint_bounds(map: &RenderMap) -> Option<[f64; 4]> {
     cursor_paint_bounds(map.cursors.values(), main_geometry(map))
@@ -328,10 +333,11 @@ fn main_geometry(map: &RenderMap) -> SurfaceGeometry {
     )
 }
 
-fn cursor_paint_bounds<'a>(
-    cursors: impl Iterator<Item = &'a RenderState>,
-    geometry: SurfaceGeometry,
-) -> Option<[f64; 4]> {
+fn single_cursor_raw_bounds(rs: &RenderState, geometry: SurfaceGeometry) -> Option<[f64; 4]> {
+    let core = &rs.core;
+    if !finite_position(core.pos) || !core.is_revealed() || core.pinned_target_off_workspace {
+        return None;
+    }
     let mut bounds: Option<[f64; 4]> = None;
     let mut add = |[x0, y0, x1, y1]: [f64; 4]| {
         if ![x0, y0, x1, y1].iter().all(|v| v.is_finite()) {
@@ -345,48 +351,61 @@ fn cursor_paint_bounds<'a>(
     let f = geometry.frame;
     let (ox, oy, w, h) = (f.x, f.y, f.width, f.height);
     let scale = geometry.scale.max(1.0);
-    for rs in cursors {
-        let core = &rs.core;
-        if !finite_position(core.pos) || !core.is_revealed() || core.pinned_target_off_workspace {
-            continue;
-        }
-        if core
-            .theme
-            .as_ref()
-            .is_some_and(|theme| theme.id != cursor_overlay::DEFAULT_THEME_ID)
-        {
-            add([ox, oy, ox + w, oy + h]);
-        }
-        add([
-            core.pos.0 - CURSOR_TILE_MARGIN,
-            core.pos.1 - CURSOR_TILE_MARGIN,
-            core.pos.0 + CURSOR_TILE_MARGIN,
-            core.pos.1 + CURSOR_TILE_MARGIN,
-        ]);
-        // The badge is clamped into the screen, so near an edge it shifts
-        // away from the cursor.
-        if contains(f, core.pos) {
-            if let Some(layout) = cursor_overlay::session_badge_layout(core.session_badge_input(
-                (
-                    ((core.pos.0 - ox) * scale) as f32,
-                    ((core.pos.1 - oy) * scale) as f32,
-                ),
-                scale as f32,
-                Some(((w * scale) as f32, (h * scale) as f32)),
-            )) {
-                let rect = layout.rect;
-                add([
-                    ox + f64::from(rect.left()) / scale - BADGE_GLOW_PAD,
-                    oy + f64::from(rect.top()) / scale - BADGE_GLOW_PAD,
-                    ox + f64::from(rect.right()) / scale + BADGE_GLOW_PAD,
-                    oy + f64::from(rect.bottom()) / scale + BADGE_GLOW_PAD,
-                ]);
-            }
-        }
-        if let Some([x, y, w, h]) = core.effect_bounds() {
-            add([x, y, x + w, y + h]);
+    if let Some([x, y, bw, bh]) = core.theme_bounds() {
+        add([x, y, x + bw, y + bh]);
+    }
+    add([
+        core.pos.0 - CURSOR_TILE_MARGIN,
+        core.pos.1 - CURSOR_TILE_MARGIN,
+        core.pos.0 + CURSOR_TILE_MARGIN,
+        core.pos.1 + CURSOR_TILE_MARGIN,
+    ]);
+    // The badge is clamped into the screen, so near an edge it shifts
+    // away from the cursor.
+    if contains(f, core.pos) {
+        if let Some(layout) = cursor_overlay::session_badge_layout(core.session_badge_input(
+            (
+                ((core.pos.0 - ox) * scale) as f32,
+                ((core.pos.1 - oy) * scale) as f32,
+            ),
+            scale as f32,
+            Some(((w * scale) as f32, (h * scale) as f32)),
+        )) {
+            let rect = layout.rect;
+            add([
+                ox + f64::from(rect.left()) / scale - BADGE_GLOW_PAD,
+                oy + f64::from(rect.top()) / scale - BADGE_GLOW_PAD,
+                ox + f64::from(rect.right()) / scale + BADGE_GLOW_PAD,
+                oy + f64::from(rect.bottom()) / scale + BADGE_GLOW_PAD,
+            ]);
         }
     }
+    if let Some([x, y, ew, eh]) = core.effect_bounds() {
+        add([x, y, x + ew, y + eh]);
+    }
+    bounds
+}
+
+fn rects_intersect([ax0, ay0, ax1, ay1]: [f64; 4], [bx0, by0, bx1, by1]: [f64; 4]) -> bool {
+    ax0 < bx1 && ax1 > bx0 && ay0 < by1 && ay1 > by0
+}
+
+fn cursor_paint_bounds<'a>(
+    cursors: impl Iterator<Item = &'a RenderState>,
+    geometry: SurfaceGeometry,
+) -> Option<[f64; 4]> {
+    let mut bounds: Option<[f64; 4]> = None;
+    for rs in cursors {
+        let Some([x0, y0, x1, y1]) = single_cursor_raw_bounds(rs, geometry) else {
+            continue;
+        };
+        bounds = Some(match bounds {
+            None => [x0, y0, x1, y1],
+            Some([a, b, c, d]) => [a.min(x0), b.min(y0), c.max(x1), d.max(y1)],
+        });
+    }
+    let f = geometry.frame;
+    let (ox, oy, w, h) = (f.x, f.y, f.width, f.height);
     let [x0, y0, x1, y1] = bounds?;
     let left = x0.floor().clamp(ox, ox + w);
     let top = y0.floor().clamp(oy, oy + h);
@@ -395,13 +414,14 @@ fn cursor_paint_bounds<'a>(
     (right > left && bottom > top).then_some([left, top, right, bottom])
 }
 
+fn tile_has_pixels(tile: &PaintTile) -> bool {
+    tile.pixmap.pixels().iter().any(|pixel| pixel.alpha() > 0)
+}
+
 /// Whether any composed tile holds a visible pixel. The overlay windows stay
 /// ordered out while none does.
 fn tiles_have_pixels<'a>(tiles: impl IntoIterator<Item = &'a Option<PaintTile>>) -> bool {
-    tiles
-        .into_iter()
-        .flatten()
-        .any(|tile| tile.pixmap.pixels().iter().any(|pixel| pixel.alpha() > 0))
+    tiles.into_iter().flatten().any(tile_has_pixels)
 }
 
 /// One frame's pixels and where they sit on their display.
@@ -418,16 +438,16 @@ fn paint_tile(map: &RenderMap) -> Option<PaintTile> {
     paint_tile_for(map, main_geometry(map))
 }
 
+#[cfg(test)]
 fn paint_tile_for(map: &RenderMap, geometry: SurfaceGeometry) -> Option<PaintTile> {
     cursor_tile(map.cursors.values(), geometry)
 }
 
-/// The composed tile of `cursors` on one display.
-fn cursor_tile<'a>(
-    cursors: impl Iterator<Item = &'a RenderState> + Clone,
+fn rasterize_tile<'a>(
+    cursors: impl Iterator<Item = &'a RenderState>,
     geometry: SurfaceGeometry,
+    [left, top, right, bottom]: [f64; 4],
 ) -> Option<PaintTile> {
-    let [left, top, right, bottom] = cursor_paint_bounds(cursors.clone(), geometry)?;
     let scale = geometry.scale.max(1.0);
     let mut pixmap = tiny_skia::Pixmap::new(
         ((right - left) * scale).ceil() as u32,
@@ -450,6 +470,15 @@ fn cursor_tile<'a>(
         scale,
         pixmap,
     })
+}
+
+/// The composed tile of `cursors` on one display.
+fn cursor_tile<'a>(
+    cursors: impl Iterator<Item = &'a RenderState> + Clone,
+    geometry: SurfaceGeometry,
+) -> Option<PaintTile> {
+    let bounds = cursor_paint_bounds(cursors.clone(), geometry)?;
+    rasterize_tile(cursors, geometry, bounds)
 }
 
 /// Screen-global geometry kept beside the shared keyed render map
@@ -524,12 +553,12 @@ fn showable_pin(
         .find(|(_, pin)| pin.is_none_or(&live))
 }
 
-fn apply_msg(map: &mut RenderMap, msg: OverlayMsg) -> Option<CursorKey> {
+fn apply_msg(map: &mut RenderMap, msg: OverlayMsg) -> (Option<CursorKey>, bool) {
     let outcome = map.apply_msg(msg);
     if let MsgOutcome::Removed { key, .. } = &outcome {
         arrival_cancel(key);
     }
-    outcome.applied_key().cloned()
+    (outcome.applied_key().cloned(), outcome.is_dirty())
 }
 
 /// Initialise global overlay state (call once, before run_on_main_thread).
@@ -542,6 +571,7 @@ pub fn init(cfg: CursorConfig) {
             .expect("cursor overlay sender is initialized exactly once");
         *CMD_RX_CELL.lock().unwrap() = Some(rx);
         *ARRIVAL_TX.lock().unwrap() = Some(HashMap::new());
+        let enabled = cfg.enabled;
         *RENDER.lock().unwrap() = Some(RenderMap::new(
             cfg,
             MacScreen {
@@ -550,6 +580,11 @@ pub fn init(cfg: CursorConfig) {
                 backing_scale: 1.0,
             },
         ));
+        if enabled {
+            OVERLAY_HOST.mark_starting();
+        } else {
+            OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::NotEnabledByHost);
+        }
     });
     cua_driver_core::cursor_events::install_cursor_event_sink(std::sync::Arc::new(
         |event: cua_driver_core::cursor_events::CursorEvent| {
@@ -616,6 +651,57 @@ pub fn send_command(key: CursorKey, cmd: OverlayCommand) {
     }
 }
 
+/// Wait for any in-flight AppKit overlay startup to settle and verify that the
+/// render loop is live.
+pub async fn ensure_ready() -> Result<(), OverlayUnavailableReason> {
+    OVERLAY_HOST
+        .wait_ready_async(DEFAULT_OVERLAY_STARTUP_TIMEOUT)
+        .await?;
+    if !render_loop_running() {
+        OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::RendererStopped);
+        return Err(OverlayUnavailableReason::RendererStopped);
+    }
+    Ok(())
+}
+
+/// Enable or disable `key`'s cursor only when the live render loop accepts the
+/// command.
+pub async fn set_enabled(key: CursorKey, enabled: bool) -> Result<(), OverlayUnavailableReason> {
+    if key.is_empty() {
+        return Err(OverlayUnavailableReason::NotEnabledByHost);
+    }
+    if cua_driver_core::agent_cursor::overlay_suppressed(&key) {
+        return Err(OverlayUnavailableReason::SuppressedForSession);
+    }
+    ensure_ready().await?;
+    let result = set_enabled_with(CMD_TX.get(), &RENDER, key, enabled);
+    if result == Err(OverlayUnavailableReason::RendererStopped) {
+        OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::RendererStopped);
+    }
+    result
+}
+
+fn set_enabled_with(
+    sender: Option<&std::sync::mpsc::SyncSender<OverlayMsg>>,
+    render: &Mutex<Option<RenderMap>>,
+    key: CursorKey,
+    enabled: bool,
+) -> Result<(), OverlayUnavailableReason> {
+    let Some(tx) = sender else {
+        return Err(OverlayUnavailableReason::NotEnabledByHost);
+    };
+    let mut guard = render.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = guard.as_mut() else {
+        return Err(OverlayUnavailableReason::RendererStopped);
+    };
+    overlay_unavailable_from_try_send(tx.try_send(OverlayMsg::Cmd(KeyedOverlayCommand {
+        key: key.clone(),
+        cmd: OverlayCommand::SetEnabled(enabled),
+    })))?;
+    let _ = map.apply_command(key, OverlayCommand::SetEnabled(enabled));
+    Ok(())
+}
+
 /// Convenience for callsites not yet threaded with a session key: drives the
 /// seeded `"default"` cursor (the anonymous / one-shot identity).
 pub fn send_command_default(cmd: OverlayCommand) {
@@ -662,9 +748,8 @@ pub fn revive_cursor(key: CursorKey) {
     }
 }
 
-/// Return a snapshot of a cursor's current motion config (for use by
-/// set_agent_cursor_motion to apply partial overrides without losing other
-/// knobs). Reads the motion of the cursor `key`, falling back to the
+/// Snapshot motion for partial changes through `set_agent_cursor`.
+/// Read the motion of the cursor `key`, falling back to the
 /// `"default"` cursor's motion when that key has no own entry yet (e.g. a
 /// session whose first motion call precedes any move/enable).
 pub fn current_motion(key: &str) -> MotionConfig {
@@ -739,7 +824,7 @@ fn seed_start_if_unplaced(key: &CursorKey, target_x: f64, target_y: f64) -> bool
 /// in (it previously snapped silently via `ClickPulse`, invisible on a pure-AX
 /// run).
 pub async fn animate_cursor_to(key: CursorKey, x: f64, y: f64) {
-    animate_cursor_to_target(key, x, y, None).await;
+    animate_cursor_to_target(key, x, y, None);
 }
 
 /// Enqueue a cursor glide toward `(x, y)` without stalling the calling action.
@@ -747,7 +832,7 @@ pub async fn animate_cursor_to(key: CursorKey, x: f64, y: f64) {
 /// The overlay render loop glides and smoothly retargets the cursor trajectory
 /// concurrently, adapting duration to rapid interaction cadences so input
 /// dispatch never waits on visual arrival.
-pub async fn animate_cursor_to_target(key: CursorKey, x: f64, y: f64, target: Option<[f64; 4]>) {
+pub fn animate_cursor_to_target(key: CursorKey, x: f64, y: f64, target: Option<[f64; 4]>) {
     // Empty key is the explicit no-cursor sentinel → nothing to animate.
     if key.is_empty() {
         return;
@@ -791,7 +876,7 @@ pub(crate) async fn await_arrival(
     mut rx: tokio::sync::oneshot::Receiver<()>,
     render_loop_running: bool,
 ) -> bool {
-    let limit = cua_driver_core::step_pacing::glide_wait_limit(ARRIVAL_TIMEOUT);
+    let limit = cua_driver_core::pacing::glide_wait_limit(ARRIVAL_TIMEOUT);
     if limit.is_zero() {
         return render_loop_running && rx.try_recv().is_ok();
     }
@@ -859,11 +944,15 @@ pub fn run_on_main_thread() {
         let guard = RENDER.lock().unwrap();
         match guard.as_ref() {
             Some(m) => m.template.clone(),
-            None => return,
+            None => {
+                OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::NotEnabledByHost);
+                return;
+            }
         }
     };
 
     if !cfg.enabled {
+        OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::NotEnabledByHost);
         loop {
             std::thread::park();
         }
@@ -881,6 +970,7 @@ pub fn run_on_main_thread() {
             "no Window Server / graphic-session access — skipping cursor \
              overlay and running headless (issue #1724)"
         );
+        OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::NoGraphicAccess);
         loop {
             std::thread::park();
         }
@@ -946,13 +1036,494 @@ impl RenderEntry for RenderState {
         }
     }
 
-    /// The shared predicate (glide, spring, pulse, badge, resting motion,
-    /// idle fade) plus one macOS term: the opaque idle-hide countdown. The macOS loop parks on a blocking `recv` with no
-    /// deadline, so a reduced-motion cursor must keep frame ticks through the
-    /// countdown for its idle fade to start on time.
-    fn needs_frame_tick(&self) -> bool {
-        self.core.needs_frame_tick()
-            || (self.core.motion.idle_hide_ms > 0.0 && self.core.is_revealed())
+    // `needs_frame_tick` uses the shared default predicate. Stationary cursors
+    // waiting out their opaque idle-hide countdown park on `idle_fade_wait()`
+    // instead of repainting at 60 fps, matching Linux and Windows.
+}
+
+const DISPLAY_CHECK_INTERVAL: Duration = Duration::from_millis(250);
+const HOVER_POLL_INTERVAL: Duration = Duration::from_millis(80);
+const MIN_PARKED_WAIT: Duration = Duration::from_millis(1);
+/// Maximum cached tile bytes per display for a stationary looping custom theme.
+/// Cleared immediately when the surface hides, moves, fades, or rebuilds.
+const MAX_LOOP_CACHE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_LOOP_CACHE_ENTRIES: usize = 120;
+const MAX_SINGLE_CACHED_TILE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Whether `core` requires continuous 60 fps ticks (motion, click, badge
+/// animation, idle fade, or the floating default cursor). A non-floating
+/// multi-frame custom theme at rest is paced instead by
+/// [`RenderStateCore::next_theme_frame_wait`].
+fn cursor_needs_continuous_tick(core: &RenderStateCore) -> bool {
+    core.trajectory.is_some()
+        || core.click_t.is_some()
+        || core.click_age.is_some()
+        || core.session_badge_needs_frame_tick()
+        || core.idle_fade_in_progress()
+        || (core.has_resting_motion() && core.floats())
+}
+
+fn map_needs_continuous_tick(map: &RenderMap) -> bool {
+    map.cursors
+        .values()
+        .any(|rs| cursor_needs_continuous_tick(&rs.core))
+}
+
+fn map_next_theme_frame_wait(map: &RenderMap) -> Option<Duration> {
+    map.cursors
+        .values()
+        .filter_map(|rs| {
+            (!cursor_needs_continuous_tick(&rs.core))
+                .then(|| rs.core.next_theme_frame_wait())
+                .flatten()
+        })
+        .min()
+}
+
+fn parked_wait_timeout(
+    hover_poll_needed: bool,
+    idle_fade_wait: Option<Duration>,
+    theme_frame_wait: Option<Duration>,
+) -> Duration {
+    let mut timeout = if hover_poll_needed {
+        HOVER_POLL_INTERVAL
+    } else {
+        DISPLAY_CHECK_INTERVAL
+    };
+    if let Some(wait) = idle_fade_wait {
+        timeout = timeout.min(wait.max(MIN_PARKED_WAIT));
+    }
+    if let Some(wait) = theme_frame_wait {
+        timeout = timeout.min(wait.max(MIN_PARKED_WAIT));
+    }
+    timeout
+}
+
+/// Advance wall-clock timers that progress while the render loop is parked.
+///
+/// The idle-hide countdown is clamped to `fade_start` so a coarse wakeup
+/// never skips the 180 ms fade-out animation and pops the cursor out.
+fn advance_parked(map: &mut RenderMap, elapsed_dt: f64) {
+    let dt = if elapsed_dt.is_finite() {
+        elapsed_dt.max(0.0)
+    } else {
+        0.0
+    };
+    if dt == 0.0 {
+        return;
+    }
+    for rs in map.cursors.values_mut() {
+        let core = &mut rs.core;
+        core.advance_cadence_clock(dt);
+        if core.next_theme_frame_wait().is_some()
+            && core.visual.resolved_action == cursor_overlay::CursorAction::Idle
+        {
+            core.visual.tick(dt);
+        }
+        if !core.pressed && core.idle_fade_wait().is_some() {
+            let fade_start = core.motion.idle_hide_ms / 1000.0;
+            core.idle_secs = (core.idle_secs + dt).min(fade_start);
+        }
+    }
+}
+
+fn f64_bits(value: f64) -> u64 {
+    if value == 0.0 {
+        0
+    } else {
+        value.to_bits()
+    }
+}
+
+fn f32_bits(value: f32) -> u32 {
+    if value == 0.0 {
+        0
+    } else {
+        value.to_bits()
+    }
+}
+
+#[derive(Clone)]
+struct ThemePtr(Arc<cursor_overlay::CompiledTheme>);
+
+impl PartialEq for ThemePtr {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for ThemePtr {}
+
+impl Hash for ThemePtr {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(&self.0).hash(state);
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct BadgeSurfaceKey {
+    label: Option<String>,
+    delivery: Option<cursor_overlay::DeliveryModifier>,
+    target: Option<cursor_overlay::TargetModifier>,
+    label_alpha: u32,
+    chip_alpha: u32,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct CursorSurfaceKey {
+    cursor_id: String,
+    pos: [u64; 2],
+    heading: u64,
+    rotation: u64,
+    float: [u64; 3],
+    alpha: u32,
+    halo: bool,
+    action: cursor_overlay::CursorAction,
+    theme: Option<ThemePtr>,
+    frame_index: Option<usize>,
+    badge: Option<BadgeSurfaceKey>,
+}
+
+/// Complete visual identity of one composed display tile. Two frames with the
+/// same key produce identical pixels and layer geometry.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct SurfaceFrameKey {
+    display_origin: [u64; 2],
+    scale: u64,
+    bounds: [u64; 4],
+    cursors: Vec<CursorSurfaceKey>,
+}
+
+fn surface_frame_key<'a>(
+    cursors: impl Iterator<Item = &'a RenderState>,
+    geometry: SurfaceGeometry,
+    bounds: [f64; 4],
+) -> Option<SurfaceFrameKey> {
+    let scale = geometry.scale.max(1.0);
+    let f = geometry.frame;
+    let [left, top, right, bottom] = bounds;
+    let pm_w = ((right - left) * scale).ceil() as f32;
+    let pm_h = ((bottom - top) * scale).ceil() as f32;
+    let mut keys = Vec::new();
+    for rs in cursors {
+        let core = &rs.core;
+        let Some(raw) = single_cursor_raw_bounds(rs, geometry) else {
+            continue;
+        };
+        if !rects_intersect(raw, bounds) {
+            continue;
+        }
+        // Active trajectories and click effects vary continuously (including
+        // squish, trail, glow, magnet, and ripple); always rasterize them.
+        if core.trajectory.is_some() || core.click_age.is_some() {
+            return None;
+        }
+        let float = core.float_offset();
+        let action = core.painted_action();
+        let reduced = core.visual.reduced_motion == cursor_overlay::ReducedMotion::On;
+        let default_theme;
+        let theme_ref = match core.theme.as_deref() {
+            Some(theme) => theme,
+            None => {
+                default_theme = cursor_overlay::embedded_default_theme();
+                &*default_theme
+            }
+        };
+        let frame_index = theme_ref.animation_for_action(action).and_then(|anim| {
+            let idx = anim.frame_index(core.visual.elapsed_secs, reduced)?;
+            Some(anim.canonical_frame_index(idx))
+        });
+        let badge = if contains(f, core.pos) {
+            let px = ((core.pos.0 - left) * scale) as f32;
+            let py = ((core.pos.1 - top) * scale) as f32;
+            let input = core.session_badge_input((px, py), scale as f32, Some((pm_w, pm_h)));
+            let label_alpha = input.label_alpha.clamp(0.0, 1.0);
+            let chip_alpha = input.chip_alpha.clamp(0.0, 1.0);
+            let show_label = input.label.is_some() && label_alpha > 0.001;
+            let delivery = (chip_alpha > 0.001).then_some(input.delivery).flatten();
+            let target = (chip_alpha > 0.001).then_some(input.target).flatten();
+            (show_label || delivery.is_some() || target.is_some()).then(|| BadgeSurfaceKey {
+                label: show_label.then(|| input.label.unwrap().to_owned()),
+                delivery,
+                target,
+                label_alpha: f32_bits(label_alpha),
+                chip_alpha: f32_bits(chip_alpha),
+            })
+        } else {
+            None
+        };
+        keys.push(CursorSurfaceKey {
+            cursor_id: core.cfg.cursor_id.clone(),
+            pos: [f64_bits(core.pos.0), f64_bits(core.pos.1)],
+            heading: f64_bits(core.heading),
+            rotation: f64_bits(core.painted_rotation()),
+            float: [f64_bits(float.dx), f64_bits(float.dy), f64_bits(float.tilt)],
+            alpha: f32_bits(core.idle_alpha as f32),
+            halo: core.options().halo && core.effects_capable,
+            action,
+            theme: core.theme.as_ref().map(|t| ThemePtr(Arc::clone(t))),
+            frame_index,
+            badge,
+        });
+    }
+    Some(SurfaceFrameKey {
+        display_origin: [f64_bits(f.x), f64_bits(f.y)],
+        scale: f64_bits(scale),
+        bounds: [
+            f64_bits(left),
+            f64_bits(top),
+            f64_bits(right),
+            f64_bits(bottom),
+        ],
+        cursors: keys,
+    })
+}
+
+enum PresentedState {
+    Cleared { key: Option<SurfaceFrameKey> },
+    Painted { key: Option<SurfaceFrameKey> },
+}
+
+struct CachedTile<T> {
+    image: T,
+    frame: [f64; 4],
+    scale: f64,
+    bytes: usize,
+}
+
+enum SurfacePlan<T> {
+    Unchanged,
+    Clear {
+        key: Option<SurfaceFrameKey>,
+    },
+    Cached {
+        key: SurfaceFrameKey,
+        image: T,
+        frame: [f64; 4],
+        scale: f64,
+    },
+    Rasterize {
+        key: Option<SurfaceFrameKey>,
+        tile: PaintTile,
+    },
+}
+
+#[derive(Debug, PartialEq)]
+enum SurfaceUpdate<T> {
+    Unchanged,
+    Clear,
+    Present {
+        image: T,
+        frame: [f64; 4],
+        scale: f64,
+    },
+}
+
+struct SurfaceRenderCache<T> {
+    presented: PresentedState,
+    loop_cache: HashMap<SurfaceFrameKey, CachedTile<T>>,
+    loop_order: VecDeque<SurfaceFrameKey>,
+    loop_bytes: usize,
+}
+
+impl<T> Default for SurfaceRenderCache<T> {
+    fn default() -> Self {
+        Self {
+            presented: PresentedState::Cleared { key: None },
+            loop_cache: HashMap::new(),
+            loop_order: VecDeque::new(),
+            loop_bytes: 0,
+        }
+    }
+}
+
+impl<T: Clone> SurfaceRenderCache<T> {
+    fn has_pixels(&self) -> bool {
+        matches!(self.presented, PresentedState::Painted { .. })
+    }
+
+    fn clear_loop_cache(&mut self) {
+        self.loop_cache.clear();
+        self.loop_order.clear();
+        self.loop_bytes = 0;
+    }
+
+    fn insert_loop_cache(
+        &mut self,
+        key: SurfaceFrameKey,
+        image: T,
+        frame: [f64; 4],
+        scale: f64,
+        bytes: usize,
+    ) {
+        if bytes > MAX_SINGLE_CACHED_TILE_BYTES || self.loop_cache.contains_key(&key) {
+            return;
+        }
+        while self.loop_bytes + bytes > MAX_LOOP_CACHE_BYTES
+            || self.loop_cache.len() >= MAX_LOOP_CACHE_ENTRIES
+        {
+            let Some(oldest) = self.loop_order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.loop_cache.remove(&oldest) {
+                self.loop_bytes = self.loop_bytes.saturating_sub(removed.bytes);
+            }
+        }
+        self.loop_bytes += bytes;
+        self.loop_order.push_back(key.clone());
+        self.loop_cache.insert(
+            key,
+            CachedTile {
+                image,
+                frame,
+                scale,
+                bytes,
+            },
+        );
+    }
+
+    /// Decide under the render-map lock whether this surface is unchanged,
+    /// clears, reuses a cached looping frame, or must rasterize a new tile.
+    fn plan<'a>(
+        &mut self,
+        cursors: impl Iterator<Item = &'a RenderState> + Clone,
+        geometry: SurfaceGeometry,
+        allow_loop_cache: bool,
+    ) -> SurfacePlan<T> {
+        if !allow_loop_cache {
+            self.clear_loop_cache();
+        }
+        let Some(bounds) = cursor_paint_bounds(cursors.clone(), geometry) else {
+            self.clear_loop_cache();
+            return SurfacePlan::Clear { key: None };
+        };
+        let key = surface_frame_key(cursors.clone(), geometry, bounds);
+        if let Some(ref k) = key {
+            match &self.presented {
+                PresentedState::Painted { key: Some(prev) }
+                | PresentedState::Cleared { key: Some(prev) }
+                    if prev == k =>
+                {
+                    return SurfacePlan::Unchanged;
+                }
+                _ => {}
+            }
+            if allow_loop_cache {
+                if let Some(entry) = self.loop_cache.get(k) {
+                    return SurfacePlan::Cached {
+                        key: k.clone(),
+                        image: entry.image.clone(),
+                        frame: entry.frame,
+                        scale: entry.scale,
+                    };
+                }
+            }
+        }
+        match rasterize_tile(cursors, geometry, bounds) {
+            Some(tile) => SurfacePlan::Rasterize { key, tile },
+            None => SurfacePlan::Clear { key: None },
+        }
+    }
+
+    /// Finalize a plan outside the render-map lock, converting a freshly
+    /// rasterized pixmap via `build_image` only when it contains visible pixels.
+    fn finalize(
+        &mut self,
+        plan: SurfacePlan<T>,
+        allow_loop_cache: bool,
+        build_image: impl FnOnce(tiny_skia::Pixmap) -> Option<T>,
+    ) -> SurfaceUpdate<T> {
+        match plan {
+            SurfacePlan::Unchanged => SurfaceUpdate::Unchanged,
+            SurfacePlan::Clear { key } => {
+                let was_painted = self.has_pixels();
+                self.presented = PresentedState::Cleared { key };
+                if was_painted {
+                    SurfaceUpdate::Clear
+                } else {
+                    SurfaceUpdate::Unchanged
+                }
+            }
+            SurfacePlan::Cached {
+                key,
+                image,
+                frame,
+                scale,
+            } => {
+                self.presented = PresentedState::Painted { key: Some(key) };
+                SurfaceUpdate::Present {
+                    image,
+                    frame,
+                    scale,
+                }
+            }
+            SurfacePlan::Rasterize { key, tile } => {
+                if !tile_has_pixels(&tile) {
+                    let was_painted = self.has_pixels();
+                    self.presented = PresentedState::Cleared { key };
+                    return if was_painted {
+                        SurfaceUpdate::Clear
+                    } else {
+                        SurfaceUpdate::Unchanged
+                    };
+                }
+                let bytes = tile.pixmap.data().len();
+                let frame = tile.frame;
+                let scale = tile.scale;
+                let Some(image) = build_image(tile.pixmap) else {
+                    self.presented = if self.has_pixels() {
+                        PresentedState::Painted { key: None }
+                    } else {
+                        PresentedState::Cleared { key: None }
+                    };
+                    return SurfaceUpdate::Unchanged;
+                };
+                if allow_loop_cache {
+                    if let Some(ref k) = key {
+                        self.insert_loop_cache(k.clone(), image.clone(), frame, scale, bytes);
+                    }
+                }
+                self.presented = PresentedState::Painted { key };
+                SurfaceUpdate::Present {
+                    image,
+                    frame,
+                    scale,
+                }
+            }
+        }
+    }
+}
+
+/// Owned, retained `CGImageRef`.
+struct RetainedCgImage(NonNull<c_void>);
+
+// SAFETY: CoreGraphics documents `CGImage` as immutable and its reference
+// counting (`CGImageRetain` / `CGImageRelease`) as thread-safe.
+unsafe impl Send for RetainedCgImage {}
+unsafe impl Sync for RetainedCgImage {}
+
+impl RetainedCgImage {
+    fn as_ptr(&self) -> *mut c_void {
+        self.0.as_ptr()
+    }
+}
+
+impl Clone for RetainedCgImage {
+    fn clone(&self) -> Self {
+        extern "C" {
+            fn CGImageRetain(image: *mut c_void) -> *mut c_void;
+        }
+        let retained = unsafe { CGImageRetain(self.0.as_ptr()) };
+        Self(NonNull::new(retained).unwrap_or(self.0))
+    }
+}
+
+impl Drop for RetainedCgImage {
+    fn drop(&mut self) {
+        extern "C" {
+            fn CGImageRelease(image: *mut c_void);
+        }
+        unsafe { CGImageRelease(self.0.as_ptr()) };
     }
 }
 
@@ -1093,6 +1664,22 @@ unsafe fn run_appkit(_cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
     use objc2::runtime::AnyObject;
     use objc2::{class, msg_send};
 
+    // Settle OVERLAY_HOST if setup panics/unwinds before `cua-overlay-mac` or
+    // `NSApp.run()` exits. Earlier explicit `mark_unavailable` calls (such as
+    // `NoDisplay`, `SpawnFailed`, or `RendererStopped`) are preserved.
+    struct AppKitRunGuard;
+    impl Drop for AppKitRunGuard {
+        fn drop(&mut self) {
+            let reason = if OVERLAY_HOST.state() == OverlayHostState::Running {
+                OverlayUnavailableReason::RendererStopped
+            } else {
+                OverlayUnavailableReason::InitializationFailed
+            };
+            OVERLAY_HOST.mark_unavailable(reason);
+        }
+    }
+    let _run_guard = AppKitRunGuard;
+
     // ---- NSApplication ----
     // Verify main thread (MainThreadMarker is a zero-size compile-time token).
     let _mtm = objc2_foundation::MainThreadMarker::new()
@@ -1100,6 +1687,7 @@ unsafe fn run_appkit(_cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
 
     // AppKit uses Text Input Sources on this thread from here on.
     crate::input::input_source::main_thread_runs_event_loop();
+    crate::ax::main_thread::claim_driver_nsapp();
     let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
     // NSApplicationActivationPolicyProhibited = 2 (no Dock icon, no menu bar, never active)
     // setActivationPolicy: returns BOOL (success), not void.
@@ -1108,20 +1696,48 @@ unsafe fn run_appkit(_cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
     let _: () = msg_send![app, finishLaunching];
 
     let Ok(layout) = super::display_layout::active_layout(0) else {
+        tracing::warn!("macOS cursor overlay: no active display layout; overlay disabled");
+        OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::NoDisplay);
         return;
     };
     let surfaces = rebuild_surfaces(&layout, Vec::new());
-    RENDER_LOOP_RUNNING.store(true, Ordering::Release);
-    std::thread::spawn(move || {
-        render_loop(surfaces, layout, rx);
-        RENDER_LOOP_RUNNING.store(false, Ordering::Release);
-    });
+    let fallback_surfaces = surfaces.clone();
+    let spawn_result = std::thread::Builder::new()
+        .name("cua-overlay-mac".into())
+        .spawn(move || {
+            struct MacRenderLoopGuard;
+            impl Drop for MacRenderLoopGuard {
+                fn drop(&mut self) {
+                    RENDER_LOOP_RUNNING.store(false, Ordering::Release);
+                    if let Ok(mut guard) = RENDER.lock() {
+                        *guard = None;
+                    }
+                    OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::RendererStopped);
+                }
+            }
+            let _guard = MacRenderLoopGuard;
+            RENDER_LOOP_RUNNING.store(true, Ordering::Release);
+            OVERLAY_HOST.mark_running();
+            render_loop(surfaces, layout, rx);
+        });
+    if let Err(error) = spawn_result {
+        tracing::error!("macOS cursor overlay: failed to spawn render loop thread: {error}");
+        for surface in fallback_surfaces {
+            dispose_surface(surface);
+        }
+        OVERLAY_WINDOW_IDS.lock().unwrap().clear();
+        OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::SpawnFailed);
+        return;
+    }
 
     install_activation_repin_observer();
 
     // ---- NSApplication run loop (blocks until process exits) ----
+    let _main_loop = crate::ax::main_thread::enter_main_loop();
     let _: () = msg_send![app, run];
+    drop(_main_loop);
     OVERLAY_WINDOW_IDS.lock().unwrap().clear();
+    OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::RendererStopped);
 }
 
 fn render_loop(
@@ -1129,9 +1745,11 @@ fn render_loop(
     mut layout: super::display_layout::DisplayLayout,
     rx: std::sync::mpsc::Receiver<OverlayMsg>,
 ) {
-    let target_frame_ms = Duration::from_millis(16); // ~60 fps while pixels can change
-    let hover_poll_ms = Duration::from_millis(80);
+    let target_frame_ms = Duration::from_millis(16); // ~60 fps while pixels change continuously
     let mut last_tick = Instant::now();
+    let mut caches: Vec<SurfaceRenderCache<RetainedCgImage>> = (0..surfaces.len())
+        .map(|_| SurfaceRenderCache::default())
+        .collect();
     // Whether the last composed frame had pixels. The windows' order is in
     // OVERLAY_ORDER, and differs while a show waits for its pin target.
     let mut painted = false;
@@ -1141,8 +1759,10 @@ fn render_loop(
     // show can still order the windows in from a callback queued before it,
     // so hiding follows this, not only the settled state.
     let mut may_be_ordered_in = false;
-    let mut frame_tick_needed = false;
+    let mut continuous_tick_needed = false;
     let mut hover_poll_needed = false;
+    let mut idle_fade_wait: Option<Duration> = None;
+    let mut theme_frame_wait: Option<Duration> = None;
     // Repin bookkeeping: track last pinned wid and a frame counter for
     // the periodic defensive-repin (every ~60 active frames ≈ 1 s).
     let mut last_pinned: Option<u64> = None;
@@ -1151,41 +1771,29 @@ fn render_loop(
     let mut last_display_check = Instant::now();
 
     loop {
-        // When no cursor animation/fade is active, block until the MCP side
-        // sends a command. This is the idle-server fast path: no fullscreen
-        // pixmap allocation, no CGImage conversion, no 60fps wakeup.
-        let (first_msg, hover_poll_tick) = if frame_tick_needed {
+        // When no cursor needs continuous 60 fps updates, park on
+        // `recv_timeout` bounded by the earliest display check, hover poll,
+        // idle-hide deadline, or distinct resting-theme frame transition.
+        let (first_msg, hover_poll_tick) = if continuous_tick_needed {
             (None, hover_poll_needed)
-        } else if hover_poll_needed {
-            match rx.recv_timeout(hover_poll_ms) {
-                Ok(msg) => (Some(msg), true),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => (None, true),
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-            }
         } else {
-            match rx.recv_timeout(Duration::from_millis(250)) {
-                Ok(msg) => (Some(msg), false),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => (None, false),
-                Err(_) => break,
+            let timeout = parked_wait_timeout(hover_poll_needed, idle_fade_wait, theme_frame_wait);
+            match rx.recv_timeout(timeout) {
+                Ok(msg) => (Some(msg), hover_poll_needed),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => (None, hover_poll_needed),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
         };
 
-        let woke_from_idle = first_msg.is_some();
         let now = Instant::now();
-        let parked_dt = woke_from_idle.then(|| now.duration_since(last_tick).as_secs_f64());
-        let dt = if woke_from_idle {
-            // The blocking recv() above can span an arbitrarily long idle period.
-            // Do not charge that time to the first animation tick after a command;
-            // let the wake-up frame render the newly-applied state at t=0.
-            0.0
-        } else {
-            now.duration_since(last_tick).as_secs_f64().min(0.05)
-        };
+        let elapsed_dt = now.duration_since(last_tick).as_secs_f64();
         last_tick = now;
 
         let mut refit = false;
-        if last_display_check.elapsed() >= Duration::from_millis(250) {
+        let mut display_checked = false;
+        if last_display_check.elapsed() >= DISPLAY_CHECK_INTERVAL {
             last_display_check = now;
+            display_checked = true;
             if let Ok(reading) = super::display_layout::active_layout(layout.generation) {
                 if surfaces.is_empty() || reading != layout {
                     let previous: Vec<usize> = surfaces.iter().map(|s| s.win_ptr).collect();
@@ -1194,11 +1802,14 @@ fn render_loop(
                         layout = applied;
                     }
                     refit = true;
-                    // Replacement surfaces start ordered out; a failed rebuild
-                    // keeps the old ones as they were.
+                    // Replacement surfaces start ordered out with fresh empty
+                    // layers; a failed rebuild keeps the old ones as they were.
                     if surfaces.iter().map(|s| s.win_ptr).ne(previous) {
                         OVERLAY_ORDER.store(ORDERED_OUT, Ordering::Release);
                         may_be_ordered_in = false;
+                        caches.clear();
+                        caches.resize_with(surfaces.len(), SurfaceRenderCache::default);
+                        painted = false;
                     }
                 }
             }
@@ -1208,46 +1819,58 @@ fn render_loop(
         // `pinned_wid` follows the most-recently-updated cursor: a single
         // NSWindow can occupy only one z-band, so the last-active cursor's
         // target wins. `arrived` collects the keys whose path just ended.
+        let had_theme_wait = theme_frame_wait.is_some();
         let (
             mut pinned_wid,
             mut raise_unpinned,
             arrived,
             had_msg,
+            had_dirty_msg,
             hover_changed,
-            next_frame_tick_needed,
+            next_continuous_tick_needed,
             next_hover_poll_needed,
+            next_idle_fade_wait,
+            next_theme_frame_wait,
         ) = {
             let mut guard = RENDER.lock().unwrap();
             match guard.as_mut() {
                 Some(map) => {
-                    if let Some(idle_dt) = parked_dt {
-                        for rs in map.cursors.values_mut() {
-                            rs.core.advance_cadence_clock(idle_dt);
-                        }
+                    if !continuous_tick_needed {
+                        // Advance cadence, idle-hide countdown (clamped to
+                        // fade_start so the 180 ms fade is never skipped), and
+                        // resting theme playback before draining commands so a
+                        // newly arrived command still starts at dt = 0.
+                        advance_parked(map, elapsed_dt);
                     }
                     // Drain via get-or-create; track the last-touched key so we
                     // can read its pinned_wid after ticking.
                     let mut last_key: Option<CursorKey> = None;
                     let mut had_msg = false;
+                    let mut had_dirty_msg = false;
                     if let Some(msg) = first_msg {
                         had_msg = true;
-                        if let Some(k) = apply_msg(map, msg) {
+                        let (key, dirty) = apply_msg(map, msg);
+                        had_dirty_msg |= dirty;
+                        if let Some(k) = key {
                             last_key = Some(k);
                         }
                     }
                     while let Ok(msg) = rx.try_recv() {
                         had_msg = true;
-                        if let Some(k) = apply_msg(map, msg) {
+                        let (key, dirty) = apply_msg(map, msg);
+                        had_dirty_msg |= dirty;
+                        if let Some(k) = key {
                             last_key = Some(k);
                         }
                     }
-                    // Tick every cursor while an animation/fade is in progress
-                    // or immediately after a command changed render state. The
-                    // latter lets a just-created path/click/focus rect start on
-                    // this frame without waiting for the next 16ms tick.
+                    // Tick every cursor while a continuous animation/fade is in
+                    // progress, or at dt = 0 right after a dirty command so a
+                    // just-created path/click starts without waiting a frame.
                     let mut arrived: Vec<CursorKey> = Vec::new();
-                    if frame_tick_needed || had_msg {
-                        arrived = map.tick_all(dt);
+                    if continuous_tick_needed {
+                        arrived = map.tick_all(elapsed_dt.min(0.05));
+                    } else if had_dirty_msg {
+                        arrived = map.tick_all(0.0);
                     }
                     let pointer = if hover_poll_tick
                         || map
@@ -1285,7 +1908,17 @@ fn render_loop(
                         .and_then(|k| map.cursors.get(k))
                         .is_some_and(cursor_is_externally_visible)
                         && pinned.is_none();
-                    let next_frame_tick_needed = map.needs_frame_tick();
+                    let next_continuous_tick_needed = map_needs_continuous_tick(map);
+                    let next_theme_frame_wait = if next_continuous_tick_needed {
+                        None
+                    } else {
+                        map_next_theme_frame_wait(map)
+                    };
+                    let next_idle_fade_wait = if next_continuous_tick_needed {
+                        None
+                    } else {
+                        map.idle_fade_wait()
+                    };
                     let next_hover_poll_needed = map
                         .cursors
                         .values()
@@ -1295,9 +1928,12 @@ fn render_loop(
                         raise_unpinned,
                         arrived,
                         had_msg,
+                        had_dirty_msg,
                         hover_changed,
-                        next_frame_tick_needed,
+                        next_continuous_tick_needed,
                         next_hover_poll_needed,
+                        next_idle_fade_wait,
+                        next_theme_frame_wait,
                     )
                 }
                 None => break,
@@ -1309,14 +1945,21 @@ fn render_loop(
             arrival_fire(k);
         }
 
-        // ── Phase 2: composite one tile per display ─────────────────
-        // Render only when a command arrived or the previous/next tick can
-        // change pixels. A final frame is emitted as animations/fades finish so
-        // the layer is left in the completed/cleared state before blocking.
-        // The windows' visibility follows the composed pixels.
+        // ── Phase 2: composite changed tiles per display ─────────────────
+        // Each display's cache skips rasterization, `CGImage` allocation, and
+        // `CALayer.setContents:` whenever its visual state is unchanged, and
+        // reuses retained `CGImage`s across loops of a resting animated theme.
         let mut has_pixels = painted;
-        if had_msg || refit || hover_changed || frame_tick_needed || next_frame_tick_needed {
-            let tiles = {
+        let allow_loop_cache = !next_continuous_tick_needed && next_theme_frame_wait.is_some();
+        let check_surfaces = had_dirty_msg
+            || refit
+            || hover_changed
+            || continuous_tick_needed
+            || next_continuous_tick_needed
+            || had_theme_wait
+            || display_checked;
+        if check_surfaces {
+            let plans = {
                 let guard = RENDER.lock().unwrap();
                 let Some(map) = guard.as_ref() else {
                     break;
@@ -1324,14 +1967,28 @@ fn render_loop(
                 note_overlay_frame(map.cursors.values().any(cursor_may_paint));
                 surfaces
                     .iter()
-                    .map(|surface| (surface.layer_ptr, paint_tile_for(map, surface.geometry)))
+                    .zip(caches.iter_mut())
+                    .map(|(surface, cache)| {
+                        (
+                            surface.layer_ptr,
+                            cache.plan(map.cursors.values(), surface.geometry, allow_loop_cache),
+                        )
+                    })
                     .collect::<Vec<_>>()
             };
-            has_pixels = tiles_have_pixels(tiles.iter().map(|(_, tile)| tile));
-            painted = has_pixels;
-            for (layer, tile) in tiles {
-                dispatch_set_layer_contents(layer, tile);
+            for ((layer, plan), cache) in plans.into_iter().zip(caches.iter_mut()) {
+                match cache.finalize(plan, allow_loop_cache, pixmap_to_cgimage) {
+                    SurfaceUpdate::Unchanged => {}
+                    SurfaceUpdate::Clear => dispatch_set_layer_contents(layer, None),
+                    SurfaceUpdate::Present {
+                        image,
+                        frame,
+                        scale,
+                    } => dispatch_set_layer_contents(layer, Some((image, frame, scale))),
+                }
             }
+            has_pixels = caches.iter().any(SurfaceRenderCache::has_pixels);
+            painted = has_pixels;
         }
 
         let ordered_in = order_state() != ORDERED_OUT;
@@ -1385,7 +2042,10 @@ fn render_loop(
         // display, and ordering the windows in follows it.
         let pin_changed = pinned_wid != last_pinned;
         last_pinned = pinned_wid;
-        if show_pending || (has_pixels && (frame_tick_needed || had_msg || refit)) {
+        let repin_requested = REPIN_REQUESTED.load(Ordering::Acquire);
+        if show_pending
+            || (has_pixels && (continuous_tick_needed || had_msg || refit || repin_requested))
+        {
             let request = show_pending.then_some(show_request);
             repin_frames += 1;
             let requested = REPIN_REQUESTED.swap(false, Ordering::AcqRel);
@@ -1403,7 +2063,7 @@ fn render_loop(
                 may_be_ordered_in = true;
                 repin_frames = 0;
             } else if raise_unpinned || show_pending {
-                // A direct move_cursor has no target window to pin against.
+                // A desktop hover has no target window to pin against.
                 // Raise the normal-level, click-through overlay without
                 // activating the driver so a later foreground application
                 // cannot cover a standalone session cursor.
@@ -1415,9 +2075,11 @@ fn render_loop(
             }
         }
 
-        frame_tick_needed = next_frame_tick_needed;
+        continuous_tick_needed = next_continuous_tick_needed;
         hover_poll_needed = next_hover_poll_needed;
-        if frame_tick_needed {
+        idle_fade_wait = next_idle_fade_wait;
+        theme_frame_wait = next_theme_frame_wait;
+        if continuous_tick_needed {
             // Sleep remainder of frame budget.
             let elapsed = Instant::now().duration_since(last_tick);
             if let Some(remaining) = target_frame_ms.checked_sub(elapsed) {
@@ -1448,19 +2110,16 @@ fn cursor_is_externally_visible(state: &RenderState) -> bool {
         && state.core.idle_alpha >= 0.004
 }
 
-/// Place `tile` on the tile `CALayer` via `dispatch_async(main_queue, ...)`;
-/// `None` clears it.
-fn dispatch_set_layer_contents(layer_ptr: usize, tile: Option<PaintTile>) {
-    let (cg_image_ptr, frame, scale) = match tile {
-        Some(tile) => match pixmap_to_cgimage(&tile.pixmap) {
-            Some(p) => (p, tile.frame, tile.scale),
-            None => return,
-        },
-        None => (0, [0.0; 4], 1.0),
-    };
-
-    // Box the payload for the C callback.
-    let payload = Box::new((layer_ptr, cg_image_ptr, frame, scale));
+/// Place `contents` (`(image, frame, scale)`) on the tile `CALayer` via
+/// `dispatch_async(main_queue, ...)`; `None` clears it.
+fn dispatch_set_layer_contents(
+    layer_ptr: usize,
+    contents: Option<(RetainedCgImage, [f64; 4], f64)>,
+) {
+    type Payload = (usize, Option<(RetainedCgImage, [f64; 4], f64)>);
+    // Box the payload for the C callback. The owned `RetainedCgImage` drops
+    // (calling `CGImageRelease`) after `CATransaction::commit`.
+    let payload = Box::new((layer_ptr, contents));
 
     // GCD symbols from libdispatch (part of the macOS system library stubs).
     // `dispatch_get_main_queue()` is an inline C function; the underlying
@@ -1483,38 +2142,33 @@ fn dispatch_set_layer_contents(layer_ptr: usize, tile: Option<PaintTile>) {
         use objc2::{class, msg_send};
         use objc2_foundation::{NSPoint, NSRect, NSSize};
 
-        let (layer_ptr, cg_image_ptr, [x, top, w, h], scale): (usize, usize, [f64; 4], f64) =
-            *Box::from_raw(ctx as *mut _);
+        let (layer_ptr, contents): Payload = *Box::from_raw(ctx as *mut Payload);
         let layer = layer_ptr as *mut AnyObject;
         // A standalone layer animates frame and contents changes by default.
         let _: () = msg_send![class!(CATransaction), begin];
         let _: () = msg_send![class!(CATransaction), setDisableActions: true];
-        if cg_image_ptr != 0 {
-            let root: *mut AnyObject = msg_send![layer, superlayer];
-            let flipped: bool = msg_send![root, isGeometryFlipped];
-            let bounds: NSRect = msg_send![root, bounds];
-            let y = if flipped {
-                top
-            } else {
-                bounds.size.height - top - h
-            };
-            let frame = NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
-            let _: () = msg_send![layer, setContentsScale: scale];
-            let _: () = msg_send![layer, setFrame: frame];
-        }
-        // setContents: expects an `id` (type '@'), not a raw void pointer.
-        // CGImageRef is toll-free bridged to NSObject, so we cast it to *mut AnyObject.
-        let cg_id = cg_image_ptr as *mut AnyObject;
+        let cg_id = match contents.as_ref() {
+            Some((image, [x, top, w, h], scale)) => {
+                let root: *mut AnyObject = msg_send![layer, superlayer];
+                let flipped: bool = msg_send![root, isGeometryFlipped];
+                let bounds: NSRect = msg_send![root, bounds];
+                let y = if flipped {
+                    *top
+                } else {
+                    bounds.size.height - top - h
+                };
+                let frame = NSRect::new(NSPoint::new(*x, y), NSSize::new(*w, *h));
+                let _: () = msg_send![layer, setContentsScale: *scale];
+                let _: () = msg_send![layer, setFrame: frame];
+                // setContents: expects an `id` (type '@'), not a raw void pointer.
+                // CGImageRef is toll-free bridged to NSObject.
+                image.as_ptr() as *mut AnyObject
+            }
+            None => std::ptr::null_mut::<AnyObject>(),
+        };
         let _: () = msg_send![layer, setContents: cg_id];
         let _: () = msg_send![class!(CATransaction), commit];
-        if cg_image_ptr != 0 {
-            // Release the CGImage ref we retained in pixmap_to_cgimage.
-            CGImageRelease(cg_image_ptr as *mut c_void);
-        }
-    }
-
-    extern "C" {
-        fn CGImageRelease(image: *mut c_void);
+        drop(contents);
     }
 
     unsafe {
@@ -1627,8 +2281,68 @@ fn target_in_stack(target_wid: u64, windows: &[crate::windows::WindowInfo]) -> b
         .any(|window| u64::from(window.window_id) == target_wid && window.is_on_screen)
 }
 
+const NS_WINDOW_BELOW: i64 = -1;
+const NS_WINDOW_ABOVE: i64 = 1;
+
+/// Ordering action for pinning the layer-0 overlay relative to a target window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PinOrder {
+    /// Order immediately above `target_wid` (`NSWindowAbove`), optionally
+    /// following with `orderFrontRegardless` when `target_wid` is already the
+    /// frontmost visible normal window.
+    Above { target_wid: u64, raise_front: bool },
+    /// Order immediately below `anchor_wid` (`NSWindowBelow`) so the layer-0
+    /// overlay is not lifted above the frontmost app's top window while a
+    /// background target transiently sits above it.
+    Below { anchor_wid: u64 },
+}
+
+/// Choose how to order the overlay windows for `target_wid` given the live
+/// overlay-free layer-0 stack and WindowServer's frontmost pid. Returns `None`
+/// when `target_wid` is not an on-screen layer-0 window.
+fn plan_pin_order(
+    target_wid: u64,
+    frontmost_pid: Option<i32>,
+    windows: &[crate::windows::WindowInfo],
+) -> Option<PinOrder> {
+    if target_wid == 0 {
+        return None;
+    }
+    let target = windows.iter().find(|window| {
+        u64::from(window.window_id) == target_wid && window.is_on_screen && window.layer == 0
+    })?;
+    if let Some(front_pid) = frontmost_pid.filter(|&pid| pid != target.pid) {
+        let front_top = windows
+            .iter()
+            .filter(|window| {
+                window.window_id != 0
+                    && window.pid == front_pid
+                    && window.is_on_screen
+                    && window.layer == 0
+                    && window.bounds.width > 1.0
+                    && window.bounds.height > 1.0
+            })
+            .max_by_key(|window| window.z_index);
+        if let Some(front_top) = front_top {
+            if matches!(
+                (target.z_index, front_top.z_index),
+                (Some(target_z), Some(front_z)) if target_z > front_z
+            ) {
+                return Some(PinOrder::Below {
+                    anchor_wid: u64::from(front_top.window_id),
+                });
+            }
+        }
+    }
+    let raise_front = target_is_frontmost_visible_window(target_wid, frontmost_pid, windows);
+    Some(PinOrder::Above {
+        target_wid,
+        raise_front,
+    })
+}
+
 fn stack_without_overlays() -> Vec<crate::windows::WindowInfo> {
-    let mut windows = crate::windows::visible_windows();
+    let mut windows = crate::windows::visible_windows_without_spaces();
     windows.retain(|window| !is_overlay_window(window.window_id));
     windows
 }
@@ -1649,32 +2363,47 @@ fn dispatch_pin_above(win_ptrs: Vec<usize>, target_wid: u64, request: Option<u64
     }
 
     unsafe extern "C" fn reorder_cb(ctx: *mut c_void) {
-        let (win_ptrs, target_wid, raise_front, request): (Vec<usize>, u64, bool, Option<u64>) =
-            *Box::from_raw(ctx as *mut (Vec<usize>, u64, bool, Option<u64>));
-        // The target can close between the render thread's snapshot and this
-        // callback; ordering against its stale number would still lift the
-        // overlay above the user's front app.
-        let target_live = u32::try_from(target_wid)
-            .ok()
-            .and_then(crate::windows::describe_window)
-            .is_some_and(|window| window.layer == 0 && window.is_on_screen);
-        if !target_live {
+        let (win_ptrs, target_wid, request): (Vec<usize>, u64, Option<u64>) =
+            *Box::from_raw(ctx as *mut (Vec<usize>, u64, Option<u64>));
+        // Re-evaluate against the live stack on the main queue: the target or
+        // frontmost anchor can close, or a background target can transiently
+        // rise above the frontmost app, between the render thread's snapshot
+        // and this callback. Ordering against a stale number would still lift
+        // the overlay above the user's front app.
+        let windows = stack_without_overlays();
+        let Some(order) = plan_pin_order(target_wid, crate::apps::frontmost_pid(), &windows) else {
             settle_show(request, false);
             return;
-        }
+        };
         for win_ptr in win_ptrs {
             let win = win_ptr as *mut objc2::runtime::AnyObject;
-            // NSWindowAbove = 1; relativeTo: takes NSInteger (i64 on 64-bit)
-            let _: () = objc2::msg_send![win, orderWindow: 1i64 relativeTo: target_wid as i64];
+            match order {
+                PinOrder::Above {
+                    target_wid,
+                    raise_front,
+                } => {
+                    // relativeTo: takes NSInteger (i64 on 64-bit).
+                    let _: () = objc2::msg_send![
+                        win,
+                        orderWindow: NS_WINDOW_ABOVE relativeTo: target_wid as i64
+                    ];
 
-            // Tahoe can leave a normal-level transparent window behind an
-            // already-frontmost cross-process target even after the relative
-            // ordering request. `orderFrontRegardless` does not activate the
-            // driver app. Use it only when the exact target is already the
-            // frontmost visible normal window, so background browser actions
-            // do not put the overlay above the user's foreground app.
-            if raise_front {
-                let _: () = objc2::msg_send![win, orderFrontRegardless];
+                    // Tahoe can leave a normal-level transparent window behind an
+                    // already-frontmost cross-process target even after the relative
+                    // ordering request. `orderFrontRegardless` does not activate the
+                    // driver app. Use it only when the exact target is already the
+                    // frontmost visible normal window, so background browser actions
+                    // do not put the overlay above the user's foreground app.
+                    if raise_front {
+                        let _: () = objc2::msg_send![win, orderFrontRegardless];
+                    }
+                }
+                PinOrder::Below { anchor_wid } => {
+                    let _: () = objc2::msg_send![
+                        win,
+                        orderWindow: NS_WINDOW_BELOW relativeTo: anchor_wid as i64
+                    ];
+                }
             }
         }
         settle_show(request, true);
@@ -1685,13 +2414,11 @@ fn dispatch_pin_above(win_ptrs: Vec<usize>, target_wid: u64, request: Option<u64
     // has no place in the stack: AppKit orders a window relative to an unknown
     // window number above every window of its level, which put the agent
     // cursor over the user's front app. Keep the current order instead.
-    if !target_in_stack(target_wid, &windows) {
+    if target_wid == 0 || !target_in_stack(target_wid, &windows) {
         settle_show(request, false);
         return;
     }
-    let raise_front =
-        target_is_frontmost_visible_window(target_wid, crate::apps::frontmost_pid(), &windows);
-    let payload = Box::new((win_ptrs, target_wid, raise_front, request));
+    let payload = Box::new((win_ptrs, target_wid, request));
     unsafe {
         let main_queue = &raw const _dispatch_main_q as *const c_void;
         dispatch_async_f(
@@ -1728,16 +2455,15 @@ impl ZOrderEnforcer for MacZOrderEnforcer {
     }
 }
 
-/// Create a `CGImage` from a `tiny_skia::Pixmap` (premultiplied RGBA).
-/// Returns a `+1` retained pointer that the caller must release.
-fn pixmap_to_cgimage(pixmap: &tiny_skia::Pixmap) -> Option<usize> {
+/// Create an owned `CGImage` from a `tiny_skia::Pixmap` (premultiplied RGBA),
+/// transferring ownership of its pixel buffer without copying.
+fn pixmap_to_cgimage(pixmap: tiny_skia::Pixmap) -> Option<RetainedCgImage> {
     let w = pixmap.width() as usize;
     let h = pixmap.height() as usize;
     if w == 0 || h == 0 {
         return None;
     }
 
-    let data = pixmap.data();
     let bytes_per_row = w * 4;
 
     // tiny-skia produces premultiplied RGBA with bytes in memory order [R, G, B, A].
@@ -1783,21 +2509,21 @@ fn pixmap_to_cgimage(pixmap: &tiny_skia::Pixmap) -> Option<usize> {
             ) -> *mut c_void;
         }
 
-        // Copy the pixel data into a heap Vec; the data provider will own it
-        // and free it via release_pixel_data when the CGImage is released.
-        let copied: Vec<u8> = data.to_vec();
-        let len = copied.len();
-        let ptr = copied.as_ptr();
-        // Leak the Vec into a raw Box so we can pass it as the `info` opaque pointer.
-        let copied_box: *mut Vec<u8> = Box::into_raw(Box::new(copied));
+        // Move the pixmap's pixel buffer into a boxed Vec; the data provider
+        // owns it and frees it via release_pixel_data when the CGImage drops.
+        let pixels_box = Box::new(pixmap.take());
+        let len = pixels_box.len();
+        let ptr = pixels_box.as_ptr();
+        let info = Box::into_raw(pixels_box) as *mut c_void;
 
         let cs = CGColorSpaceCreateDeviceRGB();
-        let provider = CGDataProviderCreateWithData(
-            copied_box as *mut c_void,
-            ptr as *const c_void,
-            len,
-            Some(release_pixel_data), // frees copied_box when provider is released
-        );
+        let provider =
+            CGDataProviderCreateWithData(info, ptr as *const c_void, len, Some(release_pixel_data));
+        if provider.is_null() {
+            drop(Box::from_raw(info as *mut Vec<u8>));
+            CGColorSpaceRelease(cs);
+            return None;
+        }
         let img = CGImageCreate(
             w,
             h,
@@ -1814,13 +2540,9 @@ fn pixmap_to_cgimage(pixmap: &tiny_skia::Pixmap) -> Option<usize> {
 
         CGColorSpaceRelease(cs);
         CGDataProviderRelease(provider);
-        // Do NOT drop copied_box here — release_pixel_data owns it now.
+        // Do NOT drop info here — release_pixel_data owns it now.
 
-        if img.is_null() {
-            None
-        } else {
-            Some(img as usize)
-        }
+        NonNull::new(img).map(RetainedCgImage)
     }
 }
 
@@ -1950,7 +2672,7 @@ mod tests {
 
     #[test]
     fn neither_direct_nor_batched_steps_stall_on_cursor_glide() {
-        use cua_driver_core::step_pacing::{glide_wait_limit, scope, StepPacing};
+        use cua_driver_core::pacing::{glide_wait_limit, scope, StepPacing};
         let rt = runtime();
         // The sender stays alive and never fires: await_arrival returns immediately.
         let (_tx, rx) = tokio::sync::oneshot::channel::<()>();
@@ -2224,6 +2946,132 @@ mod tests {
     }
 
     #[test]
+    fn background_target_transiently_above_frontmost_pins_overlay_below_frontmost() {
+        let target_pid = 100;
+        let front_pid = 200;
+
+        // Background target sitting below the frontmost window stays pinned
+        // directly above the target without a fallback raise.
+        let below = vec![window(10, target_pid, 10), window(11, front_pid, 20)];
+        assert_eq!(
+            plan_pin_order(10, Some(front_pid), &below),
+            Some(PinOrder::Above {
+                target_wid: 10,
+                raise_front: false,
+            })
+        );
+
+        // Background target transiently raised above frontmost (e.g. an OS
+        // alert sheet lift) must not lift the layer-0 overlay above frontmost.
+        let raised = vec![window(10, target_pid, 30), window(11, front_pid, 20)];
+        assert_eq!(
+            plan_pin_order(10, Some(front_pid), &raised),
+            Some(PinOrder::Below { anchor_wid: 11 })
+        );
+
+        // Non-overlapping side-by-side windows still respect the layer-0
+        // stacking order against frontmost's top window.
+        let mut side_by_side = raised.clone();
+        side_by_side[1].bounds.x = 900.0;
+        assert_eq!(
+            plan_pin_order(10, Some(front_pid), &side_by_side),
+            Some(PinOrder::Below { anchor_wid: 11 })
+        );
+
+        // Compare against frontmost's top real layer-0 window, ignoring 1x1
+        // helper windows.
+        let mut tiny_helper = window(12, front_pid, 50);
+        tiny_helper.bounds.width = 1.0;
+        tiny_helper.bounds.height = 1.0;
+        let with_helper = vec![
+            window(10, target_pid, 30),
+            window(11, front_pid, 20),
+            tiny_helper,
+        ];
+        assert_eq!(
+            plan_pin_order(10, Some(front_pid), &with_helper),
+            Some(PinOrder::Below { anchor_wid: 11 })
+        );
+
+        // Target between two real frontmost windows stays pinned above itself
+        // because it is still below frontmost's top window; once above both, it
+        // pins below the topmost frontmost window.
+        let between = vec![
+            window(11, front_pid, 10),
+            window(10, target_pid, 20),
+            window(12, front_pid, 30),
+        ];
+        assert_eq!(
+            plan_pin_order(10, Some(front_pid), &between),
+            Some(PinOrder::Above {
+                target_wid: 10,
+                raise_front: false,
+            })
+        );
+        let above_both = vec![
+            window(11, front_pid, 10),
+            window(12, front_pid, 30),
+            window(10, target_pid, 40),
+        ];
+        assert_eq!(
+            plan_pin_order(10, Some(front_pid), &above_both),
+            Some(PinOrder::Below { anchor_wid: 12 })
+        );
+
+        // When the target itself belongs to the frontmost app, normal ordering
+        // (and fallback raise when unoccluded) still applies.
+        assert_eq!(
+            plan_pin_order(10, Some(target_pid), &raised),
+            Some(PinOrder::Above {
+                target_wid: 10,
+                raise_front: true,
+            })
+        );
+
+        // Missing, zero, off-screen, or non-layer-0 targets return None so we
+        // never order relative to an invalid window number.
+        assert_eq!(plan_pin_order(0, Some(front_pid), &raised), None);
+        assert_eq!(plan_pin_order(999, Some(front_pid), &raised), None);
+        let mut off_screen = window(10, target_pid, 30);
+        off_screen.is_on_screen = false;
+        assert_eq!(
+            plan_pin_order(
+                10,
+                Some(front_pid),
+                &[off_screen, window(11, front_pid, 20)]
+            ),
+            None
+        );
+        let mut non_normal = window(10, target_pid, 30);
+        non_normal.layer = 101;
+        assert_eq!(
+            plan_pin_order(
+                10,
+                Some(front_pid),
+                &[non_normal, window(11, front_pid, 20)]
+            ),
+            None
+        );
+
+        // No frontmost pid or no frontmost layer-0 window falls back to pinning
+        // above the target without `orderFrontRegardless`.
+        assert_eq!(
+            plan_pin_order(10, None, &raised),
+            Some(PinOrder::Above {
+                target_wid: 10,
+                raise_front: false,
+            })
+        );
+        assert_eq!(
+            plan_pin_order(10, Some(front_pid), &[window(10, target_pid, 30)]),
+            Some(PinOrder::Above {
+                target_wid: 10,
+                raise_front: false,
+            })
+        );
+    }
+
+    #[test]
     fn only_enabled_on_screen_cursor_is_externally_visible() {
         let mut map = empty_map();
         assert!(!cursor_is_externally_visible(&map.cursors["default"]));
@@ -2294,14 +3142,14 @@ mod tests {
         assert!(paint_tile_for(&map, main).is_some());
         assert!(!shows(&map, &[main]));
 
-        // A custom theme's tile covers the whole display even when its
-        // cursor is elsewhere.
+        // A compact custom theme's tile stays tight around its artwork instead
+        // of covering the whole display when its cursor is elsewhere.
         map.cursors.shift_remove("sessB");
         let mut theme = (*cursor_overlay::embedded_default_theme()).clone();
         theme.id = "com.example.custom".into();
         map.cursors.get_mut("sessA").unwrap().core.theme = Some(std::sync::Arc::new(theme));
         map.cursors.get_mut("sessA").unwrap().core.pos = (-2000.0, 30.0);
-        assert!(paint_tile_for(&map, main).is_some());
+        assert!(paint_tile_for(&map, main).is_none());
         assert!(!shows(&map, &[main]));
 
         // The idle fade's last frames fall below the painter's cutoff.
@@ -2329,7 +3177,10 @@ mod tests {
             Some(a.clone())
         );
 
-        assert_eq!(apply_msg(&mut map, OverlayMsg::Remove(a.clone())), None);
+        assert_eq!(
+            apply_msg(&mut map, OverlayMsg::Remove(a.clone())),
+            (None, true)
+        );
         assert_eq!(
             pin_owner(&map, Some(a.clone()), None, &displays),
             Some(b.clone())
@@ -2355,7 +3206,10 @@ mod tests {
         // Newest, standalone, and off every display.
         placed(&mut map, "sessC").core.pos = (-2000.0, 30.0);
         let a = "sessA".to_owned();
-        assert_eq!(apply_msg(&mut map, OverlayMsg::Remove(a.clone())), None);
+        assert_eq!(
+            apply_msg(&mut map, OverlayMsg::Remove(a.clone())),
+            (None, true)
+        );
         assert_eq!(
             pin_owner(&map, Some(a), None, &displays),
             Some("sessB".to_owned())
@@ -2416,8 +3270,8 @@ mod tests {
             [main].into_iter()
         ));
 
-        // A custom theme paints across the whole display wherever its anchor
-        // is; the probe follows the compositor's bounds for it.
+        // A custom theme uses its own tight artwork bounds, including when
+        // anchored off-display with geometry reaching across the seam.
         let mut theme = (*cursor_overlay::embedded_default_theme()).clone();
         theme.id = "com.example.custom".into();
         map.cursors.get_mut("sessA").unwrap().core.theme = Some(std::sync::Arc::new(theme));
@@ -2556,18 +3410,103 @@ mod tests {
         assert!(effect_frames > 0, "no frame played a motion effect");
     }
 
-    #[test]
-    fn a_custom_theme_paints_the_whole_screen() {
-        let mut map = empty_map();
-        placed(&mut map, "sessA");
-        map.platform.win_w = 400.0;
-        map.platform.win_h = 300.0;
-        assert_ne!(paint_bounds(&map), Some([0.0, 0.0, 400.0, 300.0]));
-
+    fn make_custom_theme(
+        id: &str,
+        frames: Vec<cursor_overlay::CompiledFrame>,
+    ) -> Arc<cursor_overlay::CompiledTheme> {
         let mut theme = (*cursor_overlay::embedded_default_theme()).clone();
-        theme.id = "com.example.custom".into();
-        map.cursors.get_mut("sessA").unwrap().core.theme = Some(std::sync::Arc::new(theme));
-        assert_eq!(paint_bounds(&map), Some([0.0, 0.0, 400.0, 300.0]));
+        theme.id = id.to_owned();
+        theme.actions.insert(
+            "idle".into(),
+            cursor_overlay::CompiledAnimation {
+                still_frame: 0,
+                frames,
+            },
+        );
+        Arc::new(theme)
+    }
+
+    fn rect_frame(
+        center: [f32; 2],
+        size: [f32; 2],
+        color: [u8; 4],
+        stroke: Option<cursor_overlay::CompiledStroke>,
+    ) -> cursor_overlay::CompiledFrame {
+        cursor_overlay::CompiledFrame {
+            commands: vec![cursor_overlay::CompiledDrawCommand {
+                geometries: vec![cursor_overlay::CompiledGeometry::Rectangle {
+                    center,
+                    size,
+                    roundness: 0.0,
+                }],
+                transform: cursor_overlay::CompiledTransform::default(),
+                opacity: 1.0,
+                fill: Some(color),
+                stroke,
+            }],
+        }
+    }
+
+    #[test]
+    fn custom_theme_tile_fits_its_artwork_instead_of_the_whole_screen() {
+        let mut map = empty_map();
+        map.platform.win_w = 1440.0;
+        map.platform.win_h = 900.0;
+        map.platform.backing_scale = 2.0;
+        placed(&mut map, "sessA").core.pos = (400.0, 300.0);
+        let default_bounds = paint_bounds(&map).expect("default tile");
+        assert_ne!(default_bounds, [0.0, 0.0, 1440.0, 900.0]);
+
+        // A renamed copy of `cua.default` gets the exact same tight tile.
+        let mut renamed = (*cursor_overlay::embedded_default_theme()).clone();
+        renamed.id = "com.example.custom".into();
+        map.cursors.get_mut("sessA").unwrap().core.theme = Some(Arc::new(renamed));
+        assert_eq!(paint_bounds(&map), Some(default_bounds));
+
+        // Oversized custom artwork (including thick mitered stroke) expands the
+        // tile to contain every painted pixel without inflating to full screen.
+        let oversized = make_custom_theme(
+            "com.example.oversized",
+            vec![rect_frame(
+                [500.0, 64.0],
+                [60.0, 40.0],
+                [255, 80, 40, 255],
+                Some(cursor_overlay::CompiledStroke {
+                    color: [255, 255, 255, 255],
+                    width: 12.0,
+                    line_cap: 3,
+                    line_join: 1,
+                }),
+            )],
+        );
+        map.platform.win_w = 600.0;
+        map.platform.win_h = 400.0;
+        map.platform.backing_scale = 1.0;
+        let core = &mut map.cursors.get_mut("sessA").unwrap().core;
+        core.pos = (180.0, 200.0);
+        core.theme = Some(oversized);
+        let expanded = paint_bounds(&map).expect("oversized tile");
+        assert!(
+            expanded[2] > 180.0 + CURSOR_TILE_MARGIN,
+            "expanded right edge {expanded:?} must exceed default margin"
+        );
+        assert!(
+            expanded[2] < 600.0 && expanded[1] > 0.0 && expanded[3] < 400.0,
+            "expanded tile {expanded:?} must stay smaller than the full display"
+        );
+        assert_tile_matches_full_screen(&map);
+
+        // Anchored off-display to the left, the oversized artwork still counts
+        // when it reaches across the seam into the main display, and returns
+        // None when moved completely past it.
+        let main = main_geometry(&map);
+        map.cursors.get_mut("sessA").unwrap().core.pos = (-100.0, 200.0);
+        assert!(cursor_paints_on_a_display(
+            &map.cursors["sessA"],
+            [main].into_iter()
+        ));
+        map.cursors.get_mut("sessA").unwrap().core.pos = (-1000.0, 200.0);
+        assert!(paint_tile_for(&map, main).is_none());
     }
 
     #[test]
@@ -2578,33 +3517,376 @@ mod tests {
         // With `cursor.float` off the cursor rests still; the default floats.
         cursor.core.options_override = Some(cursor_overlay::CursorOptions::NONE);
         assert!(!cursor.core.has_resting_motion());
+        assert!(!cursor.needs_frame_tick());
         cursor.core.options_override = Some(cursor_overlay::CursorOptions::default());
         assert!(cursor.core.has_resting_motion());
         assert!(map.needs_frame_tick());
+        assert!(map_needs_continuous_tick(&map));
 
         let cursor = map.cursors.get_mut("sessA").unwrap();
         cursor.core.motion.idle_hide_ms = 0.0;
         assert!(!map.needs_frame_tick(), "a never-hiding cursor rests still");
+        assert!(!map_needs_continuous_tick(&map));
     }
 
     #[test]
-    fn reduced_motion_countdown_keeps_macos_frames() {
+    fn reduced_motion_and_still_custom_theme_park_until_idle_fade() {
         let mut map = empty_map();
         let cursor = placed(&mut map, "sessA");
         cursor.core.visual.reduced_motion = cursor_overlay::ReducedMotion::On;
-        cursor.core.motion.idle_hide_ms = 20_000.0;
-        // The macOS loop has no idle deadline, so the opaque countdown ticks.
+        cursor.core.motion.idle_hide_ms = 15_000.0;
+        // Reduced-motion countdown parks on `idle_fade_wait()` instead of ticking at 60 fps.
         assert!(!cursor.core.needs_frame_tick());
-        assert!(cursor.needs_frame_tick());
-
-        cursor.core.motion.idle_hide_ms = 0.0;
         assert!(!cursor.needs_frame_tick());
-        // A retired focus-rect command draws nothing and keeps no frames alive.
-        cursor.core.options_override = Some(cursor_overlay::CursorOptions::NONE);
-        cursor.apply_command(OverlayCommand::ShowFocusRect(Some([0.0, 0.0, 10.0, 10.0])));
-        assert!(!cursor.needs_frame_tick());
+        assert!(!map_needs_continuous_tick(&map));
+        assert_eq!(map.idle_fade_wait(), Some(Duration::from_secs(15)));
 
-        cursor.core.idle_alpha = 0.0;
+        // Single-frame custom theme (even with ReducedMotion::Auto and default float)
+        // also parks during the 15 s countdown.
+        let mut renamed = (*cursor_overlay::embedded_default_theme()).clone();
+        renamed.id = "com.example.still".into();
+        let cursor = map.cursors.get_mut("sessA").unwrap();
+        cursor.core.visual.reduced_motion = cursor_overlay::ReducedMotion::Auto;
+        cursor.core.options_override = Some(cursor_overlay::CursorOptions::default());
+        cursor.core.theme = Some(Arc::new(renamed));
+        assert!(!cursor.needs_frame_tick());
+        assert!(!map_needs_continuous_tick(&map));
+        assert_eq!(map_next_theme_frame_wait(&map), None);
+        assert_eq!(
+            parked_wait_timeout(false, map.idle_fade_wait(), None),
+            DISPLAY_CHECK_INTERVAL
+        );
+        assert_eq!(
+            parked_wait_timeout(true, map.idle_fade_wait(), None),
+            HOVER_POLL_INTERVAL
+        );
+
+        // Parked advancement walks `idle_secs` without triggering the fade early.
+        advance_parked(&mut map, 10.0);
+        assert_eq!(map.cursors["sessA"].core.idle_secs, 10.0);
+        assert_eq!(map.cursors["sessA"].core.idle_alpha, 1.0);
+        assert!(!map_needs_continuous_tick(&map));
+        assert_eq!(map.idle_fade_wait(), Some(Duration::from_secs(5)));
+
+        // Advancing past `fade_start` clamps to `fade_start` so the 180 ms fade
+        // plays smoothly instead of popping out.
+        advance_parked(&mut map, 10.0);
+        assert_eq!(map.cursors["sessA"].core.idle_secs, 15.0);
+        assert_eq!(map.cursors["sessA"].core.idle_alpha, 1.0);
+        assert!(map.cursors["sessA"].core.idle_fade_in_progress());
+        assert!(map.needs_frame_tick());
+        assert!(map_needs_continuous_tick(&map));
+        assert_eq!(map.idle_fade_wait(), None);
+
+        // Ticking the fade runs to 0.0 and parks again.
+        for _ in 0..20 {
+            map.tick_all(1.0 / 60.0);
+        }
+        assert_eq!(map.cursors["sessA"].core.idle_alpha, 0.0);
         assert!(!map.needs_frame_tick(), "a fully hidden cursor must park");
+        assert!(!map_needs_continuous_tick(&map));
+
+        // A retired focus-rect command is not dirty and keeps no frames alive.
+        let cursor = map.cursors.get_mut("sessA").unwrap();
+        cursor.core.motion.idle_hide_ms = 0.0;
+        cursor.core.options_override = Some(cursor_overlay::CursorOptions::NONE);
+        assert_eq!(
+            apply_msg(
+                &mut map,
+                OverlayMsg::Cmd(KeyedOverlayCommand {
+                    key: "sessA".into(),
+                    cmd: OverlayCommand::ShowFocusRect(Some([0.0, 0.0, 10.0, 10.0])),
+                }),
+            ),
+            (Some("sessA".into()), false)
+        );
+        assert_eq!(apply_msg(&mut map, OverlayMsg::Wake), (None, false));
+        assert!(!map.needs_frame_tick());
+    }
+
+    #[test]
+    fn stationary_custom_theme_has_zero_redundant_redraws_and_rasterizations() {
+        let primary = SurfaceGeometry::new(ScreenFrame::new(0.0, 0.0, 1440.0, 900.0), 2.0);
+        let secondary = SurfaceGeometry::new(ScreenFrame::new(1440.0, 0.0, 1440.0, 900.0), 2.0);
+        let mut primary_cache: SurfaceRenderCache<u64> = SurfaceRenderCache::default();
+        let mut secondary_cache: SurfaceRenderCache<u64> = SurfaceRenderCache::default();
+        let next_id = AtomicU64::new(0);
+        let step = |cache: &mut SurfaceRenderCache<u64>,
+                    map: &RenderMap,
+                    geometry: SurfaceGeometry,
+                    allow_loop_cache: bool| {
+            let plan = cache.plan(map.cursors.values(), geometry, allow_loop_cache);
+            let rasterized = matches!(plan, SurfacePlan::Rasterize { .. });
+            let update = cache.finalize(plan, allow_loop_cache, |_pm| {
+                Some(next_id.fetch_add(1, Ordering::Relaxed) + 1)
+            });
+            (rasterized, update)
+        };
+
+        let mut map = empty_map();
+        let mut renamed = (*cursor_overlay::embedded_default_theme()).clone();
+        renamed.id = "com.example.still".into();
+        let theme = Arc::new(renamed);
+        let cursor = placed(&mut map, "sessA");
+        cursor.core.pos = (300.0, 200.0);
+        cursor.core.motion.idle_hide_ms = 15_000.0;
+        cursor.core.theme = Some(Arc::clone(&theme));
+
+        // First paint rasterizes once on primary; secondary stays unchanged (never cleared).
+        let (rast, upd) = step(&mut primary_cache, &map, primary, false);
+        assert!(rast);
+        assert!(matches!(upd, SurfaceUpdate::Present { image: 1, .. }));
+        assert_eq!(
+            step(&mut secondary_cache, &map, secondary, false),
+            (false, SurfaceUpdate::Unchanged)
+        );
+
+        // Repeated checks across the idle countdown, Wake, and same-theme re-assign
+        // produce zero rasterizations and zero layer updates.
+        for _ in 0..20 {
+            advance_parked(&mut map, 0.5);
+            assert_eq!(apply_msg(&mut map, OverlayMsg::Wake), (None, false));
+            assert_eq!(
+                step(&mut primary_cache, &map, primary, false),
+                (false, SurfaceUpdate::Unchanged)
+            );
+            assert_eq!(
+                step(&mut secondary_cache, &map, secondary, false),
+                (false, SurfaceUpdate::Unchanged)
+            );
+        }
+        assert_eq!(next_id.load(Ordering::Relaxed), 1);
+
+        // A 30-frame custom theme whose frames are all identical also stays at 0 redraws
+        // after its initial frame.
+        let identical = rect_frame([64.0, 64.0], [20.0, 20.0], [10, 200, 100, 255], None);
+        map.cursors.get_mut("sessA").unwrap().core.theme =
+            Some(make_custom_theme("com.example.dup", vec![identical; 30]));
+        assert!(!map_needs_continuous_tick(&map));
+        assert_eq!(map_next_theme_frame_wait(&map), None);
+        let (rast, upd) = step(&mut primary_cache, &map, primary, false);
+        assert!(rast);
+        assert!(matches!(upd, SurfaceUpdate::Present { image: 2, .. }));
+        for _ in 0..30 {
+            map.cursors.get_mut("sessA").unwrap().core.visual.tick(0.05);
+            assert_eq!(
+                step(&mut primary_cache, &map, primary, false),
+                (false, SurfaceUpdate::Unchanged)
+            );
+        }
+        assert_eq!(next_id.load(Ordering::Relaxed), 2);
+
+        // Hiding emits Clear exactly once, then Unchanged.
+        map.cursors.get_mut("sessA").unwrap().core.idle_alpha = 0.0;
+        assert_eq!(
+            step(&mut primary_cache, &map, primary, false),
+            (false, SurfaceUpdate::Clear)
+        );
+        assert!(!primary_cache.has_pixels());
+        assert_eq!(
+            step(&mut primary_cache, &map, primary, false),
+            (false, SurfaceUpdate::Unchanged)
+        );
+
+        // A freshly created cache (display rebuild) paints again.
+        map.cursors.get_mut("sessA").unwrap().core.idle_alpha = 1.0;
+        let mut rebuilt: SurfaceRenderCache<u64> = SurfaceRenderCache::default();
+        let (rast, upd) = step(&mut rebuilt, &map, primary, false);
+        assert!(rast);
+        assert!(matches!(upd, SurfaceUpdate::Present { image: 3, .. }));
+    }
+
+    #[test]
+    fn animated_and_low_frequency_custom_themes_pace_and_reuse_cached_frames() {
+        let primary = SurfaceGeometry::new(ScreenFrame::new(0.0, 0.0, 800.0, 600.0), 1.0);
+        let mut cache: SurfaceRenderCache<u64> = SurfaceRenderCache::default();
+        let next_id = AtomicU64::new(0);
+        let step = |cache: &mut SurfaceRenderCache<u64>, map: &RenderMap| {
+            let allow_loop_cache =
+                !map_needs_continuous_tick(map) && map_next_theme_frame_wait(map).is_some();
+            let plan = cache.plan(map.cursors.values(), primary, allow_loop_cache);
+            let rasterized = matches!(plan, SurfacePlan::Rasterize { .. });
+            let update = cache.finalize(plan, allow_loop_cache, |_pm| {
+                Some(next_id.fetch_add(1, Ordering::Relaxed) + 1)
+            });
+            (rasterized, update)
+        };
+
+        let frame_a = rect_frame([64.0, 64.0], [20.0, 20.0], [255, 0, 0, 255], None);
+        let frame_b = rect_frame([64.0, 64.0], [20.0, 20.0], [0, 0, 255, 255], None);
+        let mut slow_frames = vec![frame_a.clone(); 15];
+        slow_frames.extend(vec![frame_b.clone(); 15]);
+
+        let mut map = empty_map();
+        let cursor = placed(&mut map, "sessA");
+        cursor.core.pos = (300.0, 200.0);
+        cursor.core.motion.idle_hide_ms = 15_000.0;
+        cursor.core.visual.elapsed_secs = 0.0;
+        cursor.core.theme = Some(make_custom_theme("com.example.slow", slow_frames));
+
+        assert!(!map_needs_continuous_tick(&map));
+        let wait = map_next_theme_frame_wait(&map).unwrap();
+        assert!((wait.as_secs_f64() - 0.5).abs() < 1e-6);
+
+        // Frame A renders once at t = 0 and holds through t = 0.49 without re-rasterizing.
+        let (rast, upd) = step(&mut cache, &map);
+        assert!(rast);
+        assert!(matches!(upd, SurfaceUpdate::Present { image: 1, .. }));
+        for dt in [0.1, 0.15, 0.24] {
+            advance_parked(&mut map, dt);
+            assert_eq!(step(&mut cache, &map), (false, SurfaceUpdate::Unchanged));
+        }
+
+        // At t = 0.50 (frame 15 = B), rasterizes once and presents image 2.
+        advance_parked(&mut map, 0.02);
+        let (rast, upd) = step(&mut cache, &map);
+        assert!(rast);
+        assert!(matches!(upd, SurfaceUpdate::Present { image: 2, .. }));
+        advance_parked(&mut map, 0.25);
+        assert_eq!(step(&mut cache, &map), (false, SurfaceUpdate::Unchanged));
+
+        // Wrapping back to frame A (t >= 1.0) reuses cached image 1 with zero rasterization.
+        advance_parked(&mut map, 0.25);
+        let (rast, upd) = step(&mut cache, &map);
+        assert!(!rast, "second loop must reuse cached image");
+        assert!(matches!(upd, SurfaceUpdate::Present { image: 1, .. }));
+        assert_eq!(next_id.load(Ordering::Relaxed), 2);
+        assert_eq!(cache.loop_cache.len(), 2);
+
+        // Starting a MoveTo enters continuous mode, drops the loop cache, and renders.
+        map.apply_command(
+            "sessA".into(),
+            OverlayCommand::MoveTo {
+                x: 500.0,
+                y: 300.0,
+                end_heading_radians: std::f64::consts::FRAC_PI_4,
+                target: None,
+            },
+        );
+        assert!(map_needs_continuous_tick(&map));
+        let (rast, upd) = step(&mut cache, &map);
+        assert!(rast);
+        assert!(matches!(upd, SurfaceUpdate::Present { image: 3, .. }));
+        assert!(cache.loop_cache.is_empty());
+
+        // A never-hiding multi-frame custom theme freezes its visual clock while parked.
+        let cursor = map.cursors.get_mut("sessA").unwrap();
+        cursor.core.cancel_motion();
+        cursor.core.motion.idle_hide_ms = 0.0;
+        let frozen_t = cursor.core.visual.elapsed_secs;
+        advance_parked(&mut map, 1.0);
+        assert_eq!(map.cursors["sessA"].core.visual.elapsed_secs, frozen_t);
+
+        // `parked_wait_timeout` clamps to the earliest deadline and never returns 0.
+        assert_eq!(
+            parked_wait_timeout(
+                false,
+                Some(Duration::from_secs(10)),
+                Some(Duration::from_millis(33))
+            ),
+            Duration::from_millis(33)
+        );
+        assert_eq!(
+            parked_wait_timeout(
+                true,
+                Some(Duration::from_millis(120)),
+                Some(Duration::from_millis(500))
+            ),
+            HOVER_POLL_INTERVAL
+        );
+        assert_eq!(
+            parked_wait_timeout(false, Some(Duration::ZERO), None),
+            MIN_PARKED_WAIT
+        );
+    }
+
+    #[test]
+    fn pixmap_to_cgimage_transfers_buffer_and_supports_retain_clone() {
+        extern "C" {
+            fn CGImageGetWidth(image: *mut c_void) -> usize;
+            fn CGImageGetHeight(image: *mut c_void) -> usize;
+        }
+        let mut pm = tiny_skia::Pixmap::new(16, 24).unwrap();
+        pm.fill(tiny_skia::Color::from_rgba8(10, 20, 30, 255));
+        let img = pixmap_to_cgimage(pm).expect("valid CGImage");
+        let cloned = img.clone();
+        unsafe {
+            assert_eq!(CGImageGetWidth(img.as_ptr()), 16);
+            assert_eq!(CGImageGetHeight(img.as_ptr()), 24);
+            assert_eq!(CGImageGetWidth(cloned.as_ptr()), 16);
+        }
+        drop(img);
+        unsafe {
+            assert_eq!(CGImageGetHeight(cloned.as_ptr()), 24);
+        }
+        drop(cloned);
+    }
+
+    #[test]
+    fn set_enabled_with_rejects_unavailable_and_accepts_healthy_renderer() {
+        let render = Mutex::new(Some(RenderMap::new(
+            CursorConfig::default(),
+            MacScreen {
+                win_w: 1440.0,
+                win_h: 900.0,
+                backing_scale: 2.0,
+            },
+        )));
+        assert_eq!(
+            set_enabled_with(None, &render, "s".to_owned(), true),
+            Err(OverlayUnavailableReason::NotEnabledByHost)
+        );
+        assert!(!render
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .cursors
+            .contains_key("s"));
+
+        let (tx, _rx) = std::sync::mpsc::sync_channel::<OverlayMsg>(1);
+        let cleared: Mutex<Option<RenderMap>> = Mutex::new(None);
+        assert_eq!(
+            set_enabled_with(Some(&tx), &cleared, "s".to_owned(), true),
+            Err(OverlayUnavailableReason::RendererStopped)
+        );
+
+        let (tx, rx) = std::sync::mpsc::sync_channel::<OverlayMsg>(1);
+        drop(rx);
+        assert_eq!(
+            set_enabled_with(Some(&tx), &render, "s".to_owned(), false),
+            Err(OverlayUnavailableReason::RendererStopped)
+        );
+        assert!(render.lock().unwrap().as_ref().unwrap().is_enabled("s"));
+
+        let (tx, _rx) = std::sync::mpsc::sync_channel::<OverlayMsg>(1);
+        tx.try_send(OverlayMsg::Wake).unwrap();
+        assert_eq!(
+            set_enabled_with(Some(&tx), &render, "s".to_owned(), false),
+            Err(OverlayUnavailableReason::CommandQueueFull)
+        );
+        assert!(render.lock().unwrap().as_ref().unwrap().is_enabled("s"));
+
+        let (tx, rx) = std::sync::mpsc::sync_channel::<OverlayMsg>(4);
+        set_enabled_with(Some(&tx), &render, "alpha".to_owned(), false).unwrap();
+        assert!(!render.lock().unwrap().as_ref().unwrap().is_enabled("alpha"));
+        assert!(render.lock().unwrap().as_ref().unwrap().is_enabled("beta"));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(OverlayMsg::Cmd(KeyedOverlayCommand {
+                ref key,
+                cmd: OverlayCommand::SetEnabled(false),
+            })) if key == "alpha"
+        ));
+    }
+
+    #[tokio::test]
+    async fn set_enabled_refuses_human_origin_sessions() {
+        use cua_driver_core::agent_cursor::{forget_input_origin, set_input_origin, InputOrigin};
+        let session = "macos-overlay-human-set-enabled";
+        set_input_origin(session, InputOrigin::Human);
+        let result = set_enabled(session.to_owned(), true).await;
+        forget_input_origin(session);
+        assert_eq!(result, Err(OverlayUnavailableReason::SuppressedForSession));
     }
 }

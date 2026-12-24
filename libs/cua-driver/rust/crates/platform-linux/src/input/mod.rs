@@ -25,6 +25,10 @@ mod hover;
 pub mod interactive;
 mod mpx_keyboard;
 mod mpx_owner;
+mod xtest_drag;
+
+pub use xtest_drag::gtk3_drag_available;
+pub(crate) use xtest_drag::send_gtk3_drag;
 /// One-shot targeted pointer/keyboard delivery with explicit
 /// auto/background/foreground semantics (embedders).
 pub mod targeted;
@@ -41,6 +45,10 @@ pub use mpx_keyboard::{
     send_virtual_keyboard_text_paced, KeyboardDeliveryReport, MPX_UINPUT_PATH,
 };
 
+use crate::x11_mpx_pool::{
+    self, PairPreference, ParkedSlave, SlavePool, XiDevice, UINPUT_POINTER_SUFFIX,
+};
+use crate::x11_text_plan::{self, KEY_DELAY_MS, SPARE_KEYCODE_BIND_SETTLE, SPARE_KEYCODE_IDLE};
 use anyhow::{anyhow, bail, Context, Result};
 use evdev::uinput::VirtualDevice;
 use evdev::{AttributeSet, EventType, InputEvent, Key, RelativeAxisType};
@@ -60,12 +68,11 @@ use x11rb::rust_connection::RustConnection;
 
 const CLICK_DELAY_MS: u64 = 35;
 pub(crate) const DOUBLE_CLICK_DELAY_MS: u64 = 50;
-const KEY_DELAY_MS: u64 = 10;
 
 /// How `type_text` paces key delivery on X11 (see
-/// [`cua_driver_core::type_pacing`] for the shared contract). The default,
+/// [`cua_driver_core::pacing`] for the shared contract). The default,
 /// `delay_ms` 0, sends keys back to back with a server round trip every
-/// [`cua_driver_core::type_pacing::BATCH_UNITS`] keys. A positive `delay_ms`
+/// [`cua_driver_core::pacing::BATCH_UNITS`] keys. A positive `delay_ms`
 /// holds each key [`KEY_DELAY_MS`] and then waits `delay_ms`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TypePacing {
@@ -75,12 +82,12 @@ pub struct TypePacing {
 impl TypePacing {
     pub fn from_args(args: &serde_json::Value) -> Self {
         Self {
-            delay_ms: cua_driver_core::type_pacing::delay_from_args(args),
+            delay_ms: cua_driver_core::pacing::delay_from_args(args),
         }
     }
 
     pub fn is_batched(self) -> bool {
-        cua_driver_core::type_pacing::is_batched(self.delay_ms)
+        cua_driver_core::pacing::is_batched(self.delay_ms)
     }
 
     /// How long a key stays down before its release.
@@ -101,17 +108,10 @@ impl TypePacing {
     /// server round trip before the next one. Never in paced mode, where each
     /// key already has its own pause.
     pub(crate) fn batch_boundary(self, sent: usize) -> bool {
-        self.is_batched() && sent.is_multiple_of(cua_driver_core::type_pacing::BATCH_UNITS)
+        self.is_batched() && sent.is_multiple_of(cua_driver_core::pacing::BATCH_UNITS)
     }
 }
 const PING_TIMEOUT: Duration = Duration::from_secs(1);
-/// How long borrowed keycodes stay bound after the last key on them. X11
-/// has no signal that a client has translated a key event: Xlib and Qt look
-/// keys up in their own copy of the keymap, and a server round trip or a
-/// `_NET_WM_PING` answer does not prove the lookup happened. A client that
-/// looks a key up later than this after it was sent reads `NoSymbol`
-/// (pinned by `spare_keycode_restore_tests`).
-const SPARE_KEYCODE_IDLE: Duration = Duration::from_millis(150);
 static PING_SERIAL: AtomicU32 = AtomicU32::new(1);
 
 #[derive(Clone, Debug)]
@@ -205,11 +205,18 @@ struct MasterPointerIds {
     _slave_pointer_id: i32,
 }
 
+struct UinputPointer {
+    device: Arc<Mutex<VirtualDevice>>,
+    slave_id: i32,
+    device_name: String,
+}
+
 static MPX_POINTERS: OnceLock<Mutex<HashMap<String, MasterPointerIds>>> = OnceLock::new();
 /// Each session's master pointer name, so a removal can check that the
 /// session's device id still names its own pair.
 static MPX_POINTER_NAMES: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
-static UINPUT_POINTERS: OnceLock<Mutex<HashMap<String, Arc<Mutex<VirtualDevice>>>>> =
+static UINPUT_POINTERS: OnceLock<Mutex<HashMap<String, UinputPointer>>> = OnceLock::new();
+static POOLED_UINPUT_POINTERS: OnceLock<Mutex<SlavePool<Arc<Mutex<VirtualDevice>>>>> =
     OnceLock::new();
 static XLIB_THREADS_READY: OnceLock<Result<(), String>> = OnceLock::new();
 /// Serialises every MPX operation against the idle reaper (and each other),
@@ -220,10 +227,10 @@ static MPX_IDLE_REAPER: std::sync::Once = std::sync::Once::new();
 static MPX_CLICK_POPUPS: OnceLock<Mutex<HashMap<String, ClickPopups>>> = OnceLock::new();
 /// A session's master pair is released after this much inactivity;
 /// `end_session` and the startup recovery cover the explicit and crash cases.
-/// Releasing unplugs the session's uinput slaves, and re-plugging them on the
-/// next action costs a hotplug (per-call churn crashes LibreOffice VCL), so
-/// the pair must outlive the inter-action idle of a live session; a long
-/// terminal-only stretch leaves the pointer unused far past a few minutes.
+/// In pooling mode, healthy idle uinput slaves are parked in this process and
+/// reused by later sessions instead of destroyed and re-hotplugged (per-session
+/// churn emits uinput disconnects and XI2 hierarchy events); under
+/// [`REMOVE_MASTERS_ENV`], slaves are closed before removing the master pair.
 /// Pairs are pooled unless [`REMOVE_MASTERS_ENV`] is `1`; see [`release_master_pair`].
 const MPX_IDLE_TTL: Duration = Duration::from_secs(1800);
 const MPX_IDLE_REAPER_PERIOD: Duration = Duration::from_secs(60);
@@ -238,7 +245,6 @@ static MPX_NAME_COUNTER: AtomicU64 = AtomicU64::new(1);
 // evdev 0.12.2 asserts `name.len() + 1 < UINPUT_MAX_NAME_SIZE` while building
 // a device. Linux defines UINPUT_MAX_NAME_SIZE as 80, leaving 78 usable bytes.
 const EVDEV_UINPUT_NAME_MAX_BYTES: usize = 78;
-const UINPUT_POINTER_SUFFIX: &str = " uinput pointer";
 pub const UINPUT_UNAVAILABLE_CODE: &str = "uinput_unavailable";
 /// Result `path` for pointer actions delivered as real button events from the
 /// session's MPX virtual master pointer.
@@ -365,8 +371,43 @@ fn stale_cursor_ids(
         .collect()
 }
 
-fn uinput_pointers() -> &'static Mutex<HashMap<String, Arc<Mutex<VirtualDevice>>>> {
+fn uinput_pointers() -> &'static Mutex<HashMap<String, UinputPointer>> {
     UINPUT_POINTERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn uinput_pointer_device(cursor_id: &str) -> Option<Arc<Mutex<VirtualDevice>>> {
+    uinput_pointers()
+        .lock()
+        .unwrap()
+        .get(cursor_id)
+        .map(|pointer| pointer.device.clone())
+}
+
+fn pooled_uinput_pointers() -> &'static Mutex<SlavePool<Arc<Mutex<VirtualDevice>>>> {
+    POOLED_UINPUT_POINTERS.get_or_init(|| Mutex::new(SlavePool::new()))
+}
+
+fn park_uinput_pointer(pointer: UinputPointer) {
+    pooled_uinput_pointers().lock().unwrap().push(ParkedSlave {
+        slave_id: pointer.slave_id,
+        device_name: pointer.device_name,
+        device: pointer.device,
+    });
+}
+
+fn pooled_pointer_master_ids(display: *mut x11::xlib::Display) -> Vec<i32> {
+    if !MasterMode::current().takes_from_pool()
+        || pooled_uinput_pointers().lock().unwrap().is_empty()
+    {
+        return Vec::new();
+    }
+    let Ok(devices) = xi2_query_devices_info(display) else {
+        return Vec::new();
+    };
+    pooled_uinput_pointers()
+        .lock()
+        .unwrap()
+        .live_attachments(&devices, x11::xinput2::XISlavePointer)
 }
 
 fn master_pointer_name(cursor_id: &str) -> String {
@@ -379,7 +420,7 @@ fn master_pointer_name(cursor_id: &str) -> String {
     let prefix = "CUA ";
     let suffix = format!(" mp-{}-{nonce}", std::process::id());
     let max_cursor_bytes = EVDEV_UINPUT_NAME_MAX_BYTES
-        .saturating_sub(prefix.len() + suffix.len() + UINPUT_POINTER_SUFFIX.len());
+        .saturating_sub(prefix.len() + suffix.len() + x11_mpx_pool::MAX_UINPUT_SLAVE_SUFFIX_LEN);
     let cursor_id = sanitize_device_name(cursor_id);
     format!(
         "{prefix}{}{suffix}",
@@ -469,14 +510,14 @@ fn open_named_display(name: *const std::ffi::c_char) -> Result<*mut x11::xlib::D
     Ok(display)
 }
 
-fn xi2_query_devices(display: *mut x11::xlib::Display) -> Result<Vec<(i32, i32, String)>> {
+fn xi2_query_devices_info(display: *mut x11::xlib::Display) -> Result<Vec<XiDevice>> {
     let mut count = 0;
     let ptr =
         unsafe { x11::xinput2::XIQueryDevice(display, x11::xinput2::XIAllDevices, &mut count) };
     if ptr.is_null() {
         bail!("XIQueryDevice returned null");
     }
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
     for i in 0..count {
         let info = unsafe { *ptr.add(i as usize) };
         let name = if info.name.is_null() {
@@ -486,10 +527,23 @@ fn xi2_query_devices(display: *mut x11::xlib::Display) -> Result<Vec<(i32, i32, 
                 .to_string_lossy()
                 .into_owned()
         };
-        out.push((info.deviceid, info._use, name));
+        out.push(XiDevice {
+            device_id: info.deviceid,
+            use_: info._use,
+            attachment: info.attachment,
+            enabled: info.enabled != 0,
+            name,
+        });
     }
     unsafe { x11::xinput2::XIFreeDeviceInfo(ptr) };
     Ok(out)
+}
+
+fn xi2_query_devices(display: *mut x11::xlib::Display) -> Result<Vec<(i32, i32, String)>> {
+    Ok(xi2_query_devices_info(display)?
+        .into_iter()
+        .map(|device| (device.device_id, device.use_, device.name))
+        .collect())
 }
 
 fn x_server_vendor(display: *mut x11::xlib::Display) -> String {
@@ -662,6 +716,13 @@ pub fn real_pointer_input_available() -> bool {
     supported
 }
 
+fn reject_unsafe_hotplug_session(unsafe_hotplug_session: bool, recovery: &str) -> Result<()> {
+    if let Some(reason) = x11_mpx_pool::unsafe_hotplug_refusal(unsafe_hotplug_session, recovery) {
+        return Err(uinput_unavailable(reason));
+    }
+    Ok(())
+}
+
 fn ensure_master_pointer(cursor_id: &str) -> Result<MasterPointerIds> {
     ensure_master_pointer_for_session(cursor_id, crate::desktop::kde_x11())
 }
@@ -670,11 +731,10 @@ fn ensure_master_pointer_for_session(
     cursor_id: &str,
     unsafe_hotplug_session: bool,
 ) -> Result<MasterPointerIds> {
-    if unsafe_hotplug_session {
-        return Err(uinput_unavailable(
-            "disabled on KDE Plasma X11; retry with delivery_mode='foreground'",
-        ));
-    }
+    reject_unsafe_hotplug_session(
+        unsafe_hotplug_session,
+        "retry with delivery_mode='foreground'",
+    )?;
 
     if let Some(ids) = mpx_pointers().lock().unwrap().get(cursor_id).copied() {
         return Ok(ids);
@@ -686,8 +746,61 @@ fn ensure_master_pointer_for_session(
     result
 }
 
-/// Plug in the session's uinput pointer, take a master pair (from the pool unless
-/// [`REMOVE_MASTERS_ENV`] is `1`, else a fresh one), and attach the pointer to it.
+fn plug_fresh_uinput_pointer(
+    display: *mut x11::xlib::Display,
+    base: &str,
+) -> Result<UinputPointer> {
+    let device_name = normalize_uinput_device_name(&slave_pointer_name(base));
+    let device = create_uinput_pointer(&device_name)?;
+    let slave_id = wait_for_slave_id(
+        display,
+        &device_name,
+        x11::xinput2::XISlavePointer,
+        Duration::from_secs(5),
+    )?;
+    Ok(UinputPointer {
+        device: Arc::new(Mutex::new(device)),
+        slave_id,
+        device_name,
+    })
+}
+
+fn acquire_pointer_for_claimed_pair(
+    display: *mut x11::xlib::Display,
+    base: &str,
+    pair: &ClaimedPair,
+) -> Result<(UinputPointer, bool)> {
+    let devices = xi2_query_devices_info(display)?;
+    let reused = pooled_uinput_pointers().lock().unwrap().take_matching(
+        &devices,
+        x11::xinput2::XISlavePointer,
+        pair.pointer_id,
+    );
+    if let Some((parked, attachment)) = reused {
+        if x11_mpx_pool::needs_reattach(attachment, pair.pointer_id) {
+            attach_slave_to_master(display, parked.slave_id, pair.pointer_id)?;
+            set_flat_pointer_accel(display, parked.slave_id);
+        }
+        return Ok((
+            UinputPointer {
+                device: parked.device,
+                slave_id: parked.slave_id,
+                device_name: parked.device_name,
+            },
+            true,
+        ));
+    }
+    // Every parked pointer vanished between the pre-claim scan and claim.
+    let pointer = plug_fresh_uinput_pointer(display, base)?;
+    attach_slave_to_master(display, pointer.slave_id, pair.pointer_id)?;
+    set_flat_pointer_accel(display, pointer.slave_id);
+    Ok((pointer, false))
+}
+
+/// Reuse a parked uinput pointer when one is still live in pooling mode (or
+/// plug a fresh one in first on a server with no parked pointer), take a master
+/// pair (from the pool unless [`REMOVE_MASTERS_ENV`] is `1`, else a fresh one),
+/// and attach the pointer when it is not already attached to that master.
 fn take_master_pair(display: *mut x11::xlib::Display, cursor_id: &str) -> Result<MasterPointerIds> {
     let mut major = 2;
     let mut minor = 3;
@@ -696,41 +809,48 @@ fn take_master_pair(display: *mut x11::xlib::Display, cursor_id: &str) -> Result
         bail!("XIQueryVersion failed with status {rc}");
     }
 
-    let base = master_pointer_name(cursor_id);
-    let device_name = slave_pointer_name(&base);
-    // The uinput slave must show up as an X device before any master pair is
-    // taken or added. A server without uinput hotplug (no udev/libinput) then
-    // fails here with its hierarchy untouched, and never gains a pair that
-    // could only be removed again.
-    let uinput_device = create_uinput_pointer(&device_name)?;
-    let slave_pointer_id = wait_for_slave_id(
-        display,
-        &device_name,
-        x11::xinput2::XISlavePointer,
-        Duration::from_secs(5),
-    )?;
     let mode = MasterMode::current();
-    let pair = if mode.takes_from_pool() {
-        claim_master_pair(display, &base)?
+    let base = master_pointer_name(cursor_id);
+    let live_attachments = pooled_pointer_master_ids(display);
+    let (pair, pointer, reused_slave) = if !live_attachments.is_empty() {
+        // A live parked uinput pointer already proves this X server hotplugs
+        // uinput devices. Prefer a claimable master pair it is already attached
+        // to so reuse emits no XIChangeHierarchy request at all.
+        let pair =
+            MasterEvents::Core.take(display, &base, PairPreference::Prefer(&live_attachments))?;
+        match acquire_pointer_for_claimed_pair(display, &base, &pair) {
+            Ok((pointer, reused_slave)) => (pair, pointer, reused_slave),
+            Err(error) => {
+                mode.retire(display, pair.pointer_id, &pair.pointer_name);
+                return Err(error);
+            }
+        }
     } else {
-        add_master_pair(display, &base)?
+        // The uinput slave must show up as an X device before any master pair
+        // is taken or added. A server without uinput hotplug (no udev/libinput)
+        // then fails here with its hierarchy untouched, and never gains a pair
+        // that could only be removed again.
+        let pointer = plug_fresh_uinput_pointer(display, &base)?;
+        let pair = MasterEvents::Core.take(display, &base, PairPreference::Any)?;
+        if let Err(error) = attach_slave_to_master(display, pointer.slave_id, pair.pointer_id) {
+            mode.retire(display, pair.pointer_id, &pair.pointer_name);
+            return Err(error);
+        }
+        set_flat_pointer_accel(display, pointer.slave_id);
+        (pair, pointer, false)
     };
-    if let Err(error) = attach_slave_to_master(display, slave_pointer_id, pair.pointer_id) {
-        mode.retire(display, pair.pointer_id, &pair.pointer_name);
-        return Err(error);
-    }
-    set_flat_pointer_accel(display, slave_pointer_id);
     tracing::debug!(
         cursor_id,
         pointer_id = pair.pointer_id,
         added = pair.added,
+        reused_slave,
         "took MPX master pair"
     );
 
     let ids = MasterPointerIds {
         pointer_id: pair.pointer_id,
         keyboard_id: pair.keyboard_id,
-        _slave_pointer_id: slave_pointer_id,
+        _slave_pointer_id: pointer.slave_id,
     };
     mpx_pointers()
         .lock()
@@ -743,7 +863,7 @@ fn take_master_pair(display: *mut x11::xlib::Display, cursor_id: &str) -> Result
     uinput_pointers()
         .lock()
         .unwrap()
-        .insert(cursor_id.to_owned(), Arc::new(Mutex::new(uinput_device)));
+        .insert(cursor_id.to_owned(), pointer);
     Ok(ids)
 }
 
@@ -825,18 +945,23 @@ fn spawn_popup_waiter(cursor_id: String, remove_by: Instant) -> Result<()> {
     Ok(())
 }
 
-/// Release the session's master pair. The uinput slaves are unplugged (closing
-/// their fds removes them from the server), then the pair is pooled, its cursor
-/// parked and its holder mark cleared, or removed under [`REMOVE_MASTERS_ENV`].
+/// Release the session's master pair.
 ///
-/// Unless [`REMOVE_MASTERS_ENV`] is `1`, never `XIRemoveMaster`: every Qt 6.5+ client on the
-/// display segfaults when any master device is removed (QTBUG-146876,
-/// trycua/cua#7325), and mutter 42.x crashes on the hierarchy churn. Pairs
-/// live until the X server exits, as many as sessions that ever held one at
-/// the same time, the pattern long-lived MPX tools use.
+/// In pooling mode (default), healthy idle uinput slaves whose master is still
+/// live are parked inside this process for reuse by later sessions (closed once
+/// when the process exits, avoiding kernel uinput disconnect/hotplug and XI2
+/// hierarchy churn on every session end or idle expiry); slaves with stuck
+/// buttons/modifiers or a vanished master are closed immediately so the kernel
+/// clears them. The master pair itself is parked and its holder mark cleared.
+///
+/// Unless [`REMOVE_MASTERS_ENV`] is `1`, never `XIRemoveMaster`: every Qt 6.5+
+/// client on the display segfaults when any master device is removed
+/// (QTBUG-146876, trycua/cua#7325), and mutter 42.x crashes on the hierarchy
+/// churn. Under [`REMOVE_MASTERS_ENV`], the uinput slaves are closed before
+/// removing the pair so Xorg does not return them to the virtual core devices.
 fn release_master_pair(cursor_id: &str) {
-    uinput_pointers().lock().unwrap().remove(cursor_id);
-    mpx_keyboard::unplug_keyboard(cursor_id);
+    let pointer = uinput_pointers().lock().unwrap().remove(cursor_id);
+    let keyboard = mpx_keyboard::take_keyboard(cursor_id);
     let pointer_name = mpx_pointer_names()
         .lock()
         .unwrap()
@@ -849,10 +974,35 @@ fn release_master_pair(cursor_id: &str) {
     let Ok(display) = open_display() else {
         return;
     };
-    MasterMode::current().retire(display, ids.pointer_id, &pointer_name);
+    let mode = MasterMode::current();
+    let (mut parked_pointer, mut parked_keyboard) = (false, false);
+    if mode.takes_from_pool() && (pointer.is_some() || keyboard.is_some()) {
+        let state = try_virtual_master_input_state(display, ids.pointer_id);
+        let master_live = state.is_some();
+        let pointer_idle = state.as_ref().is_some_and(|(held, _)| held.is_empty());
+        let keyboard_idle = state.as_ref().is_some_and(|(_, mods)| mods.base == 0);
+        if let Some(pointer) =
+            pointer.filter(|_| x11_mpx_pool::should_park_uinput(true, master_live, pointer_idle))
+        {
+            park_uinput_pointer(pointer);
+            parked_pointer = true;
+        }
+        if let Some(keyboard) =
+            keyboard.filter(|_| x11_mpx_pool::should_park_uinput(true, master_live, keyboard_idle))
+        {
+            mpx_keyboard::park_keyboard(keyboard);
+            parked_keyboard = true;
+        }
+    } else {
+        drop(pointer);
+        drop(keyboard);
+    }
+    mode.retire(display, ids.pointer_id, &pointer_name);
     tracing::debug!(
         cursor_id,
         pointer_id = ids.pointer_id,
+        parked_pointer,
+        parked_keyboard,
         "released MPX master pair"
     );
     unsafe { x11::xlib::XCloseDisplay(display) };
@@ -1039,9 +1189,46 @@ fn with_server_grabbed<T>(
     }
 }
 
+/// XIAddMaster's send_core is fixed for the lifetime of a master. A core
+/// button event would trip click-to-focus grabs even on a later pool reuse.
+/// Keep XI-only pairs out of the core pool (including older driver processes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MasterEvents {
+    Core,
+    XiOnly,
+}
+
+impl MasterEvents {
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Core => "CUA ",
+            Self::XiOnly => "CUA-XI2 ",
+        }
+    }
+
+    fn take(
+        self,
+        display: *mut x11::xlib::Display,
+        base: &str,
+        preference: PairPreference<'_>,
+    ) -> Result<ClaimedPair> {
+        let base = base.replacen(Self::Core.prefix(), self.prefix(), 1);
+        if MasterMode::current().takes_from_pool() {
+            claim_master_pair(display, &base, self, preference)
+        } else {
+            add_master_pair(display, &base, self)
+        }
+    }
+}
+
 /// Take a free master pair (or one whose holder is provably gone) and mark it
 /// as ours; add a new pair named `base` only when none can be taken.
-fn claim_master_pair(display: *mut x11::xlib::Display, base: &str) -> Result<ClaimedPair> {
+fn claim_master_pair(
+    display: *mut x11::xlib::Display,
+    base: &str,
+    events: MasterEvents,
+    preference: PairPreference<'_>,
+) -> Result<ClaimedPair> {
     let current = mpx_owner::Owner::current().ok();
     let mark = own_holder_mark(current.as_ref());
     let atom = holder_atom(display);
@@ -1049,8 +1236,9 @@ fn claim_master_pair(display: *mut x11::xlib::Display, base: &str) -> Result<Cla
         bail!("could not intern {MPX_HOLDER_PROPERTY:?}");
     }
     with_server_grabbed(display, || {
+        let mut claimable = Vec::new();
         for (pointer_id, keyboard_id, name) in xi2_master_pointers(display)? {
-            if !name.starts_with("CUA ") {
+            if !name.starts_with(events.prefix()) {
                 continue;
             }
             let holder = pair_holder(
@@ -1063,34 +1251,40 @@ fn claim_master_pair(display: *mut x11::xlib::Display, base: &str) -> Result<Cla
                     .is_some_and(|current| owner.stale_in(current))
             };
             if pair_claimable(&holder, gone) {
-                write_holder_mark(display, pointer_id, atom, &mark);
-                return Ok(ClaimedPair {
-                    pointer_id,
-                    keyboard_id,
-                    pointer_name: name,
-                    added: false,
-                });
+                claimable.push((pointer_id, keyboard_id, name));
             }
         }
+        let claimable_ids: Vec<i32> = claimable.iter().map(|(id, _, _)| *id).collect();
+        if let Some(index) = x11_mpx_pool::pick_claimable_pair(&claimable_ids, preference) {
+            let (pointer_id, keyboard_id, pointer_name) = claimable.swap_remove(index);
+            write_holder_mark(display, pointer_id, atom, &mark);
+            return Ok(ClaimedPair {
+                pointer_id,
+                keyboard_id,
+                pointer_name,
+                added: false,
+            });
+        }
 
-        let pair = add_master_pair(display, base)?;
+        let pair = add_master_pair(display, base, events)?;
         write_holder_mark(display, pair.pointer_id, atom, &mark);
         Ok(pair)
     })
 }
 
-fn add_master_pair(display: *mut x11::xlib::Display, base: &str) -> Result<ClaimedPair> {
+fn add_master_pair(
+    display: *mut x11::xlib::Display,
+    base: &str,
+    events: MasterEvents,
+) -> Result<ClaimedPair> {
     let mut change = x11::xinput2::XIAnyHierarchyChangeInfo::default();
     let name = CString::new(base)?;
     unsafe {
         let add = change.add();
         (*add)._type = x11::xinput2::XIAddMaster;
         (*add).name = name.as_ptr() as *mut _;
-        // Core events stay on so core-only apps (xterm, Tk, …) receive the
-        // drags too. Note this is not what makes the WM focus the dragged
-        // window — XI2-aware WMs grab buttons for XIAllMasterDevices — see
-        // the active-window save/restore in send_parallel_virtual_pointer_drags.
-        (*add).send_core = 1;
+        // The uinput and hover paths also serve core-only clients.
+        (*add).send_core = i32::from(events == MasterEvents::Core);
         (*add).enable = 1;
     }
     let rc = unsafe { x11::xinput2::XIChangeHierarchy(display, &mut change, 1) };
@@ -1112,7 +1306,7 @@ fn add_master_pair(display: *mut x11::xlib::Display, base: &str) -> Result<Claim
 }
 
 /// Park a pair's cursor in the bottom-right corner of the screen and mark the
-/// pair free. Its slaves are already unplugged (or never attached).
+/// pair free. Any healthy uinput slaves are already parked or closed.
 fn free_master_pair(display: *mut x11::xlib::Display, pointer_id: i32) {
     let screen = unsafe { x11::xlib::XDefaultScreen(display) };
     let width = unsafe { x11::xlib::XDisplayWidth(display, screen) };
@@ -1164,7 +1358,9 @@ pub(crate) fn release_orphaned_master_pairs() {
     // checks inspect local procfs and kill(pid, 0).
     let result = with_server_grabbed(display, || {
         for (pointer_id, _, name) in xi2_master_pointers(display)? {
-            if !name.starts_with("CUA ") {
+            if !name.starts_with(MasterEvents::Core.prefix())
+                && !name.starts_with(MasterEvents::XiOnly.prefix())
+            {
                 continue;
             }
             let holder = pair_holder(
@@ -1493,11 +1689,13 @@ fn xinput_opcode(display: *mut x11::xlib::Display) -> Option<std::os::raw::c_int
 const MODIFIER_EVDEV_CODES: [u16; 8] = [42, 54, 29, 97, 56, 100, 125, 126];
 
 /// Buttons (1..=3) currently held on the master pointer `pointer_id`, plus the
-/// paired master keyboard's modifier state, via `XIQueryPointer`.
-fn virtual_master_input_state(
+/// paired master keyboard's modifier state, via `XIQueryPointer`. Returns
+/// `None` when `XIQueryPointer` reports failure (for example, the master was
+/// removed externally).
+fn try_virtual_master_input_state(
     display: *mut x11::xlib::Display,
     pointer_id: i32,
-) -> (Vec<u8>, x11::xinput2::XIModifierState) {
+) -> Option<(Vec<u8>, x11::xinput2::XIModifierState)> {
     let root = unsafe { x11::xlib::XDefaultRootWindow(display) };
     let mut root_ret = 0;
     let mut child_ret = 0;
@@ -1523,18 +1721,34 @@ fn virtual_master_input_state(
         )
     };
     unsafe { x11::xlib::XSetErrorHandler(prev) };
+    if rc == 0 {
+        if !buttons.mask.is_null() {
+            unsafe { x11::xlib::XFree(buttons.mask as *mut _) };
+        }
+        return None;
+    }
     let mut held = Vec::new();
-    if rc != 0 && !buttons.mask.is_null() && buttons.mask_len > 0 {
-        let mask = unsafe { std::slice::from_raw_parts(buttons.mask, buttons.mask_len as usize) };
-        for button in 1u8..=3 {
-            let byte = (button / 8) as usize;
-            if mask.get(byte).is_some_and(|b| b & (1 << (button % 8)) != 0) {
-                held.push(button);
+    if !buttons.mask.is_null() {
+        if buttons.mask_len > 0 {
+            let mask =
+                unsafe { std::slice::from_raw_parts(buttons.mask, buttons.mask_len as usize) };
+            for button in 1u8..=3 {
+                let byte = (button / 8) as usize;
+                if mask.get(byte).is_some_and(|b| b & (1 << (button % 8)) != 0) {
+                    held.push(button);
+                }
             }
         }
         unsafe { x11::xlib::XFree(buttons.mask as *mut _) };
     }
-    (held, mods)
+    Some((held, mods))
+}
+
+fn virtual_master_input_state(
+    display: *mut x11::xlib::Display,
+    pointer_id: i32,
+) -> (Vec<u8>, x11::xinput2::XIModifierState) {
+    try_virtual_master_input_state(display, pointer_id).unwrap_or_default()
 }
 
 /// Release anything the session's virtual master still holds from an earlier
@@ -1555,7 +1769,7 @@ fn release_stuck_virtual_input(
     let mut released = Vec::new();
     let (held, mods) = virtual_master_input_state(display, ids.pointer_id);
     if !held.is_empty() {
-        if let Some(pointer) = uinput_pointers().lock().unwrap().get(cursor_id).cloned() {
+        if let Some(pointer) = uinput_pointer_device(cursor_id) {
             let mut pointer = pointer.lock().unwrap();
             for &button in &held {
                 if emit_button(&mut pointer, button, false).is_ok() {
@@ -1872,11 +2086,7 @@ pub fn send_parallel_virtual_pointer_drags(drags: &[(String, VirtualPointerDrag)
     let result = (|| -> Result<()> {
         for (cursor_id, drag) in drags {
             let ids = ensure_master_pointer(cursor_id)?;
-            let device = uinput_pointers()
-                .lock()
-                .unwrap()
-                .get(cursor_id)
-                .cloned()
+            let device = uinput_pointer_device(cursor_id)
                 .ok_or_else(|| anyhow!("missing uinput pointer for '{cursor_id}'"))?;
             let (cum, total) = path_cumulative(&drag.path);
             let start = *drag.path.first().unwrap_or(&(0, 0));
@@ -1983,7 +2193,7 @@ pub fn send_parallel_virtual_pointer_drags(drags: &[(String, VirtualPointerDrag)
     // Whatever happened above, no virtual master may keep a button held
     // (a stuck Button1 poisons the core modifier state for later chords).
     for (cursor_id, drag) in drags {
-        if let Some(device) = uinput_pointers().lock().unwrap().get(cursor_id).cloned() {
+        if let Some(device) = uinput_pointer_device(cursor_id) {
             release_button_best_effort(&device, drag.button);
         }
     }
@@ -2719,11 +2929,7 @@ pub fn send_virtual_pointer_click(
             click.y,
         )?;
         let ids = ensure_master_pointer(cursor_id)?;
-        let device = uinput_pointers()
-            .lock()
-            .unwrap()
-            .get(cursor_id)
-            .cloned()
+        let device = uinput_pointer_device(cursor_id)
             .ok_or_else(|| anyhow!("missing uinput pointer for '{cursor_id}'"))?;
         let count = click.count.max(1);
         // A device left frozen by an earlier synchronous grab (a WM that never
@@ -2825,11 +3031,7 @@ pub fn send_virtual_pointer_drag(
             start.1,
         )?;
         let ids = ensure_master_pointer(cursor_id)?;
-        let device = uinput_pointers()
-            .lock()
-            .unwrap()
-            .get(cursor_id)
-            .cloned()
+        let device = uinput_pointer_device(cursor_id)
             .ok_or_else(|| anyhow!("missing uinput pointer for '{cursor_id}'"))?;
         let (cum, total) = path_cumulative(&drag.path);
         let steps = drag.steps.max(1);
@@ -2929,11 +3131,7 @@ pub fn send_virtual_pointer_scroll(cursor_id: &str, scroll: &VirtualPointerScrol
 
     let result = (|| -> Result<()> {
         let ids = ensure_master_pointer(cursor_id)?;
-        let device = uinput_pointers()
-            .lock()
-            .unwrap()
-            .get(cursor_id)
-            .cloned()
+        let device = uinput_pointer_device(cursor_id)
             .ok_or_else(|| anyhow!("missing uinput pointer for '{cursor_id}'"))?;
 
         warp_master_pointer(display, ids, scroll.x, scroll.y)?;
@@ -3717,6 +3915,7 @@ fn pause_unless_zero(d: Duration) {
     }
 }
 
+#[cfg(test)]
 fn type_text_with_preflight<G>(
     text: &str,
     keymap: &GetKeyboardMappingReply,
@@ -3735,12 +3934,11 @@ fn type_text_with_preflight<G>(
                     Some(key) => key,
                     None => {
                         let (keycode, guard) = remap(ch, &mut mapping).map_err(|error| {
-                            let needed = text
-                                .chars()
-                                .map(mpx_keyboard::keysym_for_char)
-                                .filter(|keysym| !keymap.keysyms.contains(keysym))
-                                .collect::<std::collections::HashSet<_>>()
-                                .len();
+                            let needed = x11_text_plan::missing_keysym_count(
+                                text,
+                                keymap.keysyms_per_keycode,
+                                &keymap.keysyms,
+                            );
                             anyhow::anyhow!(
                                 "typed 0 of {} characters: the text needs {needed} spare keycodes: {error:#}",
                                 text.chars().count()
@@ -3762,84 +3960,38 @@ fn type_text_with_preflight<G>(
     Ok(guards)
 }
 
-fn type_text_in_spare_batches<G>(
-    text: &str,
-    mapping: &GetKeyboardMappingReply,
-    mut remap: impl FnMut(char, &mut GetKeyboardMappingReply) -> Result<(u8, Option<G>)>,
-    mut send: impl FnMut(u8, bool) -> Result<()>,
-    mut finish: impl FnMut() -> bool,
-) -> Result<()> {
-    let total = text.chars().count();
-    let spares = match mapping.keysyms_per_keycode as usize {
-        0 => 0,
-        per => mapping
-            .keysyms
-            .chunks(per)
-            .enumerate()
-            .filter(|&(i, syms)| is_spare_keycode(8 + i, syms))
-            .count(),
-    };
-    let mut rest = text.chars().peekable();
-    let mut typed = 0;
-    while rest.peek().is_some() {
-        let mut mapping = mapping.clone();
-        let mut guards = Vec::new();
-        let mut resolved = std::collections::HashMap::new();
-        let mut remapped = 0;
-        let mut keys = Vec::new();
-        while let Some(&ch) = rest.peek() {
-            let key = match resolved
-                .get(&ch)
-                .copied()
-                .or_else(|| char_to_keycode_shift(&mapping, mpx_keyboard::keysym_for_char(ch)))
-            {
-                Some(key) => key,
-                None if spares > 0 && remapped == spares => break,
-                None => {
-                    let (keycode, guard) = remap(ch, &mut mapping).map_err(|error| {
-                        anyhow::anyhow!("typed {typed} of {total} characters: {error:#}")
-                    })?;
-                    remapped += 1;
-                    guards.extend(guard);
-                    resolved.insert(ch, (keycode, false));
-                    (keycode, false)
-                }
-            };
-            keys.push(key);
-            rest.next();
-        }
-        for (keycode, needs_shift) in keys {
-            send(keycode, needs_shift)?;
-            typed += 1;
-        }
-        if !finish() && rest.peek().is_some() {
-            bail!(
-                "typed {typed} of {total} characters: the client has not confirmed reading the keys on the spare keycodes the next characters need"
-            );
-        }
-    }
-    Ok(())
-}
-
 /// Type a string with an additional `inter_char_ms` delay between each character.
 pub fn send_type_text_with_delay(xid: u64, text: &str, inter_char_ms: u64) -> Result<()> {
     let pacing = TypePacing {
         delay_ms: inter_char_ms,
     };
-    let sent = std::cell::Cell::new(0usize);
+    let sent = Cell::new(0usize);
+    let prev_gap = Cell::new(Duration::ZERO);
     let (conn, _) = connect_x11_for_input()?;
     let window = xid as u32;
     let root = conn.setup().roots[0].root;
     let mapping = conn.get_keyboard_mapping(8, 248)?.reply()?;
+    let per = mapping.keysyms_per_keycode;
+    let batches = x11_text_plan::plan_text_batches(text, per, &mapping.keysyms)?;
     let client = RefCell::new(TextClient::new(&conn, Some(window)));
-    type_text_in_spare_batches(
-        text,
-        &mapping,
-        |ch, mapping| text_keycode(&mut client.borrow_mut(), mapping, ch),
-        |keycode, needs_shift| {
-            client.borrow_mut().record_recipient(keycode);
-            let pacing = client.borrow().pacing_for(keycode, pacing);
-            let state = if needs_shift {
+    x11_text_plan::run_planned_batches(
+        batches,
+        text.chars().count(),
+        |bindings| client.borrow_mut().bind_batch(per, bindings),
+        |()| {
+            client.borrow_mut().wait_after_bind();
+            Ok(())
+        },
+        |key, has_extended| {
+            if key.flush_before {
+                conn.get_input_focus()?.reply()?;
+                pause_unless_zero(x11_text_plan::boundary_pause(prev_gap.get()));
+            }
+            client.borrow_mut().record_recipient(key.keycode);
+            let key_pacing = TypePacing {
+                delay_ms: x11_text_plan::effective_delay_ms(pacing.delay_ms, has_extended),
+            };
+            let state = if key.needs_shift {
                 KeyButMask::SHIFT
             } else {
                 KeyButMask::from(0u16)
@@ -3847,7 +3999,7 @@ pub fn send_type_text_with_delay(xid: u64, text: &str, inter_char_ms: u64) -> Re
 
             let press = KeyPressEvent {
                 response_type: KEY_PRESS_EVENT,
-                detail: keycode,
+                detail: key.keycode,
                 sequence: 0,
                 time: x11rb::CURRENT_TIME,
                 root,
@@ -3862,7 +4014,7 @@ pub fn send_type_text_with_delay(xid: u64, text: &str, inter_char_ms: u64) -> Re
             };
             let release = KeyReleaseEvent {
                 response_type: KEY_RELEASE_EVENT,
-                detail: keycode,
+                detail: key.keycode,
                 sequence: 0,
                 time: x11rb::CURRENT_TIME,
                 root,
@@ -3879,19 +4031,24 @@ pub fn send_type_text_with_delay(xid: u64, text: &str, inter_char_ms: u64) -> Re
             admitted(|| conn.send_event(false, window, EventMask::KEY_PRESS, press))?;
             // Start the hold interval after sending the press, not while it is buffered.
             conn.flush()?;
-            pause_unless_zero(pacing.hold());
+            pause_unless_zero(key_pacing.hold());
             conn.send_event(false, window, EventMask::KEY_RELEASE, release)?;
             conn.flush()?;
-            client.borrow_mut().borrowed.mark_sent(keycode);
-            pause_unless_zero(pacing.gap());
+            client.borrow_mut().borrowed.mark_sent(key.keycode);
+            let gap = key_pacing.gap();
+            pause_unless_zero(gap);
+            prev_gap.set(gap);
             sent.set(sent.get() + 1);
-            if pacing.batch_boundary(sent.get()) {
+            if key_pacing.batch_boundary(sent.get()) {
                 // Bound what the client has queued before sending more.
                 conn.get_input_focus()?.reply()?;
             }
             Ok(())
         },
-        || client.borrow_mut().release(),
+        |()| {
+            prev_gap.set(Duration::ZERO);
+            client.borrow_mut().release()
+        },
     )?;
     // Deliver the final release before this short-lived connection closes.
     conn.get_input_focus()?.reply()?;
@@ -3915,10 +4072,13 @@ pub fn send_type_text_xtest_paced(text: &str, pacing: TypePacing) -> Result<()> 
     type_text_xtest(&conn, text, pacing)
 }
 
-fn type_text_xtest(conn: &RustConnection, text: &str, pacing: TypePacing) -> Result<()> {
+pub(crate) fn type_text_xtest(conn: &RustConnection, text: &str, pacing: TypePacing) -> Result<()> {
     use x11rb::protocol::xtest::ConnectionExt as _;
-    let sent = std::cell::Cell::new(0usize);
+    let sent = Cell::new(0usize);
+    let prev_gap = Cell::new(Duration::ZERO);
     let mapping = conn.get_keyboard_mapping(8, 248)?.reply()?;
+    let per = mapping.keysyms_per_keycode;
+    let batches = x11_text_plan::plan_text_batches(text, per, &mapping.keysyms)?;
     // Shift keycode (modifier index 0) for shifted characters.
     let modmap = conn.get_modifier_mapping()?.reply()?;
     let kpm = modmap.keycodes_per_modifier() as usize;
@@ -3929,36 +4089,56 @@ fn type_text_xtest(conn: &RustConnection, text: &str, pacing: TypePacing) -> Res
         .unwrap_or(50);
     let caps_lock = CapsLockOff::engage(conn, modmap.keycodes.get(kpm..2 * kpm).unwrap_or(&[]))?;
     let client = RefCell::new(TextClient::new(conn, None));
-    type_text_in_spare_batches(
-        text,
-        &mapping,
-        |ch, mapping| text_keycode(&mut client.borrow_mut(), mapping, ch),
-        |keycode, needs_shift| {
-            client.borrow_mut().record_recipient(keycode);
-            let pacing = client.borrow().pacing_for(keycode, pacing);
+    x11_text_plan::run_planned_batches(
+        batches,
+        text.chars().count(),
+        |bindings| client.borrow_mut().bind_batch(per, bindings),
+        |()| {
+            client.borrow_mut().wait_after_bind();
+            Ok(())
+        },
+        |key, has_extended| {
+            if key.flush_before {
+                conn.get_input_focus()?.reply()?;
+                pause_unless_zero(x11_text_plan::boundary_pause(prev_gap.get()));
+            }
+            client.borrow_mut().record_recipient(key.keycode);
+            let key_pacing = TypePacing {
+                delay_ms: x11_text_plan::effective_delay_ms(pacing.delay_ms, has_extended),
+            };
             let mut delivered = Delivered::new(conn);
-            for kc in needs_shift.then_some(shift_kc).into_iter().chain([keycode]) {
+            for kc in key
+                .needs_shift
+                .then_some(shift_kc)
+                .into_iter()
+                .chain([key.keycode])
+            {
                 delivered.press(KEY_PRESS_EVENT, kc, || {
                     conn.xtest_fake_input(KEY_PRESS_EVENT, kc, 0, x11rb::NONE, 0, 0, 0)
                 })?;
             }
-            if !pacing.hold().is_zero() {
+            if !key_pacing.hold().is_zero() {
                 conn.flush()?;
-                pause_unless_zero(pacing.hold());
+                pause_unless_zero(key_pacing.hold());
             }
             delivered.release_held()?;
             conn.flush()?;
-            client.borrow_mut().borrowed.mark_sent(keycode);
+            client.borrow_mut().borrowed.mark_sent(key.keycode);
             delivered.confirmed();
-            pause_unless_zero(pacing.gap());
+            let gap = key_pacing.gap();
+            pause_unless_zero(gap);
+            prev_gap.set(gap);
             sent.set(sent.get() + 1);
-            if pacing.batch_boundary(sent.get()) {
+            if key_pacing.batch_boundary(sent.get()) {
                 // Bound what the server and client have queued before sending more.
                 conn.get_input_focus()?.reply()?;
             }
             Ok(())
         },
-        || client.borrow_mut().release(),
+        |()| {
+            prev_gap.set(Duration::ZERO);
+            client.borrow_mut().release()
+        },
     )?;
     drop(caps_lock);
     // Round-trip so the server delivers the final character's key events before
@@ -4489,19 +4669,7 @@ fn send_key_to_target(
 /// unshifted column when a keysym appears in both. Keysym for ASCII / Latin-1
 /// is just the codepoint.
 fn char_to_keycode_shift(mapping: &GetKeyboardMappingReply, keysym: u32) -> Option<(u8, bool)> {
-    let per = mapping.keysyms_per_keycode as usize;
-    if per == 0 {
-        return None;
-    }
-    for (i, syms) in mapping.keysyms.chunks(per).enumerate() {
-        if syms.first() == Some(&keysym) {
-            return Some(((8 + i) as u8, false));
-        }
-        if per > 1 && syms.get(1) == Some(&keysym) {
-            return Some(((8 + i) as u8, true));
-        }
-    }
-    None
+    x11_text_plan::lookup_keycode_shift(mapping.keysyms_per_keycode, &mapping.keysyms, keysym)
 }
 
 /// Map a human key name (e.g. "Return", "F5", "a") to its X11 keysym. Pure name
@@ -4825,24 +4993,35 @@ mod spare_keycode_restore_tests {
 
         let (conn, _) = RustConnection::connect(Some(&display)).unwrap();
         let mapping = conn.get_keyboard_mapping(8, 248).unwrap().reply().unwrap();
+        let per = mapping.keysyms_per_keycode;
+        let batches = x11_text_plan::plan_text_batches(TEXT, per, &mapping.keysyms).unwrap();
         let client = RefCell::new(TextClient::new(&conn, None));
-        type_text_in_spare_batches(
-            TEXT,
-            &mapping,
-            |ch, mapping| text_keycode(&mut client.borrow_mut(), mapping, ch),
-            |keycode, _| {
-                client.borrow_mut().record_recipient(keycode);
-                let pacing = client.borrow().pacing_for(keycode, TypePacing::default());
+        x11_text_plan::run_planned_batches(
+            batches,
+            TEXT.chars().count(),
+            |bindings| client.borrow_mut().bind_batch(per, bindings),
+            |()| {
+                client.borrow_mut().wait_after_bind();
+                Ok(())
+            },
+            |key, has_extended| {
+                client.borrow_mut().record_recipient(key.keycode);
+                let pacing = TypePacing {
+                    delay_ms: x11_text_plan::effective_delay_ms(
+                        TypePacing::default().delay_ms,
+                        has_extended,
+                    ),
+                };
                 assert_eq!(pacing.delay_ms, KEY_DELAY_MS);
                 for kind in [KEY_PRESS_EVENT, KEY_RELEASE_EVENT] {
-                    conn.xtest_fake_input(kind, keycode, 0, x11rb::NONE, 0, 0, 0)?;
+                    conn.xtest_fake_input(kind, key.keycode, 0, x11rb::NONE, 0, 0, 0)?;
                 }
                 conn.flush()?;
-                client.borrow_mut().borrowed.mark_sent(keycode);
+                client.borrow_mut().borrowed.mark_sent(key.keycode);
                 pause_unless_zero(pacing.hold() + pacing.gap());
                 Ok(())
             },
-            || client.borrow_mut().release(),
+            |()| client.borrow_mut().release(),
         )
         .unwrap();
 
@@ -5183,17 +5362,19 @@ mod caps_lock_tests {
 #[cfg(test)]
 mod key_name_alias_tests {
     use super::{
-        char_to_keycode_shift, key_name_to_keysym, reserve_spare_keycode,
-        type_text_in_spare_batches, GetKeyboardMappingReply,
+        char_to_keycode_shift, key_name_to_keysym, reserve_spare_keycode, x11_text_plan,
+        GetKeyboardMappingReply,
     };
 
     #[test]
     fn text_batches_types_more_distinct_unmapped_characters_than_spares() {
         use std::cell::RefCell;
-        struct Restore<'a>(u8, &'a RefCell<Vec<(&'static str, u8)>>);
+        struct Restore<'a>(Vec<u8>, &'a RefCell<Vec<(&'static str, u8)>>);
         impl Drop for Restore<'_> {
             fn drop(&mut self) {
-                self.1.borrow_mut().push(("restore", self.0));
+                for &keycode in &self.0 {
+                    self.1.borrow_mut().push(("restore", keycode));
+                }
             }
         }
         let mapping = GetKeyboardMappingReply {
@@ -5201,26 +5382,28 @@ mod key_name_alias_tests {
             sequence: 0,
             keysyms: vec!['a' as u32, 'A' as u32, 0, 0, 0, 0],
         };
+        let text = "a你好你世a世";
+        let batches =
+            x11_text_plan::plan_text_batches(text, mapping.keysyms_per_keycode, &mapping.keysyms)
+                .unwrap();
         let log = RefCell::new(Vec::new());
-        type_text_in_spare_batches(
-            "a你好你世a世",
-            &mapping,
-            |ch, mapping| {
-                reserve_spare_keycode(
-                    mapping,
-                    super::mpx_keyboard::keysym_for_char(ch),
-                    |spare, _, _, _| {
-                        log.borrow_mut().push(("remap", spare));
-                        Ok(Restore(spare, &log))
-                    },
-                )
-                .map(|(keycode, guard)| (keycode, Some(guard)))
+        x11_text_plan::run_planned_batches(
+            batches,
+            text.chars().count(),
+            |bindings| {
+                let mut keycodes = Vec::with_capacity(bindings.len());
+                for binding in bindings {
+                    log.borrow_mut().push(("remap", binding.keycode));
+                    keycodes.push(binding.keycode);
+                }
+                Ok(Restore(keycodes, &log))
             },
-            |keycode, _| {
-                log.borrow_mut().push(("send", keycode));
+            |_| Ok(()),
+            |key, _| {
+                log.borrow_mut().push(("send", key.keycode));
                 Ok(())
             },
-            || true,
+            |_| true,
         )
         .unwrap();
         assert_eq!(
@@ -5282,23 +5465,21 @@ mod key_name_alias_tests {
             sequence: 0,
             keysyms: vec![0, 0, 0, 0, 'a' as u32, 'A' as u32],
         };
+        let text = "你好";
+        let batches =
+            x11_text_plan::plan_text_batches(text, mapping.keysyms_per_keycode, &mapping.keysyms)
+                .unwrap();
         let mut events = Vec::new();
-        type_text_in_spare_batches(
-            "你好",
-            &mapping,
-            |ch, mapping| {
-                reserve_spare_keycode(
-                    mapping,
-                    super::mpx_keyboard::keysym_for_char(ch),
-                    |_, _, _, _| Ok(()),
-                )
-                .map(|(keycode, guard)| (keycode, Some(guard)))
-            },
-            |keycode, _| {
-                events.push(keycode);
+        x11_text_plan::run_planned_batches(
+            batches,
+            text.chars().count(),
+            |_| Ok(()),
+            |()| Ok(()),
+            |key, _| {
+                events.push(key.keycode);
                 Ok(())
             },
-            || true,
+            |()| true,
         )
         .unwrap();
         assert_eq!(events, [9, 9]);
@@ -5311,19 +5492,30 @@ mod key_name_alias_tests {
             sequence: 0,
             keysyms: vec!['a' as u32, 'A' as u32, 0, 0],
         };
+        let text = "你a好";
+        let batches =
+            x11_text_plan::plan_text_batches(text, mapping.keysyms_per_keycode, &mapping.keysyms)
+                .unwrap();
         let mut events = Vec::new();
-        let error = type_text_in_spare_batches::<()>(
-            "你a好",
-            &mapping,
-            |ch, _| match ch {
-                '你' => Ok((9, None)),
-                _ => anyhow::bail!("keymap changed"),
+        let mut batch_idx = 0usize;
+        let error = x11_text_plan::run_planned_batches(
+            batches,
+            text.chars().count(),
+            |_| {
+                let current = batch_idx;
+                batch_idx += 1;
+                if current == 0 {
+                    Ok(())
+                } else {
+                    anyhow::bail!("keymap changed")
+                }
             },
-            |keycode, _| {
-                events.push(keycode);
+            |()| Ok(()),
+            |key, _| {
+                events.push(key.keycode);
                 Ok(())
             },
-            || true,
+            |()| true,
         )
         .unwrap_err();
         assert_eq!(error.to_string(), "typed 2 of 3 characters: keymap changed");
@@ -5341,23 +5533,23 @@ mod key_name_alias_tests {
             ("你", Ok(vec![9])),
             ("你好", Err("typed 1 of 2 characters: the client has not confirmed reading the keys on the spare keycodes the next characters need")),
         ] {
-            let mut events = Vec::new();
-            let typed = type_text_in_spare_batches(
+            let batches = x11_text_plan::plan_text_batches(
                 text,
-                &mapping,
-                |ch, mapping| {
-                    reserve_spare_keycode(
-                        mapping,
-                        super::mpx_keyboard::keysym_for_char(ch),
-                        |_, _, _, _| Ok(()),
-                    )
-                    .map(|(keycode, guard)| (keycode, Some(guard)))
-                },
-                |keycode, _| {
-                    events.push(keycode);
+                mapping.keysyms_per_keycode,
+                &mapping.keysyms,
+            )
+            .unwrap();
+            let mut events = Vec::new();
+            let typed = x11_text_plan::run_planned_batches(
+                batches,
+                text.chars().count(),
+                |_| Ok(()),
+                |()| Ok(()),
+                |key, _| {
+                    events.push(key.keycode);
                     Ok(())
                 },
-                || false,
+                |()| false,
             )
             .map(|()| events)
             .map_err(|error| error.to_string());
@@ -5430,23 +5622,59 @@ pub(crate) struct RemappedKeycode<'a> {
     keycode: u8,
     keysyms_per_keycode: u8,
     original_keysyms: Vec<u32>,
+    restored: bool,
+}
+
+fn write_keymap_runs(conn: &RustConnection, runs: &[x11_text_plan::KeymapRun]) -> Result<()> {
+    for run in runs {
+        conn.change_keyboard_mapping(
+            run.keycode_count,
+            run.first_keycode,
+            run.keysyms_per_keycode,
+            &run.keysyms,
+        )?;
+    }
+    Ok(())
+}
+
+fn restore_keymap_runs(conn: &RustConnection, runs: Vec<x11_text_plan::KeymapRun>) {
+    if runs.is_empty() {
+        return;
+    }
+    let restored = write_keymap_runs(conn, &runs)
+        .and_then(|()| conn.get_input_focus().map_err(anyhow::Error::from))
+        .and_then(|cookie| cookie.reply().map_err(anyhow::Error::from));
+    if restored.is_ok() {
+        return;
+    }
+    let Some(action) = action::current().filter(|action| action.is_abandoned()) else {
+        return;
+    };
+    let restore = move |conn: &RustConnection| write_keymap_runs(conn, &runs);
+    if let Err(error) = send_abandoned(action, restore) {
+        tracing::warn!("restoring borrowed keycodes after an abandoned call failed: {error:#}");
+    }
 }
 
 impl Drop for RemappedKeycode<'_> {
     fn drop(&mut self) {
-        let _ = self.conn.change_keyboard_mapping(
-            1,
+        if self.restored {
+            return;
+        }
+        let original = std::mem::take(&mut self.original_keysyms);
+        let runs = x11_text_plan::group_restore_runs(vec![(
             self.keycode,
             self.keysyms_per_keycode,
-            &self.original_keysyms,
-        );
-        let _ = self.conn.get_input_focus().map(|cookie| cookie.reply());
+            original,
+        )]);
+        restore_keymap_runs(self.conn, runs);
     }
 }
 
 /// The spare keycodes one text has borrowed and when it last sent a key on
 /// one. They stay bound until [`SPARE_KEYCODE_IDLE`] after that key:
-/// `restore` waits out the rest of it, and so does dropping this.
+/// `restore` waits out the rest of it and restores them in contiguous runs,
+/// and so does dropping this.
 pub(crate) struct BorrowedKeycodes<'a> {
     guards: Vec<RemappedKeycode<'a>>,
     last_key: Option<Instant>,
@@ -5462,6 +5690,14 @@ impl<'a> BorrowedKeycodes<'a> {
 
     fn push(&mut self, guard: RemappedKeycode<'a>) {
         self.guards.push(guard);
+    }
+
+    fn extend(&mut self, guards: Vec<RemappedKeycode<'a>>) {
+        self.guards.extend(guards);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.guards.is_empty()
     }
 
     fn contains(&self, keycode: u8) -> bool {
@@ -5482,9 +5718,30 @@ impl<'a> BorrowedKeycodes<'a> {
     }
 
     fn restore(&mut self) {
-        sleep(self.idle_left());
-        self.guards.clear();
+        if self.guards.is_empty() {
+            self.last_key = None;
+            return;
+        }
+        let idle = self.idle_left();
+        if !idle.is_zero() {
+            sleep(idle);
+        }
+        let conn = self.guards[0].conn;
+        let entries: Vec<(u8, u8, Vec<u32>)> = self
+            .guards
+            .drain(..)
+            .filter_map(|mut guard| {
+                if guard.restored {
+                    return None;
+                }
+                guard.restored = true;
+                let original = std::mem::take(&mut guard.original_keysyms);
+                Some((guard.keycode, guard.keysyms_per_keycode, original))
+            })
+            .collect();
         self.last_key = None;
+        let runs = x11_text_plan::group_restore_runs(entries);
+        restore_keymap_runs(conn, runs);
     }
 }
 
@@ -5499,8 +5756,7 @@ impl Drop for BorrowedKeycodes<'_> {
 /// evdev KEY_RESERVED, which a virtual keyboard cannot send, and the virtual
 /// keyboard's warm-up taps its own keycode, so neither is ever borrowed.
 fn is_spare_keycode(keycode: usize, keysyms: &[u32]) -> bool {
-    let warm_up = usize::from(mpx_keyboard::WARM_UP_X_KEYCODE);
-    keycode > 8 && keycode != warm_up && keysyms.iter().all(|&s| s == 0)
+    x11_text_plan::is_spare_keycode(keycode, keysyms)
 }
 
 /// Reserve a fully unused keycode for `keysym`, calling `bind` before updating
@@ -5559,37 +5815,21 @@ fn keycode_for_keysym<'a>(
 
     // Not in the map — fall back to remapping a spare keycode.
     let (keycode, guard) = reserve_spare_keycode(mapping, keysym, |spare, per, original, new| {
-        conn.change_keyboard_mapping(1, spare, per, new)?;
+        let cookie = conn.change_keyboard_mapping(1, spare, per, new)?;
         let guard = RemappedKeycode {
             conn,
             keycode: spare,
             keysyms_per_keycode: per,
             original_keysyms: original.to_vec(),
+            restored: false,
         };
-        let _ = conn.get_input_focus()?.reply();
+        cookie.check()?;
         Ok(guard)
     })
     .with_context(|| {
         format!("Keysym 0x{keysym:X} not in keyboard map for key '{key}' and no spare keycode could be remapped")
     })?;
     Ok((keycode, Some(guard)))
-}
-
-fn text_keycode(
-    client: &mut TextClient<'_>,
-    mapping: &mut GetKeyboardMappingReply,
-    ch: char,
-) -> Result<(u8, Option<()>)> {
-    let keysym = mpx_keyboard::keysym_for_char(ch);
-    let (keycode, guard) = keycode_for_keysym(client.conn, mapping, keysym, &ch.to_string())?;
-    let Some(guard) = guard else {
-        return Ok((keycode, None));
-    };
-    client.borrowed.push(guard);
-    if let Some(window) = client.recipient() {
-        client.ping(window);
-    }
-    Ok((keycode, Some(())))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5603,6 +5843,7 @@ struct TextClient<'a> {
     conn: &'a RustConnection,
     target: Option<Window>,
     borrowed: BorrowedKeycodes<'a>,
+    bound_at: Option<Instant>,
     sent: Vec<Window>,
     unanswered: Vec<Window>,
 }
@@ -5613,8 +5854,80 @@ impl<'a> TextClient<'a> {
             conn,
             target,
             borrowed: BorrowedKeycodes::new(Vec::new()),
+            bound_at: None,
             sent: Vec::new(),
             unanswered: Vec::new(),
+        }
+    }
+
+    fn adopt_guards(&mut self, guards: Vec<RemappedKeycode<'a>>) {
+        if guards.is_empty() {
+            return;
+        }
+        self.borrowed.extend(guards);
+        self.bound_at = Some(Instant::now());
+    }
+
+    fn bind_batch(&mut self, per: u8, bindings: &[x11_text_plan::SpareBinding]) -> Result<()> {
+        if bindings.is_empty() {
+            return Ok(());
+        }
+        let conn = self.conn;
+        let runs = x11_text_plan::group_bind_runs(per, bindings);
+        let mut by_keycode: HashMap<u8, &x11_text_plan::SpareBinding> =
+            bindings.iter().map(|b| (b.keycode, b)).collect();
+        let mut cookies = Vec::with_capacity(runs.len());
+        for run in &runs {
+            let cookie = conn.change_keyboard_mapping(
+                run.keycode_count,
+                run.first_keycode,
+                run.keysyms_per_keycode,
+                &run.keysyms,
+            )?;
+            // Register restore guards immediately after sending each request so
+            // a later failure or panic restores every run already queued.
+            let start = u16::from(run.first_keycode);
+            let end = start + u16::from(run.keycode_count);
+            for kc in start..end {
+                if let Some(binding) = by_keycode.remove(&(kc as u8)) {
+                    self.borrowed.push(RemappedKeycode {
+                        conn,
+                        keycode: binding.keycode,
+                        keysyms_per_keycode: per,
+                        original_keysyms: binding.original_keysyms.clone(),
+                        restored: false,
+                    });
+                }
+            }
+            cookies.push(cookie);
+        }
+        for cookie in cookies {
+            cookie.check()?;
+        }
+        self.bound_at = Some(Instant::now());
+        Ok(())
+    }
+
+    /// Sync the current recipient window (and any window focus shifts to while
+    /// waiting, up to [`x11_text_plan::MAX_BIND_SYNC_WINDOWS`]) after binding
+    /// spare keycodes, then wait out the remainder of
+    /// [`SPARE_KEYCODE_BIND_SETTLE`] so secondary X11 connections (such as
+    /// Chromium's GTK `GdkDisplay` and `ibus-x11`) also observe
+    /// `MappingNotify` before the first key event is emitted.
+    fn wait_after_bind(&mut self) {
+        let mut synced = Vec::new();
+        while synced.len() < x11_text_plan::MAX_BIND_SYNC_WINDOWS {
+            let Some(window) = self.recipient() else {
+                break;
+            };
+            if synced.contains(&window) {
+                break;
+            }
+            synced.push(window);
+            self.ping(window);
+        }
+        if let Some(bound_at) = self.bound_at.take() {
+            pause_unless_zero(SPARE_KEYCODE_BIND_SETTLE.saturating_sub(bound_at.elapsed()));
         }
     }
 
@@ -5636,16 +5949,6 @@ impl<'a> TextClient<'a> {
         }
     }
 
-    fn pacing_for(&self, keycode: u8, pacing: TypePacing) -> TypePacing {
-        if self.borrowed.contains(keycode) {
-            TypePacing {
-                delay_ms: pacing.delay_ms.max(KEY_DELAY_MS),
-            }
-        } else {
-            pacing
-        }
-    }
-
     fn ping(&mut self, window: Window) {
         if self.unanswered.contains(&window) {
             return;
@@ -5660,6 +5963,7 @@ impl<'a> TextClient<'a> {
         for &window in &sent {
             self.ping(window);
         }
+        self.bound_at = None;
         self.borrowed.restore();
         let unanswered = std::mem::take(&mut self.unanswered);
         !sent.iter().any(|window| unanswered.contains(window))

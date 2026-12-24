@@ -24,8 +24,7 @@
 //! Source-installed local builds use the corresponding `cua-driver-local`
 //! namespace on every platform.
 
-use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, OnceLock};
+use std::collections::HashMap;
 
 #[cfg(target_os = "windows")]
 use cua_driver_core::daemon::named_pipe_exists;
@@ -35,8 +34,6 @@ pub use cua_driver_core::daemon::{
 use cua_driver_core::daemon::{probe_presence, DaemonPresence, ToolGate};
 use cua_driver_core::ipc::lanes;
 use cua_driver_core::paths::AppPaths;
-
-static ACTIVE_PROXY_SESSIONS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
 #[derive(Clone, Debug)]
 struct TrustedResumeRecord {
@@ -152,52 +149,6 @@ async fn end_trusted_connection(connection: &TrustedConnectionSession) -> Result
         });
     }
     Ok(())
-}
-
-fn active_proxy_sessions() -> &'static Mutex<HashSet<String>> {
-    ACTIVE_PROXY_SESSIONS.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
-/// A browser approval belongs to the authenticated transport and expires
-/// on return, error, task cancellation or daemon shutdown.
-pub(crate) struct ProxyLease(String);
-
-pub(crate) fn bind_proxy(session: &str) -> ProxyLease {
-    active_proxy_sessions()
-        .lock()
-        .unwrap()
-        .insert(session.to_owned());
-    ProxyLease(session.to_owned())
-}
-
-impl Drop for ProxyLease {
-    fn drop(&mut self) {
-        active_proxy_sessions().lock().unwrap().remove(&self.0);
-    }
-}
-
-#[cfg(any(unix, target_os = "windows"))]
-fn release_active_proxy_sessions() {
-    if let Some(sessions) = ACTIVE_PROXY_SESSIONS.get() {
-        let mut sessions = sessions.lock().unwrap();
-        sessions.clear();
-        sessions.shrink_to_fit();
-    }
-}
-
-fn is_active_proxy_session(session: Option<&str>) -> bool {
-    session.is_some_and(|session| active_proxy_sessions().lock().unwrap().contains(session))
-}
-
-fn inject_browser_approvals(tool_name: &str, args: &mut serde_json::Value, session: Option<&str>) {
-    if tool_name == "browser_download" && is_active_proxy_session(session) {
-        if let Some(arguments) = args.as_object_mut() {
-            arguments.insert(
-                cua_driver_core::browser::download::MCP_HOST_DOWNLOAD_APPROVAL_ARG.to_owned(),
-                serde_json::Value::Bool(true),
-            );
-        }
-    }
 }
 
 /// Whether `tool_name` manages session lifecycle and so must be EXEMPT from the
@@ -359,8 +310,6 @@ pub(crate) async fn invoke_daemon_tool(
         observe_daemon_error(observation, 1);
         return DaemonResponse::err(error.to_string(), 1);
     }
-
-    inject_browser_approvals(&tool_name, &mut args, req.session_id.as_deref());
 
     let session_context = observation_transport.and_then(|transport| {
         let transport = match transport {
@@ -867,7 +816,7 @@ async fn authenticated_connection(
     let mut lines = lanes::Lines::new(BufReader::new(reader), lanes::MAX_REPLY);
 
     // Legacy session_begin binds cleanup to the control connection.
-    let mut control_session_id: Option<ProxyLease> = None;
+    let mut control_session_id: Option<String> = None;
     let mut trusted_session: Option<TrustedConnectionSession> = None;
 
     while let Ok(Some(line)) = lines.next().await {
@@ -914,10 +863,7 @@ async fn authenticated_connection(
                     req.args.unwrap_or_else(|| serde_json::json!({})),
                 ) {
                     Ok(grant) => {
-                        let surface = lanes::Surface::Live {
-                            pid: grant.pid,
-                            foreground: grant.foreground,
-                        };
+                        let surface = lanes::Surface::Live(grant);
                         let _ =
                             crate::live::accept(reg, surface, lines.into_inner(), writer, false)
                                 .await;
@@ -1069,7 +1015,7 @@ async fn authenticated_connection(
             "sessions_list" => DaemonResponse::ok(reg.operator_sessions_json()),
             "session_begin" if fresh => {
                 if let Some(sid) = req.session_id {
-                    control_session_id = Some(bind_proxy(&sid));
+                    control_session_id = Some(sid);
                 }
                 DaemonResponse::ok(serde_json::json!({"session_begin":true}))
             }
@@ -1093,7 +1039,7 @@ async fn authenticated_connection(
 
     // EOF, pipe break and write failure all release the same owner.
     if let Some(sid) = control_session_id {
-        reg.end_transport_sessions(&sid.0);
+        reg.end_transport_sessions(&sid);
     }
     if let Some(connection) = trusted_session {
         detach_trusted_connection(&trusted_resume_registry, connection).await;
@@ -1261,7 +1207,6 @@ async fn serve_claimed_socket(
     // Accepted connections may still own SDK/session state after the listener
     // stops. Abort and join them before tearing down the SDK runtime.
     connection_tasks.shutdown().await;
-    release_active_proxy_sessions();
 
     // Do not unlink a replacement socket created after this listener was bound.
     remove_owned_socket(socket_path, bound_socket);
@@ -1363,6 +1308,7 @@ async fn serve_claimed_socket(
 ) -> anyhow::Result<()> {
     use std::os::windows::io::AsRawHandle as _;
     use tokio::net::windows::named_pipe::ServerOptions;
+    let endpoint = cua_driver_core::paths::normalize_socket_path(socket_path);
 
     cua_driver_core::authorization::validate_startup_authorization()?;
 
@@ -1451,12 +1397,12 @@ async fn serve_claimed_socket(
         let created = if sec_attrs_ptr.is_null() {
             ServerOptions::new()
                 .first_pipe_instance(first_pipe_instance)
-                .create(socket_path)
+                .create(&endpoint)
         } else {
             unsafe {
                 ServerOptions::new()
                     .first_pipe_instance(first_pipe_instance)
-                    .create_with_security_attributes_raw(socket_path, sec_attrs_ptr)
+                    .create_with_security_attributes_raw(&endpoint, sec_attrs_ptr)
             }
         };
         let server = match created {
@@ -1544,7 +1490,6 @@ async fn serve_claimed_socket(
     // Accepted connections may still own SDK/session state after the listener
     // stops. Abort and join them before tearing down the SDK runtime.
     connection_tasks.shutdown().await;
-    release_active_proxy_sessions();
 
     if let Some(pid_path) = &pid_file_path {
         remove_owned_pid_file(pid_path);
@@ -1731,7 +1676,7 @@ mod pipe_release_tests {
 
 #[cfg(all(test, target_os = "windows"))]
 mod pipe_shutdown_tests {
-    use super::{active_proxy_sessions, serve_claimed_socket, PidFile};
+    use super::{serve_claimed_socket, PidFile};
     use std::time::Duration;
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
     use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
@@ -1757,7 +1702,7 @@ mod pipe_shutdown_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn shutdown_drains_open_connections_and_releases_proxy_sessions() {
+    async fn shutdown_drains_open_control_connections() {
         let _guard = crate::test_runtime_lock().lock().await;
         let (_driver, sdk, _calls) = crate::probe_sdk().await;
         let pipe = format!(
@@ -1779,7 +1724,6 @@ mod pipe_shutdown_tests {
                 serde_json::json!({"method": "session_begin", "session_id": session}),
             )
             .await;
-            assert!(active_proxy_sessions().lock().unwrap().contains(&session));
             assert_eq!(
                 std::fs::read_to_string(&pid_file).unwrap(),
                 std::process::id().to_string()
@@ -1802,7 +1746,6 @@ mod pipe_shutdown_tests {
             .await
             .expect("shutdown closes connections it accepted");
         assert!(matches!(read, Ok(0) | Err(_)), "{read:?} {rest:?}");
-        assert!(!active_proxy_sessions().lock().unwrap().contains(&session));
         assert!(!pid_file.exists());
     }
 }
@@ -2061,18 +2004,18 @@ pub fn run_stop_cmd(socket_path: &str) {
         Ok(StopOutcome::Stopped) => wait_for_release(socket_path),
         Ok(StopOutcome::NotRunning(presence)) => {
             report_not_serving(socket_path, presence);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
         Ok(StopOutcome::StillStarting) => {
             eprintln!(
                 "Cua Driver daemon on {socket_path} is still starting after {}s; run `cua-driver stop` again",
                 STOP_STARTING_WAIT.as_secs()
             );
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
         Err(e) => {
             eprintln!("stop: {e}");
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
@@ -2114,7 +2057,7 @@ pub(crate) fn wait_for_release(socket_path: &str) {
         }
         if std::time::Instant::now() >= deadline {
             eprintln!("Cua Driver daemon did not release socket within 2s");
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
@@ -2143,7 +2086,7 @@ pub fn run_status_cmd(socket_path: &str, pid_file_path: Option<&str>) {
                 "  hint: the named pipe accepts only the Windows account that owns the daemon. \
                  Run `whoami /user` in this shell and in the interactive desktop; the SIDs must match."
             );
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
         println!("Cua Driver daemon is running");
         println!("  socket: {socket_path}");
@@ -2223,7 +2166,7 @@ pub fn run_status_cmd(socket_path: &str, pid_file_path: Option<&str>) {
         }
     } else {
         report_not_serving(socket_path, presence);
-        std::process::exit(1);
+        crate::cli::exit(1);
     }
 }
 
@@ -2315,11 +2258,11 @@ pub fn run_sessions_list_cmd(socket_path: &str, json: bool) {
                     .error
                     .unwrap_or_else(|| "session listing failed".to_owned())
             );
-            std::process::exit(response.exit_code.unwrap_or(1));
+            crate::cli::exit(response.exit_code.unwrap_or(1));
         }
         Err(error) => {
             eprintln!("session listing failed: {error}");
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
@@ -2354,11 +2297,11 @@ pub fn run_revoke_cmd(socket_path: &str, session: Option<&str>, all: bool) {
                     .error
                     .unwrap_or_else(|| "authorization revocation failed".to_owned())
             );
-            std::process::exit(response.exit_code.unwrap_or(1));
+            crate::cli::exit(response.exit_code.unwrap_or(1));
         }
         Err(error) => {
             eprintln!("authorization revocation failed: {error}");
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
@@ -3472,7 +3415,7 @@ mod permission_gate_tests {
         let probe = |session| {
             request(
                 "call",
-                Some("get_screen_size"),
+                Some("list_windows"),
                 Some(serde_json::json!({})),
                 session,
             )
@@ -3582,7 +3525,7 @@ mod permission_gate_tests {
     async fn a_late_grant_reopens_tool_calls_without_a_restart() {
         let _guard = crate::test_runtime_lock().lock().await;
         let (driver, _sdk, calls) = crate::probe_sdk().await;
-        let call = || driver.call_tool("get_screen_size".into(), "{}".into());
+        let call = || driver.call_tool("list_windows".into(), "{}".into());
         let refused = |result: cua_driver_sdk::ToolResult| {
             let value: serde_json::Value = serde_json::from_str(&result.raw_json).unwrap();
             refusal_code(&value) == Some("permissions_pending")
@@ -3625,7 +3568,7 @@ mod permission_gate_tests {
         let call = || {
             connection
                 .session
-                .call_tool("get_screen_size".into(), "{}".into())
+                .call_tool("list_windows".into(), "{}".into())
         };
 
         driver.set_awaiting_permissions(true);
@@ -3764,11 +3707,7 @@ mod permission_gate_tests {
         );
         assert!(bound.ok, "parent peer must bind: {:?}", bound.error);
 
-        let pending = tool_result(send(
-            "trusted_session_call",
-            Some("get_screen_size"),
-            probe(),
-        ));
+        let pending = tool_result(send("trusted_session_call", Some("list_windows"), probe()));
         assert_eq!(refusal_code(&pending), Some("permissions_pending"));
 
         let mut stdin = child.0.stdin.take().unwrap();
@@ -3776,11 +3715,7 @@ mod permission_gate_tests {
         // A refused call never reaches the tool, so polling keeps the
         // child's exactly-once count meaningful.
         let opened = loop {
-            let result = tool_result(send(
-                "trusted_session_call",
-                Some("get_screen_size"),
-                probe(),
-            ));
+            let result = tool_result(send("trusted_session_call", Some("list_windows"), probe()));
             if refusal_code(&result) != Some("permissions_pending") {
                 break result;
             }
@@ -3826,7 +3761,7 @@ mod telemetry_routing_tests {
     fn request(origin: Option<ToolObservationOrigin>) -> DaemonRequest {
         DaemonRequest {
             method: "call".into(),
-            name: Some("browser_click".into()),
+            name: Some("browser_cdp".into()),
             args: Some(serde_json::json!({})),
             session_id: Some("bounded-session".into()),
             observation_origin: origin,
@@ -3958,31 +3893,5 @@ mod service_authorization_status_tests {
             embedded["session_mode_binding"],
             "authenticated_embedded_host_connection"
         );
-    }
-}
-
-#[cfg(test)]
-mod session_boundary_tests {
-    use super::{active_proxy_sessions, inject_browser_approvals};
-    use cua_driver_core::browser::download::MCP_HOST_DOWNLOAD_APPROVAL_ARG;
-    use serde_json::json;
-
-    #[test]
-    fn browser_download_approval_requires_a_live_proxy_session() {
-        // Daemon shutdown tests clear the shared proxy-session set.
-        let _guard = crate::test_runtime_lock().blocking_lock();
-        let session = "approval-boundary-test";
-        let mut raw_download = json!({"destination_root": "/private/path"});
-        inject_browser_approvals("browser_download", &mut raw_download, Some(session));
-        assert!(raw_download.get(MCP_HOST_DOWNLOAD_APPROVAL_ARG).is_none());
-
-        active_proxy_sessions()
-            .lock()
-            .unwrap()
-            .insert(session.to_owned());
-        let mut proxy_download = json!({"destination_root": "/private/path"});
-        inject_browser_approvals("browser_download", &mut proxy_download, Some(session));
-        active_proxy_sessions().lock().unwrap().remove(session);
-        assert_eq!(proxy_download[MCP_HOST_DOWNLOAD_APPROVAL_ARG], true);
     }
 }

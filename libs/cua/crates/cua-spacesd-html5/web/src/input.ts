@@ -195,12 +195,18 @@ export interface InputControllerOptions {
   screen: () => HTMLElement;
   emit: Emit;
   keyOptions: () => KeyMapOptions;
-  /** Ctrl/Cmd+V: the host clipboard is pushed first, then the keys sent. */
-  onPaste?: (event: ClipboardEvent) => Promise<void> | void;
+  /** Ctrl/Cmd+V: the host clipboard is pushed first, then the keys sent (skipped when it returns false or throws). */
+  onPaste?: (event: ClipboardEvent) => Promise<boolean | void> | boolean | void;
   /** After Ctrl/Cmd+C or X: the guest clipboard is about to change. */
   onCopyShortcut?: () => void;
   /** Every emitted user action (the skill recorder listens). */
   onAction?: (event: InteractiveInputEvent) => void;
+}
+
+interface PendingPaste {
+  resolve: () => void;
+  cancel: () => void;
+  timer: number;
 }
 
 /** Wires DOM events to input events. */
@@ -211,7 +217,8 @@ export class InputController {
   private readonly touches = new Map<number, Touch>();
   private longPress: number | null = null;
   private touchMode: "none" | "pointer" | "scroll" | "longpress" = "none";
-  private pendingPaste: { resolve: () => void; timer: number } | null = null;
+  private pendingPaste: PendingPaste | null = null;
+  private pasteEpoch = 0;
   private readonly heldKeys = new Map<string, InteractiveInputEvent>();
   private readonly commandSides = new CommandSides();
   enabled = true;
@@ -241,6 +248,8 @@ export class InputController {
 
   /** Releases every key still held down (focus loss). */
   releaseAll(): void {
+    this.pasteEpoch += 1;
+    this.pendingPaste?.cancel();
     for (const event of this.heldKeys.values()) {
       if (event.kind === "key") this.send({ ...event, state: "up", repeat: false });
     }
@@ -417,29 +426,53 @@ export class InputController {
   private holdForPaste(keyEvent: InteractiveInputEvent): void {
     // Up to 300 ms for the `paste` event (none comes when the host clipboard
     // is empty or the engine withholds it); the keys go out either way.
-    if (this.pendingPaste) window.clearTimeout(this.pendingPaste.timer);
-    const release = () => {
-      this.pendingPaste = null;
-      if (keyEvent.kind !== "key") return;
-      this.send(keyEvent);
-      this.send({ ...keyEvent, state: "up", repeat: false });
+    this.pendingPaste?.cancel();
+    const epoch = this.pasteEpoch;
+    let settled = false;
+    const entry: PendingPaste = {
+      timer: 0,
+      cancel: () => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(entry.timer);
+        if (this.pendingPaste === entry) this.pendingPaste = null;
+      },
+      resolve: () => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(entry.timer);
+        if (this.pendingPaste === entry) this.pendingPaste = null;
+        if (epoch !== this.pasteEpoch || keyEvent.kind !== "key") return;
+        this.send(keyEvent);
+        this.send({ ...keyEvent, state: "up", repeat: false });
+      },
     };
-    const timer = window.setTimeout(release, 300);
-    this.pendingPaste = { resolve: release, timer };
+    entry.timer = window.setTimeout(entry.resolve, 300);
+    this.pendingPaste = entry;
   }
 
   private async pasted(event: ClipboardEvent): Promise<void> {
     const pending = this.pendingPaste;
-    if (pending) window.clearTimeout(pending.timer);
+    if (pending) {
+      window.clearTimeout(pending.timer);
+      this.pendingPaste = null;
+    }
+    const epoch = this.pasteEpoch;
+    let ok = true;
     try {
-      await this.options.onPaste?.(event);
-    } finally {
-      if (pending) pending.resolve();
-      else {
-        // A paste without the shortcut (context menu, mobile): type the text.
-        const text = event.clipboardData?.getData("text/plain");
-        if (text) this.send({ kind: "text_commit", text });
-      }
+      ok = (await this.options.onPaste?.(event)) !== false;
+    } catch {
+      ok = false;
+    }
+    if (!ok) {
+      pending?.cancel();
+      return;
+    }
+    if (pending) pending.resolve();
+    else if (epoch === this.pasteEpoch) {
+      // A paste without the shortcut (context menu, mobile): type the text.
+      const text = event.clipboardData?.getData("text/plain");
+      if (text) this.send({ kind: "text_commit", text });
     }
   }
 

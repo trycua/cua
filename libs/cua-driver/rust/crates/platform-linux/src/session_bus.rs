@@ -90,7 +90,7 @@ pub fn ensure_session_bus_discovered() -> bool {
 
 /// Prefer the standard systemd user-bus socket; fall back to reading the
 /// address from a running desktop-session process's environment.
-fn discover_session_bus_address() -> Option<String> {
+pub(crate) fn discover_session_bus_address() -> Option<String> {
     let uid = current_uid();
     let standard_socket = format!("/run/user/{uid}/bus");
     if std::path::Path::new(&standard_socket).exists() {
@@ -102,7 +102,7 @@ fn discover_session_bus_address() -> Option<String> {
 /// The daemon's real uid, read from `/proc/self` (no libc dependency). Falls
 /// back to 0 if `/proc` is unreadable — the standard-socket probe then just
 /// misses and we go to the environ scan.
-fn current_uid() -> u32 {
+pub(crate) fn current_uid() -> u32 {
     use std::os::unix::fs::MetadataExt;
     std::fs::metadata("/proc/self")
         .map(|m| m.uid())

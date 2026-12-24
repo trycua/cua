@@ -306,6 +306,7 @@ pub enum RefusalCode {
     BringToFrontExactWindowUnverified,
     BackgroundUnavailable,
     BackgroundOccluded,
+    TargetOccluded,
     BackgroundUipiBlocked,
     BrowserRouteUnavailable,
     BrowserRequiresSetup,
@@ -313,12 +314,9 @@ pub enum RefusalCode {
     BrowserBindingStale,
     BrowserWrongTargetRefused,
     BrowserTabNotFound,
-    BrowserRefStale,
-    BrowserInputTrustUnavailable,
     BrowserConsentRequired,
     BrowserConsentRevoked,
     BrowserReconnectExhausted,
-    BrowserInputIncomplete,
     BrowserActionUnavailable,
     ModifiedPointerUnavailable,
     WindowMinimized,
@@ -334,6 +332,7 @@ impl RefusalCode {
             }
             "background_unavailable" => Some(Self::BackgroundUnavailable),
             "background_occluded" => Some(Self::BackgroundOccluded),
+            "target_occluded" => Some(Self::TargetOccluded),
             "background_uipi_blocked" => Some(Self::BackgroundUipiBlocked),
             "browser_route_unavailable" => Some(Self::BrowserRouteUnavailable),
             "browser_requires_setup" => Some(Self::BrowserRequiresSetup),
@@ -341,12 +340,9 @@ impl RefusalCode {
             "browser_binding_stale" => Some(Self::BrowserBindingStale),
             "browser_wrong_target_refused" => Some(Self::BrowserWrongTargetRefused),
             "browser_tab_not_found" => Some(Self::BrowserTabNotFound),
-            "browser_ref_stale" => Some(Self::BrowserRefStale),
-            "browser_input_trust_unavailable" => Some(Self::BrowserInputTrustUnavailable),
             "browser_consent_required" => Some(Self::BrowserConsentRequired),
             "browser_consent_revoked" => Some(Self::BrowserConsentRevoked),
             "browser_reconnect_exhausted" => Some(Self::BrowserReconnectExhausted),
-            "browser_input_incomplete" => Some(Self::BrowserInputIncomplete),
             "browser_action_unavailable" => Some(Self::BrowserActionUnavailable),
             "modified_pointer_unavailable" => Some(Self::ModifiedPointerUnavailable),
             "window_minimized" => Some(Self::WindowMinimized),
@@ -1542,9 +1538,10 @@ fn validate_one_turn(
             .and_then(|value| value[phase][kind]["classification"].as_str())
     };
     let tool = action.as_ref().and_then(|value| value["tool"].as_str());
-    let private_existing_profile_prepare = action.as_ref().is_some_and(|value| {
-        value["tool"].as_str() == Some("browser_prepare")
-            && value["arguments"]["strategy"]["kind"].as_str() == Some("existing_profile")
+    let private_turn = action.as_ref().is_some_and(|value| {
+        value["tool"].as_str() == Some("browser_cdp")
+            || (value["tool"].as_str() == Some("browser_prepare")
+                && value["arguments"]["strategy"]["kind"].as_str() == Some("existing_profile"))
     });
     let successful_restore = action.as_ref().is_some_and(|value| {
         value["result_summary"]
@@ -1566,8 +1563,7 @@ fn validate_one_turn(
         .as_ref()
         .is_some_and(|value| value["after"]["state"]["status"].as_str() == Some("captured"));
     let expected_unavailable_screenshot = |phase: &str| {
-        (private_existing_profile_prepare
-            && classification(phase, "screenshot") == Some("privacy_suppressed"))
+        (private_turn && classification(phase, "screenshot") == Some("privacy_suppressed"))
             || (tool == Some("bring_to_front")
                 && ((phase == "before"
                     && classification(phase, "screenshot") == Some("target_minimized"))
@@ -1611,7 +1607,7 @@ fn validate_one_turn(
         );
     }
 
-    let state_expected = !private_existing_profile_prepare
+    let state_expected = !private_turn
         && action
             .as_ref()
             .and_then(|value| value["arguments"]["pid"].as_i64())
@@ -1682,12 +1678,10 @@ fn validate_one_turn(
             "invalid semantic-click classification for {cell_id}/{turn_name}: action does not prove a single semantic dispatch without a point"
         ));
     }
-    if action.as_ref().is_some_and(|value| {
-        matches!(
-            value["tool"].as_str(),
-            Some("click" | "double_click" | "right_click")
-        )
-    }) {
+    if action
+        .as_ref()
+        .is_some_and(cua_driver_core::recording_loader::is_recorded_click)
+    {
         let refused_before_target_resolution = action.as_ref().is_some_and(|value| {
             value["result_error"].as_bool() == Some(true)
                 && value.get("click_point").is_none()
@@ -3274,10 +3268,53 @@ mod tests {
         )
         .expect("rewrite non-private action");
         let errors = validate_catalog(&[case], &[result], Some(root.path()), true)
-            .expect_err("privacy suppression is limited to existing-profile consent turns");
+            .expect_err("privacy suppression is limited to private browser turns");
         assert!(errors
             .iter()
             .any(|error| error.contains("classified privacy_suppressed")));
+    }
+
+    #[test]
+    fn validator_accepts_private_browser_cdp_turn() {
+        let (root, case, result, turn) = complete_turn_fixture();
+        std::fs::write(
+            turn.join("action.json"),
+            br#"{
+                "tool":"browser_cdp",
+                "arguments":{
+                    "method":"Runtime.evaluate"
+                }
+            }"#,
+        )
+        .expect("write private cdp action");
+        std::fs::write(
+            turn.join("evidence.json"),
+            br#"{
+                "schema":"cua-turn-evidence/v1",
+                "before":{"state":{"status":"not_applicable","classification":"no_target_pid"},"screenshot":{"status":"unavailable","classification":"privacy_suppressed"}},
+                "after":{"state":{"status":"not_applicable","classification":"no_target_pid"},"screenshot":{"status":"unavailable","classification":"privacy_suppressed"}},
+                "click":{"status":"not_applicable","classification":"no_target_pid"}
+            }"#,
+        )
+        .expect("write private cdp evidence");
+        for file in [
+            "before.png",
+            "after.png",
+            "screenshot.png",
+            "before_state.json",
+            "after_state.json",
+            "app_state.json",
+        ] {
+            std::fs::remove_file(turn.join(file)).expect("remove private visual evidence");
+        }
+
+        validate_catalog(
+            std::slice::from_ref(&case),
+            std::slice::from_ref(&result),
+            Some(root.path()),
+            true,
+        )
+        .expect("private browser_cdp turns must not persist visual state");
     }
 
     #[test]

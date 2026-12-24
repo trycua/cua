@@ -1151,26 +1151,32 @@ fn action_target_args(
 
 fn run_pointer_action(
     fixture: &mut Fixture,
-    tool: &str,
+    action: &str,
     addressing: &str,
     delivery: &str,
     expected_marker: &str,
 ) -> Observation {
     let pre = snapshot(fixture);
     let journal_before = fixture.journal.snapshot();
-    let args = action_target_args(fixture, &pre, "border-click-target", addressing, delivery);
-    let response = fixture.driver.call(tool, args);
+    let mut args = action_target_args(fixture, &pre, "border-click-target", addressing, delivery);
+    match action {
+        "right_click" => args["button"] = serde_json::json!("right"),
+        "double_click" => args["count"] = serde_json::json!(2),
+        "left_click" => {}
+        _ => unreachable!(),
+    }
+    let response = fixture.driver.call("click", args);
     if let Some(code) = background_refusal_code(&response, delivery) {
         return refused_without_fixture_mutation(fixture, &journal_before, code, &response);
     }
     assert!(
         !response.is_error(),
-        "{}: {tool} {addressing}/{delivery} failed: {}",
+        "{}: {action} {addressing}/{delivery} failed: {}",
         fixture.name,
         response.text()
     );
     assert_fixture_contains(fixture, expected_marker);
-    if tool == "click" {
+    if action == "left_click" {
         assert_native_hyprland_semantic_route(
             fixture,
             "left_click",
@@ -1414,26 +1420,6 @@ fn run_typed_sdk_native_window(fixture: &mut Fixture) -> Observation {
     delivered_observation()
 }
 
-fn browser_ref_by_label(snapshot: &ToolResponse, label_fragment: &str) -> String {
-    snapshot.structured()["refs"]
-        .as_array()
-        .and_then(|refs| {
-            refs.iter().find(|entry| {
-                entry["label"]
-                    .as_str()
-                    .is_some_and(|label| label.contains(label_fragment))
-            })
-        })
-        .and_then(|entry| entry["ref"].as_str())
-        .map(str::to_owned)
-        .unwrap_or_else(|| {
-            panic!(
-                "browser snapshot is missing ref label {label_fragment:?}: {}",
-                snapshot.raw
-            )
-        })
-}
-
 fn refused_without_fixture_mutation(
     fixture: &Fixture,
     before: &serde_json::Value,
@@ -1594,11 +1580,9 @@ fn run_hotkey_action(fixture: &mut Fixture, addressing: &str, delivery: &str) ->
     let pre = snapshot(fixture);
     let journal_before = fixture.journal.snapshot();
     let mut hotkey_args = action_target_args(fixture, &pre, "keyboard-input", addressing, delivery);
-    hotkey_args
-        .as_object_mut()
-        .expect("hotkey arguments object")
-        .insert("keys".to_owned(), serde_json::json!(["ctrl", "shift", "h"]));
-    let response = fixture.driver.call("hotkey", hotkey_args);
+    hotkey_args["key"] = serde_json::json!("h");
+    hotkey_args["modifiers"] = serde_json::json!(["ctrl", "shift"]);
+    let response = fixture.driver.call("press_key", hotkey_args);
     if let Some(code) = background_refusal_code(&response, delivery) {
         return refused_without_fixture_mutation(fixture, &journal_before, code, &response);
     }
@@ -1676,8 +1660,9 @@ fn run_macos_selection_hotkeys(fixture: &mut Fixture) {
     let select_all = |fixture: &mut Fixture| {
         let state = snapshot(fixture);
         let mut args = action_target_args(fixture, &state, "keyboard-input", "px", "foreground");
-        args["keys"] = serde_json::json!(["cmd", "a"]);
-        let response = fixture.driver.call("hotkey", args);
+        args["key"] = serde_json::json!("a");
+        args["modifiers"] = serde_json::json!(["cmd"]);
+        let response = fixture.driver.call("press_key", args);
         assert!(!response.is_error(), "Cmd+A failed: {}", response.raw);
         assert_eq!(
             response.action_effect(),
@@ -1700,8 +1685,9 @@ fn run_macos_selection_hotkeys(fixture: &mut Fixture) {
     let _clipboard = TextClipboardGuard::replace(PASTED);
     let state = snapshot(fixture);
     let mut paste_args = action_target_args(fixture, &state, "keyboard-input", "px", "foreground");
-    paste_args["keys"] = serde_json::json!(["cmd", "v"]);
-    let pasted = fixture.driver.call("hotkey", paste_args);
+    paste_args["key"] = serde_json::json!("v");
+    paste_args["modifiers"] = serde_json::json!(["cmd"]);
+    let pasted = fixture.driver.call("press_key", paste_args);
     assert!(!pasted.is_error(), "Cmd+V failed: {}", pasted.raw);
     assert_eq!(
         pasted.action_effect(),
@@ -2275,143 +2261,50 @@ fn run_browser_tool_roundtrip(fixture: &mut Fixture) -> Observation {
         bind.text()
             .lines()
             .any(|line| line.starts_with(&active_tab)),
-        "bind text must expose the active tab used for the next snapshot: {}",
+        "bind text must expose the active tab used for the next CDP command: {}",
         bind.text()
     );
 
-    let first_snapshot = fixture.driver.call(
-        "get_browser_state",
+    let command = |fixture: &mut Fixture, method: &str, params: serde_json::Value| {
+        let result = fixture.driver.call(
+            "browser_cdp",
+            serde_json::json!({
+                "target_id":target_id, "tab_id":tab_id, "session":session,
+                "method":method, "params":params,
+            }),
+        );
+        assert_eq!(
+            result.structured()["status"],
+            "ok",
+            "{method}: {}",
+            result.raw
+        );
+        result.structured().clone()
+    };
+    let before = command(
+        fixture,
+        "Runtime.evaluate",
         serde_json::json!({
-            "target_id": target_id,
-            "tab_id": tab_id,
-            "session": session,
+            "expression":"document.getElementById('btn-increment').click(); document.getElementById('txt-input').focus()"
         }),
-    );
-    assert_eq!(
-        first_snapshot.structured()["status"].as_str(),
-        Some("ok"),
-        "Electron browser snapshot failed: {}",
-        first_snapshot.raw
-    );
-    let increment_ref = browser_ref_by_label(&first_snapshot, "id=btn-increment");
-    let click = fixture.driver.call(
-        "browser_click",
-        serde_json::json!({
-            "target_id": target_id,
-            "tab_id": tab_id,
-            "ref": increment_ref,
-            "session": session,
-        }),
-    );
-    assert_eq!(
-        click.action_effect(),
-        Some("unverifiable"),
-        "trusted browser click failed: {}",
-        click.raw
-    );
-    assert_eq!(click.action_route(), Some("trusted_input"));
-    assert_fixture_text(fixture, "lbl-counter", "counter=1");
-
-    let second_snapshot = fixture.driver.call(
-        "get_browser_state",
-        serde_json::json!({
-            "target_id": target_id,
-            "tab_id": tab_id,
-            "session": session,
-        }),
-    );
-    let input_ref = browser_ref_by_label(&second_snapshot, "id=txt-input");
-    let typed = fixture.driver.call(
-        "browser_type",
-        serde_json::json!({
-            "target_id": target_id,
-            "tab_id": tab_id,
-            "ref": input_ref,
-            "text": "browser-v1",
-            "session": session,
-        }),
-    );
-    assert_eq!(
-        typed.action_effect(),
-        Some("confirmed"),
-        "browser type failed: {}",
-        typed.raw
-    );
-    assert_fixture_value(fixture, "txt-input", "browser-v1");
-    assert_fixture_text(fixture, "lbl-input-mirror", "mirror=browser-v1");
-
-    let stale = fixture.driver.call(
-        "browser_click",
-        serde_json::json!({
-            "target_id": target_id,
-            "tab_id": tab_id,
-            "ref": increment_ref,
-            "session": session,
-        }),
-    );
-    assert_eq!(stale.action_effect(), Some("refused"), "{}", stale.raw);
-    assert!(
-        stale.text().contains("browser_ref_stale"),
-        "older snapshot ref should retain its diagnostic code: {}",
-        stale.raw
     );
     assert_fixture_text(fixture, "lbl-counter", "counter=1");
+    command(
+        fixture,
+        "Input.insertText",
+        serde_json::json!({"text":"browser-cdp"}),
+    );
+    assert_fixture_value(fixture, "txt-input", "browser-cdp");
+    assert_fixture_text(fixture, "lbl-input-mirror", "mirror=browser-cdp");
 
-    let navigated = fixture.driver.call(
-        "browser_navigate",
-        serde_json::json!({
-            "target_id": target_id,
-            "tab_id": tab_id,
-            "url": "about:blank",
-            "session": session,
-        }),
+    command(
+        fixture,
+        "Page.navigate",
+        serde_json::json!({"url":"about:blank"}),
     );
-    assert_eq!(
-        navigated.structured()["status"].as_str(),
-        Some("ok"),
-        "browser navigation failed: {}",
-        navigated.raw
-    );
-    assert_eq!(
-        navigated.structured()["refs_invalidated"].as_bool(),
-        Some(true),
-        "browser navigation must invalidate page refs: {}",
-        navigated.raw
-    );
-    let blank_snapshot = fixture.driver.call(
-        "get_browser_state",
-        serde_json::json!({
-            "target_id": target_id,
-            "tab_id": tab_id,
-            "session": session,
-        }),
-    );
-    assert_eq!(
-        blank_snapshot.structured()["url"].as_str(),
-        Some("about:blank"),
-        "browser did not reach the requested page: {}",
-        blank_snapshot.raw
-    );
-    let stale_after_navigation = fixture.driver.call(
-        "browser_click",
-        serde_json::json!({
-            "target_id": target_id,
-            "tab_id": tab_id,
-            "ref": input_ref,
-            "session": session,
-        }),
-    );
-    assert_eq!(
-        stale_after_navigation.action_effect(),
-        Some("refused"),
-        "{}",
-        stale_after_navigation.raw
-    );
-    assert!(
-        stale_after_navigation.text().contains("browser_ref_stale"),
-        "navigation-invalidated ref should retain its diagnostic code: {}",
-        stale_after_navigation.raw
-    );
+    let blank = command(fixture, "Page.getFrameTree", serde_json::json!({}));
+    assert_eq!(blank["result"]["frameTree"]["frame"]["url"], "about:blank");
+    assert!(blank["nav_epoch"].as_u64().unwrap() > before["nav_epoch"].as_u64().unwrap());
     let ended = fixture
         .driver
         .call("end_session", serde_json::json!({ "session": session }));
@@ -2603,8 +2496,9 @@ fn webkit_background_paste_runs_the_edit_menu_item() {
                 let state = snapshot(fixture);
                 let mut args =
                     action_target_args(fixture, &state, "keyboard-input", addressing, "background");
-                args["keys"] = serde_json::json!(["cmd", "v"]);
-                let response = fixture.driver.call("hotkey", args);
+                args["key"] = serde_json::json!("v");
+                args["modifiers"] = serde_json::json!(["cmd"]);
+                let response = fixture.driver.call("press_key", args);
                 assert!(
                     !response.is_error(),
                     "{}: background Cmd+V ({addressing}) failed: {}",
@@ -2656,10 +2550,10 @@ fn shared_web_action_matrix_is_state_verified() {
         // Keep SDK lifecycle, child windows and persisted editor state cold.
         // The other cells get a new document, recording and sentinel each.
         let mut session = HostSession::for_matrix();
-        for (action, tool, marker) in [
-            ("left_click", "click", "last_action=left_click"),
-            ("right_click", "right_click", "last_action=right_click"),
-            ("double_click", "double_click", "last_action=double_click"),
+        for (action, marker) in [
+            ("left_click", "last_action=left_click"),
+            ("right_click", "last_action=right_click"),
+            ("double_click", "last_action=double_click"),
         ] {
             for addressing in ["ax", "px"] {
                 for delivery in ["background", "foreground"] {
@@ -2669,7 +2563,7 @@ fn shared_web_action_matrix_is_state_verified() {
                     }
                     selected += 1;
                     let result = run_cell(case, &spec, &mut session, |fixture| {
-                        run_pointer_action(fixture, tool, addressing, delivery, marker)
+                        run_pointer_action(fixture, action, addressing, delivery, marker)
                     });
                     if failure.is_none() {
                         failure = result;

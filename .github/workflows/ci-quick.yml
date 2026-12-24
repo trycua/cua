@@ -5,16 +5,9 @@ name: "CI: Quick"
 # contributor runs locally, so the two cannot drift; `bin/ci --verify-sync` keeps the commands aligned
 # with the workflows.
 #
-# Heavy workflows call this one as their first job (`quick`) and make their heavy jobs `needs: quick`, so
-# a pull request that fails a cheap check stops in about a minute instead of spending runner minutes on
-# builds. It also runs on its own, so the gate sees a quick failure even when no heavy workflow starts.
-# Nothing here builds, signs or reaches a service: only deterministic checks, so it cannot flake.
-#
-# It runs once per commit, not once per workflow: the first run that passes saves a marker in the cache
-# (key `ci-quick-pass-<sha>`); every other `quick` job restores it first and finishes in seconds. Jobs
-# that start before the marker exists simply run the checks themselves, so a race costs time, never
-# correctness. Only a pass is cached; a failure always fails the run that saw it.
-
+# Only the standalone workflow runs the checks. ci-gate requires its result on the PR head
+# even when no heavy workflow runs. Reusable calls do just the trusted scope decision in
+# parallel, so no race to save a pass marker and no runners waiting on a sibling workflow.
 #
 # The same stage also decides whether the calling workflow runs at all (the `scope` job, CUA-3856):
 # .github/scripts/ci_gate_scope.py, read from the base commit with the area map, answers for the
@@ -38,6 +31,9 @@ on:
       skip:
         description: "'true' when the area map says the calling workflow is not needed for this change."
         value: ${{ jobs.scope.outputs.skip }}
+      driver_proof:
+        description: "Whether the queue should include the Linux verification proof."
+        value: ${{ jobs.scope.outputs.driver_proof }}
       driver_gated:
         description: "Whether the trusted diff touches a Cua Driver E2E path."
         value: ${{ jobs.scope.outputs.driver_gated }}
@@ -71,6 +67,7 @@ jobs:
       skip: ${{ steps.decide.outputs.skip }}
       driver_platform: ${{ steps.decide.outputs.driver_platform }}
       driver_gated: ${{ steps.decide.outputs.driver_gated }}
+      driver_proof: ${{ steps.decide.outputs.driver_proof }}
     steps:
       # The selector, the map and the base manifests come from the base commit, as in ci-gate.yml, so a
       # pull request cannot narrow its own checks by editing them (and any .github/** change runs all).
@@ -138,45 +135,34 @@ jobs:
 
   quick:
     name: quick
-    if: github.event_name == 'pull_request' || (github.event_name == 'merge_group' && vars.CI_QUEUE_RUNS == 'true')
+    if: >-
+      contains(github.workflow_ref, '/.github/workflows/ci-quick.yml@')
+      && (github.event_name == 'pull_request' || (github.event_name == 'merge_group' && vars.CI_QUEUE_RUNS == 'true'))
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - name: Skip when this commit already passed
-        id: marker
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: ${{ runner.temp }}/ci-quick-pass
-          key: ci-quick-pass-${{ github.sha }}
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-        if: steps.marker.outputs.cache-hit != 'true'
         with:
           fetch-depth: 0
           filter: blob:none
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        if: steps.marker.outputs.cache-hit != 'true'
         with:
           node-version: "22"
       - name: Pin npm
-        if: steps.marker.outputs.cache-hit != 'true'
         # The npm that wrote the committed package-lock.json files.
         run: npm install -g npm@11.19.1
       - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
-        if: steps.marker.outputs.cache-hit != 'true'
         with:
           enable-cache: true
       - name: Install actionlint
-        if: steps.marker.outputs.cache-hit != 'true'
         uses: ./.github/actions/install-actionlint
       - name: Install crane (only when the docs image refs are checked)
-        if: steps.marker.outputs.cache-hit != 'true'
         run: |
-          if python3 bin/ci --list --quick --no-install 2>&1 | grep -q '^  docs-image-refs '; then
-            go install github.com/google/go-containerregistry/cmd/crane@v0.20.6
-            echo "$(go env GOPATH)/bin" >>"$GITHUB_PATH"
+          checks=$(python3 bin/ci --list --quick --no-install 2>&1)
+          if grep -q '^  docs-image-refs ' <<< "$checks"; then
+            scripts/images/install-crane.sh
           fi
       - name: bin/ci --quick
-        if: steps.marker.outputs.cache-hit != 'true'
         # --no-install: a check that needs a package's node_modules is skipped here (its own workflow
         # still runs it) instead of installing it, which would make this stage slow and network-bound.
         # CUA_CI_REQUIRE_TOOLS: the checks whose standalone workflows were deleted (spdx, lockfiles,
@@ -185,12 +171,3 @@ jobs:
         env:
           CUA_CI_REQUIRE_TOOLS: "1"
         run: python3 bin/ci --quick --no-install
-      - name: Write the pass marker
-        if: steps.marker.outputs.cache-hit != 'true'
-        run: echo "${{ github.sha }}" > "${{ runner.temp }}/ci-quick-pass"
-      - name: Remember that this commit passed
-        if: steps.marker.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: ${{ runner.temp }}/ci-quick-pass
-          key: ci-quick-pass-${{ github.sha }}

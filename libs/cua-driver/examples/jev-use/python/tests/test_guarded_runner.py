@@ -62,45 +62,45 @@ class FixtureSession:
                 ]
             }
         elif name == "get_browser_state":
-            if args.get("snapshot_format") == "semantic_v2":
+            data = {"target_id": "target", "tabs": [{"tab_id": "tab"}]}
+        elif name == "browser_cdp":
+            method = args["method"]
+            params = args["params"]
+            if method in ("Page.navigate", "Runtime.releaseObjectGroup"):
+                data = {"result": {}}
+            elif method == "Runtime.evaluate":
                 self.semantic_observations += 1
-            refs = [
-                {
-                    "role": "textbox",
-                    "name": "verification value",
-                    "ref": "p2:0",
-                    "value": self.value,
-                },
-                {"role": "button", "name": "Submit", "ref": "p2:1" if self.value else "p1:1"},
-            ]
-            if self.duplicate_submit_once and self.semantic_observations == 2:
-                refs.append({"role": "button", "name": "Submit", "ref": "p2:2"})
-            data = {
-                "target_id": "target",
-                "tabs": [{"tab_id": "tab"}],
-                "tab_id": "tab",
-                "refs": refs,
-            }
-        elif name == "browser_type":
-            self.value = args["text"]
-            self.mutations.append(name)
-            data = {}
-        elif name == "browser_click":
-            self.mutations.append(name)
-            with urlopen(
-                Request(self.url + "submit", data=urlencode({"value": self.value}).encode()),
-                timeout=2,
-            ):
-                pass
-            data = {}
-        else:
-            self.assert_navigation(name)
-            data = {}
-        return SimpleNamespace(isError=False, structuredContent=data)
+                data = {"result": {"result": {"objectId": "controls"}}}
+            elif method == "Runtime.getProperties":
 
-    @staticmethod
-    def assert_navigation(name):
-        assert name == "browser_navigate", name
+                def node(name, handle):
+                    return {"name": name, "value": {"subtype": "node", "objectId": handle}}
+
+                props = [
+                    node("field", "p1:0"),
+                    {"name": "value", "value": {"value": self.value}},
+                    node("submit0", "p2:1" if self.value else "p1:1"),
+                ]
+                if self.duplicate_submit_once and self.semantic_observations == 2:
+                    props.append(node("submit1", "p2:2"))
+                data = {"result": {"result": props}}
+            else:
+                assert method == "Runtime.callFunctionOn"
+                self.mutations.append(params["objectId"])
+                if params["arguments"]:
+                    self.value = params["arguments"][0]["value"]
+                else:
+                    with urlopen(
+                        Request(
+                            self.url + "submit", data=urlencode({"value": self.value}).encode()
+                        ),
+                        timeout=2,
+                    ):
+                        pass
+                data = {"result": {}}
+        else:
+            raise AssertionError(name)
+        return SimpleNamespace(isError=False, structuredContent=data)
 
 
 class GuardedRunnerTest(unittest.TestCase):
@@ -135,7 +135,10 @@ class GuardedRunnerTest(unittest.TestCase):
                 original_call = session.call_tool
 
                 async def call(name, args):
-                    if name == "browser_click":
+                    if (
+                        args.get("method") == "Runtime.callFunctionOn"
+                        and not args["params"]["arguments"]
+                    ):
                         raise RuntimeError(token)
                     return await original_call(name, args)
 
@@ -196,7 +199,7 @@ class GuardedRunnerTest(unittest.TestCase):
         events, calls, mutations = self.execute()
         steps = [event for event in events if event["event"] == "step"]
         self.assertEqual(calls, 1)
-        self.assertEqual(mutations, ["browser_type", "browser_click"])
+        self.assertEqual(mutations, ["p1:0", "p2:1"])
         self.assertNotIn("guarded_completion", steps[0])
         self.assertEqual(
             [step["decision_route"] for step in steps], ["provider", "guarded-completion"]
@@ -207,8 +210,7 @@ class GuardedRunnerTest(unittest.TestCase):
             proof,
             {
                 "status": "accepted",
-                "prior_ref": "p1:1",
-                "fresh_ref": "p2:1",
+                "fresh_handle": True,
                 "verification_field": "contains_required_token",
                 "submit_matches": 1,
                 "session": proof["session"],
@@ -234,7 +236,7 @@ class GuardedRunnerTest(unittest.TestCase):
         events, calls, mutations = self.execute(duplicate_submit_once=True)
         steps = [event for event in events if event["event"] == "step"]
         self.assertEqual(calls, 2)
-        self.assertEqual(mutations, ["browser_type", "browser_click"])
+        self.assertEqual(mutations, ["p1:0", "p2:1"])
         self.assertEqual([step["decision_route"] for step in steps], ["provider", "provider"])
         self.assertNotIn("guarded_completion", steps[0])
         self.assertEqual(
@@ -308,7 +310,7 @@ class GuardedRunnerTest(unittest.TestCase):
         events, _, mutations = self.execute(
             guarded=False, provider_failure=True, expected="unknown"
         )
-        self.assertEqual(mutations, ["browser_type"])
+        self.assertEqual(mutations, ["p1:0"])
         self.assertEqual(
             events[-1],
             {
@@ -333,7 +335,7 @@ class GuardedRunnerTest(unittest.TestCase):
             wire = json.dumps(request)
             self.assertNotIn("private-field-canary-4316", wire)
             self.assertNotIn("arguments", wire)
-            self.assertNotIn("browser_type", wire)
+            self.assertNotIn("browser_cdp", wire)
         steps = [event for event in events if event["event"] == "step"]
         self.assertEqual([step["backend"] for step in steps], ["s1", "s1"])
         self.assertEqual(events[-1], {"event": "outcome", "outcome": "verified"})

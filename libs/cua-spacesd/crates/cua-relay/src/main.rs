@@ -339,6 +339,12 @@ struct Args {
     /// ignored and the connecting address is the client.
     #[arg(long, env = "CUA_RELAY_TRUSTED_PROXIES", default_value = "")]
     trusted_proxies: String,
+    /// Exact browser origins allowed to call the relay cross-origin
+    /// (comma-separated, e.g. `https://live.cua.ai`). Wildcards (`*`) are
+    /// rejected and `Access-Control-Allow-Credentials` is never emitted.
+    /// Empty: no CORS headers are added.
+    #[arg(long, env = "CUA_RELAY_CORS_ORIGINS", default_value = "")]
+    cors_origins: String,
     /// Serve only STUN on `--mesh-stun-listen` (and `/healthz` on
     /// `--listen`): a separate process owns the STUN host port, so relay
     /// pods can overlap during a deploy.
@@ -502,6 +508,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             }
         }
     }
+    let cors_origins = cua_relay::server::CorsOrigins::parse(&args.cors_origins)
+        .map_err(|e| format!("CUA_RELAY_CORS_ORIGINS: {e}"))?;
     #[cfg(feature = "hosted")]
     let (meter, org_access) = args
         .hosted
@@ -708,6 +716,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             cua_relay::phone::proxies_setting(&args.trusted_proxies),
         )
         .map_err(|e| format!("--trusted-proxies: {e}"))?,
+        cors_origins,
         share_limits: cua_relay::share_web::ShareLimits {
             per_ip_rps: args.share_public_rps_per_ip.max(0.1),
             per_ip_burst: args.share_public_burst_per_ip.max(1.0),

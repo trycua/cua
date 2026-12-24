@@ -17,7 +17,8 @@ use super::impl_::{
     foreground_hyprland_action, foreground_hyprland_key, foreground_hyprland_refusal,
     hyprland_foreground, inject_terminal_input, input_error_result, invalid_pointer_arguments,
     isolated_hyprland_action, isolated_hyprland_background, isolated_hyprland_refusal,
-    key_route_result, position_named_session_keyboard_cursor, prove_token_element,
+    key_route_result, keys_refused_for_focused_app_while_action_runs,
+    keys_refused_while_action_runs, position_named_session_keyboard_cursor, prove_token_element,
     resolve_cursor_key, spawn_blocking_bounded, split_key_combo, stale_observed_element,
     unavailable_chromium_background, unavailable_gtk_keyboard_background,
     unavailable_qt_shortcut_background, unavailable_wayland_focused_input_background,
@@ -40,6 +41,23 @@ pub struct PressKeyTool {
 }
 static PRESS_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 
+impl PressKeyTool {
+    pub(super) fn validate_args(&self, args: &Value) -> Result<(), ToolResult> {
+        use cua_driver_core::tool_args::ArgsExt as _;
+        if (args.opt_str("scope").as_deref() == Some("desktop")
+            || coordinate_frame_is_desktop(args))
+            && args.get("pid").is_none()
+        {
+            parse_typed_projection::<PressKeyInput>("press_key", args)?;
+            return Ok(());
+        }
+        let pid = args.u64_or("pid", 0) as u32;
+        args.require_str("key")?;
+        self.state.snapshots.resolve(pid as i32, args)?;
+        Ok(())
+    }
+}
+
 /// Turn a modified `press_key` request into the chord an underlying keyboard
 /// path expects when it takes a single key and no separate modifier list.
 ///
@@ -53,6 +71,42 @@ fn press_key_chord(mods: &[String], key: &str) -> Option<Vec<String>> {
     let mut chord = mods.to_vec();
     chord.push(key.to_owned());
     Some(chord)
+}
+
+#[cfg(test)]
+#[test]
+fn press_key_wayland_foreground_uses_target_foreground_after_background_refusal() {
+    use crate::desktop::{Compositor, Desktop};
+    use crate::interaction::{foreground_policy, RestoreMode};
+
+    assert_eq!(
+        foreground_policy(Desktop::Wayland(Compositor::Other)).key,
+        RestoreMode::RestorePrevious
+    );
+    let source = include_str!("press_key.rs");
+    let invoke = source
+        .rsplit_once("impl Tool for PressKeyTool {")
+        .unwrap()
+        .1
+        .split_once("async fn invoke")
+        .unwrap()
+        .1;
+    let bg_refusal = invoke
+        .find("unavailable_wayland_focused_input_background")
+        .expect("press_key must refuse background delivery on native Wayland");
+    let wayland_branch = invoke
+        .find("if crate::wayland::is_wayland() {")
+        .expect("press_key must keep its native Wayland branch");
+    assert!(bg_refusal < wayland_branch);
+    let tail = &invoke[wayland_branch..];
+    let fg_guard = tail
+        .find("crate::interaction::with_target_foreground")
+        .expect("press_key must activate and verify via with_target_foreground");
+    let focused_send = tail
+        .find("crate::wayland::press_key_focused")
+        .expect("press_key must inject keys only inside the verified foreground transaction");
+    assert!(fg_guard < focused_send);
+    assert!(tail.contains("crate::interaction::session_policy().key"));
 }
 
 #[async_trait]
@@ -93,6 +147,9 @@ impl Tool for PressKeyTool {
             let key = input.key;
             let display = key.clone();
             let modifiers = input.modifiers.unwrap_or_default();
+            if let Some(refusal) = keys_refused_for_focused_app_while_action_runs().await {
+                return refusal;
+            }
             position_named_session_keyboard_cursor(&self.state, &args, 0, 0, None, None, false)
                 .await;
             let wayland = crate::wayland::is_wayland();
@@ -130,17 +187,14 @@ impl Tool for PressKeyTool {
         mods.extend(combo_mods);
 
         // Resolve the element token into both its owning window and exact
-        // child. Foreground delivery establishes child focus inside the
-        // verified top-level activation transaction; background XSendEvent
-        // retains the historical direct-window path.
+        // child. Foreground delivery grabs the child's focus just before the
+        // verified top-level activation transaction (GTK restacks its toplevel
+        // on GrabFocus, which inside the transaction would revoke its proof);
+        // background XSendEvent retains the historical direct-window path.
         let window_id_arg = args.opt_u64("window_id");
         let resolved = match self.state.snapshots.resolve(pid as i32, &args) {
             Ok(r) => r,
             Err(e) => return e,
-        };
-        let token = match prove_token_element(pid, &resolved, "press_key").await {
-            Ok(token) => token,
-            Err(refusal) => return refusal,
         };
         let resolved_element_index = match &resolved {
             cua_driver_core::element_token::ResolvedElement::Element { element_index, .. } => {
@@ -201,6 +255,13 @@ impl Tool for PressKeyTool {
                     }
                 }
             }
+        };
+        if let Some(refusal) = keys_refused_while_action_runs(pid, xid).await {
+            return refusal;
+        }
+        let token = match prove_token_element(pid, &resolved, "press_key").await {
+            Ok(token) => token,
+            Err(refusal) => return refusal,
         };
 
         // ── px form: pixel-click to focus, then the key goes to the focused element ──
@@ -344,7 +405,6 @@ impl Tool for PressKeyTool {
 
         let px_target = {
             if let (Some(cx), Some(cy)) = (px, py) {
-                let from_zoom = args.bool_or("from_zoom", false);
                 if let Err(e) = focus_by_pixel(
                     &self.state,
                     pid,
@@ -352,7 +412,6 @@ impl Tool for PressKeyTool {
                     (cx, cy),
                     delivery.is_foreground(),
                     &args,
-                    from_zoom,
                 )
                 .await
                 {
@@ -406,6 +465,30 @@ impl Tool for PressKeyTool {
             };
         }
 
+        // Foreground: GrabFocus the addressed element before the activation
+        // transaction. GTK presents the toplevel on GrabFocus,
+        // and that restack inside the transaction would revoke its own proof.
+        if let Some(element) = token.as_ref().filter(|_| delivery.is_foreground()).cloned() {
+            let element_index = element.index;
+            let focused = spawn_blocking_bounded("press_key", foreground_budget(1), move || {
+                crate::atspi::focus_token(pid, &element)
+            })
+            .await;
+            match focused {
+                Ok(Ok(true)) => {}
+                Ok(Ok(false)) => {
+                    return ToolResult::error(format!(
+                        "AT-SPI Component.GrabFocus returned false for element {element_index}"
+                    ))
+                }
+                Ok(Err(error)) => {
+                    return stale_observed_element("press_key", element_index, &error)
+                        .unwrap_or_else(|| ToolResult::error(error.to_string()))
+                }
+                Err(error) => return ToolResult::error(format!("Task error: {error}")),
+            }
+        }
+
         let key_for_task = key.clone();
         let cursor_id = resolve_cursor_key(&args);
         // Foreground delivery is one atomic activate-and-XTest transaction.
@@ -417,49 +500,40 @@ impl Tool for PressKeyTool {
             "press_key",
             foreground_budget(1),
             move || -> anyhow::Result<KeyRoute> {
-            if resolved_element_index.is_none()
-                && mods.is_empty()
-                && is_enter_key(&key_for_task)
-                && inject_terminal_input(pid, xid, "\n")?
-            {
-                return Ok(KeyRoute::Terminal);
-            }
-            let m: Vec<&str> = mods.iter().map(String::as_str).collect();
-            // foreground: activate the window first, then inject a REAL key via
-            // XTest. Synthetic XSendEvent keys (`send_key`) are dropped by
-            // GTK/Qt/Chromium/Firefox, so the foreground rung must use XTest —
-            // it delivers to the now-focused window. background = real key
-            // events through the XI2 virtual master keyboard (no focus steal),
-            // else direct XSendEvent for apps that accept it.
-            if deliver_fg {
-                return crate::interaction::with_x11_foreground(
+                if resolved_element_index.is_none()
+                    && mods.is_empty()
+                    && is_enter_key(&key_for_task)
+                    && inject_terminal_input(pid, xid, "\n")?
+                {
+                    return Ok(KeyRoute::Terminal);
+                }
+                let m: Vec<&str> = mods.iter().map(String::as_str).collect();
+                // foreground: activate the window first, then inject a REAL key via
+                // XTest. Synthetic XSendEvent keys (`send_key`) are dropped by
+                // GTK/Qt/Chromium/Firefox, so the foreground rung must use XTest —
+                // it delivers to the now-focused window. background = real key
+                // events through the XI2 virtual master keyboard (no focus steal),
+                // else direct XSendEvent for apps that accept it.
+                if deliver_fg {
+                    return crate::interaction::with_x11_foreground(
+                        xid,
+                        crate::input::ForegroundOptions::keyboard(),
+                        crate::interaction::session_policy().key,
+                        || crate::input::send_key_xtest(&key_for_task, &m),
+                    )
+                    .map(|((), report)| KeyRoute::Foreground(report));
+                }
+                background_key_route(
+                    &cursor_id,
+                    pid,
                     xid,
-                    crate::input::ForegroundOptions::keyboard(),
-                    crate::interaction::session_policy().key,
-                    || {
-                        if let Some(element) = &token {
-                            let element_index = element.index;
-                            if !crate::atspi::focus_token(pid, element)? {
-                                anyhow::bail!(
-                                    "AT-SPI Component.GrabFocus returned false for element {element_index}"
-                                );
-                            }
-                        }
-                        crate::input::send_key_xtest(&key_for_task, &m)
-                    },
+                    px_target,
+                    &key_for_task,
+                    &m,
+                    token.as_ref(),
                 )
-                .map(|((), report)| KeyRoute::Foreground(report));
-            }
-            background_key_route(
-                &cursor_id,
-                pid,
-                xid,
-                px_target,
-                &key_for_task,
-                &m,
-                token.as_ref(),
-            )
-        })
+            },
+        )
         .await;
         let mode_label = if deliver_fg {
             "foreground"

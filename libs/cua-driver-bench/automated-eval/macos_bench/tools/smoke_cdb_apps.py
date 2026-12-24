@@ -31,7 +31,7 @@ task = cdb_adapter.CdbTask(spec, art)
 try:
     task.reset()
     ctx = None
-    task.start_apps(windows=lambda win: run_bench.place_window(ctx, win))
+    task.start_apps(windows=run_bench.WindowPlacer(ctx))
     print("apps started; holding", hold, "s", flush=True)
     time.sleep(hold)
 finally:

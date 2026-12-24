@@ -37,9 +37,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 #[cfg(target_os = "windows")]
 pub(crate) fn install() {
     cua_driver_core::recording::set_classified_screenshot_fn(screenshot_for_recording);
-    cua_driver_core::recording::set_click_marker_fn(|png_bytes, x, y| {
-        crate::capture::crosshair_png_bytes(png_bytes, x, y).ok()
-    });
     cua_driver_core::recording::set_budgeted_ax_snapshot_fn(app_state_json_for);
     cua_driver_core::recording::set_element_bounds_fn(element_window_local_xy);
     cua_driver_core::video::set_video_backend_factory(Box::new(
@@ -114,8 +111,8 @@ pub(crate) fn capture_dispatch_click_target(window_id: u64, pid: u32, x: i32, y:
 #[cfg(target_os = "windows")]
 /// Per-turn application state for trajectory recording, walked under the
 /// shared `get_window_state` budget. The walk reports the shared walk fields so
-/// the turn evidence says when the tree is partial. UIA's bulk cache fetch is
-/// not interruptible per node; the recorder's backstop bounds it.
+/// the turn evidence says when the tree is partial. A single
+/// UIA call is not interruptible; the recorder's backstop bounds it.
 pub fn app_state_json_for(
     window_id: Option<u64>,
     pid: Option<i64>,
@@ -145,14 +142,13 @@ pub fn app_state_json_for(
         .iter()
         .filter(|n| n.element_index.is_some())
         .count();
-    let mut payload = serde_json::json!({
-        "pid": pid,
-        "window_id": hwnd,
-        "element_count": element_count,
-        "tree_markdown": result.tree_markdown,
-    });
-    walk.outcome().apply(&mut payload);
-    serde_json::to_vec_pretty(&payload).ok()
+    cua_driver_core::recording::app_state_json(
+        i64::from(pid),
+        hwnd,
+        element_count,
+        &result.tree_markdown,
+        &walk.outcome(),
+    )
 }
 
 #[cfg(target_os = "windows")]

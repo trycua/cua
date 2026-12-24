@@ -55,6 +55,38 @@ use std::time::Duration;
 use crate::apps;
 use crate::focus_steal;
 
+/// Protection stays on the same blocking worker as a synchronous action.
+/// Dropping an unfinished guard releases both leases immediately.
+#[derive(Default)]
+pub(crate) struct FocusGuard {
+    lease: Option<focus_steal::SuppressionLease>,
+    key_focus: Option<crate::key_focus_guard::Lease>,
+}
+
+impl FocusGuard {
+    fn arm(target: i32, prior: Option<i32>, origin: &'static str) -> Self {
+        Self {
+            lease: prior.map(|pid| focus_steal::begin_suppression(Some(target), pid, origin)),
+            key_focus: None,
+        }
+    }
+
+    pub(crate) fn protect(target: i32, prior: Option<i32>, origin: &'static str) -> Self {
+        if prior == Some(target) {
+            return Self::default();
+        }
+        let mut guard = Self::arm(target, prior, origin);
+        guard.key_focus = crate::key_focus_guard::protect(target);
+        guard
+    }
+
+    pub(crate) fn finish(self) {
+        if let Some(lease) = self.lease {
+            lease.expire_after(Duration::from_millis(50));
+        }
+    }
+}
+
 /// Wrap an async closure `f` with a targeted focus-steal suppressor.
 ///
 /// - `target_pid` — the pid the action is dispatched to. `Some(pid)` is
@@ -85,32 +117,20 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = R>,
 {
-    let lease = match (target_pid, prior_frontmost) {
-        (Some(tp), Some(prior)) if tp != prior => {
-            Some(focus_steal::begin_suppression(Some(tp), prior, origin))
-        }
-        _ => None,
-    };
-
-    // Hand key focus back to the user's app if the target opens a menu
-    // (popup, select, context menu) while it is in the background.
-    let _key_focus = match target_pid {
+    let guard = match target_pid {
         Some(tp) if prior_frontmost != Some(tp) => {
-            tokio::task::spawn_blocking(move || crate::key_focus_guard::protect(tp))
-                .await
-                .ok()
-                .flatten()
+            let mut guard = FocusGuard::arm(tp, prior_frontmost, origin);
+            guard.key_focus =
+                tokio::task::spawn_blocking(move || crate::key_focus_guard::protect(tp))
+                    .await
+                    .ok()
+                    .flatten();
+            guard
         }
-        _ => None,
+        _ => FocusGuard::default(),
     };
-
     let result = f().await;
-
-    // Keep listening for a reflex activation without holding up the
-    // response. Cancellation before completion still drops the lease.
-    if let Some(lease) = lease {
-        lease.expire_after(Duration::from_millis(50));
-    }
+    guard.finish();
     result
 }
 

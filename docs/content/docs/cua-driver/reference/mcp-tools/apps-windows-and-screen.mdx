@@ -25,9 +25,6 @@ import { Tab, Tabs } from 'fumadocs-ui/components/tabs';
 | [`verify_state`](#verify_state) | Deterministically verify bounded predicates against one exact window. | macOS, Linux, Windows |
 | [`parse_visual_regions`](#parse_visual_regions) | Parse one immutable registered capture into model-neutral text and icon regions. | macOS, Linux, Windows |
 | [`get_desktop_state`](#get_desktop_state) | Capture the full display. | macOS, Linux, Windows |
-| [`get_screen_size`](#get_screen_size) | Return the logical size of the main display in points plus its backing scale factor. | macOS, Linux, Windows |
-| [`get_cursor_position`](#get_cursor_position) | Return the current mouse cursor position in screen points (origin top-left). | macOS, Linux, Windows |
-| [`zoom`](#zoom) | Capture a cropped JPEG of a window region (x1,y1)–(x2,y2) in screenshot pixel coordinates, with 20% padding added on each side. | macOS, Linux, Windows |
 | [`agent_display`](#agent_display) | Create, list or remove a virtual display the agent works on, so app windows can be moved off the user's screen with set_window_frame (use the returned x, y, width, height as the target area; screenshots of a virtual display are 1:1, not Retina). | macOS |
 | [`start_session`](#start_session) | Optionally create or return a lifecycle session before acting. | macOS, Linux, Windows |
 | [`get_session`](#get_session) | Read content-free lifecycle, cursor, recording, and idle status for one session visible to this authenticated transport. | macOS, Linux, Windows |
@@ -111,9 +108,9 @@ Effect: read-only, idempotent. Platforms: macOS, Linux, Windows.
 <Tabs items={['macOS', 'Linux', 'Windows']} groupId="platform" persist>
 <Tab value="macOS">
 
-List top-level windows known to WindowServer, including off-screen ones (minimized, other Space, hidden): without `pid`, normal windows (layer 0) and modal panels (visible, panel-sized layer-8 windows: alerts, open and save panels, app-modal dialogs); with `pid`, every layer. Use it to find a `pid` and `window_id` for get_window_state; filter with `app` or `pid`, because an unfiltered call lists every window on the host. AppKit-internal helper windows and the driver's own overlay are omitted. The window-sharing indicator macOS attaches to an app while something captures it is listed with kind "window_sharing_indicator"; it is not one of the app's windows, so skip it when picking one.
+List top-level windows known to WindowServer, including off-screen ones (minimized, other Space, hidden): without `pid`, normal windows (layer 0) and modal panels (visible, panel-sized layer-8 windows: alerts, open and save panels, app-modal dialogs); with `pid`, every layer. Use it to find a `pid` and `window_id` for get_window_state; filter with `app` or `pid`, because an unfiltered call lists every window on the host. AppKit-internal helper windows and the driver's own overlay are omitted. Skip entries with kind "window_sharing_indicator" (macOS capture indicator) or "passive_popup" (a nonmodal popup such as autocomplete while another window keeps keyboard focus) when choosing an input window.
 
-Per record: window_id, pid, app_name, title, bounds, layer, z_index, is_on_screen, space_ids, current_space_id, on_current_space, and kind on a window-sharing indicator. For the frontmost window take the maximum integer z_index; null means stacking is unavailable, so do not infer it from array order.
+Per record: window_id, pid, app_name, title, bounds, layer, z_index, is_on_screen, space_ids, current_space_id, on_current_space, and kind on a sharing indicator or passive popup. For the frontmost window take the maximum integer z_index; null means stacking is unavailable, so do not infer it from array order.
 
 **macOS parameters**
 
@@ -222,7 +219,7 @@ Routing order: explicit `aumid` (or a `bundle_id` containing `!`) activates the 
 
 Returns the launched app's pid, name, active flag, AND a `windows` array: same per-window shape `list_windows` returns. When the launch settles but no window has materialized yet (transient; rare), `windows` comes back empty: call `list_windows(pid)` explicitly a moment later. `bundle_id` in the response is set to the AUMID actually used for packaged-app launches and `null` for ShellExecuteEx launches. When `ApplicationFrameHost.exe` owns a packaged app's frame, `pid` is that shared host (pass it with the window_id) and `app_pid` is the launched app's own process.
 
-Windows-only field: `path` (Swift uses `bundle_id` since macOS apps resolve via LaunchServices; Windows has no LaunchServices, so `path` is the canonical form). The macOS-specific `webkit_inspector_port`, `creates_new_application_instance`, and `additional_arguments` fields are accepted; `additional_arguments` is honored (forwarded as ShellExecuteEx parameters or as the AUMID activation arguments string). The remaining macOS-only fields currently no-op on Windows.
+Windows-only field: `path` (Swift uses `bundle_id` since macOS apps resolve via LaunchServices; Windows has no LaunchServices, so `path` is the canonical form). The macOS-specific `webkit_inspector_port`, `creates_new_application_instance`, and `additional_arguments` fields are accepted; `additional_arguments` is honored (forwarded as ShellExecuteEx parameters or as the AUMID activation arguments string). Packaged-app launches reuse an already-running instance by default when no `additional_arguments` or `urls` are supplied and honor `creates_new_application_instance: true` to force a new activation (while desktop ShellExecuteEx launches always create a new process). `webkit_inspector_port` currently no-ops on Windows.
 
 **Windows parameters**
 
@@ -231,7 +228,7 @@ Windows-only field: `path` (Swift uses `bundle_id` since macOS apps resolve via 
 | <span id="launch_app--windows--additional_arguments"></span>`additional_arguments` | `string[]` |  | Pass one argument per element without adding quotes. Windows quoting preserves spaces and literal quotes. Packaged apps receive the resulting command line as their activation string. |
 | <span id="launch_app--windows--aumid"></span>`aumid` | `string` |  | Explicit AUMID for a packaged app. Cleaner alternative to overloading `bundle_id`. Takes precedence over `bundle_id` / `name` when present. |
 | <span id="launch_app--windows--bundle_id"></span>`bundle_id` | `string` |  | App User Model ID (AUMID) for a packaged app: pattern `{PackageFamilyName}!{ApplicationId}`, e.g. `Microsoft.WindowsNotepad_8wekyb3d8bbwe!App`. Falls back to a `name` alias if no `!` is present. Either bundle_id, name, aumid, path, or launch_path must be provided. |
-| <span id="launch_app--windows--creates_new_application_instance"></span>`creates_new_application_instance` | `boolean` |  | Accepted for parity; no-op on Windows (ShellExecuteEx always creates a new process). |
+| <span id="launch_app--windows--creates_new_application_instance"></span>`creates_new_application_instance` | `boolean` |  | When true, force a new activation instead of reusing an already-running packaged-app instance (packaged apps reuse a running instance by default when no additional_arguments or urls are given; ShellExecuteEx desktop launches always create a new process). |
 | <span id="launch_app--windows--launch_path"></span>`launch_path` | `string` |  | Round-trip the `launch_path` returned by `list_apps`. Highest precedence: when set, this exact string is handed to ShellExecuteEx unchanged. For Windows desktop apps it's the full `.exe` commandline (path + arguments preserved from the source shortcut); for UWP apps it's `shell:appsFolder\{PackageFamilyName}!{AppId}`. For precise UWP pid capture, prefer `aumid` over `launch_path`. |
 | <span id="launch_app--windows--name"></span>`name` | `string` |  | App display name. Tried against the `shell:AppsFolder` index first for packaged-app lookup; on a miss, passed to ShellExecuteEx's PATH search. |
 | <span id="launch_app--windows--path"></span>`path` | `string` |  | Full path to executable. Windows-only; takes precedence over name/bundle_id/aumid (but not over `launch_path`). |
@@ -255,7 +252,7 @@ Effect: destructive, idempotent. Platforms: macOS, Linux, Windows.
 <Tabs items={['macOS', 'Linux', 'Windows']} groupId="platform" persist>
 <Tab value="macOS">
 
-Force-terminate a process by pid (kill -9 equivalent on macOS / Linux; taskkill /F equivalent on Windows). Use as escalation when the cooperative close path (hotkey cmd+q on macOS, click-the-X on Windows) failed to make the process exit. Unsaved state is lost: prefer the cooperative path first.
+Force-terminate a process by pid (kill -9 equivalent on macOS / Linux; taskkill /F equivalent on Windows). Use as escalation when the cooperative close path (press_key cmd+q on macOS, click-the-X on Windows) failed to make the process exit. Unsaved state is lost: prefer the cooperative path first.
 
 </Tab>
 <Tab value="Linux">
@@ -436,7 +433,7 @@ For app_unresponsive wait and read again. For screen_locked wake and unlock the 
 
 Read a window's AT-SPI tree and screenshot. Compare both. For row [N] use element_token `<snapshot_id>:N`. Each tree read replaces this session's tokens for that window. Use `since:"latest"` for changes or `query` to narrow a large tree. Truncated results are partial.
 
-`@(cx,cy) WxH` and screenshot_frame use the delivered image's pixels for clicks and hovers. `frame` uses screen coordinates. frame_scale reports resizing (default cap 1568 px and 1.15 MP). On Wayland, surface_identity_unproven omits the image when the surface cannot be identified.
+`@(cx,cy) WxH` and screenshot_frame use the delivered image's pixels for clicks and hovers. `frame` uses screen coordinates. frame_scale reports resizing (default cap 1568 px and 1.15 MP). On Wayland, surface_identity_unproven omits the image when the surface cannot be identified. window_minimized omits stale KWin images. screen_locked omits stale images while the session screen is locked.
 
 For an open context menu or popover, read the click result's `popup.window_id` to get its item tokens. These windows are absent from list_windows.
 
@@ -456,7 +453,7 @@ For an open context menu or popover, read the click result's `popup.window_id` t
 
 Read the UIA tree and screenshot of one HWND. window_id must belong to pid. No other window is substituted. Read before element actions and use `<snapshot_id>:N` as the element_token for row [N]. A new tree replaces this session's tokens for that window. Use `since:"latest"` for changes or `query` to narrow a large tree. Truncated results are partial. UIA may supply automation_id and flag password fields with is_password.
 
-Cross-check the image. Click in delivered screenshot pixels (centre of screenshot_frame). `frame` uses desktop coordinates and frame_scale reports resizing. Browser permission bubbles can lie outside the window. Check capture_coverage. For page dialogs use browser_dialog. After an ineffective action, use a fresh get_desktop_state only if authorized for desktop input, then verify with another desktop snapshot.
+Cross-check the image. Click in delivered screenshot pixels (centre of screenshot_frame). `frame` uses desktop coordinates and frame_scale reports resizing. Browser permission bubbles can lie outside the window. Check capture_coverage. For page dialogs use browser_cdp with Page.handleJavaScriptDialog. After an ineffective action, use a fresh get_desktop_state only if authorized for desktop input, then verify with another desktop snapshot.
 
 **Windows parameters**
 
@@ -483,7 +480,7 @@ Cross-check the image. Click in delivered screenshot pixels (centre of screensho
 | <span id="get_window_state--query"></span>`query` | `string` |  | Case-insensitive substring (a\|b for either). Returns matching rows and ancestors with original indices. Compare returned_element_count and total_element_count. |
 | <span id="get_window_state--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. |
 | <span id="get_window_state--since"></span>`since` | `string` |  | Diff against a snapshot_id or "latest" for the same window, query and limits. + added, ~ changed, - removed (old indices). Use the new snapshot_id even for unchanged rows. Indices persist unless reindexed. since_status explains a full read if the baseline is unavailable or incompatible. Pass ui_tree_revision on actions to refuse stale_revision before input if a later read saw changes. |
-| <span id="get_window_state--timeout_ms"></span>`timeout_ms` | `integer` | `1000` | Tree walk budget in ms (default 1000, configurable via get_window_state.timeout_ms). Linux allows 2000 ms on the first read if unset. On timeout the tree is partial (truncated:true, elements_complete:false). Raise the budget or narrow the read. Range: 100 to 120000. |
+| <span id="get_window_state--timeout_ms"></span>`timeout_ms` | `integer` | `1000` | Tree walk budget in ms (default 1000, configurable via get_window_state.timeout_ms). Linux allows 2000 ms on the first read (4000 ms for Chromium/Electron) if unset. On timeout the tree is partial (truncated:true, elements_complete:false). Raise the budget or narrow the read. Range: 100 to 120000. |
 | <span id="get_window_state--tree_format"></span>`tree_format` | `"markdown" \| "elements" \| "both"` |  | Default "markdown" lists rows [N] in tree_markdown. "elements" returns structured rows with tokens, frames, parents and values, plus display-only observations (no tokens). "both" returns both formats. |
 | <span id="get_window_state--verbose"></span>`verbose` | `boolean` |  | Include _note and the full macOS background_input report. Default false. |
 
@@ -538,7 +535,7 @@ Effect: read-only, idempotent. Platforms: macOS, Linux, Windows.
 
 ## Screen tools
 
-The desktop, screen size, cursor position, zoomed crops and agent displays.
+Desktop screenshots, display geometry, pointer position and agent displays.
 
 ### `get_desktop_state`
 
@@ -547,7 +544,7 @@ Effect: read-only. Platforms: macOS, Linux, Windows.
 <Tabs items={['macOS', 'Linux', 'Windows']} groupId="platform" persist>
 <Tab value="macOS">
 
-Capture the full display. The long edge is capped at `max_image_dimension` (the configured default unless given); pixels of the returned image map back to the screen through its capture. Use its PNG as the coordinate source for actions whose target is &#123;kind:"desktop",display_id:"primary"&#125;. Returns the true screen size and backing scale factor. Vision-only: no AX tree walk.
+Capture the full display. The long edge is capped at `max_image_dimension` (the configured default, 1366 px, unless given; pass 0 for full-size native capture); pixels of the returned image map back to the screen through the session's desktop capture scale or its `capture_id`. Use its PNG as the coordinate source for actions whose target is &#123;kind:"desktop",display_id:"primary"&#125;. Returns the true screen size and backing scale factor. Vision-only: no AX tree walk.
 
 </Tab>
 <Tab value="Linux">
@@ -566,126 +563,10 @@ Capture the full display in true screen pixels, full size unless `max_image_dime
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| <span id="get_desktop_state--max_image_dimension"></span>`max_image_dimension` | `integer` |  | Optional long-edge cap for the returned PNG, in pixels (aspect ratio preserved). Omitted or 0 returns the full-size capture. When the cap downsizes the image, the response reports `screenshot_original_width/height`, and x/y read off it for this session's later scope:"desktop" actions (or passed with its `capture_id`) are mapped back to the full-size frame automatically. Minimum: 0. |
+| <span id="get_desktop_state--max_image_dimension"></span>`max_image_dimension` | `integer` |  | Optional long-edge cap for the returned PNG, in pixels (aspect ratio preserved). Pass 0 for full-size native capture. When omitted, macOS uses the configured default (1366 unless changed via config), while Linux and Windows return the full-size capture. When the cap downsizes the image, the response reports `screenshot_original_width/height`, and x/y read off it for this session's later scope:"desktop" actions (or passed with its `capture_id`) are mapped back to the full-size frame automatically. Minimum: 0. |
+| <span id="get_desktop_state--metadata_only"></span>`metadata_only` | `"display" \| "pointer"` |  | Read only display dimensions and scale, or OS pointer position. No screenshot is taken. Omit screenshot options. |
 | <span id="get_desktop_state--screenshot_out_file"></span>`screenshot_out_file` | `string` |  | Write PNG here instead of base64. |
 | <span id="get_desktop_state--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. |
-
-### `get_screen_size`
-
-Effect: read-only, idempotent. Platforms: macOS, Linux, Windows.
-
-<Tabs items={['macOS', 'Linux', 'Windows']} groupId="platform" persist>
-<Tab value="macOS">
-
-Return the logical size of the main display in points plus its backing scale factor. Agents click in points; Retina displays have scale_factor 2.0. Requires no TCC permissions.
-
-</Tab>
-<Tab value="Linux">
-
-Return the logical size of the main display in points plus its backing scale factor. Agents click in points; Retina displays have scale_factor 2.0. Requires no TCC permissions.
-
-</Tab>
-<Tab value="Windows">
-
-Return the size of the main display in physical pixels plus its display scale factor. On Windows, screenshots and pixel clicks use this same physical-pixel coordinate space. Requires no special permissions.
-
-</Tab>
-</Tabs>
-
-**Parameters on every platform**
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| <span id="get_screen_size--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. |
-
-### `get_cursor_position`
-
-Return the current mouse cursor position in screen points (origin top-left).
-
-Effect: read-only, idempotent. Platforms: macOS, Linux, Windows.
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| <span id="get_cursor_position--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. |
-
-### `zoom`
-
-Effect: read-only, idempotent. Platforms: macOS, Linux, Windows.
-
-<Tabs items={['macOS', 'Linux', 'Windows']} groupId="platform" persist>
-<Tab value="macOS">
-
-Capture a cropped JPEG of a window region (x1,y1)–(x2,y2) in screenshot pixel coordinates, with 20% padding added on each side. The output image is at most 500 px wide. Corners, not a size: x1,y1 is the top-left and x2,y2 the bottom-right (x,y,width,height is also accepted and converted).
-
-After a zoom, pass `from_zoom=true` to click/type_text to auto-translate coordinates back to full-window space. Coordinate actions return `screenshot_context_missing` when no current snapshot contains a screenshot owned by this session. `from_zoom` actions return `zoom_context_missing` when the zoom was never created or was replaced; call `get_window_state`, then `zoom`, again on the same connection.
-
-**macOS parameters**
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| <span id="zoom--macos--pid"></span>`pid` | `integer` |  | Optional target pid. When omitted, the driver resolves the unique current snapshot for this session and window. |
-| <span id="zoom--macos--window_id"></span>`window_id` | `integer` | required | CGWindowID from list_windows. |
-| <span id="zoom--macos--x1"></span>`x1` | `number` | required | Left edge of region in screenshot pixels. |
-| <span id="zoom--macos--x2"></span>`x2` | `number` | required | Right edge of region in screenshot pixels. |
-| <span id="zoom--macos--y1"></span>`y1` | `number` | required | Top edge of region in screenshot pixels. |
-| <span id="zoom--macos--y2"></span>`y2` | `number` | required | Bottom edge of region in screenshot pixels. |
-
-</Tab>
-<Tab value="Linux">
-
-Capture a cropped JPEG of a window region (x1,y1)–(x2,y2) in screenshot pixels, with 20% padding. Output is at most 500 px wide. Corners, not a size: x1,y1 is the top-left and x2,y2 the bottom-right (x,y,width,height is also accepted and converted).
-
-After a zoom, pass from_zoom=true to click/type_text to auto-translate coordinates back to full-window space. Coordinate actions return `screenshot_context_missing` when no current snapshot contains a screenshot owned by this session. `from_zoom` actions return `zoom_context_missing` when the zoom was never created or was replaced; call `get_window_state`, then `zoom`, again on the same connection.
-
-**Linux parameters**
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| <span id="zoom--linux--pid"></span>`pid` | `integer` |  | Optional target pid. When omitted, the driver resolves the unique current snapshot for this session and window. |
-| <span id="zoom--linux--window_id"></span>`window_id` | `integer` | required | Window id of the window captured by get_window_state. |
-| <span id="zoom--linux--x1"></span>`x1` | `number` | required | Left edge of the region in window-local screenshot pixels. |
-| <span id="zoom--linux--x2"></span>`x2` | `number` | required | Right edge of the region in window-local screenshot pixels. |
-| <span id="zoom--linux--y1"></span>`y1` | `number` | required | Top edge of the region in window-local screenshot pixels. |
-| <span id="zoom--linux--y2"></span>`y2` | `number` | required | Bottom edge of the region in window-local screenshot pixels. |
-
-</Tab>
-<Tab value="Windows">
-
-Zoom into a rectangular region of a window screenshot at full (native) resolution. Use this when `get_window_state` returned a resized image and you need to read small text, identify icons, or verify UI details.
-
-Corners, not a size: x1,y1 is the top-left and x2,y2 the bottom-right (x,y,width,height is also accepted and converted). Coordinates `x1, y1, x2, y2` are in the same pixel space as the screenshot returned by `get_window_state` (i.e. the resized image if `max_image_dimension` is active). The maximum zoom region width is 500 px in scaled-image coordinates.
-
-A 20% padding is automatically added on every side of the requested region so the target remains visible even if the caller's coordinates are slightly off.
-
-After a zoom, pass `from_zoom=true` to click/type_text to auto-translate coordinates back to full-window space. Coordinate actions return `screenshot_context_missing` when no current snapshot contains a screenshot owned by this session. `from_zoom` actions return `zoom_context_missing` when the zoom was never created or was replaced; call `get_window_state`, then `zoom`, again on the same connection.
-
-Windows-specific: `window_id` is the canonical addressing field (HWND). `pid` is preferred when available; otherwise the driver resolves the unique current snapshot owned by this session and window.
-
-**Windows parameters**
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| <span id="zoom--windows--pid"></span>`pid` | `integer` |  | Optional target process ID. When omitted, the unique current snapshot for this session and HWND is used. |
-| <span id="zoom--windows--window_id"></span>`window_id` | `integer` | required | HWND of the target window. |
-| <span id="zoom--windows--x1"></span>`x1` | `number` | required | Left edge of the region (resized-image pixels). |
-| <span id="zoom--windows--x2"></span>`x2` | `number` | required | Right edge of the region (resized-image pixels). |
-| <span id="zoom--windows--y1"></span>`y1` | `number` | required | Top edge of the region (resized-image pixels). |
-| <span id="zoom--windows--y2"></span>`y2` | `number` | required | Bottom edge of the region (resized-image pixels). |
-
-</Tab>
-</Tabs>
-
-**Parameters on every platform**
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| <span id="zoom--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. |
-
-**Example arguments**
-
-```json
-{"window_id":1,"x1":100,"y1":200,"x2":100,"y2":200}
-```
 
 ### `agent_display`
 
@@ -720,9 +601,9 @@ Effect: mutating, idempotent. Platforms: macOS, Linux, Windows.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| <span id="start_session--cursor_badge"></span>`cursor_badge` | `object` |  | Optional initial cursor badge settings. The host applies them before the cursor is first made visible. Omitted fields keep the session's current value; a new session shows its label. A later `set_agent_cursor_badge` call wins. |
+| <span id="start_session--cursor_badge"></span>`cursor_badge` | `object` |  | Optional initial cursor badge settings. The host applies them before the cursor is first made visible. Omitted fields keep the session's current value; a new session shows its label. A later `set_agent_cursor` call wins. |
 | <span id="start_session--cursor_badge-show_session_label"></span>`cursor_badge.show_session_label` | `boolean` |  | `false` hides the session label text beneath the cursor, including its initial and hover reveals. The cursor and its delivery and target chips still show. Omit to keep the current value (`true` for a new session). |
-| <span id="start_session--cursor_motion"></span>`cursor_motion` | `object` |  | Optional initial cursor motion (style, timing, effects and tuning). The host applies it before the cursor is first made visible. A later `set_agent_cursor_motion` call wins; this wins over the saved default (`cursor.motion.*` in the driver config) and the built-in `signature_arc`. Reduced motion always wins. |
+| <span id="start_session--cursor_motion"></span>`cursor_motion` | `object` |  | Optional initial cursor motion (style, timing, effects and tuning). The host applies it before the cursor is first made visible. A later `set_agent_cursor` call wins; this wins over the saved default (`cursor.motion.*` in the driver config) and the built-in `signature_arc`. Reduced motion always wins. |
 | <span id="start_session--cursor_motion-arc_flow"></span>`cursor_motion.arc_flow` | `number` |  | Added to the arc asymmetry of `signature_arc`, `spring_settle` and `comet_swoop`: positive moves the apex toward the destination. Clamped to -1..1 (default 0). |
 | <span id="start_session--cursor_motion-arc_size"></span>`cursor_motion.arc_size` | `number` |  | Scales the arc of `signature_arc`, `spring_settle` and `comet_swoop`: 0.25 (default) keeps the style's arc, 0 is a straight line, 0.5 doubles it. Clamped to 0..1. |
 | <span id="start_session--cursor_motion-dwell_after_click_ms"></span>`cursor_motion.dwell_after_click_ms` | `number` |  | Pause after a click animation, in milliseconds. Clamped to 0..5000 (default 80). |

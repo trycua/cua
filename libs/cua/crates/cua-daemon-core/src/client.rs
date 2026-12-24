@@ -1446,6 +1446,161 @@ pub fn inside_space() -> bool {
         .unwrap_or(false)
 }
 
+/// Whether `discovery` records a live daemon process (not merely a dead pid or
+/// a reused pid of an unrelated program whose socket refuses connections).
+pub fn discovery_is_live_daemon(d: &Discovery) -> bool {
+    if !crate::pid_alive(d.pid) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        d.listening() || crate::is_daemon_process(d.pid)
+    }
+    #[cfg(not(unix))]
+    {
+        d.listening()
+    }
+}
+
+/// Converts a [`Discovery`] entry into its [`DaemonAddress`].
+fn discovery_address(d: &Discovery) -> Option<DaemonAddress> {
+    #[cfg(unix)]
+    if let Some(s) = &d.socket_path {
+        return Some(DaemonAddress::Socket(PathBuf::from(s)));
+    }
+    if let (Some(url), Some(token)) = (&d.loopback_url, &d.token) {
+        return Some(DaemonAddress::Url {
+            url: url.clone(),
+            token: token.clone(),
+        });
+    }
+    None
+}
+
+/// Asks the daemon at `discovery` (`pid`) to stop and waits (bounded by `wait`)
+/// until it has exited, released `daemon.lock`, and stopped listening. A cua
+/// daemon still running after `wait` is ended on Unix (`SIGTERM`, then
+/// `SIGKILL`). Returns `Ok(true)` when it had to be force-terminated,
+/// `Ok(false)` when it exited on its own.
+pub async fn stop_and_confirm_exit(
+    discovery: &std::path::Path,
+    pid: u32,
+    wait: Duration,
+) -> Result<bool> {
+    if !wait.is_zero()
+        && let Some(d) = Discovery::read(discovery)
+        && d.pid == pid
+        && let Some(addr) = discovery_address(&d)
+        && let Ok(client) = DaemonClient::new(addr)
+        && let Ok(Ok(info)) = tokio::time::timeout(Duration::from_secs(5), client.info()).await
+        && info.pid == pid
+    {
+        let _ = tokio::time::timeout(Duration::from_secs(5), client.shutdown()).await;
+    }
+    let lock_path = discovery.parent().map(|d| d.join("daemon.lock"));
+    let lock_free_of = || {
+        lock_path
+            .as_deref()
+            .is_none_or(|p| crate::InstanceLock::holder(p).is_none_or(|h| h.pid != Some(pid)))
+    };
+    let target_still_listening =
+        || Discovery::read(discovery).is_some_and(|d| d.pid == pid && d.listening());
+    let tick = Duration::from_millis(100);
+    let steps = (wait.as_millis() / tick.as_millis()).max(1);
+    for step in 0..steps {
+        // Removing discovery and closing listeners does not prove process exit;
+        // once the process is dead (or zombie), its lock is free, and the
+        // discovery entry no longer names a live listener for `pid`, the target
+        // is gone (even if a replacement daemon already started under a new pid).
+        if !crate::pid_alive(pid) && lock_free_of() && !target_still_listening() {
+            return Ok(false);
+        }
+        if step + 1 < steps {
+            tokio::time::sleep(tick).await;
+        }
+    }
+    #[cfg(unix)]
+    {
+        const TERMINATE_WAIT: Duration = Duration::from_secs(3);
+        let ended =
+            tokio::task::spawn_blocking(move || crate::terminate_daemon(pid, TERMINATE_WAIT))
+                .await
+                .unwrap_or(false);
+        if ended {
+            // Confirm exit, lock release and no remaining listener for `pid`
+            // before the caller spawns a replacement.
+            let settle = tokio::time::Instant::now() + Duration::from_millis(500);
+            while (!lock_free_of() || target_still_listening())
+                && tokio::time::Instant::now() < settle
+            {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            if !crate::pid_alive(pid) && lock_free_of() && !target_still_listening() {
+                return Ok(true);
+            }
+        }
+    }
+    Err(Error::Timeout(format!(
+        "the running cua daemon (pid {pid}) did not stop within {} s",
+        wait.as_secs()
+    )))
+}
+
+fn daemon_in_transition(discovery_path: &std::path::Path, lock_path: &std::path::Path) -> bool {
+    crate::InstanceLock::holder(lock_path).is_some()
+        || Discovery::read(discovery_path).is_some_and(|d| discovery_is_live_daemon(&d))
+}
+
+fn discovery_or_sibling_listening(discovery_path: &std::path::Path) -> bool {
+    if Discovery::read(discovery_path).is_some_and(|d| d.listening()) {
+        return true;
+    }
+    #[cfg(unix)]
+    if discovery_path
+        .parent()
+        .is_some_and(|dir| crate::socket_listening(&dir.join("cua.sock")))
+    {
+        return true;
+    }
+    false
+}
+
+/// Waits up to `budget` for a daemon holding `lock_path` or named as live in
+/// `discovery_path` to either start listening or finish exiting.
+async fn wait_for_daemon_transition(
+    discovery_path: &std::path::Path,
+    lock_path: &std::path::Path,
+    budget: Duration,
+) {
+    let deadline = tokio::time::Instant::now() + budget;
+    while tokio::time::Instant::now() < deadline {
+        if discovery_or_sibling_listening(discovery_path)
+            || !daemon_in_transition(discovery_path, lock_path)
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+fn unresponsive_daemon_error(
+    discovery_path: &std::path::Path,
+    lock_path: &std::path::Path,
+) -> Option<Error> {
+    if let Some(d) = Discovery::read(discovery_path).filter(discovery_is_live_daemon) {
+        return Some(Error::Timeout(format!(
+            "the cua daemon (pid {}) is running but did not answer",
+            d.pid
+        )));
+    }
+    if let Some(held) = crate::InstanceLock::holder(lock_path) {
+        return Some(Error::Timeout(format!(
+            "the cua daemon is still busy ({held})"
+        )));
+    }
+    None
+}
+
 /// The running daemon, or one started now with `cua daemon start` (the
 /// CLI from [`cua_binary`]). `CUA_DAEMON_AUTOSTART=0` turns starting off.
 ///
@@ -1469,36 +1624,79 @@ pub async fn ensure_daemon() -> Result<DaemonClient> {
                 .into(),
         ));
     }
-    if let Ok(c) = existing_daemon_patient(Duration::from_secs(30)).await {
-        let running = c.info().await.map(|i| i.version).unwrap_or_default();
-        if !daemon_is_outdated(&running, crate::VERSION) {
-            return Ok(c);
-        }
-        let policy =
-            outdated_daemon_policy(std::env::var("CUA_DAEMON_RESTART_OUTDATED").ok().as_deref());
-        if policy == OutdatedDaemon::Warn {
-            static WARNED: std::sync::Once = std::sync::Once::new();
-            WARNED.call_once(|| {
-                tracing::warn!(running = %running, ours = crate::VERSION, "the cua daemon is outdated");
-                eprintln!(
-                    "cua: the running cua daemon is {running}, older than this cua {ours}. \
-                     Run `cua daemon stop` (the next command starts {ours}), or set \
-                     CUA_DAEMON_RESTART_OUTDATED=1 to replace it automatically.",
-                    ours = crate::VERSION
+    // A daemon that is starting is waited for (bounded), matching `open()` in
+    // `cua-cli`, rather than immediately probing and racing a duplicate launch.
+    if live_address().is_none() {
+        tokio::task::spawn_blocking(|| wait_for_starting(Duration::from_secs(30)))
+            .await
+            .map_err(|e| Error::Internal(e.to_string()))??;
+    }
+    let discovery_path = crate::default_discovery_path();
+    let lock_path = crate::InstanceLock::path();
+    for pass in 0..2 {
+        match existing_daemon_patient(Duration::from_secs(30)).await {
+            Ok(c) => {
+                let info = tokio::time::timeout(Duration::from_secs(5), c.info())
+                    .await
+                    .map_err(|_| Error::Transport("the cua daemon did not answer".into()))??;
+                let running = info.version;
+                if !daemon_is_outdated(&running, crate::VERSION) {
+                    return Ok(c);
+                }
+                let policy = outdated_daemon_policy(
+                    std::env::var("CUA_DAEMON_RESTART_OUTDATED").ok().as_deref(),
                 );
-            });
-            return Ok(c);
-        }
-        tracing::info!(running = %running, ours = crate::VERSION, "replacing the outdated cua daemon");
-        c.shutdown().await?;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        while existing_daemon().await.is_ok() {
-            if tokio::time::Instant::now() >= deadline {
-                return Err(Error::Timeout(
-                    "the outdated cua daemon did not stop within 10 s".into(),
-                ));
+                if policy == OutdatedDaemon::Warn {
+                    static WARNED: std::sync::Once = std::sync::Once::new();
+                    WARNED.call_once(|| {
+                        tracing::warn!(running = %running, ours = crate::VERSION, "the cua daemon is outdated");
+                        eprintln!(
+                            "cua: the running cua daemon is {running}, older than this cua {ours}. \
+                             Run `cua daemon stop` (the next command starts {ours}), or set \
+                             CUA_DAEMON_RESTART_OUTDATED=1 to replace it automatically.",
+                            ours = crate::VERSION
+                        );
+                    });
+                    return Ok(c);
+                }
+                tracing::info!(
+                    pid = info.pid,
+                    running = %running,
+                    ours = crate::VERSION,
+                    "replacing the outdated cua daemon"
+                );
+                stop_and_confirm_exit(&discovery_path, info.pid, Duration::from_secs(30)).await?;
+                break;
             }
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            Err(e) if live_address().is_some() => {
+                return Err(match e {
+                    Error::DaemonNotRunning(_) => {
+                        Error::Transport("the cua daemon is running but did not answer".into())
+                    }
+                    other => other,
+                });
+            }
+            // Wait boundedly when a daemon is in a normal startup (holding
+            // `daemon.lock` before binding `cua.sock`) or shutdown (holding
+            // `daemon.lock` while unmounting volumes after closing its socket)
+            // transition, or transiently not accepting with a live discovery.
+            Err(_) if pass == 0 && daemon_in_transition(&discovery_path, &lock_path) => {
+                wait_for_daemon_transition(&discovery_path, &lock_path, Duration::from_secs(35))
+                    .await;
+                if live_address().is_some() {
+                    continue;
+                }
+                if let Some(err) = unresponsive_daemon_error(&discovery_path, &lock_path) {
+                    return Err(err);
+                }
+                break;
+            }
+            Err(_) => {
+                if let Some(err) = unresponsive_daemon_error(&discovery_path, &lock_path) {
+                    return Err(err);
+                }
+                break;
+            }
         }
     }
     let off = std::env::var("CUA_DAEMON_AUTOSTART")
@@ -1522,6 +1720,7 @@ pub async fn ensure_daemon() -> Result<DaemonClient> {
         )
     })?;
     // `cua daemon start` forks the daemon and returns once it is reachable.
+    // `kill_on_drop` ensures a timed-out launcher is not left running behind.
     let status = tokio::time::timeout(
         Duration::from_secs(20),
         tokio::process::Command::new(&bin)
@@ -1529,6 +1728,7 @@ pub async fn ensure_daemon() -> Result<DaemonClient> {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
             .status(),
     )
     .await
@@ -1615,5 +1815,101 @@ mod status_error_tests {
         assert!(e.to_string().contains("disk full"), "{e}");
         let e = status_error(Status::new(Code::NotFound, "transport error"));
         assert!(!matches!(e, Error::DaemonNotRunning(_)), "{e:?}");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod takeover_tests {
+    use super::{
+        daemon_in_transition, stop_and_confirm_exit, unresponsive_daemon_error,
+        wait_for_daemon_transition,
+    };
+    use crate::{Discovery, Error, InstanceLock};
+    use std::time::{Duration, Instant};
+
+    fn dead_pid() -> u32 {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        pid
+    }
+
+    #[tokio::test]
+    async fn stop_and_confirm_exit_ignores_replacement_daemon_in_discovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("cua.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let discovery = dir.path().join("daemon.json");
+        let old_pid = dead_pid();
+        Discovery {
+            pid: std::process::id(),
+            socket_path: Some(sock.display().to_string()),
+            loopback_url: None,
+            token: Some("new-tok".into()),
+            version: "1.0.0".into(),
+        }
+        .write(&discovery)
+        .unwrap();
+
+        let started = Instant::now();
+        let forced = stop_and_confirm_exit(&discovery, old_pid, Duration::from_secs(5))
+            .await
+            .expect("old pid already exited; replacement must not block");
+        assert!(!forced);
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn stop_and_confirm_exit_treats_zombie_as_exited() {
+        let dir = tempfile::tempdir().unwrap();
+        let discovery = dir.path().join("daemon.json");
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !crate::is_zombie(pid) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(crate::is_zombie(pid));
+
+        let started = Instant::now();
+        let forced = stop_and_confirm_exit(&discovery, pid, Duration::from_secs(5))
+            .await
+            .expect("zombie process must count as exited");
+        assert!(!forced);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        child.wait().unwrap();
+    }
+
+    #[tokio::test]
+    async fn wait_for_daemon_transition_waits_for_lock_release_or_listener() {
+        let dir = tempfile::tempdir().unwrap();
+        let discovery = dir.path().join("daemon.json");
+        let lock_path = dir.path().join("daemon.lock");
+        let lock = InstanceLock::acquire(&lock_path, Duration::ZERO).unwrap();
+        assert!(daemon_in_transition(&discovery, &lock_path));
+        // While held, the error reported after timeout is Timeout, never DaemonNotRunning.
+        assert!(matches!(
+            unresponsive_daemon_error(&discovery, &lock_path),
+            Some(Error::Timeout(_))
+        ));
+
+        let dropper = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(lock);
+        });
+        let started = Instant::now();
+        wait_for_daemon_transition(&discovery, &lock_path, Duration::from_secs(5)).await;
+        dropper.await.unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(150));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(!daemon_in_transition(&discovery, &lock_path));
+
+        // Returns promptly when the socket becomes listening while the lock is held.
+        let _lock2 = InstanceLock::acquire(&lock_path, Duration::ZERO).unwrap();
+        let sock = dir.path().join("cua.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let started = Instant::now();
+        wait_for_daemon_transition(&discovery, &lock_path, Duration::from_secs(5)).await;
+        assert!(started.elapsed() < Duration::from_millis(500));
     }
 }

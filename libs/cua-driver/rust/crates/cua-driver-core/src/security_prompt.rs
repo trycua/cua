@@ -28,8 +28,12 @@
 //! - Windows: UAC (`consent.exe`) runs on the secure desktop, which no input
 //!   from the user's desktop reaches. Windows Security credential prompts
 //!   (`CredentialUIBroker.exe`) are not checked yet.
-//! - Linux: polkit authentication agents are desktop-specific processes and
-//!   are not checked yet.
+//! - Linux: polkit authentication agents and credential prompters listed in
+//!   [`LINUX_PROMPT_OWNERS`] (matched by `exe`, `argv[0]`, Wayland/X11 `app_id`,
+//!   or `/proc/<pid>/comm` with 15-byte kernel truncation applied strictly to
+//!   `comm` and never to reverse-DNS entries). GNOME Shell's in-process polkit
+//!   modal dialog and Wayland layer-shell prompts are not yet enumerated and
+//!   are therefore not detected by this guard.
 
 use serde_json::{json, Value};
 
@@ -138,6 +142,185 @@ pub fn macos_prompt_owner(bundle_id: Option<&str>, process_name: Option<&str>) -
     }
 }
 
+/// Linux polkit authentication agents and desktop credential prompters whose
+/// windows grant privilege escalation or unlock secrets on the user's behalf.
+///
+/// `cosmic-osd` is intentionally excluded because it also renders routine
+/// non-security overlays (volume, brightness, airplane mode) and runs as a
+/// Wayland layer-shell surface. GNOME Shell's in-process polkit modal dialog
+/// and Wayland layer-shell prompts are not yet enumerated.
+pub const LINUX_PROMPT_OWNERS: &[&str] = &[
+    // Polkit authentication agents across Wayland & X11 desktops.
+    "polkit-gnome-authentication-agent-1",
+    "polkit-kde-authentication-agent-1",
+    "org.kde.polkit-kde-authentication-agent-1",
+    "polkit-mate-authentication-agent-1",
+    "lxpolkit",
+    "lxqt-policykit-agent",
+    "xfce-polkit",
+    "hyprpolkitagent",
+    "pantheon-agent-polkit",
+    "io.elementary.desktop.agent-polkit",
+    "soteria",
+    "ukui-polkit",
+    "polkit-dumb-agent",
+    "budgie-polkit-dialog",
+    "dde-polkit-agent",
+    // Desktop keyring, GPG pinentry, and SSH askpass prompts.
+    "gcr-prompter",
+    "gcr4-prompter",
+    "kwalletd5",
+    "kwalletd6",
+    "ksecretd",
+    "pinentry",
+    "pinentry-gtk",
+    "pinentry-gtk-2",
+    "pinentry-gtk3",
+    "pinentry-gtk-3",
+    "pinentry-gnome3",
+    "pinentry-qt",
+    "pinentry-qt5",
+    "pinentry-qt6",
+    "pinentry-fltk",
+    "pinentry-curses",
+    "pinentry-tty",
+    "ksshaskpass",
+    "ssh-askpass",
+    "gnome-ssh-askpass",
+    "gnome-ssh-askpass2",
+    "gnome-ssh-askpass3",
+    "ssh-askpass-gnome",
+    "seahorse-ssh-askpass",
+    "x11-ssh-askpass",
+    "lxqt-openssh-askpass",
+];
+
+/// Linux keyring and credential prompters (subset of [`LINUX_PROMPT_OWNERS`]).
+///
+/// Used by the isolated-browser launch circuit breaker (matching macOS
+/// `SecurityAgent`/`coreautha` semantics) so unrelated polkit privilege prompts
+/// do not hold up isolated browser launches.
+pub const LINUX_CREDENTIAL_PROMPT_OWNERS: &[&str] = &[
+    "gcr-prompter",
+    "gcr4-prompter",
+    "kwalletd5",
+    "kwalletd6",
+    "ksecretd",
+    "pinentry",
+    "pinentry-gtk",
+    "pinentry-gtk-2",
+    "pinentry-gtk3",
+    "pinentry-gtk-3",
+    "pinentry-gnome3",
+    "pinentry-qt",
+    "pinentry-qt5",
+    "pinentry-qt6",
+    "pinentry-fltk",
+    "pinentry-curses",
+    "pinentry-tty",
+    "ksshaskpass",
+    "ssh-askpass",
+    "gnome-ssh-askpass",
+    "gnome-ssh-askpass2",
+    "gnome-ssh-askpass3",
+    "ssh-askpass-gnome",
+    "seahorse-ssh-askpass",
+    "x11-ssh-askpass",
+    "lxqt-openssh-askpass",
+];
+
+/// Kernel `TASK_COMM_LEN - 1` maximum byte length of `/proc/<pid>/comm`.
+const LINUX_COMM_MAX_LEN: usize = 15;
+
+/// Process identity fields inspected for a Linux window or PID.
+///
+/// Every available candidate is checked instead of short-circuiting on `exe`,
+/// so wrapper scripts (`#!/bin/sh` or `exec -a`) still match through `argv0`
+/// or `comm`. Only `comm` is eligible for 15-byte kernel truncation matching,
+/// and never against reverse-DNS entries containing `.`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LinuxProcessIdentity<'a> {
+    pub app_id: Option<&'a str>,
+    pub exe: Option<&'a str>,
+    pub argv0: Option<&'a str>,
+    pub comm: Option<&'a str>,
+}
+
+fn matches_linux_owner(owners: &[&str], candidate: &str, allow_comm_truncation: bool) -> bool {
+    if candidate.is_empty() {
+        return false;
+    }
+    owners.iter().any(|owner| {
+        owner.eq_ignore_ascii_case(candidate)
+            || (allow_comm_truncation
+                // Reverse-DNS names share common 15-byte prefixes such as
+                // `io.elementary.d`, which would collide with unrelated apps
+                // like `io.elementary.desktop.appcenter`.
+                && !owner.contains('.')
+                && candidate.len() == LINUX_COMM_MAX_LEN
+                && owner.len() > LINUX_COMM_MAX_LEN
+                && owner
+                    .as_bytes()
+                    .get(..LINUX_COMM_MAX_LEN)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(candidate.as_bytes())))
+    })
+}
+
+fn matching_owner_in<'a>(owners: &[&str], identity: &LinuxProcessIdentity<'a>) -> Option<&'a str> {
+    for (candidate, allow_comm_truncation, strip_path) in [
+        (identity.exe, false, true),
+        (identity.argv0, false, true),
+        (identity.app_id, false, false),
+        (identity.comm, true, false),
+    ] {
+        let Some(raw) = candidate else {
+            continue;
+        };
+        let normalized = if strip_path {
+            raw.rsplit('/').next().unwrap_or(raw).trim()
+        } else {
+            raw.trim()
+        };
+        if matches_linux_owner(owners, normalized, allow_comm_truncation) {
+            return Some(normalized);
+        }
+    }
+    None
+}
+
+/// Return the first matching Linux prompt owner label (polkit or credential)
+/// from `identity`, preferring untruncated `exe`/`argv0`/`app_id` over `comm`.
+pub fn matching_linux_prompt_owner<'a>(identity: &LinuxProcessIdentity<'a>) -> Option<&'a str> {
+    matching_owner_in(LINUX_PROMPT_OWNERS, identity)
+}
+
+/// Return the first matching Linux keyring or credential prompt owner label
+/// from `identity`. Polkit authentication agents are excluded.
+pub fn matching_linux_credential_prompt_owner<'a>(
+    identity: &LinuxProcessIdentity<'a>,
+) -> Option<&'a str> {
+    matching_owner_in(LINUX_CREDENTIAL_PROMPT_OWNERS, identity)
+}
+
+/// How a Linux window owned by a process with this `app_id`/WM_CLASS or exact
+/// executable basename is treated. Does not apply 15-byte `comm` truncation;
+/// use [`matching_linux_prompt_owner`] with [`LinuxProcessIdentity`] when also
+/// inspecting `/proc/<pid>/comm` and `argv[0]`.
+pub fn linux_prompt_owner(app_id: Option<&str>, process_name: Option<&str>) -> PromptOwner {
+    if matching_linux_prompt_owner(&LinuxProcessIdentity {
+        app_id,
+        exe: process_name,
+        argv0: None,
+        comm: None,
+    })
+    .is_some()
+    {
+        PromptOwner::Always
+    } else {
+        PromptOwner::None
+    }
+}
+
 /// What a UserNotificationCenter alert shows, as far as the decision needs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AlertContent {
@@ -192,6 +375,183 @@ pub fn refusal(owner: &str) -> ToolResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linux_prompt_owners_truncate_strictly_on_non_rdns_comm() {
+        assert_eq!(
+            matching_linux_prompt_owner(&LinuxProcessIdentity {
+                comm: Some("polkit-gnome-au"),
+                ..Default::default()
+            }),
+            Some("polkit-gnome-au")
+        );
+        assert_eq!(
+            matching_linux_prompt_owner(&LinuxProcessIdentity {
+                comm: Some("polkit-kde-auth"),
+                ..Default::default()
+            }),
+            Some("polkit-kde-auth")
+        );
+        // Truncation never applies to `app_id`, `exe`, or `argv0`.
+        assert_eq!(
+            linux_prompt_owner(Some("polkit-gnome-au"), None),
+            PromptOwner::None
+        );
+        assert_eq!(
+            linux_prompt_owner(None, Some("polkit-gnome-au")),
+            PromptOwner::None
+        );
+        assert_eq!(
+            matching_linux_prompt_owner(&LinuxProcessIdentity {
+                argv0: Some("/usr/lib/polkit-gnome/polkit-gnome-au"),
+                ..Default::default()
+            }),
+            None
+        );
+        // Truncation never applies to reverse-DNS entries, so unrelated
+        // elementary/KDE apps sharing a 15-byte prefix cannot collide.
+        for truncated_rdns in ["io.elementary.d", "org.kde.polkit-"] {
+            assert_eq!(
+                matching_linux_prompt_owner(&LinuxProcessIdentity {
+                    comm: Some(truncated_rdns),
+                    ..Default::default()
+                }),
+                None,
+                "{truncated_rdns}"
+            );
+        }
+        assert_eq!(
+            matching_linux_prompt_owner(&LinuxProcessIdentity {
+                app_id: Some("io.elementary.desktop.appcenter"),
+                exe: Some("/usr/bin/io.elementary.desktop.appcenter"),
+                comm: Some("io.elementary.d"),
+                ..Default::default()
+            }),
+            None
+        );
+        assert_eq!(
+            linux_prompt_owner(Some("io.elementary.desktop.agent-polkit"), None),
+            PromptOwner::Always
+        );
+        assert_eq!(
+            linux_prompt_owner(Some("org.kde.polkit-kde-authentication-agent-1"), None),
+            PromptOwner::Always
+        );
+        assert_eq!(
+            matching_linux_prompt_owner(&LinuxProcessIdentity {
+                comm: Some("short-prefix"),
+                ..Default::default()
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn linux_prompt_owners_inspect_all_identity_candidates_for_wrappers() {
+        // `#!/bin/sh` wrapper script: `exe` is the shell, `comm` names the script.
+        assert_eq!(
+            matching_linux_prompt_owner(&LinuxProcessIdentity {
+                exe: Some("/usr/bin/dash"),
+                argv0: Some("/bin/sh"),
+                comm: Some("ssh-askpass"),
+                ..Default::default()
+            }),
+            Some("ssh-askpass")
+        );
+        // Wrapper invoked with `exec -a`: `argv0` names the prompt.
+        assert_eq!(
+            matching_linux_prompt_owner(&LinuxProcessIdentity {
+                exe: Some("/usr/bin/dash"),
+                argv0: Some("/usr/bin/pinentry"),
+                comm: Some("dash"),
+                ..Default::default()
+            }),
+            Some("pinentry")
+        );
+        // Untruncated `exe` is preferred over truncated `comm` for reporting.
+        assert_eq!(
+            matching_linux_prompt_owner(&LinuxProcessIdentity {
+                exe: Some("/usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1"),
+                comm: Some("polkit-gnome-au"),
+                ..Default::default()
+            }),
+            Some("polkit-gnome-authentication-agent-1")
+        );
+    }
+
+    #[test]
+    fn linux_prompt_owners_match_polkit_and_credential_agents() {
+        for owner in [
+            "polkit-gnome-authentication-agent-1",
+            "hyprpolkitagent",
+            "budgie-polkit-dialog",
+            "dde-polkit-agent",
+            "gcr-prompter",
+            "pinentry-qt6",
+            "pinentry-gtk3",
+            "pinentry-gtk-3",
+            "gnome-ssh-askpass2",
+            "gnome-ssh-askpass3",
+            "ssh-askpass-gnome",
+            "seahorse-ssh-askpass",
+        ] {
+            assert_eq!(
+                linux_prompt_owner(None, Some(owner)),
+                PromptOwner::Always,
+                "{owner}"
+            );
+        }
+        assert_eq!(
+            linux_prompt_owner(
+                None,
+                Some("/usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1")
+            ),
+            PromptOwner::Always
+        );
+        assert_eq!(
+            linux_prompt_owner(Some("kitty"), Some("kitty")),
+            PromptOwner::None
+        );
+        // `cosmic-osd` also draws non-security volume/brightness overlays.
+        assert_eq!(
+            linux_prompt_owner(Some("cosmic-osd"), Some("cosmic-osd")),
+            PromptOwner::None
+        );
+    }
+
+    #[test]
+    fn linux_credential_prompt_owners_exclude_polkit_and_are_a_subset() {
+        for owner in LINUX_CREDENTIAL_PROMPT_OWNERS {
+            assert_eq!(
+                linux_prompt_owner(None, Some(owner)),
+                PromptOwner::Always,
+                "{owner} missing from LINUX_PROMPT_OWNERS"
+            );
+        }
+        for polkit in [
+            "polkit-gnome-authentication-agent-1",
+            "polkit-kde-authentication-agent-1",
+            "hyprpolkitagent",
+            "budgie-polkit-dialog",
+            "dde-polkit-agent",
+        ] {
+            assert_eq!(
+                matching_linux_credential_prompt_owner(&LinuxProcessIdentity {
+                    exe: Some(polkit),
+                    ..Default::default()
+                }),
+                None,
+                "{polkit} must not be treated as a credential prompt"
+            );
+        }
+        assert_eq!(
+            matching_linux_credential_prompt_owner(&LinuxProcessIdentity {
+                comm: Some("gnome-ssh-askpa"),
+                ..Default::default()
+            }),
+            Some("gnome-ssh-askpa")
+        );
+    }
 
     #[test]
     fn prompt_owners_match_by_bundle_id_or_process_name() {

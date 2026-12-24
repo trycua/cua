@@ -43,16 +43,17 @@ const AX_ERROR_CANNOT_COMPLETE: AXError = -25204;
 pub(crate) enum NodeAttr {
     Role,
     Title,
+    Description,
+    Identifier,
+    TitleUIElement,
+    Position,
+    Size,
     Value,
     PlaceholderValue,
     Subrole,
-    Description,
-    Identifier,
     Help,
     Enabled,
     Selected,
-    Position,
-    Size,
     ValueDescription,
     MinValue,
     MaxValue,
@@ -61,19 +62,20 @@ pub(crate) enum NodeAttr {
 }
 
 impl NodeAttr {
-    const ALL: [NodeAttr; 17] = [
+    const ALL: [NodeAttr; 18] = [
         NodeAttr::Role,
         NodeAttr::Title,
+        NodeAttr::Description,
+        NodeAttr::Identifier,
+        NodeAttr::TitleUIElement,
+        NodeAttr::Position,
+        NodeAttr::Size,
         NodeAttr::Value,
         NodeAttr::PlaceholderValue,
         NodeAttr::Subrole,
-        NodeAttr::Description,
-        NodeAttr::Identifier,
         NodeAttr::Help,
         NodeAttr::Enabled,
         NodeAttr::Selected,
-        NodeAttr::Position,
-        NodeAttr::Size,
         NodeAttr::ValueDescription,
         NodeAttr::MinValue,
         NodeAttr::MaxValue,
@@ -99,15 +101,13 @@ impl NodeAttr {
             NodeAttr::MinValue => "AXMinValue",
             NodeAttr::MaxValue => "AXMaxValue",
             NodeAttr::Url => "AXURL",
+            NodeAttr::TitleUIElement => "AXTitleUIElement",
             NodeAttr::Children => "AXChildren",
         }
     }
 
     fn index(self) -> isize {
-        NodeAttr::ALL
-            .iter()
-            .position(|attr| *attr == self)
-            .expect("every NodeAttr is listed in ALL") as isize
+        self as isize
     }
 }
 
@@ -115,22 +115,18 @@ thread_local! {
     static ATTRIBUTE_NAMES: CFArray<CFString> = CFArray::from_CFTypes(
         &NodeAttr::ALL.map(|attr| CFString::new(attr.name())),
     );
-    /// [`ATTRIBUTE_NAMES`] without `AXChildren`: built by explicit filter so
-    /// the correctness does not depend on `Children` staying last in
-    /// [`NodeAttr::ALL`]. Every other attribute keeps its slot index.
-    static ATTRIBUTE_NAMES_WITHOUT_CHILDREN: CFArray<CFString> = {
-        debug_assert!(
-            NodeAttr::ALL.last() == Some(&NodeAttr::Children),
-            "NodeAttr::Children must be the last element for slot indices to stay stable"
-        );
-        CFArray::from_CFTypes(
-            &NodeAttr::ALL
-                .iter()
-                .filter(|attr| **attr != NodeAttr::Children)
-                .map(|attr| CFString::new(attr.name()))
-                .collect::<Vec<_>>(),
-        )
-    };
+    // These requests are prefixes, so each reply uses the same typed slots.
+    static ATTRIBUTE_NAMES_WITHOUT_CHILDREN: CFArray<CFString> = names_through(NodeAttr::Url);
+    static CLICK_ATTRIBUTES: CFArray<CFString> = names_through(NodeAttr::Size);
+}
+
+fn names_through(last: NodeAttr) -> CFArray<CFString> {
+    CFArray::from_CFTypes(
+        &NodeAttr::ALL[..=last.index() as usize]
+            .iter()
+            .map(|attr| CFString::new(attr.name()))
+            .collect::<Vec<_>>(),
+    )
 }
 
 /// Whether a node's batched read asks for its `AXChildren` too.
@@ -198,6 +194,19 @@ impl NodeAttributes {
                 ATTRIBUTE_NAMES_WITHOUT_CHILDREN.with(|names| copy_multiple(element, names))
             }
         };
+        Self::from_reply(element, reply)
+    }
+
+    /// Live identity and geometry only. Never reads children (which can
+    /// open a menu), values, or unrelated control state during admission.
+    pub(crate) unsafe fn for_click(element: AXUIElementRef) -> Self {
+        Self::from_reply(
+            element,
+            CLICK_ATTRIBUTES.with(|names| copy_multiple(element, names)),
+        )
+    }
+
+    fn from_reply(element: AXUIElementRef, reply: Reply) -> Self {
         match reply {
             Reply::Values(values) => NodeAttributes::Batch(values),
             Reply::Refused => NodeAttributes::Single {
@@ -354,7 +363,9 @@ impl NodeAttributes {
                     CFRelease(value);
                     return Ok(None);
                 }
-                Ok(CFNumber::wrap_under_create_rule(value as _).to_f64())
+                Ok(CFNumber::wrap_under_create_rule(value as _)
+                    .to_f64()
+                    .filter(|n| n.is_finite()))
             }),
             NodeAttributes::Unanswered(_) => None,
             NodeAttributes::Batch(_) => {
@@ -362,7 +373,9 @@ impl NodeAttributes {
                 if CFGetTypeID(value) != CFNumber::type_id() {
                     return None;
                 }
-                CFNumber::wrap_under_get_rule(value as _).to_f64()
+                CFNumber::wrap_under_get_rule(value as _)
+                    .to_f64()
+                    .filter(|n| n.is_finite())
             }
         }
     }
@@ -390,8 +403,35 @@ impl NodeAttributes {
         }
     }
 
+    /// A retained label, like `copy_element_attr`. Only unnamed controls
+    /// need its text. A refused batch still uses the single-read breaker.
+    pub(crate) unsafe fn title_element(&self) -> Option<AXUIElementRef> {
+        match self {
+            Self::Batch(_) => {
+                let label = self.raw(NodeAttr::TitleUIElement)?;
+                (CFGetTypeID(label) == AXUIElementGetTypeID())
+                    .then(|| CFRetain(label) as AXUIElementRef)
+            }
+            Self::Single {
+                element,
+                circuit_broken,
+            } => Self::single_read(*element, circuit_broken, |el| {
+                let label = copy_attribute_value_checked(el, "AXTitleUIElement")?;
+                if label.is_null() {
+                    return Ok(None);
+                }
+                if CFGetTypeID(label) != AXUIElementGetTypeID() {
+                    CFRelease(label);
+                    return Ok(None);
+                }
+                Ok(Some(label as AXUIElementRef))
+            }),
+            Self::Unanswered(_) => None,
+        }
+    }
+
     /// [`element_screen_rect`]: `[x, y, width, height]`, or `None` when either
-    /// value is missing or the element is smaller than one point.
+    /// value is missing, non-finite, or the element is smaller than one point.
     pub(crate) unsafe fn screen_rect(&self) -> Option<[f64; 4]> {
         match self {
             NodeAttributes::Single {
@@ -423,10 +463,10 @@ impl NodeAttributes {
                     size.as_mut_ptr().cast(),
                 );
                 CFRelease(sz);
-                if !size_ok || size[0] < 1.0 || size[1] < 1.0 {
+                if !size_ok {
                     return Ok(None);
                 }
-                Ok(Some([point[0], point[1], size[0], size[1]]))
+                Ok(finite_screen_rect(point[0], point[1], size[0], size[1]))
             }),
             NodeAttributes::Unanswered(_) => None,
             NodeAttributes::Batch(_) => {
@@ -434,12 +474,10 @@ impl NodeAttributes {
                 let mut size = [0.0_f64; 2];
                 if !self.ax_value(NodeAttr::Position, kAXValueCGPointType, &mut point)
                     || !self.ax_value(NodeAttr::Size, kAXValueCGSizeType, &mut size)
-                    || size[0] < 1.0
-                    || size[1] < 1.0
                 {
                     return None;
                 }
-                Some([point[0], point[1], size[0], size[1]])
+                finite_screen_rect(point[0], point[1], size[0], size[1])
             }
         }
     }
@@ -743,6 +781,40 @@ mod tests {
     }
 
     #[test]
+    fn click_batch_excludes_children_and_retains_only_a_real_title_element() {
+        use super::super::bindings::{AXUIElementCreateApplication, AXUIElementGetTypeID};
+        use core_foundation::{
+            array::CFArray,
+            base::{CFGetTypeID, CFRelease, CFType, CFTypeRef, TCFType},
+            string::CFString,
+        };
+        let count = super::CLICK_ATTRIBUTES.with(|names| names.len() as usize);
+        assert_eq!(count, NodeAttr::Size.index() as usize + 1);
+        let batch = |slots: &[CFType]| {
+            let array = CFArray::from_CFTypes(slots);
+            let raw = array.as_concrete_TypeRef();
+            std::mem::forget(array);
+            super::NodeAttributes::Batch(raw)
+        };
+        let mut slots = vec![CFString::new("").as_CFType(); count];
+        let missing = batch(&slots);
+        assert!(unsafe { missing.title_element() }.is_none());
+        assert!(unsafe { missing.raw(NodeAttr::Children) }.is_none());
+
+        // A local proxy needs no Accessibility privileges or live target.
+        let label = unsafe { AXUIElementCreateApplication(std::process::id() as i32) };
+        assert!(!label.is_null());
+        slots[NodeAttr::TitleUIElement.index() as usize] =
+            unsafe { CFType::wrap_under_create_rule(label as CFTypeRef) };
+        let retained = unsafe { batch(&slots).title_element().unwrap() };
+        drop(slots);
+        unsafe {
+            assert_eq!(CFGetTypeID(retained as CFTypeRef), AXUIElementGetTypeID());
+            CFRelease(retained as CFTypeRef);
+        }
+    }
+
+    #[test]
     fn every_attribute_has_a_distinct_slot_and_name() {
         let mut names: Vec<&str> = NodeAttr::ALL.iter().map(|attr| attr.name()).collect();
         for (slot, attr) in NodeAttr::ALL.iter().enumerate() {
@@ -761,5 +833,64 @@ mod tests {
             "NodeAttr::Children must be last so deferred-children reads \
              keep every other attribute's slot index stable"
         );
+    }
+
+    #[test]
+    fn batched_screen_rect_and_number_reject_non_finite_values() {
+        use super::super::bindings::{kAXValueCGPointType, kAXValueCGSizeType, AXValueCreate};
+        use core_foundation::{
+            array::CFArray,
+            base::{CFType, CFTypeRef, TCFType},
+            number::CFNumber,
+            string::CFString,
+        };
+
+        let make_batch = |point: [f64; 2], size: [f64; 2], min_val: f64, max_val: f64| {
+            let placeholder = CFString::new("").as_CFType();
+            let pos = unsafe { AXValueCreate(kAXValueCGPointType, point.as_ptr().cast()) };
+            let sz = unsafe { AXValueCreate(kAXValueCGSizeType, size.as_ptr().cast()) };
+            assert!(!pos.is_null() && !sz.is_null());
+            let pos = unsafe { CFType::wrap_under_create_rule(pos as CFTypeRef) };
+            let sz = unsafe { CFType::wrap_under_create_rule(sz as CFTypeRef) };
+
+            let mut slots = vec![placeholder; NodeAttr::ALL.len()];
+            slots[NodeAttr::Position.index() as usize] = pos;
+            slots[NodeAttr::Size.index() as usize] = sz;
+            slots[NodeAttr::MinValue.index() as usize] = CFNumber::from(min_val).as_CFType();
+            slots[NodeAttr::MaxValue.index() as usize] = CFNumber::from(max_val).as_CFType();
+
+            let array = CFArray::from_CFTypes(&slots);
+            let raw = array.as_concrete_TypeRef();
+            std::mem::forget(array);
+            super::NodeAttributes::Batch(raw)
+        };
+
+        for (point, size) in [
+            ([f64::NAN, 10.0], [80.0, 24.0]),
+            ([10.0, f64::INFINITY], [80.0, 24.0]),
+            ([f64::NEG_INFINITY, 10.0], [80.0, 24.0]),
+            ([10.0, 20.0], [f64::NAN, 24.0]),
+            ([10.0, 20.0], [f64::INFINITY, 24.0]),
+            ([10.0, 20.0], [80.0, f64::NEG_INFINITY]),
+            ([10.0, 20.0], [0.5, 24.0]),
+        ] {
+            let batch = make_batch(point, size, f64::NAN, f64::INFINITY);
+            assert_eq!(
+                unsafe { batch.screen_rect() },
+                None,
+                "batched screen_rect must reject point={point:?} size={size:?}"
+            );
+            assert_eq!(unsafe { batch.number(NodeAttr::MinValue) }, None);
+            assert_eq!(unsafe { batch.number(NodeAttr::MaxValue) }, None);
+        }
+
+        // Valid negative multi-monitor origin and finite range bounds survive intact.
+        let valid = make_batch([-1440.0, -200.0], [120.0, 32.0], 0.0, 100.0);
+        assert_eq!(
+            unsafe { valid.screen_rect() },
+            Some([-1440.0, -200.0, 120.0, 32.0])
+        );
+        assert_eq!(unsafe { valid.number(NodeAttr::MinValue) }, Some(0.0));
+        assert_eq!(unsafe { valid.number(NodeAttr::MaxValue) }, Some(100.0));
     }
 }

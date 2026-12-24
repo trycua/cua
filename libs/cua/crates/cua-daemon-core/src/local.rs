@@ -72,6 +72,7 @@ fn pick_owner<R>(
 fn rt_err(e: VmmError) -> RuntimeError {
     match e {
         VmmError::NotFound(n) => RuntimeError::NotFound(n),
+        VmmError::AlreadyExists(n) => RuntimeError::AlreadyExists(n),
         VmmError::UnsupportedImage { reason, .. } => RuntimeError::UnsupportedImage(reason),
         VmmError::InsufficientDisk(d) => RuntimeError::InsufficientDisk(d.to_string()),
         VmmError::HostCapacity(m) => RuntimeError::HostCapacity(m),
@@ -154,6 +155,18 @@ fn backend_prefix(image: &str) -> Option<(&str, &str)> {
     image.trim().split_once(':').filter(|(p, r)| {
         ["container", "docker", "vm", "disk", "lume"].contains(p) && !r.starts_with("//")
     })
+}
+
+/// The guest OS the image catalog records for `image`, ignoring a local
+/// backend prefix such as `vm:` or `lume:` (and skipping `disk:`, which names
+/// a host file rather than a registry reference).
+pub(crate) fn catalog_os_of(image: &str) -> Option<String> {
+    let bare = match backend_prefix(image) {
+        Some(("disk", _)) => return None,
+        Some((_, rest)) => rest,
+        None => image,
+    };
+    cua_image::catalog::catalog_os(bare)
 }
 
 fn missing_fallback_allowed(
@@ -626,6 +639,22 @@ fn os_of(s: &str) -> GuestOs {
         "windows" => GuestOs::Windows,
         _ => GuestOs::Linux,
     }
+}
+
+/// Guest OS for a local start: an explicit non-Linux request wins (so a
+/// custom Windows containerDisk whose OCI wrapper platform is `linux` is not
+/// downgraded); otherwise the OS the image resolver reported (such as a
+/// locally built `windows:11` base or a Windows/macOS OCI image) overrides
+/// the `linux` default.
+fn effective_os(requested: &str, image: Option<&cua_image::ResolvedImage>) -> GuestOs {
+    let req = os_of(requested);
+    if req != GuestOs::Linux {
+        return req;
+    }
+    image
+        .map(|i| os_of(&i.os))
+        .filter(|os| *os != GuestOs::Linux)
+        .unwrap_or(req)
 }
 
 fn status_of(s: Status) -> InstanceStatus {
@@ -1188,9 +1217,9 @@ impl VmmLocal {
     /// The repo cache as a read-only mount of a Linux container Space (see
     /// `cua-repo-cache`): only where the engine can bind this machine's
     /// directory, and only while the cache is on.
-    async fn repo_cache_mount(&self, backend: BackendKind, os: &str) -> Option<cua_vmm::Mount> {
+    async fn repo_cache_mount(&self, backend: BackendKind, os: GuestOs) -> Option<cua_vmm::Mount> {
         if backend != BackendKind::Container
-            || os_of(os) != GuestOs::Linux
+            || os != GuestOs::Linux
             || REPO_CACHE_MOUNT_REFUSED.load(std::sync::atomic::Ordering::SeqCst)
         {
             return None;
@@ -2340,6 +2369,7 @@ impl VmmLocal {
         {
             i.spacesd = Some(true);
         }
+        let guest_os = effective_os(&spec.os, r.image.as_ref());
         // The machine checks (public's preflight) cover the container, QEMU
         // and Lume backends; microVMs and Apple Containerization refuse
         // above with their own reasons.
@@ -2347,11 +2377,11 @@ impl VmmLocal {
             p.backend,
             BackendKind::Container | BackendKind::Qemu | BackendKind::Lume
         ) {
-            preflight_refusal(os_of(&spec.os), p.backend).await?;
+            preflight_refusal(guest_os, p.backend).await?;
         }
         let rt = self.runtime(p.backend).await.map_err(rt_err)?;
         let mut s = StartSpec::new(&spec.name, p.image)
-            .os(os_of(&spec.os))
+            .os(guest_os)
             .cpus(spec.cpus.max(1))
             .memory_mb(spec.memory_mb.max(256))
             .ready_timeout(spec.ready_timeout);
@@ -2430,6 +2460,9 @@ impl VmmLocal {
         if spec.ephemeral {
             s = s.label(cua_vmm::container::LABEL_EPHEMERAL, "true");
         }
+        if let Some(cid) = spec.create_id.as_deref().filter(|id| !id.is_empty()) {
+            s = s.label(cua_vmm::LABEL_CREATE, cid);
+        }
         s.env = spec.env.clone();
         s.command = spec.command.clone().filter(|c| !c.is_empty());
         if spec.headless && has_spacesd {
@@ -2448,7 +2481,7 @@ impl VmmLocal {
         s.tree = spec.tree.clone();
         s.disk_size_gb = spec.disk_size_gb;
         s.mounts = spec.mounts.clone();
-        if let Some(m) = self.repo_cache_mount(p.backend, &spec.os).await
+        if let Some(m) = self.repo_cache_mount(p.backend, guest_os).await
             && !s.mounts.iter().any(|x| x.guest == m.guest)
         {
             s.mounts.push(m);
@@ -2718,7 +2751,15 @@ impl LocalRuntime for VmmLocal {
                 && let Err(e) = rt.set_egress(&inst.name, &s.egress).await
             {
                 // Never hand out a Space without its policy.
-                let _ = rt.delete(&inst.name).await;
+                if let Some(cid) = s
+                    .labels
+                    .get(cua_vmm::LABEL_CREATE)
+                    .filter(|v| !v.is_empty())
+                {
+                    let _ = rt.delete_if_owned(&inst.name, cid).await;
+                } else {
+                    let _ = rt.delete(&inst.name).await;
+                }
                 return Err(rt_err(e));
             }
             tracing::debug!(
@@ -3145,6 +3186,45 @@ impl LocalRuntime for VmmLocal {
     async fn delete(&self, name: &str) -> RuntimeResult<()> {
         let (_, rt) = self.owner(name).await?;
         rt.delete(name).await.map_err(rt_err)
+    }
+
+    async fn delete_if_owned(
+        &self,
+        name: &str,
+        create_id: &str,
+    ) -> RuntimeResult<cua_sandbox_core::DeleteOwned> {
+        use cua_sandbox_core::DeleteOwned;
+        let asks = Self::backends().into_iter().map(|kind| async move {
+            let rt = self.runtime(kind).await.ok()?;
+            // Check status first so stopped engines (Lume, built-in Linux VM,
+            // Apple Containerization) are not started just to answer NotFound.
+            match rt.status(name).await {
+                Ok(_) => Some(rt.delete_if_owned(name, create_id).await.map_err(rt_err)),
+                Err(VmmError::NotFound(_)) => None,
+                Err(_) => None,
+            }
+        });
+        let mut saw_not_owned = false;
+        let mut last_err = None;
+        for res in futures_util::future::join_all(asks)
+            .await
+            .into_iter()
+            .flatten()
+        {
+            match res {
+                Ok(DeleteOwned::Deleted) => return Ok(DeleteOwned::Deleted),
+                Ok(DeleteOwned::NotOwned) => saw_not_owned = true,
+                Ok(DeleteOwned::NotFound) => {}
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if saw_not_owned {
+            Ok(DeleteOwned::NotOwned)
+        } else if let Some(e) = last_err {
+            Err(e)
+        } else {
+            Ok(DeleteOwned::NotFound)
+        }
     }
 
     async fn endpoints(&self, name: &str) -> RuntimeResult<LocalEndpoints> {
@@ -4654,6 +4734,105 @@ mod tests {
         assert_eq!(s.arch, Some(cua_vmm::Arch::X86_64));
     }
 
+    /// Even when a caller leaves `spec.os` at the default `"linux"` (or empty),
+    /// resolving `ghcr.io/trycua/windows:11` yields `GuestOs::Windows` and the
+    /// Windows ARM64 QEMU device set (`nvme`, `ramfb`, no `cidata`,
+    /// `virtio-blk-pci`, `virtio-gpu-pci`, or `virtio-rng-pci`). An explicit
+    /// non-Linux request is kept even when a custom containerDisk's OCI wrapper
+    /// reports `linux`.
+    #[tokio::test]
+    async fn resolved_windows_image_uses_windows_guest_os_and_arm_devices() {
+        use cua_sandbox_core::placement::{Kind, Runtime};
+        use cua_vmm::{
+            Arch,
+            qemu::args::{self, Firmware, LaunchConfig, Memory},
+        };
+        let resolved = resolve_placement_for(
+            "ghcr.io/trycua/windows:11",
+            "linux",
+            Kind::Auto,
+            &Runtime::Auto,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolved.placement.backend, BackendKind::Qemu);
+        let img = resolved.image.as_ref().expect("resolved image");
+        assert_eq!(effective_os("linux", Some(img)), GuestOs::Windows);
+        assert_eq!(effective_os("", Some(img)), GuestOs::Windows);
+
+        // Explicit non-Linux OS is preserved if a custom containerDisk wrapper
+        // only exposes the Linux OCI platform.
+        let mut custom = img.clone();
+        custom.os = "linux".into();
+        assert_eq!(effective_os("windows", Some(&custom)), GuestOs::Windows);
+        assert_eq!(effective_os("macos", Some(&custom)), GuestOs::Macos);
+        assert_eq!(effective_os("linux", None), GuestOs::Linux);
+
+        // A Windows ARM64 start generates no cloud-init seed and uses NVMe + ramfb.
+        let start = StartSpec::new("w11", resolved.placement.image)
+            .os(effective_os("linux", Some(img)))
+            .arch(Arch::Aarch64);
+        assert!(
+            cua_vmm::cloudinit::seed_for_spec("w11", &start)
+                .unwrap()
+                .is_none()
+        );
+        let argv = args::build(&LaunchConfig {
+            binary: "qemu-system-aarch64".into(),
+            name: "w11".into(),
+            arch: Arch::Aarch64,
+            os: start.os,
+            accel: "hvf".into(),
+            cpus: 2,
+            memory_mb: 4096,
+            disk: "/vm/w11/disk.qcow2".into(),
+            disk_format: "qcow2".into(),
+            seed_iso: None,
+            install_iso: None,
+            tpm_socket: None,
+            firmware: Firmware::Bios,
+            forwards: vec![],
+            restrict_network: false,
+            gateway: None,
+            vnc_display: None,
+            qmp_port: 4444,
+            qmp_listen: None,
+            vnc_password: false,
+            serial_log: None,
+            pidfile: None,
+            daemonize: false,
+            loadvm: None,
+            memory: Memory::Ram,
+            incoming: false,
+            virgl_render_node: None,
+            free_page_reporting: false,
+            headless: false,
+            bulk: None,
+            extra: vec![],
+        });
+        assert!(
+            argv.windows(2)
+                .any(|w| w == ["-device", "nvme,drive=disk0,serial=cua-disk0,bootindex=1"]),
+            "{argv:?}"
+        );
+        assert!(
+            argv.windows(2).any(|w| w == ["-device", "ramfb"]),
+            "{argv:?}"
+        );
+        for forbidden in [
+            "cidata",
+            "virtio-blk-pci",
+            "virtio-gpu-pci",
+            "virtio-rng-pci",
+        ] {
+            assert!(
+                !argv.iter().any(|a| a.contains(forbidden)),
+                "unexpected {forbidden} in {argv:?}"
+            );
+        }
+    }
+
     /// A rootfs published only for the other architecture keeps that arch,
     /// so the container engine pulls (and emulates) the right platform.
     /// The fake registry is process-wide: tests that install one take turns.
@@ -4750,6 +4929,7 @@ mod tests {
             mounts: vec![],
             forkable: false,
             keep_files: None,
+            create_id: None,
         };
         let got = VmmLocal::default().prepare(&spec).await;
         cua_image::resolve::set_source(None);
@@ -5534,6 +5714,14 @@ mod external_doctor_tests {
             rows[2].0.detail.starts_with("ignored: "),
             "{}",
             rows[2].0.detail
+        );
+    }
+
+    #[test]
+    fn rt_err_maps_already_exists() {
+        assert_eq!(
+            super::rt_err(super::VmmError::AlreadyExists("box".into())),
+            super::RuntimeError::AlreadyExists("box".into())
         );
     }
 }

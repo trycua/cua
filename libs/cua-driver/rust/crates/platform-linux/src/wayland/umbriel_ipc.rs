@@ -411,7 +411,7 @@ pub fn compose_desktop_capture(frame: &super::hyprland::DesktopFrame) -> Result<
     Ok(encoded.into_inner())
 }
 
-/// The desktop frame plus the monitor list `get_screen_size` reports.
+/// The desktop frame plus the monitor list `get_desktop_state` reports.
 pub fn screen_report() -> Result<(super::hyprland::DesktopFrame, Value)> {
     let deadline = crate::interaction::operation_deadline(QUERY_CAP);
     let raw_outputs = query_outputs(deadline)?;

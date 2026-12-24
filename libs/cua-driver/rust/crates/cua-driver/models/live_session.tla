@@ -38,10 +38,10 @@ Checks == {"pid", "members", "bounds", "anchor", "surface", "consume", "teardown
 ASSUME Guards \subseteq Checks /\ K \in 1..3 /\ W # {}
 
 VARIABLES alive,    \* the authorized process is the one bound at startup
-          open,     \* visible window ids of the process
+          open,     \* visible app window ids, excluding proven auxiliary surfaces
           bounds,   \* geometry version of each window
           title,    \* title version of each window
-          pixels,   \* pixel version of every window (0..2; equal pixels compare equal)
+          pixels,   \* version of image dimensions and all guarded pixels (0..2)
           modal,    \* another process's modal dialog covers the app
           fault,    \* the next capture fails without a frame
           viewer,   \* an MCP client subscribed to cua://live/preview
@@ -51,7 +51,7 @@ VARIABLES alive,    \* the authorized process is the one bound at startup
           watch,    \* the window the event watch follows, or 0
           shown,    \* the window of the published preview frame, or 0
           sent,     \* inputs this plan dispatched
-          drift,    \* the app repainted after the view and before the first input
+          drift,    \* guarded pixels changed after the view and before the first input
           turns, changes,
           bad,      \* rules a dispatched input broke
           wrong     \* reasons a plan or view was refused without cause
@@ -77,7 +77,9 @@ Closes(w) == Change(w \in open /\ open' = open \ {w}
                     /\ UNCHANGED <<alive, bounds, title, pixels, modal, fault, drift>>)
 Moves(w)  == Change(bounds' = Flip(bounds, w) /\ UNCHANGED <<alive, open, title, pixels, modal, fault, drift>>)
 Retitles(w) == Change(title' = Flip(title, w) /\ UNCHANGED <<alive, open, bounds, pixels, modal, fault, drift>>)
-\* An app repaint. Before the first input it is drift; after it, a response.
+\* A change to image dimensions or guarded pixels (each static point's crop,
+\* the whole frame for mixed plans or drags, no pixels for scroll alone).
+\* An unrelated repaint stutters. After the first input a repaint is a response.
 Repaints  == Change(/\ pixels' = (pixels + 1) % 3
                     /\ drift' = (drift \/ (phase \in {"Ready", "Executing"} /\ sent = 0))
                     /\ UNCHANGED <<alive, open, bounds, title, modal, fault>>)

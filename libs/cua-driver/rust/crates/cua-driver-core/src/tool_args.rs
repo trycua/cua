@@ -15,8 +15,7 @@
 //! - `require_*` — bails with a `ToolResult::error` if the field is
 //!   missing or the wrong type. Narrowing casts (i64 → i32, u64 → u32)
 //!   go through `try_from` and surface an actionable range error
-//!   instead of silently truncating — the same CodeRabbit fix landed
-//!   on PR #1666's page tool now applies uniformly.
+//!   instead of silently truncating.
 //! - `opt_*` — returns `Option<T>` / `Result<Option<T>>` for callers
 //!   that already have a sensible default. Range-checked variants
 //!   return `Result<Option<T>>` because "the user passed a value but
@@ -55,6 +54,15 @@ pub fn parse_typed_input<T: DeserializeOwned>(
             }),
         )
     })
+}
+
+pub fn desktop_state_input(
+    args: Value,
+) -> Result<cua_driver_contract::GetDesktopStateInput, ToolResult> {
+    use cua_driver_contract::{GetDesktopStateInput, ToolInput};
+    let input: GetDesktopStateInput = parse_typed_input(GetDesktopStateInput::TOOL_NAME, args)?;
+    input.validate().map_err(ToolResult::error)?;
+    Ok(input)
 }
 
 /// Deserialize the portable portion of a richer live tool input.
@@ -96,6 +104,33 @@ pub fn parse_legacy_click_input(
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
     parse_typed_input("click", Value::Object(projected))
+}
+
+/// A hover must never fall through to button dispatch or silently ignore a
+/// capture binding. Only an explicit desktop target can move the real pointer.
+pub fn hover_point(args: &Value) -> Result<(f64, f64), ToolResult> {
+    let x = args.require_f64("x")?;
+    let y = args.require_f64("y")?;
+    if [
+        "count",
+        "modifier",
+        "modifiers",
+        "element_token",
+        "element_index",
+        "capture_id",
+        "action",
+        "debug_image_out",
+        "coordinate_frame",
+    ]
+    .iter()
+    .any(|key| args.get(key).is_some_and(|v| !v.is_null()))
+        || args.get("pid").is_some() != args.get("window_id").is_some()
+    {
+        return Err(ToolResult::error(
+            "Hover requires x and y, without a click count, modifiers, element action or capture binding."
+        ).with_structured(serde_json::json!({"code":"invalid_arguments"})));
+    }
+    Ok((x, y))
 }
 
 /// Remove transport-reserved arguments supplied by a public caller. Trusted
@@ -269,7 +304,7 @@ mod session_key_tests {
 #[cfg(test)]
 mod reserved_args_tests {
     use super::{parse_legacy_click_input, parse_typed_input, sanitize_reserved_args};
-    use cua_driver_contract::{ClickButton, GetScreenSizeInput, SetWindowFrameInput};
+    use cua_driver_contract::{ClickButton, GetDesktopStateInput, SetWindowFrameInput};
     use serde_json::json;
 
     #[test]
@@ -293,15 +328,15 @@ mod reserved_args_tests {
 
     #[test]
     fn typed_input_ignores_trusted_transport_metadata_but_rejects_public_unknown_fields() {
-        let input = parse_typed_input::<GetScreenSizeInput>(
-            "get_screen_size",
+        let input = parse_typed_input::<GetDesktopStateInput>(
+            "get_desktop_state",
             json!({"session": "public", "_session_id": "trusted"}),
         )
         .expect("trusted transport metadata is not part of the public contract");
         assert_eq!(input.session.as_deref(), Some("public"));
 
-        let error = parse_typed_input::<GetScreenSizeInput>(
-            "get_screen_size",
+        let error = parse_typed_input::<GetDesktopStateInput>(
+            "get_desktop_state",
             json!({"pid": 42, "_session_id": "trusted"}),
         )
         .expect_err("ordinary unknown fields remain invalid");

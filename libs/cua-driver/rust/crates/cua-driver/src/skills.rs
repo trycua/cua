@@ -396,7 +396,7 @@ pub fn run(subcommand: &str, flags: &[String]) {
         other => {
             eprintln!("Unknown skills subcommand: {other:?}");
             eprintln!("Usage: cua-driver skills {{install|update|uninstall|status|path}}");
-            std::process::exit(64);
+            crate::cli::exit(64);
         }
     };
     match result {
@@ -406,7 +406,7 @@ pub fn run(subcommand: &str, flags: &[String]) {
             // context. Use alternate Display so failures include the source
             // URL and the underlying HTTP, extraction, or filesystem error.
             eprintln!("cua-driver skills {subcommand}: {e:#}");
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
@@ -1544,7 +1544,7 @@ mod tests {
 
         for required in [
             "`delivery_mode:\"foreground\"` is a user-visible takeover boundary",
-            "ordinary `move_cursor({x,y})` moves only this synthetic cursor",
+            "ordinary `click({x,y,button:\"none\"})` moves only this synthetic cursor",
             "must not be used unless the user asked for",
             "do not retry automatically",
             "stop with the driver's refusal instead of silently escalating",

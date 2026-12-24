@@ -141,23 +141,32 @@ describe("the Windows daemon's signature", () => {
   }
 
   /** An unpacked Windows app with a native layer, and the files `signIf` was asked to sign. */
-  async function pack(env: Record<string, string>) {
+  async function pack(env: Record<string, string>, arch = 1) {
     const out = mkdtempSync(path.join(tmpdir(), "cua-afterpack-"));
     try {
       const native = path.join(out, "resources", "native");
       mkdirSync(native, { recursive: true });
-      for (const f of ["cua_spaces_ffi.dll", "cua_node_runtime.node", "cua.exe"]) writeFileSync(path.join(native, f), "x");
+      const files = ["cua_spaces_ffi.dll", "cua_node_runtime.node", "cua.exe", "cua-netgw.exe"];
+      if (arch === 1) files.push("cua-microvm-init");
+      for (const f of files) writeFileSync(path.join(native, f), "x");
       const signed: string[] = [];
       const packager = { signIf: async (file: string) => void signed.push(path.relative(out, file).split(path.sep).join("/")) };
-      await load(env).afterPack({ electronPlatformName: "win32", appOutDir: out, packager });
+      await load(env).afterPack({ electronPlatformName: "win32", arch, appOutDir: out, packager });
       return signed;
     } finally {
       rmSync(out, { recursive: true, force: true });
     }
   }
 
-  it("signs the daemon and its libraries with the app's signer, which electron-builder does not do for extraResources", async () => {
-    expect((await pack(azure)).sort()).toEqual(["resources/native/cua.exe", "resources/native/cua_node_runtime.node", "resources/native/cua_spaces_ffi.dll"]);
+  it("signs the daemon, cua-netgw.exe and its libraries with the app's signer, skipping the Linux microVM init", async () => {
+    const expected = [
+      "resources/native/cua-netgw.exe",
+      "resources/native/cua.exe",
+      "resources/native/cua_node_runtime.node",
+      "resources/native/cua_spaces_ffi.dll",
+    ];
+    expect((await pack(azure, 1)).sort()).toEqual(expected);
+    expect((await pack(azure, 3)).sort()).toEqual(expected);
   });
 
   it("signs nothing in a build with no signing set up", async () => {

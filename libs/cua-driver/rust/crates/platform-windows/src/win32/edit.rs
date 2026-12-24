@@ -21,7 +21,7 @@ use super::combo::{class_name, send, wide, window_text};
 
 const ES_MULTILINE: i32 = 0x0004;
 const ES_PASSWORD: i32 = 0x0020;
-const ES_READONLY: i32 = 0x0800;
+pub(crate) const ES_READONLY: i32 = 0x0800;
 const EM_SETSEL: u32 = 0x00B1;
 const EM_REPLACESEL: u32 = 0x00C2;
 

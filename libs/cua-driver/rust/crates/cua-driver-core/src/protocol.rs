@@ -408,9 +408,9 @@ fn agent_instructions() -> String {
 4. Act through `run_steps({{steps:[{{tool,args}}],observe:{{}}}})`, even for one step, batching actions: stops at the first failure, returns what changed.{script_line}
 5. Verify at checkpoints, not after every action: `verify_state(pid, window_id, expect)`. `unknown` and `effect:"unverifiable"` are not success. After a dialog interrupts an action, check it happened; redo if not.
 
-Use the narrowest semantic route first: `set_window_frame` plus `list_windows` for geometry, typed browser tools for pages. Stay in the background; `delivery_mode:"foreground"` only if refused/unverifiable.
+Use `set_window_frame` and `list_windows` for geometry. Stay in the background unless refused or unverifiable.
 
-Chrome/Edge/Brave page: `get_browser_state({{pid, window_id}})`, its `detail.next_call` (`browser_prepare`) if refused, then `browser_click`/`browser_type`/`browser_pointer` (hover, drag); never desktop pointer tools.
+Chrome/Edge/Brave: `get_browser_state({{pid, window_id}})`. Follow `detail.next_call` (`browser_prepare`) if refused. Use `browser_cdp` with the returned target_id and tab_id for Page.navigate, Runtime.evaluate or Input.*.
 
 `start_session` is optional; repeat a short `session` label on every call that accepts it.{permission_line}
 

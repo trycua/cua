@@ -1066,9 +1066,15 @@ impl WarmPool {
             return None;
         };
         let started = Instant::now();
+        let create_id = spec
+            .labels
+            .get(cua_vmm::LABEL_CREATE)
+            .filter(|v| !v.is_empty())
+            .cloned();
         let identity = ClaimIdentity {
             token: Some(token.clone()),
             hostname: Some(spec.name.clone()),
+            create_id: create_id.clone(),
         };
         let claimed = rt.claim(&member.name, &spec.name, &identity).await;
         let claim_ms = started.elapsed().as_millis() as u64;
@@ -1092,7 +1098,11 @@ impl WarmPool {
             tracing::warn!(space = %spec.name, error = %e, "a claimed warm-pool member did not take its token; starting cold");
             // Renamed to the Space: delete it under that name before the
             // cold start takes the name.
-            match rt.delete(&spec.name).await {
+            let removed = match create_id.as_deref() {
+                Some(cid) => rt.delete_if_owned(&spec.name, cid).await.map(|_| ()),
+                None => rt.delete(&spec.name).await,
+            };
+            match removed {
                 Ok(()) | Err(VmmError::NotFound(_)) => {}
                 Err(e) => {
                     tracing::warn!(space = %spec.name, error = %e, "could not remove a failed claim");

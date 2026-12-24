@@ -10,11 +10,11 @@ use cua_driver_contract::{
     CAPABILITY_VERSION, CONTRACT_VERSION, MCP_PROTOCOL_VERSION, TOOLS_LIST_SCHEMA_VERSION,
 };
 use cua_driver_core::daemon::{request_daemon_metadata, DaemonMetadata};
-use cua_driver_core::input_pacing::{
+use cua_driver_core::pacing::BATCH_PACING_ENV;
+use cua_driver_core::pacing::KEY_GAP_ENV;
+use cua_driver_core::pacing::{
     CLICK_GAP_ENV, MOUSE_PRIMER_ENV, MULTI_CLICK_GAP_ENV, WEBKIT_SETTLE_ENV,
 };
-use cua_driver_core::key_pacing::KEY_GAP_ENV;
-use cua_driver_core::step_pacing::BATCH_PACING_ENV;
 use cua_driver_core::window_observation::{WINDOW_CHANGE_POLL_ENV, WINDOW_CHANGE_TIMEOUT_ENV};
 use std::collections::BTreeMap;
 use std::process::{ExitStatus, Stdio};
@@ -648,7 +648,8 @@ impl EmbeddedCuaDriverHost {
             })
             .kill_on_drop(true);
         #[cfg(target_os = "windows")]
-        prevent_console_window(&mut command);
+        prevent_console_window(cua_driver_core::process::ManagedChild::builder())
+            .configure(command.as_std_mut());
         for variable in safe_environment(&self.options.environment) {
             command.env(variable.name, variable.value);
         }
@@ -1068,6 +1069,9 @@ pub(crate) fn allowed_environment_name(name: &str) -> bool {
                 | "PROGRAMDATA"
                 | "DISPLAY"
                 | "WAYLAND_DISPLAY"
+                | "NIRI_SOCKET"
+                | "SWAYSOCK"
+                | "HYPRLAND_INSTANCE_SIGNATURE"
                 | "CUA_DRIVER_RS_ENABLE_WAYLAND"
                 | "XDG_RUNTIME_DIR"
                 | "XDG_SESSION_TYPE"
@@ -1407,18 +1411,39 @@ async fn finish_stderr_task(task: Option<JoinHandle<()>>) {
     }
 }
 
-/// A host without a console would open a console window for the daemon; a
-/// host with one shares it.
-#[cfg(target_os = "windows")]
-fn prevent_console_window(command: &mut Command) {
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetConsoleCP() -> u32;
+/// A host without a console would open a console window for a console-subsystem
+/// child; a host with one shares it so inherited console stderr still reaches
+/// it. Setting `no_window` on `ManagedChildBuilder` instead of calling
+/// `CommandExt::creation_flags` directly preserves any other builder-managed
+/// flags (such as `kill_with_owner`).
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn prevent_console_window_for_host(
+    builder: cua_driver_core::process::ManagedChildBuilder,
+    host_has_console: bool,
+) -> cua_driver_core::process::ManagedChildBuilder {
+    if host_has_console {
+        builder
+    } else {
+        builder.no_window()
     }
-    if unsafe { GetConsoleCP() } == 0 {
-        cua_driver_core::process::ManagedChild::builder()
-            .no_window()
-            .configure(command.as_std_mut());
+}
+
+/// Suppresses a new Windows console window on `builder` when the current
+/// process has no attached console (`GetConsoleCP() == 0`). No-op elsewhere.
+pub(crate) fn prevent_console_window(
+    builder: cua_driver_core::process::ManagedChildBuilder,
+) -> cua_driver_core::process::ManagedChildBuilder {
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetConsoleCP() -> u32;
+        }
+        prevent_console_window_for_host(builder, unsafe { GetConsoleCP() } != 0)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        builder
     }
 }
 
@@ -1668,6 +1693,9 @@ mod tests {
     #[test]
     fn desktop_identity_and_accessibility_controls_reach_the_child() {
         for name in [
+            "NIRI_SOCKET",
+            "SWAYSOCK",
+            "HYPRLAND_INSTANCE_SIGNATURE",
             "XDG_CURRENT_DESKTOP",
             "XDG_SESSION_DESKTOP",
             "DESKTOP_SESSION",
@@ -2012,7 +2040,8 @@ mod tests {
                     .env(ROLE, host.replace("host-", "probe-"))
                     .env(HOST_PID, std::process::id().to_string())
                     .stdin(Stdio::null());
-                prevent_console_window(&mut probe);
+                prevent_console_window(cua_driver_core::process::ManagedChild::builder())
+                    .configure(probe.as_std_mut());
                 assert_probe_passed(probe.output().await.unwrap());
             }
             _ => {

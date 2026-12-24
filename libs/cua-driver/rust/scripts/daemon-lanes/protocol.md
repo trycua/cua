@@ -21,9 +21,16 @@ driver interface. Public MCP clients continue to speak ordinary MCP.
 
 | Surface | Fields | Scope |
 | --- | --- | --- |
-| live | pid, foreground | A bound PID exposes only computer. An unbound session starts without a selection. |
+| live | pid, foreground, allow_foreground?, image? | A bound PID exposes only computer. An unbound session starts without a selection. |
 | tools | text_only | The policy-filtered MCP registry, including existing metadata and skill methods. |
 | cli | none | The same daemon call path with CLI response and ownership rules. |
+
+An optional `allow_foreground: true` permits app and browser activation while
+keeping input and capture in background mode. The broader `foreground: true`
+also enables foreground input. Both remain subject to the daemon policy.
+An optional `image` object overrides saved settings for this connection.
+It accepts `format` (`png` or `jpeg`) and `quality` (1 to 95). Omit unset
+options when talking to older daemons.
 
 3. Check the normal daemon acknowledgement. Its result contains
    `session_begin: true`, version 1, the daemon-minted session and a mapping.
@@ -35,7 +42,10 @@ driver interface. Public MCP clients continue to speak ordinary MCP.
    the rights. The mapping field is `"scm_rights"`.
    A byte relay that strips ancillary data can carry control
    traffic only. On Windows the field is a UUID used to open the read-only
-   local mapping. The handle stays local. Never forward a mapping to a network peer.
+   mapping in the kernel-reported session of the connected named pipe server
+   (`Local\` in the same session, `Global\` when the server runs in Session 0,
+   or `Session\<id>\` for another Session 1+ daemon). The handle stays local.
+   Never forward a mapping to a network peer.
 4. Use the existing legacy initialize handshake or modern per-request MCP
    metadata. A positive unversioned acknowledgement selects a released
    daemon before any action is sent. Authentication failures, malformed
@@ -170,9 +180,13 @@ the slot changes.
 - macOS opens the two POSIX shared-memory handles under a random private
   name and unlinks it before sizing or writing. An uncatchable crash in
   the short create-to-unlink interval could leave an empty private name.
-- Windows uses a random Local mapping and a protected DACL that only grants
-  the current user read access on subsequent opens. Creation refuses an
-  existing object. The last handle and view release it.
+- Windows uses a random `Local\` mapping created by the daemon with a protected
+  DACL that only grants the current user read access on subsequent opens.
+  Creation refuses an existing object and the last handle and view release it.
+  Same-session clients open `Local\`; cross-session clients (such as Windows
+  OpenSSH in Session 0) resolve the daemon's namespace from the kernel-reported
+  `GetNamedPipeServerSessionId` (`Global\` for Session 0 or `Session\<id>\` for
+  Session 1+) without changing the wire UUID or accepting a path from JSON.
 
 Drop the client, queued reader references and mapping on disconnect.
 OS process death closes the dead side's handles. A surviving reader can

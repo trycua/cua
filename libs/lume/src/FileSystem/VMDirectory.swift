@@ -506,6 +506,18 @@ extension VMDirectory {
         return DiskSize(allocated: 0, total: 0)
     }
 
+    /// Creation time of the VM directory as seconds since the Unix epoch, or nil
+    /// when the underlying filesystem does not report a valid creation date.
+    func creationTimestamp() -> Double? {
+        // Build a fresh URL so Foundation's per-URL resource cache cannot hide updates.
+        let url = URL(fileURLWithPath: dir.path)
+        guard let created = try? url.resourceValues(forKeys: [.creationDateKey]).creationDate else {
+            return nil
+        }
+        let seconds = created.timeIntervalSince1970
+        return seconds.isFinite && seconds > 0 ? seconds : nil
+    }
+
     /// Build VMDetails directly without instantiating a full VM object
     /// This is much faster for listing VMs since it avoids:
     /// - Creating ImageLoader instances
@@ -554,7 +566,8 @@ extension VMDirectory {
             macAddress: config.macAddress,
             savedState: hasSavedState(),
             vsock: vsockSession.map { _ in true },
-            forwards: vsockSession.flatMap { $0.agent ? $0.forwards : nil }
+            forwards: vsockSession.flatMap { $0.agent ? $0.forwards : nil },
+            createdAt: creationTimestamp()
         )
     }
 }

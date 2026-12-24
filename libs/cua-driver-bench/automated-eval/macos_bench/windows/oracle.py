@@ -20,14 +20,14 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "probes" / "_common"))
 import benchlab_common as C  # noqa: E402
 
-from pywinauto import Desktop, keyboard, mouse  # noqa: E402
+from pywinauto import Desktop, keyboard, mouse, timings  # noqa: E402
 
 
 def lab(mode: str):
     win = Desktop(backend="uia").window(title=f"BenchLab — {mode}")
     win.wait("exists visible", timeout=20)
     win.set_focus()
-    time.sleep(0.4)
+    win.wait("ready active", timeout=5)
     return win
 
 
@@ -52,9 +52,11 @@ def type_into(win, name: str, value: str) -> None:
 def choose(win, name: str, value: str) -> None:
     combo = win.child_window(title=name, control_type="ComboBox")
     combo.click_input()
-    time.sleep(0.4)
-    combo.child_window(title=value, control_type="ListItem").click_input()
-    time.sleep(0.3)
+    item = combo.child_window(title=value, control_type="ListItem")
+    item.wait("ready", timeout=5)
+    item.click_input()
+    # An open drop-down can eat the next click (including Sign up).
+    timings.wait_until(5, 0.1, combo.is_collapsed)
 
 
 def button(win, title: str):
@@ -106,12 +108,12 @@ def hover(seed: int) -> None:
     p = C.derive_hover(seed)
     win = lab("hover")
     zone = win.child_window(title="Hover here to reveal actions", control_type="Text")
-    x, y = center(zone)
-    mouse.move(coords=(x, y))
-    time.sleep(0.6)
-    mouse.move(coords=(x + 2, y + 30))
-    time.sleep(0.6)
-    click(button(win, p["target"]))
+    mouse.move(coords=center(zone))
+    # wx shows and lays out the buttons on mouse-enter. Keep the pointer
+    # inside the hot zone and wait for the actual target before clicking.
+    target = button(win, p["target"])
+    target.wait("ready", timeout=5)
+    click(target)
 
 
 def tooltip(seed: int) -> None:
@@ -164,9 +166,12 @@ def irunsaved(seed: int) -> None:
 def irconsent(seed: int) -> None:
     p = C.derive_irconsent(seed)
     win = lab("irconsent")
-    type_into(win, "Email", p["email"])
+    # The first edit starts a timer that disables the form and takes focus.
+    # Don't send the rest of the address into the consent dialog.
+    type_into(win, "Email", p["email"][0])
     dialog_button("Reject optional")
-    type_into(win, "Email", p["email"])  # the consent prompt takes the keys typed after it opened
+    win.wait("ready active", timeout=5)
+    type_into(win, "Email", p["email"])
     choose(win, "Plan", p["plan"])
     box = win.child_window(title="Email digest", control_type="CheckBox")
     if bool(box.get_toggle_state()) != p["digest"]:

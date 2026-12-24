@@ -15,18 +15,20 @@ model -> agent harness -> Cua Driver (MCP, CLI, or SDK) -> OS accessibility + in
 
 ## Packed MCP and live sessions
 
-On Windows and Linux, bare `cua-driver mcp` serves the **packed surface** by
-default (`apps` to list/select/launch a target app, `computer` to observe and
-execute batches of up to 12 ordered actions on a single-use `view`, plus
-`browser` and `recording` when enabled). `cua-driver mcp --pid PID` serves only
-`computer`, locked to that process. Underneath, `computer` maintains a
-continuous live window watch that verifies window identity, geometry, and
-surface safety before each action in the batch.
+`cua-driver mcp` serves the **packed surface** by
+default on all three platforms. In an interactive desktop session, Windows
+and Linux run it directly and macOS proxies it through `CuaDriver.app`.
+Use `apps` to discover and select a process, `browser` for web pages and
+`computer` for native windows. Access to `browser` depends on runtime permissions.
+Use `cua-driver recording` to capture a trajectory. See the
+[push-to-talk example](/cua-driver/guides/realtime-agent#build-a-push-to-talk-agent).
 
-`--legacy-mcp`, `--socket`, `--text-only`, embedded hosts, and default macOS
-`cua-driver mcp` (proxied to `CuaDriver.app`) advertise the full individual tool
-surface below; on packed connections those legacy tool names remain callable
-unlisted.
+`cua-driver mcp --pid PID` serves only `computer`, locked to that process.
+Each batch takes a single-use `view` and up to 12 ordered actions. A live
+window watch checks identity, geometry and surface safety before each action.
+
+`--legacy-mcp`, `--socket`, `--text-only` and embedded hosts advertise the
+full individual tool surface below.
 
 ## Observe: tree and pixels together
 
@@ -37,14 +39,14 @@ one, and shows what the tree omits or gets wrong. Pass
 `include_screenshot: false` to skip the image when you only need to re-index.
 `get_desktop_state` captures the whole primary display.
 
-When neither the tree nor typed browser state exposes the target, the optional
+When neither the tree nor the browser view exposes the target, the optional
 [perception extension](#the-optional-perception-extension) can parse that same
 screenshot into labelled regions.
 
 ## Act: one exact target per call
 
-Every input tool (`click`, `type_text`, `press_key`, `hotkey`, `scroll`,
-`drag`, `move_cursor`) names its target:
+Every input tool (`click`, `type_text`, `press_key`, `scroll`,
+`drag`) names its target:
 
 | Target | Coordinates | Delivery |
 | --- | --- | --- |
@@ -89,13 +91,14 @@ broken.
 ## Unified pacing and observation
 
 Cursor overlay motion runs asynchronously and never stalls input dispatch.
-Post-action window-change observation shares one policy across direct calls,
-`run_steps` / `run_script` batches, and live `computer` sessions: direct calls
-and the final step of a batch wait for the full synchronous report window
-(`800 ms` on Linux X11 foreground, `300 ms` on macOS), while intermediate
-batch/script steps and active live sessions cap the synchronous report (`100 ms`
-on Linux X11, `100 ms` or immediate `0 ms` on detachable macOS tools) and let
-the remainder of the watch run detached without dropping focus or grab checks.
+On macOS a direct, batch or script action compares the windows once
+and returns without waiting for a later window to open. Live `computer`
+sessions already observe the desktop and skip the comparison. A quiet
+action can still suppress delayed focus changes. On Linux X11 foreground
+delivery, clients that acknowledge input get an immediate comparison.
+Otherwise the default report wait is up to 100 ms for direct calls and
+final steps, or 65 ms for intermediate steps, scripts and live sessions.
+Focus and grab checks run independently.
 See [Use the SDK](/cua-driver/guides/use-the-sdk#expose-mcp-from-a-desktop-app)
 for the `CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS` and `CUA_DRIVER_BATCH_PACING`
 overrides.
@@ -146,7 +149,13 @@ connections. Where it lives depends on how you connect:
 The daemon exists for identity. On macOS, Accessibility and Screen Recording
 grants belong to `CuaDriver.app` (`com.trycua.driver`), not to whatever
 terminal spawned a `cua-driver` process. On Windows, an SSH process in Session
-0 cannot see the desktop, so a daemon in the user's session does the work.
+0 cannot see the desktop, so a daemon in the user's session does the work. The
+autostart daemon also runs at `RunLevel: Highest` (High integrity on
+administrator accounts), whereas bare `cua-driver mcp` in an interactive session
+inherits the launching shell or client's token without dropping privileges. Pass
+`--socket \\.\pipe\cua-driver` when an MCP session should share the daemon's
+token (or launch the MCP host elevated), and inspect `check_permissions`'s
+`source` field to see which process answered.
 
 Each MCP connection or SDK runtime gets one implicit session, reused by
 unnamed calls and cleaned up when the connection closes, on `end_session`, or

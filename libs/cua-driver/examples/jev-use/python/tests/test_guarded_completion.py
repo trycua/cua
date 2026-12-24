@@ -19,12 +19,12 @@ def snapshot(value: str, submit_refs: list[str]) -> dict:
         {
             "role": "textbox",
             "name": "verification value",
-            "ref": "p1:0",
+            "objectId": "p1:0",
             "value": value,
         }
     ]
-    refs.extend({"role": "button", "name": "Submit", "ref": ref} for ref in submit_refs)
-    return {"target_id": "target", "tab_id": "tab", "refs": refs}
+    refs.extend({"role": "button", "name": "Submit", "objectId": ref} for ref in submit_refs)
+    return {"target_id": "target", "tab_id": "tab", "controls": refs}
 
 
 class GuardedCompletionTest(unittest.TestCase):
@@ -37,7 +37,7 @@ class GuardedCompletionTest(unittest.TestCase):
         self.assertEqual(selected.id, "type-verification-value")
         return sources, selected
 
-    def test_fresh_unique_completion_uses_only_the_fresh_ref(self) -> None:
+    def test_fresh_unique_completion_uses_only_the_fresh_handle(self) -> None:
         sources, selected = self.initial()
         plan = plan_guarded_completion(self.task, sources, selected, session="session-a")
         self.assertIsNotNone(plan)
@@ -52,8 +52,7 @@ class GuardedCompletionTest(unittest.TestCase):
             result.telemetry,
             {
                 "status": "accepted",
-                "prior_ref": "p1:1",
-                "fresh_ref": "p2:1",
+                "fresh_handle": True,
                 "verification_field": "contains_required_token",
                 "submit_matches": 1,
                 "session": "session-a",
@@ -64,12 +63,28 @@ class GuardedCompletionTest(unittest.TestCase):
         self.assertIsNotNone(completion)
         assert completion is not None
         self.assertEqual(completion.id, "submit-form")
-        self.assertEqual(completion.arguments["ref"], "p2:1")
-        self.assertNotEqual(completion.arguments["ref"], plan.prior_ref)
+        self.assertEqual(completion.arguments["params"]["objectId"], "p2:1")
+        self.assertNotEqual(completion.arguments["params"]["objectId"], plan.prior_object_id)
 
     def assert_declined(self, result, reason):
         self.assertIsNone(result.candidate)
         self.assertEqual(result.telemetry, {"status": "declined", "reason": reason})
+
+    def test_guard_does_not_follow_a_different_window_or_tab(self) -> None:
+        sources, selected = self.initial()
+        plan = plan_guarded_completion(self.task, sources, selected, session="session-a")
+        assert plan is not None
+        for key in ("target_id", "tab_id"):
+            with self.subTest(key=key):
+                page = snapshot("proof", ["p2:1"])
+                page[key] = "other"
+                fresh = fixture_sources(page)
+                self.assert_declined(
+                    resolve_guarded_completion(
+                        plan, self.task, fresh, self.task.candidates(fresh), session="session-a"
+                    ),
+                    "tab_mismatch",
+                )
 
     def test_wrong_session_fails_closed(self) -> None:
         sources, selected = self.initial()
@@ -127,7 +142,7 @@ class GuardedCompletionTest(unittest.TestCase):
         sources, selected = self.initial()
         plan = plan_guarded_completion(self.task, sources, selected, session="session-a")
         assert plan is not None
-        reused_sources = fixture_sources(snapshot("proof", [plan.prior_ref]))
+        reused_sources = fixture_sources(snapshot("proof", [plan.prior_object_id]))
         self.assert_declined(
             resolve_guarded_completion(
                 plan,
@@ -136,15 +151,15 @@ class GuardedCompletionTest(unittest.TestCase):
                 self.task.candidates(reused_sources),
                 session="session-a",
             ),
-            "ref_reused",
+            "handle_reused",
         )
 
         fresh_sources = fixture_sources(snapshot("proof", ["p2:1"]))
         bad = Candidate(
             "submit-form",
             "tampered",
-            "browser_click",
-            {"target_id": "target", "tab_id": "tab", "ref": plan.prior_ref},
+            "browser_cdp",
+            {"target_id": "target", "tab_id": "tab", "objectId": plan.prior_object_id},
             source="page",
         )
         self.assert_declined(
@@ -180,7 +195,7 @@ class GuardedCompletionTest(unittest.TestCase):
         for candidates in (
             [],
             [good, good],
-            [replace(good, tool="browser_type")],
+            [replace(good, tool="click")],
             [replace(good, source="visual")],
             [replace(good, id="other")],
         ):

@@ -203,26 +203,110 @@ export function toMachineRows(spaces: WkSpaces, machines: WkMachines | null, os:
     byId.set(row.id, row);
     rows.push(row);
   };
+  const isDirectHost = (space: WkSpace) =>
+    space.provider === "direct" &&
+    !space.host &&
+    space.id.startsWith("direct:") &&
+    space.id.length > "direct:".length &&
+    space.sdk?.features?.includes("host_spaces") === true;
+  // Reserve this machine and every relay machine id upfront so a direct host
+  // named "this-mac" or sharing a relay machine's id always gets a unique id
+  // regardless of roster order (mirroring `machines::page_rows`).
+  const reservedIds = new Set<string>(["this-mac"]);
+  if (hostMachineId) reservedIds.add(hostMachineId);
+  const directSpaceIds = new Set<string>();
   for (const { space } of spaces.spaces) {
-    // A machine's own desktop: `relay:<machine>` with no host above it.
-    const own = space.provider === "relay" && !space.host && space.id.startsWith("relay:") ? space.id.slice(6) : undefined;
+    if (isDirectHost(space)) {
+      directSpaceIds.add(space.id);
+    } else if (space.provider === "relay" && !space.host && space.id.startsWith("relay:")) {
+      const own = space.id.slice(6);
+      if (own && !own.includes("/") && !own.startsWith("space-")) reservedIds.add(own);
+    } else if (space.host && space.provider !== "direct" && !space.host.startsWith("direct:")) {
+      reservedIds.add(space.host);
+    }
+  }
+  const bySpaceId = new Map<string, MachineRow>();
+  const spaceIdOf = new Map<MachineRow, string>();
+  const directNameOf = new Map<MachineRow, string>();
+  const pickDirectId = (preferred: string, fallback: string, ownSpaceId?: string, existing?: MachineRow): string => {
+    const taken = (cand: string) =>
+      reservedIds.has(cand) || (directSpaceIds.has(cand) && ownSpaceId !== cand) || rows.some((r) => r !== existing && r.id === cand);
+    let id = taken(preferred) ? fallback : preferred;
+    let n = 2;
+    while (taken(id)) {
+      id = `${fallback}#${n}`;
+      n += 1;
+    }
+    return id;
+  };
+  for (const { space } of spaces.spaces) {
+    // A machine's own entry: `relay:<machine>` or a direct host advertising `host_spaces` with no host above it.
+    const directHost = isDirectHost(space);
+    const own = directHost
+      ? space.name.trim() || space.id.slice("direct:".length)
+      : space.provider === "relay" && !space.host && space.id.startsWith("relay:")
+        ? space.id.slice(6)
+        : undefined;
     // A Space registered on the relay (`space-…`) is a Space, not a machine.
-    if (own?.startsWith("space-")) continue;
-    if (own && !own.includes("/")) {
+    if (!directHost && own?.startsWith("space-")) continue;
+    if (own && (directHost || !own.includes("/"))) {
       // The list's connect probe was refused by a machine that stopped
       // sharing: it is connected (that is how it refused), not offline.
       const stopped = STOPPED_SHARING_ERROR.test(space.sdk?.error ?? "");
       const online = space.status === "running" || space.status === "local" || stopped;
-      const limits = stopped ? withNotSharing([], stoppedSharingLine(space.name)) : [];
+      const displayName = directHost ? space.name.trim() || own : space.name;
+      const limits = stopped ? withNotSharing([], stoppedSharingLine(displayName)) : [];
+      if (directHost) {
+        // Never match `self` or a relay row by name, and merge into an earlier
+        // child-created direct placeholder (keyed by `direct:<addr>` or name).
+        const known =
+          bySpaceId.get(space.id) ??
+          rows.find(
+            (r) =>
+              r.via === "direct" && !spaceIdOf.has(r) && (r.id === space.id || r.id === own || directNameOf.get(r) === space.id || directNameOf.get(r) === own),
+          );
+        const id = pickDirectId(own, space.id, space.id, known);
+        let target: MachineRow;
+        if (known && !known.current) {
+          if (known.id !== id) {
+            if (byId.get(known.id) === known) byId.delete(known.id);
+            known.id = id;
+            byId.set(id, known);
+          }
+          Object.assign(known, { name: displayName, via: "direct", os: space.os, online, limits });
+          if (space.detail) known.detail = space.detail;
+          target = known;
+        } else {
+          target = { id, name: displayName, via: "direct", online, os: space.os, detail: space.detail || undefined, limits };
+          add(target);
+        }
+        bySpaceId.set(space.id, target);
+        spaceIdOf.set(target, space.id);
+        directNameOf.set(target, own);
+        continue;
+      }
       const known = byId.get(own);
       // This computer keeps its own name and system ("This computer", Linux).
       if (known === self) continue;
-      if (known) Object.assign(known, { name: space.name, os: space.os, online, limits });
-      else add({ id: own, name: space.name, via: "relay", online, os: space.os, detail: space.detail || undefined, limits });
+      if (known && known.via === "relay") Object.assign(known, { name: displayName, via: "relay", os: space.os, online, limits });
+      else add({ id: own, name: displayName, via: "relay", online, os: space.os, detail: space.detail || undefined, limits });
       continue;
     }
-    if (!space.host || byId.has(space.host)) continue;
-    add({ id: space.host, name: space.hostName ?? space.host, via: "relay", online: true, os: "", limits: [] });
+    if (!space.host) continue;
+    const via = space.provider === "direct" || space.host.startsWith("direct:") ? "direct" : "relay";
+    const host = space.host;
+    const existing = rows.find(
+      (r) =>
+        (r.id === host && (r.via === via || (via === "relay" && r.current))) ||
+        (via === "relay" && hostMachineId !== undefined && host === hostMachineId && r.current) ||
+        (via === "direct" && (bySpaceId.get(host) === r || (r.via === "direct" && directNameOf.get(r) === host))),
+    );
+    if (existing) continue;
+    const id =
+      via === "direct" ? pickDirectId(host, host.startsWith("direct:") ? host : `direct:${host}`, host.startsWith("direct:") ? host : undefined) : host;
+    const row: MachineRow = { id, name: space.hostName ?? host, via, online: true, os: "", limits: [] };
+    add(row);
+    if (via === "direct") directNameOf.set(row, host);
   }
   for (const [id, hostname] of Object.entries(machines?.hostnames ?? {})) {
     const row = byId.get(id);
@@ -230,7 +314,7 @@ export function toMachineRows(spaces: WkSpaces, machines: WkMachines | null, os:
   }
   for (const [id, connected] of Object.entries(machines?.presence ?? {})) {
     const row = byId.get(id);
-    if (row && !row.current) row.presence = connected;
+    if (row && !row.current && row.via === "relay") row.presence = connected;
   }
   for (const d of machines?.devices?.rows ?? []) {
     rows.push({

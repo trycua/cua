@@ -2,11 +2,11 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use async_trait::async_trait;
-use cua_driver_contract::GetDesktopStateInput;
+use cua_driver_contract::DesktopMetadata;
 use cua_driver_core::{
     protocol::ToolResult,
     tool::{Tool, ToolDef},
-    tool_args::parse_typed_input,
+    tool_args::desktop_state_input,
 };
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -48,7 +48,8 @@ impl Tool for GetDesktopStateTool {
                 "properties": {
                     "session": cua_driver_core::tool_schema::session_schema(),
                     "screenshot_out_file": { "type": "string", "description": "Write PNG here instead of base64." },
-                    "max_image_dimension": cua_driver_core::tool_schema::desktop_max_image_dimension_schema()
+                    "metadata_only": cua_driver_core::tool_schema::desktop_metadata_schema(),
+                "max_image_dimension": cua_driver_core::tool_schema::desktop_max_image_dimension_schema()
                 },
                 "additionalProperties": false
             }),
@@ -59,10 +60,15 @@ impl Tool for GetDesktopStateTool {
     async fn invoke(&self, args: Value) -> ToolResult {
         use cua_driver_core::protocol::Content;
         let binding_args = args.clone();
-        let input = match parse_typed_input::<GetDesktopStateInput>("get_desktop_state", args) {
+        let input = match desktop_state_input(args) {
             Ok(input) => input,
             Err(error) => return error,
         };
+        match input.metadata_only {
+            Some(DesktopMetadata::Display) => return display_metadata().await,
+            Some(DesktopMetadata::Pointer) => return pointer_metadata().await,
+            None => {}
+        }
         let screenshot_out_file = input.screenshot_out_file;
         let max_image_dimension = input.max_image_dimension.filter(|cap| *cap > 0);
 
@@ -77,18 +83,16 @@ impl Tool for GetDesktopStateTool {
                 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
                 // The agent reads this image, so the Driver's own cursor and
                 // session pill must not sit over the controls it is reading.
-                let (png, overlay_capture) =
-                    crate::capture::screenshot_display_bytes_excluding_overlay()?;
-                let full = crate::capture::png_dimensions_pub(&png)?;
-                // Opt-in cap; later desktop-scope pixels from the capped
-                // image are mapped back at dispatch and by its capture_id.
-                let png = match max_image_dimension {
-                    Some(cap) if full.0.max(full.1) > cap => {
-                        crate::capture::resize_png_if_needed(&png, cap)?
-                    }
-                    _ => png,
-                };
-                let (w, h) = crate::capture::png_dimensions_pub(&png)?;
+                let (raw, overlay_capture) =
+                    crate::capture::screenshot_display_image_excluding_overlay()?;
+                let full = raw.dimensions()?;
+                // Opt-in cap (0 means no cap); resize and encode once from the
+                // raw pixels. Later desktop-scope pixels from the capped image
+                // are mapped back at dispatch and by its capture_id.
+                let (png, w, h) = raw.encode(
+                    max_image_dimension.unwrap_or(0),
+                    cua_driver_core::image_utils::ScreenshotEncoding::Png,
+                )?;
                 if let Some(ref path) = out_file {
                     std::fs::write(path, &png)?;
                     Ok((None, Some(path.clone()), w, h, png, full, overlay_capture))
@@ -182,6 +186,30 @@ impl Tool for GetDesktopStateTool {
             action_record: None,
         }
     }
+}
+
+async fn display_metadata() -> ToolResult {
+    use windows::Win32::UI::HiDpi::GetDpiForSystem;
+    // With permonitorv2 DPI awareness (set in cua-driver.manifest),
+    // SM_CXSCREEN/SM_CYSCREEN return PHYSICAL pixels — the same
+    // coordinate space screenshots and pixel clicks use on Windows.
+    // Report these as-is, along with the scale factor for reference.
+    let (w, h) = physical_screen_size();
+    let dpi = unsafe { GetDpiForSystem() };
+    let scale = if dpi == 0 { 1.0 } else { dpi as f64 / 96.0 };
+    ToolResult::text(format!("✅ Main display: {w}x{h} pixels @ {scale}x"))
+        .with_structured(json!({ "width": w, "height": h, "scale_factor": scale }))
+}
+
+async fn pointer_metadata() -> ToolResult {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    let mut pt = POINT { x: 0, y: 0 };
+    if let Err(error) = unsafe { GetCursorPos(&mut pt) } {
+        return ToolResult::error(error.to_string());
+    }
+    ToolResult::text(format!("✅ Cursor at ({}, {})", pt.x, pt.y))
+        .with_structured(json!({ "x": pt.x, "y": pt.y }))
 }
 
 #[cfg(test)]

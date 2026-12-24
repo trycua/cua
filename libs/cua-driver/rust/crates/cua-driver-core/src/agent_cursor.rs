@@ -327,6 +327,218 @@ impl SharedCursorSurface {
     }
 }
 
+/// Canonical refusal code returned when an explicit agent-cursor overlay tool
+/// cannot be serviced because no live overlay renderer is attached.
+pub const OVERLAY_FACILITY_UNAVAILABLE_CODE: &str = "facility_unavailable";
+
+/// Maximum time an explicit cursor-overlay tool waits for an in-flight overlay
+/// thread or main-thread event loop startup to finish before reporting
+/// [`OverlayUnavailableReason::RendererNotStarted`].
+pub const DEFAULT_OVERLAY_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Machine-readable reason why the host cannot render agent-cursor overlay
+/// frames right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayUnavailableReason {
+    /// The runtime was created without an overlay renderer (for example an
+    /// embedded/direct SDK runtime, `--no-overlay`, or `register_tools()`).
+    NotEnabledByHost,
+    /// The host lacks graphical-session access (for example headless/SSH or no
+    /// Window Server session).
+    NoGraphicAccess,
+    /// No active display or overlay surface could be opened.
+    NoDisplay,
+    /// The active display server or compositor has no supported overlay
+    /// backend (for example XWayland without native opt-in, or a Wayland
+    /// compositor without `zwlr_layer_shell_v1` or a shell helper).
+    UnsupportedCompositor,
+    /// The dedicated overlay thread could not be spawned.
+    SpawnFailed,
+    /// The overlay host failed to initialize its window, connection, or timer.
+    InitializationFailed,
+    /// The overlay host did not start its render loop within the startup window
+    /// (for example the embedding host never entered the main-thread event loop).
+    RendererNotStarted,
+    /// The overlay render loop or event loop exited or disconnected.
+    RendererStopped,
+    /// The overlay command queue is full, so the renderer is not draining
+    /// commands.
+    CommandQueueFull,
+    /// This session's overlay is suppressed because its input origin is human.
+    SuppressedForSession,
+}
+
+impl OverlayUnavailableReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NotEnabledByHost => "not_enabled_by_host",
+            Self::NoGraphicAccess => "no_graphic_access",
+            Self::NoDisplay => "no_display",
+            Self::UnsupportedCompositor => "unsupported_compositor",
+            Self::SpawnFailed => "spawn_failed",
+            Self::InitializationFailed => "initialization_failed",
+            Self::RendererNotStarted => "renderer_not_started",
+            Self::RendererStopped => "renderer_stopped",
+            Self::CommandQueueFull => "command_queue_full",
+            Self::SuppressedForSession => "suppressed_for_session",
+        }
+    }
+}
+
+/// Lifecycle state of a process-global platform overlay host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayHostState {
+    /// No overlay host has been started yet.
+    NotStarted,
+    /// Overlay startup is in flight on its dedicated thread or main thread.
+    Starting,
+    /// A live overlay renderer is attached and accepting commands.
+    Running,
+    /// The overlay host cannot render frames (failed to start, unsupported, or
+    /// exited). Once unavailable, the first root-cause reason is preserved.
+    Unavailable(OverlayUnavailableReason),
+}
+
+/// Synchronized lifecycle gate for a platform overlay host.
+///
+/// Platforms transition `NotStarted -> Starting -> Running` (or directly to
+/// `Unavailable(reason)` on startup failure) and `Running -> Unavailable(reason)`
+/// when the renderer exits. Once `Unavailable`, subsequent transitions preserve
+/// the first recorded root-cause reason and cannot resurrect the dead host.
+pub struct OverlayHostTracker {
+    state: Mutex<OverlayHostState>,
+    changed: std::sync::Condvar,
+}
+
+impl Default for OverlayHostTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OverlayHostTracker {
+    pub const fn new() -> Self {
+        Self {
+            state: Mutex::new(OverlayHostState::NotStarted),
+            changed: std::sync::Condvar::new(),
+        }
+    }
+
+    pub fn state(&self) -> OverlayHostState {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Record that overlay startup has been kicked off. Only advances from
+    /// [`OverlayHostState::NotStarted`] so duplicate startup calls cannot
+    /// overwrite `Running` or an already-recorded failure.
+    pub fn mark_starting(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard == OverlayHostState::NotStarted {
+            *guard = OverlayHostState::Starting;
+            self.changed.notify_all();
+        }
+    }
+
+    /// Record that the overlay renderer is live and draining commands.
+    pub fn mark_running(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !matches!(*guard, OverlayHostState::Unavailable(_)) {
+            *guard = OverlayHostState::Running;
+            self.changed.notify_all();
+        }
+    }
+
+    /// Record that the overlay host cannot render frames. Preserves the first
+    /// reason if the host was already marked unavailable (for example a cleanup
+    /// drop guard running after a `NoDisplay` early return).
+    pub fn mark_unavailable(&self, reason: OverlayUnavailableReason) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !matches!(*guard, OverlayHostState::Unavailable(_)) {
+            *guard = OverlayHostState::Unavailable(reason);
+            self.changed.notify_all();
+        }
+    }
+
+    /// Wait up to `timeout` for [`OverlayHostState::Starting`] to settle.
+    /// Returns immediately in all other states.
+    pub fn wait_ready(&self, timeout: Duration) -> Result<(), OverlayUnavailableReason> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard == OverlayHostState::Starting {
+            let deadline = Instant::now() + timeout;
+            while *guard == OverlayHostState::Starting {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(OverlayUnavailableReason::RendererNotStarted);
+                }
+                let (next, _) = self
+                    .changed
+                    .wait_timeout(guard, remaining)
+                    .unwrap_or_else(|e| e.into_inner());
+                guard = next;
+            }
+        }
+        match *guard {
+            OverlayHostState::Running => Ok(()),
+            OverlayHostState::NotStarted => Err(OverlayUnavailableReason::NotEnabledByHost),
+            OverlayHostState::Unavailable(reason) => Err(reason),
+            OverlayHostState::Starting => Err(OverlayUnavailableReason::RendererNotStarted),
+        }
+    }
+
+    /// Async wrapper over [`Self::wait_ready`] that returns without spawning a
+    /// blocking task once startup has already settled.
+    pub async fn wait_ready_async(
+        &'static self,
+        timeout: Duration,
+    ) -> Result<(), OverlayUnavailableReason> {
+        match self.state() {
+            OverlayHostState::Running => Ok(()),
+            OverlayHostState::NotStarted => Err(OverlayUnavailableReason::NotEnabledByHost),
+            OverlayHostState::Unavailable(reason) => Err(reason),
+            OverlayHostState::Starting => {
+                tokio::task::spawn_blocking(move || self.wait_ready(timeout))
+                    .await
+                    .unwrap_or(Err(OverlayUnavailableReason::RendererStopped))
+            }
+        }
+    }
+}
+
+/// Map a non-blocking channel send result onto the corresponding overlay
+/// unavailability reason.
+pub fn overlay_unavailable_from_try_send<T>(
+    result: Result<(), std::sync::mpsc::TrySendError<T>>,
+) -> Result<(), OverlayUnavailableReason> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+            Err(OverlayUnavailableReason::RendererStopped)
+        }
+        Err(std::sync::mpsc::TrySendError::Full(_)) => {
+            Err(OverlayUnavailableReason::CommandQueueFull)
+        }
+    }
+}
+
+/// Build the canonical structured `facility_unavailable` refusal for an
+/// agent-cursor overlay tool when no live overlay renderer can service it.
+pub fn cursor_overlay_unavailable(
+    facility: &str,
+    reason: OverlayUnavailableReason,
+    message: impl Into<String>,
+) -> crate::protocol::ToolResult {
+    let message = message.into();
+    crate::protocol::ToolResult::error(message.clone()).with_structured(serde_json::json!({
+        "status": "refused",
+        "refusal": {
+            "code": OVERLAY_FACILITY_UNAVAILABLE_CODE,
+            "facility": facility,
+            "reason": reason.as_str(),
+            "message": message,
+        }
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -475,5 +687,153 @@ mod tests {
             surface.on_command("run-a", after),
             SharedSurfaceAction::Draw { switched: false }
         );
+    }
+
+    #[test]
+    fn overlay_host_tracker_transitions_and_preserves_first_failure() {
+        let tracker = OverlayHostTracker::new();
+        assert_eq!(tracker.state(), OverlayHostState::NotStarted);
+        assert_eq!(
+            tracker.wait_ready(Duration::from_secs(10)),
+            Err(OverlayUnavailableReason::NotEnabledByHost)
+        );
+
+        tracker.mark_starting();
+        assert_eq!(tracker.state(), OverlayHostState::Starting);
+        assert_eq!(
+            tracker.wait_ready(Duration::from_millis(15)),
+            Err(OverlayUnavailableReason::RendererNotStarted)
+        );
+
+        tracker.mark_running();
+        assert_eq!(tracker.state(), OverlayHostState::Running);
+        assert_eq!(tracker.wait_ready(Duration::ZERO), Ok(()));
+        // Duplicate startup call must not regress Running back to Starting.
+        tracker.mark_starting();
+        assert_eq!(tracker.state(), OverlayHostState::Running);
+
+        tracker.mark_unavailable(OverlayUnavailableReason::NoDisplay);
+        tracker.mark_unavailable(OverlayUnavailableReason::RendererStopped);
+        tracker.mark_running();
+        tracker.mark_starting();
+        assert_eq!(
+            tracker.state(),
+            OverlayHostState::Unavailable(OverlayUnavailableReason::NoDisplay)
+        );
+        assert_eq!(
+            tracker.wait_ready(Duration::ZERO),
+            Err(OverlayUnavailableReason::NoDisplay)
+        );
+    }
+
+    #[test]
+    fn overlay_host_tracker_wakes_waiters_when_startup_settles() {
+        use std::sync::Arc;
+
+        let running = Arc::new(OverlayHostTracker::new());
+        running.mark_starting();
+        let bg = Arc::clone(&running);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            bg.mark_running();
+        });
+        assert_eq!(running.wait_ready(Duration::from_secs(2)), Ok(()));
+        handle.join().unwrap();
+
+        let failed = Arc::new(OverlayHostTracker::new());
+        failed.mark_starting();
+        let bg = Arc::clone(&failed);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            bg.mark_unavailable(OverlayUnavailableReason::InitializationFailed);
+        });
+        assert_eq!(
+            failed.wait_ready(Duration::from_secs(2)),
+            Err(OverlayUnavailableReason::InitializationFailed)
+        );
+        handle.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn overlay_host_tracker_wait_ready_async_settles() {
+        static NOT_STARTED: OverlayHostTracker = OverlayHostTracker::new();
+        assert_eq!(
+            NOT_STARTED.wait_ready_async(Duration::from_secs(1)).await,
+            Err(OverlayUnavailableReason::NotEnabledByHost)
+        );
+
+        static STARTING: OverlayHostTracker = OverlayHostTracker::new();
+        STARTING.mark_starting();
+        let bg = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(15));
+            STARTING.mark_running();
+        });
+        assert_eq!(
+            STARTING.wait_ready_async(Duration::from_secs(2)).await,
+            Ok(())
+        );
+        bg.join().unwrap();
+    }
+
+    #[test]
+    fn overlay_try_send_and_refusal_envelope_match_contract() {
+        use std::sync::mpsc::sync_channel;
+
+        let (tx, rx) = sync_channel::<u8>(1);
+        assert_eq!(overlay_unavailable_from_try_send(tx.try_send(1)), Ok(()));
+        assert_eq!(
+            overlay_unavailable_from_try_send(tx.try_send(2)),
+            Err(OverlayUnavailableReason::CommandQueueFull)
+        );
+        drop(rx);
+        assert_eq!(
+            overlay_unavailable_from_try_send(tx.try_send(3)),
+            Err(OverlayUnavailableReason::RendererStopped)
+        );
+
+        let reasons = [
+            OverlayUnavailableReason::NotEnabledByHost,
+            OverlayUnavailableReason::NoGraphicAccess,
+            OverlayUnavailableReason::NoDisplay,
+            OverlayUnavailableReason::UnsupportedCompositor,
+            OverlayUnavailableReason::SpawnFailed,
+            OverlayUnavailableReason::InitializationFailed,
+            OverlayUnavailableReason::RendererNotStarted,
+            OverlayUnavailableReason::RendererStopped,
+            OverlayUnavailableReason::CommandQueueFull,
+            OverlayUnavailableReason::SuppressedForSession,
+        ];
+        let unique: std::collections::HashSet<&str> = reasons.iter().map(|r| r.as_str()).collect();
+        assert_eq!(unique.len(), reasons.len());
+
+        let result = cursor_overlay_unavailable(
+            "windows_cursor_overlay",
+            OverlayUnavailableReason::NoDisplay,
+            "no active display",
+        );
+        assert_eq!(result.is_error, Some(true));
+        let structured = result.structured_content.as_ref().unwrap();
+        assert_eq!(structured["status"], "refused");
+        assert_eq!(
+            structured["refusal"]["code"],
+            OVERLAY_FACILITY_UNAVAILABLE_CODE
+        );
+        assert_eq!(structured["refusal"]["facility"], "windows_cursor_overlay");
+        assert_eq!(structured["refusal"]["reason"], "no_display");
+        assert_eq!(structured["refusal"]["message"], "no active display");
+        assert!(cua_driver_contract::is_refusal_envelope(structured));
+        for tool in ["set_agent_cursor", "get_agent_cursor_state"] {
+            let wire = serde_json::to_value(&result).unwrap();
+            let checked = crate::mcp_result::conforming_tool_result(tool, wire);
+            assert_eq!(checked["isError"], true);
+            assert_eq!(
+                checked["structuredContent"]["refusal"]["code"],
+                OVERLAY_FACILITY_UNAVAILABLE_CODE
+            );
+            assert_eq!(
+                checked["structuredContent"]["refusal"]["reason"],
+                "no_display"
+            );
+        }
     }
 }

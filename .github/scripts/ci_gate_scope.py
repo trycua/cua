@@ -226,9 +226,14 @@ def decide_workflow(workflow: str, files: list[str], cfg: dict, graph: ci_graph.
     if out:
         with open(out, 'a') as fh:
             fh.write(f'skip={"true" if skip else "false"}\nareas={",".join(areas)}\n')
-            if workflow in ('e2e-cua-driver-release-gate.yml', 'e2e-rust-linux.yml'):
-                fh.write(f'driver_platform={driver_platform(files)}\n')
             if workflow == 'e2e-cua-driver-release-gate.yml':
+                platform = driver_platform(files)
+                fh.write(f'driver_platform={platform}\n')
+                proof = platform not in ('windows', 'macos') and any(
+                    path.startswith(('libs/cua-driver/', '.cursor/skills/verify-cua-driver/'))
+                    or path == '.github/workflows/e2e-rust-linux.yml' for path in files
+                )
+                fh.write(f'driver_proof={str(proof).lower()}\n')
                 # Reuse the same complete diff for the path decision. Git quotes unusual
                 # filenames, so never infer that a quoted or empty list is out of scope.
                 from cua_driver_e2e_gate_paths import gated

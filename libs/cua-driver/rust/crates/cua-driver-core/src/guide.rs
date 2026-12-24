@@ -108,17 +108,17 @@ const TOPICS: &[Topic] = &[
             ),
             on(Platform::Windows, "WINDOWS.md", "Intent → tool mapping"),
             on(Platform::Linux, "LINUX.md", "Delivery"),
-            any("BROWSER.md", "Extended pointer actions"),
+            any("BROWSER.md", "Drag within a page"),
         ],
     },
     Topic {
         name: "browser",
-        summary: "page-aware browser tools: bind, snapshot, act, recover",
+        summary: "browser setup, window binding and tab CDP commands",
         parts: &[
             any("BROWSER.md", "Choose the page-aware route first"),
-            any("BROWSER.md", "4. Mutate with typed tools"),
-            any("BROWSER.md", "Browser chrome and native fallbacks"),
-            any("BROWSER.md", "Recovery rules"),
+            any("BROWSER.md", "1. Select an exact native window"),
+            any("BROWSER.md", "3. Work on the bound tab"),
+            any("BROWSER.md", "Recovery"),
         ],
     },
     Topic {
@@ -306,7 +306,7 @@ pub fn section<'a>(markdown: &'a str, heading: &str) -> Option<&'a str> {
 pub fn description_hint(tool: &str) -> Option<&'static str> {
     Some(match tool {
         "drag" => "Limits and fallbacks: `get_guide({topic:\"drag\"})`.",
-        "get_browser_state" | "browser_prepare" => {
+        "get_browser_state" | "browser_prepare" | "browser_cdp" => {
             "Setup and recovery: `get_guide({topic:\"browser\"})`."
         }
         "check_permissions" => "How to get them granted: `get_guide({topic:\"permissions\"})`.",
@@ -485,6 +485,9 @@ mod tests {
         assert!(permissions.contains("Ask the user first"));
         assert!(permissions.contains("`integrity_level: \"High\"`"));
         assert!(permissions.contains("`background_uipi_blocked`"));
+        assert!(permissions.contains("RunLevel=Highest"));
+        assert!(permissions.contains("`--socket \\\\.\\pipe\\cua-driver`"));
+        assert!(permissions.contains("`source`"));
         let mapping = section(
             embedded_file("WINDOWS.md").unwrap(),
             "Intent → tool mapping",
@@ -587,6 +590,7 @@ mod tests {
             "drag",
             "get_browser_state",
             "browser_prepare",
+            "browser_cdp",
             "check_permissions",
             "run_steps",
             "run_script",

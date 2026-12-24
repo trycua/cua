@@ -172,7 +172,7 @@ pub fn compose_desktop_capture(frame: &super::hyprland::DesktopFrame) -> Result<
     Ok(encoded.into_inner())
 }
 
-/// The output frame plus the monitor list `get_screen_size` reports, in the
+/// The output frame plus the monitor list `get_desktop_state` reports, in the
 /// shape the Hyprland adapter publishes.
 pub fn screen_report() -> Result<(super::hyprland::DesktopFrame, serde_json::Value)> {
     let scene = ipc().scene()?;
@@ -209,13 +209,13 @@ pub fn output_transforms() -> Result<HashMap<String, u32>> {
         .collect()
 }
 
-/// Doctor note: `None` without `NIRI_SOCKET`, otherwise whether this process
-/// drives niri, its version and the single-output limit.
+/// Doctor note for a configured or discovered niri session, including
+/// the compositor version and the single-output limit.
 pub fn health_note() -> Option<String> {
-    if std::env::var_os("NIRI_SOCKET").is_none_or(|socket| socket.is_empty()) {
-        return None;
-    }
     if !is_session() {
+        if std::env::var_os("NIRI_SOCKET").is_none_or(|socket| socket.is_empty()) {
+            return None;
+        }
         return Some(inactive_health(
             probe(
                 RECOGNIZED.get().copied(),

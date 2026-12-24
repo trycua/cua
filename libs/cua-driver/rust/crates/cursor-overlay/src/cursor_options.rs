@@ -387,6 +387,34 @@ pub fn config_schema_properties() -> Map<String, Value> {
     properties
 }
 
+/// Global defaults are separate from the session-owned cursor controls.
+pub struct SavedCursorDefaults;
+
+impl cua_driver_core::config_tools::CursorDefaults for SavedCursorDefaults {
+    fn properties(&self) -> serde_json::Map<String, Value> {
+        let mut properties = config_schema_properties();
+        properties.extend(crate::motion_defaults::config_schema_properties());
+        properties.extend(crate::badge_mode::config_schema_properties());
+        properties
+    }
+
+    fn saved(&self) -> Value {
+        saved_config_json()
+    }
+
+    fn apply(
+        &self,
+        args: &Value,
+        saved: &mut Vec<String>,
+        immediate: &mut Vec<String>,
+    ) -> Result<(), String> {
+        saved.extend(crate::motion_defaults::apply_config_args(args)?);
+        immediate.extend(crate::badge_mode::apply_config_args(args)?);
+        immediate.extend(apply_config_args(args)?);
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

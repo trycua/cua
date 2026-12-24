@@ -5,11 +5,14 @@
 // (the SwiftUI app's SpaceThumbnails, its tests' expectations), the
 // picture-in-picture set (libs/spaces-app-swift's PiPTests) and the drop
 // well's offered paths (WebUIBridge+Files.swift).
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { dropped, FileOffers } from "../src/bridge/files";
 import { NotchActivity } from "../src/model/activity";
 import { isAppBundle } from "../src/notch-feed";
-import { LiveSpacesBackend, type SpaceThumbnailData } from "../src/model/backend";
+import { LiveSpacesBackend, PROBE_SECONDS, type SpaceThumbnailData } from "../src/model/backend";
+import { createOptions } from "../src/bridge/spaces";
+import { AppModel } from "../src/model/app-model";
+import { TimeoutError } from "../src/model/time";
 import type { Native } from "../src/native/load";
 import { DESKTOP, PipSet, pipKey, pipTitle, remoteWindow, type PipSpec, type StreamWindow } from "../src/model/streams";
 import { SpaceThumbnails, thumbnailDataUrl } from "../src/model/thumbnails";
@@ -273,5 +276,142 @@ describe("LiveSpacesBackend's runtime settings", () => {
     expect(await backend("darwin").linuxSource()).toBe("auto");
     expect(await backend("linux").linuxSource()).toBeNull();
     expect(await backend("win32").linuxSource()).toBeNull();
+  });
+
+  it("propagates errors and timeouts from hosts()", async () => {
+    const host = { id: "lab-box", name: "lab-box", via: "direct", online: true, os: "linux", limits: [] };
+    const mapped = { appSpaceHost: (h: unknown) => h } as unknown as Native;
+    const ok = new LiveSpacesBackend(mapped, { spaces: () => ({ hosts: async () => [host] }) } as never, {}, fetch, "linux");
+    expect(await ok.hosts()).toEqual([host]);
+
+    const failing = new LiveSpacesBackend(
+      mapped,
+      { spaces: () => ({ hosts: async () => Promise.reject(new Error("direct-host registry unreadable")) }) } as never,
+      {},
+      fetch,
+      "linux",
+    );
+    await expect(failing.hosts()).rejects.toThrow("direct-host registry unreadable");
+
+    vi.useFakeTimers();
+    try {
+      const hung = new LiveSpacesBackend(mapped, { spaces: () => ({ hosts: () => new Promise(() => {}) }) } as never, {}, fetch, "linux");
+      const pending = hung.hosts();
+      const caught = pending.catch((e: unknown) => e);
+      await vi.advanceTimersByTimeAsync(PROBE_SECONDS * 1000);
+      expect(await caught).toBeInstanceOf(TimeoutError);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("desktop hostsError propagation and pending direct-host creates", () => {
+  it("records hostsError, keeps prior hosts on failure, forwards it in createOptions, and tags pending direct creates", async () => {
+    const directHost = { id: "lab-box", name: "Lab Box", via: "direct", online: true, os: "linux", limits: [], load: undefined };
+    const started: unknown[] = [];
+    let hostsReply: () => Promise<(typeof directHost)[]> = async () => [directHost];
+
+    class StartAction {
+      constructor(readonly inner: Record<string, unknown>) {}
+    }
+    const stubNative = {
+      AppSpaceOs: { Macos: "macos", Linux: "linux", Windows: "windows", Unknown: "unknown" },
+      AppSpaceProvider: { Local: "local", Direct: "direct", Relay: "relay" },
+      AppLocation: { Local: "local", Yours: "yours" },
+      AppChecklistStep: { AddMachine: 0, CreateSpace: 1, Teleport: 2, Share: 3, RunAgent: 4 },
+      AppSignInPhase: { Idle: class {}, Starting: class {}, Waiting: class {} },
+      AppCreateAction: { Start: StartAction },
+      appSettingsLoad: () => ({ defaultLocation: "local", dismissedAccess: [], experiments: [] }),
+      appThumbnailPolicy: () => ({ openIntervalMs: 1000n, backgroundIntervalMs: 5000n, maxDimension: 320 }),
+      appRosterInitial: () => ({ spaces: [] }),
+      appIsCloudWord: () => false,
+      appCreatesReduce: (state: unknown, action: StartAction) => {
+        started.push(action.inner);
+        return { ...(state as object), pending: [action.inner] };
+      },
+      appCreatesCompose: (spaces: unknown) => spaces,
+    } as unknown as Native;
+
+    const model = Object.create(AppModel.prototype) as AppModel;
+    const startCreate = (args: unknown, os: string, pendingId: string) =>
+      (model as unknown as { startCreate: (a: unknown, o: string, p: string) => void }).startCreate(args, os, pendingId);
+    Object.assign(model, {
+      native: stubNative,
+      backend: {
+        localRuntimes: async () => ({ ready: ["docker"], details: new Map() }),
+        localStorage: async () => null,
+        gpuChoices: async () => null,
+        hosts: () => hostsReply(),
+        lumeSource: async () => null,
+        linuxSource: async () => "auto",
+        runningMacosVms: async () => null,
+      },
+      host: { requestLocalNetwork: () => {} },
+      cloud: { clouds: [], defaultOn: null, refresh: async () => {} },
+      settings: { defaultLocation: "local", experiments: [] },
+      maxCpus: 4,
+      hosts: [],
+      hostsError: null,
+      hostsGeneration: 0,
+      restartBlocksLocal: false,
+      runtimeAdvice: null,
+      windowsRuntime: null,
+      linuxRuntime: null,
+      runningMacosVms: null,
+      lumeSource: null,
+      linuxSource: null,
+      registrySpaces: [],
+      creates: { pending: [], deleting: [], powering: [], streaks: [] },
+      roster: { spaces: [] },
+      telemetry: null,
+      recompose: () => {},
+      tickWhileCreating: () => {},
+      changed: () => {},
+    });
+    Object.defineProperty(model, "hostArch", { value: "x86_64" });
+    Object.defineProperty(model, "spaces", { value: [] });
+
+    const okEnv = await model.newSpaceEnv();
+    expect(okEnv.hosts).toEqual([directHost]);
+    expect(model.hostsError).toBeNull();
+    expect(createOptions(okEnv, null, false, null, model.hostsError)).not.toHaveProperty("hostsError");
+
+    // Transient failure records hostsError while preserving the previously loaded hosts.
+    hostsReply = async () => {
+      throw new Error("direct-host registry unreadable");
+    };
+    const errEnv = await model.newSpaceEnv();
+    expect(errEnv.hosts).toEqual([directHost]);
+    expect(model.hostsError).toContain("direct-host registry unreadable");
+    expect(createOptions(errEnv, null, false, null, model.hostsError)).toMatchObject({ hostsError: model.hostsError });
+
+    // Timeout produces the bounded timeout message.
+    hostsReply = async () => {
+      throw new TimeoutError(PROBE_SECONDS);
+    };
+    await model.newSpaceEnv();
+    expect(model.hostsError).toContain(`${PROBE_SECONDS} s`);
+
+    // Subsequent success clears hostsError.
+    hostsReply = async () => [directHost];
+    await model.newSpaceEnv();
+    expect(model.hostsError).toBeNull();
+
+    // Pending create on a direct host uses AppSpaceProvider.Direct and resolves hostName from `this.hosts`.
+    startCreate(
+      { image: "ghcr.io/trycua/linux:24.04", on: "host:lab-box", kind: "container", runtime: "auto", name: "kid", spacesd: true },
+      "linux",
+      "pending:1",
+    );
+    expect(started[0]).toMatchObject({ provider: "direct", host: "lab-box", hostName: "Lab Box" });
+
+    // Pending create on a relay host stays AppSpaceProvider.Relay.
+    startCreate(
+      { image: "ghcr.io/trycua/linux:24.04", on: "host:m-relay", kind: "container", runtime: "auto", name: "rkid", spacesd: true },
+      "linux",
+      "pending:2",
+    );
+    expect(started[1]).toMatchObject({ provider: "relay", host: "m-relay" });
   });
 });

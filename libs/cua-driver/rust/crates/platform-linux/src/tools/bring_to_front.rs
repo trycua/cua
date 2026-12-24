@@ -111,9 +111,13 @@ impl Tool for BringToFrontTool {
                 }
             }
         };
-        let r =
-            tokio::task::spawn_blocking(move || crate::input::x11_activate_window_persistent(xid))
-                .await;
+        let r = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<u64>> {
+            let was_focused = crate::input::foreground::is_active_and_focused(xid);
+            let prior = crate::input::x11_activate_window_persistent(xid)?;
+            crate::input::foreground::confirm_persistent_activation(xid, prior, was_focused)?;
+            Ok(prior)
+        })
+        .await;
         match r {
             Ok(Ok(prior)) => ToolResult::text(format!(
                 "✅ Brought window {xid} to front (X11 _NET_ACTIVE_WINDOW)."

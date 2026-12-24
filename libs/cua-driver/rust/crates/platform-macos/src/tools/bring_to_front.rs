@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use core_graphics::display::CGDisplay;
 use cua_driver_core::{
+    desktop_state::{desktop, DesktopSnapshot, Window},
     protocol::ToolResult,
     tool::{DesktopLease, Tool, ToolDef},
 };
@@ -156,6 +157,7 @@ struct ExactWindowObservation {
     process_front_window_on_display: Option<u32>,
     target_visible_ordinary: bool,
     occluder: Option<Occluder>,
+    timed_out: bool,
 }
 
 impl ExactWindowObservation {
@@ -188,7 +190,8 @@ impl ExactWindowObservation {
     }
 
     fn exact_postcondition(self, pid: i32, window_id: u32) -> bool {
-        self.process_activated(pid)
+        !self.timed_out
+            && self.process_activated(pid)
             && self.exact_window_focused(window_id)
             && self.exact_window_front_in_process_on_display(window_id)
     }
@@ -332,6 +335,7 @@ fn observe_exact_window(pid: i32, window_id: u32) -> ExactWindowObservation {
         process_front_window_on_display,
         target_visible_ordinary,
         occluder,
+        timed_out: false,
     }
 }
 
@@ -363,25 +367,96 @@ fn confirm_already_front(
     already_front(confirmed, pid, window_id).then_some((request_accepted, confirmed))
 }
 
-fn wait_for_exact_window(pid: i32, window_id: u32) -> ExactWindowObservation {
-    let deadline = Instant::now() + VERIFY_TIMEOUT;
-    let mut stable_since = None;
-    let mut observation;
-    loop {
-        let now = Instant::now();
-        observation = observe_exact_window(pid, window_id);
-        if observation.exact_postcondition(pid, window_id) {
-            let since = stable_since.get_or_insert(now);
-            if now.duration_since(*since) >= VERIFY_STABLE {
-                return observation;
-            }
-        } else {
-            stable_since = None;
+/// Two independent native observations must agree. A fresh, exact AX
+/// notification corroborated by both Workspace and WindowServer can use
+/// one poll interval. An absent, stale or pid-only notice keeps the full
+/// stability window. Losing focus discards the candidate.
+#[derive(Default)]
+enum Activation {
+    #[default]
+    Seeking,
+    Confirming {
+        since: Instant,
+        focus_epoch: u64,
+        corroborated: bool,
+    },
+}
+
+impl Activation {
+    fn sample(
+        &mut self,
+        target: Window,
+        before: DesktopSnapshot,
+        view: DesktopSnapshot,
+        observation: ExactWindowObservation,
+        now: Instant,
+    ) -> bool {
+        let (pid, wid) = (target.pid as i32, target.id as u32);
+        if !observation.exact_postcondition(pid, wid) {
+            *self = Self::Seeking;
+            return false;
         }
-        if now >= deadline {
+        let corroborated = before.connected
+            && view.connected
+            && view.focus_epoch > before.epoch
+            && view.epoch == view.focus_epoch
+            && view.focus == Some(target)
+            && view.menu.is_none()
+            && observation.workspace_frontmost_pid == Some(pid)
+            && observation.front_process_matches_target == Some(true)
+            && observation.exact_window_frontmost_ordinary(wid);
+        if let Self::Confirming {
+            since,
+            focus_epoch,
+            corroborated: first,
+        } = self
+        {
+            if *focus_epoch == view.focus_epoch {
+                *first &= corroborated;
+                return now.duration_since(*since)
+                    >= if *first { VERIFY_POLL } else { VERIFY_STABLE };
+            }
+        }
+        *self = Self::Confirming {
+            since: now,
+            focus_epoch: view.focus_epoch,
+            corroborated,
+        };
+        false
+    }
+}
+
+fn wait_for_exact_window(
+    pid: i32,
+    window_id: u32,
+    before: DesktopSnapshot,
+) -> ExactWindowObservation {
+    let target = Window {
+        pid: pid as u32,
+        id: window_id.into(),
+    };
+    let deadline = Instant::now() + VERIFY_TIMEOUT;
+    let mut state = Activation::default();
+    loop {
+        let start = desktop().snapshot();
+        let mut observation = observe_exact_window(pid, window_id);
+        let view = desktop().snapshot();
+        let now = Instant::now();
+        // An event racing a multi-source read invalidates that sample.
+        if start.epoch == view.epoch && state.sample(target, before, view, observation, now) {
             return observation;
         }
-        std::thread::sleep(VERIFY_POLL);
+        if now >= deadline {
+            observation.timed_out = true;
+            return observation;
+        }
+        if start.epoch != view.epoch {
+            state = Activation::Seeking;
+            continue;
+        }
+        desktop().until(deadline.min(now + VERIFY_POLL), |s| {
+            (s.epoch != view.epoch).then_some(())
+        });
     }
 }
 
@@ -396,13 +471,14 @@ pub(crate) fn activate_exact_window_blocking(pid: i32, window_id: u32) -> bool {
     let Ok(app) = running_application(pid) else {
         return false;
     };
+    let before = desktop().snapshot();
     crate::input::skylight::set_front_process_persistently(pid, window_id);
     crate::input::skylight::make_exact_window_key(pid, window_id);
     unsafe {
         app.activateWithOptions(NSApplicationActivationOptions::NSApplicationActivateAllWindows)
     };
     raise_exact_window_of_pid(pid, window_id);
-    wait_for_exact_window(pid, window_id).exact_postcondition(pid, window_id)
+    wait_for_exact_window(pid, window_id, before).exact_postcondition(pid, window_id)
 }
 
 /// Ask `pid` to take activation back through Cocoa after a foreground action
@@ -614,6 +690,7 @@ impl BringToFrontTool {
             // native-key. Pair both with public Cocoa activation and re-assert
             // only the exact AX window below; the three independent
             // postconditions remain authoritative over every request receipt.
+            let before = desktop().snapshot();
             let skylight_process_accepted =
                 crate::input::skylight::set_front_process_persistently(pid, window_id);
             let skylight_exact_accepted =
@@ -650,7 +727,7 @@ impl BringToFrontTool {
                 window_id,
                 path,
                 request_accepted,
-                wait_for_exact_window(pid, window_id),
+                wait_for_exact_window(pid, window_id, before),
             );
         }
 
@@ -659,13 +736,16 @@ impl BringToFrontTool {
         };
         let deadline = Instant::now() + VERIFY_TIMEOUT;
         let activated = loop {
+            let focus_epoch = desktop().snapshot().focus_epoch;
             if crate::apps::frontmost_pid() == Some(pid) {
                 break true;
             }
             if Instant::now() >= deadline {
                 break false;
             }
-            std::thread::sleep(VERIFY_POLL);
+            desktop().until(deadline.min(Instant::now() + VERIFY_POLL), |s| {
+                (s.focus_epoch != focus_epoch).then_some(())
+            });
         };
         let structured = json!({
             "status": if activated { "activated" } else if request_accepted { "partial" } else { "failed" },
@@ -773,6 +853,7 @@ mod tests {
             process_front_window_on_display: frontmost_ordinary_window_id,
             target_visible_ordinary,
             occluder: None,
+            timed_out: false,
         }
     }
 
@@ -789,6 +870,7 @@ mod tests {
             process_front_window_on_display,
             target_visible_ordinary: true,
             occluder: None,
+            timed_out: false,
         }
     }
 
@@ -922,6 +1004,118 @@ mod tests {
         assert!(
             lane_wait >= VERIFY_TIMEOUT / 2,
             "lane handed on while the worker still ran: {lane_wait:?}"
+        );
+    }
+
+    #[test]
+    fn activation_needs_a_fresh_exact_notice_and_two_consistent_native_reads_to_finish_early() {
+        let t = Instant::now();
+        let target = Window { pid: 42, id: 7 };
+        let before = DesktopSnapshot {
+            connected: true,
+            epoch: 10,
+            ..Default::default()
+        };
+        let fresh = DesktopSnapshot {
+            focus: Some(target),
+            focus_epoch: 11,
+            epoch: 11,
+            ..before
+        };
+        let exact = observation(Some(42), Some(true), Some(7), Some(7), true);
+        let mut state = Activation::Seeking;
+        assert!(!state.sample(target, before, fresh, exact, t));
+        assert!(state.sample(target, before, fresh, exact, t + VERIFY_POLL));
+        for view in [
+            DesktopSnapshot {
+                connected: false,
+                ..fresh
+            },
+            DesktopSnapshot {
+                focus_epoch: 10,
+                epoch: 10,
+                ..fresh
+            },
+            DesktopSnapshot {
+                focus: Some(Window { pid: 42, id: 0 }),
+                ..fresh
+            },
+            DesktopSnapshot {
+                focus: Some(Window { pid: 42, id: 8 }),
+                ..fresh
+            },
+            DesktopSnapshot {
+                focus: Some(Window { pid: 43, id: 7 }),
+                ..fresh
+            },
+            DesktopSnapshot { epoch: 12, ..fresh },
+            DesktopSnapshot {
+                menu: Some(target),
+                ..fresh
+            },
+        ] {
+            let mut state = Activation::Seeking;
+            assert!(!state.sample(target, before, view, exact, t));
+            assert!(!state.sample(target, before, view, exact, t + VERIFY_POLL));
+            assert!(state.sample(target, before, view, exact, t + VERIFY_STABLE));
+        }
+        for partial in [
+            ExactWindowObservation {
+                workspace_frontmost_pid: Some(43),
+                ..exact
+            },
+            ExactWindowObservation {
+                front_process_matches_target: None,
+                ..exact
+            },
+            ExactWindowObservation {
+                frontmost_ordinary_window_id: Some(8),
+                ..exact
+            },
+        ] {
+            let mut state = Activation::Seeking;
+            assert!(!state.sample(target, before, fresh, partial, t));
+            assert!(!state.sample(target, before, fresh, exact, t + VERIFY_POLL));
+            assert!(state.sample(target, before, fresh, exact, t + VERIFY_STABLE));
+        }
+    }
+
+    #[test]
+    fn a_focus_bounce_restarts_activation_and_a_lone_deadline_match_is_partial() {
+        let t = Instant::now();
+        let target = Window { pid: 42, id: 7 };
+        let before = DesktopSnapshot {
+            connected: true,
+            ..Default::default()
+        };
+        let fresh = DesktopSnapshot {
+            focus: Some(target),
+            focus_epoch: 1,
+            epoch: 1,
+            ..before
+        };
+        let bounce = DesktopSnapshot {
+            focus_epoch: 3,
+            epoch: 3,
+            ..fresh
+        };
+        let exact = observation(Some(42), Some(true), Some(7), Some(7), true);
+        let sibling = ExactWindowObservation {
+            focused_window_id: Some(8),
+            ..exact
+        };
+        let mut state = Activation::Seeking;
+        assert!(!state.sample(target, before, fresh, exact, t));
+        assert!(!state.sample(target, before, bounce, exact, t + VERIFY_POLL));
+        assert!(!state.sample(target, before, bounce, sibling, t + VERIFY_POLL * 2));
+        assert!(!state.sample(target, before, bounce, exact, t + VERIFY_STABLE));
+        let timeout = ExactWindowObservation {
+            timed_out: true,
+            ..exact
+        };
+        assert_eq!(
+            classify_exact_outcome(true, 42, 7, timeout),
+            ExactOutcome::Partial
         );
     }
 

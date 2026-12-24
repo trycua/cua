@@ -61,7 +61,7 @@ async fn the_typed_client_decodes_the_rust_server() {
         let services = space.services().unwrap();
         assert!(!services.is_empty(), "{services:?}");
         let parts = space
-            .call_service_tool("get_screen_size", None, "{}")
+            .call_service_tool("get_desktop_state", None, r#"{"metadata_only":"display"}"#)
             .unwrap();
         assert!(format!("{parts:?}").contains("1280x800"), "{parts:?}");
 

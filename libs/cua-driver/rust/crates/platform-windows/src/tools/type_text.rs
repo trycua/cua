@@ -38,7 +38,7 @@ impl Tool for TypeTextTool {
             // window's focused child — there's no UIA equivalent of
             // AXSelectedText wired up yet, so it's always the synthesis path.
             description: "Insert text at the focused control, or supply element_token to replace the UIA value. Use \
-                press_key or hotkey for special keys. Background WM_CHAR works on legacy Win32 controls. \
+                press_key with optional modifiers for special keys. Background WM_CHAR works on legacy Win32 controls. \
                 Use a token for XAML targets that drop it. Native ConsoleHost on Windows ARM64 refuses \
                 synthesized text.\n\
                 \n\
@@ -152,10 +152,7 @@ impl Tool for TypeTextTool {
                         "Pass either element_token (ax) or x,y (px) to type_text, not both.",
                     );
                 }
-                let from_zoom = args
-                    .get("from_zoom")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
+
                 if let Err(e) = focus_by_pixel(
                     &self.state,
                     pid,
@@ -165,7 +162,6 @@ impl Tool for TypeTextTool {
                     delivery.is_foreground(),
                     args.opt_str("session"),
                     args.opt_str("_session_id"),
-                    from_zoom,
                     false,
                 )
                 .await
@@ -178,7 +174,7 @@ impl Tool for TypeTextTool {
             }
         };
 
-        let _delay_ms = cua_driver_core::type_pacing::delay_from_args(&args);
+        let _delay_ms = cua_driver_core::pacing::delay_from_args(&args);
         let hwnd = match hwnd_opt {
             Some(h) => h,
             None => {
@@ -373,19 +369,10 @@ impl Tool for TypeTextTool {
         // duration of the keystrokes (both XAML/UIA and PostMessage paths).
         pin_overlay_above(&cursor_key, hwnd);
 
-        // Glide the agent cursor onto the field being typed into, so the viewer
-        // can see *where* the agent is typing — same visual feedback as a click.
-        // Only when an element_index is supplied (we have its cached center);
-        // the focused-element path has no resolvable position to point at.
+        // The shared cursor-positioning block above already glided onto the
+        // target element; emit the click pulse here for visual feedback.
         if let Some(element) = admitted.as_ref() {
             let (cx, cy) = element.center;
-            overlay_glide_to_target(
-                &cursor_key,
-                cx as f64,
-                cy as f64,
-                element_target_rect(Some(element), (0, 0)),
-            )
-            .await;
             if let Some(refusal) =
                 super::impl_::refuse_blocked_window(pid, hwnd, admitted.as_ref(), "type_text")
             {
@@ -613,16 +600,52 @@ impl Tool for TypeTextTool {
         let verify_pid = pid;
         let verify_idx = elem_idx;
         let delay_ms = _delay_ms;
+        let targeted = elem_idx.is_some() || admitted.is_some() || px_focus;
+        enum BackgroundTextOutcome {
+            Refused(crate::unfocused_text::UntargetedTextRefusal, String),
+            Posted {
+                post_res: anyhow::Result<()>,
+                before: Option<String>,
+                after: Option<String>,
+                observed: bool,
+            },
+        }
         let result = spawn_blocking({
             let admitted = admitted.clone();
             move || {
                 let _admission = &admitted;
+                // Resolved once, before the first post: the text itself can
+                // move focus or change which controls are usable.
+                let route = crate::unfocused_text::decide_untargeted_background_text_route(
+                    targeted,
+                    hwnd,
+                    || {
+                        crate::input::is_chromium_target_window(hwnd)
+                            || crate::input::has_chromium_descendant(hwnd)
+                    },
+                    || crate::input::keyboard::probe_unfocused_text_target(hwnd, pid),
+                );
+                let inferred = match route {
+                    crate::unfocused_text::UntargetedTextRoute::Refuse(refusal) => {
+                        return BackgroundTextOutcome::Refused(
+                            refusal,
+                            crate::input::delivery::read_class_name(hwnd),
+                        );
+                    }
+                    crate::unfocused_text::UntargetedTextRoute::DirectUnfocusedControl(target) => {
+                        Some(target)
+                    }
+                    crate::unfocused_text::UntargetedTextRoute::UseFrame => None,
+                };
                 // Prefer a focus-independent read of the *specific* cached element
                 // when we have its index; only fall back to the (flaky, focus-
                 // dependent) system focused element when typing into "whatever is
-                // focused" with no element_token.
+                // focused" with no element_token. An inferred control does not
+                // have focus, and the focused element is scoped only by pid, so
+                // it may describe another window: leave that text unverified.
                 let read = |idx: Option<usize>| match idx {
                     Some(_) => read_cached_element_value(&admitted),
+                    None if inferred.is_some() => None,
                     None => read_focused_value_uia(verify_pid),
                 };
                 // An element with its own child HWND gets the text directly:
@@ -644,7 +667,7 @@ impl Tool for TypeTextTool {
                         |native| super::press_key::native_target_in_window(native, hwnd, pid),
                     )
                 });
-                let post = |text: &str, delay: u64| match exact {
+                let post = |text: &str, delay: u64| match exact.or(inferred) {
                     Some(target) => crate::input::keyboard::post_type_text_to_hwnd_with_delay(
                         target, text, delay,
                     ),
@@ -670,10 +693,8 @@ impl Tool for TypeTextTool {
                         TailPlan::Retype(tail) => {
                             // A target that took only part of the batch gets
                             // the rest one paced key at a time.
-                            post_res = post(
-                                &tail,
-                                delay_ms.max(cua_driver_core::type_pacing::TAIL_DELAY_MS),
-                            );
+                            post_res =
+                                post(&tail, delay_ms.max(cua_driver_core::pacing::TAIL_DELAY_MS));
                             std::thread::sleep(std::time::Duration::from_millis(40));
                             after = read(verify_idx);
                         }
@@ -685,12 +706,25 @@ impl Tool for TypeTextTool {
                     after.as_deref(),
                     &text_for_post,
                 );
-                (post_res, before, after, observed)
+                BackgroundTextOutcome::Posted {
+                    post_res,
+                    before,
+                    after,
+                    observed,
+                }
             }
         })
         .await;
         match result {
-            Ok((Ok(()), before, after, observed)) => {
+            Ok(BackgroundTextOutcome::Refused(refusal, target_class)) => {
+                crate::unfocused_text::unfocused_text_refusal_result(hwnd, &target_class, refusal)
+            }
+            Ok(BackgroundTextOutcome::Posted {
+                post_res: Ok(()),
+                before,
+                after,
+                observed,
+            }) => {
                 // Three-way verdict. Crucially, "couldn't read the field" is NOT
                 // the same as "the text didn't land": on Windows, UIA's
                 // GetFocusedElement is system-wide (unlike macOS's per-app
@@ -755,7 +789,9 @@ impl Tool for TypeTextTool {
                     })),
                 }
             }
-            Ok((Err(e), _, _, _)) => ToolResult::error(e.to_string()),
+            Ok(BackgroundTextOutcome::Posted {
+                post_res: Err(e), ..
+            }) => ToolResult::error(e.to_string()),
             Err(e) => ToolResult::error(format!("Task error: {e}")),
         }
     }

@@ -237,7 +237,7 @@ class PolicyCacheTests(unittest.TestCase):
         for mutate in (lambda r: r.update(isError=False), lambda r: r.pop('content'),
                        lambda r: r['content'].append({'type': 'text', 'text': 'extra'}),
                        lambda r: r['content'][0].update(text='Permission denied'),
-                       lambda r: r['content'][0].update(text=expected['message'].replace('press_key', 'hotkey')),
+                       lambda r: r['content'][0].update(text=expected['message'].replace('press_key', 'click')),
                        lambda r: r['structuredContent'].update(code='lane_busy'),
                        lambda r: r['structuredContent'].update(delivery={'mode': 'background'}),
                        lambda r: r['structuredContent'].update(effect='unverifiable')):
@@ -391,7 +391,7 @@ class DragLaneBindingTests(unittest.TestCase):
     def test_overlap_requires_serial_unique_selections_before_drags(self):
         candidate = inkscape_plan()
         candidate['require_overlap'] = True
-        selections = [{'agent': i, 'tool': 'hotkey', 'arguments': {'keys': ['ctrl', 'a']},
+        selections = [{'agent': i, 'tool': 'press_key', 'arguments': {'key': 'a', 'modifiers': ['ctrl']},
                        'smoke_stage': 'select'} for i in range(2)]
         drags = {'parallel': [{'agent': i, 'tool': 'drag', 'arguments': {},
                               'pointer_stage': 'move_rectangle'} for i in range(2)]}
@@ -404,14 +404,14 @@ class DragLaneBindingTests(unittest.TestCase):
 
     @staticmethod
     def selects(*lanes):
-        return [{'agent': i, 'tool': 'hotkey', 'smoke_stage': 'select', 'compositor_lane': lane}
+        return [{'agent': i, 'tool': 'press_key', 'smoke_stage': 'select', 'compositor_lane': lane}
                 for i, lane in enumerate(lanes)]
 
     def test_binding_comes_from_each_agents_own_select_evidence_not_order(self):
         self.assertEqual(bound_drag_lanes(self.selects(1, 2)), {0: 1, 1: 2})
         self.assertEqual(bound_drag_lanes(self.selects(2, 1)), {0: 2, 1: 1})
         # Unbound plans record no lane evidence; overlap enforcement rejects that at cleanup.
-        rows = [{'agent': 0, 'tool': 'hotkey', 'smoke_stage': 'select'},
+        rows = [{'agent': 0, 'tool': 'press_key', 'smoke_stage': 'select'},
                 {'agent': 1, 'tool': 'drag', 'pointer_stage': 'move_rectangle'}]
         self.assertEqual(bound_drag_lanes(rows), {})
 

@@ -68,6 +68,26 @@ language-native MCP facade and have no `/sdk`, `/mcp`, or `/native` public
 suffix. MCP remains implemented by the `cua-driver` executable as the
 runtime-neutral agent boundary.
 
+### Embedded Wayland sessions
+
+The embedded launcher passes `NIRI_SOCKET`, `SWAYSOCK` and
+`HYPRLAND_INSTANCE_SIGNATURE` to the driver when present. With native Wayland
+enabled and no `NIRI_SOCKET`, the driver checks for niri's IPC socket in
+`XDG_RUNTIME_DIR` using the display name and the process ID serving
+`WAYLAND_DISPLAY`. An explicit socket takes precedence. Before using niri or
+Hyprland IPC, the driver verifies that the IPC socket and `WAYLAND_DISPLAY`
+belong to the same compositor process so a stale or inherited
+`HYPRLAND_INSTANCE_SIGNATURE` does not hijack another Wayland compositor. When
+listing windows, an attested niri session takes precedence over Hyprland.
+
+On Linux, `list_windows` reports an error whenever the active window-enumeration
+backend fails, including Wayland compositor IPC (such as niri, Hyprland, Sway or
+Umbriel), verified GNOME Shell or KWin helpers, Wayland foreign-toplevel
+protocols, the AT-SPI or XWayland fallback when those protocols are absent, and
+X11 (for example when `DISPLAY` is unset or unreachable). A successful response
+with `windows: []` means the backend succeeded and the desktop is empty or no
+windows matched the filters.
+
 ## Permission modes
 
 `standard` is the promptless default for normal automation. `bounded` admits
@@ -201,9 +221,12 @@ Register the standard MCP server:
 claude mcp add --transport stdio cua-driver -- cua-driver mcp
 ```
 
-There is no standalone `screenshot` tool. Use `get_window_state` for a window
-tree plus screenshot, `get_desktop_state` for a full-display screenshot, and
-`zoom` for a cropped region.
+The default MCP tools are `apps`, `browser`, and `computer`. Use
+`cua-driver mcp --legacy-mcp` for the full registry or `cua-driver recording`
+for trajectory recording. In the full registry, `get_window_state` returns a
+window tree and screenshot. `get_desktop_state` captures the full display.
+Pass `metadata_only: "display"` or `"pointer"` to read geometry or pointer
+position without taking a screenshot.
 
 ### Text-only models
 
@@ -217,7 +240,7 @@ claude mcp add --transport stdio cua-driver -- cua-driver mcp --text-only
 
 The MCP process then sends every tool that accepts `include_screenshot` a
 `false` value and replaces any image the driver still returns (for example
-from `zoom` or `get_desktop_state`) with a text note. Text, `snapshot_id`, and
+from `get_desktop_state`) with a text note. Text, `snapshot_id`, and
 `element_token` values are unchanged, so the model works from the
 accessibility tree. `--text-only` cannot be combined with
 `CUA_DRIVER_MCP_ENVELOPES=1`.

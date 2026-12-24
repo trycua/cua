@@ -53,6 +53,13 @@
    "input_schema": {
     "additionalProperties": false,
     "properties": {
+     "capture_timeout_ms": {
+      "default": 5000,
+      "description": "Unified screenshot capture deadline in ms covering every capture backend (default 5000, allowed 500-30000). On expiry the accessibility tree is returned without an image (screenshot_error.code \"px_capture_unavailable\", capture_timed_out: true).",
+      "maximum": 30000,
+      "minimum": 500,
+      "type": "integer"
+     },
      "display_only": {
       "description": "Default false. With include_accessibility_tree:false, returns pixels for display without registering an action capture or replacing the agent snapshot. The image cannot ground input actions.",
       "type": "boolean"

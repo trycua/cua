@@ -290,6 +290,9 @@ pub struct TreeWalkResult {
     /// application's top level (issue #4039). Diagnostic only: the walk
     /// stays empty.
     pub ax_enumeration: Option<AXEnumerationSummary>,
+    /// Elapsed milliseconds spent waiting for a launching application to
+    /// answer accessibility (`0` when resolved without waiting on launch).
+    pub launch_wait_ms: u64,
 }
 
 /// Counts read at the application AX element by a window-scoped walk.
@@ -415,6 +418,7 @@ pub(crate) fn walk_tree_with_web_content(
     let mut depth_truncated = false;
     let mut window_scope: Option<WindowScope> = None;
     let mut ax_enumeration: Option<AXEnumerationSummary> = None;
+    let launch_wait_ms;
 
     unsafe {
         let app_elem = AXUIElementCreateApplication(pid);
@@ -430,6 +434,7 @@ pub(crate) fn walk_tree_with_web_content(
                     ax_windows_error: None,
                 }),
                 ax_enumeration: None,
+                launch_wait_ms: 0,
             };
         }
         set_messaging_timeout(app_elem);
@@ -437,6 +442,8 @@ pub(crate) fn walk_tree_with_web_content(
         // A window-scoped walk of an app that is still launching waits, within
         // the caller's budget, for the app to answer AX (see `super::launch`).
         let mut launch_wait = LaunchWait::new(budget.time_limit());
+        let launch_wait_started = Instant::now();
+        let mut waited_for_launch = false;
         let (top_level, walk_these) = loop {
             // When a specific window is requested, validate WindowServer
             // existence and PID ownership BEFORE any AX IPC. A stale or
@@ -459,6 +466,11 @@ pub(crate) fn walk_tree_with_web_content(
                         walk: budget.outcome(),
                         window_scope: Some(scope),
                         ax_enumeration: None,
+                        launch_wait_ms: if waited_for_launch {
+                            launch_wait_started.elapsed().as_millis() as u64
+                        } else {
+                            0
+                        },
                     };
                 }
             }
@@ -509,6 +521,7 @@ pub(crate) fn walk_tree_with_web_content(
                         walk,
                         window_scope: None,
                         ax_enumeration: None,
+                        launch_wait_ms: 0,
                     };
                 }
                 let walk = top_level.clone();
@@ -520,13 +533,17 @@ pub(crate) fn walk_tree_with_web_content(
                 match launch_wait.step(attempt_started, Instant::now(), || is_still_launching(pid))
                 {
                     LaunchStep::Retry(pause) => {
+                        waited_for_launch = true;
                         release_all(top_level);
                         std::thread::sleep(pause);
                         continue;
                     }
                     // Still unresolved because the app never finished
                     // launching: say so instead of blaming the window scope.
-                    LaunchStep::TimedOut => budget.stop_for_app_lookup_timeout(),
+                    LaunchStep::TimedOut => {
+                        waited_for_launch = true;
+                        budget.stop_for_app_lookup_timeout();
+                    }
                     LaunchStep::Proceed => {
                         // The app is past its launch. Classify app_unresponsive
                         // from the real AXWindows fetch: if the fetch returned
@@ -555,6 +572,11 @@ pub(crate) fn walk_tree_with_web_content(
                                     ax_windows_error: Some(kAXErrorCannotComplete),
                                 }),
                                 ax_enumeration: None,
+                                launch_wait_ms: if waited_for_launch {
+                                    launch_wait_started.elapsed().as_millis() as u64
+                                } else {
+                                    0
+                                },
                             };
                         }
                     }
@@ -569,6 +591,11 @@ pub(crate) fn walk_tree_with_web_content(
                 matches!(decision.scope, WindowScope::AxUnresolved { .. }).then_some(enumeration);
             window_scope = Some(decision.scope);
             break (top_level, walk);
+        };
+        launch_wait_ms = if waited_for_launch {
+            launch_wait_started.elapsed().as_millis() as u64
+        } else {
+            0
         };
 
         // A hidden or covered Chromium window holds back the page changes of
@@ -639,6 +666,7 @@ pub(crate) fn walk_tree_with_web_content(
         walk,
         window_scope,
         ax_enumeration,
+        launch_wait_ms,
     }
 }
 

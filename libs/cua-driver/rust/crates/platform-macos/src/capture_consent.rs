@@ -86,6 +86,13 @@ static APPROVALS_READER: BoundedFileReader = BoundedFileReader::new();
 /// Error when an implicit capture would raise the consent alert, `None` when
 /// the capture may run.
 pub fn capture_blocked_reason() -> Option<String> {
+    capture_blocked_reason_within(APPROVALS_READ_TIMEOUT)
+}
+
+/// Like [`capture_blocked_reason`], capping the approvals-file read to
+/// `timeout` (at most `APPROVALS_READ_TIMEOUT`) so a caller's unified capture
+/// deadline cannot be overrun.
+pub fn capture_blocked_reason_within(timeout: Duration) -> Option<String> {
     static RECORDED: AtomicBool = AtomicBool::new(false);
     static LAST_MISS: Mutex<Option<(Instant, String)>> = Mutex::new(None);
 
@@ -111,11 +118,20 @@ pub fn capture_blocked_reason() -> Option<String> {
             }
         }
     }
+    let read_timeout = timeout.min(APPROVALS_READ_TIMEOUT);
+    if read_timeout.is_zero() {
+        return Some(unreadable_message_for(read_timeout));
+    }
     let approvals = approvals_path()?;
     let bundle_id = crate::tools::main_bundle_identifier();
     let evidence = crate::tools::driver_daemon_direct_capture_evidence_store();
-    let message = match consent_state(&approvals, &bundle, bundle_id.as_deref(), evidence.as_ref())
-    {
+    let message = match consent_state_within(
+        &approvals,
+        &bundle,
+        bundle_id.as_deref(),
+        evidence.as_ref(),
+        read_timeout,
+    ) {
         ConsentState::Recorded | ConsentState::Unknown => {
             RECORDED.store(true, Ordering::Relaxed);
             return None;
@@ -123,7 +139,7 @@ pub fn capture_blocked_reason() -> Option<String> {
         ConsentState::Missing => blocked_message(&bundle),
         // Not latched: the next capture after the recheck window reads again,
         // sharing the read still in flight if the file has not opened yet.
-        ConsentState::TimedOut => unreadable_message(),
+        ConsentState::TimedOut => unreadable_message_for(read_timeout),
     };
     if let Ok(mut last) = LAST_MISS.lock() {
         *last = Some((Instant::now(), message.clone()));
@@ -200,14 +216,14 @@ fn blocked_message(bundle: &Path) -> String {
     )
 }
 
-fn unreadable_message() -> String {
+fn unreadable_message_for(timeout: Duration) -> String {
     format!(
         "{CONSENT_UNREADABLE_CODE}: screen capture skipped. macOS's screen-capture approvals \
          file ({APPROVALS_RELATIVE_PATH}) could not be read within {} ms, so whether this capture \
          would show the direct-capture consent alert is unknown; the host's screen capture \
          state may be stuck. The accessibility tree is unaffected. Retry the capture later, \
          or set {ALLOW_ALERT_ENV}=1 on the daemon to capture without this check.",
-        APPROVALS_READ_TIMEOUT.as_millis()
+        timeout.as_millis()
     )
 }
 
@@ -328,10 +344,26 @@ fn consent_state(
     bundle_id: Option<&str>,
     evidence: Option<&DirectCaptureEvidenceStore>,
 ) -> ConsentState {
+    consent_state_within(
+        approvals,
+        bundle,
+        bundle_id,
+        evidence,
+        APPROVALS_READ_TIMEOUT,
+    )
+}
+
+fn consent_state_within(
+    approvals: &Path,
+    bundle: &Path,
+    bundle_id: Option<&str>,
+    evidence: Option<&DirectCaptureEvidenceStore>,
+    timeout: Duration,
+) -> ConsentState {
     if evidence.is_some_and(DirectCaptureEvidenceStore::records_consent_alert) {
         return ConsentState::Recorded;
     }
-    let bytes = match APPROVALS_READER.read(approvals, APPROVALS_READ_TIMEOUT) {
+    let bytes = match APPROVALS_READER.read(approvals, timeout) {
         BoundedRead::Bytes(bytes) => bytes,
         BoundedRead::NotFound => return ConsentState::Missing,
         BoundedRead::Failed => return ConsentState::Unknown,

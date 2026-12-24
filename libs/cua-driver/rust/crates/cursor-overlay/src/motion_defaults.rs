@@ -8,7 +8,7 @@
 //! (`{"cursor": {"motion": {...}}}`) next to the other persistent driver
 //! settings. They seed the motion of every session cursor created after the
 //! value is read. Precedence, highest first: a per-call
-//! `set_agent_cursor_motion`, the `cursor_motion` of `start_session`, this
+//! `set_agent_cursor`, the `cursor_motion` of `start_session`, this
 //! saved default, the built-in `signature_arc`. A reduced-motion theme or
 //! policy always wins at render time, so it overrides all of them.
 
@@ -185,7 +185,7 @@ pub fn config_schema_properties() -> Map<String, Value> {
         json!({
             "type": "string",
             "enum": MotionStyle::ALL.map(MotionStyle::as_str),
-            "description": "Saved default cursor motion style for new sessions. Overridden by start_session cursor_motion and set_agent_cursor_motion; reduced motion always wins. Built-in default: signature_arc."
+            "description": "Saved default cursor motion style for new sessions. Overridden by start_session cursor_motion and set_agent_cursor; reduced motion always wins. Built-in default: signature_arc."
         }),
     );
     properties.insert(
@@ -481,7 +481,7 @@ mod tests {
             .with_style_args(&json!({"style": "comet_swoop"}))
             .unwrap();
         assert_eq!(motion.style, MotionStyle::CometSwoop);
-        // A later set_agent_cursor_motion wins; omitted fields keep the session value.
+        // A later set_agent_cursor wins; omitted fields keep the session value.
         let motion = motion.with_style_args(&json!({"timing": "fitts"})).unwrap();
         assert_eq!(motion.style, MotionStyle::CometSwoop);
         let motion = motion
@@ -525,7 +525,7 @@ mod tests {
 
     #[test]
     fn typed_effect_roundtrip_preserves_reset_and_omission_when_applied() {
-        use cua_driver_contract::{SetAgentCursorMotionInput, StartSessionInput};
+        use cua_driver_contract::{CursorMotionSelection, StartSessionInput};
 
         let base = MotionConfig::default()
             .with_style_args(&json!({"effects": {
@@ -537,9 +537,8 @@ mod tests {
             for value in [Value::Null, json!("default"), json!(true), json!(false)] {
                 let mut effects = Map::new();
                 effects.insert(name.to_owned(), value.clone());
-                let args = json!({"session": "test", "effects": effects});
-                let typed: SetAgentCursorMotionInput =
-                    serde_json::from_value(args.clone()).unwrap();
+                let args = json!({"effects": effects});
+                let typed: CursorMotionSelection = serde_json::from_value(args.clone()).unwrap();
                 let wire = serde_json::to_value(typed).unwrap();
                 let direct = base.with_style_args(&args).unwrap();
                 let roundtrip = base.with_style_args(&wire).unwrap();

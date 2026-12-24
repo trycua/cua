@@ -1151,26 +1151,32 @@ fn action_target_args(
 
 fn run_pointer_action(
     fixture: &mut Fixture,
-    tool: &str,
+    action: &str,
     addressing: &str,
     delivery: &str,
     expected_marker: &str,
 ) -> Observation {
     let pre = snapshot(fixture);
     let journal_before = fixture.journal.snapshot();
-    let args = action_target_args(fixture, &pre, "border-click-target", addressing, delivery);
-    let response = fixture.driver.call(tool, args);
+    let mut args = action_target_args(fixture, &pre, "border-click-target", addressing, delivery);
+    match action {
+        "right_click" => args["button"] = serde_json::json!("right"),
+        "double_click" => args["count"] = serde_json::json!(2),
+        "left_click" => {}
+        _ => unreachable!(),
+    }
+    let response = fixture.driver.call("click", args);
     if let Some(code) = background_refusal_code(&response, delivery) {
         return refused_without_fixture_mutation(fixture, &journal_before, code, &response);
     }
     assert!(
         !response.is_error(),
-        "{}: {tool} {addressing}/{delivery} failed: {}",
+        "{}: {action} {addressing}/{delivery} failed: {}",
         fixture.name,
         response.text()
     );
     assert_fixture_contains(fixture, expected_marker);
-    if tool == "click" {
+    if action == "left_click" {
         assert_native_hyprland_semantic_route(
             fixture,
             "left_click",
@@ -1574,11 +1580,9 @@ fn run_hotkey_action(fixture: &mut Fixture, addressing: &str, delivery: &str) ->
     let pre = snapshot(fixture);
     let journal_before = fixture.journal.snapshot();
     let mut hotkey_args = action_target_args(fixture, &pre, "keyboard-input", addressing, delivery);
-    hotkey_args
-        .as_object_mut()
-        .expect("hotkey arguments object")
-        .insert("keys".to_owned(), serde_json::json!(["ctrl", "shift", "h"]));
-    let response = fixture.driver.call("hotkey", hotkey_args);
+    hotkey_args["key"] = serde_json::json!("h");
+    hotkey_args["modifiers"] = serde_json::json!(["ctrl", "shift"]);
+    let response = fixture.driver.call("press_key", hotkey_args);
     if let Some(code) = background_refusal_code(&response, delivery) {
         return refused_without_fixture_mutation(fixture, &journal_before, code, &response);
     }
@@ -1656,8 +1660,9 @@ fn run_macos_selection_hotkeys(fixture: &mut Fixture) {
     let select_all = |fixture: &mut Fixture| {
         let state = snapshot(fixture);
         let mut args = action_target_args(fixture, &state, "keyboard-input", "px", "foreground");
-        args["keys"] = serde_json::json!(["cmd", "a"]);
-        let response = fixture.driver.call("hotkey", args);
+        args["key"] = serde_json::json!("a");
+        args["modifiers"] = serde_json::json!(["cmd"]);
+        let response = fixture.driver.call("press_key", args);
         assert!(!response.is_error(), "Cmd+A failed: {}", response.raw);
         assert_eq!(
             response.action_effect(),
@@ -1680,8 +1685,9 @@ fn run_macos_selection_hotkeys(fixture: &mut Fixture) {
     let _clipboard = TextClipboardGuard::replace(PASTED);
     let state = snapshot(fixture);
     let mut paste_args = action_target_args(fixture, &state, "keyboard-input", "px", "foreground");
-    paste_args["keys"] = serde_json::json!(["cmd", "v"]);
-    let pasted = fixture.driver.call("hotkey", paste_args);
+    paste_args["key"] = serde_json::json!("v");
+    paste_args["modifiers"] = serde_json::json!(["cmd"]);
+    let pasted = fixture.driver.call("press_key", paste_args);
     assert!(!pasted.is_error(), "Cmd+V failed: {}", pasted.raw);
     assert_eq!(
         pasted.action_effect(),
@@ -2490,8 +2496,9 @@ fn webkit_background_paste_runs_the_edit_menu_item() {
                 let state = snapshot(fixture);
                 let mut args =
                     action_target_args(fixture, &state, "keyboard-input", addressing, "background");
-                args["keys"] = serde_json::json!(["cmd", "v"]);
-                let response = fixture.driver.call("hotkey", args);
+                args["key"] = serde_json::json!("v");
+                args["modifiers"] = serde_json::json!(["cmd"]);
+                let response = fixture.driver.call("press_key", args);
                 assert!(
                     !response.is_error(),
                     "{}: background Cmd+V ({addressing}) failed: {}",
@@ -2543,10 +2550,10 @@ fn shared_web_action_matrix_is_state_verified() {
         // Keep SDK lifecycle, child windows and persisted editor state cold.
         // The other cells get a new document, recording and sentinel each.
         let mut session = HostSession::for_matrix();
-        for (action, tool, marker) in [
-            ("left_click", "click", "last_action=left_click"),
-            ("right_click", "right_click", "last_action=right_click"),
-            ("double_click", "double_click", "last_action=double_click"),
+        for (action, marker) in [
+            ("left_click", "last_action=left_click"),
+            ("right_click", "last_action=right_click"),
+            ("double_click", "last_action=double_click"),
         ] {
             for addressing in ["ax", "px"] {
                 for delivery in ["background", "foreground"] {
@@ -2556,7 +2563,7 @@ fn shared_web_action_matrix_is_state_verified() {
                     }
                     selected += 1;
                     let result = run_cell(case, &spec, &mut session, |fixture| {
-                        run_pointer_action(fixture, tool, addressing, delivery, marker)
+                        run_pointer_action(fixture, action, addressing, delivery, marker)
                     });
                     if failure.is_none() {
                         failure = result;

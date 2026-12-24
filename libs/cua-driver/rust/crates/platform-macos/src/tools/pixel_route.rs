@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Transport selection for window-addressed pixel clicks (`click`,
-//! `double_click`, `right_click`) on macOS.
+//! Transport selection for window-addressed pixel clicks on macOS.
 //!
 //! The cross-platform foreground contract is that a foreground pixel click
 //! moves the system pointer to the target and delivers real input there:

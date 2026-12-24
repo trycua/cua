@@ -257,3 +257,9 @@ async def env_sandbox(env):
 async def sandbox(mcp):
     """A connected sandbox whose cua-spacesd ``/mcp`` is the synthetic receiver ``mcp``."""
     return await env_sandbox(EnvHttp(mcp=mcp))
+
+
+def display_input(sdk, session=None):
+    return sdk.GetDesktopStateInput(
+        session=session, screenshot_out_file=None, metadata_only=sdk.DesktopMetadata.DISPLAY
+    )

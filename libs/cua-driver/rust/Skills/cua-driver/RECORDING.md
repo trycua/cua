@@ -1,7 +1,8 @@
 # Recording
 
-Record only when the user requests it. Keep the recording controls and actions
-on one persistent MCP connection; see [RUNTIME.md](RUNTIME.md). When the actions
+Record only when the user requests it. Start `cua-driver mcp --legacy-mcp` for
+the tools below. Keep the recording controls and actions on one persistent
+connection as described in [RUNTIME.md](RUNTIME.md). When the actions
 pass a `session` label, you may pass the same label to `start_recording`.
 `stop_recording` and `get_recording_state` do not accept `session`.
 
@@ -87,8 +88,7 @@ Each action writes to `turn-NNNNN/` (five-digit zero-padded counter):
 - `action.json`: the tool name, full input arguments, result
   summary, result-error flag, pid, click point (when applicable), ISO-8601
   timestamp.
-- `click.png`: for click-family actions (`click`, `double_click`,
-  `right_click`): a copy of the pre-input image with a red marker drawn at
+- `click.png`: for a `click` that presses a button, a copy of the pre-input image with a red marker drawn at
   the click point. Usually that source is `before.png`. When Windows scrolls
   an element into view during an action, it retains an additional
   `click_source.png` immediately before coordinate input. In that case,
@@ -101,7 +101,7 @@ Each action writes to `turn-NNNNN/` (five-digit zero-padded counter):
   via the live AX/UIA cache, then convert to the retained image's coordinate
   space. Native Hyprland recording retains the output image, so both kinds of
   marker use output coordinates. Pixel markers also account for the target
-  window's origin and any snapshot resize or zoom. Absent for non-click tools.
+  window's origin and any snapshot resize. Absent for non-click tools.
   It is also absent, and explicitly
   classified as not applicable, when the driver refuses a click before target
   resolution; no input was aimed in that case. A successful plain macOS AX,

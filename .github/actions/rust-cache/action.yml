@@ -24,8 +24,19 @@ description: >-
 
 inputs:
   fast-link:
-    description: "Use a faster optimized link for non-certifying desktop checks only."
+    description: "Disable release LTO for non-certifying checks. Only an explicit -fast family can save this profile."
     default: "false"
+  dev-debug:
+    description: "Optional Cargo dev debug level (0 or line-tables-only) for large test builds."
+    default: ""
+  preload:
+    description: "Restore an additional family into the local directory before the job starts sccache. Never saves."
+    default: "false"
+  seed-workflow:
+    description: >-
+      Optional workflow filename. On a cold cache, try its last two completed
+      scheduled runs on main for a seed-name artifact. Needs actions: read.
+    default: ""
   workspaces:
     description: "Cargo workspaces of the job (as for rust-cache). The first one names the cache family."
     default: ""
@@ -82,18 +93,47 @@ outputs:
   exact-hit:
     description: "Whether the exact key was already cached."
     value: ${{ steps.restore.outputs.cache-hit }}
+  seed-name:
+    description: "Artifact name for a scheduled backup of this OS, architecture and family."
+    value: ${{ steps.plan.outputs.prefix }}seed
 
 runs:
   using: composite
   steps:
-    # Keep this separate from cache availability. Even a cold quick check should
-    # avoid the size-optimized, single-unit fat LTO used for shipping binaries.
-    - name: Use the desktop check link profile
-      if: inputs.fast-link == 'true'
+    # sccache hashes CARGO_PROFILE_* even for crates unaffected by the
+    # override. Cargo config changes only the relevant rustc arguments.
+    # Apply it even if sccache cannot be installed.
+    - name: Configure Cargo profiles
+      if: inputs.fast-link == 'true' || inputs.dev-debug != ''
       shell: bash
+      env:
+        FAST_LINK: ${{ inputs.fast-link }}
+        DEV_DEBUG: ${{ inputs.dev-debug }}
       run: |
-        echo 'CARGO_PROFILE_RELEASE_LTO=off' >> "$GITHUB_ENV"
-        echo 'CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16' >> "$GITHUB_ENV"
+        set -eu
+        home="${CARGO_HOME:-${USERPROFILE:-$HOME}/.cargo}"
+        mkdir -p "$home"
+        cd "$home"
+        # Cargo prefers the legacy name when both exist. Include the
+        # original from the same directory so relative paths still resolve
+        # and existing profile tables merge without duplicate TOML keys.
+        config=config.toml
+        if [ -f config ]; then config=config; fi
+        tmp="$(mktemp .cua-config.XXXXXX)"
+        if [ -f "$config" ]; then
+          cp -p "$config" "$tmp.toml"
+          printf 'include = ["%s.toml"]\n' "$tmp" > "$tmp"
+        fi
+        if [ "$FAST_LINK" = true ]; then
+          printf '%s\n' '[profile.release]' 'lto = "off"' 'codegen-units = 16' >> "$tmp"
+        fi
+        case "$DEV_DEBUG" in
+          '') ;;
+          0) printf '%s\n' '[profile.dev]' 'debug = 0' >> "$tmp" ;;
+          line-tables-only) printf '%s\n' '[profile.dev]' 'debug = "line-tables-only"' >> "$tmp" ;;
+          *) echo "::error::Invalid dev-debug level"; exit 1 ;;
+        esac
+        mv "$tmp" "$config"
     - name: Plan the cache
       id: plan
       shell: bash
@@ -103,6 +143,7 @@ runs:
         SHARED: ${{ inputs.shared-key }}
         SAVE_IF: ${{ inputs.save-if }}
         FAST_LINK: ${{ inputs.fast-link }}
+        PRELOAD: ${{ inputs.preload }}
         EVENT: ${{ github.event_name }}
         REF: ${{ github.ref }}
       run: |
@@ -123,8 +164,10 @@ runs:
         if [ "$REF" = refs/heads/main ]; then save=true
         elif [ "$EVENT" = workflow_dispatch ]; then save=true
         elif [ "$PR_SAVE" = true ] && [ "$RUNNER_OS" = Linux ]; then save=true; fi
-        # A quick build has different codegen flags. Only restore the full profile.
-        if [ "$SAVE_IF" = false ] || [ "$FAST_LINK" = true ]; then save=false; fi
+        # Quick E2E builds can still reuse the full family's test units,
+        # but must never replace it. Only a dedicated fast family can save.
+        if [[ "$FAST_LINK" = true && "$fam" != *-fast ]]; then save=false; fi
+        if [[ "$SAVE_IF" = false || "$PRELOAD" = true ]]; then save=false; fi
         dir="$RUNNER_TEMP/sccache"
         # The prefix ends in "_", which the family never contains (it is
         # reduced to letters, digits and "-"). With a "-" the family libs-cua
@@ -150,6 +193,7 @@ runs:
     # release CDN), the next step finds no sccache and cargo compiles without
     # it. This also covers the action's post step, which then has no binary.
     - name: Install sccache
+      if: inputs.preload != 'true'
       continue-on-error: true
       uses: mozilla-actions/sccache-action@fd02668681acd5f960e1372061bee5e3e987195c # v0.0.11
     - name: Restore the sccache directory
@@ -168,7 +212,38 @@ runs:
         path: ${{ steps.plan.outputs.dir }}
         key: ${{ steps.plan.outputs.key }}
         restore-keys: ${{ steps.plan.outputs.prefix }}
+    # A nightly-only family can be evicted before the next PR. Never load
+    # compiler objects from a PR or a dispatch. A failed sibling test job
+    # does not invalidate a completed build's seed.
+    - name: Restore a nightly seed on a cache miss
+      id: seed
+      if: inputs.seed-workflow != ''
+      continue-on-error: true
+      shell: bash
+      env:
+        DIR: ${{ steps.plan.outputs.dir }}
+        SEED: ${{ steps.plan.outputs.prefix }}seed
+        WORKFLOW: ${{ inputs.seed-workflow }}
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        if [[ -d "$DIR" && -n "$(find "$DIR" -mindepth 1 -print -quit)" ]]; then exit 0; fi
+        runs="$(timeout 20 gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$WORKFLOW/runs?event=schedule&branch=main&status=completed&per_page=2" --jq '.workflow_runs[].id')"
+        [[ -n "$runs" ]] || exit 0
+        # The latest build may have failed before uploading. Stage each
+        # download separately so a partial one cannot enter the cache.
+        tmp="$(mktemp -d "$RUNNER_TEMP/seed.XXXXXX")"
+        trap 'rm -rf "$tmp"' EXIT
+        while read -r run; do
+          timeout 120 gh run download "$run" --repo "$GITHUB_REPOSITORY" --name "$SEED" --dir "$tmp/$run" || continue
+          if [[ -d "$DIR" ]]; then rmdir "$DIR"; fi
+          mv "$tmp/$run" "$DIR"
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          exit 0
+        done <<< "$runs"
+        echo "::warning::No usable $SEED from recent scheduled runs; building cold"
     - name: Route rustc through sccache
+      if: inputs.preload != 'true'
       shell: bash
       env:
         DIR: ${{ steps.plan.outputs.dir }}
@@ -177,6 +252,7 @@ runs:
         SAVE: ${{ steps.plan.outputs.save }}
         EXACT: ${{ steps.restore.outputs.cache-hit || steps.restore-save.outputs.cache-hit }}
         MATCHED: ${{ steps.restore.outputs.cache-matched-key }}
+        SEED_RUN: ${{ steps.seed.outputs.run }}
       run: |
         mkdir -p "$DIR"
         files="$(find "$DIR" -type f | wc -l | tr -d '[:space:]')"
@@ -194,6 +270,7 @@ runs:
             echo "CARGO_INCREMENTAL=0"
           } >> "$GITHUB_ENV"
           if [ "$files" = 0 ]; then how="miss, starting cold"
+          elif [ -n "$SEED_RUN" ]; then how="nightly seed from $SEED_RUN"
           elif [ "$EXACT" = true ]; then how="exact hit"
           elif [ -n "$MATCHED" ]; then how="prefix hit on $MATCHED"
           else how="prefix hit"; fi

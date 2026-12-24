@@ -122,10 +122,10 @@
       return call("click", { ...this.where(), ...target(this, on), ...options });
     }
     async doubleClick(on, options = {}) {
-      return call("double_click", { ...this.where(), ...target(this, on), ...options });
+      return this.click(on, { ...options, count: 2 });
     }
     async rightClick(on, options = {}) {
-      return call("right_click", { ...this.where(), ...target(this, on), ...options });
+      return this.click(on, { ...options, button: "right" });
     }
     async typeText(text, on, options = {}) {
       return call("type_text", { ...this.where(), ...target(this, on), text: String(text), ...options });
@@ -136,7 +136,9 @@
       return call("press_key", { ...this.where(), ...target(this, on), key: parts[0], ...options });
     }
     async hotkey(keys, on, options = {}) {
-      return call("hotkey", { ...this.where(), ...target(this, on), keys: keysOf(keys), ...options });
+      const parts = keysOf(keys);
+      if (parts.length < 2) throw new Error("A shortcut needs at least one modifier and a key");
+      return call("press_key", { ...this.where(), ...target(this, on), ...options, key: parts[parts.length - 1], modifiers: parts.slice(0, -1) });
     }
     async scroll(on, direction = "down", amount, options = {}) {
       const args = { ...this.where(), ...target(this, on), direction, ...options };
@@ -157,11 +159,6 @@
         to_y: to[1],
         ...options,
       });
-    }
-    async zoom(rect, options = {}) {
-      const info = await this.window();
-      const [x1, y1, x2, y2] = Array.isArray(rect) ? rect : [rect.x1, rect.y1, rect.x2, rect.y2];
-      return call("zoom", { pid: this.pid, window_id: info.window_id, x1, y1, x2, y2, ...options });
     }
   }
 

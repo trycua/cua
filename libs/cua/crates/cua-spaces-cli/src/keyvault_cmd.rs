@@ -49,7 +49,8 @@ fn impostor_message(path: &std::path::Path, who: &str, linux: bool) -> String {
     }
     format!(
         "{base}. On Linux the Keyvault trusts only a daemon run from the installed Cua package \
-         (under {}, in a tree only root can change). Run the daemon from the package; a debug \
+         (under {}, in a tree only root can change), or the matching daemon bundled with a \
+         read-only FUSE-mounted AppImage. Run the daemon from the package or AppImage; a debug \
          build of cua can set CUA_KEYVAULT_ALLOW_UNVERIFIED_DAEMON=1 for this command",
         cua_keyvault::caller::LINUX_INSTALL_ROOTS.join(", ")
     )
@@ -646,6 +647,7 @@ mod tests {
         let linux = impostor_message(p, who, true);
         assert!(linux.contains("refusing to talk to it"));
         assert!(linux.contains("/opt/Cua Spaces"));
+        assert!(linux.contains("AppImage"));
         assert!(linux.contains("CUA_KEYVAULT_ALLOW_UNVERIFIED_DAEMON"));
         let mac = impostor_message(p, who, false);
         assert!(!mac.contains("/opt/"));

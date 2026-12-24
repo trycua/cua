@@ -159,12 +159,16 @@ pub struct AtspiTreeResult {
     /// (compositor identity unproven, or niri client-side decoration margins).
     /// `bounds_complete` can still be true; element_token actions still work.
     pub frame_suppressed: Option<String>,
+    /// True when a Chromium/Electron AT-SPI wake or initial `DocumentWeb`
+    /// settle did not finish within the budget, so the tree may hold browser
+    /// chrome only.
+    pub web_content_pending: bool,
     /// Wall time the native snapshot took (walk + bounds), in milliseconds.
     pub elapsed_ms: u128,
 }
 
-/// Total budget for callers that did not ask for one (browser flows, the
-/// page tool, `walk_tree`). Bounds the WHOLE operation including retries —
+/// Total budget for callers that did not ask for one (browser flows and
+/// `walk_tree`). Bounds the WHOLE operation including retries —
 /// previously the cold-registry retry loop could take 4 × 25 s.
 pub const DEFAULT_WALK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
 
@@ -225,6 +229,7 @@ impl AtspiTreeResult {
             nodes_pending,
             bounds_complete: walked.bounds_complete,
             frame_suppressed: walked.bounds_suppressed,
+            web_content_pending: walked.web_content_pending,
             elapsed_ms: walked.elapsed.as_millis(),
         }
     }
@@ -921,6 +926,48 @@ pub(crate) fn verify_typed(
     native::verify_typed_ref(&written.object_ref, text, &written.before)
 }
 
+pub(crate) fn kwin_window_frame(
+    pid: u32,
+    xid: u64,
+    budget: std::time::Duration,
+) -> Option<native::ObjectRef> {
+    native::resolve_kwin_frame_ref(pid, xid, budget)
+}
+
+pub(crate) fn probe_kwin_frame_focus(
+    frame: &native::ObjectRef,
+    budget: std::time::Duration,
+) -> crate::kwin_input_ready::ClientFocus {
+    native::probe_kwin_frame_focus(frame, budget)
+}
+
+pub(crate) fn sync_kwin_frame(frame: &native::ObjectRef, budget: std::time::Duration) {
+    native::sync_kwin_frame(frame, budget);
+}
+
+pub(crate) fn snapshot_focused_editable_in_frame(
+    frame: &native::ObjectRef,
+    text: &str,
+    budget: std::time::Duration,
+) -> Option<WrittenEditable> {
+    native::snapshot_focused_editable_in_frame(frame, text, budget)
+}
+
+pub(crate) fn snapshot_token_editable(
+    token: &TokenElement,
+    text: &str,
+    budget: std::time::Duration,
+) -> Option<WrittenEditable> {
+    native::snapshot_editable_ref(token.object().ok()?, text, budget)
+}
+
+pub(crate) fn read_readback_ref(
+    object_ref: &native::ObjectRef,
+    budget: std::time::Duration,
+) -> crate::type_text_readback::ReadbackValue {
+    native::read_readback_ref(object_ref, budget)
+}
+
 /// [`set_value`] on the token's element. `Err` messages starting with
 /// [`native::NO_VALUE_ROUTE`] mean the element has no accessibility write
 /// route at all.
@@ -1087,6 +1134,7 @@ pub(crate) fn x11_property_tree(
         nodes_pending: 0,
         bounds_complete: true,
         frame_suppressed: None,
+        web_content_pending: false,
         elapsed_ms: 0,
     }
 }
@@ -1177,6 +1225,7 @@ mod budget_tests {
             truncation,
             bounds_complete: false,
             bounds_suppressed: None,
+            web_content_pending: false,
             elapsed: std::time::Duration::from_millis(1234),
         }
     }

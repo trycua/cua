@@ -202,20 +202,17 @@ impl Gcp {
     }
 
     fn issuer(&self) -> Result<Arc<dyn IssuerClient>> {
-        let mut slot = self.issuer.lock().expect("gcp issuer");
-        if let Some(i) = slot.as_ref() {
-            return Ok(i.clone());
-        }
-        let i: Arc<dyn IssuerClient> =
-            Arc::new(crate::federation::HttpIssuer::from_env().ok_or_else(|| {
-                Error::Cloud(
-                    "gcp: this Google Cloud link signs in through Cua, and this device has no \
-                     Cua sign-in yet (run `cua auth login`)"
-                        .into(),
-                )
-            })?);
-        *slot = Some(i.clone());
-        Ok(i)
+        self.issuer
+            .lock()
+            .expect("gcp issuer")
+            .clone()
+            .ok_or_else(|| {
+                Error::Cloud(format!(
+                    "gcp: {}; reconnect Google Cloud using your local gcloud CLI credentials \
+                 (`cua cloud connect gcp`)",
+                    crate::federation::RETIRED_MESSAGE
+                ))
+            })
     }
 
     /// The token exchange of an OIDC connection for `purpose` (`None`: a

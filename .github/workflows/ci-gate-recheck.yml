@@ -44,7 +44,6 @@ on:
       - "CI: cua-driver Valgrind"
       - "CI: microVMs"
       - "CI: OCI images as Spaces"
-      - "CI: cua-oidc"
       - "CI: Cua Perception release contract"
       - "CI: cua proto contract"
       - "CI: cua-relay image"

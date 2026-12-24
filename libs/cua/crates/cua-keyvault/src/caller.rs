@@ -14,9 +14,11 @@
 //! - Linux: `SO_PEERCRED` pid and uid, then `/proc/<pid>/exe`. Same-user
 //!   processes can ptrace each other there, so the identity is marked
 //!   `os_verified: false` and third-party callers still need consent. Cua
-//!   itself is recognised by where it is installed: an executable inside a
+//!   itself is recognised by where it is installed — an executable inside a
 //!   Cua install root (`/opt/Cua Spaces`, the `.deb`'s) that no one but root
-//!   can change ([`TrustPolicy::linux_first_party_roots`]).
+//!   can change ([`TrustPolicy::linux_first_party_roots`]) — or, for an
+//!   official AppImage outside those roots, by matching its read-only FUSE
+//!   mount and build-stamped SHA-256 bundle pin ([`crate::linux_appimage`]).
 //! - Windows: the named pipe's client process id, then its image file's
 //!   Authenticode signature ([`crate::winpeer`]). Cua is the code signed by
 //!   the same publisher as this process ([`TrustPolicy::windows_publisher`]).
@@ -460,25 +462,67 @@ mod linux {
         // connection to (red-team F14, connect-time credentials).
         //
         // Pin the process with a pidfd where the kernel supports it: it refers
-        // to that exact process, so a pid recycled after connect is caught (the
-        // open fails). Best effort: old kernels lack the syscall.
-        let _pidfd = PidFd::open(cred.pid);
+        // to that exact process, so a pid recycled after connect is caught.
+        // Only `ENOSYS` (old kernels lacking `pidfd_open(2)`) falls back to
+        // best-effort `/proc` checks; `ESRCH` and other errors fail closed.
+        let pidfd = match PidFd::open(cred.pid) {
+            PidFdOpen::Opened(fd) => Some(fd),
+            PidFdOpen::Unsupported => None,
+            PidFdOpen::Failed(e) => {
+                return Err(PeerError::Unavailable(format!(
+                    "pidfd_open failed for pid {}: {e}",
+                    cred.pid
+                )));
+            }
+        };
         // The pid->exe mapping is advisory: `/proc/<pid>/exe` can change if the
         // process execs. Read it twice and only trust a stable answer, so an
         // exec race between the reads drops the first-party claim rather than
         // silently trusting a swapped image (red-team F14, TOCTOU).
         let read_exe = || {
-            std::fs::read_link(format!("/proc/{}/exe", cred.pid))
-                .ok()
+            (cred.pid > 0)
+                .then(|| std::fs::read_link(format!("/proc/{}/exe", cred.pid)).ok())
+                .flatten()
                 .map(|p| p.to_string_lossy().into_owned())
         };
-        let path = match (read_exe(), read_exe()) {
+        let path_before = read_exe();
+        // Skip AppImage probing (and never open an untrusted peer's
+        // `/proc/<pid>/exe`) unless this process itself is an AppImage daemon
+        // or mounted AppImage app (never a root-protected `.deb` or
+        // `SelfRole::Other`) sharing the peer's mount and user namespaces.
+        let needs_appimage = !policy.is_test_policy
+            && path_before.as_deref().is_some_and(|p| {
+                !p.ends_with(" (deleted)") && !linux_first_party(p, policy, root_protected)
+            })
+            && crate::linux_appimage::self_can_verify_appimage(ours, policy, root_protected)
+            && crate::linux_appimage::peer_shares_namespaces(cred.pid);
+        let start_before = needs_appimage
+            .then(|| crate::linux_appimage::read_proc_start_time(cred.pid))
+            .flatten();
+        let exe_file = needs_appimage
+            .then(|| crate::linux_appimage::open_peer_exe(cred.pid))
+            .flatten();
+        let path_after = read_exe();
+        let path = match (path_before, path_after) {
             (Some(a), Some(b)) if a == b => Some(a),
             _ => None,
         };
-        let first_party = path
-            .as_deref()
-            .is_some_and(|p| linux_first_party(p, policy, root_protected));
+        let first_party = match path.as_deref() {
+            Some(p) if linux_first_party(p, policy, root_protected) => true,
+            Some(p) if needs_appimage => exe_file.is_some_and(|file| {
+                crate::linux_appimage::is_verified_appimage_peer(
+                    cred.pid,
+                    ours,
+                    p,
+                    file,
+                    start_before,
+                    pidfd.as_ref().map(|p| p.0),
+                    policy,
+                    root_protected,
+                )
+            }),
+            _ => false,
+        };
         Ok(CallerIdentity {
             pid: cred.pid,
             uid: cred.uid,
@@ -491,19 +535,41 @@ mod linux {
         })
     }
 
-    /// An owned pidfd (`pidfd_open(2)`), closed on drop. Best effort: `open`
-    /// returns `None` on kernels without the syscall.
+    /// Outcome of `pidfd_open(2)`.
+    enum PidFdOpen {
+        /// Kernel pinned the process to this owned pidfd.
+        Opened(PidFd),
+        /// Kernel lacks `pidfd_open(2)` (`ENOSYS`); caller falls back to
+        /// best-effort `/proc` checks.
+        Unsupported,
+        /// `ESRCH` (process exited) or another kernel error: fail closed.
+        Failed(std::io::Error),
+    }
+
+    /// An owned pidfd (`pidfd_open(2)`), closed on drop.
     struct PidFd(std::os::fd::RawFd);
 
     impl PidFd {
-        fn open(pid: i32) -> Option<Self> {
-            // SAFETY: pidfd_open(2) with flags 0 takes a pid and returns a new
-            // fd (or -1); it shares no memory with us.
-            let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        fn open(pid: i32) -> PidFdOpen {
+            if pid <= 0 {
+                return PidFdOpen::Failed(std::io::Error::from_raw_os_error(libc::EINVAL));
+            }
+            // SAFETY: `pidfd_open(2)` takes `(pid_t, unsigned int)` and returns
+            // a new fd or -1; explicit casts ensure exact variadic ABI widths
+            // across Linux targets. It shares no memory with us.
+            #[allow(clippy::unnecessary_cast)]
+            let fd = unsafe {
+                libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0 as libc::c_uint)
+            };
             if fd < 0 {
-                None
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::ENOSYS) {
+                    PidFdOpen::Unsupported
+                } else {
+                    PidFdOpen::Failed(err)
+                }
             } else {
-                Some(PidFd(fd as std::os::fd::RawFd))
+                PidFdOpen::Opened(PidFd(fd as std::os::fd::RawFd))
             }
         }
     }

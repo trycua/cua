@@ -59,6 +59,7 @@ R = "libs/cua-driver/rust/crates/"
         ".github/workflows/e2e-rust-standalone-browsers.yml",
         ".github/scripts/cua_driver_e2e_gate_paths.py",
         ".github/scripts/cua_driver_certification.py",
+        ".github/scripts/cua_driver_pr_gate.py",
         ".github/scripts/cua_driver_release_pr_skip.py",
     ],
 )

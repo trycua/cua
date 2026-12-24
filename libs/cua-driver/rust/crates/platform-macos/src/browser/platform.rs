@@ -972,7 +972,7 @@ pub(super) fn parse_loopback_lsof_ports(text: &str) -> Vec<u16> {
     ports
 }
 
-async fn loopback_ports_for_pid(pid: i64) -> Result<Vec<u16>, BrowserRefusal> {
+pub(super) async fn loopback_ports_for_pid(pid: i64) -> Result<Vec<u16>, BrowserRefusal> {
     let output = tokio::process::Command::new(super::lsof_program())
         .args([
             "-a",
@@ -1232,9 +1232,8 @@ impl BrowserPlatform for MacOsBrowserPlatform {
         // also activates it: its New Tab action does, and its address bar
         // only navigates on real keystrokes.
         Some(
-            "Chrome brings itself to the front to show its \"Allow remote debugging?\" prompt \
-             whenever a new DevTools connection opens (sessions then share that one connection), \
-             and turning remote debugging on needs Chrome in front",
+            "The browser can bring itself to the front to show its \"Allow remote debugging?\" \
+             prompt when a new DevTools connection opens",
         )
     }
 
@@ -1276,7 +1275,7 @@ impl BrowserPlatform for MacOsBrowserPlatform {
                 // Electron apps ship under their own name and bundle id
                 // (Obsidian is md.obsidian), so the bundled Electron Framework
                 // is what identifies them.
-                let electron_app = super::ElectronJs::is_electron(pid as i32);
+                let electron_app = super::is_electron(pid as i32);
                 (app, fallback_name, fallback_bundle_id, electron_app)
             })
             .await

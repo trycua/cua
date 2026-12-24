@@ -281,23 +281,21 @@ impl Tool for GetWindowStateTool {
         // hosts every sandboxed app's Open/Save panel in
         // `com.apple.appkit.xpc.openAndSavePanelService`, so the owner-mismatch
         // shape is routine, and the caller must be told the real owner pid.
+        let owner = match tokio::task::spawn_blocking(move || {
+            crate::windows::resolve_window_owner(pid, window_id)
+        })
+        .await
         {
-            let owner = match tokio::task::spawn_blocking(move || {
-                crate::windows::resolve_window_owner(pid, window_id)
-            })
-            .await
-            {
-                Ok(owner) => owner,
-                Err(e) => {
-                    return ToolResult::error(format!(
-                        "window ownership lookup for window_id {window_id} failed: {e}"
-                    ))
-                }
-            };
-            if let Some(scope) = crate::ax::window_scope::scope_from_owner(&owner) {
-                if let Some(refusal) = window_scope_refusal(pid, window_id, &scope) {
-                    return refusal;
-                }
+            Ok(owner) => owner,
+            Err(e) => {
+                return ToolResult::error(format!(
+                    "window ownership lookup for window_id {window_id} failed: {e}"
+                ))
+            }
+        };
+        if let Some(scope) = crate::ax::window_scope::scope_from_owner(&owner) {
+            if let Some(refusal) = window_scope_refusal(pid, window_id, &scope) {
+                return refusal;
             }
         }
 
@@ -410,12 +408,13 @@ impl Tool for GetWindowStateTool {
             // for an AX call that ignores the per-element messaging timeout
             // (dropping a spawn_blocking JoinHandle cannot cancel it).
             let walk_future = tokio::task::spawn_blocking(move || {
-                let tree = crate::ax::tree::walk_tree_budgeted(
+                let tree = crate::ax::tree::walk_tree_with_web_content(
                     pid,
-                    Some(window_id),
+                    Some((window_id, owner)),
                     q.as_deref(),
                     max_depth,
                     cua_driver_core::walk_budget::WalkBudget::new(timeout_ms, max_elements),
+                    true,
                 );
                 let payload = crate::ax::snapshot::AxSnapshot::from_nodes(&tree.nodes);
                 (tree, payload)
@@ -553,7 +552,9 @@ impl Tool for GetWindowStateTool {
                             .put_image(session_id.as_deref(), pid, read);
                     }
                     if !observation_only {
-                        screenshot_resize_scale = Some(orig_w as f64 / w as f64);
+                        screenshot_resize_scale = Some(
+                            cua_driver_core::element_frame::capture_scale((w, h), (orig_w, orig_h)),
+                        );
                     }
                     Some((png, file_path, w, h, orig_w, orig_h, bounds, scale))
                 }
@@ -575,6 +576,9 @@ impl Tool for GetWindowStateTool {
 
         // Capture screenshot dimensions before consuming.
         let screenshot_dims = screenshot.as_ref().map(|(_, _, w, h, _, _, _, _)| (*w, *h));
+        let screenshot_original_dims = screenshot
+            .as_ref()
+            .map(|(_, _, _, _, orig_w, orig_h, _, _)| (*orig_w, *orig_h));
         let screenshot_file_path = screenshot
             .as_ref()
             .and_then(|(_, fp, _, _, _, _, _, _)| fp.clone());
@@ -953,6 +957,16 @@ impl Tool for GetWindowStateTool {
         if let Some((sw, sh)) = screenshot_dims {
             structured["screenshot_width"] = serde_json::json!(sw);
             structured["screenshot_height"] = serde_json::json!(sh);
+            if let Some(orig) = screenshot_original_dims {
+                cua_driver_core::element_frame::publish_frame_dimensions(
+                    &mut structured,
+                    (sw, sh),
+                    orig,
+                );
+            }
+            if !observation_only {
+                cua_driver_core::element_frame::publish_coordinate_space(&mut structured, sw, sh);
+            }
             // Surface 7: emit an explicit `screenshot_mime_type` on the
             // structured payload so consumers don't have to sniff the magic
             // bytes off the base64 PNG (`iVBOR` = PNG, `/9j/` = JPEG) to
@@ -1026,6 +1040,7 @@ impl Tool for GetWindowStateTool {
                 cua_driver_core::window_inspection::BrowserChromeCaptureCoverage::MayBeIncomplete,
             ),
         );
+        cua_driver_core::element_frame::publish_window_coordinate_frame(&mut structured);
         if display_only {
             cua_driver_core::window_state_view::mark_display_only(&mut structured);
         }
@@ -2145,6 +2160,56 @@ mod tests {
                 "parent_index": 0
             })
         );
+    }
+
+    #[test]
+    fn actionless_axlink_publishes_token_and_metadata_without_enabled_false() {
+        let mut inline_link = node(
+            Some(0),
+            "AXLink",
+            Some("Manage Hide My Email..."),
+            2,
+            None,
+            Some([100.0, 200.0, 160.0, 16.0]),
+            vec![],
+        );
+        inline_link.description = Some("Opens Hide My Email".into());
+        inline_link.url =
+            Some("x-apple.systempreferences:com.apple.preferences.AppleIDPrefPane".into());
+        inline_link.enabled = None;
+
+        let mut disabled_link = node(
+            Some(1),
+            "AXLink",
+            Some("Disabled Link"),
+            2,
+            None,
+            Some([100.0, 230.0, 120.0, 16.0]),
+            vec!["AXPress".into()],
+        );
+        disabled_link.enabled = Some(false);
+
+        let zero_size_link = node(None, "AXLink", Some("Hidden Link"), 2, None, None, vec![]);
+
+        let nodes = vec![inline_link, disabled_link, zero_size_link];
+        let elements = build_elements_array_with_token(&nodes, Some(5));
+        assert_eq!(elements.len(), 2);
+        assert!(elements[0]["element_token"].as_str().is_some());
+        assert_eq!(elements[0]["role"], "AXLink");
+        assert_eq!(elements[0]["title"], "Manage Hide My Email...");
+        assert_eq!(elements[0]["description"], "Opens Hide My Email");
+        assert_eq!(elements[0]["label"], "Manage Hide My Email...");
+        assert_eq!(
+            elements[0]["url"],
+            "x-apple.systempreferences:com.apple.preferences.AppleIDPrefPane"
+        );
+        assert!(elements[0].get("enabled").is_none());
+        assert_eq!(elements[1]["enabled"], false);
+        assert_eq!(elements[1]["actions"], serde_json::json!(["AXPress"]));
+
+        let observations = build_observations(&nodes);
+        assert_eq!(observations.len(), 1);
+        assert_eq!(observations[0].label.as_deref(), Some("Hidden Link"));
     }
 
     #[test]

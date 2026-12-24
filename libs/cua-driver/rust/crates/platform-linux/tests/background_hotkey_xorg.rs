@@ -43,8 +43,8 @@ fn background_hotkey_to_an_inactive_qt_window_fires_or_refuses() {
             }
             let before = qt.read()["mark"].as_i64().unwrap();
             let result = rt.block_on(registry.invoke(
-                "hotkey",
-                json!({"pid": qt.pid(), "window_id": qt.window, "keys": ["ctrl", "m"]}),
+                "press_key",
+                json!({"pid": qt.pid(), "window_id": qt.window, "key": "m", "modifiers": ["ctrl"]}),
             ));
             let after = qt.settled()["mark"].as_i64().unwrap();
             eprintln!(

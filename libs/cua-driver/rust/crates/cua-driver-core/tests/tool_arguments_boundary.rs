@@ -153,9 +153,9 @@ async fn non_object_arguments_for_a_session_selecting_tool_are_rejected_not_pani
 
 #[tokio::test]
 async fn non_object_arguments_for_an_ordinary_tool_are_rejected_before_dispatch() {
-    let registry = registry_with("get_screen_size");
+    let registry = registry_with("get_desktop_state");
     let result = registry
-        .invoke_with_context("get_screen_size", json!("nope"), unrestricted_context())
+        .invoke_with_context("get_desktop_state", json!("nope"), unrestricted_context())
         .await;
     assert_eq!(result.is_error, Some(true));
     assert_eq!(
@@ -166,7 +166,7 @@ async fn non_object_arguments_for_an_ordinary_tool_are_rejected_before_dispatch(
 
 #[tokio::test]
 async fn unknown_tool_still_wins_over_malformed_arguments() {
-    let registry = registry_with("get_screen_size");
+    let registry = registry_with("get_desktop_state");
     let result = registry
         .invoke_with_context("no_such_tool", json!(true), unrestricted_context())
         .await;

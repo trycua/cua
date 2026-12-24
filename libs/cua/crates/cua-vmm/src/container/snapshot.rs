@@ -1028,8 +1028,18 @@ impl super::ContainerRuntime {
     ) -> Result<()> {
         let mut spec = rec.start_spec(name);
         spec.container_runtime = Some("runsc".into());
-        self.create(name, &rec.image_id, &spec, labels, None, Some(&rec.dir))
-            .await
+        let _ = self
+            .create(
+                name,
+                &rec.image_id,
+                &spec,
+                labels,
+                None,
+                Some(&rec.dir),
+                super::CreateEgress::Existing { resolv_key: None },
+            )
+            .await?;
+        Ok(())
     }
 
     /// The golden checkpoint that serves `spec` (a fresh start of `reference`),

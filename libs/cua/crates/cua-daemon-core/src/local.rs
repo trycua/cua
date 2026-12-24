@@ -72,6 +72,7 @@ fn pick_owner<R>(
 fn rt_err(e: VmmError) -> RuntimeError {
     match e {
         VmmError::NotFound(n) => RuntimeError::NotFound(n),
+        VmmError::AlreadyExists(n) => RuntimeError::AlreadyExists(n),
         VmmError::UnsupportedImage { reason, .. } => RuntimeError::UnsupportedImage(reason),
         VmmError::InsufficientDisk(d) => RuntimeError::InsufficientDisk(d.to_string()),
         VmmError::HostCapacity(m) => RuntimeError::HostCapacity(m),
@@ -2459,6 +2460,9 @@ impl VmmLocal {
         if spec.ephemeral {
             s = s.label(cua_vmm::container::LABEL_EPHEMERAL, "true");
         }
+        if let Some(cid) = spec.create_id.as_deref().filter(|id| !id.is_empty()) {
+            s = s.label(cua_vmm::LABEL_CREATE, cid);
+        }
         s.env = spec.env.clone();
         s.command = spec.command.clone().filter(|c| !c.is_empty());
         if spec.headless && has_spacesd {
@@ -2747,7 +2751,15 @@ impl LocalRuntime for VmmLocal {
                 && let Err(e) = rt.set_egress(&inst.name, &s.egress).await
             {
                 // Never hand out a Space without its policy.
-                let _ = rt.delete(&inst.name).await;
+                if let Some(cid) = s
+                    .labels
+                    .get(cua_vmm::LABEL_CREATE)
+                    .filter(|v| !v.is_empty())
+                {
+                    let _ = rt.delete_if_owned(&inst.name, cid).await;
+                } else {
+                    let _ = rt.delete(&inst.name).await;
+                }
                 return Err(rt_err(e));
             }
             tracing::debug!(
@@ -3174,6 +3186,45 @@ impl LocalRuntime for VmmLocal {
     async fn delete(&self, name: &str) -> RuntimeResult<()> {
         let (_, rt) = self.owner(name).await?;
         rt.delete(name).await.map_err(rt_err)
+    }
+
+    async fn delete_if_owned(
+        &self,
+        name: &str,
+        create_id: &str,
+    ) -> RuntimeResult<cua_sandbox_core::DeleteOwned> {
+        use cua_sandbox_core::DeleteOwned;
+        let asks = Self::backends().into_iter().map(|kind| async move {
+            let rt = self.runtime(kind).await.ok()?;
+            // Check status first so stopped engines (Lume, built-in Linux VM,
+            // Apple Containerization) are not started just to answer NotFound.
+            match rt.status(name).await {
+                Ok(_) => Some(rt.delete_if_owned(name, create_id).await.map_err(rt_err)),
+                Err(VmmError::NotFound(_)) => None,
+                Err(_) => None,
+            }
+        });
+        let mut saw_not_owned = false;
+        let mut last_err = None;
+        for res in futures_util::future::join_all(asks)
+            .await
+            .into_iter()
+            .flatten()
+        {
+            match res {
+                Ok(DeleteOwned::Deleted) => return Ok(DeleteOwned::Deleted),
+                Ok(DeleteOwned::NotOwned) => saw_not_owned = true,
+                Ok(DeleteOwned::NotFound) => {}
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if saw_not_owned {
+            Ok(DeleteOwned::NotOwned)
+        } else if let Some(e) = last_err {
+            Err(e)
+        } else {
+            Ok(DeleteOwned::NotFound)
+        }
     }
 
     async fn endpoints(&self, name: &str) -> RuntimeResult<LocalEndpoints> {
@@ -4878,6 +4929,7 @@ mod tests {
             mounts: vec![],
             forkable: false,
             keep_files: None,
+            create_id: None,
         };
         let got = VmmLocal::default().prepare(&spec).await;
         cua_image::resolve::set_source(None);
@@ -5662,6 +5714,14 @@ mod external_doctor_tests {
             rows[2].0.detail.starts_with("ignored: "),
             "{}",
             rows[2].0.detail
+        );
+    }
+
+    #[test]
+    fn rt_err_maps_already_exists() {
+        assert_eq!(
+            super::rt_err(super::VmmError::AlreadyExists("box".into())),
+            super::RuntimeError::AlreadyExists("box".into())
         );
     }
 }

@@ -42,13 +42,13 @@ pub enum RestoreMode {
 pub struct ForegroundPolicy {
     /// `type_text`.
     pub typing: RestoreMode,
-    /// `press_key` and `hotkey`.
+    /// `press_key` with or without modifiers.
     pub key: RestoreMode,
     /// `click`.
     pub click: RestoreMode,
-    /// `double_click`, `scroll` and `drag`.
+    /// Double clicks, `scroll` and `drag`.
     pub gesture: RestoreMode,
-    /// `right_click` and `set_value`, whose input opens a menu or popup that
+    /// Right clicks and `set_value`, whose input opens a menu or popup that
     /// giving focus back would close. The X11 restore detects that popup and
     /// keeps the target focused; the Wayland adapters cannot.
     pub menu: RestoreMode,
@@ -382,7 +382,7 @@ pub fn with_x11_foreground<T>(
         .map(FocusSnapshot::previous)
         .unwrap_or_default();
     let borrowed = saved.id != 0 && saved.id != xid;
-    let batched = cua_driver_core::step_pacing::in_batch();
+    let batched = cua_driver_core::pacing::in_batch();
     let worker = Worker::begin_with_modal_guard(
         target,
         saved,

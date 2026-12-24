@@ -478,40 +478,15 @@ fn harness_winui3_type_text_preserves_isolated_cursor_glide() {
             .expect("WinUI3 main window not found");
         wait_for_winui3_ready(&mut driver, pid, wid);
 
-        let enable = driver.call(
-            "set_agent_cursor_enabled",
-            serde_json::json!({"enabled": true}),
-        );
-        assert!(
-            !enable.is_error(),
-            "set_agent_cursor_enabled failed: {}",
-            enable.text()
-        );
-        let theme = driver.call(
-            "set_agent_cursor_theme",
+        let cursor = driver.call(
+            "set_agent_cursor",
             serde_json::json!({
-                "theme_id": "cua.default",
-                "reduced_motion": "off"
+                "enabled": true,
+                "theme": {"theme_id": "cua.default", "reduced_motion": "off"},
+                "motion": {"timing": "calm", "glide_duration_ms": 0, "idle_hide_ms": 0}
             }),
         );
-        assert!(
-            !theme.is_error(),
-            "set_agent_cursor_theme failed: {}",
-            theme.text()
-        );
-        let motion = driver.call(
-            "set_agent_cursor_motion",
-            serde_json::json!({
-                "timing": "calm",
-                "glide_duration_ms": 0,
-                "idle_hide_ms": 0
-            }),
-        );
-        assert!(
-            !motion.is_error(),
-            "set_agent_cursor_motion failed: {}",
-            motion.text()
-        );
+        assert!(!cursor.is_error(), "cursor setup failed: {}", cursor.text());
         wait_for_calm_cursor_config(&mut driver);
 
         let (_, passed) = run_with_background_oracles(
@@ -546,8 +521,8 @@ fn harness_winui3_type_text_preserves_isolated_cursor_glide() {
                     warmup.text()
                 );
                 let target = wait_for_cursor_settled(driver, Duration::from_secs(4));
-                let screen = driver.call("get_screen_size", serde_json::json!({}));
-                assert!(!screen.is_error(), "get_screen_size failed: {}", screen.text());
+                let screen = driver.call("get_desktop_state", serde_json::json!({"metadata_only":"display"}));
+                assert!(!screen.is_error(), "display metadata failed: {}", screen.text());
                 let screen_w = screen.structured()["width"].as_f64().unwrap_or(1280.0);
                 let left_x = target.0 - 320.0;
                 let right_x = target.0 + 320.0;
@@ -595,12 +570,12 @@ fn harness_winui3_type_text_preserves_isolated_cursor_glide() {
                     );
 
                     let move_away = driver.call(
-                        "move_cursor",
-                        serde_json::json!({"x": start.0, "y": start.1}),
+                        "click",
+                        serde_json::json!({"button":"none", "x": start.0, "y": start.1}),
                     );
                     assert!(
                         !move_away.is_error(),
-                        "move_cursor to start failed: {}",
+                        "Hover to start failed: {}",
                         move_away.text()
                     );
                     wait_for_cursor_near(driver, start, Duration::from_secs(4));

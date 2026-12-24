@@ -1,0 +1,41 @@
+name: "CD: Resume Driver staging"
+
+on:
+  status:
+  # A status delivered while CD is still finishing may find no completed
+  # attempt to resume. Check once more on completion, including rebuilds.
+  workflow_run:
+    workflows: ["CD: Cua Driver (cross-platform)"]
+    types: [completed]
+
+permissions:
+  contents: read
+  statuses: read
+  actions: write
+
+jobs:
+  resume:
+    if: >-
+      github.repository == 'trycua/cua' &&
+      ((github.event_name == 'status' && github.event.context == 'staging-smoke/cua-driver' &&
+        contains(fromJSON('["success","failure","error"]'), github.event.state)) ||
+       (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
+        ((github.event.workflow_run.event == 'push' && startsWith(github.event.workflow_run.head_branch, 'cua-driver-rs-v')) ||
+         (github.event.workflow_run.event == 'workflow_dispatch' && github.event.workflow_run.head_branch == 'main'))))
+    concurrency:
+      group: driver-staging-resume-${{ github.event.workflow_run.head_sha || github.event.sha }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # Use the event's default-branch workflow revision, never the status
+      # commit, CD checkout, artifact contents or an untrusted PR revision.
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Resume only the verified staging job and its dependents
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/cua_driver_staging.py resume

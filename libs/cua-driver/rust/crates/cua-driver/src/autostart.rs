@@ -610,7 +610,7 @@ mod platform {
 // ── CLI dispatcher ────────────────────────────────────────────────────────
 
 /// `cua-driver autostart <subcommand>` entry point. Prints user-facing
-/// output and exits the process via `std::process::exit` so the caller
+/// output and exits the process via `crate::cli::exit` so the caller
 /// (main) doesn't need to plumb back an exit code for every subcommand.
 pub fn run_autostart_cmd(subcommand: &str) {
     let (verb_result, success_text): (Result<()>, String) = match subcommand {
@@ -633,11 +633,11 @@ pub fn run_autostart_cmd(subcommand: &str) {
         "status" => match status() {
             Ok(s) => {
                 println!("{}", s.tag());
-                std::process::exit(0);
+                crate::cli::exit(0);
             }
             Err(e) => {
                 eprintln!("cua-driver autostart status: {e}");
-                std::process::exit(1);
+                crate::cli::exit(1);
             }
         },
         "kick" => (
@@ -650,17 +650,17 @@ pub fn run_autostart_cmd(subcommand: &str) {
         other => {
             eprintln!("Unknown autostart subcommand: {other:?}");
             eprintln!("Usage: cua-driver autostart {{enable|disable|status|kick}}");
-            std::process::exit(64);
+            crate::cli::exit(64);
         }
     };
     match verb_result {
         Ok(()) => {
             println!("{success_text}");
-            std::process::exit(0);
+            crate::cli::exit(0);
         }
         Err(e) => {
             eprintln!("cua-driver autostart {subcommand}: {e}");
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }

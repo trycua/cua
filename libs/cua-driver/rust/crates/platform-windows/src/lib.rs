@@ -58,10 +58,6 @@ mod keycodes;
 // pass that lives in this commit).
 pub mod lparam;
 
-/// UIA / `WM_NCHITTEST` / `IDC_*` -> cursor shape tables for presence (pure,
-/// every host).
-pub mod pointer_shape_map;
-
 #[cfg(target_os = "windows")]
 pub mod pointer_shape;
 
@@ -86,6 +82,12 @@ mod process_selection;
 // Pure restore rule for foreground input turns; runs its table test on any host.
 #[cfg(any(target_os = "windows", test))]
 mod typing_turn;
+
+// Pure target-aware Chromium classification for hybrid native windows (e.g.
+// Win32/WPF/Office frames embedding CEF/WebView2 children); cfg-independent so
+// its unit tests run on any host.
+#[cfg(any(target_os = "windows", test))]
+mod hybrid_chromium;
 
 // Pure routing and refusal contract for untargeted background `type_text` on an
 // unfocused window; cfg-independent so its unit tests run on any host.
@@ -120,6 +122,11 @@ mod browser_installation_path;
 // any host.
 #[cfg(any(target_os = "windows", test))]
 mod explorer_handoff;
+
+// Pure packaged-app window discovery and bounded polling loop; cfg-independent
+// so its unit tests run on any host.
+#[cfg(any(target_os = "windows", test))]
+mod packaged_launch;
 
 // Pure launch-token decision and command-line quoting for isolated browsers;
 // cfg-independent so its unit tests run on any host.
@@ -231,18 +238,26 @@ pub fn register_tools() -> ToolRegistry {
 }
 
 pub fn register_tools_with_cursor(cfg: cursor_overlay::CursorConfig) -> ToolRegistry {
-    register_tools_with_cursor_and_provider(None, cfg)
+    register_tools_with_cursor_and_provider(None, cfg, false, None)
 }
 
 pub fn register_tools_with_cursor_and_provider(
     provider: Option<std::sync::Arc<dyn cua_driver_core::consent::ProtectedConsentProvider>>,
     cfg: cursor_overlay::CursorConfig,
+    host_owns_permission_ux: bool,
+    host_bundle_id: Option<String>,
 ) -> ToolRegistry {
-    if cfg.enabled {
-        overlay::init(cfg.clone());
+    let cursor_overlay_enabled = cfg.enabled;
+    if cursor_overlay_enabled {
+        overlay::init(cfg);
         overlay::run_on_thread();
     }
-    tools::build_registry_with_provider(provider)
+    tools::build_registry_with_provider_and_overlay(
+        provider,
+        host_owns_permission_ux,
+        host_bundle_id,
+        cursor_overlay_enabled,
+    )
 }
 
 #[cfg(test)]

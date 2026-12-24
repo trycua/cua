@@ -44,6 +44,14 @@ struct FakeRuntime {
     /// `start` creates the instance, then never returns (a boot a
     /// cancelled create cuts off).
     hang_start: Mutex<bool>,
+    /// Optional VNC/QMP endpoints returned alongside `port_map`.
+    vnc: Mutex<Option<String>>,
+    qmp: Mutex<Option<String>>,
+    /// When true, `resume` returns `LocalEndpoints::default()` so callers
+    /// must fall back to querying `endpoints()`.
+    empty_resume_endpoints: Mutex<bool>,
+    /// Optional power control reported for local `power_on`/`power_off`.
+    power: Mutex<Option<cua_sandbox_core::PowerControl>>,
 }
 
 impl FakeRuntime {
@@ -55,6 +63,8 @@ impl FakeRuntime {
         LocalEndpoints {
             host: "127.0.0.1".into(),
             ports: self.port_map.lock().unwrap().clone(),
+            vnc: self.vnc.lock().unwrap().clone(),
+            qmp: self.qmp.lock().unwrap().clone(),
             ..Default::default()
         }
     }
@@ -131,12 +141,21 @@ impl LocalRuntime for FakeRuntime {
     async fn resume(&self, name: &str) -> RuntimeResult<LocalInstance> {
         self.log(format!("resume {name}"));
         self.set(name, InstanceStatus::Running)?;
+        let endpoints = if *self.empty_resume_endpoints.lock().unwrap() {
+            LocalEndpoints::default()
+        } else {
+            self.endpoints()
+        };
         Ok(LocalInstance {
             name: name.into(),
             backend: "fake".into(),
             status: InstanceStatus::Running,
-            endpoints: self.endpoints(),
+            endpoints,
         })
+    }
+
+    fn power_control(&self, _runtime_type: &str) -> Option<cua_sandbox_core::PowerControl> {
+        *self.power.lock().unwrap()
     }
 
     async fn list(&self) -> RuntimeResult<Vec<LocalSummary>> {
@@ -397,6 +416,80 @@ async fn restart_waits_for_the_ready_probes() {
         "restart returned after {:?}, before the guest answered",
         t.elapsed()
     );
+}
+
+#[tokio::test]
+async fn restart_refreshes_api_vnc_qmp_and_exposed_ports_and_falls_back_to_endpoints() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = Arc::new(FakeRuntime::default());
+    *rt.power.lock().unwrap() = Some(cua_sandbox_core::PowerControl::Stop);
+    let old_api = closed_port();
+    let old_web = closed_port();
+    rt.map(3211, old_api);
+    rt.map(80, old_web);
+    *rt.vnc.lock().unwrap() = Some("127.0.0.1:5901".into());
+    *rt.qmp.lock().unwrap() = Some("127.0.0.1:4441".into());
+
+    let sbx = Sandboxes::builder()
+        .local(rt.clone())
+        .state_dir(dir.path())
+        .build();
+    sbx.create(
+        CreateOptions::new(ProviderKind::Local, "ghcr.io/trycua/linux:24.04")
+            .name("ephemeral-ports")
+            .service("web", 80),
+    )
+    .await
+    .unwrap();
+
+    // Restart returns new ephemeral host ports directly in `resume()`.
+    let new_api = closed_port();
+    let new_web = closed_port();
+    rt.map(3211, new_api);
+    rt.map(80, new_web);
+    *rt.vnc.lock().unwrap() = Some("127.0.0.1:5902".into());
+    *rt.qmp.lock().unwrap() = Some("127.0.0.1:4442".into());
+    sbx.restart("ephemeral-ports").await.unwrap();
+    match sbx.state().load("ephemeral-ports").unwrap() {
+        SandboxState::Local(l) => {
+            assert_eq!(l.api_port, new_api);
+            let ports = l.exposed_ports.unwrap();
+            assert_eq!(ports["3211"], new_api);
+            assert_eq!(ports["80"], new_web);
+            assert_eq!(l.vnc_port, Some(5902));
+            assert_eq!(l.qmp_port, Some(4442));
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // Restart whose `resume()` returns empty endpoints falls back to `endpoints()`.
+    *rt.empty_resume_endpoints.lock().unwrap() = true;
+    let fallback_api = closed_port();
+    let fallback_web = closed_port();
+    rt.map(3211, fallback_api);
+    rt.map(80, fallback_web);
+    sbx.restart("ephemeral-ports").await.unwrap();
+    match sbx.state().load("ephemeral-ports").unwrap() {
+        SandboxState::Local(l) => {
+            assert_eq!(l.api_port, fallback_api);
+            let ports = l.exposed_ports.unwrap();
+            assert_eq!(ports["3211"], fallback_api);
+            assert_eq!(ports["80"], fallback_web);
+        }
+        other => panic!("{other:?}"),
+    }
+
+    // `power_on` on an already-running sandbox refreshes endpoints from the runtime.
+    let running_api = closed_port();
+    rt.map(3211, running_api);
+    sbx.power_on("ephemeral-ports").await.unwrap();
+    match sbx.state().load("ephemeral-ports").unwrap() {
+        SandboxState::Local(l) => {
+            assert_eq!(l.api_port, running_api);
+            assert_eq!(l.exposed_ports.unwrap()["3211"], running_api);
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 #[tokio::test]

@@ -140,6 +140,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.scope.outputs.matrix) }}
+    permissions:
+      contents: read
+      actions: read
+    concurrency:
+      # The first hosted job builds. Keep both consumers queued off-runner.
+      group: >-
+        ${{ matrix.library == 'cua-driver' && matrix.platform == 'windows' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.repository.id
+            && format('windows-fast-driver-{0}-{1}', github.event.pull_request.number, github.sha)
+            || format('docs-{0}-{1}-{2}', github.run_id, matrix.library, matrix.platform) }}
+      queue: max
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     defaults:
@@ -172,17 +182,19 @@ jobs:
       # POSIX paths and line endings).
       - name: Test generator ownership
         run: node docs/node_modules/tsx/dist/cli.mjs --test scripts/docs-generators/runner.test.ts scripts/docs-generators/docs-version-stamp.test.ts scripts/docs-generators/cua-driver-platform.test.ts scripts/docs-generators/sandbox.test.ts
-      # Restore the release build that CI: cua-driver contract clients saves
-      # from main. Its MCP discovery job installs the same toolchain, so the
-      # cache key matches. Pull requests never save.
-      - uses: dtolnay/rust-toolchain@stable
+      # Match the toolchain and profile of MCP discovery on main.
+      - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
         if: matrix.library == 'cua-driver'
+      - uses: ./.github/actions/windows-fast-driver
+        if: matrix.library == 'cua-driver' && matrix.platform == 'windows'
+        id: windows-driver
       - uses: ./.github/actions/rust-cache
-        if: matrix.library == 'cua-driver'
+        if: matrix.library == 'cua-driver' && matrix.platform != 'windows'
         with:
           workspaces: "libs/cua-driver/rust -> target"
-          shared-key: mcp-client-discovery
-          save-if: false
+          shared-key: cua-driver-fast
+          fast-link: "true"
+          save-if: "false"
       - name: Install Linux build dependencies
         if: matrix.platform == 'linux' && matrix.library == 'cua-driver'
         uses: ./.github/actions/apt-install
@@ -204,7 +216,8 @@ jobs:
           workspaces: |
             libs/cua
             scripts/docs-generators/rustdoc-json
-          key: docs-${{ matrix.library }}
+          shared-key: libs-cua-core
+          save-if: "false"
       - name: Install Linux build dependencies (cua SDK)
         if: contains(fromJSON('["cua-cli","cua-sdk","cua-rust"]'), matrix.library)
         uses: ./.github/actions/apt-install
@@ -227,6 +240,8 @@ jobs:
         if: matrix.platform != 'windows'
         run: node docs/node_modules/tsx/dist/cli.mjs scripts/docs-generators/runner.ts --library ${{ matrix.library }} --check
       - name: Check generated reference in PowerShell
+        env:
+          CUA_DRIVER_BINARY: ${{ steps.windows-driver.outputs.binary }}
         if: matrix.platform == 'windows'
         shell: pwsh
         run: node docs/node_modules/tsx/dist/cli.mjs scripts/docs-generators/runner.ts --library cua-driver --check
@@ -236,6 +251,8 @@ jobs:
       # from here: download cua-driver-mcp-snapshot-<platform>, copy it over
       # scripts/docs-generators/cli-specs/, then regenerate the pages.
       - name: Regenerate from the native dump (for the artifact)
+        env:
+          CUA_DRIVER_BINARY: ${{ steps.windows-driver.outputs.binary }}
         id: native-dump
         if: always() && matrix.library == 'cua-driver'
         run: node docs/node_modules/tsx/dist/cli.mjs scripts/docs-generators/runner.ts --library cua-driver

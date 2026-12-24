@@ -116,11 +116,13 @@ pip install 'cua-sandbox[driver]==0.11.18'
 ```
 
 ```python test="container" id="typed-driver" prelude="image-desktop"
-from cua_driver import GetScreenSizeInput
+from cua_driver import GetDesktopStateInput
 
 async with Sandbox.ephemeral(image) as sb:
     async with sb.driver.connect() as driver:
-        result = await driver.get_screen_size(GetScreenSizeInput(session=None))
+        result = await driver.get_desktop_state(
+            GetDesktopStateInput(session=None, screenshot_out_file=None)
+        )
         print(result.text)
 ```
 

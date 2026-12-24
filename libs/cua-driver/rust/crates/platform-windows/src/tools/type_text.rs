@@ -38,7 +38,7 @@ impl Tool for TypeTextTool {
             // window's focused child — there's no UIA equivalent of
             // AXSelectedText wired up yet, so it's always the synthesis path.
             description: "Insert text at the focused control, or supply element_token to replace the UIA value. Use \
-                press_key or hotkey for special keys. Background WM_CHAR works on legacy Win32 controls. \
+                press_key with optional modifiers for special keys. Background WM_CHAR works on legacy Win32 controls. \
                 Use a token for XAML targets that drop it. Native ConsoleHost on Windows ARM64 refuses \
                 synthesized text.\n\
                 \n\
@@ -152,10 +152,7 @@ impl Tool for TypeTextTool {
                         "Pass either element_token (ax) or x,y (px) to type_text, not both.",
                     );
                 }
-                let from_zoom = args
-                    .get("from_zoom")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
+
                 if let Err(e) = focus_by_pixel(
                     &self.state,
                     pid,
@@ -165,7 +162,6 @@ impl Tool for TypeTextTool {
                     delivery.is_foreground(),
                     args.opt_str("session"),
                     args.opt_str("_session_id"),
-                    from_zoom,
                     false,
                 )
                 .await
@@ -178,7 +174,7 @@ impl Tool for TypeTextTool {
             }
         };
 
-        let _delay_ms = cua_driver_core::type_pacing::delay_from_args(&args);
+        let _delay_ms = cua_driver_core::pacing::delay_from_args(&args);
         let hwnd = match hwnd_opt {
             Some(h) => h,
             None => {
@@ -697,10 +693,8 @@ impl Tool for TypeTextTool {
                         TailPlan::Retype(tail) => {
                             // A target that took only part of the batch gets
                             // the rest one paced key at a time.
-                            post_res = post(
-                                &tail,
-                                delay_ms.max(cua_driver_core::type_pacing::TAIL_DELAY_MS),
-                            );
+                            post_res =
+                                post(&tail, delay_ms.max(cua_driver_core::pacing::TAIL_DELAY_MS));
                             std::thread::sleep(std::time::Duration::from_millis(40));
                             after = read(verify_idx);
                         }

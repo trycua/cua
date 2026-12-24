@@ -94,6 +94,11 @@ def test_native_job_sets_up_go_and_builds_netgw_for_all_six_targets() -> None:
     assert 'netgw/build.sh "native/${{ matrix.label }}"' in run
     assert "go mod download" in run
 
+    # Containerized Linux builds run as a different UID than the checkout;
+    # disabling Go's VCS stamping avoids exit 128 ("dubious ownership").
+    build_sh = (ROOT / "libs/cua/netgw/build.sh").read_text(encoding="utf-8")
+    assert "-buildvcs=false" in build_sh
+
 
 def test_native_job_signs_netgw_on_macos_and_windows() -> None:
     wf = _load_yaml(CD_WORKFLOW)
@@ -179,7 +184,7 @@ def test_publish_archives_include_netgw_for_all_six_platforms(tmp_path: Path) ->
                 assert {"cua-vz", "cua-microvm-init"} <= set(modes)
 
 
-@pytest.mark.parametrize("missing_label", ["darwin-arm64", "linux-x64-gnu", "win32-x64-msvc"])
+@pytest.mark.parametrize("missing_label", ["darwin-arm64", "linux-x64-gnu", "win32-x64-msvc", "win32-arm64-msvc"])
 def test_publish_cli_archive_fails_closed_when_netgw_is_missing(tmp_path: Path, missing_label: str) -> None:
     _populate_native_dirs(tmp_path, omit_netgw_for={missing_label})
     native_loop, cli_loop = _archive_loops()

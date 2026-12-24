@@ -2134,6 +2134,23 @@ mod engine_impl {
             Ok(())
         }
 
+        async fn delete_if_owned(&self, name: &str, create_id: &str) -> Result<crate::DeleteOwned> {
+            let outcome = {
+                let _busy = self.busy();
+                if !running() && !stopped_names().iter().any(|n| n == name) {
+                    return Ok(crate::DeleteOwned::NotFound);
+                }
+                self.engine()
+                    .await?
+                    .delete_if_owned(name, create_id)
+                    .await?
+            };
+            if outcome == crate::DeleteOwned::Deleted {
+                self.stop_if_idle().await;
+            }
+            Ok(outcome)
+        }
+
         async fn endpoints(&self, name: &str) -> Result<Endpoints> {
             match self.engine_if_running().await {
                 Some(rt) => rt.endpoints(name).await,

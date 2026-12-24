@@ -888,6 +888,7 @@ const createOptions = (strict: boolean) =>
     env: strict ? (WizardEnvShape as never) : optNull(WizardEnvShape),
     macosVmsRunning: optNull(num),
     pending: opt(bool),
+    hostsError: optNull(str),
   });
 const NewSpaceOptionsShape = ref("NewSpaceOptions", createOptions(false));
 

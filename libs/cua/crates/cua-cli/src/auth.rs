@@ -272,7 +272,9 @@ pub fn keychain(prompt: bool, forget: bool, out: &mut dyn Write) -> Result<i32, 
 
 /// `cua auth whoami`: who the signed-in Cua session is. The identity comes
 /// from the access token's claims; the Spaces API adds the plan and the
-/// number of teams, best effort.
+/// number of teams, best effort. Exits with the not-configured code (4)
+/// when no session is stored, and the unauthenticated code (6) when the
+/// session is rejected or cannot be refreshed.
 pub async fn whoami(json: bool, out: &mut dyn Write) -> Result<i32, CuaError> {
     let Some(token) = session_token(&Store::from_env()).await? else {
         if json {
@@ -280,7 +282,9 @@ pub async fn whoami(json: bool, out: &mut dyn Write) -> Result<i32, CuaError> {
         } else {
             util::hint_line(out, "Not logged in. Run 'cua auth login'.");
         }
-        return Ok(1);
+        return Ok(crate::exit_code(&CuaError::ProviderNotConfigured(
+            String::new(),
+        )));
     };
     let api = SpacesApiClient::current().map_err(crate::host::host_err)?;
     whoami_with(&api, &token, json, out).await

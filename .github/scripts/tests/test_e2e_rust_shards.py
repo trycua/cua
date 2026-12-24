@@ -47,54 +47,81 @@ def test_shared_shards_cover_every_host_once(platform: str) -> None:
 @pytest.mark.parametrize("platform", ["linux", "windows"])
 def test_desktop_jobs_read_the_shared_cache_without_competing_for_writes(platform: str) -> None:
     jobs = yaml.safe_load((WORKFLOWS / f"e2e-rust-{platform}.yml").read_text())["jobs"]
+    quick = "github.event_name == 'pull_request' || github.event_name == 'merge_group'"
     for name in ("shared", "native", "capture", "installer"):
-        cache = next(step["with"] for step in jobs[name]["steps"]
-                     if step.get("uses") == "./.github/actions/rust-cache")
-        assert cache["shared-key"] == "cua-driver-e2e-shared"
-        assert "key" not in cache
-        if name != "shared" or platform == "windows":
-            assert cache["save-if"] == "false"
+        caches = [step["with"] for step in jobs[name]["steps"]
+                  if step.get("uses") == "./.github/actions/rust-cache"]
+        if platform == "linux":
+            if name != "shared":
+                assert not caches
+                continue
+            assert len(caches) == 1
+            assert "matrix.shard.name != 'electron'" in next(
+                step["if"] for step in jobs[name]["steps"] if step.get("uses") == "./.github/actions/rust-cache")
+        elif name == "shared":
+            assert caches[:-1] == [{"shared-key": "cua-driver-fast", "preload": "true"}]
+        cache = caches[-1]
+        if name == "installer":
+            assert cache["shared-key"] == "${{ (" + quick + ") && 'cua-driver-fast' || 'cua-driver-e2e-browser' }}"
         else:
-            assert "matrix.shard.name != 'electron'" in cache["save-if"]
-        assert cache["fast-link"] == "${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}"
+            assert cache["shared-key"] == "cua-driver-e2e-shared"
+        assert "key" not in cache
+        assert cache["save-if"] == "false"
+        assert cache["fast-link"] == "${{ " + quick + " }}"
+    builds = [s for s in jobs["desktop-build"]["steps"] if s.get("uses") == "./.github/actions/rust-cache"]
+    if platform == "windows":
+        driver, tests = builds
+        assert driver["if"] == "matrix.part == 'driver' && github.event_name != 'pull_request'"
+        assert driver["with"]["shared-key"] == (
+            "${{ (" + quick + ") && 'cua-driver-fast' || 'cua-driver-e2e-browser' }}"
+        )
+        assert driver["with"]["fast-link"] == "${{ " + quick + " }}"
+        assert driver["with"]["save-if"] == "false"
+        assert tests["if"] == "matrix.part == 'tests'"
+        assert tests["with"]["shared-key"] == "cua-driver-e2e-shared"
+        assert "fast-link" not in tests["with"]
+    else:
+        build = builds[0]["with"]
+        assert build["shared-key"] == (
+            "${{ matrix.part == 'driver' && (" + quick + ") && 'cua-driver-fast' || 'cua-driver-e2e-shared' }}"
+        )
+        assert build["fast-link"] == "${{ " + quick + " }}"
+        assert "matrix.part == 'tests'" in build["save-if"]
     for event in ("pull_request", "merge_group"):
         assert f"github.event_name != '{event}'" in jobs["certify"]["if"]
 
 
-@pytest.mark.parametrize("platform,producer", [("linux", "installer"), ("windows", "desktop-build")])
-def test_native_and_capture_consume_the_same_run_driver(platform: str, producer: str) -> None:
+@pytest.mark.parametrize("platform", ["linux", "windows"])
+def test_native_and_capture_consume_the_same_run_driver(platform: str) -> None:
     jobs = yaml.safe_load((WORKFLOWS / f"e2e-rust-{platform}.yml").read_text())["jobs"]
-    uploads = [s["with"] for s in jobs[producer]["steps"] if "upload-artifact@" in s.get("uses", "")]
-    bundle = next(u for u in uploads if u["name"].startswith("desktop-"))
+    build = jobs["desktop-build"]
+    bundle = next(s["with"] for s in build["steps"] if "upload-artifact@" in s.get("uses", ""))
     prefix = f"desktop-{platform}-" + "${{ needs.source.outputs.sha }}"
-    assert bundle["name"] == prefix + ("-${{ matrix.part }}" if platform == "windows" else "")
+    assert bundle["name"] == prefix + "-${{ matrix.part }}"
     assert bundle["retention-days"] == 1 and bundle["if-no-files-found"] == "error"
     assert bundle["overwrite"] is True
     for name in ("native", "capture"):
         job = jobs[name]
-        assert producer in job["needs"]
+        assert "desktop-build" in job["needs"]
         assert "!failure()" in job["if"] and "!cancelled()" in job["if"]
         download = next(s for s in job["steps"] if s.get("uses") == "./.github/actions/download-fresh-artifact")
-        if platform == "linux":
-            assert download["with"]["name"] == bundle["name"]
-            assert download["with"]["path"] == str(Path(bundle["path"]).parent.as_posix())
-            assert "inputs.lane == 'all'" in download["if"]
-            assert download["if"] in job["env"]["CUA_E2E_PREBUILT_DRIVER"]
-            assert any(s.get("run") == "chmod +x " + bundle["path"] for s in job["steps"])
-        else:
-            assert download["with"]["pattern"] == prefix + "-*"
+        assert download["with"]["pattern"] == prefix + "-*"
+        assert "needs.desktop-build.result == 'success'" in job["if"]
+        if platform == "windows":
             assert job["env"]["CUA_E2E_DESKTOP"] == "${{ needs.source.outputs.desktop }}"
-            assert "needs.desktop-build.result == 'success'" in job["if"]
             assert "windows-latest" in str(jobs["source"]["steps"])
+    if platform == "linux":
+        assert "desktop-build" in jobs["installer"]["needs"]
+        installer = next(s for s in jobs["installer"]["steps"]
+                         if s.get("uses") == "./.github/actions/download-fresh-artifact")
+        assert installer["with"] == {"name": prefix + "-driver", "path": "${{ runner.temp }}"}
+        assert all("rust-cache" not in str(jobs[key]) for key in ("verify-skill", "installer", "native", "capture"))
+        assert "inputs.lane == 'installer' && !inputs.verify_skill" in build["strategy"]["matrix"]["exclude"][0]["part"]
 
 
 def test_fast_link_is_opt_in_and_macos_requires_a_quick_dispatch() -> None:
     action = yaml.safe_load((ROOT / ".github/actions/rust-cache/action.yml").read_text())
     assert action["inputs"]["fast-link"]["default"] == "false"
-    step = next(s for s in action["runs"]["steps"] if "CARGO_PROFILE_RELEASE_LTO" in s.get("run", ""))
-    assert step["if"] == "inputs.fast-link == 'true'"
-    assert "CARGO_PROFILE_RELEASE_LTO=off" in step["run"]
-    assert "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16" in step["run"]
     jobs = yaml.safe_load((WORKFLOWS / "e2e-rust-macos.yml").read_text())["jobs"]
     cache = next(s["with"] for s in jobs["build"]["steps"] if s.get("id") == "rust-cache")
     assert cache["fast-link"] == "${{ github.event_name == 'workflow_dispatch' && inputs.quick && inputs.mode == 'hosted' }}"
@@ -315,6 +342,6 @@ def test_quick_build_cannot_write_the_release_cache(tmp_path: Path) -> None:
     for fast, save in (("true", "false"), ("false", "true")):
         env = dict(os.environ, GITHUB_OUTPUT=str(out), WORKSPACES="", SHARED="cua-driver-e2e-shared",
                    REF="refs/heads/main", EVENT="workflow_dispatch", RUNNER_OS="Linux", RUNNER_ARCH="X64",
-                   RUNNER_TEMP=str(tmp_path), PR_SAVE="false", SAVE_IF="true", FAST_LINK=fast)
+                   RUNNER_TEMP=str(tmp_path), PR_SAVE="false", SAVE_IF="true", FAST_LINK=fast, PRELOAD="false")
         subprocess.run(["bash", "-c", plan["run"]], env=env, check=True)
         assert dict(row.split("=", 1) for row in out.read_text().splitlines())["save"] == save

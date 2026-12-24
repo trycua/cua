@@ -8,7 +8,9 @@ name: "CI: Cua Spaces for macOS (SwiftUI)"
 # with the Electron app's notch helper (libs/spaces-notch-swift), the Swift package's unit,
 # parity and snapshot tests, the app bundle (with Sparkle, and a launch
 # check), and the XCUITests (the bundle and the XCUITests run on a pull request
-# only when it changes a packaging path, see `changes`; always on main). Unsigned; the only secret is the optional
+# only when it changes a packaging path, see `changes`). Edits confined to the
+# three external installer fixtures run just the fake-HOME test. All other
+# main pushes run the bundle. Unsigned; the only secret is the optional
 # Sparkle key, for the appcast dry run. The Keyvault's live paths need a daemon and are not
 # exercised here (the view models run against a fake broker).
 #
@@ -26,11 +28,18 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "apps/cua-spaces-macos/**"
+      # Files copied into the fake HOME installer test outside the Mac app.
+      - "libs/cua-driver/scripts/_local-signing.sh"
+      - "apps/cua-spaces-web/scripts/build-core-wasm.mjs"
+      - "apps/cua-spaces/rust-toolchain.toml"
       - "libs/cua/crates/cua-spaces-app-core/**"
       # The shared keyboard shortcuts the core reads (palette.rs).
       - "apps/cua-spaces-web/src/lib/keybindings.json"
       - "libs/cua/crates/cua-spaces-ffi/**"
+      # The embedded app registers the daemon. Its integration tests are
+      # separate Cargo targets and do not go into the Swift library.
       - "libs/cua/crates/cua-spaces-ext/**"
+      - "!libs/cua/crates/cua-spaces-ext/tests/**"
       - "libs/cua/crates/cua-teleport/**"
       - "libs/cua/crates/cua-keyvault/**"
       - "libs/cua/crates/cua-sdk/**"
@@ -55,11 +64,16 @@ on:
     branches: [main]
     paths:
       - "apps/cua-spaces-macos/**"
+      # Files copied into the fake HOME installer test outside the Mac app.
+      - "libs/cua-driver/scripts/_local-signing.sh"
+      - "apps/cua-spaces-web/scripts/build-core-wasm.mjs"
+      - "apps/cua-spaces/rust-toolchain.toml"
       - "libs/cua/crates/cua-spaces-app-core/**"
       # The shared keyboard shortcuts the core reads (palette.rs).
       - "apps/cua-spaces-web/src/lib/keybindings.json"
       - "libs/cua/crates/cua-spaces-ffi/**"
       - "libs/cua/crates/cua-spaces-ext/**"
+      - "!libs/cua/crates/cua-spaces-ext/tests/**"
       - "libs/cua/crates/cua-teleport/**"
       - "libs/cua/crates/cua-keyvault/**"
       - "libs/cua/crates/cua-sdk/**"
@@ -102,46 +116,75 @@ jobs:
   # cold runner) must prove is packaging: the build scripts, the bundle's
   # resources and plists, the XcodeGen project and the UI tests, the Swift
   # package manifests and the pinned driver. A pull request runs that job only
-  # when it changes one of those paths. Every push to main and every manual run
-  # runs it, so any other change is checked after it merges, and a failure there
-  # alerts and opens an issue (ci-postmerge-issue.yml).
+  # when it changes one of those paths. Manual runs and main pushes that
+  # reach the app still run the bundle. Failures after merge alert and open
+  # an issue (ci-postmerge-issue.yml).
   changes:
     name: changes
     needs: quick
     if: ${{ !failure() && !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.quick.outputs.skip != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    permissions:
-      contents: read
-      pull-requests: read
-    defaults:
-      run:
-        working-directory: /tmp
     outputs:
       packaging: ${{ steps.scope.outputs.packaging }}
+      install_local: ${{ steps.scope.outputs.install_local }}
+      installer_only: ${{ steps.scope.outputs.installer_only }}
     steps:
+      # Compare the actual merge result with its base (or both ends of a
+      # push). Only the trees are needed. No PR/compare API file limits.
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        if: github.event_name != 'workflow_dispatch'
+        continue-on-error: true
+        with:
+          filter: blob:none
+          sparse-checkout: /.github/workflows/ci-cua-spaces-macos.yml
+          sparse-checkout-cone-mode: false
       - id: scope
         env:
-          GH_TOKEN: ${{ github.token }}
-          EVENT: ${{ github.event_name }}
-          REPO: ${{ github.repository }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
         run: |
           set -euo pipefail
           packaging=true
-          if [[ "$EVENT" == pull_request ]]; then
-            files=$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/files?per_page=100" --jq '.[].filename')
-            if grep -Eq '^(apps/cua-spaces-macos/(scripts/|Support/|UITests/|project\.yml$|Package\.swift$|Package\.resolved$|cua-driver\.release\.json$|BUNDLED_CUA_VERSION$|VERSION$)|libs/spaces-app-swift/scripts/|\.github/workflows/ci-cua-spaces-macos\.yml$)' <<<"$files"; then
-              packaging=true
-            else
+          install_local=true
+          installer_only=false
+          # Manual runs and unavailable comparisons keep full coverage.
+          # Disabling rename detection checks both the old and the new path.
+          if [[ -n "$BASE" && ! "$BASE" =~ ^0+$ ]] && git fetch --no-tags --depth=1 --filter=blob:none origin "$BASE"; then
+            if [[ "$GITHUB_EVENT_NAME" == pull_request ]] && git diff --quiet --no-renames "$BASE" HEAD -- \
+                apps/cua-spaces-macos/{scripts,Support,UITests,project.yml,Package.swift,Package.resolved,cua-driver.release.json,BUNDLED_CUA_VERSION,VERSION} \
+                libs/spaces-app-swift/scripts .github/workflows/ci-cua-spaces-macos.yml; then
               packaging=false
             fi
+            # install-local-test.sh copies the real scripts and two web build
+            # pins into its fixture, checks channel.rs and stubs the build.
+            external=(
+              libs/cua-driver/scripts/_local-signing.sh
+              apps/cua-spaces-web/scripts/build-core-wasm.mjs
+              apps/cua-spaces/rust-toolchain.toml
+            )
+            if git diff --quiet --no-renames "$BASE" HEAD -- \
+                apps/cua-spaces-macos/scripts/{install-local.sh,uninstall-local.sh,_local-common.sh,tests/install-local-test.sh} \
+                libs/cua/crates/cua-home/src/channel.rs .github/workflows/ci-cua-spaces-macos.yml "${external[@]}"; then
+              install_local=false
+            # The external files trigger this workflow only for install-local.
+            # If anything else changed, keep all the usual app checks.
+            elif git diff --quiet --no-renames "$BASE" HEAD -- "${external[@]/#/:(exclude)}"; then
+              installer_only=true
+            fi
           fi
-          echo "packaging=$packaging" | tee -a "$GITHUB_OUTPUT" "$GITHUB_STEP_SUMMARY"
+          {
+            echo "packaging=$packaging"
+            echo "install_local=$install_local"
+            echo "installer_only=$installer_only"
+          } | tee -a "$GITHUB_OUTPUT" "$GITHUB_STEP_SUMMARY"
 
   core:
-    needs: quick
-    if: ${{ !failure() && !cancelled() && ((github.event_name != 'pull_request' || !github.event.pull_request.draft) && (!startsWith(github.head_ref, 'release-please--branches--'))) && needs.quick.outputs.skip != 'true' }}
+    needs: [quick, changes]
+    if: >-
+      !failure() && !cancelled() && needs.quick.outputs.skip != 'true' &&
+      (github.event_name != 'pull_request' || !github.event.pull_request.draft) &&
+      !startsWith(github.head_ref, 'release-please--branches--') &&
+      needs.changes.outputs.installer_only != 'true'
     name: app core (Rust) + FFI mirror gate
     runs-on: ubuntu-24.04
     env:
@@ -156,6 +199,7 @@ jobs:
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: libs/cua
+          shared-key: libs-cua-core
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
       # The mirrors are generated from the core and committed. On a pull
@@ -205,8 +249,12 @@ jobs:
   # each compiling it (the checks that need the Rust toolchain compile only
   # the small bindgen tools).
   ffi:
-    needs: quick
-    if: ${{ !failure() && !cancelled() && ((github.event_name != 'pull_request' || !github.event.pull_request.draft) && (!startsWith(github.head_ref, 'release-please--branches--'))) && needs.quick.outputs.skip != 'true' }}
+    needs: [quick, changes]
+    if: >-
+      !failure() && !cancelled() && needs.quick.outputs.skip != 'true' &&
+      (github.event_name != 'pull_request' || !github.event.pull_request.draft) &&
+      !startsWith(github.head_ref, 'release-please--branches--') &&
+      needs.changes.outputs.installer_only != 'true'
     name: Cua Spaces app library (built once)
     runs-on: macos-26
     # Last 26 successful runs: median 57 minutes, p95 about 90, longest 93 (a
@@ -253,32 +301,43 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  # Reuse this Mac for installer-only changes. With ffi skipped, checkout
+  # and the fake-HOME test are the only steps it needs.
   swift-tests:
-    if: ${{ !failure() && !cancelled() && needs.ffi.result == 'success' && ((github.event_name != 'pull_request' || !github.event.pull_request.draft)) && needs.quick.outputs.skip != 'true' }}
+    if: >-
+      !failure() && !cancelled() && needs.quick.outputs.skip != 'true' &&
+      (github.event_name != 'pull_request' || !github.event.pull_request.draft) &&
+      !startsWith(github.head_ref, 'release-please--branches--') &&
+      (needs.ffi.result == 'success' || needs.changes.outputs.installer_only == 'true')
     name: SwiftUI app (swift tests, bridge contract)
-    needs: [quick, ffi]
+    needs: [quick, ffi, changes]
     runs-on: macos-26
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - name: Download the Cua Spaces app library
+        if: needs.ffi.result == 'success'
         uses: actions/download-artifact@v4
         with:
           name: cua-spaces-ffi-dylib
           path: libs/cua/target/release
       - name: Stage the Cua Spaces app library
+        if: needs.ffi.result == 'success'
         working-directory: libs/cua
         run: ../spaces-app-swift/scripts/stage-library.sh
       # swift test has no retry flag, so flaky.sh runs the failed tests once
       # more. A test that passes only then is reported and gets a `flaky`
       # issue (.github/flaky/).
       - name: spaces-app-swift tests
+        if: needs.ffi.result == 'success'
         run: |
           "$GITHUB_WORKSPACE/.github/scripts/flaky/flaky.sh" run --suite spaces-swift-app --format log --rerun-failed -- libs/spaces-app-swift/scripts/test.sh
       - name: Notch package tests (the views and the Electron helper's protocol)
+        if: needs.ffi.result == 'success'
         run: |
           "$GITHUB_WORKSPACE/.github/scripts/flaky/flaky.sh" run --suite spaces-swift-notch --format log --rerun-failed -- libs/spaces-notch-swift/scripts/test.sh
       - name: Swift tests (view models, parity, snapshots)
+        if: needs.ffi.result == 'success'
         working-directory: apps/cua-spaces-macos
         run: |
           "$GITHUB_WORKSPACE/.github/scripts/flaky/flaky.sh" run --suite spaces-swift-mac --format log --rerun-failed -- scripts/test.sh
@@ -286,12 +345,14 @@ jobs:
       # committed in cua-driver.release.json and the Cua team's signature;
       # a mismatched, incomplete or unsigned download is refused.
       - name: fetch-cua-driver.sh refuses a download that isn't the pinned release
+        if: needs.ffi.result == 'success'
         working-directory: apps/cua-spaces-macos
         run: scripts/tests/fetch-cua-driver-test.sh
       # install-local.sh and uninstall-local.sh against a fake HOME and a fake
       # build: a Stable install stays byte-identical, a wrong bundle id is
       # refused. Needs no build, certificate or network.
       - name: install-local and uninstall-local (fake HOME)
+        if: needs.changes.outputs.install_local != 'false'
         working-directory: apps/cua-spaces-macos
         run: scripts/tests/install-local-test.sh
       # BridgeContractTests (above) checked every answer against
@@ -300,23 +361,26 @@ jobs:
       # pnpm from the Electron shell's packageManager (pnpm@11.20.0); the
       # root package.json pins pnpm 9 for the rest of the repo.
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        if: needs.ffi.result == 'success'
         with:
           package_json_file: apps/cua-spaces-desktop/package.json
       - uses: actions/setup-node@v4
+        if: needs.ffi.result == 'success'
         with:
           node-version: 22
       - name: Bridge contract (the Swift host's answers through the webkit adapter)
+        if: needs.ffi.result == 'success'
         run: |
           (cd apps/cua-spaces-web && pnpm install --frozen-lockfile)
           answers="$RUNNER_TEMP/bridge-answers.json"
           (cd apps/cua-spaces-macos && CUA_BRIDGE_ANSWERS="$answers" scripts/test.sh --filter BridgeContractTests)
           (cd apps/cua-spaces-web && CUA_BRIDGE_ANSWERS="$answers" npx vitest run src/bridge/__tests__/contract.test.ts)
       - uses: ./.github/actions/flaky-upload
-        if: always()
+        if: always() && needs.ffi.result == 'success'
         with:
           suite: spaces-swift
       - name: Upload snapshot differences
-        if: failure()
+        if: failure() && needs.ffi.result == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: cua-spaces-macos-snapshot-diffs
@@ -335,6 +399,7 @@ jobs:
     timeout-minutes: 45
     env:
       CARGO_BUILD_JOBS: 4
+      CARGO_TERM_COLOR: always
       AUTOFIX: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && 'true' || 'false' }}
     steps:
       - uses: actions/checkout@v4
@@ -347,6 +412,7 @@ jobs:
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: libs/cua
+          shared-key: libs-cua-sdk-release-macos
           save-if: "false"
       - name: Download the Cua Spaces app library
         uses: actions/download-artifact@v4

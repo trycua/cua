@@ -3,13 +3,13 @@
 
 //! Desktop-target pointer input drives the user's real pointer.
 //!
-//! `move_cursor`, `click`, `drag` and `scroll` with a desktop target post
+//! `hover`, `click`, `drag` and `scroll` with a desktop target post
 //! their events at a screen point through the real pointer. Over a window of
 //! the app the user is in (the frontmost one), that is ordinary foreground
 //! work. Over a window of another app it is background work done with the
 //! user's pointer: the pointer jumps out from under the user, and a click also
 //! activates that app. Bench v2 caught this on Chrome pages: when the browser
-//! route was refused, agents hovered the page with a desktop `move_cursor`
+//! route was refused, agents hovered the page with a desktop `hover`
 //! and moved the user's pointer (PR-03: 10 of 31 trials).
 //!
 //! So a desktop-target pointer action whose point lands on a window of an
@@ -76,7 +76,7 @@ pub(crate) fn refusal_for(
     }
     let (x, y) = point;
     let event_kind = match tool {
-        "move_cursor" => "pointer_move",
+        "hover" => "pointer_move",
         "drag" => "drag",
         "scroll" => "scroll",
         _ => "click",
@@ -130,7 +130,7 @@ pub(crate) fn refusal_for(
          to hand over the pointer.",
         pid = under.pid,
         wid = under.window_id,
-        move_note = if tool == "move_cursor" {
+        move_note = if tool == "hover" {
             " (it moves only the agent cursor and hovers through a background route where one \
              exists)"
         } else {
@@ -202,7 +202,7 @@ mod tests {
     fn a_desktop_move_over_a_background_chrome_names_the_browser_route() {
         // Bench v2 PR-03: Chrome on the user's Space, another app in front.
         let refusal = refusal_for(
-            "move_cursor",
+            "hover",
             (384.0, 490.0),
             Some(&chrome()),
             Some(1),
@@ -227,7 +227,7 @@ mod tests {
     #[test]
     fn a_desktop_pointer_action_over_another_background_app_offers_a_window_target() {
         for (tool, kind) in [
-            ("move_cursor", "pointer_move"),
+            ("hover", "pointer_move"),
             ("click", "click"),
             ("drag", "drag"),
             ("scroll", "scroll"),
@@ -256,7 +256,7 @@ mod tests {
     fn the_frontmost_app_foreground_delivery_and_bare_desktop_are_unchanged() {
         // The app the user is in: ordinary foreground work.
         assert!(refusal_for(
-            "move_cursor",
+            "hover",
             (1.0, 1.0),
             Some(&chrome()),
             Some(8601),
@@ -265,7 +265,7 @@ mod tests {
         .is_none());
         // The caller explicitly accepted using the real pointer.
         assert!(refusal_for(
-            "move_cursor",
+            "hover",
             (1.0, 1.0),
             Some(&chrome()),
             Some(1),
@@ -274,7 +274,7 @@ mod tests {
         .is_none());
         // No window under the point.
         assert!(refusal_for(
-            "move_cursor",
+            "hover",
             (1.0, 1.0),
             None,
             Some(1),

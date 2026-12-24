@@ -29,15 +29,15 @@ desktop on each action and use `get_session` to inspect session state.
 
 It also covers the portable whole-desktop loop:
 
-- `get_desktop_state`
-- `get_screen_size`
-- `get_cursor_position`
-- `move_cursor` with an exact per-call window or desktop `target`
+- `get_desktop_state` for a screenshot, or just display geometry or pointer
+  position with `metadata_only` set to `display` or `pointer`
 - `set_window_frame` for exact, read-back-verified top-level window geometry
 - `invoke_menu` for an exact native application-menu path resolved live at each hop
-- `click` with an exact per-call window or desktop `target`
+- `click` with an exact per-call window or desktop `target`, `count` and `button`
+  (use `none` with coordinates to hover)
 - `drag` and `scroll` in native desktop coordinates
-- `type_text`, `press_key`, and `hotkey` against the foreground application
+- `type_text` and `press_key` against the foreground application, including
+  shortcuts with `modifiers`
 - `clipboard_read` for available types and opt-in plain-text readback
 - `clipboard_write` for text, image, and file-URL clipboard content
 
@@ -65,10 +65,7 @@ nodes do not acquire an additional AX round trip.
 The canonical session-owned cursor slice is shared exactly by MCP and both
 generated SDKs:
 
-- `set_agent_cursor_enabled`
-- `set_agent_cursor_motion`
-- `set_agent_cursor_theme`
-- `set_agent_cursor_badge`
+- `set_agent_cursor` to update `enabled`, `motion`, `theme` or `badge` on a session
 - `get_agent_cursor_state`
 
 Cursor artwork is selected by installed theme ID. Theme installation and
@@ -118,7 +115,7 @@ Compatibility is tracked separately at each boundary:
 
 | Field | Current | Meaning |
 | --- | --- | --- |
-| `contract_version` | `0.9.0` | Generated manifest and typed SDK shape |
+| `contract_version` | `0.10.0` | Generated manifest and typed SDK shape |
 | `tools_list_schema_version` | `1` | cua-driver `tools/list` extension shape |
 | `capability_version` | `1` | Additive capability-token vocabulary |
 | `mcp_protocol_version` | `2025-06-18` | Legacy `initialize.params.protocolVersion` and loopback HTTP compatibility version; modern stdio negotiation is endpoint-owned |

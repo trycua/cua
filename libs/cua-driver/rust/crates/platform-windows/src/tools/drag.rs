@@ -58,7 +58,7 @@ impl Tool for DragTool {
     fn def(&self) -> &ToolDef {
         DRAG_DEF.get_or_init(|| ToolDef {
             name: "drag".into(),
-            description: "Drag between window screenshot points. Use from_zoom:true for zoom pixels. Background \
+            description: "Drag between window screenshot points. Background \
                 title-bar moves, border resizes and modified drags return background_unavailable. \
                 Foreground activates the window and refuses with foreground_unavailable if the start is \
                 still covered. Foreground and desktop drags use SendInput to hold modifiers through \
@@ -76,7 +76,6 @@ impl Tool for DragTool {
                 "steps":{"type":"integer","minimum":1,"maximum":200,"description":"Number of intermediate WM_MOUSEMOVE events. Default: 20."},
                 "modifier": cua_driver_core::tool_schema::modifier_schema(),
                 "button": cua_driver_core::tool_schema::button_schema(),
-                "from_zoom":{"type":"boolean","description":"When true, coordinates are in the last zoom image for this pid."},
                 "delivery_mode": crate::input::delivery::delivery_mode_schema()
             },"additionalProperties":false}),
             read_only: false, destructive: true, idempotent: false, open_world: true,
@@ -196,21 +195,8 @@ impl Tool for DragTool {
         let duration_ms = args.u64_or("duration_ms", 500);
         let steps = args.u64_or("steps", 20) as usize;
         let button = args.str_or("button", "left");
-        let from_zoom = args.bool_or("from_zoom", false);
 
-        if from_zoom {
-            match self.state.zoom_context(&args, pid, hwnd_opt) {
-                Ok(ctx) => {
-                    let (wx, wy) = ctx.zoom_to_window(from_x, from_y);
-                    let (wx2, wy2) = ctx.zoom_to_window(to_x, to_y);
-                    from_x = wx;
-                    from_y = wy;
-                    to_x = wx2;
-                    to_y = wy2;
-                }
-                Err(refusal) => return refusal,
-            }
-        } else {
+        {
             let ratio = match screenshot_scale(&self.state, &args, pid, hwnd_opt) {
                 Ok(ratio) => ratio,
                 Err(refusal) => return refusal,

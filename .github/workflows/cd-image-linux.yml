@@ -290,7 +290,7 @@ jobs:
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: libs/cua
-          key: cli-${{ matrix.arch }}
+          shared-key: libs-cua-image-cli
       - name: Build the cua CLI
         working-directory: libs/cua
         run: cargo build --release --locked -p cua-cli --features byoc
@@ -559,9 +559,7 @@ jobs:
           pattern: "evidence-linux-*"
           path: evidence
       - name: Install crane
-        run: |
-          go install github.com/google/go-containerregistry/cmd/crane@v0.20.6
-          echo "$(go env GOPATH)/bin" >>"$GITHUB_PATH"
+        run: scripts/images/install-crane.sh
       - id: changes
         env:
           EVENT: ${{ github.event_name }}
@@ -880,7 +878,7 @@ jobs:
           cache: false
       - name: Report publishing against a throwaway registry
         run: |
-          go install github.com/google/go-containerregistry/cmd/crane@v0.20.6
+          scripts/images/install-crane.sh "$(go env GOPATH)/bin"
           go install oras.land/oras/cmd/oras@v1.3.0
           PATH="$(go env GOPATH)/bin:$PATH" scripts/images/test-publish-doctor-report.sh
 

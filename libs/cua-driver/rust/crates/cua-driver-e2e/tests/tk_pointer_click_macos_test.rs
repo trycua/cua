@@ -167,10 +167,12 @@ fn window_bounds(fixture: &mut TkFixture) -> Value {
 }
 
 fn pointer(fixture: &mut TkFixture) -> (f64, f64) {
-    let position = fixture.driver.call("get_cursor_position", json!({}));
+    let position = fixture
+        .driver
+        .call("get_desktop_state", json!({"metadata_only":"pointer"}));
     assert!(
         !position.is_error(),
-        "get_cursor_position: {}",
+        "pointer metadata: {}",
         position.text()
     );
     (

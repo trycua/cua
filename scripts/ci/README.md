@@ -179,13 +179,20 @@ subsequent change in the PR review record.
 ### Automatic release gate
 
 Stable releases require a full green Linux, Windows, hosted macOS and
-standalone-browser gate on `main` before auto-merge. The required merge
-queue check repeats that decision on the queued tree. The
+standalone-browser gate on `main` before auto-merge. Release Please puts
+one metadata commit on the latest certified commit that contains the
+previous release's version sync and the pinned release tooling. The
 [certification check](../../.github/scripts/cua_driver_certification.py)
-accepts the newest applicable full gate from the past 14 days. It checks
-the successful run attempt's full-matrix step. A green no-op push cannot
-certify a release. Unrelated changes on `main` can carry evidence forward
-only across a complete comparison that leaves driver and gate inputs intact.
+requires a successful full-matrix step on that exact parent within 14 days.
+A newer failure on identical inputs invalidates the pass. Later driver
+changes on `main` can fail their own gate without blocking this release.
+The queue checks both the merge delta and the PR head, then verifies
+attribution from the previous tag through the PR head.
+
+The squash merge updates versions, lockfiles and the changelog on `main`.
+The [tagger](../../.github/scripts/tag_driver_release.py) rechecks the merged
+PR and tags its original head. The next changelog starts at the merge base
+of that tag and `main`, so it includes changes between the pin and the squash.
 
 For a stable tag or `rebuild_tag`, CD verifies the bot's merged release PR,
 the tag, the checked-out commit and the complete first-parent diff. Only the
@@ -261,8 +268,14 @@ least 40 cells. The Electron job also covers the Windows WebView2 route and
 the checks independent of the action host. Filtered diagnostics and quick
 runs use one shared job and cannot issue a canonical certification.
 
-The Linux and Windows desktop jobs share the existing `cua-driver-e2e-shared`
-Rust cache per OS. Native, capture, installer and fast-link jobs only restore it.
+Desktop tests use `cua-driver-e2e-shared` per OS. Windows release builds read
+`cua-driver-e2e-browser`, the family seeded by the standalone browser build.
+Windows native splits WPF and the cursor and menu cases from WebView2 and
+WinUI3. Each shard builds its own fixtures and the Electron sentinel.
+On same-repository PRs, the hosted Windows desktop driver build, live smoke
+and native docs jobs can reuse one default-feature fast executable for the
+exact merge commit. The desktop job still packages its own run-bound bundle.
+Forks, merge groups, dispatches and release builds never import this artifact.
 A dispatch against a different reviewed SHA may restore the cache but cannot
 save it. Exact-ref branch dispatches save only in that branch's GitHub cache
 scope. Windows RDP parity replays cannot save a cache. The Electron fixture
@@ -416,7 +429,7 @@ The canonical installers (`https://cua.ai/driver/install.sh` and `install.ps1`) 
 
 A stable release has exactly one path to users, and nobody dispatches anything along it:
 
-1. After full desktop certification on `main`, merging the Release Please pull request creates the `cua-driver-rs-v*` tag and a draft release.
+1. After the Release Please PR merges, the release App creates the `cua-driver-rs-v*` tag and a draft release at the PR head on its certified parent.
 2. The tag push runs `.github/workflows/cd-rust-cua-driver.yml`. It builds every artifact, verifies the [desktop evidence](#automatic-release-gate) or runs all suites on the tag, and verifies the candidate signatures.
 3. `release` publishes the draft only after all of those pass.
 4. The published assets are verified again. Only then does `advance-installer-version` bake the new version into the installers on `main`.
@@ -477,21 +490,22 @@ Use this runbook when the canary issue opens, or when users report that default 
 ## Cua Driver desktop E2E
 
 The [release gate](../../.github/workflows/e2e-cua-driver-release-gate.yml) reports
-`E2E gate / result` on every PR. By default it defers desktop checks to the
-merge queue. Formatting, lint, unit, build and contract checks still run on
-their usual paths.
+`E2E gate / result` on every PR. Ready PRs run affected desktop checks
+alongside the usual lint, unit, build and contract checks.
 
-- **Add `e2e-gate` to any PR**, including a draft, for shared Electron actions on Linux and Windows and the Linux background-click proof. Windows-only source changes also exercise Tauri. Same-repository PRs dispatch hosted macOS Electron, WKWebView and native checks at the PR head. Forks run Linux and Windows only.
-- **The merge queue** tests the merged tree on Linux and runs Windows native, capture and installer checks. Linux-only and Windows-only Rust implementation changes select that OS. The base selector uses the complete diff with rename detection disabled. Matching reference docs and CLI specs can accompany platform edits. Mixed or unknown scope and macOS changes keep both platforms. The Linux verification proof runs here for driver and proof changes, including proof-only changes.
-- **Full runs** cover Linux, Windows, hosted macOS and standalone browsers. Only non-certifying quick checks use faster linking.
+- **Ready PRs** test the PR merge commit on Linux and run Windows native, capture and installer checks. Linux-only and Windows-only Rust implementation changes select that OS. The base selector uses the complete diff with rename detection disabled. Matching reference docs and CLI specs can accompany platform edits. Mixed or unknown scope and macOS changes keep both platforms. Driver and proof edits also select the applicable Linux background-click proof.
+- **Add `e2e-gate`** to opt a draft or unrelated PR into shared Electron checks on both platforms and the Linux proof. On a gated PR this expands coverage while retaining the desktop checks. Windows-only source changes also exercise Tauri. Same-repository PRs dispatch hosted macOS Electron, WKWebView and native checks at the PR head. Forks run Linux and Windows only.
+- **The merge queue** verifies the successful PR run and its coverage for the exact head SHA. The queue ref identifies the PR and base. The verifier checks that the queued squash and the PR test merge have matching trees and expected parents. Missing, pending or failed PR runs block reuse. Batches, unrecognized queue shapes, older green runs without coverage records and changes that need additional lanes run the affected checks on the queued commit.
+- **Full runs** cover Linux, Windows, hosted macOS and standalone browsers. Only full runs on `main` certify releases.
 
-On hosted Windows and macOS, two jobs build the release driver and the selected
+On Linux, Windows and macOS, two jobs build the release driver and selected
 debug test binaries in parallel. The test job uses one Cargo test invocation
-with `--no-run`. Filtered Windows PRs do that work in the shared job without an
-upload. The Windows installer and migration smoke still build independently.
-Each hosted Mac stages and signs its own install, seeds permissions and checks
-the daemon SHA. The Tauri shard builds its packaged custom-protocol fixture.
-Linux native and capture use the same run's installer smoke build.
+with `--no-run`. The Linux GTK lane also runs the SDK checks in a full desktop
+run. Filtered shared-only Windows checks build in the shared job without an
+upload. Windows pairs WinUI3 with WebView2 and runs WPF separately. Installer
+regression checks run in parallel with update and migration checks. Each hosted Mac
+stages and signs its own install, seeds permissions and checks the daemon SHA.
+The Tauri shard builds its packaged custom-protocol fixture.
 
 The transfer archives expire after one day. Rerun the build jobs as well if
 a retry needs expired artifacts. Consumers check the run, commit, OS, CPU,
@@ -512,21 +526,24 @@ delaying the next test or mixing output with a retry.
 
 | Trigger | Size | What runs |
 | --- | --- | --- |
-| PR without `e2e-gate` | none | The gate reports success without starting desktop jobs. |
-| PR with `e2e-gate` | quick | Linux and Windows on the PR merge commit, plus hosted macOS on same-repository PR heads. |
-| Merge queue | queue | The affected desktop lanes or the Linux proof on the merged tree. |
-| Push to `main` | full | Changes to [gated paths](../../.github/scripts/cua_driver_e2e_gate_paths.py). A burst of merges keeps the newest pending run. |
+| Ready PR on [gated paths](../../.github/scripts/cua_driver_e2e_gate_paths.py) | desktop | Affected platforms and applicable Linux proof on the PR merge commit. Proof-only edits run just the proof. |
+| Draft or unrelated PR | none | The required result reports success without starting desktop jobs. |
+| PR with `e2e-gate` | quick or expanded | Both platforms and the Linux proof, plus hosted macOS on same-repository PR heads. |
+| Merge queue | verify PR | Reuse the exact head's successful checks, or run affected lanes for an unsupported merge or incomplete coverage. |
+| Matching push to `main` | full | Compare with the last full main certification. A burst of merges keeps the newest pending run, which covers earlier untested changes. |
 | Nightly at 06:00 UTC or manual dispatch | full | The scheduled run checks the head of `main`. |
 | Stable tag or rebuild | full | CD verifies the full main certification or runs every lane on the tag SHA. |
 | Nightly release | full | CD runs every lane on the nightly source SHA. |
 
 The [release metadata check](../../.github/scripts/cua_driver_release_pr_skip.py)
-can skip the queue and push runs for a verified `cua-driver-rs` Release Please
-change. The required queue and tag checks still verify certification. An incomplete diff,
+can skip the PR and queue lanes for a verified `cua-driver-rs` Release Please
+change. A push can skip the squash commit only when earlier changes are
+covered. The queue and tag checks still verify the PR parent's certification.
+An incomplete diff,
 an unexpected file, a different author or branch, an API error or `e2e-gate`
 keeps the normal checks. See [release timing and holds](../../docs/release-hold.md).
 
-A failed scheduled or post-merge full run opens or updates one issue, "Cua Driver release gate failing on main (nightly)". The failed run also posts to #releases through the GitHub Slack app workflow-run subscription. Rerun a flake or fix the break on `main` while the release PR waits.
+A failed scheduled or post-merge full run opens or updates one issue, "Cua Driver release gate failing on main (nightly)". The failed run also posts to #releases through the GitHub Slack app workflow-run subscription. Rerun a flake or fix the break on `main` before shipping the affected changes.
 
 **Retry once.** In lanes with retry enabled a failed case is rerun once (`lib/e2e-retry-once.sh`, and `Invoke-CargoTest` in the Windows runner). A pass on the retry is flaky: it is listed under "Flaky cases" in the job summary and in the tracking issue, and does not fail the gate. Two failures are a real failure. The first attempt's rows, trajectory and log are kept under `retried-attempts/` in the lane artifact. Windows standalone browser failures remain fatal. This lane records video on a GitHub rerun of the job and schedules no extra tests.
 

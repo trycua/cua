@@ -13,7 +13,16 @@ use std::time::Duration;
 
 type Done = futures::future::Shared<futures::channel::oneshot::Receiver<()>>;
 
-static PENDING: Mutex<Vec<Done>> = Mutex::new(Vec::new());
+/// Monotonic sequence counter paired with in-flight clean-up completions.
+/// Tasks spawned via [`spawn`] carry their assigned id in [`CURRENT_CLEANUP`]
+/// so calling [`settle`] from inside a clean-up task only awaits clean-ups
+/// registered earlier (avoiding self-deadlock or cycles between concurrent
+/// drop guards such as `DiscardGuard`).
+static PENDING: Mutex<(u64, Vec<(u64, Done)>)> = Mutex::new((0, Vec::new()));
+
+tokio::task_local! {
+    static CURRENT_CLEANUP: u64;
+}
 
 /// Runs `fut` on the current tokio runtime and remembers it for [`settle`].
 /// Outside a runtime (a guard dropped at process exit) nothing runs.
@@ -24,13 +33,18 @@ where
     use futures::FutureExt;
     if let Ok(rt) = tokio::runtime::Handle::try_current() {
         let (tx, rx) = futures::channel::oneshot::channel::<()>();
-        rt.spawn(async move {
+        let id = {
+            let mut state = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+            state.0 += 1;
+            let id = state.0;
+            state.1.retain(|(_, d)| d.peek().is_none());
+            state.1.push((id, rx.shared()));
+            id
+        };
+        rt.spawn(CURRENT_CLEANUP.scope(id, async move {
             fut.await;
             let _ = tx.send(());
-        });
-        let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-        pending.retain(|d| d.peek().is_none());
-        pending.push(rx.shared());
+        }));
     }
 }
 
@@ -38,11 +52,20 @@ where
 /// caller started it: concurrent cancels each wait for all of them, so one
 /// cancel can never return while its own clean-up is still running because
 /// another took it from the list. Returns whether they all finished.
+///
+/// When called from inside a clean-up task spawned by [`spawn`], only waits
+/// for clean-ups registered strictly earlier so it never deadlocks on itself.
 pub async fn settle(budget: Duration) -> bool {
+    let current = CURRENT_CLEANUP.try_with(|id| *id).ok();
     let waits: Vec<Done> = {
-        let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-        pending.retain(|d| d.peek().is_none());
-        pending.clone()
+        let mut state = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        state.1.retain(|(_, d)| d.peek().is_none());
+        state
+            .1
+            .iter()
+            .filter(|(id, _)| current.is_none_or(|me| *id < me))
+            .map(|(_, d)| d.clone())
+            .collect()
     };
     tokio::time::timeout(budget, futures::future::join_all(waits))
         .await
@@ -176,5 +199,27 @@ mod tests {
         // Whichever settle ran second used to find the list already taken.
         assert!(b.await.unwrap() && a.await.unwrap());
         assert!(done.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn nested_settle_waits_for_earlier_cleanup_without_deadlock() {
+        let inner_done = Arc::new(AtomicBool::new(false));
+        let outer_done = Arc::new(AtomicBool::new(false));
+        let i = inner_done.clone();
+        spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            i.store(true, Ordering::SeqCst);
+        });
+        let (i2, o) = (inner_done.clone(), outer_done.clone());
+        spawn(async move {
+            assert!(settle(Duration::from_secs(5)).await);
+            assert!(
+                i2.load(Ordering::SeqCst),
+                "outer cleanup did not wait for earlier inner cleanup"
+            );
+            o.store(true, Ordering::SeqCst);
+        });
+        assert!(settle(Duration::from_secs(5)).await);
+        assert!(outer_done.load(Ordering::SeqCst));
     }
 }

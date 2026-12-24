@@ -3311,79 +3311,104 @@ impl Spaces {
     /// (its relay meta, [`cua_host::META_PROVIDES_SPACES`]). Without a relay account, or when the relay
     /// cannot be asked, only the direct hosts are listed.
     pub async fn hosts(&self) -> Result<Vec<HostOffer>> {
-        let relay: Vec<crate::relay::RelayMachine> = if self.relay_account().is_some() {
-            self.relay_machines().await.unwrap_or_default()
-        } else {
-            vec![]
-        };
-        // Hosts that provided one of your Spaces.
-        let known: std::collections::HashSet<String> =
-            relay.iter().filter_map(|m| m.host.clone()).collect();
-        let known = &known;
-        // This machine is "This Mac" in the menu, not one of the hosts.
-        let this_machine = self.this_relay_machine_id();
-        let relay_offers = futures_util::future::join_all(
-            relay
-                .iter()
-                .filter(|m| {
-                    m.host.is_none()
-                        && m.role != "viewer"
-                        && !m.meta.contains_key(cua_sandbox_core::byoc::meta::PROVIDER)
-                        && this_machine.as_deref() != Some(m.id.as_str())
-                })
-                .map(|m| async move {
-                    let name = if m.name.is_empty() {
-                        m.id.clone()
-                    } else {
-                        m.name.clone()
-                    };
-                    let answer = if m.online {
-                        tokio::time::timeout(HOST_PROBE, async {
-                            let s = self.host_space(m).await?;
-                            host_answer(&s).await
-                        })
-                        .await
-                        .ok()
-                    } else {
-                        None
-                    };
-                    // Offline, it is listed (with why) when it provided one
-                    // of your Spaces before, or its setup said it provides
-                    // Spaces (or predates saying so): a Mac whose service
-                    // is down must not just vanish from "Run on".
-                    let offers_spaces = m
-                        .meta
-                        .get(cua_host::META_PROVIDES_SPACES)
-                        .is_none_or(|v| v != "off");
-                    let keep = known.contains(&m.id) || (m.role == "owner" && offers_spaces);
-                    let os = m.meta.get(cua_host::META_OS).cloned().unwrap_or_default();
-                    relay_offer(m.id.clone(), name, m.online, &os, answer, keep)
-                }),
-        )
-        .await;
-        let mut out: Vec<HostOffer> = relay_offers.into_iter().flatten().collect();
-        // The same machine set up both ways is listed once (through the relay).
+        // Read direct hosts before probing so a corrupt registry fails loudly
+        // instead of silently disappearing as an empty list.
         // A relay host that routes Spaces is recorded there too; the relay
-        // listed it above (or it is gone).
+        // lists it below (or it is gone).
         let direct: Vec<DirectHost> = self
             .registry()
-            .direct_hosts()
-            .unwrap_or_default()
+            .direct_hosts()?
             .into_iter()
             .filter(|h| !h.space.starts_with("relay:"))
-            .filter(|h| !out.iter().any(|o| o.name.eq_ignore_ascii_case(&h.name)))
             .collect();
-        let direct_offers = futures_util::future::join_all(direct.iter().map(|h| async move {
-            let answer = tokio::time::timeout(HOST_PROBE, async {
-                let s = self.direct_host_space(h).await?;
-                host_answer(&s).await
-            })
+        let relay_fut = async {
+            let relay: Vec<crate::relay::RelayMachine> = if self.relay_account().is_some() {
+                tokio::time::timeout(HOST_PROBE, self.relay_machines())
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or_default()
+            } else {
+                vec![]
+            };
+            // Hosts that provided one of your Spaces.
+            let known: std::collections::HashSet<String> =
+                relay.iter().filter_map(|m| m.host.clone()).collect();
+            let known = &known;
+            // This machine is "This Mac" in the menu, not one of the hosts.
+            let this_machine = self.this_relay_machine_id();
+            futures_util::future::join_all(
+                relay
+                    .iter()
+                    .filter(|m| {
+                        m.host.is_none()
+                            && m.role != "viewer"
+                            && !m.meta.contains_key(cua_sandbox_core::byoc::meta::PROVIDER)
+                            && this_machine.as_deref() != Some(m.id.as_str())
+                    })
+                    .map(|m| async move {
+                        let name = if m.name.is_empty() {
+                            m.id.clone()
+                        } else {
+                            m.name.clone()
+                        };
+                        let answer = if m.online {
+                            tokio::time::timeout(HOST_PROBE, async {
+                                let s = self.host_space(m).await?;
+                                host_answer(&s).await
+                            })
+                            .await
+                            .ok()
+                        } else {
+                            None
+                        };
+                        // Offline, it is listed (with why) when it provided one
+                        // of your Spaces before, or its setup said it provides
+                        // Spaces (or predates saying so): a Mac whose service
+                        // is down must not just vanish from "Run on".
+                        let offers_spaces = m
+                            .meta
+                            .get(cua_host::META_PROVIDES_SPACES)
+                            .is_none_or(|v| v != "off");
+                        let keep = known.contains(&m.id) || (m.role == "owner" && offers_spaces);
+                        let os = m.meta.get(cua_host::META_OS).cloned().unwrap_or_default();
+                        relay_offer(m.id.clone(), name, m.online, &os, answer, keep)
+                    }),
+            )
             .await
-            .ok();
-            host_offer(h.name.clone(), h.name.clone(), "direct", answer, true)
-        }))
-        .await;
-        out.extend(direct_offers.into_iter().flatten());
+            .into_iter()
+            .flatten()
+            .collect::<Vec<HostOffer>>()
+        };
+        let direct_fut = async {
+            futures_util::future::join_all(direct.iter().map(|h| async move {
+                let answer = tokio::time::timeout(HOST_PROBE, async {
+                    let s = self.direct_host_space(h).await?;
+                    host_answer(&s).await
+                })
+                .await
+                .ok();
+                let id = if h.name.trim().is_empty() {
+                    h.space.clone()
+                } else {
+                    h.name.clone()
+                };
+                host_offer(id.clone(), id, "direct", answer, true)
+            }))
+            .await
+            .into_iter()
+            .flatten()
+            .collect::<Vec<HostOffer>>()
+        };
+        // Probe relay and direct hosts concurrently so a slow relay does not
+        // push the whole call past callers' probe timeouts and hide direct hosts.
+        let (mut out, direct_offers) = tokio::join!(relay_fut, direct_fut);
+        // The same machine set up both ways is listed once (through the relay).
+        for offer in direct_offers {
+            if !out.iter().any(|o| o.name.eq_ignore_ascii_case(&offer.name)) {
+                out.push(offer);
+            }
+        }
         Ok(out)
     }
 }
@@ -5158,6 +5183,31 @@ mod tests {
                 limits: vec![],
             }]
         );
+    }
+
+    #[tokio::test]
+    async fn corrupt_direct_hosts_registry_returns_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let spaces = Spaces::builder().home(dir.path().join("cua")).build();
+        let path = spaces.registry().direct_hosts_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{not valid json").unwrap();
+        let err = spaces.hosts().await.unwrap_err();
+        assert!(err.to_string().contains("direct-host"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn blank_direct_host_name_falls_back_to_space_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let spaces = Spaces::builder().home(dir.path().join("cua")).build();
+        let path = spaces.registry().direct_hosts_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r#"[{"name":"   ","space":"direct:127.0.0.1:1"}]"#).unwrap();
+        let offers = spaces.hosts().await.unwrap();
+        assert_eq!(offers.len(), 1);
+        assert_eq!(offers[0].id, "direct:127.0.0.1:1");
+        assert_eq!(offers[0].name, "direct:127.0.0.1:1");
+        assert_eq!(offers[0].via, "direct");
     }
 
     /// With no relay account, `host:<name>` finds the hosts added with

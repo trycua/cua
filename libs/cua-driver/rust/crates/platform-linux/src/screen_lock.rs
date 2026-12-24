@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 //! Pure screen-lock probe ordering, session matching, admission decisions, and
-//! tool-level refusal guard for Linux input tools.
+//! refusal guards for Linux input and capture tools.
 //!
 //! Kept free of D-Bus, X11, and `/proc` I/O so the classification, session
 //! matching, admission rules, and guard wrapper are unit-tested on every host,
@@ -20,6 +20,16 @@ use serde_json::{json, Value};
 
 const SCREEN_LOCKED_CODE: &str = refusal_codes::SCREEN_LOCKED;
 const LOCK_UNKNOWN_PREFIX: &str = "foreground_unavailable: the lock state is unknown";
+const CAPTURE_SCREEN_LOCKED_SUGGESTION: &str = "Unlock the session and retry to capture a fresh \
+    screenshot, or read the accessibility tree with include_screenshot:false.";
+
+/// Typed error returned when an operation is refused because the Linux session
+/// screen is locked or its screensaver is active.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{SCREEN_LOCKED_CODE}: {message}")]
+pub(crate) struct ScreenLocked {
+    pub message: String,
+}
 
 /// A well-known session D-Bus screensaver endpoint exposing `GetActive() -> b`
 /// on an interface matching `service`.
@@ -390,11 +400,32 @@ pub enum LockScope {
     Capture,
 }
 
-/// Classify a D-Bus method error from querying a screensaver service.
-/// Missing-name and missing-method/object/interface errors are treated as
-/// [`ServiceProbe::Unsupported`] (for example, when a service only implements
-/// `Inhibit` or exited concurrently); all other errors become
-/// [`ServiceProbe::Failed`].
+/// Classify a D-Bus daemon error while resolving a screensaver service's owner
+/// (`GetNameOwner`, `GetConnectionUnixUser`, `GetConnectionUnixProcessID`).
+/// Only missing-name errors mean the owner disappeared concurrently and become
+/// [`ServiceProbe::Unsupported`]; `NotSupported`, `Unknown*`, and all other
+/// daemon errors fail closed as [`ServiceProbe::Failed`] so an owned
+/// screensaver cannot be skipped when a bus daemon or proxy cannot report its
+/// owner.
+pub(crate) fn classify_owner_lookup_error(
+    error_name: Option<&str>,
+    detail: String,
+) -> ServiceProbe {
+    match error_name {
+        Some(
+            "org.freedesktop.DBus.Error.NameHasNoOwner"
+            | "org.freedesktop.DBus.Error.ServiceUnknown",
+        ) => ServiceProbe::Unsupported,
+        _ => ServiceProbe::Failed(detail),
+    }
+}
+
+/// Classify a D-Bus method error from calling `GetActive` on a screensaver
+/// service. Missing-name, missing-method/object/interface, and `NotSupported`
+/// errors are treated as [`ServiceProbe::Unsupported`] (for example, when a
+/// service exited concurrently or only implements the freedesktop idle-inhibit
+/// `Inhibit`/`UnInhibit` methods, as GNOME's `org.freedesktop.ScreenSaver`
+/// endpoint does); all other errors become [`ServiceProbe::Failed`].
 pub(crate) fn classify_service_error(error_name: Option<&str>, detail: String) -> ServiceProbe {
     match error_name {
         Some(
@@ -402,7 +433,8 @@ pub(crate) fn classify_service_error(error_name: Option<&str>, detail: String) -
             | "org.freedesktop.DBus.Error.ServiceUnknown"
             | "org.freedesktop.DBus.Error.UnknownMethod"
             | "org.freedesktop.DBus.Error.UnknownObject"
-            | "org.freedesktop.DBus.Error.UnknownInterface",
+            | "org.freedesktop.DBus.Error.UnknownInterface"
+            | "org.freedesktop.DBus.Error.NotSupported",
         ) => ServiceProbe::Unsupported,
         _ => ServiceProbe::Failed(detail),
     }
@@ -463,9 +495,17 @@ pub(crate) fn admit(
     focused: Option<bool>,
 ) -> anyhow::Result<()> {
     match (locked, scope) {
-        (LockState::Locked(why), _) => {
-            anyhow::bail!("{SCREEN_LOCKED_CODE}: {why}, so nothing was sent or captured")
+        (LockState::Locked(why), LockScope::Capture) => Err(ScreenLocked {
+            message: format!(
+                "{why}; windows may not be painted while the screen is locked, \
+                 so no screenshot was captured"
+            ),
         }
+        .into()),
+        (LockState::Locked(why), _) => Err(ScreenLocked {
+            message: format!("{why}, so nothing was sent or captured"),
+        }
+        .into()),
         (LockState::Unlocked, _) | (LockState::Unknown(_), LockScope::Capture) => Ok(()),
         (LockState::Unknown(why), _) => {
             anyhow::bail!("{LOCK_UNKNOWN_PREFIX} ({why}); nothing was sent")
@@ -520,13 +560,89 @@ fn lock_unknown_result(message: String) -> ToolResult {
     ToolResult::error(message).with_structured(structured)
 }
 
+fn is_screen_locked_message(text: &str) -> bool {
+    text.strip_prefix(SCREEN_LOCKED_CODE)
+        .is_some_and(|rest| rest.starts_with(':'))
+}
+
+/// Whether `error` carries a [`ScreenLocked`] refusal (either anywhere in its
+/// cause chain or via the stable `screen_locked:` prefix).
+pub(crate) fn is_screen_locked_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<ScreenLocked>())
+        || is_screen_locked_message(&error.to_string())
+}
+
+/// Run `capture` only when `probe` does not report the session screen locked.
+///
+/// Admits [`LockState::Unlocked`], [`LockState::Unavailable`] (headless
+/// `Xvfb`, containers without D-Bus or `logind`, or compositors that expose no
+/// lock state), and [`LockState::Unknown`] (transient probe failures), so
+/// screenshots are refused only when the session is provably locked or its
+/// screensaver is active.
+pub(crate) fn capture_if_unlocked<T>(
+    probe: impl FnOnce() -> LockState,
+    capture: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    admit(LockScope::Capture, &probe(), None)?;
+    capture()
+}
+
+/// Run `primary`, falling back to `fallback` only when `primary` fails for a
+/// reason other than a locked screen.
+pub(crate) fn capture_with_lock_preserving_fallback<T>(
+    primary: impl FnOnce() -> anyhow::Result<T>,
+    fallback: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    match primary() {
+        Ok(value) => Ok(value),
+        Err(error) if is_screen_locked_error(&error) => Err(error),
+        Err(_) => fallback(),
+    }
+}
+
+/// Structured `screenshot_error` payload for `get_window_state` when a window
+/// screenshot is withheld because the Linux session screen is locked.
+pub(crate) fn window_screenshot_error_payload(window_id: u64, error: &anyhow::Error) -> Value {
+    json!({
+        "code": SCREEN_LOCKED_CODE,
+        "window_id": window_id,
+        "reason": error.to_string(),
+        "suggestion": CAPTURE_SCREEN_LOCKED_SUGGESTION,
+    })
+}
+
+/// Outcome of publishing a captured window screenshot while checking for a
+/// concurrent screen lock.
+#[derive(Debug)]
+pub(crate) enum ScreenshotPublish<T> {
+    /// Publication succeeded (or was skipped for observation-only reads); the
+    /// caller may now attach or write the screenshot bytes.
+    Published(T),
+    /// The session locked before publication completed; withhold the frame
+    /// instead of failing the entire `get_window_state` call so the
+    /// accessibility tree stays valid.
+    WithheldLocked(anyhow::Error),
+}
+
+/// Publish a captured window screenshot before any caller writes it to disk,
+/// converting a `screen_locked` refusal into
+/// [`ScreenshotPublish::WithheldLocked`] while propagating all other errors.
+pub(crate) fn publish_or_withhold_locked_screenshot<T>(
+    publish: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<ScreenshotPublish<T>> {
+    match publish() {
+        Ok(published) => Ok(ScreenshotPublish::Published(published)),
+        Err(error) if is_screen_locked_error(&error) => {
+            Ok(ScreenshotPublish::WithheldLocked(error))
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Convert a lock-refusal error string into a structured [`ToolResult`], or
 /// return `None` if `text` is not a screen-lock refusal.
 pub(crate) fn refusal_from_message(text: &str) -> Option<ToolResult> {
-    if text
-        .strip_prefix(SCREEN_LOCKED_CODE)
-        .is_some_and(|rest| rest.starts_with(':'))
-    {
+    if is_screen_locked_message(text) {
         return Some(screen_locked_result(text.to_owned()));
     }
     if text.starts_with(LOCK_UNKNOWN_PREFIX) {
@@ -956,6 +1072,7 @@ mod tests {
             "org.freedesktop.DBus.Error.UnknownMethod",
             "org.freedesktop.DBus.Error.UnknownObject",
             "org.freedesktop.DBus.Error.UnknownInterface",
+            "org.freedesktop.DBus.Error.NotSupported",
         ] {
             assert_eq!(
                 classify_service_error(Some(name), "err".into()),
@@ -964,11 +1081,67 @@ mod tests {
             );
         }
         assert_eq!(
-            classify_service_error(Some("org.freedesktop.DBus.Error.NoReply"), "timeout".into()),
-            ServiceProbe::Failed("timeout".into())
+            classify_service_error(
+                Some("org.freedesktop.DBus.Error.NotSupported"),
+                "This method is not part of the idle inhibition specification: \
+                 https://specifications.freedesktop.org/idle-inhibit-spec/latest/"
+                    .into(),
+            ),
+            ServiceProbe::Unsupported
         );
+        for name in [
+            "org.freedesktop.DBus.Error.NoReply",
+            "org.freedesktop.DBus.Error.Timeout",
+            "org.freedesktop.DBus.Error.TimedOut",
+            "org.freedesktop.DBus.Error.AccessDenied",
+            "org.freedesktop.DBus.Error.AuthFailed",
+            "org.freedesktop.DBus.Error.Disconnected",
+            "org.freedesktop.DBus.Error.IOError",
+            "org.freedesktop.DBus.Error.NoServer",
+            "org.freedesktop.DBus.Error.Failed",
+            "org.freedesktop.DBus.Error.InvalidArgs",
+        ] {
+            assert_eq!(
+                classify_service_error(Some(name), "err".into()),
+                ServiceProbe::Failed("err".into()),
+                "{name}"
+            );
+        }
         assert_eq!(
             classify_service_error(None, "io".into()),
+            ServiceProbe::Failed("io".into())
+        );
+    }
+
+    #[test]
+    fn classify_owner_lookup_error_only_ignores_vanished_names() {
+        for name in [
+            "org.freedesktop.DBus.Error.NameHasNoOwner",
+            "org.freedesktop.DBus.Error.ServiceUnknown",
+        ] {
+            assert_eq!(
+                classify_owner_lookup_error(Some(name), "gone".into()),
+                ServiceProbe::Unsupported,
+                "{name}"
+            );
+        }
+        for name in [
+            "org.freedesktop.DBus.Error.NotSupported",
+            "org.freedesktop.DBus.Error.UnknownMethod",
+            "org.freedesktop.DBus.Error.UnknownObject",
+            "org.freedesktop.DBus.Error.UnknownInterface",
+            "org.freedesktop.DBus.Error.UnixProcessIdUnknown",
+            "org.freedesktop.DBus.Error.AccessDenied",
+            "org.freedesktop.DBus.Error.NoReply",
+        ] {
+            assert_eq!(
+                classify_owner_lookup_error(Some(name), "err".into()),
+                ServiceProbe::Failed("err".into()),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            classify_owner_lookup_error(None, "io".into()),
             ServiceProbe::Failed("io".into())
         );
     }
@@ -1051,6 +1224,229 @@ mod tests {
             classify_lock(&[], Some(false), &absent),
             LockState::Unlocked
         );
+    }
+
+    #[test]
+    fn classify_lock_falls_through_freedesktop_not_supported_and_preserves_fail_closed() {
+        let connected = SessionBusStatus::Connected;
+        let not_supported = || {
+            classify_service_error(
+                Some("org.freedesktop.DBus.Error.NotSupported"),
+                "This method is not part of the idle inhibition specification: \
+                 https://specifications.freedesktop.org/idle-inhibit-spec/latest/"
+                    .into(),
+            )
+        };
+
+        // Ubuntu GNOME exposes org.freedesktop.ScreenSaver for idle-inhibit only
+        // (GetActive -> NotSupported) alongside org.gnome.ScreenSaver.
+        let ubuntu_gnome =
+            candidate_services(&[Some("ubuntu:GNOME"), Some("ubuntu"), Some("ubuntu")]);
+        assert_eq!(ubuntu_gnome[0], GNOME);
+        assert!(ubuntu_gnome.contains(&FREEDESKTOP));
+
+        // Unlocked regardless of probe order (GNOME-first or freedesktop-first).
+        assert_eq!(
+            classify_lock(
+                &[
+                    (FREEDESKTOP.service, not_supported()),
+                    (GNOME.service, ServiceProbe::Active(false)),
+                ],
+                None,
+                &connected
+            ),
+            LockState::Unlocked
+        );
+        assert_eq!(
+            classify_lock(
+                &[
+                    (GNOME.service, ServiceProbe::Active(false)),
+                    (FREEDESKTOP.service, not_supported()),
+                ],
+                Some(false),
+                &connected
+            ),
+            LockState::Unlocked
+        );
+
+        // Sibling desktop screensavers also resolve when freedesktop is NotSupported.
+        for sibling in [CINNAMON, MATE, XFCE] {
+            assert_eq!(
+                classify_lock(
+                    &[
+                        (FREEDESKTOP.service, not_supported()),
+                        (sibling.service, ServiceProbe::Active(false)),
+                    ],
+                    None,
+                    &connected
+                ),
+                LockState::Unlocked,
+                "{}",
+                sibling.service
+            );
+            assert!(
+                matches!(
+                    classify_lock(
+                        &[
+                            (FREEDESKTOP.service, not_supported()),
+                            (sibling.service, ServiceProbe::Active(true)),
+                        ],
+                        Some(false),
+                        &connected
+                    ),
+                    LockState::Locked(_)
+                ),
+                "{}",
+                sibling.service
+            );
+        }
+
+        // NotSupported on freedesktop + Locked on GNOME stays Locked.
+        assert!(matches!(
+            classify_lock(
+                &[
+                    (FREEDESKTOP.service, not_supported()),
+                    (GNOME.service, ServiceProbe::Active(true)),
+                ],
+                Some(false),
+                &connected
+            ),
+            LockState::Locked(_)
+        ));
+        // Locked on freedesktop is never overridden by an unlocked fallback.
+        assert!(matches!(
+            classify_lock(
+                &[
+                    (FREEDESKTOP.service, ServiceProbe::Active(true)),
+                    (GNOME.service, ServiceProbe::Active(false)),
+                ],
+                Some(false),
+                &connected
+            ),
+            LockState::Locked(_)
+        ));
+        // logind LockedHint=true still locks when freedesktop is NotSupported and GNOME is absent.
+        assert!(matches!(
+            classify_lock(
+                &[
+                    (FREEDESKTOP.service, not_supported()),
+                    (
+                        GNOME.service,
+                        classify_service_error(
+                            Some("org.freedesktop.DBus.Error.ServiceUnknown"),
+                            "not owned".into(),
+                        ),
+                    ),
+                ],
+                Some(true),
+                &connected
+            ),
+            LockState::Locked(_)
+        ));
+
+        // NotSupported + absent/vanished GNOME without logind matches the existing
+        // Unavailable contract (never Unlocked; WindowInput without focus refuses).
+        for missing_err in [
+            "org.freedesktop.DBus.Error.ServiceUnknown",
+            "org.freedesktop.DBus.Error.NameHasNoOwner",
+        ] {
+            let state = classify_lock(
+                &[
+                    (FREEDESKTOP.service, not_supported()),
+                    (
+                        GNOME.service,
+                        classify_service_error(Some(missing_err), "missing".into()),
+                    ),
+                ],
+                None,
+                &connected,
+            );
+            assert!(matches!(state, LockState::Unavailable(_)), "{missing_err}");
+            assert!(admit(LockScope::WindowInput, &state, None).is_err());
+            assert!(admit(LockScope::WindowInput, &state, Some(false)).is_err());
+        }
+
+        // UnknownMethod / UnknownInterface / UnknownObject fall through cleanly to GNOME.
+        for unsupported_err in [
+            "org.freedesktop.DBus.Error.UnknownMethod",
+            "org.freedesktop.DBus.Error.UnknownInterface",
+            "org.freedesktop.DBus.Error.UnknownObject",
+        ] {
+            let probe = classify_service_error(Some(unsupported_err), "unsupported".into());
+            assert_eq!(
+                classify_lock(
+                    &[
+                        (FREEDESKTOP.service, probe.clone()),
+                        (GNOME.service, ServiceProbe::Active(false)),
+                    ],
+                    None,
+                    &connected
+                ),
+                LockState::Unlocked,
+                "{unsupported_err}"
+            );
+            assert!(
+                matches!(
+                    classify_lock(
+                        &[
+                            (FREEDESKTOP.service, probe),
+                            (GNOME.service, ServiceProbe::Active(true)),
+                        ],
+                        None,
+                        &connected
+                    ),
+                    LockState::Locked(_)
+                ),
+                "{unsupported_err}"
+            );
+        }
+
+        // Transport, timeout, and access-denied errors fail closed as Unknown even
+        // when another candidate or logind reports unlocked, and refuse all input scopes.
+        for hard_err in [
+            Some("org.freedesktop.DBus.Error.NoReply"),
+            Some("org.freedesktop.DBus.Error.AccessDenied"),
+            Some("org.freedesktop.DBus.Error.AuthFailed"),
+            None,
+        ] {
+            let state = classify_lock(
+                &[
+                    (GNOME.service, ServiceProbe::Active(false)),
+                    (
+                        FREEDESKTOP.service,
+                        classify_service_error(hard_err, "probe failed".into()),
+                    ),
+                ],
+                Some(false),
+                &connected,
+            );
+            assert!(matches!(state, LockState::Unknown(_)), "{hard_err:?}");
+            for scope in [
+                LockScope::WindowInput,
+                LockScope::TargetBoundInput,
+                LockScope::DesktopInput,
+            ] {
+                assert!(
+                    admit(scope, &state, Some(true)).is_err(),
+                    "{hard_err:?} {scope:?}"
+                );
+            }
+            let gnome_failed = classify_lock(
+                &[
+                    (FREEDESKTOP.service, not_supported()),
+                    (
+                        GNOME.service,
+                        classify_service_error(hard_err, "probe failed".into()),
+                    ),
+                ],
+                None,
+                &connected,
+            );
+            assert!(
+                matches!(gnome_failed, LockState::Unknown(_)),
+                "{hard_err:?}"
+            );
+        }
     }
 
     #[test]
@@ -1211,5 +1607,223 @@ mod tests {
             .await;
         assert_ne!(ok_headless.is_error, Some(true));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn capture_if_unlocked_blocks_only_provably_locked_states() {
+        use std::cell::Cell;
+
+        let calls = Cell::new(0usize);
+        let locked_err = capture_if_unlocked(
+            || {
+                LockState::Locked(
+                    "the session screensaver (org.gnome.ScreenSaver) reports itself active".into(),
+                )
+            },
+            || {
+                calls.set(calls.get() + 1);
+                Ok("stale-frame")
+            },
+        )
+        .unwrap_err();
+        assert_eq!(calls.get(), 0, "locked session must never invoke capture");
+        assert!(is_screen_locked_error(&locked_err), "{locked_err:#}");
+        assert!(locked_err.is::<ScreenLocked>());
+        assert!(
+            locked_err.to_string().starts_with("screen_locked:")
+                && locked_err.to_string().contains("org.gnome.ScreenSaver")
+                && locked_err
+                    .to_string()
+                    .contains("no screenshot was captured"),
+            "{locked_err}"
+        );
+        // Wrapped errors keep `is_screen_locked_error` true via the cause chain.
+        let wrapped = locked_err.context("capture failed");
+        assert!(is_screen_locked_error(&wrapped));
+
+        // logind LockedHint=true also refuses capture without calling the backend.
+        let logind_state =
+            classify_lock(&[], Some(true), &SessionBusStatus::Absent("no bus".into()));
+        let logind_err = capture_if_unlocked(
+            || logind_state,
+            || {
+                calls.set(calls.get() + 1);
+                Ok("stale-frame")
+            },
+        )
+        .unwrap_err();
+        assert_eq!(calls.get(), 0);
+        assert!(is_screen_locked_error(&logind_err));
+
+        // Unlocked, absent D-Bus, headless Xvfb isolated from a locked :0
+        // desktop, and transient probe failures all admit capture.
+        let xvfb_state = classify_lock(
+            &[("org.gnome.ScreenSaver", ServiceProbe::OtherSession)],
+            select_logind_locked(
+                &x11_caller(Some(":99"), Some("/s2")),
+                &[LogindSession {
+                    id: "2".into(),
+                    path: "/s2".into(),
+                    uid: 1000,
+                    display: Some(":0".into()),
+                    session_type: "x11".into(),
+                    state: "active".into(),
+                    locked_hint: Some(true),
+                }],
+            ),
+            &SessionBusStatus::Connected,
+        );
+        let absent_dbus = classify_lock(&[], None, &SessionBusStatus::Absent("no bus".into()));
+        let bare_bus = classify_lock(&[], None, &SessionBusStatus::Connected);
+        let unlocked = classify_lock(
+            &[("org.gnome.ScreenSaver", ServiceProbe::Active(false))],
+            Some(false),
+            &SessionBusStatus::Connected,
+        );
+        let transient_unknown = classify_lock(
+            &[(
+                "org.gnome.ScreenSaver",
+                ServiceProbe::Failed("timeout".into()),
+            )],
+            None,
+            &SessionBusStatus::Connected,
+        );
+        for (expected_calls, state) in [
+            (1, unlocked),
+            (2, absent_dbus),
+            (3, bare_bus),
+            (4, xvfb_state),
+            (5, transient_unknown),
+        ] {
+            let frame = capture_if_unlocked(
+                || state,
+                || {
+                    calls.set(calls.get() + 1);
+                    Ok("fresh-frame")
+                },
+            )
+            .expect("unlocked/headless/unknown capture must proceed");
+            assert_eq!(frame, "fresh-frame");
+            assert_eq!(calls.get(), expected_calls);
+        }
+
+        // Non-lock backend errors propagate untouched without being tagged locked.
+        let io_err = capture_if_unlocked(
+            || LockState::Unlocked,
+            || Err::<(), _>(anyhow::anyhow!("BadDrawable")),
+        )
+        .unwrap_err();
+        assert!(!is_screen_locked_error(&io_err));
+        assert!(!is_screen_locked_error(&anyhow::anyhow!(
+            "screen_locked_other: nope"
+        )));
+        assert!(is_screen_locked_error(&anyhow::anyhow!(
+            "screen_locked: active"
+        )));
+    }
+
+    #[test]
+    fn capture_fallback_stops_on_screen_locked_and_retries_other_errors() {
+        use std::cell::Cell;
+
+        let fallback_calls = Cell::new(0usize);
+        let locked = admit(
+            LockScope::Capture,
+            &LockState::Locked("org.gnome.ScreenSaver active".into()),
+            None,
+        )
+        .unwrap_err();
+        let err = capture_with_lock_preserving_fallback(
+            || Err::<&str, _>(locked),
+            || {
+                fallback_calls.set(fallback_calls.get() + 1);
+                Ok("fallback-frame")
+            },
+        )
+        .unwrap_err();
+        assert_eq!(fallback_calls.get(), 0, "must not fall back when locked");
+        assert!(is_screen_locked_error(&err));
+
+        let recovered = capture_with_lock_preserving_fallback(
+            || Err::<&str, _>(anyhow::anyhow!("window rectangle lies outside screen")),
+            || {
+                fallback_calls.set(fallback_calls.get() + 1);
+                Ok("fallback-frame")
+            },
+        )
+        .unwrap();
+        assert_eq!(recovered, "fallback-frame");
+        assert_eq!(fallback_calls.get(), 1);
+    }
+
+    #[test]
+    fn publish_or_withhold_preserves_tree_contract_on_lock_and_propagates_other_errors() {
+        use cua_driver_contract::{ToolOutput, WindowStateOutput};
+
+        let locked = admit(
+            LockScope::Capture,
+            &LockState::Locked("org.gnome.ScreenSaver active".into()),
+            None,
+        )
+        .unwrap_err();
+        let outcome =
+            publish_or_withhold_locked_screenshot(|| Err::<Option<String>, _>(locked)).unwrap();
+        let withheld = match outcome {
+            ScreenshotPublish::WithheldLocked(err) => err,
+            ScreenshotPublish::Published(_) => panic!("expected WithheldLocked"),
+        };
+
+        // Simulate a get_window_state response that keeps its AT-SPI tree intact
+        // while omitting the stale screenshot.
+        let payload = window_screenshot_error_payload(0x2a, &withheld);
+        assert_eq!(payload["code"], "screen_locked");
+        assert_eq!(payload["window_id"], 0x2a);
+        assert!(payload["reason"]
+            .as_str()
+            .is_some_and(|r| r.starts_with("screen_locked:")));
+        assert!(payload["suggestion"]
+            .as_str()
+            .is_some_and(|s| s.contains("Unlock")));
+
+        let structured = json!({
+            "pid": 1234,
+            "window_id": 0x2a,
+            "element_count": 1,
+            "returned_element_count": 1,
+            "total_element_count": 1,
+            "elements": [{
+                "element_index": 0,
+                "role": "label",
+                "depth": 0,
+                "label": "Count: 505",
+                "enabled": true,
+            }],
+            "elements_complete": true,
+            "tree_markdown": "- [0] label \"Count: 505\"\n",
+            "screenshot_frame_valid": false,
+            "screenshot_error": payload,
+        });
+        let parsed: WindowStateOutput = serde_json::from_value(structured.clone()).unwrap();
+        parsed.validate().unwrap();
+        assert_eq!(parsed.screenshot_frame_valid, Some(false));
+        assert!(parsed.screenshot_width.is_none());
+        assert!(parsed.screenshot_height.is_none());
+        assert!(parsed.screenshot_file_path.is_none());
+        assert_eq!(parsed.element_count, Some(1));
+        assert_eq!(structured["elements"][0]["label"], "Count: 505");
+
+        // Ordinary publish failures propagate as Err instead of being withheld.
+        let other = publish_or_withhold_locked_screenshot(|| {
+            Err::<Option<String>, _>(anyhow::anyhow!("invalid capture binding"))
+        })
+        .unwrap_err();
+        assert!(!is_screen_locked_error(&other));
+
+        let published =
+            publish_or_withhold_locked_screenshot(|| Ok(Some("cap-1".to_owned()))).unwrap();
+        assert!(matches!(
+            published,
+            ScreenshotPublish::Published(Some(ref id)) if id == "cap-1"
+        ));
     }
 }

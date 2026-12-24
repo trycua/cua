@@ -26,8 +26,8 @@
 //! Tests are `#[ignore]` so they don't run in plain `cargo test`. The
 //! sandbox runner unignores them explicitly via the `--ignored` arg.
 //!
-//! **Foreground-lock caveat:** a handful of these tests (`double_click`,
-//! `right_click`, `type_text`) rely on `delivery_mode:"foreground"` to reach
+//! **Foreground-lock caveat:** a handful of these tests (double clicks,
+//! right clicks, `type_text`) rely on `delivery_mode:"foreground"` to reach
 //! WPF's input chain reliably. Windows' system-wide foreground-lock
 //! kicks in after ~30s with no real user input — once that happens,
 //! `SetForegroundWindow` is denied for non-UIAccess processes and the
@@ -752,18 +752,6 @@ fn harness_wpf_left_click_px_background() {
         let bounds = window_bounds(&mut driver, pid, wid);
         let ready_state = snapshot(&mut driver, pid, wid);
         let (x, y) = pixel_center(&ready_state, "border-click-target", bounds);
-        let zoom = driver.call(
-            "zoom",
-            serde_json::json!({
-                "pid": pid as i64, "window_id": wid,
-                "x1": x - 5.0, "y1": y - 5.0, "x2": x + 5.0, "y2": y + 5.0
-            }),
-        );
-        assert!(
-            !zoom.is_error(),
-            "create owned zoom context: {}",
-            zoom.text()
-        );
         let small_width = ready_state.structured()["screenshot_width"]
             .as_u64()
             .expect("small screenshot width");
@@ -784,19 +772,19 @@ fn harness_wpf_left_click_px_background() {
                 > small_width
         );
         // Snapshots belong to the session that read them, so the driver's own
-        // frame and zoom stay valid after another client reads the window. A
+        // frame stays valid after another client reads the window. A
         // third client that never read it holds no frame and must be refused.
         let mut stranger = driver
             .spawn_peer_unrecorded()
             .expect("start a client that has not read the window");
         for (tool, args) in [
             (
-                "double_click",
-                serde_json::json!({"pid":pid as i64,"window_id":wid,"x":x,"y":y,"delivery_mode":"foreground"}),
+                "click",
+                serde_json::json!({"count":2, "pid":pid as i64,"window_id":wid,"x":x,"y":y,"delivery_mode":"foreground"}),
             ),
             (
-                "right_click",
-                serde_json::json!({"pid":pid as i64,"window_id":wid,"x":x,"y":y,"delivery_mode":"foreground"}),
+                "click",
+                serde_json::json!({"button":"right", "pid":pid as i64,"window_id":wid,"x":x,"y":y,"delivery_mode":"foreground"}),
             ),
             (
                 "drag",
@@ -805,19 +793,6 @@ fn harness_wpf_left_click_px_background() {
         ] {
             let stale = stranger.call(tool, args);
             assert_eq!(stale.structured()["code"], "screenshot_context_missing");
-        }
-        for (tool, args) in [
-            (
-                "click",
-                serde_json::json!({"pid":pid as i64,"window_id":wid,"x":1.0,"y":1.0,"from_zoom":true,"delivery_mode":"foreground"}),
-            ),
-            (
-                "drag",
-                serde_json::json!({"pid":pid as i64,"window_id":wid,"from_x":1.0,"from_y":1.0,"to_x":2.0,"to_y":2.0,"from_zoom":true,"duration_ms":0,"steps":1,"delivery_mode":"foreground"}),
-            ),
-        ] {
-            let stale = stranger.call(tool, args);
-            assert_eq!(stale.structured()["code"], "zoom_context_missing");
         }
         let stale = stranger.call(
             "click",
@@ -1225,8 +1200,9 @@ fn harness_wpf_right_click() {
                         args["y"] = serde_json::json!(y);
                     }
 
+                    args["button"] = serde_json::json!("right");
                     if click_count == 1 {
-                        let refused = driver.call("right_click", args.clone());
+                        let refused = driver.call("click", args.clone());
                         assert_eq!(
                             refused.structured()["code"],
                             "background_unavailable",
@@ -1258,7 +1234,7 @@ fn harness_wpf_right_click() {
                     let mut cursor_before = POINT::default();
                     unsafe { GetCursorPos(&mut cursor_before) }.expect("read cursor before click");
                     args["delivery_mode"] = serde_json::json!("foreground");
-                    let response = driver.call("right_click", args);
+                    let response = driver.call("click", args);
                     assert!(
                         !response.is_error(),
                         "foreground right-click failed: {}",
@@ -1311,8 +1287,8 @@ fn harness_wpf_double_click() {
             // PostMessage WM_LBUTTONDOWN ×2 doesn't always reach WPF's
             // MouseDoubleClick / ClickCount=2 path under test-batch load.
             let resp = driver.call(
-                "double_click",
-                serde_json::json!({
+                "click",
+                serde_json::json!({"count":2,
                     "pid": pid as i64, "window_id": wid, "element_token": snap.element_token(idx),
                     "delivery_mode": "foreground"
                 }),

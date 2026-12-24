@@ -47,7 +47,6 @@ jobs:
         shell: bash
     env:
       EXPECTED_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-      CARGO_PROFILE_DEV_DEBUG: "0"
       CUA_TELEMETRY_ENABLED: "false"
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -63,8 +62,9 @@ jobs:
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: "libs/cua-driver/rust -> target"
-          key: mcp-candidate
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          dev-debug: "0"
+          shared-key: ${{ runner.os == 'Windows' && 'cua-driver-e2e-shared' || '' }}
+          save-if: ${{ runner.os != 'Windows' && github.ref == 'refs/heads/main' }}
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         uses: ./.github/actions/apt-install

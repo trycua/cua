@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.11.4](https://github.com/trycua/cua/compare/lume-v0.11.3...lume-v0.11.4) (2026-12-23)
+
+
+### Bug Fixes
+
+* **sandbox:** report Lume checkpoint creation time instead of call time ([#10209](https://github.com/trycua/cua/issues/10209)) ([14bf8a0](https://github.com/trycua/cua/commit/14bf8a0d0dafcde304d7d08ccedc9b13eeade3d3)), closes [#4954](https://github.com/trycua/cua/issues/4954)
+
 ## [0.11.3](https://github.com/trycua/cua/compare/lume-v0.11.2...lume-v0.11.3) (2026-12-22)
 
 

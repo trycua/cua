@@ -327,11 +327,48 @@ fn delivery_failed(error: anyhow::Error) -> ToolResult {
     }))
 }
 
+fn is_paste_combo(modifiers: &[String], key: &str) -> bool {
+    key.eq_ignore_ascii_case("v")
+        && modifiers.iter().any(|m| {
+            matches!(
+                m.to_ascii_lowercase().as_str(),
+                "cmd" | "command" | "meta" | "super"
+            )
+        })
+}
+
+fn screen_sharing_modifier_delivery_error(
+    is_screen_sharing: bool,
+    has_modifiers: bool,
+    foreground: bool,
+    window_id: Option<u32>,
+) -> Option<ToolResult> {
+    if !is_screen_sharing || !has_modifiers || (foreground && window_id.is_some()) {
+        return None;
+    }
+    Some(
+        ToolResult::error(
+            "Screen Sharing modifier hotkeys require delivery_mode:\"foreground\" and window_id \
+             so Cua Driver can deliver physical modifier transitions safely.",
+        )
+        .with_structured(serde_json::json!({
+            "code": "SCREEN_SHARING_REQUIRES_FOREGROUND_HID",
+            "effect": "refused",
+            "escalation": {
+                "recommended": "foreground",
+                "reason": "Screen Sharing does not forward modifier state from background \
+                           PID-routed base-key events.",
+                "requires": ["window_id"]
+            }
+        })),
+    )
+}
+
 fn def() -> &'static ToolDef {
     DEF.get_or_init(|| ToolDef {
         name: "press_key".into(),
         description: "Press and release one key (return, tab, escape, arrows, space, delete, home, end, pageup, \
-            pagedown, f1–f12, letter or digit). Background posts to the pid or uses hotkey menu \
+            pagedown, f1–f12, letter or digit). Background posts to the pid or uses menu shortcut \
             handling. Foreground requires window_id and sends HID events.\n\
             \n\
             An element_token focuses that element first. target_focus_unconfirmed means no key was \
@@ -445,7 +482,7 @@ impl Tool for PressKeyTool {
         let display_key = key_raw.clone();
         // delivery_mode gates the raise: background (default) never fronts the
         // window (auth-envelope post, even with window_id); foreground is the
-        // explicit NSMenu-activation rung. Matches click/type_text/hotkey.
+        // explicit NSMenu-activation rung. Matches click/type_text.
         let delivery_mode = super::DeliveryMode::parse(args.opt_str("delivery_mode").as_deref());
         let fg = delivery_mode.is_foreground();
 
@@ -460,6 +497,16 @@ impl Tool for PressKeyTool {
             );
         }
 
+        if !modifiers.is_empty() {
+            if let Some(error) = screen_sharing_modifier_delivery_error(
+                crate::input::keyboard::is_screen_sharing_pid(pid),
+                true,
+                fg,
+                window_id,
+            ) {
+                return error;
+            }
+        }
         let pre_focus_ptr: Option<usize> = pre_focus_guard.as_ref().map(|g| g.as_ptr());
 
         // An arrow, Space or Return on a closed popup button opens its menu,
@@ -493,7 +540,7 @@ impl Tool for PressKeyTool {
 
         // ── Menu key equivalents in a background app (#7892) ──
         // Background key events never reach a native app's menu key
-        // equivalents (cmd+a Select All in TextEdit). As in `hotkey`, such a
+        // equivalents (cmd+a Select All in TextEdit). Such a
         // combo runs its menu item through accessibility, or is refused when
         // macOS keeps the item disabled. The route takes its own lease, so it
         // runs before the gate below.
@@ -546,6 +593,29 @@ impl Tool for PressKeyTool {
         // destination, proven element ancestry) BEFORE anything is sent —
         // including the px focus click. delivery_mode:"foreground" stays the
         // caller's explicit last resort and is not gated here.
+        if !fg && px.is_none() && element_index.is_none() && is_paste_combo(&modifiers, &key) {
+            if let Some(wid) = window_id {
+                let chrome = spawn_blocking(move || {
+                    super::type_text::is_browser_pid(pid)
+                        && super::type_text::window_focus_is_browser_chrome_field(pid, wid)
+                })
+                .await
+                .unwrap_or(false);
+                if chrome {
+                    return ToolResult::error(
+                        "press_key: the browser's focused field is its own address/search bar, \
+                         not a page field, so the paste was not sent. Focus the page field \
+                         first (type_text with x,y, or a snapshot element_token), or use \
+                         browser_cdp with Input.insertText for page text.",
+                    )
+                    .with_structured(serde_json::json!({
+                        "code": "paste_target_is_browser_chrome",
+                        "delivered": false
+                    }));
+                }
+            }
+        }
+
         let (_mutation_lease, under_lock) = if !fg {
             if let Some(wid) = window_id {
                 match super::gate_background_keys(
@@ -589,10 +659,6 @@ impl Tool for PressKeyTool {
         // plain background path (the focus-click already handled fronting if fg).
         let px_focus = {
             if let (Some(cx), Some(cy)) = (px, py) {
-                let from_zoom = args
-                    .get("from_zoom")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
                 if let Err(e) = super::focus_by_pixel(
                     &self.state,
                     pid,
@@ -602,7 +668,6 @@ impl Tool for PressKeyTool {
                     fg,
                     args.opt_str("session"),
                     args.opt_str("_session_id"),
-                    from_zoom,
                     false,
                     _mutation_lease.as_ref(),
                 )
@@ -643,7 +708,7 @@ impl Tool for PressKeyTool {
         // ── Focus-suppression wrap (Swift WindowChangeDetector + FocusGuard) ──
         // Single-key presses can fire autocomplete (Return on a search
         // box opens a results popover) or trigger menu shortcuts that
-        // open windows. Wrapping mirrors the hotkey path.
+        // open windows.
         //
         // The AX focus_element() pre-write also runs inside the closure
         // so any reflex activations it triggers are caught by both the
@@ -750,7 +815,7 @@ impl Tool for PressKeyTool {
         )
         .await;
 
-        let changes = super::finish_window_observation(snapshot).await;
+        let changes = snapshot.detect_async().await;
 
         let delivery_outcome = match result {
             Ok(result) => map_delivery_outcome(result),
@@ -775,7 +840,6 @@ impl Tool for PressKeyTool {
                         .await
                         .unwrap_or(false);
                 let mut structured = delivered_structured(confirmed, fg, chromium_embedder);
-                changes.add_window_identity(&mut structured);
                 let note = if under_lock {
                     structured["locked_input"] = true.into();
                     super::UNDER_LOCK_NOTE.to_owned()
@@ -784,16 +848,12 @@ impl Tool for PressKeyTool {
                 } else {
                     String::new()
                 };
-                ToolResult::text(format!(
-                    "✅ Pressed {display_key} on pid {pid}{label}.{note}{}",
-                    changes.result_suffix()
-                ))
-                .with_structured(structured)
-                .with_action_record(action_record(
-                    confirmed,
-                    fg,
-                    chromium_embedder,
-                ))
+                changes
+                    .result(
+                        format!("✅ Pressed {display_key} on pid {pid}{label}.{note}"),
+                        structured,
+                    )
+                    .with_action_record(action_record(confirmed, fg, chromium_embedder))
             }
             PressKeyDeliveryOutcome::Failed(error) => delivery_failed(error),
         }
@@ -803,6 +863,32 @@ impl Tool for PressKeyTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paste_combo_detection() {
+        let m = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(is_paste_combo(&m(&["cmd"]), "v"));
+        assert!(is_paste_combo(&m(&["Command", "shift"]), "V"));
+        assert!(!is_paste_combo(&m(&["ctrl"]), "v"));
+        assert!(!is_paste_combo(&m(&["cmd"]), "c"));
+    }
+
+    #[test]
+    fn screen_sharing_modifier_hotkeys_fail_closed_without_foreground_window() {
+        for (foreground, window_id) in [(false, None), (false, Some(7)), (true, None)] {
+            let result = screen_sharing_modifier_delivery_error(true, true, foreground, window_id)
+                .expect("unsafe Screen Sharing modifier route must be refused");
+            assert_eq!(result.is_error, Some(true));
+            let structured = result.structured_content.unwrap();
+            assert_eq!(structured["code"], "SCREEN_SHARING_REQUIRES_FOREGROUND_HID");
+            assert_eq!(structured["effect"], "refused");
+            assert_eq!(structured["escalation"]["recommended"], "foreground");
+            assert_eq!(structured["escalation"]["requires"][0], "window_id");
+        }
+        assert!(screen_sharing_modifier_delivery_error(true, true, true, Some(7)).is_none());
+        assert!(screen_sharing_modifier_delivery_error(true, false, false, None).is_none());
+        assert!(screen_sharing_modifier_delivery_error(false, true, false, None).is_none());
+    }
 
     #[test]
     fn the_oracle_returns_on_the_first_changed_read() {

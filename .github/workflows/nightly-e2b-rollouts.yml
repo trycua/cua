@@ -61,6 +61,7 @@ jobs:
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: libs/cua -> target
+          shared-key: libs-cua-rollouts
       - name: Install build deps and gVisor
         run: |
           set -euo pipefail

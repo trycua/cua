@@ -29,7 +29,7 @@ fn pid_bound_shutdown(socket_path: &str, expected_pid: u32) -> anyhow::Result<()
 pub fn run_pid_bound_stop_cmd(socket_path: &str, expected_pid: u32) {
     if let Err(error) = pid_bound_shutdown(socket_path, expected_pid) {
         eprintln!("stop: {error}");
-        std::process::exit(1);
+        crate::cli::exit(1);
     }
 
     crate::serve::wait_for_release(socket_path);

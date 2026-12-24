@@ -15,13 +15,13 @@ name: "CD: Cua Spaces build (shadow)"
 #  - The Electron updater feeds as built (relative URLs; the tag run makes
 #    them absolute when it publishes) and the signing notes.
 # Not built here: Sparkle appcast (needs the published release), Sigstore
-# bundles and release-artifacts.json (made at the tag), Electron macOS (beta
-# only). The macOS dSYMs go to Sentry, not into the build set.
+# bundles and release-artifacts.json (made at the tag), Electron macOS (built
+# on demand). The macOS dSYMs go to Sentry, outside the build set.
 #
 # Trigger: push to main when a release input changes (paths below). A push
-# runs only the producer stages (the SwiftUI Rust slice and the Electron macOS
-# natives, which the tag run restores); the signed shadow build below them runs
-# for workflow_dispatch and the nightly call only (CUA-3571). The inputs
+# warms only the SwiftUI Rust slices. Electron macOS builds its own natives
+# on demand in cd-cua-spaces.yml. The signed shadow build runs only for
+# workflow_dispatch and the nightly call (CUA-3571). The inputs
 # are keyed by their git tree hash: a run whose tree hash already has a live,
 # complete build (an Actions cache marker pointing at a run whose artifact has
 # not expired) does nothing. workflow_dispatch can force a rebuild.
@@ -71,7 +71,6 @@ on:
       - ".github/scripts/spaces_build_*.py"
       - ".github/workflows/cd-cua-spaces-build.yml"
       - ".github/workflows/ci-cua-spaces-rust-slice.yml"
-      - ".github/workflows/cd-cua-spaces-natives-main.yml"
   workflow_dispatch:
     inputs:
       force:
@@ -134,10 +133,9 @@ jobs:
       actions: read
     outputs:
       skip: ${{ steps.plan.outputs.skip }}
-      # False for a push to main: the producer stages (`slice`, `natives-mac`)
-      # still fill the caches the tag run restores, but the signed installers
-      # (the shadow build, about 145k weighted runner min/wk) are built only
-      # for a manual run, the nightly call and `force`.
+      # A push to main only warms the SwiftUI slices for the next tag.
+      # The signed installers (about 145k weighted runner min/wk) are
+      # built on a manual run or the nightly call.
       shadow: ${{ github.event_name != 'push' }}
       reuse_run: ${{ steps.plan.outputs.reuse_run }}
       version: ${{ steps.plan.outputs.version }}
@@ -228,28 +226,13 @@ jobs:
           SPACESD_WAIT_MINUTES: "30"
         run: .github/scripts/check_spacesd_published.sh "$CUA_RELEASE_REPOSITORY"
 
-  # The producers: the one place a libs/cua tree is compiled on main. Each
-  # builds on a cache miss and saves, under the keys the tag run
-  # (cd-cua-spaces.yml) restores, so a release of a commit that main built
-  # compiles nothing. They run once per tree (`plan` skips a tree with a live
-  # build) and one build at a time, never beside another producer.
-  #
-  # SwiftUI app Rust slices (arm64, x86_64), with the cache-key check.
+  # Build both SwiftUI Rust slices once per tree and verify the cache
+  # keys that cd-cua-spaces.yml restores on a release tag.
   slice:
     name: Producer, SwiftUI Rust
     needs: [plan, spacesd-published]
     if: needs.plan.outputs.skip != 'true'
     uses: ./.github/workflows/ci-cua-spaces-rust-slice.yml
-    permissions:
-      contents: read
-
-  # Electron macOS native layers (beta releases restore them). Not needed by
-  # the stable build set below, so a failure here does not block it.
-  natives-mac:
-    name: Producer, Electron macOS natives
-    needs: [plan, spacesd-published]
-    if: needs.plan.outputs.skip != 'true' && inputs.channel != 'nightly'
-    uses: ./.github/workflows/cd-cua-spaces-natives-main.yml
     permissions:
       contents: read
 
@@ -342,18 +325,7 @@ jobs:
           targets: wasm32-unknown-unknown
       - name: Install protoc
         uses: ./.github/actions/setup-protoc
-      - name: Restore wasm-bindgen
-        id: wasm-bindgen
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: |
-            ~/.cargo/bin/wasm-bindgen
-            ~/.cargo/bin/wasm-bindgen-test-runner
-            ~/.cargo/bin/wasm2es6js
-          key: wasm-bindgen-cli-0.2.126-${{ runner.os }}-${{ runner.arch }}
-      - name: Install wasm-bindgen (the web UI's app core)
-        if: steps.wasm-bindgen.outputs.cache-hit != 'true'
-        run: cargo install wasm-bindgen-cli --version 0.2.126 --locked
+      - uses: ./.github/actions/wasm-bindgen
       - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           package_json_file: apps/cua-spaces-desktop/package.json
@@ -779,10 +751,13 @@ jobs:
           SIGNED: ${{ steps.signing.outputs.azure }}
           ARCH: ${{ matrix.arch }}
         run: |
+          $unpacked = if ($env:ARCH -eq 'arm64') { 'dist/win-arm64-unpacked' } else { 'dist/win-unpacked' }
+          $netgw = Join-Path $unpacked 'resources/native/cua-netgw.exe'
+          if (-not (Test-Path $netgw)) { throw "no $netgw in dist" }
           $files = @(Get-ChildItem dist -Filter *.exe) + @(Get-ChildItem dist/win-unpacked, dist/win-arm64-unpacked -Filter "Cua Spaces.exe" -ErrorAction SilentlyContinue)
           if ($files.Count -lt 2) { throw "no Windows installer for $env:ARCH in dist" }
           if (-not (Test-Path "dist/Cua-Spaces-Setup-$env:VERSION-$env:ARCH.exe")) { throw "no Cua-Spaces-Setup-$env:VERSION-$env:ARCH.exe in dist" }
-          foreach ($file in $files) {
+          foreach ($file in $files + @(Get-Item $netgw)) {
             $signature = Get-AuthenticodeSignature -FilePath $file.FullName
             Write-Host "$($file.Name): $($signature.Status)"
             if ($env:SIGNED -eq 'true' -and $signature.Status -ne 'Valid') { throw "$($file.Name) is not Authenticode-signed" }

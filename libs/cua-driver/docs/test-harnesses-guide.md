@@ -263,7 +263,7 @@ The canonical E2E suite has two behavior owners:
 | Shared app     | Same web behavior tested through Electron and Tauri  |
 | Native harness | Toolkit-specific controls and native window behavior |
 
-WebView, CDP, and page-tool integration stays inside the shared or native
+WebView and browser CDP integration stays inside the shared or native
 owner that exercises it. It is not a third public test family or command.
 
 Delivery is not a test family. It is a dimension on each action row: an action

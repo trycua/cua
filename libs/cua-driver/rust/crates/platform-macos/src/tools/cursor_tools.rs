@@ -3,13 +3,7 @@
 
 //! Session-owned agent cursor controls.
 
-use async_trait::async_trait;
-use cua_driver_core::{
-    protocol::ToolResult,
-    tool::{Tool, ToolDef},
-};
 use serde_json::Value;
-use std::sync::Arc;
 
 use super::ToolState;
 
@@ -114,335 +108,43 @@ fn default_cursor_session() -> String {
         .clone()
 }
 
-pub struct SetAgentCursorEnabledTool {
-    state: Arc<ToolState>,
-}
-
-impl SetAgentCursorEnabledTool {
-    pub fn new(state: Arc<ToolState>) -> Self {
-        Self { state }
-    }
-}
-
-static ENABLED_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
-
-fn enabled_def() -> &'static ToolDef {
-    ENABLED_DEF.get_or_init(|| canonical_cursor_def("set_agent_cursor_enabled"))
-}
-
-#[async_trait]
-impl Tool for SetAgentCursorEnabledTool {
-    fn def(&self) -> &ToolDef {
-        enabled_def()
-    }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
-        if !self.state.cursor_overlay_available {
-            return super::cursor_overlay_unavailable();
-        }
-        use cua_driver_core::tool_args::ArgsExt;
-        let enabled = match args.require_bool("enabled") {
-            Ok(value) => value,
-            Err(error) => return error,
-        };
-        let session = resolve_cursor_key(&args);
-        self.state.cursor_registry.set_enabled(&session, enabled);
-        crate::cursor::overlay::send_command(
-            session.clone(),
-            cursor_overlay::OverlayCommand::SetEnabled(enabled),
-        );
-        ToolResult::text(format!(
-            "Agent cursor for session '{session}' {}.",
-            if enabled { "enabled" } else { "disabled" }
-        ))
-        .with_structured(serde_json::json!({
-            "session": session,
-            "enabled": enabled
-        }))
-    }
-}
-
-pub struct SetAgentCursorMotionTool {
-    state: Arc<ToolState>,
-}
-
-impl SetAgentCursorMotionTool {
-    pub fn new(state: Arc<ToolState>) -> Self {
-        Self { state }
-    }
-}
-
-static MOTION_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
-
-fn motion_def() -> &'static ToolDef {
-    MOTION_DEF.get_or_init(|| canonical_cursor_def("set_agent_cursor_motion"))
-}
-
-fn number(value: Option<&Value>) -> Option<f64> {
-    value.and_then(|value| {
-        value
-            .as_f64()
-            .or_else(|| value.as_i64().map(|integer| integer as f64))
-    })
-}
-
-#[async_trait]
-impl Tool for SetAgentCursorMotionTool {
-    fn def(&self) -> &ToolDef {
-        motion_def()
-    }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
-        if !self.state.cursor_overlay_available {
-            return super::cursor_overlay_unavailable();
-        }
-        let session = resolve_cursor_key(&args);
-        let current = crate::cursor::overlay::current_motion(&session);
-        let motion = current.with_overrides(
-            number(args.get("start_handle")),
-            number(args.get("end_handle")),
-            number(args.get("arc_size")),
-            number(args.get("arc_flow")),
-            number(args.get("spring")),
-            number(args.get("glide_duration_ms")),
-            number(args.get("dwell_after_click_ms")),
-            number(args.get("idle_hide_ms")),
-            None,
-            number(args.get("turn_radius")),
-        );
-        let motion = match motion.with_style_args(&args) {
-            Ok(motion) => motion,
-            Err(message) => return ToolResult::error(message),
-        };
-        crate::cursor::overlay::send_command(
-            session.clone(),
-            cursor_overlay::OverlayCommand::SetMotion(motion.clone()),
-        );
-        ToolResult::text(format!(
-            "Agent cursor motion updated for session '{session}'."
-        ))
-        .with_structured(serde_json::json!({
-            "session": session,
-            "motion": motion.output_json()
-        }))
-    }
-}
-
-pub struct SetAgentCursorThemeTool {
-    state: Arc<ToolState>,
-}
-
-impl SetAgentCursorThemeTool {
-    pub fn new(state: Arc<ToolState>) -> Self {
-        Self { state }
-    }
-}
-
-static THEME_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
-
-fn theme_def() -> &'static ToolDef {
-    THEME_DEF.get_or_init(|| canonical_cursor_def("set_agent_cursor_theme"))
-}
-
-fn parse_reduced_motion(value: Option<&str>) -> cursor_overlay::ReducedMotion {
-    match value {
-        Some("on") => cursor_overlay::ReducedMotion::On,
-        Some("off") => cursor_overlay::ReducedMotion::Off,
-        _ => cursor_overlay::ReducedMotion::Auto,
-    }
-}
-
-#[async_trait]
-impl Tool for SetAgentCursorThemeTool {
-    fn def(&self) -> &ToolDef {
-        theme_def()
-    }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
-        if !self.state.cursor_overlay_available {
-            return super::cursor_overlay_unavailable();
-        }
-        use cua_driver_core::tool_args::ArgsExt;
-        let theme_id = match args.require_str("theme_id") {
-            Ok(value) => value,
-            Err(error) => return error,
-        };
-        let session = resolve_cursor_key(&args);
-        let resolved_theme = match cursor_overlay::resolve_theme_selection(&theme_id) {
-            Ok(theme) => theme,
-            Err(error) => {
-                return ToolResult::error(format!(
-                    "Cursor theme '{theme_id}' cannot be selected: {error}"
-                ));
+pub(super) fn controls(state: &ToolState) -> cursor_overlay::tools::SessionCursors {
+    use crate::cursor::overlay;
+    use cursor_overlay::OverlayCommand;
+    let reader = state.cursor_registry.clone();
+    let writer = reader.clone();
+    cursor_overlay::tools::SessionCursors {
+        disabled: state.cursor_overlay_unavailable_reason,
+        unavailable: super::cursor_overlay_unavailable_with_reason,
+        ensure_ready: || Box::pin(overlay::ensure_ready()),
+        set_enabled: |key, enabled| Box::pin(overlay::set_enabled(key, enabled)),
+        read: Box::new(move |key| {
+            let cursor = reader.get(key);
+            let enabled = cursor.as_ref().is_none_or(|c| c.config.enabled);
+            let point = cursor.and_then(|c| c.position.map(|point| (point.x, point.y)));
+            (enabled, point)
+        }),
+        send: Box::new(move |session, command| {
+            match &command {
+                OverlayCommand::SetEnabled(enabled) => {
+                    return writer.set_enabled(&session, *enabled)
+                }
+                OverlayCommand::SetTheme {
+                    theme_id,
+                    reduced_motion,
+                } => {
+                    let mut state = writer.get_or_create(&session);
+                    state.config.theme_id.clone_from(theme_id);
+                    state.config.reduced_motion = *reduced_motion;
+                    writer.update_config(state.config);
+                }
+                _ => {}
             }
-        };
-        let (version, profile) = resolved_theme
-            .as_deref()
-            .map(|theme| (theme.version.as_str(), theme.profile.as_str()))
-            .unwrap_or((
-                cursor_overlay::DEFAULT_THEME_VERSION,
-                cursor_overlay::THEME_PROFILE,
-            ));
-        let reduced_motion =
-            parse_reduced_motion(args.get("reduced_motion").and_then(Value::as_str));
-        let mut state = self.state.cursor_registry.get_or_create(&session);
-        state.config.theme_id = theme_id.clone();
-        state.config.reduced_motion = reduced_motion;
-        self.state.cursor_registry.update_config(state.config);
-        crate::cursor::overlay::send_command(
-            session.clone(),
-            cursor_overlay::OverlayCommand::SetTheme {
-                theme_id: theme_id.clone(),
-                reduced_motion,
-            },
-        );
-        ToolResult::text(format!(
-            "Agent cursor theme for session '{session}' set to '{theme_id}'."
-        ))
-        .with_structured(serde_json::json!({
-            "session": session,
-            "theme": {
-                "id": theme_id,
-                "version": version,
-                "profile": profile,
-                "reduced_motion": reduced_motion,
-                "fallback": null
-            }
-        }))
-    }
-}
-
-pub struct SetAgentCursorBadgeTool {
-    state: Arc<ToolState>,
-}
-
-impl SetAgentCursorBadgeTool {
-    pub fn new(state: Arc<ToolState>) -> Self {
-        Self { state }
-    }
-}
-
-static BADGE_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
-
-#[async_trait]
-impl Tool for SetAgentCursorBadgeTool {
-    fn def(&self) -> &ToolDef {
-        BADGE_DEF.get_or_init(|| canonical_cursor_def("set_agent_cursor_badge"))
-    }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
-        if !self.state.cursor_overlay_available {
-            return super::cursor_overlay_unavailable();
-        }
-        let Some(show_session_label) = args.get("show_session_label").and_then(Value::as_bool)
-        else {
-            return ToolResult::error("Missing required boolean field `show_session_label`.");
-        };
-        let session = resolve_cursor_key(&args);
-        crate::cursor::overlay::send_command(
-            session.clone(),
-            cursor_overlay::OverlayCommand::SetSessionLabelVisible(show_session_label),
-        );
-        ToolResult::text(format!(
-            "Agent cursor session label for session '{session}' {}.",
-            if show_session_label {
-                "shown"
-            } else {
-                "hidden"
-            }
-        ))
-        .with_structured(serde_json::json!({
-            "session": session,
-            "badge": { "show_session_label": show_session_label }
-        }))
-    }
-}
-
-pub struct GetAgentCursorStateTool {
-    state: Arc<ToolState>,
-}
-
-impl GetAgentCursorStateTool {
-    pub fn new(state: Arc<ToolState>) -> Self {
-        Self { state }
-    }
-}
-
-static STATE_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
-
-fn state_def() -> &'static ToolDef {
-    STATE_DEF.get_or_init(|| canonical_cursor_def("get_agent_cursor_state"))
-}
-
-fn canonical_cursor_def(name: &str) -> ToolDef {
-    let contract = cua_driver_contract::tool_contract(name)
-        .unwrap_or_else(|| panic!("missing canonical cursor contract for {name}"));
-    ToolDef::from_contract(&contract)
-}
-
-#[async_trait]
-impl Tool for GetAgentCursorStateTool {
-    fn def(&self) -> &ToolDef {
-        state_def()
-    }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
-        if !self.state.cursor_overlay_available {
-            return super::cursor_overlay_unavailable();
-        }
-        let session = resolve_cursor_key(&args);
-        let registry_state = self.state.cursor_registry.get(&session);
-        let enabled = registry_state
-            .as_ref()
-            .map(|state| state.config.enabled)
-            .unwrap_or(true);
-        let position = registry_state
-            .as_ref()
-            .and_then(|state| state.position.as_ref())
-            .map(|position| serde_json::json!({ "x": position.x, "y": position.y }));
-        let motion = crate::cursor::overlay::current_motion(&session);
-        let show_session_label = crate::cursor::overlay::current_show_session_label(&session);
-        let (theme_id, version, profile, fallback, visual) =
-            crate::cursor::overlay::current_theme_state(&session).unwrap_or_else(|| {
-                (
-                    cursor_overlay::DEFAULT_THEME_ID.into(),
-                    cursor_overlay::DEFAULT_THEME_VERSION.into(),
-                    cursor_overlay::THEME_PROFILE.into(),
-                    None,
-                    cursor_overlay::CursorVisualState::default(),
-                )
-            });
-        let modifiers: Vec<&str> = [
-            visual.delivery.map(|value| value.as_str()),
-            visual.target.map(|value| value.as_str()),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        ToolResult::text(format!("Agent cursor state for session '{session}'.")).with_structured(
-            serde_json::json!({
-                "session": session,
-                "enabled": enabled,
-                "position": position,
-                "theme": {
-                    "id": theme_id,
-                    "version": version,
-                    "profile": profile,
-                    "reduced_motion": visual.reduced_motion,
-                    "fallback": fallback
-                },
-                "visual_state": {
-                    "requested_action": visual.requested_action,
-                    "resolved_action": visual.resolved_action,
-                    "modifiers": modifiers,
-                    "phase": visual.phase(),
-                    "frame": visual.frame(),
-                    "preempted_count": visual.preempted_count
-                },
-                "motion": motion.output_json(),
-                "badge": { "show_session_label": show_session_label }
-            }),
-        )
+            overlay::send_command(session, command);
+        }),
+        motion: overlay::current_motion,
+        label_visible: overlay::current_show_session_label,
+        theme: overlay::current_theme_state,
     }
 }
 
@@ -480,5 +182,29 @@ mod tests {
             resolve_cursor_key(&json!({ "cursor_id": "legacy" })),
             "legacy"
         );
+    }
+
+    #[tokio::test]
+    async fn get_agent_cursor_state_refuses_human_origin_sessions() {
+        use super::{controls, ToolState};
+        use cua_driver_core::agent_cursor::{forget_input_origin, set_input_origin, InputOrigin};
+
+        let state = ToolState::new(true, true, None);
+        let session = "macos-cursor-state-human-origin";
+        set_input_origin(session, InputOrigin::Human);
+        let controls = controls(&state);
+        let query = controls.get(&json!({ "session": session })).await;
+        let enable = controls
+            .set(json!({ "session": session, "enabled": true }))
+            .await;
+        forget_input_origin(session);
+
+        assert_eq!(query.is_error, Some(true));
+        let refusal = &query.structured_content.as_ref().unwrap()["refusal"];
+        assert_eq!(refusal["code"], "facility_unavailable");
+        assert_eq!(refusal["facility"], "macos_cursor_overlay");
+        assert_eq!(refusal["reason"], "suppressed_for_session");
+        assert_eq!(query.structured_content, enable.structured_content);
+        assert!(state.cursor_registry.get(session).is_none());
     }
 }

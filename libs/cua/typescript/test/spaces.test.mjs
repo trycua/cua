@@ -150,8 +150,8 @@ async function exercise(c, tmp, teleport = false) {
   assert.ok(readFileSync(join(back, "big.bin")).equals(big))
 
   const tools = await space.listTools(undefined)
-  assert.ok(tools.some((t) => t.name === "get_screen_size"))
-  const r = await space.callTool("get_screen_size", "{}", undefined, undefined)
+  assert.ok(tools.some((t) => t.name === "get_desktop_state"))
+  const r = await space.callTool("get_desktop_state", '{"metadata_only":"display"}', undefined, undefined)
   assert.equal(r.isError, false)
   assert.equal(r.text, "1280x800")
 

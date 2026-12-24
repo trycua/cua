@@ -139,7 +139,10 @@ enum Cmd {
         ticket: Arc<TextTicket>,
         /// The tool call this text serves: nothing goes out once it is over.
         action: Option<Arc<Action>>,
-        reply: Sender<anyhow::Result<()>>,
+        /// One-time Shift probe press emitted while this command waited for
+        /// keyboard settlement, counted alongside the text's own presses.
+        probe_presses: u64,
+        reply: Sender<anyhow::Result<u64>>,
     },
     PressKey {
         keycode: u32,
@@ -225,10 +228,10 @@ impl TextTicket {
 
 /// Wait for a text's reply. `wait` is how long the worker may go without moving.
 fn wait_for_text(
-    rx: &Receiver<anyhow::Result<()>>,
+    rx: &Receiver<anyhow::Result<u64>>,
     ticket: &TextTicket,
     wait: Duration,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<u64> {
     let mut seen = ticket.progress();
     loop {
         match rx.recv_timeout(wait) {
@@ -355,16 +358,33 @@ pub fn scroll(dx: f64, dy: f64) -> anyhow::Result<()> {
 /// `ei_text` (libei 1.6+) when that is the only way and no X11 app has focus.
 /// Returns once all of it has been sent and acknowledged, however long that takes.
 pub fn type_text(text: &str) -> anyhow::Result<()> {
-    ensure_started()?;
-    send_text(tx()?, text, DesktopFacts::read(), REPLY_WAIT)
+    type_text_counted(text).map(drop)
 }
 
+/// Like [`type_text`], returning the number of keyboard `Press` events emitted
+/// (including any one-time Shift probe triggered by this call, excluding
+/// `ei_text` UTF-8 commits).
+pub fn type_text_counted(text: &str) -> anyhow::Result<u64> {
+    ensure_started()?;
+    send_text_counted(tx()?, text, DesktopFacts::read(), REPLY_WAIT)
+}
+
+#[cfg(test)]
 fn send_text(
     worker: &Sender<Cmd>,
     text: &str,
     desktop: DesktopFacts,
     wait: Duration,
 ) -> anyhow::Result<()> {
+    send_text_counted(worker, text, desktop, wait).map(drop)
+}
+
+fn send_text_counted(
+    worker: &Sender<Cmd>,
+    text: &str,
+    desktop: DesktopFacts,
+    wait: Duration,
+) -> anyhow::Result<u64> {
     let (tx_r, rx_r) = bounded(1);
     let ticket = Arc::new(TextTicket::default());
     worker
@@ -373,6 +393,7 @@ fn send_text(
             desktop,
             ticket: ticket.clone(),
             action: crate::input::action::current(),
+            probe_presses: 0,
             reply: tx_r,
         })
         .map_err(|e| anyhow::anyhow!("libei worker channel closed: {e}"))?;
@@ -701,11 +722,13 @@ fn run_calloop(context: reis::ei::Context, rx: Receiver<Cmd>) -> anyhow::Result<
         // stale ones out. Per-command (not one global gate) so a keyboard-only
         // session doesn't make keyboard commands wait 20s for a pointer device.
         // Input stays in order, so nothing starts while a text is going out.
-        if pending
-            .iter()
-            .any(|(cmd, _)| matches!(cmd, Cmd::TypeText { .. }))
+        if let Some((Cmd::TypeText { probe_presses, .. }, _)) = pending
+            .iter_mut()
+            .find(|(cmd, _)| matches!(cmd, Cmd::TypeText { ticket, .. } if !ticket.is_abandoned()))
         {
-            state.probe_keyboard();
+            if state.probe_keyboard() {
+                *probe_presses = probe_presses.saturating_add(1);
+            }
         }
         if !pending.is_empty() {
             let mut still = Vec::with_capacity(pending.len());
@@ -1044,10 +1067,11 @@ impl EisState {
             Cmd::PressKey { .. } | Cmd::KeySequence { .. } => {
                 self.device_with_interface("ei_keyboard").is_some()
             }
-            Cmd::TypeText { .. } => {
+            Cmd::TypeText { ticket, .. } => {
                 let keyboard = self.device_with_interface("ei_keyboard").is_some();
-                (self.device_with_interface("ei_text").is_some() || keyboard)
-                    && (!keyboard || self.keyboard_settled())
+                ticket.is_abandoned()
+                    || ((self.device_with_interface("ei_text").is_some() || keyboard)
+                        && (!keyboard || self.keyboard_settled()))
             }
             Cmd::Shutdown => true,
         }
@@ -1059,10 +1083,11 @@ impl EisState {
             desktop,
             ticket,
             action,
+            probe_presses,
             reply,
         } = cmd
         {
-            self.start_text(&text, desktop, ticket, action, reply);
+            self.start_text(&text, desktop, ticket, action, probe_presses, reply);
             return;
         }
         let result = self.run_command(&cmd);
@@ -1093,11 +1118,14 @@ impl EisState {
 
     /// A command that waited longer than its caller: fail it without running it.
     fn expire_command(&self, cmd: Cmd) {
+        if let Cmd::TypeText { reply, .. } = cmd {
+            let _ = reply.send(Err(refused(NOT_READY)));
+            return;
+        }
         let detail = match &cmd {
             Cmd::WaitReady { interface, .. } => {
                 format!("no resumed EIS {interface} device negotiated within 20s")
             }
-            Cmd::TypeText { .. } => refused(NOT_READY).to_string(),
             _ => NOT_READY.to_string(),
         };
         if let Some(reply) = cmd.into_reply() {
@@ -1250,22 +1278,29 @@ impl EisState {
     /// Before the first text, tap Shift: a no-op in any app, but a change, so KWin
     /// 6.8 reports the keyboard's layout and locks. EIS acknowledges the tap after
     /// any such report. A compositor that says nothing by then never will.
-    fn probe_keyboard(&mut self) {
+    ///
+    /// Returns `true` when this call emitted the one-time Shift tap.
+    fn probe_keyboard(&mut self) -> bool {
         const SHIFT: u32 = 42;
         match &self.keyboard_probe {
-            KeyboardProbe::Finished => {}
+            KeyboardProbe::Finished => false,
             KeyboardProbe::Sent(_, sent) => {
                 if sent.elapsed() >= ACK_WAIT {
                     self.keyboard_probe = KeyboardProbe::Finished;
                 }
+                false
             }
             KeyboardProbe::NotSent if self.keyboard.is_some() => {
                 self.keyboard_probe = KeyboardProbe::Finished;
+                false
             }
             KeyboardProbe::NotSent if self.device_is_settled() => {
-                self.keyboard_probe = self.tap_shift(SHIFT);
+                let probe = self.tap_shift(SHIFT);
+                let sent = matches!(probe, KeyboardProbe::Sent(..));
+                self.keyboard_probe = probe;
+                sent
             }
-            KeyboardProbe::NotSent => {}
+            KeyboardProbe::NotSent => false,
         }
     }
 
@@ -1319,7 +1354,8 @@ impl EisState {
         desktop: DesktopFacts,
         ticket: Arc<TextTicket>,
         action: Option<Arc<Action>>,
-        reply: Sender<anyhow::Result<()>>,
+        probe_presses: u64,
+        reply: Sender<anyhow::Result<u64>>,
     ) {
         if !ticket.begin() {
             let _ = reply.send(Err(refused(NOT_READY)));
@@ -1330,6 +1366,7 @@ impl EisState {
                 self.text_job = Some(TextJob {
                     total: steps.iter().map(TextStep::chars).sum(),
                     done: 0,
+                    presses: probe_presses,
                     steps: steps.into(),
                     settle,
                     next_step_at: Instant::now(),
@@ -1415,7 +1452,7 @@ impl EisState {
         match self.drive_text(&mut job) {
             Ok(false) => self.text_job = Some(job),
             Ok(true) => {
-                let _ = job.reply.send(Ok(()));
+                let _ = job.reply.send(Ok(job.presses));
             }
             Err(error) => {
                 let error = job.stopped(error);
@@ -1427,7 +1464,7 @@ impl EisState {
     /// True once all of the text has gone out and been acknowledged.
     fn drive_text(&self, job: &mut TextJob) -> anyhow::Result<bool> {
         anyhow::ensure!(!job.ticket.is_abandoned(), "the caller stopped waiting");
-        if let Some((_, sent, _)) = &job.unacknowledged {
+        if let Some((_, sent, _, _)) = &job.unacknowledged {
             anyhow::ensure!(sent.elapsed() < ACK_WAIT, NOT_ACKNOWLEDGED);
             return Ok(false);
         }
@@ -1442,8 +1479,9 @@ impl EisState {
             None => self.send_text_step(step)?,
         };
         let chars = step.chars();
+        let presses = step.presses();
         job.steps.pop_front();
-        job.unacknowledged = Some((callback, Instant::now(), chars));
+        job.unacknowledged = Some((callback, Instant::now(), chars, presses));
         Ok(false)
     }
 
@@ -1568,11 +1606,10 @@ impl Cmd {
             | Cmd::Click { reply, .. }
             | Cmd::MoveAbsolute { reply, .. }
             | Cmd::Scroll { reply, .. }
-            | Cmd::TypeText { reply, .. }
             | Cmd::PressKey { reply, .. }
             | Cmd::KeySequence { reply, .. }
             | Cmd::Drag { reply, .. } => Some(reply),
-            Cmd::Shutdown => None,
+            Cmd::TypeText { .. } | Cmd::Shutdown => None,
         }
     }
 }
@@ -1611,6 +1648,19 @@ impl TextStep {
             TextStep::Keys(keys) => keys.len(),
         }
     }
+
+    /// Number of keyboard `Press` transitions this step emits (matching the
+    /// press-only counting in KWin's input gate).
+    fn presses(&self) -> u64 {
+        match self {
+            TextStep::Utf8(_) => 0,
+            TextStep::Return => 1,
+            TextStep::Keys(keys) => keys
+                .iter()
+                .map(|key| (key.modifiers.len() as u64).saturating_add(1))
+                .sum(),
+        }
+    }
 }
 
 struct TextJob {
@@ -1618,21 +1668,24 @@ struct TextJob {
     settle: Duration,
     total: usize,
     done: usize,
+    presses: u64,
     next_step_at: Instant,
-    /// The step EIS has not acknowledged: its callback, when it went, its characters.
-    unacknowledged: Option<(reis::ei::Callback, Instant, usize)>,
+    /// The step EIS has not acknowledged: its callback, when it went, its
+    /// characters, and its keyboard press count.
+    unacknowledged: Option<(reis::ei::Callback, Instant, usize, u64)>,
     ticket: Arc<TextTicket>,
     action: Option<Arc<Action>>,
-    reply: Sender<anyhow::Result<()>>,
+    reply: Sender<anyhow::Result<u64>>,
 }
 
 impl TextJob {
     fn acknowledge(&mut self, callback: &reis::ei::Callback) {
-        if let Some((_, _, chars)) = self
+        if let Some((_, _, chars, presses)) = self
             .unacknowledged
-            .take_if(|(waiting_for, _, _)| waiting_for == callback)
+            .take_if(|(waiting_for, _, _, _)| waiting_for == callback)
         {
             self.done += chars;
+            self.presses = self.presses.saturating_add(presses);
             self.next_step_at = Instant::now() + self.settle;
             self.ticket.advance();
         }
@@ -1646,7 +1699,7 @@ impl TextJob {
         match &self.unacknowledged {
             None if done == 0 => error,
             None => anyhow::anyhow!("type_text stopped after {done} of {total} characters: {error:#}"),
-            Some((_, _, chars)) => anyhow::anyhow!(
+            Some((_, _, chars, _)) => anyhow::anyhow!(
                 "type_text stopped after {done} of {total} characters, and the next {chars} may have gone out: {error:#}"
             ),
         }
@@ -2738,6 +2791,7 @@ mod typing_route_tests {
                     desktop: facts(true),
                     ticket,
                     action: None,
+                    probe_presses: 0,
                     reply,
                 })
                 .unwrap();
@@ -2791,10 +2845,10 @@ mod typing_route_tests {
                     ticket.advance();
                     thread::sleep(STEP / 2);
                 }
-                reply.send(Ok(())).unwrap();
+                reply.send(Ok(3)).unwrap();
             }
         });
-        wait_for_text(&rx, &ticket, STEP * 2).unwrap();
+        assert_eq!(wait_for_text(&rx, &ticket, STEP * 2).unwrap(), 3);
         worker.join().unwrap();
 
         // Stuck after starting: the caller stops it, and says it may be partial.
@@ -2866,6 +2920,28 @@ mod typing_route_tests {
              which is active; nothing was typed"
         );
         assert_eq!(events, []);
+    }
+
+    #[test]
+    fn first_text_count_includes_one_time_shift_probe_and_later_calls_do_not() {
+        const SHIFT: u32 = 42;
+        let local = LocalEis::start(None);
+        let de = DesktopFacts {
+            x11_app_may_have_focus: true,
+            active_layout: Some(DE),
+            lock_keys: Some(LockKeys::default()),
+            window_bound: true,
+        };
+
+        let first = send_text_counted(&local.tx, "y", de, WAIT).unwrap();
+        let first_events = std::mem::take(&mut *local.log.lock().unwrap());
+        assert_eq!(first_events, [tap(SHIFT), tap(Z)].concat());
+        assert_eq!(first, 2);
+
+        let second = send_text_counted(&local.tx, "y", de, WAIT).unwrap();
+        let second_events = std::mem::take(&mut *local.log.lock().unwrap());
+        assert_eq!(second_events, tap(Z));
+        assert_eq!(second, 1);
     }
 
     #[test]
@@ -3000,6 +3076,14 @@ mod key_plan_tests {
 
     const LEFT_SHIFT: u32 = 42;
     const RIGHT_ALT: u32 = 100;
+
+    #[test]
+    fn text_step_counts_keyboard_presses_including_modifiers() {
+        let keys = vec![key(19, &[LEFT_SHIFT]), key(4, &[]), key(12, &[])];
+        assert_eq!(TextStep::Keys(keys).presses(), 4);
+        assert_eq!(TextStep::Return.presses(), 1);
+        assert_eq!(TextStep::Utf8("abc".into()).presses(), 0);
+    }
 
     #[test]
     fn levels_are_read_from_the_keymap_not_guessed() {

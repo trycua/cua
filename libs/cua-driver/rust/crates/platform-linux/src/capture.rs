@@ -54,6 +54,20 @@ pub(crate) fn screenshot_window_image(xid: u64) -> Result<CapturedImage> {
     screenshot_window_image_with_overlay_report(xid).map(|(image, _)| image)
 }
 
+/// Refuse an X11 capture when the session screen is provably locked or running
+/// an active screensaver.
+///
+/// Under a compositing window manager, locking or activating the screensaver
+/// stops painting and leaves each window's drawable and Composite backing
+/// pixmap holding the last pre-lock frame. Delegating to
+/// [`crate::screen_lock::capture_if_unlocked`] with
+/// [`crate::interaction::facts::locked`] refuses provably locked sessions
+/// (matching `org.*.ScreenSaver.GetActive` and `logind` `LockedHint`) while
+/// admitting headless `Xvfb`, no-D-Bus, and unsupported-compositor sessions.
+fn require_x11_capture_unlocked() -> Result<()> {
+    crate::screen_lock::capture_if_unlocked(crate::interaction::facts::locked, || Ok(()))
+}
+
 /// Like [`screenshot_window_image`], returning how this capture treated the
 /// Driver's own X11 agent-cursor overlay.
 pub(crate) fn screenshot_window_image_with_overlay_report(
@@ -62,6 +76,7 @@ pub(crate) fn screenshot_window_image_with_overlay_report(
     CapturedImage,
     cursor_overlay::capture_exclusion::AgentOverlayCapture,
 )> {
+    require_x11_capture_unlocked()?;
     let overlay_live = crate::overlay::x11_overlay_live();
     crate::overlay_capture::capture_window_excluding_overlay(
         &crate::overlay_capture::OverlayExcluder,
@@ -1247,6 +1262,7 @@ pub fn screenshot_display_bytes_with_coverage() -> Result<(Vec<u8>, DisplayCover
 
 /// The X11 root window: the last display capture route on every desktop.
 pub(crate) fn screenshot_display_bytes_x11() -> Result<Vec<u8>> {
+    require_x11_capture_unlocked()?;
     // Try `import -window root png:-` (ImageMagick).
     let out = Command::new("import")
         .args(["-window", "root", "png:-"])
@@ -1519,6 +1535,7 @@ pub(crate) fn screenshot_root_region_png_with_overlay_report(
     use x11rb::connection::Connection;
     use x11rb::protocol::xproto::*;
     use x11rb::rust_connection::RustConnection;
+    require_x11_capture_unlocked()?;
     cursor_overlay::capture_exclusion::capture_excluding_overlays(
         &crate::overlay_capture::OverlayExcluder,
         |hidden| {
@@ -1588,13 +1605,6 @@ pub fn png_bytes_to_jpeg(png_bytes: &[u8], quality: u8) -> Result<Vec<u8>> {
 /// original bytes unchanged.
 pub fn resize_png_if_needed(png_bytes: &[u8], max_dim: u32) -> Result<Vec<u8>> {
     cua_driver_core::image_utils::resize_png_if_needed(png_bytes, max_dim)
-}
-
-/// Draw a red crosshair at pixel (cx, cy) on a PNG image and return
-/// modified PNG bytes. Used by recording's click-marker callback to
-/// produce click.png.
-pub fn crosshair_png_bytes(png_bytes: &[u8], cx: f64, cy: f64) -> Result<Vec<u8>> {
-    cua_driver_core::image_utils::crosshair_png_bytes(png_bytes, cx, cy)
 }
 
 #[cfg(test)]

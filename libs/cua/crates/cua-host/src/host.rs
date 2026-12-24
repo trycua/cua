@@ -216,8 +216,15 @@ pub struct RemovalAccount<'a> {
 pub struct SetupOptions {
     /// Relay or direct.
     pub mode: HostMode,
-    /// Display name (default: the host name).
+    /// Display name for this computer (default: this computer's name, or its
+    /// current name when already set up). Changing an existing host's display
+    /// name requires `allow_rename` to be true.
     pub name: Option<String>,
+    /// Allow `name` to rename this computer when it is already set up with a
+    /// different display name (`cua host setup --rename`). Default off, so
+    /// running setup on the wrong computer with another host's name fails
+    /// instead of renaming it.
+    pub allow_rename: bool,
     /// Accounts (ids or emails) allowed besides the owner (relay mode).
     pub allow: Vec<String>,
     /// The driver binary; else `CUA_SPACESD_BIN`, a bundled one, or the
@@ -303,6 +310,7 @@ impl SetupOptions {
         Self {
             mode: HostMode::Relay { url: url.into() },
             name: None,
+            allow_rename: false,
             allow: vec![],
             driver_bin: None,
             runner: RunnerKind::Auto,
@@ -333,6 +341,7 @@ impl SetupOptions {
         Self {
             mode: HostMode::Direct { listen },
             name: None,
+            allow_rename: false,
             allow: vec![],
             driver_bin: None,
             runner: RunnerKind::Auto,
@@ -1671,6 +1680,17 @@ impl Host {
         }
     }
 
+    /// Refuses an explicit `requested` display name that differs from this
+    /// computer's stored host name when `allow_rename` is false.
+    ///
+    /// Runs before sign-in, pairing-code redemption, driver download or
+    /// service changes, so passing another host's `--name` on an already
+    /// configured computer stops without modifying anything.
+    pub fn check_rename(&self, requested: Option<&str>, allow_rename: bool) -> Result<()> {
+        let existing = self.config()?;
+        check_rename_against(existing.as_ref(), requested, allow_rename)
+    }
+
     async fn setup_steps(
         &self,
         opts: SetupOptions,
@@ -1678,6 +1698,13 @@ impl Host {
         stage: &mut SetupStage,
         progress: &mut SetupProgress,
     ) -> Result<HostStatus> {
+        let existing = self.config()?;
+        let requested_name = opts
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty());
+        check_rename_against(existing.as_ref(), requested_name, opts.allow_rename)?;
         let runner = match (&self.manager, opts.runner) {
             (_, RunnerKind::Auto) if self.helper.is_some() => RunnerKind::AppHelper,
             (Some(m), _) => m.kind(),
@@ -1700,10 +1727,14 @@ impl Host {
             ),
             _ => None,
         };
-        let name = opts
-            .name
-            .clone()
-            .filter(|n| !n.trim().is_empty())
+        let name = requested_name
+            .map(str::to_string)
+            .or_else(|| {
+                existing
+                    .as_ref()
+                    .map(|c| c.name.trim().to_string())
+                    .filter(|n| !n.is_empty())
+            })
             .unwrap_or_else(friendly_name);
         let provide_spaces = self.resolve_provide_spaces(&opts);
         if !opts.share_desktop && !provide_spaces {
@@ -3639,6 +3670,35 @@ impl Host {
         )
         .await;
     }
+}
+
+/// Refuses an explicit display name that differs from `existing`'s name unless
+/// `allow_rename` is true.
+fn check_rename_against(
+    existing: Option<&HostConfig>,
+    requested: Option<&str>,
+    allow_rename: bool,
+) -> Result<()> {
+    if allow_rename {
+        return Ok(());
+    }
+    let Some(requested) = requested.map(str::trim).filter(|n| !n.is_empty()) else {
+        return Ok(());
+    };
+    let Some(current) = existing.map(|c| c.name.trim()).filter(|n| !n.is_empty()) else {
+        return Ok(());
+    };
+    if current == requested {
+        return Ok(());
+    }
+    Err(Error::InvalidArgument(format!(
+        "refusing to rename this computer from {current:?} to {requested:?}: `--name` sets \
+         this computer's own Spaces display name (not a remote computer or Space). To set up \
+         another computer or bot host, run `{cli} host setup` on that machine instead (or name \
+         a new Space with `{cli} spaces create --name`). To rename this computer, pass `--rename` \
+         (for example `{cli} host setup --name {requested:?} --rename`) or use `{cli} spaces rename`.",
+        cli = crate::cli(),
+    )))
 }
 
 /// Renames `from` to `to`, copying across volumes.

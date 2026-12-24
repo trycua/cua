@@ -15,7 +15,6 @@
 pub mod badge_glyphs;
 pub mod badge_mode;
 pub mod capture_exclusion;
-pub mod capture_utils;
 pub mod cursor_options;
 pub mod cursor_pose;
 pub mod motion;
@@ -27,6 +26,7 @@ pub mod session_badge;
 pub mod surface_fit;
 pub mod theme;
 pub mod theme_artifact;
+pub mod tools;
 pub mod trajectory;
 /// The `classic` glide's Dubins planner, now in `cua-cursor-motion`.
 pub use cua_cursor_motion::dubins as path_planner;
@@ -45,8 +45,8 @@ pub use render_map::{
     ScreenFrame, DEFAULT_CURSOR_KEY, SEED_OFFSET,
 };
 pub use render_state::{
-    paint_cursor, render_frame, FocusRect, RenderStateCore, SESSION_BADGE_FADE_SECS,
-    SESSION_BADGE_HOLD_SECS,
+    paint_cursor, paint_cursor_with_scales, render_frame, FocusRect, RenderStateCore,
+    SESSION_BADGE_FADE_SECS, SESSION_BADGE_HOLD_SECS,
 };
 pub use session_badge::{
     paint_session_badge, sanitize_session_label, session_badge_extents, session_badge_layout,
@@ -61,11 +61,11 @@ pub use theme::{
     DEFAULT_THEME_VERSION, THEME_PROFILE,
 };
 pub use theme_artifact::{
-    decode_theme, embedded_default_theme, inspect_artifact, list_installed_themes,
-    load_installed_theme, paint_compiled_theme, paint_compiled_theme_with_float,
-    paint_compiled_theme_with_tint, resolve_theme_selection, theme_store_root,
-    validate_compiled_theme, CompiledAnimation, CompiledDrawCommand, CompiledFrame,
-    CompiledGeometry, CompiledStroke, CompiledTheme, CompiledTransform,
+    compiled_theme_bounds, decode_theme, embedded_default_theme, inspect_artifact,
+    list_installed_themes, load_installed_theme, paint_compiled_theme,
+    paint_compiled_theme_with_float, paint_compiled_theme_with_tint, resolve_theme_selection,
+    theme_store_root, validate_compiled_theme, CompiledAnimation, CompiledDrawCommand,
+    CompiledFrame, CompiledGeometry, CompiledStroke, CompiledTheme, CompiledTransform,
 };
 #[cfg(feature = "theme-authoring")]
 pub use theme_artifact::{encode_theme, install_artifact, uninstall_theme};
@@ -387,7 +387,7 @@ pub enum OverlayCommand {
     SetEnabled(bool),
     /// Update the motion/timing config live.
     SetMotion(MotionConfig),
-    /// Apply `set_agent_cursor_motion`-shaped fields on top of the cursor's
+    /// Apply `set_agent_cursor`-shaped fields on top of the cursor's
     /// current motion (the `cursor_motion` of `start_session`). Invalid
     /// values are ignored; the tool boundary already rejected them.
     ApplyMotion(serde_json::Value),

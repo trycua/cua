@@ -595,6 +595,7 @@ jobs:
         with:
           pattern: native-*
           path: ${{ runner.temp }}/downloads
+      - uses: ./.github/actions/wasm-bindgen
       - name: Build the TypeScript package and the browser build
         working-directory: libs/cua
         env:
@@ -604,7 +605,6 @@ jobs:
           npm --prefix typescript ci
           (cd typescript && npm version --no-git-tag-version "$VERSION" --allow-same-version)
           npm --prefix typescript run build
-          cargo install wasm-bindgen-cli --version 0.2.126 --locked
           node scripts/build-wasm.mjs
       - name: Pack root and platform packages
         run: |

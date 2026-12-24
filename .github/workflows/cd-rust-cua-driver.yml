@@ -107,6 +107,14 @@ env:
   # CERTIFIED_SHA instead of GITHUB_SHA.
   RELEASE_REF: ${{ inputs.rebuild_tag && format('refs/tags/{0}', inputs.rebuild_tag) || github.ref }}
   CERTIFIED_SHA: ${{ inputs.rebuild_sha || github.sha }}
+  # A tag can read main's caches but no other tag can reuse its writes.
+  # Restore Rust on every ref. Only branches (including main's nightly)
+  # save Rust or enable setup-node's automatic npm cache. RELEASE_REF also
+  # covers an explicit tag rebuild dispatched from main.
+  DRIVER_RUST_CACHE_PATHS: |
+    ~/.cargo/registry
+    ~/.cargo/git
+    libs/cua-driver/rust/target
   CARGO_NET_RETRY: "10"
   CARGO_HTTP_TIMEOUT: "120"
   CARGO_HTTP_MULTIPLEXING: "false"
@@ -367,7 +375,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-          cache: npm
+          cache: ${{ startsWith(env.RELEASE_REF, 'refs/heads/') && 'npm' || '' }}
           cache-dependency-path: libs/cua-driver/typescript/package-lock.json
       - name: Determine version
         id: version
@@ -384,12 +392,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
         with:
           targets: ${{ matrix.target }}
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      - id: rust-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            libs/cua-driver/rust/target
+          path: ${{ env.DRIVER_RUST_CACHE_PATHS }}
           key: rust-cua-driver-rs-linux-${{ matrix.arch }}-${{ hashFiles('libs/cua-driver/rust/Cargo.lock', 'libs/cua-driver/rust/**/Cargo.toml', 'libs/cua-driver/scripts/node-runtime-Cargo.lock') }}
           restore-keys: |
             rust-cua-driver-rs-linux-${{ matrix.arch }}-
@@ -445,6 +451,12 @@ jobs:
           name: cua-driver-rs-linux-${{ matrix.arch }}
           path: libs/cua-driver/rust/release/cua-driver-rs-*-linux-${{ matrix.arch }}*.tar.gz
           if-no-files-found: error
+      - name: Save the branch Rust cache
+        if: startsWith(env.RELEASE_REF, 'refs/heads/') && steps.rust-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ env.DRIVER_RUST_CACHE_PATHS }}
+          key: ${{ steps.rust-cache.outputs.cache-primary-key }}
 
   # ── Windows (x86_64 + arm64) ─────────────────────────────────────────────────
   # One matrixed job per Windows target. The arm64 build cross-compiles from
@@ -476,7 +488,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-          cache: npm
+          cache: ${{ startsWith(env.RELEASE_REF, 'refs/heads/') && 'npm' || '' }}
           cache-dependency-path: libs/cua-driver/typescript/package-lock.json
       - name: Determine version
         id: version
@@ -503,12 +515,10 @@ jobs:
         run: |
           rustup target add "${{ matrix.target }}"
           rustup target list --installed | grep -Fx "${{ matrix.target }}"
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      - id: rust-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            libs/cua-driver/rust/target
+          path: ${{ env.DRIVER_RUST_CACHE_PATHS }}
           key: rust-cua-driver-rs-windows-${{ matrix.arch }}-${{ hashFiles('libs/cua-driver/rust/Cargo.lock', 'libs/cua-driver/rust/**/Cargo.toml', 'libs/cua-driver/scripts/node-runtime-Cargo.lock') }}
           restore-keys: |
             rust-cua-driver-rs-windows-${{ matrix.arch }}-
@@ -652,6 +662,12 @@ jobs:
           name: cua-driver-rs-windows-${{ matrix.arch }}
           path: libs/cua-driver/rust/release/cua-driver-rs-*-windows-${{ matrix.arch }}*.zip
           if-no-files-found: error
+      - name: Save the branch Rust cache
+        if: startsWith(env.RELEASE_REF, 'refs/heads/') && steps.rust-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ env.DRIVER_RUST_CACHE_PATHS }}
+          key: ${{ steps.rust-cache.outputs.cache-primary-key }}
 
   # Load the exact candidate Node runtime on native x64 and ARM64 Windows.
   # The build job also rejects dynamic CRT imports, while this job proves the
@@ -677,7 +693,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-          cache: npm
+          cache: ${{ startsWith(env.RELEASE_REF, 'refs/heads/') && 'npm' || '' }}
           cache-dependency-path: libs/cua-driver/typescript/package-lock.json
       - uses: actions/download-artifact@v4
         with:
@@ -752,7 +768,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-          cache: npm
+          cache: ${{ startsWith(env.RELEASE_REF, 'refs/heads/') && 'npm' || '' }}
           cache-dependency-path: libs/cua-driver/typescript/package-lock.json
       - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
         with:
@@ -766,12 +782,10 @@ jobs:
         run: |
           rustup target add "${{ matrix.target }}"
           rustup target list --installed | grep -Fx "${{ matrix.target }}"
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      - id: rust-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            libs/cua-driver/rust/target
+          path: ${{ env.DRIVER_RUST_CACHE_PATHS }}
           key: rust-cua-driver-rs-darwin-${{ matrix.arch }}-${{ hashFiles('libs/cua-driver/rust/Cargo.lock', 'libs/cua-driver/rust/**/Cargo.toml', 'libs/cua-driver/scripts/node-runtime-Cargo.lock') }}
           restore-keys: |
             rust-cua-driver-rs-darwin-${{ matrix.arch }}-
@@ -796,6 +810,12 @@ jobs:
             libs/cua-driver/rust/target/${{ matrix.target }}/release/cua-cursor-theme
             libs/cua-driver/rust/target/${{ matrix.target }}/release/libcua_driver_sdk.dylib
             libs/cua-driver/rust/target/${{ matrix.target }}/release/cua_driver_node_runtime.node
+      - name: Save the branch Rust cache
+        if: startsWith(env.RELEASE_REF, 'refs/heads/') && steps.rust-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ env.DRIVER_RUST_CACHE_PATHS }}
+          key: ${{ steps.rust-cache.outputs.cache-primary-key }}
 
   build-macos-universal:
     name: darwin-universal
@@ -1222,11 +1242,13 @@ jobs:
     # Join both E2E paths in an existing required job. This is the only
     # place a skipped desktop job can satisfy a release prerequisite.
     needs: [release-attribution-preflight, build-linux, build-windows, build-macos-universal,
-            e2e-linux, e2e-windows, e2e-macos, build-browser-tests, e2e-standalone-browsers]
+            build-hyprland-plugin-source, e2e-linux, e2e-windows, e2e-macos, build-browser-tests, e2e-standalone-browsers]
     if: >-
       !cancelled() && !failure() && needs.release-attribution-preflight.result == 'success' &&
       needs.build-linux.result == 'success' && needs.build-windows.result == 'success' &&
       needs.build-macos-universal.result == 'success'
+    outputs:
+      digest: ${{ steps.verify.outputs.digest }}
     runs-on: ubuntu-latest
     steps:
       - name: Require complete desktop evidence
@@ -1270,11 +1292,16 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           # E2E release gates upload evidence into this same run.
-          pattern: cua-driver-rs-*
+          pattern: "{cua-driver-rs-*,cua-hyprland-plugin-source}"
           path: artifacts
 
       - name: Verify installer-facing archive contract
+        id: verify
+        env:
+          CANDIDATE_DIGEST: ${{ hashFiles('artifacts/**') }}
         run: |
+          [[ "$CANDIDATE_DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          echo "digest=$CANDIDATE_DIGEST" >> "$GITHUB_OUTPUT"
           python3 .github/scripts/verify_cua_driver_release_archives.py \
             --artifacts artifacts \
             --version "${{ steps.version.outputs.version }}"
@@ -1295,7 +1322,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-          cache: npm
+          cache: ${{ startsWith(env.RELEASE_REF, 'refs/heads/') && 'npm' || '' }}
           cache-dependency-path: .github/scripts/cua-driver-mcp-compat/package-lock.json
 
       - name: Determine version
@@ -1443,20 +1470,30 @@ jobs:
   # A stable tag or verified rebuild publishes its draft only after every
   # build, release check and desktop evidence check succeeds. Nightly and
   # manual build-only runs skip publication.
-  # Start the staging smoke for this tag (CUA-1993): trycua/cloud's
-  # spaces-staging-smoke workflow runs it and posts the commit status that
-  # `staging-gate` waits for. Needs the release app installed on trycua/cloud
-  # (RELEASE_APP_ID / RELEASE_APP_PRIVATE_KEY). Never fails the run: without it
-  # the gate times out and the smoke is started by hand as before.
+  # Ask cloud while the builds run. Record a server-issued request ID first
+  # so a previous green status on the same commit cannot authorize a rebuild.
   request-staging-smoke:
     name: Request the staging smoke
+    needs: release-attribution-preflight
+    outputs:
+      request: ${{ steps.pending.outputs.request }}
     if: ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cua-driver-rs-v')) || (github.event_name == 'workflow_dispatch' && inputs.rebuild_tag != ''))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
+      statuses: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Acknowledge this exact staging request before dispatch
+        id: pending
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/cua_driver_staging.py begin
       - name: Mint a token to dispatch on trycua/cloud
         id: app-token
         continue-on-error: true
@@ -1472,28 +1509,53 @@ jobs:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: .github/scripts/request_staging_smoke.sh cua-driver "$CERTIFIED_SHA"
 
-  # Staging first (CUA-1907): a release publishes only when the staging smoke
-  # is recorded green for this exact commit as the commit status
-  # "staging-smoke/cua-driver" (description carries the artifact digest).
-  # Break-glass: an admin posts the status by hand with the reason in its
-  # description (see .github/scripts/require_staging_smoke.sh); the Driver
-  # release job runs on a tag push only, so there is no manual-run bypass.
+  # Check once after candidate verification. The pending path records a
+  # receipt but leaves release and every publisher skipped. Only the original
+  # gate and its dependents are rerun when the cloud status arrives.
   staging-gate:
-    name: staging smoke is green
-    if: ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cua-driver-rs-v')) || (github.event_name == 'workflow_dispatch' && inputs.rebuild_tag != ''))
+    name: Driver staging decision
+    needs: [request-staging-smoke, verify-release-artifacts, verify-windows-node-runtime,
+            verify-mcp-client-discovery, build-hyprland-plugin-source,
+            verify-macos-release-signatures, verify-windows-release-signatures]
+    if: >-
+      !cancelled() && !failure() &&
+      ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cua-driver-rs-v')) || (github.event_name == 'workflow_dispatch' && inputs.rebuild_tag != '')) &&
+      needs.request-staging-smoke.result == 'success' &&
+      needs.verify-release-artifacts.result == 'success' &&
+      needs.verify-windows-node-runtime.result == 'success' &&
+      needs.verify-mcp-client-discovery.result == 'success' &&
+      needs.build-hyprland-plugin-source.result == 'success' &&
+      needs.verify-macos-release-signatures.result == 'success' &&
+      needs.verify-windows-release-signatures.result == 'success'
     runs-on: ubuntu-latest
-    # Waits up to 30 minutes for the smoke that request-staging-smoke starts.
-    timeout-minutes: 40
+    timeout-minutes: 5
     permissions:
       contents: read
       statuses: read
+    outputs:
+      ready: ${{ steps.smoke.outputs.ready }}
+      evidence: ${{ steps.smoke.outputs.evidence }}
+      request: ${{ needs.request-staging-smoke.outputs.request }}
     steps:
-      - uses: actions/checkout@v4
-      - name: Require a green staging smoke for this commit
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Check the latest staging result for this request
+        id: smoke
         env:
           GH_TOKEN: ${{ github.token }}
-          WAIT_MINUTES: "30"
-        run: .github/scripts/require_staging_smoke.sh cua-driver "$CERTIFIED_SHA"
+          STAGING_REQUEST: ${{ needs.request-staging-smoke.outputs.request }}
+        run: .github/scripts/require_staging_smoke.sh cua-driver "$CERTIFIED_SHA" --defer
+      - name: Waiting for staging ${{ needs.request-staging-smoke.outputs.request }} ${{ env.RELEASE_REF }} ${{ env.CERTIFIED_SHA }}
+        if: steps.smoke.outputs.ready == 'false'
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
+        with:
+          name: cua-driver-staging-pending
+          path: ${{ runner.temp }}/cua-driver-staging-pending
+          if-no-files-found: error
+          retention-days: 14
 
   release:
     needs:
@@ -1512,6 +1574,7 @@ jobs:
     if: >-
       !cancelled() && !failure() &&
       ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cua-driver-rs-v')) || (github.event_name == 'workflow_dispatch' && inputs.rebuild_tag != '')) &&
+      needs.staging-gate.outputs.ready == 'true' &&
       needs.staging-gate.result == 'success' &&
       needs.build-linux.result == 'success' &&
       needs.build-windows.result == 'success' &&
@@ -1530,6 +1593,7 @@ jobs:
       id-token: write
       issues: read
       pull-requests: read
+      statuses: read
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
@@ -1589,6 +1653,16 @@ jobs:
         with:
           pattern: "{cua-driver-rs-*,cua-hyprland-plugin-source}"
           path: artifacts
+
+      - name: Require the same candidate bytes that passed archive verification
+        env:
+          VERIFIED: ${{ needs.verify-release-artifacts.outputs.digest }}
+          DOWNLOADED: ${{ hashFiles('artifacts/**') }}
+        run: |
+          if [[ ! "$VERIFIED" =~ ^[0-9a-f]{64}$ || "$VERIFIED" != "$DOWNLOADED" ]]; then
+            echo "::error::Downloaded release candidate differs from the verified archives"
+            exit 1
+          fi
 
       - name: Verify checked-in release versions
         run: python3 .github/scripts/validate_release_versions.py --product driver
@@ -1781,6 +1855,13 @@ jobs:
           path: release-metadata/
           if-no-files-found: error
           retention-days: 90
+
+      - name: Recheck the exact staging status and digest before publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STAGING_REQUEST: ${{ needs.staging-gate.outputs.request }}
+          STAGING_EVIDENCE: ${{ needs.staging-gate.outputs.evidence }}
+        run: release-control/.github/scripts/require_staging_smoke.sh cua-driver "$CERTIFIED_SHA"
 
       - name: Publish the verified Release Please draft
         env:

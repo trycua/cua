@@ -28,11 +28,9 @@
 use arbitrary::Unstructured;
 use cua_driver_contract::{
     ClickInput, ClipboardReadInput, ClipboardWriteInput, DragInput, EndSessionInput,
-    GetAgentCursorStateInput, GetCursorPositionInput, GetDesktopStateInput, GetScreenSizeInput,
-    GetSessionInput, HotkeyInput, InvokeMenuInput, ListSessionsInput, MoveCursorInput,
-    PressKeyInput, ScrollInput, SetAgentCursorEnabledInput, SetAgentCursorMotionInput,
-    SetAgentCursorThemeInput, SetWindowFrameInput, StartSessionInput, ToolInput, TypeTextInput,
-    VerifyStateInput,
+    GetAgentCursorStateInput, GetDesktopStateInput, GetSessionInput, InvokeMenuInput,
+    ListSessionsInput, PressKeyInput, ScrollInput, SetAgentCursorInput, SetWindowFrameInput,
+    StartSessionInput, ToolInput, TypeTextInput, VerifyStateInput,
 };
 use cua_driver_core::authorization::PermissionMode;
 use cua_driver_core::protocol::{Request, Response, ToolResult};
@@ -129,7 +127,6 @@ const RUNTIME_ONLY_TOOLS: &[&str] = &[
     "list_windows",
     "kill_app",
     "set_value",
-    "page",
     "start_recording",
     "revoke_all",
 ];
@@ -471,17 +468,12 @@ typed_inputs!(
     StartSessionInput,
     GetSessionInput,
     ListSessionsInput,
-    SetAgentCursorEnabledInput,
-    SetAgentCursorMotionInput,
-    SetAgentCursorThemeInput,
+    SetAgentCursorInput,
     GetAgentCursorStateInput,
     EndSessionInput,
     GetDesktopStateInput,
-    GetScreenSizeInput,
-    GetCursorPositionInput,
     SetWindowFrameInput,
     InvokeMenuInput,
-    MoveCursorInput,
     ClickInput,
     DragInput,
     ScrollInput,
@@ -489,7 +481,6 @@ typed_inputs!(
     ClipboardReadInput,
     ClipboardWriteInput,
     PressKeyInput,
-    HotkeyInput,
     VerifyStateInput,
 );
 

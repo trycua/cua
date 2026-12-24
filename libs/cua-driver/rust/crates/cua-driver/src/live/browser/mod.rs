@@ -3,7 +3,7 @@
 
 //! Browser batches share the live actor, target checks, journal and camera.
 //! Page code runs in the selected renderer. No caller can supply the transport,
-//! connection, process, profile grant or DevTools session.
+//! connection, profile grant or DevTools session.
 
 mod binding;
 mod discovery;
@@ -14,6 +14,7 @@ use super::{call, camera::Capture, structured, transport::Desktop, Driver, Journ
 use anyhow::{bail, ensure, Context, Result};
 use binding::{error_code, Attachment};
 use cua_driver_sdk::ToolResult;
+pub(super) use discovery::Access;
 use request::Step;
 pub(super) use request::{tool, Request};
 use serde_json::{json, Value};
@@ -37,6 +38,17 @@ struct Host<'a> {
     dirty_tabs: bool,
 }
 
+// Keep the authorization preflight in apps identical to the attach request.
+fn profile_args(mut anchor: Value, foreground: bool) -> Value {
+    anchor["strategy"] = json!({"kind":"existing_profile"});
+    anchor["delivery_mode"] = json!(if foreground {
+        "foreground"
+    } else {
+        "background"
+    });
+    anchor
+}
+
 pub(super) async fn run(live: &mut Live, desktop: &Desktop, request: Request, log: &mut Journal) {
     let mut host = Host {
         live,
@@ -44,7 +56,7 @@ pub(super) async fn run(live: &mut Live, desktop: &Desktop, request: Request, lo
         log,
         dirty_tabs: false,
     };
-    if let Err(error) = host.attach().await {
+    if let Err(error) = host.attach(request.selector.as_ref()).await {
         host.fail("attach", None, error);
         return;
     }

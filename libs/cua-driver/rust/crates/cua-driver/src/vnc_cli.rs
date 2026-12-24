@@ -8,7 +8,6 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use zeroize::Zeroizing;
@@ -50,12 +49,12 @@ pub fn run(args: &[String]) {
         Ok(invocation) => invocation,
         Err(message) => {
             eprintln!("cua-driver permissions vnc: {message}\n\n{USAGE}");
-            process::exit(64);
+            crate::cli::exit(64);
         }
     };
     if let Err(message) = execute(invocation) {
         eprintln!("cua-driver permissions vnc: {message}");
-        process::exit(1);
+        crate::cli::exit(1);
     }
 }
 

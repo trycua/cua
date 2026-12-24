@@ -92,19 +92,15 @@ jobs:
         with:
           nix_conf: |
             experimental-features = nix-command flakes
-      # Restores and saves the whole Nix store as ONE GitHub Actions cache
-      # entry per lane. The key covers only what decides the dependency build
-      # (flake, lockfiles, manifests, nix expressions), so source edits hit the
-      # exact key and rebuild only the workspace crates. A lockfile change
-      # falls back to the newest entry of the same lane and rebuilds the delta.
-      # magic-nix-cache pushed every derivation separately (about 970 for the
-      # vendored crates alone), tripped GitHub's cache rate limit (HTTP 418)
-      # and then served nothing. Pull requests read main's entries and write
-      # only to their own ref scope, so they cannot poison main.
+      # All runs read the latest store for their lane. Only the nightly run
+      # can save, after trimming to 2 GiB per lane. Hash the policy too so
+      # an old, unbounded exact hit cannot bypass garbage collection forever.
       - name: Cache Nix store
         uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7
         with:
-          primary-key: nix-${{ runner.os }}-${{ matrix.name }}-${{ hashFiles('flake.nix', 'flake.lock', 'nix/**', 'libs/cua-driver/rust/Cargo.lock', 'libs/cua-driver/rust/**/Cargo.toml', 'libs/cua/Cargo.toml', 'libs/cua/crates/cua-telemetry/Cargo.toml', 'libs/cua/crates/cua-agent-setup/Cargo.toml', 'libs/cua/crates/cua-home/Cargo.toml') }}
+          save: ${{ github.event_name == 'schedule' }}
+          gc-max-store-size: 2G
+          primary-key: nix-${{ runner.os }}-${{ matrix.name }}-${{ hashFiles('.github/workflows/ci-nix-linux.yml', 'flake.nix', 'flake.lock', 'nix/**', 'libs/cua-driver/rust/Cargo.lock', 'libs/cua-driver/rust/**/Cargo.toml', 'libs/cua/Cargo.toml', 'libs/cua/crates/cua-telemetry/Cargo.toml', 'libs/cua/crates/cua-agent-setup/Cargo.toml', 'libs/cua/crates/cua-home/Cargo.toml') }}
           restore-prefixes-first-match: nix-${{ runner.os }}-${{ matrix.name }}-
       - name: Build ${{ matrix.name }}
         env:

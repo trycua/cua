@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 import CuaSpacesFFI
+import Darwin
 import Foundation
 
 /// This app's own `cua daemon`: the bundled `cua`'s build. The Keyvault, the
@@ -23,6 +24,96 @@ public final class DaemonSupervisor: @unchecked Sendable {
     /// daemon executables this app replaced once.
     public static let keepEnv = "CUA_DAEMON_KEEP"
 
+    /// Shared result for concurrent `start()` callers (single-flight so the app
+    /// never launches overlapping `cua daemon start` processes).
+    private final class StartAttempt {
+        var done = false
+        var result: String?
+    }
+
+    /// An in-flight child `cua` process together with identity fields captured
+    /// at spawn so a concurrent cancel never signals a recycled PID.
+    private struct ActiveProcess {
+        let process: Process
+        let pid: Int32
+        let startTime: (UInt64, UInt64)?
+        let mustBeOwn: Bool
+    }
+
+    /// Serializes `start`, `restart`, and `stopForQuit` and coalesces
+    /// overlapping `start` calls into one `cua daemon start` child.
+    private let opCondition = NSCondition()
+    private var currentStart: StartAttempt?
+    private var startCancelled = false
+    private var exclusiveActive = false
+    private var activeProcess: ActiveProcess?
+
+    private func isStartCancelled() -> Bool {
+        opCondition.lock()
+        let cancelled = startCancelled
+        opCondition.unlock()
+        return cancelled
+    }
+
+    private func isActiveChild(_ active: ActiveProcess, pid: Int32) -> Bool {
+        guard active.process.isRunning, active.process.processIdentifier == pid,
+              let info = Self.bsdInfo(pid),
+              info.pbi_status != UInt32(SZOMB),
+              info.pbi_ppid == UInt32(getpid()) else { return false }
+        if let startTime = active.startTime,
+           (info.pbi_start_tvsec, info.pbi_start_tvusec) != startTime {
+            return false
+        }
+        if active.mustBeOwn && !isOwn(pid: UInt32(pid)) {
+            return false
+        }
+        return true
+    }
+
+    @discardableResult
+    private func stopActive(_ active: ActiveProcess, grace: TimeInterval) -> Bool {
+        guard active.process.isRunning else { return true }
+        return Self.stop(pid: active.pid, grace: grace) { pid in
+            self.isActiveChild(active, pid: pid)
+        }
+    }
+
+    /// Runs `body` exclusively against `start`, `restart`, and `stopForQuit`.
+    /// When `cancelInFlightStart` is true, any in-flight `cua daemon start`
+    /// child is terminated so Quit or an explicit restart is not blocked.
+    private func withExclusive<T>(cancelInFlightStart: Bool, _ body: () -> T) -> T {
+        opCondition.lock()
+        while exclusiveActive {
+            opCondition.wait()
+        }
+        exclusiveActive = true
+        if cancelInFlightStart && currentStart != nil {
+            startCancelled = true
+        }
+        var stoppedProcess: Process?
+        while currentStart != nil {
+            if cancelInFlightStart, let active = activeProcess,
+               active.process.isRunning, active.pid > 1,
+               active.process !== stoppedProcess {
+                stoppedProcess = active.process
+                opCondition.unlock()
+                _ = stopActive(active, grace: 2)
+                opCondition.lock()
+            } else {
+                opCondition.wait()
+            }
+        }
+        startCancelled = false
+        opCondition.unlock()
+        defer {
+            opCondition.lock()
+            exclusiveActive = false
+            opCondition.broadcast()
+            opCondition.unlock()
+        }
+        return body()
+    }
+
     /// Set while the app quits for good (`BackgroundService`): the daemon is
     /// stopped and must not be started again by the supervision loop.
     private let stopLock = NSLock()
@@ -31,17 +122,29 @@ public final class DaemonSupervisor: @unchecked Sendable {
     func stopSupervising() { stopLock.withLock { stopping = true } }
     func resumeSupervising() { stopLock.withLock { stopping = false } }
 
-    /// Stops this app's daemon for Quit: `cua daemon stop` (bounded), then
-    /// kills what of this bundle's is still there. `nil` when none runs
+    /// Stops this app's daemon for Quit: cancels any in-flight `cua daemon
+    /// start`, runs `cua daemon stop` (bounded), then kills what of this
+    /// bundle's is still alive (confirming exit). `nil` when none runs
     /// afterwards, else why not.
     public func stopForQuit(runner: CommandRunning = ProcessRunner()) -> String? {
         stopSupervising()
-        let r = runner.run(cua, ["daemon", "stop"], timeout: 12)
-        for pid in Self.daemonPids(cuaHome: cuaHome) where isOwn(pid: UInt32(pid)) {
-            Self.stop(pid: pid)
+        return withExclusive(cancelInFlightStart: true) {
+            let before = ownLivePids()
+            let r = runner.run(cua, ["daemon", "stop"], timeout: 12)
+            let all = before.union(ownLivePids())
+            var remaining: [Int32] = []
+            for pid in all.sorted() where Self.isAlive(pid) && isOwn(pid: UInt32(pid)) {
+                if !Self.stop(pid: pid, verify: { self.isOwn(pid: UInt32($0)) })
+                    && Self.isAlive(pid) && isOwn(pid: UInt32(pid)) {
+                    remaining.append(pid)
+                }
+            }
+            if r.timedOut { return "`cua daemon stop` did not finish" }
+            if !remaining.isEmpty {
+                return "this app's cua daemon (pid \(remaining.map(String.init).joined(separator: ", "))) did not exit"
+            }
+            return nil
         }
-        if r.timedOut { return "`cua daemon stop` did not finish" }
-        return nil
     }
 
     /// The bundled `cua`.
@@ -90,12 +193,71 @@ public final class DaemonSupervisor: @unchecked Sendable {
     /// fails with "No route to host" whatever System Settings says.
     public func start(timeout: TimeInterval = 60) -> String? {
         if isStopping { return "Cua Spaces is quitting" }
+        opCondition.lock()
+        while exclusiveActive {
+            opCondition.wait()
+        }
+        if isStopping {
+            opCondition.unlock()
+            return "Cua Spaces is quitting"
+        }
+        if let inflight = currentStart {
+            while !inflight.done {
+                opCondition.wait()
+            }
+            let result = inflight.result
+            opCondition.unlock()
+            return result
+        }
+        let attempt = StartAttempt()
+        startCancelled = false
+        currentStart = attempt
+        opCondition.unlock()
+
+        let result = startUnlocked(timeout: timeout)
+
+        opCondition.lock()
+        attempt.result = result
+        attempt.done = true
+        if currentStart === attempt {
+            currentStart = nil
+            startCancelled = false
+        }
+        opCondition.broadcast()
+        opCondition.unlock()
+        return result
+    }
+
+    private func startUnlocked(timeout: TimeInterval) -> String? {
+        if isStopping || isStartCancelled() {
+            return isStopping ? "Cua Spaces is quitting" : "cancelled"
+        }
         let error = startOnce(timeout: timeout)
+        if isStopping || isStartCancelled() {
+            return isStopping ? "Cua Spaces is quitting" : "cancelled"
+        }
         guard error == nil, let orphan = orphaned() else { return error }
         NSLog("Cua Spaces: the cua daemon (pid %d) belongs to an earlier launch of this app (macOS holds pid %d responsible); starting it again",
               orphan.pid, orphan.responsible)
-        stopOwn()
+        guard stopOwn() else {
+            return "the previous cua daemon (pid \(orphan.pid)) did not exit; not starting another"
+        }
+        if isStopping || isStartCancelled() {
+            return isStopping ? "Cua Spaces is quitting" : "cancelled"
+        }
         return startOnce(timeout: timeout)
+    }
+
+    /// Whether this app's own daemon for this launch (not an orphaned daemon
+    /// from an earlier launch) is currently alive (possibly slow or starting).
+    public func hasLiveOwnDaemon() -> Bool {
+        !ownLivePids().isEmpty && orphaned() == nil
+    }
+
+    private func ownLivePids() -> Set<Int32> {
+        var candidates = Set(Self.daemonPids(cuaHome: cuaHome))
+        if let locked = Self.lockedPid(cuaHome: cuaHome) { candidates.insert(locked) }
+        return Set(candidates.filter { Self.isAlive($0) && isOwn(pid: UInt32($0)) })
     }
 
     /// The process macOS holds responsible for `pid` (TCC and Local
@@ -121,19 +283,29 @@ public final class DaemonSupervisor: @unchecked Sendable {
     /// service helper, whose `cua-spacesd` may start it), or it is another
     /// app's, or either answer is unknown.
     func orphaned() -> (pid: Int32, responsible: Int32)? {
-        guard let pid = Self.runningPid(cuaHome: cuaHome), kill(pid, 0) == 0, isOwn(pid: UInt32(pid)),
+        guard let pid = Self.runningPid(cuaHome: cuaHome), Self.isAlive(pid), isOwn(pid: UInt32(pid)),
               let mine = responsiblePid(getpid()), let theirs = responsiblePid(pid), theirs != mine,
               theirs == pid || !isOwn(pid: UInt32(theirs)) else { return nil }
         return (pid, theirs)
     }
 
-    /// Stops this app's daemon: asks it (bounded), then kills what of this
-    /// bundle's is still starting or no longer answers.
-    private func stopOwn() {
+    /// Stops this app's daemon: snapshots own live pids first (so removing
+    /// `daemon.json` mid-shutdown cannot hide a lingering process), asks `cua
+    /// daemon stop` (bounded), then signals any remaining own-bundle process
+    /// and confirms exit. Returns whether every own-bundle daemon exited.
+    @discardableResult
+    private func stopOwn() -> Bool {
+        let before = ownLivePids()
         _ = run(["daemon", "stop"], timeout: 15)
-        for pid in Self.daemonPids(cuaHome: cuaHome) where isOwn(pid: UInt32(pid)) {
-            Self.stop(pid: pid)
+        let all = before.union(ownLivePids())
+        var allGone = true
+        for pid in all.sorted() where Self.isAlive(pid) && isOwn(pid: UInt32(pid)) {
+            if !Self.stop(pid: pid, verify: { self.isOwn(pid: UInt32($0)) })
+                && Self.isAlive(pid) && isOwn(pid: UInt32(pid)) {
+                allGone = false
+            }
         }
+        return allGone
     }
 
     private func startOnce(timeout: TimeInterval) -> String? {
@@ -141,7 +313,7 @@ public final class DaemonSupervisor: @unchecked Sendable {
         let error = run(["daemon", "start"], timeout: timeout)
         // Replaced: another daemon is named now, or that one is gone.
         if error == nil, let before,
-           Self.runningPid(cuaHome: cuaHome) != before.pid || (kill(before.pid, 0) != 0 && errno == ESRCH) {
+           Self.runningPid(cuaHome: cuaHome) != before.pid || !Self.isAlive(before.pid) {
             let list: String? = lock.withLock {
                 guard !replaced.contains(before.executable) else { return nil }
                 replaced.append(before.executable)
@@ -158,7 +330,7 @@ public final class DaemonSupervisor: @unchecked Sendable {
     /// The running daemon (`daemon.json`) when it is another app's: its pid
     /// and executable (symlinks resolved).
     func stranger() -> (pid: Int32, executable: String)? {
-        guard let pid = Self.runningPid(cuaHome: cuaHome), kill(pid, 0) == 0 || errno == EPERM,
+        guard let pid = Self.runningPid(cuaHome: cuaHome), Self.isAlive(pid),
               let exe = executablePath(pid), !isOwn(pid: UInt32(pid)) else { return nil }
         return (pid, Self.resolved(exe))
     }
@@ -193,8 +365,14 @@ public final class DaemonSupervisor: @unchecked Sendable {
     /// starting or no longer answers (one stuck on a keychain read, say),
     /// then starts it. `nil` when it runs afterwards, else why not.
     public func restart(timeout: TimeInterval = 30) -> String? {
-        stopOwn()
-        return start(timeout: timeout)
+        if isStopping { return "Cua Spaces is quitting" }
+        return withExclusive(cancelInFlightStart: true) {
+            if isStopping { return "Cua Spaces is quitting" }
+            guard stopOwn() else {
+                return "this app's existing cua daemon did not exit; not starting another"
+            }
+            return startUnlocked(timeout: timeout)
+        }
     }
 
     /// Replaces the cua home (tests).
@@ -209,12 +387,23 @@ public final class DaemonSupervisor: @unchecked Sendable {
             .appendingPathComponent(".cua", isDirectory: true)
     }
 
+    /// Parses a JSON `"pid"` strictly as an integer in `2...Int32.max`
+    /// (rejecting booleans, floats, `<= 1`, and values that would truncate).
+    static func parseJsonPid(_ value: Any?) -> Int32? {
+        guard let number = value as? NSNumber else { return nil }
+        if CFGetTypeID(number) == CFBooleanGetTypeID() { return nil }
+        if CFNumberIsFloatType(number) { return nil }
+        let raw = number.int64Value
+        guard raw >= 2 && raw <= Int64(Int32.max) else { return nil }
+        guard number.uint64Value == UInt64(raw) else { return nil }
+        return Int32(raw)
+    }
+
     /// The running daemon's pid (`daemon.json`), when its file names one.
     static func runningPid(cuaHome: URL) -> Int32? {
         guard let data = try? Data(contentsOf: cuaHome.appendingPathComponent("daemon.json")),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let pid = (obj["pid"] as? NSNumber)?.int32Value, pid > 0 else { return nil }
-        return pid
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        return parseJsonPid(obj["pid"])
     }
 
     /// The daemon still starting (`daemon.starting`) and the one running
@@ -222,26 +411,98 @@ public final class DaemonSupervisor: @unchecked Sendable {
     static func daemonPids(cuaHome: URL) -> [Int32] {
         var out: [Int32] = []
         if let text = try? String(contentsOf: cuaHome.appendingPathComponent("daemon.starting"), encoding: .utf8),
-           let pid = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)) {
+           let pid = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)), pid > 1 {
             out.append(pid)
         }
-        if let data = try? Data(contentsOf: cuaHome.appendingPathComponent("daemon.json")),
-           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let pid = (obj["pid"] as? NSNumber)?.int32Value {
+        if let pid = runningPid(cuaHome: cuaHome) {
             out.append(pid)
         }
-        return Array(Set(out.filter { $0 > 0 })).sorted()
+        return Array(Set(out)).sorted()
     }
 
-    /// SIGTERM, then SIGKILL when it is still there after `grace` s.
-    static func stop(pid: Int32, grace: TimeInterval = 2) {
-        guard kill(pid, SIGTERM) == 0 else { return }
-        let deadline = Date().addingTimeInterval(grace)
-        while kill(pid, 0) == 0, Date() < deadline { Thread.sleep(forTimeInterval: 0.05) }
-        if kill(pid, 0) == 0 { kill(pid, SIGKILL) }
+    /// The pid written in `daemon.lock`, when readable.
+    static func lockedPid(cuaHome: URL) -> Int32? {
+        guard let text = try? String(contentsOf: cuaHome.appendingPathComponent("daemon.lock"), encoding: .utf8),
+              let pid = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)), pid > 1 else { return nil }
+        return pid
+    }
+
+    static func bsdInfo(_ pid: Int32) -> proc_bsdinfo? {
+        guard pid > 0 else { return nil }
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
+        return info
+    }
+
+    static func processStartTime(_ pid: Int32) -> (UInt64, UInt64)? {
+        guard let info = bsdInfo(pid) else { return nil }
+        return (info.pbi_start_tvsec, info.pbi_start_tvusec)
+    }
+
+    /// Whether `pid` is a zombie awaiting its parent's `wait`. Uses
+    /// `KERN_PROC_PID` because `proc_pidinfo` skips zombies on macOS.
+    static func isZombie(_ pid: Int32) -> Bool {
+        guard pid > 0 else { return false }
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        var info = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.size
+        guard sysctl(&mib, UInt32(mib.count), &info, &size, nil, 0) == 0,
+              size == MemoryLayout<kinfo_proc>.size else { return false }
+        return Int32(info.kp_proc.p_stat) == SZOMB
+    }
+
+    /// Whether `pid` is a live, non-zombie process. A zombie has already exited
+    /// and released its descriptors and file locks, so exit checks and stalled
+    /// daemon detection treat it as gone.
+    static func isAlive(_ pid: Int32) -> Bool {
+        guard pid > 0 else { return false }
+        if kill(pid, 0) != 0 && errno != EPERM { return false }
+        return !isZombie(pid)
+    }
+
+    /// SIGTERM, then SIGKILL when it is still alive after `grace` s, waiting up
+    /// to `grace` s after SIGKILL to confirm exit. Never signals this process
+    /// or a pid `<= 1`, and re-checks `verify(pid)` immediately before both
+    /// `SIGTERM` and `SIGKILL`. If `verify(pid)` fails, signaling is aborted
+    /// and `true` is returned when the target is gone (or was recycled to a
+    /// different process after matching `SIGTERM`). Returns whether the target
+    /// is gone.
+    @discardableResult
+    static func stop(pid: Int32, grace: TimeInterval = 2, verify: (Int32) -> Bool) -> Bool {
+        guard pid > 1, pid != getpid() else { return false }
+        if !isAlive(pid) { return true }
+        var initialStart: (UInt64, UInt64)?
+        let isRecycled: () -> Bool = {
+            guard let initialStart, let current = processStartTime(pid) else { return false }
+            return current != initialStart
+        }
+        for sig in [SIGTERM, SIGKILL] {
+            if !isAlive(pid) || isRecycled() { return true }
+            let startBefore = sig == SIGTERM ? processStartTime(pid) : nil
+            guard verify(pid) else {
+                return !isAlive(pid) || isRecycled()
+            }
+            if sig == SIGTERM {
+                initialStart = startBefore
+            }
+            if kill(pid, sig) != 0 {
+                return errno == ESRCH || !isAlive(pid) || isRecycled()
+            }
+            let deadline = Date().addingTimeInterval(grace)
+            while isAlive(pid), !isRecycled(), Date() < deadline {
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            if !isAlive(pid) || isRecycled() { return true }
+        }
+        return !isAlive(pid) || isRecycled()
     }
 
     private func run(_ args: [String], timeout: TimeInterval) -> String? {
+        let isStart = args.count >= 2 && args[0] == "daemon" && args[1] == "start"
+        if isStart && (isStopping || isStartCancelled()) {
+            return isStopping ? "Cua Spaces is quitting" : "cancelled"
+        }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: cua)
         process.arguments = args
@@ -259,12 +520,47 @@ public final class DaemonSupervisor: @unchecked Sendable {
         process.standardOutput = output
         process.standardError = output
         do { try process.run() } catch { return "could not run \(cua): \(error.localizedDescription)" }
-        let deadline = Date().addingTimeInterval(timeout)
-        while process.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.05) }
+        let pid = process.processIdentifier
+        let active = ActiveProcess(
+            process: process,
+            pid: pid,
+            startTime: Self.processStartTime(pid),
+            mustBeOwn: pid > 1 && isOwn(pid: UInt32(pid))
+        )
+        let clearActive = { [self] in
+            opCondition.lock()
+            if activeProcess?.process === process {
+                activeProcess = nil
+                opCondition.broadcast()
+            }
+            opCondition.unlock()
+        }
         if process.isRunning {
-            process.terminate()
+            opCondition.lock()
+            activeProcess = active
+            opCondition.broadcast()
+            opCondition.unlock()
+        }
+        defer { clearActive() }
+        let deadline = Date().addingTimeInterval(timeout)
+        while process.isRunning && Date() < deadline {
+            if isStart && (isStopping || isStartCancelled()) {
+                clearActive()
+                if process.isRunning { _ = stopActive(active, grace: 2) }
+                if process.isRunning { process.waitUntilExit() }
+                return isStopping ? "Cua Spaces is quitting" : "cancelled"
+            }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        if process.isRunning {
+            clearActive()
+            _ = stopActive(active, grace: 2)
+            if process.isRunning { process.waitUntilExit() }
             return "`cua \(args.joined(separator: " "))` did not finish in \(Int(timeout)) s"
         }
+        // Clear before draining output so a grandchild holding stdout/stderr
+        // open cannot expose a reaped child's PID to `withExclusive`.
+        clearActive()
         let text = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if process.terminationStatus == 0 {
@@ -312,11 +608,13 @@ public final class DaemonSupervisor: @unchecked Sendable {
             // A daemon of this app's was watched or just started, so its pid
             // should be there to watch.
             var expectPid = false
+            var watchedPid: Int32?
             while !Task.isCancelled {
                 if failures == 0 {
                     if let pid = pidNow() {
                         // A daemon that already exited fires at once.
                         watcher.watch(pid)
+                        watchedPid = pid
                         expectPid = true
                         watching?(pid)
                     } else if expectPid {
@@ -325,6 +623,7 @@ public final class DaemonSupervisor: @unchecked Sendable {
                         // instead of after a whole interval (once: a daemon
                         // this app cannot watch is probed every interval).
                         expectPid = false
+                        watchedPid = nil
                         wake.fire()
                     }
                 }
@@ -336,8 +635,61 @@ public final class DaemonSupervisor: @unchecked Sendable {
                     reported = false
                     continue
                 }
+                // If this app's own daemon is still alive (not a zombie), it is
+                // merely slow or stalled: do not launch `cua daemon start`
+                // while it runs, and keep watching its exit so a later crash
+                // still wakes this loop immediately.
+                if let pid = pidNow(), Self.isAlive(pid) {
+                    var isCurrent = watchedPid == pid
+                    if !isCurrent && watchedPid == nil {
+                        isCurrent = await accepted?() == UInt32(pid)
+                    }
+                    if isCurrent {
+                        watcher.watch(pid)
+                        watchedPid = pid
+                        expectPid = true
+                        failures += 1
+                        NSLog("Cua Spaces: the cua daemon (pid %d) is still running but not answering (try %d)", pid, failures)
+                        if failures >= 3 && !reported {
+                            reported = true
+                            await report("Cua\u{2019}s background service is not answering. It is still running; Cua Spaces will keep checking.")
+                        }
+                        continue
+                    }
+                    if watchedPid != nil
+                        || (failures > 0
+                            && (daemonPid != nil || self.isOwn(pid: UInt32(pid)))
+                            && self.orphaned()?.pid != pid) {
+                        // Another own daemon replaced it externally, or a live
+                        // non-orphaned own daemon is already running while
+                        // backing off with no watched pid: watch and reconnect
+                        // without spawning an extra launcher.
+                        watcher.watch(pid)
+                        watchedPid = pid
+                        expectPid = true
+                        watching?(pid)
+                        if let restarted {
+                            await restarted()
+                            if Task.isCancelled { return }
+                        }
+                        if await isUp() {
+                            if reported { await report(nil) }
+                            failures = 0
+                            reported = false
+                        } else {
+                            failures += 1
+                            NSLog("Cua Spaces: the cua daemon (pid %d) is running but not answering after reconnect (try %d)", pid, failures)
+                            if failures >= 3 && !reported {
+                                reported = true
+                                await report("Cua\u{2019}s background service is not answering. It is still running; Cua Spaces will keep checking.")
+                            }
+                        }
+                        continue
+                    }
+                }
+                watchedPid = nil
                 var error = start.map { $0() } ?? self.start()
-                if error == nil, let accepted, let running = Self.daemonPids(cuaHome: self.cuaHome).last,
+                if error == nil, let accepted, let running = Self.runningPid(cuaHome: self.cuaHome),
                    let used = await accepted(), UInt32(running) == used, !self.isOwn(pid: used) {
                     error = "the running cua daemon (pid \(running)) is another app's, which this app uses, and it does not answer"
                 }
@@ -444,7 +796,7 @@ final class ProcessExitWatcher: @unchecked Sendable {
             s.resume()
         }
         // Exited before the source was armed: kqueue would never report it.
-        if kill(pid, 0) != 0, errno == ESRCH {
+        if !DaemonSupervisor.isAlive(pid) {
             let gone: Bool = lock.withLock {
                 guard self.pid == pid else { return false }
                 source?.cancel()

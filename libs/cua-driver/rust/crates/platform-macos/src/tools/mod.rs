@@ -12,15 +12,11 @@ mod click;
 mod clipboard;
 mod cursor_tools;
 pub(crate) mod desktop_pointer_guard;
-mod double_click;
 mod drag;
-mod get_config;
-mod get_cursor_position;
-mod get_desktop_state;
-pub(crate) mod get_screen_size;
+pub(crate) mod get_desktop_state;
 mod get_window_state;
 pub(crate) mod health_report;
-mod hotkey;
+mod hover;
 mod invoke_menu;
 mod kill_app;
 mod launch_app;
@@ -28,24 +24,19 @@ mod list_apps;
 mod list_windows;
 mod menu_equivalent;
 mod menu_raise;
-mod move_cursor;
-mod page;
 mod pixel_route;
 mod press_key;
 pub(crate) mod px_frame;
-mod right_click;
 mod scroll;
-mod set_config;
 mod set_value;
 pub(crate) mod set_window_frame;
 mod type_text;
-mod zoom;
 
+use cua_driver_core::config_tools::{DriverConfig, SessionConfigRegistry};
 use cua_driver_core::{
     tool::{Tool, ToolRegistry},
     window_target::{PidOnlyWindowTargetGuard, WindowTargetCandidate, WindowTargetCandidates},
 };
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::{ax::snapshot::Snapshots, cursor::state::CursorRegistry};
@@ -272,7 +263,6 @@ pub use check_permissions::{
 #[cfg(test)]
 pub(crate) use check_permissions::consent_evidence_store_for_identity;
 pub(crate) use check_permissions::driver_daemon_direct_capture_evidence_store;
-pub use cua_driver_core::snapshot_store::ZoomContext;
 pub(crate) use health_report::current_bundle_identifier as main_bundle_identifier;
 pub(crate) use health_report::sw_vers_product_version as macos_product_version;
 
@@ -534,50 +524,62 @@ async fn decide_background_window_action(
     action: cua_driver_core::background_input::BackgroundAction,
     locked_input: bool,
 ) -> Result<bool, cua_driver_core::protocol::ToolResult> {
+    let element_guard =
+        element_ptr.map(|ptr| unsafe { crate::ax::snapshot::RetainedElement::retain(ptr) });
+    tokio::task::spawn_blocking(move || {
+        decide_background_window_action_blocking(
+            pid,
+            window_id,
+            element_guard.as_ref().map(|guard| guard.as_ptr()),
+            action,
+            locked_input,
+        )
+    })
+    .await
+    .map_err(|error| {
+        cua_driver_core::protocol::ToolResult::error(format!(
+            "Could not gather exact-target facts for pid {pid} window {window_id}: {error}"
+        ))
+    })?
+}
+
+/// The caller holds the mutation lease and retains any addressed element.
+fn decide_background_window_action_blocking(
+    pid: i32,
+    window_id: u32,
+    element_ptr: Option<usize>,
+    action: cua_driver_core::background_input::BackgroundAction,
+    locked_input: bool,
+) -> Result<bool, cua_driver_core::protocol::ToolResult> {
     use cua_driver_core::background_input::{
         decide_background_input_under_lock, BackgroundInputDecision, ElementAncestry,
         ExactWindowTarget,
     };
-    let element_guard =
-        element_ptr.map(|ptr| unsafe { crate::ax::snapshot::RetainedElement::retain(ptr) });
     let target = ExactWindowTarget { pid, window_id };
-    let (facts, decision) = match tokio::task::spawn_blocking(move || {
-        let element_ptr = element_guard.as_ref().map(|guard| guard.as_ptr());
-        let mut source = LiveFactSource::new(pid, window_id, element_ptr);
-        let (facts, decision, _) = cua_driver_core::background_retry::decide_with_retry(
-            &mut source,
-            cua_driver_core::background_retry::RetryPolicy::DEFAULT,
-            |facts| {
-                if locked_input && facts.screen_locked {
-                    return decide_background_input_under_lock(target, facts, action);
-                }
-                // An unproven item of a Catalyst-style menu: is a menu of the
-                // app still on screen (so a refusal does not leave it open
-                // silently)?
-                // A blocked app answers none of these reads; each would wait out
-                // the messaging timeout, so skip them while it is blocked.
-                let menu_open = facts.element == ElementAncestry::Unproven
-                    && !facts.app_unresponsive
-                    && element_ptr.is_some_and(|ptr| unsafe {
-                        crate::ax::exact_target::in_parentless_menu(
-                            ptr as crate::ax::bindings::AXUIElementRef,
-                        )
-                    })
-                    && crate::windows::menu_window_ids(pid).is_some_and(|ids| !ids.is_empty());
-                decide_with_open_menu(target, facts, action, menu_open)
-            },
-        );
-        (facts, decision)
-    })
-    .await
-    {
-        Ok(gathered) => gathered,
-        Err(error) => {
-            return Err(cua_driver_core::protocol::ToolResult::error(format!(
-                "Could not gather exact-target facts for pid {pid} window {window_id}: {error}"
-            )));
-        }
-    };
+    let mut source = LiveFactSource::new(pid, window_id, element_ptr);
+    let (facts, decision, _) = cua_driver_core::background_retry::decide_with_retry(
+        &mut source,
+        cua_driver_core::background_retry::RetryPolicy::DEFAULT,
+        |facts| {
+            if locked_input && facts.screen_locked {
+                return decide_background_input_under_lock(target, facts, action);
+            }
+            // An unproven item of a Catalyst-style menu: is a menu of the
+            // app still on screen (so a refusal does not leave it open
+            // silently)?
+            // A blocked app answers none of these reads; each would wait out
+            // the messaging timeout, so skip them while it is blocked.
+            let menu_open = facts.element == ElementAncestry::Unproven
+                && !facts.app_unresponsive
+                && element_ptr.is_some_and(|ptr| unsafe {
+                    crate::ax::exact_target::in_parentless_menu(
+                        ptr as crate::ax::bindings::AXUIElementRef,
+                    )
+                })
+                && crate::windows::menu_window_ids(pid).is_some_and(|ids| !ids.is_empty());
+            decide_with_open_menu(target, facts, action, menu_open)
+        },
+    );
     let under_lock = locked_input && facts.screen_locked;
     match decision {
         BackgroundInputDecision::Execute { .. } => Ok(under_lock),
@@ -952,14 +954,6 @@ pub(crate) async fn acquire_background_mutation(pid: i32) -> BackgroundMutationL
     }
 }
 
-/// Finish the synchronous report. The host controls the suppression
-/// deadline through `CUA_DRIVER_WINDOW_CHANGE_TIMEOUT_MS`.
-pub(crate) async fn finish_window_observation(
-    snapshot: crate::window_change_detector::Snapshot,
-) -> crate::window_change_detector::Changes {
-    snapshot.detect_async().await
-}
-
 /// Outcome of focusing a target before dispatching a keyboard tool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PixelFocusOutcome {
@@ -1004,7 +998,7 @@ fn decide_ax_focus_followup(ax_written: bool, foreground: bool) -> AxFocusFollow
     }
 }
 
-/// px-focus for the keyboard family (type_text / press_key / hotkey): focus the
+/// For `type_text` and `press_key`, focus the
 /// element at (x,y) before a keystroke — the *element px action* form of a
 /// keyboard tool. When the exact window's focused element already covers the
 /// point, nothing is clicked, so a Cmd+A selection survives a follow-up
@@ -1022,7 +1016,6 @@ pub(crate) async fn focus_by_pixel(
     foreground: bool,
     session: Option<String>,
     session_id: Option<String>,
-    from_zoom: bool,
     native_pixels: bool,
     mutation_lease: Option<&BackgroundMutationLease>,
 ) -> Result<bool, cua_driver_core::protocol::ToolResult> {
@@ -1035,7 +1028,6 @@ pub(crate) async fn focus_by_pixel(
         foreground,
         session,
         session_id,
-        from_zoom,
         native_pixels,
         mutation_lease,
         None,
@@ -1064,7 +1056,6 @@ pub(crate) async fn focus_element_with_pixel_fallback(
     foreground: bool,
     session: Option<String>,
     session_id: Option<String>,
-    from_zoom: bool,
     native_pixels: bool,
     mutation_lease: Option<&BackgroundMutationLease>,
 ) -> Result<PixelFocusOutcome, cua_driver_core::protocol::ToolResult> {
@@ -1077,7 +1068,6 @@ pub(crate) async fn focus_element_with_pixel_fallback(
         foreground,
         session,
         session_id,
-        from_zoom,
         native_pixels,
         mutation_lease,
         Some(target),
@@ -1095,7 +1085,6 @@ async fn focus_target_with_pixel(
     foreground: bool,
     session: Option<String>,
     session_id: Option<String>,
-    from_zoom: bool,
     native_pixels: bool,
     mutation_lease: Option<&BackgroundMutationLease>,
     target: Option<&crate::ax::snapshot::RetainedElement>,
@@ -1184,9 +1173,6 @@ async fn focus_target_with_pixel(
         if let Some(ref s) = session_id {
             click_args["_session_id"] = serde_json::json!(s);
         }
-        if from_zoom {
-            click_args["from_zoom"] = serde_json::json!(true);
-        }
         let click_tool = click::ClickTool::new(state.clone());
         let click = click_tool.invoke(click_args);
         let focus = if let Some(lease) = mutation_lease {
@@ -1223,9 +1209,6 @@ async fn focus_target_with_pixel(
     }
     if let Some(ref s) = session_id {
         click_args["_session_id"] = serde_json::json!(s);
-    }
-    if from_zoom {
-        click_args["from_zoom"] = serde_json::json!(true);
     }
     let focus = click::ClickTool::new(state.clone())
         .invoke(click_args)
@@ -1390,7 +1373,6 @@ mod pixel_focus_refusal_tests {
                 Some("pixel-focus-refusal".into()),
                 None,
                 false,
-                false,
                 None,
             )
             .await
@@ -1435,7 +1417,6 @@ mod pixel_focus_refusal_tests {
                 foreground,
                 Some("pixel-focus-refusal-native".into()),
                 None,
-                false,
                 true,
                 None,
             )
@@ -1856,152 +1837,15 @@ fn point_within_rect([rx, ry, rw, rh]: [f64; 4], x: f64, y: f64) -> bool {
 /// Default long-edge cap for screenshots; see [`DriverConfig::max_image_dimension`].
 pub const DEFAULT_MAX_IMAGE_DIMENSION: u32 = 1366;
 
-/// Runtime-mutable driver configuration persisted across calls within a session.
-pub struct DriverConfig {
-    /// Max screenshot dimension (0 = no limit). Applied during screenshot/zoom:
-    /// the long edge is downscaled to this before encoding.
-    ///
-    /// Default 1366. High-resolution Claude models read images up to 2576 px
-    /// at ~w*h/750 tokens each, so a 1568x882 capture costs ~1.8k tokens and a
-    /// 1366x768 one ~1.4k; Anthropic's computer-use guidance names 1366x768 as
-    /// a lower-cost size with strong performance. Callers that need more
-    /// detail use `zoom` or a per-call/session `max_image_dimension`.
-    pub max_image_dimension: u32,
-}
-
-impl Default for DriverConfig {
-    fn default() -> Self {
-        Self {
-            max_image_dimension: DEFAULT_MAX_IMAGE_DIMENSION,
-        }
-    }
-}
-
-/// Path to the persistent JSON config file shared by the CLI and MCP session.
-pub fn config_file_path() -> std::path::PathBuf {
-    let home = std::env::var("HOME").unwrap_or_default();
-    std::path::PathBuf::from(format!("{home}/.cua-driver/config.json"))
-}
-
-/// Load `DriverConfig` from `~/.cua-driver/config.json`, falling back to
-/// defaults for any missing or unrecognised keys.  Called at MCP startup so
-/// that `cua-driver config set max_image_dimension 1024` carries over into
-/// the next MCP session without requiring a per-call `set_config`.
-pub fn load_driver_config() -> DriverConfig {
-    let mut cfg = DriverConfig::default();
-    let path = config_file_path();
-    let text = match std::fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(_) => return cfg, // no file yet — use defaults
-    };
-    let json: serde_json::Value = match serde_json::from_str(&text) {
-        Ok(v) => v,
-        Err(_) => return cfg, // malformed file — use defaults
-    };
-    if let Some(v) = json.get("max_image_dimension").and_then(|v| v.as_u64()) {
-        if let Ok(v32) = u32::try_from(v) {
-            cfg.max_image_dimension = v32;
-        }
-    }
-    cua_driver_core::walk_defaults::load_active(get_window_state::WALK_LIMITS);
-    cfg
-}
-
 /// Convert uncapped native pixels from `get_desktop_state` into logical points.
 /// Capped coordinates are scaled back by `desktop_capture_scale` at dispatch.
 pub fn desktop_screenshot_point(x: f64, y: f64) -> (f64, f64) {
-    let ratio = get_screen_size::main_screen_size().map_or(1.0, |(_, _, s)| s);
-    (x / ratio, y / ratio)
+    let ratio = get_desktop_state::main_screen_size().map_or(1.0, |(_, _, s)| s);
+    desktop_screenshot_point_for_scale(x, y, ratio)
 }
 
-/// Persist a single key/value pair to `~/.cua-driver/config.json`.
-/// Merges with any existing file contents so other keys are preserved.
-/// Returns `Err` if the directory cannot be created or the file cannot be written.
-pub fn write_driver_config_key(key: &str, value: &serde_json::Value) -> Result<(), String> {
-    let path = config_file_path();
-    let mut json: serde_json::Value = path
-        .exists()
-        .then(|| std::fs::read_to_string(&path).ok())
-        .flatten()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_else(|| serde_json::json!({}));
-    json[key] = value.clone();
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let body = serde_json::to_string_pretty(&json).map_err(|e| e.to_string())?;
-    std::fs::write(&path, body).map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-/// Per-session config overrides layered over the global persisted `DriverConfig`.
-///
-/// Named MCP sessions get in-memory overrides keyed by `_session_id`.
-/// Anonymous CLI calls update the shared on-disk defaults. Missing fields
-/// inherit the global value.
-#[derive(Clone, Default)]
-pub struct ConfigOverrides {
-    pub max_image_dimension: Option<u32>,
-}
-
-/// Thread-safe map of `session_id` → `ConfigOverrides`, mirroring
-/// `CursorRegistry`'s registry shape. Cleared per session on `session_end`.
-pub struct SessionConfigRegistry {
-    inner: std::sync::Mutex<HashMap<String, ConfigOverrides>>,
-}
-
-impl SessionConfigRegistry {
-    pub fn new() -> Self {
-        Self {
-            inner: std::sync::Mutex::new(HashMap::new()),
-        }
-    }
-
-    /// Merge `delta` into `session`'s overrides (only the `Some` fields of
-    /// `delta` overwrite; existing overrides for unset fields are preserved).
-    pub fn set(&self, session: &str, delta: ConfigOverrides) {
-        // Write-boundary resurrection guard: keyed by session_id, so an
-        // in-flight set_config that lands AFTER session_end (passed the dispatch
-        // gate, then the proxy died and the reaper cleared this session's
-        // overrides) must NOT re-create the entry — it would be invisible and
-        // never reaped again. `fire_session_end` marks ENDED_SESSIONS *before*
-        // running the config-clear hook, so this check is authoritative.
-        if cua_driver_core::session::is_session_ended(session) {
-            return;
-        }
-        let mut map = self.inner.lock().unwrap();
-        let entry = map.entry(session.to_owned()).or_default();
-        if delta.max_image_dimension.is_some() {
-            entry.max_image_dimension = delta.max_image_dimension;
-        }
-    }
-
-    /// Resolve the effective `max_image_dimension` for `session`, layering its
-    /// override over the global `DriverConfig`. `session = None` (anonymous)
-    /// returns the global value verbatim.
-    pub fn effective_max_image_dimension(
-        &self,
-        session: Option<&str>,
-        global: &DriverConfig,
-    ) -> u32 {
-        let ov = session.and_then(|s| self.inner.lock().unwrap().get(s).cloned());
-        match ov {
-            Some(ov) => ov.max_image_dimension.unwrap_or(global.max_image_dimension),
-            None => global.max_image_dimension,
-        }
-    }
-
-    /// Drop `session`'s overrides. No-op for an unknown id (so `session_end`
-    /// for an anonymous / never-set session is harmless).
-    pub fn clear(&self, session: &str) {
-        self.inner.lock().unwrap().remove(session);
-    }
-}
-
-impl Default for SessionConfigRegistry {
-    fn default() -> Self {
-        Self::new()
-    }
+pub(crate) fn desktop_screenshot_point_for_scale(x: f64, y: f64, scale_factor: f64) -> (f64, f64) {
+    (x / scale_factor, y / scale_factor)
 }
 
 /// Shared state passed to all tools.
@@ -2016,16 +1860,14 @@ pub struct ToolState {
     pub config: Arc<std::sync::RwLock<DriverConfig>>,
     /// Per-MCP-session in-memory config overrides layered over `config`.
     pub session_config: Arc<SessionConfigRegistry>,
-    /// Open CDP connections, one per port, reused across `insert_text` /
-    /// `type_keystrokes` calls instead of reconnecting fresh every time —
-    /// see `CdpSessionCache` for why (Chrome's "allow remote debugging"
-    /// popup fires on every new connection, not once per session).
-    pub cdp_sessions: Arc<crate::browser::CdpSessionCache>,
     /// Whether the runtime owner installed the AppKit main-thread cursor
     /// overlay facility. Imported SDK runtimes deliberately leave this false;
     /// explicit cursor-overlay methods must refuse instead of reporting a
     /// successful no-op.
     pub cursor_overlay_available: bool,
+    /// Why `cursor_overlay_available` was computed as `false` at registration.
+    pub(crate) cursor_overlay_unavailable_reason:
+        Option<cua_driver_core::agent_cursor::OverlayUnavailableReason>,
     /// Direct and embedded hosts own TCC request UX. Their runtime may inspect
     /// permission state but must not raise Cua-owned prompts.
     pub host_owns_permission_ux: bool,
@@ -2049,6 +1891,7 @@ impl ToolState {
             Arc::new(cua_driver_core::capture_runtime::CaptureService::default()),
             Arc::new(cua_driver_core::fast_path::store::GuardStore::new()),
             cursor_overlay_available,
+            None,
             host_owns_permission_ux,
             host_bundle_id,
         )
@@ -2058,9 +1901,19 @@ impl ToolState {
         capture_service: Arc<cua_driver_core::capture_runtime::CaptureService>,
         guard_store: Arc<cua_driver_core::fast_path::store::GuardStore>,
         cursor_overlay_available: bool,
+        cursor_overlay_unavailable_reason: Option<
+            cua_driver_core::agent_cursor::OverlayUnavailableReason,
+        >,
         host_owns_permission_ux: bool,
         host_bundle_id: Option<String>,
     ) -> Self {
+        let cursor_overlay_unavailable_reason = if cursor_overlay_available {
+            None
+        } else {
+            Some(cursor_overlay_unavailable_reason.unwrap_or(
+                cua_driver_core::agent_cursor::OverlayUnavailableReason::NotEnabledByHost,
+            ))
+        };
         Self {
             snapshots: Arc::new(Snapshots::new()),
             cursor_registry: Arc::new(CursorRegistry::new()),
@@ -2068,13 +1921,24 @@ impl ToolState {
             guard_store,
             // Load persisted config from ~/.cua-driver/config.json so that
             // `cua-driver config set` changes carry over into MCP sessions.
-            config: Arc::new(std::sync::RwLock::new(load_driver_config())),
-            session_config: Arc::new(SessionConfigRegistry::new()),
-            cdp_sessions: Arc::new(crate::browser::CdpSessionCache::new()),
+            config: Arc::new(std::sync::RwLock::new(DriverConfig::load(
+                get_window_state::WALK_LIMITS,
+                DEFAULT_MAX_IMAGE_DIMENSION,
+            ))),
+            session_config: Arc::default(),
             cursor_overlay_available,
+            cursor_overlay_unavailable_reason,
             host_owns_permission_ux,
             host_bundle_id,
         }
+    }
+
+    pub(crate) fn cursor_overlay_unavailable(&self) -> cua_driver_core::protocol::ToolResult {
+        cursor_overlay_unavailable_with_reason(
+            self.cursor_overlay_unavailable_reason.unwrap_or(
+                cua_driver_core::agent_cursor::OverlayUnavailableReason::NotEnabledByHost,
+            ),
+        )
     }
 }
 
@@ -2127,37 +1991,73 @@ pub(super) fn screenshot_scale(
         .screenshot_scale(pid, window_id.map(u64::from), args)
 }
 
-pub(super) fn zoom_context(
-    state: &ToolState,
-    args: &serde_json::Value,
-    pid: i32,
-    window_id: Option<u32>,
-) -> Result<ZoomContext, cua_driver_core::protocol::ToolResult> {
-    state.snapshots.zoom(
-        pid,
-        window_id.map(u64::from),
-        args.get("_session_id").and_then(serde_json::Value::as_str),
-    )
-}
-
-pub(crate) fn cursor_overlay_unavailable() -> cua_driver_core::protocol::ToolResult {
-    let message = "macOS agent cursor overlay is unavailable: this runtime owner has no certified \
-                   AppKit main-thread host adapter or no Window Server graphic-session access; \
-                   use a GUI private worker or standalone service for cursor-overlay controls";
-    cua_driver_core::protocol::ToolResult::error(message).with_structured(serde_json::json!({
-        "status": "refused",
-        "refusal": {
-            "code": "facility_unavailable",
-            "facility": "macos_cursor_overlay",
-            "message": message,
+pub(crate) fn cursor_overlay_unavailable_with_reason(
+    reason: cua_driver_core::agent_cursor::OverlayUnavailableReason,
+) -> cua_driver_core::protocol::ToolResult {
+    use cua_driver_core::agent_cursor::OverlayUnavailableReason;
+    let detail = match reason {
+        OverlayUnavailableReason::NotEnabledByHost => {
+            "this runtime owner has no certified AppKit main-thread host adapter (or overlay was \
+             disabled with `--no-overlay`); use a GUI private worker or standalone service for \
+             cursor-overlay controls"
         }
-    }))
+        OverlayUnavailableReason::NoGraphicAccess => {
+            "this process has no Window Server graphic-session access; use a GUI private worker \
+             or standalone service for cursor-overlay controls"
+        }
+        OverlayUnavailableReason::NoDisplay => {
+            "no active macOS display layout is available to host the cursor overlay"
+        }
+        OverlayUnavailableReason::SpawnFailed => {
+            "failed to spawn the macOS overlay render loop thread"
+        }
+        OverlayUnavailableReason::RendererNotStarted => {
+            "the macOS AppKit overlay render loop did not start in time (ensure the host calls \
+             run_on_main_thread)"
+        }
+        OverlayUnavailableReason::RendererStopped => {
+            "the macOS overlay render loop or AppKit event loop has stopped"
+        }
+        OverlayUnavailableReason::CommandQueueFull => {
+            "the macOS overlay command queue is full and not draining"
+        }
+        OverlayUnavailableReason::SuppressedForSession => {
+            "the agent cursor overlay is suppressed for this human-origin session"
+        }
+        OverlayUnavailableReason::InitializationFailed
+        | OverlayUnavailableReason::UnsupportedCompositor => {
+            "the macOS overlay renderer failed to initialize"
+        }
+    };
+    cua_driver_core::agent_cursor::cursor_overlay_unavailable(
+        "macos_cursor_overlay",
+        reason,
+        format!("macOS agent cursor overlay is unavailable: {detail}"),
+    )
 }
 
 /// Register all macOS tools into the registry.
 pub fn register_all(
     registry: &mut ToolRegistry,
     cursor_overlay_available: bool,
+    host_owns_permission_ux: bool,
+    host_bundle_id: Option<String>,
+) {
+    register_all_with_overlay_reason(
+        registry,
+        cursor_overlay_available,
+        None,
+        host_owns_permission_ux,
+        host_bundle_id,
+    );
+}
+
+pub(crate) fn register_all_with_overlay_reason(
+    registry: &mut ToolRegistry,
+    cursor_overlay_available: bool,
+    cursor_overlay_unavailable_reason: Option<
+        cua_driver_core::agent_cursor::OverlayUnavailableReason,
+    >,
     host_owns_permission_ux: bool,
     host_bundle_id: Option<String>,
 ) {
@@ -2170,6 +2070,7 @@ pub fn register_all(
         registry.capture_service(),
         registry.guard_store(),
         cursor_overlay_available,
+        cursor_overlay_unavailable_reason,
         host_owns_permission_ux,
         host_bundle_id,
     ));
@@ -2294,14 +2195,6 @@ pub fn register_all(
         &pid_window_candidates,
     ));
     registry.register(pid_window_guarded(
-        double_click::DoubleClickTool::new(state.clone()),
-        &pid_window_candidates,
-    ));
-    registry.register(pid_window_guarded(
-        right_click::RightClickTool::new(state.clone()),
-        &pid_window_candidates,
-    ));
-    registry.register(pid_window_guarded(
         drag::DragTool::new(state.clone()),
         &pid_window_candidates,
     ));
@@ -2311,10 +2204,6 @@ pub fn register_all(
     ));
     registry.register(pid_keyboard_guarded(
         press_key::PressKeyTool::new(state.clone()),
-        &pid_window_candidates,
-    ));
-    registry.register(pid_keyboard_guarded(
-        hotkey::HotkeyTool::new(state.clone()),
         &pid_window_candidates,
     ));
     registry.register(pid_window_guarded(
@@ -2329,27 +2218,10 @@ pub fn register_all(
         registry,
         Arc::new(clipboard::MacosClipboard::new()),
     );
-    registry.register(Box::new(get_screen_size::GetScreenSizeTool));
     registry.register(Box::new(get_desktop_state::GetDesktopStateTool::new(
         state.clone(),
     )));
-    registry.register(Box::new(get_cursor_position::GetCursorPositionTool));
-    registry.register(Box::new(move_cursor::MoveCursorTool::new(state.clone())));
-    registry.register(Box::new(cursor_tools::SetAgentCursorEnabledTool::new(
-        state.clone(),
-    )));
-    registry.register(Box::new(cursor_tools::SetAgentCursorMotionTool::new(
-        state.clone(),
-    )));
-    registry.register(Box::new(cursor_tools::SetAgentCursorThemeTool::new(
-        state.clone(),
-    )));
-    registry.register(Box::new(cursor_tools::SetAgentCursorBadgeTool::new(
-        state.clone(),
-    )));
-    registry.register(Box::new(cursor_tools::GetAgentCursorStateTool::new(
-        state.clone(),
-    )));
+    cursor_tools::controls(&state).register(registry);
     registry.register(Box::new(check_permissions::CheckPermissionsTool::new(
         state.clone(),
     )));
@@ -2362,16 +2234,20 @@ pub fn register_all(
             health_report::MacosHealthProvider,
         )),
     ));
-    registry.register(Box::new(get_config::GetConfigTool::new(state.clone())));
-    registry.register(Box::new(set_config::SetConfigTool::new(state.clone())));
-    registry.register(Box::new(zoom::ZoomTool {
-        state: state.clone(),
-    }));
-    // Cross-platform `page` tool definition lives in mcp-server; macOS plugs in
-    // its Apple-Events / CDP / AX-tree backend here.
-    registry.register(Box::new(cua_driver_core::page::PageTool::new(Arc::new(
-        page::MacOsPageBackend::new(state.clone()),
-    ))));
+    let cursors = state.cursor_registry.clone();
+    cua_driver_core::config_tools::register(
+        registry,
+        state.config.clone(),
+        Some(state.session_config.clone()),
+        get_window_state::WALK_LIMITS,
+        cursor_overlay::cursor_options::SavedCursorDefaults,
+        move |args| {
+            cursors
+                .get(&cursor_tools::resolve_cursor_key(args))
+                .or_else(|| cursors.get("default"))
+                .is_none_or(|cursor| cursor.config.enabled)
+        },
+    );
     let browser_engine = cua_driver_core::browser::BrowserEngine::new_with_runtime_services(
         Arc::new(crate::browser::MacOsBrowserPlatform),
         registry.approval_broker(),
@@ -2468,48 +2344,6 @@ mod open_menu_refusal_tests {
     }
 }
 
-#[cfg(test)]
-mod session_config_guard_tests {
-    use super::*;
-    use cua_driver_core::session::fire_session_end;
-
-    fn overrides(max_dim: u32) -> ConfigOverrides {
-        ConfigOverrides {
-            max_image_dimension: Some(max_dim),
-        }
-    }
-
-    #[test]
-    fn ended_session_config_set_is_noop() {
-        // THE FIX (config side): an ended session id keys the overrides map, so
-        // an in-flight set_config after session_end must not re-create the entry
-        // the reaper's clear hook removed. effective then falls back to global.
-        let reg = SessionConfigRegistry::new();
-        let global = DriverConfig::default();
-        let sid = "wb-config-ended-Q9R8S7";
-        fire_session_end(sid);
-        assert!(cua_driver_core::session::is_session_ended(sid));
-
-        reg.set(sid, overrides(800));
-        let dim = reg.effective_max_image_dimension(Some(sid), &global);
-        assert_eq!(
-            dim, global.max_image_dimension,
-            "ended session must not get an override entry"
-        );
-    }
-
-    #[test]
-    fn live_session_config_set_takes_effect() {
-        let reg = SessionConfigRegistry::new();
-        let global = DriverConfig::default();
-        let sid = "wb-config-live-T1U2V3";
-        assert!(!cua_driver_core::session::is_session_ended(sid));
-        reg.set(sid, overrides(800));
-        let dim = reg.effective_max_image_dimension(Some(sid), &global);
-        assert_eq!(dim, 800, "live session override must apply");
-    }
-}
-
 /// Input addressed to a process that draws a security prompt is refused
 /// before the tool does anything else, in every mode but unrestricted.
 /// Removing the pid guard from any of these routes fails here.
@@ -2527,16 +2361,6 @@ mod security_prompt_target_tests {
             (
                 "click",
                 Box::new(click::ClickTool::new(state.clone())),
-                serde_json::json!({"pid": pid, "window_id": 1, "x": 5, "y": 5}),
-            ),
-            (
-                "double_click",
-                Box::new(double_click::DoubleClickTool::new(state.clone())),
-                serde_json::json!({"pid": pid, "window_id": 1, "x": 5, "y": 5}),
-            ),
-            (
-                "right_click",
-                Box::new(right_click::RightClickTool::new(state.clone())),
                 serde_json::json!({"pid": pid, "window_id": 1, "x": 5, "y": 5}),
             ),
             (
@@ -2558,11 +2382,6 @@ mod security_prompt_target_tests {
                 "press_key",
                 Box::new(press_key::PressKeyTool::new(state.clone())),
                 serde_json::json!({"pid": pid, "window_id": 1, "key": "return"}),
-            ),
-            (
-                "hotkey",
-                Box::new(hotkey::HotkeyTool::new(state.clone())),
-                serde_json::json!({"pid": pid, "window_id": 1, "keys": ["cmd", "a"]}),
             ),
             (
                 "set_value",
@@ -2635,17 +2454,62 @@ mod cursor_overlay_facility_tests {
     #[tokio::test]
     async fn cursor_control_refuses_without_main_thread_host_facility() {
         let state = Arc::new(ToolState::new(false, true, None));
-        let result = cursor_tools::SetAgentCursorEnabledTool::new(state)
-            .invoke(serde_json::json!({"enabled": true, "session": "test"}))
+        let result = cursor_tools::controls(&state)
+            .set(serde_json::json!({"enabled": true, "session": "test"}))
             .await;
         assert_facility_unavailable(result);
+        assert!(
+            state.cursor_registry.get("test").is_none(),
+            "refused enable must not mutate cursor_registry"
+        );
+
+        let state_result = cursor_tools::controls(&state)
+            .get(&serde_json::json!({"session": "test"}))
+            .await;
+        let refusal = state_result
+            .structured_content
+            .as_ref()
+            .and_then(|value| value.get("refusal"))
+            .expect("structured refusal");
+        assert_eq!(refusal["reason"], "not_enabled_by_host");
+        assert_facility_unavailable(state_result);
+    }
+
+    #[tokio::test]
+    async fn cursor_control_reports_no_graphic_access_reason_when_headless() {
+        use cua_driver_core::agent_cursor::OverlayUnavailableReason;
+        let state = Arc::new(ToolState::new_with_runtime_services(
+            Arc::new(cua_driver_core::capture_runtime::CaptureService::default()),
+            Arc::new(cua_driver_core::fast_path::store::GuardStore::new()),
+            false,
+            Some(OverlayUnavailableReason::NoGraphicAccess),
+            false,
+            None,
+        ));
+        let enabled = cursor_tools::controls(&state)
+            .set(serde_json::json!({"enabled": true, "session": "headless"}))
+            .await;
+        assert_eq!(
+            enabled.structured_content.as_ref().unwrap()["refusal"]["reason"],
+            "no_graphic_access"
+        );
+        assert_facility_unavailable(enabled);
+
+        let queried = cursor_tools::controls(&state)
+            .get(&serde_json::json!({"session": "headless"}))
+            .await;
+        assert_eq!(
+            queried.structured_content.as_ref().unwrap()["refusal"]["reason"],
+            "no_graphic_access"
+        );
+        assert_facility_unavailable(queried);
     }
 
     #[tokio::test]
     async fn window_cursor_move_refuses_without_main_thread_host_facility() {
         let state = Arc::new(ToolState::new(false, true, None));
-        let result = move_cursor::MoveCursorTool::new(state)
-            .invoke(serde_json::json!({"x": 10, "y": 20, "session": "test"}))
+        let result = click::ClickTool::new(state)
+            .invoke(serde_json::json!({"x": 10, "y": 20, "button":"none", "session": "test"}))
             .await;
         assert_facility_unavailable(result);
     }

@@ -20,6 +20,12 @@ on:
     branches: [main]
   push:
     branches: [main]
+  # Wake the sweep promptly. The script verifies the full matrix on the
+  # Driver PR's exact parent, which can be behind the current tip of main.
+  workflow_run:
+    workflows: ["E2E: Cua Driver release gate"]
+    types: [completed]
+    branches: [main]
   schedule:
     # Retain 48 sweeps/day. Every invocation checks the full 16:00–16:59 UTC
     # window. Leave time for a missing full gate requested at 16:00 to finish
@@ -34,14 +40,23 @@ permissions:
   pull-requests: read
 
 concurrency:
-  # A driver label event and a sweep must not both dispatch the same gate.
-  group: release-pr-auto-merge-${{ github.event.pull_request.head.ref != 'release-please--branches--main--components--cua-driver-rs' && github.event.pull_request.number || 'sweep' }}
+  # Driver label events and successful gates share the sweep lock. A skipped
+  # completion must not replace a pending sweep.
+  group: >-
+    release-pr-auto-merge-${{
+    github.event_name == 'workflow_run' && (github.event.workflow_run.conclusion != 'success' ||
+    github.event.workflow_run.head_repository.full_name != github.repository) && github.run_id ||
+    github.event.pull_request.head.ref != 'release-please--branches--main--components--cua-driver-rs' &&
+    github.event.pull_request.number || 'sweep' }}
   cancel-in-progress: false
 
 jobs:
   auto-merge:
     if: >-
       github.repository == 'trycua/cua' &&
+      (github.event_name != 'workflow_run' ||
+       (github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_repository.full_name == github.repository)) &&
       (github.event_name != 'pull_request' ||
        (startsWith(github.event.pull_request.head.ref, 'release-please--branches--') &&
         github.event.pull_request.head.repo.full_name == github.repository))
@@ -91,7 +106,7 @@ jobs:
           if [ -n "$PR_NUMBER" ]; then
             args+=(--pr "$PR_NUMBER")
           fi
-          if [ "$GITHUB_EVENT_NAME" != pull_request ] && [ "$GITHUB_EVENT_NAME" != push ]; then
+          if [ "$GITHUB_EVENT_NAME" = schedule ] || [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
             args+=(--alert)
           fi
           python3 .github/scripts/release_pr_automerge.py "${args[@]}"

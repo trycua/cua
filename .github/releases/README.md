@@ -10,9 +10,10 @@ those remain owned by each component workflow.
 
 Every package below gets a Release Please release PR, a generated
 `CHANGELOG.md`, an immutable `<component>-v<version>` tag, and a GitHub
-release whose body credits contributors. Release Please only prepares the PR,
-changelog, tag and draft release; each package's own CD workflow (started by
-the tag push) still builds and publishes.
+release whose body credits contributors. Release Please prepares the PR and
+changelog. For Driver the release App tags the merged PR's original head and
+creates its draft there. The squash merge syncs release files onto `main`.
+Each package's own CD workflow builds and publishes on the tag push.
 
 The release body is the same one Cua Driver and Lume use:
 `release_attribution.py collect` builds a pull-request-first manifest of the

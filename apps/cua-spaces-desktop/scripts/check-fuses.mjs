@@ -17,40 +17,14 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const { RELEASE_FUSES } = createRequire(import.meta.url)("../packaging/fuses.cjs");
+const { RELEASE_FUSES, checkWire, readWire } = createRequire(import.meta.url)("../packaging/fuses.cjs");
 
-// @electron/fuses' sentinel; the wire follows it: version, length, one byte per fuse.
-const SENTINEL = Buffer.from("dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX");
-const STATE = { 0x30: "off", 0x31: "on", 0x72: "removed", 0x90: "inherit" };
+export { checkWire, readWire };
 
 /** The file that carries the fuse wire. */
 export function fuseFile(app) {
   if (app.endsWith(".app")) return path.join(app, "Contents/Frameworks/Electron Framework.framework/Electron Framework");
   return app;
-}
-
-/** The fuse wire in `buf`: `{ version, states }` (one word per fuse), or null. */
-export function readWire(buf) {
-  const at = buf.indexOf(SENTINEL);
-  if (at < 0) return null;
-  const version = buf[at + SENTINEL.length];
-  const length = buf[at + SENTINEL.length + 1];
-  const start = at + SENTINEL.length + 2;
-  const states = [...buf.subarray(start, start + length)].map((b) => STATE[b] ?? `0x${b.toString(16)}`);
-  return { version, states };
-}
-
-/** Problems with one build's wire (empty when it is as packaging/fuses.cjs says). */
-export function checkWire(wire) {
-  if (!wire) return ["no fuse wire found"];
-  if (wire.version !== 1) return [`fuse wire version ${wire.version}, expected 1`];
-  const problems = [];
-  for (const [name, { index, on }] of Object.entries(RELEASE_FUSES)) {
-    const want = on ? "on" : "off";
-    const got = wire.states[index] ?? "missing";
-    if (got !== want) problems.push(`${name}: ${got}, expected ${want}`);
-  }
-  return problems;
 }
 
 /** Packaged apps under dist/: mac*\/*.app, win*-unpacked/*.exe, linux*-unpacked/<executable>. */

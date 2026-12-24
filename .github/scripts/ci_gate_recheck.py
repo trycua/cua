@@ -10,7 +10,8 @@ all of these hold:
 
 * the trigger is green (a workflow run that succeeded, or a successful `local-ci` status);
 * the newest `ci-gate` run for the commit came from a pull request, is completed and failed;
-* the gate finished before the green result arrived, so it has not seen it yet;
+* the gate finished before the green result arrived, or a successful sign-off
+  overlapped the gate's final status read and job teardown;
 * the commit is still the head of an open pull request that has no hold label.
 
 The rerun keeps the run, its event and its check name, so branch protection and auto-merge see
@@ -31,6 +32,7 @@ from datetime import datetime
 GATE_WORKFLOW = 'ci-gate.yml'
 HOLD_LABELS = {'release-hold', 'hold'}
 GREEN = {'success', 'neutral', 'skipped'}
+SIGNOFF_GRACE = 30
 
 
 def gh(*args: str, method: str = 'GET') -> object:
@@ -69,18 +71,24 @@ def open_pull_request(repo: str, gate: dict) -> dict | None:
     return None
 
 
-def decide(repo: str, sha: str, trigger_ok: bool, trigger_at: float, why: str) -> tuple[str, int | None]:
+def decide(repo: str, sha: str, trigger_ok: bool, trigger_at: float, why: str,
+           *, signoff: bool = False) -> tuple[str, int | None]:
     """Return (reason, gate run id to rerun or None)."""
     if not trigger_ok:
         return f'{why} is not green; nothing to recheck', None
     gate = newest_gate_run(repo, sha)
+    # A status can arrive just after the last read, while the gate is still
+    # uploading logs. Look once more in this listener, never in the required job.
+    if signoff and gate and gate.get('status') == 'in_progress':
+        time.sleep(SIGNOFF_GRACE)
+        gate = newest_gate_run(repo, sha)
     if gate is None:
         return f'no pull_request ci-gate run for {sha[:10]}', None
     if gate.get('status') != 'completed':
         return f'ci-gate run {gate["id"]} is still {gate.get("status")}; it will see {why} itself', None
     if gate.get('conclusion') not in ('failure', 'timed_out'):
         return f'ci-gate run {gate["id"]} concluded {gate.get("conclusion")}; nothing to recheck', None
-    if trigger_at and ts(gate.get('updated_at')) >= trigger_at:
+    if trigger_at and ts(gate.get('updated_at')) >= trigger_at + (SIGNOFF_GRACE if signoff else 0):
         return f'ci-gate run {gate["id"]} finished after {why}, so it already saw it', None
     pr = open_pull_request(repo, gate)
     if pr is None:
@@ -116,7 +124,7 @@ def main() -> int:
         ok = event.get('state') == 'success'
         at = ts(event.get('updated_at') or event.get('created_at'))
         why = 'the local-ci sign-off'
-    reason, gate_id = decide(repo, sha, ok, at, why)
+    reason, gate_id = decide(repo, sha, ok, at, why, signoff=args.event_name == 'status')
     print(reason)
     if gate_id is not None and not args.dry_run:
         gh(f'repos/{repo}/actions/runs/{gate_id}/rerun', method='POST')

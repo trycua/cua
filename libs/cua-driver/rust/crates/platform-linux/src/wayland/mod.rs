@@ -34,7 +34,6 @@ pub mod niri;
 pub use niri::keyboard::call_budget as niri_keyboard_budget;
 pub(crate) use niri::AimedPoint;
 pub mod overlay;
-pub mod persistent_vptr;
 pub(crate) mod portal;
 pub mod portal_screenshot;
 mod primary_seat;
@@ -283,14 +282,12 @@ fn listed_window_registry() -> &'static Mutex<HashMap<(u32, u64), u64>> {
 fn remember_listed_windows(windows: &[WindowInfo]) {
     if let Ok(mut registry) = listed_window_registry().lock() {
         for window in windows {
-            if let Some((pid, instance_id)) = window.pid.and_then(|pid| {
-                crate::proc_fs::process_instance_id(pid).map(|instance_id| (pid, instance_id))
-            }) {
-                registry.retain(|&(existing_pid, existing_xid), _| {
-                    existing_xid != window.xid || existing_pid == pid
-                });
-                registry.insert((pid, window.xid), instance_id);
-            }
+            crate::foreign_toplevel_pid::update_listed_window_registry(
+                &mut registry,
+                window.xid,
+                window.pid,
+                crate::proc_fs::process_instance_id,
+            );
         }
     }
 }
@@ -1348,10 +1345,46 @@ fn wayland_window_crop(xid: u64) -> anyhow::Result<WaylandWindowCrop> {
 }
 
 /// Copy the toplevel an ext-foreign-toplevel-list window_id names, or `None`
-/// when the window was not listed through that protocol.
-fn ext_toplevel_capture(xid: u64) -> Option<anyhow::Result<Vec<u8>>> {
-    let identifier = ext_toplevel::identifier_for(xid).or_else(|| umbriel_ipc::raw_id_for(xid))?;
-    Some(ext_screencopy::screenshot_toplevel(&identifier))
+/// when the window was not listed through that protocol. When an explicit
+/// `pid` is provided, fail closed unless that PID is the live, verified owner
+/// of `xid`.
+fn ext_toplevel_capture(xid: u64, pid: Option<u32>) -> Option<anyhow::Result<Vec<u8>>> {
+    if let Some(identifier) = ext_toplevel::identifier_for(xid) {
+        if let Some(pid) = pid {
+            if let Err(error) = crate::foreign_toplevel_pid::verify_capture_ownership(
+                pid,
+                xid,
+                listed_pid_ownership(pid, xid),
+            ) {
+                return Some(Err(error));
+            }
+        }
+        return Some(ext_screencopy::screenshot_toplevel(&identifier));
+    }
+    if !umbriel_ipc::is_session() {
+        return None;
+    }
+    let window = umbriel_ipc::window_for_id(xid);
+    if let Some(pid) = pid {
+        let recorded_instance = listed_window_registry()
+            .lock()
+            .ok()
+            .and_then(|registry| registry.get(&(pid, xid)).copied());
+        let ownership = crate::foreign_toplevel_pid::umbriel_window_pid_ownership(
+            pid,
+            window.as_ref().map(|w| w.pid),
+            recorded_instance,
+            crate::proc_fs::process_instance_id,
+            crate::proc_fs::is_process_live,
+        );
+        if let Err(error) =
+            crate::foreign_toplevel_pid::verify_capture_ownership(pid, xid, ownership)
+        {
+            return Some(Err(error));
+        }
+    }
+    let window = window?;
+    Some(ext_screencopy::screenshot_toplevel(&window.raw_id))
 }
 
 /// The compositor's own copy of an ext-listed toplevel. No crop is needed,
@@ -1439,7 +1472,7 @@ impl WindowRoute {
                     None => Outcome::NotApplicable,
                 }
             }
-            WindowRoute::ExtToplevel => ext_toplevel_window(xid, ext_toplevel_capture(xid)),
+            WindowRoute::ExtToplevel => ext_toplevel_window(xid, ext_toplevel_capture(xid, pid)),
             WindowRoute::OutputCrop => crop_attested_window(xid, wayland_window_crop, || {
                 crate::routes::routes().capture_display()
             })
@@ -1928,14 +1961,6 @@ impl VptrSession {
         self.done = true;
         self.vptr.destroy();
         self.sync()
-    }
-
-    /// Hand the connection and the virtual pointer, with its pressed
-    /// buttons, to an owner that keeps them across calls.
-    fn keep(mut self) -> (Connection, ZwlrVirtualPointerV1) {
-        self.done = true;
-        self.held.clear();
-        (self.conn.clone(), self.vptr.clone())
     }
 
     /// Layout point -> clamped `motion_absolute` coordinates.
@@ -2576,8 +2601,15 @@ fn refresh_wlr_registry(state: &State, window_id: u64, atspi_windows: &[WindowIn
         .lock()
         .map(|registry| registry.clone())
         .unwrap_or_default();
-    let enriched =
+    let mut enriched =
         enrich_native_windows(wlr_windows_from_state(state), atspi_windows.to_vec(), false);
+    if !is_inject_mode()
+        && enriched
+            .iter()
+            .any(|w| w.pid.is_none() && !w.app_name.trim().is_empty())
+    {
+        ext_toplevel::correlate_unmatched_wlr_windows(&mut enriched, Some(atspi_windows));
+    }
     let mut to_remember = Vec::new();
     for window in enriched {
         let live_title = undecorated_native_title(&window);
@@ -2933,17 +2965,6 @@ pub fn click_focused(at: AimedPoint, count: u32, button: u8) -> anyhow::Result<(
     click_vptr(None, at, count, button, None)
 }
 
-/// The niri pointer space now, read on an attested connection, or `None`
-/// off niri.
-fn niri_pointer_space_now() -> anyhow::Result<Option<(i32, i32, u32, u32)>> {
-    if !niri::is_session() {
-        return Ok(None);
-    }
-    niri::pointer_space()
-        .map(Some)
-        .map_err(niri::input_unavailable)
-}
-
 /// Refuse when the compositor's pointer space no longer matches the extent
 /// the session scales `motion_absolute` by: every motion would land elsewhere.
 fn pointer_space_holds(
@@ -3110,7 +3131,7 @@ fn click_vptr(
         },
     )?;
     // Keep the synthetic-cursor registry in sync with the warp we just
-    // performed so a subsequent `get_cursor_position` reflects reality.
+    // performed so a subsequent pointer metadata read reflects reality.
     record_synth_cursor(sess.origin_x + px as i32, sess.origin_y + py as i32);
     sess.finish()
 }
@@ -3311,7 +3332,7 @@ fn scroll_vptr(
 
 /// Last cursor position the agent warped to via `move_cursor_absolute`.
 /// Wayland exposes no protocol for clients to read the real global cursor
-/// position; a Wayland-conformant `get_cursor_position` can therefore only
+/// position; a Wayland-conformant pointer metadata read can therefore only
 /// report what THIS process synthesized. Updated every `motion_absolute`
 /// emitted from `move_cursor_absolute` / `click` / `drag`.
 static SYNTH_CURSOR_POS: std::sync::OnceLock<std::sync::Mutex<Option<(i32, i32)>>> =
@@ -3512,7 +3533,7 @@ fn drag_vptr(
         |sess| sess.release(btn),
     )?;
     // Sync the synthetic-cursor registry with the drag endpoint so a
-    // subsequent `get_cursor_position` reports where we left the pointer.
+    // subsequent pointer metadata read reports where we left the pointer.
     record_synth_cursor(origin_x + tx as i32, origin_y + ty as i32);
     sess.release(btn)?;
     sess.finish()
@@ -4366,38 +4387,64 @@ fn libei_type_text(text: &str) -> anyhow::Result<()> {
     if text.is_empty() {
         return Ok(());
     }
-    libei::type_text(text).inspect(|()| note_route(KeyboardVia::Libei))
+    let baseline = kwin_gate::passed_baseline();
+    libei::type_text_counted(text).map(|presses| {
+        kwin_gate::note_expected_key_presses(baseline, presses);
+        note_route(KeyboardVia::Libei);
+    })
 }
 
 #[cfg(feature = "portal-input")]
 fn libei_press_key(key: &str) -> anyhow::Result<()> {
     let keycode = key_to_evdev(key)
         .ok_or_else(|| anyhow::anyhow!("no evdev keycode mapping for key '{key}' (libei path)"))?;
-    libei::press_key(keycode).inspect(|()| note_route(KeyboardVia::Libei))
+    let baseline = kwin_gate::passed_baseline();
+    libei::press_key(keycode).inspect(|()| {
+        kwin_gate::note_expected_key_presses(baseline, 1);
+        note_route(KeyboardVia::Libei);
+    })
 }
 
 #[cfg(feature = "portal-input")]
-fn libei_hotkey(mods: &[String], key: &str) -> anyhow::Result<()> {
+fn libei_hotkey_transitions(
+    mods: &[String],
+    key: &str,
+) -> anyhow::Result<(Vec<libei::KeyTransition>, u64)> {
     use libei::KeyTransition::{Press, Release};
 
     let mut modifier_codes = Vec::with_capacity(mods.len());
     for modifier in mods {
-        modifier_codes.push(match modifier.as_str() {
+        let code = match modifier.as_str() {
             "ctrl" => 29,
             "shift" => 42,
             "alt" => 56,
             "logo" => 125,
             other => anyhow::bail!("no evdev keycode mapping for modifier '{other}'"),
-        });
+        };
+        if !modifier_codes.contains(&code) {
+            modifier_codes.push(code);
+        }
     }
     let keycode = key_to_evdev(key)
         .ok_or_else(|| anyhow::anyhow!("no evdev keycode mapping for key '{key}' (libei path)"))?;
+    modifier_codes.retain(|&code| code != keycode);
     let mut transitions = Vec::with_capacity(modifier_codes.len() * 2 + 2);
     transitions.extend(modifier_codes.iter().copied().map(Press));
     transitions.push(Press(keycode));
     transitions.push(Release(keycode));
     transitions.extend(modifier_codes.iter().rev().copied().map(Release));
-    libei::key_sequence(&transitions).inspect(|()| note_route(KeyboardVia::Libei))
+    let presses = (modifier_codes.len() as u64).saturating_add(1);
+    Ok((transitions, presses))
+}
+
+#[cfg(feature = "portal-input")]
+fn libei_hotkey(mods: &[String], key: &str) -> anyhow::Result<()> {
+    let (transitions, presses) = libei_hotkey_transitions(mods, key)?;
+    let baseline = kwin_gate::passed_baseline();
+    libei::key_sequence(&transitions).inspect(|()| {
+        kwin_gate::note_expected_key_presses(baseline, presses);
+        note_route(KeyboardVia::Libei);
+    })
 }
 
 /// Map cua key names to Linux evdev keycodes for the libei `press_key` path
@@ -5543,11 +5590,19 @@ pub(crate) fn list_windows_checked_with_note(
                             }
                         }
                     } else {
-                        enrich_native_windows(
+                        let mut enriched = enrich_native_windows(
                             ws,
                             wayland_atspi_windows(filter_pid),
                             is_inject_mode(),
-                        )
+                        );
+                        if !is_inject_mode()
+                            && enriched
+                                .iter()
+                                .any(|w| w.pid.is_none() && !w.app_name.trim().is_empty())
+                        {
+                            ext_toplevel::correlate_unmatched_wlr_windows(&mut enriched, None);
+                        }
+                        enriched
                     };
                     NativeListing::Windows(ws)
                 }
@@ -6846,6 +6901,63 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "portal-input")]
+    #[test]
+    fn libei_hotkey_deduplicates_modifiers_and_excludes_final_keycode() {
+        use super::libei::KeyTransition::{Press, Release};
+
+        let keys: Vec<String> = ["ctrl", "control", "c"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let (mods, key) = partition_modifiers(&keys).unwrap();
+        let (transitions, presses) = super::libei_hotkey_transitions(&mods, &key).unwrap();
+        assert_eq!(
+            transitions,
+            vec![Press(29), Press(46), Release(46), Release(29)]
+        );
+        assert_eq!(presses, 2);
+
+        let ordered_keys: Vec<String> = [
+            "ctrl", "shift", "control", "alt", "shift", "super", "meta", "c",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let (mods, key) = partition_modifiers(&ordered_keys).unwrap();
+        let (transitions, presses) = super::libei_hotkey_transitions(&mods, &key).unwrap();
+        assert_eq!(
+            transitions,
+            vec![
+                Press(29),
+                Press(42),
+                Press(56),
+                Press(125),
+                Press(46),
+                Release(46),
+                Release(125),
+                Release(56),
+                Release(42),
+                Release(29),
+            ]
+        );
+        assert_eq!(presses, 5);
+
+        let dup_final_mods: Vec<String> = ["ctrl", "shift", "ctrl"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let (transitions, presses) =
+            super::libei_hotkey_transitions(&dup_final_mods, "ctrl").unwrap();
+        assert_eq!(
+            transitions,
+            vec![Press(42), Press(29), Release(29), Release(42)]
+        );
+        assert_eq!(presses, 2);
+
+        assert!(super::libei_hotkey_transitions(&["unknown".into()], "c").is_err());
+    }
+
     fn window(xid: u64, pid: Option<u32>, title: &str) -> WindowInfo {
         WindowInfo {
             xid,
@@ -7132,6 +7244,22 @@ mod tests {
                 owner_pid: Some(pid),
             }
         );
+
+        // When a later listing reports pid=None for the same window, evict it.
+        remember_listed_windows(&[WindowInfo {
+            xid: window_id,
+            pid: None,
+            app_name: "chromium".into(),
+            title: "New Tab [chromium]".into(),
+            is_on_screen: true,
+            z_index: None,
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        }]);
+        assert!(!window_was_listed_for_pid(pid, window_id));
+        assert_eq!(listed_pid_ownership(pid, window_id), PidOwnership::Unknown);
     }
 
     #[test]
@@ -7236,6 +7364,42 @@ mod tests {
              4026531840: ext toplevel capture: compositor does not expose \
              ext_foreign_toplevel_image_capture_source_manager_v1"
         );
+    }
+
+    #[test]
+    fn ext_toplevel_capture_refuses_unproven_and_mismatched_pid() {
+        let id = ext_toplevel::test_register_identifier("opaque-9668-ownership");
+        let self_pid = std::process::id();
+
+        // Unattributed toplevel: requesting capture with any explicit PID fails closed.
+        let Outcome::Refused(unknown) =
+            ext_toplevel_window(id, ext_toplevel_capture(id, Some(self_pid)))
+        else {
+            panic!("unattributed ext toplevel capture must fail closed");
+        };
+        assert!(is_surface_identity_unproven(&unknown), "{unknown}");
+        assert!(unknown.to_string().contains("cannot verify"), "{unknown}");
+
+        // Record self_pid as the live owner; a different PID must still be refused.
+        remember_listed_windows(&[WindowInfo {
+            xid: id,
+            pid: Some(self_pid),
+            app_name: "com.system76.CosmicTerm".into(),
+            title: "Terminal".into(),
+            is_on_screen: true,
+            z_index: None,
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        }]);
+        let Outcome::Refused(wrong) =
+            ext_toplevel_window(id, ext_toplevel_capture(id, Some(u32::MAX - 3)))
+        else {
+            panic!("mismatched PID ext toplevel capture must fail closed");
+        };
+        assert!(is_surface_identity_unproven(&wrong), "{wrong}");
+        assert!(wrong.to_string().contains("belongs to pid"), "{wrong}");
     }
 
     #[test]

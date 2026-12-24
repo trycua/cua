@@ -360,7 +360,7 @@ pub fn evaluate_policy_paths(
 
     let allowed = matches!(effective_decision, PolicyDecision::Allow);
     Ok(PolicyCheckReport {
-        tool: canonical_tool_name(tool).to_owned(),
+        tool: tool.to_owned(),
         decision: effective_decision,
         allowed,
         layer_results,
@@ -1558,7 +1558,7 @@ deny:
         );
         assert_eq!(
             policy.evaluate(
-                "type_text_chars",
+                "type_text",
                 &serde_json::json!({
                     "text": "hello",
                     "_session_id": "public-session",

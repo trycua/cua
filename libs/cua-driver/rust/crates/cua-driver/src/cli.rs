@@ -1281,7 +1281,7 @@ pub fn parse_command() -> Command {
                 Err(message) => {
                     eprintln!("{message}");
                     eprintln!("{POLICY_USAGE}");
-                    process::exit(64);
+                    exit(64);
                 }
             }
         }
@@ -6060,12 +6060,12 @@ pub fn run_policy_cmd(
     if subcommand != "check" {
         eprintln!("Unknown policy subcommand '{subcommand}'. Valid: check");
         eprintln!("{POLICY_USAGE}");
-        process::exit(64);
+        exit(64);
     }
     let Some(policy_file) = policy_file else {
         eprintln!("Missing required <policy-file> argument.");
         eprintln!("{POLICY_USAGE}");
-        process::exit(64);
+        exit(64);
     };
 
     let user_path = std::path::Path::new(policy_file);
@@ -6076,7 +6076,7 @@ pub fn run_policy_cmd(
             if args_json.is_some() {
                 eprintln!("`--args` requires `--tool <name>`.");
                 eprintln!("{POLICY_USAGE}");
-                process::exit(64);
+                exit(64);
             }
             let mut layers = Vec::with_capacity(2);
             if let Some(managed) = managed_path {
@@ -6084,7 +6084,7 @@ pub fn run_policy_cmd(
                     Ok(summary) => layers.push(("managed", summary)),
                     Err(error) => {
                         eprintln!("cua-driver policy check: managed policy: {error:#}");
-                        process::exit(1);
+                        exit(1);
                     }
                 }
             }
@@ -6092,7 +6092,7 @@ pub fn run_policy_cmd(
                 Ok(summary) => layers.push(("user", summary)),
                 Err(error) => {
                     eprintln!("cua-driver policy check: {error:#}");
-                    process::exit(1);
+                    exit(1);
                 }
             }
 
@@ -6167,11 +6167,11 @@ pub fn run_policy_cmd(
                     Ok(value) if value.is_object() => value,
                     Ok(_) => {
                         eprintln!("cua-driver policy check: `--args` must be a JSON object");
-                        process::exit(64);
+                        exit(64);
                     }
                     Err(error) => {
                         eprintln!("cua-driver policy check: invalid JSON in `--args`: {error}");
-                        process::exit(64);
+                        exit(64);
                     }
                 },
                 None => serde_json::json!({}),
@@ -6186,7 +6186,7 @@ pub fn run_policy_cmd(
                 Ok(report) => report,
                 Err(error) => {
                     eprintln!("cua-driver policy check: {error:#}");
-                    process::exit(1);
+                    exit(1);
                 }
             };
 
@@ -6222,7 +6222,7 @@ pub fn run_policy_cmd(
             }
 
             if !report.allowed {
-                process::exit(1);
+                exit(1);
             }
         }
     }

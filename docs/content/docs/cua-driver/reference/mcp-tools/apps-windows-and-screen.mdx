@@ -419,6 +419,7 @@ For app_unresponsive wait and read again. For screen_locked wake and unlock the 
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
+| <span id="get_window_state--macos--capture_timeout_ms"></span>`capture_timeout_ms` | `integer` | `5000` | Unified screenshot capture deadline in ms covering every capture backend (default 5000, allowed 500-30000). On expiry the accessibility tree is returned without an image (screenshot_error.code "px_capture_unavailable", capture_timed_out: true). Range: 500 to 30000. |
 | <span id="get_window_state--macos--include_screenshot"></span>`include_screenshot` | `boolean` |  | Default true. False returns the tree only. screenshot_out_file still forces capture. |
 | <span id="get_window_state--macos--max_depth"></span>`max_depth` | `integer` |  | Cap on walk depth. Default 25, or the saved get_window_state.max_depth (25 with query or full_output:true). Minimum: 1. |
 | <span id="get_window_state--macos--max_elements"></span>`max_elements` | `integer` |  | Walk limit (default 250 or saved setting, 2000 with full_output). With query, limits matching rows instead (default 2000). timeout_ms bounds the search. Minimum: 1. |

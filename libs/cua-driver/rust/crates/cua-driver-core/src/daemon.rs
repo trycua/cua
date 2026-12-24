@@ -30,6 +30,16 @@ pub struct DaemonMetadata {
     /// omit it.
     #[serde(default)]
     pub permissions_pending: bool,
+    /// Whether the macOS startup capture warm-up has completed a real frame in
+    /// this daemon process. Omitted on older daemons and other platforms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_ready: Option<bool>,
+    /// Short machine-readable reason when `capture_ready` is `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_ready_reason: Option<String>,
+    /// Duration of the startup capture warm-up probe in milliseconds, when run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_warmup_ms: Option<u64>,
 }
 
 pub fn current_daemon_metadata() -> DaemonMetadata {
@@ -45,6 +55,9 @@ pub fn current_daemon_metadata() -> DaemonMetadata {
             .ok()
             .filter(|value| !value.is_empty()),
         permissions_pending: false,
+        capture_ready: None,
+        capture_ready_reason: None,
+        capture_warmup_ms: None,
     }
 }
 
@@ -408,6 +421,9 @@ mod tests {
         older.as_object_mut().unwrap().remove("permissions_pending");
         let metadata: super::DaemonMetadata = serde_json::from_value(older).unwrap();
         assert!(!metadata.permissions_pending);
+        assert_eq!(metadata.capture_ready, None);
+        assert_eq!(metadata.capture_ready_reason, None);
+        assert_eq!(metadata.capture_warmup_ms, None);
     }
 
     #[cfg(unix)]

@@ -17,6 +17,14 @@ use super::ToolState;
 /// call may still be waiting on its messaging timeout.
 const AX_WALK_BACKSTOP_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// Log a single timing line whenever `get_window_state` exceeds this duration
+/// or any capture backend attempt did not succeed.
+const SLOW_WINDOW_STATE_LOG_MS: u64 = 3_000;
+
+/// Small outer grace past the unified capture deadline when awaiting the
+/// prefetched capture task, covering subprocess poll jitter and scheduler lag.
+const PREFETCH_WAIT_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// The AX walker's own caps, which bound the saved walk defaults.
 pub(crate) const WALK_LIMITS: cua_driver_core::walk_defaults::WalkLimits =
     cua_driver_core::walk_defaults::WalkLimits {
@@ -43,12 +51,94 @@ fn prefetch_capture<T: Send + 'static>(
     (should_capture && want_tree).then(|| tokio::task::spawn_blocking(capture))
 }
 
+#[derive(Debug, Clone, Default)]
+struct CaptureTrace {
+    backend: Option<crate::capture::CaptureBackend>,
+    timed_out: bool,
+    elapsed_ms: u64,
+    attempts: Vec<crate::capture::CaptureAttempt>,
+}
+
+impl CaptureTrace {
+    fn from_outcome(outcome: &crate::capture::WindowCaptureOutcome) -> Self {
+        Self {
+            backend: outcome.backend,
+            timed_out: outcome.timed_out,
+            elapsed_ms: outcome.elapsed_ms,
+            attempts: outcome.attempts.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+struct WindowStateTimings {
+    preflight: u64,
+    ax_launch_wait: u64,
+    ax_walk: u64,
+    capture_total: u64,
+    capture_attempts: Vec<crate::capture::CaptureAttempt>,
+    encode: u64,
+    total: u64,
+}
+
+fn elapsed_ms(started: std::time::Instant) -> u64 {
+    started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+}
+
+fn publish_capture_timings(
+    structured: &mut serde_json::Value,
+    timings: &WindowStateTimings,
+    capture_backend: Option<crate::capture::CaptureBackend>,
+    capture_attempted: bool,
+    capture_timed_out: bool,
+) {
+    structured["timings_ms"] = serde_json::json!(timings);
+    if let Some(backend) = capture_backend {
+        structured["capture_backend"] = serde_json::json!(backend);
+    }
+    if capture_attempted {
+        structured["capture_timed_out"] = serde_json::json!(capture_timed_out);
+    }
+}
+
+fn should_log_window_state_timings(timings: &WindowStateTimings) -> bool {
+    timings.total > SLOW_WINDOW_STATE_LOG_MS
+        || timings
+            .capture_attempts
+            .iter()
+            .any(|attempt| attempt.outcome != crate::capture::CaptureAttemptOutcome::Ok)
+}
+
+fn format_attempts_summary(attempts: &[crate::capture::CaptureAttempt]) -> String {
+    attempts
+        .iter()
+        .map(|attempt| {
+            let retake = if attempt.retake { "(retake)" } else { "" };
+            format!(
+                "{:?}{retake}:{:?}:{}ms",
+                attempt.backend, attempt.outcome, attempt.ms
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+type VerifiedFrame = (crate::capture::CapturedImage, u32, u32, f64);
+type VerifiedCaptureResult = (
+    Result<VerifiedFrame, super::px_frame::PxFrameError>,
+    CaptureTrace,
+);
+
+/// Validate a prefetched capture against `bounds` and retake at most once,
+/// strictly when the image dimensions mismatch `bounds` and `deadline` still
+/// has remaining budget. A failed or timed-out prefetch is final for this call.
 fn verified_capture(
     window_id: u32,
-    prefetched: Option<anyhow::Result<crate::capture::CapturedImage>>,
+    prefetched: Option<crate::capture::WindowCaptureOutcome>,
     bounds: &crate::windows::WindowBounds,
-    capture: impl FnOnce() -> anyhow::Result<crate::capture::CapturedImage>,
-) -> Result<(crate::capture::CapturedImage, u32, u32, f64), super::px_frame::PxFrameError> {
+    deadline: std::time::Instant,
+    capture: impl FnOnce(std::time::Instant) -> crate::capture::WindowCaptureOutcome,
+) -> VerifiedCaptureResult {
     use super::px_frame::{validate_capture_frame, PxFrameError};
     let validate = |raw: anyhow::Result<crate::capture::CapturedImage>| {
         let (raw, w, h) = (|| -> anyhow::Result<_> {
@@ -63,14 +153,79 @@ fn verified_capture(
         let scale = validate_capture_frame(window_id, bounds, w, h)?;
         Ok((raw, w, h, scale))
     };
-    if let Some(raw) = prefetched {
-        match validate(raw) {
-            Ok(frame) => return Ok(frame),
-            Err(e @ PxFrameError::WindowNotFound { .. }) => return Err(e),
-            Err(_) => {}
+    if let Some(first) = prefetched {
+        let mut trace = CaptureTrace {
+            backend: first.backend,
+            timed_out: first.timed_out,
+            elapsed_ms: first.elapsed_ms,
+            attempts: first.attempts,
+        };
+        return match validate(first.result) {
+            Ok(frame) => (Ok(frame), trace),
+            Err(
+                e @ (PxFrameError::WindowNotFound { .. } | PxFrameError::CaptureUnavailable { .. }),
+            ) => {
+                trace.backend = None;
+                (Err(e), trace)
+            }
+            Err(PxFrameError::FrameMismatch {
+                bounds_width,
+                bounds_height,
+                capture_width,
+                capture_height,
+                ..
+            }) => {
+                if crate::capture::remaining_budget(deadline).is_none() {
+                    trace.backend = None;
+                    trace.timed_out = true;
+                    return (
+                        Err(PxFrameError::CaptureUnavailable {
+                            window_id,
+                            reason: format!(
+                                "capture deadline expired before retaking mismatched frame \
+                                 ({capture_width}x{capture_height} vs \
+                                 {bounds_width:.0}x{bounds_height:.0} pt)"
+                            ),
+                        }),
+                        trace,
+                    );
+                }
+                let retake = capture(deadline);
+                trace.elapsed_ms = trace.elapsed_ms.saturating_add(retake.elapsed_ms);
+                trace.timed_out = retake.timed_out;
+                trace
+                    .attempts
+                    .extend(retake.attempts.into_iter().map(|mut attempt| {
+                        attempt.retake = true;
+                        attempt
+                    }));
+                match validate(retake.result) {
+                    Ok(frame) => {
+                        trace.backend = retake.backend;
+                        (Ok(frame), trace)
+                    }
+                    Err(err) => {
+                        trace.backend = None;
+                        (Err(err), trace)
+                    }
+                }
+            }
+        };
+    }
+    let first = capture(deadline);
+    let mut trace = CaptureTrace {
+        backend: first.backend,
+        timed_out: first.timed_out,
+        elapsed_ms: first.elapsed_ms,
+        attempts: first.attempts,
+    };
+    match validate(first.result) {
+        Ok(frame) => (Ok(frame), trace),
+        Err(err) => {
+            trace.backend = None;
+            (Err(err), trace)
         }
     }
-    validate(capture())
 }
 
 /// Chromium stops painting and stops updating its accessibility tree while its
@@ -194,6 +349,7 @@ impl super::backend::Native {
             defaults: walk_defaults,
             view,
         } = request;
+        let call_started = std::time::Instant::now();
         let max_elements = view.key.max_elements;
         let observation_only = view.observation_only;
         let want_tree = view.options.tree_read;
@@ -207,6 +363,18 @@ impl super::backend::Native {
             .max_depth
             .unwrap_or(crate::ax::tree::DEFAULT_MAX_DEPTH);
         let timeout_ms = walk_defaults.resolve_timeout(args.get("timeout_ms"), None);
+        let capture_timeout_ms = match cua_driver_core::tool_schema::parse_capture_timeout_ms(
+            args.get("capture_timeout_ms"),
+        ) {
+            Ok(ms) => ms,
+            Err(detail) => {
+                return ToolResult::error(detail.clone()).with_structured(serde_json::json!({
+                    "code": "invalid_arguments",
+                    "tool": "get_window_state",
+                    "detail": detail,
+                }));
+            }
+        };
         let jpeg = encoding != cua_driver_core::image_utils::ScreenshotEncoding::Png;
         // Issue #2237: pre-flight the requested window against WindowServer
         // BEFORE the (timeout_ms-bounded) AX walk. An id that no window carries, or
@@ -216,6 +384,7 @@ impl super::backend::Native {
         // hosts every sandboxed app's Open/Save panel in
         // `com.apple.appkit.xpc.openAndSavePanelService`, so the owner-mismatch
         // shape is routine, and the caller must be told the real owner pid.
+        let preflight_started = std::time::Instant::now();
         let owner = match tokio::task::spawn_blocking(move || {
             crate::windows::resolve_window_owner(pid, window_id)
         })
@@ -233,6 +402,7 @@ impl super::backend::Native {
                 return refusal;
             }
         }
+        let preflight_ms = elapsed_ms(preflight_started);
 
         let effective_max_dim = {
             let cfg = self.state.config.read().unwrap();
@@ -252,9 +422,17 @@ impl super::backend::Native {
         // Start the screenshot grab before the tree walk so the two overlap:
         // ScreenCaptureKit and the accessibility walk use independent system
         // services, and the read otherwise pays for them one after the other.
-        let prefetched_capture = prefetch_capture(should_capture, want_tree, move || {
-            crate::capture::screenshot_window_image(window_id)
+        // One monotonic deadline covers every backend attempt and any single
+        // dimension-mismatch retake.
+        let capture_budget = std::time::Duration::from_millis(capture_timeout_ms);
+        let capture_deadline =
+            (should_capture && want_tree).then(|| std::time::Instant::now() + capture_budget);
+        let prefetched_capture = capture_deadline.and_then(|deadline| {
+            prefetch_capture(true, true, move || {
+                crate::capture::screenshot_window_image_within(window_id, deadline)
+            })
         });
+        let ax_started = std::time::Instant::now();
         let (tree_result, prepared_snapshot) = if want_tree {
             let q = view.key.query.clone();
             // `timeout_ms` bounds the walk itself: it returns the partial tree
@@ -293,6 +471,9 @@ impl super::backend::Native {
         } else {
             (None, None)
         };
+        let ax_elapsed_ms = if want_tree { elapsed_ms(ax_started) } else { 0 };
+        let ax_launch_wait_ms = tree_result.as_ref().map_or(0, |r| r.launch_wait_ms);
+        let ax_walk_ms = ax_elapsed_ms.saturating_sub(ax_launch_wait_ms);
 
         // The window can close, or its CGWindow can be re-parented onto another
         // process, between the pre-flight and the walk. Re-apply the same
@@ -326,56 +507,124 @@ impl super::backend::Native {
         // against, and the raw capture's backing scale.
         let mut screenshot_frame_error = None;
         let mut screenshot_resize_scale = None;
-        let prefetched_raw = match prefetched_capture {
-            Some(handle) => Some(handle.await.unwrap_or_else(|e| Err(anyhow::anyhow!(e)))),
-            None => None,
+        let mut capture_trace = CaptureTrace::default();
+        let mut encode_ms = 0u64;
+        let prefetched_raw = match (prefetched_capture, capture_deadline) {
+            (Some(handle), Some(deadline)) => {
+                let wait = crate::capture::remaining_budget(deadline)
+                    .unwrap_or(std::time::Duration::ZERO)
+                    .saturating_add(PREFETCH_WAIT_GRACE);
+                let outcome = match tokio::time::timeout(wait, handle).await {
+                    Ok(Ok(outcome)) => outcome,
+                    Ok(Err(error)) => crate::capture::WindowCaptureOutcome {
+                        result: Err(anyhow::anyhow!(error)),
+                        backend: None,
+                        timed_out: false,
+                        elapsed_ms: elapsed_ms(ax_started),
+                        attempts: Vec::new(),
+                    },
+                    Err(_) => crate::capture::WindowCaptureOutcome {
+                        result: Err(anyhow::anyhow!(
+                            "window {window_id} capture timed out after {capture_timeout_ms} ms"
+                        )),
+                        backend: None,
+                        timed_out: true,
+                        elapsed_ms: capture_timeout_ms,
+                        attempts: Vec::new(),
+                    },
+                };
+                Some(outcome)
+            }
+            _ => None,
         };
         let mut screenshot = if should_capture {
-            let res =
-                tokio::task::spawn_blocking(move || -> Result<_, super::px_frame::PxFrameError> {
-                    let bounds = crate::windows::window_bounds_by_id(window_id)
+            let deadline =
+                capture_deadline.unwrap_or_else(|| std::time::Instant::now() + capture_budget);
+            let res = tokio::task::spawn_blocking(
+                move || -> (
+                    Result<WindowCapture, super::px_frame::PxFrameError>,
+                    CaptureTrace,
+                    u64,
+                ) {
+                    let Some(bounds) = crate::windows::window_bounds_by_id(window_id)
                         .filter(|b| b.width > 0.0 && b.height > 0.0)
-                        .ok_or(super::px_frame::PxFrameError::WindowNotFound { window_id })?;
-                    let (raw, orig_w, orig_h, scale) =
-                        verified_capture(window_id, prefetched_raw, &bounds, || {
-                            crate::capture::screenshot_window_image(window_id)
-                        })?;
+                    else {
+                        let trace = prefetched_raw
+                            .as_ref()
+                            .map(CaptureTrace::from_outcome)
+                            .unwrap_or_default();
+                        return (
+                            Err(super::px_frame::PxFrameError::WindowNotFound { window_id }),
+                            trace,
+                            0,
+                        );
+                    };
+                    let (verified, trace) =
+                        verified_capture(window_id, prefetched_raw, &bounds, deadline, |deadline| {
+                            crate::capture::screenshot_window_image_within(window_id, deadline)
+                        });
+                    let (raw, orig_w, orig_h, scale) = match verified {
+                        Ok(frame) => frame,
+                        Err(err) => return (Err(err), trace, 0),
+                    };
                     // Published after the join, while this call still holds its
                     // session, so a cancelled read cannot outlive session_end.
                     let guard_read =
                         crate::fast_path_guard::read_image(pid, window_id, &raw, &bounds);
                     // Resize and encode once from the raw pixels; the PNG bytes
                     // are identical to the former encode-decode-resize round trip.
-                    let (png, w, h) = raw.encode(max_dim, encoding).map_err(|e| {
-                        super::px_frame::PxFrameError::CaptureUnavailable {
-                            window_id,
-                            reason: e.to_string(),
+                    let encode_started = std::time::Instant::now();
+                    let (png, w, h) = match raw.encode(max_dim, encoding) {
+                        Ok(encoded) => encoded,
+                        Err(e) => {
+                            return (
+                                Err(super::px_frame::PxFrameError::CaptureUnavailable {
+                                    window_id,
+                                    reason: e.to_string(),
+                                }),
+                                trace,
+                                elapsed_ms(encode_started),
+                            );
                         }
-                    })?;
-                    let image = WindowImage::encode(
+                    };
+                    let image = match WindowImage::encode(
                         &png,
                         (w, h),
                         (orig_w, orig_h),
                         encoding,
                         screenshot_out_file,
-                    )
-                    .map_err(|e| {
-                        super::px_frame::PxFrameError::CaptureUnavailable {
-                            window_id,
-                            reason: e.to_string(),
+                    ) {
+                        Ok(image) => image,
+                        Err(e) => {
+                            return (
+                                Err(super::px_frame::PxFrameError::CaptureUnavailable {
+                                    window_id,
+                                    reason: e.to_string(),
+                                }),
+                                trace,
+                                elapsed_ms(encode_started),
+                            );
                         }
-                    })?;
-                    Ok(WindowCapture {
-                        image,
-                        bytes: png,
-                        bounds,
-                        scale,
-                        guard_read,
-                    })
-                })
-                .await;
+                    };
+                    let encode_elapsed = elapsed_ms(encode_started);
+                    (
+                        Ok(WindowCapture {
+                            image,
+                            bytes: png,
+                            bounds,
+                            scale,
+                            guard_read,
+                        }),
+                        trace,
+                        encode_elapsed,
+                    )
+                },
+            )
+            .await;
             match res {
-                Ok(Ok(mut shot)) => {
+                Ok((Ok(mut shot), trace, encoded_ms)) => {
+                    capture_trace = trace;
+                    encode_ms = encoded_ms;
                     if let Some(read) = shot.guard_read.take() {
                         self.state
                             .guard_store
@@ -386,7 +635,9 @@ impl super::backend::Native {
                     }
                     Some(shot)
                 }
-                Ok(Err(e)) => {
+                Ok((Err(e), trace, encoded_ms)) => {
+                    capture_trace = trace;
+                    encode_ms = encoded_ms;
                     tracing::warn!(
                         "Screenshot frame could not be verified for window {window_id}: {e:?}"
                     );
@@ -432,9 +683,50 @@ impl super::backend::Native {
         }
 
         if content.is_empty() {
+            let timings = WindowStateTimings {
+                preflight: preflight_ms,
+                ax_launch_wait: ax_launch_wait_ms,
+                ax_walk: ax_walk_ms,
+                capture_total: capture_trace.elapsed_ms,
+                capture_attempts: capture_trace.attempts,
+                encode: encode_ms,
+                total: elapsed_ms(call_started),
+            };
+            if should_log_window_state_timings(&timings) {
+                tracing::warn!(
+                    pid,
+                    window_id,
+                    capture_backend = ?capture_trace.backend,
+                    capture_timed_out = capture_trace.timed_out,
+                    preflight_ms = timings.preflight,
+                    ax_launch_wait_ms = timings.ax_launch_wait,
+                    ax_walk_ms = timings.ax_walk,
+                    capture_total_ms = timings.capture_total,
+                    encode_ms = timings.encode,
+                    total_ms = timings.total,
+                    attempts = %format_attempts_summary(&timings.capture_attempts),
+                    "get_window_state timing summary"
+                );
+            }
+            let mut structured = serde_json::json!({
+                "window_id": window_id,
+                "pid": pid,
+            });
+            if let Some(error) = screenshot_frame_error {
+                structured["screenshot_frame_valid"] = serde_json::json!(false);
+                structured["screenshot_error"] = super::px_frame::error_structured(&error);
+            }
+            publish_capture_timings(
+                &mut structured,
+                &timings,
+                capture_trace.backend,
+                should_capture,
+                capture_trace.timed_out,
+            );
             return ToolResult::error(
                 "No content produced (neither AX tree nor screenshot succeeded)",
-            );
+            )
+            .with_structured(structured);
         }
 
         let element_count = tree_result
@@ -789,6 +1081,39 @@ impl super::backend::Native {
             chromium.then_some(
                 cua_driver_core::window_inspection::BrowserChromeCaptureCoverage::MayBeIncomplete,
             ),
+        );
+
+        let timings = WindowStateTimings {
+            preflight: preflight_ms,
+            ax_launch_wait: ax_launch_wait_ms,
+            ax_walk: ax_walk_ms,
+            capture_total: capture_trace.elapsed_ms,
+            capture_attempts: capture_trace.attempts,
+            encode: encode_ms,
+            total: elapsed_ms(call_started),
+        };
+        if should_log_window_state_timings(&timings) {
+            tracing::warn!(
+                pid,
+                window_id,
+                capture_backend = ?capture_trace.backend,
+                capture_timed_out = capture_trace.timed_out,
+                preflight_ms = timings.preflight,
+                ax_launch_wait_ms = timings.ax_launch_wait,
+                ax_walk_ms = timings.ax_walk,
+                capture_total_ms = timings.capture_total,
+                encode_ms = timings.encode,
+                total_ms = timings.total,
+                attempts = %format_attempts_summary(&timings.capture_attempts),
+                "get_window_state timing summary"
+            );
+        }
+        publish_capture_timings(
+            &mut structured,
+            &timings,
+            capture_trace.backend,
+            should_capture,
+            capture_trace.timed_out,
         );
 
         let focus_probe = || focused_element_description(pid, tree_result.as_ref());
@@ -1552,6 +1877,11 @@ mod window_scope_contract_tests {
             assert!(props.get(name).is_some(), "schema must advertise {name}");
         }
         assert_eq!(d.input_schema["additionalProperties"], false);
+        let capture_timeout = &props["capture_timeout_ms"];
+        assert_eq!(capture_timeout["type"], "integer");
+        assert_eq!(capture_timeout["minimum"], 500);
+        assert_eq!(capture_timeout["maximum"], 30_000);
+        assert_eq!(capture_timeout["default"], 5_000);
     }
 }
 
@@ -1559,9 +1889,51 @@ mod window_scope_contract_tests {
 mod tests {
     use super::*;
 
+    fn ok_outcome(
+        image: crate::capture::CapturedImage,
+        backend: crate::capture::CaptureBackend,
+        ms: u64,
+    ) -> crate::capture::WindowCaptureOutcome {
+        crate::capture::WindowCaptureOutcome {
+            result: Ok(image),
+            backend: Some(backend),
+            timed_out: false,
+            elapsed_ms: ms,
+            attempts: vec![crate::capture::CaptureAttempt {
+                backend,
+                ms,
+                outcome: crate::capture::CaptureAttemptOutcome::Ok,
+                retake: false,
+                detail: None,
+            }],
+        }
+    }
+
+    fn err_outcome(reason: &str, timed_out: bool, ms: u64) -> crate::capture::WindowCaptureOutcome {
+        crate::capture::WindowCaptureOutcome {
+            result: Err(anyhow::anyhow!("{reason}")),
+            backend: None,
+            timed_out,
+            elapsed_ms: ms,
+            attempts: vec![crate::capture::CaptureAttempt {
+                backend: crate::capture::CaptureBackend::Screencapturekit,
+                ms,
+                outcome: if timed_out {
+                    crate::capture::CaptureAttemptOutcome::Timeout
+                } else {
+                    crate::capture::CaptureAttemptOutcome::Error
+                },
+                retake: false,
+                detail: Some(reason.into()),
+            }],
+        }
+    }
+
     #[test]
-    fn verified_capture_reuses_or_recovers_prefetch() {
+    fn verified_capture_retakes_only_on_dimension_mismatch_within_budget() {
         use super::super::px_frame::PxFrameError;
+        use crate::capture::{CaptureBackend, CapturedImage};
+        use std::time::{Duration, Instant};
         use std::{cell::Cell, io::Cursor};
 
         let png = |w, h| {
@@ -1571,30 +1943,6 @@ mod tests {
                 .unwrap();
             bytes.into_inner()
         };
-        let bounds = crate::windows::WindowBounds {
-            x: 0.0,
-            y: 0.0,
-            width: 4.0,
-            height: 4.0,
-        };
-        use crate::capture::CapturedImage;
-        let valid = CapturedImage::Png(png(4, 4));
-        for (prefetched, expected_calls) in [
-            (Some(Ok(valid.clone())), 0),
-            (Some(Err(anyhow::anyhow!("prefetch failed"))), 1),
-            (Some(Ok(CapturedImage::Png(png(3, 4)))), 1),
-            (Some(Ok(CapturedImage::Png(vec![0]))), 1),
-            (None, 1),
-        ] {
-            let calls = Cell::new(0);
-            let frame = verified_capture(7, prefetched, &bounds, || {
-                calls.set(calls.get() + 1);
-                Ok(valid.clone())
-            })
-            .unwrap();
-            assert_eq!(frame, (valid.clone(), 4, 4, 1.0));
-            assert_eq!(calls.get(), expected_calls);
-        }
         let raw = |w: u32, h: u32| {
             CapturedImage::Rgba(cua_driver_core::image_utils::RgbaFrame {
                 width: w,
@@ -1602,30 +1950,97 @@ mod tests {
                 rgba: vec![0; (w * h * 4) as usize],
             })
         };
+        let bounds = crate::windows::WindowBounds {
+            x: 0.0,
+            y: 0.0,
+            width: 4.0,
+            height: 4.0,
+        };
+        let valid = CapturedImage::Png(png(4, 4));
+        let budget = Instant::now() + Duration::from_secs(5);
+
+        // Valid prefetch is reused with zero retake calls.
+        for prefetched in [valid.clone(), raw(4, 4)] {
+            let calls = Cell::new(0);
+            let (frame, trace) = verified_capture(
+                7,
+                Some(ok_outcome(
+                    prefetched.clone(),
+                    CaptureBackend::Screencapturekit,
+                    25,
+                )),
+                &bounds,
+                budget,
+                |_| {
+                    calls.set(calls.get() + 1);
+                    ok_outcome(valid.clone(), CaptureBackend::Screencapture, 10)
+                },
+            );
+            assert_eq!(frame.unwrap(), (prefetched, 4, 4, 1.0));
+            assert_eq!(calls.get(), 0);
+            assert_eq!(trace.backend, Some(CaptureBackend::Screencapturekit));
+            assert!(!trace.timed_out);
+            assert_eq!(trace.attempts.len(), 1);
+        }
+
+        // Failed, timed-out, or undecodable prefetch is final: never run the chain twice.
+        for (prefetched, expect_timeout) in [
+            (err_outcome("prefetch failed", false, 40), false),
+            (err_outcome("capture timed out", true, 5000), true),
+            (
+                ok_outcome(
+                    CapturedImage::Png(vec![0]),
+                    CaptureBackend::Screencapture,
+                    15,
+                ),
+                false,
+            ),
+        ] {
+            let calls = Cell::new(0);
+            let (res, trace) = verified_capture(7, Some(prefetched), &bounds, budget, |_| {
+                calls.set(calls.get() + 1);
+                ok_outcome(valid.clone(), CaptureBackend::Screencapture, 10)
+            });
+            assert!(matches!(res, Err(PxFrameError::CaptureUnavailable { .. })));
+            assert_eq!(calls.get(), 0);
+            assert_eq!(trace.backend, None);
+            assert_eq!(trace.timed_out, expect_timeout);
+        }
+
+        // Dimension mismatch triggers exactly one retake when budget remains.
         let calls = Cell::new(0);
-        let frame = verified_capture(7, Some(Ok(raw(4, 4))), &bounds, || {
-            calls.set(calls.get() + 1);
-            Ok(valid.clone())
-        })
-        .unwrap();
-        assert_eq!(frame, (raw(4, 4), 4, 4, 1.0));
-        assert_eq!(calls.get(), 0);
-        let calls = Cell::new(0);
-        let frame = verified_capture(7, Some(Ok(raw(3, 4))), &bounds, || {
-            calls.set(calls.get() + 1);
-            Ok(valid.clone())
-        })
-        .unwrap();
-        assert_eq!(frame, (valid.clone(), 4, 4, 1.0));
+        let (frame, trace) = verified_capture(
+            7,
+            Some(ok_outcome(raw(3, 4), CaptureBackend::Screencapturekit, 20)),
+            &bounds,
+            budget,
+            |_| {
+                calls.set(calls.get() + 1);
+                ok_outcome(valid.clone(), CaptureBackend::Screencapture, 35)
+            },
+        );
+        assert_eq!(frame.unwrap(), (valid.clone(), 4, 4, 1.0));
         assert_eq!(calls.get(), 1);
+        assert_eq!(trace.backend, Some(CaptureBackend::Screencapture));
+        assert_eq!(trace.elapsed_ms, 55);
+        assert_eq!(trace.attempts.len(), 2);
+        assert!(!trace.attempts[0].retake);
+        assert!(trace.attempts[1].retake);
+
+        // Persistent dimension mismatch stops after one retake and returns FrameMismatch.
         let calls = Cell::new(0);
-        let error = verified_capture(7, Some(Ok(raw(3, 4))), &bounds, || {
-            calls.set(calls.get() + 1);
-            Ok(raw(3, 4))
-        })
-        .unwrap_err();
+        let (res, trace) = verified_capture(
+            7,
+            Some(ok_outcome(raw(3, 4), CaptureBackend::Screencapturekit, 20)),
+            &bounds,
+            budget,
+            |_| {
+                calls.set(calls.get() + 1);
+                ok_outcome(raw(3, 4), CaptureBackend::Screencapturekit, 20)
+            },
+        );
         assert_eq!(
-            error,
+            res.unwrap_err(),
             PxFrameError::FrameMismatch {
                 window_id: 7,
                 bounds_width: 4.0,
@@ -1637,22 +2052,217 @@ mod tests {
             }
         );
         assert_eq!(calls.get(), 1);
-        for prefetched in [Some(Err(anyhow::anyhow!("old error"))), None] {
-            let calls = Cell::new(0);
-            let error = verified_capture(7, prefetched, &bounds, || {
+        assert_eq!(trace.backend, None);
+        assert!(!trace.timed_out);
+
+        // Dimension mismatch with an expired deadline fails closed without retaking.
+        let expired = Instant::now()
+            .checked_sub(Duration::from_millis(1))
+            .unwrap();
+        let calls = Cell::new(0);
+        let (res, trace) = verified_capture(
+            7,
+            Some(ok_outcome(
+                raw(3, 4),
+                CaptureBackend::Screencapturekit,
+                5000,
+            )),
+            &bounds,
+            expired,
+            |_| {
                 calls.set(calls.get() + 1);
-                Err(anyhow::anyhow!("fresh error"))
-            })
-            .unwrap_err();
-            assert_eq!(
-                error,
-                PxFrameError::CaptureUnavailable {
+                ok_outcome(valid.clone(), CaptureBackend::Screencapturekit, 10)
+            },
+        );
+        assert!(matches!(res, Err(PxFrameError::CaptureUnavailable { .. })));
+        assert_eq!(calls.get(), 0);
+        assert_eq!(trace.backend, None);
+        assert!(trace.timed_out);
+
+        // Without prefetch, capture runs once and returns its error on failure.
+        let calls = Cell::new(0);
+        let (res, trace) = verified_capture(7, None, &bounds, budget, |_| {
+            calls.set(calls.get() + 1);
+            err_outcome("fresh error", false, 12)
+        });
+        assert_eq!(
+            res.unwrap_err(),
+            PxFrameError::CaptureUnavailable {
+                window_id: 7,
+                reason: "fresh error".into(),
+            }
+        );
+        assert_eq!(calls.get(), 1);
+        assert!(!trace.timed_out);
+    }
+
+    #[test]
+    fn timings_publish_on_success_timeout_and_trigger_slow_or_failure_logging() {
+        use crate::capture::{CaptureAttempt, CaptureAttemptOutcome, CaptureBackend};
+
+        let ok_timings = WindowStateTimings {
+            preflight: 2,
+            ax_launch_wait: 0,
+            ax_walk: 40,
+            capture_total: 120,
+            capture_attempts: vec![CaptureAttempt {
+                backend: CaptureBackend::Screencapturekit,
+                ms: 120,
+                outcome: CaptureAttemptOutcome::Ok,
+                retake: false,
+                detail: None,
+            }],
+            encode: 8,
+            total: 140,
+        };
+        assert!(!should_log_window_state_timings(&ok_timings));
+
+        let mut ok_payload = serde_json::json!({});
+        publish_capture_timings(
+            &mut ok_payload,
+            &ok_timings,
+            Some(CaptureBackend::Screencapturekit),
+            true,
+            false,
+        );
+        assert_eq!(ok_payload["capture_backend"], "screencapturekit");
+        assert_eq!(ok_payload["capture_timed_out"], false);
+        assert_eq!(ok_payload["timings_ms"]["preflight"], 2);
+        assert_eq!(ok_payload["timings_ms"]["ax_launch_wait"], 0);
+        assert_eq!(ok_payload["timings_ms"]["ax_walk"], 40);
+        assert_eq!(ok_payload["timings_ms"]["capture_total"], 120);
+        assert_eq!(ok_payload["timings_ms"]["encode"], 8);
+        assert_eq!(ok_payload["timings_ms"]["total"], 140);
+        assert_eq!(
+            ok_payload["timings_ms"]["capture_attempts"][0]["outcome"],
+            "ok"
+        );
+
+        let timeout_timings = WindowStateTimings {
+            preflight: 1,
+            ax_launch_wait: 15,
+            ax_walk: 30,
+            capture_total: 5000,
+            capture_attempts: vec![
+                CaptureAttempt {
+                    backend: CaptureBackend::Screencapturekit,
+                    ms: 5000,
+                    outcome: CaptureAttemptOutcome::Timeout,
+                    retake: false,
+                    detail: Some("timed out".into()),
+                },
+                CaptureAttempt {
+                    backend: CaptureBackend::Screencapture,
+                    ms: 0,
+                    outcome: CaptureAttemptOutcome::SkippedBudget,
+                    retake: false,
+                    detail: Some("capture deadline expired".into()),
+                },
+            ],
+            encode: 0,
+            total: 5010,
+        };
+        assert!(should_log_window_state_timings(&timeout_timings));
+
+        let mut fail_payload = serde_json::json!({
+            "screenshot_frame_valid": false,
+            "screenshot_error": super::super::px_frame::error_structured(
+                &super::super::px_frame::PxFrameError::CaptureUnavailable {
                     window_id: 7,
-                    reason: "fresh error".into(),
+                    reason: "timed out".into(),
                 }
-            );
-            assert_eq!(calls.get(), 1);
-        }
+            )
+        });
+        publish_capture_timings(&mut fail_payload, &timeout_timings, None, true, true);
+        assert_eq!(fail_payload["screenshot_frame_valid"], false);
+        assert_eq!(
+            fail_payload["screenshot_error"]["code"],
+            "px_capture_unavailable"
+        );
+        assert_eq!(fail_payload["capture_timed_out"], true);
+        assert!(fail_payload.get("capture_backend").is_none());
+        assert_eq!(fail_payload["timings_ms"]["capture_total"], 5000);
+
+        // Even a fast call logs when a backend attempt did not succeed.
+        let fallback_ok = WindowStateTimings {
+            capture_attempts: vec![
+                CaptureAttempt {
+                    backend: CaptureBackend::Screencapturekit,
+                    ms: 10,
+                    outcome: CaptureAttemptOutcome::Error,
+                    retake: false,
+                    detail: Some("unavailable".into()),
+                },
+                CaptureAttempt {
+                    backend: CaptureBackend::Screencapture,
+                    ms: 80,
+                    outcome: CaptureAttemptOutcome::Ok,
+                    retake: false,
+                    detail: None,
+                },
+            ],
+            total: 100,
+            ..Default::default()
+        };
+        assert!(should_log_window_state_timings(&fallback_ok));
+    }
+
+    #[test]
+    fn default_view_preserves_timings_and_timeout_metadata_on_tree_only_reply() {
+        use cua_driver_core::window_state_view::{self, ViewContext, ViewKey, ViewOptions};
+
+        let opts = ViewOptions::from_args(&json!({})).expect("default view options");
+        let ctx = ViewContext {
+            pid: 42,
+            window_id: 7,
+            key: ViewKey {
+                query: None,
+                max_elements: 250,
+                max_depth: Some(25),
+            },
+            focus_probe: None,
+        };
+        let mut content = vec![Content::text(
+            "window_id=7 pid=42 elements=1\n\n- [0] AXButton \"OK\"",
+        )];
+        let mut structured = json!({
+            "window_id": 7,
+            "pid": 42,
+            "element_count": 1,
+            "tree_markdown": "- [0] AXButton \"OK\"",
+            "elements": [],
+            "screenshot_frame_valid": false,
+            "screenshot_error": super::super::px_frame::error_structured(
+                &super::super::px_frame::PxFrameError::CaptureUnavailable {
+                    window_id: 7,
+                    reason: "window 7 capture failed: capture deadline expired".into(),
+                }
+            ),
+            "_note": "trimmed by default",
+        });
+        let timings = WindowStateTimings {
+            preflight: 1,
+            ax_launch_wait: 0,
+            ax_walk: 20,
+            capture_total: 5000,
+            capture_attempts: vec![],
+            encode: 0,
+            total: 5005,
+        };
+        publish_capture_timings(&mut structured, &timings, None, true, true);
+        window_state_view::apply(&opts, &ctx, &mut content, &mut structured);
+
+        assert!(structured.get("_note").is_none());
+        assert_eq!(structured["capture_timed_out"], true);
+        assert_eq!(structured["timings_ms"]["capture_total"], 5000);
+        assert_eq!(
+            structured["screenshot_error"]["code"],
+            "px_capture_unavailable"
+        );
+        assert_eq!(structured["tree_markdown"], "- [0] AXButton \"OK\"");
+        assert!(content
+            .iter()
+            .all(|part| matches!(part, Content::Text { .. })));
     }
 
     #[test]
@@ -1767,6 +2377,20 @@ mod tests {
                 ))
                 .unwrap()
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_capture_timeout_ms_returns_invalid_arguments() {
+        let tool = Arc::new(ToolState::new(false, false, None))
+            .tool(cua_driver_core::os_backend::Operation::Window);
+        for bad in [json!(499), json!(30_001), json!("5000")] {
+            let result = tool
+                .invoke(json!({"pid": 42, "window_id": 7, "capture_timeout_ms": bad}))
+                .await;
+            assert_eq!(result.is_error, Some(true));
+            let structured = result.structured_content.expect("structured error");
+            assert_eq!(structured["code"], "invalid_arguments");
         }
     }
 

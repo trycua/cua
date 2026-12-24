@@ -180,6 +180,50 @@ pub fn resolve_timeout_ms(value: Option<&Value>) -> u64 {
         .unwrap_or(TIMEOUT_MS_DEFAULT)
 }
 
+/// Default and bounds for the per-call macOS window-capture deadline
+/// (`capture_timeout_ms`) on `get_window_state`.
+pub const CAPTURE_TIMEOUT_MS_DEFAULT: u64 = 5_000;
+pub const CAPTURE_TIMEOUT_MS_MIN: u64 = 500;
+pub const CAPTURE_TIMEOUT_MS_MAX: u64 = 30_000;
+
+/// Schema for `get_window_state.capture_timeout_ms` on macOS: one monotonic
+/// wall-clock deadline covering the entire screenshot attempt across all
+/// capture backends.
+pub fn capture_timeout_ms_schema() -> Value {
+    json!({
+        "type": "integer",
+        "minimum": CAPTURE_TIMEOUT_MS_MIN,
+        "maximum": CAPTURE_TIMEOUT_MS_MAX,
+        "default": CAPTURE_TIMEOUT_MS_DEFAULT,
+        "description": format!(
+            "Unified screenshot capture deadline in ms covering every capture backend \
+             (default {CAPTURE_TIMEOUT_MS_DEFAULT}, allowed {CAPTURE_TIMEOUT_MS_MIN}-{CAPTURE_TIMEOUT_MS_MAX}). \
+             On expiry the accessibility tree is returned without an image \
+             (screenshot_error.code \"px_capture_unavailable\", capture_timed_out: true)."
+        )
+    })
+}
+
+/// Parse a caller-supplied `capture_timeout_ms`, returning the default when
+/// absent or null and rejecting non-integers or values outside the allowed
+/// range.
+pub fn parse_capture_timeout_ms(value: Option<&Value>) -> Result<u64, String> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(CAPTURE_TIMEOUT_MS_DEFAULT);
+    };
+    let invalid = || {
+        format!(
+            "get_window_state.capture_timeout_ms must be an integer from \
+             {CAPTURE_TIMEOUT_MS_MIN} through {CAPTURE_TIMEOUT_MS_MAX}."
+        )
+    };
+    let ms = value.as_u64().ok_or_else(invalid)?;
+    if !(CAPTURE_TIMEOUT_MS_MIN..=CAPTURE_TIMEOUT_MS_MAX).contains(&ms) {
+        return Err(invalid());
+    }
+    Ok(ms)
+}
+
 // ── The gate ─────────────────────────────────────────────────────────────────
 
 /// The canonical *shape* of each shared param (description stripped). `None` for
@@ -466,5 +510,38 @@ mod tests {
             violations.iter().any(|item| item.contains("element_token")),
             "element_token pattern drift must be flagged: {violations:?}"
         );
+    }
+
+    #[test]
+    fn parse_capture_timeout_ms_enforces_default_and_bounds() {
+        assert_eq!(
+            parse_capture_timeout_ms(None).unwrap(),
+            CAPTURE_TIMEOUT_MS_DEFAULT
+        );
+        assert_eq!(
+            parse_capture_timeout_ms(Some(&Value::Null)).unwrap(),
+            CAPTURE_TIMEOUT_MS_DEFAULT
+        );
+        assert_eq!(
+            parse_capture_timeout_ms(Some(&json!(CAPTURE_TIMEOUT_MS_MIN))).unwrap(),
+            CAPTURE_TIMEOUT_MS_MIN
+        );
+        assert_eq!(
+            parse_capture_timeout_ms(Some(&json!(CAPTURE_TIMEOUT_MS_MAX))).unwrap(),
+            CAPTURE_TIMEOUT_MS_MAX
+        );
+        assert_eq!(parse_capture_timeout_ms(Some(&json!(2500))).unwrap(), 2500);
+        for bad in [
+            json!(0),
+            json!(499),
+            json!(30_001),
+            json!(-100),
+            json!(1500.5),
+            json!("5000"),
+            json!(true),
+        ] {
+            let err = parse_capture_timeout_ms(Some(&bad)).unwrap_err();
+            assert!(err.contains("capture_timeout_ms"), "{bad}: {err}");
+        }
     }
 }

@@ -997,6 +997,7 @@ impl Operation {
                         pixel coordinates are unchanged."});
                     properties["screenshot_quality"] = json!({"type": "integer", "minimum": 1, "maximum": 95,
                         "description": "JPEG quality, 1-95, with screenshot_format:\"jpeg\" only. Default 85."});
+                    properties["capture_timeout_ms"] = schema::capture_timeout_ms_schema();
                 }
                 if matches!(self, Launch) {
                     properties["webkit_inspector_port"] = json!({"type": "integer",

@@ -11,14 +11,16 @@
 //! belong to the same compositor process as `WAYLAND_DISPLAY`, the one the
 //! window was listed on.
 
+use super::RgbaFrame;
 use std::io::{IoSliceMut, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::FileExt;
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 
-use super::compositor_peer::{peer_pid, wayland_socket_with_timeout};
+use super::compositor_peer::{connect_unix, peer_pid, wayland_socket_with_timeout};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -49,10 +51,6 @@ impl Image {
             bail!("cua-compositor returned an empty window image");
         }
         Ok(image)
-    }
-
-    fn byte_len(self) -> usize {
-        self.width as usize * self.height as usize * 4
     }
 }
 
@@ -137,18 +135,16 @@ fn request(stream: UnixStream, compositor: libc::pid_t, pid: u32) -> Result<(Ima
     Ok((image, fd))
 }
 
-/// Encode the ARGB8888 (B, G, R, A in memory) rows the compositor wrote.
-fn encode(image: Image, fd: &OwnedFd) -> Result<Vec<u8>> {
-    let file = std::fs::File::from(fd.try_clone()?);
-    if (file.metadata()?.len() as usize) < image.byte_len() {
+/// The memfd carries ARGB8888 (B, G, R, A in memory) rows.
+fn read_frame(image: Image, fd: OwnedFd) -> Result<RgbaFrame> {
+    let file = std::fs::File::from(fd);
+    let len = super::shm::packed_len(image.width, image.height)?;
+    if file.metadata()?.len() < len as u64 {
         bail!("cua-compositor window pixels are shorter than the reported size");
     }
-    let pixels = unsafe {
-        memmap2::MmapOptions::new()
-            .len(image.byte_len())
-            .map(&file)?
-    };
-    cua_driver_core::image_utils::encode_bgra_to_png(&pixels, image.width, image.height)
+    let mut pixels = vec![0; len];
+    file.read_exact_at(&mut pixels, 0)?;
+    RgbaFrame::from_bgra(pixels, image.width, image.height)
 }
 
 /// The one process a window id was listed for, for callers that pass no pid.
@@ -167,7 +163,7 @@ fn unique_listed_pid(xid: u64, windows: &[crate::x11::WindowInfo]) -> Result<u32
 
 /// Capture window `xid` of `pid` (or of the one process it was listed for),
 /// whether or not another window covers it.
-pub(super) fn capture(xid: u64, pid: Option<u32>) -> Result<Vec<u8>> {
+pub(super) fn capture(xid: u64, pid: Option<u32>) -> Result<RgbaFrame> {
     let pid = match pid {
         Some(pid) => pid,
         None => unique_listed_pid(xid, &super::list_windows_dispatch(None))?,
@@ -177,8 +173,8 @@ pub(super) fn capture(xid: u64, pid: Option<u32>) -> Result<Vec<u8>> {
     }
     let compositor = peer_pid(wayland_socket_with_timeout(TIMEOUT)?.as_raw_fd())?;
     let socket = super::inject_socket_path().context("CUA_INJECT_SOCKET is not set")?;
-    let (image, fd) = request(UnixStream::connect(socket)?, compositor, pid)?;
-    encode(image, &fd)
+    let (image, fd) = request(connect_unix(socket.as_ref(), TIMEOUT)?, compositor, pid)?;
+    read_frame(image, fd)
 }
 
 #[cfg(test)]
@@ -309,11 +305,9 @@ mod tests {
         }
         .unwrap();
         peer.join().unwrap();
-        let png = encode(image, &fd).unwrap();
-        let decoded = image::load_from_memory(&png).unwrap().to_rgba8();
-        assert_eq!(decoded.dimensions(), (2, 1));
-        assert_eq!(decoded.get_pixel(0, 0).0, [255, 0, 0, 255]);
-        assert_eq!(decoded.get_pixel(1, 0).0, [0, 0, 255, 255]);
+        let frame = read_frame(image, fd).unwrap();
+        assert_eq!((frame.width, frame.height), (2, 1));
+        assert_eq!(frame.rgba, [255, 0, 0, 255, 0, 0, 255, 255]);
     }
 
     #[test]
@@ -352,7 +346,7 @@ mod tests {
         }
         .unwrap();
         peer.join().unwrap();
-        let error = encode(image, &fd).unwrap_err();
+        let error = read_frame(image, fd).unwrap_err();
         assert!(error.to_string().contains("shorter"), "{error}");
     }
 }

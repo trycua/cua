@@ -409,7 +409,6 @@ pub(crate) fn list_same_uid_process_candidates(
             .and_then(|cgroup| parse_systemd_app_unit(&cgroup, expected_uid));
         out.push(ProcessCandidate {
             pid,
-            ppid: parsed.ppid,
             uid: parsed.uid,
             comm,
             exe_name,

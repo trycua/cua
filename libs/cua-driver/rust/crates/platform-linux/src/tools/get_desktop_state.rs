@@ -10,135 +10,60 @@ use super::impl_::{
 };
 
 fn capture_display(max_image_dimension: Option<u32>) -> anyhow::Result<DesktopImage> {
-    let hyprland_plan = if crate::wayland::is_wayland() && crate::wayland::hyprland::is_session() {
-        Some(crate::wayland::hyprland::desktop_capture_plan()?)
-    } else {
-        None
-    };
-    // niri: the single output's frame, read before the capture and
-    // compared after it.
-    let niri_frame = (crate::wayland::is_wayland() && crate::wayland::niri::is_session())
-        .then(|| crate::wayland::niri::desktop_snapshot().map(|snapshot| snapshot.frame))
-        .transpose()?;
-    let umbriel_frame = (crate::wayland::is_wayland() && crate::wayland::umbriel_ipc::is_session())
-        .then(|| crate::wayland::umbriel_ipc::desktop_snapshot().map(|snapshot| snapshot.frame))
-        .transpose()?;
-    // KWin and Mutter: the logical frame, read before the capture and
-    // compared after it. Their capture is that frame at the largest
-    // output scale, or already logical.
-    let (logical_layout, kwin_distorted) = match crate::wayland::logical_desktop_layout()? {
-        Some(layout) => (Some((layout.compositor, layout.frame)), layout.distorted),
-        None => (None, None),
-    };
-    let logical_frame = logical_layout.as_ref().map(|(_, frame)| frame);
-    let ((native_png, coverage), overlay_capture) =
+    use crate::routes::Backend;
+    let layout = crate::wayland::desktop_layout()?;
+    let ((image, coverage), overlay_capture) =
         cursor_overlay::capture_exclusion::capture_excluding_overlays(
             &crate::overlay_capture::OverlayExcluder,
             |hidden| {
-                // A multi-monitor layout is composed from the frame
-                // read above, so the image is exactly that frame.
-                let (png, coverage) = match (&hyprland_plan, &niri_frame, &umbriel_frame) {
-                    (Some(plan), _, _) if plan.composite => (
-                        crate::wayland::hyprland::compose_desktop_capture(&plan.frame)?,
+                let (image, coverage) = match &layout {
+                    Some(plan) if plan.composite => (
+                        plan.backend.compose_display(&plan.frame)?,
                         crate::capture::DisplayCoverage::Screen,
                     ),
-                    (_, Some(frame), _) if frame.outputs.len() > 1 => (
-                        crate::wayland::niri::compose_desktop_capture(frame)?,
-                        crate::capture::DisplayCoverage::Screen,
-                    ),
-                    (_, _, Some(frame)) => (
-                        crate::wayland::umbriel_ipc::compose_desktop_capture(frame)?,
-                        crate::capture::DisplayCoverage::Screen,
-                    ),
-                    _ => crate::capture::screenshot_display_bytes_with_coverage()?,
+                    _ => crate::desktop::desktop().capture_display()?,
                 };
-                let (png, residual) = crate::overlay_capture::verify_hidden_capture(png, hidden);
-                Ok::<_, anyhow::Error>(((png, coverage), residual))
+                let (image, residual) =
+                    crate::overlay_capture::verify_hidden_image_region(image, Some((0, 0)), hidden);
+                Ok::<_, anyhow::Error>(((image, coverage), residual))
             },
         )?;
-    let (native_w, native_h) = crate::capture::png_dimensions_pub(&native_png)?;
-    // True screen size. On a pure-Wayland session (native backend
-    // opted in, no X11 DISPLAY) the capture above came from the
-    // wlroots `zwlr_screencopy` cascade, whose full-display buffer is
-    // the whole output at native (physical) pixels — so the PNG
-    // dimensions ARE the true screen size. Querying the X11 root
-    // window here would fail with "$DISPLAY variable not set" and
-    // abort the tool even though the screenshot already succeeded.
-    // Only fall back to the X11 root-window geometry off Wayland, so
-    // the X11 / XWayland path is unchanged. See #2017 / Sway testing.
-    let hyprland_frame = hyprland_plan.map(|plan| plan.frame);
-    let (screen_w, screen_h) = if let Some(frame) = &hyprland_frame {
-        (frame.width, frame.height)
-    } else if let Some(frame) = logical_frame {
-        (frame.width, frame.height)
-    } else if let Some(frame) = &niri_frame {
-        (frame.width, frame.height)
-    } else if let Some(frame) = &umbriel_frame {
-        (frame.width, frame.height)
-    } else if crate::wayland::is_wayland() {
-        crate::capture_action_frame::desktop_action_dimensions((native_w, native_h))?
-    } else {
-        x11_screen_size()?
+
+    // A generic Wayland output without a logical layout uses native pixels.
+    let (screen_w, screen_h) = match &layout {
+        Some(plan) => (plan.frame.width, plan.frame.height),
+        None if crate::wayland::is_wayland() => image.dimensions()?,
+        None => x11_screen_size()?,
     };
-    let (png, shot_w, shot_h, scale_factor) =
-        normalize_desktop_capture_for_action_frame(native_png, screen_w, screen_h)?;
-    // Keep this scale consistent with the display metadata.
-    let scale_factor = logical_frame.map_or(scale_factor, |frame| frame.scale);
-    // Opt-in long-edge cap: the full-size capture is the desktop
-    // action frame; a capped image is mapped back at dispatch
-    // (cua_driver_core::desktop_capture_scale) and by its capture_id.
-    let (png, shot_w, shot_h) = match max_image_dimension.filter(|cap| *cap > 0) {
-        Some(cap) if shot_w.max(shot_h) > cap => {
-            let png = crate::capture::resize_png_if_needed(&png, cap)?;
-            let (w, h) = crate::capture::png_dimensions_pub(&png)?;
-            (png, w, h)
-        }
-        _ => (png, shot_w, shot_h),
-    };
+    let (png, shot_w, shot_h, mut scale_factor) = normalize_desktop_capture_for_action_frame(
+        image,
+        screen_w,
+        screen_h,
+        max_image_dimension.unwrap_or_default(),
+    )?;
     // Which pid owns which window is what the agent needs before its
     // first click; without it the first action guesses `pid: 1`.
     let mut windows = crate::wayland::list_windows_dispatch(None);
     windows.retain(|w| w.is_on_screen && w.pid.is_some_and(crate::proc_fs::is_process_live));
-    if let Some(frame) = &hyprland_frame {
-        // Window geometry is in layout coordinates; screenshot pixel
-        // (0, 0) is the frame origin. Refuse rather than pair this
-        // capture with a layout that changed meanwhile.
+    if let Some(plan) = &layout {
+        let current = crate::wayland::desktop_layout()?;
         anyhow::ensure!(
-            crate::wayland::hyprland::desktop_frame()? == *frame,
-            "the Hyprland monitor layout changed during get_desktop_state; call it again"
-        );
-        frame.rebase_windows(&mut windows);
-    } else if let Some(frame) = &niri_frame {
-        // niri window geometry is in layout coordinates; screenshot
-        // pixel (0, 0) is the single output's logical origin.
-        anyhow::ensure!(
-            crate::wayland::niri::desktop_snapshot()?.frame == *frame,
-            "the niri output layout changed during get_desktop_state; call it again"
-        );
-        frame.rebase_windows(&mut windows);
-    } else if let Some(frame) = &umbriel_frame {
-        anyhow::ensure!(
-            crate::wayland::umbriel_ipc::desktop_snapshot()?.frame == *frame,
-            "the Umbriel output layout changed during get_desktop_state; call it again"
-        );
-        frame.rebase_windows(&mut windows);
-    } else if let Some((compositor, frame)) = &logical_layout {
-        // KWin and Mutter window geometry is in layout coordinates too.
-        anyhow::ensure!(
-            crate::wayland::logical_desktop_layout()?
-                .map(|layout| layout.frame)
+            current
                 .as_ref()
-                == Some(frame),
-            "the {} output layout changed during get_desktop_state; call it again",
-            compositor.name()
+                .is_some_and(|live| live.backend == plan.backend && live.frame == plan.frame),
+            "the {:?} output layout changed during get_desktop_state; call it again",
+            plan.backend,
         );
-        frame.rebase_windows(&mut windows);
+        plan.frame.rebase_windows(&mut windows);
+        if matches!(plan.backend, Backend::KWin | Backend::Gnome) {
+            scale_factor = plan.frame.scale;
+        }
     }
 
     let frame_scale = f64::from(screen_w) / f64::from(shot_w.max(1));
     let mut extra = json!({"windows": windows.iter().map(window_record_json).collect::<Vec<_>>()});
     let mut note = String::new();
-    if let Some(distorted) = kwin_distorted {
+    if let Some(distorted) = layout.and_then(|plan| plan.distorted) {
         note.push_str(&format!(
             "; KWin {} captures rotated output {} distorted: this screenshot does \
                      not match the screen there, and desktop input there is refused",
@@ -223,26 +148,13 @@ fn desktop_window_lines(windows: &[crate::x11::WindowInfo], frame_scale: f64) ->
 
 pub(super) async fn display_metadata() -> ToolResult {
     let result = tokio::task::spawn_blocking(|| {
-        if crate::wayland::is_wayland() {
-            // Use one attested snapshot for size, layout origin and
-            // powered outputs, even when there is no X11 DISPLAY.
-            let layout = if crate::wayland::hyprland::is_session() {
-                Some(crate::wayland::hyprland::screen_report()?)
-            } else if crate::wayland::niri::is_session() {
-                Some(crate::wayland::niri::screen_report()?)
-            } else if crate::wayland::umbriel_ipc::is_session() {
-                Some(crate::wayland::umbriel_ipc::screen_report()?)
-            } else {
-                crate::wayland::logical_layout::screen_report()?
-            };
-            if let Some((frame, monitors)) = layout {
-                return Ok((
-                    frame.width,
-                    frame.height,
-                    frame.scale,
-                    Some((frame.x, frame.y, monitors)),
-                ));
-            }
+        if let Some((frame, monitors)) = crate::wayland::screen_report()? {
+            return Ok((
+                frame.width,
+                frame.height,
+                frame.scale,
+                Some((frame.x, frame.y, monitors)),
+            ));
         }
         // X11 reports pixel dimensions; scale factor on X11 is not
         // well-defined per-monitor, so report 1.0 (matches DPI-unaware
@@ -299,8 +211,8 @@ pub(super) async fn display_metadata() -> ToolResult {
 }
 
 pub(super) async fn pointer_metadata() -> ToolResult {
-    use crate::routes::{CursorReadout, LinuxCursorReadout as _};
-    let result = tokio::task::spawn_blocking(|| crate::routes::routes().cursor_position()).await;
+    use crate::routes::CursorReadout;
+    let result = tokio::task::spawn_blocking(|| crate::desktop::desktop().cursor_position()).await;
     match result {
             Ok(Ok(CursorReadout::Compositor(x, y))) => {
                 ToolResult::text(format!("✅ Cursor at ({x}, {y}) in the desktop frame"))

@@ -400,6 +400,14 @@ pub enum LockScope {
     Capture,
 }
 
+impl LockScope {
+    /// Only the host can opt into direct desktop input. A delivery mode
+    /// supplied by a tool cannot relax this rule or authorize a capture.
+    pub(crate) fn needs_probe(self) -> bool {
+        self == Self::Capture || !cua_driver_core::desktop_state::DesktopMode::foreground()
+    }
+}
+
 /// Classify a D-Bus daemon error while resolving a screensaver service's owner
 /// (`GetNameOwner`, `GetConnectionUnixUser`, `GetConnectionUnixProcessID`).
 /// Only missing-name errors mean the owner disappeared concurrently and become
@@ -667,10 +675,7 @@ fn check_admission(
     Some(refusal_from_error(&error).unwrap_or_else(|| ToolResult::error(error.to_string())))
 }
 
-/// Tool wrapper that enforces the Linux session screen-lock check before every
-/// registered input tool call (both background/default and foreground routes,
-/// including calls dispatched through `run_steps` / `run_script` and in
-/// unrestricted prompt mode).
+/// Guard isolated input at tool entry, including nested script calls.
 pub(crate) struct ScreenLockGuardTool<T: Tool> {
     inner: T,
 }
@@ -686,9 +691,10 @@ impl<T: Tool> ScreenLockGuardTool<T> {
         Fut: Future<Output = LockState> + Send,
     {
         let scope = scope_for_args(&args);
-        let state = probe().await;
-        if let Some(refusal) = check_admission(scope, &state, None) {
-            return refusal;
+        if scope.needs_probe() {
+            if let Some(refusal) = check_admission(scope, &probe().await, None) {
+                return refusal;
+            }
         }
         self.inner.invoke(args).await
     }
@@ -1562,6 +1568,37 @@ mod tests {
             self.calls.fetch_add(1, Ordering::SeqCst);
             ToolResult::text("sent")
         }
+    }
+
+    #[tokio::test]
+    async fn only_direct_host_input_skips_the_lock_probe() {
+        use cua_driver_core::desktop_state::DesktopMode;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let guard = ScreenLockGuardTool::new(CountingTool {
+            calls: calls.clone(),
+        });
+        let request = json!({"delivery_mode": "foreground", "window_id": 2});
+        let refused = guard
+            .invoke_with_check(request.clone(), || async {
+                LockState::Locked("locked".into())
+            })
+            .await;
+        assert_eq!(refused.structured_content.unwrap()["code"], "screen_locked");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        DesktopMode::Foreground
+            .scope(async {
+                for args in [request, json!({"scope": "desktop"})] {
+                    guard
+                        .invoke_with_check(args, || async { panic!("direct input probed lock") })
+                        .await;
+                }
+                assert!(!LockScope::WindowInput.needs_probe());
+                assert!(LockScope::Capture.needs_probe());
+            })
+            .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(LockScope::WindowInput.needs_probe());
     }
 
     #[tokio::test]

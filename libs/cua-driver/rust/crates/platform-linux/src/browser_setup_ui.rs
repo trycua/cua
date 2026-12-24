@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 
 use crate::atspi::AtspiNode;
 use crate::interaction::{session_policy, with_target_foreground};
-use crate::routes::LinuxPointer as _;
 use cua_driver_contract::CheckedState;
 
 fn field_equals(node: &AtspiNode, expected: &str) -> bool {
@@ -125,14 +124,20 @@ fn exact_setup_checkbox<'a>(
 }
 
 fn close_tab(pid: u32, window_id: u64) -> anyhow::Result<()> {
-    with_target_foreground(pid, window_id, session_policy().setup, || {
-        crate::security_prompt::refuse_active_prompt()?;
-        if crate::desktop::desktop() != crate::desktop::Desktop::X11 {
-            crate::wayland::hotkey(window_id, &["ctrl".to_owned(), "w".to_owned()])
-        } else {
-            crate::input::send_key_xtest("w", &["ctrl"])
-        }
-    })
+    with_target_foreground(
+        crate::input::Request::default(),
+        pid,
+        window_id,
+        session_policy().setup,
+        |req| {
+            crate::security_prompt::refuse_active_prompt()?;
+            if crate::desktop::desktop() != crate::desktop::Desktop::X11 {
+                crate::wayland::hotkey(req, window_id, &["ctrl".to_owned(), "w".to_owned()])
+            } else {
+                crate::input::send_key_xtest(req, "w", &["ctrl"])
+            }
+        },
+    )
 }
 
 /// The exact address-and-search field of the approved window, or `None` while
@@ -238,24 +243,37 @@ fn trusted_setup_navigation(
     // `ctrl+l` then focuses the address field. Both are single letters, so
     // neither depends on the keyboard layout the way punctuation does.
     let focus_omnibox = || -> anyhow::Result<()> {
-        with_target_foreground(pid, window_id, session_policy().setup, || {
-            crate::security_prompt::refuse_active_prompt()?;
-            if wayland {
-                crate::wayland::hotkey_focused(&["ctrl".to_owned(), "l".to_owned()])
-            } else {
-                crate::input::send_key_xtest("l", &["ctrl"])
-            }
-        })
+        with_target_foreground(
+            crate::input::Request::default(),
+            pid,
+            window_id,
+            session_policy().setup,
+            |req| {
+                crate::security_prompt::refuse_active_prompt()?;
+                if wayland {
+                    crate::wayland::hotkey_focused(req, &["ctrl".to_owned(), "l".to_owned()])
+                        .map(drop)
+                } else {
+                    crate::input::send_key_xtest(req, "l", &["ctrl"])
+                }
+            },
+        )
     };
 
-    with_target_foreground(pid, window_id, session_policy().setup, || {
-        crate::security_prompt::refuse_active_prompt()?;
-        if wayland {
-            crate::wayland::hotkey_focused(&["ctrl".to_owned(), "t".to_owned()])
-        } else {
-            crate::input::send_key_xtest("t", &["ctrl"])
-        }
-    })?;
+    with_target_foreground(
+        crate::input::Request::default(),
+        pid,
+        window_id,
+        session_policy().setup,
+        |req| {
+            crate::security_prompt::refuse_active_prompt()?;
+            if wayland {
+                crate::wayland::hotkey_focused(req, &["ctrl".to_owned(), "t".to_owned()]).map(drop)
+            } else {
+                crate::input::send_key_xtest(req, "t", &["ctrl"])
+            }
+        },
+    )?;
     std::thread::sleep(Duration::from_millis(100));
     focus_omnibox()?;
 
@@ -285,37 +303,53 @@ fn trusted_setup_navigation(
         wayland && crate::wayland::niri::is_session(),
         clipboard,
         |inputs| {
-            with_target_foreground(pid, window_id, session_policy().setup, || {
-                for (index, input) in inputs.iter().enumerate() {
-                    if index > 0 {
-                        std::thread::sleep(Duration::from_millis(60));
-                    }
-                    crate::security_prompt::refuse_active_prompt()?;
-                    match (input, wayland) {
-                        (AddressInput::Ctrl(key), true) => {
-                            crate::wayland::hotkey_focused(&["ctrl".to_owned(), (*key).to_owned()])?
+            with_target_foreground(
+                crate::input::Request::default(),
+                pid,
+                window_id,
+                session_policy().setup,
+                |req| {
+                    for (index, input) in inputs.iter().enumerate() {
+                        if index > 0 {
+                            std::thread::sleep(Duration::from_millis(60));
                         }
-                        (AddressInput::Ctrl(key), false) => {
-                            crate::input::send_key_xtest(key, &["ctrl"])?
+                        crate::security_prompt::refuse_active_prompt()?;
+                        match (input, wayland) {
+                            (AddressInput::Ctrl(key), true) => crate::wayland::hotkey_focused(
+                                req,
+                                &["ctrl".to_owned(), (*key).to_owned()],
+                            )
+                            .map(drop)?,
+                            (AddressInput::Ctrl(key), false) => {
+                                crate::input::send_key_xtest(req, key, &["ctrl"])?
+                            }
+                            (AddressInput::Text(text), _) => {
+                                crate::wayland::type_text_focused(req, text).map(drop)?
+                            }
                         }
-                        (AddressInput::Text(text), _) => crate::wayland::type_text_focused(text)?,
                     }
-                }
-                Ok(())
-            })
+                    Ok(())
+                },
+            )
         },
     )?;
 
     // Commit. Enter is the one synthesized keystroke left, and it carries no
     // layout dependency.
-    with_target_foreground(pid, window_id, session_policy().setup, || {
-        crate::security_prompt::refuse_active_prompt()?;
-        if wayland {
-            crate::wayland::hotkey_focused(&["enter".to_owned()])
-        } else {
-            crate::input::send_key_xtest("enter", &[])
-        }
-    })?;
+    with_target_foreground(
+        crate::input::Request::default(),
+        pid,
+        window_id,
+        session_policy().setup,
+        |req| {
+            crate::security_prompt::refuse_active_prompt()?;
+            if wayland {
+                crate::wayland::hotkey_focused(req, &["enter".to_owned()]).map(drop)
+            } else {
+                crate::input::send_key_xtest(req, "enter", &[])
+            }
+        },
+    )?;
 
     // Verify the destination, not the input. Chromium exposes no readable text
     // on its omnibox over AT-SPI — no Value interface and no Text content even
@@ -421,7 +455,13 @@ impl TemporaryTab for SetupUiHandle {
                     node.checked == Some(CheckedState::Checked) && node.element_index.is_some()
                 })
                 .is_some_and(|node| {
-                    crate::atspi::perform_action_walked(self.pid, self.window_id, node).is_ok()
+                    crate::atspi::perform_action_walked(
+                        crate::input::Request::default(),
+                        self.pid,
+                        self.window_id,
+                        node,
+                    )
+                    .is_ok()
                 });
         if restored {
             self.effects.enabled_remote_debugging = false;
@@ -520,9 +560,14 @@ fn set_remote_debugging(
                     // A toggle that failed after it was sent may have
                     // switched remote debugging: read it back like a success,
                     // so a rollback knows what to restore.
-                    if let Err(error) = crate::atspi::action_sent(
-                        crate::atspi::perform_action_walked(pid, window_id, node),
-                    ) {
+                    if let Err(error) =
+                        crate::atspi::action_sent(crate::atspi::perform_action_walked(
+                            crate::input::Request::default(),
+                            pid,
+                            window_id,
+                            node,
+                        ))
+                    {
                         return Err(handle.abort(BrowserRefusal::new(
                             BrowserRefusalCode::BrowserWrongTargetRefused,
                             format!("the exact checkbox action failed: {error}"),
@@ -538,10 +583,11 @@ fn set_remote_debugging(
                     handle.effects.foregrounded_window = true;
                     let trusted_navigation = handle.trusted_setup_navigation;
                     let clicked = with_target_foreground(
+                        crate::input::Request::default(),
                         pid,
                         window_id,
                         session_policy().setup,
-                        || {
+                        |req| {
                             std::thread::sleep(Duration::from_millis(60));
                             let tree = crate::atspi::walk_tree(pid, window_id, None);
                             let checkbox = exact_setup_checkbox(
@@ -603,7 +649,8 @@ fn set_remote_debugging(
                                 desktop => desktop,
                             };
                             crate::security_prompt::refuse_active_prompt()?;
-                            crate::routes::LinuxRoutes::new(desktop).click_desktop(
+                            desktop.click_desktop(
+                                req,
                                 &crate::wayland::DesktopInputSpace::default(),
                                 (center_x, center_y),
                                 1,

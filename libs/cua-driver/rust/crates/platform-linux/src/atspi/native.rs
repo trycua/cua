@@ -26,6 +26,7 @@ use atspi::{CoordType, Interface, State, StateSet};
 use atspi_connection::AccessibilityConnection;
 
 use super::{AtspiIdentity, AtspiNode};
+use crate::session_bus::runtime;
 use crate::type_text_readback::{
     poll_readback, readback_text_range, ReadbackValue, ReadbackVerdict, READBACK_POLL_INTERVAL,
     READBACK_SETTLE_BUDGET,
@@ -223,18 +224,7 @@ macro_rules! dlog {
     };
 }
 
-/// Shared multi-threaded Tokio runtime for the blocking AT-SPI entry points.
-fn runtime() -> &'static tokio::runtime::Runtime {
-    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-    RT.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .expect("build AT-SPI tokio runtime")
-    })
-}
-
+/// The event listener and the connection are driven by the session bus worker.
 static SHARED_CONNECTION: tokio::sync::OnceCell<AccessibilityConnection> =
     tokio::sync::OnceCell::const_new();
 
@@ -1535,11 +1525,8 @@ fn niri_client(window: &crate::wayland::niri::Window) -> (String, u32, u32, bool
 /// Chromium web app), and the position of the requested window among them.
 type OwnedClients = (Vec<(String, u32, u32, bool)>, usize);
 
-/// Sway's windows of `pid` as correlation clients, and where container `id`
-/// sits among them. `None` when Sway lists no such container for the process,
-/// as for an X11 window id.
-fn sway_clients(
-    windows: &[crate::wayland::sway_ipc::Window],
+fn tree_clients(
+    windows: &[crate::wayland::window_tree::Window],
     pid: u32,
     id: u64,
 ) -> Option<OwnedClients> {
@@ -1559,30 +1546,6 @@ fn sway_clients(
     Some((owned, target))
 }
 
-fn umbriel_clients(
-    windows: &[crate::wayland::umbriel_ipc::Window],
-    pid: u32,
-    id: u64,
-) -> Option<OwnedClients> {
-    let owned: Vec<_> = windows.iter().filter(|window| window.pid == pid).collect();
-    let target = owned.iter().position(|window| window.id == id)?;
-    let owned = owned
-        .iter()
-        .map(|window| {
-            (
-                window.title.clone(),
-                window.width,
-                window.height,
-                is_chromium_web_app_id(&window.app_id),
-            )
-        })
-        .collect();
-    Some((owned, target))
-}
-
-/// [`correlate_hyprland_frame`] for niri and Sway, which also keeps the
-/// single-root shortcut, but only while the compositor shows the process
-/// exactly one window: the requested one.
 fn correlate_niri_frame(
     frames: &[HyprlandFrame],
     clients: &[FrameClient<'_>],
@@ -2530,7 +2493,7 @@ mod hyprland_frame_tests {
         // BrowserRootView titled as Sway names the container, Chrome exports
         // an untitled RootView popup, and its root is larger than the
         // container, so the title is what correlates.
-        let window = |id, pid, title: &str| crate::wayland::sway_ipc::Window {
+        let window = |id, pid, title: &str| crate::wayland::window_tree::Window {
             id,
             pid,
             title: title.into(),
@@ -2539,8 +2502,7 @@ mod hyprland_frame_tests {
             y: 0,
             width: 1600,
             height: 1000,
-            content_x: 2,
-            content_y: 2,
+            surface: crate::wayland::window_tree::Surface::Sway { content: (2, 2) },
             focused: false,
             visible: true,
             fullscreen: false,
@@ -2551,8 +2513,8 @@ mod hyprland_frame_tests {
             window(9, 42, "Other - Google Chrome"),
         ];
         // Another process's container, or an X11 window id, keeps its route.
-        assert_eq!(sway_clients(&windows, 42, 6), None);
-        assert_eq!(sway_clients(&windows, 42, 0x1a0_0003), None);
+        assert_eq!(tree_clients(&windows, 42, 6), None);
+        assert_eq!(tree_clients(&windows, 42, 0x1a0_0003), None);
         let mut root = frame("Page - Google Chrome");
         root.size = Some((1616, 1016));
         let popup = HyprlandFrame {
@@ -2563,7 +2525,7 @@ mod hyprland_frame_tests {
         };
         let frames = [root, popup];
         let correlate = |id| {
-            let (owned, target) = sway_clients(&windows, 42, id)?;
+            let (owned, target) = tree_clients(&windows, 42, id)?;
             let clients = owned
                 .iter()
                 .map(|(title, width, height, web_app)| (title.as_str(), *width, *height, *web_app))
@@ -2905,12 +2867,7 @@ async fn resolve_window_frame(
     let sway = if hyprland || niri || !crate::wayland::is_wayland() {
         None
     } else {
-        crate::wayland::sway_ipc::list_windows()
-            .and_then(|windows| sway_clients(&windows, pid, xid))
-            .or_else(|| {
-                crate::wayland::umbriel_ipc::list_windows()
-                    .and_then(|windows| umbriel_clients(&windows, pid, xid))
-            })
+        crate::wayland::window_tree::snapshot().and_then(|windows| tree_clients(&windows, pid, xid))
     };
     let on_sway = sway.is_some();
     if hyprland || niri || on_sway {
@@ -5008,6 +4965,7 @@ fn pick_editable_index(
 /// write (carrying the target `ObjectRef` and its pre-write snapshot), or
 /// `Ok(None)` if no editable was found / the EditableText write was rejected.
 async fn write_into_editable(
+    req: crate::input::Request<'_>,
     conn: &AccessibilityConnection,
     visited: &[Visited<'_>],
     complete: bool,
@@ -5017,10 +4975,11 @@ async fn write_into_editable(
         Some(t) => t,
         None => return Ok(None),
     };
-    write_into_editable_target(conn, target, text).await
+    write_into_editable_target(req, conn, target, text).await
 }
 
 async fn write_into_editable_target(
+    req: crate::input::Request<'_>,
     conn: &AccessibilityConnection,
     target: &Visited<'_>,
     text: &str,
@@ -5045,7 +5004,7 @@ async fn write_into_editable_target(
         text,
     )
     .await;
-    if write_into_editable_acc(&target.acc, target.has_component, text).await? {
+    if write_into_editable_acc(req, &target.acc, target.has_component, text).await? {
         Ok(Some(WrittenEditable {
             object_ref: target.object_ref.clone(),
             before,
@@ -5058,6 +5017,7 @@ async fn write_into_editable_target(
 /// EditableText write against a bare accessible (from a cached snapshot ref or
 /// the focus-event log). `has_component` gates the GrabFocus retry.
 async fn write_into_editable_acc(
+    req: crate::input::Request<'_>,
     acc: &AccessibleProxy<'_>,
     has_component: bool,
     text: &str,
@@ -5075,7 +5035,7 @@ async fn write_into_editable_acc(
     // A focus-free EditableText write is the strongest background route. Try it
     // before GrabFocus: WebKitGTK can invalidate the original proxy when focus
     // changes, and writing through that stale object then returns false.
-    if write_through_editable_proxies(&proxies, text, len).await? {
+    if write_through_editable_proxies(req, &proxies, text, len).await? {
         return Ok(true);
     }
 
@@ -5085,6 +5045,7 @@ async fn write_into_editable_acc(
     // on an unfocused window's focused widget.
     if target_has_component {
         if let Ok(comp) = proxies.component().await {
+            req.admit(|| ())?;
             match call(comp.grab_focus()).await {
                 Some(Ok(true)) => dlog!("GrabFocus succeeded"),
                 Some(Ok(false)) => dlog!("GrabFocus returned false"),
@@ -5098,10 +5059,11 @@ async fn write_into_editable_acc(
         dlog!("Target has no Component interface, skipping GrabFocus");
     }
 
-    write_through_editable_proxies(&proxies, text, len).await
+    write_through_editable_proxies(req, &proxies, text, len).await
 }
 
 async fn write_through_editable_proxies(
+    req: crate::input::Request<'_>,
     proxies: &atspi::proxy::proxy_ext::Proxies<'_>,
     text: &str,
     len: i32,
@@ -5115,7 +5077,7 @@ async fn write_through_editable_proxies(
         Ok(tp) => tp.caret_offset().await.unwrap_or(0),
         Err(_) => 0,
     };
-    write_editable_text(&et, off, text, len).await
+    write_editable_text(req, &et, off, text, len).await
 }
 
 /// Insert `text` at `offset`, or replace the contents when the toolkit declines
@@ -5124,15 +5086,27 @@ async fn write_through_editable_proxies(
 /// [`InputMayHaveLanded`] instead of writing the text again through
 /// SetTextContents or after GrabFocus.
 async fn write_editable_text(
+    req: crate::input::Request<'_>,
     et: &atspi::proxy::editable_text::EditableTextProxy<'_>,
     offset: i32,
     text: &str,
     len: i32,
 ) -> Result<bool> {
-    if send_input("EditableText.InsertText", et.insert_text(offset, text, len)).await? {
+    if send_input(
+        req,
+        "EditableText.InsertText",
+        et.insert_text(offset, text, len),
+    )
+    .await?
+    {
         return Ok(true);
     }
-    send_input("EditableText.SetTextContents", et.set_text_contents(text)).await
+    send_input(
+        req,
+        "EditableText.SetTextContents",
+        et.set_text_contents(text),
+    )
+    .await
 }
 
 /// `length` for writing `text`, from the toolkit `lookup` names (polled only
@@ -5209,18 +5183,22 @@ async fn toolkit_of(acc: &AccessibleProxy<'_>) -> Option<String> {
 /// Write into the best editable exposed by the current AT-SPI tree without
 /// falling through to synthetic X11 input.
 pub fn type_into_editable(pid: u32, text: &str) -> Result<()> {
-    type_into_editable_target(pid, text).map(drop)
+    type_into_editable_target(crate::input::Request::default(), pid, text).map(drop)
 }
 
 /// Like [`type_into_editable`], returning the exact accessible written and its
 /// pre-write snapshot so callers can verify read-back.
-pub(crate) fn type_into_editable_target(pid: u32, text: &str) -> Result<WrittenEditable> {
+pub(crate) fn type_into_editable_target(
+    req: crate::input::Request<'_>,
+    pid: u32,
+    text: &str,
+) -> Result<WrittenEditable> {
     bounded_for(
         INPUT_QUERY_BUDGET,
         async {
             let conn = shared_connection().await?;
             // Focused editable known from the event log: write there directly.
-            if let Some(written) = write_into_focused_editable(conn, pid, text).await? {
+            if let Some(written) = write_into_focused_editable(req, conn, pid, text).await? {
                 return Ok(written);
             }
             let Collected {
@@ -5230,7 +5208,7 @@ pub(crate) fn type_into_editable_target(pid: u32, text: &str) -> Result<WrittenE
             } = walk_before_write(collect_visited_bounded(conn, pid, 0, None, None))
                 .await?
                 .ok_or_else(|| anyhow!("no AT-SPI application for pid {pid}"))?;
-            write_into_editable(conn, &visited, truncation.is_none(), text)
+            write_into_editable(req, conn, &visited, truncation.is_none(), text)
                 .await?
                 .ok_or_else(|| anyhow!("no writable AT-SPI element found for pid {pid}"))
         },
@@ -5240,12 +5218,13 @@ pub(crate) fn type_into_editable_target(pid: u32, text: &str) -> Result<WrittenE
 
 /// Write into the exact indexed editable exposed by the caller's snapshot.
 pub fn type_into_editable_at(pid: u32, idx: usize, text: &str) -> Result<()> {
-    type_into_editable_at_target(pid, idx, text).map(drop)
+    type_into_editable_at_target(crate::input::Request::default(), pid, idx, text).map(drop)
 }
 
 /// Like [`type_into_editable_at`], returning the exact accessible written and
 /// its pre-write snapshot so callers can verify read-back.
 pub(crate) fn type_into_editable_at_target(
+    req: crate::input::Request<'_>,
     pid: u32,
     idx: usize,
     text: &str,
@@ -5262,7 +5241,7 @@ pub(crate) fn type_into_editable_at_target(
                 .filter(|node| is_indexable(node))
                 .nth(idx)
                 .ok_or_else(|| anyhow!("element {idx} not found (total: {})", visited.len()))?;
-            if let Some(written) = write_into_editable_target(conn, target, text).await? {
+            if let Some(written) = write_into_editable_target(req, conn, target, text).await? {
                 return Ok(written);
             }
             // GrabFocus can rebuild WebKitGTK's accessibility object. Walk
@@ -5276,7 +5255,7 @@ pub(crate) fn type_into_editable_at_target(
                 .filter(|node| is_indexable(node))
                 .nth(idx)
                 .ok_or_else(|| anyhow!("element {idx} disappeared after AT-SPI focus refresh"))?;
-            write_into_editable_target(conn, refreshed_target, text)
+            write_into_editable_target(req, conn, refreshed_target, text)
                 .await?
                 .ok_or_else(|| anyhow!("element {idx} is not writable through AT-SPI EditableText"))
         },
@@ -5289,17 +5268,21 @@ pub(crate) fn type_into_editable_at_target(
 }
 
 pub fn insert_text(pid: u32, text: &str) -> Result<bool> {
-    insert_text_target(pid, text).map(|written| written.is_some())
+    insert_text_target(crate::input::Request::default(), pid, text).map(|written| written.is_some())
 }
 
 /// Like [`insert_text`], returning the exact accessible written and its
 /// pre-write snapshot so callers can verify read-back.
-pub(crate) fn insert_text_target(pid: u32, text: &str) -> Result<Option<WrittenEditable>> {
+pub(crate) fn insert_text_target(
+    req: crate::input::Request<'_>,
+    pid: u32,
+    text: &str,
+) -> Result<Option<WrittenEditable>> {
     bounded_for(
         INPUT_QUERY_BUDGET,
         async {
             let conn = shared_connection().await?;
-            if let Some(written) = write_into_focused_editable(conn, pid, text).await? {
+            if let Some(written) = write_into_focused_editable(req, conn, pid, text).await? {
                 return Ok(Some(written));
             }
             let Collected {
@@ -5327,7 +5310,7 @@ pub(crate) fn insert_text_target(pid: u32, text: &str) -> Result<Option<WrittenE
             // keyboard focus without activating the window, so toolkits that expose
             // EditableText on an unfocused window (Qt6, and GTK4 with GTK_A11Y=atspi)
             // accept the write here.
-            if let Some(written) = write_into_editable(conn, &visited, complete, text).await? {
+            if let Some(written) = write_into_editable(req, conn, &visited, complete, text).await? {
                 return Ok(Some(written));
             }
             if !complete {
@@ -5394,7 +5377,7 @@ pub(crate) fn insert_text_target(pid: u32, text: &str) -> Result<Option<WrittenE
                             .await;
 
                             // Click the entry to focus the widget (widget focus, not window focus).
-                            if let Err(e) = crate::input::send_click(xid, wx, wy, 1, 1) {
+                            if let Err(e) = crate::input::send_click(req, xid, wx, wy, 1, 1) {
                                 dlog!("GTK3 fallback: click failed: {e}");
                                 return Ok(None);
                             };
@@ -5404,7 +5387,7 @@ pub(crate) fn insert_text_target(pid: u32, text: &str) -> Result<Option<WrittenE
 
                             // Now type via X11 XSendEvent — the entry widget has internal focus
                             // so it should accept the keystrokes even though the window is unfocused.
-                            if let Err(e) = crate::input::send_type_text(xid, text) {
+                            if let Err(e) = crate::input::send_type_text(req, xid, text) {
                                 dlog!("GTK3 fallback: send_type_text failed: {e}");
                                 return Ok(None);
                             }
@@ -6010,7 +5993,7 @@ pub fn invoke_menu_path_in(
                     // sent and unanswered, it ends the call; an error reply is
                     // InputMayHaveLanded. Only a decline may open the menus.
                     let (action, chosen) = menu_node_action(target, last).await?;
-                    match do_action(&action, chosen).await? {
+                    match do_action(crate::input::Request::default(), &action, chosen).await? {
                         Some(true) => return Ok(true),
                         None => return Ok(false),
                         Some(false) => {}
@@ -6072,7 +6055,7 @@ async fn run_menu_command(
     index: i32,
     depth: usize,
 ) -> Result<bool> {
-    match do_action(action, index).await? {
+    match do_action(crate::input::Request::default(), action, index).await? {
         Some(true) => Ok(true),
         Some(false) => Err(anyhow!(
             "menu path segment {depth} rejected its native action"
@@ -6187,15 +6170,16 @@ pub fn perform_action(pid: u32, idx: usize) -> Result<(String, bool, bool)> {
             // note, and — unlike a genuine `suspected_noop` — does not by
             // itself imply the toolkit declined anything.
             let mut unacknowledged = false;
-            let before = cua_driver_core::desktop_state::desktop().snapshot();
-            let rejected = match do_action(&ap, chosen as i32).await? {
-                Some(accepted) => !accepted,
-                None => {
-                    dlog!("doAction dispatched but not acknowledged in time");
-                    unacknowledged = true;
-                    false
-                }
-            };
+            let before = before_action();
+            let rejected =
+                match do_action(crate::input::Request::default(), &ap, chosen as i32).await? {
+                    Some(accepted) => !accepted,
+                    None => {
+                        dlog!("doAction dispatched but not acknowledged in time");
+                        unacknowledged = true;
+                        false
+                    }
+                };
             let suspected_noop = suspected_noop || rejected;
             if !unacknowledged && !rejected {
                 after_action(before).await;
@@ -6274,7 +6258,15 @@ impl std::error::Error for InputMayHaveLanded {}
 /// Observe a paint of this window or an owned structural change. Neither
 /// counts as proof of delivery. Unobservable renderer work retains the
 /// previous bounded grace, including on non-X11 desktops.
-async fn after_action(before: cua_driver_core::desktop_state::DesktopSnapshot) {
+fn before_action() -> Option<cua_driver_core::desktop_state::DesktopSnapshot> {
+    use cua_driver_core::desktop_state::{desktop, DesktopMode};
+    (!DesktopMode::foreground()).then(|| desktop().snapshot())
+}
+
+async fn after_action(before: Option<cua_driver_core::desktop_state::DesktopSnapshot>) {
+    let Some(before) = before else {
+        return;
+    };
     use cua_driver_core::desktop_state::{desktop, Dispatch};
     let target = Dispatch::current().target();
     let end = std::time::Instant::now() + Duration::from_millis(50);
@@ -6293,10 +6285,11 @@ async fn after_action(before: cua_driver_core::desktop_state::DesktopSnapshot) {
 /// application, so an error reply or a missing answer is
 /// [`InputMayHaveLanded`], never a plain failure to route around.
 async fn send_input<T, E: std::fmt::Display>(
+    req: crate::input::Request<'_>,
     request: &str,
     call: impl std::future::Future<Output = std::result::Result<T, E>>,
 ) -> Result<T> {
-    crate::input::action::admit(|| ())?;
+    req.admit(|| ())?;
     match tokio::time::timeout(remaining_budget(), call).await {
         Ok(Ok(value)) => Ok(value),
         Ok(Err(error)) => Err(InputMayHaveLanded(format!("{request} failed: {error}")).into()),
@@ -6313,8 +6306,12 @@ async fn send_input<T, E: std::fmt::Display>(
 /// ATK bridge, the hold is armed *before* dispatching `doAction`, with a `Drop`
 /// guard that starts the single queued `GetState` probe once the call finishes
 /// or is cancelled mid-await by an outer backstop.
-async fn do_action(ap: &atspi::proxy::action::ActionProxy<'_>, index: i32) -> Result<Option<bool>> {
-    crate::input::action::admit(|| ())?;
+async fn do_action(
+    req: crate::input::Request<'_>,
+    ap: &atspi::proxy::action::ActionProxy<'_>,
+    index: i32,
+) -> Result<Option<bool>> {
+    req.admit(|| ())?;
     if remaining_budget().is_zero() {
         return Ok(None);
     }
@@ -6337,6 +6334,7 @@ async fn do_action(ap: &atspi::proxy::action::ActionProxy<'_>, index: i32) -> Re
             },
         )
     });
+    req.admit(|| ())?;
     let sent = call(ap.do_action(index)).await;
     drop(hold);
     match sent {
@@ -7188,7 +7186,13 @@ mod input_dispatch_tests {
         let write = |text: &str, budget: Duration| {
             bounded_for(
                 budget,
-                write_editable_text(&field, 0, text, text.chars().count() as i32),
+                write_editable_text(
+                    crate::input::Request::default(),
+                    &field,
+                    0,
+                    text,
+                    text.chars().count() as i32,
+                ),
                 || Err(anyhow::anyhow!("operation backstop")),
             )
         };
@@ -7218,9 +7222,11 @@ mod input_dispatch_tests {
         // doAction: the toolkit's answer is kept; an error reply may have
         // acted.
         let act = |index: i32| {
-            bounded_for(Duration::from_secs(3), do_action(&button, index), || {
-                Err(anyhow::anyhow!("operation backstop"))
-            })
+            bounded_for(
+                Duration::from_secs(3),
+                do_action(crate::input::Request::default(), &button, index),
+                || Err(anyhow::anyhow!("operation backstop")),
+            )
         };
         assert_eq!(act(0).unwrap(), Some(true));
         assert_eq!(act(1).unwrap(), Some(false));
@@ -7412,7 +7418,7 @@ mod input_dispatch_tests {
             });
             let live = bounded_for(
                 Duration::from_millis(600),
-                super::actuate_chain(&chain, 1, 1, false),
+                super::actuate_chain(crate::input::Request::default(), &chain, 1, 1, false),
                 || Ok(None),
             );
             let mut walked = false;
@@ -7481,7 +7487,10 @@ async fn live_accessible<'a>(
 /// `Ok((action_name, suspected_noop))`. Errors when the object no longer
 /// exists so the caller can fall back to resolving the index afresh, except
 /// for [`InputMayHaveLanded`]: the action was sent and must not be repeated.
-pub fn perform_action_ref(object_ref: &ObjectRef) -> Result<(String, bool, bool)> {
+pub fn perform_action_ref(
+    req: crate::input::Request<'_>,
+    object_ref: &ObjectRef,
+) -> Result<(String, bool, bool)> {
     bounded_for(
         REF_ACTION_BUDGET,
         async {
@@ -7504,8 +7513,8 @@ pub fn perform_action_ref(object_ref: &ObjectRef) -> Result<(String, bool, bool)
             // folded into `rejected`/`suspected_noop` (which would claim the
             // toolkit declined it) nor silently reported as a plain success.
             let mut unacknowledged = false;
-            let before = cua_driver_core::desktop_state::desktop().snapshot();
-            let rejected = match do_action(&ap, chosen as i32).await? {
+            let before = before_action();
+            let rejected = match do_action(req, &ap, chosen as i32).await? {
                 Some(accepted) => !accepted,
                 // The request was delivered; a GTK item whose action opens a
                 // dialog (nested main loop) only replies once that dialog
@@ -7644,40 +7653,49 @@ pub fn element_enabled_ref(object_ref: &ObjectRef) -> Result<Option<bool>> {
     )
 }
 
+async fn grab_focus(req: crate::input::Request<'_>, acc: &AccessibleProxy<'_>) -> Result<bool> {
+    let proxies = acc
+        .proxies()
+        .await
+        .map_err(|e| anyhow!("interface proxies unavailable: {e}"))?;
+    let component = proxies
+        .component()
+        .await
+        .map_err(|e| anyhow!("Component interface unavailable: {e}"))?;
+    req.admit(|| ())?;
+    let accepted = match call(component.grab_focus()).await {
+        Some(Ok(focused)) => focused,
+        Some(Err(e)) => return Err(anyhow!("Component.GrabFocus failed: {e}")),
+        None => return Err(anyhow!("Component.GrabFocus timed out")),
+    };
+    if !accepted {
+        return Ok(false);
+    }
+    let settle_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    while tokio::time::Instant::now() < settle_deadline {
+        match tokio::time::timeout(Duration::from_millis(100), acc.get_state()).await {
+            Ok(Ok(state)) if state.contains(State::Focused) => {
+                note_focus_event(
+                    acc.inner().destination().as_str(),
+                    acc.inner().path().as_str(),
+                    true,
+                );
+                return Ok(true);
+            }
+            _ => tokio::time::sleep(Duration::from_millis(20)).await,
+        }
+    }
+    Ok(false)
+}
+
 /// [`focus_element`] on a snapshot-cached element identity.
-pub fn focus_element_ref(object_ref: &ObjectRef) -> Result<bool> {
+pub fn focus_element_ref(req: crate::input::Request<'_>, object_ref: &ObjectRef) -> Result<bool> {
     bounded_for(
         REF_ACTION_BUDGET,
         async {
             let conn = shared_connection().await?;
             let (acc, _) = live_accessible(conn, object_ref).await?;
-            let proxies = acc
-                .proxies()
-                .await
-                .map_err(|e| anyhow!("interface proxies unavailable: {e}"))?;
-            let component = proxies
-                .component()
-                .await
-                .map_err(|e| anyhow!("Component interface unavailable: {e}"))?;
-            let accepted = match call(component.grab_focus()).await {
-                Some(Ok(focused)) => focused,
-                Some(Err(e)) => return Err(anyhow!("Component.GrabFocus failed: {e}")),
-                None => return Err(anyhow!("Component.GrabFocus timed out")),
-            };
-            if !accepted {
-                return Ok(false);
-            }
-            let settle_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
-            while tokio::time::Instant::now() < settle_deadline {
-                match tokio::time::timeout(Duration::from_millis(100), acc.get_state()).await {
-                    Ok(Ok(state)) if state.contains(State::Focused) => {
-                        note_focus_event(&object_ref.bus, &object_ref.path, true);
-                        return Ok(true);
-                    }
-                    _ => tokio::time::sleep(Duration::from_millis(20)).await,
-                }
-            }
-            Ok(false)
+            grab_focus(req, &acc).await
         },
         || Err(anyhow!("focus_element (cached element) timed out")),
     )
@@ -7685,12 +7703,13 @@ pub fn focus_element_ref(object_ref: &ObjectRef) -> Result<bool> {
 
 /// [`type_into_editable_at`] on a snapshot-cached element identity.
 pub fn type_into_editable_ref(object_ref: &ObjectRef, text: &str) -> Result<()> {
-    type_into_editable_ref_target(object_ref, text).map(drop)
+    type_into_editable_ref_target(crate::input::Request::default(), object_ref, text).map(drop)
 }
 
 /// Like [`type_into_editable_ref`], returning the exact accessible written and
 /// its pre-write snapshot so callers can verify read-back.
 pub(crate) fn type_into_editable_ref_target(
+    req: crate::input::Request<'_>,
     object_ref: &ObjectRef,
     text: &str,
 ) -> Result<WrittenEditable> {
@@ -7719,7 +7738,9 @@ pub(crate) fn type_into_editable_ref_target(
                 text,
             )
             .await;
-            if write_into_editable_acc(&acc, ifaces.contains(Interface::Component), text).await? {
+            if write_into_editable_acc(req, &acc, ifaces.contains(Interface::Component), text)
+                .await?
+            {
                 Ok(WrittenEditable {
                     object_ref: object_ref.clone(),
                     before,
@@ -7737,6 +7758,7 @@ pub(crate) fn type_into_editable_ref_target(
 /// usable focus record, not editable, or write rejected. A write that may have
 /// landed is an error, so the caller does not write another field.
 async fn write_into_focused_editable(
+    req: crate::input::Request<'_>,
     conn: &AccessibilityConnection,
     pid: u32,
     text: &str,
@@ -7780,7 +7802,7 @@ async fn write_into_focused_editable(
     } else {
         ReadbackValue::Unavailable
     };
-    match write_into_editable_acc(&acc, ifaces.contains(Interface::Component), text).await {
+    match write_into_editable_acc(req, &acc, ifaces.contains(Interface::Component), text).await {
         Ok(true) => Ok(Some(WrittenEditable {
             object_ref: oref,
             before,
@@ -7971,6 +7993,7 @@ impl PartialEq for RawObjectRef {
 /// over a passive label. `xid` (when non-zero and resolvable) restricts the
 /// descent to that window's frame. `Ok(None)` = nothing actionable there.
 pub fn perform_action_at_point_in(
+    req: crate::input::Request<'_>,
     pid: u32,
     xid: u64,
     win_x: i32,
@@ -8030,7 +8053,7 @@ pub fn perform_action_at_point_in(
                     // cover the point (or cannot hit-test). Try the next one.
                     continue;
                 }
-                return actuate_chain(&chain, hit_x, hit_y, skip_focus_roles).await;
+                return actuate_chain(req, &chain, hit_x, hit_y, skip_focus_roles).await;
             }
             Ok(None)
         },
@@ -8170,6 +8193,7 @@ mod at_point_coords_tests {
 /// click selects a file in a file manager; when that is not possible either,
 /// `Ok(None)` leaves the point to the caller's real pointer press.
 async fn actuate_chain(
+    req: crate::input::Request<'_>,
     chain: &[HitNode<'_>],
     win_x: i32,
     win_y: i32,
@@ -8291,8 +8315,8 @@ async fn actuate_chain(
             name,
             node.oref.path.clone(),
         );
-        let before = cua_driver_core::desktop_state::desktop().snapshot();
-        match do_action(&ap, chosen as i32).await? {
+        let before = before_action();
+        match do_action(req, &ap, chosen as i32).await? {
             Some(true) => {
                 after_action(before).await;
                 return Ok(Some(hit));
@@ -8333,7 +8357,7 @@ async fn actuate_chain(
         };
         // As above: only a declined action fired nothing. An unanswered one
         // was dispatched, and a later tier would send it again.
-        if do_action(&ap, chosen as i32).await? != Some(false) {
+        if do_action(req, &ap, chosen as i32).await? != Some(false) {
             return Ok(Some(AtPointHit::fired(
                 actions.get(chosen).cloned().unwrap_or_default(),
                 role,
@@ -9021,7 +9045,7 @@ pub fn scroll_element(
 /// after the acknowledgement can therefore split one string between the old
 /// and new controls. Wait for the target's Focused state to become observable;
 /// an acknowledgement without read-back is not sufficient for global input.
-pub fn focus_element(pid: u32, idx: usize) -> Result<bool> {
+pub fn focus_element(req: crate::input::Request<'_>, pid: u32, idx: usize) -> Result<bool> {
     bounded_for(
         INDEX_RESOLVE_BUDGET,
         async {
@@ -9034,42 +9058,7 @@ pub fn focus_element(pid: u32, idx: usize) -> Result<bool> {
                 .filter(|v| is_indexable(v))
                 .nth(idx)
                 .ok_or_else(|| anyhow!("element {idx} not found (total: {})", visited.len()))?;
-            let proxies = target
-                .acc
-                .proxies()
-                .await
-                .map_err(|e| anyhow!("interface proxies unavailable: {e}"))?;
-            let component = proxies
-                .component()
-                .await
-                .map_err(|e| anyhow!("Component interface unavailable: {e}"))?;
-            let accepted = match call(component.grab_focus()).await {
-                Some(Ok(focused)) => focused,
-                Some(Err(e)) => {
-                    return Err(anyhow!("Component.GrabFocus failed for element {idx}: {e}"))
-                }
-                None => return Err(anyhow!("Component.GrabFocus timed out for element {idx}")),
-            };
-            if !accepted {
-                return Ok(false);
-            }
-
-            let settle_deadline =
-                tokio::time::Instant::now() + std::time::Duration::from_millis(500);
-            while tokio::time::Instant::now() < settle_deadline {
-                match tokio::time::timeout(
-                    std::time::Duration::from_millis(100),
-                    target.acc.get_state(),
-                )
-                .await
-                {
-                    Ok(Ok(state)) if state.contains(State::Focused) => return Ok(true),
-                    _ => {
-                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                    }
-                }
-            }
-            Ok(false)
+            grab_focus(req, &target.acc).await
         },
         || Err(anyhow!("focus_element timed out for pid {pid}")),
     )
@@ -9093,6 +9082,7 @@ pub fn focus_element(pid: u32, idx: usize) -> Result<bool> {
 /// when an element was actuated, `Ok(None)` when no actionable element covers the
 /// point (the caller then falls back to the synthetic X11 path).
 pub fn perform_action_at_point(
+    req: crate::input::Request<'_>,
     pid: u32,
     win_x: i32,
     win_y: i32,
@@ -9183,7 +9173,7 @@ pub fn perform_action_at_point(
                 .action()
                 .await
                 .map_err(|e| anyhow!("Action unavailable: {e}"))?;
-            match do_action(&ap, chosen as i32).await? {
+            match do_action(req, &ap, chosen as i32).await? {
                 Some(true) => {}
                 Some(false) => {
                     dlog!("doAction declined at point; falling through to the pointer route");
@@ -9227,6 +9217,7 @@ pub fn perform_action_at_point(
 /// A `doAction` that fails after it was sent is [`InputMayHaveLanded`]: the
 /// caller must not click again by another route.
 pub fn perform_action_at_screen_point(
+    req: crate::input::Request<'_>,
     pid: u32,
     xid: u64,
     screen_x: i32,
@@ -9280,7 +9271,7 @@ pub fn perform_action_at_screen_point(
                 .action()
                 .await
                 .map_err(|e| anyhow!("Action unavailable: {e}"))?;
-            match do_action(&ap, chosen as i32).await? {
+            match do_action(req, &ap, chosen as i32).await? {
                 Some(true) => {}
                 // Declined by the toolkit (a closed VCL menu): no accessible
                 // hit, so the caller falls through to the real pointer press.
@@ -10899,37 +10890,23 @@ fn authoritative_wayland_origin(pid: u32, xid: u64, title: Option<&str>) -> Opti
     if !crate::wayland::is_wayland() {
         return None;
     }
-    crate::wayland::inject_accessibility_offset(pid)
-        .or_else(|| crate::wayland::sway_ipc::window_origin_for_pid(pid))
-        .or_else(|| crate::wayland::umbriel_ipc::window_origin_for_pid(pid))
+    use crate::wayland::{shell_helper, window_tree};
+    if let Some(origin) = crate::wayland::inject_accessibility_offset(pid) {
+        return Some(origin);
+    }
+    let tree = window_tree::snapshot();
+    let windows = tree.as_deref().unwrap_or_default();
+    window_tree::by_pid(windows, pid)
+        .or_else(|| windows.iter().find(|w| xid != 0 && w.id == xid))
+        .map(|w| (w.x, w.y))
         .or_else(|| {
-            (xid != 0)
-                .then(|| crate::wayland::sway_ipc::window_for_id(xid))
+            (xid != 0 && tree.is_some())
+                .then(|| crate::wayland::window_geometry(xid))
                 .flatten()
-                .map(|window| (window.x, window.y))
+                .map(|(x, y, _, _)| (x, y))
         })
-        .or_else(|| {
-            (xid != 0)
-                .then(|| crate::wayland::umbriel_ipc::window_for_id(xid))
-                .flatten()
-                .map(|window| (window.x, window.y))
-        })
-        .or_else(|| {
-            (xid != 0)
-                .then(|| {
-                    crate::wayland::sway_ipc::list_windows()
-                        .map(|_| ())
-                        .or_else(|| crate::wayland::umbriel_ipc::list_windows().map(|_| ()))
-                        .and_then(|()| {
-                            crate::wayland::window_geometry(xid)
-                                .map(|(window_x, window_y, _, _)| (window_x, window_y))
-                        })
-                })
-                .flatten()
-        })
-        .or_else(|| crate::wayland::shell_helper::window_origin(pid, xid))
-        .or_else(|| title.and_then(crate::wayland::sway_ipc::window_origin_for_title))
-        .or_else(|| title.and_then(crate::wayland::umbriel_ipc::window_origin_for_title))
+        .or_else(|| shell_helper::window_origin(pid, xid))
+        .or_else(|| window_tree::by_title(windows, title?).map(|w| (w.x, w.y)))
 }
 
 fn prefer_authoritative_wayland_origin(
@@ -11025,10 +11002,13 @@ async fn web_document_origin_for_visited(
     if !crate::wayland::is_wayland() {
         return None;
     }
-    let sway_window = crate::wayland::sway_ipc::window_for_pid(pid);
-    let compositor = sway_window
-        .as_ref()
-        .map(|window| (window.content_x, window.content_y));
+    use crate::wayland::window_tree::{by_pid, Surface};
+    let tree = crate::wayland::sway_ipc::list_windows();
+    let sway_window = tree.as_deref().and_then(|windows| by_pid(windows, pid));
+    let compositor = sway_window.and_then(|window| match window.surface {
+        Surface::Sway { content } => Some(content),
+        _ => None,
+    });
     let document_is_separate = visited.iter().any(|node| {
         scoped_frame.is_none_or(|scope| node.frame_ordinal == scope) && node.on_web_process_bus
     });
@@ -11063,7 +11043,7 @@ async fn web_document_origin_for_visited(
                         dlog!(
                             "Wayland web document extents: target={xid:#x} pid={pid} document=({x},{y},{width},{height}) hyprland={hyprland_window:?}"
                         );
-                        let inferred_top = match (compositor, sway_window.as_ref()) {
+                        let inferred_top = match (compositor, sway_window) {
                             (Some((_, 0)), Some(window))
                                 if width > 0
                                     && height > 0
@@ -11633,17 +11613,6 @@ impl WindowElement {
     }
 }
 
-/// What [`require_window_element`] established for an element.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WindowProof {
-    /// A fresh walk scoped to the window found the element there. The action
-    /// must act on that element and never re-resolve an index.
-    Proven,
-    /// The session keeps its own route (X11, Hyprland, compositors without a
-    /// GNOME Shell other than KWin); no proof was needed.
-    NotRequired,
-}
-
 /// Membership of an element found at `element_frame` (`None` when the fresh
 /// walk no longer has it) in a window-bound walk.
 pub(crate) fn window_element_membership(
@@ -11657,27 +11626,20 @@ pub(crate) fn window_element_membership(
     window_bound_element(frame, scoped_frame, scope_proven)
 }
 
-pub(super) fn kwin_window_proof(
-    element_frame: Option<usize>,
-    scoped_frame: Option<usize>,
-) -> Result<WindowProof> {
-    window_element_membership(element_frame, scoped_frame, || scoped_frame.is_some())?;
-    Ok(WindowProof::Proven)
-}
-
-/// KWin walks put the requested frame first. A stale identity must never be
-/// resolved by index in a differently ordered application-wide walk.
-pub fn require_window_element(pid: u32, xid: u64, element: WindowElement) -> Result<WindowProof> {
+/// Check live membership and report whether this walk was scoped to a
+/// window. A scoped walk orders the requested frame first, so its indices
+/// can never be retried in an application-wide walk.
+pub fn require_window_element(pid: u32, xid: u64, element: WindowElement) -> Result<bool> {
     let exact = requires_frame_identity(xid);
     let shell_windows = if exact {
         None
     } else {
         if xid == 0 || !crate::wayland::is_wayland() || crate::wayland::hyprland::is_session() {
-            return Ok(WindowProof::NotRequired);
+            return Ok(false);
         }
         let windows = crate::wayland::shell_helper::trusted_window_ids_for_pid(pid);
         if windows.is_none() && !crate::wayland::shell_helper::gnome_shell_session() {
-            return Ok(WindowProof::NotRequired);
+            return Ok(false);
         }
         windows
     };
@@ -11693,13 +11655,14 @@ pub fn require_window_element(pid: u32, xid: u64, element: WindowElement) -> Res
                 .await?
                 .ok_or_else(|| anyhow!("no AT-SPI application for pid {pid}"))?;
             let element_frame = element.find(&visited).map(|v| v.frame_ordinal);
-            if exact {
-                return kwin_window_proof(element_frame, scoped_frame);
-            }
             window_element_membership(element_frame, scoped_frame, || {
-                gnome_window_scope_proven(xid, scoped_frame, false, || true, || shell_windows)
-            })
-            .map(|()| WindowProof::Proven)
+                if exact {
+                    scoped_frame.is_some()
+                } else {
+                    gnome_window_scope_proven(xid, scoped_frame, false, || true, || shell_windows)
+                }
+            })?;
+            Ok(true)
         },
         || {
             Err(WindowMembershipUnproven(

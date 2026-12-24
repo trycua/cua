@@ -133,133 +133,81 @@ pub(super) async fn menu(menu: cua_driver_core::os_backend::Menu) -> ToolResult 
         return menu_refusal("invoke_menu: window_id does not belong to pid".into());
     }
 
-    if !delivery.is_foreground() {
-        let outcome = cua_driver_core::desktop_state::spawn_blocking(move || {
-            let invoke = || {
-                crate::atspi::native::invoke_menu_path_in(
-                    pid,
-                    window_id,
-                    &path,
-                    crate::atspi::native::MenuOpening::Forbidden,
-                )
-                .and_then(require_menu_reply)
-            };
-            if crate::wayland::is_wayland() {
-                invoke().map(|value| (value, None))
-            } else {
-                crate::input::focus_guard::guarded(Some(pid), invoke)
-            }
-        })
-        .await;
-        return match outcome {
-                Ok(Ok(((), guard))) => note_action_still_running(attach_focus_guard(
-                    ToolResult::text(
-                        "Resolved the live native menu path and dispatched its final accessibility action (delivery_mode=background, focus untouched); verify the command's semantic effect from fresh state.",
-                    )
-                    .with_structured(json!({
-                        "path": "ax",
-                        "verified": false,
-                        "effect": "unverifiable",
-                        "delivery_mode": "background",
-                    }))
-                    .with_action_record(
-                        ActionExecutionRecord::builder(
-                            ActionEffect::Unverifiable,
-                            ActionTransport::LinuxAtSpiAction,
-                            RequestedDelivery::Background,
-                        )
-                        .actual_delivery(ActualDelivery::Background)
-                        .evidence(menu_command_evidence())
-                        .build()
-                        .expect("invoke_menu record is valid"),
-                    ),
-                    guard.as_ref(),
-                ), pid)
-                .await,
-                Ok(Err(error)) if crate::atspi::input_may_have_landed(&error) => {
-                    note_action_still_running(menu_command_outcome_unknown(delivery, &error), pid)
-                        .await
-                }
-                Ok(Err(error)) => background_menu_error(error),
-                Err(error) => menu_refusal(format!("invoke_menu: blocking task failed: {error}")),
-            };
-    }
+    use crate::atspi::native::{invoke_menu_path_in, MenuOpening};
+    use crate::interaction::{session_policy, with_target_foreground, RestoreMode};
 
-    let activation = if crate::wayland::is_wayland() {
-        let result = cua_driver_core::desktop_state::spawn_blocking(move || {
-            crate::wayland::activate_window(window_id, Some(pid))
-        })
-        .await;
-        match result {
-            Ok(Ok(())) => None,
-            Ok(Err(error)) => {
-                return menu_refusal(format!(
-                    "invoke_menu: target window could not be activated: {error}"
-                ))
-            }
-            Err(error) => {
-                return menu_refusal(format!("invoke_menu: activation task failed: {error}"))
-            }
-        }
-    } else {
-        match cua_driver_core::desktop_state::spawn_blocking(move || {
-            crate::input::x11_activate_window_persistent(window_id)
-        })
-        .await
-        {
-            Ok(Ok(prior)) => Some(prior),
-            Ok(Err(error)) => {
-                return menu_refusal(format!(
-                    "invoke_menu: target window could not be activated: {error}"
-                ))
-            }
-            Err(error) => {
-                return menu_refusal(format!("invoke_menu: activation task failed: {error}"))
-            }
-        }
-    };
-
+    let foreground = delivery.is_foreground();
     let outcome = cua_driver_core::desktop_state::spawn_blocking(move || {
-        let result = crate::atspi::native::invoke_menu_path_in(
-            pid,
-            window_id,
-            &path,
-            crate::atspi::native::MenuOpening::Allowed,
-        )
-        .and_then(require_menu_reply);
-        if let Some(Some(prior_window)) = activation {
-            let _ = crate::input::x11_activate_window_persistent(prior_window);
+        let req = crate::input::Request::default();
+        let invoke = |opening| {
+            invoke_menu_path_in(pid, window_id, &path, opening).and_then(require_menu_reply)
+        };
+        if !foreground {
+            return crate::input::focus_guard::guarded(req, Some(pid), || {
+                invoke(MenuOpening::Forbidden)
+            });
         }
-        result
+        let mode = session_policy().menu;
+        with_target_foreground(req, pid, window_id, mode, |_| {
+            // Native Wayland menus keep their focus. The action is addressed
+            // to a verified AT-SPI object and sends no global key events.
+            if mode == RestoreMode::LeaveFocused {
+                crate::wayland::activate_window(window_id, Some(pid))?;
+            }
+            invoke(MenuOpening::Allowed)
+        })
+        .map(|()| ((), None))
     })
     .await;
 
-    match outcome {
-            Ok(Ok(())) => note_action_still_running(ToolResult::text(
-                "Resolved the live native menu path and dispatched its final accessibility action (delivery_mode=foreground); verify the command's semantic effect from fresh state.",
-            )
+    let result = match outcome {
+        Ok(Ok(((), guard))) => {
+            let (mode, requested, actual) = if foreground {
+                (
+                    "foreground",
+                    RequestedDelivery::Foreground,
+                    ActualDelivery::Foreground,
+                )
+            } else {
+                (
+                    "background",
+                    RequestedDelivery::Background,
+                    ActualDelivery::Background,
+                )
+            };
+            let detail = if foreground {
+                "foreground"
+            } else {
+                "background, focus untouched"
+            };
+            let result = ToolResult::text(format!(
+                "Resolved the live native menu path and dispatched its final accessibility action (delivery_mode={detail}); verify the command's semantic effect from fresh state."
+            ))
             .with_structured(json!({
                 "path": "ax",
                 "verified": false,
                 "effect": "unverifiable",
-                "delivery_mode": "foreground",
+                "delivery_mode": mode,
             }))
             .with_action_record(
                 ActionExecutionRecord::builder(
                     ActionEffect::Unverifiable,
                     ActionTransport::LinuxAtSpiAction,
-                    RequestedDelivery::Foreground,
+                    requested,
                 )
-                .actual_delivery(ActualDelivery::Foreground)
+                .actual_delivery(actual)
                 .evidence(menu_command_evidence())
                 .build()
                 .expect("invoke_menu record is valid"),
-            ), pid)
-            .await,
-            Ok(Err(error)) if crate::atspi::input_may_have_landed(&error) => {
-                note_action_still_running(menu_command_outcome_unknown(delivery, &error), pid).await
-            }
-            Ok(Err(error)) => menu_refusal(format!("invoke_menu: {error}")),
-            Err(error) => menu_refusal(format!("invoke_menu: blocking task failed: {error}")),
+            );
+            attach_focus_guard(result, guard.as_ref())
         }
+        Ok(Err(error)) if crate::atspi::input_may_have_landed(&error) => {
+            menu_command_outcome_unknown(delivery, &error)
+        }
+        Ok(Err(error)) if !foreground => return background_menu_error(error),
+        Ok(Err(error)) => return menu_refusal(format!("invoke_menu: {error}")),
+        Err(error) => return menu_refusal(format!("invoke_menu: blocking task failed: {error}")),
+    };
+    note_action_still_running(result, pid).await
 }

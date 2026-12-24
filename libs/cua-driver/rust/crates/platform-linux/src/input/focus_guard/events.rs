@@ -55,7 +55,6 @@ impl Client {
 struct Source {
     x: X,
     clients: HashMap<u32, Client>,
-    list: u32,
     wm_state: u32,
     modal: u32,
     damage: bool,
@@ -79,7 +78,6 @@ impl Source {
         }
         let atom = |name: &[u8]| -> Result<u32> { Ok(c.intern_atom(false, name)?.reply()?.atom) };
         let mut source = Self {
-            list: atom(b"_NET_CLIENT_LIST")?,
             wm_state: atom(b"_NET_WM_STATE")?,
             modal: atom(b"_NET_WM_STATE_MODAL")?,
             damage: c
@@ -111,7 +109,7 @@ impl Source {
     fn refresh(&mut self, initial: bool) -> Result<()> {
         let x = &self.x;
         let current: HashSet<_> = x
-            .window_property(x.root, self.list, u32::MAX)
+            .window_property(x.root, x.atoms.net_client_list, u32::MAX)
             .into_iter()
             .collect();
         self.clients.retain(|id, client| {
@@ -190,7 +188,7 @@ impl Source {
         loop {
             let event = match self.x.conn.wait_for_event()? {
                 XEvent::PropertyNotify(e) if e.window == self.x.root => {
-                    if e.atom == self.list {
+                    if e.atom == self.x.atoms.net_client_list {
                         self.refresh(false)?;
                         desktop().publish(Event::WindowList);
                     } else if e.atom == self.x.atoms.net_active_window {

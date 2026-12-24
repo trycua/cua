@@ -251,8 +251,12 @@ fn exact_button_center(
     Ok((center_x, center_y))
 }
 
-fn trusted_allow_click(pid: u32, window_id: u64) -> anyhow::Result<()> {
-    with_target_foreground(pid, window_id, session_policy().setup, || {
+fn trusted_allow_click(
+    req: crate::input::Request<'_>,
+    pid: u32,
+    window_id: u64,
+) -> anyhow::Result<()> {
+    with_target_foreground(req, pid, window_id, session_policy().setup, |req| {
         let tree = crate::atspi::walk_tree(pid, window_id, None);
         let index = exact_consent_actions(&prompt_tree(&tree.nodes), &tree.bounds)
             .map(|actions| actions.map(|a| a.allow))
@@ -263,9 +267,9 @@ fn trusted_allow_click(pid: u32, window_id: u64) -> anyhow::Result<()> {
         let (center_x, center_y) = exact_button_center(&tree.bounds, index)?;
         crate::security_prompt::refuse_active_prompt()?;
         if crate::desktop::desktop() != crate::desktop::Desktop::X11 {
-            crate::wayland::click_focused((center_x, center_y).into(), 1, 1)
+            crate::wayland::click_focused(req, (center_x, center_y).into(), 1, 1)
         } else {
-            crate::input::send_click_xtest_desktop(center_x, center_y, 1, 1)
+            crate::input::send_click_xtest_desktop(req, center_x, center_y, 1, 1)
         }
     })
 }
@@ -301,13 +305,18 @@ pub fn dismiss(pid: u32, window_id: u64) -> Result<bool, BrowserRefusal> {
         let node = walked_node(&native, actions.cancel)?;
         // A cancel that failed after it was sent may have dismissed the
         // prompt: the next pass reads that back instead of refusing.
-        crate::atspi::action_sent(crate::atspi::perform_action_walked(pid, window_id, &node))
-            .map_err(|error| {
-                BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserWrongTargetRefused,
-                    format!("the exact browser consent cancel action failed: {error}"),
-                )
-            })?;
+        crate::atspi::action_sent(crate::atspi::perform_action_walked(
+            crate::input::Request::default(),
+            pid,
+            window_id,
+            &node,
+        ))
+        .map_err(|error| {
+            BrowserRefusal::new(
+                BrowserRefusalCode::BrowserWrongTargetRefused,
+                format!("the exact browser consent cancel action failed: {error}"),
+            )
+        })?;
         dismissed = true;
         if Instant::now() >= deadline {
             return Err(BrowserRefusal::new(
@@ -332,21 +341,16 @@ fn check_deadline(deadline: Instant) -> Result<(), BrowserRefusal> {
 async fn consent_action<T: Send + 'static>(
     action: &BrowserConsentAction,
     deadline: Instant,
-    operation: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+    operation: impl FnOnce(crate::input::Request<'_>) -> anyhow::Result<T> + Send + 'static,
 ) -> Result<T, BrowserRefusal> {
     check_deadline(deadline)?;
     // Commit before scheduling: dropping a running blocking task cannot cancel it.
     let worker = action.perform(|| {
-        // The worker waits on the one foreground transaction and runs under
-        // no action of its own, so it binds this one: every wait it makes,
-        // that one included, ends at the consent deadline instead of
-        // outliving the attempt it serves.
         let bound =
             crate::input::action::Action::new(deadline.saturating_duration_since(Instant::now()));
-        tokio::task::spawn_blocking(move || {
-            let _bound = crate::input::action::bind(bound);
+        cua_driver_core::desktop_state::spawn_blocking(move || {
             check_deadline(deadline)?;
-            operation().map_err(|error| {
+            operation(crate::input::Request::new(&bound)).map_err(|error| {
                 BrowserRefusal::new(
                     BrowserRefusalCode::BrowserWrongTargetRefused,
                     format!("the exact browser consent action failed: {error}"),
@@ -418,9 +422,9 @@ pub async fn handle(
                 let node = walked_node(&native, index)?;
                 // Like an accepted action, one that failed after it was sent
                 // is read back from the prompt below.
-                consent_action(&request.action, deadline, move || {
+                consent_action(&request.action, deadline, move |req| {
                     crate::atspi::action_sent(crate::atspi::perform_action_walked(
-                        pid, window_id, &node,
+                        req, pid, window_id, &node,
                     ))
                 })
                 .await?;
@@ -433,8 +437,8 @@ pub async fn handle(
                     }) =>
             {
                 let window_id = request.window_id;
-                consent_action(&request.action, deadline, move || {
-                    trusted_allow_click(pid, window_id)
+                consent_action(&request.action, deadline, move |req| {
+                    trusted_allow_click(req, pid, window_id)
                 })
                 .await?;
                 trusted_click_attempted = true;
@@ -460,7 +464,7 @@ mod tests {
 
     #[tokio::test]
     async fn expired_action_never_enters_native_helper() {
-        let result = consent_action(&BrowserConsentAction::default(), Instant::now(), || {
+        let result = consent_action(&BrowserConsentAction::default(), Instant::now(), |_| {
             panic!("expired action entered the native helper");
             #[allow(unreachable_code)]
             Ok(())
@@ -491,7 +495,7 @@ mod tests {
         runtime.block_on(async {
             let action = BrowserConsentAction::default();
             let deadline = Instant::now() + Duration::from_millis(100);
-            let mut consent = Box::pin(consent_action(&action, deadline, || {
+            let mut consent = Box::pin(consent_action(&action, deadline, |_| {
                 panic!("expired queued action entered the native helper");
                 #[allow(unreachable_code)]
                 Ok(())
@@ -520,7 +524,7 @@ mod tests {
         let completed = Arc::new(AtomicBool::new(false));
         let worker_completed = completed.clone();
         let deadline = Instant::now() + Duration::from_millis(100);
-        let result = consent_action(&BrowserConsentAction::default(), deadline, move || {
+        let result = consent_action(&BrowserConsentAction::default(), deadline, move |_| {
             std::thread::sleep(Duration::from_millis(120));
             worker_completed.store(true, Ordering::SeqCst);
             Ok(())

@@ -1,0 +1,327 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
+//! Numeric handles for compositors that name surfaces with strings, and the
+//! observations needed to recheck a listed handle on another connection.
+//! Native numeric IDs pass through unchanged. No compositor or process I/O
+//! runs under this lock.
+
+use super::{ToplevelIdentity, WindowInfo};
+use crate::proc_fs::process_instance_id;
+use crate::routes::Backend;
+use crate::wlr_foreign_toplevel::{classify_pid_ownership, PidOwnership};
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::time::Instant;
+
+// Both namespaces fit JSON integers and have a low word outside X11.
+// Ext must also be disjoint from AT-SPI's (pid << 16 | ordinal).
+const KWIN: u64 = 0xe000_0000;
+pub(super) const EXT: u64 = (1 << 48) | 0xf000_0000;
+const LAST_EXT: u64 = (1 << 48) | 0xffff_fffe;
+
+#[derive(Clone)]
+pub(super) struct PopupRecord {
+    pub owner: String,
+    pub pid: u32,
+}
+
+#[derive(Clone)]
+pub(super) enum Source {
+    Ext,
+    KwinNative,
+    KwinX11,
+    KwinPopup(PopupRecord),
+}
+
+impl Source {
+    pub(super) fn kwin(native: bool) -> Self {
+        if native {
+            Self::KwinNative
+        } else {
+            Self::KwinX11
+        }
+    }
+
+    fn backend(&self) -> Backend {
+        match self {
+            Self::Ext => Backend::Ext,
+            _ => Backend::KWin,
+        }
+    }
+
+    pub(super) fn popup(&self) -> Option<&PopupRecord> {
+        match self {
+            Self::KwinPopup(popup) => Some(popup),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Record {
+    name: Option<(String, Source)>,
+    label: Option<ToplevelIdentity>,
+    owner: Option<(u32, u64)>,
+    origin: Option<(Instant, (i32, i32))>,
+    seen: Option<Instant>,
+}
+
+#[derive(Default)]
+pub(super) struct Windows {
+    records: HashMap<u64, Record>,
+    next_ext: u64,
+    next_kwin: u64,
+}
+
+pub(super) fn windows() -> MutexGuard<'static, Windows> {
+    static WINDOWS: LazyLock<Mutex<Windows>> = LazyLock::new(Default::default);
+    WINDOWS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl Windows {
+    fn observe(&mut self, id: u64) -> &mut Record {
+        let record = self.records.entry(id).or_default();
+        record.seen = Some(Instant::now());
+        record
+    }
+
+    fn find(&self, name: &str, backend: Backend) -> Option<u64> {
+        self.records.iter().find_map(|(&id, record)| {
+            let (stored, source) = record.name.as_ref()?;
+            let matches = source.backend() == backend
+                && match source {
+                    Source::Ext => name == stored,
+                    _ => super::kwin_capture::same_uuid(stored, name),
+                };
+            matches.then_some(id)
+        })
+    }
+
+    pub(super) fn assign(&mut self, name: &str, source: Source) -> anyhow::Result<u64> {
+        let backend = source.backend();
+        let id = if let Some(id) = self.find(name, backend) {
+            id
+        } else {
+            let (next, start, end) = if backend == Backend::Ext {
+                (&mut self.next_ext, EXT, LAST_EXT)
+            } else {
+                (&mut self.next_kwin, KWIN, 0xefff_ffff)
+            };
+            *next = (*next).max(start);
+            while *next <= end && self.records.contains_key(next) {
+                *next += 1;
+            }
+            anyhow::ensure!(*next <= end, "Wayland window id space exhausted");
+            *next += 1;
+            *next - 1
+        };
+        self.observe(id).name = Some((name.to_owned(), source));
+        Ok(id)
+    }
+
+    /// A partial or filtered listing cannot retire unseen surfaces. Complete
+    /// snapshots drop closed handles without reusing a number. An overlapping
+    /// snapshot that saw a surface more recently wins.
+    pub(super) fn retire(&mut self, backend: Backend, since: Instant) {
+        self.records.retain(|_, entry| match &entry.name {
+            Some((_, source)) if source.backend() == backend => entry.seen >= Some(since),
+            _ => true,
+        });
+    }
+
+    pub(super) fn ext(&self, id: u64) -> Option<String> {
+        match self.records.get(&id)?.name.as_ref()? {
+            (name, Source::Ext) => Some(name.clone()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn kwin(&self, id: u64) -> Option<(&str, &Source)> {
+        let (name, source) = self.records.get(&id)?.name.as_ref()?;
+        (source.backend() == Backend::KWin).then_some((name, source))
+    }
+
+    pub(super) fn kwin_id(&self, uuid: &str) -> Option<u64> {
+        self.find(uuid, Backend::KWin)
+    }
+
+    pub(super) fn label(&self, id: u64) -> Option<ToplevelIdentity> {
+        self.records.get(&id)?.label.clone()
+    }
+
+    pub(super) fn name(&mut self, id: u64, title: &str, app_id: &str) {
+        self.observe(id).label = Some(ToplevelIdentity {
+            title: title.into(),
+            app_id: app_id.into(),
+        });
+    }
+
+    pub(super) fn owner(&self, id: u64) -> Option<(u32, u64)> {
+        self.records.get(&id)?.owner
+    }
+
+    pub(super) fn list(&mut self, id: u64, owner: Option<(u32, u64)>) {
+        let record = self.observe(id);
+        if owner != record.owner {
+            record.origin = None;
+        }
+        record.owner = owner;
+    }
+
+    fn retire_numeric(&mut self, since: Instant, live: &HashMap<u32, Option<u64>>) {
+        // A hidden window may reappear. Its observation is useful only while
+        // the original process is alive. Named handles have their own snapshot.
+        self.records.retain(|_, r| {
+            r.name.is_some()
+                || r.seen >= Some(since)
+                || r.owner
+                    .is_some_and(|(pid, start)| live.get(&pid) == Some(&Some(start)))
+        });
+    }
+
+    pub(super) fn remember_origins(&mut self, list: &[WindowInfo]) {
+        for w in list {
+            let Some(entry) = self.records.get_mut(&w.xid) else {
+                continue;
+            };
+            if (w.x, w.y) != (0, 0)
+                && entry.owner.is_some_and(|(pid, _)| w.pid == Some(pid))
+                && !matches!(entry.name, Some((_, Source::KwinPopup(_))))
+            {
+                entry.origin = Some((Instant::now(), (w.x, w.y)));
+            }
+        }
+    }
+
+    pub(super) fn origin(&self, owner: (u32, u64)) -> Option<(i32, i32)> {
+        self.records
+            .values()
+            .filter(|r| r.owner == Some(owner))
+            .filter_map(|r| r.origin)
+            .max_by_key(|(time, _)| *time)
+            .map(|(_, point)| point)
+    }
+}
+
+pub(super) fn remember_listed_windows(list: &[WindowInfo], full_since: Option<Instant>) {
+    let mut live: HashMap<_, _> = list
+        .iter()
+        .filter_map(|w| w.pid.map(|pid| (pid, None)))
+        .collect();
+    if full_since.is_some() {
+        live.extend(
+            windows()
+                .records
+                .values()
+                .filter(|r| r.name.is_none())
+                .filter_map(|r| r.owner.map(|(pid, _)| (pid, None))),
+        );
+    }
+    for (&pid, start) in &mut live {
+        *start = process_instance_id(pid);
+    }
+    let mut ids = windows();
+    for w in list {
+        ids.list(
+            w.xid,
+            w.pid.and_then(|pid| live[&pid].map(|start| (pid, start))),
+        );
+    }
+    if let Some(since) = full_since {
+        ids.retire_numeric(since, &live);
+    }
+}
+
+pub(super) fn listed_pid_ownership(pid: u32, id: u64) -> PidOwnership {
+    let owner = windows().owner(id);
+    classify_pid_ownership(pid, owner, process_instance_id)
+}
+
+pub fn window_was_listed_for_pid(pid: u32, id: u64) -> bool {
+    listed_pid_ownership(pid, id) == PidOwnership::Verified
+}
+
+/// A popup or unknown position must not displace its application's last
+/// observed frame. Compositor geometry always takes precedence at lookup.
+pub fn remember_observed_window_origins(list: &[WindowInfo]) {
+    windows().remember_origins(list);
+}
+
+pub fn observed_window_origin(pid: u32) -> Option<(i32, i32)> {
+    let start = process_instance_id(pid)?;
+    windows().origin((pid, start))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handles_are_stable_disjoint_and_never_reassigned_after_close() {
+        let mut ids = Windows::default();
+        let kwin = Source::KwinNative;
+        let first = ids.assign("a", Source::Ext).unwrap();
+        let second = ids.assign("b", Source::Ext).unwrap();
+        let plasma = ids.assign("{a}", kwin.clone()).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(ids.assign("a", kwin).unwrap(), plasma);
+        assert_eq!(ids.ext(first).as_deref(), Some("a"));
+        assert_eq!(ids.ext(second).as_deref(), Some("b"));
+        assert_eq!(ids.ext(plasma), None);
+        assert!(ids.kwin(first).is_none());
+        assert!(matches!(ids.kwin(plasma).unwrap().1, Source::KwinNative));
+        assert_eq!(ids.kwin_id("{a}"), Some(plasma));
+        assert!(first > crate::atspi::native::accessibility_window_id(u32::MAX, 0xffff));
+        assert!(first < 1 << 53);
+        assert_eq!(first as u32, 0xf000_0000);
+        for other in [0, 0xdfff_ffff, 0xf000_0000, u64::MAX] {
+            assert!(ids.kwin(other).is_none() && ids.ext(other).is_none());
+        }
+        let snapshot = Instant::now();
+        assert_eq!(ids.assign("b", Source::Ext).unwrap(), second);
+        ids.retire(Backend::Ext, snapshot);
+        assert!(ids.ext(first).is_none());
+        assert!(ids.kwin(plasma).is_some());
+        assert_eq!(ids.ext(second).as_deref(), Some("b"));
+        assert_ne!(ids.assign("a", Source::Ext).unwrap(), first);
+    }
+
+    #[test]
+    fn a_full_listing_retires_dead_owners_and_preserves_overlapping_and_hidden_windows() {
+        let mut ids = Windows::default();
+        for pid in 1..=3 {
+            ids.list(pid as u64, Some((pid, 10)));
+        }
+        let named = ids.assign("surface", Source::Ext).unwrap();
+        let snapshot = Instant::now();
+        ids.list(4, Some((4, 10)));
+        ids.retire_numeric(
+            snapshot,
+            &HashMap::from([(1, Some(10)), (2, Some(11)), (3, None)]),
+        );
+        assert_eq!(ids.owner(1), Some((1, 10)));
+        assert_eq!(ids.owner(2), None);
+        assert_eq!(ids.owner(3), None);
+        assert_eq!(ids.owner(4), Some((4, 10)));
+        assert!(ids.ext(named).is_some());
+    }
+
+    #[test]
+    fn occupied_and_exhausted_slots_are_never_aliased() {
+        let mut ids = Windows::default();
+        ids.list(EXT, Some((10, 1000)));
+        assert_eq!(ids.assign("next", Source::Ext).unwrap(), EXT + 1);
+        ids.next_ext = LAST_EXT;
+        assert_eq!(ids.assign("last", Source::Ext).unwrap(), LAST_EXT);
+        assert!(ids.assign("exhausted", Source::Ext).is_err());
+        ids.list(123, Some((10, 1000)));
+        ids.list(EXT, Some((20, 2000)));
+        assert_eq!(ids.owner(EXT), Some((20, 2000)));
+        ids.list(EXT, None);
+        assert_eq!(ids.owner(EXT), None);
+        assert_eq!(ids.owner(123), Some((10, 1000)));
+    }
+}

@@ -4,7 +4,6 @@
 //! Application-state snapshots used by trajectory recording on Linux.
 
 #[cfg(target_os = "linux")]
-use crate::routes::LinuxCapture as _;
 #[cfg(target_os = "linux")]
 use cua_driver_core::video::{VideoBackend, VideoBackendFactory};
 
@@ -141,20 +140,22 @@ pub fn screenshot_for_recording(
     if let Some(window_id) = window_id {
         // An action can dismiss the dialog it targeted; when that window is
         // gone or unmapped, capture the surviving window owned by the same pid.
-        let png = crate::routes::routes()
+        let png = crate::desktop::desktop()
             .capture_window(window_id, None)
             .ok()
             .or_else(|| {
                 let pid = target_pid?;
                 let windows = crate::wayland::list_windows_dispatch(Some(pid));
                 let fallback = fallback_window_if_closed(&windows, window_id)?;
-                crate::routes::routes().capture_window(fallback, None).ok()
+                crate::desktop::desktop()
+                    .capture_window(fallback, None)
+                    .ok()
             });
         capture(png)
     } else if target_pid.is_some() {
         let windows = crate::wayland::list_windows_dispatch(target_pid);
         capture(windows.first().and_then(|window| {
-            crate::routes::routes()
+            crate::desktop::desktop()
                 .capture_window(window.xid, None)
                 .ok()
         }))

@@ -16,9 +16,10 @@
 //! activated for input only inside it ([`activate_for_input`]), so every KWin
 //! input route is bound to its target or refused. While a gate is armed the
 //! non-libei routes (wlroots virtual pointer and keyboard, `wtype`) stand down
-//! ([`armed`]), since the gate sees only libei devices.
+//! because the gate sees only libei devices.
 
-use std::cell::RefCell;
+use crate::input::Request;
+use std::cell::{Cell, OnceCell};
 use std::time::{Duration, Instant};
 
 use crate::kwin_input_ready::{
@@ -30,62 +31,59 @@ use crate::kwin_input_ready::{
 
 use super::{kwin_capture, kwin_helper};
 
-struct ArmedState {
+/// Live only for the body of one compositor gate. A nested call may
+/// borrow this state for the same window. Nothing survives disarming.
+pub(crate) struct Gate {
     window_id: u64,
-    focus_target: Option<String>,
     handle: Option<kwin_helper::GateHandle>,
-    freshly_activated: bool,
-    presses: GateExpectation,
+    focus_target: OnceCell<String>,
+    freshly_activated: Cell<bool>,
+    presses: Cell<GateExpectation>,
 }
 
-impl ArmedState {
+impl Gate {
     fn new(window_id: u64, handle: Option<kwin_helper::GateHandle>) -> Self {
         Self {
             window_id,
-            focus_target: None,
             handle,
-            freshly_activated: false,
-            presses: GateExpectation::default(),
+            focus_target: OnceCell::new(),
+            freshly_activated: Cell::new(false),
+            presses: Cell::default(),
         }
+    }
+
+    fn for_window(req: Request<'_>, id: u64) -> Option<&Self> {
+        req.gate.filter(|gate| gate.window_id == id)
+    }
+
+    fn focus(&self) -> Option<(&kwin_helper::GateHandle, &str)> {
+        Some((self.handle.as_ref()?, self.focus_target.get()?))
+    }
+
+    fn mark_drained(&self, up_to: u64) {
+        let mut presses = self.presses.get();
+        presses.mark_drain_attempted(up_to);
+        self.presses.set(presses);
     }
 }
 
-std::thread_local! {
-    /// The KWin window and live gate state this thread's armed gate binds input to.
-    static ARMED: RefCell<Option<ArmedState>> = const { RefCell::new(None) };
-}
-
-/// Whether this thread has a KWin input gate armed, so input must go out
-/// through libei, the only route the gate sees.
-pub(crate) fn armed() -> bool {
-    ARMED.with(|cell| cell.borrow().is_some())
-}
-
-/// Snapshot the armed gate's `passed` count immediately before emitting
-/// keyboard input so prior events in the same gated scope (such as pointer
-/// motion or clicks) cannot mask a missing key press.
+/// Earlier pointer events on the same gate cannot count as key presses.
 #[cfg(feature = "portal-input")]
-pub(crate) fn passed_baseline() -> Option<u64> {
-    let handle = ARMED.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .and_then(|state| state.handle.clone())
-    })?;
-    let timeout = crate::interaction::operation_deadline(CLIENT_PROBE_STEP_TIMEOUT)
+pub(crate) fn passed_baseline(req: Request<'_>) -> Option<u64> {
+    let handle = req.gate?.handle.as_ref()?;
+    let timeout = req
+        .deadline(CLIENT_PROBE_STEP_TIMEOUT)
         .saturating_duration_since(Instant::now());
     handle.counts(timeout).ok().map(|counts| counts.passed)
 }
 
-/// Record that `presses` keyboard `Press` events were emitted through `libei`
-/// after `baseline` (from [`passed_baseline`]) while this thread's gate is
-/// armed.
 #[cfg(feature = "portal-input")]
-pub(crate) fn note_expected_key_presses(baseline: Option<u64>, presses: u64) {
-    ARMED.with(|cell| {
-        if let Some(state) = cell.borrow_mut().as_mut() {
-            state.presses.record_presses(baseline, presses);
-        }
-    });
+pub(crate) fn note_expected_key_presses(req: Request<'_>, baseline: Option<u64>, count: u64) {
+    if let Some(gate) = req.gate {
+        let mut presses = gate.presses.get();
+        presses.record_presses(baseline, count);
+        gate.presses.set(presses);
+    }
 }
 
 /// Whether KWin can bind input to `window_id`: the helper's input gate is
@@ -116,14 +114,14 @@ pub(crate) fn unavailable(window_id: u64) -> anyhow::Error {
 /// would reach a window other than `window_id`. Fails when the gate held any
 /// event back or did not observe all sent keyboard presses passing through,
 /// even if `body` succeeded, since then not all of its input landed. A gate
-/// already armed on this thread for the same window is reused.
+/// already borrowed by this request for the same window is reused.
 pub(crate) fn gated<T>(
+    req: Request<'_>,
     window_id: u64,
-    body: impl FnOnce() -> anyhow::Result<T>,
+    body: impl FnOnce(Request<'_>) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    let existing = ARMED.with(|cell| cell.borrow().as_ref().map(|state| state.window_id));
-    match existing {
-        Some(armed) if armed == window_id => return body(),
+    match req.gate.map(|gate| gate.window_id) {
+        Some(armed) if armed == window_id => return body(req),
         Some(armed) => anyhow::bail!(
             "foreground_unavailable: KWin input is already bound to window {armed}; \
              refusing input to window {window_id}"
@@ -135,19 +133,17 @@ pub(crate) fn gated<T>(
     let client = libei_client()?;
     let gate = kwin_helper::InputGate::arm(&owner, &uuid, &client)
         .map_err(|error| error.context(unavailable(window_id)))?;
-    let handle = gate.handle();
-    let (result, expected_presses, undrained) = {
-        let _armed = Armed::bind_with_handle(window_id, handle);
-        let result = body();
-        let (expected, undrained) = ARMED.with(|cell| {
-            cell.borrow().as_ref().map_or((0, 0), |state| {
-                (state.presses.expected, state.presses.undrained())
-            })
-        });
-        (result, expected, undrained)
-    };
+    let state = Gate::new(window_id, gate.handle());
+    let result = body(Request {
+        gate: Some(&state),
+        ..req
+    });
+    let presses = state.presses.get();
+    let expected_presses = presses.expected;
+    let undrained = presses.undrained();
     let counts = if result.is_ok() && undrained > 0 {
-        let drain_budget = crate::interaction::operation_deadline(GATE_DRAIN_WAIT)
+        let drain_budget = req
+            .deadline(GATE_DRAIN_WAIT)
             .saturating_duration_since(Instant::now());
         gate.disarm_after(expected_presses, drain_budget)
     } else {
@@ -160,28 +156,33 @@ pub(crate) fn gated<T>(
 /// focus to it. Only inside [`gated`] for the same window: outside it, focus
 /// could move again before input lands, and the input would reach another
 /// window.
-pub(crate) fn activate_for_input(window_id: u64, pid: Option<u32>) -> anyhow::Result<()> {
-    let handle = ARMED.with(|cell| {
-        let guard = cell.borrow();
-        let state = guard
-            .as_ref()
-            .filter(|state| state.window_id == window_id)?;
-        Some(state.handle.clone())
-    });
-    let Some(handle) = handle else {
-        return Err(unavailable(window_id));
-    };
+pub(crate) fn activate_for_input(
+    req: Request<'_>,
+    window_id: u64,
+    pid: Option<u32>,
+) -> anyhow::Result<()> {
+    let state = Gate::for_window(req, window_id).ok_or_else(|| unavailable(window_id))?;
+    let handle = state
+        .handle
+        .as_ref()
+        .ok_or_else(|| unavailable(window_id))?;
     let uuid = kwin_capture::uuid_for(window_id).ok_or_else(|| unavailable(window_id))?;
-    let handle = handle.ok_or_else(|| unavailable(window_id))?;
     // A menu may leave keyboard focus on its verified owner. This preflight
     // never changes the armed target: the compositor still checks each event
     // against the popup itself, so input cannot reach the parent or a sibling.
     let focus_target = kwin_capture::popup_owner(window_id).unwrap_or(uuid);
+    anyhow::ensure!(
+        state
+            .focus_target
+            .get()
+            .is_none_or(|old| *old == focus_target),
+        "foreground_unavailable: KWin popup changed owner during input"
+    );
     let was_focused = handle
         .focus(&focus_target, CLIENT_PROBE_STEP_TIMEOUT)
         .is_ok_and(|focus| focus.into_compositor_focus().holds_keyboard());
     kwin_capture::activate(window_id, pid)?;
-    let deadline = crate::interaction::operation_deadline(COMPOSITOR_FOCUS_CONFIRM);
+    let deadline = req.deadline(COMPOSITOR_FOCUS_CONFIRM);
     let mut last_focus: Option<CompositorFocus> = None;
     let focused = crate::interaction::confirm(deadline, |limit| {
         let step = limit
@@ -212,14 +213,10 @@ pub(crate) fn activate_for_input(window_id: u64, pid: Option<u32>) -> anyhow::Re
             None => "unknown",
         },
     );
-    ARMED.with(|cell| {
-        if let Some(state) = cell.borrow_mut().as_mut() {
-            if state.window_id == window_id {
-                state.focus_target = Some(focus_target);
-                state.freshly_activated |= !was_focused;
-            }
-        }
-    });
+    state.focus_target.get_or_init(|| focus_target);
+    if !was_focused {
+        state.freshly_activated.set(true);
+    }
     Ok(())
 }
 
@@ -229,31 +226,26 @@ pub(crate) fn activate_for_input(window_id: u64, pid: Option<u32>) -> anyhow::Re
 /// When the window was already active or `frame` is `None` (no AT-SPI or no
 /// uniquely matched frame), returns `Ok(())` without sleeping.
 pub(crate) fn confirm_keyboard_ready(
+    req: Request<'_>,
     window_id: u64,
     frame: Option<&crate::atspi::native::ObjectRef>,
 ) -> anyhow::Result<()> {
-    let Some((handle, focus_target, freshly_activated)) = armed_focus_context(window_id) else {
-        return Err(unavailable(window_id));
-    };
+    let gate = Gate::for_window(req, window_id).ok_or_else(|| unavailable(window_id))?;
+    let (handle, focus_target) = gate.focus().ok_or_else(|| unavailable(window_id))?;
     let Some(frame) = frame else {
         return Ok(());
     };
-    let deadline = crate::interaction::operation_deadline(CLIENT_FOCUS_CONFIRM);
+    let deadline = req.deadline(CLIENT_FOCUS_CONFIRM);
     let mut host = KwinReadinessHost {
-        handle: &handle,
-        focus_target: &focus_target,
+        req,
+        handle,
+        focus_target,
         frame,
         deadline,
     };
-    match ensure_client_ready(&mut host, !freshly_activated) {
+    match ensure_client_ready(&mut host, !gate.freshly_activated.get()) {
         Ok(_) => {
-            ARMED.with(|cell| {
-                if let Some(state) = cell.borrow_mut().as_mut() {
-                    if state.window_id == window_id {
-                        state.freshly_activated = false;
-                    }
-                }
-            });
+            gate.freshly_activated.set(false);
             Ok(())
         }
         Err(error) => Err(anyhow::anyhow!(
@@ -265,15 +257,17 @@ pub(crate) fn confirm_keyboard_ready(
 
 /// Verify KWin still holds active keyboard focus on `window_id` immediately
 /// before emitting keyboard input, failing closed before any key is sent.
-pub(crate) fn ensure_still_focused(window_id: u64) -> anyhow::Result<()> {
-    let Some((handle, focus_target, _)) = armed_focus_context(window_id) else {
+pub(crate) fn ensure_still_focused(req: Request<'_>, window_id: u64) -> anyhow::Result<()> {
+    let Some((handle, focus_target)) = Gate::for_window(req, window_id).and_then(Gate::focus)
+    else {
         return Err(unavailable(window_id));
     };
-    let timeout = crate::interaction::operation_deadline(COMPOSITOR_FOCUS_CONFIRM)
+    let timeout = req
+        .deadline(COMPOSITOR_FOCUS_CONFIRM)
         .saturating_duration_since(Instant::now())
         .min(CLIENT_PROBE_STEP_TIMEOUT);
     let focus = handle
-        .focus(&focus_target, timeout)
+        .focus(focus_target, timeout)
         .map_err(|error| {
             anyhow::anyhow!(
                 "foreground_unavailable: KWin could not confirm focus on window {window_id} \
@@ -299,12 +293,13 @@ pub(crate) fn ensure_still_focused(window_id: u64) -> anyhow::Result<()> {
 /// Whether KWin still holds active keyboard focus on `window_id`. Fails closed
 /// (`false`) when the gate is absent, the window closed, focus moved, or the
 /// helper does not answer within `timeout`.
-pub(crate) fn holds_focus_for(window_id: u64, timeout: Duration) -> bool {
-    let Some((handle, focus_target, _)) = armed_focus_context(window_id) else {
+pub(crate) fn holds_focus_for(req: Request<'_>, window_id: u64, timeout: Duration) -> bool {
+    let Some((handle, focus_target)) = Gate::for_window(req, window_id).and_then(Gate::focus)
+    else {
         return false;
     };
     handle
-        .focus(&focus_target, timeout)
+        .focus(focus_target, timeout)
         .is_ok_and(|focus| focus.into_compositor_focus().holds_keyboard())
 }
 
@@ -315,24 +310,21 @@ pub(crate) fn holds_focus_for(window_id: u64, timeout: Duration) -> bool {
 /// Marks the expected count as drain-attempted on every outcome (including
 /// [`GateDrain::Incomplete`]) so [`gated`] does not poll `GetInputGate` for a
 /// second full [`GATE_DRAIN_WAIT`] when disarming the same batch.
-pub(crate) fn drain_expected_input(window_id: u64) -> GateDrain {
-    let (handle, expected) = ARMED.with(|cell| {
-        let guard = cell.borrow();
-        match guard.as_ref().filter(|state| state.window_id == window_id) {
-            Some(state) => (state.handle.clone(), state.presses.expected),
-            None => (None, 0),
-        }
-    });
+pub(crate) fn drain_expected_input(req: Request<'_>, window_id: u64) -> GateDrain {
+    let Some(gate) = Gate::for_window(req, window_id) else {
+        return GateDrain::Ready;
+    };
+    let expected = gate.presses.get().expected;
     if expected == 0 {
         return GateDrain::Ready;
     }
-    let Some(handle) = handle else {
-        mark_drain_attempted(window_id, expected);
+    let Some(handle) = &gate.handle else {
+        gate.mark_drained(expected);
         return GateDrain::Incomplete;
     };
-    let deadline = crate::interaction::operation_deadline(GATE_DRAIN_WAIT);
+    let deadline = req.deadline(GATE_DRAIN_WAIT);
     drain_expected_input_with(
-        window_id,
+        gate,
         expected,
         || deadline.saturating_duration_since(Instant::now()),
         |step| handle.counts(step),
@@ -341,7 +333,7 @@ pub(crate) fn drain_expected_input(window_id: u64) -> GateDrain {
 }
 
 fn drain_expected_input_with(
-    window_id: u64,
+    gate: &Gate,
     expected: u64,
     mut remaining: impl FnMut() -> Duration,
     mut poll: impl FnMut(Duration) -> anyhow::Result<kwin_helper::GateCounts>,
@@ -370,35 +362,12 @@ fn drain_expected_input_with(
         }
         sleep(FOCUS_POLL_INTERVAL.min(rem));
     };
-    mark_drain_attempted(window_id, expected);
+    gate.mark_drained(expected);
     outcome
 }
 
-fn mark_drain_attempted(window_id: u64, up_to: u64) {
-    ARMED.with(|cell| {
-        if let Some(state) = cell.borrow_mut().as_mut() {
-            if state.window_id == window_id {
-                state.presses.mark_drain_attempted(up_to);
-            }
-        }
-    });
-}
-
-fn armed_focus_context(window_id: u64) -> Option<(kwin_helper::GateHandle, String, bool)> {
-    ARMED.with(|cell| {
-        let guard = cell.borrow();
-        let state = guard
-            .as_ref()
-            .filter(|state| state.window_id == window_id)?;
-        Some((
-            state.handle.clone()?,
-            state.focus_target.clone()?,
-            state.freshly_activated,
-        ))
-    })
-}
-
 struct KwinReadinessHost<'a> {
+    req: Request<'a>,
     handle: &'a kwin_helper::GateHandle,
     focus_target: &'a str,
     frame: &'a crate::atspi::native::ObjectRef,
@@ -411,14 +380,16 @@ impl ReadinessHost for KwinReadinessHost<'_> {
     }
 
     fn outer_remaining(&mut self) -> Duration {
-        crate::interaction::operation_deadline(CLIENT_PROBE_STEP_TIMEOUT)
+        self.req
+            .deadline(CLIENT_PROBE_STEP_TIMEOUT)
             .saturating_duration_since(Instant::now())
     }
 
     fn compositor_focus(&mut self, timeout: Duration) -> Result<CompositorFocus, String> {
-        let bounded =
-            crate::interaction::operation_deadline(timeout.min(CLIENT_PROBE_STEP_TIMEOUT))
-                .saturating_duration_since(Instant::now());
+        let bounded = self
+            .req
+            .deadline(timeout.min(CLIENT_PROBE_STEP_TIMEOUT))
+            .saturating_duration_since(Instant::now());
         self.handle
             .focus(self.focus_target, bounded)
             .map(kwin_helper::Focus::into_compositor_focus)
@@ -455,27 +426,6 @@ fn libei_client() -> anyhow::Result<String> {
         "foreground_unavailable: this build has no libei input, the only input KWin can bind \
          to one window"
     )
-}
-
-/// Marks this thread's gate armed for one window until dropped.
-struct Armed;
-
-impl Armed {
-    fn bind_with_handle(window_id: u64, handle: Option<kwin_helper::GateHandle>) -> Self {
-        ARMED.with(|cell| *cell.borrow_mut() = Some(ArmedState::new(window_id, handle)));
-        Self
-    }
-
-    #[cfg(test)]
-    fn bind(window_id: u64) -> Self {
-        Self::bind_with_handle(window_id, None)
-    }
-}
-
-impl Drop for Armed {
-    fn drop(&mut self) {
-        ARMED.with(|cell| *cell.borrow_mut() = None);
-    }
 }
 
 /// The outcome of a gated body: its own result, unless the gate held input
@@ -581,93 +531,65 @@ mod tests {
     }
 
     #[test]
-    fn a_window_is_activated_for_input_only_under_its_own_gate() {
-        let window = 0xE000_0001;
-        let error = activate_for_input(window, None).unwrap_err();
-        assert!(
-            error
+    fn only_the_request_that_borrows_a_gate_can_reuse_it_for_the_same_window() {
+        let gate = Gate::new(1, None);
+        let req = Request {
+            gate: Some(&gate),
+            ..Request::default()
+        };
+        let other = Request::default();
+        for request in [req, other] {
+            let error = activate_for_input(request, 2, None).unwrap_err();
+            assert!(error
                 .to_string()
-                .starts_with("foreground_unavailable: KWin input can be bound"),
-            "{error}"
-        );
-        let _armed = Armed::bind(window + 1);
-        assert!(armed());
-        let error = activate_for_input(window, None).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .starts_with("foreground_unavailable: KWin input can be bound"),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn a_gate_for_one_window_refuses_input_to_another() {
-        let _armed = Armed::bind(1);
-        let ran = std::cell::Cell::new(false);
-        let error = gated(2, || {
-            ran.set(true);
+                .starts_with("foreground_unavailable: KWin input can be bound"));
+        }
+        let error =
+            gated(req, 2, |_| -> anyhow::Result<()> { panic!("wrong window") }).unwrap_err();
+        assert!(error.to_string().contains("already bound to window 1"));
+        gated(req, 1, |nested| {
+            assert!(std::ptr::eq(nested.gate.unwrap(), &gate));
+            assert!(other.gate.is_none());
             Ok(())
         })
-        .unwrap_err();
-        assert!(!ran.get());
-        assert!(
-            error.to_string().contains("already bound to window 1"),
-            "{error}"
-        );
-        assert_eq!(gated(1, || Ok("reused")).unwrap(), "reused");
-    }
-
-    #[test]
-    fn the_armed_mark_clears_when_the_body_ends() {
-        {
-            let _armed = Armed::bind(3);
-            assert!(armed());
-        }
-        assert!(!armed());
-        assert!(!holds_focus_for(3, Duration::from_millis(10)));
-        assert_eq!(drain_expected_input(3), GateDrain::Ready);
+        .unwrap();
+        assert!(!holds_focus_for(other, 1, Duration::from_millis(10)));
+        assert_eq!(drain_expected_input(other, 1), GateDrain::Ready);
     }
 
     #[cfg(feature = "portal-input")]
     #[test]
-    fn expected_key_presses_accumulate_while_armed_and_reset_on_drop() {
-        {
-            let _armed = Armed::bind(9);
-            note_expected_key_presses(None, 2);
-            note_expected_key_presses(None, 3);
-            let total = ARMED.with(|cell| cell.borrow().as_ref().unwrap().presses.expected);
-            assert_eq!(total, 5);
-        }
-        let _armed = Armed::bind(9);
-        let total = ARMED.with(|cell| cell.borrow().as_ref().unwrap().presses.expected);
-        assert_eq!(total, 0);
-    }
-
-    #[cfg(feature = "portal-input")]
-    #[test]
-    fn expected_key_presses_respect_pre_keyboard_baseline() {
-        let _armed = Armed::bind(10);
-        // Prior pointer event + Shift probe baseline (2) plus 4 key presses = 6.
-        note_expected_key_presses(Some(2), 4);
-        let total = ARMED.with(|cell| cell.borrow().as_ref().unwrap().presses.expected);
-        assert_eq!(total, 6);
-        // In-flight batch (baseline 5 < 6) keeps all 6 plus 1 new press.
-        note_expected_key_presses(Some(5), 1);
-        let total = ARMED.with(|cell| cell.borrow().as_ref().unwrap().presses.expected);
-        assert_eq!(total, 7);
+    fn key_counts_follow_the_request_even_when_windows_match() {
+        let a = Gate::new(10, None);
+        let b = Gate::new(10, None);
+        let first = Request {
+            gate: Some(&a),
+            ..Request::default()
+        };
+        let second = Request {
+            gate: Some(&b),
+            ..Request::default()
+        };
+        note_expected_key_presses(first, Some(2), 4);
+        note_expected_key_presses(second, None, 2);
+        assert_eq!(a.presses.get().expected, 6);
+        note_expected_key_presses(first, Some(5), 1);
+        note_expected_key_presses(second, None, 3);
+        assert_eq!(a.presses.get().expected, 7);
+        assert_eq!(b.presses.get().expected, 5);
     }
 
     #[test]
     fn incomplete_drain_marks_presses_attempted_to_avoid_double_drain() {
-        let _armed = Armed::bind(11);
-        ARMED.with(|cell| {
-            cell.borrow_mut().as_mut().unwrap().presses.expected = 4;
+        let gate = Gate::new(11, None);
+        gate.presses.set(GateExpectation {
+            expected: 4,
+            ..Default::default()
         });
         let rem = std::cell::Cell::new(Duration::from_millis(25));
         let mut polls = 0usize;
         let outcome = drain_expected_input_with(
-            11,
+            &gate,
             4,
             || rem.get(),
             |_step| {
@@ -682,28 +604,23 @@ mod tests {
         );
         assert_eq!(outcome, GateDrain::Incomplete);
         assert_eq!(polls, 2);
-        let undrained = ARMED.with(|cell| cell.borrow().as_ref().unwrap().presses.undrained());
+        let undrained = gate.presses.get().undrained();
         assert_eq!(undrained, 0);
 
         // New presses in the same gate remain undrained, and an error drain also marks them.
-        ARMED.with(|cell| {
-            cell.borrow_mut().as_mut().unwrap().presses.expected = 6;
+        gate.presses.set(GateExpectation {
+            expected: 6,
+            ..gate.presses.get()
         });
-        assert_eq!(
-            ARMED.with(|cell| cell.borrow().as_ref().unwrap().presses.undrained()),
-            2
-        );
+        assert_eq!(gate.presses.get().undrained(), 2);
         let err_outcome = drain_expected_input_with(
-            11,
+            &gate,
             6,
             || Duration::from_millis(100),
             |_step| Err(anyhow::anyhow!("bus closed")),
             |_d| panic!("error drain must not sleep"),
         );
         assert_eq!(err_outcome, GateDrain::Incomplete);
-        assert_eq!(
-            ARMED.with(|cell| cell.borrow().as_ref().unwrap().presses.undrained()),
-            0
-        );
+        assert_eq!(gate.presses.get().undrained(), 0);
     }
 }

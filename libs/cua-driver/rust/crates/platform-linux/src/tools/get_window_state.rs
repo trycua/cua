@@ -20,7 +20,6 @@ use super::impl_::ToolState;
 use super::impl_::{
     framed_elements_first, non_ax_escalation, popup_menu_elements, rects_intersect, WindowOverlays,
 };
-use crate::routes::LinuxCapture as _;
 
 // ── get_window_state ─────────────────────────────────────────────────────────
 
@@ -876,13 +875,13 @@ impl super::backend::Native {
                                 .map(|(png, report)| (CapturedImage::Png(png), Some(report)))
                         },
                         || {
-                            crate::routes::routes()
+                            crate::desktop::desktop()
                                 .capture_window_image_with_overlay_report(xid, Some(pid))
                         },
                     )
                     .map(|(image, report)| (image, None, report))
                 } else {
-                    crate::routes::routes()
+                    crate::desktop::desktop()
                         .capture_window_image_with_overlay_report(xid, Some(pid))
                         .map(|(image, report)| (image, None, report))
                 };

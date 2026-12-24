@@ -185,7 +185,6 @@ pub(crate) fn connect() -> Result<(RustConnection, Window), TargetedInputError> 
             std::env::var("DISPLAY").ok()
         ))
     })?;
-    crate::input::action::fence(conn.stream()).map_err(failed)?;
     let root = conn.setup().roots[screen].root;
     Ok((conn, root))
 }
@@ -355,16 +354,17 @@ pub(crate) fn activate(
     if let Some(message_type) = atom(conn, "_NET_ACTIVE_WINDOW") {
         let event =
             ClientMessageEvent::new(32, window, message_type, [1, x11rb::CURRENT_TIME, 0, 0, 0]);
-        crate::input::action::admit(|| {
-            conn.send_event(
-                false,
-                root,
-                EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
-                event,
-            )
-        })
-        .map_err(failed)?
-        .map_err(failed)?;
+        super::Request::default()
+            .admit(|| {
+                conn.send_event(
+                    false,
+                    root,
+                    EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                    event,
+                )
+            })
+            .map_err(failed)?
+            .map_err(failed)?;
     }
     let _ = conn.configure_window(
         window,
@@ -411,17 +411,16 @@ pub(crate) fn ensure_point_hits(
     y: i32,
 ) -> Result<(), TargetedInputError> {
     let deadline = crate::interaction::operation_deadline(OCCLUSION_SETTLE);
-    // Standalone embedders can reach this without starting a tool session.
-    // When no source is available confirm still reads at the deadline.
-    let _ = super::focus_guard::events::start();
     let mut hit = None;
-    let ready = cua_driver_core::desktop_state::desktop().confirm(deadline, || {
+    // This call owns its connection. A restack only needs root notifications.
+    let ready = super::foreground::read_on_change(conn, root, target, deadline, || {
         hit = window_at(conn, root, x, y);
         hit.is_some_and(|w| {
             w == target || is_ancestor(conn, w, target) || is_ancestor(conn, target, w)
         })
+        .then_some(())
     });
-    if ready {
+    if ready.is_some() {
         return Ok(());
     }
     let Some(covering) = hit else {
@@ -543,7 +542,8 @@ pub(crate) fn fake_motion(
 ) -> Result<(), TargetedInputError> {
     let x = x.clamp(i16::MIN.into(), i16::MAX.into()) as i16;
     let y = y.clamp(i16::MIN.into(), i16::MAX.into()) as i16;
-    crate::input::action::admit(|| conn.xtest_fake_input(MOTION_NOTIFY_EVENT, 0, 0, root, x, y, 0))
+    super::Request::default()
+        .admit(|| conn.xtest_fake_input(MOTION_NOTIFY_EVENT, 0, 0, root, x, y, 0))
         .map_err(failed)?
         .map_err(failed)?;
     Ok(())
@@ -562,7 +562,7 @@ pub(crate) fn fake_button(
     };
     let send = || conn.xtest_fake_input(kind, button, 0, root, 0, 0, 0);
     if press {
-        crate::input::action::admit(send).map_err(failed)?
+        super::Request::default().admit(send).map_err(failed)?
     } else {
         send()
     }
@@ -583,7 +583,7 @@ pub(crate) fn fake_key(
     };
     let send = || conn.xtest_fake_input(kind, keycode, 0, root, 0, 0, 0);
     if press {
-        crate::input::action::admit(send).map_err(failed)?
+        super::Request::default().admit(send).map_err(failed)?
     } else {
         send()
     }
@@ -656,7 +656,13 @@ pub(crate) fn tap(
 /// pace across ASCII/non-ASCII boundaries, and restore after the idle window
 /// (including on error or abandon).
 pub(crate) fn type_xtest(conn: &RustConnection, text: &str) -> Result<(), TargetedInputError> {
-    super::type_text_xtest(conn, text, super::TypePacing::default()).map_err(failed)
+    super::type_text_xtest(
+        super::Request::default(),
+        conn,
+        text,
+        super::TypePacing::default(),
+    )
+    .map_err(failed)
 }
 
 pub(crate) fn background_key_event(
@@ -762,6 +768,7 @@ fn pointer_background(
         } => {
             let modifiers: Vec<&str> = modifiers.iter().map(String::as_str).collect();
             input::send_click_with_modifiers(
+                super::Request::default(),
                 xid,
                 lx,
                 ly,
@@ -770,21 +777,34 @@ fn pointer_background(
                 &modifiers,
             )
         }
-        PointerOp::Move => input::send_motion(xid, lx, ly, None),
-        PointerOp::Down { button } => input::send_button_down(xid, lx, ly, x_button(*button)),
-        PointerOp::Up { button } => input::send_button_up(xid, lx, ly, x_button(*button)),
+        PointerOp::Move => input::send_motion(super::Request::default(), xid, lx, ly, None),
+        PointerOp::Down { button } => {
+            input::send_button_down(super::Request::default(), xid, lx, ly, x_button(*button))
+        }
+        PointerOp::Up { button } => {
+            input::send_button_up(super::Request::default(), xid, lx, ly, x_button(*button))
+        }
         PointerOp::Drag { path, button, .. } => {
             let button = x_button(*button);
-            let mut result = input::send_button_down(xid, lx, ly, button);
+            let mut result =
+                input::send_button_down(super::Request::default(), xid, lx, ly, button);
             let mut last = (lx, ly);
             for (px, py) in path {
                 if result.is_err() {
                     break;
                 }
                 last = to_local(conn, root, target, *px, *py)?;
-                result = input::send_motion(xid, last.0, last.1, Some(button));
+                result = input::send_motion(
+                    super::Request::default(),
+                    xid,
+                    last.0,
+                    last.1,
+                    Some(button),
+                );
             }
-            result.and_then(|_| input::send_button_up(xid, last.0, last.1, button))
+            result.and_then(|_| {
+                input::send_button_up(super::Request::default(), xid, last.0, last.1, button)
+            })
         }
         PointerOp::Scroll { dx, dy } => {
             let mut result = Ok(());
@@ -794,7 +814,14 @@ fn pointer_background(
             ] {
                 if amount != 0 && result.is_ok() {
                     let button = if amount < 0 { negative } else { positive };
-                    result = input::send_click(xid, lx, ly, amount.unsigned_abs() as usize, button);
+                    result = input::send_click(
+                        super::Request::default(),
+                        xid,
+                        lx,
+                        ly,
+                        amount.unsigned_abs() as usize,
+                        button,
+                    );
                 }
             }
             result
@@ -933,7 +960,9 @@ fn keyboard_background(
     use super as input;
     let xid = u64::from(target);
     match op {
-        KeyOp::Type(text) => input::send_type_text(xid, text).map_err(failed)?,
+        KeyOp::Type(text) => {
+            input::send_type_text(super::Request::default(), xid, text).map_err(failed)?
+        }
         KeyOp::Press {
             key,
             modifiers,
@@ -941,7 +970,8 @@ fn keyboard_background(
         } => {
             let modifiers: Vec<&str> = modifiers.iter().map(String::as_str).collect();
             for _ in 0..(*repeat).max(1) {
-                input::send_key(xid, &x_key_name(key), &modifiers).map_err(failed)?;
+                input::send_key(super::Request::default(), xid, &x_key_name(key), &modifiers)
+                    .map_err(failed)?;
             }
         }
         KeyOp::Hotkey(keys) => {
@@ -949,7 +979,13 @@ fn keyboard_background(
                 .split_last()
                 .ok_or_else(|| TargetedInputError::Unsupported("empty hotkey".into()))?;
             let modifiers: Vec<&str> = modifiers.iter().map(String::as_str).collect();
-            input::send_key(xid, &x_key_name(last), &modifiers).map_err(failed)?;
+            input::send_key(
+                super::Request::default(),
+                xid,
+                &x_key_name(last),
+                &modifiers,
+            )
+            .map_err(failed)?;
         }
         KeyOp::Down(key) | KeyOp::Up(key) => {
             let keymap = KeyboardMap::load(conn)?;

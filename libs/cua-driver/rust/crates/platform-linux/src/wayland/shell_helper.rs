@@ -528,7 +528,7 @@ fn decode_capture(raw: &str) -> Option<Vec<u8>> {
 /// A zero `window_id` is a PID-only query and needs the PID to own exactly
 /// one window: another window's origin would place every element wrongly.
 ///
-/// `WindowRoute::OutputCrop` crops the Shell stage to this same frame
+/// `Backend::Wlr` crops the Shell stage to this same frame
 /// rectangle, and GTK's AT-SPI `CoordType::Window` coordinates are relative to
 /// that frame. Using Mutter's larger surface-buffer rectangle here shifts
 /// elements up and left by the client-side shadow extents whenever the window
@@ -557,8 +557,6 @@ fn select_window(windows: Vec<WindowInfo>, window_id: Option<u64>) -> Option<Win
     matches.next().is_none().then_some(window)
 }
 
-static HELPER_RECOGNIZED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-
 /// Fallible GNOME Shell window enumeration via the verified WinRects helper.
 ///
 /// Returns `Ok(None)` when the helper has not been observed on this session
@@ -569,12 +567,12 @@ static HELPER_RECOGNIZED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 pub fn list_windows_checked(filter_pid: Option<u32>) -> anyhow::Result<Option<Vec<WindowInfo>>> {
     let deadline = operation_deadline(CALL_CAP);
     let Some(owner) = shell_owner(false, deadline) else {
-        if HELPER_RECOGNIZED.get().is_some() {
+        if super::session().shell {
             anyhow::bail!("GNOME Shell helper became unavailable");
         }
         return Ok(None);
     };
-    let _ = HELPER_RECOGNIZED.set(());
+    super::session().shell = true;
     let raw = transport::call(&owner, PATH, &format!("{IFACE}.GetRects"), &[], deadline)
         .ok_or_else(|| anyhow::anyhow!("GNOME Shell helper GetRects call failed"))?;
     let windows = parse_windows(&raw, filter_pid)
@@ -700,13 +698,7 @@ pub fn trusted_focus_window(pid: u32, window_id: u64, deadline: Instant) -> anyh
             .is_some_and(|output| output.trim_start().starts_with("(true,"))
     });
     let confirmed = accepted
-        && focus_confirmed(deadline, |deadline| {
-            let observed = match trusted_focus(deadline) {
-                Ok(focused) => crate::interaction::facts::Fact::Known(focused),
-                Err(error) => crate::interaction::facts::Fact::Unknown(error.to_string()),
-            };
-            crate::interaction::policy::focused(&(Some(pid), window_id), &observed)
-        });
+        && crate::interaction::confirm_focus(deadline, (Some(pid), window_id), trusted_focus);
     if !confirmed {
         anyhow::bail!("GNOME Shell did not confirm activation of exact window {window_id}");
     }

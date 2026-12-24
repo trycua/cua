@@ -26,41 +26,53 @@
 
 Start locally with **Cua Driver**, then scale the same MCP workflow to **Dedicated macOS environments** on **Cua Cloud** when you need parallel runs or isolated macOS desktops.
 
-| Product | Role | Where it runs | Get started |
-| --- | --- | --- | --- |
-| **[Cua Driver](#cua-driver)** | Open-source native GUI and browser automation (CLI and MCP) for any agent | Your macOS, Windows, or Linux computer (free, standalone) | [Install and quickstart](#cua-driver) |
-| **[Cua Cloud](#cua-cloud)** | Dedicated macOS environments (desktop or headless) with the same `cua-driver` MCP tool schema | Dedicated Apple silicon managed by Cua (single-tenant pool) | [Explore Cua Cloud](https://cua.ai/cloud) |
-| **[Cua Spaces](#cua-spaces)** | Free bring-your-own-computer desktop app (maintenance mode) | Macs and other computers you own | [cua.ai/spaces](https://cua.ai/spaces) |
-
 <div align="center">
   <table width="100%">
     <tr>
       <td align="center" valign="top" width="33.33%">
-        <a href="#cua-driver">
-          <img src="img/card-cua-driver.webp" alt="Cua Driver: inspect and operate apps on macOS, Windows, and Linux" width="100%">
+        <a href="https://cua.ai/cloud#access">
+          <img src="img/card-cua-cloud.webp" alt="Cua Cloud: dedicated macOS in the cloud, isolated Apple Silicon desktops for parallel agent runs" width="100%">
         </a>
       </td>
+      <td align="center" valign="top" width="33.33%">
+        <a href="#cua-live">
+          <img src="img/card-cua-live.webp" alt="Cua Live: voice and vision for your Mac, talk or type from desktop or phone while your agent works live" width="100%">
+        </a>
+      </td>
+      <td align="center" valign="top" width="33.33%">
+        <a href="#cua-driver">
+          <img src="img/card-cua-driver.webp" alt="Cua Driver: give your agent desktop tools on macOS, Windows, and Linux" width="100%">
+        </a>
+      </td>
+    </tr>
+    <tr>
       <td align="center" valign="top" width="33.33%">
         <a href="#lume">
           <img src="img/card-cua-lume.webp" alt="Lume: local macOS and Linux VMs on Apple Silicon" width="100%">
         </a>
       </td>
       <td align="center" valign="top" width="33.33%">
+        <a href="https://cua.ai/spaces">
+          <img src="img/card-cua-spaces.webp" alt="Cua Spaces: full desktops on machines you own, free bring-your-own-computer desktop app" width="100%">
+        </a>
+      </td>
+      <td align="center" valign="top" width="33.33%">
         <a href="#cua-bench">
-          <img src="img/card-cua-bench.webp" alt="Cua Bench: create tasks, evaluate agents, and export trajectories" width="100%">
+          <img src="img/card-cua-bench.webp" alt="Cua Bench: build tasks, evaluate agents, and export trajectories" width="100%">
         </a>
       </td>
     </tr>
   </table>
 </div>
 
-- **Cua Driver:** [Operate Calculator and verify its result](https://cua.ai/docs/cua-driver/quickstart).
 - **Cua Cloud:** [Run Dedicated macOS environments on dedicated Apple silicon](https://cua.ai/cloud).
-- **Cua Spaces:** [Run the free desktop app on computers you own](https://cua.ai/spaces) ([quickstart](https://cua.ai/docs/spaces/quickstart)).
+- **Cua Live:** [Talk or type from your Mac or phone while your agent works live](#cua-live).
+- **Cua Driver:** [Operate Calculator and verify its result](https://cua.ai/docs/cua-driver/quickstart).
 - **Lume:** [Create a Tahoe VM and connect over SSH](https://cua.ai/docs/lume/quickstart).
+- **Cua Spaces:** [Run the free desktop app on computers you own](https://cua.ai/spaces) ([quickstart](https://cua.ai/docs/spaces/quickstart)).
+- **Cua Bench:** [Create and verify a simulated task](https://cua.ai/docs/cua-bench/quickstart).
 - **Cua SDK and CLI:** [Install `cua` and create a local sandbox](#cua-sdk-and-cli).
 - **CUA-S1:** [Explore small, specialized models for computer-use decisions](#cua-s1).
-- **Cua Bench:** [Create and verify a simulated task](https://cua.ai/docs/cua-bench/quickstart).
 
 Bring your own agent and model, or explore CUA-S1 for specialized decisions. Cua provides the computer and automation tools. [Computer-Use 2.0](https://cua.ai/docs/cua-driver/concepts/how-cua-driver-works) describes an agent moving between code, APIs, and graphical interfaces within the same task.
 
@@ -109,6 +121,16 @@ Run desktop or headless macOS environments managed for you by Cua, with no other
 When you outgrow a single Mac, the Cua Cloud preview CLI and remote MCP let you provision parallel environments (for example, `cua create --count 20`) and target each desktop with your existing `cua-driver` tools.
 
 **[Explore Cua Cloud](https://cua.ai/cloud)** | **[Request access](https://cua.ai/cloud#access)**
+
+---
+
+## Cua Live
+
+**Voice and vision for your Mac.**
+
+Cua Live is a voice-and-vision desktop assistant for macOS. Talk or type from your Mac or phone while your agent works live on your computer, so you can give instructions and follow along in real time.
+
+**[Join the waitlist](https://cua.ai/cloud#access)**
 
 ---
 

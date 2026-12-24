@@ -4,6 +4,7 @@
 use cua_driver_contract::Platform;
 use cua_driver_core::accessibility::Projection;
 use cua_driver_core::os_backend::WindowImage;
+use cua_driver_core::snapshot_store::SnapshotFrameInput;
 
 use cua_driver_core::protocol::ToolResult;
 use serde_json::json;
@@ -358,7 +359,8 @@ impl super::backend::Native {
         };
         let capture = async move {
             match bounded_read(UIA_SCREENSHOT_TIMEOUT, read_pixels).await {
-                Ok(Some(result)) => result,
+                Ok(Some(result)) => result
+                    .map(|(shot, err, composited, frame)| (shot, err, false, composited, frame)),
                 Err(e) => Err(anyhow::anyhow!("task panic: {e}")),
                 Ok(None) => Ok((
                     None,
@@ -366,6 +368,7 @@ impl super::backend::Native {
                         "window capture did not finish within {}s",
                         UIA_SCREENSHOT_TIMEOUT.as_secs()
                     )),
+                    true,
                     false,
                     None,
                 )),
@@ -378,12 +381,22 @@ impl super::backend::Native {
             };
 
         match result {
-            Ok((screenshot_opt, screenshot_err, composited, frame)) => {
+            Ok((screenshot_opt, screenshot_err, screenshot_timed_out, composited, frame)) => {
                 let mut content = Vec::new();
                 let mut structured = json!({ "window_id": hwnd, "pid": pid });
-                let screenshot_scale = screenshot_opt
-                    .as_ref()
-                    .map(|(image, _)| image.capture_scale());
+                let frame_input = if let Some((image, _)) = screenshot_opt.as_ref() {
+                    SnapshotFrameInput::Captured {
+                        scale: image.capture_scale(),
+                        window_size: None,
+                    }
+                } else if screenshot_err.is_some() {
+                    SnapshotFrameInput::Failed {
+                        code: "px_capture_unavailable".to_owned(),
+                        timed_out: screenshot_timed_out,
+                    }
+                } else {
+                    SnapshotFrameInput::Omitted { window_size: None }
+                };
                 let (walked, payload) = tree_result
                     .map(|(tr, payload, walk, occluded)| ((tr, walk, occluded), payload))
                     .unzip();
@@ -392,8 +405,7 @@ impl super::backend::Native {
                     (pid as i32, hwnd),
                     session_id.as_deref(),
                     payload,
-                    screenshot_scale,
-                    None,
+                    frame_input,
                 );
                 if let Some((tr, walk, chromium_occluded)) = walked {
                     let is_msaa = tr.nodes.iter().any(|node| node.msaa_role.is_some());

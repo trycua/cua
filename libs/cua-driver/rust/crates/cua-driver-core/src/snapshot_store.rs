@@ -35,6 +35,53 @@ pub struct SnapshotUpdate {
     pub invalidated: Vec<u32>,
 }
 
+/// Screenshot frame outcome recorded alongside a window snapshot.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SnapshotFrameInput {
+    /// A verified screenshot was delivered at `scale` (native / delivered
+    /// image width) with an optional logical window size in points.
+    Captured {
+        scale: f64,
+        window_size: Option<(f64, f64)>,
+    },
+    /// No screenshot was requested for this read (for example
+    /// `include_screenshot: false`). Preserves the prior same-session frame
+    /// only when both the prior and current window sizes are known and match
+    /// within 0.5 pt.
+    Omitted { window_size: Option<(f64, f64)> },
+    /// A requested screenshot failed or could not be validated. Never inherits
+    /// a prior frame.
+    Failed { code: String, timed_out: bool },
+}
+
+impl SnapshotFrameInput {
+    fn from_optional(scale: Option<f64>, window_size: Option<(f64, f64)>) -> Self {
+        match scale {
+            Some(scale) => Self::Captured { scale, window_size },
+            None => Self::Omitted { window_size },
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum SnapshotFrame {
+    Captured(ScreenshotFrame),
+    Missing(MissingFrame),
+}
+
+impl SnapshotFrame {
+    fn as_captured(&self) -> Option<ScreenshotFrame> {
+        match self {
+            Self::Captured(frame) => Some(*frame),
+            Self::Missing(_) => None,
+        }
+    }
+
+    fn is_captured(&self) -> bool {
+        matches!(self, Self::Captured(_))
+    }
+}
+
 struct Snapshot<S> {
     id: u32,
     window_id: u64,
@@ -42,7 +89,7 @@ struct Snapshot<S> {
     /// its own latest snapshot of a window, so another session's read never
     /// retires this one's tokens.
     session: Option<String>,
-    frame: Option<ScreenshotFrame>,
+    frame: SnapshotFrame,
     semantic: bool,
     payload: S,
 }
@@ -55,7 +102,7 @@ impl<S> Snapshot<S> {
     fn screenshot(&self, session: Option<&str>) -> Option<ScreenshotContext> {
         let frame = self
             .frame
-            .as_ref()
+            .as_captured()
             .filter(|_| self.session.as_deref() == session)?;
         Some(ScreenshotContext {
             snapshot_id: self.id,
@@ -63,6 +110,13 @@ impl<S> Snapshot<S> {
             frame_id: frame.frame_id,
             scale: frame.scale,
         })
+    }
+
+    fn missing_frame(&self) -> &MissingFrame {
+        match &self.frame {
+            SnapshotFrame::Missing(why) => why,
+            SnapshotFrame::Captured(_) => &MissingFrame::OtherSession,
+        }
     }
 }
 
@@ -98,14 +152,19 @@ pub struct ScreenshotContext {
 }
 
 /// Why a pixel action found no screenshot frame for its window.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum MissingFrame {
     /// This pid has no snapshot of the window at all in this runtime.
     WindowNeverRead,
-    /// The window's current snapshot carries no screenshot frame: the last
-    /// read skipped the screenshot after the window changed size, or no
-    /// screenshot was ever taken of it.
+    /// The window's current snapshot carries no screenshot frame: no
+    /// screenshot was captured for it, or its size could not be matched to a
+    /// prior frame on an omitted-screenshot read.
     NoScreenshot,
+    /// The window's latest read omitted a screenshot and the window changed
+    /// size since the previous captured frame.
+    WindowResized,
+    /// The latest requested screenshot failed or could not be validated.
+    CaptureFailed { code: String, timed_out: bool },
     /// The current screenshot frame belongs to another session.
     OtherSession,
     /// No window was named and the process's snapshots disagree.
@@ -113,10 +172,12 @@ enum MissingFrame {
 }
 
 impl MissingFrame {
-    fn as_str(self) -> &'static str {
+    fn as_str(&self) -> &'static str {
         match self {
             Self::WindowNeverRead => "window_never_read",
             Self::NoScreenshot => "no_screenshot",
+            Self::WindowResized => "window_resized",
+            Self::CaptureFailed { .. } => "capture_failed",
             Self::OtherSession => "other_session",
             Self::Ambiguous => "ambiguous_window",
         }
@@ -126,7 +187,7 @@ impl MissingFrame {
 fn screenshot_context_refusal(
     pid: Option<i32>,
     window_id: Option<u64>,
-    why: MissingFrame,
+    why: &MissingFrame,
 ) -> ToolResult {
     let read = match (pid, window_id) {
         (Some(pid), Some(window_id)) => {
@@ -143,10 +204,31 @@ fn screenshot_context_refusal(
              screenshot do not apply to it. {SESSION_SCOPED_SNAPSHOTS}"
         ),
         MissingFrame::NoScreenshot => format!(
-            "No screenshot frame for {window}: its latest read had no screenshot and the window \
-             changed size since the last one (or it was never captured). Call {read} with the \
-             default screenshot and take x,y from that image."
+            "No screenshot frame for {window}: its latest read did not include a screenshot \
+             and no verified prior screenshot frame is available. Call {read} with the default \
+             screenshot and take x,y from that image."
         ),
+        MissingFrame::WindowResized => format!(
+            "No screenshot frame for {window}: its latest read omitted a screenshot and the \
+             window changed size since the last capture. Call {read} with the default screenshot \
+             and take x,y from that image."
+        ),
+        MissingFrame::CaptureFailed { code, timed_out } => {
+            if *timed_out {
+                format!(
+                    "No screenshot frame for {window}: the latest screenshot capture timed out \
+                     ({code}). Call {read} with the default screenshot (or a larger \
+                     capture_timeout_ms) until screenshot_frame_valid is true, then take x,y \
+                     from that image."
+                )
+            } else {
+                format!(
+                    "No screenshot frame for {window}: the latest screenshot capture failed \
+                     ({code}). Call {read} with the default screenshot until \
+                     screenshot_frame_valid is true, then take x,y from that image."
+                )
+            }
+        }
         MissingFrame::OtherSession => format!(
             "The current screenshot of {window} belongs to another session. Call {read} on \
              this connection before using pixels. {SESSION_SCOPED_SNAPSHOTS}"
@@ -163,6 +245,10 @@ fn screenshot_context_refusal(
         "pid": pid,
         "window_id": window_id,
     });
+    if let MissingFrame::CaptureFailed { code, timed_out } = why {
+        structured["capture_error_code"] = serde_json::json!(code);
+        structured["capture_timed_out"] = serde_json::json!(timed_out);
+    }
     if matches!(
         why,
         MissingFrame::WindowNeverRead | MissingFrame::OtherSession
@@ -585,7 +671,7 @@ impl<S: SnapshotPayload> SnapshotStore<S> {
             window_id,
             payload,
             session,
-            (screenshot_scale, None),
+            SnapshotFrameInput::from_optional(screenshot_scale, None),
             true,
         ))
     }
@@ -616,7 +702,7 @@ impl<S: SnapshotPayload> SnapshotStore<S> {
             window_id,
             payload,
             session,
-            (screenshot_scale, window_size),
+            SnapshotFrameInput::from_optional(screenshot_scale, window_size),
             true,
         ))
     }
@@ -629,38 +715,53 @@ impl<S: SnapshotPayload> SnapshotStore<S> {
         (!session.is_some_and(crate::session::is_session_ended)).then_some(inner)
     }
 
-    /// Publish a walk, refresh a screenshot in place, or record a first
-    /// capture. Choose while holding the lane lock so a concurrent tree
-    /// publication cannot be replaced by an empty capture between checks.
+    /// Publish a walk, refresh a screenshot in place, record a failed capture,
+    /// or record a first capture. Choose while holding the lane lock so a
+    /// concurrent tree publication cannot be replaced by an empty capture
+    /// between checks.
     pub(crate) fn record_read(
         &self,
         pid: i32,
         window_id: u64,
         session: Option<&str>,
         tree: Option<S>,
-        scale: Option<f64>,
-        size: Option<(f64, f64)>,
+        frame: SnapshotFrameInput,
     ) -> SnapshotUpdate
     where
         S: Default,
     {
-        if tree.is_none() && scale.is_none() {
+        if tree.is_none() && matches!(frame, SnapshotFrameInput::Omitted { .. }) {
             return SnapshotUpdate::default();
         }
         let Some(mut inner) = self.lock_session(session) else {
             return SnapshotUpdate::default();
         };
-        if let (None, Some(scale)) = (&tree, scale) {
-            if let Some(snapshot) = inner
-                .snapshot_mut(pid, window_id, session)
-                .filter(|s| s.semantic && !s.payload.is_empty())
-            {
-                snapshot.frame = Some(ScreenshotFrame::new(scale, size));
-                return SnapshotUpdate {
-                    id: Some(snapshot.id),
-                    refreshed: true,
-                    invalidated: Vec::new(),
-                };
+        if tree.is_none() {
+            match &frame {
+                SnapshotFrameInput::Captured { scale, window_size } => {
+                    if let Some(snapshot) = inner
+                        .snapshot_mut(pid, window_id, session)
+                        .filter(|s| s.semantic && !s.payload.is_empty())
+                    {
+                        snapshot.frame =
+                            SnapshotFrame::Captured(ScreenshotFrame::new(*scale, *window_size));
+                        return SnapshotUpdate {
+                            id: Some(snapshot.id),
+                            refreshed: true,
+                            invalidated: Vec::new(),
+                        };
+                    }
+                }
+                SnapshotFrameInput::Failed { code, timed_out } => {
+                    if let Some(snapshot) = inner.snapshot_mut(pid, window_id, session) {
+                        snapshot.frame = SnapshotFrame::Missing(MissingFrame::CaptureFailed {
+                            code: code.clone(),
+                            timed_out: *timed_out,
+                        });
+                    }
+                    return SnapshotUpdate::default();
+                }
+                SnapshotFrameInput::Omitted { .. } => unreachable!(),
             }
         }
         let semantic = tree.is_some();
@@ -670,7 +771,7 @@ impl<S: SnapshotPayload> SnapshotStore<S> {
             window_id,
             tree.unwrap_or_default(),
             session,
-            (scale, size),
+            frame,
             semantic,
         );
         SnapshotUpdate {
@@ -696,7 +797,7 @@ impl<S: SnapshotPayload> SnapshotStore<S> {
             window_id,
             payload,
             session,
-            (screenshot_scale, None),
+            SnapshotFrameInput::from_optional(screenshot_scale, None),
             false,
         ))
     }
@@ -707,9 +808,7 @@ impl<S: SnapshotPayload> SnapshotStore<S> {
         window_id: u64,
         payload: S,
         session: Option<&str>,
-        // The new screenshot's scale, if any, and the window size in points
-        // at this read.
-        (screenshot_scale, window_size): (Option<f64>, Option<(f64, f64)>),
+        frame_input: SnapshotFrameInput,
         semantic: bool,
     ) -> (u32, Vec<u32>) {
         let (id, retired, invalidated) = {
@@ -725,18 +824,34 @@ impl<S: SnapshotPayload> SnapshotStore<S> {
                 {
                     retired.push(lane.remove(position));
                 }
-                // A new screenshot brings its own frame. A tree-only read keeps
-                // the replaced snapshot's frame, and its frame id, while the
-                // window keeps its size: it is the same image.
-                let frame = match (screenshot_scale, window_size) {
-                    (Some(scale), size) => Some(ScreenshotFrame::new(scale, size)),
-                    (None, Some(now)) => retired.first().and_then(|previous| {
-                        let frame = previous.frame?;
-                        let then = frame.window_size?;
-                        let same = (then.0 - now.0).abs() < 0.5 && (then.1 - now.1).abs() < 0.5;
-                        same.then_some(frame)
-                    }),
-                    (None, None) => None,
+                // A new screenshot brings its own frame. A tree-only read
+                // (`Omitted`) keeps the replaced snapshot's frame, and its
+                // frame id, while the window keeps its size: it is the same
+                // image. A `Failed` capture never inherits a prior frame.
+                let frame = match frame_input {
+                    SnapshotFrameInput::Captured { scale, window_size } => {
+                        SnapshotFrame::Captured(ScreenshotFrame::new(scale, window_size))
+                    }
+                    SnapshotFrameInput::Omitted { window_size } => match (
+                        retired
+                            .first()
+                            .and_then(|previous| previous.frame.as_captured()),
+                        window_size,
+                    ) {
+                        (Some(previous), Some(now)) => match previous.window_size {
+                            Some(then)
+                                if (then.0 - now.0).abs() < 0.5 && (then.1 - now.1).abs() < 0.5 =>
+                            {
+                                SnapshotFrame::Captured(previous)
+                            }
+                            Some(_) => SnapshotFrame::Missing(MissingFrame::WindowResized),
+                            None => SnapshotFrame::Missing(MissingFrame::NoScreenshot),
+                        },
+                        _ => SnapshotFrame::Missing(MissingFrame::NoScreenshot),
+                    },
+                    SnapshotFrameInput::Failed { code, timed_out } => {
+                        SnapshotFrame::Missing(MissingFrame::CaptureFailed { code, timed_out })
+                    }
                 };
                 let owned = |entry: &Snapshot<S>| entry.session.as_deref() == session;
                 if lane.iter().filter(|entry| owned(entry)).count() == LRU_CAP_PER_PID {
@@ -795,30 +910,21 @@ impl<S: SnapshotPayload> SnapshotStore<S> {
                 let Some(snapshot) = lane.iter().find(|snapshot| snapshot.window_id == window_id)
                 else {
                     let others_have_one = inner.lane(pid).iter().any(|snapshot| {
-                        snapshot.window_id == window_id && snapshot.frame.is_some()
+                        snapshot.window_id == window_id && snapshot.frame.is_captured()
                     });
                     let why = if others_have_one {
                         MissingFrame::OtherSession
                     } else {
                         MissingFrame::WindowNeverRead
                     };
-                    return Err(screenshot_context_refusal(Some(pid), Some(window_id), why));
+                    return Err(screenshot_context_refusal(Some(pid), Some(window_id), &why));
                 };
                 snapshot.screenshot(session).ok_or_else(|| {
-                    screenshot_context_refusal(
-                        Some(pid),
-                        Some(window_id),
-                        MissingFrame::NoScreenshot,
-                    )
+                    screenshot_context_refusal(Some(pid), Some(window_id), snapshot.missing_frame())
                 })
             }
             None => {
                 let mut contexts = lane.iter().map(|snapshot| snapshot.screenshot(session));
-                let why = match lane.as_slice() {
-                    [] => MissingFrame::WindowNeverRead,
-                    [_] => MissingFrame::NoScreenshot,
-                    _ => MissingFrame::Ambiguous,
-                };
                 contexts
                     .next()
                     .flatten()
@@ -828,7 +934,14 @@ impl<S: SnapshotPayload> SnapshotStore<S> {
                                 .is_some_and(|context| (context.scale - first.scale).abs() < 1e-9)
                         })
                     })
-                    .ok_or_else(|| screenshot_context_refusal(Some(pid), None, why))
+                    .ok_or_else(|| {
+                        let why = match lane.as_slice() {
+                            [] => MissingFrame::WindowNeverRead,
+                            [only] => only.missing_frame().clone(),
+                            _ => MissingFrame::Ambiguous,
+                        };
+                        screenshot_context_refusal(Some(pid), None, &why)
+                    })
             }
         }
     }
@@ -1794,7 +1907,16 @@ mod tests {
     #[test]
     fn screenshot_only_read_refreshes_the_frame_and_keeps_tokens() {
         let cache = SnapshotStore::new();
-        let first = cache.record_read(10, 20, Some("a"), None, Some(1.0), None);
+        let first = cache.record_read(
+            10,
+            20,
+            Some("a"),
+            None,
+            SnapshotFrameInput::Captured {
+                scale: 1.0,
+                window_size: None,
+            },
+        );
         assert!(first.id.is_some());
         assert!(!first.refreshed);
         assert!(!cache.contains_semantic_window(10, 20));
@@ -1803,7 +1925,16 @@ mod tests {
             .publish_sized_for_session(10, 20, Payload(vec![5, 6, 7]), Some("a"), None, None)
             .unwrap();
         assert_eq!(scale(&cache, 20, "a"), None);
-        let update = cache.record_read(10, 20, Some("a"), None, Some(2.0), Some((10.0, 10.0)));
+        let update = cache.record_read(
+            10,
+            20,
+            Some("a"),
+            None,
+            SnapshotFrameInput::Captured {
+                scale: 2.0,
+                window_size: Some((10.0, 10.0)),
+            },
+        );
         assert!(update.refreshed && update.invalidated.is_empty());
         assert_eq!(update.id, Some(id));
         assert_eq!(scale(&cache, 20, "a"), Some(2.0));
@@ -1814,12 +1945,282 @@ mod tests {
         ));
 
         // A capture-only snapshot has no rows to keep.
-        let old = cache.record_read(10, 21, Some("a"), None, Some(1.0), None);
-        let new = cache.record_read(10, 21, Some("a"), None, Some(2.0), None);
+        let old = cache.record_read(
+            10,
+            21,
+            Some("a"),
+            None,
+            SnapshotFrameInput::Captured {
+                scale: 1.0,
+                window_size: None,
+            },
+        );
+        let new = cache.record_read(
+            10,
+            21,
+            Some("a"),
+            None,
+            SnapshotFrameInput::Captured {
+                scale: 2.0,
+                window_size: None,
+            },
+        );
         assert!(!new.refreshed);
         assert_ne!(old.id, new.id);
         assert_eq!(new.invalidated, [old.id.unwrap()]);
         assert!(!cache.contains_semantic_window(10, 21));
+    }
+
+    #[test]
+    fn snapshot_frame_input_distinguishes_failed_resized_and_omitted_reads() {
+        let cache = SnapshotStore::new();
+        let size = (900.0, 680.0);
+
+        // (a) Failed on a never-captured window reports capture_failed with error details
+        // and never blames a window resize.
+        cache.record_read(
+            10,
+            30,
+            Some("a"),
+            Some(Payload(vec![1])),
+            SnapshotFrameInput::Failed {
+                code: "px_capture_unavailable".into(),
+                timed_out: true,
+            },
+        );
+        let refused = cache
+            .screenshot_context(10, Some(30), Some("a"))
+            .unwrap_err();
+        let structured = refused.structured_content.clone().unwrap();
+        let text = crate::snapshot_test_support::text(&refused);
+        assert_eq!(structured["code"], "screenshot_context_missing");
+        assert_eq!(structured["effect"], "refused");
+        assert_eq!(structured["reason"], "capture_failed");
+        assert_eq!(structured["capture_error_code"], "px_capture_unavailable");
+        assert_eq!(structured["capture_timed_out"], true);
+        assert!(structured.get("hint").is_none());
+        assert!(!text.contains("changed size"), "{text}");
+        assert!(text.contains("timed out"), "{text}");
+        assert!(text.contains("capture_timeout_ms"), "{text}");
+        assert!(text.contains("screenshot_frame_valid"), "{text}");
+
+        // Window-less lookup with one failed snapshot surfaces capture_failed too.
+        let windowless = cache.screenshot_context(10, None, Some("a")).unwrap_err();
+        assert_eq!(
+            windowless.structured_content.unwrap()["reason"],
+            "capture_failed"
+        );
+
+        // Non-timeout failure omits timeout guidance and sets capture_timed_out: false.
+        cache.record_read(
+            10,
+            31,
+            Some("a"),
+            Some(Payload(vec![1])),
+            SnapshotFrameInput::Failed {
+                code: "px_frame_mismatch".into(),
+                timed_out: false,
+            },
+        );
+        let refused = cache
+            .screenshot_context(10, Some(31), Some("a"))
+            .unwrap_err();
+        let structured = refused.structured_content.clone().unwrap();
+        let text = crate::snapshot_test_support::text(&refused);
+        assert_eq!(structured["reason"], "capture_failed");
+        assert_eq!(structured["capture_error_code"], "px_frame_mismatch");
+        assert_eq!(structured["capture_timed_out"], false);
+        assert!(!text.contains("changed size"), "{text}");
+        assert!(!text.contains("capture_timeout_ms"), "{text}");
+        assert!(text.contains("px_frame_mismatch"), "{text}");
+
+        // Window-less lookup with multiple snapshots stays ambiguous.
+        let ambiguous = cache.screenshot_context(10, None, Some("a")).unwrap_err();
+        assert_eq!(
+            ambiguous.structured_content.unwrap()["reason"],
+            "ambiguous_window"
+        );
+
+        // (b) Failed on an already-captured window retires the stale frame even at the
+        // same logical size, and leaves other sessions untouched.
+        cache.record_read(
+            10,
+            32,
+            Some("a"),
+            Some(Payload(vec![1])),
+            SnapshotFrameInput::Captured {
+                scale: 2.0,
+                window_size: Some(size),
+            },
+        );
+        cache.record_read(
+            10,
+            32,
+            Some("b"),
+            Some(Payload(vec![1])),
+            SnapshotFrameInput::Captured {
+                scale: 2.0,
+                window_size: Some(size),
+            },
+        );
+        assert_eq!(scale(&cache, 32, "a"), Some(2.0));
+        cache.record_read(
+            10,
+            32,
+            Some("a"),
+            Some(Payload(vec![1, 2])),
+            SnapshotFrameInput::Failed {
+                code: "px_capture_unavailable".into(),
+                timed_out: true,
+            },
+        );
+        let refused = cache
+            .screenshot_context(10, Some(32), Some("a"))
+            .unwrap_err();
+        assert_eq!(
+            refused.structured_content.unwrap()["reason"],
+            "capture_failed"
+        );
+        assert_eq!(
+            scale(&cache, 32, "b"),
+            Some(2.0),
+            "another session's frame stays intact"
+        );
+
+        // Screenshot-only failure retires the prior frame while keeping semantic tokens valid.
+        let captured = cache.record_read(
+            10,
+            33,
+            Some("a"),
+            Some(Payload(vec![42])),
+            SnapshotFrameInput::Captured {
+                scale: 1.0,
+                window_size: Some(size),
+            },
+        );
+        let sid = captured.id.unwrap();
+        let update = cache.record_read(
+            10,
+            33,
+            Some("a"),
+            None,
+            SnapshotFrameInput::Failed {
+                code: "px_capture_unavailable".into(),
+                timed_out: false,
+            },
+        );
+        assert!(update.id.is_none() && !update.refreshed && update.invalidated.is_empty());
+        assert!(matches!(
+            cache
+                .resolve(
+                    10,
+                    &serde_json::json!({ "element_token": token_for(sid, 0), "_session_id": "a" }),
+                )
+                .unwrap(),
+            ResolvedElement::Element { element: 42, .. }
+        ));
+        let refused = cache
+            .screenshot_context(10, Some(33), Some("a"))
+            .unwrap_err();
+        assert_eq!(
+            refused.structured_content.unwrap()["reason"],
+            "capture_failed"
+        );
+
+        // (c) Omitted at same size keeps frame; different size -> window_resized;
+        // unknown size or no prior frame -> no_screenshot without resize blame.
+        cache.record_read(
+            10,
+            34,
+            Some("a"),
+            Some(Payload(vec![1])),
+            SnapshotFrameInput::Captured {
+                scale: 2.0,
+                window_size: Some(size),
+            },
+        );
+        let prior_frame = cache.screenshot_context(10, Some(34), Some("a")).unwrap();
+        cache.record_read(
+            10,
+            34,
+            Some("a"),
+            Some(Payload(vec![1, 2])),
+            SnapshotFrameInput::Omitted {
+                window_size: Some((900.4, 679.6)),
+            },
+        );
+        assert_eq!(
+            cache
+                .screenshot_context(10, Some(34), Some("a"))
+                .unwrap()
+                .frame_id,
+            prior_frame.frame_id,
+            "same size within 0.5 pt preserves prior frame"
+        );
+
+        cache.record_read(
+            10,
+            34,
+            Some("a"),
+            Some(Payload(vec![1, 2])),
+            SnapshotFrameInput::Omitted {
+                window_size: Some((901.0, 680.0)),
+            },
+        );
+        let resized = cache
+            .screenshot_context(10, Some(34), Some("a"))
+            .unwrap_err();
+        let resized_text = crate::snapshot_test_support::text(&resized);
+        assert_eq!(
+            resized.structured_content.unwrap()["reason"],
+            "window_resized"
+        );
+        assert!(resized_text.contains("changed size"), "{resized_text}");
+
+        // Unknown size after a captured frame retires it as no_screenshot, not window_resized.
+        cache.record_read(
+            10,
+            34,
+            Some("a"),
+            Some(Payload(vec![1])),
+            SnapshotFrameInput::Captured {
+                scale: 2.0,
+                window_size: Some(size),
+            },
+        );
+        cache.record_read(
+            10,
+            34,
+            Some("a"),
+            Some(Payload(vec![1])),
+            SnapshotFrameInput::Omitted { window_size: None },
+        );
+        let unknown = cache
+            .screenshot_context(10, Some(34), Some("a"))
+            .unwrap_err();
+        let unknown_text = crate::snapshot_test_support::text(&unknown);
+        assert_eq!(
+            unknown.structured_content.unwrap()["reason"],
+            "no_screenshot"
+        );
+        assert!(!unknown_text.contains("changed size"), "{unknown_text}");
+
+        // Omitted on a never-captured window reports no_screenshot without resize blame.
+        cache.record_read(
+            10,
+            35,
+            Some("a"),
+            Some(Payload(vec![1])),
+            SnapshotFrameInput::Omitted {
+                window_size: Some(size),
+            },
+        );
+        let never = cache
+            .screenshot_context(10, Some(35), Some("a"))
+            .unwrap_err();
+        let never_text = crate::snapshot_test_support::text(&never);
+        assert_eq!(never.structured_content.unwrap()["reason"], "no_screenshot");
+        assert!(!never_text.contains("changed size"), "{never_text}");
     }
 
     #[test]
@@ -2068,7 +2469,16 @@ mod tests {
         // b's screenshot-only refresh updates b's frame, not a's snapshot.
         assert_eq!(
             cache
-                .record_read(10, 100, Some("b"), None, Some(3.0), None)
+                .record_read(
+                    10,
+                    100,
+                    Some("b"),
+                    None,
+                    SnapshotFrameInput::Captured {
+                        scale: 3.0,
+                        window_size: None,
+                    },
+                )
                 .id,
             Some(theirs)
         );

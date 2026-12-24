@@ -82,10 +82,7 @@ fn job() -> HANDLE {
 fn assign_to_job(child: &Child) {
     use std::os::windows::io::AsRawHandle;
     unsafe {
-        let _ = AssignProcessToJobObject(
-            job(),
-            HANDLE(child.as_raw_handle() as *mut core::ffi::c_void),
-        );
+        let _ = AssignProcessToJobObject(job(), HANDLE(child.as_raw_handle()));
     }
 }
 
@@ -121,7 +118,7 @@ fn main() {
     }
 
     eprintln!("[orch] starting cua-driver daemon…");
-    let mut daemon = Command::new(&cua)
+    let daemon = Command::new(&cua)
         .arg("serve")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -132,7 +129,7 @@ fn main() {
 
     // Launch corners + master.
     let mut kids: Vec<Child> = Vec::new();
-    let mut launch = |kids: &mut Vec<Child>, cmd: &mut Command| {
+    let launch = |kids: &mut Vec<Child>, cmd: &mut Command| {
         if let Ok(c) = cmd.stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
             assign_to_job(&c);
             kids.push(c);
@@ -278,7 +275,7 @@ fn main() {
         // Pre-arm a coloured cursor for this session.
         let _ = run_call(
             &cua,
-            "set_agent_cursor_enabled",
+            "set_agent_cursor",
             &format!(r#"{{"enabled":true,"session":"{}"}}"#, c.session),
         );
     }
@@ -464,11 +461,9 @@ fn main() {
     for h in handles {
         let _ = h.join();
     }
-    let _ = master.kill();
-    for mut k in kids {
-        let _ = k.kill();
+    for mut child in std::iter::once(master).chain(kids).chain([daemon]) {
+        let _ = child.kill();
     }
-    let _ = daemon.kill();
 }
 
 #[derive(Clone, Debug)]

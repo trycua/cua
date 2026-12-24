@@ -320,7 +320,7 @@ cp cursor-motion/dist/index.d.ts ../../../my-app/src/vendor/cua-cursor-motion.d.
 A move is planned once, as samples at 120 Hz, then played back by time. It
 takes a style (`signature_arc`, `spring_settle`, `magnetic`, `comet_swoop`,
 `adaptive`, or `classic`), a timing mode (`native`, `fitts`, or `fixed`), and
-the shape knobs of `set_agent_cursor_motion`.
+the shape knobs of `set_agent_cursor.motion`.
 
 ```ts skip="no-runner"
 import { planMove } from './vendor/cua-cursor-motion.js';
@@ -435,5 +435,5 @@ cua-driver cursor motion --session demo --style comet_swoop --timing fitts --eff
 
 The arc knobs (`arc_size`, `arc_flow`, `start_handle`, `end_handle`) and the
 classic glide's `spring` and `turn_radius` travel only through
-`set_agent_cursor_motion`. See [Choose your cursor](/cua-driver/guides/operate#choose-your-cursor)
+`set_agent_cursor.motion`. See [Choose your cursor](/cua-driver/guides/operate#choose-your-cursor)
 for how saved defaults, `start_session`, and per-call settings combine.

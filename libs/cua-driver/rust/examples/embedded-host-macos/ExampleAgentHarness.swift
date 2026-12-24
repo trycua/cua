@@ -169,13 +169,13 @@ log("get_window_state(Finder): tree: \(hasTree ? "ok" : "EMPTY"), " +
 
 // 6. Agent-cursor glide — shows the overlay, no real-pointer move.
 log("watch the agent cursor glide now (no real-pointer move)…")
-let cursor1 = call("move_cursor", ["x": 200, "y": 200])
+let cursor1 = call("click", ["button": "none", "x": 200, "y": 200])
 Thread.sleep(forTimeInterval: 2)
-let cursor2 = call("move_cursor", ["x": 900, "y": 500])
+let cursor2 = call("click", ["button": "none", "x": 900, "y": 500])
 Thread.sleep(forTimeInterval: 2)
 let cursorOk = (cursor1["isError"] as? Bool) != true &&
     (cursor2["isError"] as? Bool) != true
-log("move_cursor: \(cursorOk ? "ok" : "FAILED")")
+log("hover: \(cursorOk ? "ok" : "FAILED")")
 
 let pass = identityOk && attribution == "host" && permissionsMatchHost &&
     !images.isEmpty && hasTree && cursorOk

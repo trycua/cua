@@ -5,7 +5,7 @@
 //!
 //! These never invoke a tool — they only inspect the advertised schemas: that
 //! every tool keeps its top-level schema provider-compatible, that every
-//! advertised `enum` is string-only, the `list_windows.on_screen_only` knob, the `set_agent_cursor_motion` Bezier
+//! advertised `enum` is string-only, the `list_windows.on_screen_only` knob, the `set_agent_cursor` Bezier
 //! knobs, and delivery and scope enums. Every advertised top-level parameter
 //! must carry a non-empty description: the generated Cua Driver MCP reference
 //! renders it verbatim.
@@ -222,12 +222,9 @@ fn assert_tools_list_schema_shape(mut d: RawDriver) {
     }
     const DELIVERY_MODE_TOOLS: &[&str] = &[
         "click",
-        "double_click",
-        "right_click",
         "drag",
         "type_text",
         "press_key",
-        "hotkey",
         "scroll",
         // Foreground may activate the window and open menus (Linux).
         "invoke_menu",
@@ -239,10 +236,6 @@ fn assert_tools_list_schema_shape(mut d: RawDriver) {
         "browser_prepare",
         // The batch's default for its steps' own delivery_mode.
         "run_steps",
-        // macOS desktop move_cursor refuses over a background app unless
-        // foreground is requested.
-        #[cfg(target_os = "macos")]
-        "move_cursor",
         // macOS set_value has no delivery ladder.
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         "set_value",
@@ -266,15 +259,7 @@ fn assert_tools_list_schema_shape(mut d: RawDriver) {
         schema_tools, expected_tools,
         "unexpected delivery_mode schema set"
     );
-    for action in [
-        "click",
-        "type_text",
-        "press_key",
-        "hotkey",
-        "scroll",
-        "drag",
-        "move_cursor",
-    ] {
+    for action in ["click", "type_text", "press_key", "scroll", "drag"] {
         let scope = &properties(action)["scope"];
         assert!(
             enum_contains(scope, "window") && enum_contains(scope, "desktop"),
@@ -293,12 +278,12 @@ fn assert_tools_list_schema_shape(mut d: RawDriver) {
         lw["inputSchema"]["properties"]
     );
 
-    // set_agent_cursor_motion has the Bezier motion knobs.
+    // set_agent_cursor has the Bezier motion knobs.
     let sacm = tools
         .iter()
-        .find(|t| t["name"] == "set_agent_cursor_motion")
-        .expect("set_agent_cursor_motion not found in tools/list");
-    let sacm_props = &sacm["inputSchema"]["properties"];
+        .find(|t| t["name"] == "set_agent_cursor")
+        .expect("set_agent_cursor not found in tools/list");
+    let sacm_props = &sacm["inputSchema"]["properties"]["motion"]["properties"];
     for knob in &[
         "arc_size",
         "spring",
@@ -308,7 +293,7 @@ fn assert_tools_list_schema_shape(mut d: RawDriver) {
     ] {
         assert!(
             sacm_props[knob].is_object(),
-            "set_agent_cursor_motion schema missing {knob}: {sacm_props:?}"
+            "set_agent_cursor schema missing {knob}: {sacm_props:?}"
         );
     }
 }
@@ -358,9 +343,9 @@ fn every_native_input_tool_publishes_the_action_result() {
             violations.push(format!("{name} does not advertise the ActionResult schema"));
         }
     }
-    // click, type_text, press_key, hotkey, scroll and drag exist everywhere.
+    // click, type_text, press_key, scroll and drag exist everywhere.
     assert!(
-        checked >= 6,
+        checked >= 5,
         "only {checked} native input tools found in tools/list"
     );
     assert!(
@@ -401,20 +386,7 @@ fn removed_legacy_page_actions_are_refused_even_with_the_old_opt_in() {
     }
 }
 
-#[test]
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[cfg_attr(
-    target_os = "macos",
-    ignore = "host desktop: macOS serves the knobs only with the overlay window on the real display; Linux runs it unignored"
-)]
-fn cursor_motion_knobs_are_applied() {
-    // macOS serves cursor-overlay controls only when the daemon hosts the
-    // overlay; Linux applies the knobs without one.
-    #[cfg(target_os = "macos")]
-    let driver = RawDriver::spawn_with_overlay_and_env(&[]);
-    #[cfg(not(target_os = "macos"))]
-    let driver = RawDriver::spawn();
-    let mut driver = driver.expect("spawn source-built driver");
+fn update_cursor_motion(mut driver: RawDriver) -> serde_json::Value {
     driver.send(&serde_json::json!({
         "jsonrpc": "2.0",
         "id": 1,
@@ -428,18 +400,37 @@ fn cursor_motion_knobs_are_applied() {
         "id": 2,
         "method": "tools/call",
         "params": {
-            "name": "set_agent_cursor_motion",
+            "name": "set_agent_cursor",
             "arguments": {
                 "session": "schema-motion",
-                "arc_size": 0.4,
-                "spring": 0.85,
-                "glide_duration_ms": 500,
-                "dwell_after_click_ms": 200,
-                "idle_hide_ms": 5000
+                "motion": {
+                    "arc_size": 0.4,
+                    "spring": 0.85,
+                    "glide_duration_ms": 500,
+                    "dwell_after_click_ms": 200,
+                    "idle_hide_ms": 5000
+                }
             }
         }
     }));
-    let response = driver.recv();
+    driver.recv()
+}
+
+#[test]
+fn live_motion_requires_a_renderer() {
+    let response = update_cursor_motion(RawDriver::spawn().expect("spawn source-built driver"));
+    assert_eq!(response["result"]["isError"], true);
+    let refusal = &response["result"]["structuredContent"]["refusal"];
+    assert_eq!(refusal["code"], "facility_unavailable");
+    assert_eq!(refusal["reason"], "not_enabled_by_host");
+}
+
+#[test]
+#[ignore = "host desktop: requires a running overlay on an isolated display"]
+fn cursor_motion_knobs_are_applied() {
+    let response = update_cursor_motion(
+        RawDriver::spawn_with_overlay_and_env(&[]).expect("spawn driver with overlay"),
+    );
     assert!(
         !response["result"]["isError"].as_bool().unwrap_or(false),
         "cursor motion update failed: {response:?}"

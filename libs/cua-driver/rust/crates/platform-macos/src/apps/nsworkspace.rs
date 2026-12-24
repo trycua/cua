@@ -132,7 +132,7 @@ const COMPLETION_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const EXISTING_TARGET_GRACE: Duration = Duration::from_secs(5);
 /// How long to wait after a cold launch for a regular app to finish launching
 /// (or map an on-screen window) before giving up on the windowless reopen check.
-/// Kept well under `FocusStealPreventer`'s 5s pre-launch lease deadline.
+/// Kept well under the five-second pre-launch suppression deadline.
 const COLD_LAUNCH_FINISH_TIMEOUT: Duration = Duration::from_millis(2500);
 /// Brief settle window after `isFinishedLaunching` flips true so WindowServer
 /// can register a window mapped during `applicationDidFinishLaunching:` before

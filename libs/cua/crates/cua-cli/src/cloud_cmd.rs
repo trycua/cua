@@ -18,91 +18,53 @@ use crate::util::{hint_line, line};
 /// end without asking anything but what only a person knows.
 const CONNECT_HELP: &str = "\
 How it ends (every run, also with --json):
-  status   connected | needs-trust | checking | waiting-for-approval | failed
-  next     run: the exact command to run next, or
-           open: a page a person opens (paste: what they paste there)
+  status   connected | failed
+  next     run: the exact command to run next, when one applies
            why: what it is for, in plain words
   verify   the command that confirms it: cua cloud status <cloud>
   checks   what the check found
-Exit code: 0 connected, 10 the next step is yours (run it), 11 it waits on a
-person (send them `next`), 1 error.
+Exit code: 0 connected, 10 failed with a next command in `next.run`, 1 error.
 
-AWS without a stored key (for agents: follow `next` until connected):
-  1. Ask the person for a monthly budget (US dollars), the region and the
-     largest machine, then run:
-       cua cloud connect aws --oidc --region us-west-2 --budget 200 --max-size 4x16
-  2. status needs-trust: send the person `next.open` (AWS CloudShell, or the
-     CloudFormation quick-create link) and `next.paste`. It creates one
-     stack, cua-spaces: an OIDC provider and the cua-spaces role, scoped to
-     what Cua tags cua-managed=true. No keys. Ask them for the 12-digit AWS
-     account id when it shows CREATE_COMPLETE.
-  3. Run `next.run` (the same command with --account-id <ID> --check). It
-     gets a check token, exchanges it with AWS STS and dry-runs a machine.
-     Nothing is created.
-  4. status connected: done. status waiting-for-approval: an agent made the
-     link (or raised a limit), so a person approves it in the Cua Spaces
-     app; then `cua cloud status aws` says connected.
+Cua's hosted OIDC issuer (--oidc) and synced sealed tokens (--sealed) have been
+retired. Connect clouds using local credentials on this device:
+
+AWS (local AWS CLI sign-in, ~/.aws profile, SSO or assumed role):
+  cua cloud connect aws --region us-west-2 --budget 200 --max-size 4x16
   Verify: cua cloud status aws
 
-Hetzner and Modal: the API token is sealed to your devices (only devices of
-your account open it; Cua's servers keep ciphertext). Ask the person for a
-budget and the token (Hetzner: Read & Write, Cloud Console, Security, API
-tokens; Modal: `modal token new`, given as <token id>:<token secret>), then:
-  cua cloud connect hetzner --token-stdin --region fsn1 --budget 50 --max-size 4x8
-  It seals by default on a device with the account's pool keys when a
-  budget is given; --sealed insists on it, --no-sealed keeps the token on
-  this device only (as before). --sealed without a token seals the one this
-  device already has.
-  Verify: cua cloud status hetzner (its line says which devices can open it)
-
-Google Cloud without a stored key:
-  1. cua cloud connect gcp --oidc --project my-project --region us-central1 --budget 200 --max-size 4x16
-  2. status needs-trust: a person opens `next.open` (Google Cloud Shell with
-     Cua's trust script) and pastes `next.paste`: it creates the workload
-     identity pool cua, its provider, the role cuaSpaces and one binding. No
-     keys, no service accounts. It prints the project number. An agent on a
-     machine signed in to gcloud gets `next.run` instead (the same script).
-  3. Run `next.run` (with --project-number <N> --check): Google's STS
-     exchanges a check token and the role's permissions are checked.
+Google Cloud (local gcloud CLI sign-in, `gcloud auth login`):
+  cua cloud connect gcp --project my-project --region us-central1 --budget 200 --max-size 4x16
   Verify: cua cloud status gcp
 
-Azure (always without a stored key):
-  1. cua cloud connect azure --region westus2 --budget 200 --max-size 4x16
-  2. status needs-trust: a person opens `next.open` (Deploy to Azure) and
-     deploys into resource group cua-spaces: the cua-spaces managed identity
-     trusting Cua's tokens, with Virtual Machine Contributor and Network
-     Contributor on that group only. No keys. Ask for the outputs
-     subscriptionId, tenantId and clientId. An agent on a machine signed in
-     to the az CLI gets `next.run` instead.
-  3. Run `next.run` (with --subscription --tenant --client-id --check):
-     Microsoft Entra exchanges a check token, the resource group is read
-     and a machine is validated.
-  Verify: cua cloud status azure
+Hetzner (Read & Write project API token, Cloud Console -> Security -> API tokens):
+  Pass the token on stdin (--token-stdin), via HCLOUD_TOKEN, or from the hcloud
+  CLI context. It is checked first and saved in this device's Cua credential store.
+  cua cloud connect hetzner --token-stdin --region fsn1 --budget 50 --max-size 4x8
+  Verify: cua cloud status hetzner
 
-Other clouds use their own CLI sign-in on this device.
-`cua cloud trust <cloud>` prints the trust setup file (aws, gcp, azure).
+Modal (local ~/.modal.toml sign-in from `modal token new`):
+  Do not pass --token-stdin for Modal.
+  cua cloud connect modal --budget 50
+  Verify: cua cloud status modal
+
+Azure: currently unavailable (hosted OIDC was retired and Azure CLI sign-in is
+not supported yet).
+
+Re-running `cua cloud connect <cloud>` replaces a stale retired OIDC/sealed link
+and preserves any existing --budget and --max-size you omit. --no-sealed is kept
+as a compatibility flag (local storage is now the default).
 Docs for agents: https://cua.ai/docs/spaces/guides/connect-a-cloud
 
 Examples:
-  # AWS without a stored key: start, then check with the account id
-  cua cloud connect aws --oidc --region us-west-2 --budget 200 --max-size 4x16
-  cua cloud connect aws --oidc --region us-west-2 --budget 200 --max-size 4x16 --account-id 123456789012 --check
-  # Google Cloud without a stored key: start, then check with the project number
-  cua cloud connect gcp --oidc --project my-project --region us-central1 --budget 200
-  cua cloud connect gcp --oidc --project my-project --region us-central1 --budget 200 --project-number 123456789012 --check
-  # Azure: start, then check with the template's outputs
-  cua cloud connect azure --region westus2 --budget 200 --max-size 4x16
-  cua cloud connect azure --region westus2 --budget 200 --subscription 00000000-0000-0000-0000-000000000000 --tenant 11111111-1111-1111-1111-111111111111 --client-id 22222222-2222-2222-2222-222222222222 --check
-  # The cloud CLI's sign-in on this device, with the same limits
+  # AWS: local AWS CLI sign-in (~/.aws)
+  cua cloud connect aws --region us-west-2 --budget 200 --max-size 4x16
   cua cloud connect aws --profile sandbox --region us-west-2 --budget 50 --default
-  cua cloud connect gcp --project my-project --region us-central1
-  cua cloud connect modal --environment spaces
-  # Hetzner: the project's API token on standard input, sealed to your devices
+  # Google Cloud: local gcloud CLI sign-in
+  cua cloud connect gcp --project my-project --region us-central1 --budget 200 --max-size 4x16
+  # Hetzner: Read & Write project API token on stdin, stored locally
   cua cloud connect hetzner --token-stdin --region fsn1 --budget 50 --max-size 4x8
-  # Modal: <token id>:<token secret> on standard input, sealed to your devices
-  cua cloud connect modal --token-stdin --budget 50
-  # Seal the Hetzner token this device already has
-  cua cloud connect hetzner --sealed --budget 50
+  # Modal: local ~/.modal.toml sign-in
+  cua cloud connect modal --environment spaces --budget 50
   # Spaces there delete themselves after 4 hours (default 8; 0: never)
   cua cloud connect aws --ttl-hours 4";
 
@@ -127,11 +89,9 @@ pub struct TargetArgs {
     /// Modal environment (default: the profile's).
     #[arg(long)]
     pub environment: Option<String>,
-    /// Hetzner or Modal: read the API token from stdin (Hetzner: a Read &
-    /// Write project token, otherwise `HCLOUD_TOKEN`, the saved token or the
-    /// hcloud CLI's context; Modal: `<token id>:<token secret>`). Once the
-    /// checks pass it is sealed to your devices, or with --no-sealed saved
-    /// in this device's Cua credential store (Hetzner).
+    /// Hetzner: read a Read & Write project API token from stdin (otherwise
+    /// `HCLOUD_TOKEN`, the saved token or the hcloud CLI's context). Saved in
+    /// this device's Cua credential store once the checks pass.
     #[arg(long)]
     pub token_stdin: bool,
 }
@@ -172,12 +132,10 @@ pub enum CloudCmd {
     },
     /// Connect a cloud account Spaces can be created in. Never prompts and
     /// is safe to run again: every run ends with a status, the next step and
-    /// the command that verifies it. With --oidc, AWS and Google Cloud are
-    /// linked without any key: Cua signs short-lived tokens that your
-    /// account trusts. Azure is always linked that way. Without it, the
-    /// cloud's own CLI sign-in on this device is used (Cua stores only the
-    /// profile, region, project or environment names; Hetzner's API token
-    /// goes to the Cua credential store).
+    /// the command that verifies it. Uses the cloud's own local CLI sign-in on
+    /// this device (Cua stores only the profile, region, project or
+    /// environment names; Hetzner's API token goes to the Cua credential
+    /// store).
     #[command(after_help = CONNECT_HELP)]
     Connect {
         #[command(flatten)]
@@ -190,22 +148,21 @@ pub enum CloudCmd {
         /// down then and `cua cloud sweep --delete` removes it).
         #[arg(long)]
         ttl_hours: Option<u32>,
-        /// Link without a stored key: Cua's issuer signs 15-minute tokens
-        /// your account trusts (AWS, Google Cloud; Azure always).
+        /// Retired: Cua's hosted OIDC issuer has been retired; use local CLI
+        /// credentials instead.
         #[arg(long, conflicts_with_all = ["sealed", "no_sealed"])]
         oidc: bool,
-        /// Hetzner, Modal: seal the API token to your devices (the token
-        /// given on stdin, else the one this device has). The default when
-        /// this device has the account's pool keys and a budget is given.
+        /// Retired: synced sealed tokens have been retired; use local
+        /// credentials instead.
         #[arg(long, conflicts_with = "no_sealed")]
         sealed: bool,
-        /// Hetzner: keep the API token on this device only (in the Cua
-        /// credential store), as before sealing.
+        /// Keep the token on this device only (now the default; kept for
+        /// compatibility).
         #[arg(long)]
         no_sealed: bool,
         /// The most Cua may spend there per calendar month, in US dollars.
         /// New machines are refused once it is reached; stopping and
-        /// deleting always works. Needed with --oidc.
+        /// deleting always works.
         #[arg(long, value_name = "USD")]
         budget: Option<f64>,
         /// The largest machine Cua may create there: vCPUs x GB, for

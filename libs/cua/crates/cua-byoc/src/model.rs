@@ -512,7 +512,8 @@ pub struct ProvisionSpec {
     pub cpus: Option<u32>,
     /// MiB.
     pub memory_mb: Option<u64>,
-    /// The tags every resource of this create carries.
+    /// Tags applied to the per-instance resources of this create (shared,
+    /// reused infrastructure uses [`tags`] directly instead).
     pub tags: BTreeMap<String, String>,
     /// Seconds until it expires (0: never).
     pub ttl_secs: u64,

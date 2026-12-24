@@ -1000,7 +1000,7 @@ fn extract_shortcut_from_name(name: &str) -> Option<String> {
 /// Hit chain (nearest first), each node's bounds `[x, y, w, h]`, and whether
 /// the hit is inside a `Document`.
 pub(crate) type PointShapeChain = (
-    Vec<crate::pointer_shape_map::UiaHitNode>,
+    Vec<cua_driver_core::pointer_shape_map::UiaHitNode>,
     Vec<Option<[f64; 4]>>,
     bool,
 );
@@ -1012,7 +1012,7 @@ const POINT_SHAPE_TIMEOUT: Duration = Duration::from_millis(150);
 const POINT_SHAPE_DOCUMENT_DEPTH: usize = 16;
 
 /// The element under screen point `(sx, sy)` and up to three generic
-/// ancestors, as [`crate::pointer_shape_map::UiaHitNode`]s, plus whether the
+/// ancestors, as [`cua_driver_core::pointer_shape_map::UiaHitNode`]s, plus whether the
 /// hit sits inside a `Document` and each node's bounding rectangle
 /// (`[x, y, w, h]`).
 ///
@@ -1033,7 +1033,7 @@ pub(crate) fn point_shape_chain(sx: i32, sy: i32) -> Option<PointShapeChain> {
 }
 
 fn point_shape_chain_unbounded(sx: i32, sy: i32) -> Option<PointShapeChain> {
-    use crate::pointer_shape_map::{control_type, is_generic_control, UiaHitNode};
+    use cua_driver_core::pointer_shape_map::{control_type, is_generic_control, UiaHitNode};
     use windows::Win32::Foundation::POINT;
     use windows::Win32::UI::Accessibility::{
         IUIAutomationValuePattern, UIA_TextPatternId, UIA_ValuePatternId,

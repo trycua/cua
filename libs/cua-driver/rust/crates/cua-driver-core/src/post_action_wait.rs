@@ -28,13 +28,10 @@ pub const POST_ACTION_WAIT_ARG: &str = "post_action_wait";
 /// therefore accept [`POST_ACTION_WAIT_ARG`].
 pub const POST_ACTION_WAIT_TOOLS: &[&str] = &[
     "click",
-    "double_click",
-    "right_click",
     "drag",
     "scroll",
     "type_text",
     "press_key",
-    "hotkey",
     "set_value",
 ];
 

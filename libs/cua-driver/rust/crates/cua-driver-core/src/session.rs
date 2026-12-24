@@ -1428,9 +1428,7 @@ fn capture_modality_for(tool_name: &str, args: &serde_json::Value) -> Option<Cap
     }
     match tool_name {
         "get_window_state" => Some(CaptureModality::Window),
-        "get_desktop_state" | "get_screen_size" | "get_cursor_position" => {
-            Some(CaptureModality::Desktop)
-        }
+        "get_desktop_state" => Some(CaptureModality::Desktop),
         _ => None,
     }
 }
@@ -3897,20 +3895,6 @@ mod tests {
         .unwrap();
         assert!(page_write.computer_action);
         assert!(!format!("{}", page_write.computer_action).contains("not retained"));
-
-        let page_read = begin_tool_call(
-            "page",
-            &serde_json::json!({
-                "session": "test-action-page-read-EF56",
-                "action": "query_dom",
-                "selector": "private selector"
-            }),
-            true,
-            SessionTransport::McpHttp,
-            SessionClientKind::Mcp,
-        )
-        .unwrap();
-        assert!(!page_read.computer_action);
 
         let state_read = begin_tool_call(
             "get_window_state",

@@ -38,6 +38,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
+use cua_driver_core::agent_cursor::{
+    overlay_unavailable_from_try_send, OverlayHostTracker, OverlayUnavailableReason,
+    DEFAULT_OVERLAY_STARTUP_TIMEOUT,
+};
 use cua_driver_core::cursor_hook::{self, CursorHookEvent};
 
 #[cfg(target_os = "windows")]
@@ -52,6 +56,7 @@ use cursor_overlay::{
 static CMD_TX: OnceLock<std::sync::mpsc::SyncSender<OverlayMsg>> = OnceLock::new();
 static CMD_RX_CELL: Mutex<Option<std::sync::mpsc::Receiver<OverlayMsg>>> = Mutex::new(None);
 static RENDER: Mutex<Option<RenderMap>> = Mutex::new(None);
+static OVERLAY_HOST: OverlayHostTracker = OverlayHostTracker::new();
 
 // ── Arrival-signal channels (one waiter slot per cursor key) ──────────────
 //
@@ -476,6 +481,66 @@ pub fn send_command(key: CursorKey, cmd: OverlayCommand) {
     }
 }
 
+/// Wait for any in-flight overlay startup to settle and verify that the Win32
+/// overlay renderer is live.
+pub async fn ensure_ready() -> Result<(), OverlayUnavailableReason> {
+    OVERLAY_HOST
+        .wait_ready_async(DEFAULT_OVERLAY_STARTUP_TIMEOUT)
+        .await?;
+    #[cfg(target_os = "windows")]
+    if OVERLAY_HWND.load(Ordering::Acquire) == 0 {
+        OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::RendererStopped);
+        return Err(OverlayUnavailableReason::RendererStopped);
+    }
+    Ok(())
+}
+
+/// Enable or disable `key`'s cursor only when a live overlay renderer accepts
+/// the command. Updates `RENDER` alongside the queued command so an immediate
+/// `get_agent_cursor_state` matches the reply instead of racing `WM_TIMER`.
+pub async fn set_enabled(key: CursorKey, enabled: bool) -> Result<(), OverlayUnavailableReason> {
+    if key.is_empty() {
+        return Err(OverlayUnavailableReason::NotEnabledByHost);
+    }
+    if cua_driver_core::agent_cursor::overlay_suppressed(&key) {
+        return Err(OverlayUnavailableReason::SuppressedForSession);
+    }
+    ensure_ready().await?;
+    let result = set_enabled_with(CMD_TX.get(), &RENDER, key, enabled);
+    match result {
+        Ok(()) => {
+            wake_overlay();
+            Ok(())
+        }
+        Err(OverlayUnavailableReason::RendererStopped) => {
+            OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::RendererStopped);
+            Err(OverlayUnavailableReason::RendererStopped)
+        }
+        Err(reason) => Err(reason),
+    }
+}
+
+fn set_enabled_with(
+    sender: Option<&std::sync::mpsc::SyncSender<OverlayMsg>>,
+    render: &Mutex<Option<RenderMap>>,
+    key: CursorKey,
+    enabled: bool,
+) -> Result<(), OverlayUnavailableReason> {
+    let Some(tx) = sender else {
+        return Err(OverlayUnavailableReason::NotEnabledByHost);
+    };
+    let mut guard = render.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = guard.as_mut() else {
+        return Err(OverlayUnavailableReason::RendererStopped);
+    };
+    overlay_unavailable_from_try_send(tx.try_send(OverlayMsg::Cmd(KeyedOverlayCommand {
+        key: key.clone(),
+        cmd: OverlayCommand::SetEnabled(enabled),
+    })))?;
+    let _ = map.apply_command(key, OverlayCommand::SetEnabled(enabled));
+    Ok(())
+}
+
 /// Kick the overlay render timer back to the ACTIVE cadence immediately so a
 /// command enqueued while the loop is parked in the slow IDLE heartbeat is
 /// picked up within ~8ms instead of waiting out the full idle period (issue
@@ -682,11 +747,31 @@ const ARRIVAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 
 #[cfg(test)]
 async fn await_arrival(mut rx: tokio::sync::oneshot::Receiver<()>) -> bool {
-    let limit = cua_driver_core::step_pacing::glide_wait_limit(ARRIVAL_TIMEOUT);
+    let limit = cua_driver_core::pacing::glide_wait_limit(ARRIVAL_TIMEOUT);
     if limit.is_zero() {
         return rx.try_recv().is_ok();
     }
     tokio::time::timeout(limit, rx).await.is_ok()
+}
+
+struct WinOverlayThreadCleanup;
+
+impl Drop for WinOverlayThreadCleanup {
+    fn drop(&mut self) {
+        OVERLAY_HWND.store(0, Ordering::Release);
+        drop(CMD_RX_WIN.lock().ok().and_then(|mut guard| guard.take()));
+        if let Ok(mut guard) = RENDER.lock() {
+            *guard = None;
+        }
+        if let Ok(mut guard) = ARRIVAL_TX.lock() {
+            if let Some(map) = guard.as_mut() {
+                map.clear();
+            }
+        }
+        #[cfg(target_os = "windows")]
+        set_timer_resolution_raised(false);
+        OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::RendererStopped);
+    }
 }
 
 /// Spin up the overlay on a dedicated thread (STA for Win32 message loop).
@@ -694,36 +779,52 @@ async fn await_arrival(mut rx: tokio::sync::oneshot::Receiver<()>) -> bool {
 pub fn run_on_thread() {
     let rx = match CMD_RX_CELL.lock().unwrap().take() {
         Some(r) => r,
-        None => return, // init() not called; overlay disabled
+        None => return, // init() not called or run_on_thread() already started
     };
 
     let cfg = {
         let guard = RENDER.lock().unwrap();
         match &*guard {
             Some(m) => m.template.clone(),
-            None => return,
+            None => {
+                OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::NotEnabledByHost);
+                return;
+            }
         }
     };
 
     if !cfg.enabled {
+        OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::NotEnabledByHost);
         return;
     }
 
+    OVERLAY_HOST.mark_starting();
     let work = move || run_overlay_thread(cfg, rx);
     #[cfg(target_os = "windows")]
     let work = crate::dpi::owned_thread(work);
-    std::thread::Builder::new()
+    if let Err(error) = std::thread::Builder::new()
         .name("cua-overlay-win".into())
         .spawn(move || {
+            let _cleanup = WinOverlayThreadCleanup;
             // Windows message loops must run on the same thread that created the window.
             #[cfg(target_os = "windows")]
             if let Err(error) = work() {
                 tracing::error!("Windows overlay thread refused: {error}");
+                OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::InitializationFailed);
             }
             #[cfg(not(target_os = "windows"))]
-            work();
+            {
+                work();
+                OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::InitializationFailed);
+            }
         })
-        .expect("spawn overlay thread");
+    {
+        tracing::error!("Windows overlay: failed to spawn overlay thread: {error}");
+        if let Ok(mut guard) = RENDER.lock() {
+            *guard = None;
+        }
+        OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::SpawnFailed);
+    }
 }
 
 // ── Animation / render state ──────────────────────────────────────────────
@@ -857,6 +958,11 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
     let virt_y = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
     let virt_w = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
     let virt_h = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
+    if virt_w <= 0 || virt_h <= 0 {
+        tracing::error!("Win32 overlay: virtual screen has non-positive size ({virt_w}x{virt_h})");
+        OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::NoDisplay);
+        return;
+    }
 
     // Update render map with virtual screen bounds.
     {
@@ -911,6 +1017,7 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
 
     if hwnd.is_err() {
         tracing::error!("Win32 overlay: CreateWindowExW failed");
+        OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::InitializationFailed);
         return;
     }
     let hwnd = hwnd.unwrap();
@@ -936,8 +1043,14 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
     // frames (seed glide / startup) are smooth. The WM_TIMER handler drops it
     // to the slow IDLE cadence as soon as every cursor goes quiescent and
     // re-arms ACTIVE the instant a command arrives (issue #1808).
-    unsafe {
-        SetTimer(Some(hwnd), TIMER_ID, TIMER_MS_ACTIVE, None);
+    let timer = unsafe { SetTimer(Some(hwnd), TIMER_ID, TIMER_MS_ACTIVE, None) };
+    if timer == 0 {
+        tracing::error!("Win32 overlay: SetTimer failed");
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::InitializationFailed);
+        return;
     }
     TIMER_PERIOD_MS.store(TIMER_MS_ACTIVE, std::sync::atomic::Ordering::Relaxed);
     // Timer starts ACTIVE, so the 1 ms resolution is needed until the first
@@ -952,6 +1065,7 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
         hwnd_isize: hwnd.0 as isize,
     });
     cursor_hook::declare_cursor_hook_emitter();
+    OVERLAY_HOST.mark_running();
 
     // Standard Win32 message loop.
     let mut msg = MSG::default();
@@ -1765,9 +1879,14 @@ unsafe extern "system" fn wnd_proc(
                         .map(|_| (f64::from(pointer.x), f64::from(pointer.y)));
                     let mut hover_changed = false;
                     let screen = &map.platform;
+                    let screen_frame = screen.frame();
                     for rs in map.cursors.values_mut() {
                         let scale = screen.scale_for_cursor(&rs.core);
-                        hover_changed |= rs.core.update_session_badge_hover_scaled(pointer, scale);
+                        hover_changed |= rs.core.update_session_badge_hover_in_frame(
+                            pointer,
+                            scale,
+                            screen_frame,
+                        );
                     }
 
                     // After ticking: does any cursor still need frame ticks?
@@ -2200,7 +2319,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn direct_and_batched_glides_never_stall_waiting_for_arrival() {
-        use cua_driver_core::step_pacing::{scope, StepPacing};
+        use cua_driver_core::pacing::{scope, StepPacing};
         // The sender stays alive and never fires; cursor motion never blocks.
         let (_tx, rx) = tokio::sync::oneshot::channel::<()>();
         let started = tokio::time::Instant::now();
@@ -3034,5 +3153,89 @@ mod tests {
             !map.needs_frame_tick(),
             "fully faded cursor must be quiescent"
         );
+    }
+
+    #[test]
+    fn set_enabled_with_refuses_when_overlay_cannot_accept_commands() {
+        let render = Mutex::new(Some(empty_map()));
+        assert_eq!(
+            set_enabled_with(None, &render, "s".to_owned(), true),
+            Err(OverlayUnavailableReason::NotEnabledByHost)
+        );
+        assert!(!render
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .cursors
+            .contains_key("s"));
+
+        let (tx, _rx) = std::sync::mpsc::sync_channel::<OverlayMsg>(1);
+        let cleared: Mutex<Option<RenderMap>> = Mutex::new(None);
+        assert_eq!(
+            set_enabled_with(Some(&tx), &cleared, "s".to_owned(), true),
+            Err(OverlayUnavailableReason::RendererStopped)
+        );
+
+        let (tx, rx) = std::sync::mpsc::sync_channel::<OverlayMsg>(1);
+        drop(rx);
+        assert_eq!(
+            set_enabled_with(Some(&tx), &render, "s".to_owned(), false),
+            Err(OverlayUnavailableReason::RendererStopped)
+        );
+        assert!(render.lock().unwrap().as_ref().unwrap().is_enabled("s"));
+
+        let (tx, _rx) = std::sync::mpsc::sync_channel::<OverlayMsg>(1);
+        tx.try_send(OverlayMsg::Wake).unwrap();
+        assert_eq!(
+            set_enabled_with(Some(&tx), &render, "s".to_owned(), false),
+            Err(OverlayUnavailableReason::CommandQueueFull)
+        );
+        assert!(render.lock().unwrap().as_ref().unwrap().is_enabled("s"));
+    }
+
+    #[test]
+    fn set_enabled_with_updates_render_and_queues_command_when_healthy() {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<OverlayMsg>(4);
+        let render = Mutex::new(Some(empty_map()));
+
+        set_enabled_with(Some(&tx), &render, "alpha".to_owned(), false).unwrap();
+        assert!(!render.lock().unwrap().as_ref().unwrap().is_enabled("alpha"));
+        assert!(render.lock().unwrap().as_ref().unwrap().is_enabled("beta"));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(OverlayMsg::Cmd(KeyedOverlayCommand {
+                ref key,
+                cmd: OverlayCommand::SetEnabled(false),
+            })) if key == "alpha"
+        ));
+
+        set_enabled_with(Some(&tx), &render, "alpha".to_owned(), true).unwrap();
+        assert!(render.lock().unwrap().as_ref().unwrap().is_enabled("alpha"));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(OverlayMsg::Cmd(KeyedOverlayCommand {
+                ref key,
+                cmd: OverlayCommand::SetEnabled(true),
+            })) if key == "alpha"
+        ));
+
+        let refusal = OverlayUnavailableReason::NotEnabledByHost
+            .refusal(cua_driver_contract::Platform::Windows);
+        assert_eq!(refusal.is_error, Some(true));
+        let body = refusal.structured_content.unwrap();
+        assert_eq!(body["refusal"]["code"], "facility_unavailable");
+        assert_eq!(body["refusal"]["facility"], "windows_cursor_overlay");
+        assert_eq!(body["refusal"]["reason"], "not_enabled_by_host");
+    }
+
+    #[tokio::test]
+    async fn set_enabled_refuses_human_origin_sessions() {
+        use cua_driver_core::agent_cursor::{forget_input_origin, set_input_origin, InputOrigin};
+        let session = "win-overlay-human-set-enabled";
+        set_input_origin(session, InputOrigin::Human);
+        let result = set_enabled(session.to_owned(), true).await;
+        forget_input_origin(session);
+        assert_eq!(result, Err(OverlayUnavailableReason::SuppressedForSession));
     }
 }

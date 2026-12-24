@@ -172,7 +172,7 @@ pub fn compose_desktop_capture(frame: &super::hyprland::DesktopFrame) -> Result<
     Ok(encoded.into_inner())
 }
 
-/// The output frame plus the monitor list `get_screen_size` reports, in the
+/// The output frame plus the monitor list `get_desktop_state` reports, in the
 /// shape the Hyprland adapter publishes.
 pub fn screen_report() -> Result<(super::hyprland::DesktopFrame, serde_json::Value)> {
     let scene = ipc().scene()?;

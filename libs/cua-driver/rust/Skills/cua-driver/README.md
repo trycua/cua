@@ -79,8 +79,9 @@ repository checkout is required. The installer keeps the flat Markdown layout.
 
 ## Browser model
 
-The packed `browser` tool uses the process selected with `apps` or the
-frontmost supported browser. The driver verifies the process, binds the
+The packed `browser` tool accepts a `pid` or `app` name to select and act
+in the same call. Without a selector it uses the selected or frontmost
+supported browser. The driver verifies the process, binds the
 window and checks access before sending commands to a tab. Each turn
 returns a condensed page view. See [Browser](BROWSER.md) for consent,
 tab selection and the API for each transport.

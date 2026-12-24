@@ -629,12 +629,12 @@ pub fn run(args: &[String]) {
         Ok(parsed) => parsed,
         Err(error) => {
             eprintln!("cua-driver extension: {error:#}");
-            std::process::exit(64);
+            crate::cli::exit(64);
         }
     };
     if let Err(error) = run_inner(&parsed) {
         eprintln!("cua-driver extension: {error:#}");
-        std::process::exit(1);
+        crate::cli::exit(1);
     }
 }
 

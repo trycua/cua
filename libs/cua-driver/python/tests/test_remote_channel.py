@@ -7,6 +7,8 @@ import unittest
 
 from cua_driver import (
     CuaDriver,
+    CursorBadgeSelection,
+    DesktopMetadata,
     DriverError,
     DriverExecutionMode,
     ForeignDriverChannelCapabilities,
@@ -15,8 +17,9 @@ from cua_driver import (
     ForeignDriverChannelIdentity,
     ForeignDriverEnvelopeChannel,
     ForeignDriverResponseEnvelope,
-    GetScreenSizeInput,
+    GetDesktopStateInput,
     SessionPermissionMode,
+    SetAgentCursorInput,
     TrustedSessionOptions,
     connect_remote_channel,
     create_remote_trusted_session,
@@ -127,11 +130,15 @@ class RemoteChannelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request.name, "health_report")
         self.assertEqual(json.loads(request.arguments_json), {"sample": None})
         self.assertGreater(request.deadline_unix_ms, 0)
-        self.assertEqual(
-            (await self.driver.get_screen_size(GetScreenSizeInput(session=None))).text,
-            "carrier response",
+        result = await self.driver.get_desktop_state(
+            GetDesktopStateInput(
+                session=None, screenshot_out_file=None, metadata_only=DesktopMetadata.DISPLAY
+            )
         )
-        self.assertEqual(self.carrier.requests[-1].name, "get_screen_size")
+        self.assertEqual(result.text, "carrier response")
+        request = self.carrier.requests[-1]
+        self.assertEqual(request.name, "get_desktop_state")
+        self.assertEqual(json.loads(request.arguments_json), {"metadata_only": "display"})
         session = await create_remote_trusted_session(self.driver, session_options())
         self.assertEqual((await session.call_tool("health_report", "{}")).text, "carrier response")
         session.close()
@@ -140,6 +147,19 @@ class RemoteChannelTests(unittest.IsolatedAsyncioTestCase):
             await session.call_tool("health_report", "{}")
         await self.driver.shutdown()
         self.assertTrue(self.carrier.closed.is_set())
+
+    async def test_cursor_update_sends_only_the_selected_settings(self):
+        await self.driver.set_agent_cursor(
+            SetAgentCursorInput(
+                session="preview", enabled=False, badge=CursorBadgeSelection(show_session_label=False)
+            )
+        )
+        request = self.carrier.requests[-1]
+        self.assertEqual(request.name, "set_agent_cursor")
+        self.assertEqual(
+            json.loads(request.arguments_json),
+            {"session": "preview", "enabled": False, "badge": {"show_session_label": False}},
+        )
 
     async def test_identity_is_snapshotted_and_bound_identity_must_match(self):
         self.carrier.principal = "changed-after-connect"

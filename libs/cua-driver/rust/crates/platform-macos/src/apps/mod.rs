@@ -1046,10 +1046,10 @@ pub fn frontmost_pid() -> Option<i32> {
 }
 
 /// Activate the app with `pid` at the driver's request (see
-/// [`crate::focus_arbiter::note_intentional`]). Returns `true` if the app was
+/// [`crate::focus_guard::note_intentional`]). Returns `true` if the app was
 /// found and activate was attempted.
 pub fn activate_pid(pid: i32) -> bool {
-    crate::focus_arbiter::note_intentional();
+    cua_driver_core::desktop_state::desktop().note_activation();
     reactivate_app(pid)
 }
 
@@ -1231,28 +1231,6 @@ fn parse_procargs2_argv0(buffer: &[u8]) -> Option<String> {
         .position(|byte| *byte == 0)
         .unwrap_or(argv.len());
     Some(String::from_utf8_lossy(&argv[..end]).into_owned())
-}
-
-/// Format the app list in the same text style as libs/cua-driver.
-pub fn format_app_list(apps: &[AppInfo]) -> String {
-    let running: Vec<&AppInfo> = apps.iter().filter(|a| a.running).collect();
-    let total = apps.len();
-    // Match Swift `ListAppsTool.swift` `summary(_:)` text format 1:1.
-    let mut lines = vec![format!(
-        "✅ Found {} app(s): {} running, {} installed-not-running.",
-        total,
-        running.len(),
-        total - running.len()
-    )];
-    for app in &running {
-        let bundle = app
-            .bundle_id
-            .as_deref()
-            .map(|b| format!(" [{b}]"))
-            .unwrap_or_default();
-        lines.push(format!("- {} (pid {}){}", app.name, app.pid, bundle));
-    }
-    lines.join("\n")
 }
 
 #[cfg(test)]

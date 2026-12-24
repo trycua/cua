@@ -14,7 +14,7 @@
 //!
 //! Callers and hosts that rescale a screenshot can pass
 //! `coordinate_space: {"width": <seen_w>, "height": <seen_h>}` on coordinate
-//! actions (and `zoom`). This module tracks each session's latest actionable
+//! actions. This module tracks each session's latest actionable
 //! delivered screenshot dimensions (and inspects the exact `capture_id`'s
 //! encoded dimensions when one is supplied), validates and strips
 //! `coordinate_space` at dispatch, and scales each axis from the caller's
@@ -37,23 +37,9 @@ use crate::snapshot_store::NATIVE_WINDOW_PIXELS_ARG;
 pub const COORDINATE_SPACE_ARG: &str = "coordinate_space";
 
 /// Tools that accept [`COORDINATE_SPACE_ARG`].
-pub const COORDINATE_SPACE_TOOLS: &[&str] = &[
-    "click",
-    "double_click",
-    "right_click",
-    "drag",
-    "scroll",
-    "move_cursor",
-    "type_text",
-    "press_key",
-    "hotkey",
-    "zoom",
-    "mouse_button_down",
-    "mouse_button_up",
-    "mouse_drag",
-];
+pub const COORDINATE_SPACE_TOOLS: &[&str] = &["click", "drag", "scroll", "type_text", "press_key"];
 
-/// Most window or zoom frames retained per session; the oldest entry is evicted past this.
+/// Most window frames retained per session; the oldest entry is evicted past this.
 const MAX_WINDOWS_PER_SESSION: usize = 128;
 
 /// A caller-declared coordinate grid `(width, height)` with top-left origin.
@@ -71,21 +57,11 @@ struct RecordedWindowFrame {
     seq: u64,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct RecordedZoomFrame {
-    pid: Option<i64>,
-    width: f64,
-    height: f64,
-    seq: u64,
-}
-
 #[derive(Default)]
 struct SessionFrames {
     next_seq: u64,
     windows: HashMap<(i64, u64), RecordedWindowFrame>,
     desktop: Option<(f64, f64)>,
-    zooms: HashMap<u64, RecordedZoomFrame>,
-    held_window: Option<(i64, u64)>,
 }
 
 impl SessionFrames {
@@ -111,14 +87,6 @@ impl SessionFrames {
                 .map(|(k, _)| *k)
             {
                 self.windows.remove(&oldest);
-                let (_, evicted_window_id) = oldest;
-                if !self
-                    .windows
-                    .keys()
-                    .any(|&(_, wid)| wid == evicted_window_id)
-                {
-                    self.zooms.remove(&evicted_window_id);
-                }
             }
         }
         let seq = self.next_seq();
@@ -133,34 +101,8 @@ impl SessionFrames {
         );
     }
 
-    fn insert_zoom(&mut self, window_id: u64, pid: Option<i64>, width: f64, height: f64) {
-        if !self.zooms.contains_key(&window_id) && self.zooms.len() >= MAX_WINDOWS_PER_SESSION {
-            if let Some(oldest) = self
-                .zooms
-                .iter()
-                .min_by_key(|(_, frame)| frame.seq)
-                .map(|(k, _)| *k)
-            {
-                self.zooms.remove(&oldest);
-            }
-        }
-        let seq = self.next_seq();
-        self.zooms.insert(
-            window_id,
-            RecordedZoomFrame {
-                pid,
-                width,
-                height,
-                seq,
-            },
-        );
-    }
-
     fn is_empty(&self) -> bool {
-        self.windows.is_empty()
-            && self.desktop.is_none()
-            && self.zooms.is_empty()
-            && self.held_window.is_none()
+        self.windows.is_empty() && self.desktop.is_none()
     }
 }
 
@@ -293,10 +235,7 @@ pub fn parse(tool: &str, args: &Value) -> Result<Option<CoordinateSpace>, ToolRe
 /// [`crate::session::is_session_ended`] atomically inside the lock so a call
 /// finishing after session teardown cannot resurrect retired state.
 pub fn record_tool_result(tool: &str, args: &Value, structured: Option<&Value>) {
-    if !matches!(
-        tool,
-        "get_window_state" | "get_desktop_state" | "zoom" | "mouse_button_down" | "mouse_button_up"
-    ) {
+    if !matches!(tool, "get_window_state" | "get_desktop_state") {
         return;
     }
     let Some(key) = session_key(args) else {
@@ -310,9 +249,6 @@ pub fn record_tool_result(tool: &str, args: &Value, structured: Option<&Value>) 
     match tool {
         "get_window_state" => record_window_state(&mut map, key, args, structured),
         "get_desktop_state" => record_desktop_state(&mut map, key, structured),
-        "zoom" => record_zoom(&mut map, key, args, structured),
-        "mouse_button_down" => record_mouse_down(&mut map, key, args),
-        "mouse_button_up" => record_mouse_up(&mut map, key),
         _ => {}
     }
     if map.get(key).is_some_and(SessionFrames::is_empty) {
@@ -355,16 +291,11 @@ fn record_window_state(
     if let Some((width, height)) = shot {
         let entry = map.entry(session.to_owned()).or_default();
         entry.insert_window(pid, window_id, width, height, window_size);
-        // A fresh screenshot replaces any earlier zoom of this window.
-        entry.zooms.remove(&window_id);
         return;
     }
     let Some(entry) = map.get_mut(session) else {
         return;
     };
-    // Reads without a fresh screenshot clear any stored zoom context in
-    // SnapshotStore too.
-    entry.zooms.remove(&window_id);
     let screenshot_failed = structured.get("screenshot_error").is_some()
         || structured.get("screenshot_frame_valid") == Some(&Value::Bool(false));
     if screenshot_failed {
@@ -406,48 +337,6 @@ fn record_desktop_state(
     }
 }
 
-fn record_zoom(
-    map: &mut HashMap<String, SessionFrames>,
-    session: &str,
-    args: &Value,
-    structured: Option<&Value>,
-) {
-    let Some(window_id) = args.get("window_id").and_then(Value::as_u64) else {
-        return;
-    };
-    let Some((width, height)) =
-        structured.and_then(|s| positive_f64(s.get("width")).zip(positive_f64(s.get("height"))))
-    else {
-        return;
-    };
-    let entry = map.entry(session.to_owned()).or_default();
-    let pid = args.get("pid").and_then(Value::as_i64).or_else(|| {
-        let mut matches = entry
-            .windows
-            .keys()
-            .filter_map(|&(p, wid)| (wid == window_id).then_some(p));
-        let first = matches.next()?;
-        matches.next().is_none().then_some(first)
-    });
-    entry.insert_zoom(window_id, pid, width, height);
-}
-
-fn record_mouse_down(map: &mut HashMap<String, SessionFrames>, session: &str, args: &Value) {
-    let (Some(pid), Some(window_id)) = (
-        args.get("pid").and_then(Value::as_i64),
-        args.get("window_id").and_then(Value::as_u64),
-    ) else {
-        return;
-    };
-    map.entry(session.to_owned()).or_default().held_window = Some((pid, window_id));
-}
-
-fn record_mouse_up(map: &mut HashMap<String, SessionFrames>, session: &str) {
-    if let Some(entry) = map.get_mut(session) {
-        entry.held_window = None;
-    }
-}
-
 /// Forget a session's recorded screenshot frames (the session ended).
 pub fn forget_session(session: &str) {
     store()
@@ -459,7 +348,6 @@ pub fn forget_session(session: &str) {
 fn coordinate_pairs(tool: &str) -> &'static [(&'static str, &'static str)] {
     match tool {
         "drag" => &[("from_x", "from_y"), ("to_x", "to_y")],
-        "zoom" => &[("x1", "y1"), ("x2", "y2")],
         _ => &[("x", "y")],
     }
 }
@@ -501,17 +389,10 @@ pub fn map_args(
         return Ok(());
     }
 
-    let from_zoom = args.get("from_zoom").and_then(Value::as_bool) == Some(true);
     let has_capture_id = args.get("capture_id").is_some_and(|v| !v.is_null());
-    if has_capture_id && from_zoom {
-        return Err(invalid_arguments(
-            tool,
-            "coordinate_space cannot be combined with both capture_id and from_zoom",
-        ));
-    }
 
     let Some((target_w, target_h)) =
-        resolve_target_dimensions(tool, args, capture_service, from_zoom, has_capture_id)?
+        resolve_target_dimensions(tool, args, capture_service, has_capture_id)?
     else {
         // Invalid, unknown, or expired capture_id: defer to the platform
         // adapter so it emits its exact canonical capture refusal without
@@ -571,7 +452,6 @@ fn resolve_target_dimensions(
     tool: &str,
     args: &Value,
     capture_service: &CaptureService,
-    from_zoom: bool,
     has_capture_id: bool,
 ) -> Result<Option<(f64, f64)>, ToolResult> {
     if has_capture_id {
@@ -611,30 +491,6 @@ fn resolve_target_dimensions(
     let map = store().lock().unwrap_or_else(|e| e.into_inner());
     let session = map.get(key);
 
-    let (eff_pid, eff_window_id) = match (pid, window_id) {
-        (None, None) if matches!(tool, "mouse_drag" | "mouse_button_up") => session
-            .and_then(|s| s.held_window)
-            .map_or((None, None), |(p, w)| (Some(p), Some(w))),
-        other => other,
-    };
-
-    if from_zoom {
-        let zoom = session.and_then(|s| resolve_zoom_frame(s, eff_pid, eff_window_id));
-        return match zoom {
-            Some(dims) => Ok(Some(dims)),
-            None => Err(ToolResult::error(
-                "The zoom coordinate context is missing or was replaced by a newer snapshot, so \
-                 coordinate_space cannot be mapped. Call get_window_state and zoom again on the \
-                 same session before using from_zoom coordinates.",
-            )
-            .with_structured(json!({
-                "code": "zoom_context_missing",
-                "pid": eff_pid,
-                "window_id": eff_window_id,
-            }))),
-        };
-    }
-
     if desktop {
         return match session.and_then(|s| s.desktop) {
             Some(dims) => Ok(Some(dims)),
@@ -651,7 +507,7 @@ fn resolve_target_dimensions(
         };
     }
 
-    match (eff_pid, eff_window_id) {
+    match (pid, window_id) {
         (Some(p), Some(w)) => {
             if let Some(frame) = session.and_then(|s| s.windows.get(&(p, w))) {
                 Ok(Some((frame.width, frame.height)))
@@ -738,31 +594,6 @@ fn resolve_target_dimensions(
             None,
         )),
     }
-}
-
-fn resolve_zoom_frame(
-    session: &SessionFrames,
-    pid: Option<i64>,
-    window_id: Option<u64>,
-) -> Option<(f64, f64)> {
-    if let Some(w) = window_id {
-        let frame = session.zooms.get(&w)?;
-        if let (Some(want), Some(have)) = (pid, frame.pid) {
-            if want != have {
-                return None;
-            }
-        }
-        return Some((frame.width, frame.height));
-    }
-    let pid = pid?;
-    let mut matches = session
-        .zooms
-        .values()
-        .filter_map(|frame| (frame.pid == Some(pid)).then_some((frame.width, frame.height)));
-    let first = matches.next()?;
-    matches
-        .all(|(w, h)| (w - first.0).abs() < 1e-9 && (h - first.1).abs() < 1e-9)
-        .then_some(first)
 }
 
 #[cfg(test)]
@@ -860,7 +691,7 @@ mod tests {
                         "properties": properties,
                         "additionalProperties": false,
                     }),
-                    read_only: matches!(name, "get_window_state" | "get_desktop_state" | "zoom"),
+                    read_only: matches!(name, "get_window_state" | "get_desktop_state"),
                     destructive: false,
                     idempotent: false,
                     open_world: false,
@@ -1375,7 +1206,7 @@ mod tests {
     }
 
     #[test]
-    fn drag_zoom_from_zoom_held_mouse_and_element_token_paths() {
+    fn drag_and_element_token_paths() {
         let sid = "cs-test-tools";
         let captures = CaptureService::default();
         record_tool_result(
@@ -1405,83 +1236,6 @@ mod tests {
         approx(drag["from_y"].as_f64().unwrap(), 60.0);
         approx(drag["to_x"].as_f64().unwrap(), 400.0);
         approx(drag["to_y"].as_f64().unwrap(), 300.0);
-
-        // zoom scales (x1, y1, x2, y2) with pid omitted (unique window_id).
-        let mut zoom = json!({
-            "_session_id": sid, "window_id": 22,
-            "x1": 10.0, "y1": 20.0, "x2": 110.0, "y2": 120.0,
-        });
-        map_args(
-            "zoom",
-            &mut zoom,
-            &captures,
-            CoordinateSpace {
-                width: 500.0,
-                height: 300.0,
-            },
-        )
-        .unwrap();
-        approx(zoom["x1"].as_f64().unwrap(), 20.0);
-        approx(zoom["y2"].as_f64().unwrap(), 240.0);
-
-        // Record zoom output (500x400), then click from_zoom against rescaled 250x200.
-        record_tool_result(
-            "zoom",
-            &json!({"_session_id": sid, "window_id": 22}),
-            Some(&json!({"width": 500, "height": 400, "format": "jpeg"})),
-        );
-        let mut from_zoom = json!({
-            "_session_id": sid, "pid": 11, "from_zoom": true, "x": 40.0, "y": 50.0,
-        });
-        map_args(
-            "click",
-            &mut from_zoom,
-            &captures,
-            CoordinateSpace {
-                width: 250.0,
-                height: 200.0,
-            },
-        )
-        .unwrap();
-        approx(from_zoom["x"].as_f64().unwrap(), 80.0);
-        approx(from_zoom["y"].as_f64().unwrap(), 100.0);
-
-        // mouse_button_down records held window so mouse_drag / mouse_button_up
-        // can omit pid/window_id.
-        record_tool_result(
-            "mouse_button_down",
-            &json!({"_session_id": sid, "pid": 11, "window_id": 22, "x": 10, "y": 10}),
-            Some(&json!({})),
-        );
-        let mut mdrag = json!({"_session_id": sid, "x": 75.0, "y": 45.0});
-        map_args(
-            "mouse_drag",
-            &mut mdrag,
-            &captures,
-            CoordinateSpace {
-                width: 500.0,
-                height: 300.0,
-            },
-        )
-        .unwrap();
-        approx(mdrag["x"].as_f64().unwrap(), 150.0);
-        approx(mdrag["y"].as_f64().unwrap(), 90.0);
-        record_tool_result(
-            "mouse_button_up",
-            &json!({"_session_id": sid}),
-            Some(&json!({})),
-        );
-        let mut after_up = json!({"_session_id": sid, "x": 75.0, "y": 45.0});
-        assert!(map_args(
-            "mouse_drag",
-            &mut after_up,
-            &captures,
-            CoordinateSpace {
-                width: 500.0,
-                height: 300.0
-            },
-        )
-        .is_err());
 
         // Element-token call with coordinate_space strips it and succeeds.
         let mut token_click = json!({
@@ -1518,30 +1272,6 @@ mod tests {
         .unwrap();
         assert_eq!(native["x"], 12.0);
         assert_eq!(native["y"], 34.0);
-
-        // Fresh get_window_state clears zoom context.
-        record_tool_result(
-            "get_window_state",
-            &json!({"_session_id": sid, "pid": 11, "window_id": 22}),
-            Some(
-                &json!({"pid": 11, "window_id": 22, "screenshot_width": 1000, "screenshot_height": 600}),
-            ),
-        );
-        let mut stale_zoom = json!({"_session_id": sid, "pid": 11, "window_id": 22, "from_zoom": true, "x": 1.0, "y": 1.0});
-        let err = map_args(
-            "click",
-            &mut stale_zoom,
-            &captures,
-            CoordinateSpace {
-                width: 250.0,
-                height: 200.0,
-            },
-        )
-        .unwrap_err();
-        assert_eq!(
-            err.structured_content.unwrap()["code"],
-            "zoom_context_missing"
-        );
 
         forget_session(sid);
     }
@@ -1776,11 +1506,6 @@ mod tests {
             &json!({"_session_id": sid}),
             Some(&json!({"screenshot_width": 2000, "screenshot_height": 1000})),
         );
-        record_tool_result(
-            "zoom",
-            &json!({"_session_id": sid, "pid": 4, "window_id": 8}),
-            Some(&json!({"width": 600, "height": 400})),
-        );
 
         let mut win_click = json!({
             "_session_id": sid,
@@ -1805,19 +1530,6 @@ mod tests {
         approx(desk_click["x"].as_f64().unwrap(), 200.0);
         approx(desk_click["y"].as_f64().unwrap(), 100.0);
 
-        let mut zoom_click = json!({
-            "_session_id": sid,
-            "pid": 4,
-            "window_id": 8,
-            "from_zoom": true,
-            "capture_id": null,
-            "x": 30.0,
-            "y": 20.0,
-        });
-        map_args("click", &mut zoom_click, &captures, half(300.0, 200.0)).unwrap();
-        approx(zoom_click["x"].as_f64().unwrap(), 60.0);
-        approx(zoom_click["y"].as_f64().unwrap(), 40.0);
-
         for bad in [json!(123), json!(true), json!([]), json!({})] {
             let mut click = json!({
                 "_session_id": sid,
@@ -1838,76 +1550,6 @@ mod tests {
             assert_eq!(click["x"], 50.0, "{bad}");
             assert_eq!(click["y"], 25.0, "{bad}");
         }
-
-        forget_session(sid);
-    }
-
-    #[test]
-    fn held_window_resolves_from_zoom_drag_and_button_up_without_target_ids() {
-        let sid = "cs-test-held-zoom";
-        let captures = CaptureService::default();
-        let zoom_space = CoordinateSpace {
-            width: 250.0,
-            height: 200.0,
-        };
-        record_tool_result(
-            "get_window_state",
-            &json!({"_session_id": sid, "pid": 31, "window_id": 42}),
-            Some(
-                &json!({"pid": 31, "window_id": 42, "screenshot_width": 1000, "screenshot_height": 600}),
-            ),
-        );
-        record_tool_result(
-            "mouse_button_down",
-            &json!({"_session_id": sid, "pid": 31, "window_id": 42, "x": 10, "y": 10}),
-            Some(&json!({})),
-        );
-        record_tool_result(
-            "zoom",
-            &json!({"_session_id": sid, "window_id": 42}),
-            Some(&json!({"width": 500, "height": 400})),
-        );
-
-        let mut drag = json!({
-            "_session_id": sid,
-            "from_zoom": true,
-            "x": 40.0,
-            "y": 50.0,
-            "coordinate_space": {"width": 250, "height": 200},
-        });
-        let space = parse("mouse_drag", &drag).unwrap().unwrap();
-        map_args("mouse_drag", &mut drag, &captures, space).unwrap();
-        approx(drag["x"].as_f64().unwrap(), 80.0);
-        approx(drag["y"].as_f64().unwrap(), 100.0);
-
-        let mut up = json!({
-            "_session_id": sid,
-            "from_zoom": true,
-            "x": 60.0,
-            "y": 75.0,
-            "coordinate_space": {"width": 250, "height": 200},
-        });
-        let space = parse("mouse_button_up", &up).unwrap().unwrap();
-        map_args("mouse_button_up", &mut up, &captures, space).unwrap();
-        approx(up["x"].as_f64().unwrap(), 120.0);
-        approx(up["y"].as_f64().unwrap(), 150.0);
-
-        record_tool_result(
-            "mouse_button_up",
-            &json!({"_session_id": sid}),
-            Some(&json!({})),
-        );
-        let mut after_up = json!({
-            "_session_id": sid,
-            "from_zoom": true,
-            "x": 40.0,
-            "y": 50.0,
-        });
-        let err = map_args("mouse_drag", &mut after_up, &captures, zoom_space).unwrap_err();
-        assert_eq!(
-            err.structured_content.unwrap()["code"],
-            "zoom_context_missing"
-        );
 
         forget_session(sid);
     }
@@ -1983,180 +1625,5 @@ mod tests {
         }
 
         forget_session(sid);
-    }
-
-    #[test]
-    fn held_window_is_shared_across_cursor_id_omission_and_cleared_on_button_up() {
-        let sid = "cs-test-held-cursor-id";
-        let captures = CaptureService::default();
-        let space = CoordinateSpace {
-            width: 500.0,
-            height: 250.0,
-        };
-        record_tool_result(
-            "get_window_state",
-            &json!({"_session_id": sid, "pid": 21, "window_id": 32}),
-            Some(
-                &json!({"pid": 21, "window_id": 32, "screenshot_width": 1000, "screenshot_height": 500}),
-            ),
-        );
-        record_tool_result(
-            "mouse_button_down",
-            &json!({"_session_id": sid, "pid": 21, "window_id": 32, "cursor_id": "c1"}),
-            Some(&json!({})),
-        );
-
-        let mut drag = json!({"_session_id": sid, "x": 50.0, "y": 25.0});
-        map_args("mouse_drag", &mut drag, &captures, space).unwrap();
-        approx(drag["x"].as_f64().unwrap(), 100.0);
-        approx(drag["y"].as_f64().unwrap(), 50.0);
-
-        let mut up = json!({"_session_id": sid, "x": 60.0, "y": 30.0});
-        map_args("mouse_button_up", &mut up, &captures, space).unwrap();
-        approx(up["x"].as_f64().unwrap(), 120.0);
-        approx(up["y"].as_f64().unwrap(), 60.0);
-
-        record_tool_result(
-            "mouse_button_up",
-            &json!({"_session_id": sid}),
-            Some(&json!({})),
-        );
-        let held = store().lock().unwrap().get(sid).and_then(|s| s.held_window);
-        assert_eq!(held, None);
-        let mut after_up = json!({"_session_id": sid, "x": 50.0, "y": 25.0});
-        let err = map_args("mouse_drag", &mut after_up, &captures, space).unwrap_err();
-        assert_eq!(
-            err.structured_content.unwrap()["code"],
-            "screenshot_context_missing"
-        );
-        forget_session(sid);
-
-        let only_held = "cs-test-held-only";
-        record_tool_result(
-            "mouse_button_down",
-            &json!({"_session_id": only_held, "pid": 21, "window_id": 32, "cursor_id": "c1"}),
-            Some(&json!({})),
-        );
-        assert!(has_session(only_held));
-        record_tool_result(
-            "mouse_button_up",
-            &json!({"_session_id": only_held}),
-            Some(&json!({})),
-        );
-        assert!(!has_session(only_held));
-    }
-
-    #[test]
-    fn zooms_are_bounded_and_pruned_on_window_eviction() {
-        let cap_sid = "cs-test-zoom-cap";
-        let captures = CaptureService::default();
-        let space = CoordinateSpace {
-            width: 100.0,
-            height: 100.0,
-        };
-
-        for wid in 0..MAX_WINDOWS_PER_SESSION as u64 {
-            record_tool_result(
-                "zoom",
-                &json!({"_session_id": cap_sid, "window_id": wid}),
-                Some(&json!({"width": 200, "height": 200})),
-            );
-        }
-        // Refresh window 0 so window 1 becomes the oldest zoom entry.
-        record_tool_result(
-            "zoom",
-            &json!({"_session_id": cap_sid, "window_id": 0}),
-            Some(&json!({"width": 300, "height": 300})),
-        );
-        for wid in (MAX_WINDOWS_PER_SESSION as u64)..(MAX_WINDOWS_PER_SESSION as u64 + 5) {
-            record_tool_result(
-                "zoom",
-                &json!({"_session_id": cap_sid, "window_id": wid}),
-                Some(&json!({"width": 200, "height": 200})),
-            );
-        }
-        let zoom_count = store()
-            .lock()
-            .unwrap()
-            .get(cap_sid)
-            .map(|s| s.zooms.len())
-            .unwrap();
-        assert_eq!(zoom_count, MAX_WINDOWS_PER_SESSION);
-
-        let mut kept = json!({"_session_id": cap_sid, "window_id": 0, "from_zoom": true, "x": 10.0, "y": 10.0});
-        map_args("click", &mut kept, &captures, space).unwrap();
-        approx(kept["x"].as_f64().unwrap(), 30.0);
-
-        for evicted in 1..6u64 {
-            let mut click = json!({"_session_id": cap_sid, "window_id": evicted, "from_zoom": true, "x": 10.0, "y": 10.0});
-            let err = map_args("click", &mut click, &captures, space).unwrap_err();
-            assert_eq!(
-                err.structured_content.unwrap()["code"],
-                "zoom_context_missing",
-                "window {evicted} should have been evicted"
-            );
-        }
-        forget_session(cap_sid);
-
-        // Evicting a window prunes its zoom only when no other pid still holds that window_id.
-        let evict_sid = "cs-test-zoom-window-evict";
-        let record_win = |pid: i64, wid: u64| {
-            record_tool_result(
-                "get_window_state",
-                &json!({"_session_id": evict_sid, "pid": pid, "window_id": wid}),
-                Some(
-                    &json!({"pid": pid, "window_id": wid, "screenshot_width": 400, "screenshot_height": 400}),
-                ),
-            );
-        };
-        record_win(1, 100);
-        record_tool_result(
-            "zoom",
-            &json!({"_session_id": evict_sid, "pid": 1, "window_id": 100}),
-            Some(&json!({"width": 200, "height": 200})),
-        );
-        record_win(2, 200);
-        record_win(3, 200);
-        record_tool_result(
-            "zoom",
-            &json!({"_session_id": evict_sid, "pid": 3, "window_id": 200}),
-            Some(&json!({"width": 200, "height": 200})),
-        );
-        for i in 0..(MAX_WINDOWS_PER_SESSION - 2) as u64 {
-            record_win(1, 1000 + i);
-        }
-
-        // (1, 100) was evicted and no other entry shares window_id 100.
-        let mut z100 = json!({"_session_id": evict_sid, "pid": 1, "window_id": 100, "from_zoom": true, "x": 10.0, "y": 10.0});
-        let err = map_args("click", &mut z100, &captures, space).unwrap_err();
-        assert_eq!(
-            err.structured_content.unwrap()["code"],
-            "zoom_context_missing"
-        );
-
-        // Evict (2, 200); (3, 200) remains, so window_id 200's zoom stays intact.
-        record_win(1, 2000);
-        let mut z200 = json!({"_session_id": evict_sid, "pid": 3, "window_id": 200, "from_zoom": true, "x": 10.0, "y": 10.0});
-        map_args("click", &mut z200, &captures, space).unwrap();
-        approx(z200["x"].as_f64().unwrap(), 20.0);
-
-        // Evict (3, 200); no entry shares window_id 200, so its zoom is pruned.
-        record_win(1, 2001);
-        let mut z200_gone = json!({"_session_id": evict_sid, "pid": 3, "window_id": 200, "from_zoom": true, "x": 10.0, "y": 10.0});
-        let err = map_args("click", &mut z200_gone, &captures, space).unwrap_err();
-        assert_eq!(
-            err.structured_content.unwrap()["code"],
-            "zoom_context_missing"
-        );
-
-        let (win_count, zoom_count) = store()
-            .lock()
-            .unwrap()
-            .get(evict_sid)
-            .map(|s| (s.windows.len(), s.zooms.len()))
-            .unwrap();
-        assert_eq!(win_count, MAX_WINDOWS_PER_SESSION);
-        assert_eq!(zoom_count, 0);
-        forget_session(evict_sid);
     }
 }

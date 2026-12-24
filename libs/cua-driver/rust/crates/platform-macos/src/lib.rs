@@ -41,8 +41,6 @@ mod events;
 #[cfg(target_os = "macos")]
 pub mod fast_path_guard;
 #[cfg(target_os = "macos")]
-pub mod focus_arbiter;
-#[cfg(target_os = "macos")]
 pub mod focus_guard;
 #[cfg(target_os = "macos")]
 pub mod focus_steal;
@@ -57,8 +55,6 @@ pub mod permissions;
 #[cfg(target_os = "macos")]
 #[cfg(target_os = "macos")]
 pub mod pointer_shape;
-/// AX role -> cursor shape table for the presence hit-test (pure, every host).
-pub mod pointer_shape_map;
 #[cfg(target_os = "macos")]
 pub mod recording_hooks;
 #[cfg(target_os = "macos")]
@@ -140,8 +136,16 @@ pub fn register_tools_with_cursor_and_provider(
 ) -> ToolRegistry {
     #[cfg(target_os = "macos")]
     {
+        let graphic_access = session::has_graphic_access();
+        let cursor_overlay_unavailable_reason = if !cfg.enabled {
+            Some(cua_driver_core::agent_cursor::OverlayUnavailableReason::NotEnabledByHost)
+        } else if !graphic_access {
+            Some(cua_driver_core::agent_cursor::OverlayUnavailableReason::NoGraphicAccess)
+        } else {
+            None
+        };
         let cursor_overlay_available =
-            cursor_overlay_facility_available(cfg.enabled, session::has_graphic_access());
+            cursor_overlay_facility_available(cfg.enabled, graphic_access);
         if cursor_overlay_available {
             cursor::overlay::init(cfg);
         }
@@ -153,7 +157,7 @@ pub fn register_tools_with_cursor_and_provider(
             cursor::shape::install();
         }
         // This adapter drives `push_cursor_event` from the cursor write path in
-        // `cursor::state`, so declare cursor tracking as supported. The Windows
+        // the shared cursor registry, so declare cursor tracking as supported. The Windows
         // adapter makes no such declaration, which is how an embedder
         // learns it must publish the limitation instead of waiting for events
         // that will never arrive. Unconditional: emission depends on the
@@ -163,9 +167,10 @@ pub fn register_tools_with_cursor_and_provider(
         // display sleep do not lock the session mid-task.
         display_awake::install();
         let mut r = ToolRegistry::new_with_protected_consent_provider(provider);
-        tools::register_all(
+        tools::register_all_with_overlay_reason(
             &mut r,
             cursor_overlay_available,
+            cursor_overlay_unavailable_reason,
             host_owns_permission_ux,
             host_bundle_id,
         );

@@ -618,7 +618,8 @@ impl DesktopBackend for ToolBackend {
                 arguments.insert("scope".into(), "desktop".into());
                 arguments.insert("x".into(), (point.0 * scale).into());
                 arguments.insert("y".into(), (point.1 * scale).into());
-                "move_cursor"
+                arguments.insert("button".into(), "none".into());
+                "click"
             }
             PointerAction::Drag { path, button, modifiers } => {
                 let end = *path.last().ok_or_else(|| unsupported("a drag needs at least one further point"))?;
@@ -723,8 +724,10 @@ impl DesktopBackend for ToolBackend {
                 ("press_key", (*repeat).clamp(1, 100))
             }
             KeyAction::Hotkey { keys } => {
-                arguments.insert("keys".into(), json!(keys));
-                ("hotkey", 1)
+                let (key, modifiers) = keys.split_last().ok_or_else(|| unsupported("a shortcut needs a key"))?;
+                arguments.insert("key".into(), key.as_str().into());
+                arguments.insert("modifiers".into(), json!(modifiers));
+                ("press_key", 1)
             }
             KeyAction::Down { .. } | KeyAction::Up { .. } => {
                 return Err(unsupported(format!(
@@ -743,7 +746,7 @@ impl DesktopBackend for ToolBackend {
     }
 
     fn cursor_position(&self) -> Result<(f64, f64), ProviderError> {
-        let position = self.invoke("get_cursor_position", json!({}))?;
+        let position = self.invoke("get_desktop_state", json!({"metadata_only":"pointer"}))?;
         let scale = self.scale_at((0.0, 0.0));
         Ok((
             number(&position, "x") / scale,
@@ -1270,7 +1273,9 @@ mod tests {
                     { "element_index": 1, "element_token": "s1:1", "role": "AXTextField", "label": "Name", "value": "abc", "depth": 1, "parent_index": 0 },
                     { "role": "AXStaticText", "label": "Observed only", "depth": 1 }
                 ]}),
-                "get_cursor_position" => json!({ "x": 200, "y": 100 }),
+                "get_desktop_state" if arguments["metadata_only"] == "pointer" => {
+                    json!({ "x": 200, "y": 100 })
+                }
                 _ => json!({ "summary": format!("{name} ok") }),
             })
         }
@@ -1424,6 +1429,22 @@ mod tests {
             (json!(20.0), json!(80.0))
         );
 
+        backend
+            .pointer(
+                None,
+                DeliveryRequest::Auto,
+                (20.0, 30.0),
+                &PointerAction::Move,
+            )
+            .unwrap();
+        let (name, arguments) = last_call(&tools);
+        assert_eq!(name, "click");
+        assert_eq!(arguments["button"], "none");
+        assert!(arguments.get("count").is_none());
+        assert_eq!(arguments["scope"], "desktop");
+        assert_eq!(arguments["x"], 40.0);
+        assert_eq!(backend.cursor_position().unwrap(), (100.0, 50.0));
+
         let error = backend
             .pointer(
                 None,
@@ -1512,7 +1533,9 @@ mod tests {
             )
             .unwrap();
         let (name, arguments) = last_call(&tools);
-        assert_eq!(name, "hotkey");
+        assert_eq!(name, "press_key");
+        assert_eq!(arguments["key"], "w");
+        assert_eq!(arguments["modifiers"], json!(["cmd"]));
         assert_eq!(arguments["scope"], json!("desktop"));
         assert!(arguments.get("pid").is_none(), "{arguments}");
     }

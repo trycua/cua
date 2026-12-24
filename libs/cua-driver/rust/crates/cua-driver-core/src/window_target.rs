@@ -66,7 +66,7 @@ pub type DesktopPointWindowResolver =
 
 /// `pid` -> the window a pid-only action without a point should mean: the
 /// pid's currently active (focused) window, else its topmost on-screen one.
-/// Keyboard actions (`type_text`, `hotkey`, `press_key`) name no point, and a
+/// Keyboard actions (`type_text`, `press_key`) name no point, and a
 /// multi-window app (GIMP + docks) otherwise refused every one of them.
 pub type PidFallbackWindowResolver = Arc<dyn Fn(i64) -> Option<u64> + Send + Sync + 'static>;
 

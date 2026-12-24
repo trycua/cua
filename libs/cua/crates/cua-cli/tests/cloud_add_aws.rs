@@ -28,6 +28,40 @@ async fn cloud_add_aws_help_succeeds() {
     assert!(o.stdout.contains("--down"), "{o:?}");
 }
 
+#[tokio::test]
+async fn cloud_add_aws_help_describes_tag_scope() {
+    let h = isolated_aws_home();
+    for flag in ["-h", "--help"] {
+        let o = h.run(&["cloud", "add", "aws", flag]).await;
+        o.ok();
+        let flat = o.stdout.split_whitespace().collect::<Vec<_>>().join(" ");
+        let tag_help = flat
+            .split("--tag <KEY=VALUE>")
+            .nth(1)
+            .expect("--tag entry in help");
+        assert!(
+            !tag_help.contains("every resource"),
+            "{flag}: must not overstate tag scope: {tag_help}"
+        );
+        for phrase in [
+            "EC2 instance",
+            "root EBS volume",
+            "primary network interface",
+            "security group",
+            "VPC",
+            "subnets",
+            "route table",
+            "internet gateway",
+            "Repeatable",
+        ] {
+            assert!(
+                tag_help.contains(phrase),
+                "{flag}: missing {phrase:?} in --tag help: {tag_help}"
+            );
+        }
+    }
+}
+
 #[cfg(feature = "aws")]
 #[tokio::test]
 async fn cloud_add_aws_reaches_handler_when_aws_feature_enabled() {

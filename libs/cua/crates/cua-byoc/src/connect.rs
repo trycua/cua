@@ -91,12 +91,16 @@ pub(crate) async fn connect_with(clouds: &Clouds, req: &ConnectRequest) -> Resul
         "cli" if p.name() == "azure" => connect_oidc(clouds, p.as_ref(), req, &limits).await,
         "cli" => {
             if p.name() == "modal" && req.target.token.is_some() {
-                return Err(Error::InvalidArgument(
+                let msg = if has_issuer(clouds) {
                     "a Modal token given to cua is sealed to your devices (add --budget, or \
                      --sealed); without sealing, Modal signs in on this device with \
                      `modal token new`"
-                        .into(),
-                ));
+                } else {
+                    "synced sealed tokens have been retired with Cua's hosted OIDC issuer; \
+                     Modal connects using its local sign-in on this device (`modal token new`, \
+                     then `cua cloud connect modal`)"
+                };
+                return Err(Error::InvalidArgument(msg.into()));
             }
             connect_cli(clouds, p.as_ref(), req, &limits).await
         }
@@ -129,14 +133,17 @@ pub(crate) fn recorded_machines(clouds: &Clouds, provider: &str) -> usize {
 /// account's pool keys and a budget is given; everything else, and a token
 /// cloud otherwise, keeps today's sign-in on this device.
 async fn default_auth(clouds: &Clouds, p: &dyn CloudApi, limits: &Limits) -> &'static str {
-    // A link keeps how it is linked: an OIDC or sealed link stays so when a
-    // run only changes its budget or largest machine.
-    if let Some(kept) = clouds
-        .store()
-        .connection(p.name())
-        .ok()
-        .flatten()
-        .filter(|c| !c.auth.is_cli())
+    // A link keeps how it is linked when an issuer is active (so an OIDC or
+    // sealed link stays so when a run only changes its budget or largest
+    // machine). Without an issuer (Cua's hosted issuer is retired), fall back
+    // to the local CLI/token path so reconnecting replaces a stale link.
+    if has_issuer(clouds)
+        && let Some(kept) = clouds
+            .store()
+            .connection(p.name())
+            .ok()
+            .flatten()
+            .filter(|c| !c.auth.is_cli())
     {
         return kept.auth.as_str();
     }
@@ -145,17 +152,14 @@ async fn default_auth(clouds: &Clouds, p: &dyn CloudApi, limits: &Limits) -> &'s
     }
     #[cfg(feature = "federation")]
     {
-        let local = clouds.store().connection(p.name()).ok().flatten();
-        if local
-            .as_ref()
-            .is_some_and(|c| matches!(c.auth, model::Auth::Sealed { .. }))
-        {
-            return "sealed";
+        if issuer(clouds).is_none() {
+            return "cli";
         }
+        let local = clouds.store().connection(p.name()).ok().flatten();
         let budget = limits
             .budget
             .or_else(|| local.as_ref().and_then(|c| c.budget_usd_month));
-        if budget.is_none() || issuer(clouds).is_none() {
+        if budget.is_none() {
             return "cli";
         }
         let Some(sealer) = clouds.sealed.sealer() else {
@@ -177,10 +181,10 @@ async fn default_auth(clouds: &Clouds, p: &dyn CloudApi, limits: &Limits) -> &'s
     }
 }
 
-/// The command that links `provider` with its CLI sign-in.
+/// The command that links `provider` with its CLI sign-in (or local token).
 fn cli_command(provider: &str) -> String {
     match provider {
-        "hetzner" => "cua cloud connect hetzner --no-sealed --token-stdin".into(),
+        "hetzner" => "cua cloud connect hetzner --token-stdin".into(),
         other => format!("cua cloud connect {other}"),
     }
 }
@@ -241,22 +245,35 @@ async fn connect_sealed(
         )
     };
     if !p.seals() {
-        return Ok(failed(
-            format!(
-                "{} takes no API token to seal: {}",
-                p.title(),
-                if name == "aws" {
-                    "link it without any key with --oidc"
-                } else {
-                    "link it with its own sign-in on this device"
-                }
-            ),
-            Some(if name == "aws" {
-                "cua cloud connect aws --oidc --region <region> --budget <USD>".into()
-            } else {
-                cli_command(name)
-            }),
-        ));
+        let has_active_issuer = issuer(clouds).is_some();
+        let (why, run) = if !has_active_issuer && name == "azure" {
+            (
+                format!(
+                    "{} takes no API token to seal. {}, and Azure does not support local CLI \
+                     sign-in yet.",
+                    p.title(),
+                    crate::federation::RETIRED_MESSAGE
+                ),
+                None,
+            )
+        } else if name == "aws" && has_active_issuer {
+            (
+                format!(
+                    "{} takes no API token to seal: link it without any key with --oidc",
+                    p.title()
+                ),
+                Some("cua cloud connect aws --oidc --region <region> --budget <USD>".into()),
+            )
+        } else {
+            (
+                format!(
+                    "{} takes no API token to seal: link it with its own sign-in on this device",
+                    p.title()
+                ),
+                Some(cli_command(name)),
+            )
+        };
+        return Ok(failed(why, run));
     }
     let issuer_failed = |e: &IssuerError| {
         let run = matches!(e, IssuerError::SignIn(_) | IssuerError::Device(_))
@@ -264,10 +281,21 @@ async fn connect_sealed(
         failed(e.to_string(), run)
     };
     let Some(issuer) = issuer(clouds) else {
-        return Ok(failed(
-            "This device is not signed in to Cua yet.".into(),
-            Some("cua auth login".into()),
-        ));
+        let why = if name == "modal" {
+            format!(
+                "Synced sealed cloud tokens are unavailable because {}. Sign in with \
+                 `modal token new` on this device and run `cua cloud connect modal` instead.",
+                crate::federation::RETIRED_MESSAGE
+            )
+        } else {
+            format!(
+                "Synced sealed cloud tokens are unavailable because {}. Keep the {} API token \
+                 in this device's credential store instead.",
+                crate::federation::RETIRED_MESSAGE,
+                p.title()
+            )
+        };
+        return Ok(failed(why, Some(cli_command(name))));
     };
     let tokens = clouds.sealed.clone();
     let Some(sealer) = tokens.sealer() else {
@@ -434,11 +462,12 @@ async fn connect_sealed(
     let mut staged = target.clone();
     staged.token = Some(token.expose().to_string());
     p.stage_secret(&staged);
+    let _staged = crate::manager::StagedGuard(p);
     if let Some(t) = staged.token.as_mut() {
         zeroize::Zeroize::zeroize(t);
     }
     let tested = p.test(&candidate).await;
-    p.unstage_secret();
+    drop(_staged);
     if !tested.ok() {
         return Ok(outcome(
             clouds,
@@ -598,18 +627,27 @@ async fn connect_cli(
     limits: &Limits,
 ) -> Result<CloudConnected> {
     use cua_sandbox_core::byoc::CloudManager as _;
+    let prev = clouds.store().connection(p.name()).map_err(Error::Io)?;
     let mut c = clouds
         .connect(&req.target, req.make_default, req.ttl_hours)
         .await?;
-    if limits.budget.is_some() || limits.max_size.is_some() {
+    let budget = limits
+        .budget
+        .or_else(|| prev.as_ref().and_then(|l| l.budget_usd_month));
+    let max_size = limits
+        .max_size
+        .or_else(|| prev.as_ref().and_then(|l| l.max_size));
+    if budget.is_some() || max_size.is_some() {
         let store = clouds.store();
         if let Some(mut conn) = store.connection(p.name()).map_err(Error::Io)? {
-            conn.budget_usd_month = limits.budget.or(conn.budget_usd_month);
-            conn.max_size = limits.max_size.or(conn.max_size);
+            conn.budget_usd_month = budget;
+            conn.max_size = max_size;
             store.connect(conn.clone()).map_err(Error::Io)?;
             c.provider = clouds.row(p, Some(&conn), &clouds.default_on());
         }
     }
+    #[cfg(feature = "federation")]
+    clouds.sealed.forget(p.name());
     c.provider.status = status::CONNECTED.into();
     c.verify = format!("cua cloud status {}", p.name());
     Ok(c)
@@ -666,6 +704,19 @@ async fn connect_oidc(
 #[cfg(feature = "federation")]
 pub(crate) fn issuer(clouds: &Clouds) -> Option<Arc<dyn crate::federation::IssuerClient>> {
     crate::sealed::issuer_of(&clouds.issuer)
+}
+
+/// Whether this `Clouds` instance has an active OIDC issuer configured.
+pub(crate) fn has_issuer(clouds: &Clouds) -> bool {
+    #[cfg(feature = "federation")]
+    {
+        issuer(clouds).is_some()
+    }
+    #[cfg(not(feature = "federation"))]
+    {
+        let _ = clouds;
+        false
+    }
 }
 
 /// A cloud's identifiers as the issuer records them (`account_id`,
@@ -1100,6 +1151,7 @@ fn trust_step(
     fed: Fed,
     p: &dyn CloudApi,
     region: &str,
+    issuer_base: &str,
     acct: &str,
     ids: &Ids,
     project: Option<&str>,
@@ -1107,12 +1159,12 @@ fn trust_step(
     then: String,
 ) -> CloudNext {
     use crate::trust;
-    let base = crate::federation::issuer_url();
-    let host = trust::issuer_host(&base);
+    let base = issuer_base.trim().trim_end_matches('/');
+    let host = trust::issuer_host(base);
     let agent_cli = agent.is_some() && p.detect().found;
     match fed {
         #[cfg(feature = "aws")]
-        Fed::Aws => aws_trust_step(region, &base, acct, then),
+        Fed::Aws => aws_trust_step(region, base, acct, then),
         #[cfg(not(feature = "aws"))]
         Fed::Aws => CloudNext {
             why: format!("This build of cua does not include AWS. Then run: {then}"),
@@ -1185,7 +1237,7 @@ fn trust_step(
                     ..Default::default()
                 }
             } else {
-                let issuer = if host == "oidc.cua.ai" {
+                let issuer = if host.is_empty() {
                     String::new()
                 } else {
                     format!(", Issuer Host {host}")
@@ -1250,10 +1302,30 @@ async fn connect_oidc(
     };
     let given_ids = fed.given(req)?;
     let Some(issuer) = issuer(clouds) else {
-        return Ok(failed(
-            "This device is not signed in to Cua yet.".into(),
-            Some("cua auth login".into()),
-        ));
+        let (why, run) = match fed {
+            Fed::Aws => (
+                format!(
+                    "{}. Connect AWS using your local AWS CLI credentials instead.",
+                    crate::federation::RETIRED_MESSAGE
+                ),
+                Some(cli_command("aws")),
+            ),
+            Fed::Gcp => (
+                format!(
+                    "{}. Connect Google Cloud using your local gcloud CLI credentials instead.",
+                    crate::federation::RETIRED_MESSAGE
+                ),
+                Some(cli_command("gcp")),
+            ),
+            Fed::Azure => (
+                format!(
+                    "{}, and Azure does not support local CLI sign-in yet.",
+                    crate::federation::RETIRED_MESSAGE
+                ),
+                None,
+            ),
+        };
+        return Ok(failed(why, run));
     };
     let store = clouds.store();
     // The link this device has: an OIDC one (this flow, run again), or the
@@ -1363,6 +1435,7 @@ async fn connect_oidc(
             Ok(a) => a,
             Err(e) => return Ok(issuer_failed(&e)),
         };
+        let issuer_base = acct.base_url();
         let mut out = outcome(
             clouds,
             p,
@@ -1372,6 +1445,7 @@ async fn connect_oidc(
                 fed,
                 p,
                 &region,
+                &issuer_base,
                 &acct.account,
                 &ids,
                 project.as_deref(),
@@ -1542,6 +1616,7 @@ async fn connect_oidc(
                 Ok(a) => a,
                 Err(e) => return Ok(issuer_failed(&e)),
             };
+            let issuer_base = acct.base_url();
             let mut out = outcome(
                 clouds,
                 p,
@@ -1551,6 +1626,7 @@ async fn connect_oidc(
                     fed,
                     p,
                     &region,
+                    &issuer_base,
                     &acct.account,
                     &ids,
                     project.as_deref(),
@@ -1725,6 +1801,14 @@ pub(crate) async fn merge_server_status(
             return;
         }
         let Some(issuer) = issuer(clouds) else {
+            for c in oidc {
+                if let Some(row) = rows.iter_mut().find(|r| r.name == c.provider) {
+                    row.status = status::FAILED.into();
+                    row.approval = String::new();
+                    row.can_approve = false;
+                    row.issue = retired_issue(clouds, c);
+                }
+            }
             return;
         };
         let Ok(Ok(servers)) =
@@ -1804,6 +1888,42 @@ pub(crate) fn person_can_approve(clouds: &Clouds) -> bool {
     clouds.caller_agent().is_none()
 }
 
+/// What to do about an existing OIDC or sealed link when no issuer is configured
+/// (Cua's hosted OIDC issuer has been retired).
+#[cfg(feature = "federation")]
+fn retired_issue(clouds: &Clouds, c: &Connection) -> String {
+    let title = clouds
+        .api(&c.provider)
+        .map(|p| p.title().to_string())
+        .unwrap_or_else(|_| c.provider.clone());
+    match (&c.auth, c.provider.as_str()) {
+        (model::Auth::Sealed { .. }, "modal") => format!(
+            "{title} used a synced sealed token, and {}. Reconnect with `modal token new` and \
+             `cua cloud connect modal`, or disconnect it with `cua cloud disconnect modal`.",
+            crate::federation::RETIRED_MESSAGE
+        ),
+        (model::Auth::Sealed { .. }, _) => format!(
+            "{title} used a synced sealed token, and {}. Reconnect with a local API token \
+             (`{}`), or disconnect it with `cua cloud disconnect {}`.",
+            crate::federation::RETIRED_MESSAGE,
+            cli_command(&c.provider),
+            c.provider
+        ),
+        (_, "azure") => format!(
+            "{title} used hosted OIDC, and {}. Disconnect it with `cua cloud disconnect azure` \
+             and delete the cua-spaces identity in Azure if you created one.",
+            crate::federation::RETIRED_MESSAGE
+        ),
+        _ => format!(
+            "{title} used hosted OIDC, and {}. Reconnect using your local CLI credentials \
+             (`{}`), or disconnect it with `cua cloud disconnect {}`.",
+            crate::federation::RETIRED_MESSAGE,
+            cli_command(&c.provider),
+            c.provider
+        ),
+    }
+}
+
 /// What to do about a link the account no longer has, in one sentence
 /// (`c`: this device's link; what this home still records there).
 #[cfg(feature = "federation")]
@@ -1865,9 +1985,10 @@ pub(crate) async fn approve_with(
             )));
         };
         let Some(issuer) = issuer(clouds) else {
-            return Err(Error::Cloud(
-                "this device is not signed in to Cua; run `cua auth login`".into(),
-            ));
+            return Err(Error::Cloud(format!(
+                "{}; account-wide connection approval is no longer available",
+                crate::federation::RETIRED_MESSAGE
+            )));
         };
         let server = issuer
             .approve(conn.auth.conn_id(), deny)
@@ -1924,11 +2045,15 @@ pub(crate) async fn revoke_on_issuer(clouds: &Clouds, conn: &Connection) -> Resu
         use crate::federation::IssuerError;
         clouds.sealed.forget(&conn.provider);
         let Some(issuer) = issuer(clouds) else {
-            return Err(Error::Cloud(format!(
-                "this device is not signed in to Cua, so the {} link could not be revoked; \
-                 run `cua auth login` and disconnect again",
-                conn.provider
-            )));
+            // No issuer is configured (Cua's hosted issuer has been retired),
+            // so allow forgetting the stale local connection instead of
+            // trapping the user.
+            tracing::info!(
+                cloud = %conn.provider,
+                connection = %conn_id,
+                "skipping remote revoke on disconnect: no OIDC issuer is configured"
+            );
+            return Ok(());
         };
         match issuer
             .revoke(conn_id, cua_sandbox_core::byoc::caller_agent().as_deref())

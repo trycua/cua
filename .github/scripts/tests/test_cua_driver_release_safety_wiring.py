@@ -34,6 +34,7 @@ TAG_PUSH = (
     "((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/cua-driver-rs-v')) "
     "|| (github.event_name == 'workflow_dispatch' && inputs.rebuild_tag != ''))"
 )
+STAGING_READY = "needs.staging-gate.outputs.ready == 'true'"
 DO_NOTARIZE = "${{ " + TAG_PUSH + " || inputs.notarize == true }}"
 CAN_PUBLISH = "${{ " + TAG_PUSH + " }}"
 E2E_GATES = {"e2e-linux", "e2e-windows", "e2e-macos", "e2e-standalone-browsers"}
@@ -171,7 +172,7 @@ def test_macos_arch_builds_feed_only_the_universal_packager(cd: dict) -> None:
 def test_every_publishing_path_is_a_notarized_path(cd: dict) -> None:
     """The release job's trigger must imply CAN_PUBLISH, which implies DO_NOTARIZE via the guard."""
     release = cd["jobs"]["release"]
-    assert release["if"] == require_all_success(release, TAG_PUSH)
+    assert release["if"] == require_all_success(release, TAG_PUSH, STAGING_READY)
     dispatch = cd[True]["workflow_dispatch"]["inputs"]
     assert "publish" not in dispatch
     assert "inputs.publish" not in CD.read_text(encoding="utf-8")
@@ -218,7 +219,7 @@ def test_release_job_needs_signature_verification(cd: dict) -> None:
 def test_required_archive_job_checks_both_paths_before_downloading(cd: dict) -> None:
     job = cd["jobs"]["verify-release-artifacts"]
     builds = {"build-linux", "build-windows", "build-macos-universal", "release-attribution-preflight"}
-    assert needs(job) == builds | E2E_GATES | {"build-browser-tests"}
+    assert needs(job) == builds | E2E_GATES | {"build-browser-tests", "build-hyprland-plugin-source"}
     assert job["if"].startswith("!cancelled() && !failure() && ")
     for build in builds:
         assert f"needs.{build}.result == 'success'" in job["if"]
@@ -343,7 +344,7 @@ def test_no_gate_is_bypassed_when_desktop_jobs_are_intentionally_skipped(cd: dic
         job = jobs[name]
         assert "verify-release-artifacts" in ancestors(cd, name)
         assert not job.get("continue-on-error")
-        conditions = [TAG_PUSH] if name == "release" else []
+        conditions = [TAG_PUSH, STAGING_READY] if name == "release" else []
         assert job["if"] == require_all_success(job, *conditions), name
 
 

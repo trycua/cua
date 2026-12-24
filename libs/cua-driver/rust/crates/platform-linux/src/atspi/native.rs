@@ -3975,8 +3975,7 @@ fn sibling_ordinal(
 }
 
 /// Render visited nodes into the markdown + node list `walk_tree` returns.
-/// Format matches the historical pyatspi output exactly so downstream parsing
-/// (`extract_text_from_markdown`, `query_dom`) is unaffected.
+/// Preserve the historical pyatspi output format for downstream readers.
 ///
 /// `parent_at_depth` tracks the most recently emitted actionable index at
 /// each depth, so descendants can look up their parent_element_index without
@@ -7788,7 +7787,10 @@ pub fn focus_element_ref(object_ref: &ObjectRef) -> Result<bool> {
             let settle_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
             while tokio::time::Instant::now() < settle_deadline {
                 match tokio::time::timeout(Duration::from_millis(100), acc.get_state()).await {
-                    Ok(Ok(state)) if state.contains(State::Focused) => return Ok(true),
+                    Ok(Ok(state)) if state.contains(State::Focused) => {
+                        note_focus_event(&object_ref.bus, &object_ref.path, true);
+                        return Ok(true);
+                    }
                     _ => tokio::time::sleep(Duration::from_millis(20)).await,
                 }
             }
@@ -10195,6 +10197,398 @@ pub(crate) fn verify_typed_ref(
         || Ok(ReadbackVerdict::Unverifiable),
     )
     .unwrap_or(ReadbackVerdict::Unverifiable)
+}
+
+/// Resolve the unique AT-SPI top-level frame matching KWin window `(pid, xid)`.
+///
+/// Calling this before activation also initializes the shared AT-SPI connection
+/// and focus tracker so subsequent `object:state-changed:focused` events are
+/// recorded in [`focus_map`]. Returns `None` for popups, absent AT-SPI buses,
+/// unregistered processes, timeouts, or ambiguous window titles.
+pub(crate) fn resolve_kwin_frame_ref(pid: u32, xid: u64, budget: Duration) -> Option<ObjectRef> {
+    if pid == 0
+        || xid == 0
+        || budget.is_zero()
+        || crate::wayland::kwin_capture::popup_owner(xid).is_some()
+    {
+        return None;
+    }
+    bounded_for(
+        budget,
+        async {
+            let Ok(Ok(conn)) = tokio::time::timeout(remaining_budget(), shared_connection()).await
+            else {
+                return Ok(None);
+            };
+            let Ok(Some(resolved)) = resolve_app_for_pid(conn, pid, xid).await else {
+                return Ok(None);
+            };
+            let Some(seeds) = (match resolved.children {
+                Some(seeds) => Some(seeds),
+                None => application_frames(&resolved.app).await,
+            }) else {
+                return Ok(None);
+            };
+            let ordinal = match resolved.scoped_frame {
+                Some(ordinal) => ordinal,
+                None => match resolve_window_frame(conn, pid, xid, &seeds).await {
+                    Some(ordinal) => ordinal,
+                    None => return Ok(None),
+                },
+            };
+            let Some(frame) = seeds.get(ordinal) else {
+                return Ok(None);
+            };
+            Ok(Some(ObjectRef {
+                bus: frame.name.clone(),
+                path: frame.path.clone(),
+            }))
+        },
+        || Ok(None),
+    )
+    .ok()
+    .flatten()
+}
+
+async fn has_focused_descendant(
+    conn: &AccessibilityConnection,
+    frame_acc: &AccessibleProxy<'_>,
+    frame_raw: &RawObjectRef,
+    max_nodes: usize,
+) -> bool {
+    let mut queue = std::collections::VecDeque::new();
+    let mut seen = std::collections::HashSet::new();
+    seen.insert(frame_raw.path.clone());
+    if let Some(Ok(children)) = call(frame_acc.get_children()).await {
+        for child in children {
+            let Some(child_raw) = RawObjectRef::from_atspi(&child) else {
+                continue;
+            };
+            if child_raw.name == frame_raw.name && seen.insert(child_raw.path.clone()) {
+                queue.push_back(child_raw);
+            }
+        }
+    }
+    let mut visited = 0usize;
+    while let Some(current) = queue.pop_front() {
+        if visited >= max_nodes || deadline_passed() {
+            break;
+        }
+        visited += 1;
+        let Some(Ok(acc)) = call(accessible_for(conn, &current)).await else {
+            continue;
+        };
+        if matches!(call(acc.get_state()).await, Some(Ok(state)) if state.contains(State::Focused))
+        {
+            note_focus_event(&frame_raw.name, &current.path, true);
+            return true;
+        }
+        if let Some(Ok(children)) = call(acc.get_children()).await {
+            for child in children {
+                let Some(child_raw) = RawObjectRef::from_atspi(&child) else {
+                    continue;
+                };
+                if child_raw.name == frame_raw.name && seen.insert(child_raw.path.clone()) {
+                    queue.push_back(child_raw);
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Probe whether `frame` currently reports `State::Active` (or `State::Focused`),
+/// or whether a verified descendant inside `frame` reports `State::Focused`.
+///
+/// Checks [`focus_map`] first (O(1)). When [`focus_map`] has no entry for the
+/// application's bus (for example on cold start before `spawn_focus_tracker`
+/// observes a focus transition), falls back to a tightly bounded BFS inside
+/// `frame` so a live focused descendant does not report `Pending`.
+pub(crate) fn probe_kwin_frame_focus(
+    frame: &ObjectRef,
+    budget: Duration,
+) -> crate::kwin_input_ready::ClientFocus {
+    probe_kwin_frame_focus_inner(frame, budget, true)
+}
+
+/// Perform a single bounded `GetState` round-trip against `frame` without
+/// scanning descendants, so post-send focus-restore synchronization never walks
+/// a large tree when the return value is unused.
+pub(crate) fn sync_kwin_frame(frame: &ObjectRef, budget: Duration) {
+    let _ = probe_kwin_frame_focus_inner(frame, budget, false);
+}
+
+fn probe_kwin_frame_focus_inner(
+    frame: &ObjectRef,
+    budget: Duration,
+    check_descendants: bool,
+) -> crate::kwin_input_ready::ClientFocus {
+    use crate::kwin_input_ready::ClientFocus;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    const MAX_FOCUS_PROBE_BFS_NODES: usize = 256;
+
+    if budget.is_zero() {
+        return ClientFocus::Unresponsive;
+    }
+    let frame = frame.clone();
+    // Once `frame`'s `GetState` replies, the client's event loop is proven
+    // alive; a subsequent timeout while scanning descendants must report
+    // `Pending` rather than falsely flagging a healthy client `Unresponsive`.
+    let frame_answered = AtomicBool::new(false);
+    let answered_ref = &frame_answered;
+    bounded_for(
+        budget,
+        async move {
+            let Ok(Ok(conn)) = tokio::time::timeout(remaining_budget(), shared_connection()).await
+            else {
+                return Ok(ClientFocus::Unavailable);
+            };
+            let frame_raw = raw_ref(&frame);
+            let Some(Ok(acc)) = call(accessible_for(conn, &frame_raw)).await else {
+                return Ok(if deadline_passed() {
+                    ClientFocus::Unresponsive
+                } else {
+                    ClientFocus::Unavailable
+                });
+            };
+            match call(acc.get_state()).await {
+                Some(Ok(state))
+                    if state.contains(State::Active) || state.contains(State::Focused) =>
+                {
+                    return Ok(ClientFocus::Ready);
+                }
+                Some(Ok(_)) => answered_ref.store(true, Ordering::Relaxed),
+                Some(Err(_)) => return Ok(ClientFocus::Unavailable),
+                None => return Ok(ClientFocus::Unresponsive),
+            }
+            if !check_descendants {
+                return Ok(ClientFocus::Pending);
+            }
+            let focused_path = focus_map().lock().unwrap().get(&frame.bus).cloned();
+            if let Some(path) = focused_path {
+                let node_raw = RawObjectRef {
+                    name: frame.bus.clone(),
+                    path: path.clone(),
+                };
+                if let Some(Ok(node_acc)) = call(accessible_for(conn, &node_raw)).await {
+                    if matches!(call(node_acc.get_state()).await, Some(Ok(state)) if state.contains(State::Focused))
+                        && (path == frame.path
+                            || hit_test::is_ancestor_of(conn, &frame_raw, &node_raw).await)
+                    {
+                        return Ok(ClientFocus::Ready);
+                    }
+                }
+            } else if !deadline_passed()
+                && has_focused_descendant(conn, &acc, &frame_raw, MAX_FOCUS_PROBE_BFS_NODES).await
+            {
+                return Ok(ClientFocus::Ready);
+            }
+            Ok(ClientFocus::Pending)
+        },
+        || {
+            Ok(if frame_answered.load(Ordering::Relaxed) {
+                ClientFocus::Pending
+            } else {
+                ClientFocus::Unresponsive
+            })
+        },
+    )
+    .unwrap_or(ClientFocus::Unavailable)
+}
+
+async fn editable_readback_snapshot(
+    conn: &AccessibilityConnection,
+    acc: &AccessibleProxy<'_>,
+    state: &atspi::StateSet,
+    object_ref: ObjectRef,
+) -> Option<WrittenEditable> {
+    if !state.contains(State::Editable) {
+        return None;
+    }
+    let role = accessible_role_name(acc).await.and_then(Result::ok)?;
+    let role_lower = role.to_ascii_lowercase();
+    if is_password_role(&role_lower) || is_terminal_role(&role_lower) {
+        return None;
+    }
+    let ifaces = call(acc.get_interfaces()).await?.ok()?;
+    let has_value = ifaces.contains(Interface::Value);
+    let has_text = ifaces.contains(Interface::Text);
+    if !has_value && !has_text {
+        return None;
+    }
+    let opts = ValueRead {
+        value: has_value,
+        text: has_text,
+        selection: false,
+        anchor_caret: true,
+    };
+    let proxies = call(acc.proxies()).await?.ok()?;
+    let before = read_value_on(conn, acc, &role, &proxies, None, opts).await;
+    if matches!(before, ReadbackValue::Unavailable) {
+        return None;
+    }
+    Some(WrittenEditable { object_ref, before })
+}
+
+/// Snapshot the current readable value of an explicit cached accessible if it
+/// is a writable editable (non-password, non-terminal).
+pub(crate) fn snapshot_editable_ref(
+    object_ref: &ObjectRef,
+    text: &str,
+    budget: Duration,
+) -> Option<WrittenEditable> {
+    if budget.is_zero() || !crate::kwin_input_ready::supports_key_readback(text) {
+        return None;
+    }
+    let object_ref = object_ref.clone();
+    bounded_for(
+        budget,
+        async move {
+            let Ok(Ok(conn)) = tokio::time::timeout(remaining_budget(), shared_connection()).await
+            else {
+                return Ok(None);
+            };
+            let raw = raw_ref(&object_ref);
+            let Some(Ok(acc)) = call(accessible_for(conn, &raw)).await else {
+                return Ok(None);
+            };
+            let Some(Ok(state)) = call(acc.get_state()).await else {
+                return Ok(None);
+            };
+            Ok(editable_readback_snapshot(conn, &acc, &state, object_ref).await)
+        },
+        || Ok(None),
+    )
+    .ok()
+    .flatten()
+}
+
+/// Snapshot the focused writable editable inside `frame` before sending keys.
+///
+/// Checks [`focus_map`] first (O(1)) and falls back to a tightly bounded BFS
+/// strictly inside `frame` (at most 256 nodes within `budget`) when the focus
+/// event log has no live entry. Never picks an unfocused editable.
+pub(crate) fn snapshot_focused_editable_in_frame(
+    frame: &ObjectRef,
+    text: &str,
+    budget: Duration,
+) -> Option<WrittenEditable> {
+    const MAX_BFS_NODES: usize = 256;
+    if budget.is_zero() || !crate::kwin_input_ready::supports_key_readback(text) {
+        return None;
+    }
+    let frame = frame.clone();
+    bounded_for(
+        budget,
+        async move {
+            let Ok(Ok(conn)) = tokio::time::timeout(remaining_budget(), shared_connection()).await
+            else {
+                return Ok(None);
+            };
+            let frame_raw = raw_ref(&frame);
+            let logged = focus_map().lock().unwrap().get(&frame.bus).cloned();
+            if let Some(path) = logged {
+                let node_raw = RawObjectRef {
+                    name: frame.bus.clone(),
+                    path: path.clone(),
+                };
+                if let Some(Ok(acc)) = call(accessible_for(conn, &node_raw)).await {
+                    if let Some(Ok(state)) = call(acc.get_state()).await {
+                        if state.contains(State::Focused)
+                            && (path == frame.path
+                                || hit_test::is_ancestor_of(conn, &frame_raw, &node_raw).await)
+                        {
+                            let oref = ObjectRef {
+                                bus: frame.bus.clone(),
+                                path: path.clone(),
+                            };
+                            let snapshot =
+                                editable_readback_snapshot(conn, &acc, &state, oref).await;
+                            if snapshot.is_some() || path != frame.path {
+                                return Ok(snapshot);
+                            }
+                        }
+                    }
+                }
+            }
+            let mut queue = std::collections::VecDeque::new();
+            let mut seen = std::collections::HashSet::new();
+            seen.insert(frame_raw.path.clone());
+            queue.push_back(frame_raw);
+            let mut visited = 0usize;
+            while let Some(current) = queue.pop_front() {
+                if visited >= MAX_BFS_NODES || deadline_passed() {
+                    break;
+                }
+                visited += 1;
+                let Some(Ok(acc)) = call(accessible_for(conn, &current)).await else {
+                    continue;
+                };
+                if let Some(Ok(state)) = call(acc.get_state()).await {
+                    if state.contains(State::Focused) {
+                        let oref = ObjectRef {
+                            bus: current.name.clone(),
+                            path: current.path.clone(),
+                        };
+                        if let Some(snapshot) =
+                            editable_readback_snapshot(conn, &acc, &state, oref).await
+                        {
+                            return Ok(Some(snapshot));
+                        }
+                    }
+                }
+                if let Some(Ok(children)) = call(acc.get_children()).await {
+                    for child in children {
+                        let Some(child_raw) = RawObjectRef::from_atspi(&child) else {
+                            continue;
+                        };
+                        if child_raw.name == frame.bus && seen.insert(child_raw.path.clone()) {
+                            queue.push_back(child_raw);
+                        }
+                    }
+                }
+            }
+            Ok(None)
+        },
+        || Ok(None),
+    )
+    .ok()
+    .flatten()
+}
+
+/// Perform a single bounded read-back of `object_ref` without internal polling,
+/// so callers on a blocking thread can interleave compositor focus checks
+/// without blocking the single-threaded AT-SPI Tokio runtime.
+pub(crate) fn read_readback_ref(object_ref: &ObjectRef, budget: Duration) -> ReadbackValue {
+    if budget.is_zero() {
+        return ReadbackValue::Unavailable;
+    }
+    let object_ref = object_ref.clone();
+    bounded_for(
+        budget,
+        async move {
+            let Ok(Ok(conn)) = tokio::time::timeout(remaining_budget(), shared_connection()).await
+            else {
+                return Ok(ReadbackValue::Unavailable);
+            };
+            let (acc, role) = live_accessible(conn, &object_ref).await?;
+            let Some(Ok(ifaces)) = call(acc.get_interfaces()).await else {
+                return Ok(ReadbackValue::Unavailable);
+            };
+            let Some(Ok(proxies)) = call(acc.proxies()).await else {
+                return Ok(ReadbackValue::Unavailable);
+            };
+            let opts = ValueRead {
+                value: ifaces.contains(Interface::Value),
+                text: ifaces.contains(Interface::Text),
+                selection: false,
+                anchor_caret: true,
+            };
+            Ok(read_value_on(conn, &acc, &role, &proxies, None, opts).await)
+        },
+        || Ok(ReadbackValue::Unavailable),
+    )
+    .unwrap_or(ReadbackValue::Unavailable)
 }
 
 pub fn get_element_bounds(pid: u32, idx: usize) -> Result<(i32, i32, u32, u32)> {

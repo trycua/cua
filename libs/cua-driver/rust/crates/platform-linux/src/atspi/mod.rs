@@ -167,8 +167,8 @@ pub struct AtspiTreeResult {
     pub elapsed_ms: u128,
 }
 
-/// Total budget for callers that did not ask for one (browser flows, the
-/// page tool, `walk_tree`). Bounds the WHOLE operation including retries —
+/// Total budget for callers that did not ask for one (browser flows and
+/// `walk_tree`). Bounds the WHOLE operation including retries —
 /// previously the cold-registry retry loop could take 4 × 25 s.
 pub const DEFAULT_WALK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
 
@@ -924,6 +924,48 @@ pub(crate) fn verify_typed(
     text: &str,
 ) -> crate::type_text_readback::ReadbackVerdict {
     native::verify_typed_ref(&written.object_ref, text, &written.before)
+}
+
+pub(crate) fn kwin_window_frame(
+    pid: u32,
+    xid: u64,
+    budget: std::time::Duration,
+) -> Option<native::ObjectRef> {
+    native::resolve_kwin_frame_ref(pid, xid, budget)
+}
+
+pub(crate) fn probe_kwin_frame_focus(
+    frame: &native::ObjectRef,
+    budget: std::time::Duration,
+) -> crate::kwin_input_ready::ClientFocus {
+    native::probe_kwin_frame_focus(frame, budget)
+}
+
+pub(crate) fn sync_kwin_frame(frame: &native::ObjectRef, budget: std::time::Duration) {
+    native::sync_kwin_frame(frame, budget);
+}
+
+pub(crate) fn snapshot_focused_editable_in_frame(
+    frame: &native::ObjectRef,
+    text: &str,
+    budget: std::time::Duration,
+) -> Option<WrittenEditable> {
+    native::snapshot_focused_editable_in_frame(frame, text, budget)
+}
+
+pub(crate) fn snapshot_token_editable(
+    token: &TokenElement,
+    text: &str,
+    budget: std::time::Duration,
+) -> Option<WrittenEditable> {
+    native::snapshot_editable_ref(token.object().ok()?, text, budget)
+}
+
+pub(crate) fn read_readback_ref(
+    object_ref: &native::ObjectRef,
+    budget: std::time::Duration,
+) -> crate::type_text_readback::ReadbackValue {
+    native::read_readback_ref(object_ref, budget)
 }
 
 /// [`set_value`] on the token's element. `Err` messages starting with

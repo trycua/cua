@@ -13,7 +13,7 @@ with the official MCP Python SDK:
      the pixel path requires)
   5. get_window_state again: the display (an AXStaticText) reads 9
   6. kill_app
-  7. move_cursor with a session key: the agent cursor animates and must
+  7. Hover with a session key: the agent cursor animates and must
      come back (a daemon whose overlay never ran waited forever here and
      then wedged every later call)
 
@@ -170,9 +170,11 @@ async def run(url: str, token: str, log: list[dict[str, Any]]) -> bool:
             # for it to arrive; it must return promptly.
             try:
                 await asyncio.wait_for(
-                    call("move_cursor", {"x": 200, "y": 200, "session": "ax-probe"}), timeout=30)
+                    call("click", {"button": "none", "x": 200, "y": 200, "session": "ax-probe"}),
+                    timeout=30,
+                )
             except asyncio.TimeoutError:
-                raise RuntimeError("move_cursor with a session never returned (agent cursor overlay)")
+                raise RuntimeError("Hover with a session never returned (agent cursor overlay)")
             return calculated
 
 

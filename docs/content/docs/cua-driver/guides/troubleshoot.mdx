@@ -124,8 +124,8 @@ where the app exposes them; otherwise retry that action with
 
 ### Chromium turns pixel right-clicks into left-clicks
 
-On macOS, a pixel `right_click` on Chrome, Edge, Brave, or Arc web content
-fires a left click. Use `right_click` with `element_token` on accessible
+On macOS, a pixel `click` with `button: "right"` on Chrome, Edge, Brave, or Arc web content
+fires a left click. Use the same button with `element_token` on accessible
 targets; for pure web content, activate the browser briefly for that one
 right-click.
 
@@ -143,7 +143,7 @@ element.
 
 ### Native Wayland keyboard input is focus-bound
 
-On Sway, GNOME, and KDE, background `press_key`, `hotkey`, or `type_text` into
+On Sway, GNOME, and KDE, background `press_key` or `type_text` into
 a field that is not AT-SPI-editable returns `background_unavailable`. Type into
 accessible fields with `type_text`, drive controls by `element_token`, use
 `delivery_mode: "foreground"` where the desktop supports it, or run the app

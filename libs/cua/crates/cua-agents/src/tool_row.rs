@@ -541,8 +541,12 @@ fn computer_row(key: &str, input: &Value) -> ToolRow {
     if key == "computer_get_accessibility_tree" {
         return row(c, "Looked at the screen", "");
     }
+    let input = input.get("arguments").unwrap_or(input);
     let k = key.strip_prefix("computer_").unwrap_or(key);
     match k {
+        "click" if input["button"] == "none" => row(c, "Moved the cursor", ""),
+        "click" if input["button"] == "right" => row(c, "Right-clicked", ""),
+        "click" if input["count"] == 2 => row(c, "Double-clicked", ""),
         "click" => row(c, "Clicked", ""),
         "double_click" => row(c, "Double-clicked", ""),
         "right_click" => row(c, "Right-clicked", ""),
@@ -550,15 +554,14 @@ fn computer_row(key: &str, input: &Value) -> ToolRow {
         "press_key" | "key" | "hotkey" | "key_down" | "key_up" => {
             let keys = input
                 .get("keys")
+                .or_else(|| input.get("modifiers"))
                 .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join("+")
-                })
-                .or_else(|| str_of(input, &["key"]).map(String::from))
-                .unwrap_or_default();
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .chain(str_of(input, &["key"]))
+                .collect::<Vec<_>>()
+                .join("+");
             row(c, "Pressed", &cut(&keys, 24))
         }
         "screenshot" | "zoom" => row(c, "Took a screenshot", ""),
@@ -583,12 +586,11 @@ fn computer_row(key: &str, input: &Value) -> ToolRow {
         "get_browser_state" => row(c, "Listed browser tabs", ""),
         "browser_cdp" => {
             // Keep page scripts, typed values and navigation URLs out of the transcript.
-            let args = input.get("arguments").unwrap_or(input);
-            match args["method"].as_str() {
+            match input["method"].as_str() {
                 Some("Page.navigate") => row(c, "Opened a page", ""),
                 Some("Page.captureScreenshot") => row(c, "Took a screenshot", ""),
                 Some("Input.insertText") => row(c, "Typed", ""),
-                Some("Input.dispatchMouseEvent") if args["params"]["type"] == "mouseWheel" => {
+                Some("Input.dispatchMouseEvent") if input["params"]["type"] == "mouseWheel" => {
                     row(c, "Scrolled", "")
                 }
                 _ => row(c, "Ran a browser command", ""),
@@ -604,8 +606,17 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn browser_commands_keep_page_data_out_of_direct_and_relayed_rows() {
+    fn direct_and_relayed_computer_rows_report_gestures_and_omit_page_data() {
         for (name, args, line) in [
+            ("click", json!({"button":"none"}), "Moved the cursor"),
+            ("click", json!({"button":"right"}), "Right-clicked"),
+            ("click", json!({"count":2}), "Double-clicked"),
+            (
+                "press_key",
+                json!({"key":"v","modifiers":["ctrl","shift"]}),
+                "Pressed ctrl+shift+v",
+            ),
+            ("hotkey", json!({"keys":["ctrl","v"]}), "Pressed ctrl+v"),
             ("browser_prepare", json!({}), "Prepared the browser"),
             ("get_browser_state", json!({}), "Listed browser tabs"),
             (

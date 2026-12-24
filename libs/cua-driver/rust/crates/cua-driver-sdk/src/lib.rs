@@ -10,14 +10,12 @@
 
 use cua_driver_contract::{
     ActionResult, ClickInput, ClipboardReadInput, ClipboardWriteInput, DragInput, EndSessionInput,
-    EndSessionOutput, GetAgentCursorStateInput, GetCursorPositionInput, GetDesktopStateInput,
-    GetScreenSizeInput, GetSessionInput, GetWindowStateInput, HotkeyInput, InvokeMenuInput,
-    ListAppsInput, ListAppsOutput, ListSessionsInput, ListSessionsOutput, ListWindowsInput,
-    ListWindowsOutput, MoveCursorInput, ParseVisualRegionsInput, PressKeyInput, ScrollInput,
-    SessionOutput, SetAgentCursorBadgeInput, SetAgentCursorEnabledInput, SetAgentCursorMotionInput,
-    SetAgentCursorThemeInput, SetWindowFrameInput, SnapshotImage, StartSessionInput,
-    StartSessionOutput, ToolInput, ToolOutput, TypeTextInput, VerifyStateInput, VerifyStateOutput,
-    WindowStateOutput,
+    EndSessionOutput, GetAgentCursorStateInput, GetDesktopStateInput, GetSessionInput,
+    GetWindowStateInput, InvokeMenuInput, ListAppsInput, ListAppsOutput, ListSessionsInput,
+    ListSessionsOutput, ListWindowsInput, ListWindowsOutput, ParseVisualRegionsInput,
+    PressKeyInput, ScrollInput, SessionOutput, SetAgentCursorInput, SetWindowFrameInput,
+    SnapshotImage, StartSessionInput, StartSessionOutput, ToolInput, ToolOutput, TypeTextInput,
+    VerifyStateInput, VerifyStateOutput, WindowStateOutput,
 };
 use cua_driver_core::daemon::{
     is_daemon_listening, request_daemon_metadata, send_request, DaemonClientKind, DaemonMetadata,
@@ -670,11 +668,8 @@ macro_rules! desktop_tool_methods {
     ($callback:ident) => {
         $callback! {
             get_desktop_state: GetDesktopStateInput,
-            get_screen_size: GetScreenSizeInput,
-            get_cursor_position: GetCursorPositionInput,
             verify_state: VerifyStateInput,
             parse_visual_regions: ParseVisualRegionsInput,
-            move_cursor: MoveCursorInput,
             set_window_frame: SetWindowFrameInput,
             invoke_menu: InvokeMenuInput,
             drag: DragInput,
@@ -683,11 +678,7 @@ macro_rules! desktop_tool_methods {
             clipboard_write: ClipboardWriteInput,
             type_text: TypeTextInput,
             press_key: PressKeyInput,
-            hotkey: HotkeyInput,
-            set_agent_cursor_enabled: SetAgentCursorEnabledInput,
-            set_agent_cursor_motion: SetAgentCursorMotionInput,
-            set_agent_cursor_theme: SetAgentCursorThemeInput,
-            set_agent_cursor_badge: SetAgentCursorBadgeInput,
+            set_agent_cursor: SetAgentCursorInput,
             get_agent_cursor_state: GetAgentCursorStateInput,
         }
     };
@@ -2148,13 +2139,16 @@ mod tests {
             .unwrap();
         let (screen, desktop, trusted_screen, trusted_desktop) = runtime.block_on(async {
             let screen = driver
-                .get_screen_size(GetScreenSizeInput {
+                .get_desktop_state(GetDesktopStateInput {
+                    metadata_only: Some(cua_driver_contract::DesktopMetadata::Display),
                     session: Some("dpi-embedded-abi".into()),
+                    ..Default::default()
                 })
                 .await
                 .unwrap();
             let desktop = driver
                 .get_desktop_state(GetDesktopStateInput {
+                    metadata_only: None,
                     session: Some("dpi-embedded-abi".into()),
                     screenshot_out_file: Some(output.to_string_lossy().into_owned()),
                     max_image_dimension: None,
@@ -2163,8 +2157,8 @@ mod tests {
                 .unwrap();
             let trusted_screen = driver
                 .call_tool_from_trusted_adapter(
-                    "get_screen_size",
-                    serde_json::json!({"session": "dpi-embedded-abi"}),
+                    "get_desktop_state",
+                    serde_json::json!({"session": "dpi-embedded-abi","metadata_only":"display"}),
                 )
                 .await
                 .unwrap();
@@ -2182,7 +2176,11 @@ mod tests {
             (screen, desktop, trusted_screen, trusted_desktop)
         });
 
-        assert!(!screen.is_error, "get_screen_size failed: {}", screen.text);
+        assert!(
+            !screen.is_error,
+            "get_desktop_state failed: {}",
+            screen.text
+        );
         assert!(
             !desktop.is_error,
             "get_desktop_state failed: {}",
@@ -2208,7 +2206,7 @@ mod tests {
 
         assert!(
             !trusted_screen.is_error,
-            "trusted-adapter get_screen_size failed: {}",
+            "trusted-adapter get_desktop_state failed: {}",
             trusted_screen.text
         );
         assert!(
@@ -2317,7 +2315,6 @@ mod tests {
         assert!(events[0].refusal_code.is_none());
     }
 
-    #[cfg(target_os = "macos")]
     fn configured_unrestricted_driver() -> Arc<CuaDriver> {
         CuaDriver::create_configured(ConfiguredDriverOptions {
             authorization: RuntimeAuthorizationOptions {
@@ -3062,6 +3059,7 @@ mod tests {
             CuaDriver::connect_with_client_kind(Some(socket), SdkClientKind::Python).unwrap();
         let result = driver
             .get_desktop_state(GetDesktopStateInput {
+                metadata_only: None,
                 session: Some("run-1".into()),
                 screenshot_out_file: None,
                 max_image_dimension: None,
@@ -3541,9 +3539,8 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn direct_macos_runtime_reports_cursor_overlay_facility_unavailable() {
+    async fn direct_runtime_reports_cursor_overlay_facility_unavailable() {
         let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.lock().await;
         // This test is about the unavailable host-owned cursor facility, not
         // protected input admission. Use an explicitly acknowledged
@@ -3551,16 +3548,18 @@ mod tests {
         let driver = configured_unrestricted_driver();
         for (tool, arguments) in [
             (
-                "set_agent_cursor_enabled",
+                "set_agent_cursor",
                 serde_json::json!({"enabled": true, "session": "direct-test"}),
             ),
             (
                 "get_agent_cursor_state",
                 serde_json::json!({"session": "direct-test"}),
             ),
+            #[cfg(target_os = "macos")]
             (
-                "move_cursor",
+                "click",
                 serde_json::json!({
+                    "button": "none",
                     "x": 10,
                     "y": 20,
                     "scope": "window",
@@ -3578,7 +3577,25 @@ mod tests {
                 Some("facility_unavailable"),
                 "{tool} returned the wrong structured refusal"
             );
+            let structured: Value =
+                serde_json::from_str(result.structured_json.as_deref().unwrap()).unwrap();
+            assert_eq!(
+                structured["refusal"]["facility"],
+                format!("{}_cursor_overlay", std::env::consts::OS)
+            );
+            assert_eq!(
+                structured["refusal"]["reason"], "not_enabled_by_host",
+                "{tool} returned unexpected refusal reason: {structured}"
+            );
         }
+        driver.shutdown().await.unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn direct_macos_runtime_leaves_capture_permission_to_the_host() {
+        let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.lock().await;
+        let driver = configured_unrestricted_driver();
         let permissions = driver
             .call_tool(
                 "check_permissions".into(),

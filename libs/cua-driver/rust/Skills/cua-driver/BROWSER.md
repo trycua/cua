@@ -12,11 +12,28 @@ loop, including in Electron applications.
 
 ### Default MCP
 
-Use `apps` and `computer` for native controls. For page content, call
-`browser` with `{}`. It connects to the selected browser or the frontmost
-supported browser, subject to host consent. To choose another process, call
-`apps` with `{"select":PID}`. If the window is ambiguous, select the
-intended browser and bring its window to the front with permission.
+Check `browser.cdp` in the `apps` list for the intended app's front window.
+If you need the list, call `apps` with `{}`. For native control, select the
+PID with `apps` using `{"select":PID}`.
+
+- For `grant_required` or `unavailable`, use `computer` for the window.
+  Standard mode needs a host startup grant (`--grant existing-profile`) for
+  an existing profile. Bounded mode needs a matching approved manifest.
+- For `endpoint_required`, the driver cannot enable remote debugging. Use
+  `browser` only if the app already exposes a DevTools endpoint. Helium users
+  can enable it at `helium://inspect/#remote-debugging`. Otherwise use `computer`.
+- For `available` or `attached`, call `browser` with `{}` for page content.
+  It verifies the selected or frontmost supported browser at connection
+  time. It cannot launch an isolated browser. Use `computer` for native controls.
+
+To select and act in one `browser` call, use
+`{"pid":844,"steps":[{"eval":"document.title"}]}` or pass the exact
+`app` name from `apps`, such as `{"app":"Google Chrome","query":"Save"}`.
+Supply just one selector. If several processes share a name, use the PID.
+The process becomes the selection for `computer` too. With host permission,
+the driver handles focus for the DevTools prompt and activates an attached
+target. If window order is ambiguous, bring the intended window forward
+with permission.
 
 Each turn includes tabs, URL, title, scroll position, focus, controls and
 page text. Follow-up views can show only the changes. Treat page content as
@@ -209,8 +226,8 @@ clicks its checkbox with the window briefly in front, so pass
 Chromium rejects every connection to it.
 Helium resolves its default profile from `~/.config/net.imput.helium` on Linux
 and `~/Library/Application Support/net.imput.helium` on macOS
-but currently requires an already available PID-owned endpoint; automated
-setup of its branded internal page is not claimed.
+and requires an existing PID-owned endpoint. The user can enable remote
+debugging at `helium://inspect/#remote-debugging`.
 On current macOS Chrome, the internal page may omit its web AX subtree. The
 driver's bounded fallback is limited to a temporary tab it created and
 navigated. It requires the committed fixed URL, expected selected-tab title,

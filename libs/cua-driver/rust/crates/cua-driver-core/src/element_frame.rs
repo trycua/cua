@@ -37,8 +37,7 @@ pub fn with_screenshot_frames(elements: Vec<Value>, origin: (f64, f64), scale: f
 }
 
 /// `frame_note` on a window read: which coordinate space each field is in.
-pub const WINDOW_FRAME_NOTE: &str =
-    "x/y for click / double_click / right_click / drag / scroll on this window are pixels of \
+pub const WINDOW_FRAME_NOTE: &str = "x/y for click / drag / scroll on this window are pixels of \
      THIS screenshot as returned by the driver (window-local, 0..screenshot_width x \
      0..screenshot_height, also published as coordinate_space), as is each element's \
      screenshot_frame; an element's frame is in screen coordinates, so pass the centre of its \

@@ -12,7 +12,7 @@ version numbers, so “MCP 2.0” is not a precise protocol revision name.
 ## Default tools
 
 Use `apps` and `computer` for desktop apps. The policy-filtered inventory can
-also offer `browser` and `recording`. A host that starts `mcp --pid PID`
+also offer `browser`. A host that starts `mcp --pid PID`
 exposes only `computer` for that process.
 
 The default `browser` accepts `{}` to observe the selected or front browser.
@@ -25,8 +25,8 @@ reports earlier effects. See [Browser](../rust/Skills/cua-driver/BROWSER.md)
 for examples.
 
 For the individual `get_browser_state`, `browser_prepare` and `browser_*`
-schemas, start `cua-driver mcp --legacy-mcp`. The `recording` tool still
-accepts `action` and `arguments` on the default surface.
+schemas, start `cua-driver mcp --legacy-mcp`. This also lists the individual
+recording tools. The CLI exposes them under `cua-driver recording`.
 
 ## Connect
 

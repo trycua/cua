@@ -1,37 +1,19 @@
 #!/usr/bin/env bash
-# Staging-first gate (CUA-1907). Exits non-zero unless a green staging smoke is
-# recorded for this exact candidate, or the break-glass input is set.
+# Driver records a pending status before dispatch, then checks it once after
+# verifying the archives. Only that gate may defer. Publication must recheck
+# the same green status ID and full digest. See cua_driver_staging.py.
 #
-#   require_staging_smoke.sh <component> <sha>
-#
-# Evidence: a commit status on <sha> with context "staging-smoke/<component>"
-# and state "success", posted by the staging smoke runner. Its description
-# carries the candidate's artifact digest ("sha256:<hex> ..."), which is shown
-# in the summary. A status is bound to its commit, so a smoke of another SHA
-# never satisfies the gate. Missing, pending, failed or older than MAX_AGE_HOURS
-# (default 336) evidence fails.
-#
-# How it is satisfied: the tag run sends a cua-release-candidate dispatch to
-# trycua/cloud (request_staging_smoke.sh), which runs the staging smoke and
-# posts the status; this gate waits for it (WAIT_MINUTES: 30 in most CD jobs, 120 in cd-cua-spaces).
-# By hand, for a rerun or when the dispatch could not be sent:
-#   gh workflow run spaces-staging-smoke.yml -R trycua/cloud -f component=<c> -f sha=<tag sha>
-# or, after the release PR merges and the tag exists:
-#   GH_TOKEN=<statuses:write on trycua/cua> python3 scripts/spaces-staging/smoke.py \
-#     --post-status <component> --sha <tag commit> --digest sha256:<artifact set>
-# then re-run the failed "staging smoke is green" job on the tag run; the
-# release jobs continue. For Cua Driver, the same command with
-# --post-status cua-driver (its smoke is the same staging smoke).
-# Driver has no workflow_dispatch bypass (its release job is tag-push only):
-# its break-glass is an admin posting the status by hand with the reason in the
-# description (the digest check still needs a "sha256:..." token).
-#
-# Break-glass (Spaces): SKIP_STAGING_GATE=true with a non-empty SKIP_REASON passes, with
-# an error-level annotation and a summary line; without a reason it fails.
+# Spaces retains its own bounded wait and explicit break-glass inputs.
+# Usage: require_staging_smoke.sh <component> <sha> [--defer]
 set -euo pipefail
 
 component="${1:?component}"
 sha="${2:?sha}"
+if [[ "$component" == cua-driver ]]; then
+  mode=require
+  if [[ "${3:-}" == --defer ]]; then mode=gate; fi
+  exec python3 "$(dirname "$0")/cua_driver_staging.py" "$mode" "$sha"
+fi
 repo="${GITHUB_REPOSITORY:?}"
 summary="${GITHUB_STEP_SUMMARY:-/dev/null}"
 

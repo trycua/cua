@@ -44,12 +44,12 @@ fn main() {
     // Enable cursor.
     req(
         &mut pipe,
-        r#"{"method":"call","name":"set_agent_cursor_enabled","args":{"enabled":true}}"#,
+        r#"{"method":"call","name":"set_agent_cursor","args":{"session":"domains","enabled":true}}"#,
     );
 
     // Get window state with "Domains" query filter.
     let state_req = format!(
-        r#"{{"method":"call","name":"get_window_state","args":{{"pid":{},"window_id":{},"query":"Domains"}}}}"#,
+        r#"{{"method":"call","name":"get_window_state","args":{{"session":"domains","pid":{},"window_id":{},"query":"Domains"}}}}"#,
         chrome_pid, chrome_wid
     );
     let state_resp = req(&mut pipe, &state_req);
@@ -102,7 +102,7 @@ fn main() {
     println!("Using element_token={token}");
 
     let click_req = format!(
-        r#"{{"method":"call","name":"click","args":{{"pid":{},"window_id":{},"element_token":"{}"}}}}"#,
+        r#"{{"method":"call","name":"click","args":{{"session":"domains","pid":{},"window_id":{},"element_token":"{}"}}}}"#,
         chrome_pid, chrome_wid, token
     );
     let click_resp = req(&mut pipe, &click_req);

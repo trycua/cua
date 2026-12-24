@@ -10,11 +10,11 @@ use cua_driver_contract::{
     CAPABILITY_VERSION, CONTRACT_VERSION, MCP_PROTOCOL_VERSION, TOOLS_LIST_SCHEMA_VERSION,
 };
 use cua_driver_core::daemon::{request_daemon_metadata, DaemonMetadata};
-use cua_driver_core::input_pacing::{
+use cua_driver_core::pacing::BATCH_PACING_ENV;
+use cua_driver_core::pacing::KEY_GAP_ENV;
+use cua_driver_core::pacing::{
     CLICK_GAP_ENV, MOUSE_PRIMER_ENV, MULTI_CLICK_GAP_ENV, WEBKIT_SETTLE_ENV,
 };
-use cua_driver_core::key_pacing::KEY_GAP_ENV;
-use cua_driver_core::step_pacing::BATCH_PACING_ENV;
 use cua_driver_core::window_observation::{WINDOW_CHANGE_POLL_ENV, WINDOW_CHANGE_TIMEOUT_ENV};
 use std::collections::BTreeMap;
 use std::process::{ExitStatus, Stdio};

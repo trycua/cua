@@ -283,6 +283,65 @@ impl RenderStateCore {
     }
 
     /// Screen-space bounds `[x, y, width, height]` (logical points, same
+    /// origin as `pos`) of the theme artwork painted this frame, including
+    /// stroke caps/joins and antialiasing slack. `None` when the cursor is not
+    /// revealed, off-workspace, or its active frame has no visible draw
+    /// commands.
+    pub fn theme_bounds(&self) -> Option<[f64; 4]> {
+        self.theme_bounds_with_scale(1.0)
+    }
+
+    /// Like [`Self::theme_bounds`], scaling the artwork footprint by
+    /// `visual_scale` relative to `self.pos`'s coordinate space.
+    pub fn theme_bounds_with_scale(&self, visual_scale: f32) -> Option<[f64; 4]> {
+        if !self.is_revealed()
+            || self.pinned_target_off_workspace
+            || !self.pos.0.is_finite()
+            || !self.pos.1.is_finite()
+            || !self.heading.is_finite()
+        {
+            return None;
+        }
+        let vs = sanitize_scale(visual_scale);
+        let (tip_x, tip_y) = crate::pointer_for_anchor(self.pos.0, self.pos.1, self.heading);
+        let heading = crate::trajectory::REST_HEADING + self.painted_rotation();
+        let float = self.float_offset();
+        let art_scale = vs * (1.0 - self.effect_frame().squish as f32);
+        let action = self.painted_action();
+        let idle_visual;
+        let visual = if action == self.visual.resolved_action {
+            &self.visual
+        } else {
+            idle_visual = CursorVisualState {
+                requested_action: action,
+                resolved_action: action,
+                ..self.visual.clone()
+            };
+            &idle_visual
+        };
+        let fallback;
+        let theme = match self.theme.as_deref() {
+            Some(theme) => theme,
+            None => {
+                fallback = crate::embedded_default_theme();
+                &*fallback
+            }
+        };
+        let [x0, y0, x1, y1] = crate::theme_artifact::compiled_theme_bounds(
+            theme,
+            visual,
+            tip_x,
+            tip_y,
+            heading as f32,
+            art_scale,
+            self.idle_alpha as f32,
+            float.dx,
+            float.dy,
+        )?;
+        Some([x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)])
+    }
+
+    /// Screen-space bounds `[x, y, width, height]` (logical points, same
     /// origin as `pos`) of the motion effects painted this frame: trail,
     /// glow, magnet and click ripple. `None` when no effect is visible.
     /// Platforms that repaint only a tile or dirty rect around the cursor
@@ -556,6 +615,32 @@ impl RenderStateCore {
             || self.idle_fade_in_progress()
     }
 
+    /// Time until a resting, non-floating multi-frame theme animation switches
+    /// to a frame with different draw commands, or `None` when none is active
+    /// (single-frame themes, animations whose frames are all identical, reduced
+    /// motion, never-hiding cursors, floating default cursors, or hidden/off-
+    /// workspace cursors).
+    pub fn next_theme_frame_wait(&self) -> Option<std::time::Duration> {
+        if !self.has_resting_motion()
+            || self.floats()
+            || self.visual.elapsed_secs >= crate::theme::MAX_VISUAL_ELAPSED_SECS
+        {
+            return None;
+        }
+        let action = self.painted_action();
+        let fallback;
+        let theme = match self.theme.as_deref() {
+            Some(theme) => theme,
+            None => {
+                fallback = crate::embedded_default_theme();
+                &*fallback
+            }
+        };
+        theme
+            .animation_for_action(action)?
+            .next_distinct_frame_wait(self.visual.elapsed_secs)
+    }
+
     /// Time until the idle fade starts for a placed, visible, settled cursor,
     /// so a parked render loop can wake exactly when pixels begin to change.
     /// `None` when idle hide is off, the cursor is moving or not shown, or
@@ -785,9 +870,39 @@ impl RenderStateCore {
         pointer: Option<(f64, f64)>,
         visual_scale: f32,
     ) -> bool {
+        self.update_session_badge_hover_in_frame(pointer, visual_scale, None)
+    }
+
+    /// Like [`Self::update_session_badge_hover_scaled`], clipping the badge
+    /// layout to `frame` in the same coordinate space as `pointer` and
+    /// `self.pos`. When `frame` is `None` (or non-positive), badge layout is
+    /// unclamped and uses `(0.0, 0.0)` as its origin.
+    pub fn update_session_badge_hover_in_frame(
+        &mut self,
+        pointer: Option<(f64, f64)>,
+        visual_scale: f32,
+        frame: Option<crate::ScreenFrame>,
+    ) -> bool {
         let scale = sanitize_scale(visual_scale);
         let hover_radius = crate::theme::DISPLAY_SIZE as f64 * 0.82 * f64::from(scale);
         let (ax, ay) = self.visual_anchor(scale);
+        let (origin_x, origin_y, clip) = match frame {
+            Some(frame)
+                if frame.x.is_finite()
+                    && frame.y.is_finite()
+                    && frame.width.is_finite()
+                    && frame.height.is_finite()
+                    && frame.width > 0.0
+                    && frame.height > 0.0 =>
+            {
+                (
+                    frame.x,
+                    frame.y,
+                    Some((frame.width as f32, frame.height as f32)),
+                )
+            }
+            _ => (0.0, 0.0, None),
+        };
         let hovered = self.session_badge_needs_hover_poll()
             && pointer.is_some_and(|(x, y)| {
                 let dx = x - ax;
@@ -795,17 +910,19 @@ impl RenderStateCore {
                 if dx * dx + dy * dy <= hover_radius * hover_radius {
                     return true;
                 }
+                let local_x = x - origin_x;
+                let local_y = y - origin_y;
                 crate::session_badge_layout(self.session_badge_input(
-                    (ax as f32, ay as f32),
+                    ((ax - origin_x) as f32, (ay - origin_y) as f32),
                     scale,
-                    None,
+                    clip,
                 ))
                 .is_some_and(|layout| {
                     let rect = layout.rect;
-                    x >= rect.x() as f64
-                        && x <= (rect.x() + rect.width()) as f64
-                        && y >= rect.y() as f64
-                        && y <= (rect.y() + rect.height()) as f64
+                    local_x >= rect.x() as f64
+                        && local_x <= (rect.x() + rect.width()) as f64
+                        && local_y >= rect.y() as f64
+                        && local_y <= (rect.y() + rect.height()) as f64
                 })
             });
         let changed = hovered != self.session_badge_hovered;
@@ -3071,6 +3188,97 @@ mod backing_scale_tests {
         assert!(core.update_session_badge_hover_scaled(Some((900.0, 900.0)), scale));
         assert_eq!(core.session_badge_alpha(), 0.0);
     }
+
+    #[test]
+    fn hover_on_edge_clamped_session_badge_keeps_badge_visible() {
+        let scale = 2.0_f32;
+        let (w, h) = (500u32, 400u32);
+        let hover_radius = crate::theme::DISPLAY_SIZE as f64 * 0.82 * f64::from(scale);
+
+        for (origin_x, origin_y) in [(0.0, 0.0), (-500.0, -400.0)] {
+            let frame = crate::ScreenFrame::new(origin_x, origin_y, f64::from(w), f64::from(h));
+            for (local_x, local_y, pick_right_side) in [
+                (5.0, 150.0, true),
+                (495.0, 150.0, false),
+                (250.0, 390.0, true),
+                (250.0, 150.0, true),
+            ] {
+                let mut core = RenderStateCore::new(CursorConfig::default());
+                core.badge_mode_override = Some(BadgeMode::Verbose);
+                core.motion.idle_hide_ms = 0.0;
+                core.apply_command_base(
+                    OverlayCommand::SetSessionLabel("Very Long Session Label Name".into()),
+                    false,
+                    false,
+                );
+                core.apply_command_base(
+                    OverlayCommand::ClickPulse {
+                        x: origin_x + local_x,
+                        y: origin_y + local_y,
+                    },
+                    false,
+                    false,
+                );
+
+                let (ax, ay) = core.visual_anchor(scale);
+                let rendered = crate::session_badge_layout(core.session_badge_input(
+                    ((ax - origin_x) as f32, (ay - origin_y) as f32),
+                    scale,
+                    Some((w as f32, h as f32)),
+                ))
+                .unwrap();
+
+                let mut pixmap = tiny_skia::Pixmap::new(w, h).unwrap();
+                paint_cursor_with_scales(
+                    &mut pixmap,
+                    &core,
+                    origin_x,
+                    origin_y,
+                    None,
+                    1.0,
+                    scale,
+                    true,
+                );
+
+                let local_px = if pick_right_side {
+                    f64::from(rendered.rect.right() - 20.0)
+                } else {
+                    f64::from(rendered.rect.left() + 20.0)
+                };
+                let local_py = f64::from(rendered.rect.top() + rendered.rect.height() * 0.5);
+                let px = origin_x + local_px;
+                let py = origin_y + local_py;
+
+                assert!(
+                    (px - ax).hypot(py - ay) > hover_radius,
+                    "test point must be outside cursor hover radius"
+                );
+                assert!(
+                    pixmap
+                        .pixel(local_px.round() as u32, local_py.round() as u32)
+                        .unwrap()
+                        .alpha()
+                        > 0,
+                    "test point must land on visibly rendered badge pixels"
+                );
+
+                assert!(core.update_session_badge_hover_in_frame(
+                    Some((px, py)),
+                    scale,
+                    Some(frame)
+                ));
+                core.tick_motion(SESSION_BADGE_HOLD_SECS + SESSION_BADGE_FADE_SECS);
+                assert_eq!(core.session_badge_alpha(), 1.0);
+
+                assert!(core.update_session_badge_hover_in_frame(
+                    Some((origin_x + 250.0, origin_y + 10.0)),
+                    scale,
+                    Some(frame),
+                ));
+                assert_eq!(core.session_badge_alpha(), 0.0);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4363,5 +4571,116 @@ mod plain_cursor_tests {
             cursor.trajectory.is_some(),
             "active glide trajectory stays in flight"
         );
+    }
+
+    #[test]
+    fn next_theme_frame_wait_and_theme_bounds_cover_resting_custom_themes() {
+        use crate::{
+            CompiledAnimation, CompiledDrawCommand, CompiledFrame, CompiledGeometry, CompiledTheme,
+            CompiledTransform,
+        };
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let make_frame = |color: [u8; 4], x: f32| CompiledFrame {
+            commands: vec![CompiledDrawCommand {
+                geometries: vec![CompiledGeometry::Rectangle {
+                    center: [x, 64.0],
+                    size: [20.0, 20.0],
+                    roundness: 2.0,
+                }],
+                transform: CompiledTransform::default(),
+                opacity: 1.0,
+                fill: Some(color),
+                stroke: None,
+            }],
+        };
+        let frame_a = make_frame([255, 0, 0, 255], 64.0);
+        let frame_b = make_frame([0, 255, 0, 255], 64.0);
+        let build_theme = |frames: Vec<CompiledFrame>| {
+            let animation = CompiledAnimation {
+                still_frame: 0,
+                frames,
+            };
+            Arc::new(CompiledTheme {
+                id: "com.example.cadence".into(),
+                name: "Cadence".into(),
+                version: "1.0.0".into(),
+                author: "Test".into(),
+                license: "MIT".into(),
+                profile: "cua-driver-development-v2".into(),
+                source_hash: [1; 32],
+                hotspot: [55, 30],
+                actions: BTreeMap::from([
+                    ("idle".into(), animation.clone()),
+                    ("click".into(), animation),
+                ]),
+            })
+        };
+
+        let mut cursor = core(CursorOptions::DEFAULT);
+        cursor.motion.idle_hide_ms = 15_000.0;
+
+        // Floating built-in default uses 60 fps float, not theme frame wait.
+        assert_eq!(cursor.next_theme_frame_wait(), None);
+
+        // Single-frame custom theme has no theme frame wait.
+        cursor.theme = Some(build_theme(vec![frame_a.clone()]));
+        assert_eq!(cursor.next_theme_frame_wait(), None);
+
+        // Multi-frame custom theme with identical frames also has no wait.
+        cursor.theme = Some(build_theme(vec![frame_a.clone(); 30]));
+        assert_eq!(cursor.next_theme_frame_wait(), None);
+
+        // Low-frequency custom theme (15 frames A, 15 frames B at 30 fps) waits ~0.5 s.
+        let mut slow_frames = vec![frame_a.clone(); 15];
+        slow_frames.extend(vec![frame_b.clone(); 15]);
+        cursor.theme = Some(build_theme(slow_frames));
+        cursor.visual.elapsed_secs = 0.0;
+        let wait = cursor
+            .next_theme_frame_wait()
+            .expect("distinct frames schedule wait");
+        assert!(
+            (wait.as_secs_f64() - 0.5).abs() < 1e-6,
+            "expected ~0.5s wait, got {wait:?}"
+        );
+
+        // Never-hiding, reduced-motion, off-workspace, hidden, and clamped clocks return None.
+        cursor.motion.idle_hide_ms = 0.0;
+        assert_eq!(cursor.next_theme_frame_wait(), None);
+        cursor.motion.idle_hide_ms = 15_000.0;
+        cursor.visual.reduced_motion = crate::ReducedMotion::On;
+        assert_eq!(cursor.next_theme_frame_wait(), None);
+        cursor.visual.reduced_motion = crate::ReducedMotion::Auto;
+        cursor.pinned_target_off_workspace = true;
+        assert_eq!(cursor.next_theme_frame_wait(), None);
+        cursor.pinned_target_off_workspace = false;
+        cursor.visual.elapsed_secs = crate::theme::MAX_VISUAL_ELAPSED_SECS;
+        assert_eq!(cursor.next_theme_frame_wait(), None);
+        cursor.visual.elapsed_secs = 0.0;
+        cursor.visible = false;
+        assert_eq!(cursor.next_theme_frame_wait(), None);
+        assert_eq!(cursor.theme_bounds(), None);
+
+        // Off-canvas custom artwork expands theme_bounds beyond 128x128 canvas.
+        cursor.visible = true;
+        cursor.theme = Some(build_theme(vec![make_frame([0, 0, 255, 255], 400.0)]));
+        let bounds = cursor.theme_bounds().expect("visible bounds");
+        let (tip_x, _) = crate::pointer_for_anchor(cursor.pos.0, cursor.pos.1, cursor.heading);
+        let expected_center_x = tip_x
+            + (400.0 - 55.0) * f64::from(crate::theme::DISPLAY_SIZE / crate::theme::CANVAS_SIZE);
+        assert!(
+            bounds[0] < expected_center_x && bounds[0] + bounds[2] > expected_center_x,
+            "bounds {bounds:?} must contain {expected_center_x}"
+        );
+        assert!(
+            bounds[2] < 30.0 && bounds[3] < 30.0,
+            "bounds {bounds:?} should stay tight around the 20x20 shape"
+        );
+        // 30 fps distinct animation waits ~1/30 s.
+        cursor.theme = Some(build_theme(vec![frame_a, frame_b]));
+        let fast = cursor.next_theme_frame_wait().unwrap();
+        assert!(fast >= Duration::from_millis(33) && fast <= Duration::from_millis(34));
     }
 }

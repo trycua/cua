@@ -4,41 +4,6 @@
 //! Unlike a launch, a pointer gesture has an exact target HWND. A sibling
 //! window or a popup in the same process may legitimately take focus (#8813).
 
-struct GestureFocus {
-    prior: u64,
-    target: u64,
-    pid: u32,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum Action {
-    Wait,
-    Restore,
-    Stop,
-}
-
-impl GestureFocus {
-    fn needs_guard(&self) -> bool {
-        self.prior != 0 && self.target != 0 && self.prior != self.target && self.pid != 0
-    }
-
-    fn action(&self, foreground: u64, owner: Option<u32>) -> Action {
-        if !self.needs_guard() {
-            return Action::Stop;
-        }
-        if foreground == 0 || foreground == self.prior {
-            // A renderer may activate the target asynchronously.
-            Action::Wait
-        } else if foreground == self.target && owner == Some(self.pid) {
-            Action::Restore
-        } else {
-            // Retire the guard on any other activation, even if the target
-            // comes back later during the watch interval.
-            Action::Stop
-        }
-    }
-}
-
 /// Decide whether a follow-up tap (`i > 0`) of a multi-click background burst
 /// may continue after `Dispatch::admit` failed solely because click 1 caused
 /// the guarded target itself to emit a foreground notification (e.g. WebView2 /
@@ -73,7 +38,7 @@ pub(crate) fn allow_target_self_activated_followup(
 // activation is in flight. Only compare a per-session time stamp. Unknown
 // activity cannot authorize changing focus on a passive reaction.
 #[cfg(target_os = "windows")]
-fn last_input() -> Option<u32> {
+pub(crate) fn last_input() -> Option<u32> {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
     let mut info = LASTINPUTINFO {
         cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
@@ -96,6 +61,9 @@ pub(crate) fn begin(
         Foundation::HWND,
         UI::{Input::KeyboardAndMouse::IsWindowEnabled, WindowsAndMessaging::*},
     };
+    if cua_driver_core::desktop_state::DesktopMode::foreground() {
+        return Worker::direct();
+    }
     let identify = |hwnd: HWND| {
         let id = hwnd.0 as u64;
         Window {
@@ -113,11 +81,6 @@ pub(crate) fn begin(
     } else {
         Mode::Borrowed
     };
-    let guard = GestureFocus {
-        prior: prior.id,
-        target: target.id,
-        pid: target.pid,
-    };
     let activity = (!activate).then(last_input).flatten();
     Worker::begin(target, prior, mode, move |release| {
         // No HWND alone authorizes a restore after reuse. Leave an owned
@@ -127,8 +90,7 @@ pub(crate) fn begin(
         unsafe {
             let current = GetForegroundWindow();
             let now = identify(current);
-            if guard.action(now.id, Some(now.pid)) != Action::Restore
-                || prior.pid == 0
+            if !target.can_restore(prior, now)
                 || identify(prior_hwnd) != prior
                 || !IsWindowEnabled(prior_hwnd).as_bool()
             {
@@ -186,25 +148,6 @@ pub(crate) fn pointer(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn gesture_restores_only_its_own_activation() {
-        let click = GestureFocus {
-            prior: 1,
-            target: 1,
-            pid: 42,
-        };
-        // Clicking foreground A must leave a subsequent switch to B alone.
-        assert_eq!(click.action(2, Some(42)), Action::Stop);
-        assert_eq!(click.action(1, Some(42)), Action::Stop);
-
-        let drag = GestureFocus { prior: 3, ..click };
-        assert_eq!(drag.action(3, Some(7)), Action::Wait);
-        assert_eq!(drag.action(0, None), Action::Wait);
-        assert_eq!(drag.action(1, Some(42)), Action::Restore);
-        assert_eq!(drag.action(2, Some(42)), Action::Stop);
-        assert_eq!(drag.action(1, Some(7)), Action::Stop);
-    }
 
     #[test]
     fn self_activated_followup_only_allows_guarded_target_focus_loss() {

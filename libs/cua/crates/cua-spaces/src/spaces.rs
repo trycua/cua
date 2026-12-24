@@ -458,7 +458,7 @@ impl SpacesBuilder {
     pub fn build(self) -> Spaces {
         let home = self.home.unwrap_or_else(cua_home);
         let sandboxes = self.sandboxes.unwrap_or_else(|| {
-            let mut b = Sandboxes::builder();
+            let mut b = Sandboxes::builder().state_dir(home.join("sandboxes"));
             if let Some(l) = &self.local {
                 b = b.local(l.clone());
             }
@@ -861,20 +861,229 @@ impl Spaces {
 
     // ------------------------------------------------------------ registry
 
-    /// A friendly name (`brave-otter`) that no registered Space has
+    /// A friendly name (`brave-otter`) that no Space has
     /// ([`cua_spaces_contract::names::pet_name`]): the default of a create without one.
     pub fn fresh_name(&self) -> String {
         let taken: std::collections::HashSet<String> = self
-            .inner
-            .registry
             .list()
             .map(|v| v.into_iter().map(|s| s.name).collect())
             .unwrap_or_default();
         cua_spaces_contract::names::pet_name(|n| taken.contains(n))
     }
 
-    /// Every registered Space, plus the relay machines of the last
-    /// [`Spaces::relay_machines`] listing (see [`Spaces::list_all`]).
+    /// Whether `id` has an explicit record in `spaces.json`.
+    pub(crate) fn is_registered(&self, id: &str) -> bool {
+        self.inner.registry.get(id).is_ok_and(|r| r.is_some())
+    }
+
+    /// Canonical ids with explicit records in `spaces.json` (one registry read).
+    pub(crate) fn registered_ids(&self) -> std::collections::HashSet<String> {
+        self.inner
+            .registry
+            .list()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| r.id)
+            .collect()
+    }
+
+    pub(crate) fn parse_local_created_at(raw: &str) -> Option<SystemTime> {
+        let created = raw.replace("+00:00", "Z");
+        humantime::parse_rfc3339_weak(&created).ok()
+    }
+
+    pub(crate) fn system_time_unix_secs(t: SystemTime) -> Option<u64> {
+        t.duration_since(SystemTime::UNIX_EPOCH)
+            .ok()
+            .map(|d| d.as_secs())
+    }
+
+    fn local_state_env_token(l: &cua_sandbox_core::state::LocalState) -> Option<&str> {
+        l.extra
+            .get("env_token")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Persisted local sandbox state for `name` when it is a local sandbox (not
+    /// `direct:` or a contrib/cloud provider) and not currently claimed by an
+    /// in-progress or matching retained `Spaces::create` journal.
+    pub(crate) fn local_sandbox_state(
+        &self,
+        name: &str,
+    ) -> Option<cua_sandbox_core::state::LocalState> {
+        let state = self.inner.sandboxes.state().load(name)?;
+        match state.sandbox_ref() {
+            cua_sandbox_core::SandboxRef::Local { name: ref_name }
+                if !ref_name.is_empty() && ref_name == name => {}
+            _ => return None,
+        }
+        let cua_sandbox_core::SandboxState::Local(local) = state else {
+            return None;
+        };
+        if local.name != name {
+            return None;
+        }
+        let created_at =
+            Self::parse_local_created_at(&local.created_at).and_then(Self::system_time_unix_secs);
+        let env_token = Self::local_state_env_token(&local);
+        if crate::creating::has_local_journal(self.home_dir(), name, created_at, env_token) {
+            return None;
+        }
+        Some(local)
+    }
+
+    /// Persisted local sandboxes not already present in `registered` and not
+    /// claimed by an in-progress or matching retained `Spaces::create` journal.
+    fn unregistered_local_sandboxes(
+        &self,
+        registered: &std::collections::HashSet<String>,
+    ) -> Vec<cua_sandbox_core::state::LocalState> {
+        let candidates: Vec<cua_sandbox_core::state::LocalState> = self
+            .inner
+            .sandboxes
+            .state()
+            .list_all()
+            .into_iter()
+            .filter_map(|state| {
+                let cua_sandbox_core::SandboxRef::Local { name } = state.sandbox_ref() else {
+                    return None;
+                };
+                if name.is_empty() {
+                    return None;
+                }
+                let id = SpaceId::Local { name: name.clone() }.to_string();
+                if registered.contains(&id) {
+                    return None;
+                }
+                let cua_sandbox_core::SandboxState::Local(local) = state else {
+                    return None;
+                };
+                (local.name == name).then_some(local)
+            })
+            .collect();
+        if candidates.is_empty() {
+            return candidates;
+        }
+        let creating = crate::creating::local_in_progress(self.home_dir());
+        candidates
+            .into_iter()
+            .filter(|l| {
+                let created_at = Self::parse_local_created_at(&l.created_at)
+                    .and_then(Self::system_time_unix_secs);
+                let env_token = Self::local_state_env_token(l);
+                !creating.claims(&l.name, created_at, env_token)
+            })
+            .collect()
+    }
+
+    /// Projects a persisted local sandbox state file (created via `cua sandbox`
+    /// or the sandbox SDK without writing `spaces.json`) into a [`SpaceInfo`]
+    /// without mutating the Spaces registry.
+    fn local_sandbox_info(&self, l: &cua_sandbox_core::state::LocalState) -> SpaceInfo {
+        let id = SpaceId::Local {
+            name: l.name.clone(),
+        }
+        .to_string();
+        let (power, power_state) = self.sandbox_power(&l.name);
+        let stop_reason = self.stop_reason_of(&id);
+        let image_info = l.extra.get("image_info");
+        let text = |v: Option<&serde_json::Value>| {
+            v.and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        let (image, _) = crate::resources::disk::image_of(l);
+        let image_digest = text(image_info.and_then(|i| i.get("digest"))).unwrap_or_default();
+        let os = l
+            .os_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| text(image_info.and_then(|i| i.get("os"))))
+            .or_else(|| text(l.image.get("os_type")))
+            .unwrap_or_default();
+        let (os_name, os_pretty_name) = if image.is_empty() {
+            Default::default()
+        } else {
+            cua_image::catalog::catalog_distro(&image)
+                .map(|d| (d.name.clone(), d.name.clone()))
+                .unwrap_or_default()
+        };
+        let (placed, _) = cua_sandbox_core::placement_of_backend(&l.runtime_type);
+        let variant = image_info
+            .and_then(|i| i.get("variant"))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let kind = kind_of_runtime(&l.runtime_type, variant, placed);
+        let arch = l
+            .arch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| text(image_info.and_then(|i| i.get("arch"))))
+            .unwrap_or_default();
+        let mut services: Vec<String> = l
+            .extra
+            .get("services")
+            .and_then(|v| v.as_object())
+            .map(|m| m.keys().filter(|k| k.as_str() != "env").cloned().collect())
+            .unwrap_or_default();
+        services.sort();
+        let created_at = Self::parse_local_created_at(&l.created_at);
+        let added_at = created_at.map(|t| humantime::format_rfc3339_seconds(t).to_string());
+        let created_at_unix = created_at
+            .and_then(Self::system_time_unix_secs)
+            .unwrap_or(0);
+        SpaceInfo {
+            id,
+            name: l.name.clone(),
+            display_name: String::new(),
+            provider: Provider::Local,
+            spacesd_version: String::new(),
+            features: vec![],
+            os,
+            os_name,
+            os_pretty_name,
+            image,
+            image_digest,
+            kind,
+            arch,
+            services,
+            added_at,
+            host: String::new(),
+            host_name: String::new(),
+            power,
+            power_state,
+            cloud: String::new(),
+            cloud_place: String::new(),
+            cloud_delete: String::new(),
+            status: String::new(),
+            durable: String::new(),
+            stop_reason,
+            volumes: Vec::new(),
+            labels: BTreeMap::new(),
+            hidden: false,
+            expires_at_unix: 0,
+            on_expire: String::new(),
+            created_at_unix,
+            egress: Default::default(),
+            egress_enforced: None,
+            network: None,
+            tree: None,
+            clipboard: Default::default(),
+            volume_setting: Default::default(),
+            sharing: None,
+        }
+    }
+
+    /// Every registered Space, persisted local sandboxes not in `spaces.json`
+    /// (excluding those claimed by an in-progress or retained create journal),
+    /// plus the relay machines of the last [`Spaces::relay_machines`] listing
+    /// (see [`Spaces::list_all`]).
     pub fn list(&self) -> Result<Vec<SpaceInfo>> {
         let mut out: Vec<SpaceInfo> = self
             .inner
@@ -888,6 +1097,11 @@ impl Spaces {
                 Ok(info)
             })
             .collect::<Result<_>>()?;
+        let registered: std::collections::HashSet<String> =
+            out.iter().map(|i| i.id.clone()).collect();
+        for state in self.unregistered_local_sandboxes(&registered) {
+            out.push(self.local_sandbox_info(&state));
+        }
         // A Space this machine provides is in the registry as a local Space,
         // and its relay machine lists it again under the host: once, as the
         // local one (CUA-1527).
@@ -1337,6 +1551,16 @@ impl Spaces {
                 matches.push(id);
             }
         }
+        let registered: std::collections::HashSet<String> =
+            records.iter().map(|r| r.id.clone()).collect();
+        for state in self.unregistered_local_sandboxes(&registered) {
+            if state.name == space {
+                let id = SpaceId::Local { name: state.name };
+                if !matches.contains(&id) {
+                    matches.push(id);
+                }
+            }
+        }
         match matches.as_slice() {
             [one] => Ok(one.clone()),
             [] => Err(Error::NotFound(format!(
@@ -1458,11 +1682,15 @@ impl Spaces {
     /// Forgets a Space (registry entry and stored token). The sandbox is not
     /// touched.
     pub async fn remove(&self, space: &str) -> Result<SpaceInfo> {
-        #[cfg(feature = "spaces-stream")]
-        self.drop_stream_entries(space);
         let id = self.resolve(space)?;
+        let canonical = id.to_string();
+        if !matches!(id, SpaceId::Relay { .. }) && self.inner.registry.get(&canonical)?.is_none() {
+            return Err(Error::NotFound(canonical));
+        }
+        #[cfg(feature = "spaces-stream")]
+        self.drop_stream_entries(&canonical);
         let info = self.info(&id).ok();
-        let _ = crate::lifetimes::forget(self.home_dir(), &id.to_string());
+        let _ = crate::lifetimes::forget(self.home_dir(), &canonical);
         self.drop_connection(&id).await;
         // A Space that registered itself on the relay and is gone (its
         // machine is not connected) leaves the relay directory: otherwise
@@ -1688,12 +1916,15 @@ impl Spaces {
             self.apply_volumes(&mut info);
             return Ok(info);
         }
-        let record = self
-            .inner
-            .registry
-            .get(&id.to_string())?
-            .ok_or_else(|| Error::NotFound(id.to_string()))?;
-        SpaceInfo::from_record(&record)
+        if let Some(record) = self.inner.registry.get(&id.to_string())? {
+            return SpaceInfo::from_record(&record);
+        }
+        if let SpaceId::Local { name } = id
+            && let Some(state) = self.local_sandbox_state(name)
+        {
+            return Ok(self.local_sandbox_info(&state));
+        }
+        Err(Error::NotFound(id.to_string()))
     }
 
     /// Keeps what a relay machine's cua-spacesd answered at connect (its
@@ -2030,6 +2261,9 @@ impl Spaces {
                     .map(|m| m.name.clone())
                     .unwrap_or_default(),
             ),
+            (SpaceId::Local { name }, None) if self.local_sandbox_state(name).is_some() => {
+                Some(name.clone())
+            }
             (_, None) => {
                 return Err(Error::NotFound(format!(
                     "Space {key} is not registered (add it with add_space)"
@@ -2097,8 +2331,12 @@ impl Spaces {
             .expect("sessions")
             .insert(key.clone(), session);
         self.cache_connection(key, s.clone(), Some(local_ep)).await;
+        // Probing a persisted local sandbox that is not in `spaces.json` must
+        // stay side-effect-free (no automatic extension/volume attachment).
         #[cfg(feature = "mcp")]
-        self.notify_connected(&id);
+        if record.is_some() || !matches!(id, SpaceId::Local { .. }) {
+            self.notify_connected(&id);
+        }
         Ok(s)
     }
 
@@ -2304,22 +2542,23 @@ impl Spaces {
         self.inner.dial_backoff.clear(&canonical);
     }
 
-    /// Re-attaches extensions (such as Cua Volume) and the relay for a
-    /// registered local Space after a sandbox-level restart, resize, repair, or
-    /// resume from stopped, once its new endpoints are persisted and any stale
-    /// cached connection has been dropped. Matches [`Spaces::start`] and
-    /// [`Spaces::resize`]. No-op when `space` is not a registered local Space.
+    /// Re-attaches extensions (such as Cua Volume) and the relay for a local
+    /// Space after a sandbox-level restart, resize, repair, or resume from
+    /// stopped, once its new endpoints are persisted and any stale cached
+    /// connection has been dropped. Matches [`Spaces::start`] and
+    /// [`Spaces::resize`]: for an unregistered persisted local sandbox, only
+    /// an explicit relay attachment is restored (no extension hook or
+    /// `PUBLISH_CHANGED` notification). No-op when `space` is neither a
+    /// registered local Space nor a persisted local sandbox.
     pub async fn after_local_boot(&self, space: &str) {
-        let Ok(id @ SpaceId::Local { .. }) = self.resolve(space) else {
+        let Ok(id) = self.resolve(space) else {
+            return;
+        };
+        let SpaceId::Local { name } = &id else {
             return;
         };
         let canonical = id.to_string();
-        if !self
-            .inner
-            .registry
-            .get(&canonical)
-            .is_ok_and(|r| r.is_some())
-        {
+        if !self.is_registered(&canonical) && self.local_sandbox_state(name).is_none() {
             return;
         }
         self.forget_stale_connection(&canonical).await;
@@ -2328,16 +2567,24 @@ impl Spaces {
     }
 
     async fn reattach_local_after_boot(&self, id: &SpaceId) {
+        #[cfg(any(feature = "mcp", feature = "spaces-agents"))]
+        let registered = self.is_registered(&id.to_string());
         // What extensions keep for a connected Space (its Cua Volume) ended
         // with the connection above: start it again now, not only when
         // something next connects.
         #[cfg(feature = "mcp")]
-        self.notify_connected(id);
-        // A guest that booted again forgot its relay attachment.
+        if registered {
+            self.notify_connected(id);
+        }
+        // A guest that booted again forgot its relay attachment. Run even for
+        // an unregistered local sandbox: `reattach_relay_after_boot` is a
+        // no-op unless the Space was explicitly attached/shared.
         #[cfg(feature = "spaces-agents")]
         self.reattach_relay_after_boot(id).await;
         #[cfg(feature = "spaces-agents")]
-        crate::share::PUBLISH_CHANGED.notify_waiters();
+        if registered {
+            crate::share::PUBLISH_CHANGED.notify_waiters();
+        }
         #[cfg(not(any(feature = "mcp", feature = "spaces-agents")))]
         let _ = id;
     }
@@ -2765,8 +3012,9 @@ impl Spaces {
         services: &BTreeMap<String, u16>,
         expect_env: bool,
     ) -> Result<Option<SpaceInfo>> {
+        let registered = self.registered_ids();
         for info in self.list()? {
-            if info.provider != provider {
+            if info.provider != provider || !registered.contains(&info.id) {
                 continue;
             }
             let Ok(space) = self.space(&info.id).await else {
@@ -4280,6 +4528,7 @@ impl Spaces {
         // again before the guest's first instruction. A Space from before
         // network settings moves to them now ([`crate::network`]).
         if let Ok(id) = self.resolve(space)
+            && self.is_registered(&id.to_string())
             && let Err(e) = self.migrate_network(&id.to_string())
         {
             tracing::warn!(space, error = %e, "could not record the Space's network settings");

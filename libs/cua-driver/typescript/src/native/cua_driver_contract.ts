@@ -1138,7 +1138,8 @@ const FfiConverterTypeInputDeliveryMode = (() => {
 export enum ClickButton {
     Left,
     Right,
-    Middle
+    Middle,
+    None
 }
 
 const FfiConverterTypeClickButton = (() => {
@@ -1150,6 +1151,7 @@ const FfiConverterTypeClickButton = (() => {
                 case 1: return ClickButton.Left;
                 case 2: return ClickButton.Right;
                 case 3: return ClickButton.Middle;
+                case 4: return ClickButton.None;
                 default: throw new UniffiInternalError.UnexpectedEnumCase();
             }
         }
@@ -1158,6 +1160,7 @@ const FfiConverterTypeClickButton = (() => {
                 case ClickButton.Left: return ordinalConverter.write(1, into);
                 case ClickButton.Right: return ordinalConverter.write(2, into);
                 case ClickButton.Middle: return ordinalConverter.write(3, into);
+                case ClickButton.None: return ordinalConverter.write(4, into);
             }
         }
         allocationSize(value: TypeName): number {
@@ -1494,8 +1497,7 @@ const FfiConverterTypeCursorBadgeOutput = (() => {
 })();
 
 /**
- * Cursor badge settings for a session, with the fields of `set_agent_cursor_badge` minus
- * `session`.
+ * Cursor badge settings for a session.
  */
 export type CursorBadgeSelection = {
     /**
@@ -1889,9 +1891,7 @@ const FfiConverterTypeCursorMotionOutput = (() => {
 })();
 
 /**
- * Cursor motion for a session, with the fields of `set_agent_cursor_motion` minus `session`.
- * Omitted or null fields keep the saved default (`cursor.motion.*` in the driver config), then
- * the built-in `signature_arc`.
+ * Cursor motion applied at session start or updated in a running session.
  */
 export type CursorMotionSelection = {
     /**
@@ -2799,46 +2799,32 @@ const FfiConverterTypeGetAgentCursorStateOutput = (() => {
     return new FFIConverter();
 })();
 
-export type GetCursorPositionInput = {
-    /**
-     * For multi-call work, prefer a short public session label and repeat it on every call that
-     * accepts it.
-     */
-    session?: string
+export enum DesktopMetadata {
+    Display,
+    Pointer
 }
 
-/**
- * Generated factory for {@link GetCursorPositionInput} record objects.
- */
-export const GetCursorPositionInput = (() => {
-    const defaults = () => ({
-    });
-    const create = (() => {
-        return uniffiCreateRecord<GetCursorPositionInput, ReturnType<typeof defaults>>(defaults);
-    })();
-    return Object.freeze({
-        create,
-        new: create,
-        defaults: () => Object.freeze(defaults()) as Partial<GetCursorPositionInput>,
-    });
-})();
-
-const FfiConverterTypeGetCursorPositionInput = (() => {
-    type TypeName = GetCursorPositionInput;
+const FfiConverterTypeDesktopMetadata = (() => {
+    const ordinalConverter = FfiConverterInt32;
+    type TypeName = DesktopMetadata;
     class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
         read(from: RustBuffer): TypeName {
-            return {
-                session: FfiConverterOptionalString.read(from)
-            };
+            switch (ordinalConverter.read(from)) {
+                case 1: return DesktopMetadata.Display;
+                case 2: return DesktopMetadata.Pointer;
+                default: throw new UniffiInternalError.UnexpectedEnumCase();
+            }
         }
         write(value: TypeName, into: RustBuffer): void {
-            FfiConverterOptionalString.write(value.session, into);
+            switch (value) {
+                case DesktopMetadata.Display: return ordinalConverter.write(1, into);
+                case DesktopMetadata.Pointer: return ordinalConverter.write(2, into);
+            }
         }
         allocationSize(value: TypeName): number {
-            return FfiConverterOptionalString.allocationSize(value.session);
-
+            return ordinalConverter.allocationSize(0);
         }
-    };
+    }
     return new FFIConverter();
 })();
 
@@ -2859,7 +2845,11 @@ export type GetDesktopStateInput = {
      * the full-size capture. When the cap downsizes the image, desktop-scope
      * x/y taken from it are mapped back automatically.
      */
-    maxImageDimension?: number
+    maxImageDimension?: number,
+    /**
+     * Read only display geometry or pointer position, without capturing pixels.
+     */
+    metadataOnly?: DesktopMetadata
 }
 
 /**
@@ -2867,7 +2857,8 @@ export type GetDesktopStateInput = {
  */
 export const GetDesktopStateInput = (() => {
     const defaults = () => ({
-        maxImageDimension: undefined
+        maxImageDimension: undefined,
+        metadataOnly: undefined
     });
     const create = (() => {
         return uniffiCreateRecord<GetDesktopStateInput, ReturnType<typeof defaults>>(defaults);
@@ -2886,61 +2877,21 @@ const FfiConverterTypeGetDesktopStateInput = (() => {
             return {
                 session: FfiConverterOptionalString.read(from),
                 screenshotOutFile: FfiConverterOptionalString.read(from),
-                maxImageDimension: FfiConverterOptionalUInt32.read(from)
+                maxImageDimension: FfiConverterOptionalUInt32.read(from),
+                metadataOnly: FfiConverterOptionalTypeDesktopMetadata.read(from)
             };
         }
         write(value: TypeName, into: RustBuffer): void {
             FfiConverterOptionalString.write(value.session, into);
             FfiConverterOptionalString.write(value.screenshotOutFile, into);
             FfiConverterOptionalUInt32.write(value.maxImageDimension, into);
+            FfiConverterOptionalTypeDesktopMetadata.write(value.metadataOnly, into);
         }
         allocationSize(value: TypeName): number {
             return FfiConverterOptionalString.allocationSize(value.session) +
              FfiConverterOptionalString.allocationSize(value.screenshotOutFile) +
-             FfiConverterOptionalUInt32.allocationSize(value.maxImageDimension);
-
-        }
-    };
-    return new FFIConverter();
-})();
-
-export type GetScreenSizeInput = {
-    /**
-     * For multi-call work, prefer a short public session label and repeat it on every call that
-     * accepts it.
-     */
-    session?: string
-}
-
-/**
- * Generated factory for {@link GetScreenSizeInput} record objects.
- */
-export const GetScreenSizeInput = (() => {
-    const defaults = () => ({
-    });
-    const create = (() => {
-        return uniffiCreateRecord<GetScreenSizeInput, ReturnType<typeof defaults>>(defaults);
-    })();
-    return Object.freeze({
-        create,
-        new: create,
-        defaults: () => Object.freeze(defaults()) as Partial<GetScreenSizeInput>,
-    });
-})();
-
-const FfiConverterTypeGetScreenSizeInput = (() => {
-    type TypeName = GetScreenSizeInput;
-    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
-        read(from: RustBuffer): TypeName {
-            return {
-                session: FfiConverterOptionalString.read(from)
-            };
-        }
-        write(value: TypeName, into: RustBuffer): void {
-            FfiConverterOptionalString.write(value.session, into);
-        }
-        allocationSize(value: TypeName): number {
-            return FfiConverterOptionalString.allocationSize(value.session);
+             FfiConverterOptionalUInt32.allocationSize(value.maxImageDimension) +
+             FfiConverterOptionalTypeDesktopMetadata.allocationSize(value.metadataOnly);
 
         }
     };
@@ -3107,61 +3058,6 @@ const FfiConverterTypeGetWindowStateInput = (() => {
              FfiConverterOptionalString.allocationSize(value.since) +
              FfiConverterOptionalBoolean.allocationSize(value.verbose) +
              FfiConverterOptionalBoolean.allocationSize(value.fullOutput);
-
-        }
-    };
-    return new FFIConverter();
-})();
-
-export type HotkeyInput = {
-    keys: Array<string>,
-    /**
-     * Per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the
-     * primary desktop (`kind="desktop"`, `display_id="primary"`).
-     */
-    target?: ActionTarget,
-    /**
-     * For multi-call work, prefer a short public session label and repeat it on every call that
-     * accepts it.
-     */
-    session?: string
-}
-
-/**
- * Generated factory for {@link HotkeyInput} record objects.
- */
-export const HotkeyInput = (() => {
-    const defaults = () => ({
-    });
-    const create = (() => {
-        return uniffiCreateRecord<HotkeyInput, ReturnType<typeof defaults>>(defaults);
-    })();
-    return Object.freeze({
-        create,
-        new: create,
-        defaults: () => Object.freeze(defaults()) as Partial<HotkeyInput>,
-    });
-})();
-
-const FfiConverterTypeHotkeyInput = (() => {
-    type TypeName = HotkeyInput;
-    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
-        read(from: RustBuffer): TypeName {
-            return {
-                keys: FfiConverterSequenceString.read(from),
-                target: FfiConverterOptionalTypeActionTarget.read(from),
-                session: FfiConverterOptionalString.read(from)
-            };
-        }
-        write(value: TypeName, into: RustBuffer): void {
-            FfiConverterSequenceString.write(value.keys, into);
-            FfiConverterOptionalTypeActionTarget.write(value.target, into);
-            FfiConverterOptionalString.write(value.session, into);
-        }
-        allocationSize(value: TypeName): number {
-            return FfiConverterSequenceString.allocationSize(value.keys) +
-             FfiConverterOptionalTypeActionTarget.allocationSize(value.target) +
-             FfiConverterOptionalString.allocationSize(value.session);
 
         }
     };
@@ -3709,9 +3605,9 @@ export type WindowInfo = {
     /**
      * What the window is when it is not an ordinary application window.
      * `"window_sharing_indicator"` marks the indicator macOS attaches to an
-     * app while something captures it: it is listed so callers can see the
-     * capture, but it is not one of the app's windows. Omitted for ordinary
-     * windows.
+     * app during capture. `"passive_popup"` marks a nonmodal popup such as
+     * autocomplete while another window keeps keyboard focus. Skip both
+     * when choosing an input window. Omitted for ordinary windows.
      */
     kind?: string
 }
@@ -3825,72 +3721,6 @@ const FfiConverterTypeListWindowsOutput = (() => {
         allocationSize(value: TypeName): number {
             return FfiConverterSequenceTypeWindowInfo.allocationSize(value.windows) +
              FfiConverterOptionalUInt64.allocationSize(value.currentSpaceId);
-
-        }
-    };
-    return new FFIConverter();
-})();
-
-export type MoveCursorInput = {
-    /**
-     * Destination X: window-local screenshot pixels for a window target, native
-     * get_desktop_state screenshot pixels for the desktop.
-     */
-    x: number,
-    /**
-     * Destination Y, in the same space as `x`.
-     */
-    y: number,
-    /**
-     * Per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the
-     * primary desktop (`kind="desktop"`, `display_id="primary"`).
-     */
-    target?: ActionTarget,
-    /**
-     * For multi-call work, prefer a short public session label and repeat it on every call that
-     * accepts it.
-     */
-    session?: string
-}
-
-/**
- * Generated factory for {@link MoveCursorInput} record objects.
- */
-export const MoveCursorInput = (() => {
-    const defaults = () => ({
-    });
-    const create = (() => {
-        return uniffiCreateRecord<MoveCursorInput, ReturnType<typeof defaults>>(defaults);
-    })();
-    return Object.freeze({
-        create,
-        new: create,
-        defaults: () => Object.freeze(defaults()) as Partial<MoveCursorInput>,
-    });
-})();
-
-const FfiConverterTypeMoveCursorInput = (() => {
-    type TypeName = MoveCursorInput;
-    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
-        read(from: RustBuffer): TypeName {
-            return {
-                x: FfiConverterFloat64.read(from),
-                y: FfiConverterFloat64.read(from),
-                target: FfiConverterOptionalTypeActionTarget.read(from),
-                session: FfiConverterOptionalString.read(from)
-            };
-        }
-        write(value: TypeName, into: RustBuffer): void {
-            FfiConverterFloat64.write(value.x, into);
-            FfiConverterFloat64.write(value.y, into);
-            FfiConverterOptionalTypeActionTarget.write(value.target, into);
-            FfiConverterOptionalString.write(value.session, into);
-        }
-        allocationSize(value: TypeName): number {
-            return FfiConverterFloat64.allocationSize(value.x) +
-             FfiConverterFloat64.allocationSize(value.y) +
-             FfiConverterOptionalTypeActionTarget.allocationSize(value.target) +
-             FfiConverterOptionalString.allocationSize(value.session);
 
         }
     };
@@ -5217,473 +5047,127 @@ const FfiConverterTypeSessionStateOutput = (() => {
     return new FFIConverter();
 })();
 
-export type SetAgentCursorBadgeInput = {
+export type SetAgentCursorInput = {
     /**
-     * Public label of the session that owns the cursor.
+     * Session that owns the cursor. Omitted settings keep their current values.
      */
     session: string,
     /**
-     * `false` hides the session label text beneath the cursor, including its initial and
-     * hover reveals; `true` shows it again with a fresh reveal. The cursor and its delivery
-     * and target chips still show. The session's name is unchanged.
+     * Show or hide the cursor overlay for this session.
      */
-    showSessionLabel: boolean
+    enabled?: boolean,
+    motion?: CursorMotionSelection,
+    /**
+     * Select a preinstalled theme and its reduced motion preference.
+     */
+    theme?: CursorThemeSelection,
+    badge?: CursorBadgeSelection
 }
 
 /**
- * Generated factory for {@link SetAgentCursorBadgeInput} record objects.
+ * Generated factory for {@link SetAgentCursorInput} record objects.
  */
-export const SetAgentCursorBadgeInput = (() => {
+export const SetAgentCursorInput = (() => {
     const defaults = () => ({
+        enabled: undefined,
+        motion: undefined,
+        theme: undefined,
+        badge: undefined
     });
     const create = (() => {
-        return uniffiCreateRecord<SetAgentCursorBadgeInput, ReturnType<typeof defaults>>(defaults);
+        return uniffiCreateRecord<SetAgentCursorInput, ReturnType<typeof defaults>>(defaults);
     })();
     return Object.freeze({
         create,
         new: create,
-        defaults: () => Object.freeze(defaults()) as Partial<SetAgentCursorBadgeInput>,
+        defaults: () => Object.freeze(defaults()) as Partial<SetAgentCursorInput>,
     });
 })();
 
-const FfiConverterTypeSetAgentCursorBadgeInput = (() => {
-    type TypeName = SetAgentCursorBadgeInput;
+const FfiConverterTypeSetAgentCursorInput = (() => {
+    type TypeName = SetAgentCursorInput;
     class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
         read(from: RustBuffer): TypeName {
             return {
                 session: FfiConverterString.read(from),
-                showSessionLabel: FfiConverterBool.read(from)
+                enabled: FfiConverterOptionalBoolean.read(from),
+                motion: FfiConverterOptionalTypeCursorMotionSelection.read(from),
+                theme: FfiConverterOptionalTypeCursorThemeSelection.read(from),
+                badge: FfiConverterOptionalTypeCursorBadgeSelection.read(from)
             };
         }
         write(value: TypeName, into: RustBuffer): void {
             FfiConverterString.write(value.session, into);
-            FfiConverterBool.write(value.showSessionLabel, into);
+            FfiConverterOptionalBoolean.write(value.enabled, into);
+            FfiConverterOptionalTypeCursorMotionSelection.write(value.motion, into);
+            FfiConverterOptionalTypeCursorThemeSelection.write(value.theme, into);
+            FfiConverterOptionalTypeCursorBadgeSelection.write(value.badge, into);
         }
         allocationSize(value: TypeName): number {
             return FfiConverterString.allocationSize(value.session) +
-             FfiConverterBool.allocationSize(value.showSessionLabel);
+             FfiConverterOptionalBoolean.allocationSize(value.enabled) +
+             FfiConverterOptionalTypeCursorMotionSelection.allocationSize(value.motion) +
+             FfiConverterOptionalTypeCursorThemeSelection.allocationSize(value.theme) +
+             FfiConverterOptionalTypeCursorBadgeSelection.allocationSize(value.badge);
 
         }
     };
     return new FFIConverter();
 })();
 
-export type SetAgentCursorBadgeOutput = {
+/**
+ * The settings applied by this update. Read the live overlay separately
+ * with `get_agent_cursor_state` after it processes the commands.
+ */
+export type SetAgentCursorOutput = {
     session: string,
-    badge: CursorBadgeOutput
+    enabled?: boolean,
+    motion?: CursorMotionOutput,
+    theme?: CursorThemeOutput,
+    badge?: CursorBadgeOutput
 }
 
 /**
- * Generated factory for {@link SetAgentCursorBadgeOutput} record objects.
+ * Generated factory for {@link SetAgentCursorOutput} record objects.
  */
-export const SetAgentCursorBadgeOutput = (() => {
+export const SetAgentCursorOutput = (() => {
     const defaults = () => ({
     });
     const create = (() => {
-        return uniffiCreateRecord<SetAgentCursorBadgeOutput, ReturnType<typeof defaults>>(defaults);
+        return uniffiCreateRecord<SetAgentCursorOutput, ReturnType<typeof defaults>>(defaults);
     })();
     return Object.freeze({
         create,
         new: create,
-        defaults: () => Object.freeze(defaults()) as Partial<SetAgentCursorBadgeOutput>,
+        defaults: () => Object.freeze(defaults()) as Partial<SetAgentCursorOutput>,
     });
 })();
 
-const FfiConverterTypeSetAgentCursorBadgeOutput = (() => {
-    type TypeName = SetAgentCursorBadgeOutput;
+const FfiConverterTypeSetAgentCursorOutput = (() => {
+    type TypeName = SetAgentCursorOutput;
     class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
         read(from: RustBuffer): TypeName {
             return {
                 session: FfiConverterString.read(from),
-                badge: FfiConverterTypeCursorBadgeOutput.read(from)
+                enabled: FfiConverterOptionalBoolean.read(from),
+                motion: FfiConverterOptionalTypeCursorMotionOutput.read(from),
+                theme: FfiConverterOptionalTypeCursorThemeOutput.read(from),
+                badge: FfiConverterOptionalTypeCursorBadgeOutput.read(from)
             };
         }
         write(value: TypeName, into: RustBuffer): void {
             FfiConverterString.write(value.session, into);
-            FfiConverterTypeCursorBadgeOutput.write(value.badge, into);
+            FfiConverterOptionalBoolean.write(value.enabled, into);
+            FfiConverterOptionalTypeCursorMotionOutput.write(value.motion, into);
+            FfiConverterOptionalTypeCursorThemeOutput.write(value.theme, into);
+            FfiConverterOptionalTypeCursorBadgeOutput.write(value.badge, into);
         }
         allocationSize(value: TypeName): number {
             return FfiConverterString.allocationSize(value.session) +
-             FfiConverterTypeCursorBadgeOutput.allocationSize(value.badge);
-
-        }
-    };
-    return new FFIConverter();
-})();
-
-export type SetAgentCursorEnabledInput = {
-    /**
-     * Public label of the session that owns the cursor.
-     */
-    session: string,
-    /**
-     * `true` shows the session's agent cursor overlay; `false` hides it.
-     */
-    enabled: boolean
-}
-
-/**
- * Generated factory for {@link SetAgentCursorEnabledInput} record objects.
- */
-export const SetAgentCursorEnabledInput = (() => {
-    const defaults = () => ({
-    });
-    const create = (() => {
-        return uniffiCreateRecord<SetAgentCursorEnabledInput, ReturnType<typeof defaults>>(defaults);
-    })();
-    return Object.freeze({
-        create,
-        new: create,
-        defaults: () => Object.freeze(defaults()) as Partial<SetAgentCursorEnabledInput>,
-    });
-})();
-
-const FfiConverterTypeSetAgentCursorEnabledInput = (() => {
-    type TypeName = SetAgentCursorEnabledInput;
-    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
-        read(from: RustBuffer): TypeName {
-            return {
-                session: FfiConverterString.read(from),
-                enabled: FfiConverterBool.read(from)
-            };
-        }
-        write(value: TypeName, into: RustBuffer): void {
-            FfiConverterString.write(value.session, into);
-            FfiConverterBool.write(value.enabled, into);
-        }
-        allocationSize(value: TypeName): number {
-            return FfiConverterString.allocationSize(value.session) +
-             FfiConverterBool.allocationSize(value.enabled);
-
-        }
-    };
-    return new FFIConverter();
-})();
-
-export type SetAgentCursorEnabledOutput = {
-    session: string,
-    enabled: boolean
-}
-
-/**
- * Generated factory for {@link SetAgentCursorEnabledOutput} record objects.
- */
-export const SetAgentCursorEnabledOutput = (() => {
-    const defaults = () => ({
-    });
-    const create = (() => {
-        return uniffiCreateRecord<SetAgentCursorEnabledOutput, ReturnType<typeof defaults>>(defaults);
-    })();
-    return Object.freeze({
-        create,
-        new: create,
-        defaults: () => Object.freeze(defaults()) as Partial<SetAgentCursorEnabledOutput>,
-    });
-})();
-
-const FfiConverterTypeSetAgentCursorEnabledOutput = (() => {
-    type TypeName = SetAgentCursorEnabledOutput;
-    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
-        read(from: RustBuffer): TypeName {
-            return {
-                session: FfiConverterString.read(from),
-                enabled: FfiConverterBool.read(from)
-            };
-        }
-        write(value: TypeName, into: RustBuffer): void {
-            FfiConverterString.write(value.session, into);
-            FfiConverterBool.write(value.enabled, into);
-        }
-        allocationSize(value: TypeName): number {
-            return FfiConverterString.allocationSize(value.session) +
-             FfiConverterBool.allocationSize(value.enabled);
-
-        }
-    };
-    return new FFIConverter();
-})();
-
-export type SetAgentCursorMotionInput = {
-    /**
-     * Public label of the session that owns the cursor. Omitted or null motion fields keep
-     * their current value.
-     */
-    session: string,
-    /**
-     * Trajectory style. `signature_arc` (default) is one arc with a small follow-through;
-     * `spring_settle` lands with one soft bounce; `magnetic` is pulled into the target;
-     * `comet_swoop` is a wide arc with a short trail; `adaptive` picks a careful approach for
-     * small targets and a swoop for long moves; `classic` is the previous Dubins glide. When
-     * the theme's reduced motion is on, every move is a short straight glide with no effects.
-     */
-    style?: CursorMotionStyle,
-    /**
-     * `steady` (default) keeps the style's timing but makes every move take at least 600 ms,
-     * with a gentler ease; `relaxed` and `calm` do the same with a 450 or 750 ms floor.
-     * `native` uses the style's own timing; `fitts` scales the move time with distance and
-     * target size; `deliberate` is a slower Fitts curve (450..1300 ms); `fixed` uses
-     * glide_duration_ms (1430 ms when 0).
-     */
-    timing?: CursorMotionTiming,
-    /**
-     * Turn effects on or off. Omit a field to keep it; `"default"` restores the style default.
-     */
-    effects?: CursorMotionEffects,
-    /**
-     * Arc control-point offset from the start, as a fraction of the distance, for
-     * `signature_arc`, `spring_settle` and `comet_swoop`. Clamped to 0..1 (default 0.3).
-     */
-    startHandle?: number,
-    /**
-     * Arc control-point offset from the end, as a fraction of the distance, for
-     * `signature_arc`, `spring_settle` and `comet_swoop`. Clamped to 0..1 (default 0.3).
-     */
-    endHandle?: number,
-    /**
-     * Scales the arc of `signature_arc`, `spring_settle` and `comet_swoop`: 0.25 (default)
-     * keeps the style's arc, 0 is a straight line, 0.5 doubles it. Clamped to 0..1.
-     */
-    arcSize?: number,
-    /**
-     * Added to the arc asymmetry of `signature_arc`, `spring_settle` and `comet_swoop`:
-     * positive moves the apex toward the destination. Clamped to -1..1 (default 0).
-     */
-    arcFlow?: number,
-    /**
-     * Arrival spring damping for `classic`: 1 is critically damped, 0.3 is bouncy. Clamped
-     * to 0.3..1 (default 0.72).
-     */
-    spring?: number,
-    /**
-     * Move duration in milliseconds for `fixed` timing (1430 ms when 0, the default). A
-     * nonzero value with `native` or the default `steady` timing also fixes the duration.
-     * Clamped to 0..5000.
-     */
-    glideDurationMs?: number,
-    /**
-     * Pause after a click animation, in milliseconds. Clamped to 0..5000 (default 80).
-     */
-    dwellAfterClickMs?: number,
-    /**
-     * Hide the cursor after this many idle milliseconds; 0 never hides it. Clamped to
-     * 0..60000 (default 15000).
-     */
-    idleHideMs?: number,
-    /**
-     * Minimum turning radius of the `classic` glide path, in points; smaller turns tighter.
-     * Clamped to 1..1000 (default 80).
-     */
-    turnRadius?: number
-}
-
-/**
- * Generated factory for {@link SetAgentCursorMotionInput} record objects.
- */
-export const SetAgentCursorMotionInput = (() => {
-    const defaults = () => ({
-    });
-    const create = (() => {
-        return uniffiCreateRecord<SetAgentCursorMotionInput, ReturnType<typeof defaults>>(defaults);
-    })();
-    return Object.freeze({
-        create,
-        new: create,
-        defaults: () => Object.freeze(defaults()) as Partial<SetAgentCursorMotionInput>,
-    });
-})();
-
-const FfiConverterTypeSetAgentCursorMotionInput = (() => {
-    type TypeName = SetAgentCursorMotionInput;
-    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
-        read(from: RustBuffer): TypeName {
-            return {
-                session: FfiConverterString.read(from),
-                style: FfiConverterOptionalTypeCursorMotionStyle.read(from),
-                timing: FfiConverterOptionalTypeCursorMotionTiming.read(from),
-                effects: FfiConverterOptionalTypeCursorMotionEffects.read(from),
-                startHandle: FfiConverterOptionalFloat64.read(from),
-                endHandle: FfiConverterOptionalFloat64.read(from),
-                arcSize: FfiConverterOptionalFloat64.read(from),
-                arcFlow: FfiConverterOptionalFloat64.read(from),
-                spring: FfiConverterOptionalFloat64.read(from),
-                glideDurationMs: FfiConverterOptionalFloat64.read(from),
-                dwellAfterClickMs: FfiConverterOptionalFloat64.read(from),
-                idleHideMs: FfiConverterOptionalFloat64.read(from),
-                turnRadius: FfiConverterOptionalFloat64.read(from)
-            };
-        }
-        write(value: TypeName, into: RustBuffer): void {
-            FfiConverterString.write(value.session, into);
-            FfiConverterOptionalTypeCursorMotionStyle.write(value.style, into);
-            FfiConverterOptionalTypeCursorMotionTiming.write(value.timing, into);
-            FfiConverterOptionalTypeCursorMotionEffects.write(value.effects, into);
-            FfiConverterOptionalFloat64.write(value.startHandle, into);
-            FfiConverterOptionalFloat64.write(value.endHandle, into);
-            FfiConverterOptionalFloat64.write(value.arcSize, into);
-            FfiConverterOptionalFloat64.write(value.arcFlow, into);
-            FfiConverterOptionalFloat64.write(value.spring, into);
-            FfiConverterOptionalFloat64.write(value.glideDurationMs, into);
-            FfiConverterOptionalFloat64.write(value.dwellAfterClickMs, into);
-            FfiConverterOptionalFloat64.write(value.idleHideMs, into);
-            FfiConverterOptionalFloat64.write(value.turnRadius, into);
-        }
-        allocationSize(value: TypeName): number {
-            return FfiConverterString.allocationSize(value.session) +
-             FfiConverterOptionalTypeCursorMotionStyle.allocationSize(value.style) +
-             FfiConverterOptionalTypeCursorMotionTiming.allocationSize(value.timing) +
-             FfiConverterOptionalTypeCursorMotionEffects.allocationSize(value.effects) +
-             FfiConverterOptionalFloat64.allocationSize(value.startHandle) +
-             FfiConverterOptionalFloat64.allocationSize(value.endHandle) +
-             FfiConverterOptionalFloat64.allocationSize(value.arcSize) +
-             FfiConverterOptionalFloat64.allocationSize(value.arcFlow) +
-             FfiConverterOptionalFloat64.allocationSize(value.spring) +
-             FfiConverterOptionalFloat64.allocationSize(value.glideDurationMs) +
-             FfiConverterOptionalFloat64.allocationSize(value.dwellAfterClickMs) +
-             FfiConverterOptionalFloat64.allocationSize(value.idleHideMs) +
-             FfiConverterOptionalFloat64.allocationSize(value.turnRadius);
-
-        }
-    };
-    return new FFIConverter();
-})();
-
-export type SetAgentCursorMotionOutput = {
-    session: string,
-    motion: CursorMotionOutput
-}
-
-/**
- * Generated factory for {@link SetAgentCursorMotionOutput} record objects.
- */
-export const SetAgentCursorMotionOutput = (() => {
-    const defaults = () => ({
-    });
-    const create = (() => {
-        return uniffiCreateRecord<SetAgentCursorMotionOutput, ReturnType<typeof defaults>>(defaults);
-    })();
-    return Object.freeze({
-        create,
-        new: create,
-        defaults: () => Object.freeze(defaults()) as Partial<SetAgentCursorMotionOutput>,
-    });
-})();
-
-const FfiConverterTypeSetAgentCursorMotionOutput = (() => {
-    type TypeName = SetAgentCursorMotionOutput;
-    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
-        read(from: RustBuffer): TypeName {
-            return {
-                session: FfiConverterString.read(from),
-                motion: FfiConverterTypeCursorMotionOutput.read(from)
-            };
-        }
-        write(value: TypeName, into: RustBuffer): void {
-            FfiConverterString.write(value.session, into);
-            FfiConverterTypeCursorMotionOutput.write(value.motion, into);
-        }
-        allocationSize(value: TypeName): number {
-            return FfiConverterString.allocationSize(value.session) +
-             FfiConverterTypeCursorMotionOutput.allocationSize(value.motion);
-
-        }
-    };
-    return new FFIConverter();
-})();
-
-export type SetAgentCursorThemeInput = {
-    /**
-     * Public label of the session that owns the cursor.
-     */
-    session: string,
-    /**
-     * Id of an installed cursor theme (see `cua-driver cursor-theme list`).
-     */
-    themeId: string,
-    /**
-     * Theme animation policy: `on` uses the theme's reduced-motion frames, `off` always
-     * animates, `auto` (default) leaves the choice to the host.
-     */
-    reducedMotion: CursorReducedMotion
-}
-
-/**
- * Generated factory for {@link SetAgentCursorThemeInput} record objects.
- */
-export const SetAgentCursorThemeInput = (() => {
-    const defaults = () => ({
-    });
-    const create = (() => {
-        return uniffiCreateRecord<SetAgentCursorThemeInput, ReturnType<typeof defaults>>(defaults);
-    })();
-    return Object.freeze({
-        create,
-        new: create,
-        defaults: () => Object.freeze(defaults()) as Partial<SetAgentCursorThemeInput>,
-    });
-})();
-
-const FfiConverterTypeSetAgentCursorThemeInput = (() => {
-    type TypeName = SetAgentCursorThemeInput;
-    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
-        read(from: RustBuffer): TypeName {
-            return {
-                session: FfiConverterString.read(from),
-                themeId: FfiConverterString.read(from),
-                reducedMotion: FfiConverterTypeCursorReducedMotion.read(from)
-            };
-        }
-        write(value: TypeName, into: RustBuffer): void {
-            FfiConverterString.write(value.session, into);
-            FfiConverterString.write(value.themeId, into);
-            FfiConverterTypeCursorReducedMotion.write(value.reducedMotion, into);
-        }
-        allocationSize(value: TypeName): number {
-            return FfiConverterString.allocationSize(value.session) +
-             FfiConverterString.allocationSize(value.themeId) +
-             FfiConverterTypeCursorReducedMotion.allocationSize(value.reducedMotion);
-
-        }
-    };
-    return new FFIConverter();
-})();
-
-export type SetAgentCursorThemeOutput = {
-    session: string,
-    theme: CursorThemeOutput
-}
-
-/**
- * Generated factory for {@link SetAgentCursorThemeOutput} record objects.
- */
-export const SetAgentCursorThemeOutput = (() => {
-    const defaults = () => ({
-    });
-    const create = (() => {
-        return uniffiCreateRecord<SetAgentCursorThemeOutput, ReturnType<typeof defaults>>(defaults);
-    })();
-    return Object.freeze({
-        create,
-        new: create,
-        defaults: () => Object.freeze(defaults()) as Partial<SetAgentCursorThemeOutput>,
-    });
-})();
-
-const FfiConverterTypeSetAgentCursorThemeOutput = (() => {
-    type TypeName = SetAgentCursorThemeOutput;
-    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
-        read(from: RustBuffer): TypeName {
-            return {
-                session: FfiConverterString.read(from),
-                theme: FfiConverterTypeCursorThemeOutput.read(from)
-            };
-        }
-        write(value: TypeName, into: RustBuffer): void {
-            FfiConverterString.write(value.session, into);
-            FfiConverterTypeCursorThemeOutput.write(value.theme, into);
-        }
-        allocationSize(value: TypeName): number {
-            return FfiConverterString.allocationSize(value.session) +
-             FfiConverterTypeCursorThemeOutput.allocationSize(value.theme);
+             FfiConverterOptionalBoolean.allocationSize(value.enabled) +
+             FfiConverterOptionalTypeCursorMotionOutput.allocationSize(value.motion) +
+             FfiConverterOptionalTypeCursorThemeOutput.allocationSize(value.theme) +
+             FfiConverterOptionalTypeCursorBadgeOutput.allocationSize(value.badge);
 
         }
     };
@@ -5832,7 +5316,7 @@ export type StartSessionInput = {
     cursorTheme?: CursorThemeSelection,
     /**
      * Optional initial cursor motion (style, timing, effects and tuning). The host applies it
-     * before the cursor is first made visible. A later `set_agent_cursor_motion` call wins;
+     * before the cursor is first made visible. A later `set_agent_cursor` call wins;
      * this wins over the saved default (`cursor.motion.*` in the driver config) and the
      * built-in `signature_arc`. Reduced motion always wins.
      */
@@ -5840,7 +5324,7 @@ export type StartSessionInput = {
     /**
      * Optional initial cursor badge settings. The host applies them before the cursor is
      * first made visible. Omitted fields keep the session's current value; a new session
-     * shows its label. A later `set_agent_cursor_badge` call wins.
+     * shows its label. A later `set_agent_cursor` call wins.
      */
     cursorBadge?: CursorBadgeSelection
 }
@@ -6909,6 +6393,9 @@ const FfiConverterOptionalTypeCursorPointOutput = new FfiConverterOptional(FfiCo
 // FfiConverter for CursorBadgeOutput | undefined
 const FfiConverterOptionalTypeCursorBadgeOutput = new FfiConverterOptional(FfiConverterTypeCursorBadgeOutput);
 
+// FfiConverter for DesktopMetadata | undefined
+const FfiConverterOptionalTypeDesktopMetadata = new FfiConverterOptional(FfiConverterTypeDesktopMetadata);
+
 // FfiConverter for InputDeliveryMode | undefined
 const FfiConverterOptionalTypeInputDeliveryMode = new FfiConverterOptional(FfiConverterTypeInputDeliveryMode);
 
@@ -6951,14 +6438,20 @@ const FfiConverterOptionalTypeUnknownReason = new FfiConverterOptional(FfiConver
 // FfiConverter for ScrollBy | undefined
 const FfiConverterOptionalTypeScrollBy = new FfiConverterOptional(FfiConverterTypeScrollBy);
 
-// FfiConverter for CursorThemeSelection | undefined
-const FfiConverterOptionalTypeCursorThemeSelection = new FfiConverterOptional(FfiConverterTypeCursorThemeSelection);
-
 // FfiConverter for CursorMotionSelection | undefined
 const FfiConverterOptionalTypeCursorMotionSelection = new FfiConverterOptional(FfiConverterTypeCursorMotionSelection);
 
+// FfiConverter for CursorThemeSelection | undefined
+const FfiConverterOptionalTypeCursorThemeSelection = new FfiConverterOptional(FfiConverterTypeCursorThemeSelection);
+
 // FfiConverter for CursorBadgeSelection | undefined
 const FfiConverterOptionalTypeCursorBadgeSelection = new FfiConverterOptional(FfiConverterTypeCursorBadgeSelection);
+
+// FfiConverter for CursorMotionOutput | undefined
+const FfiConverterOptionalTypeCursorMotionOutput = new FfiConverterOptional(FfiConverterTypeCursorMotionOutput);
+
+// FfiConverter for CursorThemeOutput | undefined
+const FfiConverterOptionalTypeCursorThemeOutput = new FfiConverterOptional(FfiConverterTypeCursorThemeOutput);
 
 // FfiConverter for BoundsExpectation | undefined
 const FfiConverterOptionalTypeBoundsExpectation = new FfiConverterOptional(FfiConverterTypeBoundsExpectation);
@@ -7069,6 +6562,7 @@ export default Object.freeze({
     FfiConverterTypeCursorThemeOutput,
     FfiConverterTypeCursorThemeSelection,
     FfiConverterTypeCursorVisualOutput,
+    FfiConverterTypeDesktopMetadata,
     FfiConverterTypeDragInput,
     FfiConverterTypeElementCustomAction,
     FfiConverterTypeElementFrame,
@@ -7078,12 +6572,9 @@ export default Object.freeze({
     FfiConverterTypeEndSessionOutput,
     FfiConverterTypeGetAgentCursorStateInput,
     FfiConverterTypeGetAgentCursorStateOutput,
-    FfiConverterTypeGetCursorPositionInput,
     FfiConverterTypeGetDesktopStateInput,
-    FfiConverterTypeGetScreenSizeInput,
     FfiConverterTypeGetSessionInput,
     FfiConverterTypeGetWindowStateInput,
-    FfiConverterTypeHotkeyInput,
     FfiConverterTypeInputDeliveryMode,
     FfiConverterTypeInvokeMenuInput,
     FfiConverterTypeListAppsInput,
@@ -7092,7 +6583,6 @@ export default Object.freeze({
     FfiConverterTypeListSessionsOutput,
     FfiConverterTypeListWindowsInput,
     FfiConverterTypeListWindowsOutput,
-    FfiConverterTypeMoveCursorInput,
     FfiConverterTypeParseVisualRegionsInput,
     FfiConverterTypeParseVisualRegionsOptions,
     FfiConverterTypeParseVisualRegionsOutput,
@@ -7107,14 +6597,8 @@ export default Object.freeze({
     FfiConverterTypeSessionOutput,
     FfiConverterTypeSessionStateOutput,
     FfiConverterTypeSessionTransportOutput,
-    FfiConverterTypeSetAgentCursorBadgeInput,
-    FfiConverterTypeSetAgentCursorBadgeOutput,
-    FfiConverterTypeSetAgentCursorEnabledInput,
-    FfiConverterTypeSetAgentCursorEnabledOutput,
-    FfiConverterTypeSetAgentCursorMotionInput,
-    FfiConverterTypeSetAgentCursorMotionOutput,
-    FfiConverterTypeSetAgentCursorThemeInput,
-    FfiConverterTypeSetAgentCursorThemeOutput,
+    FfiConverterTypeSetAgentCursorInput,
+    FfiConverterTypeSetAgentCursorOutput,
     FfiConverterTypeSetWindowFrameInput,
     FfiConverterTypeSnapshotImage,
     FfiConverterTypeStartSessionInput,

@@ -524,14 +524,35 @@ lines of the approval log: which prompts you approved, when, and on which host.
 Send these steps in plain words:
 
 1. Run `cua-driver permissions grant`.
-2. In the **CuaDriver Permissions** window, click **Open System Settings**.
-3. Under **Privacy & Security**, switch **CuaDriver** on under **Accessibility**
-   and under **Screen & System Audio Recording**. Add
-   `/Applications/CuaDriver.app` with **+** if it is missing. Enter your
-   password or use Touch ID when macOS asks.
-4. If macOS offers **Quit & Reopen**, accept it. If it asks whether CuaDriver
-   may control System Events or capture the screen directly, click **Allow**.
-5. Tell me when you are done, and I will check with `cua-driver permissions status`.
+2. In the **Set up Cua Driver** window, click **Open System Settings**.
+   If macOS asks you to confirm a change, enter your password or use Touch ID.
+3. In **Privacy & Security**, give CuaDriver permission to control apps.
+   - **macOS 27.3 or later:** if **Accessibility** opens with an empty
+     list and no **+** button, go back to **Privacy & Security**.
+     Open **System & App Protection Override**.
+     - To add CuaDriver, click **+**, select `/Applications/CuaDriver.app`,
+       then click **Choose Apps**.
+     - To edit an existing list of allowed apps, click the **Info** button
+       next to **CuaDriver**.
+     - Select only the apps you want CuaDriver to control. Use the menu
+       next to each app to choose **Ask First** if you want to approve
+       requests yourself or **At Any Time** for unattended access.
+       Click **Done** if shown.
+       See [Apple's guide to per-app access](https://support.apple.com/en-us/149699).
+   - **Otherwise, including earlier versions of macOS:** open
+     **Accessibility**. If CuaDriver isn't listed, click **+** and select
+     `/Applications/CuaDriver.app`. Turn on **CuaDriver**.
+4. In **Privacy & Security**, open **Screen & System Audio Recording**.
+   If CuaDriver isn't listed, click **+** and select `/Applications/CuaDriver.app`.
+   Turn on **CuaDriver**. If macOS offers **Quit & Reopen**, click it.
+5. If macOS asks whether CuaDriver may capture the screen directly or
+   control System Events, click **Allow** only for access you want to grant.
+6. Tell me when you're done. I'll run `cua-driver permissions status` to
+   check Accessibility and Screen Recording.
+
+With **Ask First**, the status check can report that Accessibility is
+enabled while CuaDriver still needs your approval to control a specific app.
+Check the setting for that app before retrying.
 
 ### Guardrails for approving prompts
 

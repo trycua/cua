@@ -594,6 +594,7 @@ async fn read_preview(
     settings.apply(&mut args);
     let result = call(driver, "get_window_state", args).await?;
     let data = structured(&result)?;
+    ensure!(data["status"] != "refused", "{}", result.text);
     ensure!(data["display_only"] == true, "preview unavailable");
     if let Some(watch) = watch.filter(|_| !result.is_error) {
         watch.observe(driver, window, &data).await;

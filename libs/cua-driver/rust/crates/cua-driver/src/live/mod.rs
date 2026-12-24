@@ -47,6 +47,14 @@ struct Driver {
     /// legacy calls on the connection do, so a recording started there
     /// records them. A host-locked session has no other caller.
     transport: Option<Arc<str>>,
+    /// Suffix of this connection's `live-*` session labels. The cursor badge
+    /// shows the label, so it is short and is not the transport session.
+    scope: Arc<str>,
+}
+
+fn new_scope() -> Arc<str> {
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    id[..8].into()
 }
 
 impl Driver {
@@ -58,11 +66,20 @@ impl Driver {
             allow_focus: grant.foreground || grant.allow_foreground,
             image: grant.image.with_saved(),
             transport: None,
+            scope: new_scope(),
         }
     }
 }
 
 type Windows = BTreeMap<u64, Value>;
+
+/// Labels are shared by every connection on the daemon, and a label belongs
+/// to the connection that used it first. Give each connection its own.
+fn scope_label(args: &mut Value, scope: &str) {
+    if let Some(Value::String(label)) = args.get_mut("session") {
+        *label = format!("{label}-{scope}");
+    }
+}
 
 /// An SDK call outside any target, such as listing apps.
 async fn invoke(driver: &Driver, name: &str, mut args: Value) -> Result<ToolResult> {
@@ -71,6 +88,7 @@ async fn invoke(driver: &Driver, name: &str, mut args: Value) -> Result<ToolResu
     // The actor still owns the call and drops it synchronously on Stop.
     Ok(match &driver.transport {
         Some(transport) => {
+            scope_label(&mut args, &driver.scope);
             crate::proxy::stamp_direct_session_identity(&mut args, transport);
             Box::pin(driver.sdk.call_tool_from_trusted_adapter(name, args)).await?
         }

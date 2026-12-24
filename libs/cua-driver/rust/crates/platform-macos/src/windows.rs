@@ -1255,11 +1255,38 @@ pub(crate) fn panel_key_recipient(pid: i32, window: u32) -> Option<i32> {
         if unsafe { responsibility_get_pid_responsible_for_pid(candidate) } != pid {
             return false;
         }
-        executable_for_pid(candidate).is_some_and(|path| {
-            path.starts_with("/System/Library/")
-                && path.contains("/com.apple.appkit.xpc.openAndSavePanelService.xpc/")
-        })
+        is_open_save_panel_service(candidate)
     })
+}
+
+/// Whether `pid` is AppKit's Open and Save Panel Service.
+fn is_open_save_panel_service(pid: i32) -> bool {
+    executable_for_pid(pid).is_some_and(|path| {
+        path.starts_with("/System/Library/")
+            && path.contains("/com.apple.appkit.xpc.openAndSavePanelService.xpc/")
+    })
+}
+
+/// Whether `window` is an Open or Save panel: owned by AppKit's panel service,
+/// or an app's own panel frame, which the service shadows with a window of the
+/// same bounds. That window is never on screen, so this reads the full list.
+pub(crate) fn is_open_save_panel(window: &WindowDescription) -> bool {
+    is_open_save_panel_in(
+        &all_windows_without_spaces(),
+        window,
+        is_open_save_panel_service,
+    )
+}
+
+fn is_open_save_panel_in(
+    windows: &[WindowInfo],
+    window: &WindowDescription,
+    is_panel_service: impl Fn(i32) -> bool,
+) -> bool {
+    is_panel_service(window.pid)
+        || windows.iter().any(|other| {
+            other.pid != window.pid && other.bounds == window.bounds && is_panel_service(other.pid)
+        })
 }
 
 /// Where the keys for a sheet of `pid` really go: the Open and Save Panel
@@ -2316,6 +2343,26 @@ mod tests {
         other.window_id = 20686;
         windows.push(other);
         assert_eq!(panel_key_recipient_in(&windows, 800, 20684, |_| true), None);
+    }
+
+    #[test]
+    fn a_window_the_panel_service_shadows_is_an_open_save_panel() {
+        const APP: i32 = 10;
+        const SERVICE: i32 = 20;
+        let service = |pid| pid == SERVICE;
+        let mut shadow = window(2, SERVICE, "Open and Save Panel Service");
+        let mut target = cover_window(1, APP, 0, 1.0, 0.0);
+        target.bounds = shadow.bounds.clone();
+        assert!(is_open_save_panel_in(&[shadow.clone()], &target, service));
+        // The app's other windows, and other apps' windows of the same size.
+        shadow.bounds.x += 1.0;
+        assert!(!is_open_save_panel_in(&[shadow.clone()], &target, service));
+        shadow.bounds.x -= 1.0;
+        shadow.pid = 30;
+        assert!(!is_open_save_panel_in(&[shadow], &target, service));
+        // The service's own window needs no shadow.
+        target.pid = SERVICE;
+        assert!(is_open_save_panel_in(&[], &target, service));
     }
 
     #[test]

@@ -262,7 +262,9 @@ pub use check_permissions::{
 
 #[cfg(test)]
 pub(crate) use check_permissions::consent_evidence_store_for_identity;
-pub(crate) use check_permissions::driver_daemon_direct_capture_evidence_store;
+pub(crate) use check_permissions::{
+    driver_daemon_direct_capture_evidence_store, embedded_host_is_responsible,
+};
 pub(crate) use health_report::current_bundle_identifier as main_bundle_identifier;
 pub(crate) use health_report::sw_vers_product_version as macos_product_version;
 

@@ -408,6 +408,7 @@ struct WindowDisplayBinding {
 
 /// Owned ScreenCaptureKit filter + stream config for one window id and mode.
 struct WindowCapturePlan {
+    verified_snapshot: AtomicBool,
     filter: screencapturekit::prelude::SCContentFilter,
     config: screencapturekit::prelude::SCStreamConfiguration,
     identity: WindowCaptureIdentity,
@@ -814,6 +815,7 @@ fn build_window_capture_plan_inner(
     let config = window_capture_config_for_rect(out_w, out_h, source_rect);
 
     Ok(std::sync::Arc::new(WindowCapturePlan {
+        verified_snapshot: AtomicBool::new(false),
         filter,
         config,
         identity: expected_identity,
@@ -1126,6 +1128,12 @@ enum CaptureIdentityValidation {
     Changed(WindowCaptureIdentity),
 }
 
+impl CaptureIdentityValidation {
+    fn has_verified_pixels(&self) -> bool {
+        matches!(self, Self::Matched(image) if !image.is_empty() && !is_fully_transparent_image(image))
+    }
+}
+
 /// Do not release bytes until WindowServer confirms that the window still has
 /// the identity the plan was built for. The injected form keeps the TOCTOU
 /// contract deterministic and independently testable.
@@ -1184,11 +1192,14 @@ fn capture_window_from_plan_validated(
     window_id: u32,
     plan: &WindowCapturePlan,
 ) -> anyhow::Result<CaptureIdentityValidation> {
-    capture_then_validate_identity(
+    let result = capture_then_validate_identity(
         plan.identity,
         || capture_window_from_plan(window_id, plan),
         || current_window_capture_identity(window_id, plan.identity.mode),
-    )
+    )?;
+    plan.verified_snapshot
+        .store(result.has_verified_pixels(), Ordering::Relaxed);
+    Ok(result)
 }
 
 fn capture_snapshot_from_plan_validated(
@@ -2327,6 +2338,9 @@ mod tests {
         });
         assert!(is_fully_transparent_image(&transparent));
         assert!(!is_fully_transparent_image(&opaque));
+        assert!(!CaptureIdentityValidation::Matched(transparent.clone()).has_verified_pixels());
+        assert!(CaptureIdentityValidation::Matched(opaque.clone()).has_verified_pixels());
+        assert!(!CaptureIdentityValidation::Matched(png(Vec::new())).has_verified_pixels());
 
         let fallback_calls = Cell::new(0u32);
         let got = capture_with_transparent_fallback(
@@ -2726,6 +2740,7 @@ mod tests {
             capture_then_validate_identity(before, || Ok(png(vec![1, 2, 3])), || Ok(after))
                 .expect("capture and identity read succeed");
 
+        assert!(!outcome.has_verified_pixels());
         assert!(matches!(
             outcome,
             CaptureIdentityValidation::Changed(identity) if identity == after

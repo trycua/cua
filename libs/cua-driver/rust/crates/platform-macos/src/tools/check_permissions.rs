@@ -279,6 +279,11 @@ fn responsible_pid() -> Option<libc::pid_t> {
     (pid > 0).then_some(pid)
 }
 
+pub(crate) fn embedded_host_is_responsible() -> bool {
+    cua_driver_core::embedded_mode()
+        && responsible_pid().is_some_and(|pid| pid > 1 && pid == unsafe { libc::getppid() })
+}
+
 /// Whose TCC grants this process uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TccIdentity {

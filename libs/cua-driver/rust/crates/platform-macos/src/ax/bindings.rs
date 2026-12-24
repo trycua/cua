@@ -797,7 +797,19 @@ pub unsafe fn copy_children(element: AXUIElementRef) -> Vec<AXUIElementRef> {
 pub unsafe fn copy_children_checked(
     element: AXUIElementRef,
 ) -> Result<Vec<AXUIElementRef>, AXError> {
-    let attr = CFStr::new("AXChildren");
+    copy_element_array_attr(element, "AXChildren")
+}
+
+/// Copy an attribute that holds an array of AX elements, such as `AXChildren`
+/// or `AXVisibleRows`.
+///
+/// # Safety
+/// `element` must be valid; release every element in a successful result.
+pub(crate) unsafe fn copy_element_array_attr(
+    element: AXUIElementRef,
+    attr_name: &str,
+) -> Result<Vec<AXUIElementRef>, AXError> {
+    let attr = CFStr::new(attr_name);
     let mut value: CFTypeRef = std::ptr::null();
     let err = AXUIElementCopyAttributeValue(element, attr.as_concrete_TypeRef(), &mut value);
     if err != kAXErrorSuccess || value.is_null() {

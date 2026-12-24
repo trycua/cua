@@ -18,8 +18,10 @@
 use super::batch::{copy_string_attrs, NodeAttr, NodeAttributes};
 use super::bindings::*;
 use super::launch::{is_still_launching, LaunchStep, LaunchWait};
+use super::list_rows::{merge_rows, DeferredRow, DeferredRows};
 use super::menu_reads::{children_read_for, is_native_menu_subtree_root, may_read_children};
 pub(crate) use super::responsiveness::AX_MESSAGING_TIMEOUT_SECONDS;
+use super::snapshot::RetainedElement;
 use super::window_scope::{decide_window_scope, ScopeDecision, TopLevelCandidate, WindowScope};
 use core_foundation::base::{CFEqual, CFRelease, CFRetain, CFTypeRef};
 use cua_driver_core::accessibility::walk::{anonymous_wrapper, child_depths, SiblingShares, Walk};
@@ -428,6 +430,7 @@ pub fn walk_tree_bounded(
         query,
         max_depth,
         WalkBudget::nodes_only(max_elements),
+        true,
     )
 }
 
@@ -446,6 +449,7 @@ pub(crate) fn walk_native_chrome_bounded(
         DEFAULT_MAX_DEPTH,
         WalkBudget::nodes_only(max_elements),
         false,
+        true,
     )
 }
 
@@ -453,15 +457,28 @@ pub(crate) fn walk_native_chrome_bounded(
 /// when the budget's `timeout_ms` runs out, returning the partial tree. Each
 /// AX call is bounded by the per-element messaging timeout, so the walk
 /// overruns the deadline by at most one attribute read.
+///
+/// Rows a native list has scrolled out of view are read last, or, without
+/// `read_hidden_rows`, not at all: the walk then counts them in
+/// [`WalkOutcome::rows_not_read`] (see [`super::list_rows`]).
 pub fn walk_tree_budgeted(
     pid: i32,
     window_id: Option<u32>,
     query: Option<&str>,
     max_depth: usize,
     budget: WalkBudget,
+    read_hidden_rows: bool,
 ) -> TreeWalkResult {
     let window = window_id.map(|id| (id, crate::windows::resolve_window_owner(pid, id)));
-    walk_tree_with_web_content(pid, window, query, max_depth, budget, true)
+    walk_tree_with_web_content(
+        pid,
+        window,
+        query,
+        max_depth,
+        budget,
+        true,
+        read_hidden_rows,
+    )
 }
 
 pub(crate) fn walk_tree_with_web_content(
@@ -471,11 +488,13 @@ pub(crate) fn walk_tree_with_web_content(
     max_depth: usize,
     mut budget: WalkBudget,
     include_web_content: bool,
+    read_hidden_rows: bool,
 ) -> TreeWalkResult {
     let (window_id, mut first_owner) = window.unzip();
     super::responsiveness::install_default_messaging_timeout();
 
     let mut tree;
+    let mut deferred = DeferredRows::new(read_hidden_rows);
     let mut window_scope: Option<WindowScope> = None;
     let mut ax_enumeration: Option<AXEnumerationSummary> = None;
     let launch_wait_ms;
@@ -689,8 +708,37 @@ pub(crate) fn walk_tree_with_web_content(
                 false,
                 &mut tree,
                 include_web_content,
+                &mut deferred,
             );
         }
+
+        // The rest of the window is read; now the list rows left for later.
+        let main = tree.place(0);
+        let mut late = Vec::new();
+        for row in deferred.take() {
+            let at = (row.place.nodes, row.place.lines);
+            tree.resume(row.place);
+            walk_element(
+                row.element.as_ptr() as AXUIElementRef,
+                row.depth,
+                row.walk_depth,
+                row.parent_index,
+                false,
+                false,
+                &mut tree,
+                include_web_content,
+                &mut deferred,
+            );
+            let end = tree.place(0);
+            late.push((at, (end.nodes, end.lines)));
+        }
+        merge_rows(
+            &mut tree.lines,
+            &mut tree.nodes,
+            (main.nodes, main.lines),
+            &late,
+        );
+        tree.budget.rows_not_read(deferred.not_read);
 
         // Release all top-level elements (copy_children / copy_ax_windows both retain).
         release_all(top_level);
@@ -948,6 +996,7 @@ unsafe fn walk_element(
     in_web_content: bool,
     tree: &mut Walk<'_, AXNode>,
     include_web_content: bool,
+    deferred: &mut DeferredRows,
 ) {
     if !tree.enter(depth, walk_depth) {
         return;
@@ -1047,19 +1096,39 @@ unsafe fn walk_element(
         tree.budget.stop_for_app_unresponsive();
     }
     drop(attrs);
+    let walk_depth = child_walk_depth(&role, walk_depth);
+    // Web engines build every row up front, so only native lists defer. A row
+    // past `max_depth` is omitted for its depth, not for being hidden.
+    let plan = if in_web_content || in_native_menu || walk_depth > tree.max_depth {
+        None
+    } else {
+        deferred.plan(element, &role, &children)
+    };
     let shares = SiblingShares::reserve(tree.budget, in_web_content, children.len());
     for (position, child) in children.into_iter().enumerate() {
         tree.budget.release(shares.of(position));
-        walk_element(
-            child,
-            child_depth,
-            child_walk_depth(&role, walk_depth),
-            next_parent,
-            in_native_menu,
-            in_web_content,
-            tree,
-            include_web_content,
-        );
+        let read_now = plan.as_ref().is_none_or(|plan| {
+            deferred.read_now(plan[position], || DeferredRow {
+                element: RetainedElement::retain(child as usize),
+                depth: child_depth,
+                walk_depth,
+                place: tree.place(child_depth),
+                parent_index: next_parent,
+            })
+        });
+        if read_now {
+            walk_element(
+                child,
+                child_depth,
+                walk_depth,
+                next_parent,
+                in_native_menu,
+                in_web_content,
+                tree,
+                include_web_content,
+                deferred,
+            );
+        }
         CFRelease(child as CFTypeRef);
     }
 }

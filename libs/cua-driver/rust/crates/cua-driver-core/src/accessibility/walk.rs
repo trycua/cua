@@ -10,7 +10,7 @@ use crate::walk_budget::WalkBudget;
 /// no logical depth. A reader with no separate raw cap uses the default.
 pub struct Walk<'a, N, const RAW_LIMIT: usize = { usize::MAX }> {
     pub budget: &'a mut WalkBudget,
-    max_depth: usize,
+    pub max_depth: usize,
     pub complete: bool,
     pub depth_truncated: bool,
     pub nodes: Vec<N>,
@@ -84,18 +84,8 @@ impl<'a, N, const RAW_LIMIT: usize> Walk<'a, N, RAW_LIMIT> {
             self.indexed += 1;
         }
         if let Some(line) = line {
+            self.settle_echo(depth);
             if let Some(parents) = &mut self.echo_parents {
-                // The next depth tells us whether the preceding echo is a
-                // leaf. Only a surviving row spends a query slot. Keep its
-                // snapshot entry either way.
-                if self.pending_echo {
-                    let (last, previous) = self.lines.last().unwrap();
-                    if depth > *last {
-                        self.budget.observe_row(previous);
-                    } else {
-                        self.lines.pop();
-                    }
-                }
                 let parent = parents.next(self.lines.len(), depth, 0);
                 self.pending_echo = parent.is_some_and(|i| {
                     let (at, parent) = &self.lines[i];
@@ -113,15 +103,51 @@ impl<'a, N, const RAW_LIMIT: usize> Walk<'a, N, RAW_LIMIT> {
         self.nodes.push(node);
     }
 
-    pub fn render(&mut self, query: Option<&str>) -> String {
+    /// The next depth tells us whether the preceding echo is a leaf. Only a
+    /// surviving row spends a query slot. Its snapshot entry stays either way.
+    fn settle_echo(&mut self, depth: usize) {
         if std::mem::take(&mut self.pending_echo) {
-            self.lines.pop();
+            let (last, previous) = self.lines.last().unwrap();
+            if depth > *last {
+                self.budget.observe_row(previous);
+            } else {
+                self.lines.pop();
+            }
         }
+    }
+
+    /// Mark where a node at `depth` belongs, for a reader that walks it later.
+    pub fn place(&mut self, depth: usize) -> Place {
+        self.settle_echo(depth);
+        Place {
+            nodes: self.nodes.len(),
+            lines: self.lines.len(),
+            echo_parents: self.echo_parents.clone(),
+        }
+    }
+
+    /// Walk next the node put off at `place`: echoes compare with the rows
+    /// above that place, not with the rows walked since.
+    pub fn resume(&mut self, place: Place) {
+        self.settle_echo(0);
+        self.echo_parents = place.echo_parents;
+    }
+
+    pub fn render(&mut self, query: Option<&str>) -> String {
+        self.settle_echo(0);
         match query {
             Some(q) => self.budget.filter_query_rows(&self.lines, q),
             None => render_lines(&self.lines),
         }
     }
+}
+
+/// A position in a walk (see [`Walk::place`]). Pruned echoes keep their node
+/// but not their line, so the two counts differ.
+pub struct Place {
+    pub nodes: usize,
+    pub lines: usize,
+    echo_parents: Option<ParentChain>,
 }
 
 pub fn child_depths(depth: usize, logical_depth: usize, transparent: bool) -> (usize, usize) {
@@ -217,7 +243,7 @@ impl SiblingShares {
 
 /// Track the current pre-order ancestor chain. Frames are independent and
 /// a depth gap never turns a preceding cousin into a parent.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct ParentChain {
     chain: Vec<(usize, usize)>,
     frame: Option<usize>,
@@ -412,6 +438,29 @@ mod tests {
                 case.name
             );
         }
+    }
+
+    /// A row put off under [0] is walked after [2]. Its text echoes [0], the
+    /// row above its place, and not [2], the row walked just before it.
+    #[test]
+    fn a_resumed_row_compares_echoes_with_the_rows_above_its_place() {
+        let mut budget = WalkBudget::nodes_only(100);
+        let mut walk = Walk::<()>::new(&mut budget, 25).prune_echoes();
+        let text = |t: &str| Some(format!("- AXStaticText = \"{t}\""));
+        walk.push((), 0, Some(0), Some("- [0] AXList \"Inbox\"".into()));
+        walk.push((), 1, Some(1), Some("- [1] AXRow \"Shown\"".into()));
+        walk.push((), 2, None, text("Shown"));
+        let first = walk.place(1);
+        assert_eq!((first.nodes, first.lines), (3, 2), "the echo lost its line");
+        let second = walk.place(1);
+        walk.push((), 0, Some(2), Some("- [2] AXButton \"Save\"".into()));
+        walk.resume(first);
+        walk.push((), 1, None, text("Inbox"));
+        walk.resume(second);
+        walk.push((), 1, None, text("Save"));
+        let end = walk.place(0);
+        assert_eq!((end.nodes, end.lines), (6, 4));
+        assert_eq!(walk.lines[3].1, "- AXStaticText = \"Save\"");
     }
 
     /// Paint's "Edit colours" dialog has a list whose UIA children never

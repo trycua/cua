@@ -225,11 +225,12 @@ impl StateCapture {
 /// Copy the shared walk fields (see [`crate::walk_budget::WalkOutcome::apply`])
 /// out of a state payload so the manifest can say when the tree is partial.
 fn walk_fields(bytes: &[u8]) -> Option<serde_json::Map<String, Value>> {
-    const KEYS: [&str; 6] = [
+    const KEYS: [&str; 7] = [
         "truncated",
         "truncation_reason",
         "nodes_visited",
         "nodes_pending",
+        "rows_not_read",
         "walk_elapsed_ms",
         "timeout_ms",
     ];

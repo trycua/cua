@@ -505,6 +505,11 @@ pub fn apply(
         }
     }
 
+    if let Some(line) = rows_not_read_line(structured) {
+        header_extra.push('\n');
+        header_extra.push_str(&line);
+    }
+
     rewrite_tree_block(content, &md, &header_extra, &body);
     drop_walk_diagnostics(opts, structured);
 }
@@ -710,6 +715,17 @@ fn retain_elements(
             *count = json!(returned);
         }
     }
+}
+
+/// Says that lists in the tree continue past the rows shown.
+fn rows_not_read_line(structured: &Value) -> Option<String> {
+    let count = structured
+        .get("rows_not_read")
+        .and_then(Value::as_u64)
+        .filter(|count| *count > 0)?;
+    Some(format!(
+        "Lists are partial: {count} row(s) scrolled out of view were not read. Scroll to them, or pass query to search them (a long list may need a larger timeout_ms)."
+    ))
 }
 
 fn truncation_line(structured: &Value, key: &ViewKey) -> Option<String> {
@@ -1650,6 +1666,25 @@ mod tests {
         assert!(text_of(&content).contains(&format!(
             "this read stops at row [{last}], so rows past it from a larger read are not in s000000f4"
         )));
+    }
+
+    /// A full read and a diff both say that lists go on past the rows shown.
+    #[test]
+    fn rows_not_read_are_named_in_the_header() {
+        let note = "988 row(s) scrolled out of view were not read";
+        for (sid, args) in [
+            ("s000000f8", json!({})),
+            ("s000000f9", json!({"since": "latest"})),
+        ] {
+            let (mut content, mut s) = payload(sid, OLD);
+            s["rows_not_read"] = json!(988);
+            apply(&opts(args), &ctx(7105), &mut content, &mut s);
+            assert!(text_of(&content).contains(note), "{sid}");
+            assert_eq!(s["rows_not_read"], 988);
+        }
+        let (mut content, mut s) = payload("s000000fa", OLD);
+        apply(&opts(json!({})), &ctx(7106), &mut content, &mut s);
+        assert!(!text_of(&content).contains("not read"));
     }
 
     #[test]

@@ -55,6 +55,7 @@ pub fn app_state_json_for(
             budget.timeout_ms,
             crate::ax::tree::DEFAULT_MAX_ELEMENTS,
         ),
+        false,
     );
     let _payload = AxSnapshot::from_nodes(&result.nodes);
     let element_count = result

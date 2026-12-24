@@ -369,6 +369,15 @@ pub(crate) fn desktop_layout() -> anyhow::Result<Option<DesktopLayout>> {
     }))
 }
 
+/// The largest output scale of a KWin or Mutter desktop, which KWin also runs
+/// XWayland at.
+pub(crate) fn largest_scale() -> anyhow::Result<Option<f64>> {
+    let Some((compositor, outputs)) = query()? else {
+        return Ok(None);
+    };
+    Ok(Some(frame_of(compositor, &outputs)?.scale))
+}
+
 /// The frame plus the monitor list `get_desktop_state` reports, both from one
 /// read of the layout, in the shape the Hyprland and niri adapters publish.
 pub(crate) fn screen_report() -> anyhow::Result<Option<(DesktopFrame, serde_json::Value)>> {

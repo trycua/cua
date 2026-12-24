@@ -1683,76 +1683,136 @@ fn resolve_kwin_native_surface(
     })
 }
 
-/// Whether KWin puts an XWayland window's accessible `frame` where the client
-/// says it is: inside KWin's own title bar and borders, if any, or as the
-/// client's surface with the shadow it draws, which only the helper knows.
-/// Then the client's screen coordinates are KWin's. A client scaled differently
-/// from the display fits neither and stays on the general path.
-fn kwin_attests_xwayland_frame(
+/// How an XWayland window's accessible extents map to KWin's logical pixels,
+/// from its accessible `frame` and KWin's listing and `placement` of it. `None`
+/// when they don't fit together, for example for a client scaled differently
+/// from the display.
+///
+/// Firefox and GTK report physical pixels, which `display_scale` takes back to
+/// logical ones. Chromium and Electron scale their own frame, so it fits as is.
+fn resolve_kwin_xwayland_client(
     windows: &[crate::x11::WindowInfo],
     pid: u32,
     xid: u64,
     frame: (i32, i32, i32, i32),
     placement: impl FnOnce() -> Option<crate::wayland::kwin_capture::Placement>,
+    display_scale: impl FnOnce() -> Option<f64>,
     gate: KwinSurfaceGate,
-) -> bool {
+) -> Option<KwinOrigin> {
     if !gate.allowed || gate.is_popup || gate.native_wayland || pid == 0 || xid == 0 {
-        return false;
+        return None;
     }
     if frame.2 <= 0 || frame.3 <= 0 {
-        return false;
+        return None;
     }
-    let Some(window) = windows
+    let window = windows
         .iter()
-        .find(|window| window.xid == xid && window.pid == Some(pid))
-    else {
-        return false;
-    };
-    // How far `frame` is inside each edge. Both sides round under a display
-    // scale, by at most a pixel an edge.
-    let insets = |x: i32, y: i32, width: i64, height: i64| {
-        let (left, top) = (
-            i64::from(frame.0) - i64::from(x),
-            i64::from(frame.1) - i64::from(y),
-        );
-        let right = width - left - i64::from(frame.2);
-        let bottom = height - top - i64::from(frame.3);
-        (left, top, right, bottom)
-    };
-    let (left, top, right, bottom) = insets(
+        .find(|window| window.xid == xid && window.pid == Some(pid))?;
+    let window = (
         window.x,
         window.y,
-        window.width.into(),
-        window.height.into(),
+        i32::try_from(window.width).ok()?,
+        i32::try_from(window.height).ok()?,
     );
+    // Asked only when the window's own geometry doesn't settle it.
+    let surface = std::cell::LazyCell::new(|| {
+        placement()
+            .filter(|placement| placement.pid == pid)
+            .and_then(|placement| placement.surface)
+            .map(|surface| (surface.x, surface.y, surface.w, surface.h))
+    });
+    // GTK 4 doesn't know its place and always says this.
+    let unplaced = (frame.0, frame.1) == (0, 0);
+    let fit = |frame: (i32, i32, i32, i32), scale| {
+        if unplaced {
+            let origin = xwayland_surface_origin(window, || *surface, (frame.2, frame.3));
+            if let Some(origin) = origin {
+                return Some(KwinOrigin::Surface { origin, scale });
+            }
+        }
+        xwayland_frame_fits(window, || *surface, frame).then_some(KwinOrigin::Screen { scale })
+    };
+    // As is first: a small logical frame could also fit scaled down, but a
+    // physical one is too large to fit as is.
+    fit(frame, None).or_else(|| {
+        let scale = display_scale()?;
+        fit(unscale_extents(frame, scale)?, Some(scale))
+    })
+}
+
+/// Whether KWin puts a client's `frame` where the client says it is: inside
+/// KWin's own title bar and borders, if any, or around KWin's window with the
+/// shadow the client draws. Only the helper knows that `surface`; without it, an
+/// even shadow that falls downwards has to do.
+fn xwayland_frame_fits(
+    window: (i32, i32, i32, i32),
+    surface: impl FnOnce() -> Option<(i32, i32, i32, i32)>,
+    frame: (i32, i32, i32, i32),
+) -> bool {
+    // How far `frame` is inside each edge. Both sides round under a display
+    // scale, by at most a pixel an edge.
+    let insets = |outer: (i32, i32, i32, i32)| {
+        let (left, top) = (
+            i64::from(frame.0) - i64::from(outer.0),
+            i64::from(frame.1) - i64::from(outer.1),
+        );
+        let right = i64::from(outer.2) - left - i64::from(frame.2);
+        let bottom = i64::from(outer.3) - top - i64::from(frame.3);
+        [left, top, right, bottom]
+    };
+    let [left, top, right, bottom] = insets(window);
+    // Bottom borders are no larger than title bars, and shadows fall downwards.
+    let even = left.abs_diff(right) <= 2 && bottom <= top + 2;
     let border = -1..=32;
     let decorated = border.contains(&left)
         && border.contains(&right)
         && border.contains(&bottom)
-        && (-1..=128).contains(&top)
-        && left.abs_diff(right) <= 2
-        // Below a title bar, not over it with the gap at the bottom.
-        && bottom <= top + 2;
-    let is_surface = || {
-        placement()
-            .filter(|placement| placement.pid == pid)
-            .and_then(|placement| placement.surface)
-            .is_some_and(|surface| {
-                let (left, top, right, bottom) =
-                    insets(surface.x, surface.y, surface.w.into(), surface.h.into());
-                [left, top, right, bottom]
-                    .iter()
-                    .all(|edge| edge.abs() <= 1)
-            })
+        && (-1..=128).contains(&top);
+    let shadowed = || match surface() {
+        Some(surface) => insets(surface).iter().all(|edge| edge.abs() <= 1),
+        None => {
+            even && [left, top, right, bottom]
+                .iter()
+                .all(|edge| (-64..=1).contains(edge))
+        }
     };
-    decorated || is_surface()
+    (even && decorated) || shadowed()
+}
+
+/// Where the frame of a client that only knows its size starts: inside KWin's
+/// title bar and equal side and bottom borders. The helper's `surface` says
+/// exactly where, unless it is larger than the window and so has a shadow, which
+/// GTK 4 leaves out of its frame.
+fn xwayland_surface_origin(
+    window: (i32, i32, i32, i32),
+    surface: impl FnOnce() -> Option<(i32, i32, i32, i32)>,
+    (width, height): (i32, i32),
+) -> Option<(i32, i32)> {
+    let fits_window = |surface: &(i32, i32, i32, i32)| {
+        i64::from(surface.2) <= i64::from(window.2) + 1
+            && i64::from(surface.3) <= i64::from(window.3) + 1
+    };
+    if let Some(surface) = surface().filter(fits_window) {
+        let same = surface.2.abs_diff(width) <= 1 && surface.3.abs_diff(height) <= 1;
+        return same.then_some((surface.0, surface.1));
+    }
+    let sides = window.2.checked_sub(width)?;
+    let border = sides / 2;
+    let title_bar = window.3.checked_sub(height)?.checked_sub(border)?;
+    if !(-1..=64).contains(&sides) || !(-1..=128).contains(&title_bar) {
+        return None;
+    }
+    Some((
+        window.0.checked_add(border)?,
+        window.1.checked_add(title_bar.max(0))?,
+    ))
 }
 
 #[cfg(test)]
 mod kwin_surface_origin_tests {
     use super::{
-        kwin_attests_xwayland_frame, kwin_shadowed_surface_origin, kwin_surface_origin,
-        resolve_kwin_native_surface, screen_answer_overrides_window, KwinSurfaceGate,
+        kwin_shadowed_surface_origin, kwin_surface_origin, resolve_kwin_native_surface,
+        resolve_kwin_xwayland_client, screen_answer_overrides_window, KwinOrigin, KwinSurfaceGate,
     };
     use crate::wayland::kwin_capture::Placement;
     use crate::x11::WindowInfo;
@@ -2190,60 +2250,180 @@ mod kwin_surface_origin_tests {
     }
 
     #[test]
-    fn an_xwayland_frame_is_attested_only_where_kwin_puts_it() {
+    fn a_decorated_xwayland_window_needs_neither_the_helper_nor_the_scale() {
         let id = 0xE000_0001;
-        let attested = |window, frame, surface: Option<_>, gate| {
+        let gate = KwinSurfaceGate {
+            allowed: true,
+            is_popup: false,
+            native_wayland: false,
+        };
+        // Electron under KWin's title bar, and Firefox at 100%.
+        for (window, frame) in [
+            ((660, 364, 600, 436), (660, 400, 600, 400)),
+            ((830, 507, 700, 500), (830, 507, 700, 500)),
+        ] {
+            let origin = resolve_kwin_xwayland_client(
+                &[sample_window(id, Some(42), window)],
+                42,
+                id,
+                frame,
+                || panic!("asked the helper"),
+                || panic!("asked for the display scale"),
+                gate,
+            );
+            assert_eq!(origin, Some(KwinOrigin::Screen { scale: None }));
+        }
+    }
+
+    #[test]
+    fn an_xwayland_client_is_placed_only_where_kwin_puts_it() {
+        let id = 0xE000_0001;
+        let place = |window, frame, surface: Option<_>, scale: f64, gate| {
             let windows = [sample_window(id, Some(42), window)];
             let placement = || surface.map(|surface| placed(window, Some(surface)));
-            kwin_attests_xwayland_frame(&windows, 42, id, frame, placement, gate)
+            let scale = || Some(scale);
+            resolve_kwin_xwayland_client(&windows, 42, id, frame, placement, scale, gate)
         };
         let gate = KwinSurfaceGate {
             allowed: true,
             is_popup: false,
             native_wayland: false,
         };
+        let screen = |scale| Some(KwinOrigin::Screen { scale });
+        let surface_at = |origin, scale| Some(KwinOrigin::Surface { origin, scale });
+
         // Electron under KWin's title bar, without a helper.
         let electron = (660, 364, 600, 436);
         let frame = (660, 400, 600, 400);
-        assert!(attested(electron, frame, None, gate));
+        assert_eq!(place(electron, frame, None, 1.0, gate), screen(None));
         // Chromium rounds its frame outwards on displays at 110% and 175%.
-        for (window, frame) in [
-            ((571, 307, 601, 437), (570, 343, 602, 402)),
-            ((430, 220, 601, 437), (429, 256, 602, 400)),
+        for (window, frame, scale) in [
+            ((571, 307, 601, 437), (570, 343, 602, 402), 1.1),
+            ((430, 220, 601, 437), (429, 256, 602, 400), 1.75),
         ] {
-            assert!(attested(window, frame, None, gate));
+            assert_eq!(place(window, frame, None, scale, gate), screen(None));
         }
         // Chromium with its own shadow, at 100% and with the display and the
-        // client both at 125%.
-        for (window, frame, surface) in [
-            ((26, 20, 668, 458), (10, 10, 700, 500), (10, 10, 700, 500)),
-            ((26, 20, 669, 458), (9, 9, 702, 502), (10, 10, 701, 501)),
+        // client both at 125%, with and without a helper.
+        for (window, frame, surface, scale) in [
+            (
+                (26, 20, 668, 458),
+                (10, 10, 700, 500),
+                (10, 10, 700, 500),
+                1.0,
+            ),
+            (
+                (26, 20, 669, 458),
+                (9, 9, 702, 502),
+                (10, 10, 701, 501),
+                1.25,
+            ),
         ] {
-            assert!(attested(window, frame, Some(surface), gate));
-            assert!(!attested(window, frame, None, gate));
+            for surface in [Some(surface), None] {
+                assert_eq!(place(window, frame, surface, scale, gate), screen(None));
+            }
+            // The helper has the last word.
+            let elsewhere = Some((surface.0 + 9, surface.1, surface.2, surface.3));
+            assert_eq!(place(window, frame, elsewhere, scale, gate), None);
         }
-        // Firefox reports the window inside its shadow.
-        let (firefox, inner) = ((830, 507, 700, 500), (830, 507, 700, 500));
-        assert!(attested(firefox, inner, None, gate));
-        // Clients scaled to 125% and 110% on a display at 100%.
-        let scaled = Some((585, 350, 750, 500));
+
+        // Physical pixels on a display at 125%: Firefox inside its shadow, GTK 3
+        // with its own and with KWin's title bar, and that with wide borders.
+        for (window, frame) in [
+            ((500, 264, 701, 501), (625, 330, 876, 626)),
+            ((568, 341, 400, 278), (684, 403, 552, 399)),
+            ((568, 341, 400, 277), (710, 426, 500, 346)),
+            ((558, 336, 419, 286), (698, 420, 524, 358)),
+        ] {
+            assert_eq!(place(window, frame, None, 1.25, gate), screen(Some(1.25)));
+            assert_eq!(place(window, frame, None, 1.0, gate), None);
+        }
+
+        // GTK 4 with its own and with KWin's title bar, at 100% and 125%.
+        let physical = (0, 0, 500, 300);
+        for (window, scale, client_scale, origin) in [
+            ((710, 450, 500, 300), 1.0, None, (710, 450)),
+            ((710, 432, 500, 336), 1.0, None, (710, 468)),
+            ((568, 360, 400, 240), 1.25, Some(1.25), (568, 360)),
+            ((568, 341, 400, 277), 1.25, Some(1.25), (568, 378)),
+        ] {
+            assert_eq!(
+                place(window, physical, None, scale, gate),
+                surface_at(origin, client_scale)
+            );
+        }
+        // With wide borders the helper's surface is exact.
+        assert_eq!(
+            place(
+                (558, 336, 419, 286),
+                physical,
+                Some((568, 373, 400, 240)),
+                1.25,
+                gate
+            ),
+            surface_at((568, 373), Some(1.25))
+        );
+        // A small one in physical pixels: as large as KWin's window with wide
+        // borders, and as its own surface with the shadow in logical pixels.
+        for (window, frame, surface, origin) in [
+            (
+                (552, 336, 160, 152),
+                (0, 0, 160, 125),
+                (568, 372, 128, 100),
+                (568, 372),
+            ),
+            (
+                (568, 360, 168, 164),
+                (0, 0, 210, 205),
+                (547, 342, 210, 205),
+                (568, 360),
+            ),
+        ] {
+            assert_eq!(
+                place(window, frame, Some(surface), 1.25, gate),
+                surface_at(origin, Some(1.25))
+            );
+        }
+        // Chromium's shadow in the screen's corner isn't GTK 4 scaled down.
+        assert_eq!(
+            place((16, 10, 400, 400), (0, 0, 432, 442), None, 1.25, gate),
+            screen(None)
+        );
+        // A small dialog in logical pixels on a scaled display stays as it is.
+        assert_eq!(
+            place((300, 200, 240, 136), (0, 0, 240, 100), None, 1.25, gate),
+            surface_at((300, 236), None)
+        );
+
+        // Clients scaled to 125% and 110% on a display at 100%, one of them in
+        // the screen's corner.
+        let surface = Some((585, 350, 750, 500));
         let window = (585, 314, 750, 536);
-        assert!(!attested(window, (468, 280, 600, 400), scaled, gate));
+        assert_eq!(
+            place(window, (468, 280, 600, 400), surface, 1.0, gate),
+            None
+        );
         let window = (0, 0, 660, 476);
-        assert!(!attested(window, (0, 33, 600, 400), None, gate));
-        // GTK 4 doesn't know its place either, here in the screen's corner.
-        let (corner, local) = ((0, 0, 1000, 728), (0, 0, 1000, 700));
-        assert!(!attested(corner, local, None, gate));
-        // A scaled client in that corner shares two edges with its surface.
-        let (window, surface) = ((16, 10, 718, 458), Some((0, 0, 750, 500)));
-        assert!(!attested(window, (0, 0, 600, 400), surface, gate));
+        assert_eq!(place(window, (0, 33, 600, 400), None, 1.0, gate), None);
+        // Frames that neither KWin's title bar and borders nor a shadow explain.
+        let window = (100, 100, 500, 400);
+        for (frame, why) in [
+            ((100, 100, 500, 372), "a gap below"),
+            ((110, 130, 485, 370), "uneven borders"),
+            ((140, 140, 420, 320), "borders too wide"),
+            ((100, 300, 500, 200), "title bar too tall"),
+            ((90, 90, 530, 440), "uneven shadow"),
+            ((20, 20, 660, 560), "shadow too wide"),
+            ((0, 0, 500, 200), "title bar too tall for GTK 4"),
+        ] {
+            assert_eq!(place(window, frame, None, 1.0, gate), None, "{why}");
+        }
         // No size, and coordinates that would overflow.
-        assert!(!attested((0, 0, 20, 20), (0, 0, 0, 0), None, gate));
+        let corner = (0, 0, 20, 20);
+        assert_eq!(place(corner, (0, 0, 0, 0), None, 1.0, gate), None);
         let extreme = (i32::MIN, i32::MAX, i32::MAX, i32::MAX);
-        assert!(!attested(electron, extreme, None, gate));
-        // A native client doesn't know its place; popups and denied windows
-        // are never attested.
-        assert!(!attested(electron, (0, 0, 600, 400), None, gate));
+        assert_eq!(place(electron, extreme, None, 1.25, gate), None);
+        // Native clients, popups and denied windows are never placed here.
         for gate in [
             KwinSurfaceGate {
                 native_wayland: true,
@@ -2258,7 +2438,7 @@ mod kwin_surface_origin_tests {
                 ..gate
             },
         ] {
-            assert!(!attested(electron, frame, None, gate));
+            assert_eq!(place(electron, frame, None, 1.0, gate), None);
         }
     }
 }
@@ -11704,12 +11884,17 @@ async fn element_bounds_for_visited(
 /// the indexed elements, keyed by the display row's ordinal.
 type DisplayBounds = Vec<(usize, i32, i32, u32, u32)>;
 
-/// What KWin attests about where a window is.
+/// What KWin attests about where a window is. With a `scale`, the client reports
+/// all its extents that many times too large.
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum KwinOrigin {
-    /// Where a native Wayland window's surface starts.
-    NativeSurface((i32, i32)),
-    /// That an XWayland client's own screen coordinates are right.
-    XWaylandClient,
+    /// Where the surface starts that the client's Window extents are in.
+    Surface {
+        origin: (i32, i32),
+        scale: Option<f64>,
+    },
+    /// That the client's own Screen extents are right.
+    Screen { scale: Option<f64> },
 }
 
 /// The scoped window's [`KwinOrigin`]. `None` when KWin capture is disabled or
@@ -11755,11 +11940,19 @@ async fn kwin_origin(
         };
         let placement = || kwin_capture::placement(xid);
         if gate.native_wayland {
-            resolve_kwin_native_surface(&windows, pid, xid, frame, placement, gate)
-                .map(KwinOrigin::NativeSurface)
+            resolve_kwin_native_surface(&windows, pid, xid, frame, placement, gate).map(|origin| {
+                KwinOrigin::Surface {
+                    origin,
+                    scale: None,
+                }
+            })
         } else {
-            kwin_attests_xwayland_frame(&windows, pid, xid, frame, placement, gate)
-                .then_some(KwinOrigin::XWaylandClient)
+            let display_scale = || {
+                crate::wayland::logical_layout::largest_scale()
+                    .ok()
+                    .flatten()
+            };
+            resolve_kwin_xwayland_client(&windows, pid, xid, frame, placement, display_scale, gate)
         }
     })
     .await
@@ -11801,11 +11994,12 @@ async fn element_and_display_bounds(
         bounded_blocking(move || window_to_screen_offset(pid, xid, window_title_owned.as_deref()))
             .await
             .flatten();
-    let (kwin_surface, xwayland_client) = match kwin_origin(visited, pid, xid, scoped_frame).await {
-        Some(KwinOrigin::NativeSurface(origin)) => (Some(origin), false),
-        Some(KwinOrigin::XWaylandClient) => (None, true),
-        None => (None, false),
-    };
+    let (kwin_surface, screen_client, client_scale) =
+        match kwin_origin(visited, pid, xid, scoped_frame).await {
+            Some(KwinOrigin::Surface { origin, scale }) => (Some(origin), false, scale),
+            Some(KwinOrigin::Screen { scale }) => (None, true, scale),
+            None => (None, false, None),
+        };
     let offset = kwin_surface.or(offset);
     if crate::wayland::is_wayland()
         && (crate::wayland::hyprland::is_session() || crate::wayland::niri::is_session())
@@ -11897,6 +12091,10 @@ async fn element_and_display_bounds(
     } else {
         None
     };
+    let window_frame_extents = match client_scale {
+        Some(scale) => window_frame_extents.and_then(|extents| unscale_extents(extents, scale)),
+        None => window_frame_extents,
+    };
     let window_frame_origin = window_frame_extents.map(|(x, y, _, _)| (x, y));
     // GTK4 on X11 without `_GTK_FRAME_EXTENTS` (for example under Openbox, which
     // does not advertise that hint) stays on `CoordType::Screen` even though
@@ -11956,7 +12154,10 @@ async fn element_and_display_bounds(
     // descendants only. Electron commonly contributes zero for both; WebKitGTK
     // under Sway needs the sum.
     let web_document_origin = if offset.is_some() {
-        web_document_origin_for_visited(visited, pid, xid, scoped_frame).await
+        let origin = web_document_origin_for_visited(visited, pid, xid, scoped_frame).await;
+        let scale = client_scale.unwrap_or(1.0);
+        let logical = |value: i32| (f64::from(value) / scale).round() as i32;
+        origin.map(|(x, y)| (logical(x), logical(y)))
     } else {
         None
     };
@@ -11997,13 +12198,13 @@ async fn element_and_display_bounds(
             .unwrap_or(false);
     // Under a scale, Chromium's Window extents for a page on X11 are its physical
     // screen position less the frame's logical one. Its Screen extents are sound.
-    let web_coord = if xwayland_client {
+    let web_coord = if screen_client {
         CoordType::Screen
     } else {
         coord
     };
-    let attested = kwin_surface.is_some() || xwayland_client;
-    let web_scale = if attested {
+    let attested = kwin_surface.is_some() || screen_client;
+    let web_scale = if attested && client_scale.is_none() {
         within_half_budget(web_content_scale_for_visited(
             visited,
             xid,
@@ -12021,8 +12222,8 @@ async fn element_and_display_bounds(
     })
     .map(|(idx, node)| async move {
         let in_web_content = node.in_web_doc || is_web_document_role(&node.role);
-        let scale = web_scale.filter(|_| in_web_content);
-        let on_screen = in_web_content && xwayland_client;
+        let scale = client_scale.or(web_scale.filter(|_| in_web_content));
+        let on_screen = screen_client && (in_web_content || client_scale.is_some());
         let proxies = call(node.acc.proxies()).await?.ok()?;
         let comp = call(proxies.component()).await?.ok()?;
         // A trustworthy Screen answer wins over the Window reconstruction

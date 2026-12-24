@@ -5,7 +5,7 @@
 //! deadline worker owns restoration, including on cancellation and unwind.
 //! No focus token comes from arguments, session labels or a preview frame.
 
-use super::{desktop, DesktopState, Event, Window};
+use super::{desktop, BackgroundMachine, DesktopMode, Dispatch, Event, Window};
 use crate::tool::DesktopLease;
 use anyhow::{bail, ensure, Result};
 use std::future::Future;
@@ -23,44 +23,6 @@ const MAPPING_GUARD: Duration = Duration::from_millis(900);
 // This observation owns no input lane. Its budget starts at the prior event.
 const HANDOFF_GRACE: Duration = Duration::from_millis(100);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
-
-/// The host selects the desktop policy once for a request. A per-action
-/// foreground fallback on an isolated desktop still borrows and restores
-/// focus. An explicitly background action always retains isolation.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum DesktopMode {
-    Foreground,
-    #[default]
-    Background,
-}
-
-impl DesktopMode {
-    /// Read the task-local policy without cloning the caller's desktop lease.
-    pub fn current() -> Self {
-        CURRENT.try_with(|d| d.mode).unwrap_or_default()
-    }
-
-    pub fn foreground() -> bool {
-        Self::current() == Self::Foreground
-    }
-
-    /// Read prior focus only when the host promises to restore it.
-    pub fn prior<T>(read: impl FnOnce() -> Option<T>) -> Option<T> {
-        if Self::foreground() {
-            None
-        } else {
-            read()
-        }
-    }
-
-    /// Host entry point. Nested SDK calls and native workers inherit this
-    /// choice. A wire argument cannot turn off isolation for a request.
-    pub fn scope<F: Future>(self, future: F) -> impl Future<Output = F::Output> {
-        let mut dispatch = Dispatch::current();
-        dispatch.mode = self;
-        dispatch.scope(future)
-    }
-}
 
 /// What a protected action did with the user's focus. Direct foreground
 /// actions never need a loan.
@@ -83,10 +45,10 @@ enum Phase {
 }
 
 #[derive(Default)]
-struct Owner {
+pub(in crate::desktop_state) struct Owner {
     // A direct request never attaches to the focus lane. Finishing it seals
     // the slot with None so a late blocking task cannot acquire a loan.
-    lane: OnceLock<Option<&'static DesktopState>>,
+    lane: OnceLock<Option<&'static BackgroundMachine>>,
     stopped: OnceLock<&'static str>,
     failure: OnceLock<FocusCleanupError>,
 }
@@ -308,86 +270,7 @@ impl Loan {
     }
 }
 
-tokio::task_local! {
-    static CURRENT: Dispatch;
-}
-
-/// The SDK executor and native blocking workers carry this in memory. The
-/// outer request alone owns cancellation. Cloning the watch cannot extend it.
-#[derive(Clone, Default)]
-pub struct Dispatch {
-    pub(crate) mode: DesktopMode,
-    cursor_requested: bool,
-    owner: Option<Arc<Owner>>,
-    call: Option<DesktopLease>,
-    target: Window,
-    pub(crate) step: Option<crate::pacing::StepPacing>,
-    pub(crate) observer: bool,
-    pub(crate) step_result: Option<Arc<OnceLock<cua_driver_contract::ActionResult>>>,
-    pub(crate) previous_open: Option<Window>,
-    pub(crate) report_end: Option<Arc<crate::window_observation::ReportEnd>>,
-    pub(crate) wait: crate::post_action_wait::PostActionWait,
-}
-
 impl Dispatch {
-    pub fn current() -> Self {
-        let mut context = CURRENT.try_with(Clone::clone).unwrap_or_default();
-        if let Some(lease) = DesktopLease::current() {
-            context.call = Some(lease);
-        }
-        context
-    }
-
-    pub(crate) fn for_tool(mut self, name: &str, args: &serde_json::Value) -> Self {
-        if args["delivery_mode"] == "background" {
-            self.mode = DesktopMode::Background;
-        }
-        if self.mode == DesktopMode::Foreground {
-            self.cursor_requested = matches!(name, "set_agent_cursor" | "get_agent_cursor_state")
-                || crate::agent_cursor::explicit_cursor(args);
-        }
-        self
-    }
-
-    pub fn draw_cursor() -> bool {
-        CURRENT.try_with(Self::cursor_enabled).unwrap_or(true)
-    }
-
-    pub(crate) fn cursor_enabled(&self) -> bool {
-        self.mode == DesktopMode::Background || self.cursor_requested
-    }
-
-    pub(crate) fn start_action(&self, target: Window) {
-        match self.mode {
-            DesktopMode::Foreground => desktop().note_activation(),
-            DesktopMode::Background => desktop().watch(target),
-        }
-    }
-
-    pub(crate) fn for_target(mut self, target: Window) -> Self {
-        self.target = target;
-        self
-    }
-
-    /// One event from the immediately preceding action by this caller.
-    /// Adapters may enrich a matching open from their authorized window
-    /// list, separately from evidence for the current action.
-    pub fn previous_open(&self) -> Option<Window> {
-        self.previous_open
-    }
-
-    pub fn target(&self) -> Window {
-        self.target
-    }
-
-    pub fn scope<F: Future>(self, future: F) -> impl Future<Output = F::Output> {
-        CURRENT.scope(self, future)
-    }
-
-    pub fn run<T>(&self, work: impl FnOnce() -> T) -> T {
-        CURRENT.sync_scope(self.clone(), work)
-    }
-
     pub(crate) async fn prepare(
         &self,
         target: Window,
@@ -399,7 +282,13 @@ impl Dispatch {
         if let Some(why) = owner.stopped.get() {
             bail!("input interrupted: {why}");
         }
-        let Some(hub) = owner.lane.get().copied().flatten() else {
+        let Some(super::Isolation::Isolated(hub)) = owner
+            .lane
+            .get()
+            .copied()
+            .flatten()
+            .map(BackgroundMachine::isolation)
+        else {
             return Ok(None);
         };
         let limit = tokio::time::Instant::now() + DRAIN_TIMEOUT;
@@ -616,14 +505,6 @@ impl Drop for PendingRelease {
     }
 }
 
-/// Like spawn_blocking, retaining request identity and lane ownership.
-pub fn spawn_blocking<T: Send + 'static>(
-    work: impl FnOnce() -> T + Send + 'static,
-) -> tokio::task::JoinHandle<T> {
-    let context = Dispatch::current();
-    tokio::task::spawn_blocking(move || context.run(work))
-}
-
 struct Cancel(Dispatch);
 impl Drop for Cancel {
     fn drop(&mut self) {
@@ -651,7 +532,7 @@ pub async fn request<F: Future>(future: F) -> Result<F::Output> {
     Ok(result)
 }
 
-impl DesktopState {
+impl BackgroundMachine {
     /// Join only the revoked worker that was still draining when the
     /// caller disconnected. A subsequent request cannot extend this wait.
     pub async fn drain_cancelled(&self) -> Result<()> {
@@ -754,6 +635,7 @@ impl Worker {
             }
             loan.busy = true;
         } else {
+            hub.enter();
             state.loan = Some(Loan {
                 owner: owner.clone(),
                 target,
@@ -908,7 +790,7 @@ impl Drop for Worker {
     }
 }
 
-impl DesktopState {
+impl BackgroundMachine {
     /// Status of a single post-handback correction. An empty selection
     /// requires another notification. A switch retires the claim for good.
     pub fn late_dialog_selected(&self, dialog: Window) -> Option<bool> {
@@ -954,7 +836,7 @@ impl DesktopState {
             .unwrap_or_else(Instant::now)
     }
 
-    pub(crate) fn supersede(&self) {
+    pub(super) fn supersede(&self) {
         let mut state = self.lock();
         if state
             .loan
@@ -1076,6 +958,7 @@ impl DesktopState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::desktop_state::spawn_blocking;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     const TARGET: Window = Window { id: 4, pid: 10 };
@@ -1086,6 +969,8 @@ mod tests {
         let dispatch = DesktopMode::Foreground
             .scope(request(async {
                 let dispatch = Dispatch::current();
+                assert!(dispatch.background_machine().is_none());
+                dispatch.start_view(TARGET);
                 let worker = Worker::begin(TARGET, PRIOR, Mode::Borrowed, |_| {
                     panic!("direct input must not restore")
                 })
@@ -1143,6 +1028,7 @@ mod tests {
                 assert!(spawn_blocking(DesktopMode::foreground).await.unwrap());
                 let isolated =
                     direct.for_tool("click", &serde_json::json!({"delivery_mode":"background"}));
+                assert!(isolated.background_machine().is_some());
                 isolated
                     .scope(async {
                         assert_eq!(
@@ -1258,7 +1144,7 @@ mod tests {
 
     #[test]
     fn repaint_is_only_a_wake_and_unrelated_events_cannot_refresh_stale_proof() {
-        let hub = DesktopState::default();
+        let hub = BackgroundMachine::default();
         hub.lock().loan = Some(loan(Instant::now()));
         hub.publish(Event::Paint(TARGET.id));
         hub.publish(Event::Cursor);
@@ -1289,7 +1175,7 @@ mod tests {
 
     #[test]
     fn matching_focus_requires_new_native_evidence() {
-        let hub = DesktopState::default();
+        let hub = BackgroundMachine::default();
         hub.publish(Event::Focus(PRIOR));
         assert!(!hub.confirm(Instant::now(), || false));
         let mut samples = 0;
@@ -1308,7 +1194,7 @@ mod tests {
 
     #[test]
     fn confirmation_filters_preexisting_and_wrong_notifications() {
-        let hub = DesktopState::default();
+        let hub = BackgroundMachine::default();
         hub.publish(Event::Focus(PRIOR));
         let before = hub.snapshot();
         for event in [Event::Paint(PRIOR.id), Event::Focus(TARGET)] {
@@ -1336,7 +1222,7 @@ mod tests {
     #[test]
     fn passive_guard_cannot_follow_a_user_or_reclaim_a_superseded_lane() {
         let start = Instant::now();
-        let hub = DesktopState::default();
+        let hub = BackgroundMachine::default();
         let mut passive = loan(start);
         passive.mode = Mode::Background;
         let owner = passive.owner.clone();
@@ -1370,7 +1256,7 @@ mod tests {
 
     #[test]
     fn handback_replays_selection_and_never_renews_from_a_later_mapping() {
-        let hub = DesktopState::default();
+        let hub = BackgroundMachine::default();
         let mut held = loan(Instant::now());
         let owner = held.owner.clone();
         let check = || -> OnDialog { Box::new(|_| panic!("retired check ran")) };
@@ -1411,7 +1297,7 @@ mod tests {
 
     #[test]
     fn a_cleared_selection_can_settle_but_cannot_confirm_a_late_dialog() {
-        let hub = DesktopState::default();
+        let hub = BackgroundMachine::default();
         let dialog = Window { id: 9, ..TARGET };
         let mut held = loan(Instant::now());
         held.phase = Phase::Restoring;
@@ -1427,7 +1313,7 @@ mod tests {
 
     #[test]
     fn a_retired_correction_stays_retired_on_return_to_the_same_dialog() {
-        let hub = DesktopState::default();
+        let hub = BackgroundMachine::default();
         let dialog = Window { id: 9, ..TARGET };
         for event in [
             Event::Focus(PRIOR),
@@ -1451,7 +1337,7 @@ mod tests {
 
     #[test]
     fn final_popup_guard_never_restarts_a_clock() {
-        let hub = DesktopState::default();
+        let hub = BackgroundMachine::default();
         let start = Instant::now();
         let mut held = loan(start);
         let limit = start + MAX_BORROW_DURATION;
@@ -1470,6 +1356,45 @@ mod tests {
     #[tokio::test]
     async fn timer_drop_and_native_drain_are_independent_of_the_caller() {
         use tokio::sync::oneshot;
+
+        // Switching the same target to direct delivery must first drain the
+        // protected worker, including a release left to a recovery thread.
+        let restored = Arc::new(AtomicBool::new(false));
+        let flag = restored.clone();
+        request(async {
+            let worker = Worker::begin(TARGET, PRIOR, Mode::Borrowed, move |_| {
+                assert!(!flag.swap(true, Ordering::SeqCst));
+                Ok(())
+            })
+            .unwrap();
+            worker.checked(desktop().snapshot().epoch).unwrap();
+            let release = Dispatch::current().pending_release().unwrap();
+            drop(worker);
+            DesktopMode::Foreground
+                .scope(async {
+                    let direct = Dispatch::current();
+                    let prepare = direct.prepare(TARGET, true);
+                    tokio::pin!(prepare);
+                    tokio::select! {
+                        biased;
+                        _ = &mut prepare => panic!("direct input before button up"),
+                        _ = tokio::task::yield_now() => {}
+                    }
+                    assert!(!restored.load(Ordering::SeqCst));
+                    drop(release);
+                    assert!(prepare.await.unwrap().is_none());
+                    assert!(restored.load(Ordering::SeqCst));
+                    direct.start_action(TARGET);
+                    direct.admit().unwrap();
+                    assert!(direct.prepare(TARGET, true).await.unwrap().is_none());
+                    direct.start_action(TARGET);
+                    direct.admit().unwrap();
+                })
+                .await;
+        })
+        .await
+        .unwrap();
+
         request(async {
             let context = Dispatch::current();
             context.action_failed();
@@ -1602,7 +1527,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn pending_release_is_not_a_drained_restore_error() {
-        let hub = DesktopState::default();
+        let hub = BackgroundMachine::default();
         let mut held = loan(Instant::now());
         held.phase = Phase::Draining;
         held.releases = 1;

@@ -5,7 +5,7 @@
 //! A single worker per target observes both, including delayed responses
 //! to a background action. Direct input never starts a worker.
 
-use super::{DesktopMode, DesktopState, UndoWatch};
+use super::{BackgroundMachine, DesktopMode, UndoWatch};
 use std::{
     collections::HashMap,
     sync::MutexGuard,
@@ -229,7 +229,7 @@ pub struct FocusOps {
 }
 
 pub struct OrderWatch {
-    desktop: &'static DesktopState,
+    desktop: &'static BackgroundMachine,
     target: i32,
     front: i32,
     order: bool,
@@ -255,7 +255,7 @@ impl Drop for OrderWatch {
     }
 }
 
-impl DesktopState {
+impl BackgroundMachine {
     fn order(&self) -> MutexGuard<'_, WatchTable> {
         self.order.lock().unwrap_or_else(|p| p.into_inner())
     }

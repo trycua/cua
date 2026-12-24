@@ -55,10 +55,10 @@ model title settling. The explicit terminal self-loop represents completion.
 
 ## Verification
 
-EveryState 0.3.1 (`c1544c8`) and TLC 2.19 (tla2tools 1.7.4) each ran
+EveryState 0.3.1 (`c1544c8`) ran
 all 127 configurations in this directory, with one worker and deadlock
 checking on. Each positive run exited 0 with no violations, no deadlocks
-and an empty queue. The counts below agree across both engines.
+and an empty queue.
 
 | Configuration | Generated | Distinct | Depth | Controls |
 | --- | ---: | ---: | ---: | ---: |
@@ -73,7 +73,7 @@ and an empty queue. The counts below agree across both engines.
 | `desktop_watch.cfg` | 173,075 | 77,598 | 14 | 10 |
 | `daemon_lanes.cfg` | 23,987 | 8,481 | 25 | 10 |
 
-All 117 controls matched the manifest in both engines. The 116 safety
+All 117 controls matched the manifest. The 116 safety
 controls exited 12 with their named invariant. The single liveness
 control, `daemon_lanes_stuck.cfg`, exited 13 on `Progress`. The table
 lists the first failure and counterexample search counts for each
@@ -101,12 +101,11 @@ observation control. [Activation](activation.md) lists its own controls.
 
 ## Reproduce
 
-From this directory, run each engine against the same configuration.
+From this directory, run EveryState on the positive configuration.
 Substitute any control from the tables for the positive configuration.
 The repository manifest at `.cursor/skills/formally-verify-cua-driver/models.tsv`
 pairs each configuration with its module and expected outcome.
 
 ```sh
 everystate -workers 1 -config observation.cfg observation.tla
-java -cp "$TLA2TOOLS" tlc2.TLC -workers 1 -config observation.cfg observation.tla
 ```

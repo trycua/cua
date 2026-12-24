@@ -5,7 +5,7 @@
 //! background action. A target may be unknown until its launch returns.
 //! Only the native observer invokes the restore callback.
 
-use super::{Decision, DesktopMode, DesktopState, UndoWatch};
+use super::{BackgroundMachine, Decision, DesktopMode, UndoWatch};
 use std::{
     collections::HashMap,
     sync::{
@@ -77,7 +77,7 @@ impl Drop for SuppressionLease {
     }
 }
 
-impl DesktopState {
+impl BackgroundMachine {
     fn pending(&self) -> std::sync::MutexGuard<'_, Option<Pending>> {
         self.detached
             .lock()
@@ -90,7 +90,7 @@ impl DesktopState {
         if let Some(l) = &lease {
             l.limit(until);
         }
-        let prior = self.pending().replace((until, lease));
+        let prior = self.enter().pending().replace((until, lease));
         drop(prior);
     }
 

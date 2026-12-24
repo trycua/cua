@@ -2665,9 +2665,12 @@ jobs:
           python3 .github/scripts/check_spaces_site_follows_release.py \
             --version "$VERSION" --timeout 2400 --feeds "$(IFS=,; echo "${feeds[*]}")"
 
-  # Mirror to the downloads CDN (CUA-3941). GitHub stays the source of truth:
-  # this job never blocks or fails the release (continue-on-error) but shows a
-  # red job and a loud step summary when the CDN copy is incomplete.
+  # Mirror to the downloads CDN (CUA-3941). For stable releases this also writes
+  # a validated cua-spaces-latest/release-snapshot.json up front so download
+  # lookups have an immediate fallback before the multi-GB asset copy finishes.
+  # GitHub stays the source of truth: this job never blocks or fails the release
+  # (continue-on-error) but shows a red job and a loud step summary when the CDN
+  # copy is incomplete.
   cdn-publish:
     name: Copy to the downloads CDN
     needs: [installer-manifest, electron-plan]
@@ -2688,9 +2691,34 @@ jobs:
             .github/scripts
             .github/actions
           persist-credentials: false
+      - name: Assume the downloads publish role for release snapshot
+        if: needs.electron-plan.outputs.prerelease != 'true'
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+        with:
+          role-to-assume: arn:aws:iam::296062593712:role/github-actions-cua-downloads-publish
+          aws-region: us-west-2
+          role-session-name: cua-downloads-snapshot-${{ github.run_id }}
+      - name: Publish release-snapshot.json to the downloads CDN
+        id: release-snapshot
+        if: needs.electron-plan.outputs.prerelease != 'true'
+        continue-on-error: true
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_VERSION: ${{ needs.electron-plan.outputs.version }}
+        run: |
+          python3 .github/scripts/publish_spaces_release_snapshot.py \
+            --repo "$GITHUB_REPOSITORY" \
+            --expected-version "$EXPECTED_VERSION"
       - uses: ./.github/actions/publish-downloads-cdn
         with:
           tags: |
             cua-spaces-v${{ needs.electron-plan.outputs.version }}
             cua-spaces-latest
             cua-install-latest
+      - name: Fail if release-snapshot.json publish failed
+        if: steps.release-snapshot.outcome == 'failure'
+        working-directory: .
+        run: |
+          echo "::error title=Release snapshot publish failed::cua-spaces-latest/release-snapshot.json was not updated on the downloads CDN (GitHub is unaffected)"
+          exit 1

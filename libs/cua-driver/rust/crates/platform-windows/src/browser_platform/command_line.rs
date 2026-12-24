@@ -146,10 +146,7 @@ mod tests {
     #[tokio::test]
     async fn unavailable_process_preserves_fallback_refusal() {
         let result = lookup(0, async {
-            Err(BrowserRefusal::new(
-                BrowserRefusalCode::BrowserBindingStale,
-                "synthetic refusal",
-            ))
+            Err(BrowserRefusal::binding_stale("synthetic refusal"))
         })
         .await;
         assert_eq!(

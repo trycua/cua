@@ -513,18 +513,16 @@ fn isolated_browser_candidates_from_roots(
 
 fn known_folder_path(id: &windows::core::GUID) -> Result<PathBuf, BrowserRefusal> {
     let raw = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None) }.map_err(|error| {
-        BrowserRefusal::new(
-            BrowserRefusalCode::BrowserRouteUnavailable,
-            format!("could not resolve trusted Windows installation root: {error}"),
-        )
+        BrowserRefusal::route_unavailable(format!(
+            "could not resolve trusted Windows installation root: {error}"
+        ))
     })?;
     let decoded = unsafe { raw.to_string() };
     unsafe { CoTaskMemFree(Some(raw.0.cast())) };
     decoded.map(PathBuf::from).map_err(|error| {
-        BrowserRefusal::new(
-            BrowserRefusalCode::BrowserRouteUnavailable,
-            format!("trusted Windows installation root was not valid Unicode: {error}"),
-        )
+        BrowserRefusal::route_unavailable(format!(
+            "trusted Windows installation root was not valid Unicode: {error}"
+        ))
     })
 }
 
@@ -1094,23 +1092,20 @@ async fn browser_command_line_via_cim(pid: u32) -> Result<String, BrowserRefusal
         .output()
         .await
         .map_err(|error| {
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserRouteUnavailable,
-                format!("could not inspect browser arguments: {error}"),
-            )
+            BrowserRefusal::route_unavailable(format!(
+                "could not inspect browser arguments: {error}"
+            ))
         })?;
     if !output.status.success() {
-        return Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserBindingStale,
-            format!("browser process {pid} arguments are unavailable"),
-        ));
+        return Err(BrowserRefusal::binding_stale(format!(
+            "browser process {pid} arguments are unavailable"
+        )));
     }
     let command_line = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     if command_line.is_empty() {
-        return Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserBindingStale,
-            format!("browser process {pid} has no command line"),
-        ));
+        return Err(BrowserRefusal::binding_stale(format!(
+            "browser process {pid} has no command line"
+        )));
     }
     Ok(command_line)
 }
@@ -1215,10 +1210,7 @@ fn retain_identity_matched_listeners(
 fn process_identity(pid: u32) -> Result<(u64, Option<String>), BrowserRefusal> {
     let handle =
         unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.map_err(|_| {
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserBindingStale,
-                format!("browser process {pid} is no longer available"),
-            )
+            BrowserRefusal::binding_stale(format!("browser process {pid} is no longer available"))
         })?;
     let mut created = FILETIME::default();
     let mut exited = FILETIME::default();
@@ -1231,10 +1223,9 @@ fn process_identity(pid: u32) -> Result<(u64, Option<String>), BrowserRefusal> {
         .map(canonical_process_executable);
     let _ = unsafe { CloseHandle(handle) };
     times.map_err(|error| {
-        BrowserRefusal::new(
-            BrowserRefusalCode::BrowserRouteUnavailable,
-            format!("could not fingerprint browser process {pid}: {error}"),
-        )
+        BrowserRefusal::route_unavailable(format!(
+            "could not fingerprint browser process {pid}: {error}"
+        ))
     })?;
     let started = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
     Ok((started, path))
@@ -1252,10 +1243,9 @@ fn cdp_comparable_window_bounds(window_id: u64) -> Result<Rect, BrowserRefusal> 
     let hwnd = HWND(window_id as *mut _);
     let mut outer = RECT::default();
     unsafe { GetWindowRect(hwnd, &mut outer) }.map_err(|error| {
-        BrowserRefusal::new(
-            BrowserRefusalCode::BrowserBindingStale,
-            format!("could not read Windows outer bounds for window {window_id}: {error}"),
-        )
+        BrowserRefusal::binding_stale(format!(
+            "could not read Windows outer bounds for window {window_id}: {error}"
+        ))
     })?;
     let physical = (
         outer.left,
@@ -1504,16 +1494,12 @@ unsafe fn decode_owner_table<R: Copy>(
         .get(..4)
         .and_then(|part| part.try_into().ok())
         .ok_or_else(|| {
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserRouteUnavailable,
-                "Windows returned a truncated TCP owner table",
-            )
+            BrowserRefusal::route_unavailable("Windows returned a truncated TCP owner table")
         })?;
     let count = u32::from_ne_bytes(count_bytes) as usize;
     let row_size = std::mem::size_of::<R>();
     if row_offset < count_bytes.len() || row_size == 0 {
-        return Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserRouteUnavailable,
+        return Err(BrowserRefusal::route_unavailable(
             "Windows returned an invalid TCP owner table layout",
         ));
     }
@@ -1522,10 +1508,7 @@ unsafe fn decode_owner_table<R: Copy>(
         .and_then(|rows| rows.checked_add(row_offset))
         .filter(|required| *required <= bytes.len())
         .ok_or_else(|| {
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserRouteUnavailable,
-                "Windows returned an invalid TCP owner table length",
-            )
+            BrowserRefusal::route_unavailable("Windows returned an invalid TCP owner table length")
         })?;
 
     let mut rows = Vec::with_capacity(count);
@@ -1543,10 +1526,9 @@ fn query_tcp_owner_table_with(
     let mut size = 0u32;
     let status = query(None, &mut size);
     if status != ERROR_INSUFFICIENT_BUFFER.0 && status != NO_ERROR.0 {
-        return Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserRouteUnavailable,
-            format!("could not size the Windows TCP owner table: error {status}"),
-        ));
+        return Err(BrowserRefusal::route_unavailable(format!(
+            "could not size the Windows TCP owner table: error {status}"
+        )));
     }
     if size == 0 {
         return Ok(0u32.to_ne_bytes().to_vec());
@@ -1555,10 +1537,9 @@ fn query_tcp_owner_table_with(
     for _ in 0..TCP_OWNER_TABLE_READ_ATTEMPTS {
         let requested = size as usize;
         if requested > MAX_TCP_OWNER_TABLE_BYTES {
-            return Err(BrowserRefusal::new(
-                BrowserRefusalCode::BrowserRouteUnavailable,
-                format!("Windows TCP owner table exceeded {MAX_TCP_OWNER_TABLE_BYTES} bytes"),
-            ));
+            return Err(BrowserRefusal::route_unavailable(format!(
+                "Windows TCP owner table exceeded {MAX_TCP_OWNER_TABLE_BYTES} bytes"
+            )));
         }
         let word_count = requested.div_ceil(std::mem::size_of::<u32>());
         let mut buffer = vec![0u32; word_count];
@@ -1568,8 +1549,7 @@ fn query_tcp_owner_table_with(
             let returned = buffer_size as usize;
             let allocated = buffer.len() * std::mem::size_of::<u32>();
             if returned > allocated {
-                return Err(BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserRouteUnavailable,
+                return Err(BrowserRefusal::route_unavailable(
                     "Windows returned an oversized TCP owner table",
                 ));
             }
@@ -1578,20 +1558,16 @@ fn query_tcp_owner_table_with(
             return Ok(bytes.to_vec());
         }
         if status != ERROR_INSUFFICIENT_BUFFER.0 {
-            return Err(BrowserRefusal::new(
-                BrowserRefusalCode::BrowserRouteUnavailable,
-                format!("could not read the Windows TCP owner table: error {status}"),
-            ));
+            return Err(BrowserRefusal::route_unavailable(format!(
+                "could not read the Windows TCP owner table: error {status}"
+            )));
         }
         size = buffer_size;
     }
 
-    Err(BrowserRefusal::new(
-        BrowserRefusalCode::BrowserRouteUnavailable,
-        format!(
-            "Windows TCP owner table changed during {TCP_OWNER_TABLE_READ_ATTEMPTS} consecutive reads"
-        ),
-    ))
+    Err(BrowserRefusal::route_unavailable(format!(
+        "Windows TCP owner table changed during {TCP_OWNER_TABLE_READ_ATTEMPTS} consecutive reads"
+    )))
 }
 
 fn query_tcp_owner_table(address_family: u32) -> Result<Vec<u8>, BrowserRefusal> {
@@ -1614,13 +1590,10 @@ fn windows_loopback_listeners_with(
     let ipv4 = query(u32::from(AF_INET.0));
     let ipv6 = query(u32::from(AF_INET6.0));
     if let (Err(ipv4), Err(ipv6)) = (&ipv4, &ipv6) {
-        return Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserRouteUnavailable,
-            format!(
-                "could not inspect either Windows TCP owner table: IPv4: {}; IPv6: {}",
-                ipv4.message, ipv6.message
-            ),
-        ));
+        return Err(BrowserRefusal::route_unavailable(format!(
+            "could not inspect either Windows TCP owner table: IPv4: {}; IPv6: {}",
+            ipv4.message, ipv6.message
+        )));
     }
     if let Err(error) = &ipv4 {
         tracing::warn!(
@@ -1683,8 +1656,7 @@ pub(crate) fn system_directory_path() -> Result<PathBuf, BrowserRefusal> {
     let mut buffer = [0u16; 32768];
     let length = unsafe { GetSystemDirectoryW(Some(&mut buffer)) } as usize;
     if length == 0 || length >= buffer.len() {
-        return Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserRouteUnavailable,
+        return Err(BrowserRefusal::route_unavailable(
             "could not resolve the trusted Windows system directory",
         ));
     }
@@ -1698,10 +1670,9 @@ async fn native_loopback_listeners(
     tokio::task::spawn_blocking(move || windows_loopback_listeners(&allowed_pids))
         .await
         .map_err(|error| {
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserRouteUnavailable,
-                format!("could not inspect Windows TCP listener ownership: {error}"),
-            )
+            BrowserRefusal::route_unavailable(format!(
+                "could not inspect Windows TCP listener ownership: {error}"
+            ))
         })?
 }
 
@@ -1712,10 +1683,9 @@ async fn raw_loopback_listeners_for_process_tree(
         tokio::task::spawn_blocking(move || crate::win32::list_descendants(root_pid))
             .await
             .map_err(|error| {
-                BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserRouteUnavailable,
-                    format!("could not inspect browser process tree: {error}"),
-                )
+                BrowserRefusal::route_unavailable(format!(
+                    "could not inspect browser process tree: {error}"
+                ))
             })?;
     let observed = native_loopback_listeners(&allowed_pids).await?;
     tokio::task::spawn_blocking(move || {
@@ -1726,10 +1696,9 @@ async fn raw_loopback_listeners_for_process_tree(
     })
     .await
     .map_err(|error| {
-        BrowserRefusal::new(
-            BrowserRefusalCode::BrowserRouteUnavailable,
-            format!("could not inspect spawned browser listener identities: {error}"),
-        )
+        BrowserRefusal::route_unavailable(format!(
+            "could not inspect spawned browser listener identities: {error}"
+        ))
     })
 }
 
@@ -1744,16 +1713,12 @@ async fn loopback_listeners_for_process_tree(
     })
     .await
     .map_err(|error| {
-        BrowserRefusal::new(
-            BrowserRefusalCode::BrowserRouteUnavailable,
-            format!("could not inspect browser process lifetimes: {error}"),
-        )
+        BrowserRefusal::route_unavailable(format!(
+            "could not inspect browser process lifetimes: {error}"
+        ))
     })?
     .ok_or_else(|| {
-        BrowserRefusal::new(
-            BrowserRefusalCode::BrowserBindingStale,
-            format!("browser process {root_pid} is no longer available"),
-        )
+        BrowserRefusal::binding_stale(format!("browser process {root_pid} is no longer available"))
     })?;
 
     let observed = native_loopback_listeners(&tree.pids).await?;
@@ -1765,10 +1730,9 @@ async fn loopback_listeners_for_process_tree(
     })
     .await
     .map_err(|error| {
-        BrowserRefusal::new(
-            BrowserRefusalCode::BrowserRouteUnavailable,
-            format!("could not reprove browser listener identities: {error}"),
-        )
+        BrowserRefusal::route_unavailable(format!(
+            "could not reprove browser listener identities: {error}"
+        ))
     })
 }
 
@@ -1777,10 +1741,9 @@ async fn loopback_listeners_for_exact_pid(pid: u32) -> Result<Vec<(u16, u32)>, B
         tokio::task::spawn_blocking(move || process_identity(pid).map(|identity| identity.0))
             .await
             .map_err(|error| {
-                BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserRouteUnavailable,
-                    format!("could not inspect browser process identity: {error}"),
-                )
+                BrowserRefusal::route_unavailable(format!(
+                    "could not inspect browser process identity: {error}"
+                ))
             })??;
     let observed = native_loopback_listeners(&[pid]).await?;
     tokio::task::spawn_blocking(move || {
@@ -1796,10 +1759,9 @@ async fn loopback_listeners_for_exact_pid(pid: u32) -> Result<Vec<(u16, u32)>, B
     })
     .await
     .map_err(|error| {
-        BrowserRefusal::new(
-            BrowserRefusalCode::BrowserRouteUnavailable,
-            format!("could not reprove browser process identity: {error}"),
-        )
+        BrowserRefusal::route_unavailable(format!(
+            "could not reprove browser process identity: {error}"
+        ))
     })
 }
 
@@ -1837,10 +1799,9 @@ async fn root_can_use_embedded_descendant_endpoint(pid: u32) -> Result<bool, Bro
     })
     .await
     .map_err(|error| {
-        BrowserRefusal::new(
-            BrowserRefusalCode::BrowserRouteUnavailable,
-            format!("could not classify browser process identity: {error}"),
-        )
+        BrowserRefusal::route_unavailable(format!(
+            "could not classify browser process identity: {error}"
+        ))
     })?
 }
 
@@ -2011,17 +1972,13 @@ impl BrowserPlatform for WindowsBrowserPlatform {
             }
         }
         match decide_isolated_browser(&facts, context.kind()) {
-            IsolatedBrowserDecision::Launch(index) => executables[index].take().ok_or_else(|| {
-                BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserRouteUnavailable,
-                    NO_PROTECTED_BROWSER_MESSAGE,
-                )
-            }),
-            IsolatedBrowserDecision::Refuse(message) => Err(BrowserRefusal::new(
-                BrowserRefusalCode::BrowserRouteUnavailable,
-                message,
-            )
-            .with_detail(serde_json::json!({ "candidates": diagnostics }))),
+            IsolatedBrowserDecision::Launch(index) => executables[index]
+                .take()
+                .ok_or_else(|| BrowserRefusal::route_unavailable(NO_PROTECTED_BROWSER_MESSAGE)),
+            IsolatedBrowserDecision::Refuse(message) => {
+                Err(BrowserRefusal::route_unavailable(message)
+                    .with_detail(serde_json::json!({ "candidates": diagnostics })))
+            }
         }
     }
 
@@ -2054,20 +2011,18 @@ impl BrowserPlatform for WindowsBrowserPlatform {
                     spawn_without_activation(&command)
                         .map(|child| Box::new(child) as Box<dyn IsolatedBrowserProcess>)
                         .map_err(|error| {
-                            BrowserRefusal::new(
-                                BrowserRefusalCode::BrowserRouteUnavailable,
-                                format!("could not launch an isolated browser process: {error}"),
-                            )
+                            BrowserRefusal::route_unavailable(format!(
+                                "could not launch an isolated browser process: {error}"
+                            ))
                         })?
                 } else {
                     command
                         .spawn()
                         .map(|child| Box::new(child) as Box<dyn IsolatedBrowserProcess>)
                         .map_err(|error| {
-                            BrowserRefusal::new(
-                                BrowserRefusalCode::BrowserRouteUnavailable,
-                                format!("could not launch an isolated browser process: {error}"),
-                            )
+                            BrowserRefusal::route_unavailable(format!(
+                                "could not launch an isolated browser process: {error}"
+                            ))
                         })?
                 }
             }
@@ -2079,13 +2034,10 @@ impl BrowserPlatform for WindowsBrowserPlatform {
                 spawn_with_token(token, &command)
                     .map(|child| Box::new(child) as Box<dyn IsolatedBrowserProcess>)
                     .map_err(|error| {
-                        BrowserRefusal::new(
-                            BrowserRefusalCode::BrowserRouteUnavailable,
-                            format!(
-                                "could not launch the isolated browser with the standard-user \
+                        BrowserRefusal::route_unavailable(format!(
+                            "could not launch the isolated browser with the standard-user \
                                  token: {error}"
-                            ),
-                        )
+                        ))
                     })?
             }
         };
@@ -2163,10 +2115,7 @@ impl BrowserPlatform for WindowsBrowserPlatform {
         .ok()
         .flatten()
         .ok_or_else(|| {
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserBindingStale,
-                format!("browser process {pid} is no longer available"),
-            )
+            BrowserRefusal::binding_stale(format!("browser process {pid} is no longer available"))
         })?;
         let chromium = electron_app || is_chromium(&name);
         let gecko = is_firefox(&name);
@@ -2223,10 +2172,9 @@ impl BrowserPlatform for WindowsBrowserPlatform {
         .ok()
         .flatten()
         .ok_or_else(|| {
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserBindingStale,
-                format!("Windows window {window_id} is not owned by pid {pid}"),
-            )
+            BrowserRefusal::binding_stale(format!(
+                "Windows window {window_id} is not owned by pid {pid}"
+            ))
         })?;
         // CDP Browser.getWindowBounds reports Chromium's outer Win32 rect,
         // including the invisible resize border. General window enumeration
@@ -2262,10 +2210,9 @@ impl BrowserPlatform for WindowsBrowserPlatform {
         })
         .await
         .map_err(|error| {
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserRouteUnavailable,
-                format!("could not enumerate Windows browser windows: {error}"),
-            )
+            BrowserRefusal::route_unavailable(format!(
+                "could not enumerate Windows browser windows: {error}"
+            ))
         })?;
         Ok(Some(windows.len() == 1 && windows[0] == window_id))
     }
@@ -3128,8 +3075,7 @@ mod tests {
             if family == u32::from(AF_INET.0) {
                 Ok(ipv4.clone())
             } else {
-                Err(BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserRouteUnavailable,
+                Err(BrowserRefusal::route_unavailable(
                     "IPv6 owner table is unsupported",
                 ))
             }
@@ -3216,10 +3162,9 @@ mod tests {
     #[test]
     fn native_listener_discovery_refuses_when_both_families_fail() {
         let error = windows_loopback_listeners_with(&[42], |family| {
-            Err(BrowserRefusal::new(
-                BrowserRefusalCode::BrowserRouteUnavailable,
-                format!("family {family} unavailable"),
-            ))
+            Err(BrowserRefusal::route_unavailable(format!(
+                "family {family} unavailable"
+            )))
         })
         .unwrap_err();
         assert!(error.message.contains("either Windows TCP owner table"));

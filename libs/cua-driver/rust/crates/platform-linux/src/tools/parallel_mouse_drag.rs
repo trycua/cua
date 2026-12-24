@@ -17,9 +17,15 @@ use super::impl_::{
 };
 
 pub struct ParallelMouseDragTool {
-    pub(crate) state: Arc<ToolState>,
+    def: ToolDef,
+    state: Arc<ToolState>,
 }
-static PMDRAG_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
+
+impl ParallelMouseDragTool {
+    pub(super) fn new(state: Arc<ToolState>) -> Self {
+        Self { def: def(), state }
+    }
+}
 
 fn local_path(item: &Value) -> Result<Vec<(f64, f64)>> {
     if let Some(points) = item["path"].as_array() {
@@ -162,37 +168,41 @@ fn run(
     result.map(drop)
 }
 
+fn def() -> ToolDef {
+    ToolDef {
+        name: "parallel_mouse_drag".into(),
+        description: "Run multiple mouse drag gestures concurrently via Linux MPX/XI2 virtual master pointers. \
+            Each drag item runs on its own session-scoped master pointer (true same-window concurrent draws on X11). \
+            Each item presses once, glides continuously through its whole path, and releases once — one smooth held \
+            drag, not a chain of clicks. A path is given either as a straight segment (from_x/from_y → to_x/to_y) or \
+            as a function `fn` = y(x) sampled over [x_from, x_to] in window-local pixels (e.g. fn:\"x\" is a diagonal, \
+            fn:\"300+120*sin(x/40)\" a sine wave). Functions support + - * / ^, sin/cos/tan, sqrt, abs, exp, ln, pi, e.".into(),
+        input_schema: json!({"type":"object","required":["drags"],"properties":{
+            "drags":{"type":"array","minItems":2,"description":"Two or more drag gestures to run concurrently, each on its own virtual master pointer.","items":{"type":"object","required":["session","window_id"],"properties":{
+                "session":{"type":"string","description":"Session/cursor id; also keys the virtual master pointer."},
+                "window_id":{"type":"integer","description":"Window id from list_windows."},
+                "path":{"type":"array","items":{"type":"array","items":{"type":"number"}},"description":"Explicit window-local waypoints [[x,y],...] (>=2); pressed once, glided through, released once. Takes precedence over fn/from-to."},
+                "fn":{"type":"string","description":"Expression y(x) in window-local pixels; sampled over [x_from,x_to]. Mutually exclusive with from_x/to_x."},
+                "x_from":{"type":"number","description":"Domain start (window-local x) when `fn` is used."},
+                "x_to":{"type":"number","description":"Domain end (window-local x) when `fn` is used."},
+                "samples":{"type":"integer","minimum":2,"maximum":400,"description":"Waypoints sampled along `fn`. Default: 80."},
+                "from_x":{"type":"number","description":"Straight-segment start X (window-local pixels)."},
+                "from_y":{"type":"number","description":"Straight-segment start Y (window-local pixels)."},
+                "to_x":{"type":"number","description":"Straight-segment end X (window-local pixels)."},
+                "to_y":{"type":"number","description":"Straight-segment end Y (window-local pixels)."},
+                "button": cua_driver_core::tool_schema::button_schema(),
+                "duration_ms":{"type":"integer","minimum":0,"maximum":10000,"description":"Default: 1500 for fn paths, 500 for straight."},
+                "steps":{"type":"integer","minimum":1,"maximum":300,"description":"Motion sub-steps along the whole path. Default: scaled to path length."}
+            },"additionalProperties":false}}
+        },"additionalProperties":false}),
+        read_only: false, destructive: true, idempotent: false, open_world: true,
+    }
+}
+
 #[async_trait]
 impl Tool for ParallelMouseDragTool {
     fn def(&self) -> &ToolDef {
-        PMDRAG_DEF.get_or_init(|| ToolDef {
-            name: "parallel_mouse_drag".into(),
-            description: "Run multiple mouse drag gestures concurrently via Linux MPX/XI2 virtual master pointers. \
-                Each drag item runs on its own session-scoped master pointer (true same-window concurrent draws on X11). \
-                Each item presses once, glides continuously through its whole path, and releases once — one smooth held \
-                drag, not a chain of clicks. A path is given either as a straight segment (from_x/from_y → to_x/to_y) or \
-                as a function `fn` = y(x) sampled over [x_from, x_to] in window-local pixels (e.g. fn:\"x\" is a diagonal, \
-                fn:\"300+120*sin(x/40)\" a sine wave). Functions support + - * / ^, sin/cos/tan, sqrt, abs, exp, ln, pi, e.".into(),
-            input_schema: json!({"type":"object","required":["drags"],"properties":{
-                "drags":{"type":"array","minItems":2,"description":"Two or more drag gestures to run concurrently, each on its own virtual master pointer.","items":{"type":"object","required":["session","window_id"],"properties":{
-                    "session":{"type":"string","description":"Session/cursor id; also keys the virtual master pointer."},
-                    "window_id":{"type":"integer","description":"Window id from list_windows."},
-                    "path":{"type":"array","items":{"type":"array","items":{"type":"number"}},"description":"Explicit window-local waypoints [[x,y],...] (>=2); pressed once, glided through, released once. Takes precedence over fn/from-to."},
-                    "fn":{"type":"string","description":"Expression y(x) in window-local pixels; sampled over [x_from,x_to]. Mutually exclusive with from_x/to_x."},
-                    "x_from":{"type":"number","description":"Domain start (window-local x) when `fn` is used."},
-                    "x_to":{"type":"number","description":"Domain end (window-local x) when `fn` is used."},
-                    "samples":{"type":"integer","minimum":2,"maximum":400,"description":"Waypoints sampled along `fn`. Default: 80."},
-                    "from_x":{"type":"number","description":"Straight-segment start X (window-local pixels)."},
-                    "from_y":{"type":"number","description":"Straight-segment start Y (window-local pixels)."},
-                    "to_x":{"type":"number","description":"Straight-segment end X (window-local pixels)."},
-                    "to_y":{"type":"number","description":"Straight-segment end Y (window-local pixels)."},
-                    "button": cua_driver_core::tool_schema::button_schema(),
-                    "duration_ms":{"type":"integer","minimum":0,"maximum":10000,"description":"Default: 1500 for fn paths, 500 for straight."},
-                    "steps":{"type":"integer","minimum":1,"maximum":300,"description":"Motion sub-steps along the whole path. Default: scaled to path length."}
-                },"additionalProperties":false}}
-            },"additionalProperties":false}),
-            read_only: false, destructive: true, idempotent: false, open_world: true,
-        })
+        &self.def
     }
 
     async fn invoke(&self, args: Value) -> ToolResult {

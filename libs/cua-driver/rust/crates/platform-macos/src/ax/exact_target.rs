@@ -10,17 +10,15 @@
 //! top-level keyboard destinations, and addressed-element ancestry. All reads are
 //! bounded and fail closed — an unreadable fact never unlocks a route.
 
-use core_foundation::base::{CFRelease, CFTypeRef};
 use cua_driver_core::background_input::{
     BackgroundTargetFacts, ElementAncestry, WindowServerOwnership,
 };
 
 use super::bindings::{
-    attr_is_absent, ax_get_window_id, copy_ax_window_union, copy_bool_attr, copy_children,
-    copy_children_limited, copy_element_attr, copy_string_attr, focused_element_of_pid,
-    AXUIElementCreateApplication, AXUIElementRef,
+    ancestry, attr_is_absent, ax_get_window_id, copy_ax_window_union, copy_bool_attr,
+    copy_children, copy_children_checked, copy_children_limited, copy_element_attr,
+    copy_string_attr, focused_element_of_pid, AXUIElementRef, Ax,
 };
-use super::snapshot::RetainedElement;
 use crate::windows::{describe_window, resolve_window_owner, WindowOwner};
 
 /// Bounded `AXParent` ascent used when an element does not expose `AXWindow`.
@@ -52,11 +50,10 @@ const MAX_MENU_SEARCH_NODES: usize = 4096;
 /// `element` must be a valid `AXUIElementRef` for the duration of the call.
 pub unsafe fn element_window_id(element: AXUIElementRef) -> Option<AxWindowId> {
     if let Some(window) = copy_element_attr(element, "AXWindow") {
-        let mut window_id = owning_window_id(window);
-        if has_sheet(window) {
+        let mut window_id = owning_window_id(*window);
+        if copy_children(*window).iter().any(is_sheet) {
             window_id = nearest_window_ancestor(element).or(window_id);
         }
-        CFRelease(window as CFTypeRef);
         if window_id.is_some() {
             return window_id;
         }
@@ -64,18 +61,8 @@ pub unsafe fn element_window_id(element: AXUIElementRef) -> Option<AxWindowId> {
     nearest_window_ancestor(element)
 }
 
-/// Whether one of `window`'s children is an `AXSheet`.
-///
-/// # Safety
-///
-/// `window` must be a valid `AXUIElementRef`.
-unsafe fn has_sheet(window: AXUIElementRef) -> bool {
-    let mut found = false;
-    for child in copy_children(window) {
-        found = found || copy_string_attr(child, "AXRole").as_deref() == Some("AXSheet");
-        CFRelease(child as CFTypeRef);
-    }
-    found
+fn is_sheet(element: &Ax) -> bool {
+    role_of(element).as_deref() == Some("AXSheet")
 }
 
 /// Ascend `AXParent` from `element` to the nearest window or sheet and map it.
@@ -84,32 +71,14 @@ unsafe fn has_sheet(window: AXUIElementRef) -> bool {
 ///
 /// `element` must be a valid `AXUIElementRef`.
 unsafe fn nearest_window_ancestor(element: AXUIElementRef) -> Option<AxWindowId> {
-    let mut current: AXUIElementRef = element;
-    let mut owned = false;
-    let mut resolved = None;
-    for _ in 0..MAX_ANCESTRY_DEPTH {
-        match copy_string_attr(current, "AXRole").as_deref() {
-            Some("AXWindow") | Some("AXSheet") => {
-                resolved = owning_window_id(current);
-                break;
-            }
-            Some("AXApplication") | None => break,
+    for current in ancestry(element, MAX_ANCESTRY_DEPTH) {
+        match role_of(&current)?.as_str() {
+            "AXWindow" | "AXSheet" => return owning_window_id(*current),
+            "AXApplication" => return None,
             _ => {}
         }
-        let parent = copy_element_attr(current, "AXParent");
-        if owned {
-            CFRelease(current as CFTypeRef);
-        }
-        {
-            let parent = parent?;
-            current = parent;
-            owned = true;
-        }
     }
-    if owned {
-        CFRelease(current as CFTypeRef);
-    }
-    resolved
+    None
 }
 
 /// Decide an addressed element's ancestry from what was read about it.
@@ -139,40 +108,18 @@ unsafe fn element_in_app_menu_bar(app: AXUIElementRef, element: AXUIElementRef) 
     let Some(menu_bar) = copy_element_attr(app, "AXMenuBar") else {
         return false;
     };
-    let mut current = element;
-    let mut owned = false;
-    let mut found = false;
-    for _ in 0..MAX_ANCESTRY_DEPTH {
-        if core_foundation::base::CFEqual(current as CFTypeRef, menu_bar as CFTypeRef) != 0 {
-            found = true;
-            break;
+    for current in ancestry(element, MAX_ANCESTRY_DEPTH) {
+        if current == menu_bar {
+            return true;
         }
         if matches!(
-            copy_string_attr(current, "AXRole").as_deref(),
-            Some("AXWindow") | Some("AXSheet") | Some("AXApplication") | None
+            role_of(&current).as_deref(),
+            Some("AXWindow" | "AXSheet" | "AXApplication") | None
         ) {
-            break;
-        }
-        let parent = copy_element_attr(current, "AXParent");
-        if owned {
-            CFRelease(current as CFTypeRef);
-        }
-        match parent {
-            Some(parent) => {
-                current = parent;
-                owned = true;
-            }
-            None => {
-                owned = false;
-                break;
-            }
+            return false;
         }
     }
-    if owned {
-        CFRelease(current as CFTypeRef);
-    }
-    CFRelease(menu_bar as CFTypeRef);
-    found
+    false
 }
 
 /// The window ids an AX window or sheet answers to: its own CGWindowID and
@@ -228,11 +175,11 @@ impl AxWindowId {
 /// `window` must be a valid `AXUIElementRef` for the duration of the call.
 pub(crate) unsafe fn owning_window_id(window: AXUIElementRef) -> Option<AxWindowId> {
     resolve_owning_window(
-        RetainedElement::retain(window as usize),
+        Ax::retain(window)?,
         MAX_SHEET_NESTING,
         role_of,
         parent_of,
-        |element| ax_get_window_id(element.as_ptr() as AXUIElementRef),
+        window_id_of,
     )
 }
 
@@ -248,20 +195,18 @@ pub(crate) unsafe fn owning_window_id_with_timeout(
     window: AXUIElementRef,
     timeout_seconds: f32,
 ) -> Option<AxWindowId> {
-    let _ = super::bindings::AXUIElementSetMessagingTimeout(window, timeout_seconds);
+    let window = Ax::retain(window)?;
+    window.set_timeout(timeout_seconds);
     resolve_owning_window(
-        RetainedElement::retain(window as usize),
+        window,
         MAX_SHEET_NESTING,
         role_of,
         |element| {
             let parent = parent_of(element)?;
-            let _ = super::bindings::AXUIElementSetMessagingTimeout(
-                parent.as_ptr() as AXUIElementRef,
-                timeout_seconds,
-            );
+            parent.set_timeout(timeout_seconds);
             Some(parent)
         },
-        |element| ax_get_window_id(element.as_ptr() as AXUIElementRef),
+        window_id_of,
     )
 }
 
@@ -271,82 +216,48 @@ pub(crate) unsafe fn owning_window_id_with_timeout(
 /// # Safety
 ///
 /// `window` must be a valid `AXUIElementRef` for the duration of the call.
-pub(crate) unsafe fn attached_sheets(window: AXUIElementRef) -> Vec<AXUIElementRef> {
+pub(crate) unsafe fn attached_sheets(window: AXUIElementRef) -> Vec<Ax> {
     let mut sheets = Vec::new();
-    let mut level = 0;
-    for depth in 0..MAX_SHEET_NESTING {
-        let parents = if depth == 0 {
-            vec![window]
-        } else {
-            sheets[level..].to_vec()
-        };
-        level = sheets.len();
-        for parent in parents {
-            for child in copy_children(parent) {
-                if copy_string_attr(child, "AXRole").as_deref() == Some("AXSheet") {
-                    sheets.push(child);
-                } else {
-                    CFRelease(child as CFTypeRef);
-                }
-            }
-        }
-        if sheets.len() == level {
+    let mut parents: Vec<Ax> = Ax::retain(window).into_iter().collect();
+    for _ in 0..MAX_SHEET_NESTING {
+        parents = parents
+            .iter()
+            .flat_map(|parent| copy_children(**parent))
+            .filter(is_sheet)
+            .collect();
+        if parents.is_empty() {
             break;
         }
+        sheets.extend(parents.iter().cloned());
     }
     sheets
 }
 
-/// The CGWindowIDs of the sheets attached to `window` (see [`attached_sheets`]).
-///
-/// # Safety
-///
-/// `window` must be a valid `AXUIElementRef` for the duration of the call.
-unsafe fn attached_sheet_ids(window: AXUIElementRef) -> Vec<u32> {
-    attached_sheets(window)
-        .into_iter()
-        .filter_map(|sheet| {
-            let id = ax_get_window_id(sheet);
-            CFRelease(sheet as CFTypeRef);
-            id
-        })
-        .collect()
-}
-
-/// Each of the application's windows with the sheets attached to it. The
-/// windows are `AXWindows` ∪ `AXChildren` ∪ the focused and main window (see
-/// [`copy_ax_window_union`]), so a sheet attached to a window the app leaves
-/// out of `AXWindows` still maps to that window.
-///
-/// # Safety
-///
-/// `app` must be the valid application `AXUIElementRef` of `pid`.
+/// `(window, sheets attached to it)` for every window of the app.
 unsafe fn windows_with_sheets(app: AXUIElementRef, pid: i32) -> Vec<(u32, Vec<u32>)> {
     copy_ax_window_union(app, pid, None)
         .0
-        .into_iter()
+        .iter()
         .filter_map(|window| {
-            let row = ax_get_window_id(window).map(|id| (id, attached_sheet_ids(window)));
-            CFRelease(window as CFTypeRef);
-            row
+            let sheets = attached_sheets(**window);
+            Some((
+                window_id_of(window)?,
+                sheets.iter().filter_map(window_id_of).collect(),
+            ))
         })
         .collect()
 }
 
-fn role_of(element: &RetainedElement) -> Option<String> {
-    // SAFETY: a RetainedElement holds a +1 reference on a live element.
-    unsafe { copy_string_attr(element.as_ptr() as AXUIElementRef, "AXRole") }
+fn role_of(element: &Ax) -> Option<String> {
+    unsafe { copy_string_attr(**element, "AXRole") }
 }
 
-fn parent_of(element: &RetainedElement) -> Option<RetainedElement> {
-    // SAFETY: as above; copy_element_attr returned +1, handed over here.
-    unsafe {
-        copy_element_attr(element.as_ptr() as AXUIElementRef, "AXParent").map(|parent| {
-            let retained = RetainedElement::retain(parent as usize);
-            CFRelease(parent as CFTypeRef);
-            retained
-        })
-    }
+fn parent_of(element: &Ax) -> Option<Ax> {
+    unsafe { copy_element_attr(**element, "AXParent") }
+}
+
+fn window_id_of(element: &Ax) -> Option<u32> {
+    unsafe { ax_get_window_id(**element) }
 }
 
 /// The menu of a menu item whose `AXMenu` parent has no readable `AXParent`.
@@ -372,12 +283,7 @@ fn parentless_menu<E>(
 ///
 /// `element` must be a valid `AXUIElementRef` for the duration of the call.
 pub unsafe fn in_parentless_menu(element: AXUIElementRef) -> bool {
-    parentless_menu(
-        RetainedElement::retain(element as usize),
-        role_of,
-        parent_of,
-    )
-    .is_some()
+    Ax::retain(element).is_some_and(|item| parentless_menu(item, role_of, parent_of).is_some())
 }
 
 /// [`parentless_menu`], kept only when the menu answers both `AXParent` and
@@ -393,9 +299,8 @@ fn detached_menu<E>(
         .filter(|menu| absent(menu, "AXParent") && absent(menu, "AXWindow"))
 }
 
-fn is_absent(element: &RetainedElement, attr: &str) -> bool {
-    // SAFETY: a RetainedElement holds a +1 reference on a live element.
-    unsafe { attr_is_absent(element.as_ptr() as AXUIElementRef, attr) }
+fn is_absent(element: &Ax, attr: &str) -> bool {
+    unsafe { attr_is_absent(**element, attr) }
 }
 
 /// Whether `element` is an item of a menu that names no window (see
@@ -416,62 +321,39 @@ unsafe fn in_menu_listed_by_window(
     window_id: u32,
     element: AXUIElementRef,
 ) -> bool {
-    let Some(menu) = detached_menu(
-        RetainedElement::retain(element as usize),
-        role_of,
-        parent_of,
-        is_absent,
-    ) else {
+    let Some(menu) =
+        Ax::retain(element).and_then(|item| detached_menu(item, role_of, parent_of, is_absent))
+    else {
         return false;
     };
-    let mut listed = false;
-    for window in copy_ax_window_union(app, pid, Some(window_id)).0 {
-        if !listed && ax_get_window_id(window) == Some(window_id) {
-            listed = subtree_contains(
-                RetainedElement::retain(window as usize),
+    copy_ax_window_union(app, pid, Some(window_id))
+        .0
+        .into_iter()
+        .find(|window| window_id_of(window) == Some(window_id))
+        .is_some_and(|window| {
+            subtree_contains(
+                window,
                 &menu,
-                children_of,
-                |a, b| {
-                    core_foundation::base::CFEqual(a.as_ptr() as CFTypeRef, b.as_ptr() as CFTypeRef)
-                        != 0
-                },
+                |element, max| copy_children_limited(**element, max),
                 MAX_MENU_SEARCH_NODES,
-            );
-        }
-        CFRelease(window as CFTypeRef);
-    }
-    listed
-}
-
-fn children_of(element: &RetainedElement, max: usize) -> Vec<RetainedElement> {
-    // SAFETY: as in parent_of; copy_children_limited returns +1 references.
-    unsafe {
-        copy_children_limited(element.as_ptr() as AXUIElementRef, max)
-            .into_iter()
-            .map(|child| {
-                let retained = RetainedElement::retain(child as usize);
-                CFRelease(child as CFTypeRef);
-                retained
-            })
-            .collect()
-    }
+            )
+        })
 }
 
 /// Whether `target` is `root` or one of its descendants, searched breadth
 /// first. At most `max_nodes` elements are taken in, and `children` is asked
 /// for no more than the room left; past that the answer is `false`, never a
 /// guess.
-fn subtree_contains<E>(
+fn subtree_contains<E: PartialEq>(
     root: E,
     target: &E,
     children: impl Fn(&E, usize) -> Vec<E>,
-    same: impl Fn(&E, &E) -> bool,
     max_nodes: usize,
 ) -> bool {
     let mut queue = std::collections::VecDeque::from([root]);
     let mut taken = 1;
     while let Some(node) = queue.pop_front() {
-        if same(&node, target) {
+        if &node == target {
             return true;
         }
         let room = max_nodes.saturating_sub(taken);
@@ -554,41 +436,20 @@ pub(crate) enum SheetTarget<E> {
 /// a failed read of it does not. Which window the element belongs to is the
 /// exact-target gate's question, not this one. `None` means a role, parent or
 /// child list could not be read; callers refuse.
-pub(crate) fn sheet_target(element: &RetainedElement) -> Option<SheetTarget<RetainedElement>> {
-    inspect_ancestry(
-        unsafe { RetainedElement::retain(element.as_ptr()) },
-        role_of,
-        parent_of,
-        is_absent,
-        |element| unsafe {
-            let children =
-                super::bindings::copy_children_checked(element.as_ptr() as AXUIElementRef).ok()?;
-            Some(
-                children
-                    .into_iter()
-                    .map(|child| {
-                        let retained = RetainedElement::retain(child as usize);
-                        CFRelease(child as CFTypeRef);
-                        retained
-                    })
-                    .collect(),
-            )
-        },
-        |a, b| unsafe {
-            core_foundation::base::CFEqual(a.as_ptr() as CFTypeRef, b.as_ptr() as CFTypeRef) != 0
-        },
-    )
+pub(crate) fn sheet_target(element: &Ax) -> Option<SheetTarget<Ax>> {
+    inspect_ancestry(element.clone(), role_of, parent_of, is_absent, |element| {
+        unsafe { copy_children_checked(**element) }.ok()
+    })
 }
 
 /// The ancestry walk behind [`sheet_target`], over any element
 /// type so tests can drive it with a fake tree.
-fn inspect_ancestry<E>(
+fn inspect_ancestry<E: PartialEq>(
     start: E,
     role: impl Fn(&E) -> Option<String>,
     parent: impl Fn(&E) -> Option<E>,
     absent: impl Fn(&E, &str) -> bool,
     children: impl Fn(&E) -> Option<Vec<E>>,
-    same: impl Fn(&E, &E) -> bool,
 ) -> Option<SheetTarget<E>> {
     let mut web = false;
     let mut ancestry = vec![start];
@@ -598,7 +459,7 @@ fn inspect_ancestry<E>(
         web |= current_role == "AXWebArea";
         if matches!(current_role.as_str(), "AXWindow" | "AXSheet") {
             for child in children(current)? {
-                if role(&child)? == "AXSheet" && !ancestry.iter().any(|a| same(a, &child)) {
+                if role(&child)? == "AXSheet" && !ancestry.contains(&child) {
                     return Some(SheetTarget::Blocked);
                 }
             }
@@ -616,7 +477,7 @@ fn inspect_ancestry<E>(
             return (current_role == "AXMenu" && absent(current, "AXParent"))
                 .then_some(SheetTarget::Clear);
         };
-        if ancestry.iter().any(|a| same(a, &next)) {
+        if ancestry.contains(&next) {
             return None;
         }
         ancestry.push(next);
@@ -633,14 +494,23 @@ fn inspect_ancestry<E>(
 ///
 /// # Safety
 ///
-/// Caller must `CFRelease` the returned element.
-pub unsafe fn focused_element_in_window(pid: i32, window_id: u32) -> Option<AXUIElementRef> {
-    let element = focused_element_of_pid(pid)?;
-    if element_window_id(element).is_some_and(|window| window.is(window_id)) {
-        Some(element)
-    } else {
-        CFRelease(element as CFTypeRef);
-        None
+pub fn focused_element_in_window(pid: i32, window_id: u32) -> Option<Ax> {
+    focused_element_of_pid(pid).filter(|element| {
+        unsafe { element_window_id(**element) }.is_some_and(|window| window.is(window_id))
+    })
+}
+
+/// The addressed element, or without one the focused element: the window's own
+/// when a window is addressed, else the app's.
+pub(crate) fn addressed_or_focused(
+    pid: i32,
+    window_id: Option<u32>,
+    element_ptr: Option<usize>,
+) -> Option<Ax> {
+    match (element_ptr, window_id) {
+        (Some(ptr), _) => unsafe { Ax::retain(ptr as AXUIElementRef) },
+        (None, Some(window_id)) => focused_element_in_window(pid, window_id),
+        (None, None) => super::bindings::focused_element_of_pid(pid),
     }
 }
 
@@ -671,12 +541,10 @@ unsafe fn ax_window_records(
     let records = windows
         .into_iter()
         .filter_map(|window| {
-            let record = ax_get_window_id(window).map(|window_id| AxWindowRecord {
-                window_id,
-                minimized: copy_bool_attr(window, "AXMinimized"),
-            });
-            CFRelease(window as CFTypeRef);
-            record
+            Some(AxWindowRecord {
+                window_id: window_id_of(&window)?,
+                minimized: copy_bool_attr(*window, "AXMinimized"),
+            })
         })
         .collect();
     (records, complete)
@@ -813,44 +681,31 @@ pub fn gather_background_facts(
         }
     };
 
-    // SAFETY: the application element is created and released here; window
-    // elements are released inside ax_window_records; the caller guarantees
-    // element_ptr stays retained.
-    let mut app_unresponsive = false;
-    let (records, all_windows_read, ax_target, app_hidden, element, focused_window_id) = unsafe {
-        let app = AXUIElementCreateApplication(pid);
-        if app.is_null() {
-            (
-                Vec::new(),
-                false,
-                window_id,
-                None,
-                element_ptr.map(|_| ElementAncestry::Unproven),
-                None,
-            )
-        } else if super::responsiveness::app_unresponsive(app) {
-            // A blocked app would wait out the messaging timeout on each read
-            // below, and every fact would come back missing. Say so instead.
-            CFRelease(app as CFTypeRef);
-            app_unresponsive = true;
-            (
-                Vec::new(),
-                false,
-                window_id,
-                None,
-                element_ptr.map(|_| ElementAncestry::Unproven),
-                None,
-            )
-        } else {
+    let app = Ax::app(pid);
+    // A blocked app would wait out the messaging timeout on each read below,
+    // and every fact would come back missing. Say so instead.
+    let app_unresponsive = app
+        .as_ref()
+        .is_some_and(|app| unsafe { super::responsiveness::app_unresponsive(**app) });
+    let mut records = Vec::new();
+    let mut all_windows_read = false;
+    let mut ax_target = window_id;
+    let mut app_hidden = None;
+    let mut element = element_ptr.map(|_| ElementAncestry::Unproven);
+    let mut focused_window_id = None;
+    // SAFETY: the caller guarantees element_ptr stays retained.
+    if let Some(app) = app.filter(|_| !app_unresponsive) {
+        unsafe {
+            let app = *app;
             // Electron/Chromium apps may need per-process-lifetime enablement
             // before their AX windows and subtrees are materialized.
             super::enablement::ensure_chromium_ax_enabled(pid, app);
-            let (records, all_windows_read) = ax_window_records(app, pid, window_id);
+            (records, all_windows_read) = ax_window_records(app, pid, window_id);
             // A sheet's own id stands for the window it is attached to: AX
             // lists only that window, and the sheet's elements resolve to it.
-            let ax_target = ax_target_window(window_id, &records, || windows_with_sheets(app, pid));
-            let app_hidden = copy_bool_attr(app, "AXHidden");
-            let element = element_ptr.map(|ptr| {
+            ax_target = ax_target_window(window_id, &records, || windows_with_sheets(app, pid));
+            app_hidden = copy_bool_attr(app, "AXHidden");
+            element = element_ptr.map(|ptr| {
                 let element = ptr as AXUIElementRef;
                 let window = element_window_id(element);
                 // A menu-bar item has no window ancestor: the menu bar hangs
@@ -863,22 +718,10 @@ pub fn gather_background_facts(
                     && in_menu_listed_by_window(app, pid, window_id, element);
                 element_ancestry(window, in_menu_bar, in_listed_menu, window_id)
             });
-            let focused_window_id = copy_element_attr(app, "AXFocusedWindow").and_then(|window| {
-                let window_id = owning_window_id(window);
-                CFRelease(window as CFTypeRef);
-                window_id
-            });
-            CFRelease(app as CFTypeRef);
-            (
-                records,
-                all_windows_read,
-                ax_target,
-                app_hidden,
-                element,
-                focused_window_id,
-            )
+            focused_window_id = copy_element_attr(app, "AXFocusedWindow")
+                .and_then(|window| owning_window_id(*window));
         }
-    };
+    }
 
     let target = records.iter().find(|record| record.window_id == ax_target);
     let target_is_key =
@@ -975,7 +818,6 @@ mod tests {
             |w: &FakeWindow| (w.0 == "AXWindow").then_some(w.1).flatten(),
             Some(requested),
             |_| None,
-            drop,
         );
         let records: Vec<AxWindowRecord> = windows
             .iter()
@@ -1199,7 +1041,6 @@ mod tests {
                 assert!(max > 0, "children read after the budget is full");
                 tree[i].iter().copied().take(max).collect()
             },
-            |a, b| a == b,
             max_nodes,
         )
     }
@@ -1228,7 +1069,6 @@ mod tests {
                 wide.get(i)
                     .map_or(vec![], |c| c.iter().copied().take(max).collect())
             },
-            |a, b| a == b,
             3,
         );
         assert!(!found, "a child past the budget is never read");
@@ -1344,7 +1184,6 @@ mod tests {
             |&i| tree[i].1,
             |i, attr| attr == "AXParent" && parent_absent(i),
             |&i| Some((0..tree.len()).filter(|&c| tree[c].1 == Some(i)).collect()),
-            |a, b| a == b,
         )
     }
 

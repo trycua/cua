@@ -407,13 +407,6 @@ fn missing(kind: &str, name: &str) -> ToolResult {
     ToolResult::error(format!("Missing required {kind} field: {name}"))
 }
 
-/// Format the canonical "wrong type" error. Used when the field IS
-/// present but a different JSON type than the caller asked for.
-#[inline]
-fn wrong_type(kind: &str, name: &str) -> ToolResult {
-    ToolResult::error(format!("Field {name} has wrong type — expected {kind}"))
-}
-
 /// Format the canonical out-of-range error for narrowing casts.
 #[inline]
 fn out_of_range(kind: &str, name: &str, raw: i128) -> ToolResult {
@@ -431,14 +424,8 @@ pub trait ArgsExt {
     fn require_u64(&self, name: &str) -> Result<u64, ToolResult>;
     fn require_f64(&self, name: &str) -> Result<f64, ToolResult>;
     fn require_str(&self, name: &str) -> Result<String, ToolResult>;
-    fn require_bool(&self, name: &str) -> Result<bool, ToolResult>;
 
     // ── Optional scalars ──────────────────────────────────────────────────
-    /// Returns `None` if the field is absent. Returns `Err` if the
-    /// field is present but doesn't fit in i32 — silent truncation
-    /// is the bug class this trait exists to prevent.
-    fn opt_i32(&self, name: &str) -> Result<Option<i32>, ToolResult>;
-    fn opt_u32(&self, name: &str) -> Result<Option<u32>, ToolResult>;
     fn opt_u64(&self, name: &str) -> Option<u64>;
     fn opt_i64(&self, name: &str) -> Option<i64>;
     fn opt_f64(&self, name: &str) -> Option<f64>;
@@ -447,8 +434,6 @@ pub trait ArgsExt {
 
     // ── Default-fallback scalars (the most common pattern) ────────────────
     fn u64_or(&self, name: &str, default: u64) -> u64;
-    fn i64_or(&self, name: &str, default: i64) -> i64;
-    fn f64_or(&self, name: &str, default: f64) -> f64;
     fn str_or<'a>(&'a self, name: &str, default: &'a str) -> String;
     fn bool_or(&self, name: &str, default: bool) -> bool;
 
@@ -501,36 +486,6 @@ impl ArgsExt for Value {
             .ok_or_else(|| missing("string", name))
     }
 
-    fn require_bool(&self, name: &str) -> Result<bool, ToolResult> {
-        self.get(name)
-            .and_then(|v| v.as_bool())
-            .ok_or_else(|| missing("boolean", name))
-    }
-
-    fn opt_i32(&self, name: &str) -> Result<Option<i32>, ToolResult> {
-        match self.get(name) {
-            None | Some(Value::Null) => Ok(None),
-            Some(v) => {
-                let raw = v.as_i64().ok_or_else(|| wrong_type("integer", name))?;
-                i32::try_from(raw)
-                    .map(Some)
-                    .map_err(|_| out_of_range("i32", name, raw as i128))
-            }
-        }
-    }
-
-    fn opt_u32(&self, name: &str) -> Result<Option<u32>, ToolResult> {
-        match self.get(name) {
-            None | Some(Value::Null) => Ok(None),
-            Some(v) => {
-                let raw = v.as_u64().ok_or_else(|| wrong_type("integer", name))?;
-                u32::try_from(raw)
-                    .map(Some)
-                    .map_err(|_| out_of_range("u32", name, raw as i128))
-            }
-        }
-    }
-
     fn opt_u64(&self, name: &str) -> Option<u64> {
         self.get(name).and_then(|v| v.as_u64())
     }
@@ -553,14 +508,6 @@ impl ArgsExt for Value {
 
     fn u64_or(&self, name: &str, default: u64) -> u64 {
         self.opt_u64(name).unwrap_or(default)
-    }
-
-    fn i64_or(&self, name: &str, default: i64) -> i64 {
-        self.opt_i64(name).unwrap_or(default)
-    }
-
-    fn f64_or(&self, name: &str, default: f64) -> f64 {
-        self.opt_f64(name).unwrap_or(default)
     }
 
     fn str_or<'a>(&'a self, name: &str, default: &'a str) -> String {
@@ -621,26 +568,6 @@ mod tests {
         let err = args.require_str("text").unwrap_err();
         let body = format!("{:?}", err.content[0]);
         assert!(body.contains("Missing required string field: text"));
-    }
-
-    #[test]
-    fn opt_u32_returns_none_when_null() {
-        let args = json!({ "window_id": null });
-        assert_eq!(args.opt_u32("window_id").unwrap(), None);
-    }
-
-    #[test]
-    fn opt_u32_present_but_wrong_type_errors() {
-        let args = json!({ "window_id": "not a number" });
-        assert!(args.opt_u32("window_id").is_err());
-    }
-
-    #[test]
-    fn opt_u32_present_but_out_of_range_errors() {
-        let args = json!({ "window_id": (u32::MAX as u64) + 1 });
-        let err = args.opt_u32("window_id").unwrap_err();
-        let body = format!("{:?}", err.content[0]);
-        assert!(body.contains("out of range for u32"));
     }
 
     #[test]

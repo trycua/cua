@@ -21,12 +21,9 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
-use core_foundation::base::{CFRelease, CFTypeRef};
-
 use super::batch::{NodeAttr, NodeAttributes};
-use super::bindings::{AXUIElementRef, AXUIElementSetMessagingTimeout};
+use super::bindings::Ax;
 use super::menu_reads::{children_read_for, is_native_menu_subtree_root, may_read_children};
-use super::snapshot::RetainedElement;
 
 /// How long after the press the page may take to show its change. A press the
 /// page handled showed up in the tree within about 100 ms on Chrome.
@@ -51,21 +48,21 @@ pub(crate) enum PageChange {
 /// The window of a web element, read just before a press.
 pub(crate) struct PageProbe {
     pid: i32,
-    window: RetainedElement,
+    window: Ax,
     before: u64,
 }
 
 impl PageProbe {
     /// Reuse the web window found by the sheet guard. A text press only
     /// moves focus, which the digest deliberately excludes.
-    pub(crate) fn before_press(pid: i32, role: &str, window: RetainedElement) -> Option<Self> {
+    pub(crate) fn before_press(pid: i32, role: &str, window: Ax) -> Option<Self> {
         if matches!(
             role,
             "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField"
         ) {
             return None;
         }
-        let before = unsafe { read_window(pid, window.as_ptr() as AXUIElementRef)? };
+        let before = unsafe { read_window(pid, &window)? };
         Some(Self {
             pid,
             window,
@@ -76,10 +73,9 @@ impl PageProbe {
     /// Watch the window until it changes or `SETTLE` after `pressed_at` runs
     /// out.
     pub(crate) fn settle(&self, pressed_at: Instant) -> PageChange {
-        let window = self.window.as_ptr() as AXUIElementRef;
         watch(
             self.before,
-            || unsafe { read_window(self.pid, window) },
+            || unsafe { read_window(self.pid, &self.window) },
             || SETTLE.saturating_sub(pressed_at.elapsed()),
             std::thread::sleep,
         )
@@ -157,24 +153,23 @@ const PAGE_ATTRS: [NodeAttr; 10] = [
 
 /// One digest of the subtree under `window`, or `None` when the read did not
 /// cover every node within the budget.
-unsafe fn read_window(pid: i32, window: AXUIElementRef) -> Option<u64> {
+unsafe fn read_window(pid: i32, window: &Ax) -> Option<u64> {
     super::responsiveness::install_default_messaging_timeout();
     // A hidden or covered Chromium window holds back its page changes until it
     // is asked something; ask first so the read sees the page as it is now.
-    super::enablement::flush_pending_web_updates(pid, window);
+    super::enablement::flush_pending_web_updates(pid, **window);
     let started = Instant::now();
     let mut hasher = DefaultHasher::new();
     // (node, parent_in_page, parent_in_native_menu)
-    let mut stack = vec![(RetainedElement::retain(window as usize), false, false)];
+    let mut stack = vec![(window.clone(), false, false)];
     let mut visited = 0usize;
     while let Some((node, parent_in_page, parent_in_native_menu)) = stack.pop() {
         visited += 1;
         if visited > MAX_NODES || started.elapsed() > READ_BUDGET {
             return None;
         }
-        let el = node.as_ptr() as AXUIElementRef;
-        AXUIElementSetMessagingTimeout(el, MESSAGING_TIMEOUT_SECONDS);
-        let attrs = NodeAttributes::read(el, children_read_for(parent_in_native_menu));
+        node.set_timeout(MESSAGING_TIMEOUT_SECONDS);
+        let attrs = NodeAttributes::read(*node, children_read_for(parent_in_native_menu));
         if !matches!(attrs, NodeAttributes::Batch(_)) {
             return None;
         }
@@ -186,7 +181,7 @@ unsafe fn read_window(pid: i32, window: AXUIElementRef) -> Option<u64> {
         // intermediate AXGroup/AXScrollArea wrappers.
         let in_native_menu = !in_page
             && (parent_in_native_menu || role.as_deref().is_some_and(is_native_menu_subtree_root));
-        let is_window = el == window;
+        let is_window = visited == 1;
         let digested: &[NodeAttr] = if in_page { &PAGE_ATTRS } else { &CHROME_ATTRS };
         if digested.iter().any(|&attr| attrs.read_failed(attr))
             || (is_window && attrs.read_failed(NodeAttr::Title))
@@ -212,7 +207,7 @@ unsafe fn read_window(pid: i32, window: AXUIElementRef) -> Option<u64> {
         }
 
         let children = if reads_children {
-            let (children, timed_out) = attrs.children_of(el);
+            let (children, timed_out) = attrs.children_of(*node);
             if timed_out {
                 return None;
             }
@@ -238,12 +233,7 @@ unsafe fn read_window(pid: i32, window: AXUIElementRef) -> Option<u64> {
         .hash(&mut hasher);
         drop(attrs);
         for child in children.into_iter().rev() {
-            stack.push((
-                RetainedElement::retain(child as usize),
-                in_page,
-                in_native_menu,
-            ));
-            CFRelease(child as CFTypeRef);
+            stack.push((child, in_page, in_native_menu));
         }
     }
     Some(hasher.finish())

@@ -474,7 +474,7 @@ impl super::backend::Native {
             .and_then(|result| result.ok())
         };
         if let Some((sx_from, sy_from)) = screen_from {
-            overlay_glide_to_for(&cursor_id, sx_from, sy_from).await;
+            overlay_glide_to_for(&cursor_id, sx_from, sy_from, None);
             self.state
                 .cursor_registry
                 .remember_position(&cursor_id, sx_from, sy_from);

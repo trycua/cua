@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Thread affinity for AX mutations aimed at this process's own windows.
+//! Thread affinity for calls AppKit ties to the main thread: AX mutations
+//! aimed at this process's own windows, and Text Input Sources.
 //!
 //! An AX action against another process executes in that process. When an
 //! embedded driver targets its own window, AppKit services the action (for
@@ -177,7 +178,7 @@ fn enqueue_on_main_queue(context: *mut c_void, work: unsafe extern "C" fn(*mut c
     }
 }
 
-fn run_on_main_queue<F, T>(
+fn run_queued<F, T>(
     timeout: Duration,
     work: F,
     queue_pumped: bool,
@@ -240,10 +241,24 @@ where
     if !needs_main_queue(pid, on_main_thread) {
         return Ok(work());
     }
-    run_on_main_queue(
+    run_on_main_queue(timeout, main_queue_pumped(), work)
+}
+
+/// Run `work` on AppKit's main queue under the rules of [`run_ax_mutation`].
+/// `pumped` says whether the main thread drains, or is about to drain, it.
+pub(crate) fn run_on_main_queue<F, T>(
+    timeout: Duration,
+    pumped: bool,
+    work: F,
+) -> Result<T, RecvTimeoutError>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    run_queued(
         timeout,
         work,
-        main_queue_pumped(),
+        pumped,
         &STALLED_IN_FLIGHT,
         enqueue_on_main_queue,
     )
@@ -365,7 +380,7 @@ mod tests {
         let mut queued: Option<(*mut c_void, unsafe extern "C" fn(*mut c_void))> = None;
         let mut dispatches = 0usize;
 
-        let first = run_on_main_queue(
+        let first = run_queued(
             Duration::from_millis(10),
             move || {
                 let _keep = guard;
@@ -391,7 +406,7 @@ mod tests {
         let dropped_second = Arc::new(AtomicBool::new(false));
         let guard_second = DropFlag(Arc::clone(&dropped_second));
         let started = std::time::Instant::now();
-        let second = run_on_main_queue(
+        let second = run_queued(
             Duration::from_secs(5),
             move || {
                 let _keep = guard_second;
@@ -413,7 +428,7 @@ mod tests {
         assert_eq!(STALLED.load(Ordering::Acquire), 0);
 
         // Subsequent calls dispatch normally once the queue resumes draining.
-        let third = run_on_main_queue(
+        let third = run_queued(
             Duration::from_secs(1),
             || 42usize,
             true,
@@ -434,7 +449,7 @@ mod tests {
         let (release_tx, release_rx) = mpsc::sync_channel(1);
         let mut handle = None;
 
-        let result = run_on_main_queue(
+        let result = run_queued(
             Duration::from_millis(10),
             move || {
                 started_tx.send(()).unwrap();

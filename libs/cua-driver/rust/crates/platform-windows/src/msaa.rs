@@ -67,20 +67,8 @@ const ROLE_SYSTEM_PAGETABLIST: i32 = 0x3C;
 const ROLE_SYSTEM_SPLITBUTTON: i32 = 0x3E;
 
 const MAX_DEPTH: usize = 25;
-const MAX_TOTAL_ELEMENTS: usize = 5000;
 
-/// Walk the MSAA tree for the window with the given HWND. Used as fallback
-/// for SAL/VCL targets where the UIA walker would hang.
-pub fn walk_msaa_tree(hwnd: u64) -> UiaTreeResult {
-    walk_msaa_tree_budgeted(
-        hwnd,
-        None,
-        MAX_DEPTH - 1,
-        &mut WalkBudget::nodes_only(MAX_TOTAL_ELEMENTS),
-    )
-}
-
-/// [`walk_msaa_tree`] under the caller's node and time budget, as the UIA
+/// Walk the MSAA tree under the caller's node and time budget, as the UIA
 /// walker runs: a `query` spends `max_elements` on matching rows and filters
 /// the tree to them, and `max_depth` bounds the logical depth, which an
 /// anonymous wrapper does not spend ([`crate::uia::is_anonymous_wrapper`]).

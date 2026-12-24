@@ -15,8 +15,8 @@ use crate::uia::snapshot::RetainedElement;
 use super::impl_::ToolState;
 use super::impl_::{
     bitmap_to_screen, element_target_rect, minimized_element_refusal, overlay_glide_to,
-    overlay_glide_to_target, pin_overlay_above, prepare_pixel_click, resolve_cursor_key,
-    resolve_onscreen_point_with_scroll, screenshot_scale, winui3_background_gesture,
+    pin_overlay_above, prepare_pixel_click, resolve_cursor_key, resolve_onscreen_point_with_scroll,
+    screenshot_scale, winui3_background_gesture,
 };
 
 fn tool_result_text(result: ToolResult) -> String {
@@ -616,7 +616,7 @@ impl super::backend::Native {
             let hwnd_u = root.0 as u64;
 
             // Animate the agent cursor to the screen point, then click.
-            overlay_glide_to(&cursor_key, sx as f64, sy as f64).await;
+            overlay_glide_to(&cursor_key, sx as f64, sy as f64, None);
             crate::overlay::send_command(
                 cursor_key.clone(),
                 cursor_overlay::OverlayCommand::ClickPulse {
@@ -825,13 +825,12 @@ impl super::backend::Native {
                     }
                 }
                 pin_overlay_above(&cursor_key, hwnd);
-                overlay_glide_to_target(
+                overlay_glide_to(
                     &cursor_key,
                     tx as f64,
                     ty as f64,
                     element_target_rect(admitted.as_ref(), (0, 0)),
-                )
-                .await;
+                );
                 if let Some(refusal) =
                     super::impl_::refuse_blocked_window(pid, hwnd, admitted.as_ref(), "click")
                 {
@@ -894,13 +893,12 @@ impl super::backend::Native {
             // from an off-screen button.
             // Step 2: pin overlay to target window, then animate to screen coords.
             pin_overlay_above(&cursor_key, hwnd);
-            overlay_glide_to_target(
+            overlay_glide_to(
                 &cursor_key,
                 cx as f64,
                 cy as f64,
                 element_target_rect(admitted.as_ref(), (0, 0)),
-            )
-            .await;
+            );
             if let Some(refusal) =
                 super::impl_::refuse_blocked_window(pid, hwnd, admitted.as_ref(), "click")
             {

@@ -5,7 +5,7 @@
 
 use cua_driver_core::browser::setup::TemporaryTab;
 use cua_driver_core::browser::{
-    BrowserRefusal, BrowserRefusalCode, BrowserSetupDescriptor, ExistingProfileSetupOutcome,
+    BrowserRefusal, BrowserSetupDescriptor, ExistingProfileSetupOutcome,
     EXISTING_PROFILE_SETUP_READY_TIMEOUT,
 };
 use std::collections::HashSet;
@@ -48,12 +48,9 @@ fn native_nodes(hwnd: u64) -> Result<WalkNodes, BrowserRefusal> {
         }
     };
     walked.map(WalkNodes).map_err(|error| {
-        BrowserRefusal::new(
-            BrowserRefusalCode::BrowserWrongTargetRefused,
-            format!(
-                "the approved browser window's native accessibility tree was unavailable: {error}"
-            ),
-        )
+        BrowserRefusal::wrong_target(format!(
+            "the approved browser window's native accessibility tree was unavailable: {error}"
+        ))
     })
 }
 
@@ -76,9 +73,7 @@ fn unique_web_actionable(
     match matches.len() {
         0 => Ok(None),
         1 => Ok(matches.into_iter().next()),
-        _ => Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserWrongTargetRefused,
-            format!(
+        _ => Err(BrowserRefusal::wrong_target(format!(
                 "multiple web {control_type} controls expose the exact {action} action on the setup page"
             ),
         )),
@@ -132,13 +127,10 @@ fn unique_native_actionable_with_focus(
                 .collect::<Vec<_>>();
             match focused.as_slice() {
                 [element] => Ok(Some(*element)),
-                _ => Err(BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserWrongTargetRefused,
-                    format!(
-                        "multiple native {control_type} controls expose the exact {action} action, \
+                _ => Err(BrowserRefusal::wrong_target(format!(
+                    "multiple native {control_type} controls expose the exact {action} action, \
                          and keyboard focus did not identify exactly one"
-                    ),
-                )),
+                ))),
             }
         }
     }
@@ -183,8 +175,7 @@ fn exact_native_new_tab_button(nodes: &[UiaNode]) -> Result<Option<usize>, Brows
         || !successor.actions.iter().any(|action| action == "invoke")
         || !vertically_overlaps_tab_row
     {
-        return Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserWrongTargetRefused,
+        return Err(BrowserRefusal::wrong_target(
             "the native tab strip did not expose one exact structural new-tab action",
         ));
     }
@@ -205,8 +196,7 @@ fn stable_native_tab_count(hwnd: u64, initial_count: usize) -> Result<usize, Bro
         }
         previous = current;
         if Instant::now() >= deadline {
-            return Err(BrowserRefusal::new(
-                BrowserRefusalCode::BrowserWrongTargetRefused,
+            return Err(BrowserRefusal::wrong_target(
                 "the approved Chromium window did not expose a stable native tab topology",
             ));
         }
@@ -259,10 +249,7 @@ unsafe fn set_value(element_ptr: usize, value: &str) -> Result<(), BrowserRefusa
         .and_then(|pattern| pattern.SetValue(&BSTR::from(value)));
 
     result.map_err(|error| {
-        BrowserRefusal::new(
-            BrowserRefusalCode::BrowserWrongTargetRefused,
-            format!("the exact UIA Value action failed: {error}"),
-        )
+        BrowserRefusal::wrong_target(format!("the exact UIA Value action failed: {error}"))
     })
 }
 
@@ -279,10 +266,9 @@ unsafe fn invoke(element_ptr: usize, description: &str) -> Result<(), BrowserRef
         .and_then(|pattern| pattern.Invoke());
 
     result.map_err(|error| {
-        BrowserRefusal::new(
-            BrowserRefusalCode::BrowserWrongTargetRefused,
-            format!("the exact {description} UIA Invoke action failed: {error}"),
-        )
+        BrowserRefusal::wrong_target(format!(
+            "the exact {description} UIA Invoke action failed: {error}"
+        ))
     })
 }
 
@@ -309,8 +295,7 @@ fn confirm_setup_navigation(
         let (fronted, injected) = force_setup_foreground(target);
         *injected_global_input |= injected;
         if !fronted {
-            return Err(BrowserRefusal::new(
-                BrowserRefusalCode::BrowserWrongTargetRefused,
+            return Err(BrowserRefusal::wrong_target(
                 "Windows refused the bounded foreground assist for the exact browser window",
             ));
         }
@@ -328,26 +313,23 @@ fn confirm_setup_navigation(
         match focused {
             Ok(value) if value.as_bool() => *focused_setup_address_field = true,
             Ok(_) => {
-                return Err(BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserWrongTargetRefused,
+                return Err(BrowserRefusal::wrong_target(
                     "the exact address-and-search field did not acquire keyboard focus",
                 ));
             }
             Err(error) => {
-                return Err(BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserWrongTargetRefused,
-                    format!("could not focus the exact address-and-search field: {error}"),
-                ));
+                return Err(BrowserRefusal::wrong_target(format!(
+                    "could not focus the exact address-and-search field: {error}"
+                )));
             }
         }
 
         *injected_global_input = true;
         crate::input::keyboard::send_key_synthesized(hwnd, "enter", &[]).map_err(|error| {
             *input_may_be_unread = self::input_may_be_unread(&error);
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserWrongTargetRefused,
-                format!("could not confirm the bounded setup navigation: {error}"),
-            )
+            BrowserRefusal::wrong_target(format!(
+                "could not confirm the bounded setup navigation: {error}"
+            ))
         })
     })();
 
@@ -360,9 +342,7 @@ fn confirm_setup_navigation(
         restored
     };
     if !restored {
-        return Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserWrongTargetRefused,
-            "the setup navigation completed, but Windows refused to restore the prior foreground window",
+        return Err(BrowserRefusal::wrong_target("the setup navigation completed, but Windows refused to restore the prior foreground window",
         ));
     }
     navigation
@@ -385,14 +365,12 @@ unsafe fn checkbox_state(element_ptr: usize) -> Result<CheckboxState, BrowserRef
     match result {
         Ok(state) if state == ToggleState_Off => Ok(CheckboxState::Off),
         Ok(state) if state == ToggleState_On => Ok(CheckboxState::On),
-        Ok(_) => Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserWrongTargetRefused,
+        Ok(_) => Err(BrowserRefusal::wrong_target(
             "the exact remote-debugging checkbox had an indeterminate state",
         )),
-        Err(error) => Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserWrongTargetRefused,
-            format!("could not read the exact remote-debugging checkbox: {error}"),
-        )),
+        Err(error) => Err(BrowserRefusal::wrong_target(format!(
+            "could not read the exact remote-debugging checkbox: {error}"
+        ))),
     }
 }
 
@@ -405,10 +383,7 @@ unsafe fn toggle(element_ptr: usize) -> Result<(), BrowserRefusal> {
         .and_then(|pattern| pattern.Toggle());
 
     result.map_err(|error| {
-        BrowserRefusal::new(
-            BrowserRefusalCode::BrowserWrongTargetRefused,
-            format!("the exact UIA Toggle action failed: {error}"),
-        )
+        BrowserRefusal::wrong_target(format!("the exact UIA Toggle action failed: {error}"))
     })
 }
 
@@ -467,10 +442,9 @@ impl SetupUiHandle {
         {
             let tree = native_nodes(hwnd)?;
             let button = exact_native_new_tab_button(&tree)?.ok_or_else(|| {
-                BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserWrongTargetRefused,
-                    format!("the exact {name} window has no structural native new-tab action"),
-                )
+                BrowserRefusal::wrong_target(format!(
+                    "the exact {name} window has no structural native new-tab action"
+                ))
             })?;
             unsafe { invoke(button, "native new-tab button")? };
             self.effects.opened_setup_page = true;
@@ -479,19 +453,16 @@ impl SetupUiHandle {
         loop {
             let tree = native_nodes(hwnd).unwrap_or_default();
             if native_tab_count(&tree) == tab_count_before + 1 {
-                let omnibox=unique_native_actionable(&tree,"Edit","set_value")?.ok_or_else(|| BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserWrongTargetRefused,
-                    format!("the approved {name} window has no unique native editable address field"),
+                let omnibox=unique_native_actionable(&tree,"Edit","set_value")?.ok_or_else(|| BrowserRefusal::wrong_target(format!("the approved {name} window has no unique native editable address field"),
                 ))?;
                 unsafe { set_value(omnibox, self.descriptor.setup_url)? };
                 break;
             }
             drop(tree);
             if Instant::now() >= deadline {
-                return Err(BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserWrongTargetRefused,
-                    format!("{name} did not expose exactly one newly created tab"),
-                ));
+                return Err(BrowserRefusal::wrong_target(format!(
+                    "{name} did not expose exactly one newly created tab"
+                )));
             }
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -506,8 +477,7 @@ impl SetupUiHandle {
                 })
             })
             .ok_or_else(|| {
-                BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserWrongTargetRefused,
+                BrowserRefusal::wrong_target(
                     "the unique native address field did not retain the exact setup URL",
                 )
             })?;
@@ -595,6 +565,7 @@ pub fn disable(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cua_driver_core::browser::BrowserRefusalCode;
     use cua_driver_core::browser::{existing_profile_setup_descriptor, BrowserProduct};
 
     fn descriptor() -> &'static BrowserSetupDescriptor {

@@ -194,15 +194,10 @@ pub fn default_idle_hide_ms() -> f64 {
     AGENT_CURSOR_IDLE_TIMEOUT.as_secs_f64() * 1000.0
 }
 
-/// Whether `idle_hide_ms` enables idle hiding (positive and finite).
-fn idle_hiding(idle_hide_ms: f64) -> bool {
-    idle_hide_ms.is_finite() && idle_hide_ms > 0.0
-}
-
 /// Opacity of a cursor that has been idle for `idle_secs`, with the fade
-/// starting after `idle_hide_ms` (0 disables idle hiding).
+/// starting after `idle_hide_ms` (0 or not finite disables idle hiding).
 pub fn idle_alpha(idle_secs: f64, idle_hide_ms: f64) -> f64 {
-    if !idle_hiding(idle_hide_ms) {
+    if !idle_hide_ms.is_finite() || idle_hide_ms <= 0.0 {
         return 1.0;
     }
     let fade_start = idle_hide_ms / 1000.0;
@@ -285,21 +280,6 @@ impl AgentCursorVisibility {
         } else {
             idle_alpha(self.idle_secs, idle_hide_ms)
         }
-    }
-
-    pub fn is_hidden(&self, idle_hide_ms: f64) -> bool {
-        self.alpha(idle_hide_ms) < AGENT_CURSOR_HIDDEN_ALPHA
-    }
-
-    /// Time until the idle fade starts, or `None` when it already started,
-    /// the cursor ended, or idle hiding is off. Render loops that park while
-    /// nothing moves sleep at most this long.
-    pub fn until_idle_fade(&self, idle_hide_ms: f64) -> Option<Duration> {
-        if self.ended || !idle_hiding(idle_hide_ms) {
-            return None;
-        }
-        let remaining = idle_hide_ms / 1000.0 - self.idle_secs;
-        (remaining > 0.0).then(|| Duration::from_secs_f64(remaining))
     }
 }
 
@@ -677,20 +657,18 @@ mod tests {
         let mut cursor = AgentCursorVisibility::new();
         cursor.tick(14.9, false);
         assert_eq!(cursor.alpha(IDLE_MS), 1.0);
-        assert!(cursor.until_idle_fade(IDLE_MS).is_some());
         cursor.tick(0.1 + AGENT_CURSOR_FADE.as_secs_f64() / 2.0, false);
         let mid = cursor.alpha(IDLE_MS);
         assert!(mid > 0.0 && mid < 1.0, "mid-fade alpha {mid}");
-        assert_eq!(cursor.until_idle_fade(IDLE_MS), None);
         cursor.tick(AGENT_CURSOR_FADE.as_secs_f64(), false);
-        assert!(cursor.is_hidden(IDLE_MS));
+        assert!(cursor.alpha(IDLE_MS) == 0.0);
     }
 
     #[test]
     fn activity_and_motion_reset_the_idle_clock() {
         let mut cursor = AgentCursorVisibility::new();
         cursor.tick(20.0, false);
-        assert!(cursor.is_hidden(IDLE_MS));
+        assert!(cursor.alpha(IDLE_MS) == 0.0);
         cursor.activity();
         assert_eq!(cursor.alpha(IDLE_MS), 1.0);
         cursor.tick(10.0, false);
@@ -704,7 +682,6 @@ mod tests {
         let mut cursor = AgentCursorVisibility::new();
         cursor.tick(3600.0, false);
         assert_eq!(cursor.alpha(0.0), 1.0);
-        assert_eq!(cursor.until_idle_fade(0.0), None);
     }
 
     #[test]
@@ -712,10 +689,9 @@ mod tests {
         let mut cursor = AgentCursorVisibility::new();
         cursor.end();
         assert_eq!(cursor.alpha(IDLE_MS), 0.0, "no fade after session end");
-        assert_eq!(cursor.until_idle_fade(IDLE_MS), None);
         cursor.activity();
         assert!(
-            cursor.is_hidden(IDLE_MS),
+            cursor.alpha(IDLE_MS) == 0.0,
             "a late action cannot resurrect it"
         );
         cursor.revive();
@@ -728,7 +704,7 @@ mod tests {
         let mut b = AgentCursorVisibility::new();
         a.end();
         b.tick(1.0, false);
-        assert!(a.is_hidden(IDLE_MS));
+        assert!(a.alpha(IDLE_MS) == 0.0);
         assert_eq!(b.alpha(IDLE_MS), 1.0);
     }
 

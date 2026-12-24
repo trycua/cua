@@ -1203,40 +1203,19 @@ fn focused_element_description(
     pid: i32,
     tree: Option<&crate::ax::tree::TreeWalkResult>,
 ) -> Option<String> {
-    use crate::ax::bindings::{copy_element_attr, AXUIElementCreateApplication};
-    use core_foundation::base::{CFEqual, CFRelease, CFTypeRef};
-    let tree = tree?;
-    unsafe {
-        let app = AXUIElementCreateApplication(pid);
-        if app.is_null() {
-            return None;
-        }
-        let focused = copy_element_attr(app, "AXFocusedUIElement");
-        CFRelease(app as CFTypeRef);
-        let focused = focused?;
-        let found = tree.nodes.iter().find(|node| {
-            node.element_index.is_some()
-                && node.element_ptr != 0
-                && CFEqual(node.element_ptr as CFTypeRef, focused as CFTypeRef) != 0
-        });
-        let described = found.map(|node| {
-            let label = node
-                .title
-                .as_deref()
-                .or(node.description.as_deref())
-                .or(node.identifier.as_deref());
-            match label {
-                Some(label) => format!(
-                    "[{}] {} \"{label}\"",
-                    node.element_index.unwrap_or_default(),
-                    node.role
-                ),
-                None => format!("[{}] {}", node.element_index.unwrap_or_default(), node.role),
-            }
-        });
-        CFRelease(focused as CFTypeRef);
-        described
-    }
+    let focused = crate::ax::bindings::focused_element_of_pid(pid)?;
+    let node = tree?
+        .nodes
+        .iter()
+        .find(|node| node.element_index.is_some() && node.element.as_ref() == Some(&focused))?;
+    let label = node
+        .title
+        .as_deref()
+        .or(node.description.as_deref())
+        .or(node.identifier.as_deref())
+        .map(|label| format!(" \"{label}\""))
+        .unwrap_or_default();
+    Some(format!("[{}] {}{label}", node.element_index?, node.role))
 }
 
 /// Turn an unresolvable window scope into a structured refusal, or `None` when
@@ -2711,7 +2690,7 @@ mod tests {
             help: None,
             actions,
             custom_actions: vec![],
-            element_ptr: 0,
+            element: None,
             depth,
             parent_element_index: parent,
             frame,

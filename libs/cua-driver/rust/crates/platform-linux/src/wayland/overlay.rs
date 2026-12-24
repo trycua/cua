@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{mpsc::Receiver, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::overlay::{self, Command, RenderMap, OVERLAY_HOST};
+use crate::overlay::{self, Command, RenderMap, OVERLAY};
 use cua_driver_core::agent_cursor::OverlayUnavailableReason;
 use cursor_overlay::{
     CursorKey, CursorMap, KeyedOverlayCommand, OverlayCommand, OverlayMsg, RenderStateCore,
@@ -697,11 +697,13 @@ pub(crate) fn owner_thread(
         return Ok(());
     };
     let mut state = OverlayState::new();
-    OVERLAY_HOST.mark_starting();
+    OVERLAY.state.mark_starting();
 
     dbg("connecting after positioned cursor command");
     let conn = Connection::connect_to_env().inspect_err(|_| {
-        OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::NoDisplay);
+        OVERLAY
+            .state
+            .mark_unavailable(OverlayUnavailableReason::NoDisplay);
     })?;
     let mut queue = conn.new_event_queue::<OverlayState>();
     let qh = queue.handle();
@@ -710,19 +712,27 @@ pub(crate) fn owner_thread(
     queue.roundtrip(&mut state)?;
 
     state.compositor.clone().ok_or_else(|| {
-        OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::UnsupportedCompositor);
+        OVERLAY
+            .state
+            .mark_unavailable(OverlayUnavailableReason::UnsupportedCompositor);
         anyhow::anyhow!("compositor does not expose wl_compositor")
     })?;
     let shm = state.shm.clone().ok_or_else(|| {
-        OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::UnsupportedCompositor);
+        OVERLAY
+            .state
+            .mark_unavailable(OverlayUnavailableReason::UnsupportedCompositor);
         anyhow::anyhow!("compositor does not expose wl_shm")
     })?;
     state.layer_shell.clone().ok_or_else(|| {
-        OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::UnsupportedCompositor);
+        OVERLAY
+            .state
+            .mark_unavailable(OverlayUnavailableReason::UnsupportedCompositor);
         anyhow::anyhow!("compositor does not expose zwlr_layer_shell_v1")
     })?;
     if state.outputs.is_empty() {
-        OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::NoDisplay);
+        OVERLAY
+            .state
+            .mark_unavailable(OverlayUnavailableReason::NoDisplay);
         anyhow::bail!("compositor exposed no wl_output");
     }
 
@@ -750,7 +760,9 @@ pub(crate) fn owner_thread(
         .filter(|output| output.configured_size.is_some())
         .count();
     if configured_outputs == 0 {
-        OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::NoDisplay);
+        OVERLAY
+            .state
+            .mark_unavailable(OverlayUnavailableReason::NoDisplay);
         anyhow::bail!("no layer surface received a configure event");
     }
     dbg(&format!("configured outputs: {configured_outputs}"));
@@ -762,7 +774,7 @@ pub(crate) fn owner_thread(
     // selected on an output can share this same first frame.
     redraw(&mut state, render, &shm, &qh)?;
     queue.roundtrip(&mut state)?;
-    OVERLAY_HOST.mark_running();
+    OVERLAY.state.mark_running();
 
     let mut last_tick = Instant::now();
     let mut frame_tick_needed = false;
@@ -796,7 +808,7 @@ pub(crate) fn owner_thread(
             let mut guard = render.lock().unwrap();
             let Some(map) = guard.as_mut() else { break };
             let frame_tick = matches!(wait, WlWait::Frame);
-            let (_, changed) = overlay::process_render_wake(
+            let changed = overlay::process_render_wake(
                 map,
                 first,
                 &rx,
@@ -1301,7 +1313,6 @@ mod tests {
             false,
             Some((&mut ArrivalRequests::default(), frame)),
         )
-        .1
     }
 
     fn positioned_core() -> RenderStateCore {
@@ -1339,38 +1350,6 @@ mod tests {
                 height: 1024,
             },
         ]
-    }
-
-    /// The layer-shell renderer reports a glide's end exactly once, for the
-    /// key that moved, so pointer actions can wait for it like on X11.
-    #[test]
-    fn ticking_reports_each_glide_arrival_once() {
-        let mut render = render_map();
-        let frame = Some(ScreenFrame::new(0.0, 0.0, 1920.0, 1080.0));
-        apply_keyed_command(
-            &mut render,
-            frame,
-            "mover".to_owned(),
-            OverlayCommand::MoveTo {
-                x: 400.0,
-                y: 300.0,
-                end_heading_radians: std::f64::consts::FRAC_PI_4,
-                target: None,
-            },
-        );
-        let mut still = positioned_core();
-        still.motion.idle_hide_ms = 0.0;
-        render.cursors.insert("still".to_owned(), still);
-
-        let mut arrivals = Vec::new();
-        for _ in 0..600 {
-            arrivals.extend(render.tick_all(1.0 / 60.0));
-        }
-        assert_eq!(arrivals, vec!["mover".to_owned()]);
-        assert!(
-            render.cursors["mover"].trajectory.is_none(),
-            "the planned glide has ended"
-        );
     }
 
     fn initialized(layouts: &[OutputLayout]) -> HashSet<u32> {

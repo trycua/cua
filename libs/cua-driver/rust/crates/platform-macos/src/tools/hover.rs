@@ -73,7 +73,7 @@ impl Native {
         // overlay wouldn't). `animate_cursor_to` seeds the sentinel on-screen
         // then glides in, identical to `click`. No-op for an empty (anonymous)
         // key or when the overlay is disabled for this cursor.
-        crate::cursor::overlay::animate_cursor_to(cursor_id.clone(), x, y).await;
+        crate::cursor::overlay::animate_cursor_to(cursor_id.clone(), x, y, None);
         ToolResult::text(format!(
             "Agent cursor '{cursor_id}' moved to ({x:.1}, {y:.1})."
         ))
@@ -109,25 +109,16 @@ impl Native {
             Ok(frame) => frame,
             Err(refusal) => return refusal,
         };
-        let (screen_x, screen_y, local_x, local_y) = frame.to_screen(x * ratio, y * ratio);
-        if local_x < 0.0
-            || local_y < 0.0
-            || local_x > frame.bounds.width
-            || local_y > frame.bounds.height
-        {
-            return ToolResult::error(format!(
-                "hover: window-local point ({local_x:.1}, {local_y:.1}) pt lies outside \
-                 window {wid}'s {:.0}×{:.0} pt frame. Re-read coordinates from a fresh \
-                 get_window_state screenshot.",
-                frame.bounds.width, frame.bounds.height
-            ));
+        let ((screen_x, screen_y), local) = frame.to_screen(x * ratio, y * ratio);
+        if let Err(refusal) = super::px_frame::refuse_outside("hover", wid, local, &frame.bounds) {
+            return refusal;
         }
         let cursor_id = super::cursor_tools::resolve_cursor_key(args);
         crate::cursor::overlay::send_command(
             cursor_id.clone(),
             cursor_overlay::OverlayCommand::PinAbove(wid as u64),
         );
-        crate::cursor::overlay::animate_cursor_to(cursor_id.clone(), screen_x, screen_y).await;
+        crate::cursor::overlay::animate_cursor_to(cursor_id.clone(), screen_x, screen_y, None);
         self.state
             .cursor_registry
             .update_position(&cursor_id, screen_x, screen_y);
@@ -193,7 +184,7 @@ impl Native {
             .await
             .unwrap_or(false)
         {
-            let js = crate::input::hover::electron_hover_js(wid, local_x, local_y);
+            let js = crate::input::hover::electron_hover_js(wid, local.0, local.1);
             if let Ok(reply) = crate::browser::execute_main(&js, pid).await {
                 if crate::input::hover::electron_hover_delivered(&reply) {
                     return ToolResult::text(format!(

@@ -72,8 +72,7 @@ fn exact_native_prompt_root(tree: &PromptTree) -> Result<Option<usize>, BrowserR
     match roots.as_slice() {
         [] => Ok(None),
         [root] => Ok(Some(*root)),
-        _ => Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserWrongTargetRefused,
+        _ => Err(BrowserRefusal::wrong_target(
             "the approved Chromium window exposed multiple native consent alerts",
         )),
     }
@@ -144,17 +143,14 @@ fn select_language_independent_actions(
     // browser focuses nothing.
     candidates.sort_unstable_by_key(|candidate| candidate.element_index);
     let [extra, cancel, allow] = &*candidates else {
-        return Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserWrongTargetRefused,
-            "the native Chromium consent prompt did not expose exactly three distinct dialog buttons",
+        return Err(BrowserRefusal::wrong_target("the native Chromium consent prompt did not expose exactly three distinct dialog buttons",
         ));
     };
     if [cancel, allow]
         .iter()
         .any(|candidate| candidate.parent_element_index != extra.parent_element_index)
     {
-        return Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserWrongTargetRefused,
+        return Err(BrowserRefusal::wrong_target(
             "the native Chromium consent buttons did not share one exact action container",
         ));
     }
@@ -226,8 +222,7 @@ fn prove_window_owner(pid: u32, window_id: u64) -> Result<(), BrowserRefusal> {
         .into_iter()
         .any(|window| window.xid == window_id);
     if !owned {
-        return Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserBindingStale,
+        return Err(BrowserRefusal::binding_stale(
             "the approved browser window changed ownership before consent",
         ));
     }
@@ -278,10 +273,7 @@ fn trusted_allow_click(
 /// exact action addresses through its own object.
 fn walked_node(tree: &PromptTree, index: usize) -> Result<AtspiNode, BrowserRefusal> {
     tree.indexed(index).cloned().ok_or_else(|| {
-        BrowserRefusal::new(
-            BrowserRefusalCode::BrowserWrongTargetRefused,
-            "the exact browser consent control left its walk",
-        )
+        BrowserRefusal::wrong_target("the exact browser consent control left its walk")
     })
 }
 
@@ -293,10 +285,9 @@ pub fn dismiss(pid: u32, window_id: u64) -> Result<bool, BrowserRefusal> {
         prove_window_owner(pid, window_id)?;
         let tree = crate::atspi::walk_tree(pid, window_id, None);
         if let Some(reason) = tree.withheld() {
-            return Err(BrowserRefusal::new(
-                BrowserRefusalCode::BrowserRouteUnavailable,
-                format!("could not inspect the browser consent UI: {reason}"),
-            ));
+            return Err(BrowserRefusal::route_unavailable(format!(
+                "could not inspect the browser consent UI: {reason}"
+            )));
         }
         let native = prompt_tree(&tree.nodes);
         let Some(actions) = exact_consent_actions(&native, &tree.bounds)? else {
@@ -312,15 +303,13 @@ pub fn dismiss(pid: u32, window_id: u64) -> Result<bool, BrowserRefusal> {
             &node,
         ))
         .map_err(|error| {
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserWrongTargetRefused,
-                format!("the exact browser consent cancel action failed: {error}"),
-            )
+            BrowserRefusal::wrong_target(format!(
+                "the exact browser consent cancel action failed: {error}"
+            ))
         })?;
         dismissed = true;
         if Instant::now() >= deadline {
-            return Err(BrowserRefusal::new(
-                BrowserRefusalCode::BrowserWrongTargetRefused,
+            return Err(BrowserRefusal::wrong_target(
                 "the remote-debugging consent prompt remained after its exact cancel action",
             ));
         }
@@ -330,8 +319,7 @@ pub fn dismiss(pid: u32, window_id: u64) -> Result<bool, BrowserRefusal> {
 
 fn check_deadline(deadline: Instant) -> Result<(), BrowserRefusal> {
     if Instant::now() >= deadline {
-        return Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserWrongTargetRefused,
+        return Err(BrowserRefusal::wrong_target(
             "Chromium remote-debugging consent did not settle within its bounded attempt",
         ));
     }
@@ -351,18 +339,16 @@ async fn consent_action<T: Send + 'static>(
         cua_driver_core::desktop_state::spawn_blocking(move || {
             check_deadline(deadline)?;
             operation(crate::input::Request::new(&bound)).map_err(|error| {
-                BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserWrongTargetRefused,
-                    format!("the exact browser consent action failed: {error}"),
-                )
+                BrowserRefusal::wrong_target(format!(
+                    "the exact browser consent action failed: {error}"
+                ))
             })
         })
     });
     let result = worker.await.map_err(|error| {
-        BrowserRefusal::new(
-            BrowserRefusalCode::BrowserRouteUnavailable,
-            format!("could not dispatch the exact browser consent action: {error}"),
-        )
+        BrowserRefusal::route_unavailable(format!(
+            "could not dispatch the exact browser consent action: {error}"
+        ))
     })??;
     // The native helper may outlast our deadline. Join it, then refuse without fallback.
     check_deadline(deadline)?;
@@ -373,8 +359,7 @@ pub async fn handle(
     request: BrowserConsentRequest,
 ) -> Result<BrowserConsentOutcome, BrowserRefusal> {
     let pid = u32::try_from(request.pid).map_err(|_| {
-        BrowserRefusal::new(
-            BrowserRefusalCode::BrowserWrongTargetRefused,
+        BrowserRefusal::wrong_target(
             "the approved browser pid is outside the Linux process-id range",
         )
     })?;
@@ -398,10 +383,9 @@ pub async fn handle(
             tokio::task::spawn_blocking(move || crate::atspi::walk_tree(pid, window_id, None))
                 .await
                 .map_err(|error| {
-                    BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserRouteUnavailable,
-                        format!("could not inspect the browser consent UI: {error}"),
-                    )
+                    BrowserRefusal::route_unavailable(format!(
+                        "could not inspect the browser consent UI: {error}"
+                    ))
                 })?;
         let native = prompt_tree(&tree.nodes);
         last_snapshot = redacted_native_prompt_snapshot(&native, &tree.bounds);

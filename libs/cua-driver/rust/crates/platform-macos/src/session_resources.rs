@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, MutexGuard, Once};
+use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use crate::virtual_display::{self, DisplayInfo};
 
@@ -22,16 +22,12 @@ struct Creating {
     ends: u64,
 }
 
-static OWNED: Mutex<Option<Owned>> = Mutex::new(None);
-static INSTALL: Once = Once::new();
+static OWNED: LazyLock<Mutex<Owned>> = LazyLock::new(|| {
+    cua_driver_core::session::register_session_end_hook(release);
+    Mutex::default()
+});
 
-fn install() {
-    INSTALL.call_once(|| {
-        cua_driver_core::session::register_session_end_hook(release);
-    });
-}
-
-fn owned() -> MutexGuard<'static, Option<Owned>> {
+fn owned() -> MutexGuard<'static, Owned> {
     OWNED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -44,22 +40,16 @@ pub fn create_owned(
     session: String,
     create: impl FnOnce() -> Result<DisplayInfo, String> + Send + 'static,
 ) -> tokio::task::JoinHandle<Result<DisplayInfo, String>> {
-    install();
     let episode = {
-        let mut guard = owned();
-        let creating = guard
-            .get_or_insert_with(Owned::default)
-            .creating
-            .entry(session.clone())
-            .or_default();
+        let mut state = owned();
+        let creating = state.creating.entry(session.clone()).or_default();
         creating.in_flight += 1;
         creating.ends
     };
     tokio::task::spawn_blocking(move || {
         let created = create();
         let ended = {
-            let mut guard = owned();
-            let state = guard.get_or_insert_with(Owned::default);
+            let mut state = owned();
             let ended = match state.creating.get_mut(&session) {
                 Some(creating) => {
                     let ended = creating.ends != episode;
@@ -92,19 +82,14 @@ pub fn create_owned(
 }
 
 pub fn forget_display(display_id: u32) {
-    if let Some(state) = owned().as_mut() {
-        for displays in state.displays.values_mut() {
-            displays.retain(|id| *id != display_id);
-        }
+    for displays in owned().displays.values_mut() {
+        displays.retain(|id| *id != display_id);
     }
 }
 
 fn release(session: &str) {
     let displays = {
-        let mut guard = owned();
-        let Some(state) = guard.as_mut() else {
-            return;
-        };
+        let mut state = owned();
         if let Some(creating) = state.creating.get_mut(session) {
             creating.ends += 1;
         }
@@ -130,10 +115,7 @@ mod tests {
     }
 
     fn owned_by(session: &str) -> Vec<u32> {
-        owned()
-            .as_ref()
-            .and_then(|state| state.displays.get(session).cloned())
-            .unwrap_or_default()
+        owned().displays.get(session).cloned().unwrap_or_default()
     }
 
     /// Start a create for `session` that finishes with `display_id` once the

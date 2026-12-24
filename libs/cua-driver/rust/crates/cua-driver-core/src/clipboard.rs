@@ -5,7 +5,6 @@
 
 use std::sync::Arc;
 
-use async_trait::async_trait;
 use cua_driver_contract::{
     ClipboardReadInput, ClipboardReadOutput, ClipboardWriteInput, ClipboardWriteOutput,
 };
@@ -13,7 +12,7 @@ use serde_json::Value;
 
 use crate::{
     protocol::ToolResult,
-    tool::{Tool, ToolDef, ToolRegistry},
+    tool::{ToolDef, ToolRegistry},
     tool_args::parse_typed_input,
 };
 
@@ -26,10 +25,13 @@ pub trait ClipboardBackend: Send + Sync {
 }
 
 pub fn register_clipboard_tools(registry: &mut ToolRegistry, backend: Arc<dyn ClipboardBackend>) {
-    registry.register(Box::new(ClipboardReadTool {
-        backend: backend.clone(),
-    }));
-    registry.register(Box::new(ClipboardWriteTool { backend }));
+    let reader = backend.clone();
+    registry.register_handler(contract_def("clipboard_read"), move |args| {
+        read(reader.clone(), args)
+    });
+    registry.register_handler(contract_def("clipboard_write"), move |args| {
+        write(backend.clone(), args)
+    });
 }
 
 fn contract_def(name: &str) -> ToolDef {
@@ -58,122 +60,94 @@ fn unavailable(operation: &str, error: impl Into<String>) -> ToolResult {
     )
 }
 
-pub struct ClipboardReadTool {
-    backend: Arc<dyn ClipboardBackend>,
-}
-
-static READ_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
-
-#[async_trait]
-impl Tool for ClipboardReadTool {
-    fn def(&self) -> &ToolDef {
-        READ_DEF.get_or_init(|| contract_def("clipboard_read"))
-    }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
-        let input = match parse_typed_input::<ClipboardReadInput>("clipboard_read", args) {
-            Ok(input) => input,
-            Err(result) => return result,
+async fn read(backend: Arc<dyn ClipboardBackend>, args: Value) -> ToolResult {
+    let input = match parse_typed_input::<ClipboardReadInput>("clipboard_read", args) {
+        Ok(input) => input,
+        Err(result) => return result,
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        let types = normalize_types(backend.available_formats()?);
+        let text = if input.include_text {
+            backend.read_text()?
+        } else {
+            None
         };
-        let backend = self.backend.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            let types = normalize_types(backend.available_formats()?);
-            let text = if input.include_text {
-                backend.read_text()?
-            } else {
-                None
-            };
-            Ok::<_, String>((types, text))
-        })
-        .await;
+        Ok::<_, String>((types, text))
+    })
+    .await;
 
-        let (types, text) = match result {
-            Ok(Ok(value)) => value,
-            Ok(Err(error)) => return unavailable("read", error),
-            Err(error) => return unavailable("read", format!("worker failed: {error}")),
-        };
-        let output = ClipboardReadOutput {
-            supported: true,
-            types,
-            text,
-            privacy_sensitive: true,
-            content_redacted_from_telemetry: true,
-        };
-        ToolResult::text(format!(
-            "Clipboard read succeeded ({} available type(s); text {}).",
-            output.types.len(),
-            if input.include_text {
-                "requested"
-            } else {
-                "omitted"
-            }
-        ))
-        .with_structured(serde_json::to_value(output).expect("clipboard output serializes"))
-    }
-}
-
-pub struct ClipboardWriteTool {
-    backend: Arc<dyn ClipboardBackend>,
-}
-
-static WRITE_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
-
-#[async_trait]
-impl Tool for ClipboardWriteTool {
-    fn def(&self) -> &ToolDef {
-        WRITE_DEF.get_or_init(|| contract_def("clipboard_write"))
-    }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
-        let input = match parse_typed_input::<ClipboardWriteInput>("clipboard_write", args) {
-            Ok(input) => input,
-            Err(result) => return result,
-        };
-        let supplied = usize::from(input.text.is_some())
-            + usize::from(input.image_path.is_some())
-            + usize::from(input.file_path.is_some());
-        if supplied != 1 {
-            return ToolResult::error(
-                "clipboard_write requires exactly one of text, image_path, or file_path",
-            );
+    let (types, text) = match result {
+        Ok(Ok(value)) => value,
+        Ok(Err(error)) => return unavailable("read", error),
+        Err(error) => return unavailable("read", format!("worker failed: {error}")),
+    };
+    let output = ClipboardReadOutput {
+        supported: true,
+        types,
+        text,
+        privacy_sensitive: true,
+        content_redacted_from_telemetry: true,
+    };
+    ToolResult::text(format!(
+        "Clipboard read succeeded ({} available type(s); text {}).",
+        output.types.len(),
+        if input.include_text {
+            "requested"
+        } else {
+            "omitted"
         }
+    ))
+    .with_structured(serde_json::to_value(output).expect("clipboard output serializes"))
+}
 
-        let backend = self.backend.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            let written_type = if let Some(text) = input.text {
-                backend.write_text(text)?;
-                "text"
-            } else if let Some(path) = input.image_path {
-                backend.write_image(&path)?;
-                "image"
-            } else if let Some(path) = input.file_path {
-                backend.write_file_url(&path)?;
-                "file_url"
-            } else {
-                unreachable!("exactly one clipboard value was checked above")
-            };
-            let types = normalize_types(backend.available_formats()?);
-            Ok::<_, String>((written_type, types))
-        })
-        .await;
-
-        let (written_type, types) = match result {
-            Ok(Ok(value)) => value,
-            Ok(Err(error)) => return unavailable("write", error),
-            Err(error) => return unavailable("write", format!("worker failed: {error}")),
-        };
-        let output = ClipboardWriteOutput {
-            supported: true,
-            written_type: written_type.into(),
-            types,
-            privacy_sensitive: true,
-            content_redacted_from_telemetry: true,
-        };
-        ToolResult::text(format!(
-            "Clipboard write succeeded as {written_type}; inspect structuredContent.types before paste."
-        ))
-        .with_structured(serde_json::to_value(output).expect("clipboard output serializes"))
+async fn write(backend: Arc<dyn ClipboardBackend>, args: Value) -> ToolResult {
+    let input = match parse_typed_input::<ClipboardWriteInput>("clipboard_write", args) {
+        Ok(input) => input,
+        Err(result) => return result,
+    };
+    let supplied = usize::from(input.text.is_some())
+        + usize::from(input.image_path.is_some())
+        + usize::from(input.file_path.is_some());
+    if supplied != 1 {
+        return ToolResult::error(
+            "clipboard_write requires exactly one of text, image_path, or file_path",
+        );
     }
+
+    let result = tokio::task::spawn_blocking(move || {
+        let written_type = if let Some(text) = input.text {
+            backend.write_text(text)?;
+            "text"
+        } else if let Some(path) = input.image_path {
+            backend.write_image(&path)?;
+            "image"
+        } else if let Some(path) = input.file_path {
+            backend.write_file_url(&path)?;
+            "file_url"
+        } else {
+            unreachable!("exactly one clipboard value was checked above")
+        };
+        let types = normalize_types(backend.available_formats()?);
+        Ok::<_, String>((written_type, types))
+    })
+    .await;
+
+    let (written_type, types) = match result {
+        Ok(Ok(value)) => value,
+        Ok(Err(error)) => return unavailable("write", error),
+        Err(error) => return unavailable("write", format!("worker failed: {error}")),
+    };
+    let output = ClipboardWriteOutput {
+        supported: true,
+        written_type: written_type.into(),
+        types,
+        privacy_sensitive: true,
+        content_redacted_from_telemetry: true,
+    };
+    ToolResult::text(format!(
+        "Clipboard write succeeded as {written_type}; inspect structuredContent.types before paste."
+    ))
+    .with_structured(serde_json::to_value(output).expect("clipboard output serializes"))
 }
 
 #[cfg(test)]
@@ -250,10 +224,10 @@ mod tests {
     #[tokio::test]
     async fn text_round_trip_returns_types_and_privacy_metadata() {
         let backend: Arc<dyn ClipboardBackend> = Arc::new(FakeClipboard::default());
-        let write = ClipboardWriteTool {
-            backend: backend.clone(),
-        }
-        .invoke(serde_json::json!({"text": "private value"}))
+        let write = write(
+            backend.clone(),
+            serde_json::json!({"text": "private value"}),
+        )
         .await;
         assert_ne!(write.is_error, Some(true));
         assert_eq!(
@@ -261,9 +235,7 @@ mod tests {
             serde_json::json!(["text/plain"])
         );
 
-        let read = ClipboardReadTool { backend }
-            .invoke(serde_json::json!({"include_text": true}))
-            .await;
+        let read = read(backend, serde_json::json!({"include_text": true})).await;
         let output = read.structured_content.unwrap();
         assert_eq!(output["text"], "private value");
         assert_eq!(output["privacy_sensitive"], true);
@@ -276,22 +248,14 @@ mod tests {
             serde_json::json!({}),
             serde_json::json!({"text": "x", "file_path": "/tmp/x"}),
         ] {
-            let result = ClipboardWriteTool {
-                backend: Arc::new(FakeClipboard::default()),
-            }
-            .invoke(args)
-            .await;
+            let result = write(Arc::new(FakeClipboard::default()), args).await;
             assert_eq!(result.is_error, Some(true));
         }
     }
 
     #[tokio::test]
     async fn unavailable_backend_returns_an_explicit_content_free_status() {
-        let result = ClipboardReadTool {
-            backend: Arc::new(UnavailableClipboard),
-        }
-        .invoke(serde_json::json!({}))
-        .await;
+        let result = read(Arc::new(UnavailableClipboard), serde_json::json!({})).await;
         assert_eq!(result.is_error, Some(true));
         let output = result.structured_content.unwrap();
         assert_eq!(output["supported"], false);

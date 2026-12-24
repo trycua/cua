@@ -23,11 +23,9 @@ use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use core_foundation::base::{CFRelease, CFTypeRef};
-
 use super::bindings::{
     copy_children, copy_element_attr, copy_string_attr, element_at_screen_position,
-    element_screen_rect, enable_chromium_accessibility, AXUIElementRef, AccessibilityOptIn,
+    element_screen_rect, enable_chromium_accessibility, AXUIElementRef, AccessibilityOptIn, Ax,
 };
 
 const CHROMIUM_SETTLE_MAX_SECONDS: f64 = 0.5;
@@ -217,15 +215,13 @@ unsafe fn count_web_area_descendants(element: AXUIElementRef, depth: u32, cap: &
     if depth == 0 || *cap == 0 {
         return 0;
     }
-    let children = copy_children(element);
     let mut total = 0u32;
-    for child in children {
-        if *cap > 0 {
-            *cap -= 1;
-            total += 1;
-            total += count_web_area_descendants(child, depth - 1, cap);
+    for child in copy_children(element) {
+        if *cap == 0 {
+            break;
         }
-        CFRelease(child as CFTypeRef);
+        *cap -= 1;
+        total += 1 + count_web_area_descendants(*child, depth - 1, cap);
     }
     total
 }
@@ -234,26 +230,27 @@ unsafe fn find_populated_web_area(element: AXUIElementRef, depth: u32, visits: &
     if depth == 0 {
         return 0;
     }
-    let mut populated_nodes = 0u32;
     for child in copy_children(element) {
-        if populated_nodes == 0 && *visits > 0 {
-            *visits -= 1;
-            let role = copy_string_attr(child, "AXRole");
-            populated_nodes = match role.as_deref() {
-                // Menu items are numerous and never hold web content.
-                Some(MENU_BAR_ROLE) => 0,
-                // An AXWebArea with no children is a stub: Chrome has not
-                // built the page tree yet, so it does not count as content.
-                Some(WEB_AREA_ROLE) => {
-                    let mut sample_cap = WEB_AREA_SETTLE_SAMPLE_CAP;
-                    count_web_area_descendants(child, 4, &mut sample_cap)
-                }
-                _ => find_populated_web_area(child, depth - 1, visits),
-            };
+        if *visits == 0 {
+            break;
         }
-        CFRelease(child as CFTypeRef);
+        *visits -= 1;
+        let populated_nodes = match copy_string_attr(*child, "AXRole").as_deref() {
+            // Menu items are numerous and never hold web content.
+            Some(MENU_BAR_ROLE) => 0,
+            // An AXWebArea with no children is a stub: Chrome has not
+            // built the page tree yet, so it does not count as content.
+            Some(WEB_AREA_ROLE) => {
+                let mut sample_cap = WEB_AREA_SETTLE_SAMPLE_CAP;
+                count_web_area_descendants(*child, 4, &mut sample_cap)
+            }
+            _ => find_populated_web_area(*child, depth - 1, visits),
+        };
+        if populated_nodes > 0 {
+            return populated_nodes;
+        }
     }
-    populated_nodes
+    0
 }
 
 unsafe fn probe_web_content(app_element: AXUIElementRef) -> WebContent {
@@ -454,31 +451,26 @@ fn hit_test_point(web_area: [f64; 4], window: Option<[f64; 4]>) -> (f64, f64) {
     (x + w / 2.0, y + h / 2.0)
 }
 
-/// First `AXWebArea` under `element`, retained, within a bounded walk.
-unsafe fn find_web_area(
-    element: AXUIElementRef,
-    depth: u32,
-    visits: &mut u32,
-) -> Option<AXUIElementRef> {
+/// First `AXWebArea` under `element` within a bounded walk.
+unsafe fn find_web_area(element: AXUIElementRef, depth: u32, visits: &mut u32) -> Option<Ax> {
     if depth == 0 {
         return None;
     }
-    let mut found = None;
     for child in copy_children(element) {
-        if found.is_none() && *visits > 0 {
-            *visits -= 1;
-            match copy_string_attr(child, "AXRole").as_deref() {
-                Some(MENU_BAR_ROLE) => {}
-                Some(WEB_AREA_ROLE) => {
-                    found = Some(child);
-                    continue;
-                }
-                _ => found = find_web_area(child, depth - 1, visits),
-            }
+        if *visits == 0 {
+            break;
         }
-        CFRelease(child as CFTypeRef);
+        *visits -= 1;
+        let found = match copy_string_attr(*child, "AXRole").as_deref() {
+            Some(MENU_BAR_ROLE) => None,
+            Some(WEB_AREA_ROLE) => return Some(child),
+            _ => find_web_area(*child, depth - 1, visits),
+        };
+        if found.is_some() {
+            return found;
+        }
     }
-    found
+    None
 }
 
 /// Bring the browser-side accessibility tree of `window`'s web content up to
@@ -502,22 +494,13 @@ pub unsafe fn flush_pending_web_updates(pid: i32, window: AXUIElementRef) -> boo
         return false;
     }
     let mut visits = WEB_AREA_PROBE_NODES;
-    let Some(web_area) = find_web_area(window, WEB_AREA_MAX_DEPTH, &mut visits) else {
-        return false;
-    };
-    let area = element_screen_rect(web_area);
-    CFRelease(web_area as CFTypeRef);
-    let Some(area) = area else {
+    let Some(area) = find_web_area(window, WEB_AREA_MAX_DEPTH, &mut visits)
+        .and_then(|web_area| element_screen_rect(*web_area))
+    else {
         return false;
     };
     let (x, y) = hit_test_point(area, element_screen_rect(window));
-    match element_at_screen_position(pid, x, y) {
-        Some(hit) => {
-            CFRelease(hit as CFTypeRef);
-            true
-        }
-        None => false,
-    }
+    element_at_screen_position(pid, x, y).is_some()
 }
 
 /// [`flush_pending_web_updates`] for the window holding `element`.
@@ -526,15 +509,9 @@ pub unsafe fn flush_pending_web_updates(pid: i32, window: AXUIElementRef) -> boo
 ///
 /// `element` must be a valid `AXUIElementRef` of `pid`.
 pub unsafe fn flush_pending_web_updates_for_element(pid: i32, element: AXUIElementRef) -> bool {
-    if !chromium_web_process(pid) {
-        return false;
-    }
-    let Some(window) = copy_element_attr(element, "AXWindow") else {
-        return false;
-    };
-    let flushed = flush_pending_web_updates(pid, window);
-    CFRelease(window as CFTypeRef);
-    flushed
+    chromium_web_process(pid)
+        && copy_element_attr(element, "AXWindow")
+            .is_some_and(|window| flush_pending_web_updates(pid, *window))
 }
 
 #[cfg(test)]

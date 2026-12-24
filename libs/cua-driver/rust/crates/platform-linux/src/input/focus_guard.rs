@@ -12,7 +12,7 @@
 //! dialog, Nautilus presents its window after a navigation shortcut.
 //!
 //! [`FocusSnapshot::capture`] records the three signals before an action and
-//! [`FocusSnapshot::restore_if_changed`] re-asserts them afterwards when they
+//! [`FocusSnapshot::restore_if_changed_until`] re-asserts them afterwards when they
 //! moved *away from the user*: the previously active window is re-activated
 //! through EWMH (so the WM's own bookkeeping and stacking follow) and the
 //! previous core focus is re-set.
@@ -899,11 +899,7 @@ impl FocusSnapshot {
         }
     }
 
-    pub fn restore_if_changed(&self, target_pid: Option<u32>) -> FocusGuardReport {
-        self.restore_if_changed_until(target_pid, None)
-    }
-
-    /// Like [`Self::restore_if_changed`], but when `wait_until` is `Some` and
+    /// Restore the recorded focus when it moved. When `wait_until` is `Some` and
     /// a prior window held focus, first waits up to `wait_until` (further
     /// clamped by the current operation deadline) for focus drift, a newly
     /// mapped managed client, or closure of the prior window before restoring.
@@ -1720,7 +1716,7 @@ mod tests {
         c.map_window(child)?;
         c.map_window(popup)?.check()?;
         let id = popup.into();
-        let observed = super::super::popup_window_info(id).expect("mapped popup");
+        let observed = x.popup_info(id).expect("mapped popup");
         assert_eq!(observed.pid, Some(pid));
         assert_eq!(observed.title, "Choices");
         assert_eq!(
@@ -1747,7 +1743,7 @@ mod tests {
         assert!(desktop()
             .until(deadline(), |s| s.menu.is_none().then_some(()))
             .is_some());
-        assert!(super::super::popup_window_info(id).is_none());
+        assert!(x.popup_info(id).is_none());
         Ok(())
     }
 
@@ -2203,7 +2199,10 @@ mod tests {
         for focus in [0, 1] {
             let empty = snapshot_with(focus, None, None);
             assert!(empty.previous_focus_window().is_none());
-            assert_eq!(empty.restore_if_changed(None), FocusGuardReport::default());
+            assert_eq!(
+                empty.restore_if_changed_until(None, None),
+                FocusGuardReport::default()
+            );
             let started = Instant::now();
             let report =
                 empty.restore_if_changed_until(None, Some(Instant::now() + Duration::from_secs(5)));

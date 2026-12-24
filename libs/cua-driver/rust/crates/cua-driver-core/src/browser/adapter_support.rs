@@ -66,9 +66,7 @@ pub fn absolute_profile<T: AsRef<[u8]>>(
         None => Ok(default),
         Some(path) if path.is_absolute() => Ok(Some(path)),
         Some(_) if allow_relative_fallback => Ok(None),
-        Some(_) => Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserRouteUnavailable,
-            "the browser uses a relative --user-data-dir that cannot be attested without its launch working directory",
+        Some(_) => Err(BrowserRefusal::route_unavailable("the browser uses a relative --user-data-dir that cannot be attested without its launch working directory",
         ))
     }
 }

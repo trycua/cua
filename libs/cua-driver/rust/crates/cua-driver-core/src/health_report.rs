@@ -414,19 +414,21 @@ pub fn text_summary(report: &Report) -> String {
 /// (which checks to run, how to run each one) are supplied by the
 /// `HealthCheckProvider` passed at construction time.
 pub struct HealthReportTool {
+    def: ToolDef,
     provider: Arc<dyn HealthCheckProvider>,
 }
 
 impl HealthReportTool {
     pub fn new(provider: Arc<dyn HealthCheckProvider>) -> Self {
-        Self { provider }
+        Self {
+            def: def(),
+            provider,
+        }
     }
 }
 
-static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
-
-fn def() -> &'static ToolDef {
-    DEF.get_or_init(|| ToolDef {
+fn def() -> ToolDef {
+    ToolDef {
         name: "health_report".into(),
         // The description is part of the public contract — downstream
         // consumers depend on it spelling out `schema_version="1"` and the per-
@@ -497,13 +499,13 @@ Stability: schema_version="1" is the contract. Future breaking changes will be `
         destructive: false,
         idempotent: true,
         open_world: false,
-    })
+    }
 }
 
 #[async_trait]
 impl Tool for HealthReportTool {
     fn def(&self) -> &ToolDef {
-        def()
+        &self.def
     }
 
     async fn invoke(&self, args: Value) -> ToolResult {

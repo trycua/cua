@@ -17,6 +17,7 @@ pub mod badge_mode;
 pub mod capture_exclusion;
 pub mod cursor_options;
 pub mod cursor_pose;
+pub mod host;
 pub mod motion;
 pub mod motion_defaults;
 pub mod pose_stream;
@@ -35,6 +36,7 @@ pub mod z_order;
 pub use badge_glyphs::{BadgeChip, BadgeGlyph};
 pub use badge_mode::BadgeMode;
 pub use cursor_options::{CursorOptions, RotateMode};
+pub use host::{controllable, draws_cursor, install_event_sink, CursorViews, Overlay};
 pub use motion::{
     MotionConfig, MotionEffects, MotionStyle, MotionTiming, ResolvedEffects, Spring,
     DEFAULT_FIXED_MS,

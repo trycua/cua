@@ -116,8 +116,7 @@ fn exact_setup_checkbox<'a>(
     match matches.as_slice() {
         [] => Ok(None),
         [node] => Ok(Some(*node)),
-        _ => Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserWrongTargetRefused,
+        _ => Err(BrowserRefusal::wrong_target(
             "multiple exact remote-debugging checkboxes were exposed",
         )),
     }
@@ -152,13 +151,10 @@ fn exact_omnibox<'a>(
     match matches.as_slice() {
         [] => Ok(None),
         [node] => Ok(Some(*node)),
-        _ => Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserWrongTargetRefused,
-            format!(
-                "{} exposed multiple exact address-and-search fields",
-                descriptor.product_name
-            ),
-        )),
+        _ => Err(BrowserRefusal::wrong_target(format!(
+            "{} exposed multiple exact address-and-search fields",
+            descriptor.product_name
+        ))),
     }
 }
 
@@ -409,8 +405,7 @@ fn window_scoped_tree(
 ) -> Result<crate::atspi::AtspiTreeResult, BrowserRefusal> {
     let tree = crate::atspi::walk_tree(pid, window_id, None);
     if !tree.trusted {
-        return Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserRouteUnavailable,
+        return Err(BrowserRefusal::route_unavailable(
             "no trusted AT-SPI tree for the approved browser window; \
              the accessibility bus must be reachable to prove which window a control belongs to",
         ));
@@ -502,13 +497,10 @@ fn open_setup_page(
         },
     };
     if let Err(error) = trusted_setup_navigation(pid, window_id, descriptor, clipboard) {
-        return Err(handle.abort(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserWrongTargetRefused,
-            format!(
-                "could not navigate the exact {} window to its fixed setup page: {error}",
-                descriptor.product_name
-            ),
-        )));
+        return Err(handle.abort(BrowserRefusal::wrong_target(format!(
+            "could not navigate the exact {} window to its fixed setup page: {error}",
+            descriptor.product_name
+        ))));
     }
     Ok(handle)
 }
@@ -568,10 +560,9 @@ fn set_remote_debugging(
                             node,
                         ))
                     {
-                        return Err(handle.abort(BrowserRefusal::new(
-                            BrowserRefusalCode::BrowserWrongTargetRefused,
-                            format!("the exact checkbox action failed: {error}"),
-                        )));
+                        return Err(handle.abort(BrowserRefusal::wrong_target(format!(
+                            "the exact checkbox action failed: {error}"
+                        ))));
                     }
                     handle.enable_attempted = true;
                 }
@@ -663,9 +654,7 @@ fn set_remote_debugging(
                     match clicked {
                         Ok(injected) => handle.effects.injected_global_input |= injected,
                         Err(error) => {
-                            return Err(handle.abort(BrowserRefusal::new(
-                                BrowserRefusalCode::BrowserWrongTargetRefused,
-                                format!(
+                            return Err(handle.abort(BrowserRefusal::wrong_target(format!(
                                     "could not toggle the exact Microsoft Edge remote-debugging checkbox: {error}"
                                 ),
                             )))
@@ -674,8 +663,7 @@ fn set_remote_debugging(
                 }
                 Some(_) => {}
                 None => {
-                    return Err(handle.abort(BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserWrongTargetRefused,
+                    return Err(handle.abort(BrowserRefusal::wrong_target(
                         "AT-SPI did not expose the exact checkbox checked state",
                     )))
                 }

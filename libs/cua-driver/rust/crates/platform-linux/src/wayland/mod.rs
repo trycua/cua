@@ -1428,7 +1428,7 @@ fn kwin_workspace_capture<T>(
 
 // ── Input session helper ─────────────────────────────────────────────────────
 
-/// Sentinel substring carried by the `open_vptr_session` error when the
+/// Sentinel substring carried by the `open_vptr_session_in` error when the
 /// compositor exposes no `zwlr_virtual_pointer_manager_v1` (KWin/Plasma,
 /// Mutter/GNOME). The input dispatch matches on this to decide whether the
 /// libei/portal fallback ([`libei`]) can recover the call. Kept as a string
@@ -1437,7 +1437,7 @@ fn kwin_workspace_capture<T>(
 pub const NO_VPTR_MARKER: &str = "no-zwlr-virtual-pointer";
 
 /// True when `err` is the "compositor has no wlroots virtual-pointer" failure
-/// from [`open_vptr_session`] — i.e. the point where a non-wlroots compositor
+/// from [`open_vptr_session_in`] — i.e. the point where a non-wlroots compositor
 /// needs the libei fallback rather than a hard error.
 fn is_no_vptr(err: &anyhow::Error) -> bool {
     err.to_string().contains(NO_VPTR_MARKER)
@@ -1497,7 +1497,7 @@ fn virtual_pointer_outcome<T>(on_niri: bool, result: anyhow::Result<T>) -> Outco
 }
 
 /// Live virtual-pointer session: connection + queue + the bound objects every
-/// pointer op (click, scroll, drag) needs. Returned by [`open_vptr_session`].
+/// pointer op (click, scroll, drag) needs. Returned by [`open_vptr_session_in`].
 pub struct VptrSession {
     pub conn: Connection,
     queue: wayland_client::EventQueue<State>,
@@ -1869,18 +1869,8 @@ fn select_virtual_pointer_space(
     (x, y, width.max(1), height.max(1))
 }
 
-/// Bind manager + seat + virtual-pointer + first output, optionally activate a
-/// foreign-toplevel by `window_id` so the synthesised events land on it, and
-/// return the live session that scroll / drag / click reuse. Wayland forbids a
-/// client from knowing another window's on-screen geometry, so we drive every
-/// pointer event in *output* coordinates and rely on the activated toplevel
-/// covering the centre.
-pub fn open_vptr_session(activate_window_id: Option<u64>) -> anyhow::Result<VptrSession> {
-    open_vptr_session_in(crate::input::Request::default(), activate_window_id, None)
-}
-
-/// [`open_vptr_session`] sized from `snapshot` when a desktop action was
-/// addressed in one.
+/// Open a virtual-pointer session, sized from `snapshot` when a desktop action
+/// was addressed in one.
 fn open_vptr_session_in(
     req: Request<'_>,
     activate_window_id: Option<u64>,

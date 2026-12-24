@@ -2147,11 +2147,6 @@ pub fn popup_under_screen_point(x: i32, y: i32) -> Option<PopupWindow> {
     probe.popup_info(child.into())
 }
 
-/// A mapped override-redirect window, if the supplied XID still names one.
-pub fn popup_window_info(xid: u64) -> Option<PopupWindow> {
-    focus_guard::X::open().ok()?.popup_info(xid)
-}
-
 /// Mapped popups on the screen right now (bottom to top), for a caller that
 /// wants "the menu that is open" without a window id.
 pub fn mapped_popup_windows() -> Vec<PopupWindow> {

@@ -34,7 +34,7 @@ mod type_text;
 
 use cua_driver_core::config_tools::{DriverConfig, SessionConfigRegistry};
 use cua_driver_core::{
-    tool::{Tool, ToolRegistry},
+    tool::{handler, Tool, ToolRegistry},
     window_target::{PidOnlyWindowTargetGuard, WindowTargetCandidate, WindowTargetCandidates},
 };
 use std::sync::Arc;
@@ -1489,7 +1489,6 @@ pub(crate) unsafe fn element_ptr_holds_keyboard_focus_sync(
     require_window: bool,
     require_app_focus: bool,
 ) -> bool {
-    use core_foundation::base::{CFRelease, CFTypeRef};
     let target = target_ptr as crate::ax::bindings::AXUIElementRef;
     let in_window = |element| match window_id {
         Some(wid) if require_window => {
@@ -1498,16 +1497,12 @@ pub(crate) unsafe fn element_ptr_holds_keyboard_focus_sync(
         _ => true,
     };
     let focused = crate::ax::bindings::focused_element_of_pid(pid);
-    let (focused_in_other_window, focused_is_target_or_descendant) = match focused {
-        Some(focused) => {
-            let same_window = in_window(focused);
-            let matches =
-                same_window && crate::fast_path_guard::is_self_or_ancestor(focused, target);
-            CFRelease(focused as CFTypeRef);
-            (!same_window, matches)
-        }
-        None => (false, false),
-    };
+    let focused_in_other_window = focused
+        .as_ref()
+        .is_some_and(|focused| !in_window(**focused));
+    let focused_is_target_or_descendant = !focused_in_other_window
+        && focused
+            .is_some_and(|focused| crate::fast_path_guard::is_self_or_ancestor(*focused, target));
     let target_reports_focus = !focused_in_other_window
         && !focused_is_target_or_descendant
         && !require_app_focus
@@ -1586,7 +1581,11 @@ async fn focused_element_holds_point(
     y: f64,
     require_window: bool,
 ) -> bool {
-    use core_foundation::base::{CFRelease, CFTypeRef};
+    use crate::ax::bindings::{
+        copy_bool_attr, copy_string_attr, element_at_screen_position, element_screen_rect,
+        focused_element_of_pid, Ax,
+    };
+    use crate::ax::tree::is_web_content_role;
     let Some(wid) = window_id else {
         return false;
     };
@@ -1594,52 +1593,39 @@ async fn focused_element_holds_point(
         let Ok(frame) = px_frame::resolve_window_px_frame(wid) else {
             return false;
         };
-        let (screen_x, screen_y, _, _) = frame.to_screen(x, y);
+        let ((screen_x, screen_y), _) = frame.to_screen(x, y);
         unsafe {
-            let in_window = |element| {
+            let in_window = |element: &Ax| {
                 !require_window
-                    || crate::ax::exact_target::element_window_id(element)
+                    || crate::ax::exact_target::element_window_id(**element)
                         .is_some_and(|window| window.is(wid))
             };
-            let Some(focused) = crate::ax::bindings::focused_element_of_pid(pid) else {
+            let Some(focused) = focused_element_of_pid(pid).filter(in_window) else {
                 return false;
             };
-            if !in_window(focused) {
-                CFRelease(focused as CFTypeRef);
-                return false;
-            }
-            let focused_role = crate::ax::bindings::copy_string_attr(focused, "AXRole");
-            let hit = crate::ax::bindings::element_at_screen_position(pid, screen_x, screen_y);
-            let hit_in_window = hit.is_some_and(in_window);
-            let focused_within_hit = hit_in_window
-                && hit.is_some_and(|hit| crate::fast_path_guard::is_self_or_ancestor(focused, hit));
-            let hit_reports_focus = hit_in_window
-                && hit.is_some_and(|hit| {
-                    crate::ax::bindings::copy_bool_attr(hit, "AXFocused") == Some(true)
-                });
+            let focused_role = copy_string_attr(*focused, "AXRole");
+            let hit = element_at_screen_position(pid, screen_x, screen_y).filter(in_window);
+            let hit = hit.as_ref();
+            let focused_within_hit =
+                hit.is_some_and(|hit| crate::fast_path_guard::is_self_or_ancestor(*focused, **hit));
+            let hit_reports_focus =
+                hit.is_some_and(|hit| copy_bool_attr(**hit, "AXFocused") == Some(true));
             let hit_is_web_document = (focused_within_hit || hit_reports_focus)
-                && hit.is_some_and(|hit| {
-                    crate::ax::bindings::copy_string_attr(hit, "AXRole")
-                        .as_deref()
-                        .is_some_and(crate::ax::tree::is_web_content_role)
-                });
+                && hit
+                    .and_then(|hit| copy_string_attr(**hit, "AXRole"))
+                    .as_deref()
+                    .is_some_and(is_web_content_role);
             let evidence = PixelFocusEvidence {
-                focused_covers_point: crate::ax::bindings::element_screen_rect(focused)
+                focused_covers_point: element_screen_rect(*focused)
                     .is_some_and(|rect| point_within_rect(rect, screen_x, screen_y)),
                 focused_within_hit,
                 focused_is_text_input: focused_role
                     .as_deref()
                     .is_some_and(type_text::is_text_input_role),
-                focused_is_web_document: focused_role
-                    .as_deref()
-                    .is_some_and(crate::ax::tree::is_web_content_role),
+                focused_is_web_document: focused_role.as_deref().is_some_and(is_web_content_role),
                 hit_reports_focus,
                 hit_is_web_document,
             };
-            if let Some(hit) = hit {
-                CFRelease(hit as CFTypeRef);
-            }
-            CFRelease(focused as CFTypeRef);
             focus_holds_pixel(evidence)
         }
     })
@@ -1862,8 +1848,7 @@ pub(crate) fn register_all_with_overlay_reason(
     cursor_overlay::tools::bind_sessions(
         registry,
         state.cursor_registry.clone(),
-        crate::cursor::overlay::is_visible_for_session,
-        crate::cursor::overlay::current_motion,
+        &crate::cursor::overlay::OVERLAY,
         crate::cursor::overlay::remove_cursor,
         crate::cursor::overlay::revive_cursor,
     );
@@ -1878,7 +1863,7 @@ pub(crate) fn register_all_with_overlay_reason(
 
     let sessions = state.session_config.clone();
     let bindings = state.capture_bindings.clone();
-    registry.retain_session_end_hook(cua_driver_core::session::register_scoped_session_end_hook(
+    registry.retain_hook(cua_driver_core::session::register_scoped_session_end_hook(
         move |id| {
             sessions.clear(id);
             bindings.retire_session(id);
@@ -1893,7 +1878,10 @@ pub(crate) fn register_all_with_overlay_reason(
             state: state.clone(),
         },
         Arc::new(clipboard::MacosClipboard::new()),
-        (Kill, Box::new(agent_display::AgentDisplayTool)),
+        (
+            Kill,
+            handler(agent_display::def(), agent_display::agent_display),
+        ),
         |tool| match tool.operation {
             TypeText | PressKey => pid_keyboard_guarded(tool, &pid_window_candidates),
             Activate | Click | Drag | SetValue | Scroll => {

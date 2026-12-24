@@ -105,18 +105,12 @@ fn run_existing_profile_cleanup<T: Send + 'static>(
         .name("cua-browser-cleanup".into())
         .spawn(move || dispatch.run(cleanup))
         .map_err(|error| {
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserRouteUnavailable,
-                format!("could not start exact browser cleanup: {error}"),
-            )
+            BrowserRefusal::route_unavailable(format!(
+                "could not start exact browser cleanup: {error}"
+            ))
         })?
         .join()
-        .map_err(|_| {
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserRouteUnavailable,
-                "exact browser cleanup worker panicked",
-            )
-        })
+        .map_err(|_| BrowserRefusal::route_unavailable("exact browser cleanup worker panicked"))
 }
 
 fn browser_product(identity: &str) -> BrowserProduct {
@@ -373,10 +367,9 @@ fn descendant_pids(root: i64, relationships: impl IntoIterator<Item = (i64, i64)
 
 fn process_family_pids(root: i64) -> Result<HashSet<i64>, BrowserRefusal> {
     if !std::path::Path::new(&format!("/proc/{root}")).exists() {
-        return Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserBindingStale,
-            format!("browser process {root} is no longer available"),
-        ));
+        return Err(BrowserRefusal::binding_stale(format!(
+            "browser process {root} is no longer available"
+        )));
     }
     let relationships = std::fs::read_dir("/proc")
         .into_iter()
@@ -570,10 +563,7 @@ impl ProfileDirectory {
 
 fn user_data_dir_for_pid(pid: i64) -> Result<Option<ProfileDirectory>, BrowserRefusal> {
     let bytes = std::fs::read(format!("/proc/{pid}/cmdline")).map_err(|_| {
-        BrowserRefusal::new(
-            BrowserRefusalCode::BrowserBindingStale,
-            format!("browser process {pid} is no longer available"),
-        )
+        BrowserRefusal::binding_stale(format!("browser process {pid} is no longer available"))
     })?;
     let executable = std::fs::read_link(format!("/proc/{pid}/exe"))
         .ok()
@@ -609,10 +599,9 @@ fn user_data_dir_for_pid(pid: i64) -> Result<Option<ProfileDirectory>, BrowserRe
         path
     } else {
         let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).map_err(|_| {
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserBindingStale,
-                format!("browser process {pid} working directory is unavailable"),
-            )
+            BrowserRefusal::binding_stale(format!(
+                "browser process {pid} working directory is unavailable"
+            ))
         })?;
         cwd.join(path)
     };
@@ -633,16 +622,12 @@ fn user_data_dir_for_pid(pid: i64) -> Result<Option<ProfileDirectory>, BrowserRe
 
 fn process_identity(pid: i64) -> Result<(u64, Option<String>), BrowserRefusal> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).map_err(|_| {
-        BrowserRefusal::new(
-            BrowserRefusalCode::BrowserBindingStale,
-            format!("browser process {pid} is no longer available"),
-        )
+        BrowserRefusal::binding_stale(format!("browser process {pid} is no longer available"))
     })?;
     let started = crate::proc_fs::process_start_time_from_stat(&stat).ok_or_else(|| {
-        BrowserRefusal::new(
-            BrowserRefusalCode::BrowserRouteUnavailable,
-            format!("could not parse process start time for pid {pid}"),
-        )
+        BrowserRefusal::route_unavailable(format!(
+            "could not parse process start time for pid {pid}"
+        ))
     })?;
     let executable = std::fs::read_link(format!("/proc/{pid}/exe"))
         .ok()
@@ -729,9 +714,7 @@ impl BrowserPlatform for LinuxBrowserPlatform {
                 return Ok(executable);
             }
         }
-        Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserRouteUnavailable,
-            "no root-owned, non-writable system Chromium executable is available for isolated launch",
+        Err(BrowserRefusal::route_unavailable("no root-owned, non-writable system Chromium executable is available for isolated launch",
         ))
     }
 
@@ -762,10 +745,7 @@ impl BrowserPlatform for LinuxBrowserPlatform {
         .ok()
         .flatten()
         .ok_or_else(|| {
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserBindingStale,
-                format!("browser process {pid} is no longer available"),
-            )
+            BrowserRefusal::binding_stale(format!("browser process {pid} is no longer available"))
         })?;
         let identity = executable
             .filter(|path| !path.is_empty())
@@ -809,14 +789,12 @@ impl BrowserPlatform for LinuxBrowserPlatform {
                 .ok()
                 .flatten()
                 .ok_or_else(|| {
-                    BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserRouteUnavailable,
+                    BrowserRefusal::route_unavailable(
                         "Hyprland could not attest the exact mapped browser window",
                     )
                 })?;
                 if !hyprland_identity_matches(pid_u32, window_id, window.pid, window.address) {
-                    return Err(BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserWrongTargetRefused,
+                    return Err(BrowserRefusal::wrong_target(
                         "Hyprland browser window does not match the requested pid and full address",
                     ));
                 }
@@ -854,16 +832,14 @@ impl BrowserPlatform for LinuxBrowserPlatform {
                 .ok()
                 .and_then(Result::ok)
                 .ok_or_else(|| {
-                    BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserRouteUnavailable,
+                    BrowserRefusal::route_unavailable(
                         "niri could not attest the exact browser window",
                     )
                 })?;
                 if window.pid != Some(pid_u32) {
-                    return Err(BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserWrongTargetRefused,
-                        format!("niri window {window_id} is not owned by pid {pid}"),
-                    ));
+                    return Err(BrowserRefusal::wrong_target(format!(
+                        "niri window {window_id} is not owned by pid {pid}"
+                    )));
                 }
                 // A placed window (floating, or tiled on niri#4711+) has an
                 // exact rectangle. An unplaced tiled window falls through to
@@ -898,10 +874,9 @@ impl BrowserPlatform for LinuxBrowserPlatform {
                     Surface::Umbriel { .. } => "Umbriel",
                 };
                 if window.pid != pid_u32 {
-                    return Err(BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserWrongTargetRefused,
-                        format!("{name} window {window_id} is not owned by pid {pid}"),
-                    ));
+                    return Err(BrowserRefusal::wrong_target(format!(
+                        "{name} window {window_id} is not owned by pid {pid}"
+                    )));
                 }
                 return Ok(NativeWindowInfo {
                     pid,
@@ -956,8 +931,7 @@ impl BrowserPlatform for LinuxBrowserPlatform {
             .ok()
             .flatten()
             .ok_or_else(|| {
-                BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserRouteUnavailable,
+                BrowserRefusal::route_unavailable(
                     "the active Wayland compositor cannot prove this window's pid and geometry",
                 )
             })?;
@@ -985,10 +959,9 @@ impl BrowserPlatform for LinuxBrowserPlatform {
         }
 
         Err({
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserBindingStale,
-                format!("X11 window {window_id} is not owned by pid {pid}"),
-            )
+            BrowserRefusal::binding_stale(format!(
+                "X11 window {window_id} is not owned by pid {pid}"
+            ))
         })
     }
 
@@ -1008,8 +981,7 @@ impl BrowserPlatform for LinuxBrowserPlatform {
                     .ok()
                     .and_then(Result::ok)
                     .ok_or_else(|| {
-                        BrowserRefusal::new(
-                            BrowserRefusalCode::BrowserRouteUnavailable,
+                        BrowserRefusal::route_unavailable(
                             "Hyprland could not attest browser window cardinality",
                         )
                     })?;
@@ -1029,8 +1001,7 @@ impl BrowserPlatform for LinuxBrowserPlatform {
                     .ok()
                     .and_then(Result::ok)
                     .ok_or_else(|| {
-                        BrowserRefusal::new(
-                            BrowserRefusalCode::BrowserRouteUnavailable,
+                        BrowserRefusal::route_unavailable(
                             "niri could not attest browser window cardinality",
                         )
                     })?;
@@ -1061,10 +1032,9 @@ impl BrowserPlatform for LinuxBrowserPlatform {
                     })
                     .await
                     .map_err(|error| {
-                        BrowserRefusal::new(
-                            BrowserRefusalCode::BrowserRouteUnavailable,
-                            format!("could not enumerate cua-compositor browser windows: {error}"),
-                        )
+                        BrowserRefusal::route_unavailable(format!(
+                            "could not enumerate cua-compositor browser windows: {error}"
+                        ))
                     })?;
                     return Ok(Some(owned.len() == 1 && owned[0] == window_id));
                 }

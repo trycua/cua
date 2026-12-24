@@ -5216,12 +5216,7 @@ pub(crate) fn type_into_editable_target(
     )
 }
 
-/// Write into the exact indexed editable exposed by the caller's snapshot.
-pub fn type_into_editable_at(pid: u32, idx: usize, text: &str) -> Result<()> {
-    type_into_editable_at_target(crate::input::Request::default(), pid, idx, text).map(drop)
-}
-
-/// Like [`type_into_editable_at`], returning the exact accessible written and
+/// Write `text` into the element at `idx`, returning the exact accessible written and
 /// its pre-write snapshot so callers can verify read-back.
 pub(crate) fn type_into_editable_at_target(
     req: crate::input::Request<'_>,
@@ -7701,12 +7696,7 @@ pub fn focus_element_ref(req: crate::input::Request<'_>, object_ref: &ObjectRef)
     )
 }
 
-/// [`type_into_editable_at`] on a snapshot-cached element identity.
-pub fn type_into_editable_ref(object_ref: &ObjectRef, text: &str) -> Result<()> {
-    type_into_editable_ref_target(crate::input::Request::default(), object_ref, text).map(drop)
-}
-
-/// Like [`type_into_editable_ref`], returning the exact accessible written and
+/// Write `text` into `object_ref`, returning the exact accessible written and
 /// its pre-write snapshot so callers can verify read-back.
 pub(crate) fn type_into_editable_ref_target(
     req: crate::input::Request<'_>,

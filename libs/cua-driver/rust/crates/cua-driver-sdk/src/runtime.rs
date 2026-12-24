@@ -753,7 +753,7 @@ fn build_registry(options: &RuntimeOptions) -> ToolRegistry {
                 .map_err(|error| error.to_string())
         },
     );
-    registry.retain_session_end_hook(recording_session_end);
+    registry.retain_hook(recording_session_end);
     registry
 }
 

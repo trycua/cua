@@ -44,7 +44,7 @@ pub(super) async fn position_element_cursor(
         key.clone(),
         cursor_overlay::OverlayCommand::PinAbove(window_id.into()),
     );
-    crate::cursor::overlay::animate_cursor_to_target(key.clone(), x, y, frame);
+    crate::cursor::overlay::animate_cursor_to(key.clone(), x, y, frame);
     state.cursor_registry.update_position(&key, x, y);
 }
 
@@ -103,7 +103,7 @@ pub(crate) async fn position_keyboard_cursor(
             cursor_overlay::OverlayCommand::PinAbove(u64::from(wid)),
         );
     }
-    crate::cursor::overlay::animate_cursor_to(cursor_key.clone(), x, y).await;
+    crate::cursor::overlay::animate_cursor_to(cursor_key.clone(), x, y, None);
     state.cursor_registry.update_position(&cursor_key, x, y);
 }
 
@@ -140,8 +140,8 @@ pub(super) fn controls(state: &ToolState) -> cursor_overlay::tools::SessionCurso
     cursor_overlay::tools::SessionCursors {
         disabled: state.cursor_overlay_unavailable_reason,
         platform: cua_driver_contract::Platform::Macos,
-        ensure_ready: || Box::pin(overlay::ensure_ready()),
-        set_enabled: |key, enabled| Box::pin(overlay::set_enabled(key, enabled)),
+        ensure_ready: || Box::pin(overlay::OVERLAY.ready()),
+        set_enabled: |key, enabled| Box::pin(overlay::OVERLAY.set_enabled(key, enabled)),
         read: Box::new(move |key| {
             let cursor = reader.get(key);
             let enabled = cursor.as_ref().is_none_or(|c| c.config.enabled);
@@ -152,9 +152,7 @@ pub(super) fn controls(state: &ToolState) -> cursor_overlay::tools::SessionCurso
             state.cursor_registry.clone(),
             overlay::send_command,
         ),
-        motion: overlay::current_motion,
-        label_visible: overlay::current_show_session_label,
-        theme: overlay::current_theme_state,
+        views: &overlay::OVERLAY,
     }
 }
 

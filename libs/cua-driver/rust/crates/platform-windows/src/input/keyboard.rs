@@ -508,22 +508,6 @@ pub(crate) fn probe_hybrid_focus(hwnd: u64) -> crate::hybrid_chromium::HybridFoc
     )
 }
 
-/// The one text control untargeted text can only be meant for, in a window
-/// where nothing has keyboard focus.
-///
-/// A window shown without activation has no focus HWND, so there is no focused
-/// descendant to retarget to and the top-level frame drops the text. Any focus
-/// on the window's UI threads, the frame's own included, says where the app
-/// wants its keys, and a focus that cannot be read may do so too; neither is
-/// overridden. With several usable controls the choice would be a guess, so
-/// there is none.
-pub fn unfocused_text_control(hwnd: u64, pid: u32) -> Option<u64> {
-    match probe_unfocused_text_target(hwnd, pid) {
-        UnfocusedTextProbe::SoleControl(control) => Some(control),
-        _ => None,
-    }
-}
-
 /// Whether the user could type into `control`, a descendant of `frame` (or
 /// `frame` itself).
 fn is_usable_text_control(control: HWND, frame: HWND, pid: u32) -> bool {
@@ -3052,7 +3036,10 @@ mod unfocused_text_control_tests {
         }
 
         fn inferred(&self) -> Option<u64> {
-            unfocused_text_control(self.hwnd, std::process::id())
+            match self.probe() {
+                UnfocusedTextProbe::SoleControl(control) => Some(control),
+                _ => None,
+            }
         }
 
         fn probe(&self) -> UnfocusedTextProbe {
@@ -3095,10 +3082,9 @@ mod unfocused_text_control_tests {
     fn a_window_of_another_process_is_not_inferred() {
         let frame = Frame::show(|f| vec![child(f, w!("EDIT"), USABLE)]);
         assert_eq!(
-            unfocused_text_control(frame.hwnd, std::process::id().wrapping_add(1)),
-            None
+            probe_unfocused_text_target(frame.hwnd, std::process::id().wrapping_add(1)),
+            UnfocusedTextProbe::NoControl
         );
-        assert_eq!(unfocused_text_control(0, std::process::id()), None);
     }
 
     #[test]
@@ -3248,7 +3234,6 @@ mod unfocused_text_control_tests {
             probe_unfocused_text_target(writable, pid),
             UnfocusedTextProbe::FrameIsTextControl
         );
-        assert_eq!(unfocused_text_control(writable, pid), None);
         assert_eq!(
             probe_unfocused_text_target(read_only, pid),
             UnfocusedTextProbe::NoControl

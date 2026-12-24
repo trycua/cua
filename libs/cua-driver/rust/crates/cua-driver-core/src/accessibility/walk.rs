@@ -12,7 +12,6 @@ pub struct Walk<'a, N, const RAW_LIMIT: usize = { usize::MAX }> {
     pub budget: &'a mut WalkBudget,
     max_depth: usize,
     pub complete: bool,
-    pub depth_truncated: bool,
     pub nodes: Vec<N>,
     pub lines: Vec<(usize, String)>,
     pub indexed: usize,
@@ -26,7 +25,6 @@ impl<'a, N, const RAW_LIMIT: usize> Walk<'a, N, RAW_LIMIT> {
             budget,
             max_depth,
             complete: true,
-            depth_truncated: false,
             nodes: Vec::new(),
             lines: Vec::new(),
             indexed: 0,
@@ -45,9 +43,8 @@ impl<'a, N, const RAW_LIMIT: usize> Walk<'a, N, RAW_LIMIT> {
     /// Exact fits are complete. Only a discovered node beyond the bound counts
     /// as skipped. A depth refusal applies to this level, not its parent.
     pub fn enter(&mut self, depth: usize, logical_depth: usize) -> bool {
-        if logical_depth > self.max_depth || depth > self.max_depth.max(RAW_LIMIT) {
-            self.depth_truncated = true;
-        } else if self.budget.admit() {
+        let within = logical_depth <= self.max_depth && depth <= self.max_depth.max(RAW_LIMIT);
+        if within && self.budget.admit() {
             return true;
         }
         self.complete = false;

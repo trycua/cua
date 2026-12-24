@@ -36,16 +36,6 @@ pub fn session_schema() -> Value {
     })
 }
 
-/// Canonical lifecycle guidance plus a tool-specific ownership or precedence note.
-pub fn session_schema_with(note: &str) -> Value {
-    let mut schema = session_schema();
-    schema["description"] = Value::String(format!(
-        "{} {note}",
-        cua_driver_contract::MULTI_CALL_SESSION_DESCRIPTION
-    ));
-    schema
-}
-
 /// `delivery_mode` — the best-effort-background ladder rung. The prose varies by
 /// tool (the surface it injects through differs), so callers may pass their own
 /// `description`; the shape is fixed here.

@@ -276,7 +276,7 @@ impl DesktopLane {
         };
         let lease = self.hold(guard);
         if std::ptr::eq(self, desktop_lane()) {
-            crate::desktop_state::desktop().supersede();
+            crate::desktop_state::acquired();
         }
         Ok(DesktopCall(Some(lease)))
     }
@@ -2680,7 +2680,7 @@ impl ToolRegistry {
             if is_physical_desktop_action(name) {
                 dispatch.start_action(target);
             } else if name == "get_window_state" {
-                crate::desktop_state::desktop().observe_target(target);
+                dispatch.start_view(target);
             }
             dispatch
                 .for_target(target)

@@ -179,21 +179,30 @@ pub fn fill_pid_from_token(
     args: &mut serde_json::Value,
     owner_for_token: impl FnOnce(&serde_json::Value) -> TokenOwner,
 ) -> Result<(), ToolResult> {
-    let present = |key: &str| args.get(key).is_some_and(|value| !value.is_null());
-    if present("pid") || !present("element_token") {
+    let Some(pid) = token_target_pid(args, owner_for_token)? else {
         return Ok(());
-    }
-    let owner = owner_for_token(args);
-    // Fail closed: only a token naming a snapshot the runtime still holds may
-    // be turned into a pid, so a stale token never reaches a tool that would
-    // act on it. The refusal still names what is current for that process.
-    let Some(pid) = owner.pid.filter(|_| owner.live) else {
-        return Err(stale_token_without_pid(owner));
     };
     if let Some(object) = args.as_object_mut() {
         object.insert("pid".to_owned(), pid.into());
     }
     Ok(())
+}
+
+/// The read-only version used before the native prompt check. A retired
+/// snapshot may explain a refusal, but can never supply a live target.
+pub(crate) fn token_target_pid(
+    args: &serde_json::Value,
+    owner_for_token: impl FnOnce(&serde_json::Value) -> TokenOwner,
+) -> Result<Option<i32>, ToolResult> {
+    if !args["pid"].is_null() || args["element_token"].is_null() {
+        return Ok(None);
+    }
+    let owner = owner_for_token(args);
+    owner
+        .pid
+        .filter(|_| owner.live)
+        .map(Some)
+        .ok_or_else(|| stale_token_without_pid(owner))
 }
 
 /// [`fill_pid_from_token`] for a caller whose resolver reports only a pid.

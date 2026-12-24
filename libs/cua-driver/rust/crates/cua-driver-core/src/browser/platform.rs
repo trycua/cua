@@ -6,10 +6,8 @@
 //! Core owns schemas, CDP handling, target and tab bindings,
 //! lifecycle cleanup, and correlation. Platform crates own everything
 //! that requires OS identity: process fingerprints, native window
-//! metadata, browser classification, loopback-endpoint ownership, and
-//! explicit endpoint setup. This trait is the entire boundary — a
-//! platform crate implements it without depending on core internals,
-//! and core never reaches into a platform crate.
+//! metadata, profile paths, listener ownership, and native setup actions.
+//! Core correlates these observations and owns each pending setup.
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -530,6 +528,11 @@ pub trait BrowserPlatform: Send + Sync {
             .filter(|endpoint| endpoint.ws_url == expected_ws_url))
     }
 
+    /// Native observations and approved UI actions for Chromium profiles.
+    fn native_profile(&self) -> Option<&dyn super::profile::NativeProfile> {
+        None
+    }
+
     /// Discover an endpoint while handling an explicitly approved
     /// existing-profile request. The default is the ordinary side-effect-free
     /// discovery path. Platforms may additionally return a uniquely proven
@@ -538,8 +541,12 @@ pub trait BrowserPlatform: Send + Sync {
     async fn discover_existing_profile_endpoint(
         &self,
         pid: i64,
-    ) -> Result<Option<OwnedEndpoint>, BrowserRefusal> {
-        self.discover_owned_endpoint(pid).await
+        product: BrowserProduct,
+    ) -> super::profile::Discovery {
+        match self.native_profile() {
+            Some(native) => super::profile::discover(native, pid, product, true).await,
+            None => self.discover_owned_endpoint(pid).await,
+        }
     }
 
     /// Re-prove an endpoint that was already claimed under an existing-profile
@@ -549,9 +556,13 @@ pub trait BrowserPlatform: Send + Sync {
     async fn reprove_existing_profile_endpoint(
         &self,
         pid: i64,
-        _expected_ws_url: &str,
-    ) -> Result<Option<OwnedEndpoint>, BrowserRefusal> {
-        self.discover_existing_profile_endpoint(pid).await
+        product: BrowserProduct,
+        expected_ws_url: &str,
+    ) -> super::profile::Discovery {
+        match self.native_profile() {
+            Some(native) => super::profile::reprove(native, pid, product, expected_ws_url).await,
+            None => self.discover_existing_profile_endpoint(pid, product).await,
+        }
     }
 
     /// Enable an existing Chromium profile's browser-owned DevTools endpoint
@@ -560,22 +571,15 @@ pub trait BrowserPlatform: Send + Sync {
     /// must not restart the browser or modify profile files.
     async fn setup_existing_profile_endpoint(
         &self,
-        _request: ExistingProfileSetupRequest,
-    ) -> Result<ExistingProfileSetupOutcome, BrowserRefusal> {
-        Err(BrowserRefusal::new(
-            super::refusal::BrowserRefusalCode::BrowserRequiresSetup,
-            "automatic existing-profile endpoint setup is not proven on this platform",
-        ))
-    }
-
-    /// Commit a setup transition after core has protocol-proven and claimed
-    /// the correlated browser endpoint. Implementations use this boundary to
-    /// close only the exact temporary setup tab they opened.
-    async fn commit_existing_profile_setup(
-        &self,
-        _request: ExistingProfileSetupRequest,
-    ) -> Result<bool, BrowserRefusal> {
-        Ok(false)
+        request: ExistingProfileSetupRequest,
+    ) -> Result<super::setup::PendingSetup, BrowserRefusal> {
+        let native = self.native_profile().ok_or_else(|| {
+            BrowserRefusal::new(
+                super::refusal::BrowserRefusalCode::BrowserRequiresSetup,
+                "automatic existing-profile endpoint setup is not proven on this platform",
+            )
+        })?;
+        super::setup::begin(native, request).await
     }
 
     /// Restore a browser-owned remote-debugging setting that Cua enabled for
@@ -586,17 +590,6 @@ pub trait BrowserPlatform: Send + Sync {
         _request: ExistingProfileSetupRequest,
     ) -> Result<bool, BrowserRefusal> {
         Ok(false)
-    }
-
-    /// Roll back a setup transition that core could not safely claim. The
-    /// adapter must preserve `error`, adding exact cleanup evidence where
-    /// useful, and must never act on an unproven current tab or control.
-    async fn abort_existing_profile_setup(
-        &self,
-        _request: ExistingProfileSetupRequest,
-        error: BrowserRefusal,
-    ) -> BrowserRefusal {
-        error
     }
 
     /// Close the browser-owned connection prompt that a DevTools connection
@@ -637,7 +630,28 @@ pub trait BrowserPlatform: Send + Sync {
     async fn prepare_endpoint(
         &self,
         request: PrepareRequest,
-    ) -> Result<PrepareOutcome, BrowserRefusal>;
+    ) -> Result<PrepareOutcome, BrowserRefusal> {
+        let Some(pid) = request.pid else {
+            return Err(BrowserRefusal::new(
+                super::refusal::BrowserRefusalCode::BrowserRequiresSetup,
+                "pid-free isolated launch is handled by shared core",
+            ));
+        };
+        if let Some(endpoint) = self.discover_owned_endpoint(pid).await? {
+            return Ok(PrepareOutcome {
+                action: PrepareAction::AlreadyPrepared,
+                prepared_pid: Some(endpoint.ownership.owner_pid),
+                endpoint: Some(endpoint),
+                message: "An owned loopback DevTools endpoint is already available.".to_owned(),
+                side_effects: Default::default(),
+                attachment: None,
+            });
+        }
+        Err(BrowserRefusal::new(
+            super::refusal::BrowserRefusalCode::BrowserRequiresSetup,
+            "No owned endpoint is available. Acting setup is handled by shared core only for a verified driver-owned isolated profile.",
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -812,8 +826,18 @@ mod tests {
                 .copied()
                 .filter(|name| !overridden.contains(*name))
                 .collect();
-            let declared: std::collections::BTreeSet<_> =
-                accepted.iter().map(|(name, _)| *name).collect();
+            // All native adapters opt into the shared discovery and setup
+            // policy. New optional methods still require a per-OS decision.
+            let declared: std::collections::BTreeSet<_> = accepted
+                .iter()
+                .map(|(name, _)| *name)
+                .chain([
+                    "discover_existing_profile_endpoint",
+                    "reprove_existing_profile_endpoint",
+                    "setup_existing_profile_endpoint",
+                    "prepare_endpoint",
+                ])
+                .collect();
             assert_eq!(
                 left_default, declared,
                 "{path}: the BrowserPlatform defaults it leaves in place must match its \

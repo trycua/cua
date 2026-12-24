@@ -8,19 +8,24 @@
 //! revalidates the proof. The WebSocket projects ordered events into
 //! [`state::BrowserState`] without granting access to new targets.
 
+pub mod access;
 mod adapter_support;
 pub mod binding;
 pub mod cdp_ws;
+pub mod consent;
 pub mod engine;
 mod grant;
 mod keyed_gates;
+pub mod listeners;
 pub mod managed_policy;
 #[cfg(test)]
 pub(crate) mod mock_cdp;
 pub mod platform;
 mod prepare;
+pub mod profile;
 mod reconnect;
 pub mod refusal;
+pub mod setup;
 mod setup_descriptor;
 mod state;
 pub mod store;
@@ -30,8 +35,9 @@ pub mod types;
 mod v2_tests;
 
 pub use adapter_support::{
-    fetch_json_version_ws_url, is_electron_app_layout, is_firefox, loopback_websocket_port,
-    node_inspector_ws_url, parse_devtools_active_port,
+    absolute_profile, fetch_json_version_ws_url, has_process_type, is_electron_app_layout,
+    is_firefox, loopback_websocket_port, node_inspector_ws_url, parse_devtools_active_port,
+    unique_profile, user_data_dir_arguments,
 };
 pub use engine::BrowserEngine;
 pub use platform::{

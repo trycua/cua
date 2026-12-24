@@ -42,7 +42,7 @@ check or a preview client asks for. They do not change the state.
 
 ## Rules
 
-EveryState and TLC check these on `live_session.cfg` with deadlock checking
+EveryState checks these on `live_session.cfg` with deadlock checking
 on, and all hold.
 
 | Rule | Meaning |

@@ -1,81 +1,73 @@
 \* SPDX-License-Identifier: MIT
 \* Copyright (c) 2026 Cua AI, Inc.
 ---- MODULE desktop_mode ----
-\* Two tools in one request, on the same target. The host decides whether
-\* focus can be left with the target. A delivery choice can request more
-\* isolation, never less. The native loan is detailed in desktop_state.
+\* Two actions on one target. The desktop_state, desktop_handback and
+\* desktop_watch models refine the protected interval and its release.
 EXTENDS Naturals
 CONSTANT Mutation
-VARIABLES host, optIn, delivery, phase, count, direct, loan, cursor, stopped,
-          epoch, armed, user, undo
-vars == <<host, optIn, delivery, phase, count, direct, loan, cursor, stopped,
-          epoch, armed, user, undo>>
+VARIABLES host, optIn, delivery, phase, count, background, cursor, stopped
+vars == <<host, optIn, delivery, phase, count, background, cursor, stopped>>
 policy == <<host, optIn>>
-watch == <<epoch, armed, user, undo>>
-choices == {"default", "foreground", "background"}
+Idle == [loan |-> "free", watch |-> "off"]
+Isolated(route) == [loan |-> route, watch |-> "armed"]
+direct == IF Mutation = "escalate" /\ delivery = "foreground" THEN TRUE
+          ELSE host = "Foreground" /\ delivery # "background"
+route == IF delivery = "foreground" THEN "borrowed" ELSE "isolated"
+drain == background.loan # "free" /\ (direct \/ background.loan # route)
+
 Init ==
     /\ host \in {"Foreground", "Background"} /\ optIn \in BOOLEAN
     /\ phase = "Choose" /\ delivery = "default" /\ count = 0
-    /\ direct = FALSE /\ loan = "free" /\ cursor = FALSE /\ stopped = FALSE
-    /\ epoch = 1 /\ armed = 0 /\ user = FALSE /\ undo = "none"
-
+    /\ background = Idle /\ cursor = FALSE /\ stopped = FALSE
 Choose ==
-    /\ phase = "Choose" /\ delivery' \in choices
-    /\ direct' = IF Mutation = "escalate" /\ delivery' = "foreground"
-                 THEN TRUE ELSE host = "Foreground" /\ delivery' # "background"
+    /\ phase = "Choose" /\ delivery' \in {"default", "foreground", "background"}
     /\ phase' = "Prepare"
-    /\ UNCHANGED <<policy, count, loan, cursor, stopped, watch>>
+    /\ UNCHANGED <<policy, count, background, cursor, stopped>>
 
-\* Dispatch::prepare can reuse the same isolated route, including a
-\* borrowed foreground. A direct successor MUST drain even that loan.
-route == IF delivery = "foreground" THEN "borrowed" ELSE "isolated"
-drain == loan # "free" /\ (direct \/ loan # route)
+\* The lane stays pinned through restoration. A handoff consumes all
+\* passive authority as well. Direct actions leave Idle unchanged.
 Drain ==
-    /\ phase = "Prepare" /\ drain /\ loan' = "free"
-    /\ UNCHANGED <<policy, delivery, phase, count, direct, cursor, stopped, watch>>
+    /\ phase = "Prepare" /\ drain
+    /\ background' = IF Mutation = "keep_undo" /\ direct
+                     THEN [background EXCEPT !.loan = "free"] ELSE Idle
+    /\ UNCHANGED <<policy, delivery, phase, count, cursor, stopped>>
 Start ==
     /\ phase = "Prepare" /\ (~drain \/ Mutation = "skip_drain")
     /\ phase' = "Ready"
-    /\ loan' = IF direct /\ Mutation # "guard_direct" THEN loan ELSE route
+    /\ background' = IF direct /\ Mutation # "guard_direct" THEN background ELSE Isolated(route)
     /\ cursor' = (~direct \/ optIn \/ Mutation = "always_draw")
-    /\ epoch' = IF direct /\ Mutation # "keep_undo" THEN epoch + 1 ELSE epoch
-    /\ armed' = IF direct THEN armed ELSE epoch
-    /\ user' = (direct /\ user)
-    /\ UNCHANGED <<policy, delivery, count, direct, stopped, undo>>
+    /\ UNCHANGED <<policy, delivery, count, stopped>>
 
-\* A matching late notification can arrive after the protected worker
-\* returned. The epoch and a latched user decision veto its compensation.
+\* A user switch retires an isolated action's authority permanently.
 UserSwitch ==
-    /\ armed # 0 /\ ~user /\ user' = TRUE
-    /\ UNCHANGED <<policy, delivery, phase, count, direct, loan, cursor, stopped,
-                   epoch, armed, undo>>
+    /\ background.watch = "armed"
+    /\ background' = [background EXCEPT !.watch = "left"]
+    /\ UNCHANGED <<policy, delivery, phase, count, cursor, stopped>>
 Compensate ==
-    /\ armed = epoch /\ (~user \/ Mutation = "ignore_user")
-    /\ undo' = CASE user -> "after user"
-                    [] direct /\ phase \in {"Ready", "Sent"} -> "after handoff"
-                    [] OTHER -> "allowed"
-    /\ UNCHANGED <<policy, delivery, phase, count, direct, loan, cursor, stopped,
-                   epoch, armed, user>>
+    /\ background.watch = "armed" \/ (background.watch = "left" /\ Mutation = "ignore_user")
+    /\ background' = IF background.watch = "left"
+                     THEN [background EXCEPT !.watch = "overridden"] ELSE background
+    /\ UNCHANGED <<policy, delivery, phase, count, cursor, stopped>>
 Send ==
     /\ phase = "Ready" /\ (~stopped \/ Mutation = "ignore_stop")
     /\ phase' = "Sent" /\ count' = count + 1
-    /\ UNCHANGED <<policy, delivery, direct, loan, cursor, stopped, watch>>
+    /\ UNCHANGED <<policy, delivery, background, cursor, stopped>>
 Cancel ==
     /\ phase = "Ready" /\ ~stopped /\ stopped' = TRUE
-    /\ UNCHANGED <<policy, delivery, phase, count, direct, loan, cursor, watch>>
+    /\ UNCHANGED <<policy, delivery, phase, count, background, cursor>>
 NextTool ==
     /\ phase = "Sent" /\ count < 2 /\ phase' = "Choose"
-    /\ UNCHANGED <<policy, delivery, count, direct, loan, cursor, stopped, watch>>
+    /\ UNCHANGED <<policy, delivery, count, background, cursor, stopped>>
 Done == (stopped \/ (phase = "Sent" /\ count = 2)) /\ UNCHANGED vars
 Next == Choose \/ Drain \/ Start \/ Send \/ NextTool \/ Cancel \/ Done \/ UserSwitch \/ Compensate
 Spec == Init /\ [][Next]_vars
 
 IsolatedByHost == direct => (host = "Foreground" /\ delivery # "background")
 Ready == phase \in {"Ready", "Sent"}
-NoLoan == Ready /\ direct => loan = "free"
-Protected == Ready /\ ~direct => loan = route
+NoLoan == Ready /\ direct => background.loan = "free"
+Protected == Ready /\ ~direct => background.loan = route
 OptInOnly == Ready /\ direct /\ cursor => optIn
-UserWins == undo # "after user"
-NoLateUndo == undo # "after handoff"
+UserWins == background.watch # "overridden"
+NoLateUndo == Ready /\ direct => background.watch = "off"
 StopWins == phase = "Sent" => ~stopped
 ====

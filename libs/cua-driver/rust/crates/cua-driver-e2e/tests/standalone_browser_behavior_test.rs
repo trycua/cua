@@ -1236,6 +1236,21 @@ fn launch_browser_with_html(spec: &BrowserSpec, label: &str, html: String) -> Br
     launch_browser_with_driver(spec, label, html, spawn_driver(label))
 }
 
+fn browser_profile(prefix: &str) -> tempfile::TempDir {
+    let mut profile = tempfile::Builder::new();
+    // Linux must corroborate Helium's packed command line with a private
+    // profile and its live SingletonSocket, even on hosts with umask 0002.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        profile.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    profile
+        .prefix(prefix)
+        .tempdir()
+        .expect("create browser profile")
+}
+
 fn launch_browser_with_driver(
     spec: &BrowserSpec,
     label: &str,
@@ -1243,10 +1258,7 @@ fn launch_browser_with_driver(
     mut driver: McpDriver,
 ) -> BrowserFixture {
     let server = BrowserFixtureServer::start(&html);
-    let profile = tempfile::Builder::new()
-        .prefix("cua-e2e browser-")
-        .tempdir()
-        .expect("create isolated browser profile");
+    let profile = browser_profile("cua-e2e browser-");
     // Helium attachment requires the browser-written exact endpoint file.
     let launch_port = if spec.name == "helium" {
         0
@@ -1306,10 +1318,7 @@ fn launch_browser_with_driver(
 fn launch_unprepared_browser(spec: &BrowserSpec, label: &str) -> BrowserFixture {
     let mut driver = spawn_driver(label);
     let server = BrowserFixtureServer::start(&standalone_fixture_html());
-    let profile = tempfile::Builder::new()
-        .prefix("cua-e2e-existing-browser-")
-        .tempdir()
-        .expect("create existing browser profile");
+    let profile = browser_profile("cua-e2e-existing-browser-");
     let before = window_ids(&mut driver);
     let mut command = command_for_unprepared_browser(
         spec,
@@ -3200,10 +3209,7 @@ fn run_generic_wayland_existing_profile_refusal(spec: &BrowserSpec) {
         |evidence| {
             let mut driver = spawn_driver(&scenario);
             let server = BrowserFixtureServer::start(&standalone_fixture_html());
-            let profile = tempfile::Builder::new()
-                .prefix("cua-e2e-generic-wayland-browser-")
-                .tempdir()
-                .expect("create generic Wayland browser profile");
+            let profile = browser_profile("cua-e2e-generic-wayland-browser-");
             let mut command = command_for_unprepared_browser(
                 spec,
                 profile.path(),

@@ -3,16 +3,12 @@
 
 //! Exact Linux AT-SPI setup for Chromium existing-profile attachment.
 
-use std::time::{Duration, Instant};
-use std::{
-    collections::HashMap,
-    sync::{Mutex, OnceLock},
-};
-
+use cua_driver_core::browser::setup::TemporaryTab;
 use cua_driver_core::browser::{
     BrowserProduct, BrowserRefusal, BrowserRefusalCode, BrowserSetupDescriptor,
-    EXISTING_PROFILE_SETUP_READY_TIMEOUT,
+    ExistingProfileSetupOutcome, EXISTING_PROFILE_SETUP_READY_TIMEOUT,
 };
+use std::time::{Duration, Instant};
 
 use crate::atspi::AtspiNode;
 use crate::interaction::{session_policy, with_target_foreground};
@@ -30,11 +26,6 @@ fn field_equals(node: &AtspiNode, expected: &str) -> bool {
     .any(|value| value.trim().eq_ignore_ascii_case(expected))
 }
 
-fn role_is(node: &AtspiNode, accepted: &[&str]) -> bool {
-    let role = node.role.trim().to_ascii_lowercase();
-    accepted.iter().any(|candidate| role == *candidate)
-}
-
 /// The browser's own editable fields: native (outside every web document),
 /// actionable and enabled. Chromium localizes the omnibox name ("Address and
 /// search bar", "Adress- und Suchleiste", ...), so the field is found by
@@ -42,7 +33,7 @@ fn role_is(node: &AtspiNode, accepted: &[&str]) -> bool {
 fn native_fields(nodes: &[AtspiNode]) -> impl Iterator<Item = &AtspiNode> {
     nodes.iter().filter(|node| {
         !node.in_web_content
-            && role_is(node, &["entry", "text"])
+            && node.role_is(&["entry", "text"])
             && !node.actions.is_empty()
             && node.enabled != Some(false)
             && node.element_index.is_some()
@@ -55,7 +46,7 @@ fn native_fields(nodes: &[AtspiNode]) -> impl Iterator<Item = &AtspiNode> {
 fn document_uris(nodes: &[AtspiNode]) -> Vec<&str> {
     nodes
         .iter()
-        .filter(|node| role_is(node, &["document web", "document frame"]))
+        .filter(|node| node.role_is(&["document web", "document frame"]))
         .filter_map(|node| node.document_uri.as_deref())
         .map(str::trim)
         .filter(|uri| !uri.is_empty())
@@ -88,11 +79,11 @@ fn setup_page_proven(
     });
     let exact_url = native_fields(nodes).any(|node| omnibox_holds_setup_url(node, descriptor));
     let exact_heading = nodes.iter().any(|node| {
-        role_is(node, &["heading", "section", "static"])
+        node.role_is(&["heading", "section", "static"])
             && field_equals(node, descriptor.page_heading)
     });
     let exact_page = nodes.iter().any(|node| {
-        role_is(node, &["document web", "document frame"])
+        node.role_is(&["document web", "document frame"])
             && descriptor
                 .page_titles
                 .iter()
@@ -116,7 +107,7 @@ fn exact_setup_checkbox<'a>(
     let matches = nodes
         .iter()
         .filter(|node| {
-            role_is(node, &["check box", "checkbox"])
+            node.role_is(&["check box", "checkbox"])
                 && field_equals(node, descriptor.checkbox_label)
                 && !node.actions.is_empty()
                 && node.enabled != Some(false)
@@ -131,13 +122,6 @@ fn exact_setup_checkbox<'a>(
             "multiple exact remote-debugging checkboxes were exposed",
         )),
     }
-}
-
-fn setup_not_ready_message(descriptor: &BrowserSetupDescriptor) -> String {
-    format!(
-        "the exact {} remote-debugging setup page did not become ready; on Linux, existing-profile setup requires the browser's complete AT-SPI tree (turn the accessibility bus on and restart the browser, or launch it with --force-renderer-accessibility)",
-        descriptor.product_name
-    )
 }
 
 fn close_tab(pid: u32, window_id: u64) -> anyhow::Result<()> {
@@ -347,7 +331,7 @@ fn trusted_setup_navigation(
         let arrived = match document_is_setup_page(&tree.nodes, descriptor) {
             Some(exact_document) => exact_document,
             None => tree.nodes.iter().any(|node| {
-                role_is(node, &["document web", "document frame"])
+                node.role_is(&["document web", "document frame"])
                     && descriptor
                         .page_titles
                         .iter()
@@ -361,7 +345,7 @@ fn trusted_setup_navigation(
             let landed = tree
                 .nodes
                 .iter()
-                .find(|node| role_is(node, &["document web", "document frame"]))
+                .find(|node| node.role_is(&["document web", "document frame"]))
                 .and_then(|node| node.name.clone())
                 .unwrap_or_else(|| "no document".to_owned());
             anyhow::bail!(
@@ -417,16 +401,15 @@ pub struct SetupUiHandle {
     trusted_setup_navigation: bool,
     enable_attempted: bool,
     trusted_checkbox_fallback_attempted: bool,
-    pub opened_setup_page: bool,
-    pub enabled_remote_debugging: bool,
-    pub focused_setup_address_field: bool,
-    pub foregrounded_window: bool,
-    pub injected_global_input: bool,
+    pub effects: ExistingProfileSetupOutcome,
 }
 
-impl SetupUiHandle {
+impl TemporaryTab for SetupUiHandle {
+    fn effects(&self) -> &ExistingProfileSetupOutcome {
+        &self.effects
+    }
     fn rollback_remote_debugging(&mut self) -> bool {
-        if !self.enabled_remote_debugging {
+        if !self.effects.enabled_remote_debugging {
             return true;
         }
         let tree = crate::atspi::walk_tree(self.pid, self.window_id, None);
@@ -441,114 +424,17 @@ impl SetupUiHandle {
                     crate::atspi::perform_action_walked(self.pid, self.window_id, node).is_ok()
                 });
         if restored {
-            self.enabled_remote_debugging = false;
+            self.effects.enabled_remote_debugging = false;
         }
         restored
     }
 
-    pub fn abort(mut self, error: BrowserRefusal) -> BrowserRefusal {
-        let enabled_remote_debugging = self.enabled_remote_debugging;
-        let restored_remote_debugging = self.rollback_remote_debugging();
-        let opened_setup_page = self.opened_setup_page;
-        let focused_setup_address_field = self.focused_setup_address_field;
-        let foregrounded_window = self.foregrounded_window;
-        let injected_global_input = self.injected_global_input;
-        let closed_setup_page = self.close().unwrap_or(false);
-        let mut error = error;
-        let cause = error.detail.take();
-        error.with_detail(serde_json::json!({
-            "setup_side_effects": {
-                "opened_setup_page": opened_setup_page,
-                "closed_setup_page": closed_setup_page,
-                "focused_setup_address_field": focused_setup_address_field,
-                "enabled_remote_debugging": enabled_remote_debugging,
-                "foregrounded_window": foregrounded_window,
-                "injected_global_input": injected_global_input,
-                "restored_remote_debugging": restored_remote_debugging,
-            },
-            "cause": cause,
-        }))
-    }
-
-    pub fn close_for_success(mut self) -> Result<Option<bool>, BrowserRefusal> {
-        if !self.opened_setup_page {
-            return Ok(None);
-        }
+    fn setup_page_active(&self) -> bool {
         let tree = crate::atspi::walk_tree(self.pid, self.window_id, None);
-        if !setup_page_proven(&tree.nodes, self.descriptor, self.trusted_setup_navigation) {
-            let error = BrowserRefusal::new(
-                BrowserRefusalCode::BrowserWrongTargetRefused,
-                "the temporary setup page was no longer exact before cleanup",
-            );
-            return Err(self.abort(error));
-        }
-        if let Err(error) = close_tab(self.pid, self.window_id) {
-            let error = BrowserRefusal::new(
-                BrowserRefusalCode::BrowserWrongTargetRefused,
-                format!("could not close the exact temporary setup tab: {error}"),
-            );
-            return Err(self.abort(error));
-        }
-        self.opened_setup_page = false;
-        Ok(Some(true))
+        setup_page_proven(&tree.nodes, self.descriptor, self.trusted_setup_navigation)
     }
-
-    pub fn close(self) -> Option<bool> {
-        if !self.opened_setup_page {
-            return None;
-        }
-        let tree = crate::atspi::walk_tree(self.pid, self.window_id, None);
-        Some(
-            setup_page_proven(&tree.nodes, self.descriptor, self.trusted_setup_navigation)
-                && close_tab(self.pid, self.window_id).is_ok(),
-        )
-    }
-}
-
-type PendingSetupKey = (u32, u64);
-
-fn pending_setups() -> &'static Mutex<HashMap<PendingSetupKey, SetupUiHandle>> {
-    static PENDING: OnceLock<Mutex<HashMap<PendingSetupKey, SetupUiHandle>>> = OnceLock::new();
-    PENDING.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-pub fn retain_pending(
-    pid: u32,
-    window_id: u64,
-    handle: SetupUiHandle,
-) -> Result<(), BrowserRefusal> {
-    let mut pending = pending_setups().lock().unwrap();
-    if pending.contains_key(&(pid, window_id)) {
-        drop(pending);
-        return Err(handle.abort(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserBindingAmbiguous,
-            "another approved browser setup is already pending for this exact window",
-        )));
-    }
-    pending.insert((pid, window_id), handle);
-    Ok(())
-}
-
-pub fn commit_pending(pid: u32, window_id: u64) -> Result<bool, BrowserRefusal> {
-    let handle = pending_setups()
-        .lock()
-        .unwrap()
-        .remove(&(pid, window_id))
-        .ok_or_else(|| {
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserBindingStale,
-                "the exact pending browser setup cleanup handle is missing",
-            )
-        })?;
-    Ok(handle.close_for_success()?.unwrap_or(false))
-}
-
-pub fn abort_pending(pid: u32, window_id: u64, error: BrowserRefusal) -> BrowserRefusal {
-    match pending_setups().lock().unwrap().remove(&(pid, window_id)) {
-        Some(handle) => handle.abort(error),
-        None => error.with_detail(serde_json::json!({
-            "setup_cleanup": "the exact pending browser setup cleanup handle was missing"
-        })),
+    fn close_tab(&mut self) -> anyhow::Result<()> {
+        close_tab(self.pid, self.window_id)
     }
 }
 
@@ -567,11 +453,13 @@ fn open_setup_page(
         trusted_setup_navigation: true,
         enable_attempted: false,
         trusted_checkbox_fallback_attempted: false,
-        opened_setup_page: true,
-        enabled_remote_debugging: false,
-        focused_setup_address_field: true,
-        foregrounded_window: true,
-        injected_global_input: true,
+        effects: ExistingProfileSetupOutcome {
+            opened_setup_page: true,
+            focused_setup_address_field: true,
+            foregrounded_window: true,
+            injected_global_input: true,
+            ..Default::default()
+        },
     };
     if let Err(error) = trusted_setup_navigation(pid, window_id, descriptor, clipboard) {
         return Err(handle.abort(BrowserRefusal::new(
@@ -601,11 +489,7 @@ fn set_remote_debugging(
             trusted_setup_navigation: false,
             enable_attempted: false,
             trusted_checkbox_fallback_attempted: false,
-            opened_setup_page: false,
-            enabled_remote_debugging: false,
-            focused_setup_address_field: false,
-            foregrounded_window: false,
-            injected_global_input: false,
+            effects: Default::default(),
         }
     } else {
         open_setup_page(
@@ -626,9 +510,9 @@ fn set_remote_debugging(
             Ok(Some(node)) => match node.checked.and_then(CheckedState::as_bool) {
                 Some(state) if state == desired_enabled => {
                     if desired_enabled && handle.enable_attempted {
-                        handle.enabled_remote_debugging = true;
+                        handle.effects.enabled_remote_debugging = true;
                     } else if !desired_enabled {
-                        handle.enabled_remote_debugging = false;
+                        handle.effects.enabled_remote_debugging = false;
                     }
                     return Ok(handle);
                 }
@@ -651,7 +535,7 @@ fn set_remote_debugging(
                         && !handle.trusted_checkbox_fallback_attempted =>
                 {
                     handle.trusted_checkbox_fallback_attempted = true;
-                    handle.foregrounded_window = true;
+                    handle.effects.foregrounded_window = true;
                     let trusted_navigation = handle.trusted_setup_navigation;
                     let clicked = with_target_foreground(
                         pid,
@@ -730,7 +614,7 @@ fn set_remote_debugging(
                         },
                     );
                     match clicked {
-                        Ok(injected) => handle.injected_global_input |= injected,
+                        Ok(injected) => handle.effects.injected_global_input |= injected,
                         Err(error) => {
                             return Err(handle.abort(BrowserRefusal::new(
                                 BrowserRefusalCode::BrowserWrongTargetRefused,
@@ -753,10 +637,9 @@ fn set_remote_debugging(
             Err(error) => return Err(handle.abort(error)),
         }
         if Instant::now() >= deadline {
-            return Err(handle.abort(BrowserRefusal::new(
-                BrowserRefusalCode::BrowserWrongTargetRefused,
-                setup_not_ready_message(descriptor),
-            )));
+            let mut error = descriptor.setup_not_ready();
+            error.message.push_str(" On Linux, existing-profile setup requires the browser's complete AT-SPI tree. Turn the accessibility bus on and restart the browser, or launch it with --force-renderer-accessibility.");
+            return Err(handle.abort(error));
         }
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -775,8 +658,8 @@ pub fn disable(
     window_id: u64,
     descriptor: &'static BrowserSetupDescriptor,
 ) -> Result<bool, BrowserRefusal> {
-    let handle = set_remote_debugging(pid, window_id, descriptor, false)?;
-    Ok(handle.close().unwrap_or(false))
+    let mut handle = set_remote_debugging(pid, window_id, descriptor, false)?;
+    Ok(handle.close().ok().flatten().unwrap_or(false))
 }
 
 #[cfg(test)]

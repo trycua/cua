@@ -3,18 +3,15 @@
 
 //! Exact macOS setup for Chrome's per-instance remote-debugging toggle.
 
-use std::time::{Duration, Instant};
-use std::{
-    collections::HashMap,
-    sync::{Mutex, OnceLock},
-};
-
-use core_foundation::base::{CFEqual, CFRelease, CFRetain, CFTypeRef};
+use super::BrowserTree;
+use crate::ax::snapshot::RetainedElement;
+use core_foundation::base::{CFEqual, CFRelease, CFTypeRef};
 use cua_driver_core::browser::{
     BrowserProduct, BrowserRefusal, BrowserRefusalCode, BrowserSetupDescriptor,
-    EXISTING_PROFILE_SETUP_READY_TIMEOUT,
+    ExistingProfileSetupOutcome, EXISTING_PROFILE_SETUP_READY_TIMEOUT,
 };
 use cua_driver_core::security_prompt::PromptInput;
+use std::time::{Duration, Instant};
 
 use crate::ax::bindings::{
     copy_binary_attr, copy_string_attr, element_screen_center, focused_element_of_pid,
@@ -145,12 +142,6 @@ fn has_action(node: &AXNode, action: &str) -> bool {
     node.actions.iter().any(|value| value == action)
 }
 
-fn release_actionable_nodes(nodes: &[AXNode]) {
-    for node in nodes.iter().filter(|node| node.element_index.is_some()) {
-        unsafe { CFRelease(node.element_ptr as CFTypeRef) };
-    }
-}
-
 // Keep the first occurrence and its tree position for scoped child lookups.
 fn distinct_elements<'a>(
     nodes: impl IntoIterator<Item = (usize, &'a AXNode)>,
@@ -248,13 +239,17 @@ fn initial_setup_tree(
     pid: i32,
     window_id: u32,
     descriptor: &BrowserSetupDescriptor,
-) -> TreeWalkResult {
-    let native = walk_native_chrome_bounded(pid, window_id, DEFAULT_MAX_ELEMENTS);
+) -> BrowserTree {
+    let native = BrowserTree(walk_native_chrome_bounded(
+        pid,
+        window_id,
+        DEFAULT_MAX_ELEMENTS,
+    ));
     if !omnibox_reads_setup_url(&native.nodes, descriptor) {
         return native;
     }
-    release_actionable_nodes(&native.nodes);
-    walk_tree(pid, Some(window_id), None)
+    drop(native);
+    BrowserTree(walk_tree(pid, Some(window_id), None))
 }
 
 /// Dia's AppleScript id for the one AX window in `nodes` (`bigBrowserWindow_<id>`).
@@ -982,15 +977,12 @@ fn new_tab_close_button(
     before: &[AXNode],
     after: &TreeWalkResult,
     descriptor: &BrowserSetupDescriptor,
-) -> Result<Option<usize>, BrowserRefusal> {
+) -> Result<Option<RetainedElement>, BrowserRefusal> {
     if after.truncated {
         return Ok(None);
     }
     let element = select_new_tab_close_button(before, &after.nodes, is_same_element, descriptor)?;
-    if let Some(element) = element {
-        unsafe { CFRetain(element as CFTypeRef) };
-    }
-    Ok(element)
+    Ok(element.map(|ptr| unsafe { RetainedElement::retain(ptr) }))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1458,7 +1450,7 @@ fn press_pixel_checkbox(
                 anyhow::bail!("the approved browser lost foreground before the setup click");
             }
         }
-        let current = walk_tree(pid, Some(window_id), None);
+        let current = BrowserTree(walk_tree(pid, Some(window_id), None));
         let validation = (|| {
             if current.truncated
                 || !navigation_committed
@@ -1499,7 +1491,7 @@ fn press_pixel_checkbox(
             }
             Ok(refreshed)
         })();
-        release_actionable_nodes(&current.nodes);
+        drop(current);
         let refreshed = validation?;
         if matches!(
             delivery,
@@ -1556,15 +1548,15 @@ fn toggle_checkbox_by_keyboard(
             _ => None,
         }
     };
-    let mut tree = walk_tree(pid, Some(window_id), None);
+    let mut tree = BrowserTree(walk_tree(pid, Some(window_id), None));
     let mut checkbox = find(&tree);
     if checkbox.is_none() {
-        release_actionable_nodes(&tree.nodes);
-        tree = walk_tree(pid, None, None);
+        drop(tree);
+        tree = BrowserTree(walk_tree(pid, None, None));
         checkbox = find(&tree);
     }
     let Some(checkbox) = checkbox else {
-        release_actionable_nodes(&tree.nodes);
+        drop(tree);
         return false;
     };
     let toggled = with_background_key_window(pid, window_id, || {
@@ -1572,7 +1564,7 @@ fn toggle_checkbox_by_keyboard(
         std::thread::sleep(Duration::from_millis(60));
         focused == kAXErrorSuccess && crate::input::keyboard::press_key(pid, "space", &[]).is_ok()
     });
-    release_actionable_nodes(&tree.nodes);
+    drop(tree);
     std::thread::sleep(Duration::from_millis(150));
     toggled
 }
@@ -1590,7 +1582,7 @@ fn checkbox_state(value: Option<bool>) -> Result<CheckboxState, BrowserRefusal> 
 
 pub struct SetupUiHandle {
     descriptor: &'static BrowserSetupDescriptor,
-    close_button: Option<usize>,
+    close_button: Option<RetainedElement>,
     dia_tab: Option<(String, String)>,
     enable_attempted: bool,
     trusted_checkbox_fallback_attempted: bool,
@@ -1599,12 +1591,7 @@ pub struct SetupUiHandle {
     setup_navigation_committed: bool,
     remote_debugging_mutation_possible: bool,
     pixel_checkbox: Option<PixelCheckbox>,
-    pub opened_setup_page: bool,
-    pub enabled_remote_debugging: bool,
-    pub used_bounded_pixel_fallback: bool,
-    pub focused_setup_address_field: bool,
-    pub foregrounded_window: bool,
-    pub injected_global_input: bool,
+    pub effects: ExistingProfileSetupOutcome,
 }
 
 fn remote_debugging_cleanup_required(enabled: bool, mutation_possible: bool) -> bool {
@@ -1614,7 +1601,7 @@ fn remote_debugging_cleanup_required(enabled: bool, mutation_possible: bool) -> 
 impl SetupUiHandle {
     fn rollback_remote_debugging(&mut self, pid: i32, window_id: u32) -> bool {
         if !remote_debugging_cleanup_required(
-            self.enabled_remote_debugging,
+            self.effects.enabled_remote_debugging,
             self.remote_debugging_mutation_possible,
         ) {
             return true;
@@ -1623,7 +1610,7 @@ impl SetupUiHandle {
         let mut pressed_rollback = false;
         let mut trusted_fallback_attempted = false;
         loop {
-            let tree = walk_tree(pid, Some(window_id), None);
+            let tree = BrowserTree(walk_tree(pid, Some(window_id), None));
             let checkbox = exact_setup_checkbox(&tree, self.descriptor);
             let result = match checkbox {
                 Ok(Some(element)) if self.descriptor.product == BrowserProduct::Dia => {
@@ -1633,8 +1620,8 @@ impl SetupUiHandle {
                         Some(true) if pressed_rollback => None,
                         Some(true) => {
                             pressed_rollback = true;
-                            self.foregrounded_window = true;
-                            self.injected_global_input = true;
+                            self.effects.foregrounded_window = true;
+                            self.effects.injected_global_input = true;
                             let clicked = click_dia_checkbox(
                                 pid,
                                 window_id,
@@ -1643,7 +1630,7 @@ impl SetupUiHandle {
                                 self.dia_tab.as_ref(),
                                 self.descriptor,
                             );
-                            release_actionable_nodes(&tree.nodes);
+                            drop(tree);
                             if clicked.is_err() {
                                 return false;
                             }
@@ -1672,12 +1659,12 @@ impl SetupUiHandle {
                                 let center =
                                     unsafe { element_screen_center(element as AXUIElementRef) };
                                 trusted_fallback_attempted = true;
-                                release_actionable_nodes(&tree.nodes);
+                                drop(tree);
                                 let Some((x, y)) = center else {
                                     return false;
                                 };
-                                self.foregrounded_window = true;
-                                self.injected_global_input = true;
+                                self.effects.foregrounded_window = true;
+                                self.effects.injected_global_input = true;
                                 let restored = foreground_click(
                                     pid,
                                     window_id,
@@ -1706,7 +1693,7 @@ impl SetupUiHandle {
                         self.setup_navigation_committed,
                     );
                     if matches!(pixel_checkbox, Ok(Some(_))) {
-                        self.used_bounded_pixel_fallback = true;
+                        self.effects.used_bounded_pixel_fallback = true;
                     }
                     match pixel_checkbox {
                         Ok(Some(
@@ -1726,8 +1713,8 @@ impl SetupUiHandle {
                                 Some(false)
                             } else {
                                 trusted_fallback_attempted = true;
-                                release_actionable_nodes(&tree.nodes);
-                                self.injected_global_input = true;
+                                drop(tree);
+                                self.effects.injected_global_input = true;
                                 match press_pixel_checkbox(
                                     pid,
                                     window_id,
@@ -1735,7 +1722,7 @@ impl SetupUiHandle {
                                     self.descriptor,
                                     self.setup_navigation_committed,
                                 ) {
-                                    Ok(fronted) => self.foregrounded_window |= fronted,
+                                    Ok(fronted) => self.effects.foregrounded_window |= fronted,
                                     Err(_) => return false,
                                 }
                                 std::thread::sleep(Duration::from_millis(100));
@@ -1748,10 +1735,10 @@ impl SetupUiHandle {
                 }
                 Err(_) => Some(false),
             };
-            release_actionable_nodes(&tree.nodes);
+            drop(tree);
             if let Some(done) = result {
                 if done {
-                    self.enabled_remote_debugging = false;
+                    self.effects.enabled_remote_debugging = false;
                     self.remote_debugging_mutation_possible = false;
                 }
                 return done;
@@ -1764,30 +1751,13 @@ impl SetupUiHandle {
     }
 
     pub fn abort(mut self, pid: i32, window_id: u32, error: BrowserRefusal) -> BrowserRefusal {
-        let enabled_remote_debugging =
-            self.enabled_remote_debugging || self.remote_debugging_mutation_possible;
-        let restored_remote_debugging = self.rollback_remote_debugging(pid, window_id);
-        let used_bounded_pixel_fallback = self.used_bounded_pixel_fallback;
-        let opened_setup_page = self.opened_setup_page;
-        let focused_setup_address_field = self.focused_setup_address_field;
-        let foregrounded_window = self.foregrounded_window;
-        let injected_global_input = self.injected_global_input;
-        let closed_setup_page = self.close().unwrap_or(false);
-        let mut error = error;
-        let cause = error.detail.take();
-        error.with_detail(serde_json::json!({
-            "setup_side_effects": {
-                "opened_setup_page": opened_setup_page,
-                "closed_setup_page": closed_setup_page,
-                "focused_setup_address_field": focused_setup_address_field,
-                "enabled_remote_debugging": enabled_remote_debugging,
-                "used_bounded_pixel_fallback": used_bounded_pixel_fallback,
-                "foregrounded_window": foregrounded_window,
-                "injected_global_input": injected_global_input,
-                "restored_remote_debugging": restored_remote_debugging,
-            },
-            "cause": cause,
-        }))
+        let enabled =
+            self.effects.enabled_remote_debugging || self.remote_debugging_mutation_possible;
+        let restored = self.rollback_remote_debugging(pid, window_id);
+        // A bounded fallback used for restoration is observable, too.
+        self.effects.enabled_remote_debugging = enabled;
+        self.effects.closed_setup_page = self.close().unwrap_or(false);
+        self.effects.rollback_error(error, restored)
     }
 
     pub fn close_for_success(
@@ -1814,8 +1784,7 @@ impl SetupUiHandle {
         let Some(element) = self.close_button.take() else {
             return Ok(None);
         };
-        let result = unsafe { perform_action(element as AXUIElementRef, "AXPress") };
-        unsafe { CFRelease(element as CFTypeRef) };
+        let result = unsafe { perform_action(element.as_ptr() as AXUIElementRef, "AXPress") };
         if result == kAXErrorSuccess {
             return Ok(Some(true));
         }
@@ -1835,383 +1804,243 @@ impl SetupUiHandle {
 
     /// Close the temporary setup tab. `None` means the approved window was
     /// already displaying the exact setup page and no tab was opened.
-    pub fn close(mut self) -> Option<bool> {
+    fn close(&mut self) -> Option<bool> {
         if let Some((window, tab)) = self.dia_tab.take() {
             return Some(close_dia_tab(&window, &tab));
         }
         let element = self.close_button.take()?;
-        let result = unsafe { perform_action(element as AXUIElementRef, "AXPress") };
-        unsafe { CFRelease(element as CFTypeRef) };
+        let result = unsafe { perform_action(element.as_ptr() as AXUIElementRef, "AXPress") };
         Some(result == kAXErrorSuccess)
     }
 }
 
 impl Drop for SetupUiHandle {
     fn drop(&mut self) {
-        if let Some((window, tab)) = self.dia_tab.take() {
-            close_dia_tab(&window, &tab);
-        }
-        if let Some(element) = self.close_button.take() {
-            let _ = unsafe { perform_action(element as AXUIElementRef, "AXPress") };
-            unsafe { CFRelease(element as CFTypeRef) };
-        }
+        self.close();
     }
 }
 
-type PendingSetupKey = (i32, u32);
-
-fn pending_setups() -> &'static Mutex<HashMap<PendingSetupKey, SetupUiHandle>> {
-    static PENDING: OnceLock<Mutex<HashMap<PendingSetupKey, SetupUiHandle>>> = OnceLock::new();
-    PENDING.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-pub fn retain_pending(
-    pid: i32,
-    window_id: u32,
-    handle: SetupUiHandle,
-) -> Result<(), BrowserRefusal> {
-    let mut pending = pending_setups().lock().unwrap();
-    if pending.contains_key(&(pid, window_id)) {
-        drop(pending);
-        return Err(handle.abort(
-            pid,
-            window_id,
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserBindingAmbiguous,
-                "another approved browser setup is already pending for this exact window",
-            ),
-        ));
-    }
-    pending.insert((pid, window_id), handle);
-    Ok(())
-}
-
-pub fn commit_pending(pid: i32, window_id: u32) -> Result<bool, BrowserRefusal> {
-    let handle = pending_setups()
-        .lock()
-        .unwrap()
-        .remove(&(pid, window_id))
-        .ok_or_else(|| {
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserBindingStale,
-                "the exact pending browser setup cleanup handle is missing",
-            )
-        })?;
-    Ok(handle.close_for_success(pid, window_id)?.unwrap_or(false))
-}
-
-pub fn abort_pending(pid: i32, window_id: u32, error: BrowserRefusal) -> BrowserRefusal {
-    match pending_setups().lock().unwrap().remove(&(pid, window_id)) {
-        Some(handle) => handle.abort(pid, window_id, error),
-        None => error.with_detail(serde_json::json!({
-            "setup_cleanup": "the exact pending browser setup cleanup handle was missing"
-        })),
-    }
-}
-
-fn set_remote_debugging(
+fn prepare_setup_tab(
     pid: i32,
     window_id: u32,
     descriptor: &'static BrowserSetupDescriptor,
-    desired_enabled: bool,
+    budget: &SetupDeadline,
 ) -> Result<SetupUiHandle, BrowserRefusal> {
-    let budget = SetupDeadline::start();
     let initial = initial_setup_tree(pid, window_id, descriptor);
-    let initial_checkbox = exact_setup_checkbox(&initial, descriptor);
-    let mut handle = match initial_checkbox {
-        Ok(Some(_)) => SetupUiHandle {
-            descriptor,
-            close_button: None,
-            dia_tab: None,
-            enable_attempted: false,
-            trusted_checkbox_fallback_attempted: false,
-            pixel_checkbox_attempts: 0,
-            last_pixel_checkbox_attempt: None,
-            setup_navigation_committed: false,
-            remote_debugging_mutation_possible: false,
-            pixel_checkbox: None,
-            opened_setup_page: false,
-            enabled_remote_debugging: false,
-            used_bounded_pixel_fallback: false,
-            focused_setup_address_field: false,
-            foregrounded_window: false,
-            injected_global_input: false,
-        },
-        Ok(None) if descriptor.product == BrowserProduct::Dia => {
-            let opened = open_dia_setup_tab(&initial.nodes, descriptor);
-            release_actionable_nodes(&initial.nodes);
-            SetupUiHandle {
-                descriptor,
-                close_button: None,
-                dia_tab: Some(opened?),
-                enable_attempted: false,
-                trusted_checkbox_fallback_attempted: false,
-                pixel_checkbox_attempts: 0,
-                last_pixel_checkbox_attempt: None,
-                setup_navigation_committed: false,
-                remote_debugging_mutation_possible: false,
-                pixel_checkbox: None,
-                opened_setup_page: true,
-                enabled_remote_debugging: false,
-                used_bounded_pixel_fallback: false,
-                focused_setup_address_field: false,
-                foregrounded_window: false,
-                injected_global_input: false,
+    let mut handle = SetupUiHandle {
+        descriptor,
+        close_button: None,
+        dia_tab: None,
+        enable_attempted: false,
+        trusted_checkbox_fallback_attempted: false,
+        pixel_checkbox_attempts: 0,
+        last_pixel_checkbox_attempt: None,
+        setup_navigation_committed: false,
+        remote_debugging_mutation_possible: false,
+        pixel_checkbox: None,
+        effects: Default::default(),
+    };
+    if exact_setup_checkbox(&initial, descriptor)?.is_some() {
+        return Ok(handle);
+    }
+    if descriptor.product == BrowserProduct::Dia {
+        handle.dia_tab = Some(open_dia_setup_tab(&initial.nodes, descriptor)?);
+        handle.effects.opened_setup_page = true;
+        return Ok(handle);
+    }
+    let new_tab = new_tab_button(&initial.nodes, descriptor)?;
+    // Under the guarded background attach, the window is made key inside
+    // Chrome first, so the New Tab action has no reason to activate it.
+    let pressed = if super::platform::guarded_attach_active() {
+        with_background_key_window(pid, window_id, || unsafe {
+            perform_action(new_tab as AXUIElementRef, "AXPress")
+        })
+    } else {
+        unsafe { perform_action(new_tab as AXUIElementRef, "AXPress") }
+    };
+    if pressed != kAXErrorSuccess {
+        return Err(BrowserRefusal::new(
+            BrowserRefusalCode::BrowserWrongTargetRefused,
+            format!(
+                "{}'s exact New Tab action became stale before AXPress",
+                descriptor.product_name
+            ),
+        ));
+    }
+    let deadline = budget.step(SETUP_UI_UPDATE_TIMEOUT);
+    let unconfirmed_tab = |error: BrowserRefusal| {
+        error.with_detail(serde_json::json!({
+            "setup_side_effects": {
+                "opened_setup_page": "unknown",
+                "closed_setup_page": false,
+                "enabled_remote_debugging": false,
             }
-        }
-        Ok(None) => {
-            let new_tab = new_tab_button(&initial.nodes, descriptor);
-            let new_tab = match new_tab {
-                Ok(element) => element,
-                Err(error) => {
-                    release_actionable_nodes(&initial.nodes);
-                    return Err(error);
-                }
-            };
-            // Under the guarded background attach, the window is made key inside
-            // Chrome first, so the New Tab action has no reason to activate it.
-            let pressed = if super::platform::guarded_attach_active() {
-                with_background_key_window(pid, window_id, || unsafe {
-                    perform_action(new_tab as AXUIElementRef, "AXPress")
-                })
-            } else {
-                unsafe { perform_action(new_tab as AXUIElementRef, "AXPress") }
-            };
-            if pressed != kAXErrorSuccess {
-                release_actionable_nodes(&initial.nodes);
-                return Err(BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserWrongTargetRefused,
+        }))
+    };
+    let (created, close_button) = loop {
+        let created = BrowserTree(walk_tree(pid, Some(window_id), None));
+        match new_tab_close_button(&initial.nodes, &created, descriptor) {
+            Ok(Some(element)) => break (created, element),
+            Ok(None) if Instant::now() < deadline => {
+                drop(created);
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Ok(None) => {
+                let reason = if created.truncated {
                     format!(
-                        "{}'s exact New Tab action became stale before AXPress",
+                        "{}'s accessibility walk stayed truncated after New Tab",
                         descriptor.product_name
-                    ),
-                ));
-            }
-            let deadline = budget.step(SETUP_UI_UPDATE_TIMEOUT);
-            let (created, close_button) = loop {
-                let created = walk_tree(pid, Some(window_id), None);
-                match new_tab_close_button(&initial.nodes, &created, descriptor) {
-                    Ok(Some(element)) => break (created, element),
-                    Ok(None) if Instant::now() < deadline => {
-                        release_actionable_nodes(&created.nodes);
-                        std::thread::sleep(Duration::from_millis(100));
-                    }
-                    Ok(None) => {
-                        release_actionable_nodes(&initial.nodes);
-                        release_actionable_nodes(&created.nodes);
-                        let reason = if created.truncated {
-                            format!(
-                                "{}'s accessibility walk stayed truncated after New Tab",
-                                descriptor.product_name
-                            )
-                        } else {
-                            format!(
-                                "{} did not expose exactly one newly created tab",
-                                descriptor.product_name
-                            )
-                        };
-                        return Err(BrowserRefusal::new(
-                            BrowserRefusalCode::BrowserWrongTargetRefused,
-                            reason,
-                        )
-                        .with_detail(serde_json::json!({
-                            "setup_side_effects": {
-                                "opened_setup_page": "unknown",
-                                "closed_setup_page": false,
-                                "enabled_remote_debugging": false,
-                            }
-                        })));
-                    }
-                    Err(error) => {
-                        release_actionable_nodes(&initial.nodes);
-                        release_actionable_nodes(&created.nodes);
-                        return Err(error.with_detail(serde_json::json!({
-                            "setup_side_effects": {
-                                "opened_setup_page": "unknown",
-                                "closed_setup_page": false,
-                                "enabled_remote_debugging": false,
-                            }
-                        })));
-                    }
-                }
-            };
-            release_actionable_nodes(&initial.nodes);
-            let mut handle = SetupUiHandle {
-                descriptor,
-                close_button: Some(close_button),
-                dia_tab: None,
-                enable_attempted: false,
-                trusted_checkbox_fallback_attempted: false,
-                pixel_checkbox_attempts: 0,
-                last_pixel_checkbox_attempt: None,
-                setup_navigation_committed: false,
-                remote_debugging_mutation_possible: false,
-                pixel_checkbox: None,
-                opened_setup_page: true,
-                enabled_remote_debugging: false,
-                used_bounded_pixel_fallback: false,
-                focused_setup_address_field: false,
-                foregrounded_window: false,
-                injected_global_input: false,
-            };
-            let omnibox = unique_omnibox(&created.nodes, descriptor);
-            let omnibox = match omnibox {
-                Ok(element) => element,
-                Err(error) => {
-                    release_actionable_nodes(&created.nodes);
-                    return Err(handle.abort(pid, window_id, error));
-                }
-            };
-            let focused = unsafe { perform_action(omnibox as AXUIElementRef, "AXPress") };
-            if focused != kAXErrorSuccess {
-                release_actionable_nodes(&created.nodes);
-                return Err(handle.abort(
-                    pid,
-                    window_id,
-                    BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserWrongTargetRefused,
-                        format!(
-                            "{}'s exact address field became stale before AXPress",
-                            descriptor.product_name
-                        ),
-                    ),
-                ));
-            }
-            handle.focused_setup_address_field = true;
-            let wrote_url = unsafe {
-                set_string_attr(omnibox as AXUIElementRef, "AXValue", descriptor.setup_url)
-            };
-            if wrote_url != kAXErrorSuccess {
-                release_actionable_nodes(&created.nodes);
-                return Err(handle.abort(
-                    pid,
-                    window_id,
-                    BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserWrongTargetRefused,
-                        format!(
-                            "{}'s exact address field rejected the fixed setup URL",
-                            descriptor.product_name
-                        ),
-                    ),
-                ));
-            }
-            let exact_value = unsafe { copy_string_attr(omnibox as AXUIElementRef, "AXValue") }
-                .is_some_and(|value| value.trim().eq_ignore_ascii_case(descriptor.setup_url));
-            let can_confirm = created
-                .nodes
-                .iter()
-                .any(|node| node.element_ptr == omnibox && has_action(node, "AXConfirm"));
-            let confirmed = can_confirm
-                && unsafe { perform_action(omnibox as AXUIElementRef, "AXConfirm") }
-                    == kAXErrorSuccess;
-            unsafe { CFRetain(omnibox as CFTypeRef) };
-            release_actionable_nodes(&created.nodes);
-            if !exact_value {
-                unsafe { CFRelease(omnibox as CFTypeRef) };
-                return Err(handle.abort(
-                    pid,
-                    window_id,
-                    BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserWrongTargetRefused,
-                        format!(
-                            "{}'s exact address field did not retain the fixed setup URL",
-                            descriptor.product_name
-                        ),
-                    ),
-                ));
-            }
-            // The omnibox commits a URL only on real keystrokes. Under the
-            // guarded background attach, type it with
-            // events routed to Chrome's pid while its window is key inside
-            // Chrome only, so Chrome stays in the background.
-            let showing_setup_page = || {
-                let tree = walk_tree(pid, Some(window_id), None);
-                let shown = tree.nodes.iter().any(|node| {
-                    node.role == "AXWindow"
-                        && node.title.as_deref().is_some_and(|title| {
-                            descriptor
-                                .page_titles
-                                .iter()
-                                .any(|page| title.starts_with(page))
-                        })
-                });
-                release_actionable_nodes(&tree.nodes);
-                shown
-            };
-            let typed_in_background = !confirmed
-                && super::platform::guarded_attach_active()
-                && with_background_key_window(pid, window_id, || {
-                    let _ = unsafe { perform_action(omnibox as AXUIElementRef, "AXPress") };
-                    let _ = unsafe { set_bool_attr_true(omnibox as AXUIElementRef, "AXFocused") };
-                    std::thread::sleep(Duration::from_millis(60));
-                    let typed = crate::input::keyboard::press_key(pid, "a", &["cmd"])
-                        .and_then(|()| crate::input::keyboard::type_text(pid, descriptor.setup_url))
-                        .is_ok()
-                        && await_exact_value(
-                            || unsafe { copy_string_attr(omnibox as AXUIElementRef, "AXValue") },
-                            descriptor.setup_url,
-                            TYPED_URL_SETTLE_TIMEOUT,
-                            Duration::from_millis(50),
-                        )
-                        .is_ok();
-                    if !typed || crate::input::keyboard::press_key(pid, "return", &[]).is_err() {
-                        return false;
-                    }
-                    let deadline = Instant::now() + Duration::from_millis(3000);
-                    while Instant::now() < deadline {
-                        if showing_setup_page() {
-                            return true;
-                        }
-                        std::thread::sleep(Duration::from_millis(100));
-                    }
-                    false
-                });
-            if confirmed || typed_in_background {
-                unsafe { CFRelease(omnibox as CFTypeRef) };
-            } else {
-                let deadline = budget.step(SETUP_UI_UPDATE_TIMEOUT);
-                let suggestion = loop {
-                    let popup = walk_tree(pid, Some(window_id), None);
-                    match exact_omnibox_suggestion(&popup.nodes, descriptor) {
-                        Ok(Some(element)) => break Ok(Some((popup, element))),
-                        Ok(None) if Instant::now() < deadline => {
-                            release_actionable_nodes(&popup.nodes);
-                            std::thread::sleep(Duration::from_millis(50));
-                        }
-                        Ok(None) => {
-                            release_actionable_nodes(&popup.nodes);
-                            break Ok(None);
-                        }
-                        Err(error) => {
-                            release_actionable_nodes(&popup.nodes);
-                            break Err(error);
-                        }
-                    }
+                    )
+                } else {
+                    format!(
+                        "{} did not expose exactly one newly created tab",
+                        descriptor.product_name
+                    )
                 };
-                match suggestion {
-                    Ok(Some((popup, suggestion))) => {
-                        unsafe { CFRelease(omnibox as CFTypeRef) };
-                        let navigation =
-                            unsafe { perform_action(suggestion as AXUIElementRef, "AXPress") };
-                        release_actionable_nodes(&popup.nodes);
-                        if navigation != kAXErrorSuccess {
-                            return Err(handle.abort(
-                                pid,
-                                window_id,
-                                BrowserRefusal::new(
-                                    BrowserRefusalCode::BrowserWrongTargetRefused,
-                                    format!(
-                                        "{}'s exact fixed-URL suggestion became stale before AXPress",
-                                        descriptor.product_name
-                                    ),
-                                ),
-                            ));
-                        }
-                    }
-                    Ok(None) => {
-                        handle.foregrounded_window = true;
-                        handle.injected_global_input = true;
-                        let navigated = crate::input::skylight::with_foreground_assist(
+                return Err(unconfirmed_tab(BrowserRefusal::new(
+                    BrowserRefusalCode::BrowserWrongTargetRefused,
+                    reason,
+                )));
+            }
+            Err(error) => return Err(unconfirmed_tab(error)),
+        }
+    };
+    drop(initial);
+
+    handle.close_button = Some(close_button);
+    handle.effects.opened_setup_page = true;
+    if let Err(error) = navigate_to_setup(pid, window_id, &mut handle, created, budget) {
+        return Err(handle.abort(pid, window_id, error));
+    }
+    handle.setup_navigation_committed = true;
+    Ok(handle)
+}
+
+fn navigate_to_setup(
+    pid: i32,
+    window_id: u32,
+    handle: &mut SetupUiHandle,
+    created: BrowserTree,
+    budget: &SetupDeadline,
+) -> Result<(), BrowserRefusal> {
+    let descriptor = handle.descriptor;
+    let omnibox = unique_omnibox(&created.nodes, descriptor)?;
+    let focused = unsafe { perform_action(omnibox as AXUIElementRef, "AXPress") };
+    if focused != kAXErrorSuccess {
+        return Err(BrowserRefusal::new(
+            BrowserRefusalCode::BrowserWrongTargetRefused,
+            format!(
+                "{}'s exact address field became stale before AXPress",
+                descriptor.product_name
+            ),
+        ));
+    }
+    handle.effects.focused_setup_address_field = true;
+    let wrote_url =
+        unsafe { set_string_attr(omnibox as AXUIElementRef, "AXValue", descriptor.setup_url) };
+    if wrote_url != kAXErrorSuccess {
+        return Err(BrowserRefusal::new(
+            BrowserRefusalCode::BrowserWrongTargetRefused,
+            format!(
+                "{}'s exact address field rejected the fixed setup URL",
+                descriptor.product_name
+            ),
+        ));
+    }
+    let exact_value = unsafe { copy_string_attr(omnibox as AXUIElementRef, "AXValue") }
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case(descriptor.setup_url));
+    let can_confirm = created
+        .nodes
+        .iter()
+        .any(|node| node.element_ptr == omnibox && has_action(node, "AXConfirm"));
+    let confirmed = can_confirm
+        && unsafe { perform_action(omnibox as AXUIElementRef, "AXConfirm") } == kAXErrorSuccess;
+    let _retained_omnibox = unsafe { RetainedElement::retain(omnibox) };
+    drop(created);
+    if !exact_value {
+        return Err(BrowserRefusal::new(
+            BrowserRefusalCode::BrowserWrongTargetRefused,
+            format!(
+                "{}'s exact address field did not retain the fixed setup URL",
+                descriptor.product_name
+            ),
+        ));
+    }
+    // The omnibox commits a URL only on real keystrokes. Under the
+    // guarded background attach, type it with
+    // events routed to Chrome's pid while its window is key inside
+    // Chrome only, so Chrome stays in the background.
+    let showing_setup_page = || {
+        let tree = BrowserTree(walk_tree(pid, Some(window_id), None));
+        tree.nodes.iter().any(|node| {
+            node.role == "AXWindow"
+                && node.title.as_deref().is_some_and(|title| {
+                    descriptor
+                        .page_titles
+                        .iter()
+                        .any(|page| title.starts_with(page))
+                })
+        })
+    };
+    let typed_in_background = !confirmed
+        && super::platform::guarded_attach_active()
+        && with_background_key_window(pid, window_id, || {
+            let _ = unsafe { perform_action(omnibox as AXUIElementRef, "AXPress") };
+            let _ = unsafe { set_bool_attr_true(omnibox as AXUIElementRef, "AXFocused") };
+            std::thread::sleep(Duration::from_millis(60));
+            let typed = crate::input::keyboard::press_key(pid, "a", &["cmd"])
+                .and_then(|()| crate::input::keyboard::type_text(pid, descriptor.setup_url))
+                .is_ok()
+                && await_exact_value(
+                    || unsafe { copy_string_attr(omnibox as AXUIElementRef, "AXValue") },
+                    descriptor.setup_url,
+                    TYPED_URL_SETTLE_TIMEOUT,
+                    Duration::from_millis(50),
+                )
+                .is_ok();
+            if !typed || crate::input::keyboard::press_key(pid, "return", &[]).is_err() {
+                return false;
+            }
+            let deadline = Instant::now() + Duration::from_millis(3000);
+            while Instant::now() < deadline {
+                if showing_setup_page() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            false
+        });
+    if !confirmed && !typed_in_background {
+        let deadline = budget.step(SETUP_UI_UPDATE_TIMEOUT);
+        let suggestion = loop {
+            let popup = BrowserTree(walk_tree(pid, Some(window_id), None));
+            match exact_omnibox_suggestion(&popup.nodes, descriptor)? {
+                Some(element) => break Some((popup, element)),
+                None if Instant::now() < deadline => {
+                    drop(popup);
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                None => break None,
+            }
+        };
+        match suggestion {
+            Some((popup, suggestion)) => {
+                let navigation = unsafe { perform_action(suggestion as AXUIElementRef, "AXPress") };
+                drop(popup);
+                if navigation != kAXErrorSuccess {
+                    return Err(BrowserRefusal::new(
+                        BrowserRefusalCode::BrowserWrongTargetRefused,
+                        format!(
+                            "{}'s exact fixed-URL suggestion became stale before AXPress",
+                            descriptor.product_name
+                        ),
+                    ));
+                }
+            }
+            None => {
+                handle.effects.foregrounded_window = true;
+                handle.effects.injected_global_input = true;
+                let navigated = crate::input::skylight::with_foreground_assist(
                             pid,
                             window_id,
                             || {
@@ -2299,128 +2128,104 @@ fn set_remote_debugging(
                                 ))
                             }
                         });
-                        unsafe { CFRelease(omnibox as CFTypeRef) };
-                        if let Err(error) = navigated {
-                            return Err(handle.abort(
-                                pid,
-                                window_id,
-                                BrowserRefusal::new(
-                                    BrowserRefusalCode::BrowserWrongTargetRefused,
-                                    format!(
-                                        "could not navigate the exact approved {} setup tab: {error}",
-                                        descriptor.product_name
-                                    ),
-                                ),
-                            ));
-                        }
-                    }
-                    Err(error) => {
-                        unsafe { CFRelease(omnibox as CFTypeRef) };
-                        return Err(handle.abort(pid, window_id, error));
-                    }
+                if let Err(error) = navigated {
+                    return Err(BrowserRefusal::new(
+                        BrowserRefusalCode::BrowserWrongTargetRefused,
+                        format!(
+                            "could not navigate the exact approved {} setup tab: {error}",
+                            descriptor.product_name
+                        ),
+                    ));
                 }
             }
-            handle.setup_navigation_committed = true;
-            handle
         }
-        Err(error) => {
-            release_actionable_nodes(&initial.nodes);
-            return Err(error);
-        }
-    };
-    if !handle.opened_setup_page {
-        release_actionable_nodes(&initial.nodes);
     }
 
+    Ok(())
+}
+
+fn change_setting(
+    pid: i32,
+    window_id: u32,
+    handle: &mut SetupUiHandle,
+    desired_enabled: bool,
+    budget: &SetupDeadline,
+) -> Result<(), BrowserRefusal> {
+    let descriptor = handle.descriptor;
     let deadline = budget.step(EXISTING_PROFILE_SETUP_READY_TIMEOUT);
     loop {
-        let mut tree = walk_tree(pid, Some(window_id), None);
+        let mut tree = BrowserTree(walk_tree(pid, Some(window_id), None));
         if super::platform::guarded_attach_active()
             && !tree.nodes.iter().any(|node| node.role == "AXCheckBox")
         {
             // A page loaded while Chrome is on another Space can be missing
             // from the window-scoped walk; the application walk reaches it.
-            let app_tree = walk_tree(pid, None, None);
+            let app_tree = BrowserTree(walk_tree(pid, None, None));
             if app_tree.nodes.iter().any(|node| node.role == "AXCheckBox") {
-                release_actionable_nodes(&tree.nodes);
                 tree = app_tree;
-            } else {
-                release_actionable_nodes(&app_tree.nodes);
             }
         }
         let checkbox = exact_setup_checkbox(&tree, descriptor);
-        match checkbox {
-            Ok(Some(element)) if descriptor.product == BrowserProduct::Dia => {
+        match checkbox? {
+            Some(element) if descriptor.product == BrowserProduct::Dia => {
                 let Some(enabled) = dia_remote_debugging_on(pid) else {
-                    release_actionable_nodes(&tree.nodes);
-                    return Err(handle.abort(
-                        pid,
-                        window_id,
-                        BrowserRefusal::new(
+                    return Err(BrowserRefusal::new(
                             BrowserRefusalCode::BrowserRouteUnavailable,
                             "could not read Dia's remote-debugging state from its attested user-data directory",
-                        ),
-                    ));
+                        ));
                 };
                 if enabled == desired_enabled {
                     if desired_enabled && handle.enable_attempted {
-                        handle.enabled_remote_debugging = true;
+                        handle.effects.enabled_remote_debugging = true;
                     } else if !desired_enabled {
-                        handle.enabled_remote_debugging = false;
+                        handle.effects.enabled_remote_debugging = false;
                         handle.remote_debugging_mutation_possible = false;
                     }
-                    release_actionable_nodes(&tree.nodes);
-                    return Ok(handle);
+                    return Ok(());
                 }
                 if !handle.enable_attempted {
                     handle.enable_attempted = true;
                     handle.remote_debugging_mutation_possible = true;
-                    handle.foregrounded_window = true;
-                    handle.injected_global_input = true;
-                    let clicked = click_dia_checkbox(
+                    handle.effects.foregrounded_window = true;
+                    handle.effects.injected_global_input = true;
+                    click_dia_checkbox(
                         pid,
                         window_id,
                         &tree.nodes,
                         element,
                         handle.dia_tab.as_ref(),
                         descriptor,
-                    );
-                    release_actionable_nodes(&tree.nodes);
-                    if let Err(error) = clicked {
-                        return Err(handle.abort(pid, window_id, error));
-                    }
+                    )?;
                     continue;
                 }
-                release_actionable_nodes(&tree.nodes);
             }
-            Ok(Some(element)) => {
+            Some(element) => {
                 let value = unsafe { copy_binary_attr(element as AXUIElementRef, "AXValue") };
-                match checkbox_state(value) {
-                    Ok(state) if (state == CheckboxState::On) == desired_enabled => {
+                match checkbox_state(value)? {
+                    state if (state == CheckboxState::On) == desired_enabled => {
                         if desired_enabled
                             && (handle.enable_attempted
                                 || handle.remote_debugging_mutation_possible)
                         {
-                            handle.enabled_remote_debugging = true;
+                            handle.effects.enabled_remote_debugging = true;
                         } else if !desired_enabled {
-                            handle.enabled_remote_debugging = false;
+                            handle.effects.enabled_remote_debugging = false;
                             handle.remote_debugging_mutation_possible = false;
                         }
-                        release_actionable_nodes(&tree.nodes);
-                        return Ok(handle);
+                        return Ok(());
                     }
-                    Ok(_) => {
+                    _ => {
                         if !handle.enable_attempted {
                             handle.enable_attempted = true;
                             handle.remote_debugging_mutation_possible = true;
                             let pressed =
                                 unsafe { perform_action(element as AXUIElementRef, "AXPress") };
-                            release_actionable_nodes(&tree.nodes);
+                            drop(tree);
                             if pressed != kAXErrorSuccess {
-                                return Err(handle.abort(pid, window_id, BrowserRefusal::new(
+                                return Err(BrowserRefusal::new(
                                     BrowserRefusalCode::BrowserWrongTargetRefused,
                                     "the exact remote-debugging checkbox became stale before AXPress",
-                                )));
+                                ));
                             }
                             continue;
                         }
@@ -2431,19 +2236,15 @@ fn set_remote_debugging(
                             let center =
                                 unsafe { element_screen_center(element as AXUIElementRef) };
                             handle.trusted_checkbox_fallback_attempted = true;
-                            release_actionable_nodes(&tree.nodes);
+                            drop(tree);
                             let Some((x, y)) = center else {
-                                return Err(handle.abort(
-                                    pid,
-                                    window_id,
-                                    BrowserRefusal::new(
+                                return Err(BrowserRefusal::new(
                                         BrowserRefusalCode::BrowserWrongTargetRefused,
                                         "the exact remote-debugging checkbox had no stable screen center",
-                                    ),
-                                ));
+                                    ));
                             };
-                            handle.foregrounded_window = true;
-                            handle.injected_global_input = true;
+                            handle.effects.foregrounded_window = true;
+                            handle.effects.injected_global_input = true;
                             let clicked = foreground_click(
                                 pid,
                                 window_id,
@@ -2461,65 +2262,49 @@ fn set_remote_debugging(
                                 }
                             });
                             if let Err(error) = clicked {
-                                return Err(handle.abort(
-                                    pid,
-                                    window_id,
-                                    BrowserRefusal::new(
+                                return Err(BrowserRefusal::new(
                                         BrowserRefusalCode::BrowserWrongTargetRefused,
                                         format!(
                                             "could not toggle the exact {} remote-debugging checkbox: {error}",
                                             descriptor.product_name
                                         ),
-                                    ),
-                                ));
+                                    ));
                             }
                             continue;
                         }
-
-                        release_actionable_nodes(&tree.nodes);
-                    }
-                    Err(error) => {
-                        release_actionable_nodes(&tree.nodes);
-                        return Err(handle.abort(pid, window_id, error));
                     }
                 }
             }
-            Ok(None) => match exact_pixel_setup_checkbox(
+            None => match exact_pixel_setup_checkbox(
                 pid,
                 &tree,
                 window_id,
                 descriptor,
                 handle.setup_navigation_committed,
-            ) {
-                Ok(Some(checkbox)) if (checkbox.state == CheckboxState::On) == desired_enabled => {
-                    handle.used_bounded_pixel_fallback = true;
+            )? {
+                Some(checkbox) if (checkbox.state == CheckboxState::On) == desired_enabled => {
+                    handle.effects.used_bounded_pixel_fallback = true;
                     if handle
                         .pixel_checkbox
                         .is_some_and(|original| !original.same_control_as(checkbox, 3.0))
                     {
-                        release_actionable_nodes(&tree.nodes);
-                        return Err(handle.abort(
-                            pid,
-                            window_id,
-                            BrowserRefusal::new(
+                        return Err(BrowserRefusal::new(
                                 BrowserRefusalCode::BrowserWrongTargetRefused,
                                 format!(
                                     "the exact {} remote-debugging checkbox changed identity after the setup click",
                                     descriptor.product_name
                                 ),
-                            ),
-                        ));
+                            ));
                     }
                     if desired_enabled && handle.remote_debugging_mutation_possible {
-                        handle.enabled_remote_debugging = true;
+                        handle.effects.enabled_remote_debugging = true;
                     } else if !desired_enabled {
-                        handle.enabled_remote_debugging = false;
+                        handle.effects.enabled_remote_debugging = false;
                         handle.remote_debugging_mutation_possible = false;
                     }
-                    release_actionable_nodes(&tree.nodes);
-                    return Ok(handle);
+                    return Ok(());
                 }
-                Ok(Some(checkbox))
+                Some(checkbox)
                     if pixel_checkbox_click_allowed(
                         handle.pixel_checkbox_attempts,
                         handle.last_pixel_checkbox_attempt,
@@ -2532,9 +2317,9 @@ fn set_remote_debugging(
                     handle.last_pixel_checkbox_attempt = Some(Instant::now());
                     handle.remote_debugging_mutation_possible = true;
                     handle.pixel_checkbox.get_or_insert(checkbox);
-                    handle.used_bounded_pixel_fallback = true;
-                    release_actionable_nodes(&tree.nodes);
-                    handle.injected_global_input = true;
+                    handle.effects.used_bounded_pixel_fallback = true;
+                    drop(tree);
+                    handle.effects.injected_global_input = true;
                     match press_pixel_checkbox(
                         pid,
                         window_id,
@@ -2542,48 +2327,42 @@ fn set_remote_debugging(
                         descriptor,
                         handle.setup_navigation_committed,
                     ) {
-                        Ok(fronted) => handle.foregrounded_window |= fronted,
+                        Ok(fronted) => handle.effects.foregrounded_window |= fronted,
                         Err(error) => {
-                            return Err(handle.abort(
-                                pid,
-                                window_id,
-                                BrowserRefusal::new(
+                            return Err(BrowserRefusal::new(
                                     BrowserRefusalCode::BrowserWrongTargetRefused,
                                     format!(
                                         "could not toggle the exact {} remote-debugging checkbox: {error}",
                                         descriptor.product_name
                                     ),
-                                ),
-                            ));
+                                ));
                         }
                     }
                     continue;
                 }
-                Ok(Some(_)) | Ok(None) => release_actionable_nodes(&tree.nodes),
-                Err(error) => {
-                    release_actionable_nodes(&tree.nodes);
-                    return Err(handle.abort(pid, window_id, error));
-                }
+                _ => {}
             },
-            Err(error) => {
-                release_actionable_nodes(&tree.nodes);
-                return Err(handle.abort(pid, window_id, error));
-            }
         }
+        drop(tree);
         if Instant::now() >= deadline {
-            return Err(handle.abort(
-                pid,
-                window_id,
-                BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserWrongTargetRefused,
-                    format!(
-                        "the exact {} remote-debugging setup page did not become ready",
-                        descriptor.product_name
-                    ),
-                ),
-            ));
+            return Err(descriptor.setup_not_ready());
         }
         std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn set_remote_debugging(
+    pid: i32,
+    window_id: u32,
+    descriptor: &'static BrowserSetupDescriptor,
+    desired_enabled: bool,
+) -> Result<SetupUiHandle, BrowserRefusal> {
+    let budget = SetupDeadline::start();
+
+    let mut handle = prepare_setup_tab(pid, window_id, descriptor, &budget)?;
+    match change_setting(pid, window_id, &mut handle, desired_enabled, &budget) {
+        Ok(()) => Ok(handle),
+        Err(error) => Err(handle.abort(pid, window_id, error)),
     }
 }
 
@@ -2600,7 +2379,7 @@ pub fn disable(
     window_id: u32,
     descriptor: &'static BrowserSetupDescriptor,
 ) -> Result<bool, BrowserRefusal> {
-    let handle = set_remote_debugging(pid, window_id, descriptor, false)?;
+    let mut handle = set_remote_debugging(pid, window_id, descriptor, false)?;
     Ok(handle.close().unwrap_or(false))
 }
 
@@ -2969,10 +2748,9 @@ mod tests {
         after.push(tree_node("AXButton", Some("静音"), 21, 3));
         let mut partial = tree(after);
         partial.truncated = true;
-        assert_eq!(
-            new_tab_close_button(&before, &partial, chrome()).unwrap(),
-            None
-        );
+        assert!(new_tab_close_button(&before, &partial, chrome())
+            .unwrap()
+            .is_none());
     }
 
     #[test]

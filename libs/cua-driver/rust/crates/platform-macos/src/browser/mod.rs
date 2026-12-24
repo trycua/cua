@@ -11,6 +11,31 @@ pub(crate) use electron::execute_main;
 pub use electron::is_electron;
 pub use platform::MacOsBrowserPlatform;
 
+/// The AX walk retains a reference for every indexed row. Keep those
+/// references alive through an action, including exits via cancellation.
+struct BrowserTree(crate::ax::tree::TreeWalkResult);
+
+impl std::ops::Deref for BrowserTree {
+    type Target = crate::ax::tree::TreeWalkResult;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for BrowserTree {
+    fn drop(&mut self) {
+        use core_foundation::base::{CFRelease, CFTypeRef};
+        for node in self
+            .nodes
+            .iter()
+            .filter(|node| node.element_index.is_some())
+        {
+            unsafe { CFRelease(node.element_ptr as CFTypeRef) };
+        }
+    }
+}
+
 const MACOS_LSOF_PATH: &str = "/usr/sbin/lsof";
 
 fn resolve_lsof_program_with(exists: impl FnOnce(&std::path::Path) -> bool) -> &'static str {

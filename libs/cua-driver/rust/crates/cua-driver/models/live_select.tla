@@ -14,7 +14,7 @@
 \* on any view it has seen. A check and the input after it are atomic, as in
 \* live_session.
 \*
-\* Check with EveryState or TLC (deadlock checking stays on):
+\* Check with EveryState (deadlock checking stays on):
 \*   everystate -config live_select.cfg live_select.tla
 \*   everystate -config live_select_scoped.cfg live_select.tla
 \*     the rules in src/live: every invariant holds

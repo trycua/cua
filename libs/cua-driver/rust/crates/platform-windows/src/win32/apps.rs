@@ -6,7 +6,7 @@
 //! Uses CreateToolhelp32Snapshot / Process32FirstW / Process32NextW (simpler
 //! and more portable than NtQuerySystemInformation or EnumProcesses+psapi).
 
-use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
@@ -48,26 +48,46 @@ pub fn list_processes() -> Vec<ProcessInfo> {
 
 /// Query the full image path, including paths longer than MAX_PATH.
 pub(crate) fn process_executable_path(pid: u32) -> Option<String> {
-    use windows::core::PWSTR;
-    use windows::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
-        PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-
-    let mut buffer = vec![0u16; 32_768];
-    let mut len = buffer.len() as u32;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     unsafe {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let result = QueryFullProcessImageNameW(
+        let path = image_path(process, &mut vec![0; 32_768]).map(String::from_utf16_lossy);
+        let _ = CloseHandle(process);
+        path
+    }
+}
+
+/// A browser fingerprint must query the image on the handle that supplied
+/// the process creation time, even if the PID is reused during the read.
+pub(crate) fn image_path(process: HANDLE, buffer: &mut [u16]) -> Option<&[u16]> {
+    use windows::core::PWSTR;
+    use windows::Win32::System::Threading::{QueryFullProcessImageNameW, PROCESS_NAME_FORMAT};
+
+    let mut len = buffer.len() as u32;
+    unsafe {
+        QueryFullProcessImageNameW(
             process,
             PROCESS_NAME_FORMAT(0),
             PWSTR(buffer.as_mut_ptr()),
             &mut len,
-        );
-        let _ = CloseHandle(process);
-        result.ok()?;
+        )
+        .ok()?;
     }
-    (len > 0).then(|| String::from_utf16_lossy(&buffer[..len as usize]))
+    (len > 0 && (len as usize) < buffer.len()).then(|| &buffer[..len as usize])
+}
+
+/// Name one window owner without enumerating the process table. Toolhelp
+/// can still supply a basename when Windows denies the image path query.
+pub(crate) fn process_name_and_path(pid: u32) -> Option<(String, Option<String>)> {
+    if let Some(path) = process_executable_path(pid) {
+        if let Some(name) = std::path::Path::new(&path).file_name() {
+            return Some((name.to_string_lossy().into_owned(), Some(path)));
+        }
+    }
+    list_processes()
+        .into_iter()
+        .find(|process| process.pid == pid)
+        .map(|process| (process.name, None))
 }
 
 /// Return `true` only when `pid` is positively known to have exited.
@@ -176,9 +196,12 @@ mod tests {
 
     #[test]
     fn process_image_matches_the_running_executable() {
-        let image = process_executable_path(std::process::id()).expect("query own executable");
+        let pid = std::process::id();
+        let (name, path) = process_name_and_path(pid).expect("query own executable");
+        let listed = list_processes().into_iter().find(|p| p.pid == pid).unwrap();
+        assert_eq!(name, listed.name);
         assert_eq!(
-            std::fs::canonicalize(image).unwrap(),
+            std::fs::canonicalize(path.unwrap()).unwrap(),
             std::env::current_exe().unwrap().canonicalize().unwrap()
         );
     }

@@ -13,8 +13,8 @@ mod request;
 use super::{call, camera::Capture, structured, transport::Desktop, Driver, Journal, Live, State};
 use anyhow::{bail, ensure, Context, Result};
 use binding::{error_code, Attachment};
+pub(super) use cua_driver_core::browser::access::Access;
 use cua_driver_sdk::ToolResult;
-pub(super) use discovery::Access;
 use request::Step;
 pub(super) use request::{tool, Request};
 use serde_json::{json, Value};
@@ -36,17 +36,6 @@ struct Host<'a> {
     desktop: &'a Desktop,
     log: &'a mut Journal,
     dirty_tabs: bool,
-}
-
-// Keep the authorization preflight in apps identical to the attach request.
-fn profile_args(mut anchor: Value, foreground: bool) -> Value {
-    anchor["strategy"] = json!({"kind":"existing_profile"});
-    anchor["delivery_mode"] = json!(if foreground {
-        "foreground"
-    } else {
-        "background"
-    });
-    anchor
 }
 
 pub(super) async fn run(live: &mut Live, desktop: &Desktop, request: Request, log: &mut Journal) {

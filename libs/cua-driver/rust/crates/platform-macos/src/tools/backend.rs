@@ -44,7 +44,12 @@ impl OsBackend for Native {
         &self.state.snapshots
     }
     fn target_pid(&self, args: &Value) -> Result<u32, ToolResult> {
-        super::target_pid(&self.state, args).map(|pid| pid as u32)
+        let pid = self.snapshots().target_pid(args)?;
+        crate::security_prompt::refuse_pid(
+            cua_driver_core::security_prompt::PromptInput::from_args(args),
+            pid,
+        )?;
+        Ok(pid as u32)
     }
     fn processes(&self) -> &dyn BrowserPlatform {
         &crate::browser::MacOsBrowserPlatform

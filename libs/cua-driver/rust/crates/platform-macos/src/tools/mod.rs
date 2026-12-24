@@ -1804,44 +1804,6 @@ impl ToolState {
     }
 }
 
-/// The target pid of an element-addressable call. An explicit `pid` wins; a
-/// call that carries only an `element_token` takes the pid the token was
-/// minted for, as the schemas promise ("the token carries it"). A pid that
-/// draws a system security or consent prompt is refused: its windows are the
-/// user's to answer.
-pub(super) fn target_pid(
-    state: &ToolState,
-    args: &serde_json::Value,
-) -> Result<i32, cua_driver_core::protocol::ToolResult> {
-    use cua_driver_core::tool_args::ArgsExt;
-    let pid = if args.get("pid").is_some_and(|pid| !pid.is_null()) {
-        Some(args.require_i32("pid")?)
-    } else {
-        state.snapshots.pid_for_token(args)
-    };
-    if let Some(pid) = pid {
-        crate::security_prompt::refuse_pid(
-            cua_driver_core::security_prompt::PromptInput::from_args(args),
-            pid,
-        )?;
-        return Ok(pid);
-    }
-    if args
-        .get("element_token")
-        .is_some_and(|token| !token.is_null())
-    {
-        // The token is gone, but a recently retired snapshot still says whose
-        // it was, so the refusal can name what is current for that process.
-        return Err(cua_driver_core::element_token::stale_token_without_pid(
-            state.snapshots.token_owner(args),
-        ));
-    }
-    Err(cua_driver_core::protocol::ToolResult::error(
-        "Missing required integer field: pid. Pass pid, or pass an element_token from the \
-         current get_window_state (a token names its own pid).",
-    ))
-}
-
 pub(super) fn screenshot_scale(
     state: &ToolState,
     args: &serde_json::Value,

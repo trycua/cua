@@ -314,25 +314,6 @@ fn screen_lock_guarded<T: Tool + 'static>(tool: T) -> Box<dyn Tool> {
 
 impl crate::security_prompt::PromptTarget for ParallelMouseDragTool {}
 
-/// The pid an `element_token` was minted for, so a token-only action (no
-/// `pid`) reaches its tool with the pid the token carries.
-fn token_pid_resolver(state: Arc<ToolState>) -> cua_driver_core::window_target::TokenPidResolver {
-    Arc::new(move |args| state.snapshots.token_owner(args))
-}
-
-/// The window a `snapshot_id` was published for (the element cache lane of
-/// that pid), so pid-only element actions follow the snapshot to its popup
-/// or dialog.
-fn snapshot_window_resolver(
-    state: Arc<ToolState>,
-) -> cua_driver_core::window_target::SnapshotWindowResolver {
-    Arc::new(move |pid, handle| {
-        let pid = i32::try_from(pid).ok()?;
-        let id = cua_driver_core::element_token::parse_snapshot_handle(handle)?;
-        state.snapshots.window_for_snapshot(pid, id)
-    })
-}
-
 pub(super) fn cursor_controls(state: &ToolState) -> cursor_overlay::tools::SessionCursors {
     use crate::overlay;
     use cursor_overlay::tools::{registry_sender, SessionCursors};
@@ -5038,8 +5019,8 @@ pub(crate) fn build_registry_with_provider_and_overlay(
         Arc::new(pid_window_target_candidates),
         desktop_point_window_resolver(),
         pid_fallback_window_resolver(),
-        snapshot_window_resolver(state.clone()),
-        token_pid_resolver(state.clone()),
+        state.snapshots.snapshot_window_resolver(),
+        state.snapshots.token_pid_resolver(),
     );
     use cua_driver_core::os_backend::{self, Operation::*};
     os_backend::register(

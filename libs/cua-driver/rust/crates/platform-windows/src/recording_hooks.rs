@@ -10,16 +10,7 @@
 //!    on UIA/MSAA-indexed clicks (not just pixel-addressed ones).
 
 #[cfg(target_os = "windows")]
-use std::sync::Arc;
-
-#[cfg(target_os = "windows")]
-use cua_driver_core::snapshot_store::{current_runtime_store, register_runtime_store};
-
-#[cfg(target_os = "windows")]
 use crate::uia::snapshot::{SnapshotKind, UiaSnapshot};
-
-#[cfg(target_os = "windows")]
-use crate::uia::Snapshots;
 
 use cua_driver_core::recording::ScreenshotCapture;
 
@@ -42,11 +33,6 @@ pub(crate) fn install() {
     cua_driver_core::video::set_video_backend_factory(Box::new(
         cua_driver_core::video_ffmpeg::FfmpegVideoBackendFactory,
     ));
-}
-
-#[cfg(target_os = "windows")]
-pub fn set_snapshots(cache: Arc<Snapshots>) {
-    register_runtime_store(&cache);
 }
 
 /// Resolve the window whose application evidence should be captured. Keep a
@@ -157,29 +143,25 @@ pub fn element_window_local_xy(
     args: &serde_json::Value,
     capture_point: bool,
 ) -> Option<(u64, Option<(f64, f64)>)> {
-    let cache = current_runtime_store::<UiaSnapshot>()?;
-    let pid_u32 = u32::try_from(pid).ok()?;
-    let resolved = cache.resolve(pid_u32 as i32, args).ok()?;
-    let cua_driver_core::element_token::ResolvedElement::Element {
-        window_id, element, ..
-    } = resolved
-    else {
-        return None;
-    };
-    if !capture_point {
-        return Some((window_id, None));
-    }
-    let (sx, sy) = element.center;
-    // The cached center is in SCREEN coords. Convert to window-local pixel
-    // coords by subtracting the window's screen origin (GetWindowRect-equivalent
-    // in WindowInfo). Windows captures at logical pixels so no scale factor.
-    let wins = crate::win32::list_windows(Some(pid_u32));
-    let point = wins
-        .iter()
-        .find(|w| w.hwnd == window_id)
-        .filter(|_| element.rect.is_some())
-        .map(|win| ((sx - win.x) as f64, (sy - win.y) as f64));
-    Some((window_id, point))
+    let pid = u32::try_from(pid).ok()?;
+    cua_driver_core::recording::recorded_element::<UiaSnapshot>(
+        pid as i32,
+        args,
+        capture_point,
+        |window_id, _, element| {
+            element.rect?;
+            let crate::win32::PidWindowLookup::Found(window) =
+                crate::win32::lookup_window_for_pid(pid, window_id)
+            else {
+                return None;
+            };
+            let (sx, sy) = element.center;
+            Some((
+                f64::from(sx) - f64::from(window.x),
+                f64::from(sy) - f64::from(window.y),
+            ))
+        },
+    )
 }
 
 #[cfg(not(target_os = "windows"))]

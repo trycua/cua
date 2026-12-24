@@ -3,16 +3,13 @@
 
 //! Exact Windows UIA setup for Chromium existing-profile attachment.
 
-use std::time::{Duration, Instant};
-use std::{
-    collections::{HashMap, HashSet},
-    sync::{Mutex, OnceLock},
-};
-
+use cua_driver_core::browser::setup::TemporaryTab;
 use cua_driver_core::browser::{
-    BrowserRefusal, BrowserRefusalCode, BrowserSetupDescriptor,
+    BrowserRefusal, BrowserRefusalCode, BrowserSetupDescriptor, ExistingProfileSetupOutcome,
     EXISTING_PROFILE_SETUP_READY_TIMEOUT,
 };
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
 use windows::core::{Interface, BSTR};
 use windows::Win32::UI::Accessibility::{
     IUIAutomationElement, IUIAutomationInvokePattern, IUIAutomationTogglePattern,
@@ -20,7 +17,7 @@ use windows::Win32::UI::Accessibility::{
     UIA_TogglePatternId, UIA_ValuePatternId,
 };
 
-use crate::uia::UiaNode;
+use crate::uia::{UiaNode, WalkNodes};
 
 // Native Chromium chrome is localized, so its accessible names are diagnostic
 // text rather than a stable automation contract. Bootstrap against the exact
@@ -30,19 +27,13 @@ use crate::uia::UiaNode;
 // same rule: its native URL and web-control topology are contracts; its
 // localized document, heading, and checkbox names are not.
 
-fn release_nodes(nodes: &[UiaNode]) {
-    for node in nodes.iter().filter(|node| node.element_ptr != 0) {
-        unsafe { drop(IUIAutomationElement::from_raw(node.element_ptr as *mut _)) };
-    }
-}
-
 /// Browser chrome only: tab strip, toolbar, omnibox, and the active tab's
 /// `Document` node without its renderer-owned descendants. Tab topology and
 /// the committed setup URL are native facts, so reading them must not depend
 /// on the page renderer answering UIA (#4121).
 const NATIVE_READ_RETRIES: usize = 3;
 
-fn native_nodes(hwnd: u64) -> Result<Vec<UiaNode>, BrowserRefusal> {
+fn native_nodes(hwnd: u64) -> Result<WalkNodes, BrowserRefusal> {
     // A UIA read can fail transiently while Chromium rebuilds its tree (for
     // example "Malformed Cacheresponse" as a native prompt opens). Retry a
     // few times before refusing.
@@ -56,7 +47,7 @@ fn native_nodes(hwnd: u64) -> Result<Vec<UiaNode>, BrowserRefusal> {
             result => break result,
         }
     };
-    walked.map_err(|error| {
+    walked.map(WalkNodes).map_err(|error| {
         BrowserRefusal::new(
             BrowserRefusalCode::BrowserWrongTargetRefused,
             format!(
@@ -106,12 +97,12 @@ fn element_has_keyboard_focus(element_ptr: usize) -> bool {
     if element_ptr == 0 {
         return false;
     }
-    let element = unsafe { IUIAutomationElement::from_raw(element_ptr as *mut _) };
-    let focused = unsafe { element.CurrentHasKeyboardFocus() }
+    let element = unsafe {
+        std::mem::ManuallyDrop::new(IUIAutomationElement::from_raw(element_ptr as *mut _))
+    };
+    unsafe { element.CurrentHasKeyboardFocus() }
         .ok()
-        .is_some_and(|value| value.as_bool());
-    std::mem::forget(element);
-    focused
+        .is_some_and(|value| value.as_bool())
 }
 
 fn unique_native_actionable_with_focus(
@@ -206,11 +197,7 @@ fn stable_native_tab_count(hwnd: u64, initial_count: usize) -> Result<usize, Bro
     loop {
         std::thread::sleep(Duration::from_millis(100));
         let current = match native_nodes(hwnd) {
-            Ok(nodes) => {
-                let current = native_tab_count(&nodes);
-                release_nodes(&nodes);
-                current
-            }
+            Ok(nodes) => native_tab_count(&nodes),
             Err(_) => 0,
         };
         if current > 0 && current == previous {
@@ -264,12 +251,13 @@ fn exact_setup_checkbox(
 }
 
 unsafe fn set_value(element_ptr: usize, value: &str) -> Result<(), BrowserRefusal> {
-    let element = IUIAutomationElement::from_raw(element_ptr as *mut _);
+    let element =
+        std::mem::ManuallyDrop::new(IUIAutomationElement::from_raw(element_ptr as *mut _));
     let result = element
         .GetCurrentPattern(UIA_ValuePatternId)
         .and_then(|pattern| pattern.cast::<IUIAutomationValuePattern>())
         .and_then(|pattern| pattern.SetValue(&BSTR::from(value)));
-    std::mem::forget(element);
+
     result.map_err(|error| {
         BrowserRefusal::new(
             BrowserRefusalCode::BrowserWrongTargetRefused,
@@ -283,12 +271,13 @@ fn force_setup_foreground(target: windows::Win32::Foundation::HWND) -> (bool, bo
 }
 
 unsafe fn invoke(element_ptr: usize, description: &str) -> Result<(), BrowserRefusal> {
-    let element = IUIAutomationElement::from_raw(element_ptr as *mut _);
+    let element =
+        std::mem::ManuallyDrop::new(IUIAutomationElement::from_raw(element_ptr as *mut _));
     let result = element
         .GetCurrentPattern(UIA_InvokePatternId)
         .and_then(|pattern| pattern.cast::<IUIAutomationInvokePattern>())
         .and_then(|pattern| pattern.Invoke());
-    std::mem::forget(element);
+
     result.map_err(|error| {
         BrowserRefusal::new(
             BrowserRefusalCode::BrowserWrongTargetRefused,
@@ -327,13 +316,15 @@ fn confirm_setup_navigation(
         }
         *foregrounded_window = true;
 
-        let element = unsafe { IUIAutomationElement::from_raw(element_ptr as *mut _) };
+        let element = unsafe {
+            std::mem::ManuallyDrop::new(IUIAutomationElement::from_raw(element_ptr as *mut _))
+        };
         let focused = unsafe {
             element
                 .SetFocus()
                 .and_then(|_| element.CurrentHasKeyboardFocus())
         };
-        std::mem::forget(element);
+
         match focused {
             Ok(value) if value.as_bool() => *focused_setup_address_field = true,
             Ok(_) => {
@@ -384,12 +375,13 @@ enum CheckboxState {
 }
 
 unsafe fn checkbox_state(element_ptr: usize) -> Result<CheckboxState, BrowserRefusal> {
-    let element = IUIAutomationElement::from_raw(element_ptr as *mut _);
+    let element =
+        std::mem::ManuallyDrop::new(IUIAutomationElement::from_raw(element_ptr as *mut _));
     let result = element
         .GetCurrentPattern(UIA_TogglePatternId)
         .and_then(|pattern| pattern.cast::<IUIAutomationTogglePattern>())
         .and_then(|pattern| pattern.CurrentToggleState());
-    std::mem::forget(element);
+
     match result {
         Ok(state) if state == ToggleState_Off => Ok(CheckboxState::Off),
         Ok(state) if state == ToggleState_On => Ok(CheckboxState::On),
@@ -405,12 +397,13 @@ unsafe fn checkbox_state(element_ptr: usize) -> Result<CheckboxState, BrowserRef
 }
 
 unsafe fn toggle(element_ptr: usize) -> Result<(), BrowserRefusal> {
-    let element = IUIAutomationElement::from_raw(element_ptr as *mut _);
+    let element =
+        std::mem::ManuallyDrop::new(IUIAutomationElement::from_raw(element_ptr as *mut _));
     let result = element
         .GetCurrentPattern(UIA_TogglePatternId)
         .and_then(|pattern| pattern.cast::<IUIAutomationTogglePattern>())
         .and_then(|pattern| pattern.Toggle());
-    std::mem::forget(element);
+
     result.map_err(|error| {
         BrowserRefusal::new(
             BrowserRefusalCode::BrowserWrongTargetRefused,
@@ -422,157 +415,134 @@ unsafe fn toggle(element_ptr: usize) -> Result<(), BrowserRefusal> {
 pub struct SetupUiHandle {
     hwnd: u64,
     descriptor: &'static BrowserSetupDescriptor,
-    pub opened_setup_page: bool,
-    pub enabled_remote_debugging: bool,
-    pub focused_setup_address_field: bool,
-    pub foregrounded_window: bool,
-    pub injected_global_input: bool,
+    pub effects: ExistingProfileSetupOutcome,
     /// A setup key was inserted but not confirmed read; cleanup sends no more
     /// input, so a late Enter or Ctrl+W cannot combine with another one.
     input_may_be_unread: bool,
     enable_attempted: bool,
 }
 
-impl SetupUiHandle {
+impl TemporaryTab for SetupUiHandle {
+    fn effects(&self) -> &ExistingProfileSetupOutcome {
+        &self.effects
+    }
     fn rollback_remote_debugging(&mut self) -> bool {
-        if !self.enabled_remote_debugging {
+        if !self.effects.enabled_remote_debugging {
             return true;
         }
-        let tree = crate::uia::walk_tree(self.hwnd, None);
-        let checkbox = exact_setup_checkbox(&tree.nodes, self.descriptor);
+        let tree = WalkNodes::read(self.hwnd);
+        let checkbox = exact_setup_checkbox(&tree, self.descriptor);
         let restored = match checkbox {
             Ok(Some(element)) => unsafe {
                 matches!(checkbox_state(element), Ok(CheckboxState::On)) && toggle(element).is_ok()
             },
             _ => false,
         };
-        release_nodes(&tree.nodes);
         if restored {
-            self.enabled_remote_debugging = false;
+            self.effects.enabled_remote_debugging = false;
         }
         restored
     }
 
-    pub fn abort(mut self, error: BrowserRefusal) -> BrowserRefusal {
-        let enabled_remote_debugging = self.enabled_remote_debugging;
-        let restored_remote_debugging = self.rollback_remote_debugging();
-        let opened_setup_page = self.opened_setup_page;
-        let focused_setup_address_field = self.focused_setup_address_field;
-        let foregrounded_window = self.foregrounded_window;
-        let injected_global_input = self.injected_global_input;
-        let closed_setup_page = self.close_setup_page().unwrap_or(false);
-        let input_may_be_unread = self.input_may_be_unread;
-        let mut error = error;
-        let cause = error.detail.take();
-        error.with_detail(serde_json::json!({
-            "setup_side_effects": {
-                "opened_setup_page": opened_setup_page,
-                "closed_setup_page": closed_setup_page,
-                "focused_setup_address_field": focused_setup_address_field,
-                "enabled_remote_debugging": enabled_remote_debugging,
-                "foregrounded_window": foregrounded_window,
-                "injected_global_input": injected_global_input,
-                "input_may_be_unread": input_may_be_unread,
-                "restored_remote_debugging": restored_remote_debugging,
-            },
-            "cause": cause,
-        }))
+    fn input_may_be_unread(&self) -> Option<bool> {
+        Some(self.input_may_be_unread)
     }
-
-    pub fn close_for_success(mut self) -> Result<Option<bool>, BrowserRefusal> {
-        if !self.opened_setup_page {
-            return Ok(None);
-        }
-        let proven = native_nodes(self.hwnd).is_ok_and(|nodes| {
-            let proven = setup_page_proven(&nodes, self.descriptor);
-            release_nodes(&nodes);
-            proven
-        });
-        if !proven {
-            let error = BrowserRefusal::new(
-                BrowserRefusalCode::BrowserWrongTargetRefused,
-                "the temporary setup page was no longer exact before cleanup",
-            );
-            return Err(self.abort(error));
-        }
-        if let Err(error) = crate::input::keyboard::send_key_synthesized(self.hwnd, "w", &["ctrl"])
-        {
-            self.input_may_be_unread |= input_may_be_unread(&error);
-            let error = BrowserRefusal::new(
-                BrowserRefusalCode::BrowserWrongTargetRefused,
-                format!("could not close the exact temporary setup tab: {error}"),
-            );
-            return Err(self.abort(error));
-        }
-        self.opened_setup_page = false;
-        Ok(Some(true))
+    fn setup_page_active(&self) -> bool {
+        native_nodes(self.hwnd).is_ok_and(|nodes| setup_page_proven(&nodes, self.descriptor))
     }
-
-    pub fn close(mut self) -> Option<bool> {
-        self.close_setup_page()
-    }
-
-    fn close_setup_page(&mut self) -> Option<bool> {
-        if !self.opened_setup_page {
-            return None;
-        }
-        if self.input_may_be_unread {
-            return Some(false);
-        }
-        let proven = native_nodes(self.hwnd).is_ok_and(|nodes| {
-            let proven = setup_page_proven(&nodes, self.descriptor);
-            release_nodes(&nodes);
-            proven
-        });
-        if !proven {
-            return Some(false);
-        }
+    fn close_tab(&mut self) -> anyhow::Result<()> {
         let sent = crate::input::keyboard::send_key_synthesized(self.hwnd, "w", &["ctrl"]);
         if let Err(error) = &sent {
             self.input_may_be_unread |= input_may_be_unread(error);
         }
-        Some(sent.is_ok())
+        sent
     }
 }
 
-fn pending_setups() -> &'static Mutex<HashMap<u64, SetupUiHandle>> {
-    static PENDING: OnceLock<Mutex<HashMap<u64, SetupUiHandle>>> = OnceLock::new();
-    PENDING.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-pub fn retain_pending(hwnd: u64, handle: SetupUiHandle) -> Result<(), BrowserRefusal> {
-    let mut pending = pending_setups().lock().unwrap();
-    if pending.contains_key(&hwnd) {
-        drop(pending);
-        return Err(handle.abort(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserBindingAmbiguous,
-            "another approved browser setup is already pending for this exact window",
-        )));
+impl SetupUiHandle {
+    fn open_setup_page(&mut self, initial_count: usize) -> Result<(), BrowserRefusal> {
+        let hwnd = self.hwnd;
+        let name = self.descriptor.product_name;
+        let tab_count_before = stable_native_tab_count(hwnd, initial_count)?;
+        {
+            let tree = native_nodes(hwnd)?;
+            let button = exact_native_new_tab_button(&tree)?.ok_or_else(|| {
+                BrowserRefusal::new(
+                    BrowserRefusalCode::BrowserWrongTargetRefused,
+                    format!("the exact {name} window has no structural native new-tab action"),
+                )
+            })?;
+            unsafe { invoke(button, "native new-tab button")? };
+            self.effects.opened_setup_page = true;
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let tree = native_nodes(hwnd).unwrap_or_default();
+            if native_tab_count(&tree) == tab_count_before + 1 {
+                let omnibox=unique_native_actionable(&tree,"Edit","set_value")?.ok_or_else(|| BrowserRefusal::new(
+                    BrowserRefusalCode::BrowserWrongTargetRefused,
+                    format!("the approved {name} window has no unique native editable address field"),
+                ))?;
+                unsafe { set_value(omnibox, self.descriptor.setup_url)? };
+                break;
+            }
+            drop(tree);
+            if Instant::now() >= deadline {
+                return Err(BrowserRefusal::new(
+                    BrowserRefusalCode::BrowserWrongTargetRefused,
+                    format!("{name} did not expose exactly one newly created tab"),
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let tree = native_nodes(hwnd)?;
+        let refreshed = unique_native_actionable(&tree, "Edit", "set_value")?
+            .filter(|element| {
+                tree.iter().any(|node| {
+                    node.element_ptr == *element
+                        && node.value.as_deref().is_some_and(|value| {
+                            value.trim().eq_ignore_ascii_case(self.descriptor.setup_url)
+                        })
+                })
+            })
+            .ok_or_else(|| {
+                BrowserRefusal::new(
+                    BrowserRefusalCode::BrowserWrongTargetRefused,
+                    "the unique native address field did not retain the exact setup URL",
+                )
+            })?;
+        confirm_setup_navigation(
+            hwnd,
+            refreshed,
+            &mut self.effects.foregrounded_window,
+            &mut self.effects.injected_global_input,
+            &mut self.effects.focused_setup_address_field,
+            &mut self.input_may_be_unread,
+        )
     }
-    pending.insert(hwnd, handle);
-    Ok(())
-}
 
-pub fn commit_pending(hwnd: u64) -> Result<bool, BrowserRefusal> {
-    let handle = pending_setups()
-        .lock()
-        .unwrap()
-        .remove(&hwnd)
-        .ok_or_else(|| {
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserBindingStale,
-                "the exact pending browser setup cleanup handle is missing",
-            )
-        })?;
-    Ok(handle.close_for_success()?.unwrap_or(false))
-}
-
-pub fn abort_pending(hwnd: u64, error: BrowserRefusal) -> BrowserRefusal {
-    match pending_setups().lock().unwrap().remove(&hwnd) {
-        Some(handle) => handle.abort(error),
-        None => error.with_detail(serde_json::json!({
-            "setup_cleanup": "the exact pending browser setup cleanup handle was missing"
-        })),
+    fn change_setting(&mut self, desired_enabled: bool) -> Result<(), BrowserRefusal> {
+        let deadline = Instant::now() + EXISTING_PROFILE_SETUP_READY_TIMEOUT;
+        loop {
+            let tree = WalkNodes::read(self.hwnd);
+            if let Some(element) = exact_setup_checkbox(&tree, self.descriptor)? {
+                let enabled = unsafe { checkbox_state(element)? } == CheckboxState::On;
+                if enabled == desired_enabled {
+                    self.effects.enabled_remote_debugging =
+                        desired_enabled && self.enable_attempted;
+                    return Ok(());
+                }
+                if !self.enable_attempted {
+                    unsafe { toggle(element)? };
+                    self.enable_attempted = true;
+                }
+            }
+            drop(tree);
+            if Instant::now() >= deadline {
+                return Err(self.descriptor.setup_not_ready());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 }
 
@@ -581,208 +551,29 @@ fn set_remote_debugging(
     descriptor: &'static BrowserSetupDescriptor,
     desired_enabled: bool,
 ) -> Result<SetupUiHandle, BrowserRefusal> {
-    let initial_native = native_nodes(hwnd)?;
-    let setup_page_active = needs_setup_page_renderer(&initial_native, descriptor);
-    let initial_tab_count = native_tab_count(&initial_native);
-    release_nodes(&initial_native);
-    // Only the setup page's own checkbox needs renderer-owned nodes. Any other
-    // active page is left unread, so an unresponsive renderer cannot stall
-    // setup or cleanup before the dedicated setup tab exists.
-    let initial = if setup_page_active {
-        crate::uia::walk_tree(hwnd, None).nodes
-    } else {
-        Vec::new()
+    // Only a committed setup page may require a renderer read. Any other
+    // page can be unresponsive and must be left unread (#4121).
+    let native = native_nodes(hwnd)?;
+    let active = needs_setup_page_renderer(&native, descriptor);
+    let initial_tab_count = native_tab_count(&native);
+    drop(native);
+    let has_checkbox =
+        active && exact_setup_checkbox(&WalkNodes::read(hwnd), descriptor)?.is_some();
+    let mut handle = SetupUiHandle {
+        hwnd,
+        descriptor,
+        effects: Default::default(),
+        input_may_be_unread: false,
+        enable_attempted: false,
     };
-    let initial_checkbox = exact_setup_checkbox(&initial, descriptor);
-    let mut handle = match initial_checkbox {
-        Ok(Some(_)) => SetupUiHandle {
-            hwnd,
-            descriptor,
-            opened_setup_page: false,
-            enabled_remote_debugging: false,
-            focused_setup_address_field: false,
-            foregrounded_window: false,
-            injected_global_input: false,
-            input_may_be_unread: false,
-            enable_attempted: false,
-        },
-        Ok(None) => {
-            release_nodes(&initial);
-            let tab_count_before = stable_native_tab_count(hwnd, initial_tab_count)?;
-
-            let mut handle = SetupUiHandle {
-                hwnd,
-                descriptor,
-                opened_setup_page: false,
-                enabled_remote_debugging: false,
-                focused_setup_address_field: false,
-                foregrounded_window: false,
-                injected_global_input: false,
-                input_may_be_unread: false,
-                enable_attempted: false,
-            };
-            let tab_tree = match native_nodes(hwnd) {
-                Ok(nodes) => nodes,
-                Err(error) => return Err(handle.abort(error)),
-            };
-            let new_tab_button = match exact_native_new_tab_button(&tab_tree) {
-                Ok(Some(element)) => element,
-                Ok(None) => {
-                    release_nodes(&tab_tree);
-                    return Err(handle.abort(BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserWrongTargetRefused,
-                        format!(
-                            "the exact {} window has no structural native new-tab action",
-                            descriptor.product_name
-                        ),
-                    )));
-                }
-                Err(error) => {
-                    release_nodes(&tab_tree);
-                    return Err(handle.abort(error));
-                }
-            };
-            if let Err(error) = unsafe { invoke(new_tab_button, "native new-tab button") } {
-                release_nodes(&tab_tree);
-                return Err(handle.abort(error));
-            }
-            release_nodes(&tab_tree);
-            handle.opened_setup_page = true;
-
-            let deadline = Instant::now() + Duration::from_secs(3);
-            let mut created = loop {
-                let tree = native_nodes(hwnd).unwrap_or_default();
-                let tab_count_after = native_tab_count(&tree);
-                if tab_count_after == tab_count_before + 1 {
-                    break tree;
-                }
-                release_nodes(&tree);
-                if Instant::now() >= deadline {
-                    return Err(handle.abort(BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserWrongTargetRefused,
-                        format!(
-                            "{} did not expose exactly one newly created tab",
-                            descriptor.product_name
-                        ),
-                    )));
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            };
-            let omnibox = match unique_native_actionable(&created, "Edit", "set_value") {
-                Ok(Some(element)) => element,
-                Ok(None) => {
-                    release_nodes(&created);
-                    return Err(handle.abort(BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserWrongTargetRefused,
-                        format!(
-                            "the approved {} window has no unique native editable address field",
-                            descriptor.product_name
-                        ),
-                    )));
-                }
-                Err(error) => {
-                    release_nodes(&created);
-                    return Err(handle.abort(error));
-                }
-            };
-            if let Err(error) = unsafe { set_value(omnibox, descriptor.setup_url) } {
-                release_nodes(&created);
-                return Err(handle.abort(error));
-            }
-            release_nodes(&created);
-            created = match native_nodes(hwnd) {
-                Ok(nodes) => nodes,
-                Err(error) => return Err(handle.abort(error)),
-            };
-            let refreshed_omnibox = match unique_native_actionable(&created, "Edit", "set_value") {
-                Ok(Some(element))
-                    if created.iter().any(|node| {
-                        node.element_ptr == element
-                            && node.value.as_deref().is_some_and(|value| {
-                                value.trim().eq_ignore_ascii_case(descriptor.setup_url)
-                            })
-                    }) =>
-                {
-                    element
-                }
-                Ok(_) => {
-                    release_nodes(&created);
-                    return Err(handle.abort(BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserWrongTargetRefused,
-                        "the unique native address field did not retain the exact setup URL",
-                    )));
-                }
-                Err(error) => {
-                    release_nodes(&created);
-                    return Err(handle.abort(error));
-                }
-            };
-            if let Err(error) = confirm_setup_navigation(
-                hwnd,
-                refreshed_omnibox,
-                &mut handle.foregrounded_window,
-                &mut handle.injected_global_input,
-                &mut handle.focused_setup_address_field,
-                &mut handle.input_may_be_unread,
-            ) {
-                release_nodes(&created);
-                return Err(handle.abort(error));
-            }
-            release_nodes(&created);
-            handle
+    if !has_checkbox {
+        if let Err(error) = handle.open_setup_page(initial_tab_count) {
+            return Err(handle.abort(error));
         }
-        Err(error) => {
-            release_nodes(&initial);
-            return Err(error);
-        }
-    };
-    if !handle.opened_setup_page {
-        release_nodes(&initial);
     }
-
-    let deadline = Instant::now() + EXISTING_PROFILE_SETUP_READY_TIMEOUT;
-    loop {
-        let tree = crate::uia::walk_tree(hwnd, None);
-        let checkbox = exact_setup_checkbox(&tree.nodes, descriptor);
-        match checkbox {
-            Ok(Some(element)) => {
-                let state = unsafe { checkbox_state(element) };
-                let outcome = match state {
-                    Ok(state) if (state == CheckboxState::On) == desired_enabled => {
-                        if desired_enabled && handle.enable_attempted {
-                            handle.enabled_remote_debugging = true;
-                        } else if !desired_enabled {
-                            handle.enabled_remote_debugging = false;
-                        }
-                        Ok(true)
-                    }
-                    Ok(_) if !handle.enable_attempted => unsafe { toggle(element).map(|_| false) },
-                    Ok(_) => Ok(false),
-                    Err(error) => Err(error),
-                };
-                release_nodes(&tree.nodes);
-                match outcome {
-                    Ok(true) => return Ok(handle),
-                    Ok(false) => handle.enable_attempted = true,
-                    Err(error) => return Err(handle.abort(error)),
-                }
-            }
-            Ok(None) => release_nodes(&tree.nodes),
-            Err(error) => {
-                release_nodes(&tree.nodes);
-                return Err(handle.abort(error));
-            }
-        }
-        if Instant::now() >= deadline {
-            return Err(handle.abort(BrowserRefusal::new(
-                BrowserRefusalCode::BrowserWrongTargetRefused,
-                format!(
-                    "the exact {} remote-debugging setup page did not become ready",
-                    descriptor.product_name
-                ),
-            )));
-        }
-        std::thread::sleep(Duration::from_millis(100));
+    match handle.change_setting(desired_enabled) {
+        Ok(()) => Ok(handle),
+        Err(error) => Err(handle.abort(error)),
     }
 }
 
@@ -797,8 +588,8 @@ pub fn disable(
     hwnd: u64,
     descriptor: &'static BrowserSetupDescriptor,
 ) -> Result<bool, BrowserRefusal> {
-    let handle = set_remote_debugging(hwnd, descriptor, false)?;
-    Ok(handle.close().unwrap_or(false))
+    let mut handle = set_remote_debugging(hwnd, descriptor, false)?;
+    Ok(handle.close().ok().flatten().unwrap_or(false))
 }
 
 #[cfg(test)]

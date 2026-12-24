@@ -59,17 +59,13 @@ impl Tool for DebugWindowInfoTool {
 
         let outcome = tokio::task::spawn_blocking(move || -> serde_json::Value {
             use windows::core::BOOL;
-            use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, TRUE};
+            use windows::Win32::Foundation::{HWND, LPARAM, TRUE};
             use windows::Win32::System::Com::{
                 CoCreateInstance, CoInitializeEx, CoUninitialize,
                 CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
             };
             use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
-            use windows::Win32::System::Threading::{
-                GetCurrentProcessId, OpenProcess,
-                QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
-                PROCESS_QUERY_LIMITED_INFORMATION,
-            };
+            use windows::Win32::System::Threading::GetCurrentProcessId;
             use windows::Win32::UI::Accessibility::{
                 CUIAutomation, IUIAutomation,
                 UIA_InvokePatternId, UIA_TextPatternId, UIA_TogglePatternId,
@@ -97,32 +93,10 @@ impl Tool for DebugWindowInfoTool {
             let mut session_id: u32 = 0;
             let _ = unsafe { ProcessIdToSessionId(pid_v, &mut session_id) };
 
-            let (exe_path, exe_basename) = unsafe {
-                match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid_v) {
-                    Ok(h) => {
-                        let mut buf = [0u16; 1024];
-                        let mut len: u32 = buf.len() as u32;
-                        let ok = QueryFullProcessImageNameW(
-                            h, PROCESS_NAME_FORMAT(0),
-                            windows::core::PWSTR(buf.as_mut_ptr()),
-                            &mut len,
-                        );
-                        let _ = CloseHandle(h);
-                        if ok.is_ok() && len > 0 {
-                            let path = String::from_utf16_lossy(&buf[..len as usize]);
-                            let base = path
-                                .rsplit(['\\', '/'])
-                                .next()
-                                .unwrap_or(&path)
-                                .to_ascii_lowercase();
-                            (Some(path), Some(base))
-                        } else {
-                            (None, None)
-                        }
-                    }
-                    Err(_) => (None, None),
-                }
-            };
+            let exe_path = crate::win32::apps::process_executable_path(pid_v);
+            let exe_basename = exe_path.as_deref().and_then(|path| {
+                std::path::Path::new(path).file_name().map(|name| name.to_string_lossy().to_ascii_lowercase())
+            });
 
             // ── Enumerate top-level visible windows owned by this pid
             struct Ctx { target_pid: u32, hwnds: Vec<isize> }

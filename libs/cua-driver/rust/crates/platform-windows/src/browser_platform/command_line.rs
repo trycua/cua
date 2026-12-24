@@ -4,12 +4,11 @@
 //! Fresh process arguments for Windows browser classification and port discovery.
 
 use super::{
-    BrowserRefusal, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, FILETIME,
-    PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+    BrowserRefusal, GetProcessTimes, OpenProcess, FILETIME, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use std::future::Future;
 use std::mem::size_of;
-use windows::core::{s, w, Owned, PWSTR};
+use windows::core::{s, w, Owned};
 use windows::Win32::Foundation::{HANDLE, STILL_ACTIVE, UNICODE_STRING};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Threading::GetExitCodeProcess;
@@ -71,28 +70,19 @@ fn live_identity(handle: &Owned<HANDLE>) -> Option<(FILETIME, Vec<u16>)> {
     let mut user = FILETIME::default();
     let mut status = 0;
     let mut path = vec![0u16; 32768];
-    let mut len = path.len() as u32;
+    let len = crate::win32::apps::image_path(**handle, &mut path)?.len();
     // SAFETY: the handle stays open and each output is writable for its declared size.
     unsafe {
-        QueryFullProcessImageNameW(
-            **handle,
-            PROCESS_NAME_FORMAT(0),
-            PWSTR(path.as_mut_ptr()),
-            &mut len,
-        )
-        .ok()?;
         GetProcessTimes(**handle, &mut created, &mut exited, &mut kernel, &mut user).ok()?;
         GetExitCodeProcess(**handle, &mut status).ok()?;
     }
-    if len == 0
-        || len as usize >= path.len()
-        || created == FILETIME::default()
+    if created == FILETIME::default()
         || exited != FILETIME::default()
         || status != STILL_ACTIVE.0 as u32
     {
         return None;
     }
-    path.truncate(len as usize);
+    path.truncate(len);
     Some((created, path))
 }
 
@@ -135,7 +125,7 @@ fn query(pid: u32) -> Option<String> {
 mod tests {
     use super::*;
     use crate::browser_platform::BrowserRefusalCode;
-    use windows::core::PCWSTR;
+    use windows::core::{PCWSTR, PWSTR};
 
     #[tokio::test]
     async fn current_process_matches_full_command_line_without_cim() {

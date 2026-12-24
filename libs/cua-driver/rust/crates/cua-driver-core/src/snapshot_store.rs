@@ -968,6 +968,32 @@ impl<S: SnapshotPayload> SnapshotStore<S> {
         }
     }
 
+    /// An explicit PID wins. Otherwise validate the token in the same
+    /// runtime and return the same stale-snapshot evidence as the tool guard.
+    pub fn target_pid(&self, args: &serde_json::Value) -> Result<i32, ToolResult> {
+        use crate::tool_args::ArgsExt;
+        if !args["pid"].is_null() {
+            return args.require_i32("pid");
+        }
+        crate::element_token::token_target_pid(args, |args| self.token_owner(args))?
+            .ok_or_else(|| ToolResult::error("Missing required integer field: pid. Pass pid, or pass an element_token from the current get_window_state (a token names its own pid)."))
+    }
+
+    pub fn token_pid_resolver(self: &Arc<Self>) -> crate::window_target::TokenPidResolver {
+        let store = self.clone();
+        Arc::new(move |args| store.token_owner(args))
+    }
+
+    pub fn snapshot_window_resolver(
+        self: &Arc<Self>,
+    ) -> crate::window_target::SnapshotWindowResolver {
+        let store = self.clone();
+        Arc::new(move |pid, handle| {
+            let id = crate::element_token::parse_snapshot_handle(handle)?;
+            store.window_for_snapshot(i32::try_from(pid).ok()?, id)
+        })
+    }
+
     pub fn resolve(
         &self,
         pid: i32,
@@ -981,7 +1007,7 @@ impl<S: SnapshotPayload> SnapshotStore<S> {
         let session = args.get("_session_id").and_then(serde_json::Value::as_str);
         let inner = self.inner.lock().unwrap();
         // The snapshots a refusal suggests: the caller's own, else any.
-        let lane = match inner.session_lane(pid, session) {
+        let lane = || match inner.session_lane(pid, session) {
             own if own.is_empty() => inner.lane(pid).iter().collect(),
             own => own,
         };
@@ -989,7 +1015,7 @@ impl<S: SnapshotPayload> SnapshotStore<S> {
         // object) is refused, not read as "no token": an untargeted fallback
         // would then act on whatever holds focus and report success.
         let Some(token) = token_value.as_str() else {
-            return Err(non_string_token_refusal(token_value, &lane));
+            return Err(non_string_token_refusal(token_value, &lane()));
         };
         let (snapshot, element_index) = match parse_token(token) {
             // A full token names its snapshot by id, whichever session read it.
@@ -1015,10 +1041,10 @@ impl<S: SnapshotPayload> SnapshotStore<S> {
                 Ok(row) => {
                     match row_snapshot(pid, inner.lane(pid), &inner.reads, session, window_arg) {
                         Ok(snapshot) => (snapshot, row),
-                        Err(miss) => return Err(row_refusal(pid, row, &lane, miss)),
+                        Err(miss) => return Err(row_refusal(pid, row, &lane(), miss)),
                     }
                 }
-                Err(_) => return Err(invalid_token_refusal(token, &lane)),
+                Err(_) => return Err(invalid_token_refusal(token, &lane())),
             },
         };
         // A token from a window's snapshot also names that window's own
@@ -1164,6 +1190,41 @@ mod tests {
         assert_eq!(cache.pid_for_token(&serde_json::json!({})), None);
         let unknown = serde_json::json!({ "element_token": token_for(id + 1000, 0) });
         assert_eq!(cache.pid_for_token(&unknown), None);
+    }
+
+    #[test]
+    fn all_entry_points_use_the_same_snapshot_and_retire_it_together() {
+        crate::tool::with_runtime_scope("target-resolution-test".into(), || {
+            use crate::recording::recorded_element;
+            let store = crate::snapshot_test_support::cache();
+            let id = store.publish(42, 7, Payload(vec![3, 5]));
+            let args = serde_json::json!({"element_token": token_for(id, 1)});
+            let handle = format_snapshot_id(id);
+            let owner = store.token_pid_resolver();
+            let window = store.snapshot_window_resolver();
+            assert_eq!(window(42, &handle), Some(7));
+            assert_eq!(store.target_pid(&args).unwrap(), 42);
+            assert!(owner(&args).live);
+            assert_eq!(
+                recorded_element::<Payload>(42, &args, false, |_, _, _| panic!("no geometry")),
+                Some((7, None))
+            );
+            assert_eq!(
+                recorded_element::<Payload>(42, &args, true, |_, i, value| Some((
+                    i as f64,
+                    value as f64
+                ))),
+                Some((7, Some((1.0, 5.0))))
+            );
+            store.publish(42, 7, Payload(vec![6, 7]));
+            assert_eq!(window(42, &handle), None);
+            assert!(!owner(&args).live);
+            assert!(store.target_pid(&args).is_err());
+            assert_eq!(
+                recorded_element::<Payload>(42, &args, true, |_, _, _| panic!("retired")),
+                None
+            );
+        });
     }
 
     #[test]

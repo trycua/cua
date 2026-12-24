@@ -207,7 +207,10 @@ impl AtspiTreeResult {
                 &cua_driver_core::element_query::Query::parse(q),
                 max_elements.unwrap_or(usize::MAX),
             ),
-            None => (walked.markdown, false),
+            None => (
+                cua_driver_core::accessibility::walk::render_lines(&walked.rows),
+                false,
+            ),
         };
         let (truncated, truncation_reason, nodes_visited, nodes_pending) = match &walked.truncation
         {
@@ -256,7 +259,7 @@ pub(crate) fn walk_tree_for_recording(
     if let Ok(Some(walked)) =
         native::walk_tree_bounded_with_timeout(pid, xid, None, None, None, timeout)
     {
-        if !walked.markdown.is_empty() {
+        if !walked.rows.is_empty() {
             return AtspiTreeResult::from_walked(walked, None, None);
         }
     }
@@ -298,7 +301,7 @@ fn root_only(tree: &native::WalkedTree) -> bool {
 /// settles, not even on the last attempt: on KWin it means that no frame
 /// matched the window, which a cold bridge may not have published yet.
 fn walk_settled(tree: &native::WalkedTree, is_last: bool) -> bool {
-    !tree.markdown.is_empty() && (!root_only(tree) || tree.truncation.is_some() || is_last)
+    !tree.rows.is_empty() && (!root_only(tree) || tree.truncation.is_some() || is_last)
 }
 
 /// [`walk_tree_bounded`] with an explicit wall-clock budget for the WHOLE
@@ -357,7 +360,7 @@ pub fn walk_tree_bounded_within(
                     last_partial = Some(walked);
                     break;
                 }
-                if !walked.markdown.is_empty() {
+                if !walked.rows.is_empty() {
                     last_partial = Some(walked);
                 }
             }
@@ -369,7 +372,7 @@ pub fn walk_tree_bounded_within(
         }
     }
     if let Some(walked) = last_partial {
-        if !walked.markdown.is_empty() || walked.truncation.is_some() {
+        if !walked.rows.is_empty() || walked.truncation.is_some() {
             let mut result = AtspiTreeResult::from_walked(walked, query, max_elements);
             if result.nodes.is_empty() {
                 if kwin {
@@ -1210,7 +1213,6 @@ mod budget_tests {
                 object_ref: None,
             };
         native::WalkedTree {
-            markdown: "- [0] frame \"Untitled\"\n  - [1] push button \"OK\"\n".into(),
             rows: vec![
                 (0, "- [0] frame \"Untitled\"".into()),
                 (1, "- [1] push button \"OK\"".into()),
@@ -1249,7 +1251,6 @@ mod budget_tests {
         tree.rows.truncate(1);
         assert!(!walk_settled(&tree, false));
         assert!(walk_settled(&tree, true));
-        tree.markdown.clear();
         tree.rows.clear();
         tree.nodes.clear();
         tree.window_scoped = false;

@@ -30,6 +30,11 @@ use crate::type_text_readback::{
     poll_readback, readback_text_range, ReadbackValue, ReadbackVerdict, READBACK_POLL_INTERVAL,
     READBACK_SETTLE_BUDGET,
 };
+use cua_driver_core::accessibility::Node;
+use cua_driver_core::{
+    accessibility::walk::{anonymous_wrapper, child_depths, render_lines, ParentChain},
+    walk_budget::RowBudget,
+};
 
 pub mod hit;
 pub(crate) mod hit_test;
@@ -3094,7 +3099,7 @@ async fn collect_visited_bounded_opts<'a>(
     max_elements: Option<usize>,
     max_depth: Option<usize>,
     walk_closed_menus: bool,
-    query: Option<&cua_driver_core::element_query::Query>,
+    query: Option<&str>,
 ) -> Result<Option<Collected<'a>>> {
     if still_unresponsive(pid) {
         return Ok(Some(unresponsive_collected()));
@@ -3259,7 +3264,7 @@ async fn collect_visited_bounded_opts<'a>(
     let mut identity_owners = std::collections::HashMap::new();
     // Guard against pathological/looping trees. Defaults to 5 000 (the
     // historical hard-coded budget); callers can override via max_elements.
-    let mut budget = max_elements.unwrap_or(5000usize);
+    let mut budget = RowBudget::new(max_elements.unwrap_or(5000), query);
     // Time budget alongside the node budget: when an app is unresponsive to
     // AT-SPI (most commonly because it holds a modal grab and isn't servicing
     // D-Bus), every per-node `call()` burns the full CALL_TIMEOUT before being
@@ -3289,7 +3294,7 @@ async fn collect_visited_bounded_opts<'a>(
         .unwrap_or(CHILD_ENUMERATION_CAP);
 
     while let Some((oref, depth, logical_depth, inherited_web_doc, frame_ordinal)) = stack.pop() {
-        if budget == 0 {
+        if budget.exhausted() {
             dlog!("node budget exhausted; truncating walk");
             truncation = Some("node_budget");
             stack.push((oref, depth, logical_depth, inherited_web_doc, frame_ordinal));
@@ -3706,9 +3711,6 @@ async fn collect_visited_bounded_opts<'a>(
         // a budget of N returns N elements rather than N visited containers.
         // A query read counts the rows of this window that match it instead,
         // once the node is in `visited` (below).
-        if query.is_none() && indexable {
-            budget -= 1;
-        }
         visited.push(Visited {
             depth,
             role,
@@ -3750,7 +3752,7 @@ async fn collect_visited_bounded_opts<'a>(
         });
         let pos = visited.len() - 1;
         let parent = parent_chain.next(pos, depth, frame_ordinal);
-        if let Some(query) = query {
+        if budget.counts_matches() {
             walk_parents.push(parent);
             let v = &visited[pos];
             let row = if indexable {
@@ -3760,13 +3762,14 @@ async fn collect_visited_bounded_opts<'a>(
             } else {
                 None
             };
-            if scoped_frame.is_none_or(|frame| frame == frame_ordinal)
-                && row.is_some_and(|row| query.matches_row(&row))
+            if let Some(row) =
+                row.filter(|_| scoped_frame.is_none_or(|frame| frame == frame_ordinal))
             {
-                budget -= 1;
+                budget.observe_row(&row);
             }
         }
         if indexable {
+            budget.charge();
             indexed_so_far += 1;
         }
     }
@@ -3893,27 +3896,6 @@ fn true_parents(visited: &[Visited<'_>]) -> Vec<Option<usize>> {
         .collect()
 }
 
-/// [`true_parents`] one node at a time, in walk order, so the walk can tell
-/// each node's parent as soon as it is visited.
-#[derive(Default)]
-struct ParentChain {
-    chain: Vec<usize>,
-    frame: Option<usize>,
-}
-
-impl ParentChain {
-    fn next(&mut self, pos: usize, depth: usize, frame_ordinal: usize) -> Option<usize> {
-        if self.frame != Some(frame_ordinal) {
-            self.frame = Some(frame_ordinal);
-            self.chain.clear();
-        }
-        self.chain.truncate(depth);
-        let parent = self.chain.last().copied();
-        self.chain.push(pos);
-        parent
-    }
-}
-
 /// For an unnamed value control at `pos`: the nearest preceding sibling
 /// label in the same container (a GTK grid row "Hue:" [spin]) — scanning
 /// stops at another control of the same role, so the second row never
@@ -3974,13 +3956,7 @@ fn sibling_ordinal(
     format!("{} of {total} {plural} in this window", ordinal_word(nth))
 }
 
-/// Render visited nodes into the markdown + node list `walk_tree` returns.
-/// Preserve the historical pyatspi output format for downstream readers.
-///
-/// `parent_at_depth` tracks the most recently emitted actionable index at
-/// each depth, so descendants can look up their parent_element_index without
-/// a second pass.
-///
+/// Preserve application-wide indices when scoping the emitted DFS rows.
 /// `only_frame` restricts what is *emitted* to one application top-level while
 /// leaving the index space application-wide. Element indices are the contract
 /// between a snapshot and every actuator that later takes one
@@ -3990,15 +3966,13 @@ fn sibling_ordinal(
 /// One walk rendered three ways: the Markdown tree, the indexed nodes, and
 /// the display-only rows the tree shows without an index.
 struct Rendered {
-    markdown: String,
-    /// The emitted rows, `(depth, row)`, that `markdown` renders.
+    /// Render only after the caller has selected the walk and applied its query.
     rows: Vec<(usize, String)>,
     nodes: Vec<AtspiNode>,
     observations: Vec<cua_driver_contract::WindowObservation>,
 }
 
 fn render(visited: &[Visited<'_>], only_frame: Option<usize>) -> Rendered {
-    let mut md = String::new();
     let mut rows: Vec<(usize, String)> = Vec::new();
     let mut nodes = Vec::new();
     let mut observations = Vec::new();
@@ -4011,22 +3985,15 @@ fn render(visited: &[Visited<'_>], only_frame: Option<usize>) -> Rendered {
 
     for (pos, v) in visited.iter().enumerate() {
         let emit = only_frame.is_none_or(|frame| frame == v.frame_ordinal);
-        let indent = "  ".repeat(v.depth);
-        let parent_element_index = {
-            let mut cursor = parents[pos];
-            let mut found = None;
-            while let Some(p) = cursor {
-                if let Some(i) = index_of[p] {
-                    found = Some(i);
-                    break;
-                }
-                cursor = parents[p];
-            }
-            found
+        // Carry the nearest indexed ancestor through unindexed containers.
+        let parent_element_index = parents[pos].and_then(|parent| index_of[parent]);
+        let indexed = is_indexable(v);
+        index_of[pos] = if indexed {
+            Some(idx)
+        } else {
+            parent_element_index
         };
-
-        if is_indexable(v) {
-            index_of[pos] = Some(idx);
+        if indexed {
             if !emit {
                 // Consume the index without emitting: indices stay aligned with
                 // the application-wide walk the actuators perform.
@@ -4038,7 +4005,6 @@ fn render(visited: &[Visited<'_>], only_frame: Option<usize>) -> Rendered {
                 name,
                 unlabelled_note,
             } = indexed_row(visited, &parents, pos, idx, true);
-            md.push_str(&format!("{indent}{line}\n"));
             rows.push((v.depth, line));
             let mut description_parts: Vec<String> = Vec::new();
             if !v.description.is_empty() {
@@ -4082,61 +4048,35 @@ fn render(visited: &[Visited<'_>], only_frame: Option<usize>) -> Rendered {
             idx += 1;
         } else if emit && !v.name.is_empty() && v.showing {
             let line = display_row(&v.role, &v.name);
-            md.push_str(&format!("{indent}{line}\n"));
             rows.push((v.depth, line));
-            observations.push(cua_driver_contract::WindowObservation {
-                role: v.role.clone(),
-                depth: v.depth as u32,
-                automation_id: None,
-                label: Some(v.name.clone()),
-                value: v.value.clone().filter(|value| !value.is_empty()),
-                frame: None,
-                parent_index: parent_element_index.map(|index| index as u64),
-                in_web_content: v.in_web_doc.then_some(true),
-            });
+            observations.extend(
+                Node {
+                    role: &v.role,
+                    depth: v.depth,
+                    label: Some(&v.name),
+                    value: v.value.as_deref(),
+                    parent: parent_element_index,
+                    in_web_content: v.in_web_doc,
+                    ..Default::default()
+                }
+                .observation(),
+            );
         }
     }
 
     Rendered {
-        markdown: md,
         rows,
         nodes,
         observations,
     }
 }
 
-/// An indexed row after its `[N]`: role, name, description, value and
-/// attributes. Shared by [`render`] and the walk's query count, so both see
-/// the same text.
-#[allow(clippy::too_many_arguments)]
-fn indexed_row_body(
-    role: &str,
-    name: &str,
-    description: &str,
-    value: Option<&str>,
-    checked: Option<cua_driver_contract::CheckedState>,
-    expanded: Option<bool>,
-    enabled: Option<bool>,
-    actions: &[String],
-) -> String {
-    let attrs = indexed_row_attrs(enabled, actions);
-    let val_part = match value {
-        Some(val) if !val.is_empty() => format!(" value=\"{val}\""),
-        _ => String::new(),
-    };
-    let desc = if !description.is_empty() && description != name {
-        format!(" (description \"{description}\")")
-    } else {
-        String::new()
-    };
-    let check = crate::atspi_state::checked_markdown(checked);
-    let expand = crate::atspi_state::expanded_markdown(expanded);
-    format!("{role} \"{name}\"{desc}{val_part}{check}{expand} [{attrs}]")
-}
-
-/// A display-only row as [`render`] prints it, without its indent.
 fn display_row(role: &str, name: &str) -> String {
-    format!("- {role} = \"{name}\"")
+    Node {
+        role,
+        ..Default::default()
+    }
+    .markdown(cua_driver_contract::Platform::Linux, Some(name), None)
 }
 
 /// An indexed row as [`render`] prints it, without its indent.
@@ -4183,17 +4123,22 @@ fn indexed_row(
             ));
         }
     }
-    let body = indexed_row_body(
-        &v.role,
+    let mut line = indexed_row_line(
+        Node {
+            index: Some(idx),
+            role: &v.role,
+            description: Some(&v.description),
+            value: v.value.as_deref(),
+            checked: v.checked,
+            expanded: v.expanded,
+            enabled: v.enabled,
+            actions: &v.actions,
+            ..Default::default()
+        },
         &name,
-        &v.description,
-        v.value.as_deref(),
-        v.checked,
-        v.expanded,
-        v.enabled,
-        &v.actions,
+        v.collapsed_children,
+        unlabelled_note.as_deref(),
     );
-    let mut line = indexed_row_line(idx, &body, v.collapsed_children, unlabelled_note.as_deref());
     if !complete && unlabelled_note.is_some() {
         // End at the ordinal: the walk's row is then a prefix of the one
         // `render` prints, so any text it matches the response matches too.
@@ -4206,20 +4151,21 @@ fn indexed_row(
     }
 }
 
-/// `- [idx] body` plus the closed-menu and unlabelled notes.
 fn indexed_row_line(
-    idx: usize,
-    body: &str,
+    node: Node<'_>,
+    name: &str,
     collapsed_children: Option<usize>,
     unlabelled_note: Option<&str>,
 ) -> String {
-    let collapsed_note = collapsed_children
-        .map(|n| format!(" (closed menu, {n} items; click it to open)"))
-        .unwrap_or_default();
-    let unlabelled_shown = unlabelled_note
-        .map(|note| format!(" ({note})"))
-        .unwrap_or_default();
-    format!("- [{idx}] {body}{collapsed_note}{unlabelled_shown}")
+    use std::fmt::Write;
+    let mut line = node.markdown(cua_driver_contract::Platform::Linux, Some(name), None);
+    if let Some(n) = collapsed_children {
+        write!(line, " (closed menu, {n} items; click it to open)").unwrap();
+    }
+    if let Some(note) = unlabelled_note {
+        write!(line, " ({note})").unwrap();
+    }
+    line
 }
 
 /// A generic container AT-SPI reports with nothing of its own: no name,
@@ -4238,14 +4184,14 @@ fn is_anonymous_wrapper(
     actionable: bool,
     indexable: bool,
 ) -> bool {
-    matches!(
-        role_lower,
-        "panel" | "section" | "filler" | "grouping" | "scroll pane"
-    ) && name.trim().is_empty()
-        && description.trim().is_empty()
-        && value.is_none_or(|value| value.trim().is_empty())
-        && !actionable
-        && !indexable
+    anonymous_wrapper(
+        matches!(
+            role_lower,
+            "panel" | "section" | "filler" | "grouping" | "scroll pane"
+        ),
+        [Some(name), Some(description), value],
+        || actionable || indexable,
+    )
 }
 
 /// Whether the walk descends into a node's children under `max_depth`, and
@@ -4255,23 +4201,8 @@ fn descend_into_children(
     logical_depth: usize,
     anonymous_wrapper: bool,
 ) -> (bool, usize) {
-    let child = if anonymous_wrapper {
-        logical_depth
-    } else {
-        logical_depth + 1
-    };
+    let child = child_depths(0, logical_depth, anonymous_wrapper).1;
     (max_depth.is_none_or(|max| child <= max), child)
-}
-
-/// The bracketed attributes of an indexed row: `enabled=false` for a disabled
-/// control (as on macOS), then its actions.
-fn indexed_row_attrs(enabled: Option<bool>, actions: &[String]) -> String {
-    let actions = format!("actions=[{}]", actions.join(","));
-    if enabled == Some(false) {
-        format!("enabled=false {actions}")
-    } else {
-        actions
-    }
 }
 
 /// GTK, Qt, VCL and the browser bridges publish `Showing` for a widget that
@@ -4597,14 +4528,13 @@ fn once_per(pid: u32, root: &RawObjectRef) -> std::sync::Arc<tokio::sync::OnceCe
 
 pub fn walk_tree(pid: u32) -> Result<Option<(String, Vec<AtspiNode>)>> {
     walk_tree_bounded(pid, 0, None, None)
-        .map(|snapshot| snapshot.map(|walked| (walked.markdown, walked.nodes)))
+        .map(|snapshot| snapshot.map(|walked| (render_lines(&walked.rows), walked.nodes)))
 }
 
 /// One accessibility snapshot, plus whether it was provably narrowed to the
 /// caller's window.
 pub struct WalkedTree {
-    pub markdown: String,
-    /// The rows `markdown` renders, `(depth, row)`, for a `query` filter.
+    /// The visited rows, `(depth, row)`, before applying the query.
     pub rows: Vec<(usize, String)>,
     pub nodes: Vec<AtspiNode>,
     /// Display-only rows of the walk (shown in `markdown` without an index).
@@ -4654,9 +4584,6 @@ pub(super) fn walk_tree_bounded_with_timeout(
     max_depth: Option<usize>,
     timeout: Duration,
 ) -> Result<Option<WalkedTree>> {
-    let query = query
-        .filter(|query| !query.trim().is_empty())
-        .map(cua_driver_core::element_query::Query::parse);
     runtime().block_on(async {
         // Tree traversal and bounds collection form one snapshot. Keep one
         // deadline for both phases so a dead AT-SPI peer cannot outlive the
@@ -4671,23 +4598,14 @@ pub(super) fn walk_tree_bounded_with_timeout(
         let backstop = deadline + Duration::from_millis(500);
         let walk = OP_DEADLINE.scope(deadline, async {
             let conn = shared_connection().await?;
-            collect_visited_bounded_opts(
-                conn,
-                pid,
-                xid,
-                max_elements,
-                max_depth,
-                false,
-                query.as_ref(),
-            )
-            .await
+            collect_visited_bounded_opts(conn, pid, xid, max_elements, max_depth, false, query)
+                .await
         });
         let walked = match before_snapshot_deadline(backstop, walk).await {
             Ok(Ok(result)) => result,
             Ok(Err(error)) if error.to_string() == "app_lookup_timeout" => {
                 dlog!("walk_tree: application lookup timed out for pid {pid}");
                 return Ok(Some(WalkedTree {
-                    markdown: String::new(),
                     rows: Vec::new(),
                     nodes: Vec::new(),
                     observations: Vec::new(),
@@ -4708,7 +4626,6 @@ pub(super) fn walk_tree_bounded_with_timeout(
             Err(_) => {
                 dlog!("walk_tree timed out for pid {pid}");
                 return Ok(Some(WalkedTree {
-                    markdown: String::new(),
                     rows: Vec::new(),
                     nodes: Vec::new(),
                     observations: Vec::new(),
@@ -4737,7 +4654,6 @@ pub(super) fn walk_tree_bounded_with_timeout(
         };
         let walk_elapsed = walk_started.elapsed();
         let Rendered {
-            markdown,
             rows,
             nodes,
             observations,
@@ -4800,7 +4716,6 @@ pub(super) fn walk_tree_bounded_with_timeout(
             bounds
         };
         Ok(Some(WalkedTree {
-            markdown,
             rows,
             nodes,
             observations,
@@ -5905,51 +5820,19 @@ fn is_menu_role(role: &str) -> bool {
     role.trim().to_ascii_lowercase().contains("menu")
 }
 
-/// Find one exact visible menu lineage in a flattened pre-order AT-SPI walk.
-/// Unlabelled menu containers are transparent; all labelled menu ancestors
-/// must match the requested prefix, so duplicate labels elsewhere fail closed.
 fn exact_menu_path_matches(visited: &[Visited<'_>], path: &[String]) -> Vec<usize> {
-    let mut parent_at_depth: Vec<Option<usize>> = Vec::new();
-    let mut parents = vec![None; visited.len()];
-    for (index, node) in visited.iter().enumerate() {
-        parents[index] = if node.depth == 0 {
-            None
-        } else {
-            (0..node.depth)
-                .rev()
-                .find_map(|depth| parent_at_depth.get(depth).copied().flatten())
-        };
-        while parent_at_depth.len() <= node.depth {
-            parent_at_depth.push(None);
-        }
-        parent_at_depth[node.depth] = Some(index);
-        parent_at_depth[node.depth + 1..].fill(None);
-    }
-
-    visited
-        .iter()
-        .enumerate()
-        .filter_map(|(index, node)| {
-            if !is_menu_role(&node.role)
-                || node.enabled == Some(false)
-                || node.name.trim() != path.last().map(String::as_str).unwrap_or("")
-            {
-                return None;
-            }
-            let mut lineage = Vec::new();
-            let mut cursor = Some(index);
-            while let Some(current) = cursor {
-                let ancestor = &visited[current];
-                if is_menu_role(&ancestor.role) && !ancestor.name.trim().is_empty() {
-                    lineage.push(ancestor.name.trim());
-                }
-                cursor = parents[current];
-            }
-            lineage.reverse();
-            lineage.dedup();
-            (lineage == path.iter().map(String::as_str).collect::<Vec<_>>()).then_some(index)
-        })
-        .collect()
+    let mut parents = ParentChain::default();
+    cua_driver_core::accessibility::menu_matches(
+        path,
+        visited.iter().enumerate().map(|(i, n)| {
+            let parent = parents.next(i, n.depth, n.frame_ordinal);
+            (
+                parent,
+                is_menu_role(&n.role).then_some(n.name.as_str()),
+                n.enabled,
+            )
+        }),
+    )
 }
 
 /// Resolve and invoke an application menu one live hierarchy level at a time.
@@ -12865,11 +12748,11 @@ mod coord_tests {
     use super::{
         activation_index, atspi_state_flags, before_snapshot_deadline, bounded_blocking,
         combine_wayland_content_offsets, counts_as_showing, descend_into_children, display_row,
-        hyprland_document_top_inset, indexed_row_attrs, indexed_row_body, indexed_row_line,
-        is_activation_action, is_anonymous_wrapper, is_indexable_capabilities, listing_state,
-        project_screen_extents, rebase_renderer_window_offset, scoped_component_nodes,
-        screen_extent_rebase, select_click_target, select_web_document, wayland_window_origin,
-        ApplicationSelection, ParentChain,
+        hyprland_document_top_inset, indexed_row_line, is_activation_action, is_anonymous_wrapper,
+        is_indexable_capabilities, listing_state, project_screen_extents,
+        rebase_renderer_window_offset, scoped_component_nodes, screen_extent_rebase,
+        select_click_target, select_web_document, wayland_window_origin, ApplicationSelection,
+        Node, ParentChain,
     };
     use atspi::{State, StateSet};
     use std::time::Duration;
@@ -13108,13 +12991,24 @@ mod coord_tests {
 
     #[test]
     fn a_disabled_control_row_says_so() {
+        let row = |enabled, actions: &[String]| {
+            indexed_row_line(
+                Node {
+                    index: Some(1),
+                    role: "button",
+                    enabled,
+                    actions,
+                    ..Default::default()
+                },
+                "Save",
+                None,
+                None,
+            )
+        };
         let click = vec!["click".to_owned()];
-        assert_eq!(
-            indexed_row_attrs(Some(false), &click),
-            "enabled=false actions=[click]"
-        );
-        assert_eq!(indexed_row_attrs(Some(true), &click), "actions=[click]");
-        assert_eq!(indexed_row_attrs(None, &[]), "actions=[]");
+        assert!(row(Some(false), &click).ends_with("[enabled=false actions=[click]]"));
+        assert!(row(Some(true), &click).ends_with("[actions=[click]]"));
+        assert!(row(None, &[]).ends_with("[actions=[]]"));
     }
 
     #[test]
@@ -13122,7 +13016,18 @@ mod coord_tests {
         use cua_driver_contract::CheckedState;
 
         let row = |checked, expanded| {
-            indexed_row_body("check box", "Save", "", None, checked, expanded, None, &[])
+            indexed_row_line(
+                Node {
+                    index: Some(1),
+                    role: "check box",
+                    checked,
+                    expanded,
+                    ..Default::default()
+                },
+                "Save",
+                None,
+                None,
+            )
         };
         assert!(row(Some(CheckedState::Checked), None).contains(" checked=true [actions="));
         assert!(row(Some(CheckedState::Unchecked), None).contains(" checked=false [actions="));
@@ -13214,17 +13119,19 @@ mod coord_tests {
     #[test]
     fn a_query_walk_counts_the_rendered_row() {
         let click = vec!["click".to_owned()];
-        let body = indexed_row_body(
-            "menu",
+        let row = indexed_row_line(
+            Node {
+                index: Some(4),
+                role: "menu",
+                description: Some("Apply the changes"),
+                enabled: Some(true),
+                actions: &click,
+                ..Default::default()
+            },
             "File",
-            "Apply the changes",
+            Some(7),
             None,
-            None,
-            None,
-            Some(true),
-            &click,
         );
-        let row = indexed_row_line(4, &body, Some(7), None);
         assert_eq!(
             row,
             "- [4] menu \"File\" (description \"Apply the changes\") [actions=[click]] \

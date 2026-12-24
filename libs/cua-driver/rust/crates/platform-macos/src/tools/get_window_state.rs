@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+use cua_driver_contract::Platform;
+use cua_driver_core::accessibility::Projection;
 use cua_driver_core::os_backend::WindowImage;
 
 #[cfg(test)]
@@ -657,32 +659,25 @@ impl super::backend::Native {
         let screenshot_frame = screenshot
             .as_ref()
             .map(|shot| (shot.bounds.clone(), shot.scale));
-        let mut content: Vec<Content> = Vec::new();
+        let mut content = Vec::new();
+        let nodes = tree_result
+            .as_ref()
+            .map(|r| r.nodes.as_slice())
+            .unwrap_or_default();
+        let element_count = nodes.iter().filter(|n| n.element_index.is_some()).count();
+        let mut summary = format!("window_id={window_id} pid={pid}");
         if let Some(shot) = screenshot.as_mut() {
             content.extend(shot.image.take_content());
             let (w, h) = shot.image.size;
-            let element_count = tree_result
-                .as_ref()
-                .map(|r| r.nodes.iter().filter(|n| n.element_index.is_some()).count())
-                .unwrap_or(0);
-            let summary = if let Some(ref r) = tree_result {
-                format!(
-                    "window_id={window_id} pid={pid} size={}x{} elements={element_count}\n\n{}",
-                    w, h, r.tree_markdown
-                )
-            } else {
-                format!("window_id={window_id} pid={pid} size={}x{}", w, h)
-            };
-            content.push(Content::text(summary));
-        } else if let Some(ref r) = tree_result {
-            let element_count = r.nodes.iter().filter(|n| n.element_index.is_some()).count();
-            content.push(Content::text(format!(
-                "window_id={window_id} pid={pid} elements={element_count}\n\n{}",
-                r.tree_markdown
-            )));
+            summary.push_str(&format!(" size={w}x{h}"));
         }
-
-        if content.is_empty() {
+        let tree_md = if let Some(r) = tree_result.as_ref() {
+            summary.push_str(&format!(" elements={element_count}\n\n"));
+            summary.push_str(&r.tree_markdown);
+            r.tree_markdown.clone()
+        } else if screenshot.is_some() {
+            String::new()
+        } else {
             let timings = WindowStateTimings {
                 preflight: preflight_ms,
                 ax_launch_wait: ax_launch_wait_ms,
@@ -727,16 +722,8 @@ impl super::backend::Native {
                 "No content produced (neither AX tree nor screenshot succeeded)",
             )
             .with_structured(structured);
-        }
-
-        let element_count = tree_result
-            .as_ref()
-            .map(|r| r.nodes.iter().filter(|n| n.element_index.is_some()).count())
-            .unwrap_or(0);
-        let tree_md = tree_result
-            .as_ref()
-            .map(|r| r.tree_markdown.clone())
-            .unwrap_or_default();
+        };
+        content.push(Content::text(summary));
 
         // Window size in points: the captured bounds, or, for a tree-only
         // read, a cheap WindowServer lookup. A tree-only read keeps the last
@@ -804,76 +791,34 @@ impl super::backend::Native {
             _ => None,
         };
 
-        // Build the structured `elements` array — one entry per actionable
-        // node, matching the order (and indices) of the markdown rendering.
-        // This is the preferred consumption path; `tree_markdown` is kept
-        // alongside for back-compat with existing text-parsing callers
-        // (Hermes' regex parser, Codex, Claude Code) and is signalled as
-        // preferred-for-back-compat-only via the `_note` field below.
-        let elements_json: Vec<serde_json::Value> = match (snapshot_id, tree_result.as_ref()) {
-            (Some(sid), Some(r)) => build_elements_array_with_token(&r.nodes, Some(sid)),
-            (None, Some(r)) if scope_matched => build_elements_array_with_token(&r.nodes, None),
-            _ => Vec::new(),
-        };
-        let elements_json = cua_driver_core::element_query::project_elements_for_query(
-            elements_json,
+        let mut tree = Projection::new(
+            nodes
+                .iter()
+                .filter(|_| scope_matched)
+                .map(crate::ax::tree::AXNode::row),
+            snapshot_id,
             view.key.query.as_deref(),
             &tree_md,
         );
-        // Screenshot pixels of the delivered capture: window origin in screen
-        // points, delivered pixels per point (backing scale x downsizing).
-        let elements_json = match (screenshot_frame.as_ref(), screenshot_dims) {
-            (Some((bounds, _)), Some((width, _))) if bounds.width > 0.0 => {
-                cua_driver_core::element_frame::with_screenshot_frames(
-                    elements_json,
+        if !scope_matched || tree_result.is_none() {
+            tree.total = element_count;
+            tree.observations = None;
+        }
+        if let (Some((bounds, _)), Some((width, _))) = (screenshot_frame.as_ref(), screenshot_dims)
+        {
+            if bounds.width > 0.0 {
+                tree.elements = cua_driver_core::element_frame::with_screenshot_frames(
+                    tree.elements,
                     (bounds.x, bounds.y),
                     f64::from(width) / bounds.width,
-                )
-            }
-            _ => elements_json,
-        };
-        let filtered_element_count = elements_json.len();
-        // The structured array intentionally contains only actionable nodes,
-        // and AX child reads can fail independently of the element/depth caps.
-        // Until the walker exposes a proof over the projected search domain,
-        // absence must remain unknown rather than being claimed complete.
-        let elements_complete = false;
-
-        let mut structured = serde_json::json!({
-            "window_id": window_id,
-            "pid": pid,
-            "element_count": element_count,
-            "total_element_count": element_count,
-            "returned_element_count": filtered_element_count,
-            "elements_complete": elements_complete,
-            "tree_markdown": tree_md,
-            "elements": elements_json,
-            "_note": "Prefer `elements` — `tree_markdown` will continue to work \
-                but new fields will only be added to the structured side. \
-                Use `max_elements` / `max_depth` to bound the \
-                AX walk on apps with very large trees."
-        });
-        if view.key.query.is_some() {
-            structured["filtered_element_count"] = serde_json::json!(filtered_element_count);
-        }
-        if let Some(r) = tree_result.as_ref() {
-            r.walk.apply(&mut structured);
-            if scope_matched {
-                cua_driver_core::element_query::publish_observations(
-                    &mut structured,
-                    build_observations(&r.nodes),
-                    view.key.query.as_deref(),
                 );
             }
         }
-        // Surface 6: an opaque snapshot identifier consumers can log
-        // alongside the per-element tokens for debug correlation. Same value
-        // embedded in every `element_token` emitted in `elements[]` above.
-        // Additive — old consumers ignore it. Absent when no snapshot was
-        // registered (unresolved window scope).
-        if let Some(sid) = snapshot_id {
-            structured["snapshot_id"] =
-                serde_json::json!(cua_driver_core::element_token::format_snapshot_id(sid));
+        let mut structured = serde_json::json!({"window_id": window_id, "pid": pid});
+        // AX child reads can fail independently of the element/depth caps.
+        tree.publish(&mut structured, Platform::Macos, tree_md, false);
+        if let Some(r) = tree_result.as_ref() {
+            r.walk.apply(&mut structured);
         }
         update.append(&mut content, &mut structured);
 
@@ -1370,211 +1315,6 @@ fn ax_window_unresolved_escalation(host_window_id: Option<u32>) -> String {
     }
 }
 
-/// Render the actionable nodes from the AX walk into the
-/// `structuredContent.elements` array shape described on the tool: one entry
-/// per node with an `element_index`, carrying role, label (built from
-/// title/description/value/identifier), frame, parent_index, depth, and —
-/// Surface 6 — an opaque `element_token` for the same row.
-///
-/// Order matches the markdown rendering exactly (DFS, same indices). Only
-/// nodes that received an `element_index` (i.e. are addressable via
-/// click(element_index=N)) appear — non-actionable display-only rows are
-/// omitted to match the contract on the tool description.
-pub(crate) fn build_elements_array_with_token(
-    nodes: &[crate::ax::tree::AXNode],
-    snapshot_id: Option<u32>,
-) -> Vec<serde_json::Value> {
-    nodes
-        .iter()
-        .filter_map(|node| {
-            node.element_index?;
-            Some(element_entry(node, snapshot_id))
-        })
-        .collect()
-}
-
-/// The walk's display-only rows (static text, labels, read-only values) as
-/// `observations`, in DFS order. They carry no `element_index` or
-/// `element_token` because no action can target them; they let a caller and
-/// `verify_state` read text only a display node holds, such as Calculator's
-/// result (#2958) or a label-less AXStaticText whose content lives in AXValue
-/// (#4526).
-pub(crate) fn build_observations(
-    nodes: &[crate::ax::tree::AXNode],
-) -> Vec<cua_driver_contract::WindowObservation> {
-    nodes
-        .iter()
-        .filter(|node| node.element_index.is_none())
-        .filter_map(|node| {
-            let value = node
-                .value_state
-                .clone()
-                .or_else(|| node.value.clone())
-                .filter(|value| !value.is_empty());
-            let label = node
-                .title
-                .clone()
-                .or_else(|| node.description.clone())
-                .or_else(|| node.value.clone())
-                .or_else(|| node.identifier.clone());
-            // An unindexed window or sheet row is kept in the tree for
-            // structure; with no text it has nothing to observe.
-            (label.is_some() || value.is_some()).then(|| cua_driver_contract::WindowObservation {
-                role: node.role.clone(),
-                depth: node.depth as u32,
-                automation_id: node.identifier.clone().filter(|id| !id.is_empty()),
-                label,
-                value,
-                frame: node
-                    .frame
-                    .filter(|frame| frame.iter().all(|v| v.is_finite()))
-                    .map(|[x, y, w, h]| cua_driver_contract::ElementFrame { x, y, w, h }),
-                parent_index: node.parent_element_index.map(|index| index as u64),
-                in_web_content: node.in_web_content.then_some(true),
-            })
-        })
-        .collect()
-}
-
-fn element_entry(node: &crate::ax::tree::AXNode, snapshot_id: Option<u32>) -> serde_json::Value {
-    // `label` is a best-effort human-readable string: title first,
-    // then description, then value, then placeholder, then identifier.
-    // Mirrors what a human reading the markdown row would call this element.
-    let label = node
-        .title
-        .clone()
-        .or_else(|| node.description.clone())
-        .or_else(|| node.value.clone())
-        .or_else(|| crate::ax::tree::shown_placeholder(node).map(str::to_owned))
-        .or_else(|| node.identifier.clone());
-    let frame = node
-        .frame
-        .filter(|frame| frame.iter().all(|v| v.is_finite()))
-        .map(|[x, y, w, h]| serde_json::json!({ "x": x, "y": y, "w": w, "h": h }));
-    let mut entry = serde_json::json!({
-        "role": node.role,
-        "depth": node.depth,
-    });
-    if let Some(idx) = node.element_index {
-        entry["element_index"] = serde_json::json!(idx);
-        // Surface 6: opaque token paired to the integer index.
-        // Tools accept either; the token has explicit validity
-        // (invalidated when the next snapshot supersedes this
-        // one in the per-pid LRU). See cua-driver-core's
-        // `element_token` module.
-        if let Some(sid) = snapshot_id {
-            entry["element_token"] =
-                serde_json::json!(cua_driver_core::element_token::token_for(sid, idx));
-        }
-    }
-    if let Some(id) = node.identifier.as_deref().filter(|id| !id.is_empty()) {
-        entry["automation_id"] = serde_json::Value::String(id.to_owned());
-    }
-    if let Some(label) = label {
-        entry["label"] = serde_json::Value::String(label);
-    }
-    for (key, value) in [
-        ("title", node.title.as_deref()),
-        ("description", node.description.as_deref()),
-        ("placeholder", node.placeholder.as_deref()),
-        ("subrole", node.subrole.as_deref()),
-    ] {
-        if let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) {
-            entry[key] = serde_json::Value::String(value.to_owned());
-        }
-    }
-    // Surface the element's AXValue separately from `label`. `label`
-    // collapses title→description→value→identifier into one display
-    // string, so on a control that has BOTH a title/description AND a
-    // value (e.g. a "Compose message" text field holding typed text),
-    // the value is shadowed and invisible to a caller reading the
-    // structured side — it only showed up in `tree_markdown`, forcing a
-    // markdown grep to verify what landed. Emit it explicitly so the
-    // verify-then-escalate loop can read the typed text structurally.
-    // `value_state` widens the string-only AXValue read to all CF
-    // types (CFNumber sliders → "8", CFBoolean checkboxes/radios →
-    // "1"/"0") — controls whose state was previously invisible here.
-    // Falls back to `value` so the field never regresses for
-    // string-valued elements.
-    if let Some(value) = node
-        .value_state
-        .clone()
-        .or_else(|| node.value.clone())
-        .filter(|v| !v.is_empty())
-    {
-        entry["value"] = serde_json::Value::String(value);
-    }
-    if let Some(desc) = node.value_description.clone() {
-        entry["value_description"] = serde_json::Value::String(desc);
-    }
-    // Only surface a real range: WebKit reports AXMinValue/AXMaxValue
-    // as 0.0/0.0 on non-range controls (checkboxes, radios), which
-    // would be pure noise on every two-state element.
-    if let (Some(min), Some(max)) = (node.min_value, node.max_value) {
-        if min.is_finite() && max.is_finite() && max > min {
-            entry["min"] = serde_json::json!(min);
-            entry["max"] = serde_json::json!(max);
-        }
-    }
-    if let Some(enabled) = node.enabled {
-        entry["enabled"] = serde_json::Value::Bool(enabled);
-    }
-    let selected = node.selected.or_else(|| {
-        let role = node.role.to_ascii_lowercase();
-        if role.contains("checkbox") || role.contains("radiobutton") {
-            node.value_state.as_deref().and_then(|value| match value {
-                "1" | "true" | "on" => Some(true),
-                "0" | "false" | "off" => Some(false),
-                _ => None,
-            })
-        } else {
-            None
-        }
-    });
-    if let Some(selected) = selected {
-        entry["selected"] = serde_json::Value::Bool(selected);
-    }
-    if !node.actions.is_empty() {
-        entry["actions"] = serde_json::json!(node.actions);
-    }
-    if !node.custom_actions.is_empty() {
-        entry["custom_actions"] = serde_json::Value::Array(
-            node.custom_actions
-                .iter()
-                .map(|action| {
-                    serde_json::json!({
-                        "name": action.name,
-                        "raw": action.raw,
-                    })
-                })
-                .collect::<Vec<_>>(),
-        );
-    }
-    if node.in_web_content {
-        entry["in_web_content"] = serde_json::Value::Bool(true);
-    }
-    // AXURL: a link's navigation target, so a caller sees where it leads
-    // without pressing it, or a web area's document URL, so a caller can
-    // tell which tab's page the tree shows.
-    if let Some(url) = node.url.clone() {
-        entry["url"] = serde_json::Value::String(url);
-    }
-    if let Some(frame) = frame {
-        entry["frame"] = frame;
-    }
-    if let Some(parent) = node.parent_element_index {
-        entry["parent_index"] = serde_json::json!(parent);
-    }
-    entry
-}
-
-/// Keep the structured response aligned with a query-filtered markdown tree.
-///
-/// The AX walker deliberately keeps the complete node/cache snapshot so the
-/// original element indices remain valid. The rendered markdown already holds
-/// the exact matching rows and ancestor chain, so use its indices as the
-/// projection source of truth instead of duplicating query matching over the
-/// structured fields.
 #[cfg(test)]
 mod window_scope_contract_tests {
     use super::*;
@@ -2394,6 +2134,15 @@ mod tests {
         }
     }
 
+    fn project(nodes: &[crate::ax::tree::AXNode], snapshot: Option<u32>) -> Projection<'static> {
+        Projection::new(
+            nodes.iter().map(crate::ax::tree::AXNode::row),
+            snapshot,
+            None,
+            "",
+        )
+    }
+
     fn node(
         idx: Option<usize>,
         role: &str,
@@ -2463,7 +2212,7 @@ mod tests {
                 vec![],
             ),
         ];
-        let elements = build_elements_array_with_token(&nodes, None);
+        let elements = project(&nodes, None).elements;
         assert_eq!(
             elements.len(),
             3,
@@ -2497,11 +2246,11 @@ mod tests {
             node(Some(1), "AXButton", Some("OK"), 1, Some(0), None, vec![]),
         ];
 
-        let elements = build_elements_array_with_token(&nodes, Some(3));
+        let elements = project(&nodes, Some(3)).elements;
         assert_eq!(elements.len(), 2);
         assert!(elements.iter().all(|e| e.get("display_only").is_none()));
 
-        let observations = build_observations(&nodes);
+        let observations = project(&nodes, None).observations.unwrap();
         assert_eq!(
             observations.len(),
             1,
@@ -2551,7 +2300,7 @@ mod tests {
         let zero_size_link = node(None, "AXLink", Some("Hidden Link"), 2, None, None, vec![]);
 
         let nodes = vec![inline_link, disabled_link, zero_size_link];
-        let elements = build_elements_array_with_token(&nodes, Some(5));
+        let elements = project(&nodes, Some(5)).elements;
         assert_eq!(elements.len(), 2);
         assert!(elements[0]["element_token"].as_str().is_some());
         assert_eq!(elements[0]["role"], "AXLink");
@@ -2566,7 +2315,7 @@ mod tests {
         assert_eq!(elements[1]["enabled"], false);
         assert_eq!(elements[1]["actions"], serde_json::json!(["AXPress"]));
 
-        let observations = build_observations(&nodes);
+        let observations = project(&nodes, None).observations.unwrap();
         assert_eq!(observations.len(), 1);
         assert_eq!(observations[0].label.as_deref(), Some("Hidden Link"));
     }
@@ -2607,10 +2356,10 @@ mod tests {
         field.identifier = Some("dtReturn".into());
         let nodes = vec![field, caption, agent];
 
-        let elements = build_elements_array_with_token(&nodes, Some(3));
+        let elements = project(&nodes, Some(3)).elements;
         assert_eq!(elements[0]["automation_id"], "dtReturn");
 
-        let observations = build_observations(&nodes);
+        let observations = project(&nodes, None).observations.unwrap();
         assert_eq!(
             observations[0].automation_id, None,
             "an empty identifier is absent"
@@ -2633,7 +2382,7 @@ mod tests {
             Some([1.5, 2.5, 33.0, 44.0]),
             vec![],
         )];
-        let entry = &build_elements_array_with_token(&nodes, None)[0];
+        let entry = &project(&nodes, None).elements[0];
         assert_eq!(entry["element_index"], 7);
         assert_eq!(entry["role"], "AXButton");
         assert_eq!(entry["label"], "Go");
@@ -2682,7 +2431,7 @@ mod tests {
         );
 
         let nodes = vec![bad_element, bad_observation, valid_element];
-        let elements = build_elements_array_with_token(&nodes, Some(7));
+        let elements = project(&nodes, Some(7)).elements;
         assert!(elements[0].get("frame").is_none());
         assert!(elements[0].get("min").is_none());
         assert!(elements[0].get("max").is_none());
@@ -2691,7 +2440,7 @@ mod tests {
             serde_json::json!({ "x": -1200.0, "y": 40.0, "w": 80.0, "h": 28.0 })
         );
 
-        let observations = build_observations(&nodes);
+        let observations = project(&nodes, None).observations.unwrap();
         assert_eq!(observations.len(), 1);
         assert!(observations[0].frame.is_none());
 
@@ -2728,7 +2477,7 @@ mod tests {
             vec![],
         )];
         nodes[0].value = Some("i love u".into());
-        let entry = &build_elements_array_with_token(&nodes, None)[0];
+        let entry = &project(&nodes, None).elements[0];
         assert_eq!(entry["label"], "Compose message", "label stays the title");
         assert_eq!(
             entry["value"], "i love u",
@@ -2756,7 +2505,7 @@ mod tests {
         nodes[0].max_value = Some(8.0);
         nodes[0].enabled = Some(true);
         nodes[0].selected = Some(false);
-        let entry = &build_elements_array_with_token(&nodes, None)[0];
+        let entry = &project(&nodes, None).elements[0];
         assert_eq!(
             entry["value"], "8",
             "numeric AXValue surfaces via value_state"
@@ -2780,7 +2529,7 @@ mod tests {
             vec!["AXPress".into()],
         )];
         nodes[0].enabled = Some(false);
-        let elements = build_elements_array_with_token(&nodes, Some(3));
+        let elements = project(&nodes, Some(3)).elements;
         assert_eq!(elements.len(), 1);
         assert_eq!(elements[0]["label"], "Reset");
         assert_eq!(elements[0]["enabled"], false);
@@ -2800,7 +2549,7 @@ mod tests {
             vec![],
         )];
         nodes[0].in_web_content = true;
-        let entry = &build_elements_array_with_token(&nodes, None)[0];
+        let entry = &project(&nodes, None).elements[0];
         assert_eq!(entry["in_web_content"], true);
     }
 
@@ -2816,7 +2565,7 @@ mod tests {
             vec![],
         )];
         nodes[0].value_state = Some("0".into());
-        let entry = &build_elements_array_with_token(&nodes, None)[0];
+        let entry = &project(&nodes, None).elements[0];
         assert_eq!(entry["selected"], false);
     }
 
@@ -2824,7 +2573,7 @@ mod tests {
     fn elements_control_state_fields_omitted_when_absent() {
         // Stock behaviour is unchanged for elements without control state.
         let nodes = vec![node(Some(0), "AXButton", Some("OK"), 0, None, None, vec![])];
-        let entry = &build_elements_array_with_token(&nodes, None)[0];
+        let entry = &project(&nodes, None).elements[0];
         for key in [
             "value_description",
             "min",
@@ -2847,7 +2596,7 @@ mod tests {
         search.value = Some("Search-like AXValue".into());
         search.value_state = search.value.clone();
 
-        let entry = element_entry(&search, None);
+        let entry = search.row().element(None).unwrap();
         let wire = cua_driver_core::mcp_result::conforming_tool_result(
             "get_window_state",
             serde_json::json!({
@@ -2874,7 +2623,7 @@ mod tests {
         let placeholder_only = {
             let mut field = node(Some(0), "AXTextField", None, 1, None, None, vec![]);
             field.placeholder = Some(" Search chatrooms, participants ".into());
-            element_entry(&field, None)
+            field.row().element(None).unwrap()
         };
         assert_eq!(
             placeholder_only["placeholder"],
@@ -2887,7 +2636,7 @@ mod tests {
         let subrole_only = {
             let mut field = node(Some(1), "AXTextField", None, 1, None, None, vec![]);
             field.subrole = Some(" AXSearchField ".into());
-            element_entry(&field, None)
+            field.row().element(None).unwrap()
         };
         assert_eq!(subrole_only["subrole"], "AXSearchField");
         assert!(subrole_only.get("placeholder").is_none());
@@ -2905,7 +2654,7 @@ mod tests {
             field.placeholder = Some(" Message ".into());
             field.value = Some("Search chatrooms, participants".into());
             field.value_state = field.value.clone();
-            element_entry(&field, None)
+            field.row().element(None).unwrap()
         };
         assert_eq!(composer["label"], "Enter public message");
         assert_eq!(composer["title"], "Enter public message");
@@ -2917,7 +2666,7 @@ mod tests {
             let mut field = node(Some(3), "AXTextField", None, 1, None, None, vec![]);
             field.value = Some("Search chatrooms, participants".into());
             field.value_state = field.value.clone();
-            element_entry(&field, None)
+            field.row().element(None).unwrap()
         };
         assert_eq!(unnamed["label"], "Search chatrooms, participants");
         assert_eq!(unnamed["value"], "Search chatrooms, participants");
@@ -2928,18 +2677,18 @@ mod tests {
             );
         }
 
-        let send_button = element_entry(
-            &node(
-                Some(4),
-                "AXButton",
-                Some("Send"),
-                1,
-                None,
-                Some([600.0, 800.0, 44.0, 32.0]),
-                vec!["AXPress".into()],
-            ),
+        let send_button = node(
+            Some(4),
+            "AXButton",
+            Some("Send"),
+            1,
             None,
-        );
+            Some([600.0, 800.0, 44.0, 32.0]),
+            vec!["AXPress".into()],
+        )
+        .row()
+        .element(None)
+        .unwrap();
         assert_eq!(send_button["role"], "AXButton");
         assert_eq!(send_button["title"], "Send");
         assert_eq!(
@@ -2966,7 +2715,7 @@ mod tests {
         )];
         nodes[0].min_value = Some(0.0);
         nodes[0].max_value = Some(0.0);
-        let entry = &build_elements_array_with_token(&nodes, None)[0];
+        let entry = &project(&nodes, None).elements[0];
         assert!(entry.get("min").is_none(), "degenerate min must be omitted");
         assert!(entry.get("max").is_none(), "degenerate max must be omitted");
     }
@@ -2976,7 +2725,7 @@ mod tests {
         // String-valued elements keep their `value` even with no value_state.
         let mut nodes = vec![node(Some(0), "AXComboBox", None, 0, None, None, vec![])];
         nodes[0].value = Some("Search".into());
-        let entry = &build_elements_array_with_token(&nodes, None)[0];
+        let entry = &project(&nodes, None).elements[0];
         assert_eq!(entry["value"], "Search");
     }
 
@@ -2986,7 +2735,7 @@ mod tests {
         // optional fields' omit-when-absent contract).
         let mut nodes = vec![node(Some(0), "AXButton", Some("OK"), 0, None, None, vec![])];
         nodes[0].value = Some(String::new());
-        let entry = &build_elements_array_with_token(&nodes, None)[0];
+        let entry = &project(&nodes, None).elements[0];
         assert!(entry.get("value").is_none(), "empty value must be omitted");
     }
 
@@ -2999,7 +2748,7 @@ mod tests {
         ];
         nodes[0].placeholder = Some("Type here…".into());
         nodes[1].value = Some("hello".into());
-        let elements = build_elements_array_with_token(&nodes, None);
+        let elements = project(&nodes, None).elements;
         assert!(
             elements[0].get("value").is_none(),
             "an empty field has no value"
@@ -3016,7 +2765,7 @@ mod tests {
     #[test]
     fn elements_omit_optional_fields_when_missing() {
         let nodes = vec![node(Some(0), "AXUnknown", None, 0, None, None, vec![])];
-        let entry = &build_elements_array_with_token(&nodes, None)[0];
+        let entry = &project(&nodes, None).elements[0];
         assert!(
             entry.get("label").is_none(),
             "label must be omitted when title/value/desc/id are all empty"
@@ -3045,7 +2794,7 @@ mod tests {
         nodes[0].description = Some("from-desc".into());
         nodes[1].value = Some("from-val".into());
         nodes[2].identifier = Some("from-id".into());
-        let elements = build_elements_array_with_token(&nodes, None);
+        let elements = project(&nodes, None).elements;
         assert_eq!(elements[0]["label"], "from-desc");
         assert_eq!(elements[1]["label"], "from-val");
         assert_eq!(elements[2]["label"], "from-id");
@@ -3062,14 +2811,14 @@ mod tests {
             None,
             vec!["AXPress".to_owned(), "AXShowMenu".to_owned()],
         )];
-        let entries = build_elements_array_with_token(&nodes, None);
+        let entries = project(&nodes, None).elements;
         assert_eq!(entries[0]["actions"], json!(["AXPress", "AXShowMenu"]));
     }
 
     #[test]
     fn build_elements_array_with_token_omits_actions_when_empty() {
         let nodes = vec![node(Some(0), "AXButton", Some("OK"), 1, None, None, vec![])];
-        let entries = build_elements_array_with_token(&nodes, None);
+        let entries = project(&nodes, None).elements;
         assert!(entries[0].get("actions").is_none());
     }
 
@@ -3083,7 +2832,7 @@ mod tests {
             node(Some(2), "AXButton", Some("C"), 1, None, None, vec![]),
         ];
         let sid = cache.publish(pid, 9, crate::ax::snapshot::AxSnapshot::from_nodes(&nodes));
-        let entries = build_elements_array_with_token(&nodes, Some(sid));
+        let entries = project(&nodes, Some(sid)).elements;
         assert_eq!(entries.len(), 3);
         // Every entry must have BOTH fields (additive contract).
         for e in &entries {
@@ -3121,7 +2870,7 @@ mod tests {
             None,
             vec!["AXPress".to_owned(), "AXShowMenu".to_owned()],
         )];
-        let entries = build_elements_array_with_token(&nodes, None);
+        let entries = project(&nodes, None).elements;
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0]["actions"], json!(["AXPress", "AXShowMenu"]));
         assert!(

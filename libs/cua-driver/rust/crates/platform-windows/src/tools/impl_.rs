@@ -615,12 +615,6 @@ fn pid_window_guarded<T: Tool + 'static>(
     })
 }
 
-/// The pid an `element_token` was minted for, so a token-only action (no
-/// `pid`) reaches its tool with the pid the token carries.
-fn token_pid_resolver(state: Arc<ToolState>) -> cua_driver_core::window_target::TokenPidResolver {
-    Arc::new(move |args| state.snapshots.token_owner(args))
-}
-
 /// Cursor sentinel for a direct platform call without lifecycle metadata.
 /// Normal runtime dispatch supplies either a named or implicit session key.
 #[cfg(test)]
@@ -1122,12 +1116,12 @@ pub(crate) fn build_registry_with_provider_and_overlay(
     );
     // Share the element cache with the recording-hook layer so it can
     // resolve element_index → window-local screenshot coords for click.png.
-    crate::recording_hooks::set_snapshots(state.snapshots.clone());
+    cua_driver_core::snapshot_store::register_runtime_store(&state.snapshots);
     crate::recording_hooks::install();
 
     let pid_window_candidates: PidWindowGuardParts = (
         Arc::new(pid_window_target_candidates),
-        token_pid_resolver(state.clone()),
+        state.snapshots.token_pid_resolver(),
     );
     use cua_driver_core::os_backend::{self, Operation::*};
     os_backend::register(

@@ -288,3 +288,15 @@ async fn connections_on_one_daemon_do_not_share_live_sessions() {
     }
     sdk.shutdown().await.unwrap();
 }
+
+#[test]
+fn only_live_labels_get_the_connection_suffix() {
+    let scoped = |session: &str| {
+        let mut args = json!({ "session": session });
+        super::super::scope_label(&mut args, "3f9a12bc", "mcp-first");
+        args["session"].clone()
+    };
+    assert_eq!(scoped("live-actor"), "live-actor-3f9a12bc");
+    // Browser calls act for the connection's own session.
+    assert_eq!(scoped("mcp-first"), "mcp-first");
+}

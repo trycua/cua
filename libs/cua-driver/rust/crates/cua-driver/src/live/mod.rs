@@ -75,9 +75,12 @@ type Windows = BTreeMap<u64, Value>;
 
 /// Labels are shared by every connection on the daemon, and a label belongs
 /// to the connection that used it first. Give each connection its own.
-fn scope_label(args: &mut Value, scope: &str) {
+/// Browser calls name the transport session, which is already unique.
+fn scope_label(args: &mut Value, scope: &str, transport: &str) {
     if let Some(Value::String(label)) = args.get_mut("session") {
-        *label = format!("{label}-{scope}");
+        if label != transport {
+            *label = format!("{label}-{scope}");
+        }
     }
 }
 
@@ -88,7 +91,7 @@ async fn invoke(driver: &Driver, name: &str, mut args: Value) -> Result<ToolResu
     // The actor still owns the call and drops it synchronously on Stop.
     Ok(match &driver.transport {
         Some(transport) => {
-            scope_label(&mut args, &driver.scope);
+            scope_label(&mut args, &driver.scope, transport);
             crate::proxy::stamp_direct_session_identity(&mut args, transport);
             Box::pin(driver.sdk.call_tool_from_trusted_adapter(name, args)).await?
         }

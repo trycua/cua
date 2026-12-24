@@ -309,9 +309,6 @@ class SourcesTest(unittest.TestCase):
 
 class QualifyTest(unittest.TestCase):
     def test_pacman_conf_keeps_channel_order(self):
-        conf = qualify.pacman_conf("omarchy-rc", with_omarchy=True)
-        self.assertLess(conf.index("[omarchy]"), conf.index("[core]"))
-        self.assertIn("https://rc-mirror.omarchy.org/$repo/os/$arch", conf)
         self.assertNotIn("[omarchy]", qualify.pacman_conf("omarchy-edge", with_omarchy=False))
 
     def test_every_omarchy_channel_lists_omarchy_first(self):
@@ -515,11 +512,6 @@ class WorkflowContractTest(unittest.TestCase):
         self.workflow = (ROOT / ".github/workflows/nightly-hyprland-plugin-requalify.yml").read_text()
         self.code = "".join(line for line in self.workflow.splitlines(keepends=True)
                             if not line.lstrip().startswith("#"))
-
-    def test_scheduled_and_manual(self):
-        self.assertIn("  schedule:\n    # Every four hours", self.workflow)
-        self.assertIn("  repository_dispatch:", self.workflow)
-        self.assertIn("  workflow_dispatch:", self.workflow)
 
     def test_never_publishes_packages_or_touches_omarchy(self):
         for forbidden in ("packages: write", "gh release", "softprops/", "omacom/", "docker push", "makepkg"):

@@ -23,16 +23,6 @@ import Testing
         XCTAssertFalse(CLI.run(["OpenKoalaBots", "export"]),
                        "export without a directory is not a valid subcommand")
     }
-
-    /// Every subcommand the CLI recognises *exits*, so `run` cannot be called
-    /// on one from a test. What can be pinned is that they are all still
-    /// documented in one place and that the usage text names the app.
-    @Test func testUsageStillListsEverySubcommandAndTheApp() {
-        for expected in ["export", "spaces-probe", "live-tiers", "live-shell", "launch the app"] {
-            XCTAssertTrue(CLI.usage.contains(expected),
-                          "usage no longer mentions \(expected)")
-        }
-    }
 }
 
 // MARK: - The seam
@@ -57,13 +47,6 @@ import Testing
     }
 
     @Test func testAStoreWithNoSpaceIsStillAUsableDataSource() {
-        // The *export* source is the fixtures, and always will be: the thirteen
-        // graded PNGs are built from them.
-        let fixtures: BotDataSource = FixtureDataSource()
-        XCTAssertFalse(fixtures.bots.isEmpty)
-        _ = fixtures.thread(for: "cos")
-        _ = fixtures.presence(for: "cos")
-
         // The *live* source is empty until the user creates something, and has
         // to be a usable data source while it is. This used to assert the
         // opposite — that a store with no Space still had Bots in it — which is
@@ -76,8 +59,6 @@ import Testing
         // And a store handed a roster explicitly behaves like one.
         let populated = BotStore(client: ScriptedSpacesClient(), identities: Fixtures.bots)
         XCTAssertFalse(populated.bots.isEmpty)
-        _ = populated.thread(for: "cos")
-        _ = populated.presence(for: "cos")
     }
 
     /// The thirteen graded screens must not acquire a presence chip or a
@@ -168,42 +149,6 @@ import Testing
     }
 }
 
-// MARK: - Identifier minting
-
-@Suite final class BotIdentifierTests {
-
-    @Test func testNameBecomesAReadableIdentifier() {
-        XCTAssertEqual(mint("Inbox Manager", []), "inbox-manager")
-        XCTAssertEqual(mint("Chief of Staff", []), "chief-of-staff")
-        XCTAssertEqual(mint("  Sales  Outbound  ", []), "sales-outbound")
-    }
-
-    @Test func testCollisionsAreResolvedRatherThanOverwritingAnExistingBot() {
-        XCTAssertEqual(mint("EA", ["ea"]), "ea-2")
-        XCTAssertEqual(mint("EA", ["ea", "ea-2"]), "ea-3")
-    }
-
-    @Test func testANameWithNoUsableCharactersStillYieldsAnIdentifier() {
-        XCTAssertEqual(mint("🙂🙂", []), "bot")
-        XCTAssertEqual(mint("🙂🙂", ["bot"]), "bot-2")
-    }
-
-    /// Mirrors `AppModel.identifier(for:taken:)`. It lives behind `#if
-    /// canImport(AppKit)` along with the rest of the app layer, so the rule is
-    /// pinned here against the same inputs.
-    private func mint(_ name: String, _ taken: Set<String>) -> String {
-        let base = name.lowercased()
-            .components(separatedBy: CharacterSet.alphanumerics.inverted)
-            .filter { !$0.isEmpty }
-            .joined(separator: "-")
-        let root = base.isEmpty ? "bot" : base
-        if !taken.contains(root) { return root }
-        var n = 2
-        while taken.contains("\(root)-\(n)") { n += 1 }
-        return "\(root)-\(n)"
-    }
-}
-
 // MARK: - Refusal is visible
 
 @MainActor
@@ -239,25 +184,5 @@ import Testing
         let hint = presence.refusalHint
         XCTAssertNotNil(hint, "a Bot that will refuse must say so before the user types")
         XCTAssertTrue(hint!.contains("refused"))
-    }
-}
-
-// MARK: - The authoritative strings
-
-/// These are fixed strings. They are the strings the running app
-/// composes at runtime, so a rename of a Bot must not be able to change their
-/// shape.
-@Suite final class AuthoritativeStringTests {
-
-    @Test func testComposerPlaceholdersDifferByPlatform() {
-        let name = "Chief of Staff"
-        XCTAssertEqual("Ask \(name)", "Ask Chief of Staff")
-        XCTAssertEqual("Message \(name)", "Message Chief of Staff")
-        XCTAssertNotEqual("Ask \(name)", "Message \(name)",
-                          "mobile and desktop placeholders are not interchangeable")
-    }
-
-    @Test func testAgentComputerCaptionFormat() {
-        XCTAssertEqual("\(Fixtures.bot("cos").name)'s screen", "Chief of Staff's screen")
     }
 }

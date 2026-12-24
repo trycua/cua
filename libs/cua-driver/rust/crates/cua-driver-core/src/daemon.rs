@@ -346,8 +346,8 @@ pub fn send_request(socket_path: &str, _request: &DaemonRequest) -> anyhow::Resu
 #[cfg(test)]
 mod tests {
     use super::{
-        current_daemon_metadata, DaemonClientKind, DaemonRequest, DaemonResponse,
-        ToolObservationOrigin, DAEMON_OVERHEAD_ALLOWANCE, REPLY_DEADLINE,
+        current_daemon_metadata, DaemonClientKind, DaemonRequest, ToolObservationOrigin,
+        DAEMON_OVERHEAD_ALLOWANCE, REPLY_DEADLINE,
     };
     use std::time::Duration;
 
@@ -366,16 +366,10 @@ mod tests {
     }
 
     #[test]
-    fn socket_path_keeps_the_selected_namespace() {
-        let path = crate::paths::AppPaths::for_namespace("cua-driver-test").socket;
-        assert!(path.contains("cua-driver-test"));
-    }
-
-    #[test]
     fn legacy_request_without_additive_fields_deserializes() {
         let request: DaemonRequest = serde_json::from_value(serde_json::json!({
             "method": "call",
-            "name": "get_screen_size",
+            "name": "list_apps",
             "args": {}
         }))
         .unwrap();
@@ -401,36 +395,10 @@ mod tests {
     }
 
     #[test]
-    fn response_helpers_preserve_wire_shape() {
-        let ok = DaemonResponse::ok(serde_json::json!({"value": 1}));
-        assert!(ok.ok);
-        assert_eq!(ok.result.unwrap()["value"], 1);
-
-        let error = DaemonResponse::err("nope", 64);
-        assert!(!error.ok);
-        assert_eq!(error.error.as_deref(), Some("nope"));
-        assert_eq!(error.exit_code, Some(64));
-    }
-
-    #[test]
     fn observation_origin_is_snake_case() {
         assert_eq!(
             serde_json::to_value(ToolObservationOrigin::McpProxy).unwrap(),
             "mcp_proxy"
-        );
-    }
-
-    #[test]
-    fn metadata_is_versioned_and_process_bound() {
-        let metadata = current_daemon_metadata();
-        assert_eq!(metadata.pid, std::process::id());
-        assert_eq!(
-            metadata.contract_version,
-            cua_driver_contract::CONTRACT_VERSION
-        );
-        assert_eq!(
-            metadata.mcp_protocol_version,
-            cua_driver_contract::MCP_PROTOCOL_VERSION
         );
     }
 

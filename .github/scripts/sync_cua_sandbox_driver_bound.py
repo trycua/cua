@@ -2,7 +2,7 @@
 
 The extra pins `cua-driver>=LOW,<0.NN`. Cua Driver is 0.x, so the bound stays below
 the next minor, and every new minor used to need the same hand edit across the
-pyproject, the README, the docs, two tests and five uv.lock files. This is that edit,
+pyproject, the README, the docs, two tests and four uv.lock files. This is that edit,
 done by one reviewed script (called from release-please.yml, run from main, never from
 a pull request branch).
 
@@ -35,7 +35,6 @@ FILES = (
     "libs/python/cua-sandbox-apps/uv.lock",
     "libs/cua-bench/uv.lock",
     "libs/cua-bench-rl/uv.lock",
-    "uv.lock",
 )
 
 SPEC = re.compile(r'"cua-driver(?P<spec>>=(?P<low>\d+\.\d+\.\d+),<0\.(?P<cap>\d+))"')

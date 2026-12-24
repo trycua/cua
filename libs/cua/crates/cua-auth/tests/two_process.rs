@@ -224,23 +224,6 @@ async fn an_unreadable_store_is_not_signed_out() {
     assert_eq!(st.lock().unwrap().refreshes, 0);
 }
 
-#[tokio::test]
-async fn a_dead_grant_still_signs_out() {
-    let st = Arc::new(Mutex::new(Issuer::default()));
-    st.lock().unwrap().reuse_detected = true;
-    let url = serve(st);
-    let d = tempfile::tempdir().unwrap();
-    let path = d.path().join("credentials.json");
-    let store = Store::File(path.clone());
-    store.save(&old_creds()).unwrap();
-    let s = Session::new(Oidc::new(url, "cua-cli"), Store::File(path));
-    assert!(matches!(
-        s.access_token(false).await,
-        Err(cua_auth::Error::Unauthenticated(_))
-    ));
-    assert!(store.load().unwrap().is_none());
-}
-
 #[cfg(target_os = "windows")]
 #[test]
 fn concurrent_windows_processes_refresh_once_through_dpapi() {

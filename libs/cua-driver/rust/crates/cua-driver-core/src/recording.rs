@@ -74,18 +74,23 @@ pub fn set_classified_screenshot_fn(
     let _ = SCREENSHOT_FN.set(Box::new(f));
 }
 
-// ── Platform click-marker callback ───────────────────────────────────────────
-//
-// Takes (png_bytes, cx, cy) and returns modified PNG bytes with a red crosshair
-// at (cx, cy), or None if drawing fails. Used to produce click.png alongside
-// before.png when a click-family tool is recorded, producing click.png.
-
-type ClickMarkerFnBox = Box<dyn Fn(&[u8], f64, f64) -> Option<Vec<u8>> + Send + Sync>;
-static CLICK_MARKER_FN: OnceLock<ClickMarkerFnBox> = OnceLock::new();
-
-/// Register the platform-specific click-marker callback. Call once at startup.
-pub fn set_click_marker_fn(f: impl Fn(&[u8], f64, f64) -> Option<Vec<u8>> + Send + Sync + 'static) {
-    let _ = CLICK_MARKER_FN.set(Box::new(f));
+/// Encode a native accessibility walk without repeating its wire format in
+/// the platform hooks.
+pub fn app_state_json(
+    pid: i64,
+    window_id: u64,
+    element_count: usize,
+    tree_markdown: &str,
+    walk: &crate::walk_budget::WalkOutcome,
+) -> Option<Vec<u8>> {
+    let mut payload = serde_json::json!({
+        "pid": pid,
+        "window_id": window_id,
+        "element_count": element_count,
+        "tree_markdown": tree_markdown,
+    });
+    walk.apply(&mut payload);
+    serde_json::to_vec_pretty(&payload).ok()
 }
 
 // ── Platform AX-snapshot callback ────────────────────────────────────────────
@@ -414,9 +419,7 @@ pub const STATE_SKIPPED_PREDICTION_MISSED: &str = "skipped_predicted_refusal";
 // ── Platform element-bounds callback ─────────────────────────────────────────
 //
 // Resolves an element_index to its center point in window-local screenshot
-// pixels (the same coordinate space as the existing `(cx, cy)` arg to
-// `CLICK_MARKER_FN`). Used so click.png is also written on element-indexed
-// clicks, not just pixel-addressed ones.
+// pixels so element clicks also get a marker.
 
 type ElementBoundsFnBox =
     Box<dyn Fn(i64, &Value, bool) -> Option<(u64, Option<(f64, f64)>)> + Send + Sync>;
@@ -1082,13 +1085,8 @@ impl RecordingSession {
         let args = strip_internal_keys(args).into_owned();
         use crate::tool_args::ArgsExt;
         let pid = args.opt_i64("pid");
-        let element = pid.and_then(|pid| {
-            ELEMENT_BOUNDS_FN.get()?(
-                pid,
-                &args,
-                matches!(tool_name, "click" | "double_click" | "right_click"),
-            )
-        });
+        let click = presses_button(tool_name, &args);
+        let element = pid.and_then(|pid| ELEMENT_BOUNDS_FN.get()?(pid, &args, click));
         let window_id = element
             .map(|(window, _)| window)
             .or_else(|| args.opt_u64("window_id"));
@@ -1140,9 +1138,7 @@ impl RecordingSession {
             state_budget,
             predicted_refusal,
             before,
-            dispatch_click: if capture_visual_state
-                && matches!(tool_name, "click" | "double_click" | "right_click")
-            {
+            dispatch_click: if capture_visual_state && click {
                 window_id.zip(pid).map(|(window_id, pid)| {
                     Arc::new(DispatchClickScope {
                         window_id,
@@ -1291,6 +1287,10 @@ fn capture_after(
     capture_turn(pending.window_id, pending.pid, plan)
 }
 
+fn presses_button(tool_name: &str, args: &Value) -> bool {
+    tool_name == "click" && args["button"] != "none"
+}
+
 fn resolve_click_point(
     tool_name: &str,
     args: &Value,
@@ -1300,7 +1300,7 @@ fn resolve_click_point(
     pixel_point_fn: Option<&PixelPointFnBox>,
 ) -> Option<(f64, f64)> {
     use crate::tool_args::ArgsExt;
-    if !matches!(tool_name, "click" | "double_click" | "right_click") {
+    if !presses_button(tool_name, args) {
         return None;
     }
     match (args.opt_f64("x"), args.opt_f64("y")) {
@@ -1573,7 +1573,7 @@ fn write_turn_with_after(
         };
     std::fs::create_dir_all(&turn_dir)?;
     let now = now_ms();
-    let click_family = matches!(tool_name.as_str(), "click" | "double_click" | "right_click");
+    let click_family = presses_button(&tool_name, &args);
     let action_refused = action_record
         .is_some_and(|record| record.effect == crate::action_record::ActionEffect::Refused);
     let refused_before_target_resolution = click_family
@@ -1612,8 +1612,7 @@ fn write_turn_with_after(
         payload["action_truth"] = action_record.debug_json();
     }
     // The result summary and action truth can echo typed text back, so the
-    // whole file is scrubbed. `redacted` marks a turn whose arguments lost a
-    // value, which replay cannot re-invoke as recorded.
+    // whole file is scrubbed. `redacted` marks a turn whose arguments lost a value.
     let arguments_redacted = redactions.scrub_json(&mut payload["arguments"]);
     redactions.scrub_json(&mut payload);
     if arguments_redacted {
@@ -1644,10 +1643,8 @@ fn write_turn_with_after(
     // after the modal HWND has closed.
     let mut click_captured = false;
     if click_expected {
-        if let (Some((cx, cy)), Some(screenshot), Some(marker)) =
-            (click_point, marker_source, CLICK_MARKER_FN.get())
-        {
-            if let Some(click_png) = marker(screenshot, cx, cy) {
+        if let (Some((cx, cy)), Some(screenshot)) = (click_point, marker_source) {
+            if let Ok(click_png) = crate::image_utils::crosshair_png_bytes(screenshot, cx, cy) {
                 std::fs::write(turn_dir.join("click.png"), click_png)?;
                 click_captured = true;
             }
@@ -2039,7 +2036,6 @@ mod tests {
 
     #[tokio::test]
     async fn supplemental_click_preserves_before_and_rejects_invalid_capture() {
-        setup_test_marker();
         for point in [
             Some((1.0, 0.5)),
             None,
@@ -2107,7 +2103,6 @@ mod tests {
     /// never falls back to them.
     #[tokio::test]
     async fn dispatch_click_outcomes_write_exact_evidence() {
-        setup_test_marker();
         let source = crate::image_utils::encode_rgba_to_png(&[255; 16], 2, 2).unwrap();
         type Outcome = Option<Option<(Vec<u8>, f64, f64)>>;
         let cases: [(&str, Outcome); 5] = [
@@ -2128,7 +2123,9 @@ mod tests {
                 }
             })
             .await;
-            write_turn(pending, "clicked", None, false).unwrap();
+            // This test only checks click evidence. Another test may already have set
+            // the process-wide capture hooks, so pass an empty after capture.
+            write_turn_with_after(pending, TurnCapture::default(), "clicked", None, false).unwrap();
             let read = |file: &str| -> Value {
                 serde_json::from_slice(&std::fs::read(root.path().join(file)).unwrap()).unwrap()
             };
@@ -2458,15 +2455,6 @@ mod tests {
 
     struct FailingVideo;
 
-    fn setup_test_marker() {
-        set_click_marker_fn(|png, x, y| {
-            Some(
-                crate::image_utils::crosshair_png_bytes(png, x, y)
-                    .unwrap_or_else(|_| b"click".to_vec()),
-            )
-        });
-    }
-
     impl VideoBackend for FailingVideo {
         fn stop(self: Box<Self>) -> anyhow::Result<VideoMetadata> {
             anyhow::bail!("recorder did not finalize")
@@ -2475,27 +2463,25 @@ mod tests {
 
     #[test]
     fn turn_capture_brackets_action_and_preserves_post_action_aliases() {
+        fn frame(byte: u8) -> Vec<u8> {
+            crate::image_utils::encode_rgba_to_png(&[byte; 100 * 10 * 4], 100, 10).unwrap()
+        }
         static SCREENSHOTS: AtomicUsize = AtomicUsize::new(0);
         static STATES: AtomicUsize = AtomicUsize::new(0);
         set_screenshot_fn(|window_id, pid| {
             if (window_id, pid) == (Some(2), Some(1)) {
                 let phase = SCREENSHOTS.fetch_add(1, Ordering::SeqCst);
-                return Some(if phase == 0 {
-                    b"before".to_vec()
-                } else {
-                    b"after".to_vec()
-                });
+                return Some(frame(u8::from(phase != 0)));
             }
             // Other recording tests share this process-global hook and may run
             // concurrently. Give them stable bytes without advancing this
             // test's before/after phase counter.
-            Some(b"after".to_vec())
+            Some(frame(1))
         });
         set_ax_snapshot_fn(|_, _| {
             let phase = STATES.fetch_add(1, Ordering::SeqCst);
             Some(format!(r#"{{"phase":{phase}}}"#).into_bytes())
         });
-        setup_test_marker();
         set_element_bounds_fn(|pid, args, capture_point| {
             let cache = crate::snapshot_store::current_runtime_store::<
                 crate::snapshot_test_support::Payload,
@@ -2529,7 +2515,7 @@ mod tests {
             )
             .expect("recording should reserve a turn");
         let turn = output_dir.join("turn-00001");
-        assert_eq!(std::fs::read(turn.join("before.png")).unwrap(), b"before");
+        assert_eq!(std::fs::read(turn.join("before.png")).unwrap(), frame(0));
         assert!(!turn.join("after.png").exists());
 
         let action_record = crate::action_record::ActionExecutionRecord::builder(
@@ -2541,7 +2527,7 @@ mod tests {
         .build()
         .expect("valid action record");
         session.finish_turn_with_action(pending, "clicked", Some(&action_record));
-        assert_eq!(std::fs::read(turn.join("after.png")).unwrap(), b"after");
+        assert_eq!(std::fs::read(turn.join("after.png")).unwrap(), frame(1));
         assert_eq!(
             std::fs::read(turn.join("screenshot.png")).unwrap(),
             std::fs::read(turn.join("after.png")).unwrap()
@@ -2550,7 +2536,10 @@ mod tests {
             std::fs::read(turn.join("app_state.json")).unwrap(),
             std::fs::read(turn.join("after_state.json")).unwrap()
         );
-        assert_eq!(std::fs::read(turn.join("click.png")).unwrap(), b"click");
+        assert_eq!(
+            std::fs::read(turn.join("click.png")).unwrap(),
+            crate::image_utils::crosshair_png_bytes(&frame(0), 3., 4.).unwrap()
+        );
         let action: Value = serde_json::from_slice(
             &std::fs::read(turn.join("action.json")).expect("read action truth"),
         )
@@ -2617,18 +2606,18 @@ mod tests {
                 RecordingCaller::default(),
             )
             .expect("resolved refusal should reserve an evidence turn");
-        // Derive the record from the real shared stale-zoom refusal so the
+        // Derive the record from the real shared missing screenshot refusal so the
         // recorder is proven to treat it as refused-before-dispatch (no
         // click marker), not as an unverifiable delivered click.
-        let zoom_refusal = cache
-            .zoom(1, Some(2), None)
-            .expect_err("no zoom context was published")
+        let screenshot_refusal = cache
+            .screenshot_context(1, Some(2), None)
+            .expect_err("no screenshot context was published")
             .structured_content
-            .expect("zoom refusal is structured");
+            .expect("screenshot refusal is structured");
         let refusal_record = crate::action_record::ActionExecutionRecord::from_legacy(
             "click",
-            &serde_json::json!({"pid": 1, "window_id": 2, "x": 3, "y": 4, "from_zoom": true}),
-            &zoom_refusal,
+            &serde_json::json!({"pid": 1, "window_id": 2, "x": 3, "y": 4}),
+            &screenshot_refusal,
         )
         .expect("click refusal normalizes to an action record");
         assert_eq!(

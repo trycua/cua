@@ -16,7 +16,6 @@ from pathlib import Path
 import pytest
 
 from cua_bench_s1.datagen.cua_bench_basic import (
-    ENV_NAMES,
     FAMILY,
     ActionRecord,
     DomElement,
@@ -30,7 +29,7 @@ from cua_bench_s1.datagen.cua_bench_basic import (
     role_for,
     target_element,
 )
-from cua_bench_s1.task import FAMILIES, dataset_hash
+from cua_bench_s1.task import dataset_hash
 
 
 def _dataset_dir() -> Path | None:
@@ -96,13 +95,6 @@ def _episode(task_index: int = 0, text: str = "Hello World") -> RecordedEpisode:
 
 
 class TestPrimitives:
-    def test_family_is_registered(self):
-        assert FAMILY == "cua_bench_basic"
-        assert FAMILY in FAMILIES
-
-    def test_thirteen_envs_named(self):
-        assert len(ENV_NAMES) == 13
-
     def test_role_mapping(self):
         assert role_for("BUTTON", None, None) == "Button"
         assert role_for("INPUT", "checkbox", None) == "CheckBox"

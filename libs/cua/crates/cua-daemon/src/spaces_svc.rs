@@ -97,13 +97,16 @@ pub(crate) mod imp {
                 if r.sharing.is_none() {
                     r.sharing = info.sharing.as_ref().map(Into::into);
                 }
-                if r.durable.is_empty() {
-                    r.durable = info.durable;
+                if r.durable.is_empty() && !info.durable.is_empty() {
+                    r.durable = info.durable.clone();
+                    r.name = info.durable;
                 }
             }
             return Ok(r);
         }
-        Ok(info_record(&spaces.find(id).await.map_err(Error::from)?))
+        let mut r = info_record(&spaces.find(id).await.map_err(Error::from)?);
+        r.children = spaces.children_on(&r.id);
+        Ok(r)
     }
 
     /// A relay machine (or any listed Space) as a SpaceService record.
@@ -122,7 +125,12 @@ pub(crate) mod imp {
             kind: info.kind.clone(),
             arch: info.arch.clone(),
             services: info.services.clone(),
-            added_at: None,
+            added_at: (info.added_at.is_some() && info.created_at_unix > 0).then(|| {
+                cua_proto::wkt::Timestamp {
+                    seconds: i64::try_from(info.created_at_unix).unwrap_or(0),
+                    nanos: 0,
+                }
+            }),
             host: info.host.clone(),
             host_name: info.host_name.clone(),
             power: info.power.clone(),
@@ -443,7 +451,6 @@ pub(crate) mod imp {
                 s.stop_reason = self.spaces().stop_reason_of(&s.id);
             }
             self.spaces().fill_records(&mut spaces);
-            mark_children(self.spaces(), &mut spaces);
             // Plus the signed-in account's relay machines: refreshed, or
             // (`known_now`) as far as they answered, never holding up this
             // machine's own Spaces.
@@ -468,13 +475,18 @@ pub(crate) mod imp {
                     if s.sharing.is_none() {
                         s.sharing = info.sharing.as_ref().map(Into::into);
                     }
-                    if s.durable.is_empty() {
-                        s.durable = info.durable;
+                    if s.durable.is_empty() && !info.durable.is_empty() {
+                        s.durable = info.durable.clone();
+                        s.name = info.durable;
                     }
-                } else if info.provider == cua_spaces::Provider::Relay {
+                } else if matches!(
+                    info.provider,
+                    cua_spaces::Provider::Relay | cua_spaces::Provider::Local
+                ) {
                     spaces.push(info_record(&info));
                 }
             }
+            mark_children(self.spaces(), &mut spaces);
             ok(pb::ListSpacesResponse {
                 spaces,
                 incomplete: progress.incomplete,

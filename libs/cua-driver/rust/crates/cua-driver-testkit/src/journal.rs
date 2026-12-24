@@ -15,9 +15,31 @@ use std::time::Duration;
 /// this state rather than by reading the driver's own accessibility snapshot.
 pub struct FixtureJournal {
     url: String,
-    latest: Arc<Mutex<serde_json::Value>>,
+    latest: Arc<Mutex<Publication>>,
     stop: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct Publication {
+    generation: u64,
+    focused: bool,
+    state: serde_json::Value,
+}
+
+impl Publication {
+    fn accept(&mut self, mut state: serde_json::Value) {
+        let meta = state
+            .as_object_mut()
+            .and_then(|s| s.remove("__cua_document"))
+            .unwrap_or_default();
+        // A delayed request from the previous document must never supply
+        // the next cell's delivery oracle, even after a successful reset.
+        if meta["generation"].as_u64().unwrap_or_default() == self.generation {
+            self.focused = meta["focused"] == true;
+            self.state = state;
+        }
+    }
 }
 
 impl FixtureJournal {
@@ -27,7 +49,10 @@ impl FixtureJournal {
             .set_nonblocking(true)
             .expect("make fixture journal nonblocking");
         let address = listener.local_addr().expect("read fixture journal address");
-        let latest = Arc::new(Mutex::new(serde_json::json!({})));
+        let latest = Arc::new(Mutex::new(Publication {
+            state: serde_json::json!({}),
+            ..Publication::default()
+        }));
         let stop = Arc::new(AtomicBool::new(false));
         let latest_for_worker = Arc::clone(&latest);
         let stop_for_worker = Arc::clone(&stop);
@@ -81,11 +106,21 @@ impl FixtureJournal {
                                 }
                             }
                         }
+                        if request.starts_with(b"GET /generation ") {
+                            let generation = latest_for_worker
+                                .lock()
+                                .expect("lock fixture journal")
+                                .generation;
+                            let _ = write!(stream, "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{generation}");
+                            continue;
+                        }
                         if let Some((body_start, content_len)) = body_range {
                             if let Some(body) = request.get(body_start..body_start + content_len) {
                                 if let Ok(state) = serde_json::from_slice(body) {
-                                    *latest_for_worker.lock().expect("lock fixture journal") =
-                                        state;
+                                    latest_for_worker
+                                        .lock()
+                                        .expect("lock fixture journal")
+                                        .accept(state);
                                 }
                             }
                         }
@@ -112,10 +147,25 @@ impl FixtureJournal {
         &self.url
     }
 
+    /// Invalidate all old posts before telling the fixture to navigate.
+    pub fn request_new_document(&self) {
+        let mut publication = self.latest.lock().expect("lock fixture journal");
+        *publication = Publication {
+            generation: publication.generation + 1,
+            ..Publication::default()
+        };
+    }
+
+    pub fn matches_focused_document(&self, initial: &serde_json::Value) -> bool {
+        let publication = self.latest.lock().expect("lock fixture journal");
+        publication.focused && &publication.state == initial
+    }
+
     pub fn contains(&self, marker: &str) -> bool {
         self.latest
             .lock()
             .expect("lock fixture journal")
+            .state
             .to_string()
             .contains(marker)
     }
@@ -124,6 +174,7 @@ impl FixtureJournal {
         self.latest
             .lock()
             .expect("lock fixture journal")
+            .state
             .get(id)
             .and_then(|entry| entry.get("text"))
             .and_then(serde_json::Value::as_str)
@@ -131,7 +182,11 @@ impl FixtureJournal {
     }
 
     pub fn snapshot(&self) -> serde_json::Value {
-        self.latest.lock().expect("lock fixture journal").clone()
+        self.latest
+            .lock()
+            .expect("lock fixture journal")
+            .state
+            .clone()
     }
 }
 
@@ -150,6 +205,29 @@ mod tests {
     use std::io::Write;
     use std::net::TcpStream;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn reset_rejects_stale_posts_and_requires_clean_focused_state() {
+        let journal = FixtureJournal::start();
+        let initial = serde_json::json!({"field": {"value": ""}});
+        journal.request_new_document();
+        let post = |generation, focused, value: &str| {
+            journal.latest.lock().unwrap().accept(serde_json::json!({
+                "__cua_document": { "generation": generation, "focused": focused },
+                "field": {"value": value}
+            }));
+        };
+        post(0, true, "");
+        assert!(!journal.matches_focused_document(&initial));
+        post(1, false, "");
+        assert!(!journal.matches_focused_document(&initial));
+        post(1, true, "dirty");
+        assert!(!journal.matches_focused_document(&initial));
+        post(1, true, "");
+        post(0, true, "stale");
+        assert!(journal.matches_focused_document(&initial));
+        assert_eq!(journal.snapshot(), initial);
+    }
 
     #[test]
     fn receives_fixture_state_over_loopback() {

@@ -43,10 +43,11 @@ concurrency:
 
 env:
   CARGO_NET_RETRY: "10"
+  CARGO_HTTP_TIMEOUT: "120"
+  CARGO_HTTP_MULTIPLEXING: "false"
   CARGO_TERM_COLOR: always
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
   CARGO_INCREMENTAL: "0"
-  CARGO_BUILD_JOBS: "4"
   CUA_TELEMETRY: "0"
   DO_NOT_TRACK: "1"
 
@@ -84,7 +85,7 @@ jobs:
       - name: Workspace tests (run_as, xattr, multipart, watch, signal, scrollback)
         env:
           CUA_REQUIRE_PRIVILEGED_TESTS: "1"
-        run: cargo test --workspace --locked
+        run: cargo test --jobs 4 --workspace --locked
 
   qemu-checkpoint:
     name: cua-vmm checkpoint and fork of a claimed pool member (QEMU, KVM)
@@ -140,7 +141,7 @@ jobs:
           set -euo pipefail
           export CUA_VMM_TEST_DISK="$HOME/.cache/cua-images-e2e/linux/amd64/disk.img"
           test -f "$CUA_VMM_TEST_DISK"
-          cargo test --locked -p cua-vmm --features qemu --test qemu_checkpoint_fork -- --ignored --nocapture
+          cargo test --jobs 4 --locked -p cua-vmm --features qemu --test qemu_checkpoint_fork -- --ignored --nocapture
       - name: Start eight VMs at once, then fork four at once
         working-directory: libs/cua
         env:
@@ -149,4 +150,4 @@ jobs:
           set -euo pipefail
           export CUA_VMM_TEST_DISK="$HOME/.cache/cua-images-e2e/linux/amd64/disk.img"
           test -f "$CUA_VMM_TEST_DISK"
-          cargo test --locked -p cua-vmm --features qemu --test qemu_concurrent_start -- --ignored --nocapture
+          cargo test --jobs 4 --locked -p cua-vmm --features qemu --test qemu_concurrent_start -- --ignored --nocapture

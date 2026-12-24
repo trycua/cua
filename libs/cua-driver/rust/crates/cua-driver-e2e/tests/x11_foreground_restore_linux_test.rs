@@ -3,8 +3,8 @@
 
 //! Linux/X11 `delivery_mode:"foreground"` activates the target, sends the
 //! input, then gives the active window back to the one the user had, as on
-//! macOS, Windows and Wayland: `type_text` (CUA-3663), `press_key`, `hotkey`
-//! and `click` (CUA-3767), `double_click`, `scroll`, `drag` and `right_click`
+//! macOS, Windows and Wayland: `type_text` (CUA-3663), `press_key`, shortcuts
+//! and `click` (CUA-3767), double clicks, `scroll`, `drag` and right clicks
 //! (CUA-3434). Input that opens a menu leaves the target focused, so the menu
 //! stays open, and the result says why.
 //!
@@ -354,7 +354,10 @@ fn foreground_case(
     };
     let cell_id = format!(
         "linux-xlib-foreground-restore-{}{menu}-{targeting_label}-foreground",
-        tool.replace('_', "-")
+        action
+            .strip_prefix("left_")
+            .unwrap_or(action)
+            .replace('_', "-")
     );
     let case = CaseSpec::delivered(
         cell_id.clone(),
@@ -490,12 +493,12 @@ fn x11_foreground_hotkey_restores_the_prior_active_window() {
     foreground_case(
         "hotkey",
         Targeting::Px,
-        "hotkey",
+        "press_key",
         2,
         Expect::Restored,
         |target, _| {
             serde_json::json!({
-                "pid": pid(), "window_id": u64::from(target), "keys": ["ctrl", "a"],
+                "pid": pid(), "window_id": u64::from(target), "key": "a", "modifiers": ["ctrl"],
                 "delivery_mode": "foreground"
             })
         },
@@ -573,10 +576,14 @@ fn x11_foreground_double_click_restores_the_prior_active_window() {
     foreground_case(
         "double_click",
         Targeting::Px,
-        "double_click",
+        "click",
         2,
         Expect::Restored,
-        click_args,
+        |target, point| {
+            let mut args = click_args(target, point);
+            args["count"] = serde_json::json!(2);
+            args
+        },
     );
 }
 
@@ -586,10 +593,14 @@ fn x11_foreground_right_click_restores_the_prior_active_window() {
     foreground_case(
         "right_click",
         Targeting::Px,
-        "right_click",
+        "click",
         1,
         Expect::Restored,
-        click_args,
+        |target, point| {
+            let mut args = click_args(target, point);
+            args["button"] = serde_json::json!("right");
+            args
+        },
     );
 }
 
@@ -599,10 +610,14 @@ fn x11_foreground_right_click_that_opens_a_menu_keeps_the_target_focused() {
     foreground_case(
         "right_click",
         Targeting::Px,
-        "right_click",
+        "click",
         1,
         Expect::MenuKeptFocus,
-        click_args,
+        |target, point| {
+            let mut args = click_args(target, point);
+            args["button"] = serde_json::json!("right");
+            args
+        },
     );
 }
 

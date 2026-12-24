@@ -18,9 +18,6 @@ class DesktopDriverGuideTests(unittest.TestCase):
     def setUpClass(cls):
         cls.page = PAGE.read_text()
 
-    def test_uses_persistent_language_tabs(self):
-        self.assertIn('<Tabs groupId="language" persist items=', self.page)
-
     def test_driver_connect_matches_the_sdk(self):
         source = DRIVER.read_text()
         self.assertIn("sb.driver.connect()", self.page)

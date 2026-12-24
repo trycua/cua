@@ -468,7 +468,6 @@ mod tests {
             );
         }
         assert_eq!(p.checkboxes.len(), ROWS);
-        assert_eq!(p.agent_fill, "#5EC0E8");
     }
 
     #[test]

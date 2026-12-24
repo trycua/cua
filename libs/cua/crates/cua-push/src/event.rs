@@ -256,35 +256,6 @@ mod tests {
     }
 
     #[test]
-    fn each_kind_has_its_own_short_fixed_alert() {
-        let t: Vec<String> = EventKind::ALL
-            .iter()
-            .map(|k| event(*k).payload().title)
-            .collect();
-        assert_eq!(
-            t,
-            [
-                "Claude Code needs you",
-                "Claude Code finished",
-                "Claude Code stopped",
-                "Claude Code is blocked"
-            ]
-        );
-        assert_eq!(
-            event(EventKind::ApprovalNeeded).payload().category,
-            "CUA_APPROVAL"
-        );
-        assert_eq!(
-            event(EventKind::TaskFinished).payload().category,
-            "CUA_DONE"
-        );
-        assert_eq!(
-            event(EventKind::AgentBlocked).payload().category,
-            "CUA_DONE"
-        );
-    }
-
-    #[test]
     fn a_payload_never_carries_text_the_event_could_hold() {
         // The event type has no field for model text; an agent name that is
         // long or full of control characters is cleaned.

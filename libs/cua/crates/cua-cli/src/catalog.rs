@@ -12,7 +12,7 @@ use crate::util::{self, hint_line, line};
 /// The catalog file, as built into this binary.
 pub const CATALOG_JSON: &str = include_str!("../../../../images/sandbox-images.json");
 
-/// Browsers cua-driver's typed browser tools drive (Chrome DevTools Protocol).
+/// Browsers that cua-driver can control through the Chrome DevTools Protocol.
 const CDP_BROWSERS: &[&str] = &["chromium", "chrome", "edge"];
 
 /// Filters for [`list`].
@@ -317,7 +317,7 @@ mod tests {
         assert_eq!(row["variant"], "vm");
         assert_eq!(
             row["create"][0],
-            "cua sb create registry.example/acme/macos:15 --runtime acme"
+            "cua-spaces sb create registry.example/acme/macos:15 --runtime acme"
         );
         assert_eq!(local_runtime(row), "acme");
         let linux = Filter {

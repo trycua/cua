@@ -37,13 +37,10 @@ pub const UI_TREE_REVISION_ARG: &str = "ui_tree_revision";
 /// Actions that accept [`UI_TREE_REVISION_ARG`].
 pub const UI_TREE_REVISION_TOOLS: &[&str] = &[
     "click",
-    "double_click",
-    "right_click",
     "drag",
     "scroll",
     "type_text",
     "press_key",
-    "hotkey",
     "set_value",
 ];
 
@@ -180,11 +177,7 @@ pub fn schema() -> Value {
     json!({
         "type": "integer",
         "minimum": 0,
-        "description": "The `ui_tree_revision` of the get_window_state read this action was \
-                        planned from. The action is refused with `stale_revision`, before any \
-                        input is delivered, when a later read of the same window saw the tree \
-                        change or the driver has no revision for the window. It covers changes \
-                        a read has observed: the driver does not watch the window between reads."
+        "description": "Revision from get_window_state. A later read showing changes, or a missing revision, causes stale_revision before input. Changes between reads are not monitored."
     })
 }
 

@@ -255,6 +255,17 @@ def verify_macos(
     by_name = {archive.name: archive for archive in archives}
     expected = [f"cua-driver-rs-{version}-{label}.tar.gz" for label in DARWIN_LABELS]
     expected.append(f"cua-driver-rs-{version}-darwin-universal-binary.tar.gz")
+    slim_and_arch = [
+        f"cua-driver-rs-{version}-darwin-arm64-cli.tar.gz",
+        f"cua-driver-rs-{version}-darwin-x86_64-cli.tar.gz",
+        f"cua-driver-rs-{version}-darwin-arm64-binary.tar.gz",
+        f"cua-driver-rs-{version}-darwin-x86_64-binary.tar.gz",
+    ]
+    if any(name in by_name for name in slim_and_arch):
+        expected.extend(slim_and_arch)
+    unexpected = sorted(set(by_name) - set(expected))
+    for name in unexpected:
+        report.fail(f"unexpected darwin archive {name}")
     for name in expected:
         if name not in by_name:
             report.fail(f"missing darwin archive {name}")
@@ -272,8 +283,10 @@ def verify_macos(
                 continue
             if name.endswith("-binary.tar.gz"):
                 root = destination
-            else:
+                verify_bare_files = True
+            elif name.endswith("-cli.tar.gz"):
                 root = destination / name.removesuffix(".tar.gz")
+                verify_bare_files = False
                 app = root / "CuaDriver.app"
                 if not app.is_dir():
                     report.fail(f"{name}: CuaDriver.app is missing")
@@ -292,14 +305,36 @@ def verify_macos(
                             )
                         else:
                             report.fail(f"{label}: {executable} is missing")
-            for file_name in signed_files:
-                target = root / file_name
-                if not target.is_file():
-                    report.fail(f"{name}: {file_name} is missing")
-                    continue
-                check_developer_id_signature(
-                    target, f"{name}:{file_name}", team_id, run, report, deep=False
-                )
+            else:
+                root = destination / name.removesuffix(".tar.gz")
+                verify_bare_files = True
+                app = root / "CuaDriver.app"
+                if not app.is_dir():
+                    report.fail(f"{name}: CuaDriver.app is missing")
+                else:
+                    label = f"{name}:CuaDriver.app"
+                    if check_developer_id_signature(
+                        app, label, team_id, run, report, deep=True
+                    ):
+                        check_designated_requirement(app, label, team_id, run, report)
+                        check_notarized(app, label, team_id, run, report, assessment="exec")
+                    for executable in APP_EXECUTABLES:
+                        inner = app / executable
+                        if inner.is_file():
+                            check_developer_id_signature(
+                                inner, f"{label}/{executable}", team_id, run, report, deep=False
+                            )
+                        else:
+                            report.fail(f"{label}: {executable} is missing")
+            if verify_bare_files:
+                for file_name in signed_files:
+                    target = root / file_name
+                    if not target.is_file():
+                        report.fail(f"{name}: {file_name} is missing")
+                        continue
+                    check_developer_id_signature(
+                        target, f"{name}:{file_name}", team_id, run, report, deep=False
+                    )
     finally:
         _forget_extracted_apps(scratch, run)
         shutil.rmtree(scratch, ignore_errors=True)
@@ -356,10 +391,16 @@ def verify_windows(
             f"cua-driver-rs-{version}-windows-{arch}.zip",
             f"cua-driver-rs-{version}-windows-{arch}-binary.zip",
         ]
+    slim = [f"cua-driver-rs-{version}-windows-{arch}-cli.zip" for arch in WINDOWS_ARCHES]
     by_name = {
         archive.name: archive
         for archive in artifacts.rglob(f"cua-driver-rs-{version}-windows-*.zip")
     }
+    if any(name in by_name for name in slim):
+        expected.extend(slim)
+    unexpected = sorted(set(by_name) - set(expected))
+    for name in unexpected:
+        report.fail(f"unexpected Windows archive {name}")
     subject = re.compile(rf"(^|,\s*)CN=\"?{re.escape(signer)}\"?(,|$)")
 
     scratch = Path(tempfile.mkdtemp(prefix="cua-driver-authenticode-", dir=workdir))

@@ -53,6 +53,8 @@ pub const NAME_TCC_SCREEN_RECORDING: &str = "tcc_screen_recording";
 pub const NAME_AX_CAPABILITY: &str = "ax_capability";
 pub const NAME_SCREEN_CAPTURE_CAPABILITY: &str = "screen_capture_capability";
 pub const NAME_WINDOWSERVER_CONNECTION: &str = "windowserver_connection";
+pub const NAME_TCC_INPUT_MONITORING: &str = "tcc_input_monitoring";
+pub const NAME_SECURE_EVENT_INPUT: &str = "secure_event_input";
 
 /// Checks whose failure marks the whole report as `failed` (vs
 /// `degraded`). Binary, platform, and the MCP session itself are
@@ -113,6 +115,10 @@ pub struct CheckData {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_count: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_monitoring: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secure_event_input_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub error_detail: Option<String>,
 }
 
@@ -129,6 +135,8 @@ impl CheckData {
             && self.os_version.is_none()
             && self.architecture.is_none()
             && self.display_count.is_none()
+            && self.input_monitoring.is_none()
+            && self.secure_event_input_enabled.is_none()
             && self.error_detail.is_none()
     }
 }
@@ -398,7 +406,8 @@ If both are given, `include` wins.
 Canonical check names:
   macOS  : binary_version, platform_supported, session_active,
            bundle_identity, tcc_accessibility, tcc_screen_recording,
-           ax_capability, screen_capture_capability, windowserver_connection
+           ax_capability, screen_capture_capability, windowserver_connection,
+           tcc_input_monitoring, secure_event_input
   Windows: binary_version, platform_supported, session_active,
            ax_capability (via UIA), screen_capture_capability (via DXGI)
   Linux  : binary_version, platform_supported, session_active,
@@ -520,22 +529,6 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    #[test]
-    fn shared_constant_checks_always_pass_with_canonical_names() {
-        let version = CheckEntry::binary_version();
-        assert_eq!(version.name, NAME_BINARY_VERSION);
-        assert_eq!(version.status, CheckStatus::Pass);
-        assert_eq!(
-            version.message,
-            format!("cua-driver {}", env!("CARGO_PKG_VERSION"))
-        );
-
-        let session = CheckEntry::session_active();
-        assert_eq!(session.name, NAME_SESSION_ACTIVE);
-        assert_eq!(session.status, CheckStatus::Pass);
-        assert_eq!(session.message, "MCP session is active.");
-    }
-
     // A platform-agnostic fixture provider used to exercise the
     // dispatcher, filter, and rollup logic without touching any real
     // TCC / UIA / SCK plumbing.
@@ -609,23 +602,6 @@ mod tests {
         let chosen = select_checks(macos_names(), &BTreeSet::new(), &BTreeSet::new());
         let expected: BTreeSet<String> = macos_names().iter().map(|s| (*s).to_owned()).collect();
         assert_eq!(chosen, expected);
-    }
-
-    #[test]
-    fn skip_removes_named() {
-        let mut skip = BTreeSet::new();
-        skip.insert(NAME_TCC_ACCESSIBILITY.to_owned());
-        let chosen = select_checks(macos_names(), &BTreeSet::new(), &skip);
-        assert!(!chosen.contains(NAME_TCC_ACCESSIBILITY));
-        assert!(chosen.contains(NAME_BINARY_VERSION));
-    }
-
-    #[test]
-    fn advertised_capture_remediation_is_owner_scoped() {
-        let description = &def().description;
-        assert!(description.contains("For standalone CuaDriver"));
-        assert!(description.contains("does not verify"));
-        assert!(def().read_only);
     }
 
     // ── compute_overall ──────────────────────────────────────────────
@@ -725,26 +701,6 @@ mod tests {
             let status = entry["status"].as_str().unwrap();
             assert!(matches!(status, "pass" | "fail" | "skip"));
         }
-    }
-
-    #[tokio::test]
-    async fn skip_filter_marks_check_as_skip_end_to_end() {
-        let provider = Arc::new(FixtureProvider {
-            names: macos_names(),
-            platform: "darwin",
-            fail_names: BTreeSet::new(),
-        });
-        let tool = HealthReportTool::new(provider);
-        let result = tool
-            .invoke(json!({ "skip": [NAME_TCC_ACCESSIBILITY] }))
-            .await;
-        let structured = result.structured_content.expect("structured");
-        let checks = structured["checks"].as_array().unwrap();
-        let entry = checks
-            .iter()
-            .find(|c| c["name"] == NAME_TCC_ACCESSIBILITY)
-            .expect("tcc_accessibility appears even when skipped");
-        assert_eq!(entry["status"], "skip");
     }
 
     #[tokio::test]

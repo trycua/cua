@@ -16,7 +16,7 @@ use crate::{
 };
 
 type Calls = Arc<Mutex<Vec<(String, Value)>>>;
-type Pacings = Arc<Mutex<Vec<(String, crate::step_pacing::StepPacing)>>>;
+type Pacings = Arc<Mutex<Vec<(String, crate::pacing::StepPacing)>>>;
 
 /// Fake app: pid 42, window 7, a "Name" field and a "Save" button.
 struct Fake {
@@ -36,7 +36,7 @@ impl Tool for Fake {
         self.pacings
             .lock()
             .unwrap()
-            .push((name.clone(), crate::step_pacing::current()));
+            .push((name.clone(), crate::pacing::current()));
         self.calls
             .lock()
             .unwrap()
@@ -230,7 +230,8 @@ async fn a_script_can_catch_a_failed_call_and_carry_on() {
         .await;
     assert_ne!(result.is_error, Some(true), "{}", text(&result));
     assert_eq!(structured(&result)["console"][0], "tool_error click");
-    assert_eq!(harness.calls("hotkey")[0]["keys"], json!(["cmd", "s"]));
+    assert_eq!(harness.calls("press_key")[0]["key"], "s");
+    assert_eq!(harness.calls("press_key")[0]["modifiers"], json!(["cmd"]));
 }
 
 #[tokio::test]
@@ -291,10 +292,6 @@ async fn only_driver_tools_on_the_allowlist_are_reachable() {
         ),
         (
             "await cua.call('run_steps', {steps: []})",
-            "not available to scripts",
-        ),
-        (
-            "await cua.call('run_actions', {steps: []})",
             "not available to scripts",
         ),
         (
@@ -573,14 +570,14 @@ async fn script_actions_are_paced_as_batched_steps_and_reads_are_not() {
         .await;
     assert_ne!(result.is_error, Some(true), "{result:?}");
     let pacings = harness.pacings.lock().unwrap().clone();
-    let of = |tool: &str| -> Vec<crate::step_pacing::StepPacing> {
+    let of = |tool: &str| -> Vec<crate::pacing::StepPacing> {
         pacings
             .iter()
             .filter(|(name, _)| name == tool)
             .map(|(_, pacing)| *pacing)
             .collect()
     };
-    use crate::step_pacing::StepPacing::{Batched, Single};
+    use crate::pacing::StepPacing::{Batched, Single};
     assert_eq!(of("click"), vec![Batched]);
     assert_eq!(of("press_key"), vec![Batched]);
     assert!(

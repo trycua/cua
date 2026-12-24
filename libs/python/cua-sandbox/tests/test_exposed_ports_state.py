@@ -10,20 +10,6 @@ import inspect
 
 
 class TestExposedPortsSurviveAReconnect:
-    def test_state_save_accepts_the_argument_the_runtime_passes(self):
-        """The runtime's save() call named a parameter that did not exist, so a
-        non-ephemeral local sandbox crashed after booting."""
-        from cua_sandbox import sandbox_state
-
-        params = inspect.signature(sandbox_state.save).parameters
-        assert "exposed_ports" in params, "runtime passes exposed_ports= but save() rejects it"
-
-        src = inspect.getsource(
-            __import__("cua_sandbox.runtime.qemu", fromlist=["x"]).QEMUBaremetalRuntime.start
-        )
-        assert "sandbox_state.save(" in src
-        assert "exposed_ports=exposed_ports" in src
-
     def test_every_kwarg_the_runtime_passes_is_accepted(self):
         """Guards the whole call, not just the one argument that broke."""
         from cua_sandbox import sandbox_state
@@ -58,12 +44,6 @@ class TestExposedPortsSurviveAReconnect:
         # JSON turns int keys into strings; the accessor is what restores them.
         assert {int(k): v for k, v in loaded["exposed_ports"].items()} == {3000: 41041}
 
-    def test_public_accessor_exists_so_docs_need_no_private_attributes(self):
-        """The guide had to print sb._runtime_info.exposed_ports[3000]."""
-        from cua_sandbox.sandbox import Sandbox
-
-        assert isinstance(getattr(Sandbox, "exposed_ports", None), property)
-
 
 class TestTunnelErrorNamesEverySupportedTransport:
     """The message hardcoded a list that fell out of date: a transport that
@@ -95,30 +75,3 @@ def _subclasses(cls):
     for sub in cls.__subclasses__():
         yield sub
         yield from _subclasses(sub)
-
-
-class TestPersistentLocalSandboxesAreNotTreatedAsEphemeral:
-    """`Sandbox.create` reached `runtime.start` without `ephemeral=`, and the
-    runtime defaults it to True. A persistent local sandbox was therefore
-    ephemeral to the runtime: no state written, and `_session_disk` set so the
-    overlay is deleted on stop. It also made the bad `save(..., exposed_ports=)`
-    call unreachable, which is why the TypeError never surfaced in practice."""
-
-    def test_create_passes_ephemeral_through_to_the_runtime(self):
-        import inspect
-
-        from cua_sandbox.sandbox import Sandbox
-
-        src = inspect.getsource(Sandbox._create)
-        assert "runtime.start(image, sb_name, ephemeral=" in src, (
-            "runtime.start must be told whether the sandbox is ephemeral; "
-            "without it the runtime defaults to ephemeral=True"
-        )
-
-    def test_runtime_still_defaults_to_ephemeral_when_unspecified(self):
-        """Callers that genuinely omit it keep the old behaviour."""
-        import inspect
-
-        from cua_sandbox.runtime.qemu import QEMUBaremetalRuntime
-
-        assert 'opts.pop("ephemeral", True)' in inspect.getsource(QEMUBaremetalRuntime.start)

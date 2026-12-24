@@ -24,5 +24,8 @@ sha2.workspace = true
 zstd.workspace = true
 
 tiny-skia = { version = "0.11", default-features = false, features = ["std"] }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 fontdue = { version = "0.9", default-features = false }
+
+[dev-dependencies]
+tokio.workspace = true
+image = { version = "0.25", default-features = false, features = ["png"] }

@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from ._driver_env_support import McpTransport
+from ._driver_env_support import McpTransport, display_input
 from ._driver_env_support import records as _records_fixture
 from ._driver_env_support import sandbox as mcp_sandbox
 
@@ -53,11 +53,11 @@ async def test_real_canonical_driver_uses_the_env_callback_and_disconnects(sdk, 
     try:
         async with sb.driver.connect() as driver:
             assert isinstance(driver, sdk.CuaDriver)
-            result = await driver.get_screen_size(sdk.GetScreenSizeInput(session=None))
+            result = await driver.get_desktop_state(display_input(sdk))
             assert result.text == "typed-env-fixture"
             request = envelope_of(transport)
-            assert request["name"] == "get_screen_size"
-            assert request["arguments"] == {}
+            assert request["name"] == "get_desktop_state"
+            assert request["arguments"] == {"metadata_only": "display"}
             assert request["deadline_unix_ms"] > 0
             session = sb.driver.session_name(driver)
             await driver.get_agent_cursor_state(sdk.GetAgentCursorStateInput(session=session))
@@ -67,7 +67,7 @@ async def test_real_canonical_driver_uses_the_env_callback_and_disconnects(sdk, 
             assert transport.events[-1][1] == "DELETE"
             before = len(transport.events)
             with pytest.raises(sdk.DriverError.Remote, match="closed"):
-                await driver.get_screen_size(sdk.GetScreenSizeInput(session=None))
+                await driver.get_desktop_state(display_input(sdk))
             assert len(transport.events) == before
     finally:
         await sb.disconnect()
@@ -118,7 +118,7 @@ async def test_real_canonical_tool_result_preserves_structured_refusal(sdk, reco
     sandbox = await mcp_sandbox(transport)
     try:
         async with sandbox.driver.connect() as driver:
-            result = await driver.get_screen_size(sdk.GetScreenSizeInput(session=None))
+            result = await driver.get_desktop_state(display_input(sdk))
             assert isinstance(result, sdk.ToolResult)
             assert result.is_error is True
             assert result.text == refusal["content"][0]["text"]

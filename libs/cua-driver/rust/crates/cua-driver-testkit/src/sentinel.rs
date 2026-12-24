@@ -594,7 +594,7 @@ fn wait_for_sentinel_accessibility(
             serde_json::json!({
                 "pid": target.pid,
                 "window_id": target.native_id,
-                "capture_mode": "ax",
+
                 "timeout_ms": 10_000,
             }),
         );

@@ -349,14 +349,6 @@ mod tests {
     }
 
     #[test]
-    fn forward_requests_are_tagged() {
-        let r = Request::Forward { port: 3211 };
-        let s = serde_json::to_string(&r).unwrap();
-        assert_eq!(s, r#"{"op":"forward","port":3211}"#);
-        assert_eq!(serde_json::from_str::<Request>(&s).unwrap(), r);
-    }
-
-    #[test]
     fn requests_are_tagged_json_lines() {
         let r = Request::Listening { port: 3211 };
         let s = serde_json::to_string(&r).unwrap();

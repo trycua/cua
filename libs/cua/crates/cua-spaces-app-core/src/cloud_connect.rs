@@ -1103,14 +1103,6 @@ mod tests {
                 .iter()
                 .any(|l| l.contains("cua cloud sweep gcp --all --delete"))
         );
-
-        let modal = touches_of("modal");
-        assert!(modal.iter().any(|l| l.contains("cua-sandboxes")));
-        assert!(
-            modal
-                .iter()
-                .any(|l| l.contains("cua cloud sweep modal --all --delete"))
-        );
         assert!(touches_of("unknown-provider").is_empty());
     }
 
@@ -1248,21 +1240,5 @@ mod tests {
             tested.token_entered,
             "a passed Test keeps it so Connect works"
         );
-    }
-
-    #[test]
-    fn hetzner_touches_name_its_resources_limits_and_cleanup() {
-        let t = touches_of("hetzner");
-        assert!(
-            t.iter()
-                .any(|l| l.contains("cua-managed") && l.contains("firewall"))
-        );
-        assert!(t.iter().any(|l| l.contains("Containers only")));
-        assert!(t.iter().any(|l| l.contains("still billed")));
-        assert!(
-            t.iter()
-                .any(|l| l.contains("cua cloud sweep hetzner --all --delete"))
-        );
-        assert!(is_cloud_word("hetzner"));
     }
 }

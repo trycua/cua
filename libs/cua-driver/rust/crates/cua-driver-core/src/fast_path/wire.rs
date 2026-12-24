@@ -189,15 +189,7 @@ pub fn skip_reread_screenshot(
 pub fn returns_delta(tool: &str) -> bool {
     matches!(
         tool,
-        "click"
-            | "double_click"
-            | "right_click"
-            | "type_text"
-            | "press_key"
-            | "hotkey"
-            | "set_value"
-            | "scroll"
-            | "drag"
+        "click" | "type_text" | "press_key" | "set_value" | "scroll" | "drag"
     )
 }
 

@@ -11,11 +11,12 @@
 
 use std::time::{Duration, Instant};
 
-use async_trait::async_trait;
 use core_graphics::display::CGDisplay;
+#[cfg(test)]
+use cua_driver_core::tool::Tool;
 use cua_driver_core::{
-    protocol::ToolResult,
-    tool::{DesktopLease, Tool, ToolDef},
+    desktop_state::desktop, desktop_state::DesktopSnapshot, desktop_state::Window,
+    protocol::ToolResult, tool::DesktopLease,
 };
 use objc2::rc::Retained;
 use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
@@ -24,10 +25,6 @@ use serde_json::{json, Value};
 use super::process_exists;
 use crate::ax::bindings::raise_exact_window_of_pid;
 use crate::windows::{overlap_area, WindowBounds, WindowInfo};
-
-pub struct BringToFrontTool;
-
-static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
 
 const VERIFY_TIMEOUT: Duration = Duration::from_millis(900);
 const VERIFY_POLL: Duration = Duration::from_millis(20);
@@ -105,41 +102,6 @@ fn await_application<T>(
     }
 }
 
-fn def() -> &'static ToolDef {
-    DEF.get_or_init(|| ToolDef {
-        name: "bring_to_front".into(),
-        description: "Persistently activate an app and leave it in the foreground. Most input \
-             does not need this; use it only for a focus-proxy surface that must remain \
-             foreground across interactions. With window_id, success means the exact ordinary \
-             macOS window was independently verified as the frontmost process's focused window \
-             and the front window of that process on the display it sits on. \
-             `exact_window_effect.frontmost_ordinary` additionally reports whether it is first \
-             in the global WindowServer layer-0 order; another application (an always-raised \
-             utility window, another display's front window) can hold that spot without the \
-             requested window losing keyboard focus, so it is reported and not required. \
-             `exact_window_effect.unobstructed` is false when another ordinary (layer-0) window \
-             lies over part of the target, and `observed.occluding_window` names the frontmost \
-             one. It may intercept desktop pointer input at a covered point, even after a \
-             verified activation. Request acceptance alone is reported as a partial \
-             result, never as activation. This DOES steal foreground and does NOT restore the \
-             previously frontmost application."
-            .into(),
-        input_schema: json!({
-            "type": "object",
-            "required": ["pid"],
-            "properties": {
-                "pid": { "type": "integer", "description": "Process ID of the app to activate." },
-                "window_id": { "type": "integer", "description": "CGWindowID to verify as the focused, frontmost window. Omit to activate the app only." }
-            },
-            "additionalProperties": false,
-        }),
-        read_only: false,
-        destructive: false,
-        idempotent: true,
-        open_world: false,
-    })
-}
-
 /// The frontmost window that lies over part of the target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Occluder {
@@ -156,6 +118,7 @@ struct ExactWindowObservation {
     process_front_window_on_display: Option<u32>,
     target_visible_ordinary: bool,
     occluder: Option<Occluder>,
+    timed_out: bool,
 }
 
 impl ExactWindowObservation {
@@ -188,7 +151,8 @@ impl ExactWindowObservation {
     }
 
     fn exact_postcondition(self, pid: i32, window_id: u32) -> bool {
-        self.process_activated(pid)
+        !self.timed_out
+            && self.process_activated(pid)
             && self.exact_window_focused(window_id)
             && self.exact_window_front_in_process_on_display(window_id)
     }
@@ -285,9 +249,31 @@ fn occluding_window(windows: &[WindowInfo], window_id: u32) -> Option<Occluder> 
         })
 }
 
+fn exclude_sharing_indicators(
+    windows: &mut Vec<WindowInfo>,
+    pid: i32,
+    window_id: u32,
+    identify: impl FnOnce() -> std::collections::HashSet<u32>,
+) {
+    if windows
+        .iter()
+        .any(|window| window.pid == pid && window.window_id != window_id)
+    {
+        let indicators = identify();
+        windows.retain(|window| window.pid != pid || !indicators.contains(&window.window_id));
+    }
+}
+
 fn observe_exact_window(pid: i32, window_id: u32) -> ExactWindowObservation {
     let mut windows = crate::windows::visible_windows();
     windows.retain(|window| !crate::cursor::overlay::is_overlay_window(window.window_id));
+    let occluder = occluding_window(&windows, window_id);
+    exclude_sharing_indicators(
+        &mut windows,
+        pid,
+        window_id,
+        crate::windows::window_sharing_indicator_ids,
+    );
     let target_visible_ordinary = windows
         .iter()
         .any(|window| window.pid == pid && window.window_id == window_id && window.layer == 0);
@@ -309,7 +295,8 @@ fn observe_exact_window(pid: i32, window_id: u32) -> ExactWindowObservation {
         frontmost_ordinary_window_id,
         process_front_window_on_display,
         target_visible_ordinary,
-        occluder: occluding_window(&windows, window_id),
+        occluder,
+        timed_out: false,
     }
 }
 
@@ -341,25 +328,96 @@ fn confirm_already_front(
     already_front(confirmed, pid, window_id).then_some((request_accepted, confirmed))
 }
 
-fn wait_for_exact_window(pid: i32, window_id: u32) -> ExactWindowObservation {
-    let deadline = Instant::now() + VERIFY_TIMEOUT;
-    let mut stable_since = None;
-    let mut observation;
-    loop {
-        let now = Instant::now();
-        observation = observe_exact_window(pid, window_id);
-        if observation.exact_postcondition(pid, window_id) {
-            let since = stable_since.get_or_insert(now);
-            if now.duration_since(*since) >= VERIFY_STABLE {
-                return observation;
-            }
-        } else {
-            stable_since = None;
+/// Two independent native observations must agree. A fresh, exact AX
+/// notification corroborated by both Workspace and WindowServer can use
+/// one poll interval. An absent, stale or pid-only notice keeps the full
+/// stability window. Losing focus discards the candidate.
+#[derive(Default)]
+enum Activation {
+    #[default]
+    Seeking,
+    Confirming {
+        since: Instant,
+        focus_epoch: u64,
+        corroborated: bool,
+    },
+}
+
+impl Activation {
+    fn sample(
+        &mut self,
+        target: Window,
+        before: DesktopSnapshot,
+        view: DesktopSnapshot,
+        observation: ExactWindowObservation,
+        now: Instant,
+    ) -> bool {
+        let (pid, wid) = (target.pid as i32, target.id as u32);
+        if !observation.exact_postcondition(pid, wid) {
+            *self = Self::Seeking;
+            return false;
         }
-        if now >= deadline {
+        let corroborated = before.connected
+            && view.connected
+            && view.focus_epoch > before.epoch
+            && view.epoch == view.focus_epoch
+            && view.focus == Some(target)
+            && view.menu.is_none()
+            && observation.workspace_frontmost_pid == Some(pid)
+            && observation.front_process_matches_target == Some(true)
+            && observation.exact_window_frontmost_ordinary(wid);
+        if let Self::Confirming {
+            since,
+            focus_epoch,
+            corroborated: first,
+        } = self
+        {
+            if *focus_epoch == view.focus_epoch {
+                *first &= corroborated;
+                return now.duration_since(*since)
+                    >= if *first { VERIFY_POLL } else { VERIFY_STABLE };
+            }
+        }
+        *self = Self::Confirming {
+            since: now,
+            focus_epoch: view.focus_epoch,
+            corroborated,
+        };
+        false
+    }
+}
+
+fn wait_for_exact_window(
+    pid: i32,
+    window_id: u32,
+    before: DesktopSnapshot,
+) -> ExactWindowObservation {
+    let target = Window {
+        pid: pid as u32,
+        id: window_id.into(),
+    };
+    let deadline = Instant::now() + VERIFY_TIMEOUT;
+    let mut state = Activation::default();
+    loop {
+        let start = desktop().snapshot();
+        let mut observation = observe_exact_window(pid, window_id);
+        let view = desktop().snapshot();
+        let now = Instant::now();
+        // An event racing a multi-source read invalidates that sample.
+        if start.epoch == view.epoch && state.sample(target, before, view, observation, now) {
             return observation;
         }
-        std::thread::sleep(VERIFY_POLL);
+        if now >= deadline {
+            observation.timed_out = true;
+            return observation;
+        }
+        if start.epoch != view.epoch {
+            state = Activation::Seeking;
+            continue;
+        }
+        desktop().until(deadline.min(now + VERIFY_POLL), |s| {
+            (s.epoch != view.epoch).then_some(())
+        });
     }
 }
 
@@ -374,13 +432,14 @@ pub(crate) fn activate_exact_window_blocking(pid: i32, window_id: u32) -> bool {
     let Ok(app) = running_application(pid) else {
         return false;
     };
+    let before = desktop().snapshot();
     crate::input::skylight::set_front_process_persistently(pid, window_id);
     crate::input::skylight::make_exact_window_key(pid, window_id);
     unsafe {
         app.activateWithOptions(NSApplicationActivationOptions::NSApplicationActivateAllWindows)
     };
     raise_exact_window_of_pid(pid, window_id);
-    wait_for_exact_window(pid, window_id).exact_postcondition(pid, window_id)
+    wait_for_exact_window(pid, window_id, before).exact_postcondition(pid, window_id)
 }
 
 /// Ask `pid` to take activation back through Cocoa after a foreground action
@@ -467,51 +526,18 @@ fn exact_result(
     }
 }
 
-#[async_trait]
-impl Tool for BringToFrontTool {
-    fn def(&self) -> &ToolDef {
-        def()
-    }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
-        crate::focus_arbiter::note_intentional();
-        let pid = match args.get("pid").and_then(Value::as_i64) {
-            Some(p) => match libc::pid_t::try_from(p) {
-                Ok(pid) => pid,
-                Err(_) => {
-                    return ToolResult::error(format!(
-                        "bring_to_front: `pid` {p} is out of range for a process identifier."
-                    ))
-                    .with_structured(json!({
-                        "code": "bring_to_front_pid_out_of_range",
-                        "pid": p,
-                    }));
-                }
-            },
-            None => return ToolResult::error("Missing required integer field: pid"),
-        };
-        let window_id = match args.get("window_id") {
-            Some(value) => match value.as_i64().and_then(|value| u32::try_from(value).ok()) {
-                Some(window_id) if window_id != 0 => Some(window_id),
-                _ => {
-                    return ToolResult::error("bring_to_front: window_id is out of range")
-                        .with_structured(json!({
-                            "code": "bring_to_front_window_id_out_of_range",
-                            "pid": pid,
-                            "window_id": value,
-                            "activated": false,
-                            "request_accepted": false,
-                        }));
-                }
-            },
-            None => None,
-        };
+use cua_driver_core::os_backend::ActivateWindow;
+impl super::backend::Native {
+    pub(super) async fn bring_to_front(&self, target: ActivateWindow) -> ToolResult {
+        cua_driver_core::desktop_state::desktop().note_activation();
+        let pid = target.pid as i32;
+        let window_id = target.window_id.map(|id| id as u32);
 
         // Activation, the own-process main-queue raise and the verification
         // poll all block; keep them off the async worker. The worker keeps the
         // desktop lease, so a cancelled call cannot hand the lane on early.
         let lease = DesktopLease::current();
-        tokio::task::spawn_blocking(move || {
+        cua_driver_core::desktop_state::spawn_blocking(move || {
             let _lease = lease;
             Self::activate_blocking(pid, window_id)
         })
@@ -522,7 +548,7 @@ impl Tool for BringToFrontTool {
     }
 }
 
-impl BringToFrontTool {
+impl super::backend::Native {
     fn activate_blocking(pid: i32, window_id: Option<u32>) -> ToolResult {
         let app = match running_application(pid) {
             Ok(app) => app,
@@ -592,6 +618,7 @@ impl BringToFrontTool {
             // native-key. Pair both with public Cocoa activation and re-assert
             // only the exact AX window below; the three independent
             // postconditions remain authoritative over every request receipt.
+            let before = desktop().snapshot();
             let skylight_process_accepted =
                 crate::input::skylight::set_front_process_persistently(pid, window_id);
             let skylight_exact_accepted =
@@ -628,7 +655,7 @@ impl BringToFrontTool {
                 window_id,
                 path,
                 request_accepted,
-                wait_for_exact_window(pid, window_id),
+                wait_for_exact_window(pid, window_id, before),
             );
         }
 
@@ -637,13 +664,16 @@ impl BringToFrontTool {
         };
         let deadline = Instant::now() + VERIFY_TIMEOUT;
         let activated = loop {
+            let focus_epoch = desktop().snapshot().focus_epoch;
             if crate::apps::frontmost_pid() == Some(pid) {
                 break true;
             }
             if Instant::now() >= deadline {
                 break false;
             }
-            std::thread::sleep(VERIFY_POLL);
+            desktop().until(deadline.min(Instant::now() + VERIFY_POLL), |s| {
+                (s.focus_epoch != focus_epoch).then_some(())
+            });
         };
         let structured = json!({
             "status": if activated { "activated" } else if request_accepted { "partial" } else { "failed" },
@@ -729,7 +759,7 @@ mod tests {
         let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
         let pid = child.id() as i32;
         child.wait().unwrap();
-        let result = BringToFrontTool::activate_blocking(pid, None);
+        let result = super::super::backend::Native::activate_blocking(pid, None);
         assert_eq!(result.is_error, Some(true));
         let structured = result.structured_content.expect("structured refusal");
         assert_eq!(structured["code"], "bring_to_front_pid_not_found");
@@ -751,6 +781,7 @@ mod tests {
             process_front_window_on_display: frontmost_ordinary_window_id,
             target_visible_ordinary,
             occluder: None,
+            timed_out: false,
         }
     }
 
@@ -767,6 +798,7 @@ mod tests {
             process_front_window_on_display,
             target_visible_ordinary: true,
             occluder: None,
+            timed_out: false,
         }
     }
 
@@ -869,7 +901,10 @@ mod tests {
                 }
             });
             let started = Instant::now();
-            let result = BringToFrontTool.invoke(json!({ "pid": pid })).await;
+            let result = std::sync::Arc::new(crate::tools::ToolState::new(false, false, None))
+                .tool(cua_driver_core::os_backend::Operation::Activate)
+                .invoke(json!({ "pid": pid }))
+                .await;
             let elapsed = started.elapsed();
             let ticks_during = ticks.load(Ordering::Relaxed);
             ticker.abort();
@@ -887,7 +922,9 @@ mod tests {
         // worker stops.
         let lane_wait = runtime.block_on(async {
             let call = cua_driver_core::tool::DesktopCall::acquire().await.unwrap();
-            let invoke = call.scope(BringToFrontTool.invoke(json!({ "pid": pid })));
+            let activate = std::sync::Arc::new(crate::tools::ToolState::new(false, false, None))
+                .tool(cua_driver_core::os_backend::Operation::Activate);
+            let invoke = call.scope(activate.invoke(json!({ "pid": pid })));
             assert!(tokio::time::timeout(Duration::from_millis(100), invoke)
                 .await
                 .is_err());
@@ -900,6 +937,118 @@ mod tests {
         assert!(
             lane_wait >= VERIFY_TIMEOUT / 2,
             "lane handed on while the worker still ran: {lane_wait:?}"
+        );
+    }
+
+    #[test]
+    fn activation_needs_a_fresh_exact_notice_and_two_consistent_native_reads_to_finish_early() {
+        let t = Instant::now();
+        let target = Window { pid: 42, id: 7 };
+        let before = DesktopSnapshot {
+            connected: true,
+            epoch: 10,
+            ..Default::default()
+        };
+        let fresh = DesktopSnapshot {
+            focus: Some(target),
+            focus_epoch: 11,
+            epoch: 11,
+            ..before
+        };
+        let exact = observation(Some(42), Some(true), Some(7), Some(7), true);
+        let mut state = Activation::Seeking;
+        assert!(!state.sample(target, before, fresh, exact, t));
+        assert!(state.sample(target, before, fresh, exact, t + VERIFY_POLL));
+        for view in [
+            DesktopSnapshot {
+                connected: false,
+                ..fresh
+            },
+            DesktopSnapshot {
+                focus_epoch: 10,
+                epoch: 10,
+                ..fresh
+            },
+            DesktopSnapshot {
+                focus: Some(Window { pid: 42, id: 0 }),
+                ..fresh
+            },
+            DesktopSnapshot {
+                focus: Some(Window { pid: 42, id: 8 }),
+                ..fresh
+            },
+            DesktopSnapshot {
+                focus: Some(Window { pid: 43, id: 7 }),
+                ..fresh
+            },
+            DesktopSnapshot { epoch: 12, ..fresh },
+            DesktopSnapshot {
+                menu: Some(target),
+                ..fresh
+            },
+        ] {
+            let mut state = Activation::Seeking;
+            assert!(!state.sample(target, before, view, exact, t));
+            assert!(!state.sample(target, before, view, exact, t + VERIFY_POLL));
+            assert!(state.sample(target, before, view, exact, t + VERIFY_STABLE));
+        }
+        for partial in [
+            ExactWindowObservation {
+                workspace_frontmost_pid: Some(43),
+                ..exact
+            },
+            ExactWindowObservation {
+                front_process_matches_target: None,
+                ..exact
+            },
+            ExactWindowObservation {
+                frontmost_ordinary_window_id: Some(8),
+                ..exact
+            },
+        ] {
+            let mut state = Activation::Seeking;
+            assert!(!state.sample(target, before, fresh, partial, t));
+            assert!(!state.sample(target, before, fresh, exact, t + VERIFY_POLL));
+            assert!(state.sample(target, before, fresh, exact, t + VERIFY_STABLE));
+        }
+    }
+
+    #[test]
+    fn a_focus_bounce_restarts_activation_and_a_lone_deadline_match_is_partial() {
+        let t = Instant::now();
+        let target = Window { pid: 42, id: 7 };
+        let before = DesktopSnapshot {
+            connected: true,
+            ..Default::default()
+        };
+        let fresh = DesktopSnapshot {
+            focus: Some(target),
+            focus_epoch: 1,
+            epoch: 1,
+            ..before
+        };
+        let bounce = DesktopSnapshot {
+            focus_epoch: 3,
+            epoch: 3,
+            ..fresh
+        };
+        let exact = observation(Some(42), Some(true), Some(7), Some(7), true);
+        let sibling = ExactWindowObservation {
+            focused_window_id: Some(8),
+            ..exact
+        };
+        let mut state = Activation::Seeking;
+        assert!(!state.sample(target, before, fresh, exact, t));
+        assert!(!state.sample(target, before, bounce, exact, t + VERIFY_POLL));
+        assert!(!state.sample(target, before, bounce, sibling, t + VERIFY_POLL * 2));
+        assert!(!state.sample(target, before, bounce, exact, t + VERIFY_STABLE));
+        let timeout = ExactWindowObservation {
+            timed_out: true,
+            ..exact
+        };
+        assert_eq!(
+            classify_exact_outcome(true, 42, 7, timeout),
+            ExactOutcome::Partial
         );
     }
 
@@ -1088,6 +1237,28 @@ mod tests {
                 contested_observation(Some(7), Some(8), Some(8))
             ),
             ExactOutcome::Partial
+        );
+    }
+
+    #[test]
+    fn an_appkit_sharing_indicator_is_not_a_sibling_but_can_still_obscure_the_target() {
+        let mut windows = vec![
+            window(7, 42, 10, 100.0),
+            window(8, 42, 30, 100.0),
+            window(9, 99, 5, 200.0),
+        ];
+        assert_eq!(occluding_window(&windows, 7).unwrap().window_id, 8);
+        exclude_sharing_indicators(&mut windows, 42, 7, || [8, 9].into());
+        assert_eq!(
+            front_window_of_process_on_target_display(&windows, &[], 42, 7),
+            Some(7)
+        );
+        assert!(windows.iter().any(|window| window.window_id == 9));
+        windows.push(window(10, 42, 20, 100.0));
+        exclude_sharing_indicators(&mut windows, 42, 7, || [8].into());
+        assert_eq!(
+            front_window_of_process_on_target_display(&windows, &[], 42, 7),
+            Some(10)
         );
     }
 

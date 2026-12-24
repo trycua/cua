@@ -6,24 +6,71 @@ final class UnattendedInstaller {
     // Publish the offline-created administrator to the VM's paired Recovery environment.
     static let recoveryUserMetadataRefreshCommand = "/usr/sbin/diskutil apfs updatePreboot / >/dev/null"
 
+    private let injectedSSHExecutor: FallbackSSHExecutor?
+
+    init(sshExecutor: FallbackSSHExecutor? = nil) {
+        self.injectedSSHExecutor = sshExecutor
+    }
+
     static var guestFinalizationScript: String {
-        """
+        guestFinalizationScript(forUser: "lume")
+    }
+
+    static func guestFinalizationScript(forUser user: String) -> String {
+        let escapedUser = SSH.shellEscape(user)
+        var defaultsWrites: [String] = []
+        for key in MacOSOfflineSetupPatcher.setupAssistantBoolKeys {
+            defaultsWrites.append("    \"$@\" write \"$domain\" \(key) -bool true")
+        }
+        for entry in MacOSOfflineSetupPatcher.setupAssistantStringDefaults {
+            defaultsWrites.append("    \"$@\" write \"$domain\" \(entry.key) -string \(SSH.shellEscape(entry.value))")
+        }
+        for key in MacOSOfflineSetupPatcher.setupAssistantProductVersionKeys {
+            defaultsWrites.append("    \"$@\" write \"$domain\" \(key) -string \"$PRODUCT_VERSION\"")
+        }
+        defaultsWrites.append("    \"$@\" write \"$domain\" \(MacOSOfflineSetupPatcher.setupAssistantBuildVersionKey) -string \"$BUILD_VERSION\"")
+        let defaultsBody = defaultsWrites.joined(separator: "\n")
+
+        return """
         set -e
         /usr/bin/touch /var/db/.AppleSetupDone
         /usr/sbin/chown root:wheel /var/db/.AppleSetupDone
         /bin/chmod 644 /var/db/.AppleSetupDone
-        /usr/bin/defaults write /Library/Preferences/com.apple.loginwindow autoLoginUser -string lume
+        /usr/bin/touch /var/db/.AppleDiagnosticsSetupDone
+        /usr/sbin/chown root:wheel /var/db/.AppleDiagnosticsSetupDone
+        /bin/chmod 644 /var/db/.AppleDiagnosticsSetupDone
+        /usr/bin/defaults write /Library/Preferences/com.apple.loginwindow autoLoginUser -string \(escapedUser)
         /usr/bin/defaults write /Library/Preferences/com.apple.loginwindow GuestEnabled -bool false
         /usr/bin/defaults write /Library/Preferences/com.apple.loginwindow lastUser -string loggedIn
-        /usr/bin/defaults write /Library/Preferences/com.apple.loginwindow lastUserName -string lume
-        /usr/bin/defaults write /Library/Preferences/com.apple.SetupAssistant DidSeeCloudSetup -bool true
-        /usr/bin/defaults write /Library/Preferences/com.apple.SetupAssistant DidSeePrivacy -bool true
-        /usr/bin/defaults write /Library/Preferences/com.apple.SetupAssistant DidSeeSiriSetup -bool true
-        /usr/bin/defaults write /Library/Preferences/com.apple.SetupAssistant DidSeeTouchIDSetup -bool true
-        /usr/bin/defaults write /Library/Preferences/com.apple.SetupAssistant DidSeeTrueToneSetup -bool true
+        /usr/bin/defaults write /Library/Preferences/com.apple.loginwindow lastUserName -string \(escapedUser)
         \(recoveryUserMetadataRefreshCommand)
         /bin/launchctl enable system/com.openssh.sshd
+        if /usr/bin/pgrep -x "Setup Assistant" >/dev/null 2>&1; then
+            /usr/bin/pkill -TERM -x "Setup Assistant" 2>/dev/null || true
+            attempt=0
+            while [ "$attempt" -lt 20 ] && /usr/bin/pgrep -x "Setup Assistant" >/dev/null 2>&1; do
+                /bin/sleep 0.5
+                attempt=$((attempt + 1))
+            done
+            if /usr/bin/pgrep -x "Setup Assistant" >/dev/null 2>&1; then
+                /usr/bin/pkill -KILL -x "Setup Assistant" 2>/dev/null || true
+                /bin/sleep 0.5
+            fi
+        fi
+        /usr/bin/sudo -u \(escapedUser) -H /usr/bin/defaults -currentHost write com.apple.loginwindow MiniBuddyLaunch -bool false
+        BUILD_VERSION="$(/usr/bin/sw_vers -buildVersion)"
+        PRODUCT_VERSION="$(/usr/bin/sw_vers -productVersion)"
+        test -n "$BUILD_VERSION"
+        test -n "$PRODUCT_VERSION"
+        apply_setup_assistant_defaults() {
+            domain="$1"
+            shift
+        \(defaultsBody)
+        }
+        apply_setup_assistant_defaults /Library/Preferences/com.apple.SetupAssistant /usr/bin/defaults
+        apply_setup_assistant_defaults com.apple.SetupAssistant /usr/bin/sudo -u \(escapedUser) -H /usr/bin/defaults
         /usr/bin/stat -f 'MARKER_OWNER=%u:%g' /var/db/.AppleSetupDone
+        /usr/bin/stat -f 'DIAGNOSTICS_MARKER_OWNER=%u:%g' /var/db/.AppleDiagnosticsSetupDone
         """
     }
 
@@ -167,7 +214,8 @@ final class UnattendedInstaller {
                 "ip": vmIP
             ])
 
-            let runner = HealthCheckRunner()
+            let sshExecutor = injectedSSHExecutor ?? FallbackSSHExecutor()
+            let runner = HealthCheckRunner(sshExecutor: sshExecutor)
             let passed = try await runner.run(check: healthCheck, vmIP: vmIP)
 
             guard passed else {
@@ -177,7 +225,8 @@ final class UnattendedInstaller {
             try await finalizeGuestSystemSetup(
                 vmIP: vmIP,
                 user: healthCheck.user ?? "lume",
-                password: healthCheck.password ?? "lume"
+                password: healthCheck.password ?? "lume",
+                sshExecutor: sshExecutor
             )
 
             if let postCommands = config.postSshCommands, !postCommands.isEmpty {
@@ -206,18 +255,30 @@ final class UnattendedInstaller {
         }
     }
 
-    private func finalizeGuestSystemSetup(vmIP: String, user: String, password: String) async throws {
+    func finalizeGuestSystemSetup(
+        vmIP: String,
+        user: String,
+        password: String,
+        sshExecutor: FallbackSSHExecutor? = nil
+    ) async throws {
         Logger.info("Finalizing guest system setup via SSH", metadata: [
             "host": vmIP,
             "user": user
         ])
 
-        let sshClient = SSHClient(host: vmIP, port: 22, user: user, password: password)
+        let executor = sshExecutor ?? injectedSSHExecutor ?? FallbackSSHExecutor()
         let escapedPassword = password.replacingOccurrences(of: "'", with: "'\\''")
-        let script = Self.guestFinalizationScript
+        let script = Self.guestFinalizationScript(forUser: user)
         let encodedScript = Data(script.utf8).base64EncodedString()
         let command = "printf '%s\\n' '\(escapedPassword)' | /usr/bin/sudo -S /bin/sh -c '/bin/echo \(encodedScript) | /usr/bin/base64 -D | /bin/sh'"
-        let result = try await sshClient.execute(command: command, timeout: 60)
+        let result = try await executor.execute(
+            host: vmIP,
+            port: 22,
+            user: user,
+            password: password,
+            command: command,
+            timeout: 60
+        )
 
         guard result.exitCode == 0 else {
             throw UnattendedError.commandExecutionFailed(
@@ -225,9 +286,16 @@ final class UnattendedInstaller {
             )
         }
 
-        guard result.output.contains("MARKER_OWNER=0:0") else {
+        let outputLines = result.output.split(whereSeparator: \.isNewline)
+        guard outputLines.contains("MARKER_OWNER=0:0") else {
             throw UnattendedError.commandExecutionFailed(
                 "Guest setup marker has unexpected ownership: \(result.output)"
+            )
+        }
+
+        guard outputLines.contains("DIAGNOSTICS_MARKER_OWNER=0:0") else {
+            throw UnattendedError.commandExecutionFailed(
+                "Guest diagnostics setup marker has unexpected ownership: \(result.output)"
             )
         }
 

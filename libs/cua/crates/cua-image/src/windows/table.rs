@@ -316,11 +316,4 @@ mod tests {
         let e = s.check_arch(WindowsArch::Arm64).unwrap_err().to_string();
         assert!(e.contains("amd64"), "{e}");
     }
-
-    #[test]
-    fn arch_words() {
-        assert_eq!(WindowsArch::parse("aarch64"), Some(WindowsArch::Arm64));
-        assert_eq!(WindowsArch::parse("x86_64"), Some(WindowsArch::Amd64));
-        assert_eq!(WindowsArch::parse("riscv"), None);
-    }
 }

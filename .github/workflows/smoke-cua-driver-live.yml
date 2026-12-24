@@ -12,6 +12,12 @@ on:
     paths:
       - ".github/workflows/smoke-cua-driver-live.yml"
       - "scripts/ci/cua-driver-live-smoke/**"
+      - "libs/cua-driver/rust/crates/cua-driver/src/live/**"
+      - "libs/cua-driver/rust/crates/cua-driver/src/cli.rs"
+      - "libs/cua-driver/rust/crates/platform-linux/src/input/focus_guard/**"
+      - "libs/cua-driver/rust/crates/platform-linux/src/input/focus_guard.rs"
+      - "libs/cua-driver/rust/crates/platform-windows/src/wgc.rs"
+      - "libs/cua-driver/rust/crates/platform-windows/src/wgc/**"
       - "libs/cua-driver/rust/crates/cua-driver-core/src/window_state_view.rs"
       - "libs/cua-driver/rust/crates/cua-driver-core/src/batch_tools.rs"
       - "libs/cua-driver/rust/crates/cua-driver-core/src/script_tool.rs"
@@ -52,19 +58,22 @@ jobs:
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: "libs/cua-driver/rust -> target"
-          key: live-smoke
+          shared-key: cua-driver-fast
+          fast-link: "true"
+          save-if: "false"
       - name: Install GUI and Rust build dependencies
         uses: ./.github/actions/apt-install
         with:
           packages: >-
             xvfb dbus-x11 at-spi2-core openbox python3-gi gir1.2-gtk-3.0 clang pkg-config libdbus-1-dev libpipewire-0.3-dev libspa-0.2-dev libei-dev libwayland-dev libxkbcommon-dev libx11-dev libxi-dev libxtst-dev libxext-dev libxdo-dev libssl-dev
       - name: Build cua-driver
-        run: cargo build --release --locked -p cua-driver --manifest-path libs/cua-driver/rust/Cargo.toml
+        working-directory: libs/cua-driver/rust
+        run: cargo build --release --locked -p cua-driver
       - name: Run live smoke
         run: |
           xvfb-run -a --server-args="-screen 0 1920x1080x24" \
             dbus-run-session -- bash -c \
-            "openbox >/tmp/openbox.log 2>&1 & sleep 2; python3 scripts/ci/cua-driver-live-smoke/smoke.py --driver libs/cua-driver/rust/target/release/cua-driver --out artifacts/live-smoke/linux"
+            "openbox >/tmp/openbox.log 2>&1 & sleep 2; python3 scripts/ci/cua-driver-live-smoke/smoke.py --check-live --driver libs/cua-driver/rust/target/release/cua-driver --out artifacts/live-smoke/linux"
       - name: Upload smoke evidence
         if: always()
         uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4
@@ -76,21 +85,25 @@ jobs:
 
   windows:
     name: "Windows (WinForms) / live agent loop"
+    permissions:
+      contents: read
+      actions: read
+    concurrency:
+      # The first hosted job builds. Keep both consumers queued off-runner.
+      group: >-
+        ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.event.repository.id
+            && format('windows-fast-driver-{0}-{1}', github.event.pull_request.number, github.sha)
+            || format('smoke-windows-{0}', github.run_id) }}
+      queue: max
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - uses: dtolnay/rust-toolchain@4716b85f2fac3e324e64fa2810f6b5c3905760a5 # 1.97.1
-      - uses: ./.github/actions/rust-cache
-        with:
-          workspaces: "libs/cua-driver/rust -> target"
-          key: live-smoke
-      - name: Build cua-driver
-        shell: pwsh
-        run: cargo build --release --locked -p cua-driver --manifest-path libs/cua-driver/rust/Cargo.toml
+      - uses: ./.github/actions/windows-fast-driver
       - name: Run live smoke
         shell: pwsh
-        run: python scripts/ci/cua-driver-live-smoke/smoke.py --driver libs/cua-driver/rust/target/release/cua-driver.exe --out artifacts/live-smoke/windows
+        run: python scripts/ci/cua-driver-live-smoke/smoke.py --check-live --driver libs/cua-driver/rust/target/release/cua-driver.exe --out artifacts/live-smoke/windows
       - name: Upload smoke evidence
         if: always()
         uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4

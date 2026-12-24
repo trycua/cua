@@ -15,8 +15,6 @@ sys.modules[SPEC.name] = RUNNER
 SPEC.loader.exec_module(RUNNER)
 
 ShutdownTimeouts = RUNNER.ShutdownTimeouts
-build_list_apps_command = RUNNER.build_list_apps_command
-build_readiness_command = RUNNER.build_readiness_command
 build_server_command = RUNNER.build_server_command
 configure_runtime_environment = RUNNER.configure_runtime_environment
 resolve_exit_status = RUNNER.resolve_exit_status
@@ -73,37 +71,6 @@ class RunnerConfigurationTests(unittest.TestCase):
 
         self.assertEqual(command[0], "/tmp/cua-driver")
         self.assertNotIn("valgrind", command)
-
-    def test_readiness_uses_empty_sessions_contract(self):
-        command = build_readiness_command(Path("/tmp/cua-driver"), Path("/tmp/cua-driver.sock"))
-
-        self.assertEqual(
-            command,
-            [
-                "/tmp/cua-driver",
-                "sessions",
-                "list",
-                "--json",
-                "--socket",
-                "/tmp/cua-driver.sock",
-            ],
-        )
-
-    def test_smoke_call_uses_list_apps(self):
-        command = build_list_apps_command(Path("/tmp/cua-driver"), Path("/tmp/cua-driver.sock"))
-
-        self.assertEqual(
-            command,
-            [
-                "/tmp/cua-driver",
-                "call",
-                "list_apps",
-                "{}",
-                "--socket",
-                "/tmp/cua-driver.sock",
-            ],
-        )
-
 
 class ShutdownServerTests(unittest.TestCase):
     def setUp(self):

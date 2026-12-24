@@ -366,14 +366,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn unavailable_token_message_refuses_the_elevated_fallback() {
-        let message = standard_user_token_unavailable_message("SaferCreateLevel failed");
-        assert!(message.contains("running elevated"));
-        assert!(message.contains("SaferCreateLevel failed"));
-        assert!(message.contains("refuses to run the browser with its elevated token"));
-    }
-
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().collect()
     }

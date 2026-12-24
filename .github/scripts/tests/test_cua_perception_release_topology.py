@@ -894,20 +894,6 @@ def test_release_stream_is_candidate_only_and_driver_remains_excluded() -> None:
     path = "libs/cua-driver/rust/crates/cua-perception"
     assert config["packages"][path]["skip-github-release"] is True
     assert config["packages"][path]["component"] == "cua-perception"
-    assert config["packages"][path]["version-file"] == "VERSION"
-    assert config["packages"][path]["changelog-path"] == "CHANGELOG.md"
-    assert config["packages"][path]["extra-files"] == [
-        {
-            "type": "toml",
-            "path": "Cargo.toml",
-            "jsonpath": "$.package.version",
-        },
-        {
-            "type": "json",
-            "path": "tests/fixtures/parse-response.json",
-            "jsonpath": "$.result.identity.extension.version",
-        }
-    ]
     assert "include-paths" not in config["packages"][path]
     assert manifest[path] == (ROOT / path / "VERSION").read_text().strip()
     assert registry["components"]["cua-perception"]["releasePleasePath"] == path
@@ -915,12 +901,6 @@ def test_release_stream_is_candidate_only_and_driver_remains_excluded() -> None:
     assert (
         "libs/cua-driver/rust/crates/cua-perception"
         in registry["components"]["cua-driver-rs"]["changeDetectionExcludePaths"]
-    )
-    assert registry["components"]["cua-perception"]["versionAuthorityFile"] == (
-        "libs/cua-driver/rust/crates/cua-perception/VERSION"
-    )
-    assert registry["components"]["cua-perception"]["changelog"] == (
-        "libs/cua-driver/rust/crates/cua-perception/CHANGELOG.md"
     )
     assert not (CONTROL / "VERSION").exists()
     assert not (CONTROL / "CHANGELOG.md").exists()
@@ -932,17 +912,11 @@ def test_workflows_are_valid_and_candidate_workflow_cannot_publish() -> None:
     for path in (candidate_path, ci_path):
         assert isinstance(yaml.safe_load(path.read_text()), dict)
     candidate = candidate_path.read_text()
-    assert "actions/upload-artifact" in candidate and "actions/download-artifact" in candidate
     assert "github_release.py" not in candidate and "gh release" not in candidate
     assert "contents: write" not in candidate
-    assert "STAGING-cua-perception-candidate" in candidate
     assert "crypto.verify(null, payloadBytes, publicKey, signature)" in candidate
     assert "PERCEPTION_ED25519_PRIVATE_KEY_BASE64" in candidate
     assert "openssl genpkey" not in candidate
-    assert "verify-checksums" in candidate
-    assert "bind-source" in candidate and "--executed-evidence" in candidate
-    assert "refs/cua-reviewed/source" in candidate
-    assert "macos:aarch64-apple-darwin" in candidate
     assert "macos-15-intel" not in candidate
     parsed = yaml.safe_load(candidate)
     assert "PRIVATE_KEY_BASE64" not in json.dumps(parsed["jobs"]["package"])

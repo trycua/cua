@@ -29,6 +29,7 @@ use std::sync::{
 
 const RECORDING_IDLE_TTL_SECS_DEFAULT: u64 = 300;
 const SESSION_IDLE_TTL_SECS_DEFAULT: u64 = 300;
+const LIFECYCLE_MAINTENANCE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 #[cfg(test)]
 // A tokio mutex: the async tests hold it across awaits to serialize runtime
 // ownership, and it does not poison the remaining tests when one fails.
@@ -51,11 +52,12 @@ pub(crate) enum RuntimeCreateError {
 #[derive(Clone)]
 pub(crate) struct RuntimeOptions {
     pub cursor: CursorConfig,
-    /// Whether the importing/embedding host owns macOS permission UX. Such a
-    /// runtime may inspect TCC state but must never raise Cua-owned prompts.
+    /// Whether the importing/embedding host owns the runtime (so macOS
+    /// permission checks stay status-only without Cua-owned prompts, and
+    /// Windows `check_permissions.source` attributes the reply to `host`
+    /// rather than the standalone `cua-driver serve` daemon).
     pub host_owns_permission_ux: bool,
     pub host_bundle_id: Option<String>,
-    pub compatibility_mode: bool,
     #[cfg_attr(
         not(all(target_os = "linux", not(target_env = "musl"))),
         allow(dead_code)
@@ -71,7 +73,7 @@ pub(crate) struct RuntimeOptions {
 }
 
 impl RuntimeOptions {
-    pub(crate) fn embedded(compatibility_mode: bool) -> Self {
+    pub(crate) fn embedded() -> Self {
         Self {
             cursor: CursorConfig {
                 enabled: false,
@@ -79,7 +81,6 @@ impl RuntimeOptions {
             },
             host_owns_permission_ux: true,
             host_bundle_id: None,
-            compatibility_mode,
             prepare_desktop_environment: true,
             register_host_tools: None,
             authorization_ceiling: None,
@@ -90,7 +91,6 @@ impl RuntimeOptions {
     }
 
     pub(crate) fn embedded_with_ceiling(
-        compatibility_mode: bool,
         authorization_ceiling: SessionModeCeiling,
         compatibility_permission_mode: PermissionMode,
         compatibility_manifest: Option<Arc<SessionManifest>>,
@@ -101,7 +101,7 @@ impl RuntimeOptions {
                 compatibility_permission_mode,
                 compatibility_manifest,
             )),
-            ..Self::embedded(compatibility_mode)
+            ..Self::embedded()
         }
     }
 }
@@ -198,6 +198,11 @@ pub(crate) struct DriverRuntime {
     /// previously admitted operation is still executing.
     lifecycle: tokio::sync::RwLock<()>,
     lifecycle_maintenance: Mutex<Option<LifecycleMaintenance>>,
+    /// Tokio runtime handle entered by the dedicated lifecycle-maintenance
+    /// thread (and synchronous drop outside a runtime) so session-end hooks
+    /// can spawn async cleanups via `Handle::try_current()` without eagerly
+    /// starting an executor at construction time.
+    tokio_handle: Mutex<Option<tokio::runtime::Handle>>,
     activity_observer: Option<Arc<dyn DriverActivityObserver>>,
 }
 
@@ -210,8 +215,13 @@ impl DriverRuntime {
     pub(crate) fn create(options: RuntimeOptions) -> Result<Arc<Self>, RuntimeCreateError> {
         #[cfg(target_os = "windows")]
         if let Err(reason) = platform_windows::diagnostics::interactive_desktop_check() {
+            let hint = if reason.contains("Session 0") {
+                ". Start `cua-driver serve` in your signed-in Windows desktop session so `cua-driver mcp` over SSH can proxy to it automatically"
+            } else {
+                ""
+            };
             return Err(RuntimeCreateError::Unavailable(format!(
-                "Cua Driver requires an interactive Windows user session: {reason}"
+                "Cua Driver requires an interactive Windows user session: {reason}{hint}"
             )));
         }
         let authorization_registry = Arc::new(match options.authorization_ceiling.clone() {
@@ -240,6 +250,7 @@ impl DriverRuntime {
             last_activity: AtomicU64::new(now_unix_secs()),
             lifecycle: tokio::sync::RwLock::new(()),
             lifecycle_maintenance: Mutex::new(None),
+            tokio_handle: Mutex::new(tokio::runtime::Handle::try_current().ok()),
             activity_observer: options.activity_observer.clone(),
         });
         *runtime.lifecycle_maintenance.lock().unwrap() =
@@ -304,6 +315,23 @@ impl DriverRuntime {
         let _ = tokio::task::spawn_blocking(move || recording.stop(StopBy::Anyone)).await;
     }
 
+    fn record_tokio_handle(&self) {
+        let Ok(current) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let mut slot = self.tokio_handle.lock().unwrap();
+        if slot
+            .as_ref()
+            .is_none_or(|stored| stored.id() != current.id())
+        {
+            *slot = Some(current);
+        }
+    }
+
+    fn tokio_handle(&self) -> Option<tokio::runtime::Handle> {
+        self.tokio_handle.lock().unwrap().clone()
+    }
+
     fn stop_lifecycle_maintenance(&self) {
         if let Some(maintenance) = self.lifecycle_maintenance.lock().unwrap().take() {
             let _ = maintenance.shutdown.send(());
@@ -319,10 +347,6 @@ impl DriverRuntime {
 
     pub(crate) fn is_known_tool(&self, name: &str) -> bool {
         self.is_running() && self.registry.is_known_tool(name)
-    }
-
-    pub(crate) fn history(&self) -> Option<Arc<cua_driver_core::history::HistoryManager>> {
-        self.is_running().then(|| self.registry.history()).flatten()
     }
 
     pub(crate) async fn invoke(&self, name: &str, args: Value) -> Option<CoreToolResult> {
@@ -374,6 +398,7 @@ impl DriverRuntime {
         if !self.is_running() {
             return None;
         }
+        self.record_tokio_handle();
         self.last_activity.store(now_unix_secs(), Ordering::Relaxed);
         let _operation = self.lifecycle.read().await;
         if !self.is_running() {
@@ -527,7 +552,13 @@ impl Drop for DriverRuntime {
         self.authorization_registry.revoke_all();
         let runtime_scope = self.compatibility_context.runtime_scope_key();
         let runtime_prefix = format!("__cua_runtime_{runtime_scope}:");
-        cua_driver_core::session::revoke_sessions_with_prefix(&runtime_prefix);
+        {
+            let handle = tokio::runtime::Handle::try_current()
+                .err()
+                .and_then(|_| self.tokio_handle());
+            let _entered = handle.as_ref().map(tokio::runtime::Handle::enter);
+            cua_driver_core::session::revoke_sessions_with_prefix(&runtime_prefix);
+        }
         cua_driver_core::session::forget_ended_sessions_with_prefix(&runtime_prefix);
         cua_driver_core::session::forget_suspended_runtime_scope(&runtime_scope);
         cua_driver_core::snapshot_store::retire_runtime_scope(&runtime_scope);
@@ -571,8 +602,6 @@ fn now_unix_secs() -> u64 {
 }
 
 fn spawn_lifecycle_maintenance(runtime: &Arc<DriverRuntime>) -> LifecycleMaintenance {
-    let runtime = Arc::downgrade(runtime);
-    let (shutdown, shutdown_rx) = std::sync::mpsc::channel();
     let recording_ttl = configured_ttl(
         "CUA_DRIVER_RS_RECORDING_IDLE_TTL_SECS",
         RECORDING_IDLE_TTL_SECS_DEFAULT,
@@ -581,11 +610,24 @@ fn spawn_lifecycle_maintenance(runtime: &Arc<DriverRuntime>) -> LifecycleMainten
         "CUA_DRIVER_RS_SESSION_IDLE_TTL_SECS",
         SESSION_IDLE_TTL_SECS_DEFAULT,
     ));
+    spawn_lifecycle_maintenance_with_intervals(
+        runtime,
+        LIFECYCLE_MAINTENANCE_POLL_INTERVAL,
+        session_ttl,
+        recording_ttl,
+    )
+}
+
+fn spawn_lifecycle_maintenance_with_intervals(
+    runtime: &Arc<DriverRuntime>,
+    poll_interval: std::time::Duration,
+    session_ttl: std::time::Duration,
+    recording_ttl: u64,
+) -> LifecycleMaintenance {
+    let runtime = Arc::downgrade(runtime);
+    let (shutdown, shutdown_rx) = std::sync::mpsc::channel();
     let thread = std::thread::spawn(move || loop {
-        if shutdown_rx
-            .recv_timeout(std::time::Duration::from_secs(30))
-            .is_ok()
-        {
+        if shutdown_rx.recv_timeout(poll_interval).is_ok() {
             break;
         }
         let Some(runtime) = runtime.upgrade() else {
@@ -594,32 +636,46 @@ fn spawn_lifecycle_maintenance(runtime: &Arc<DriverRuntime>) -> LifecycleMainten
         if !runtime.is_running() {
             break;
         }
-        let ended = cua_driver_core::session::evict_idle_with_prefix(
-            session_ttl,
-            &format!(
-                "__cua_runtime_{}:",
-                runtime.compatibility_context.runtime_scope_key()
-            ),
-        );
-        if !ended.is_empty() {
-            tracing::info!(
-                count = ended.len(),
-                "idle-TTL reclaimed runtime-owned sessions"
-            );
-        }
-        let idle = now_unix_secs().saturating_sub(runtime.last_activity.load(Ordering::Relaxed));
-        if idle < recording_ttl {
-            continue;
-        }
-        if let Some(generation) = runtime.registry.recording.current_state().generation {
-            tracing::warn!("recording idle {idle}s ≥ {recording_ttl}s TTL; auto-stopping");
-            let _ = runtime
-                .registry
-                .recording
-                .stop(StopBy::Generation(generation));
-        }
+        run_lifecycle_maintenance_pass(&runtime, session_ttl, recording_ttl);
     });
     LifecycleMaintenance { shutdown, thread }
+}
+
+fn run_lifecycle_maintenance_pass(
+    runtime: &DriverRuntime,
+    session_ttl: std::time::Duration,
+    recording_ttl: u64,
+) {
+    let runtime_prefix = format!(
+        "__cua_runtime_{}:",
+        runtime.compatibility_context.runtime_scope_key()
+    );
+    // Enter the runtime's Tokio handle only around eviction so session-end
+    // hooks that spawn async cleanup via `Handle::try_current()` execute on
+    // idle timeout without blocking this thread on the runtime (preventing
+    // shutdown deadlocks on current-thread runtimes).
+    let handle = runtime.tokio_handle();
+    let ended = {
+        let _entered = handle.as_ref().map(tokio::runtime::Handle::enter);
+        cua_driver_core::session::evict_idle_with_prefix(session_ttl, &runtime_prefix)
+    };
+    if !ended.is_empty() {
+        tracing::info!(
+            count = ended.len(),
+            "idle-TTL reclaimed runtime-owned sessions"
+        );
+    }
+    let idle = now_unix_secs().saturating_sub(runtime.last_activity.load(Ordering::Relaxed));
+    if idle < recording_ttl {
+        return;
+    }
+    if let Some(generation) = runtime.registry.recording.current_state().generation {
+        tracing::warn!("recording idle {idle}s ≥ {recording_ttl}s TTL; auto-stopping");
+        let _ = runtime
+            .registry
+            .recording
+            .stop(StopBy::Generation(generation));
+    }
 }
 
 /// Build the canonical SDK tool inventory without acquiring runtime ownership.
@@ -638,7 +694,6 @@ fn build_registry(options: &RuntimeOptions) -> ToolRegistry {
         platform_macos::register_tools_with_cursor_and_provider(
             options.authorization_host.clone(),
             options.cursor.clone(),
-            options.compatibility_mode,
             options.host_owns_permission_ux,
             options.host_bundle_id.clone(),
         )
@@ -649,7 +704,8 @@ fn build_registry(options: &RuntimeOptions) -> ToolRegistry {
         platform_windows::register_tools_with_cursor_and_provider(
             options.authorization_host.clone(),
             options.cursor.clone(),
-            options.compatibility_mode,
+            options.host_owns_permission_ux,
+            options.host_bundle_id.clone(),
         )
     };
 
@@ -659,7 +715,6 @@ fn build_registry(options: &RuntimeOptions) -> ToolRegistry {
         platform_linux::register_tools_with_cursor_and_provider(
             options.authorization_host.clone(),
             options.cursor.clone(),
-            options.compatibility_mode,
         )
     };
 
@@ -753,25 +808,17 @@ mod tests {
         )
         .unwrap();
         let mut options =
-            RuntimeOptions::embedded_with_ceiling(false, ceiling, PermissionMode::Standard, None);
+            RuntimeOptions::embedded_with_ceiling(ceiling, PermissionMode::Standard, None);
         options.authorization_host = Some(Arc::new(TestProtectedHost));
         options
     }
 
     #[test]
     fn every_registered_tool_schema_matches_the_dispatch_argument_check() {
-        let registry = build_registry(&RuntimeOptions::embedded(false));
+        let registry = build_registry(&RuntimeOptions::embedded());
         // These schemas declare `additionalProperties: true`.
         let open = [
-            "get_browser_state",
             "browser_prepare",
-            "browser_navigate",
-            "browser_click",
-            "browser_type",
-            "browser_dialog",
-            "browser_set_input_files",
-            "browser_download",
-            "browser_pointer",
             "start_session",
             "get_session",
             "list_sessions",
@@ -783,7 +830,7 @@ mod tests {
 
     #[test]
     fn canonical_inventory_advertises_unavailable_perception_tool() {
-        let inventory = tool_inventory(RuntimeOptions::embedded(false));
+        let inventory = tool_inventory(RuntimeOptions::embedded());
         let tools = inventory["tools"].as_array().unwrap();
         assert_eq!(
             tools
@@ -801,7 +848,7 @@ mod tests {
                 cua_driver_core::perception_client::PerceptionClient::unavailable(),
             );
         }
-        let mut options = RuntimeOptions::embedded(false);
+        let mut options = RuntimeOptions::embedded();
         options.register_host_tools = Some(register);
         let inventory = tool_inventory(options);
         assert_eq!(
@@ -827,10 +874,7 @@ mod tests {
         );
 
         runtime
-            .invoke(
-                "start_session",
-                serde_json::json!({"session": public, "capture_scope": "auto"}),
-            )
+            .invoke("start_session", serde_json::json!({"session": public}))
             .await
             .unwrap();
         assert!(cua_driver_core::session::has_session_activity(&internal));
@@ -871,10 +915,7 @@ mod tests {
             runtime.compatibility_context.runtime_scope_key()
         );
         runtime
-            .invoke(
-                "start_session",
-                serde_json::json!({"session": public, "capture_scope": "auto"}),
-            )
+            .invoke("start_session", serde_json::json!({"session": public}))
             .await
             .unwrap();
         let output = tempfile::tempdir().unwrap();
@@ -1037,5 +1078,82 @@ mod tests {
             probe.send(()).is_err(),
             "lifecycle maintenance is still running after shutdown"
         );
+    }
+
+    async fn assert_idle_eviction_runs_async_cleanup(public: &str, create_outside_runtime: bool) {
+        let _runtime_test = TEST_RUNTIME_LOCK.lock().await;
+        let runtime = if create_outside_runtime {
+            std::thread::spawn(|| DriverRuntime::create(standard_options()).unwrap())
+                .join()
+                .unwrap()
+        } else {
+            DriverRuntime::create(standard_options()).unwrap()
+        };
+        assert_eq!(runtime.tokio_handle().is_some(), !create_outside_runtime);
+        let internal = runtime.compatibility_context.runtime_session_key(public);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let done_tx = Arc::new(Mutex::new(Some(done_tx)));
+        let hook_thread = Arc::new(Mutex::new(None));
+        let hook_thread_slot = hook_thread.clone();
+        let expected = internal.clone();
+        let _hook = cua_driver_core::session::register_scoped_session_end_hook(move |ended| {
+            if ended != expected {
+                return;
+            }
+            *hook_thread_slot.lock().unwrap() = Some(std::thread::current().id());
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                if let Some(tx) = done_tx.lock().unwrap().take() {
+                    handle.spawn(async move {
+                        let _ = tx.send(());
+                    });
+                }
+            }
+        });
+
+        let started = runtime
+            .invoke("start_session", serde_json::json!({"session": public}))
+            .await
+            .unwrap();
+        assert_ne!(started.is_error, Some(true));
+        assert!(runtime.tokio_handle().is_some());
+
+        runtime.stop_lifecycle_maintenance();
+        let maintenance = spawn_lifecycle_maintenance_with_intervals(
+            &runtime,
+            Duration::from_millis(10),
+            Duration::ZERO,
+            RECORDING_IDLE_TTL_SECS_DEFAULT,
+        );
+        let maintenance_thread_id = maintenance.thread.thread().id();
+        *runtime.lifecycle_maintenance.lock().unwrap() = Some(maintenance);
+
+        tokio::time::timeout(Duration::from_secs(5), done_rx)
+            .await
+            .expect("idle eviction from lifecycle maintenance must run spawned async cleanup")
+            .expect("async cleanup task must complete");
+        assert_eq!(
+            *hook_thread.lock().unwrap(),
+            Some(maintenance_thread_id),
+            "eviction hook must run on the dedicated lifecycle maintenance thread"
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), runtime.shutdown())
+            .await
+            .expect("shutdown must not deadlock with lifecycle maintenance");
+    }
+
+    #[tokio::test]
+    async fn lifecycle_maintenance_runs_async_cleanup_on_current_thread_runtime() {
+        assert_idle_eviction_runs_async_cleanup("idle-async-current-thread", false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn lifecycle_maintenance_runs_async_cleanup_on_multi_thread_runtime() {
+        assert_idle_eviction_runs_async_cleanup("idle-async-multi-thread", false).await;
+    }
+
+    #[tokio::test]
+    async fn lifecycle_maintenance_runs_async_cleanup_when_created_outside_runtime() {
+        assert_idle_eviction_runs_async_cleanup("idle-async-created-outside", true).await;
     }
 }

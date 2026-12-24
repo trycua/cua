@@ -18,7 +18,7 @@ import tempfile
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Literal, Mapping, Sequence
+from typing import Any, Literal, Mapping, Sequence
 
 Platform = Literal["macos", "linux"]
 HERE = Path(__file__).resolve().parent
@@ -34,6 +34,14 @@ SESSION_KEYS = (
     "QT_LINUX_ACCESSIBILITY_ALWAYS_ON",
     "NO_AT_BRIDGE",
 )
+LINUX_BROWSER_ENV = "CDB_BROWSER_BIN"
+LINUX_BROWSER_CANDIDATES = (
+    "google-chrome",
+    "google-chrome-stable",
+    "chromium",
+    "chromium-browser",
+)
+LINUX_PASSWORD_STORE_FLAG = "--password-store=basic"
 
 
 @dataclass(frozen=True)
@@ -101,6 +109,150 @@ def bench_app_argv(name: str, build_dir: Path | None = None) -> list[str]:
         raise ValueError("--build-dir is required on macOS")
     exes = sorted((build_dir / f"{name}.app" / "Contents/MacOS").iterdir())
     return [str(next(p for p in exes if p.is_file() and os.access(p, os.X_OK)))]
+
+
+def is_linux_chromium(command: str) -> bool:
+    return Path(command).name in LINUX_BROWSER_CANDIDATES
+
+
+def is_linux_electron(argv: Sequence[str]) -> bool:
+    if not argv:
+        return False
+    if Path(argv[0]).name == "electron":
+        return True
+    return any(
+        Path(argv[i]).name == "npx" and argv[i + 1] == "electron" for i in range(len(argv) - 1)
+    )
+
+
+def _has_flag(
+    args: Sequence[str],
+    flag: str,
+    *,
+    aliases: Sequence[str] = (),
+    value_prefixes: Sequence[str] = (),
+) -> bool:
+    for arg in args:
+        if arg == flag or arg in aliases:
+            return True
+        if any(arg == prefix.rstrip("=") or arg.startswith(prefix) for prefix in value_prefixes):
+            return True
+    return False
+
+
+def with_linux_password_store(argv: Sequence[str], *, append: bool = False) -> list[str]:
+    """Use Chromium's basic password store so a headless Linux session never prompts for a keyring."""
+    items = list(argv)
+    if not items or _has_flag(
+        items[1:], LINUX_PASSWORD_STORE_FLAG, value_prefixes=("--password-store=",)
+    ):
+        return items
+    if append:
+        return [*items, LINUX_PASSWORD_STORE_FLAG]
+    return [items[0], LINUX_PASSWORD_STORE_FLAG, *items[1:]]
+
+
+def resolve_linux_browser_or_reason(
+    configured: str | None = None,
+    *,
+    path: str | None = None,
+    allow_env: bool = True,
+) -> tuple[str | None, str]:
+    """Resolve a Linux Chromium-family browser binary, honoring `CDB_BROWSER_BIN` when allowed."""
+    if allow_env:
+        override = os.environ.get(LINUX_BROWSER_ENV, "").strip()
+        if override:
+            found = shutil.which(os.path.expanduser(override), path=path)
+            if found:
+                return found, ""
+            return None, f"{LINUX_BROWSER_ENV} not found or not executable: {override}"
+    else:
+        if configured is None:
+            return None, "no browser executable configured"
+        found = shutil.which(os.path.expanduser(configured), path=path)
+        if found:
+            return found, ""
+        return None, f"browser executable not found or not executable: {configured}"
+    if configured is not None and not is_linux_chromium(configured):
+        found = shutil.which(os.path.expanduser(configured), path=path)
+        if found:
+            return found, ""
+        return None, f"browser executable not found: {configured}"
+    candidates: list[str] = []
+    for name in ([configured] if configured else []) + list(LINUX_BROWSER_CANDIDATES):
+        if name not in candidates:
+            candidates.append(name)
+    for name in candidates:
+        found = shutil.which(name, path=path)
+        if found:
+            return found, ""
+    return (
+        None,
+        f"no Chromium-family browser found (tried {', '.join(candidates)}; set {LINUX_BROWSER_ENV})",
+    )
+
+
+def resolve_linux_browser(
+    configured: str | None = None,
+    *,
+    path: str | None = None,
+    allow_env: bool = True,
+) -> str | None:
+    return resolve_linux_browser_or_reason(configured, path=path, allow_env=allow_env)[0]
+
+
+def linux_browser_argv(argv: Sequence[str], *, path: str | None = None) -> list[str]:
+    """Resolve the Linux browser binary and add non-prompting headless-X11 Chromium flags."""
+    if not argv:
+        return []
+    head, rest = str(argv[0]), [str(part) for part in argv[1:]]
+    override = os.environ.get(LINUX_BROWSER_ENV, "").strip()
+    resolved, reason = resolve_linux_browser_or_reason(head, path=path)
+    if resolved is None:
+        raise FileNotFoundError(reason)
+    if not (is_linux_chromium(head) or is_linux_chromium(resolved) or override):
+        return [resolved, *rest]
+    extra: list[str] = []
+    if not _has_flag(rest, LINUX_PASSWORD_STORE_FLAG, value_prefixes=("--password-store=",)):
+        extra.append(LINUX_PASSWORD_STORE_FLAG)
+    if not _has_flag(rest, "--no-default-browser-check"):
+        extra.append("--no-default-browser-check")
+    if not _has_flag(
+        rest, "--disable-gpu", aliases=("--enable-gpu",), value_prefixes=("--use-gl=",)
+    ):
+        extra.append("--disable-gpu")
+    return [resolved, *extra, *rest]
+
+
+def linux_browser_facts(
+    configured: str | None = None,
+    *,
+    path: str | None = None,
+    allow_env: bool = True,
+    strict_override: bool = False,
+) -> dict[str, Any] | None:
+    """Identity and version of the resolved Linux browser, or None when none is installed."""
+    resolved, reason = resolve_linux_browser_or_reason(configured, path=path, allow_env=allow_env)
+    if resolved is None:
+        if strict_override and allow_env and os.environ.get(LINUX_BROWSER_ENV, "").strip():
+            raise FileNotFoundError(reason)
+        return None
+    version: str | None = None
+    try:
+        done = subprocess.run([resolved, "--version"], capture_output=True, text=True, timeout=10)
+        if done.returncode == 0:
+            lines = [
+                line.strip() for line in (done.stdout or done.stderr).splitlines() if line.strip()
+            ]
+            version = lines[0] if lines else None
+    except (OSError, subprocess.SubprocessError):
+        version = None
+    return {
+        "name": Path(resolved).name,
+        "path": resolved,
+        "resolved_path": str(Path(resolved).resolve()),
+        "version": version,
+    }
 
 
 class _CancelScope:

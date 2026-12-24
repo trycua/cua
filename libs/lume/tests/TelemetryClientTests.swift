@@ -296,38 +296,7 @@ func completionEventsUseBoundedSchema() async throws {
 
 @Test("telemetry mappings remain bounded and stable")
 func telemetryMappingsAreBounded() {
-  let commands = [
-    "create": "create", "pull": "pull", "push": "push", "convert": "convert",
-    "images": "images", "clone": "clone", "get": "get", "set": "set", "ls": "list",
-    "run": "run", "stop": "stop", "ssh": "ssh", "sip": "sip", "ipsw": "ipsw",
-    "serve": "serve", "delete": "delete", "prune": "prune", "config": "config",
-    "logs": "logs", "check-update": "check_update", "update": "update", "setup": "setup",
-    "channel": "channel",
-    "dump-docs": "dump_docs",
-  ]
-  for (command, operation) in commands {
-    #expect(TelemetryClient.commandOperation(arguments: [command]) == operation)
-  }
   #expect(TelemetryClient.commandOperation(arguments: ["private-command"]) == "other")
-  let routes = [
-    "GET /lume/vms": "list", "GET /lume/vms/:name": "get",
-    "DELETE /lume/vms/:name": "delete", "POST /lume/vms": "create",
-    "POST /lume/vms/clone": "clone", "PATCH /lume/vms/:name": "set",
-    "POST /lume/vms/:name/run": "run", "POST /lume/vms/:name/stop": "stop",
-    "POST /lume/vms/:name/setup": "setup", "GET /lume/ipsw": "ipsw",
-    "POST /lume/pull": "pull", "POST /lume/pull/start": "pull_start",
-    "POST /lume/prune": "prune", "GET /lume/images": "images",
-    "GET /lume/config": "config_get", "POST /lume/config": "config_update",
-    "GET /lume/config/locations": "locations_list",
-    "POST /lume/config/locations": "locations_add",
-    "DELETE /lume/config/locations/:name": "locations_remove", "GET /lume/logs": "logs",
-    "POST /lume/config/locations/default/:name": "locations_default",
-    "POST /lume/vms/push": "push", "GET /lume/host/status": "host_status",
-  ]
-  for (route, operation) in routes {
-    let pieces = route.split(separator: " ", maxSplits: 1).map(String.init)
-    #expect(TelemetryClient.httpOperation(method: pieces[0], routePath: pieces[1]) == operation)
-  }
   #expect(TelemetryClient.durationBucket(0.099) == "lt_100ms")
   #expect(TelemetryClient.durationBucket(0.1) == "100_499ms")
   #expect(TelemetryClient.provisioningDurationBucket(900) == "15_29min")

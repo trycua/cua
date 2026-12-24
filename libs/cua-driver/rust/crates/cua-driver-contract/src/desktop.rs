@@ -8,13 +8,12 @@
 //! do not replace the richer platform-owned runtime schemas.
 
 use crate::{
-    ActionResult, ClickInput, ClipboardReadInput, ClipboardReadOutput, ClipboardWriteInput,
-    ClipboardWriteOutput, CursorAction, CursorPositionOutput, CursorSemantics, DesktopStateOutput,
-    DragInput, GetCursorPositionInput, GetDesktopStateInput, GetScreenSizeInput,
-    GetWindowStateInput, HotkeyInput, InvokeMenuInput, ListAppsInput, ListAppsOutput,
-    ListWindowsInput, ListWindowsOutput, MoveCursorInput, Platform, PressKeyInput, SchemaMode,
-    ScreenSizeOutput, ScrollInput, SetWindowFrameInput, ToolAnnotations, ToolContract, ToolInput,
-    ToolOutput, TypeTextInput, WindowStateOutput,
+    outputs::DesktopObservation, ActionResult, ClickInput, ClipboardReadInput, ClipboardReadOutput,
+    ClipboardWriteInput, ClipboardWriteOutput, CursorAction, CursorSemantics, DragInput,
+    GetDesktopStateInput, GetWindowStateInput, InvokeMenuInput, ListAppsInput, ListAppsOutput,
+    ListWindowsInput, ListWindowsOutput, Platform, PressKeyInput, SchemaMode, ScrollInput,
+    SetWindowFrameInput, ToolAnnotations, ToolContract, ToolInput, ToolOutput, TypeTextInput,
+    WindowStateOutput,
 };
 
 const ALL_PLATFORMS: [Platform; 3] = [Platform::Macos, Platform::Windows, Platform::Linux];
@@ -25,9 +24,6 @@ pub fn contracts() -> Vec<ToolContract> {
         list_windows(),
         get_window_state(),
         get_desktop_state(),
-        get_screen_size(),
-        get_cursor_position(),
-        move_cursor(),
         set_window_frame(),
         invoke_menu(),
         click(),
@@ -37,7 +33,6 @@ pub fn contracts() -> Vec<ToolContract> {
         clipboard_write(),
         type_text(),
         press_key(),
-        hotkey(),
     ]
 }
 
@@ -153,10 +148,10 @@ fn contract<I: ToolInput, O: ToolOutput>(
 }
 
 fn get_desktop_state() -> ToolContract {
-    contract::<GetDesktopStateInput, DesktopStateOutput>(
+    contract::<GetDesktopStateInput, DesktopObservation>(
         "get_desktop_state",
-        "Capture the complete primary display at native resolution for a desktop-scope GUI loop.",
-        &["screen.capture", "screen.dimensions"],
+        "Read display geometry or pointer position with metadata_only, or capture the complete primary display for a desktop-scope GUI loop (omitting max_image_dimension defaults to 1366 px on macOS; pass 0 for full-size native capture; Linux and Windows return full-size capture by default).",
+        &["screen.capture", "screen.dimensions", "screen.cursor.position"],
         ToolAnnotations {
             read_only: true,
             destructive: false,
@@ -164,51 +159,6 @@ fn get_desktop_state() -> ToolContract {
             open_world: false,
         },
         CursorAction::Observe,
-    )
-}
-
-fn get_screen_size() -> ToolContract {
-    contract::<GetScreenSizeInput, ScreenSizeOutput>(
-        "get_screen_size",
-        "Return the primary display dimensions and scale factor in the platform's desktop coordinate space.",
-        &["screen.dimensions"],
-        ToolAnnotations {
-            read_only: true,
-            destructive: false,
-            idempotent: true,
-            open_world: false,
-        },
-        CursorAction::Observe,
-    )
-}
-
-fn get_cursor_position() -> ToolContract {
-    contract::<GetCursorPositionInput, CursorPositionOutput>(
-        "get_cursor_position",
-        "Return the OS cursor position when the platform can observe it.",
-        &["screen.cursor.position"],
-        ToolAnnotations {
-            read_only: true,
-            destructive: false,
-            idempotent: true,
-            open_world: false,
-        },
-        CursorAction::Observe,
-    )
-}
-
-fn move_cursor() -> ToolContract {
-    contract::<MoveCursorInput, ActionResult>(
-        "move_cursor",
-        "Move the real OS pointer in get_desktop_state coordinates.",
-        &["agent_cursor.move", "input.pointer.move"],
-        ToolAnnotations {
-            read_only: false,
-            destructive: false,
-            idempotent: true,
-            open_world: false,
-        },
-        CursorAction::Navigate,
     )
 }
 
@@ -249,10 +199,14 @@ fn invoke_menu() -> ToolContract {
 fn click() -> ToolContract {
     contract::<ClickInput, ActionResult>(
         "click",
-        "Click coordinates or a snapshot-bound element with an explicit target and delivery mode.",
+        "Click coordinates or a snapshot-bound element with an explicit target and delivery mode. Use count 2 for a double-click, button right for a context menu, or button none to hover at x/y without pressing.",
         &[
             "input.pointer.click",
             "input.pointer.click.left",
+            "input.pointer.click.double",
+            "input.pointer.click.right",
+            "input.pointer.move",
+            "agent_cursor.move",
             "accessibility.element_tokens",
             "input.delivery_mode",
         ],
@@ -323,22 +277,11 @@ fn press_key() -> ToolContract {
     contract::<PressKeyInput, ActionResult>(
         "press_key",
         "Press one key, with optional modifiers, in the foreground desktop application.",
-        &["input.keyboard.press", "accessibility.element_tokens"],
-        ToolAnnotations {
-            read_only: false,
-            destructive: true,
-            idempotent: false,
-            open_world: true,
-        },
-        CursorAction::Key,
-    )
-}
-
-fn hotkey() -> ToolContract {
-    contract::<HotkeyInput, ActionResult>(
-        "hotkey",
-        "Press a key chord in the foreground desktop application.",
-        &["input.keyboard.hotkey"],
+        &[
+            "input.keyboard.press",
+            "input.keyboard.hotkey",
+            "accessibility.element_tokens",
+        ],
         ToolAnnotations {
             read_only: false,
             destructive: true,

@@ -175,6 +175,42 @@ fn status_reports_the_pid_stored_in_the_file_named_by_pid_file() {
     );
 }
 
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_filesystem_socket_values_start_a_named_pipe_daemon() {
+    let home = tempfile::tempdir().unwrap();
+    let socket = home.path().join("custom.sock").display().to_string();
+    let pid_file = home.path().join("daemon.pid").display().to_string();
+    let mut serve = driver(
+        home.path(),
+        &[
+            "serve",
+            "--socket",
+            &socket,
+            "--pid-file",
+            &pid_file,
+            "--no-overlay",
+            "--no-permissions-gate",
+        ],
+    );
+    serve
+        .stdout(Stdio::null())
+        .stderr(if std::env::var_os("CUA_TEST_DRIVER_STDERR").is_some() {
+            Stdio::inherit()
+        } else {
+            Stdio::null()
+        });
+    let mut reaper = ChildReaper::new();
+    let mut daemon = spawn_in_job(&mut serve).expect("spawn custom endpoint daemon");
+    let ready = wait_until_ready(&mut daemon, home.path(), &socket, &pid_file);
+    reaper.push(daemon);
+    let ready = ready.unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(
+        status_pid(home.path(), &["status", "--socket", &socket]),
+        ready
+    );
+}
+
 #[cfg(unix)]
 fn spawn_daemon(home: &Path, args: &[&str]) -> Child {
     let mut serve = driver(home, args);

@@ -15,6 +15,7 @@
 pub mod delivery;
 pub mod inject;
 pub mod keyboard;
+pub(crate) mod menu_shortcut;
 pub mod mouse;
 
 pub(crate) use inject::{force_foreground_assisted, force_foreground_attached};
@@ -125,7 +126,7 @@ unsafe fn process_integrity_rid(process: HANDLE) -> Option<u32> {
 /// `PostMessage` call still returns `TRUE` — the message is queued but the
 /// elevated target's message pump filters it out before delivery. The lower-
 /// integrity sender has no way to detect this from the return value, so
-/// without an explicit check upstream, `type_text` / `hotkey` / `click`
+/// without an explicit check upstream, `type_text` / `press_key` / `click`
 /// silently no-op against elevated apps.
 ///
 /// Returning a diagnostic string before the `PostMessage` call is the

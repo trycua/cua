@@ -13,8 +13,8 @@
 //!   the request id. The user approves it in Cua (Keyvault page, OS user
 //!   presence).
 //! - A later call with that `request_id` awaits the decision; a granted
-//!   capability token is used for one `Teleport` per site item. The token
-//!   never leaves this process.
+//!   capability token is used for one `Teleport` covering every matched
+//!   site item. The token never leaves this process.
 //!
 //! The broker is the [`Broker`] trait so the tool logic is testable; the
 //! production implementation is the Keyvault IPC client, which ships with
@@ -58,8 +58,8 @@ pub struct AccessRequest {
 pub enum Decision {
     Pending,
     Denied(String),
-    /// A capability token bound to this caller, and the vault items (one per
-    /// approved site) it covers.
+    /// A capability token bound to this caller, and the vault items it covers
+    /// (a site may expand to multiple cookie and storage items).
     Granted {
         token: String,
         items: Vec<GrantedItem>,
@@ -121,8 +121,13 @@ pub trait Broker: Send + Sync {
     async fn request_access(&self, request: &AccessRequest) -> Result<String, BrokerError>;
     /// Waits at most `timeout` for the user's decision on `id`.
     async fn await_decision(&self, id: &str, timeout: Duration) -> Result<Decision, BrokerError>;
-    /// Delivers one vault item to `target` with a granted token.
-    async fn teleport(&self, token: &str, item: &str, target: &str) -> Result<Value, BrokerError>;
+    /// Delivers the given vault items to `target` in one call with a granted token.
+    async fn teleport(
+        &self,
+        token: &str,
+        items: &[String],
+        target: &str,
+    ) -> Result<Value, BrokerError>;
 }
 
 /// The no-Keyvault fallback broker: every call is `requires_cua_app`, so
@@ -138,7 +143,7 @@ impl Broker for Unwired {
     async fn await_decision(&self, _: &str, _: Duration) -> Result<Decision, BrokerError> {
         Err(requires_cua_app())
     }
-    async fn teleport(&self, _: &str, _: &str, _: &str) -> Result<Value, BrokerError> {
+    async fn teleport(&self, _: &str, _: &[String], _: &str) -> Result<Value, BrokerError> {
         Err(requires_cua_app())
     }
 }
@@ -319,7 +324,8 @@ fn consent_required(id: &str, sandbox: &str, app: &str, sites: &[String], d: Dur
     })
 }
 
-/// Later call: awaits the decision and, when granted, delivers each site.
+/// Later call: awaits the decision and, when granted, delivers every matched
+/// site item in one teleport call so a single-use grant covers the whole site.
 pub async fn complete(
     broker: &dyn Broker,
     sandbox: &str,
@@ -342,11 +348,30 @@ pub async fn complete(
             ),
         }),
         Decision::Granted { token, items } => {
-            let mut delivered = vec![];
+            let mut ids: Vec<String> = vec![];
+            let mut delivered_sites: Vec<String> = vec![];
             for item in items.iter().filter(|i| sites.contains(&i.site)) {
-                let r = broker.teleport(&token, &item.id, sandbox).await?;
-                delivered.push(json!({"site": item.site, "result": r}));
+                if !ids.contains(&item.id) {
+                    ids.push(item.id.clone());
+                }
+                if !delivered_sites.contains(&item.site) {
+                    delivered_sites.push(item.site.clone());
+                }
             }
+            if ids.is_empty() {
+                return Err(BrokerError::Keyvault {
+                    code: "not_found".into(),
+                    message: format!(
+                        "the approved grant covered no items for {}",
+                        sites.join(", ")
+                    ),
+                });
+            }
+            let r = broker.teleport(&token, &ids, sandbox).await?;
+            let delivered: Vec<Value> = delivered_sites
+                .into_iter()
+                .map(|site| json!({"site": site, "result": r}))
+                .collect();
             Ok(json!({
                 "consent_required": false,
                 "moved": true,
@@ -368,7 +393,7 @@ mod tests {
     struct Fake {
         requests: Mutex<Vec<AccessRequest>>,
         decision: Mutex<Option<Decision>>,
-        delivered: Mutex<Vec<(String, String, String)>>,
+        delivered: Mutex<Vec<(String, Vec<String>, String)>>,
     }
 
     #[async_trait::async_trait]
@@ -389,14 +414,14 @@ mod tests {
         async fn teleport(
             &self,
             token: &str,
-            item: &str,
+            items: &[String],
             target: &str,
         ) -> Result<Value, BrokerError> {
             self.delivered
                 .lock()
                 .unwrap()
-                .push((token.into(), item.into(), target.into()));
-            Ok(json!({"import_id": format!("imp-{item}")}))
+                .push((token.into(), items.to_vec(), target.into()));
+            Ok(json!({"import_id": format!("imp-{}", items.join(","))}))
         }
     }
 
@@ -486,7 +511,15 @@ mod tests {
             token: "cuakv1.t".into(),
             items: vec![
                 GrantedItem {
-                    id: "i-gh".into(),
+                    id: "i-gh-1".into(),
+                    site: "github.com".into(),
+                },
+                GrantedItem {
+                    id: "i-gh-2".into(),
+                    site: "github.com".into(),
+                },
+                GrantedItem {
+                    id: "i-gh-1".into(),
                     site: "github.com".into(),
                 },
                 GrantedItem {
@@ -503,14 +536,77 @@ mod tests {
             *fake.delivered.lock().unwrap(),
             [(
                 "cuakv1.t".to_string(),
-                "i-gh".to_string(),
+                vec!["i-gh-1".to_string(), "i-gh-2".to_string()],
                 "local:web".to_string()
             )]
         );
+        assert_eq!(done["delivered"].as_array().unwrap().len(), 1);
+        assert_eq!(done["delivered"][0]["site"], "github.com");
         assert!(
             !done.to_string().contains("cuakv1"),
             "the token never leaves: {done}"
         );
+    }
+
+    #[tokio::test]
+    async fn multi_site_grant_delivers_all_matched_items_in_one_call() {
+        let fake = Fake::default();
+        *fake.decision.lock().unwrap() = Some(Decision::Granted {
+            token: "cuakv1.t".into(),
+            items: vec![
+                GrantedItem {
+                    id: "x-1".into(),
+                    site: "x.com".into(),
+                },
+                GrantedItem {
+                    id: "x-2".into(),
+                    site: "x.com".into(),
+                },
+                GrantedItem {
+                    id: "gh-1".into(),
+                    site: "github.com".into(),
+                },
+                GrantedItem {
+                    id: "other".into(),
+                    site: "example.org".into(),
+                },
+            ],
+        });
+        let s = vec!["x.com".to_string(), "github.com".to_string()];
+        let done = complete(&fake, "local:web", "chrome", &s, "req-1")
+            .await
+            .unwrap();
+        assert_eq!(done["moved"], true);
+        assert_eq!(
+            *fake.delivered.lock().unwrap(),
+            [(
+                "cuakv1.t".to_string(),
+                vec!["x-1".to_string(), "x-2".to_string(), "gh-1".to_string()],
+                "local:web".to_string()
+            )]
+        );
+        let delivered = done["delivered"].as_array().unwrap();
+        assert_eq!(delivered.len(), 2);
+        assert_eq!(delivered[0]["site"], "x.com");
+        assert_eq!(delivered[1]["site"], "github.com");
+    }
+
+    #[tokio::test]
+    async fn grant_with_no_matching_sites_refuses_without_teleporting() {
+        let fake = Fake::default();
+        *fake.decision.lock().unwrap() = Some(Decision::Granted {
+            token: "cuakv1.t".into(),
+            items: vec![GrantedItem {
+                id: "other".into(),
+                site: "example.org".into(),
+            }],
+        });
+        let s = vec!["x.com".to_string()];
+        let err = complete(&fake, "local:web", "chrome", &s, "req-1")
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), "not_found");
+        assert!(fake.delivered.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

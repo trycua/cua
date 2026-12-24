@@ -11,7 +11,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use cua_driver_contract::{CaptureScope, GetSessionInput, StartSessionInput};
+use cua_driver_contract::{GetSessionInput, StartSessionInput};
 use cua_driver_sdk::{
     CuaDriver, DriverError, EmbeddedCuaDriverHost, EmbeddedDriverHostOptions,
     EmbeddedDriverHostState, EmbeddedEnvironmentVariable,
@@ -41,8 +41,6 @@ fn isolated_driver_host(
         permission_mode: None,
         capability_manifest_path: None,
         approve_capability_manifest: false,
-        session_policy_path: None,
-        approve_session_policy: false,
         dangerously_bypass_approvals: false,
         environment: state
             .env()
@@ -134,8 +132,6 @@ fn capturing_host(
         permission_mode: None,
         capability_manifest_path: None,
         approve_capability_manifest: false,
-        session_policy_path: None,
-        approve_session_policy: false,
         dangerously_bypass_approvals: false,
         environment: Vec::new(),
         inherit_stderr: false,
@@ -218,14 +214,13 @@ async fn embedded_host_serves_sdk_and_mcp_with_one_contract() {
     let sdk_session = sdk
         .start_session(StartSessionInput {
             session: Some("embedded-sdk-window".into()),
-            capture_scope: Some(CaptureScope::Window),
             cursor_theme: None,
             cursor_motion: None,
             cursor_badge: None,
         })
         .await
         .expect("start SDK-owned session");
-    assert_eq!(sdk_session.state.capture_scope, CaptureScope::Window);
+    assert_eq!(sdk_session.state.session, "embedded-sdk-window");
 
     writeln!(
         stdin,
@@ -238,7 +233,6 @@ async fn embedded_host_serves_sdk_and_mcp_with_one_contract() {
                 "name": "start_session",
                 "arguments": {
                     "session": "embedded-mcp-desktop",
-                    "capture_scope": "desktop"
                 }
             }
         })
@@ -247,13 +241,11 @@ async fn embedded_host_serves_sdk_and_mcp_with_one_contract() {
     stdin.flush().unwrap();
     let mcp_started = read_json(&mut stdout);
     assert_eq!(
-        mcp_started["result"]["structuredContent"]["capture_scope"],
-        "desktop"
+        mcp_started["result"]["structuredContent"]["session"],
+        "embedded-mcp-desktop"
     );
 
-    // Session policy belongs to the session and ordinary lifecycle inspection
-    // is transport-scoped: the SDK and MCP connections can each inspect their
-    // own session without enumerating the other's label.
+    // SDK and MCP connections can inspect only their own session labels.
     let sdk_state = sdk
         .get_session(GetSessionInput {
             session: Some("embedded-sdk-window".into()),

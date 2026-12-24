@@ -105,16 +105,19 @@ is `cua` MCP tool calls; no other browser tool or setup is needed.
 2. Create it with a browser: `sandbox_create {"browser": true, "url":
    "https://example.com"}`. It returns
    `id`, `session` and `browser.target_id` / `browser.tab_id`.
-3. Drive the browser with `call_tool {"space": <id>, "tool": <tool>,
-   "arguments": {"session", "target_id", "tab_id", ...}}`:
-   - read: `get_browser_state {"snapshot_format": "semantic_v2"}` returns
-     an outline and refs (`p1:0`); add `"include_screenshot": true` for an
-     image;
-   - `browser_navigate {"url"}`, `browser_click {"ref", "delivery_mode":
-     "foreground"}`, `browser_type {"ref", "text", "replace": true}` (text
-     `"\n"` with `"mode": "keystrokes"` presses Enter), `browser_pointer`
-     (hover, scroll, drag);
-   - read again after every page change: refs are per snapshot.
+3. Start with the returned `next.call_tool`. It calls `browser_cdp` via
+   `call_tool` with the Space, session, target and tab IDs. Keep those IDs
+   for each command and change the method and params.
+   - Read the page with `Runtime.evaluate` and
+     `{"expression":"document.body.innerText","returnByValue":true}`.
+     The value is in `result.result.value`.
+   - Navigate with `Page.navigate` and `{"url":"https://example.com"}`.
+   - Focus a known field with `Runtime.evaluate` before `Input.insertText`
+     with `{"text":"hello"}`. Use `Input.dispatchMouseEvent` for pointer
+     input. Set `delivery_mode` to `foreground` for input in this dedicated
+     sandbox if the browser requires activation.
+   - Read back changes or capture the viewport with `Page.captureScreenshot`.
+     Packed cua-driver MCP exposes `browser` for batches of tab commands.
    To test a local app, run it in the sandbox (`space_write`, `space_bash`)
    and open `http://127.0.0.1:<port>`.
 4. Logged-in sites: only when the user asks. `teleport_browser_session`

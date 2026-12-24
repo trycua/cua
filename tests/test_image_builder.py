@@ -171,12 +171,6 @@ class TestLinuxFromRegistry:
         out = await _run(image, "cat /etc/os-release")
         assert "ubuntu" in out.lower() or "linux" in out.lower()
 
-    async def test_debian(self):
-        # Same constraint — use cua base image.
-        image = Image.from_registry("docker.io/trycua/cua-xfce:latest")
-        out = await _run(image, "uname -s")
-        assert "linux" in out.lower()
-
 
 class TestLinuxFullChain:
     def setup_method(self):

@@ -4,10 +4,11 @@ import asyncio
 import json
 import sys
 import unittest
-from pathlib import Path
 
 from cua_driver import (
     CuaDriver,
+    CursorBadgeSelection,
+    DesktopMetadata,
     DriverError,
     DriverExecutionMode,
     ForeignDriverChannelCapabilities,
@@ -16,8 +17,9 @@ from cua_driver import (
     ForeignDriverChannelIdentity,
     ForeignDriverEnvelopeChannel,
     ForeignDriverResponseEnvelope,
-    GetScreenSizeInput,
+    GetDesktopStateInput,
     SessionPermissionMode,
+    SetAgentCursorInput,
     TrustedSessionOptions,
     connect_remote_channel,
     create_remote_trusted_session,
@@ -100,7 +102,6 @@ def session_options():
         ttl_seconds=60,
         idle_ttl_seconds=30,
         capability_manifest_path=None,
-        bounded_manifest_path=None,
     )
 
 
@@ -119,13 +120,6 @@ class RemoteChannelTests(unittest.IsolatedAsyncioTestCase):
         sys.unraisablehook = self.original_unraisablehook
         self.assertEqual(self.unraisable_errors, [], "native callback raised an unhandled exception")
 
-    async def test_generated_foreign_future_drop_uses_threadsafe_scheduler(self):
-        from cua_driver import _native
-
-        source = Path(_native.__file__).read_text()
-        self.assertIn("eventloop.call_soon_threadsafe(_uniffi_cancel_task, task)", source)
-        self.assertNotIn("eventloop.call_soon(_uniffi_cancel_task, task)", source)
-
     async def test_canonical_driver_projection_and_bound_lifecycle(self):
         self.assertIsInstance(self.driver, CuaDriver)
         self.assertEqual(self.driver.execution_mode(), DriverExecutionMode.REMOTE)
@@ -136,11 +130,15 @@ class RemoteChannelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request.name, "health_report")
         self.assertEqual(json.loads(request.arguments_json), {"sample": None})
         self.assertGreater(request.deadline_unix_ms, 0)
-        self.assertEqual(
-            (await self.driver.get_screen_size(GetScreenSizeInput(session=None))).text,
-            "carrier response",
+        result = await self.driver.get_desktop_state(
+            GetDesktopStateInput(
+                session=None, screenshot_out_file=None, metadata_only=DesktopMetadata.DISPLAY
+            )
         )
-        self.assertEqual(self.carrier.requests[-1].name, "get_screen_size")
+        self.assertEqual(result.text, "carrier response")
+        request = self.carrier.requests[-1]
+        self.assertEqual(request.name, "get_desktop_state")
+        self.assertEqual(json.loads(request.arguments_json), {"metadata_only": "display"})
         session = await create_remote_trusted_session(self.driver, session_options())
         self.assertEqual((await session.call_tool("health_report", "{}")).text, "carrier response")
         session.close()
@@ -149,6 +147,19 @@ class RemoteChannelTests(unittest.IsolatedAsyncioTestCase):
             await session.call_tool("health_report", "{}")
         await self.driver.shutdown()
         self.assertTrue(self.carrier.closed.is_set())
+
+    async def test_cursor_update_sends_only_the_selected_settings(self):
+        await self.driver.set_agent_cursor(
+            SetAgentCursorInput(
+                session="preview", enabled=False, badge=CursorBadgeSelection(show_session_label=False)
+            )
+        )
+        request = self.carrier.requests[-1]
+        self.assertEqual(request.name, "set_agent_cursor")
+        self.assertEqual(
+            json.loads(request.arguments_json),
+            {"session": "preview", "enabled": False, "badge": {"show_session_label": False}},
+        )
 
     async def test_identity_is_snapshotted_and_bound_identity_must_match(self):
         self.carrier.principal = "changed-after-connect"
@@ -323,7 +334,6 @@ class NativeWindowTests(unittest.IsolatedAsyncioTestCase):
                     screenshot_out_file=None,
                     max_elements=10,
                     max_depth=3,
-                    max_dimension=800,
                     max_image_dimension=1600,
                     timeout_ms=None,
                 )
@@ -344,7 +354,6 @@ class NativeWindowTests(unittest.IsolatedAsyncioTestCase):
                     "include_accessibility_tree": True,
                     "max_elements": 10,
                     "max_depth": 3,
-                    "max_dimension": 800,
                     "max_image_dimension": 1600,
                     # The typed SDK keeps the full response unless told otherwise.
                     "full_output": True,

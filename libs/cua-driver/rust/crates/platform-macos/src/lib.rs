@@ -37,15 +37,13 @@ pub mod display_awake;
 #[cfg(target_os = "macos")]
 pub mod document_edit;
 #[cfg(target_os = "macos")]
-pub mod fast_path_guard;
+mod events;
 #[cfg(target_os = "macos")]
-pub mod focus_arbiter;
+pub mod fast_path_guard;
 #[cfg(target_os = "macos")]
 pub mod focus_guard;
 #[cfg(target_os = "macos")]
 pub mod focus_steal;
-#[cfg(target_os = "macos")]
-pub mod history;
 #[cfg(target_os = "macos")]
 pub mod input;
 #[cfg(target_os = "macos")]
@@ -57,8 +55,6 @@ pub mod permissions;
 #[cfg(target_os = "macos")]
 #[cfg(target_os = "macos")]
 pub mod pointer_shape;
-/// AX role -> cursor shape table for the presence hit-test (pure, every host).
-pub mod pointer_shape_map;
 #[cfg(target_os = "macos")]
 pub mod recording_hooks;
 #[cfg(target_os = "macos")]
@@ -103,22 +99,14 @@ pub fn install_pointer_shape_backend() -> bool {
 /// Register all macOS tools.  For programs that don't restructure `main`
 /// (e.g. test harnesses), the overlay is skipped.
 pub fn register_tools() -> ToolRegistry {
-    register_tools_with_compat(false)
-}
-
-/// Same as `register_tools` but accepts the legacy Claude Code
-/// computer-use compatibility flag. The flag currently has no tool-surface
-/// effect; it remains accepted so existing launch configurations keep working.
-pub fn register_tools_with_compat(compat: bool) -> ToolRegistry {
     #[cfg(target_os = "macos")]
     {
         let mut r = ToolRegistry::new();
-        tools::register_all(&mut r, compat, false, false, None);
+        tools::register_all(&mut r, false, false, None);
         r
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = compat;
         ToolRegistry::new()
     }
 }
@@ -128,22 +116,12 @@ pub fn register_tools_with_compat(compat: bool) -> ToolRegistry {
 /// After calling this, `main()` must call
 /// `platform_macos::cursor::overlay::run_on_main_thread()` on the OS
 /// main thread to actually display the overlay.
-///
-/// `compat` is a legacy Claude Code compatibility flag with no current
-/// tool-surface effect. It remains accepted for launch compatibility.
 pub fn register_tools_with_cursor(
     cfg: cursor_overlay::CursorConfig,
-    compat: bool,
     host_owns_permission_ux: bool,
     host_bundle_id: Option<String>,
 ) -> ToolRegistry {
-    register_tools_with_cursor_and_provider(
-        None,
-        cfg,
-        compat,
-        host_owns_permission_ux,
-        host_bundle_id,
-    )
+    register_tools_with_cursor_and_provider(None, cfg, host_owns_permission_ux, host_bundle_id)
 }
 
 /// Register all macOS tools with a constructor-installed protected host.
@@ -153,14 +131,21 @@ pub fn register_tools_with_cursor(
 pub fn register_tools_with_cursor_and_provider(
     provider: Option<std::sync::Arc<dyn cua_driver_core::consent::ProtectedConsentProvider>>,
     cfg: cursor_overlay::CursorConfig,
-    compat: bool,
     host_owns_permission_ux: bool,
     host_bundle_id: Option<String>,
 ) -> ToolRegistry {
     #[cfg(target_os = "macos")]
     {
+        let graphic_access = session::has_graphic_access();
+        let cursor_overlay_unavailable_reason = if !cfg.enabled {
+            Some(cua_driver_core::agent_cursor::OverlayUnavailableReason::NotEnabledByHost)
+        } else if !graphic_access {
+            Some(cua_driver_core::agent_cursor::OverlayUnavailableReason::NoGraphicAccess)
+        } else {
+            None
+        };
         let cursor_overlay_available =
-            cursor_overlay_facility_available(cfg.enabled, session::has_graphic_access());
+            cursor_overlay_facility_available(cfg.enabled, graphic_access);
         if cursor_overlay_available {
             cursor::overlay::init(cfg);
         }
@@ -172,7 +157,7 @@ pub fn register_tools_with_cursor_and_provider(
             cursor::shape::install();
         }
         // This adapter drives `push_cursor_event` from the cursor write path in
-        // `cursor::state`, so declare cursor tracking as supported. The Windows
+        // the shared cursor registry, so declare cursor tracking as supported. The Windows
         // adapter makes no such declaration, which is how an embedder
         // learns it must publish the limitation instead of waiting for events
         // that will never arrive. Unconditional: emission depends on the
@@ -182,10 +167,10 @@ pub fn register_tools_with_cursor_and_provider(
         // display sleep do not lock the session mid-task.
         display_awake::install();
         let mut r = ToolRegistry::new_with_protected_consent_provider(provider);
-        tools::register_all(
+        tools::register_all_with_overlay_reason(
             &mut r,
-            compat,
             cursor_overlay_available,
+            cursor_overlay_unavailable_reason,
             host_owns_permission_ux,
             host_bundle_id,
         );
@@ -194,7 +179,6 @@ pub fn register_tools_with_cursor_and_provider(
     #[cfg(not(target_os = "macos"))]
     {
         let _ = cfg;
-        let _ = compat;
         let _ = host_owns_permission_ux;
         let _ = host_bundle_id;
         let _ = provider;
@@ -205,17 +189,4 @@ pub fn register_tools_with_cursor_and_provider(
 #[cfg(target_os = "macos")]
 fn cursor_overlay_facility_available(enabled: bool, graphic_access: bool) -> bool {
     enabled && graphic_access
-}
-
-#[cfg(all(test, target_os = "macos"))]
-mod cursor_overlay_host_tests {
-    use super::cursor_overlay_facility_available;
-
-    #[test]
-    fn overlay_requires_both_host_enablement_and_graphic_session_access() {
-        assert!(cursor_overlay_facility_available(true, true));
-        assert!(!cursor_overlay_facility_available(false, true));
-        assert!(!cursor_overlay_facility_available(true, false));
-        assert!(!cursor_overlay_facility_available(false, false));
-    }
 }

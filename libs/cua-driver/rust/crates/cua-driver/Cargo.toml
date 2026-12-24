@@ -59,6 +59,8 @@ cap-std = "4.0.3"
 cap-fs-ext = "4.0.3"
 rustix = { version = "1.1", features = ["fs", "process"] }
 image = { workspace = true }
+# Use image's existing decoder on a borrowed JPEG header in the frame worker.
+zune-jpeg = "0.5.5"
 # RFB client for `permissions vnc`: VNC password (DES) and Apple Remote
 # Desktop (Diffie-Hellman, MD5, AES) authentication.
 des = "0.8"
@@ -74,6 +76,8 @@ libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 platform-macos = { path = "../platform-macos" }
+core-foundation = "0.10"
+dispatch2 = { version = "0.3", default-features = false, features = ["std"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 platform-windows = { path = "../platform-windows" }
@@ -88,6 +92,9 @@ platform-linux = { path = "../platform-linux" }
 
 [features]
 default = []
+# Opt-in display-only frame push, structural interrupts and direct cursor
+# motion. The live core and its MCP surfaces ship in the default build.
+experimental-realtime = []
 # Local review builds may replace the production extension trust root with an
 # explicitly supplied Ed25519 public key. The build script rejects release
 # profiles and missing/invalid overrides; ordinary artifacts never enable it.

@@ -82,6 +82,16 @@ for installer in sorted(glob.glob(f"/dist/Cua-Spaces-Setup-{VERSION}*.exe")):
             res = os.path.join(app, "resources")
             for rel in ["app.asar", "web/index.html", "tray/icon.ico", "app-update.yml", "elevate.exe"]:
                 check(f"[{arch}] resources/{rel}", os.path.exists(os.path.join(res, rel)))
+            if os.path.exists(os.path.join(res, "native", "cua.exe")):
+                netgw = os.path.join(res, "native", "cua-netgw.exe")
+                check(f"[{arch}] resources/native/cua-netgw.exe", os.path.exists(netgw))
+                if os.path.exists(netgw):
+                    gw_pe = pefile.PE(netgw, fast_load=True)
+                    check(
+                        f"[{arch}] cua-netgw.exe PE machine",
+                        MACHINE.get(gw_pe.FILE_HEADER.Machine) == arch,
+                        MACHINE.get(gw_pe.FILE_HEADER.Machine, hex(gw_pe.FILE_HEADER.Machine)),
+                    )
             maps = glob.glob(os.path.join(res, "web", "**", "*.map"), recursive=True)
             check(f"[{arch}] no source maps in web/", not maps, f"{len(maps)} found")
             feed = open(os.path.join(res, "app-update.yml")).read()

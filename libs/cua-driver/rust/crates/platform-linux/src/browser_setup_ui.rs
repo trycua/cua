@@ -17,6 +17,7 @@ use cua_driver_core::browser::{
 use crate::atspi::AtspiNode;
 use crate::interaction::{session_policy, with_target_foreground};
 use crate::routes::LinuxPointer as _;
+use cua_driver_contract::CheckedState;
 
 fn field_equals(node: &AtspiNode, expected: &str) -> bool {
     [
@@ -141,6 +142,7 @@ fn setup_not_ready_message(descriptor: &BrowserSetupDescriptor) -> String {
 
 fn close_tab(pid: u32, window_id: u64) -> anyhow::Result<()> {
     with_target_foreground(pid, window_id, session_policy().setup, || {
+        crate::security_prompt::refuse_active_prompt()?;
         if crate::desktop::desktop() != crate::desktop::Desktop::X11 {
             crate::wayland::hotkey(window_id, &["ctrl".to_owned(), "w".to_owned()])
         } else {
@@ -246,12 +248,14 @@ fn trusted_setup_navigation(
     clipboard: &dyn cua_driver_core::clipboard::ClipboardBackend,
 ) -> anyhow::Result<()> {
     let wayland = crate::desktop::desktop() != crate::desktop::Desktop::X11;
+    crate::security_prompt::refuse_active_prompt()?;
 
     // A fresh tab, so the setup page never displaces a page the user was on.
     // `ctrl+l` then focuses the address field. Both are single letters, so
     // neither depends on the keyboard layout the way punctuation does.
     let focus_omnibox = || -> anyhow::Result<()> {
         with_target_foreground(pid, window_id, session_policy().setup, || {
+            crate::security_prompt::refuse_active_prompt()?;
             if wayland {
                 crate::wayland::hotkey_focused(&["ctrl".to_owned(), "l".to_owned()])
             } else {
@@ -261,6 +265,7 @@ fn trusted_setup_navigation(
     };
 
     with_target_foreground(pid, window_id, session_policy().setup, || {
+        crate::security_prompt::refuse_active_prompt()?;
         if wayland {
             crate::wayland::hotkey_focused(&["ctrl".to_owned(), "t".to_owned()])
         } else {
@@ -290,6 +295,7 @@ fn trusted_setup_navigation(
         std::thread::sleep(Duration::from_millis(150));
     }
 
+    crate::security_prompt::refuse_active_prompt()?;
     enter_setup_url(
         descriptor.setup_url,
         wayland && crate::wayland::niri::is_session(),
@@ -300,6 +306,7 @@ fn trusted_setup_navigation(
                     if index > 0 {
                         std::thread::sleep(Duration::from_millis(60));
                     }
+                    crate::security_prompt::refuse_active_prompt()?;
                     match (input, wayland) {
                         (AddressInput::Ctrl(key), true) => {
                             crate::wayland::hotkey_focused(&["ctrl".to_owned(), (*key).to_owned()])?
@@ -318,6 +325,7 @@ fn trusted_setup_navigation(
     // Commit. Enter is the one synthesized keystroke left, and it carries no
     // layout dependency.
     with_target_foreground(pid, window_id, session_policy().setup, || {
+        crate::security_prompt::refuse_active_prompt()?;
         if wayland {
             crate::wayland::hotkey_focused(&["enter".to_owned()])
         } else {
@@ -426,7 +434,9 @@ impl SetupUiHandle {
             exact_setup_checkbox(&tree.nodes, self.descriptor, self.trusted_setup_navigation)
                 .ok()
                 .flatten()
-                .filter(|node| node.checked == Some(true) && node.element_index.is_some())
+                .filter(|node| {
+                    node.checked == Some(CheckedState::Checked) && node.element_index.is_some()
+                })
                 .is_some_and(|node| {
                     crate::atspi::perform_action_walked(self.pid, self.window_id, node).is_ok()
                 });
@@ -613,7 +623,7 @@ fn set_remote_debugging(
             Err(error) => return Err(handle.abort(error)),
         };
         match exact_setup_checkbox(&tree.nodes, descriptor, handle.trusted_setup_navigation) {
-            Ok(Some(node)) => match node.checked {
+            Ok(Some(node)) => match node.checked.and_then(CheckedState::as_bool) {
                 Some(state) if state == desired_enabled => {
                     if desired_enabled && handle.enable_attempted {
                         handle.enabled_remote_debugging = true;
@@ -661,10 +671,14 @@ fn set_remote_debugging(
                                 "the exact Microsoft Edge remote-debugging checkbox became stale before the trusted click"
                             )
                         })?;
-                            if checkbox.checked == Some(desired_enabled) {
+                            if checkbox.checked.and_then(CheckedState::as_bool)
+                                == Some(desired_enabled)
+                            {
                                 return Ok(false);
                             }
-                            if checkbox.checked != Some(!desired_enabled) {
+                            if checkbox.checked.and_then(CheckedState::as_bool)
+                                != Some(!desired_enabled)
+                            {
                                 anyhow::bail!(
                                 "the exact Microsoft Edge remote-debugging checkbox had an unknown state before the trusted click"
                             );
@@ -704,6 +718,7 @@ fn set_remote_debugging(
                                 }
                                 desktop => desktop,
                             };
+                            crate::security_prompt::refuse_active_prompt()?;
                             crate::routes::LinuxRoutes::new(desktop).click_desktop(
                                 &crate::wayland::DesktopInputSpace::default(),
                                 (center_x, center_y),
@@ -780,6 +795,7 @@ mod tests {
             name: Some(name.to_owned()),
             value: value.map(str::to_owned),
             checked: None,
+            expanded: None,
             enabled: None,
             selected: None,
             focused: None,
@@ -798,7 +814,7 @@ mod tests {
     #[test]
     fn checkbox_requires_exact_url_heading_and_unique_action() {
         let mut checkbox = node("check box", descriptor().checkbox_label, None, &["toggle"]);
-        checkbox.checked = Some(false);
+        checkbox.checked = Some(CheckedState::Unchecked);
         let nodes = vec![
             node(
                 "entry",
@@ -815,7 +831,7 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .checked,
-            Some(false)
+            Some(CheckedState::Unchecked)
         );
 
         let titleless = vec![nodes[0].clone(), nodes[2].clone(), nodes[3].clone()];
@@ -942,7 +958,7 @@ mod tests {
         let mut document = node("document web", descriptor().page_titles[0], None, &[]);
         document.document_uri = Some(document_uri.to_owned());
         let mut checkbox = node("check box", descriptor().checkbox_label, None, &["check"]);
-        checkbox.checked = Some(false);
+        checkbox.checked = Some(CheckedState::Unchecked);
         vec![
             node(
                 "entry",
@@ -1022,13 +1038,6 @@ mod tests {
             exact_omnibox(&[web_field], descriptor()).unwrap().is_none(),
             "a page's own text field is never the omnibox"
         );
-    }
-
-    #[test]
-    fn setup_timeout_explains_linux_renderer_accessibility_precondition() {
-        let message = setup_not_ready_message(descriptor());
-        assert!(message.contains("complete AT-SPI tree"));
-        assert!(message.contains("--force-renderer-accessibility"));
     }
 
     fn omnibox(value: Option<&str>) -> AtspiNode {

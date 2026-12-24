@@ -27,7 +27,7 @@ output { display:block; margin-top:20px; font-family:monospace; }
 <output>status=waiting</output></main></html>"""
 
 # Visual-path variant: identical form, but Submit is a presentational element
-# with no button role, so the page-structure snapshot exposes no Submit ref and
+# with no button role, so the fixture query finds no Submit button and
 # only the capture-bound visual candidate can submit the form.
 VISUAL_SUBMIT = (
     b'<div role="presentation" style="display:inline-block;box-sizing:border-box;'
@@ -118,7 +118,7 @@ def main() -> None:
     parser.add_argument(
         "--visual-fixture",
         action="store_true",
-        help="serve a Submit control with no DOM button ref so only the visual path can submit",
+        help="serve a Submit control without a DOM button so only the visual path can submit",
     )
     args = parser.parse_args()
     server = FixtureServer(("127.0.0.1", args.port), visual=args.visual_fixture)

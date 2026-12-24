@@ -84,23 +84,37 @@ fn semantic_cursor_showcase_records_session_and_action_states() {
                 "session": SESSION
             }),
         );
+        #[cfg(target_os = "macos")]
+        let desktop_shot = {
+            let shot = driver.call(
+                "get_desktop_state",
+                serde_json::json!({
+                    "session": SESSION
+                }),
+            );
+            assert!(
+                !shot.is_error(),
+                "get_desktop_state failed: {}",
+                shot.text()
+            );
+            let structured = shot.structured();
+            let shot_w = structured["screenshot_width"]
+                .as_f64()
+                .expect("get_desktop_state missing screenshot_width");
+            let shot_h = structured["screenshot_height"]
+                .as_f64()
+                .expect("get_desktop_state missing screenshot_height");
+            assert!(
+                shot_w > 0.0 && shot_h > 0.0,
+                "get_desktop_state returned invalid screenshot size: {structured}"
+            );
+            (shot_w, shot_h)
+        };
 
         call_ok(
             &mut driver,
-            "set_agent_cursor_enabled",
-            serde_json::json!({
-                "session": SESSION,
-                "enabled": true
-            }),
-        );
-        call_ok(
-            &mut driver,
-            "set_agent_cursor_motion",
-            serde_json::json!({
-                "session": SESSION,
-                "glide_duration_ms": 420,
-                "idle_hide_ms": 0
-            }),
+            "set_agent_cursor",
+            serde_json::json!({"session": SESSION, "enabled": true, "motion": {"glide_duration_ms": 420, "idle_hide_ms": 0}}),
         );
 
         let center_x = width * 0.55;
@@ -109,18 +123,33 @@ fn semantic_cursor_showcase_records_session_and_action_states() {
 
         call_ok(
             &mut driver,
-            "move_cursor",
-            serde_json::json!({
+            "click",
+            serde_json::json!({"button":"none",
                 "session": SESSION,
                 "x": center_x - 180.0,
                 "y": center_y - 80.0
             }),
         );
-        // move_cursor waits for the configured glide, but X11/Wayland capture
-        // still needs a compositor round-trip before the overlay is guaranteed
-        // to appear in the driver-owned screenshot. The badge remains fully
-        // visible for two seconds, so this settle stays inside that window.
+        // Cursor motion is non-blocking, so give the 420 ms glide and
+        // compositor round-trip time to land before capturing the oracle frame.
+        // The verbose session badge stays fully visible for two seconds, so
+        // this settle stays inside that window.
         settle(900);
+        // On macOS the pixel oracle reads a recorded `click(button="none")` turn's
+        // `after.png`. Because the initial `click(button="none")` returns immediately
+        // while the 420 ms glide is still starting, issue a zero-distance
+        // follow-up move after the settle so the newest `after.png` captures
+        // the landed cursor and badge.
+        #[cfg(target_os = "macos")]
+        call_ok(
+            &mut driver,
+            "click",
+            serde_json::json!({"button":"none",
+                "session": SESSION,
+                "x": center_x - 180.0,
+                "y": center_y - 80.0
+            }),
+        );
 
         let cursor_png = capture_cursor_oracle_png(&mut driver, width, height);
         let cursor_frame = image::load_from_memory(&cursor_png)
@@ -153,14 +182,23 @@ fn semantic_cursor_showcase_records_session_and_action_states() {
             height,
         );
 
+        // On macOS, desktop-scope pointer actions take coordinates in the
+        // session's latest `get_desktop_state` screenshot pixel frame.
+        #[cfg(target_os = "macos")]
+        let desktop_point =
+            |x: f64, y: f64| (x * desktop_shot.0 / width, y * desktop_shot.1 / height);
+        #[cfg(not(target_os = "macos"))]
+        let desktop_point = |x: f64, y: f64| (x, y);
+        let (desktop_center_x, desktop_center_y) = desktop_point(center_x, center_y);
+
         call_ok(
             &mut driver,
             "click",
             serde_json::json!({
                 "session": SESSION,
                 "target": {"kind": "desktop", "display_id": "primary"},
-                "x": center_x,
-                "y": center_y,
+                "x": desktop_center_x,
+                "y": desktop_center_y,
                 "delivery_mode": "foreground"
             }),
         );
@@ -210,8 +248,8 @@ fn semantic_cursor_showcase_records_session_and_action_states() {
             serde_json::json!({
                 "session": SESSION,
                 "target": {"kind": "desktop", "display_id": "primary"},
-                "x": center_x,
-                "y": center_y,
+                "x": desktop_center_x,
+                "y": desktop_center_y,
                 "direction": "down",
                 "amount": 4,
                 "delivery_mode": "foreground"
@@ -219,16 +257,18 @@ fn semantic_cursor_showcase_records_session_and_action_states() {
         );
         settle(900);
 
+        let (drag_from_x, drag_from_y) = desktop_point(center_x - 90.0, center_y + 80.0);
+        let (drag_to_x, drag_to_y) = desktop_point(center_x + 120.0, center_y + 20.0);
         call_ok(
             &mut driver,
             "drag",
             serde_json::json!({
                 "session": SESSION,
                 "target": {"kind": "desktop", "display_id": "primary"},
-                "from_x": center_x - 90.0,
-                "from_y": center_y + 80.0,
-                "to_x": center_x + 120.0,
-                "to_y": center_y + 20.0,
+                "from_x": drag_from_x,
+                "from_y": drag_from_y,
+                "to_x": drag_to_x,
+                "to_y": drag_to_y,
                 "duration_ms": 700,
                 "steps": 28,
                 "delivery_mode": "foreground"
@@ -288,7 +328,7 @@ impl FirstAction {
 /// A declared session's first recorded actions, a keyboard action, a semantic
 /// accessibility action and a coordinate action, each show its agent cursor
 /// in the recorded MP4, and the first one shows the session badge with it.
-/// No `move_cursor` comes first: the keyboard action is the cursor's first
+/// No `click(button="none")` comes first: the keyboard action is the cursor's first
 /// placement.
 #[test]
 #[ignore]
@@ -337,13 +377,8 @@ fn session_first_actions_show_pointer_and_badge_in_the_video() {
         );
         call_ok(
             &mut driver,
-            "set_agent_cursor_enabled",
-            serde_json::json!({"session": session, "enabled": true}),
-        );
-        call_ok(
-            &mut driver,
-            "set_agent_cursor_motion",
-            serde_json::json!({"session": session, "glide_duration_ms": 420, "idle_hide_ms": 0}),
+            "set_agent_cursor",
+            serde_json::json!({"session": session, "enabled": true, "motion": {"glide_duration_ms": 420, "idle_hide_ms": 0}}),
         );
         let before = agent_cursor_state(&mut driver, &session);
         assert!(
@@ -419,8 +454,8 @@ fn session_first_actions_show_pointer_and_badge_in_the_video() {
         let parking = parking_point((screen_width, screen_height), &places);
         call_ok(
             &mut driver,
-            "move_cursor",
-            serde_json::json!({"session": session, "x": parking.0, "y": parking.1}),
+            "click",
+            serde_json::json!({"button":"none", "session": session, "x": parking.0, "y": parking.1}),
         );
         settle(ACTION_DWELL_MS);
         call_ok(
@@ -821,7 +856,7 @@ fn keyboard_first_session_places_its_cursor_on_the_target_window() {
         );
         call_ok(
             &mut driver,
-            "set_agent_cursor_enabled",
+            "set_agent_cursor",
             serde_json::json!({"session": session, "enabled": true}),
         );
         let before = agent_cursor_state(&mut driver, &session);
@@ -916,7 +951,7 @@ fn session_cursor_follows_a_desktop_scope_keyboard_first_action() {
         );
         call_ok(
             &mut driver,
-            "set_agent_cursor_enabled",
+            "set_agent_cursor",
             serde_json::json!({"session": session, "enabled": true}),
         );
         let before = agent_cursor_state(&mut driver, &session);
@@ -1495,17 +1530,19 @@ fn capture_cursor_oracle_png(driver: &mut McpDriver, width: f64, height: f64) ->
 
     // Only the Driver holds Screen Recording permission on the macOS lanes.
     // Its per-turn recording capture deliberately keeps the overlay, so the
-    // move's post-action screenshot is what a user saw.
+    // post-settle move's screenshot is what a user saw.
     #[cfg(target_os = "macos")]
     {
         let _ = (width, height);
-        recorded_turn_screenshot(driver, "move_cursor")
+        recorded_turn_screenshot(driver, "click", 2)
     }
 }
 
-/// The newest recorded turn's post-action screenshot for `tool`.
+/// The newest recorded turn's post-action screenshot for `tool`, waiting until
+/// at least `min_matches` turns for `tool` have been recorded so a follow-up
+/// turn never reads an earlier turn's `after.png`.
 #[cfg(target_os = "macos")]
-fn recorded_turn_screenshot(driver: &McpDriver, tool: &str) -> Vec<u8> {
+fn recorded_turn_screenshot(driver: &McpDriver, tool: &str, min_matches: usize) -> Vec<u8> {
     let recording_dir = driver
         .recording_dir()
         .expect("showcase recording directory")
@@ -1524,23 +1561,25 @@ fn recorded_turn_screenshot(driver: &McpDriver, tool: &str) -> Vec<u8> {
             })
             .collect();
         turns.sort();
-        for turn in turns.iter().rev() {
-            let Ok(action) = std::fs::read(turn.join("action.json")) else {
-                continue;
-            };
-            let Ok(action) = serde_json::from_slice::<serde_json::Value>(&action) else {
-                continue;
-            };
-            if action["tool"].as_str() != Some(tool) {
-                continue;
-            }
-            if let Ok(png) = std::fs::read(turn.join("after.png")) {
-                return png;
+        let matching: Vec<_> = turns
+            .into_iter()
+            .filter(|turn| {
+                std::fs::read(turn.join("action.json"))
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                    .is_some_and(|action| action["tool"].as_str() == Some(tool))
+            })
+            .collect();
+        if matching.len() >= min_matches {
+            if let Some(latest) = matching.last() {
+                if let Ok(png) = std::fs::read(latest.join("after.png")) {
+                    return png;
+                }
             }
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "no recorded {tool} turn with an after.png under {}",
+            "no recorded {tool} turn (need >= {min_matches}) with an after.png under {}",
             recording_dir.display()
         );
         settle(100);

@@ -31,25 +31,53 @@ const YOUNG: Duration = Duration::from_secs(180);
 /// How often orphaned children are judged.
 const REAP_EVERY: Duration = Duration::from_secs(60);
 
-/// What the reaper sees of this computer's registry, or `None` when it can
+/// Ids of all Spaces in the registry plus persisted local sandboxes not yet in
+/// `spaces.json`, excluding cached relay directory entries. Returns `None` if
+/// either read fails so callers decide nothing on an unreadable store.
+fn known_space_ids(spaces: &cua_spaces::Spaces) -> Option<BTreeSet<String>> {
+    let mut ids: BTreeSet<String> = spaces
+        .registry()
+        .list()
+        .ok()?
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+    for info in spaces.list().ok()? {
+        if info.provider == cua_spaces::Provider::Local {
+            ids.insert(info.id);
+        }
+    }
+    Some(ids)
+}
+
+/// Every Space the daemon sees now, for the reaper. `None` when the store can
 /// not be read (then nothing is decided).
 pub(crate) fn seen(shared: &Shared) -> Option<Vec<super::reaper::Seen>> {
     let spaces = shared.runtime.spaces();
     let records = spaces.registry().list().ok()?;
     let meta = spaces.registry().all_meta();
-    Some(
-        records
-            .into_iter()
-            .map(|r| {
-                let m = meta.get(&r.id);
-                super::reaper::Seen {
-                    parent: m.and_then(super::api::parent_of),
-                    created_at: m.map(|m| m.created_at_unix).unwrap_or(0),
-                    id: r.id,
-                }
-            })
-            .collect(),
-    )
+    let mut out: Vec<super::reaper::Seen> = records
+        .into_iter()
+        .map(|r| {
+            let m = meta.get(&r.id);
+            super::reaper::Seen {
+                parent: m.and_then(super::api::parent_of),
+                created_at: m.map(|m| m.created_at_unix).unwrap_or(0),
+                id: r.id,
+            }
+        })
+        .collect();
+    let mut ids: BTreeSet<String> = out.iter().map(|s| s.id.clone()).collect();
+    for info in spaces.list().ok()? {
+        if info.provider == cua_spaces::Provider::Local && ids.insert(info.id.clone()) {
+            out.push(super::reaper::Seen {
+                parent: None,
+                created_at: info.created_at_unix,
+                id: info.id,
+            });
+        }
+    }
+    Some(out)
 }
 
 /// Judges the children of this computer and ends the ones whose parent is
@@ -115,10 +143,9 @@ pub(crate) fn reap_runs(shared: &Arc<Shared>) {
         return;
     }
     // A registry that cannot be read decides nothing.
-    let Ok(records) = spaces.registry().list() else {
+    let Some(ids) = known_space_ids(spaces) else {
         return;
     };
-    let ids: std::collections::BTreeSet<String> = records.into_iter().map(|r| r.id).collect();
     let alive = |id: &str| {
         if !ids.contains(id) {
             return false;
@@ -251,10 +278,9 @@ pub(crate) fn reconcile(shared: &Arc<Shared>, bridges: &mut BTreeMap<String, Joi
         return;
     };
     let spaces = shared.runtime.spaces();
-    let Ok(records) = spaces.registry().list() else {
+    let Some(registered) = known_space_ids(spaces) else {
         return;
     };
-    let registered: BTreeSet<String> = records.into_iter().map(|r| r.id).collect();
     // Children that are gone stop costing; what they cost stays with their
     // tree.
     children.budget.close_gone(

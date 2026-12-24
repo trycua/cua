@@ -13,14 +13,16 @@
 //!    within `tolerance` device pixels.
 //! 3. Exactly one bounds match → **Exact** binding.
 //! 4. Multiple distinct CDP windows can share maximized bounds. One unique
-//!    active-tab title match disambiguates them; duplicate or absent title
-//!    matches remain ambiguous. A complete native-window snapshot can
-//!    additionally resolve them when every one-to-one window assignment
-//!    maps the requested native window to the same CDP window.
+//!    active-tab title match disambiguates them. When several tabs match an
+//!    elided native title ("head…tail"), the one tab whose title it elides
+//!    wins; duplicate or absent title matches remain ambiguous. A complete
+//!    native-window snapshot can additionally resolve them when every
+//!    one-to-one window assignment maps the requested native window to the
+//!    same CDP window.
 //! 5. No bounds match → a unique title match degrades to **Heuristic**
 //!    (read-only); otherwise **None**.
 
-use super::types::{BindingQuality, NativeWindowInfo, Rect};
+use super::types::{BindingQuality, NativeTitleShape, NativeWindowInfo, Rect};
 
 /// One CDP page target with its resolved CDP window geometry.
 #[derive(Debug, Clone, PartialEq)]
@@ -70,6 +72,7 @@ pub fn embedded_single_page_candidate(
 /// window and one owned CDP window form a proven one-to-one mapping.
 pub fn cardinality_exact_candidate(
     native_title: &str,
+    title_shape: NativeTitleShape,
     candidates: &[CdpWindowCandidate],
     is_only_exact_native_window: Option<bool>,
 ) -> Option<CdpWindowCandidate> {
@@ -79,16 +82,81 @@ pub fn cardinality_exact_candidate(
     if let Some(candidate) = embedded_single_page_candidate(candidates, Some(true)) {
         return Some(candidate);
     }
-    let representatives = window_representatives(native_title, candidates);
+    let representatives = window_representatives(native_title, title_shape, candidates);
     (representatives.len() == 1 && representatives[0].cdp_window_id.is_some())
         .then(|| representatives[0].clone())
 }
 
 /// Whether the native window title plausibly displays this tab's title.
 /// Browsers render "<tab title> - <product>", so containment (not
-/// equality) is the tie-break; empty tab titles never match.
-fn title_matches(native_title: &str, candidate_title: &str) -> bool {
-    !candidate_title.is_empty() && native_title.contains(candidate_title)
+/// equality) is the tie-break; empty tab titles never match. A long tab
+/// title reaches the native window elided in the middle (Chromium on macOS:
+/// "Linux for M4 Macs with Vulkan 1…ty Linux Release | Hacker News"), and
+/// then matches when it starts with the part before the ellipsis and ends
+/// with the part after it.
+fn title_matches(native_title: &str, title_shape: NativeTitleShape, candidate_title: &str) -> bool {
+    if candidate_title.is_empty() {
+        return false;
+    }
+    if title_shape != NativeTitleShape::ProfilePrefixedTruncated {
+        return native_title.contains(candidate_title)
+            || elided_title_matches(native_title, candidate_title);
+    }
+    // Dia shows "<profile>: <tab title>", so the remainder after the profile
+    // prefix must be the tab title exactly: a tab titled like the profile, the
+    // whole native title, or any part of the remainder does not match. A
+    // remainder cut short with an ellipsis may instead start the tab title;
+    // the 8-character floor keeps a near-empty one from matching every tab,
+    // and duplicate hits still stay ambiguous upstream.
+    let trimmed = native_title.trim_end();
+    let remainder = trimmed.split_once(": ").map_or(trimmed, |(_, rest)| rest);
+    if remainder == candidate_title {
+        return true;
+    }
+    remainder.strip_suffix('…').is_some_and(|visible| {
+        visible.chars().count() >= MIN_ELIDED_PART_CHARS && candidate_title.starts_with(visible)
+    })
+}
+
+/// Shortest kept head or tail for an elided match: a weaker match than
+/// containment, so a few characters on either side are not enough.
+const MIN_ELIDED_PART_CHARS: usize = 8;
+
+/// Whether this tab is the one an elided native title shows. An elided
+/// title ("head…tail") comes only from a title too long to show whole, so a
+/// tab that merely appears inside it ("Hacker News") cannot be the selected
+/// one. Titles without an ellipsis never match here.
+fn elided_title_matches(native_title: &str, candidate_title: &str) -> bool {
+    let mut parts = native_title.split('\u{2026}');
+    let (Some(head), Some(tail), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    head.chars().count() >= MIN_ELIDED_PART_CHARS
+        && tail.chars().count() >= MIN_ELIDED_PART_CHARS
+        && candidate_title.len() > head.len() + tail.len()
+        && candidate_title.starts_with(head)
+        && candidate_title.ends_with(tail)
+}
+
+/// One title match among several: the only one that the elided native title
+/// shows. Several such matches, or none, prove nothing.
+fn unique_title_hit<'a, T>(
+    native_title: &str,
+    hits: &[&'a T],
+    title: impl Fn(&T) -> &str,
+) -> Option<&'a T> {
+    match hits {
+        [hit] => Some(*hit),
+        _ => {
+            let mut full = hits
+                .iter()
+                .filter(|hit| elided_title_matches(native_title, title(hit)));
+            match (full.next(), full.next()) {
+                (Some(hit), None) => Some(*hit),
+                _ => None,
+            }
+        }
+    }
 }
 
 /// Prove the selected page in one already-correlated browser window without
@@ -98,6 +166,7 @@ fn title_matches(native_title: &str, candidate_title: &str) -> bool {
 /// Embedded single-page endpoints are selected by cardinality.
 pub fn selected_tab_target_id<'a>(
     native_title: &str,
+    title_shape: NativeTitleShape,
     candidates: &'a [CdpWindowCandidate],
     cdp_window_id: Option<i64>,
 ) -> Option<&'a str> {
@@ -115,9 +184,9 @@ pub fn selected_tab_target_id<'a>(
 
     let title_hits = tabs
         .into_iter()
-        .filter(|candidate| title_matches(native_title, &candidate.title))
+        .filter(|candidate| title_matches(native_title, title_shape, &candidate.title))
         .collect::<Vec<_>>();
-    (title_hits.len() == 1).then(|| title_hits[0].cdp_target_id.as_str())
+    unique_title_hit(native_title, &title_hits, |c| &c.title).map(|c| c.cdp_target_id.as_str())
 }
 
 /// Reduce page targets to one representative per proven CDP window.
@@ -128,6 +197,7 @@ pub fn selected_tab_target_id<'a>(
 /// cannot prove they share a native surface.
 fn window_representatives(
     native_title: &str,
+    title_shape: NativeTitleShape,
     candidates: &[CdpWindowCandidate],
 ) -> Vec<CdpWindowCandidate> {
     let mut representatives: Vec<CdpWindowCandidate> = Vec::new();
@@ -141,8 +211,10 @@ fn window_representatives(
             .find(|existing| existing.cdp_window_id == Some(window_id))
         {
             Some(existing)
-                if !title_matches(native_title, &existing.title)
-                    && title_matches(native_title, &candidate.title) =>
+                if (!title_matches(native_title, title_shape, &existing.title)
+                    && title_matches(native_title, title_shape, &candidate.title))
+                    || (!elided_title_matches(native_title, &existing.title)
+                        && elided_title_matches(native_title, &candidate.title)) =>
             {
                 *existing = candidate.clone();
             }
@@ -160,7 +232,7 @@ pub fn correlate(
     candidates: &[CdpWindowCandidate],
     tolerance: f64,
 ) -> BindingOutcome {
-    let candidates = window_representatives(&native.title, candidates);
+    let candidates = window_representatives(&native.title, native.title_shape, candidates);
     let bounds_matches: Vec<&CdpWindowCandidate> = if native.geometry_exact {
         candidates
             .iter()
@@ -184,25 +256,28 @@ pub fn correlate(
             // and therefore read-only downstream.
             let title_hits: Vec<&CdpWindowCandidate> = candidates
                 .iter()
-                .filter(|c| title_matches(&native.title, &c.title))
+                .filter(|c| title_matches(&native.title, native.title_shape, &c.title))
                 .collect();
-            match title_hits.len() {
-                1 => BindingOutcome::Bound {
-                    candidate: title_hits[0].clone(),
+            match unique_title_hit(&native.title, &title_hits, |c| &c.title) {
+                Some(hit) => BindingOutcome::Bound {
+                    candidate: hit.clone(),
                     quality: BindingQuality::Heuristic,
                 },
-                count if count > 1 => BindingOutcome::Ambiguous(count),
-                _ => BindingOutcome::None,
+                None if title_hits.len() > 1 => BindingOutcome::Ambiguous(title_hits.len()),
+                None => BindingOutcome::None,
             }
         }
         _ => {
             let title_hits = bounds_matches
                 .iter()
-                .filter(|candidate| title_matches(&native.title, &candidate.title))
+                .copied()
+                .filter(|candidate| {
+                    title_matches(&native.title, native.title_shape, &candidate.title)
+                })
                 .collect::<Vec<_>>();
-            match title_hits.as_slice() {
-                [candidate] if candidate.cdp_window_id.is_some() => BindingOutcome::Bound {
-                    candidate: (**candidate).clone(),
+            match unique_title_hit(&native.title, &title_hits, |c| &c.title) {
+                Some(candidate) if candidate.cdp_window_id.is_some() => BindingOutcome::Bound {
+                    candidate: candidate.clone(),
                     quality: BindingQuality::Exact,
                 },
                 _ => BindingOutcome::Ambiguous(bounds_matches.len()),
@@ -282,7 +357,11 @@ pub fn correlate_with_native_windows(
                                 && candidate.bounds.is_some_and(|bounds| {
                                     bounds.approx_eq(&window.bounds, tolerance)
                                 })
-                                && title_matches(&window.title, &candidate.title)
+                                && title_matches(
+                                    &window.title,
+                                    window.title_shape,
+                                    &candidate.title,
+                                )
                         })
                         .then_some(index)
                 })
@@ -298,7 +377,7 @@ pub fn correlate_with_native_windows(
     if window_matching(&edges, Some((requested, selected))).is_some() {
         return original;
     }
-    let representative = window_representatives(&native.title, candidates)
+    let representative = window_representatives(&native.title, native.title_shape, candidates)
         .into_iter()
         .find(|candidate| candidate.cdp_window_id == Some(window_ids[selected]));
     match representative {
@@ -427,7 +506,7 @@ pub fn diagnose_ambiguous_window(
     candidates: &[CdpWindowCandidate],
     tolerance: f64,
 ) -> CorrelationLoss {
-    let frame_matches = window_representatives(&native.title, candidates)
+    let frame_matches = window_representatives(&native.title, native.title_shape, candidates)
         .iter()
         .filter(|candidate| {
             candidate
@@ -511,6 +590,7 @@ mod tests {
                 owner_pid: 42,
                 detail: None,
             },
+            title_shape: NativeTitleShape::Full,
         }
     }
 
@@ -546,6 +626,102 @@ mod tests {
         width: 640.0,
         height: 480.0,
     };
+
+    const LONG: &str =
+        "Linux for M4 Macs with Vulkan 1.4; M5 Launch Imminent; Gravity Linux Release | Hacker News";
+    const ELIDED: &str = "Linux for M4 Macs with Vulkan 1\u{2026}ty Linux Release | Hacker News";
+
+    fn in_window(id: &str, title: &str, window: i64, bounds: Rect) -> CdpWindowCandidate {
+        CdpWindowCandidate {
+            cdp_window_id: Some(window),
+            ..cand(id, title, bounds)
+        }
+    }
+
+    #[test]
+    fn elided_native_title_matches_its_long_tab_title() {
+        assert!(title_matches(ELIDED, NativeTitleShape::Full, LONG));
+        // The ellipsis stands for at least one character.
+        assert!(!title_matches(
+            ELIDED,
+            NativeTitleShape::Full,
+            "Linux for M4 Macs with Vulkan 1ty Linux Release | Hacker News"
+        ));
+        assert!(!title_matches(
+            ELIDED,
+            NativeTitleShape::Full,
+            "Linux for M4 Macs with Vulkan 1.4 | Hacker News"
+        ));
+        // Part of the title still matches by containment, but does not account for all of it.
+        assert!(title_matches(ELIDED, NativeTitleShape::Full, "Hacker News"));
+        assert!(!elided_title_matches(ELIDED, "Hacker News"));
+        assert!(elided_title_matches(ELIDED, LONG));
+        // Without an ellipsis nothing is preferred: plain matching is unchanged.
+        assert!(!elided_title_matches("Mail Inbox - Chrome", "Mail Inbox"));
+        // Too little kept on one side is not evidence.
+        assert!(!title_matches(
+            "Linux\u{2026}ty Linux Release | Hacker News",
+            NativeTitleShape::Full,
+            LONG
+        ));
+        // Two ellipses: not one elision.
+        assert!(!title_matches(
+            "Linux for M4 Macs\u{2026}Vulkan\u{2026}ty Linux Release | Hacker News",
+            NativeTitleShape::Full,
+            LONG
+        ));
+        // Plain containment is unchanged.
+        assert!(title_matches(
+            "Docs - Chrome",
+            NativeTitleShape::Full,
+            "Docs"
+        ));
+    }
+
+    #[test]
+    fn elided_title_picks_between_maximized_windows() {
+        let n = native(ELIDED, B);
+        let cands = [
+            in_window("a1", "Hacker News", 1, B),
+            in_window("a2", LONG, 1, B),
+            in_window("b1", "Fred again.. - YouTube", 2, B),
+            in_window("b2", "Abacus - Wikipedia", 2, B),
+        ];
+        match correlate(&n, &cands, 4.0) {
+            BindingOutcome::Bound { candidate, quality } => {
+                assert_eq!(candidate.cdp_window_id, Some(1));
+                assert_eq!(quality, BindingQuality::Exact);
+            }
+            other => panic!("expected the elided title to bind window 1, got {other:?}"),
+        }
+        assert_eq!(
+            selected_tab_target_id(ELIDED, NativeTitleShape::Full, &cands, Some(1)),
+            Some("a2")
+        );
+    }
+
+    #[test]
+    fn site_name_tab_in_the_other_window_does_not_block_the_full_title() {
+        let n = native(ELIDED, B);
+        let cands = [
+            in_window("a", LONG, 1, B),
+            in_window("b", "Hacker News", 2, B),
+        ];
+        match correlate(&n, &cands, 4.0) {
+            BindingOutcome::Bound { candidate, .. } => assert_eq!(candidate.cdp_window_id, Some(1)),
+            other => panic!("expected window 1, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn elided_title_shared_by_two_windows_stays_ambiguous() {
+        let n = native(ELIDED, B);
+        let cands = [in_window("a", LONG, 1, B), in_window("b", LONG, 2, B)];
+        assert!(matches!(
+            correlate(&n, &cands, 4.0),
+            BindingOutcome::Ambiguous(2)
+        ));
+    }
 
     #[test]
     fn unique_bounds_match_is_exact() {
@@ -649,25 +825,35 @@ mod tests {
     fn selected_tab_requires_one_unique_native_title_match() {
         let tabs = [cand("first", "Checkout", B), cand("second", "Cart", B)];
         assert_eq!(
-            selected_tab_target_id("Cart - Chrome", &tabs, Some(1)),
+            selected_tab_target_id("Cart - Chrome", NativeTitleShape::Full, &tabs, Some(1)),
             Some("second")
         );
 
         let duplicate_titles = [cand("first", "Checkout", B), cand("second", "Checkout", B)];
         assert_eq!(
-            selected_tab_target_id("Checkout - Chrome", &duplicate_titles, Some(1)),
+            selected_tab_target_id(
+                "Checkout - Chrome",
+                NativeTitleShape::Full,
+                &duplicate_titles,
+                Some(1)
+            ),
             None
         );
 
         let substring_collision = [cand("first", "Mail", B), cand("second", "Mail Inbox", B)];
         assert_eq!(
-            selected_tab_target_id("Mail Inbox - Chrome", &substring_collision, Some(1)),
+            selected_tab_target_id(
+                "Mail Inbox - Chrome",
+                NativeTitleShape::Full,
+                &substring_collision,
+                Some(1)
+            ),
             None
         );
 
         let empty_titles = [cand("first", "", B), cand("second", "", B)];
         assert_eq!(
-            selected_tab_target_id("Chrome", &empty_titles, Some(1)),
+            selected_tab_target_id("Chrome", NativeTitleShape::Full, &empty_titles, Some(1)),
             None
         );
     }
@@ -675,13 +861,19 @@ mod tests {
     #[test]
     fn embedded_single_page_is_selected_by_cardinality_only() {
         let one = [embedded_cand("only", "Fixture")];
-        assert_eq!(selected_tab_target_id("Fixture", &one, None), Some("only"));
+        assert_eq!(
+            selected_tab_target_id("Fixture", NativeTitleShape::Full, &one, None),
+            Some("only")
+        );
 
         let two = [
             embedded_cand("first", "Fixture"),
             embedded_cand("second", "Fixture"),
         ];
-        assert_eq!(selected_tab_target_id("Fixture", &two, None), None);
+        assert_eq!(
+            selected_tab_target_id("Fixture", NativeTitleShape::Full, &two, None),
+            None
+        );
     }
 
     #[test]
@@ -734,11 +926,22 @@ mod tests {
     #[test]
     fn singleton_native_and_cdp_windows_are_exact_by_cardinality() {
         let candidates = [cand("t1", "Docs", B), cand("t2", "Mail", B)];
-        let selected = cardinality_exact_candidate("Docs - Chrome", &candidates, Some(true))
-            .expect("one native window and one CDP window must correlate");
+        let selected = cardinality_exact_candidate(
+            "Docs - Chrome",
+            NativeTitleShape::Full,
+            &candidates,
+            Some(true),
+        )
+        .expect("one native window and one CDP window must correlate");
         assert_eq!(selected.cdp_window_id, Some(1));
         assert_eq!(selected.cdp_target_id, "t1");
-        assert!(cardinality_exact_candidate("Docs - Chrome", &candidates, Some(false)).is_none());
+        assert!(cardinality_exact_candidate(
+            "Docs - Chrome",
+            NativeTitleShape::Full,
+            &candidates,
+            Some(false)
+        )
+        .is_none());
     }
 
     #[test]
@@ -747,6 +950,7 @@ mod tests {
         second.cdp_window_id = Some(2);
         assert!(cardinality_exact_candidate(
             "Docs - Chrome",
+            NativeTitleShape::Full,
             &[cand("t1", "Docs", B), second],
             Some(true)
         )
@@ -816,6 +1020,86 @@ mod tests {
         }
     }
 
+    #[test]
+    fn truncated_native_titles_match_the_tab_title_prefix() {
+        const TRUNCATED: NativeTitleShape = NativeTitleShape::ProfilePrefixedTruncated;
+        assert!(title_matches(
+            "Work: (1) Example account (@…",
+            TRUNCATED,
+            "(1) Example account (@example) / X"
+        ));
+        assert!(title_matches(
+            "Work: The Thursday Brief…",
+            TRUNCATED,
+            "The Thursday Brief - October 22"
+        ));
+        // Too little visible overlap, or no ellipsis, is not a match.
+        assert!(!title_matches("Work: (1) U…", TRUNCATED, "(1) Unrelated"));
+        assert!(!title_matches(
+            "Work: The Thursday Brief",
+            TRUNCATED,
+            "The Thursday Brief - October 22"
+        ));
+        assert!(!title_matches(
+            "Work: The Thursday Brief…",
+            TRUNCATED,
+            "Amazon.co.uk"
+        ));
+        // A short remainder like "Loading…" is too little to go on, and a tail
+        // that starts mid-title is not the visible remainder.
+        assert!(!title_matches(
+            "Loading…",
+            TRUNCATED,
+            "Loading the dashboard"
+        ));
+        assert!(!title_matches(
+            "Work: The Thursday Brief…",
+            TRUNCATED,
+            "Thursday Brief - October 22"
+        ));
+
+        // The profile name is not the tab title.
+        assert!(!title_matches("Work: Invoic…", TRUNCATED, "Work"));
+        assert!(!title_matches("Work: Inbox", TRUNCATED, "Work"));
+        assert!(title_matches("Work: Inbox", TRUNCATED, "Inbox"));
+        // A tab literally titled with an ellipsis matches; the whole native
+        // title, profile prefix included, does not.
+        assert!(title_matches("Work: Inbox…", TRUNCATED, "Inbox…"));
+        assert!(!title_matches("Work: Inbox…", TRUNCATED, "Work: Inbox…"));
+        // Part of the remainder is not the tab title.
+        assert!(!title_matches("Work: (1) U…", TRUNCATED, "(1)"));
+        assert!(!title_matches(
+            "Work: The Thursday Brief…",
+            TRUNCATED,
+            "Brief"
+        ));
+        assert!(!title_matches("Work: Inbox", TRUNCATED, "In"));
+        // Only a window that declares the truncated shape gets the prefix rule.
+        assert!(!title_matches(
+            "Incident: Quarterly forecast…",
+            NativeTitleShape::Full,
+            "Quarterly forecast - archive"
+        ));
+
+        let n = NativeWindowInfo {
+            title_shape: TRUNCATED,
+            ..native("Work: (1) Example account (@…", B)
+        };
+        let cands = [
+            CdpWindowCandidate {
+                cdp_window_id: Some(1),
+                ..cand("t1", "(1) Example account (@example) / X", B)
+            },
+            CdpWindowCandidate {
+                cdp_window_id: Some(2),
+                ..cand("t2", "Amazon.co.uk: Low Prices", B)
+            },
+        ];
+        match correlate(&n, &cands, 4.0) {
+            BindingOutcome::Bound { candidate, .. } => assert_eq!(candidate.cdp_target_id, "t1"),
+            other => panic!("expected t1, got {other:?}"),
+        }
+    }
     fn shared_bounds_fixture() -> (
         NativeWindowInfo,
         Vec<NativeWindowInfo>,

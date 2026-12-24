@@ -206,8 +206,6 @@ impl EmbeddedDriver {
             permission_mode: None,
             capability_manifest_path: None,
             approve_capability_manifest: false,
-            session_policy_path: None,
-            approve_session_policy: false,
             dangerously_bypass_approvals: false,
             environment: Vec::new(),
             inherit_stderr: true,
@@ -434,16 +432,19 @@ impl EmbeddedDriver {
                 return Err(format!("{name} is off for Cua Spaces"));
             }
         }
-        self.call("get_screen_size", serde_json::json!({}))
-            .await
-            .map_err(|e| format!("couldn't read the screen: {e}"))?;
         self.call(
-            "move_cursor",
+            "get_desktop_state",
+            serde_json::json!({"metadata_only":"display"}),
+        )
+        .await
+        .map_err(|e| format!("couldn't read the screen: {e}"))?;
+        self.call(
+            "click",
             serde_json::json!({
+                "button": "none",
                 "x": 200,
                 "y": 200,
                 "scope": "window",
-                "cursor_id": "cua-spaces-setup-test",
                 "session": "cua-spaces-setup-test",
             }),
         )

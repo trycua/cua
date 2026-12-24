@@ -13,6 +13,7 @@ use crate::remote::{
 };
 use crate::{CuaDriver, CuaDriverSession, DriverError, TrustedSessionOptions};
 use async_trait::async_trait;
+use cua_driver_contract::remote_tool;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -377,36 +378,6 @@ fn validate_request(request: &DriverRequestEnvelope) -> Result<(), &'static str>
         }
         _ => Err("Unsupported envelope operation"),
     }
-}
-
-// A deliberate first-slice desktop subset. Session authority, process/host
-// management, recording paths, shell and files are not guest wire operations.
-fn remote_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "get_desktop_state"
-            | "list_windows"
-            | "get_window_state"
-            | "get_screen_size"
-            | "get_cursor_position"
-            | "click"
-            | "scroll"
-            | "drag"
-            | "move_cursor"
-            | "type_text"
-            | "press_key"
-            | "hotkey"
-            | "invoke_menu"
-            | "set_window_frame"
-            | "clipboard_read"
-            | "clipboard_write"
-            | "verify_state"
-            | "get_agent_cursor_state"
-            | "set_agent_cursor_enabled"
-            | "set_agent_cursor_motion"
-            | "set_agent_cursor_theme"
-            | "set_agent_cursor_badge"
-    )
 }
 
 fn refusal(

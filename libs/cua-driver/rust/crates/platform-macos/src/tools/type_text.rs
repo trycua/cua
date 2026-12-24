@@ -27,15 +27,9 @@
 //! Pass `delay_ms` when you explicitly need per-character pacing
 //! (e.g., to trigger live-search debounce handlers).
 
-use async_trait::async_trait;
-use cua_driver_contract::TypeTextInput;
-use cua_driver_core::{
-    protocol::ToolResult,
-    tool::{Tool, ToolDef},
-    tool_args::parse_typed_projection,
-};
+use cua_driver_core::desktop_state::spawn_blocking;
+use cua_driver_core::protocol::ToolResult;
 use serde_json::Value;
-use std::sync::Arc;
 
 use crate::apps;
 use crate::ax::bindings::{
@@ -47,65 +41,6 @@ use crate::window_change_detector::WindowChangeDetector;
 use core_foundation::base::CFRelease;
 use cua_driver_core::background_input::BackgroundRefusal;
 use cua_driver_core::security_prompt::PromptInput;
-
-use super::ToolState;
-
-pub struct TypeTextTool {
-    pub state: Arc<ToolState>,
-}
-
-impl TypeTextTool {
-    pub fn new(state: Arc<ToolState>) -> Self {
-        Self { state }
-    }
-}
-
-static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
-
-fn def() -> &'static ToolDef {
-    DEF.get_or_init(|| ToolDef {
-        name: "type_text".into(),
-        description: "Insert text via `AXSetAttribute(kAXSelectedText)` into the element given by `element_token`, or the pid's focused element. Does not press keys: use `press_key` / `hotkey` for Return, Escape, arrows. If AX insertion is unsupported (Chromium/Electron) or unsafe (LibreOffice), it falls back to CGEvent typing when the route fits the transport budget; longer routes are refused with a safe chunk size.\n\
-            \n\
-            Web content (browser tabs, Slack, VS Code): AXValue is not proof the DOM saw the text, so the result is `effect:\"unverifiable\"` and Electron web content refuses background delivery. For a browser tab the text is sent but never confirmed: check the screenshot, or use `browser_type` (after `get_browser_state`), `set_value` on the field, or `press_key`. For an embedded web view pass `x, y` (no element_token) to pixel-click the field then type in one call; a pixel click will not reliably open a closed control, so AX-press it open first. Confirm from the screenshot, and use `delivery_mode:\"foreground\"` only if background still drops the text.\n\
-            When key events are needed, an `element_token` target whose keyboard focus cannot be confirmed is refused with `target_focus_unconfirmed`, effect \"refused\", and no key sent.".into(),
-        input_schema: serde_json::json!({
-            "type": "object",
-            "required": ["text"],
-            "properties": {
-                "session": cua_driver_core::tool_schema::session_schema(),
-                "pid":  { "type": "integer", "description": "Target process ID." },
-                "text": { "type": "string",  "description": "Text to insert." },
-                "literal": { "type": "boolean", "description": "Type text exactly as given; by default a trailing run of unbalanced agent-protocol closing tags is dropped." },
-                "window_id": {
-                    "type": "integer",
-                    "description": "Window ID. Omit with element_token."
-                },
-                "element_token": cua_driver_core::tool_schema::element_token_schema(),
-                "x": { "type": "number", "description": "Screenshot-pixel X of the field (get_window_state PNG, as in click). With y and no element_token, pixel-clicks to focus, then types." },
-                "y": { "type": "number", "description": "Screenshot-pixel Y (see x)." },
-                "delay_ms": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "maximum": 200,
-                    "description": "Ms between characters in the CGEvent fallback. Default 0: characters go in batched key events, fast. Set a positive value for one paced key per character (debounced search boxes)."
-                },
-                "scope": { "type": "string", "enum": ["window", "desktop"], "default": "window", "description": "\"desktop\" with no pid/window_id types into the frontmost app." },
-                "delivery_mode": {
-                    "type": "string",
-                    "enum": ["background", "foreground"],
-                    "description": "Default \"background\": AX insert, then CGEvent keys, no focus steal. \"foreground\": front the window, type, restore; last resort for surfaces (WhatsApp/Catalyst) where background keys do not land."
-                },
-                "locked_input": super::locked_input_schema()
-            },
-            "additionalProperties": false
-        }),
-        read_only:   false,
-        destructive: true,
-        idempotent:  false,
-        open_world:  true,
-    })
-}
 
 fn key_forwarder_delivery_error(
     forwarder: Option<KeyForwarder>,
@@ -146,24 +81,24 @@ fn key_forwarder_delivery_error(
     )
 }
 
-#[async_trait]
-impl Tool for TypeTextTool {
-    fn def(&self) -> &ToolDef {
-        def()
-    }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
+impl super::backend::Native {
+    pub(super) async fn deliver_type_text(
+        &self,
+        input: cua_driver_core::os_backend::Input<Self, String>,
+    ) -> ToolResult {
         use cua_driver_core::tool_args::ArgsExt;
-        if args.opt_str("scope").as_deref() == Some("desktop")
-            && args.get("pid").is_none()
-            && args.get("window_id").is_none()
-        {
-            let input = match parse_typed_projection::<TypeTextInput>("type_text", &args) {
-                Ok(input) => input,
-                Err(result) => return result,
-            };
-            let text = cua_driver_core::text_sanitize::strip_unless_literal(&input.text, &args)
-                .into_owned();
+        let cua_driver_core::os_backend::Input {
+            args,
+            action,
+            desktop,
+            pid,
+            window_id,
+            element: resolved,
+            point,
+            delivery,
+        } = input;
+        let text = action;
+        if desktop {
             let delay_ms = args.u64_or("delay_ms", DEFAULT_DELAY_MS).min(200);
             if let Some(refusal) = synthesis_preflight(
                 TextDeliveryRoute::UnicodeSynthesis,
@@ -174,19 +109,15 @@ impl Tool for TypeTextTool {
             }
             super::cursor_tools::position_desktop_keyboard_cursor(&self.state, &args).await;
             let prompt = PromptInput::from_args(&args);
-            let result = tokio::task::spawn_blocking(move || {
+            let result = spawn_blocking(move || {
                 crate::input::keyboard::type_text_global(prompt, &text, delay_ms)
             })
             .await;
             return match result {
-                Ok(Ok(())) => {
-                    ToolResult::text("Typed text into the frontmost desktop application.")
-                        .with_structured(serde_json::json!({
-                            "scope": "desktop",
-                            "path": "hid",
-                            "effect": "unverifiable"
-                        }))
-                }
+                Ok(Ok(())) => cua_driver_core::os_backend::desktop_input_result(
+                    "Typed text into the frontmost desktop application.",
+                    "hid",
+                ),
                 Ok(Err(error)) => {
                     crate::security_prompt::tool_result(&error).unwrap_or_else(|| {
                         ToolResult::error(format!("desktop type_text failed: {error}"))
@@ -195,30 +126,15 @@ impl Tool for TypeTextTool {
                 Err(error) => ToolResult::error(format!("desktop type_text task failed: {error}")),
             };
         }
-        let pid = match super::target_pid(&self.state, &args) {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
-        let text_raw = match args.require_str("text") {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
-        // Strip trailing agent-protocol closing tags — see
-        // cua_driver_core::text_sanitize docs for rationale.
-        let text =
-            cua_driver_core::text_sanitize::strip_unless_literal(&text_raw, &args).into_owned();
-        let window_id_arg = args.opt_u64("window_id");
-        let resolved = match self.state.snapshots.resolve(pid, &args) {
-            Ok(r) => r,
-            Err(e) => return e,
-        };
-        let (element_index, window_id, element_guard) = resolved.into_parts(window_id_arg);
+        let pid = pid as i32;
+        let delivery_mode = delivery;
+        let (element_index, window_id, element_guard) = resolved.into_parts(window_id);
         let window_id = match super::native_window_id(window_id) {
             Ok(window_id) => window_id,
             Err(error) => return error,
         };
         let delay_ms = args.u64_or("delay_ms", DEFAULT_DELAY_MS);
-        let delivery_mode = super::DeliveryMode::parse(args.opt_str("delivery_mode").as_deref());
+
         if let Some(error) = key_forwarder_delivery_error(
             crate::input::keyboard::key_forwarder_for_pid(pid),
             delivery_mode.is_foreground(),
@@ -230,14 +146,6 @@ impl Tool for TypeTextTool {
         // Argument-shape errors are reported before any gating or retained
         // lookups: a malformed call must fail the same way regardless of
         // background-target state.
-        let px = args.get("x").and_then(|v| v.as_f64());
-        let py = args.get("y").and_then(|v| v.as_f64());
-        if px.is_some() && py.is_some() && element_index.is_some() {
-            return ToolResult::error(
-                "Pass either element_token (ax) or x,y (px) to type_text, not both.",
-            );
-        }
-
         let element_guard = element_guard.zip(element_index);
 
         // ── Exact-target background gate (macOS background input v1) ──
@@ -276,36 +184,33 @@ impl Tool for TypeTextTool {
         // Pass x,y (no element_token) for an *element px action*: pixel-click the
         // field to give the Chromium/Electron renderer the real keyboard focus the
         // AX path can't, then fall through to the focused-element type path (which
-        // escalates AX → CGEvent and lands once focused). Reuses ClickTool's exact
+        // escalates AX → CGEvent and lands once focused). Reuses the click handler's exact
         // coordinate translation + delivery_mode, so it lands on the same pixel a
         // px-click would.
-        let used_pixel_focus = px.is_some() && py.is_some();
+        let used_pixel_focus = point.is_some();
         if let (true, Some(wid), true) = (under_lock, window_id, used_pixel_focus) {
             return super::locked_pixel_refusal(pid, wid);
         }
-        if let (Some(cx), Some(cy)) = (px, py) {
+        if let Some(point) = point {
             // The px form has no exact element for a semantic-only write; when
             // the keyboard rung is refused, refuse before the focus click too.
             if let BackgroundKeyboardPolicy::SemanticOnly(ref refusal) = keyboard_policy {
                 let wid = window_id.expect("gate ran only with window_id");
                 return super::background_refusal_result(pid, wid, refusal);
             }
-            let from_zoom = args
-                .get("from_zoom")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+
             if let Err(e) = super::focus_by_pixel(
                 &self.state,
-                pid,
-                window_id,
-                cx,
-                cy,
+                cua_driver_core::os_backend::FocusClick {
+                    pid: pid as u32,
+                    window_id: window_id.map(u64::from),
+                    point,
+                    parent: &args,
+                    native: false,
+                },
                 delivery_mode.is_foreground(),
-                args.opt_str("session"),
-                args.opt_str("_session_id"),
-                from_zoom,
-                false,
                 _mutation_lease.as_ref(),
+                None,
             )
             .await
             {
@@ -319,7 +224,7 @@ impl Tool for TypeTextTool {
             .map(|(g, idx)| (g.as_ptr(), Some(*idx)));
 
         let electron_background_ax_unsafe = element_ptr.is_some()
-            && crate::browser::electron_js::ElectronJs::is_electron(pid)
+            && crate::browser::is_electron(pid)
             && electron_background_ax_ancestry_is_unsafe(classify_target_web_area(
                 pid,
                 element_ptr,
@@ -353,36 +258,8 @@ impl Tool for TypeTextTool {
         }
 
         if let (Some((element, _)), Some(wid)) = (element_guard.as_ref(), window_id) {
-            let center_guard = element.clone();
-            if let Ok((Some((screen_x, screen_y)), target_rect)) =
-                tokio::task::spawn_blocking(move || unsafe {
-                    let el = center_guard.as_ptr() as AXUIElementRef;
-                    (
-                        crate::ax::bindings::element_screen_center(el),
-                        crate::ax::bindings::element_screen_rect(el),
-                    )
-                })
-                .await
-            {
-                let cursor_key = super::cursor_tools::resolve_cursor_key(&args);
-                crate::cursor::overlay::send_command(
-                    cursor_key.clone(),
-                    cursor_overlay::OverlayCommand::PinAbove(wid as u64),
-                );
-                crate::cursor::overlay::animate_cursor_to_target(
-                    cursor_key.clone(),
-                    screen_x,
-                    screen_y,
-                    target_rect,
-                )
-                .await;
-                self.state
-                    .cursor_registry
-                    .update_position(&cursor_key, screen_x, screen_y);
-            }
+            super::cursor_tools::position_element_cursor(&self.state, &args, wid, element).await;
         }
-        // Untargeted text still gives a named session visible feedback: its
-        // remembered position, or the window centre on the first action.
         if element_guard.is_none() && !used_pixel_focus {
             super::cursor_tools::position_keyboard_cursor(&self.state, &args, window_id, None)
                 .await;
@@ -395,7 +272,7 @@ impl Tool for TypeTextTool {
         // Chrome/Safari's "Save Password?" prompt, both of which open
         // helper windows. Wrap so callers see them in the result suffix
         // and the wildcard suppressor catches reflex activations.
-        let prior_front = apps::frontmost_pid();
+        let prior_front = focus_guard::prior_front();
         let snapshot = WindowChangeDetector::snapshot(prior_front);
 
         // Terminal-emulator short-circuit: when the target pid belongs
@@ -409,11 +286,11 @@ impl Tool for TypeTextTool {
         let prompt = PromptInput::from_args(&args);
         let native_guard = element_guard.clone();
         let result = focus_guard::with_focus_suppressed(
-            Some(pid),
+            (!delivery_mode.is_foreground()).then_some(pid),
             prior_front,
             "type_text.AXSelectedText",
             || async move {
-                tokio::task::spawn_blocking(move || {
+                spawn_blocking(move || {
                     let _native_guard = native_guard;
                     type_text_blocking(
                         pid,
@@ -437,7 +314,7 @@ impl Tool for TypeTextTool {
         )
         .await;
 
-        let changes = super::finish_window_observation(snapshot).await;
+        let changes = snapshot.detect_async().await;
 
         // Unwrap the delivery envelope: a structured refusal means no
         // actuator ran and the caller gets the exact reason.
@@ -497,8 +374,7 @@ impl Tool for TypeTextTool {
                 let verified = verification.verified;
                 let untrusted_web_readback = verification.untrusted_web_readback;
                 let web_rung = advises_web_rung(untrusted_web_readback, is_terminal_target);
-                let electron_web_content =
-                    web_rung && crate::browser::electron_js::ElectronJs::is_electron(pid);
+                let electron_web_content = web_rung && crate::browser::is_electron(pid);
                 let (unconfirmed_note, foreground_next) =
                     unconfirmed_advice(path, is_terminal_target);
 
@@ -515,8 +391,7 @@ impl Tool for TypeTextTool {
                          result via the screenshot."
                     } else {
                         "Nothing confirmed that the text landed: check the screenshot before \
-                         relying on it. For a browser tab use `browser_type` (it drives the \
-                         DOM), `set_value` on the field, or `press_key`; for an embedded web \
+                         relying on it. For a browser tab use `browser_cdp` with Input.insertText, `set_value` on the field, or `press_key`; for an embedded web \
                          view, re-type with the px form (x,y)."
                     };
                     (
@@ -544,11 +419,7 @@ impl Tool for TypeTextTool {
                 } else {
                     ""
                 };
-                ToolResult::text(format!(
-                    "{mark} {char_count} char(s){detail}.{note}{commit_note}{}",
-                    changes.result_suffix()
-                ))
-                .with_structured({
+                changes.result(format!("{mark} {char_count} char(s){detail}.{note}{commit_note}"), {
                     // `effect` mirrors `verified`'s read-back tri-state: a TRUSTED
                     // positive read-back is "confirmed"; an unreadable/unchanged
                     // AXValue, a dropped CGEvent rung, or an Electron AX echo we
@@ -570,7 +441,7 @@ impl Tool for TypeTextTool {
                     }
                     if web_rung {
                         // Web-content AXValue read-back. A real browser TAB → the
-                        // `page` tool (drives the DOM via CDP) is the reliable rung;
+                        // browser_cdp route can reach the DOM directly.
                         // an embedded web view (Electron, no CDP) → the element px
                         // action. It's a renderer/DOM-focus problem, never a
                         // foreground one.
@@ -590,8 +461,7 @@ impl Tool for TypeTextTool {
                                  observed the input (AXValue read-back cannot prove it, and AX \
                                  type_text on a contenteditable is racy). Check the screenshot. To \
                                  be sure, drive the tab's DOM with get_browser_state then \
-                                 browser_type (rich-text editors that discard a one-shot write \
-                                 take its real key events), or write a plain input with \
+                                 browser_cdp with Input.dispatchKeyEvent, or write a plain input with \
                                  set_value, or send keys with press_key.",
                                 )),
                                 _ => None,
@@ -1019,7 +889,7 @@ async fn background_keyboard_policy(
     // The exact window is made key for the key post (see
     // `super::post_keys_to_window`), so a sibling window is not ambiguous.
     let action = super::window_keyboard_action(BackgroundAction::InsertText);
-    let (facts, decision) = match tokio::task::spawn_blocking(move || {
+    let (facts, decision) = match spawn_blocking(move || {
         let element_ptr = element_guard.as_ref().map(|guard| guard.as_ptr());
         let mut source = super::LiveFactSource::new(pid, window_id, element_ptr);
         let (facts, decision, _) = cua_driver_core::background_retry::decide_with_retry(
@@ -1345,36 +1215,68 @@ pub(super) fn window_focus_is_browser_chrome_field(pid: i32, window_id: u32) -> 
 /// typing rung must activate fully (see the browser branch of the rung).
 pub(super) fn is_browser_pid(pid: i32) -> bool {
     let bundle_id = apps::bundle_id_for_pid(pid).unwrap_or_default();
-    crate::browser::browser_js::BrowserJs::supports(&bundle_id) || is_chromium_identity(&bundle_id)
+    bundle_id == "com.apple.Safari" || is_chromium_identity(&bundle_id)
 }
 
 /// Whether `pid` runs a Chromium renderer: a Chrome-family browser or an
 /// Electron app.
 pub(super) fn is_chromium_embedder(pid: i32) -> bool {
     let bundle_id = apps::bundle_id_for_pid(pid).unwrap_or_default();
-    is_chromium_identity(&bundle_id) || crate::browser::electron_js::ElectronJs::is_electron(pid)
+    is_chromium_identity(&bundle_id) || crate::browser::is_electron(pid)
 }
 
-/// Longest text sent as one key pair per character (about 20 ms each, so 40 s): a longer text keeps the
-/// batched Unicode path, whose cost does not grow per character, as before.
-const REAL_KEY_MAX_CHARS: usize = 2000;
+/// How the CGEvent rung packages text into synthetic Unicode keyboard events
+/// for a non-panel target.
+///
+/// Every printable character is carried via `CGEventKeyboardSetUnicodeString`
+/// on key code 0 with zero modifier flags rather than as a bare virtual key
+/// code, so active macOS input methods (such as Pinyin, Japanese, and Korean)
+/// do not compose or convert typed text, and Chromium does not drop ASCII
+/// characters after a window has been frontmost and returned to the
+/// background. Control characters (`\n`, `\r`, `\t`) remain real Return and
+/// Tab keys.
+///
+/// A non-frontmost Chromium browser drops multi-UTF-16-unit `insertText:`
+/// batches (routed through `ImeCommitText` in `RenderWidgetHostViewCocoa`),
+/// whereas single-UTF-16-unit BMP characters are forwarded as `kChar` key
+/// events and land. Non-frontmost Chromium targets therefore always use
+/// [`Self::PerCharacter`], even when `delay_ms == 0`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnicodeTypingMode {
+    /// Batch up to `MAX_UNICODE_UNITS_PER_EVENT` UTF-16 units per event pair
+    /// when `delay_ms == 0`; emit one character per pair when `delay_ms > 0`.
+    BatchedWhenZero,
+    /// Emit one character per event pair even when `delay_ms == 0`.
+    PerCharacter,
+}
 
-/// Whether the CGEvent rung sends each character as its real key code (see
-/// `type_text_while_keys`): only a Chromium browser in the background (no foreground settle) with no
-/// exact-window key loop. A foreground delivery, an Electron app (whose bundle is not a browser's), a
-/// terminal and every other app keep the Unicode payload.
-fn sends_real_key_codes(
-    settle_ms: u64,
-    is_terminal_target: bool,
-    exact_keys_window: Option<u32>,
+/// Select [`UnicodeTypingMode`] for a non-panel target.
+///
+/// Only a Chromium browser whose process is not currently frontmost needs
+/// [`UnicodeTypingMode::PerCharacter`] unconditionally. A frontmost Chromium
+/// browser, terminals, Electron apps, and every other app keep
+/// [`UnicodeTypingMode::BatchedWhenZero`].
+fn unicode_typing_mode(
     bundle_id: &str,
-    chars: usize,
-) -> bool {
-    settle_ms == 0
-        && chars <= REAL_KEY_MAX_CHARS
-        && !is_terminal_target
-        && exact_keys_window.is_none()
-        && is_chromium_identity(bundle_id)
+    is_terminal_target: bool,
+    target_is_frontmost: bool,
+) -> UnicodeTypingMode {
+    if !is_terminal_target && !target_is_frontmost && is_chromium_identity(bundle_id) {
+        UnicodeTypingMode::PerCharacter
+    } else {
+        UnicodeTypingMode::BatchedWhenZero
+    }
+}
+
+fn uses_batched_unicode(mode: UnicodeTypingMode, delay_ms: u64) -> bool {
+    mode == UnicodeTypingMode::BatchedWhenZero && delay_ms == 0
+}
+
+/// Resolve whether `pid` is currently frontmost from the exact-window check
+/// first, falling back to the frontmost PID and failing safe to `false` when
+/// neither is available.
+fn is_target_frontmost(front_matches: Option<bool>, frontmost_pid: Option<i32>, pid: i32) -> bool {
+    front_matches.unwrap_or(frontmost_pid == Some(pid))
 }
 
 pub(crate) fn is_chromium_identity(bundle_id: &str) -> bool {
@@ -1477,37 +1379,64 @@ fn cgevent_type_verified(
 ) -> anyhow::Result<(bool, Option<usize>)> {
     // Every key press first checks that no sibling window holds the focus; a
     // send stopped that way returns how many characters it posted.
-    // A Chromium browser in the background drops Unicode-payload keys on key
-    // code 0 but takes real key codes (see `type_text_while_keys`).
-    let real_keys = sends_real_key_codes(
-        settle_ms,
-        is_terminal_target,
-        exact_keys_window,
-        &bundle_id_of(pid),
-        text.chars().count(),
-    );
-    let send = |text: &str, delay_ms: u64| match exact_keys_window {
-        Some(wid) => {
-            // AX focus and read-back stay with the host even when AppKit
-            // receives the keys. Stop if the particular sheet goes away.
-            let panel = crate::ax::bindings::focused_window_id_of_pid(pid)
-                .filter(|focused| focused.is(wid))
-                .and_then(|focused| {
-                    crate::windows::panel_key_recipient(pid, focused.own)
-                        .map(|recipient| (recipient, focused.own))
-                });
-            let recipient = panel.map_or(pid, |(recipient, _)| recipient);
-            crate::input::keyboard::type_text_while(recipient, text, delay_ms, || match panel {
-                Some((_, sheet)) => crate::ax::bindings::focused_window_id_of_pid(pid)
-                    .is_some_and(|focused| focused.own == sheet && focused.is(wid)),
-                None => !crate::input::skylight::sibling_window_focused(pid, wid),
-            })
+    let bundle_id = (!is_terminal_target).then(|| bundle_id_of(pid));
+    let send = |text: &str, delay_ms: u64| {
+        // AX focus and read-back stay with the host even when AppKit receives
+        // the keys. A sheet the Open and Save Panel Service draws takes them
+        // in that process; stop if the particular sheet goes away.
+        let window = exact_keys_window.or(window_id);
+        let panel = crate::windows::PanelRoute::find(
+            pid,
+            window,
+            /*sheet_only=*/ exact_keys_window.is_none(),
+        );
+        if let Some(route) = panel {
+            return crate::input::keyboard::type_text_while(
+                route.recipient,
+                text,
+                delay_ms,
+                || route.holds(pid, window),
+            )
+            .map(|sent| (sent, delay_ms == 0));
         }
-        None if real_keys => {
-            crate::input::keyboard::type_text_while_keys(pid, text, delay_ms, || true)
-        }
-        None => crate::input::keyboard::type_text_with_delay(pid, text, delay_ms)
-            .map(|()| text.chars().count()),
+        // Read live WindowServer frontmost state right before posting (after
+        // any foreground settle sleep). A non-frontmost Chromium browser drops
+        // multi-UTF-16-unit batches, so it gets one Unicode character per event
+        // pair (see `UnicodeTypingMode`).
+        let bundle_id = bundle_id.as_deref().unwrap_or_default();
+        let target_is_frontmost = if !is_terminal_target && is_chromium_identity(bundle_id) {
+            let front_matches =
+                window.and_then(|wid| crate::input::skylight::front_process_matches(pid, wid));
+            let front_pid = if front_matches.is_none() {
+                apps::frontmost_pid()
+            } else {
+                None
+            };
+            is_target_frontmost(front_matches, front_pid, pid)
+        } else {
+            false
+        };
+        let mode = unicode_typing_mode(bundle_id, is_terminal_target, target_is_frontmost);
+        let batched = uses_batched_unicode(mode, delay_ms);
+        let sent = match (exact_keys_window, mode) {
+            (Some(wid), UnicodeTypingMode::PerCharacter) => {
+                crate::input::keyboard::type_text_while_chars(pid, text, delay_ms, || {
+                    !crate::input::skylight::sibling_window_focused(pid, wid)
+                })?
+            }
+            (Some(wid), UnicodeTypingMode::BatchedWhenZero) => {
+                crate::input::keyboard::type_text_while(pid, text, delay_ms, || {
+                    !crate::input::skylight::sibling_window_focused(pid, wid)
+                })?
+            }
+            (None, UnicodeTypingMode::PerCharacter) => {
+                crate::input::keyboard::type_text_while_chars(pid, text, delay_ms, || true)?
+            }
+            (None, UnicodeTypingMode::BatchedWhenZero) => {
+                crate::input::keyboard::type_text_while(pid, text, delay_ms, || true)?
+            }
+        };
+        Ok((sent, batched))
     };
     // Focus the target element so the keystrokes land in IT. Critical in
     // foreground mode: a freshly-fronted window's keyboard focus may be on the
@@ -1549,7 +1478,7 @@ fn cgevent_type_verified(
         // AppKit can install another first responder during the settle.
         confirm_key_focus()?;
     }
-    let sent = send(text, delay_ms)?;
+    let (sent, batched) = send(text, delay_ms)?;
     if let Some(wid) = exact_keys_window.filter(|_| sent < text.chars().count()) {
         return Err(crate::input::skylight::sibling_focus_refusal(
             pid,
@@ -1557,7 +1486,6 @@ fn cgevent_type_verified(
             sent > 0,
         ));
     }
-    let batched = delay_ms == 0;
 
     // CGEvent posting is asynchronous with respect to the renderer. In
     // particular, Chromium can acknowledge the posting process while a long
@@ -1591,7 +1519,7 @@ fn cgevent_type_verified(
                 return Ok(outcome);
             }
             let tail: String = text.chars().skip(done).collect();
-            let sent = send(&tail, RETYPE_TAIL_DELAY_MS)?;
+            let (sent, _) = send(&tail, RETYPE_TAIL_DELAY_MS)?;
             if let Some(wid) = exact_keys_window.filter(|_| sent < tail.chars().count()) {
                 return Err(crate::input::skylight::sibling_focus_refusal(
                     pid, wid, true,
@@ -1629,7 +1557,7 @@ fn retype_from(
     let (false, Some(done)) = outcome else {
         return None;
     };
-    (done < total && !is_terminal_target && !is_web()).then_some(done)
+    (done > 0 && done < total && !is_terminal_target && !is_web()).then_some(done)
 }
 
 fn appends_prefix(before: Option<&str>, after: Option<&str>, text: &str, done: usize) -> bool {
@@ -1930,15 +1858,36 @@ fn type_text_in_key_window(
             ),
             None => Ok(()),
         };
-        let do_type = |element: Option<(usize, Option<usize>)>, exact_keys_window: Option<u32>| {
+        let prepare_key_target = |element: Option<(usize, Option<usize>)>| -> anyhow::Result<()> {
             ensure_enabled()?;
+            let confirm_key_focus = || {
+                crate::input::ax_actions::with_confirmed_key_focus(
+                    element.map(|(ptr, _)| ptr),
+                    |ptr| {
+                        let _ = crate::input::ax_actions::focus_element(ptr);
+                        Ok(())
+                    },
+                    |ptr| crate::input::ax_actions::element_has_keyboard_focus(pid, ptr),
+                    || Ok(()),
+                )
+            };
+            confirm_key_focus()?;
+            if foreground_settle_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(foreground_settle_ms));
+                confirm_key_focus()?;
+            }
+            Ok(())
+        };
+        let do_type = |element: Option<(usize, Option<usize>)>,
+                       settle_ms: u64,
+                       exact_keys_window: Option<u32>| {
             cgevent_type_verified(
                 pid,
                 text,
                 delay_ms,
                 before.as_deref(),
                 element,
-                foreground_settle_ms,
+                settle_ms,
                 window_id,
                 is_terminal_target,
                 exact_keys_window,
@@ -1953,31 +1902,11 @@ fn type_text_in_key_window(
                 // (Screen Sharing). The explicit foreground rung may
                 // safely use the global HID queue while the exact target is
                 // guarded and restored.
-                crate::input::skylight::with_foreground_hid_activation(
+                crate::input::skylight::with_foreground_hid_activation_prepared(
                     pid as libc::pid_t,
                     wid,
-                    || {
-                        ensure_enabled()?;
-                        // Physical keys reach whichever field has focus, so an
-                        // addressed field must be confirmed focused first.
-                        crate::input::ax_actions::with_confirmed_key_focus(
-                            element_ptr_and_idx.map(|(ptr, _)| ptr),
-                            crate::input::ax_actions::focus_element,
-                            |target| {
-                                crate::input::ax_actions::element_has_keyboard_focus(pid, target)
-                            },
-                            || {
-                                if foreground_settle_ms > 0 {
-                                    std::thread::sleep(std::time::Duration::from_millis(
-                                        foreground_settle_ms,
-                                    ));
-                                }
-                                crate::input::keyboard::type_text_physical_global(
-                                    prompt, text, delay_ms,
-                                )
-                            },
-                        )
-                    },
+                    || prepare_key_target(element_ptr_and_idx),
+                    || crate::input::keyboard::type_text_physical_global(prompt, text, delay_ms),
                 )?;
                 ((false, None), true)
             }
@@ -1995,7 +1924,8 @@ fn type_text_in_key_window(
                 // then ask the previous app to take activation back. macOS may
                 // refuse that from a background process and leave the browser
                 // front, as it already did after a foreground omnibox Return.
-                let previous_pid = apps::frontmost_pid().filter(|previous| *previous != pid);
+                let previous_pid =
+                    crate::focus_guard::prior_front().filter(|previous| *previous != pid);
                 let remembered = match element_ptr_and_idx {
                     Some(_) => None,
                     None => unsafe { crate::ax::exact_target::focused_element_in_window(pid, wid) },
@@ -2004,22 +1934,30 @@ fn type_text_in_key_window(
                 // part of what activation resets: keep it too.
                 let selection = remembered
                     .and_then(|element| unsafe { copy_raw_attr(element, SELECTED_RANGE) });
-                super::bring_to_front::activate_exact_window_blocking(pid, wid);
-                await_front_settled(pid, wid);
+                if !cua_driver_core::desktop_state::DesktopMode::foreground() {
+                    super::bring_to_front::activate_exact_window_blocking(pid, wid);
+                    await_front_settled(pid, wid);
+                }
                 let mut typed_delivery = (false, None);
-                let fronted =
-                    crate::input::skylight::with_foreground_assist(pid as libc::pid_t, wid, || {
+                let fronted = crate::input::skylight::with_foreground_assist_prepared(
+                    pid as libc::pid_t,
+                    wid,
+                    || {
                         if let Some(element) = remembered {
                             let _ = crate::input::ax_actions::focus_element(element as usize);
                             if let Some(selection) = selection {
                                 unsafe { set_raw_attr(element, SELECTED_RANGE, selection) };
                             }
                         }
+                        prepare_key_target(element_ptr_and_idx)
+                    },
+                    || {
                         // The remembered field is focused again; the read-back
                         // follows the focused element.
-                        typed_delivery = do_type(element_ptr_and_idx, Some(wid))?;
+                        typed_delivery = do_type(element_ptr_and_idx, 0, Some(wid))?;
                         Ok(())
-                    });
+                    },
+                );
                 unsafe {
                     if let Some(selection) = selection {
                         CFRelease(selection);
@@ -2040,7 +1978,7 @@ fn type_text_in_key_window(
                 // the keystrokes still ran, just as background input). Either
                 // way no key is sent while a sibling window keeps the focus.
                 let mut typed_delivery = (false, None);
-                let fronted = crate::input::skylight::with_foreground_assist(
+                let fronted = crate::input::skylight::with_foreground_assist_prepared(
                     pid as libc::pid_t,
                     wid,
                     || {
@@ -2049,14 +1987,23 @@ fn type_text_in_key_window(
                         if crate::input::skylight::sibling_window_focused(pid, wid) {
                             crate::input::skylight::focus_exact_window(pid, wid);
                         }
-                        typed_delivery = do_type(element_ptr_and_idx, Some(wid))?;
+                        prepare_key_target(element_ptr_and_idx)
+                    },
+                    || {
+                        typed_delivery = do_type(element_ptr_and_idx, 0, Some(wid))?;
                         Ok(())
                     },
                 )?;
                 (typed_delivery, fronted)
             }
             // No window to front — best-effort background keystrokes instead.
-            None => (do_type(element_ptr_and_idx, None)?, false),
+            None => {
+                ensure_enabled()?;
+                (
+                    do_type(element_ptr_and_idx, foreground_settle_ms, None)?,
+                    false,
+                )
+            }
         };
         // Only claim the `_fg` path when a front actually happened; when no
         // foregrounding occurred (no window, or SPIs unavailable) these were
@@ -2120,29 +2067,47 @@ fn type_text_in_key_window(
     // selection to another file, and the next Return renamed the wrong
     // item). Refuse before anything is sent.
     if !explicit_target && window_id.is_some() {
-        let accepts_text = match ax_target {
-            Some((element, owns, _)) => unsafe {
-                let role = copy_string_attr(element, "AXRole").unwrap_or_default();
-                if focused_accepts_text(element, &role) {
-                    true
-                } else if owns
-                    && role == "AXWindow"
-                    && canvas_window_accepts_keys(key_window_confirmed, &bundle_id_of(pid), element)
-                {
-                    // The canvas has no AX insertion target. Keep the caret and
-                    // take the same key route as a window with absent focus.
-                    CFRelease(element as _);
-                    ax_target = None;
-                    true
-                } else {
-                    (is_editor_surface_role(&role)
-                        && editor_surface_accepts_keys(&role, &bundle_id_of(pid)))
-                        || target_in_web_area(pid, Some((element as usize, None)), window_id)
-                }
-            },
-            // No focused element, but the window is the confirmed key window:
-            // post the keys to it, as press_key does.
-            None => unfocused_window_accepts_keys(key_window_confirmed, &bundle_id_of(pid)),
+        // A sheet the Open and Save Panel Service draws has its field in that
+        // process, so the app's own focus is no evidence about where the keys
+        // go. They go to the service; the service's focus is what counts.
+        let panel_takes_keys = crate::windows::PanelRoute::find(pid, window_id, true)
+            .is_some_and(|route| panel_focus_may_take_text(route.recipient));
+        if panel_takes_keys {
+            if let Some((element, true, _)) = ax_target.take() {
+                unsafe { CFRelease(element as _) };
+            }
+        }
+        let accepts_text = if panel_takes_keys {
+            true
+        } else {
+            match ax_target {
+                Some((element, owns, _)) => unsafe {
+                    let role = copy_string_attr(element, "AXRole").unwrap_or_default();
+                    if focused_accepts_text(element, &role) {
+                        true
+                    } else if owns
+                        && role == "AXWindow"
+                        && canvas_window_accepts_keys(
+                            key_window_confirmed,
+                            &bundle_id_of(pid),
+                            element,
+                        )
+                    {
+                        // The canvas has no AX insertion target. Keep the caret and
+                        // take the same key route as a window with absent focus.
+                        CFRelease(element as _);
+                        ax_target = None;
+                        true
+                    } else {
+                        (is_editor_surface_role(&role)
+                            && editor_surface_accepts_keys(&role, &bundle_id_of(pid)))
+                            || target_in_web_area(pid, Some((element as usize, None)), window_id)
+                    }
+                },
+                // No focused element, but the window is the confirmed key window:
+                // post the keys to it, as press_key does.
+                None => unfocused_window_accepts_keys(key_window_confirmed, &bundle_id_of(pid)),
+            }
         };
         if !accepts_text {
             if let Some((element, true, _)) = ax_target {
@@ -2759,6 +2724,23 @@ fn editor_surface_accepts_keys(role: &str, bundle_id: &str) -> bool {
     is_editor_surface_role(role) && !is_item_browser_app(bundle_id)
 }
 
+/// Whether the keys for a panel service may type: its focused field takes
+/// text, or it reports no focus to judge by. Only a focus that is known not to
+/// take text (a file list, where keys would select by name) refuses.
+fn panel_focus_may_take_text(recipient: i32) -> bool {
+    unsafe {
+        match focused_element_of_pid(recipient) {
+            Some(element) => {
+                let role = copy_string_attr(element, "AXRole").unwrap_or_default();
+                let takes = focused_accepts_text(element, &role);
+                CFRelease(element as _);
+                takes
+            }
+            None => true,
+        }
+    }
+}
+
 const NO_FOCUSED_TEXT_INPUT: &str = "no_focused_text_input";
 
 fn no_focused_text_input_refusal(
@@ -3020,40 +3002,85 @@ mod tests {
         assert!(super::chromium_native_field_submit_refusal(false, "example.com\n").is_none());
     }
 
-    /// `page` is read-only now: a browser tab's typing is steered to the tools that write.
     #[test]
-    fn the_description_steers_a_browser_tab_to_the_tools_that_write() {
-        let description = &super::def().description;
-        assert!(!description.contains("`page` tool"), "{description}");
-        for tool in ["browser_type", "set_value", "press_key"] {
-            assert!(description.contains(tool), "{tool}: {description}");
+    fn only_a_non_frontmost_chromium_browser_forces_per_character_unicode() {
+        for id in [
+            "com.google.Chrome",
+            "com.google.Chrome.canary",
+            "org.chromium.Chromium",
+            "com.brave.Browser",
+            "com.microsoft.edgemac",
+            "com.vivaldi.Vivaldi",
+            "com.operasoftware.Opera",
+            "org.alex313031.thorium",
+        ] {
+            // Non-frontmost Chromium browsers drop multi-UTF-16-unit batches,
+            // so they use one Unicode character per event pair.
+            assert_eq!(
+                super::unicode_typing_mode(id, false, false),
+                super::UnicodeTypingMode::PerCharacter,
+                "background {id}"
+            );
+            // Frontmost Chromium browsers accept batched Unicode payloads (and
+            // never emit bare virtual key codes that an active IME would convert).
+            assert_eq!(
+                super::unicode_typing_mode(id, false, true),
+                super::UnicodeTypingMode::BatchedWhenZero,
+                "frontmost {id}"
+            );
+        }
+        // Terminals, Electron apps, and every other app keep batched-when-zero
+        // regardless of frontmost state.
+        for frontmost in [false, true] {
+            assert_eq!(
+                super::unicode_typing_mode("com.google.Chrome", true, frontmost),
+                super::UnicodeTypingMode::BatchedWhenZero
+            );
+            for id in [
+                "com.github.Electron",
+                "com.microsoft.VSCode",
+                "com.tinyspeck.slackmacgap",
+                "com.apple.Safari",
+                "com.apple.TextEdit",
+                "org.mozilla.firefox",
+                "",
+            ] {
+                assert_eq!(
+                    super::unicode_typing_mode(id, false, frontmost),
+                    super::UnicodeTypingMode::BatchedWhenZero,
+                    "frontmost={frontmost} {id}"
+                );
+            }
         }
     }
 
     #[test]
-    fn only_a_background_chromium_browser_gets_real_key_codes() {
-        let chrome = "com.google.Chrome";
-        assert!(super::sends_real_key_codes(0, false, None, chrome, 5));
-        // Foreground delivery settles after fronting: unchanged.
-        assert!(!super::sends_real_key_codes(250, false, None, chrome, 5));
-        // The exact-window key loop and terminals keep their own paths.
-        assert!(!super::sends_real_key_codes(0, false, Some(7), chrome, 5));
-        assert!(!super::sends_real_key_codes(0, true, None, chrome, 5));
-        // A very long text keeps the batched Unicode path (its cost does not grow per character).
-        assert!(super::sends_real_key_codes(0, false, None, chrome, 2000));
-        assert!(!super::sends_real_key_codes(0, false, None, chrome, 2001));
-        // Electron apps and every other app: unchanged.
-        for id in [
-            "com.github.Electron",
-            "com.microsoft.VSCode",
-            "com.tinyspeck.slackmacgap",
-            "com.apple.Safari",
-            "com.apple.TextEdit",
-            "org.mozilla.firefox",
-            "",
-        ] {
-            assert!(!super::sends_real_key_codes(0, false, None, id, 5), "{id}");
+    fn uses_batched_unicode_only_when_mode_and_delay_allow() {
+        assert!(super::uses_batched_unicode(
+            super::UnicodeTypingMode::BatchedWhenZero,
+            0
+        ));
+        for delay in [1, 20, 30] {
+            assert!(!super::uses_batched_unicode(
+                super::UnicodeTypingMode::BatchedWhenZero,
+                delay
+            ));
         }
+        for delay in [0, 1, 20, 30] {
+            assert!(!super::uses_batched_unicode(
+                super::UnicodeTypingMode::PerCharacter,
+                delay
+            ));
+        }
+    }
+
+    #[test]
+    fn frontmost_resolution_prefers_exact_window_and_fails_safe_when_unknown() {
+        assert!(super::is_target_frontmost(Some(true), Some(99), 42));
+        assert!(!super::is_target_frontmost(Some(false), Some(42), 42));
+        assert!(super::is_target_frontmost(None, Some(42), 42));
+        assert!(!super::is_target_frontmost(None, Some(99), 42));
+        assert!(!super::is_target_frontmost(None, None, 42));
     }
 
     #[test]
@@ -3079,14 +3106,6 @@ mod tests {
     }
 
     use super::*;
-
-    #[test]
-    fn locked_input_is_an_advertised_boolean() {
-        assert_eq!(
-            def().input_schema["properties"]["locked_input"]["type"],
-            "boolean"
-        );
-    }
 
     /// A semantic-only policy must refuse the terminal short-circuit before
     /// any CGEvent is posted: terminals have no semantic AX rung, so nothing
@@ -3586,7 +3605,7 @@ mod tests {
         assert_eq!(retype_from((false, Some(5)), 5, false, || false), None);
         assert_eq!(retype_from((true, Some(5)), 5, false, || false), None);
         assert_eq!(retype_from((false, None), 5, false, || false), None);
-        assert_eq!(retype_from((false, Some(0)), 5, false, || false), Some(0));
+        assert_eq!(retype_from((false, Some(0)), 5, false, || false), None);
         assert!(appends_prefix(Some("ab"), Some("ab"), "cde", 0));
         assert!(!appends_prefix(Some("ab"), Some("aX"), "cde", 0));
     }
@@ -3799,15 +3818,6 @@ mod tests {
             ),
             (false, None),
         );
-    }
-
-    #[test]
-    fn path_constants_are_stable_tokens() {
-        // These string constants are part of the structured-response
-        // contract; freezing them here makes the contract a unit test.
-        assert_eq!(PATH_AX, "ax");
-        assert_eq!(PATH_KEY_EVENTS, "key_events");
-        assert_eq!(PATH_KEY_EVENTS_FG, "key_events_fg");
     }
 
     #[test]

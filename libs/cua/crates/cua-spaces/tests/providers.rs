@@ -373,13 +373,33 @@ async fn an_interrupted_local_create_is_registered_or_preserved() {
     };
     let (s1, s2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let spaces = spaces_on(&good, s1.path());
-    let journal = |name: &str, pid: u32| {
+    let now_unix = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    };
+    let journal = |name: &str, pid: u32, started: u64, fresh_made: bool| {
         let dir = spaces.home_dir().join("creating");
         std::fs::create_dir_all(&dir).unwrap();
+        let made = if fresh_made {
+            serde_json::json!([{"type": "local_sandbox", "name": name, "fresh": true}])
+        } else {
+            serde_json::json!([])
+        };
         std::fs::write(
             dir.join(format!("{name}.json")),
-            serde_json::json!({"name": name, "token": "t0k", "pid": pid, "spacesd": true, "started": 0})
-                .to_string(),
+            serde_json::json!({
+                "kind": "local",
+                "id": format!("local:{name}"),
+                "name": name,
+                "token": "t0k",
+                "pid": pid,
+                "spacesd": true,
+                "started": started,
+                "made": made,
+            })
+            .to_string(),
         )
         .unwrap();
     };
@@ -406,29 +426,26 @@ async fn an_interrupted_local_create_is_registered_or_preserved() {
     assert_eq!(std::fs::read_dir(&creating).unwrap().count(), 0);
 
     // The daemon died after starting "half" and before registering it.
-    spaces
-        .sandboxes()
-        .create(
-            CreateOptions::new(
-                ProviderKind::Local,
-                "cua-e2e-local/linux:docker-local-arm64",
-            )
-            .name("half"),
-        )
-        .await
-        .unwrap();
-    journal("half", dead_pid);
+    let half_started = now_unix();
+    let mut half_opts = CreateOptions::new(
+        ProviderKind::Local,
+        "cua-e2e-local/linux:docker-local-arm64",
+    )
+    .name("half");
+    half_opts.env_token = Some("t0k".into());
+    spaces.sandboxes().create(half_opts).await.unwrap();
+    journal("half", dead_pid, half_started, true);
     // Nothing was started for "early"; "busy" belongs to a live process.
-    journal("early", dead_pid);
+    journal("early", dead_pid, half_started, false);
     // "cut" was started by the runtime but never recorded (the daemon died
     // inside the create).
     good.running.lock().unwrap().insert("cut".into(), true);
-    journal("cut", dead_pid);
+    journal("cut", dead_pid, half_started, true);
     let mut live = std::process::Command::new("sleep")
         .arg("30")
         .spawn()
         .unwrap();
-    journal("busy", live.id());
+    journal("busy", live.id(), half_started, true);
     assert!(!spaces.list().unwrap().iter().any(|s| s.id == "local:half"));
 
     let got = spaces
@@ -473,19 +490,16 @@ async fn an_interrupted_local_create_is_registered_or_preserved() {
 
     // A sandbox whose cua-spacesd never answers retains its resource and journal.
     let spaces2 = spaces_on(&bad, s2.path());
-    spaces2
-        .sandboxes()
-        .create(
-            CreateOptions::new(
-                ProviderKind::Local,
-                "cua-e2e-local/linux:docker-local-arm64",
-            )
-            .name("mute"),
-        )
-        .await
-        .unwrap();
+    let mute_started = now_unix();
+    let mut mute_opts = CreateOptions::new(
+        ProviderKind::Local,
+        "cua-e2e-local/linux:docker-local-arm64",
+    )
+    .name("mute");
+    mute_opts.env_token = Some("t0k".into());
+    spaces2.sandboxes().create(mute_opts).await.unwrap();
     std::fs::remove_file(creating.join("busy.json")).unwrap();
-    journal("mute", dead_pid);
+    journal("mute", dead_pid, mute_started, true);
     let got = spaces2
         .recover_interrupted_creates(Duration::from_secs(2))
         .await;

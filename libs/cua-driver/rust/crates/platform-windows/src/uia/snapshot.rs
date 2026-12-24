@@ -19,25 +19,6 @@ pub struct RetainedElement {
     pub read_while_minimized: bool,
 }
 
-#[cfg(test)]
-impl RetainedElement {
-    pub(crate) fn detached(
-        kind: SnapshotKind,
-        center: (i32, i32),
-        read_while_minimized: bool,
-    ) -> Self {
-        Self {
-            ptr: 0,
-            kind,
-            center,
-            rect: None,
-            msaa_role: None,
-            in_web_content: false,
-            read_while_minimized,
-        }
-    }
-}
-
 impl RetainedElement {
     pub fn as_ptr(&self) -> usize {
         self.ptr
@@ -55,6 +36,22 @@ impl RetainedElement {
         let result = unsafe { element.SetFocus() };
         std::mem::forget(element);
         result.map_err(|e| anyhow::anyhow!("UIA SetFocus failed: {e}"))
+    }
+
+    /// The native control associated with the snapshot's rectangle. Looking
+    /// it up by point now could silently substitute a newly covering sibling.
+    pub(crate) fn cached_native_window_handle(&self) -> Option<u64> {
+        if !self.is_uia() || self.ptr == 0 {
+            return None;
+        }
+        // SAFETY: this retained reference owns the interface for the call.
+        let element = std::mem::ManuallyDrop::new(unsafe {
+            IUIAutomationElement::from_raw(self.ptr as *mut _)
+        });
+        unsafe { element.CachedNativeWindowHandle() }
+            .ok()
+            .filter(|handle| !handle.0.is_null())
+            .map(|handle| handle.0 as u64)
     }
 
     /// Read the admitted element's own HWND without asking its provider to focus.
@@ -195,6 +192,7 @@ pub enum SnapshotKind {
     Msaa,
 }
 
+#[derive(Default)]
 pub struct UiaSnapshot {
     elements: Vec<RetainedElement>,
 }

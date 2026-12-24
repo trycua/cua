@@ -23037,7 +23037,7 @@ public struct AppMachinePageRow: Equatable, Hashable {
      */
     public var os: String
     /**
-     * `local` (this machine) or `relay`.
+     * `local` (this machine), `relay`, or `direct`.
      */
     public var via: String
     /**
@@ -23101,7 +23101,7 @@ public struct AppMachinePageRow: Equatable, Hashable {
          * `macos`, `linux`, `windows`, or empty when unknown.
          */os: String,
         /**
-         * `local` (this machine) or `relay`.
+         * `local` (this machine), `relay`, or `direct`.
          */via: String,
         /**
          * The machine this app runs on.

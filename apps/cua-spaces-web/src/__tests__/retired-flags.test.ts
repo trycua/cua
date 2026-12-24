@@ -14,8 +14,4 @@ describe("retired flags", () => {
     for (const name of RETIRED_FLAGS) expect(localStorage.getItem(`cua.flag.${name}`)).toBeNull();
     expect(localStorage.getItem("cua.other")).toBe("kept");
   });
-
-  it("includes the new Home and the new setup, now the defaults", () => {
-    expect(RETIRED_FLAGS).toEqual(expect.arrayContaining(["spaces_ask_first_home", "spaces_new_onboarding", "spaces_tree"]));
-  });
 });

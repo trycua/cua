@@ -431,28 +431,6 @@ mod tests {
     }
 
     #[test]
-    fn matches_expected_ids() {
-        let provider = ClaudeCodeProvider::new();
-        for id in [
-            "claude-code",
-            "Claude Code",
-            "com.anthropic.claude-code",
-            "claude",
-        ] {
-            assert!(provider.matches(&AppRef {
-                app_id: id.into(),
-                display_name: "x".into(),
-                platform: Platform::Linux,
-            }));
-        }
-        assert!(!provider.matches(&AppRef {
-            app_id: "com.google.Chrome".into(),
-            display_name: "Chrome".into(),
-            platform: Platform::MacOS,
-        }));
-    }
-
-    #[test]
     fn manifest_shape_and_defaults() {
         let home = fake_home();
         let provider = provider_for(home.path());

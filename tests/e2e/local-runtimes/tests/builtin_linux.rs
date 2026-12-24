@@ -176,19 +176,19 @@ async fn a_linux_space_on_the_builtin_runtime() {
     let (tools, _) = space.list_tools(None).await.expect("driver tools");
     let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
     eprintln!("{} driver tools: {names:?}", names.len());
-    assert!(names.contains(&"get_desktop_state") && names.contains(&"move_cursor"));
+    assert!(names.contains(&"get_desktop_state") && names.contains(&"click"));
     let args = |v: Value| v.as_object().cloned().unwrap();
     let desktop = json!({"kind": "desktop", "display_id": "primary"});
     // Computer use: move the pointer, check it moved from inside the guest.
     let moved = space
         .call_tool(
             None,
-            "move_cursor",
-            args(json!({"x": 211, "y": 157, "target": desktop})),
+            "click",
+            args(json!({"button": "none", "x": 211, "y": 157, "target": desktop})),
             Some(Duration::from_secs(60)),
         )
         .await
-        .expect("move_cursor");
+        .expect("click");
     assert!(!moved.is_error, "{:?}", moved.content);
     let pointer = space
         .bash(

@@ -1,91 +1,63 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use async_trait::async_trait;
-use cua_driver_core::{
-    protocol::ToolResult,
-    tool::{Tool, ToolDef},
-};
+use cua_driver_core::protocol::ToolResult;
 use serde_json::{json, Value};
+
+#[cfg(test)]
 use std::sync::Arc;
 
 use crate::atspi::native::{OptionPick, OptionPickSent};
 
+#[cfg(test)]
+use super::impl_::ToolState;
 use super::impl_::{
-    attach_focus_guard, background_virtual_key, background_virtual_text, foreground_budget,
-    input_error_result, non_ax_escalation, position_named_session_keyboard_cursor,
-    prove_token_element, refuse_if_disabled, resolve_cursor_key, resolve_element_local_coords,
-    spawn_blocking_bounded, stale_observed_element, values_agree, window_local_to_screen,
-    with_cleanup_warning, x11_pixel_click_no_focus_steal, ToolState,
+    atspi_write, attach_focus_guard, background_virtual_key, background_virtual_text,
+    foreground_budget, input_error_result, keys_refused_while_action_runs, non_ax_escalation,
+    position_named_session_keyboard_cursor, prove_token_element, refuse_if_disabled,
+    resolve_cursor_key, resolve_element_local_coords, spawn_blocking_bounded,
+    stale_observed_element, values_agree, window_local_to_screen, with_cleanup_warning,
+    x11_pixel_click_no_focus_steal,
 };
 
-// ── set_value ─────────────────────────────────────────────────────────────────
-
-pub struct SetValueTool {
-    pub(crate) state: Arc<ToolState>,
-}
-static SV_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
-
-#[async_trait]
-impl Tool for SetValueTool {
-    fn def(&self) -> &ToolDef {
-        SV_DEF.get_or_init(|| ToolDef {
-            name: "set_value".into(),
-            description: "Set value of an AT-SPI element via SetValue action.".into(),
-            input_schema: json!({
-                "type":"object","required":["value"],"properties":{
-                    "session": cua_driver_core::tool_schema::session_schema(),
-                    "pid":{"type":"integer","description":"Target process ID. Optional with element_token (the token carries the pid)."},
-                    "window_id":{"type":"integer","description":"Omit when element_token is supplied (the token carries it)."},
-                    "element_token": cua_driver_core::tool_schema::element_token_schema(),
-                    "value":{"type":"string","description":"New value. Written through AT-SPI EditableText/Value when the element exposes them; otherwise (GTK2 spin scales, VCL spin buttons) the field is clicked with the session's real pointer, its text selected and replaced through the virtual keyboard and committed with Tab, then read back."},
-                    "delivery_mode": crate::input::delivery::delivery_mode_schema()
-                },"additionalProperties":false
-            }),
-            read_only: false, destructive: true, idempotent: false, open_world: true,
-        })
-    }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
-        use cua_driver_core::tool_args::ArgsExt;
-        let pid = match args.require_u32("pid") {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
-        let value = match args.get("value") {
-            Some(Value::String(text)) => text.clone(),
-            Some(Value::Number(number)) => number.to_string(),
-            _ => {
-                return ToolResult::error("set_value: 'value' must be a string or a number.")
-                    .with_structured(json!({ "code": "invalid_arguments" }))
+impl super::backend::Native {
+    pub(super) async fn deliver_set_value(
+        &self,
+        input: cua_driver_core::os_backend::Input<Self, String>,
+    ) -> ToolResult {
+        let cua_driver_core::os_backend::Input {
+            args,
+            action: value,
+            pid,
+            element: resolved,
+            delivery,
+            ..
+        } = input;
+        let xid = match &resolved {
+            cua_driver_core::element_token::ResolvedElement::Element { window_id, .. } => {
+                *window_id
             }
+            _ => unreachable!("set_value validates element_token"),
         };
-        let resolved = match self.state.snapshots.resolve(pid as i32, &args) {
-            Ok(r) => r,
-            Err(e) => return e,
-        };
+        if let Some(refusal) = keys_refused_while_action_runs(pid, xid).await {
+            return refusal;
+        }
         let token = match prove_token_element(pid, &resolved, "set_value").await {
-            Ok(token) => token,
+            Ok(Some(token)) => token,
+            Ok(None) => {
+                return ToolResult::error(
+                    "set_value requires element_token to address the target element.",
+                )
+            }
             Err(refusal) => return refusal,
         };
         if let Some(refusal) = refuse_if_disabled(pid, &resolved, "set_value").await {
             return refusal;
         }
-        let (token, xid) = match (token, &resolved) {
-            (
-                Some(token),
-                cua_driver_core::element_token::ResolvedElement::Element { window_id, .. },
-            ) => (token, *window_id),
-            _ => {
-                return ToolResult::error(
-                    "set_value requires element_token to address the target element.",
-                )
-            }
-        };
         let idx = token.index;
         let value_for_task = value.clone();
         let xid_opt = Some(xid);
-        let delivery = crate::input::delivery::DeliveryMode::from_args(&args);
+
         let cursor_id = resolve_cursor_key(&args);
         position_named_session_keyboard_cursor(
             &self.state,
@@ -99,33 +71,48 @@ impl Tool for SetValueTool {
         .await;
         // 1. Focus-free accessibility write on the exact snapshot object.
         let target = token.clone();
-        let ax = spawn_blocking_bounded("set_value", foreground_budget(0), move || {
-            crate::atspi::set_value_token(pid, &target, &value_for_task)
-        })
-        .await;
+        let (ax, guard) = match atspi_write(
+            "set_value",
+            foreground_budget(0),
+            delivery,
+            pid,
+            xid,
+            move || crate::atspi::write_token_value(pid, &target, &value_for_task),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(error) => return error,
+        };
         let ax_error = match ax {
-            Ok(Ok(())) => {
+            Ok(option) => {
                 let target = token.clone();
-                let readback =
-                    tokio::task::spawn_blocking(move || crate::atspi::read_value_token(&target))
-                        .await
-                        .ok()
-                        .flatten();
-                return set_value_result(idx, &value, "ax", readback, None);
+                let readback = cua_driver_core::desktop_state::spawn_blocking(move || {
+                    crate::atspi::read_value_token(&target)
+                })
+                .await
+                .ok()
+                .flatten();
+                return set_value_result(
+                    idx,
+                    option.as_deref().unwrap_or(&value),
+                    "ax",
+                    readback,
+                    guard.as_ref(),
+                );
             }
-            Ok(Err(error)) if crate::atspi::native::is_no_value_route(&error) => error,
-            Ok(Err(error)) if crate::atspi::native::is_no_such_option(&error) => {
+            Err(error) if crate::atspi::native::is_no_value_route(&error) => error,
+            Err(error) if crate::atspi::native::is_no_such_option(&error) => {
                 return no_such_option_result(idx, &error)
             }
-            Ok(Err(error)) if error.is::<OptionPickSent>() => {
+            Err(error) if error.is::<OptionPickSent>() => {
                 let readback = read_back(token).await;
                 return pick_sent_result(idx, &value, "ax", readback, &error);
             }
-            Ok(Err(error)) => {
+            Err(error) => {
                 return stale_observed_element("set_value", idx, &error)
                     .unwrap_or_else(|| input_error_result(error))
             }
-            Err(error) => return ToolResult::error(format!("Task error: {error}")),
         };
         // 2. No accessibility write route. A combo box is opened with a click
         //    and the option picked from its popup (whose items only exist and
@@ -184,7 +171,7 @@ impl Tool for SetValueTool {
                     let (sx, sy) = window_local_to_screen(win, lx, ly)?;
                     crate::interaction::with_x11_foreground(
                         win,
-                        crate::input::ForegroundOptions::pointer(),
+                        crate::input::ForegroundOptions::keyboard(),
                         crate::interaction::session_policy().menu,
                         || {
                             crate::input::send_click_xtest_desktop(
@@ -223,11 +210,12 @@ impl Tool for SetValueTool {
             Ok(Ok((guard, warning))) => {
                 // Let the toolkit commit on focus-out before reading back.
                 tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-                let readback =
-                    tokio::task::spawn_blocking(move || crate::atspi::read_value_token(&token))
-                        .await
-                        .ok()
-                        .flatten();
+                let readback = cua_driver_core::desktop_state::spawn_blocking(move || {
+                    crate::atspi::read_value_token(&token)
+                })
+                .await
+                .ok()
+                .flatten();
                 let result = set_value_result(
                     idx,
                     &value,
@@ -402,7 +390,7 @@ fn pick_listed_option(
 }
 
 async fn read_back(token: crate::atspi::TokenElement) -> Option<String> {
-    tokio::task::spawn_blocking(move || crate::atspi::read_value_token(&token))
+    cua_driver_core::desktop_state::spawn_blocking(move || crate::atspi::read_value_token(&token))
         .await
         .ok()
         .flatten()
@@ -461,27 +449,26 @@ fn set_value_result(
         "verified": verified,
         "effect": if verified { "confirmed" } else if readback.is_some() { "suspected_noop" } else { "unverifiable" },
     });
-    let mut text = format!("Set value of element [{idx}] to '{value}' (path={path})");
+    let mut text = format!("Set [{idx}] to '{value}' (path={path})");
     match readback {
         Some(seen) if normalised_path => {
             structured["readback"] = json!(seen);
             text.push_str(&format!(
-                "; the field reads back '{seen}': a file chooser navigated to the path's \
-                 directory and kept the file name (the write committed)."
+                ". File chooser changed directory and kept '{seen}' (committed)."
             ));
         }
-        Some(seen) if verified => text.push_str(&format!("; read back '{seen}'.")),
+        Some(seen) if seen == value => text.push_str(". Readback matched."),
+        Some(seen) if verified => text.push_str(&format!(". Read back '{seen}'.")),
         Some(seen) => {
             structured["readback"] = json!(seen);
             structured["escalation"] = non_ax_escalation();
             text.push_str(&format!(
-                "; but the element reads back '{seen}' — the write may not have committed. \
-                 Confirm with get_window_state or a screenshot."
+                ". Read back '{seen}'. Commit uncertain. Check get_window_state."
             ));
         }
         None => {
             structured["readback"] = Value::Null;
-            text.push_str("; not verified — confirm with get_window_state.");
+            text.push_str(". Unconfirmed. Check get_window_state.");
         }
     }
     attach_focus_guard(ToolResult::text(text).with_structured(structured), guard)
@@ -620,5 +607,123 @@ mod set_value_tests {
                 .unwrap()
                 .contains("may have taken effect"));
         }
+    }
+
+    #[tokio::test]
+    async fn guarded_set_value_validates_args_before_prompt_window_enumeration() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::atspi::{snapshot::AtspiSnapshot, AtspiIdentity, AtspiNode};
+        use crate::security_prompt::{check_windows_result, SecurityPromptGuardTool};
+        use cua_driver_core::{
+            element_token::token_for, protocol::Content, security_prompt::SECURITY_PROMPT_PROTECTED,
+        };
+
+        fn text(result: &ToolResult) -> &str {
+            match result.content.first() {
+                Some(Content::Text { text, .. }) => text.as_str(),
+                other => panic!("expected text ToolResult, got {other:?}"),
+            }
+        }
+
+        let state = ToolState::new();
+        let wrapped = SecurityPromptGuardTool::new(
+            state.tool(cua_driver_core::os_backend::Operation::SetValue),
+        );
+        let window_checks = Arc::new(AtomicUsize::new(0));
+
+        // Missing element_token is rejected without querying the display server.
+        let checks = window_checks.clone();
+        let missing_token = wrapped
+            .invoke_with_checks(
+                json!({"pid": 1, "window_id": 1, "value": "0"}),
+                |_| None,
+                move |args| {
+                    checks.fetch_add(1, Ordering::SeqCst);
+                    async move { check_windows_result(&args, Err(anyhow::anyhow!("no display"))) }
+                },
+            )
+            .await;
+        assert_eq!(missing_token.is_error, Some(true));
+        assert_eq!(
+            text(&missing_token),
+            "set_value requires element_token to address the target element."
+        );
+        assert_eq!(window_checks.load(Ordering::SeqCst), 0);
+
+        // Non-string/number values are rejected as invalid_arguments without querying windows.
+        let checks = window_checks.clone();
+        let bad_value = wrapped
+            .invoke_with_checks(
+                json!({"pid": 1, "window_id": 1, "value": true}),
+                |_| None,
+                move |args| {
+                    checks.fetch_add(1, Ordering::SeqCst);
+                    async move { check_windows_result(&args, Err(anyhow::anyhow!("no display"))) }
+                },
+            )
+            .await;
+        assert_eq!(bad_value.is_error, Some(true));
+        assert_eq!(
+            text(&bad_value),
+            "set_value: 'value' must be a string or a number."
+        );
+        assert_eq!(
+            bad_value.structured_content.as_ref().unwrap()["code"],
+            "invalid_arguments"
+        );
+        assert_eq!(window_checks.load(Ordering::SeqCst), 0);
+
+        // A call carrying a valid published element_token still hits fail-closed enumeration.
+        let payload = AtspiSnapshot::from_nodes(&[AtspiNode {
+            element_index: Some(0),
+            role: "text".into(),
+            name: None,
+            value: None,
+            checked: None,
+            expanded: None,
+            enabled: Some(true),
+            selected: None,
+            focused: None,
+            description: None,
+            document_uri: None,
+            actions: Vec::new(),
+            element_key: 0,
+            identity: Some(AtspiIdentity {
+                bus_name: ":1.42".into(),
+                path: "/field".into(),
+                frame_bus_name: ":1.42".into(),
+                frame_path: "/frame".into(),
+            }),
+            depth: 0,
+            parent_element_index: None,
+            in_web_content: false,
+            object_ref: None,
+        }]);
+        let snapshot_id = state.snapshots.publish(1, 1, payload);
+        let checks = window_checks.clone();
+        let refused = wrapped
+            .invoke_with_checks(
+                json!({
+                    "pid": 1,
+                    "window_id": 1,
+                    "element_token": token_for(snapshot_id, 0),
+                    "value": "42",
+                }),
+                |_| None,
+                move |args| {
+                    checks.fetch_add(1, Ordering::SeqCst);
+                    async move { check_windows_result(&args, Err(anyhow::anyhow!("no display"))) }
+                },
+            )
+            .await;
+        assert_eq!(refused.is_error, Some(true));
+        let structured = refused.structured_content.unwrap();
+        assert_eq!(structured["refusal"]["code"], SECURITY_PROMPT_PROTECTED);
+        assert_eq!(
+            structured["refusal"]["owner"],
+            "linux_security_prompt_enumeration_unavailable"
+        );
+        assert_eq!(window_checks.load(Ordering::SeqCst), 1);
     }
 }

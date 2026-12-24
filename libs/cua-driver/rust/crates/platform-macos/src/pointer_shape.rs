@@ -6,7 +6,7 @@
 //! - **Hit-test ("ax")**: the frontmost layer-0 window containing the point
 //!   (CGWindowList) names the owning process; `AXUIElementCopyElementAtPosition`
 //!   on that application's element finds the element, and
-//!   [`crate::pointer_shape_map`] maps its role (walking up to three generic
+//!   [`cua_driver_core::pointer_shape_map`] maps its role (walking up to three generic
 //!   parents). Window edges come from the same window's frame. The query goes
 //!   through the application element rather than the system-wide one so its
 //!   50 ms messaging timeout stays per element: setting a timeout on the
@@ -35,7 +35,6 @@ use std::ffi::c_void;
 
 use core_foundation::base::{CFRelease, CFTypeRef};
 use core_graphics::event::{CGEvent, CGEventTapLocation, CGEventType, CGMouseButton};
-use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use core_graphics::geometry::CGPoint;
 use cua_driver_core::pointer_shape::{
     edge_resize_shape, BackendNames, HitTest, PointerShapeBackend, ScreenRect,
@@ -46,7 +45,7 @@ use crate::ax::bindings::{
     is_attribute_settable, kAXErrorSuccess, AXIsProcessTrusted, AXUIElementCopyElementAtPosition,
     AXUIElementCreateApplication, AXUIElementRef, AXUIElementSetMessagingTimeout,
 };
-use crate::pointer_shape_map::{is_generic_role, resolve_ax_chain, AxNode};
+use cua_driver_core::pointer_shape_map::{is_generic_role, resolve_ax_chain, AxNode};
 
 /// Per-element AX messaging timeout for the hit-test, in seconds.
 const AX_TIMEOUT_S: f32 = 0.05;
@@ -260,7 +259,7 @@ impl PointerShapeBackend for MacPointerShapes {
     }
 
     fn warp_pointer(&self, x: f64, y: f64) -> bool {
-        let Ok(source) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
+        let Ok(source) = crate::input::source::agent_event_source() else {
             return false;
         };
         let Ok(event) = CGEvent::new_mouse_event(

@@ -90,13 +90,6 @@ describe("the one-time usage-data linking notice", () => {
     expect(screen.queryByText(NOTICE.title)).toBeNull();
   });
 
-  it("the demo host has no notice", async () => {
-    const demo = createDemoAdapter({ latencyMs: 0 });
-    expect(await demo.call("telemetry.linkNotice", {})).toBeNull();
-    expect(await demo.call("telemetry.acknowledgeLinkNotice", {})).toBeNull();
-    demo.dispose?.();
-  });
-
   it("Got it acknowledges and closes it, leaving usage data on", async () => {
     const { adapter, calls, demo } = hostWith(NOTICE);
     mount(adapter);

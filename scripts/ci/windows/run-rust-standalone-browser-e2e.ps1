@@ -183,31 +183,30 @@ if (-not (Test-Path $env:CUA_TEST_DRIVER_BIN)) {
 }
 
 $tests = @(
-    "standalone_browser_background_type",
-    "standalone_browser_type_replace",
-    "standalone_browser_type_trailing_newline",
     "standalone_browser_owned_permission_prompt",
-    "standalone_browser_dialogs",
-    "standalone_browser_download",
+    "standalone_browser_cdp_modal",
     "standalone_browser_existing_profile_standard_refusal",
     "standalone_browser_existing_profile",
     "standalone_browser_existing_profile_setup",
-    "standalone_browser_frames",
     "standalone_browser_multi_tab",
-    "standalone_browser_pointer_actions",
     "standalone_browser_prepare_isolated",
     "standalone_browser_roundtrip",
     "standalone_browser_same_title_tabs",
-    "standalone_browser_semantic_state",
-    "standalone_browser_stale_ref",
-    "standalone_browser_trust_gated_dom_click",
-    "standalone_browser_trusted_click",
-    "standalone_browser_trusted_click_covered_ref",
-    "standalone_browser_upload",
     "standalone_browser_window_collision"
 )
 $failureCount = 0
+$nextProduct = $env:CUA_E2E_BROWSER_SHARD
 foreach ($testName in $tests) {
+    if ($nextProduct) {
+        $env:CUA_E2E_BROWSER_PRODUCTS = $nextProduct
+        $nextProduct = switch ($nextProduct) {
+            "chrome" { "edge" }
+            "edge" { "chrome" }
+            default { throw "Invalid browser shard: $nextProduct" }
+        }
+    }
+    $before = (Get-Item $env:CUA_E2E_RESULTS_FILE).Length
+    Write-Host "[PRODUCT] $env:CUA_E2E_BROWSER_PRODUCTS"
     if ($prebuilt) {
         $testExit = Invoke-PrebuiltStep -Name $testName -Executable $prebuiltTestExe -CrateDir "cua-driver-e2e" -Arguments @(
             $testName, "--ignored", "--exact", "--nocapture", "--test-threads=1"
@@ -219,15 +218,20 @@ foreach ($testName in $tests) {
             "--ignored", "--exact", "--nocapture", "--test-threads=1"
         ) -LogPath (Join-Path $artifactDir "$testName.log")
     }
-    if ($testExit -ne 0) { $failureCount++ }
+    if ($testExit -ne 0) {
+        $failureCount++
+    } elseif ($nextProduct -and (Get-Item $env:CUA_E2E_RESULTS_FILE).Length -le $before) {
+        throw "No result for $testName on $env:CUA_E2E_BROWSER_PRODUCTS"
+    }
 }
 
+$evidenceFlag = if ($env:CUA_E2E_VIDEO -eq "retry") { "--require-trajectory" } else { "--require-video" }
 $reportArguments = @(
     "--declarations", $env:CUA_E2E_DECLARATIONS_FILE,
     "--environment", $env:CUA_E2E_ENVIRONMENT_FILE,
     "--results", $env:CUA_E2E_RESULTS_FILE,
     "--artifact-root", $artifactDir,
-    "--require-video",
+    $evidenceFlag,
     "--output", (Join-Path $artifactDir "summary.md")
 )
 if ($prebuilt) {

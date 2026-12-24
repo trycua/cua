@@ -5,8 +5,7 @@
 //! cursor position and displays.
 
 use std::io::Cursor;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use cua_proto::env::v1::{
     computer_service_server::ComputerService, keyboard_request, pointer_request,
@@ -48,8 +47,57 @@ fn viewer_clipboard_allowed<T>(
     }
 }
 
-static CLIPBOARD_GENERATION: AtomicU64 = AtomicU64::new(1);
-static CLIPBOARD_HASH: Mutex<Option<u64>> = Mutex::new(None);
+/// Content and generation belong to one desktop backend. The enclosing mutex
+/// also serializes backend reads/writes with their generation updates.
+pub(crate) struct ClipboardState {
+    generation: u64,
+    hash: Option<u64>,
+}
+
+impl Default for ClipboardState {
+    fn default() -> Self {
+        Self {
+            generation: 1,
+            hash: None,
+        }
+    }
+}
+
+fn next_generation(generation: u64) -> u64 {
+    generation.wrapping_add(1).max(1)
+}
+
+fn lock_clipboard(mutex: &Mutex<ClipboardState>) -> MutexGuard<'_, ClipboardState> {
+    mutex.lock().unwrap_or_else(|e| {
+        let mut g = e.into_inner();
+        g.hash = None;
+        mutex.clear_poison();
+        g
+    })
+}
+
+impl ClipboardState {
+    fn observe(&mut self, hash: u64) -> u64 {
+        if self.hash.is_some_and(|previous| previous != hash) {
+            self.generation = next_generation(self.generation);
+        }
+        self.hash = Some(hash);
+        self.generation
+    }
+
+    fn written(&mut self, hash: u64) -> u64 {
+        self.generation = next_generation(self.generation);
+        self.hash = Some(hash);
+        self.generation
+    }
+}
+
+fn clipboard_hash(data: &ClipboardData) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    data.hash(&mut hasher);
+    hasher.finish()
+}
 
 /// Pixels per wheel line for `SCROLL_UNIT_PIXEL`.
 const PIXELS_PER_LINE: f64 = 40.0;
@@ -666,21 +714,13 @@ impl ComputerService for Computer {
     ) -> Result<Response<GetClipboardResponse>, Status> {
         viewer_clipboard_allowed(&request)?;
         let state = self.0.clone();
-        let data = blocking(move || state.backend.clipboard_get().map_err(provider)).await?;
-        let hash = {
-            use std::hash::{Hash, Hasher};
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            data.hash(&mut hasher);
-            hasher.finish()
-        };
-        let generation = {
-            let mut last = CLIPBOARD_HASH.lock().unwrap();
-            if last.is_some_and(|previous| previous != hash) {
-                CLIPBOARD_GENERATION.fetch_add(1, Ordering::Relaxed);
-            }
-            *last = Some(hash);
-            CLIPBOARD_GENERATION.load(Ordering::Relaxed)
-        };
+        let (data, generation) = blocking(move || {
+            let mut clipboard = lock_clipboard(&state.clipboard);
+            let data = state.backend.clipboard_get().map_err(provider)?;
+            let generation = clipboard.observe(clipboard_hash(&data));
+            Ok((data, generation))
+        })
+        .await?;
         Ok(Response::new(GetClipboardResponse {
             content: Some(ClipboardContent {
                 text: data.text,
@@ -728,19 +768,17 @@ impl ComputerService for Computer {
             }
         }
         let state = self.0.clone();
-        blocking(move || {
-            state
-                .backend
-                .clipboard_set(ClipboardData {
-                    text: content.text,
-                    files: content.file_paths,
-                    image_png: content.image_png,
-                })
-                .map_err(provider)
+        let data = ClipboardData {
+            text: content.text,
+            files: content.file_paths,
+            image_png: content.image_png,
+        };
+        let generation = blocking(move || {
+            let mut clipboard = lock_clipboard(&state.clipboard);
+            let canonical = state.backend.clipboard_set(data).map_err(provider)?;
+            Ok(clipboard.written(clipboard_hash(&canonical)))
         })
         .await?;
-        let generation = CLIPBOARD_GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
-        *CLIPBOARD_HASH.lock().unwrap() = None;
         Ok(Response::new(SetClipboardResponse { generation }))
     }
 
@@ -785,5 +823,24 @@ impl ComputerService for Computer {
         Ok(Response::new(ListDisplaysResponse {
             displays: displays.into_iter().map(proto_display).collect(),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipboard_generation_wraps_past_zero() {
+        let mut state = ClipboardState {
+            generation: u64::MAX,
+            hash: Some(1),
+        };
+        assert_eq!(state.observe(2), 1);
+        assert_eq!(state.observe(2), 1);
+
+        state.generation = u64::MAX;
+        assert_eq!(state.written(3), 1);
+        assert_eq!(state.written(3), 2);
     }
 }

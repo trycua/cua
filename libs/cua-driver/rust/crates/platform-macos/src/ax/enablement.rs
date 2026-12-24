@@ -92,18 +92,18 @@ enum Attempt {
     },
 }
 
-/// Chromium or Electron: a Chromium-family name or bundle id, or an app bundle
-/// that carries `Electron Framework.framework`.
+/// Chromium, Electron or WebView2: a Chromium-family name or bundle id, or an
+/// app bundle that carries Electron or WebView2.
 fn is_chromium_family(pid: i32) -> bool {
     crate::browser::platform::is_chromium(
         &crate::apps::get_app_name_for_pid(pid).unwrap_or_default(),
         &crate::apps::bundle_id_for_pid(pid).unwrap_or_default(),
-    ) || crate::apps::bundles_electron(pid)
+    ) || crate::apps::bundles_chromium_runtime(pid)
 }
 
 /// Kernel start time of a process: `(pbi_start_tvsec, pbi_start_tvusec)`.
 /// `None` when the process is gone or proc info is unreadable.
-pub(crate) fn process_start_stamp(pid: i32) -> Option<ProcessStartStamp> {
+pub fn process_start_stamp(pid: i32) -> Option<ProcessStartStamp> {
     // SAFETY: proc_pidinfo writes at most `size` bytes into `info` and returns
     // the number of bytes filled (<= size) or <= 0 on failure.
     unsafe {
@@ -429,7 +429,7 @@ pub fn web_content_pending(pid: i32) -> bool {
 
 /// Whether this process lifetime accepted the Chromium accessibility opt-in,
 /// i.e. its windows hold Chromium web content.
-fn chromium_web_process(pid: i32) -> bool {
+pub(super) fn chromium_web_process(pid: i32) -> bool {
     let cached = ENABLEMENT_STATE
         .lock()
         .ok()

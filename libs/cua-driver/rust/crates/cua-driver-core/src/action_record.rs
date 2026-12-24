@@ -100,8 +100,6 @@ pub enum ActionTransport {
     LinuxHyprlandForegroundInput,
     LinuxX11ConfigureWindow,
     BrowserCdpInputMouse,
-    BrowserCdpInputKey,
-    BrowserCdpRuntimeFunction,
 }
 
 impl ActionTransport {
@@ -140,8 +138,6 @@ impl ActionTransport {
         Self::LinuxHyprlandForegroundInput,
         Self::LinuxX11ConfigureWindow,
         Self::BrowserCdpInputMouse,
-        Self::BrowserCdpInputKey,
-        Self::BrowserCdpRuntimeFunction,
     ];
 
     pub const fn route(self) -> ActionRoute {
@@ -179,8 +175,7 @@ impl ActionTransport {
             Self::WindowsSetWindowPos | Self::LinuxX11ConfigureWindow | Self::MacosAppleEvent => {
                 ActionRoute::SystemApi
             }
-            Self::BrowserCdpRuntimeFunction => ActionRoute::Dom,
-            Self::BrowserCdpInputMouse | Self::BrowserCdpInputKey => ActionRoute::TrustedInput,
+            Self::BrowserCdpInputMouse => ActionRoute::TrustedInput,
         }
     }
 }
@@ -192,7 +187,6 @@ pub enum ActionRoute {
     SyntheticEvents,
     GlobalInput,
     SystemApi,
-    Dom,
     TrustedInput,
 }
 
@@ -246,7 +240,6 @@ pub enum EscalationKind {
     RefreshPageState,
     RequestPermission,
     ElevateAccess,
-    ExpandCaptureScope,
     PrepareSession,
     RetryWithForegroundDelivery,
 }
@@ -307,7 +300,7 @@ impl ActionExecutionRecord {
         ActionExecutionRecordBuilder::new(effect, transport, requested_delivery)
     }
 
-    /// A `move_cursor` record. A cursor move gives an app nothing to confirm,
+    /// A `hover` record. A cursor move gives an app nothing to confirm,
     /// so the effect is unverifiable and no app delivery applies, whether the
     /// user's real pointer or only the drawn agent cursor moved.
     pub fn cursor_move(transport: ActionTransport, args: &serde_json::Value) -> Self {
@@ -377,7 +370,6 @@ impl ActionExecutionRecord {
                 ActionRoute::SyntheticEvents => cua_driver_contract::ActionRoute::SyntheticEvents,
                 ActionRoute::GlobalInput => cua_driver_contract::ActionRoute::GlobalInput,
                 ActionRoute::SystemApi => cua_driver_contract::ActionRoute::SystemApi,
-                ActionRoute::Dom => cua_driver_contract::ActionRoute::Dom,
                 ActionRoute::TrustedInput => cua_driver_contract::ActionRoute::TrustedInput,
             },
             delivery: projection
@@ -442,10 +434,6 @@ impl ActionExecutionRecord {
                         ActionEscalationTarget::Session,
                         ActionEscalationReason::PermissionRequired,
                     ),
-                    EscalationKind::ExpandCaptureScope => (
-                        ActionEscalationTarget::Session,
-                        ActionEscalationReason::RouteUnavailable,
-                    ),
                     EscalationKind::PrepareSession => (
                         ActionEscalationTarget::Session,
                         ActionEscalationReason::RouteUnavailable,
@@ -500,14 +488,10 @@ impl ActionExecutionRecord {
         if !is_action_tool(tool_name) {
             return None;
         }
-        // Browser input producers attach their own record to every result.
-        if tool_name.starts_with("browser_") {
-            return None;
-        }
         let effect = legacy_effect(structured);
-        // Every successful `move_cursor` producer attaches its own record;
+        // Every successful `hover` producer attaches its own record;
         // only its refusals still come through here.
-        if tool_name == "move_cursor" && effect != ActionEffect::Refused {
+        if tool_name == "click" && args["button"] == "none" && effect != ActionEffect::Refused {
             return None;
         }
         let requested_delivery = requested_delivery(args);
@@ -547,7 +531,7 @@ impl ActionExecutionRecord {
                 Some("foreground") => Some(EscalationKind::RetryWithForegroundDelivery),
                 Some("px" | "pixel") => Some(EscalationKind::RetryWithPixelTarget),
                 Some("page") => Some(EscalationKind::RetryWithPageAction),
-                Some("session") => Some(EscalationKind::ExpandCaptureScope),
+                Some("session") => Some(EscalationKind::PrepareSession),
                 _ => None,
             };
             if let Some(kind) = kind {
@@ -701,7 +685,7 @@ fn legacy_effect(structured: &serde_json::Value) -> ActionEffect {
 /// explicit accessibility read-back evidence, as the macOS collection-item
 /// selection fallback does after observing `AXSelected`.
 fn legacy_has_publishable_readback(tool_name: &str, structured: &serde_json::Value) -> bool {
-    let value_readback_tool = matches!(tool_name, "type_text" | "type_text_chars" | "set_value");
+    let value_readback_tool = matches!(tool_name, "type_text" | "set_value");
     let click_selection_readback = tool_name == "click"
         && structured
             .get("evidence")
@@ -730,19 +714,19 @@ fn transport_from_legacy(
     let transport = match path {
         "ax" | "ax_fg" => {
             if cfg!(target_os = "macos") {
-                if matches!(tool_name, "type_text" | "type_text_chars" | "set_value") {
+                if matches!(tool_name, "type_text" | "set_value") {
                     ActionTransport::MacosAxValue
                 } else {
                     ActionTransport::MacosAxAction
                 }
             } else if cfg!(target_os = "windows") {
-                if matches!(tool_name, "type_text" | "type_text_chars" | "set_value") {
+                if matches!(tool_name, "type_text" | "set_value") {
                     ActionTransport::WindowsUiaValue
                 } else {
                     ActionTransport::WindowsUiaInvoke
                 }
             } else {
-                if matches!(tool_name, "type_text" | "type_text_chars" | "set_value") {
+                if matches!(tool_name, "type_text" | "set_value") {
                     ActionTransport::LinuxAtSpiValue
                 } else {
                     ActionTransport::LinuxAtSpiAction
@@ -841,9 +825,10 @@ fn transport_from_legacy(
                 ActionTransport::LinuxXTest
             }
         }
-        // Only move_cursor refusals reach here: an agent-cursor or window
+        // Only hover refusals reach here: an agent-cursor or window
         // move was aimed at the overlay.
-        "" if tool_name == "move_cursor"
+        "" if tool_name == "click"
+            && args["button"] == "none"
             && args.get("scope").and_then(serde_json::Value::as_str) != Some("desktop") =>
         {
             ActionTransport::AgentCursorOverlay
@@ -857,11 +842,7 @@ fn transport_from_legacy(
                 ActionTransport::LinuxXTest
             }
         }
-        "" if matches!(
-            tool_name,
-            "type_text" | "type_text_chars" | "press_key" | "hotkey"
-        ) =>
-        {
+        "" if matches!(tool_name, "type_text" | "press_key") => {
             if cfg!(target_os = "macos") {
                 ActionTransport::MacosCgEventPid
             } else if cfg!(target_os = "windows") {
@@ -889,15 +870,7 @@ fn transport_from_legacy(
         }
         "" if matches!(
             tool_name,
-            "click"
-                | "double_click"
-                | "right_click"
-                | "scroll"
-                | "drag"
-                | "mouse_drag"
-                | "parallel_mouse_drag"
-                | "mouse_button_down"
-                | "mouse_button_up"
+            "click" | "scroll" | "drag" | "parallel_mouse_drag"
         ) =>
         {
             if cfg!(target_os = "macos") {
@@ -1018,7 +991,6 @@ fn route_name(route: ActionRoute) -> &'static str {
         ActionRoute::SyntheticEvents => "synthetic_events",
         ActionRoute::GlobalInput => "global_input",
         ActionRoute::SystemApi => "system_api",
-        ActionRoute::Dom => "dom",
         ActionRoute::TrustedInput => "trusted_input",
     }
 }
@@ -1061,7 +1033,6 @@ fn escalation_kind_name(kind: EscalationKind) -> &'static str {
         EscalationKind::RefreshPageState => "refresh_page_state",
         EscalationKind::RequestPermission => "request_permission",
         EscalationKind::ElevateAccess => "elevate_access",
-        EscalationKind::ExpandCaptureScope => "expand_capture_scope",
         EscalationKind::PrepareSession => "prepare_session",
         EscalationKind::RetryWithForegroundDelivery => "retry_with_foreground_delivery",
     }
@@ -1103,8 +1074,6 @@ fn transport_name(transport: ActionTransport) -> &'static str {
         ActionTransport::LinuxHyprlandForegroundInput => "linux_hyprland_foreground_input",
         ActionTransport::LinuxX11ConfigureWindow => "linux_x11_configure_window",
         ActionTransport::BrowserCdpInputMouse => "browser_cdp_input_mouse",
-        ActionTransport::BrowserCdpInputKey => "browser_cdp_input_key",
-        ActionTransport::BrowserCdpRuntimeFunction => "browser_cdp_runtime_function",
     }
 }
 
@@ -1250,7 +1219,7 @@ mod tests {
     }
 
     #[test]
-    fn every_transport_maps_to_one_of_the_six_stable_routes() {
+    fn every_transport_projects_to_its_stable_route() {
         let mut routes = Vec::new();
         for transport in ActionTransport::ALL {
             let record = ActionExecutionRecord::builder(
@@ -1269,7 +1238,6 @@ mod tests {
         assert!(routes.contains(&ActionRoute::SyntheticEvents));
         assert!(routes.contains(&ActionRoute::GlobalInput));
         assert!(routes.contains(&ActionRoute::SystemApi));
-        assert!(routes.contains(&ActionRoute::Dom));
         assert!(routes.contains(&ActionRoute::TrustedInput));
     }
 
@@ -1290,10 +1258,6 @@ mod tests {
         assert_eq!(
             ActionTransport::LinuxHyprlandIsolatedInput.route(),
             ActionRoute::SyntheticEvents
-        );
-        assert_eq!(
-            transport_name(ActionTransport::LinuxHyprlandForegroundInput),
-            "linux_hyprland_foreground_input"
         );
     }
 
@@ -1447,11 +1411,6 @@ mod tests {
                 ActionEscalationReason::PermissionRequired,
             ),
             (
-                EscalationKind::ExpandCaptureScope,
-                ActionEscalationTarget::Session,
-                ActionEscalationReason::RouteUnavailable,
-            ),
-            (
                 EscalationKind::PrepareSession,
                 ActionEscalationTarget::Session,
                 ActionEscalationReason::RouteUnavailable,
@@ -1567,12 +1526,12 @@ mod tests {
         );
     }
 
-    /// What every `move_cursor` producer publishes: only a cursor moved, so
+    /// What every `hover` producer publishes: only a cursor moved, so
     /// no effect is provable and no app delivery applies. The route is
     /// global input for the user's real pointer and synthetic events for the
     /// drawn agent cursor, including window-target hover moves.
     #[test]
-    fn move_cursor_publishes_the_pinned_cursor_projection() {
+    fn hover_publishes_the_pinned_cursor_projection() {
         let projection = |route: &str| {
             serde_json::json!({
                 "effect": "unverifiable",
@@ -1597,17 +1556,17 @@ mod tests {
         }
     }
 
-    /// A `move_cursor` producer builds its own record; a text-only result
+    /// A `hover` producer builds its own record; a text-only result
     /// no longer normalizes, so a producer that drops its record fails at
     /// the dispatch seam instead of publishing a guessed route.
     #[test]
-    fn move_cursor_is_not_interpreted_from_legacy_payloads() {
+    fn hover_is_not_interpreted_from_legacy_payloads() {
         for args in [
-            serde_json::json!({"x": 1, "y": 1}),
-            serde_json::json!({"x": 1, "y": 1, "scope": "desktop"}),
+            serde_json::json!({"button":"none","x": 1, "y": 1}),
+            serde_json::json!({"button":"none","x": 1, "y": 1, "scope": "desktop"}),
         ] {
             assert_eq!(
-                ActionExecutionRecord::from_legacy("move_cursor", &args, &serde_json::Value::Null),
+                ActionExecutionRecord::from_legacy("click", &args, &serde_json::Value::Null),
                 None,
                 "{args}"
             );
@@ -1617,10 +1576,10 @@ mod tests {
     /// A refused agent-cursor move, such as macOS without its overlay
     /// host, still records a refusal on the overlay route.
     #[test]
-    fn move_cursor_refusal_normalizes_on_the_overlay_route() {
+    fn hover_refusal_normalizes_on_the_overlay_route() {
         let record = ActionExecutionRecord::from_legacy(
-            "move_cursor",
-            &serde_json::json!({"x": 10, "y": 20}),
+            "click",
+            &serde_json::json!({"button":"none","x": 10, "y": 20}),
             &serde_json::json!({
                 "status": "refused",
                 "refusal": {
@@ -1630,32 +1589,9 @@ mod tests {
                 }
             }),
         )
-        .expect("a move_cursor refusal normalizes");
+        .expect("a hover refusal normalizes");
         assert_eq!(record.effect, ActionEffect::Refused);
         assert_eq!(record.transport, ActionTransport::AgentCursorOverlay);
-    }
-
-    /// Browser input producers build their own records, refusals included,
-    /// so a browser payload never normalizes here: a producer that drops its
-    /// record fails at the dispatch seam instead of publishing a guessed route.
-    #[test]
-    fn browser_actions_are_not_interpreted_from_legacy_payloads() {
-        for tool in ["browser_click", "browser_pointer", "browser_type"] {
-            for structured in [
-                serde_json::Value::Null,
-                serde_json::json!({"status": "ok", "route": "trusted"}),
-                serde_json::json!({
-                    "status": "refused",
-                    "refusal": {"code": "browser_ref_stale", "message": "why"},
-                }),
-            ] {
-                assert_eq!(
-                    ActionExecutionRecord::from_legacy(tool, &serde_json::json!({}), &structured),
-                    None,
-                    "{tool} {structured}"
-                );
-            }
-        }
     }
 
     /// The macOS Electron background `drag` result, exactly as
@@ -1773,16 +1709,10 @@ mod tests {
     fn legacy_pointer_and_key_acknowledgements_cannot_become_confirmed() {
         for tool in [
             "click",
-            "double_click",
-            "right_click",
             "scroll",
             "drag",
-            "mouse_drag",
             "parallel_mouse_drag",
-            "mouse_button_down",
-            "mouse_button_up",
             "press_key",
-            "hotkey",
         ] {
             let record = ActionExecutionRecord::from_legacy(
                 tool,
@@ -1851,8 +1781,8 @@ mod tests {
         // Linux MPX real-pointer click that opened a context menu: the popup
         // appearing is window-change evidence, so `confirmed` survives.
         let record = ActionExecutionRecord::from_legacy(
-            "right_click",
-            &serde_json::json!({"delivery_mode": "background"}),
+            "click",
+            &serde_json::json!({"delivery_mode": "background", "button":"right"}),
             &serde_json::json!({
                 "path": "mpx_pointer",
                 "verified": true,
@@ -2118,18 +2048,11 @@ mod tests {
     fn every_legacy_text_only_action_is_conservatively_unverifiable() {
         let tools = [
             "click",
-            "double_click",
-            "right_click",
             "scroll",
             "drag",
-            "mouse_drag",
             "parallel_mouse_drag",
-            "mouse_button_down",
-            "mouse_button_up",
             "type_text",
-            "type_text_chars",
             "press_key",
-            "hotkey",
             "set_value",
         ];
 

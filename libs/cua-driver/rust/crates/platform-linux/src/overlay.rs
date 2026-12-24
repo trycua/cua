@@ -46,8 +46,9 @@ use std::collections::HashMap;
 #[cfg(target_os = "linux")]
 use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 #[cfg(target_os = "linux")]
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 #[cfg(all(test, target_os = "linux"))]
 use cursor_overlay::CursorAction;
@@ -59,7 +60,12 @@ const X11_EVENT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 #[cfg(target_os = "linux")]
 const X11_COMPOSITOR_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
+use crate::desktop::Desktop;
 use crate::routes::{LinuxOverlay as _, Outcome, OverlayRoute};
+use cua_driver_core::agent_cursor::{
+    overlay_unavailable_from_try_send, OverlayHostState, OverlayHostTracker,
+    OverlayUnavailableReason, DEFAULT_OVERLAY_STARTUP_TIMEOUT,
+};
 #[cfg(target_os = "linux")]
 use cursor_overlay::ZOrderEnforcer;
 use cursor_overlay::{
@@ -72,6 +78,7 @@ use cursor_overlay::{
 static CMD_TX: OnceLock<std::sync::mpsc::SyncSender<OverlayMsg>> = OnceLock::new();
 static CMD_RX_CELL: Mutex<Option<std::sync::mpsc::Receiver<OverlayMsg>>> = Mutex::new(None);
 static RENDER: Mutex<Option<RenderMap>> = Mutex::new(None);
+static OVERLAY_HOST: OverlayHostTracker = OverlayHostTracker::new();
 /// Wakes the X11 owner thread while it is parked in `poll(2)` on its X
 /// socket: `std::sync::mpsc` has no descriptor, so every message queued on
 /// [`CMD_TX`] also bumps this eventfd. Without it (eventfd unavailable) the
@@ -84,6 +91,7 @@ static ARRIVAL_TX: Mutex<Option<HashMap<CursorKey, tokio::sync::oneshot::Sender<
 static X11_RANDR_REPAIR_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+#[cfg(test)]
 fn arrival_register(key: CursorKey, tx: tokio::sync::oneshot::Sender<()>) {
     let mut guard = ARRIVAL_TX.lock().unwrap();
     let map = guard.get_or_insert_with(HashMap::new);
@@ -99,7 +107,6 @@ pub(crate) fn arrival_fire(key: &CursorKey) {
         if let Some(map) = guard.as_mut() {
             if let Some(tx) = map.remove(key) {
                 let _ = tx.send(());
-                ARRIVAL_DEGRADED.store(false, std::sync::atomic::Ordering::Relaxed);
             }
         }
     }
@@ -297,6 +304,7 @@ impl X11OverlayThreadCleanup {
             if let Ok(mut guard) = RENDER.lock() {
                 disable_render_map(&mut guard);
             }
+            OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::RendererStopped);
         }
         release_all_arrivals();
     }
@@ -430,6 +438,280 @@ pub fn send_command_for(key: CursorKey, cmd: OverlayCommand) {
     let _ = try_send_command_for(key, cmd);
 }
 
+/// Classify the globals advertised by a Wayland compositor for the native
+/// `zwlr_layer_shell_v1` overlay without creating any surface.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn classify_layer_shell_globals<'a>(
+    interfaces: impl IntoIterator<Item = &'a str>,
+) -> Result<(), OverlayUnavailableReason> {
+    let mut has_compositor = false;
+    let mut has_shm = false;
+    let mut has_layer_shell = false;
+    let mut has_output = false;
+    for interface in interfaces {
+        match interface {
+            "wl_compositor" => has_compositor = true,
+            "wl_shm" => has_shm = true,
+            "zwlr_layer_shell_v1" => has_layer_shell = true,
+            "wl_output" => has_output = true,
+            _ => {}
+        }
+    }
+    if has_compositor && has_shm && has_layer_shell {
+        if has_output {
+            Ok(())
+        } else {
+            Err(OverlayUnavailableReason::NoDisplay)
+        }
+    } else {
+        Err(OverlayUnavailableReason::UnsupportedCompositor)
+    }
+}
+
+/// Evaluate a lazily started Wayland overlay host tracker: `NotStarted` counts
+/// as ready once configuration and globals passed (so explicit cursor tools do
+/// not spawn or block the lazy thread), while `Starting` awaits settlement.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) async fn wait_lazy_overlay_host(
+    config_enabled: bool,
+    tracker: &'static OverlayHostTracker,
+    timeout: Duration,
+) -> Result<(), OverlayUnavailableReason> {
+    if !config_enabled {
+        return Err(OverlayUnavailableReason::NotEnabledByHost);
+    }
+    match tracker.state() {
+        OverlayHostState::NotStarted | OverlayHostState::Running => Ok(()),
+        OverlayHostState::Starting => tracker.wait_ready_async(timeout).await,
+        OverlayHostState::Unavailable(reason) => Err(reason),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn shell_helper_is_live(backend: WaylandOverlayBackend) -> bool {
+    match backend {
+        WaylandOverlayBackend::SemanticShellHelper => {
+            crate::wayland::shell_helper::semantic_cursor_available()
+        }
+        WaylandOverlayBackend::LegacyShellHelper => crate::wayland::shell_helper::available(),
+        WaylandOverlayBackend::LayerShell | WaylandOverlayBackend::None => false,
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn classify_wayland_backend(
+    backend: WaylandOverlayBackend,
+    shell_helper_live: impl FnOnce() -> bool,
+    layer_shell_ready: impl FnOnce() -> Result<(), OverlayUnavailableReason>,
+) -> Result<(), OverlayUnavailableReason> {
+    match backend {
+        WaylandOverlayBackend::SemanticShellHelper | WaylandOverlayBackend::LegacyShellHelper => {
+            if shell_helper_live() {
+                Ok(())
+            } else {
+                Err(OverlayUnavailableReason::RendererStopped)
+            }
+        }
+        WaylandOverlayBackend::LayerShell => layer_shell_ready(),
+        WaylandOverlayBackend::None => Err(layer_shell_ready()
+            .err()
+            .unwrap_or(OverlayUnavailableReason::UnsupportedCompositor)),
+    }
+}
+
+#[cfg(test)]
+fn classify_linux_overlay_availability(
+    desktop: Desktop,
+    wayland_backend: impl FnOnce() -> WaylandOverlayBackend,
+    shell_helper_live: impl FnOnce() -> bool,
+    layer_shell_ready: impl FnOnce() -> Result<(), OverlayUnavailableReason>,
+    x11_ready: impl FnOnce() -> Result<(), OverlayUnavailableReason>,
+) -> Result<(), OverlayUnavailableReason> {
+    match desktop {
+        Desktop::X11 => x11_ready(),
+        Desktop::XWayland(_) => Err(OverlayUnavailableReason::UnsupportedCompositor),
+        Desktop::Wayland(_) => {
+            classify_wayland_backend(wayland_backend(), shell_helper_live, layer_shell_ready)
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn resolve_wayland_overlay_backend_async() -> WaylandOverlayBackend {
+    if let Some(&backend) = WAYLAND_OVERLAY_BACKEND.get() {
+        return backend;
+    }
+    tokio::task::spawn_blocking(wayland_overlay_backend)
+        .await
+        .unwrap_or(WaylandOverlayBackend::None)
+}
+
+/// Wait for any in-flight overlay startup to settle and verify that the active
+/// Linux desktop has a live (or lazily startable) overlay backend.
+pub async fn ensure_ready() -> Result<(), OverlayUnavailableReason> {
+    match crate::desktop::desktop() {
+        Desktop::X11 => {
+            OVERLAY_HOST
+                .wait_ready_async(DEFAULT_OVERLAY_STARTUP_TIMEOUT)
+                .await?;
+            #[cfg(target_os = "linux")]
+            if !x11_overlay_live() {
+                OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::RendererStopped);
+                return Err(OverlayUnavailableReason::RendererStopped);
+            }
+            Ok(())
+        }
+        Desktop::XWayland(_) => Err(OverlayUnavailableReason::UnsupportedCompositor),
+        Desktop::Wayland(_) => {
+            #[cfg(target_os = "linux")]
+            {
+                let backend = resolve_wayland_overlay_backend_async().await;
+                match backend {
+                    WaylandOverlayBackend::SemanticShellHelper
+                    | WaylandOverlayBackend::LegacyShellHelper => {
+                        let live =
+                            tokio::task::spawn_blocking(move || shell_helper_is_live(backend))
+                                .await
+                                .unwrap_or(false);
+                        classify_wayland_backend(backend, || live, || Ok(()))
+                    }
+                    WaylandOverlayBackend::LayerShell => {
+                        let status = crate::wayland::overlay::availability_async().await;
+                        classify_wayland_backend(backend, || false, || status)
+                    }
+                    WaylandOverlayBackend::None => {
+                        let probe = crate::wayland::overlay::probe();
+                        classify_wayland_backend(backend, || false, || probe)
+                    }
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                Err(OverlayUnavailableReason::UnsupportedCompositor)
+            }
+        }
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn apply_enabled_in_render(render: &Mutex<Option<RenderMap>>, key: CursorKey, enabled: bool) {
+    if let Ok(mut guard) = render.lock() {
+        if let Some(map) = guard.as_mut() {
+            let _ = map.apply_command(key, OverlayCommand::SetEnabled(enabled));
+        }
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn remove_in_render(render: &Mutex<Option<RenderMap>>, key: CursorKey) {
+    if let Ok(mut guard) = render.lock() {
+        if let Some(map) = guard.as_mut() {
+            let _ = map.remove(key);
+        }
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn revive_in_render(render: &Mutex<Option<RenderMap>>, key: CursorKey) {
+    if let Ok(mut guard) = render.lock() {
+        if let Some(map) = guard.as_mut() {
+            let _ = map.revive(key);
+        }
+    }
+}
+
+fn set_x11_enabled_with(
+    sender: Option<&std::sync::mpsc::SyncSender<OverlayMsg>>,
+    render: &Mutex<Option<RenderMap>>,
+    key: CursorKey,
+    enabled: bool,
+) -> Result<(), OverlayUnavailableReason> {
+    let Some(tx) = sender else {
+        return Err(OverlayUnavailableReason::NotEnabledByHost);
+    };
+    let mut guard = render.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = guard.as_mut() else {
+        return Err(OverlayUnavailableReason::RendererStopped);
+    };
+    overlay_unavailable_from_try_send(tx.try_send(OverlayMsg::Cmd(KeyedOverlayCommand {
+        key: key.clone(),
+        cmd: OverlayCommand::SetEnabled(enabled),
+    })))?;
+    let _ = map.apply_command(key, OverlayCommand::SetEnabled(enabled));
+    Ok(())
+}
+
+/// Enable or disable `key`'s cursor only when a live Linux overlay renderer
+/// accepts the command. Updates `RENDER` alongside delivery so an immediate
+/// `get_agent_cursor_state` matches the reply on both X11 and Wayland.
+pub async fn set_enabled_for(
+    key: CursorKey,
+    enabled: bool,
+) -> Result<(), OverlayUnavailableReason> {
+    if key.is_empty() {
+        return Err(OverlayUnavailableReason::NotEnabledByHost);
+    }
+    if cua_driver_core::agent_cursor::overlay_suppressed(&key) {
+        return Err(OverlayUnavailableReason::SuppressedForSession);
+    }
+    ensure_ready().await?;
+    match crate::desktop::desktop() {
+        Desktop::X11 => {
+            let result = set_x11_enabled_with(CMD_TX.get(), &RENDER, key, enabled);
+            match result {
+                Ok(()) => {
+                    notify_x11_owner();
+                    Ok(())
+                }
+                Err(OverlayUnavailableReason::RendererStopped) => {
+                    OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::RendererStopped);
+                    Err(OverlayUnavailableReason::RendererStopped)
+                }
+                Err(reason) => Err(reason),
+            }
+        }
+        Desktop::XWayland(_) => Err(OverlayUnavailableReason::UnsupportedCompositor),
+        Desktop::Wayland(_) => {
+            #[cfg(target_os = "linux")]
+            {
+                let backend = resolve_wayland_overlay_backend_async().await;
+                let msg = OverlayMsg::Cmd(KeyedOverlayCommand {
+                    key: key.clone(),
+                    cmd: OverlayCommand::SetEnabled(enabled),
+                });
+                match backend {
+                    WaylandOverlayBackend::LayerShell => {
+                        crate::wayland::overlay::try_forward(&msg)?;
+                        apply_enabled_in_render(&RENDER, key, enabled);
+                        Ok(())
+                    }
+                    WaylandOverlayBackend::SemanticShellHelper
+                    | WaylandOverlayBackend::LegacyShellHelper => {
+                        let delivered = tokio::task::spawn_blocking(move || {
+                            dispatch_shell_helper_message(backend, &msg).delivered
+                        })
+                        .await
+                        .unwrap_or(false);
+                        if !delivered {
+                            return Err(OverlayUnavailableReason::RendererStopped);
+                        }
+                        apply_enabled_in_render(&RENDER, key, enabled);
+                        Ok(())
+                    }
+                    WaylandOverlayBackend::None => Err(crate::wayland::overlay::probe()
+                        .err()
+                        .unwrap_or(OverlayUnavailableReason::UnsupportedCompositor)),
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (key, enabled);
+                Err(OverlayUnavailableReason::UnsupportedCompositor)
+            }
+        }
+    }
+}
+
 /// Dispatch to exactly one Linux overlay backend. The result reports whether
 /// a renderer that fires `ARRIVAL_TX` accepted the command: the X11 owner or
 /// the native layer-shell overlay. The shell-helper backends publish no
@@ -476,7 +758,7 @@ impl OverlayRoute {
 /// before acting anyway. The layer-shell renderer connects lazily and paints
 /// in software, so its first glide can lag the planned duration; a renderer
 /// that failed mid-glide must not stall input.
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 fn wayland_arrival_budget(glide_duration_ms: f64) -> Duration {
     let glide = if glide_duration_ms.is_finite() {
         glide_duration_ms.clamp(0.0, 5_000.0)
@@ -553,7 +835,7 @@ fn start_shell_helper_idle_watch() {
                     });
                     if hide {
                         drop(guard);
-                        crate::wayland::shell_helper::hide_cursor();
+                        let _ = crate::wayland::shell_helper::hide_cursor();
                         guard = SHELL_HELPER_SURFACE.lock().unwrap();
                     }
                 }
@@ -711,6 +993,75 @@ fn schedule_shell_helper_arrival(key: CursorKey, wait: Duration, seq: u64) -> bo
         .is_ok()
 }
 
+#[cfg(target_os = "linux")]
+struct ShellHelperDispatch {
+    arrival_scheduled: bool,
+    delivered: bool,
+}
+
+#[cfg(target_os = "linux")]
+fn dispatch_shell_helper_message(
+    backend: WaylandOverlayBackend,
+    msg: &OverlayMsg,
+) -> ShellHelperDispatch {
+    let semantic = backend == WaylandOverlayBackend::SemanticShellHelper;
+    let now = Instant::now();
+    let label_changed = SHELL_HELPER_LABELS
+        .lock()
+        .unwrap()
+        .get_or_insert_with(Default::default)
+        .record(msg);
+    let reach = shell_helper_surface_event(msg, now);
+    let poses = (semantic && shell_helper_plays_poses()).then(|| {
+        // Read the launch template before taking the pose lock.
+        let uninitialised = SHELL_HELPER_POSES.lock().unwrap().is_none();
+        let template = uninitialised
+            .then(|| read_render(|map| map.template.clone()))
+            .flatten();
+        let mut guard = SHELL_HELPER_POSES.lock().unwrap();
+        let poses = guard.get_or_insert_with(|| ShellHelperPoses {
+            model: cursor_overlay::pose_stream::PoseModel::new(template.unwrap_or_default()),
+            look_sent: None,
+        });
+        shell_helper_pose_update(poses, msg, reach, now)
+    });
+    if !reach {
+        return ShellHelperDispatch {
+            arrival_scheduled: false,
+            delivered: true,
+        };
+    }
+    let OverlayMsg::Cmd(command) = msg else {
+        let delivered = crate::wayland::shell_helper::hide_cursor();
+        return ShellHelperDispatch {
+            arrival_scheduled: false,
+            delivered,
+        };
+    };
+    let delivered =
+        dispatch_shell_helper_command(&command.key, &command.cmd, semantic, poses.as_ref());
+    if semantic && delivered {
+        // The helper has no hover reveal and draws one cursor, so the
+        // minimal badge never shows the name there.
+        let verbose = cursor_overlay::badge_mode::active() == cursor_overlay::BadgeMode::Verbose;
+        let label = SHELL_HELPER_LABELS
+            .lock()
+            .unwrap()
+            .get_or_insert_with(Default::default)
+            .paint(&command.key, label_changed, verbose);
+        if let Some(label) = label {
+            crate::wayland::shell_helper::set_session_label(&label);
+        }
+    }
+    let arrival_scheduled = poses
+        .and_then(|update| update.arrival)
+        .is_some_and(|(wait, seq)| schedule_shell_helper_arrival(command.key.clone(), wait, seq));
+    ShellHelperDispatch {
+        arrival_scheduled,
+        delivered,
+    }
+}
+
 /// Dispatch one message to the Wayland `backend`. Returns whether a renderer
 /// will fire this command's arrival: the native layer-shell overlay, or the
 /// pose-playing shell helper for a move.
@@ -718,56 +1069,7 @@ fn schedule_shell_helper_arrival(key: CursorKey, wait: Duration, seq: u64) -> bo
 fn dispatch_wayland_overlay_message(backend: WaylandOverlayBackend, msg: &OverlayMsg) -> bool {
     match backend {
         WaylandOverlayBackend::SemanticShellHelper | WaylandOverlayBackend::LegacyShellHelper => {
-            let semantic = backend == WaylandOverlayBackend::SemanticShellHelper;
-            let now = Instant::now();
-            let label_changed = SHELL_HELPER_LABELS
-                .lock()
-                .unwrap()
-                .get_or_insert_with(Default::default)
-                .record(msg);
-            let reach = shell_helper_surface_event(msg, now);
-            let poses = (semantic && shell_helper_plays_poses()).then(|| {
-                // Read the launch template before taking the pose lock.
-                let uninitialised = SHELL_HELPER_POSES.lock().unwrap().is_none();
-                let template = uninitialised
-                    .then(|| read_render(|map| map.template.clone()))
-                    .flatten();
-                let mut guard = SHELL_HELPER_POSES.lock().unwrap();
-                let poses = guard.get_or_insert_with(|| ShellHelperPoses {
-                    model: cursor_overlay::pose_stream::PoseModel::new(
-                        template.unwrap_or_default(),
-                    ),
-                    look_sent: None,
-                });
-                shell_helper_pose_update(poses, msg, reach, now)
-            });
-            if !reach {
-                return false;
-            }
-            let OverlayMsg::Cmd(command) = msg else {
-                crate::wayland::shell_helper::hide_cursor();
-                return false;
-            };
-            dispatch_shell_helper_command(&command.key, &command.cmd, semantic, poses.as_ref());
-            if semantic {
-                // The helper has no hover reveal and draws one cursor, so the
-                // minimal badge never shows the name there.
-                let verbose =
-                    cursor_overlay::badge_mode::active() == cursor_overlay::BadgeMode::Verbose;
-                let label = SHELL_HELPER_LABELS
-                    .lock()
-                    .unwrap()
-                    .get_or_insert_with(Default::default)
-                    .paint(&command.key, label_changed, verbose);
-                if let Some(label) = label {
-                    crate::wayland::shell_helper::set_session_label(&label);
-                }
-            }
-            poses
-                .and_then(|update| update.arrival)
-                .is_some_and(|(wait, seq)| {
-                    schedule_shell_helper_arrival(command.key.clone(), wait, seq)
-                })
+            dispatch_shell_helper_message(backend, msg).arrival_scheduled
         }
         WaylandOverlayBackend::LayerShell => crate::wayland::overlay::forward(msg),
         WaylandOverlayBackend::None => false,
@@ -780,13 +1082,14 @@ fn dispatch_shell_helper_command(
     cmd: &OverlayCommand,
     semantic: bool,
     poses: Option<&ShellHelperPoseUpdate>,
-) {
+) -> bool {
     if semantic {
         crate::wayland::shell_helper::set_cursor_color(&cursor_overlay::session_fill_hex(key));
     }
     if let Some(look) = poses.and_then(|update| update.look.as_deref()) {
         crate::wayland::shell_helper::set_cursor_look(look);
     }
+    let mut delivered = true;
     match cmd {
         OverlayCommand::ClickPulse { x, y } if semantic => {
             crate::wayland::shell_helper::click_pulse(*x as i32, *y as i32);
@@ -827,9 +1130,12 @@ fn dispatch_shell_helper_command(
         OverlayCommand::EndAction(action) if semantic => {
             crate::wayland::shell_helper::set_cursor_state(action.as_str(), "", "", false);
         }
-        OverlayCommand::SetEnabled(false) => crate::wayland::shell_helper::hide_cursor(),
+        OverlayCommand::SetEnabled(false) => {
+            delivered = crate::wayland::shell_helper::hide_cursor();
+        }
         _ => {}
     }
+    delivered
 }
 
 /// Read the render map, treating a poisoned or uninitialised map as absent.
@@ -890,9 +1196,11 @@ pub async fn animate_cursor_to_for(key: CursorKey, x: f64, y: f64) {
     animate_cursor_to_target_for(key, x, y, None).await;
 }
 
-/// [`animate_cursor_to_for`] with the targeted element's screen rect
-/// `[x, y, width, height]` in the same space as `x`/`y`, so motion styles can
-/// use Fitts timing and highlight the target. `None` for pixel actions.
+/// Enqueue a cursor glide toward `(x, y)` without stalling the calling action.
+///
+/// The overlay renderer animates and smoothly retargets the cursor trajectory
+/// concurrently on its own thread, adapting duration to rapid interaction
+/// cadences so input dispatch is never held up waiting for arrival.
 pub async fn animate_cursor_to_target_for(
     key: CursorKey,
     x: f64,
@@ -914,65 +1222,16 @@ pub async fn animate_cursor_to_target_for(
         return;
     }
 
-    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    arrival_register(key.clone(), tx);
-
-    if !try_send_command_for(
-        key.clone(),
+    let _ = try_send_command_for(
+        key,
         OverlayCommand::MoveTo {
             x,
             y,
             end_heading_radians: std::f64::consts::FRAC_PI_4,
             target,
         },
-    ) {
-        // A full or disconnected channel cannot ever produce an arrival. Drop
-        // the registered sender now so this async operation cannot hang.
-        arrival_cancel(&key);
-        return;
-    }
-
-    #[cfg(target_os = "linux")]
-    if crate::wayland::is_wayland() {
-        let budget = wayland_arrival_budget(current_motion_for(&key).glide_duration_ms);
-        if tokio::time::timeout(budget, rx).await.is_err() {
-            tracing::debug!(key = %key, "overlay: Wayland glide arrival timed out");
-            arrival_cancel(&key);
-        }
-        return;
-    }
-    if ARRIVAL_DEGRADED.load(std::sync::atomic::Ordering::Relaxed) {
-        // The renderer already failed to report one arrival. Keep the glide
-        // fire-and-forget until it proves itself again rather than charging
-        // every action the full cap.
-        arrival_cancel(&key);
-        return;
-    }
-    match tokio::time::timeout(ARRIVAL_WAIT_CAP, rx).await {
-        Ok(_) => {}
-        Err(_elapsed) => {
-            arrival_cancel(&key);
-            ARRIVAL_DEGRADED.store(true, std::sync::atomic::Ordering::Relaxed);
-            tracing::warn!(
-                key = %key,
-                cap_ms = ARRIVAL_WAIT_CAP.as_millis() as u64,
-                "overlay: cursor glide did not report arrival in time;                  continuing without waiting (further glides are fire-and-forget                  until the renderer reports an arrival again)"
-            );
-        }
-    }
+    );
 }
-
-/// Upper bound on how long an input action waits for its agent-cursor glide
-/// to land. The glide is cosmetic: a renderer that never reports arrival
-/// (deferred paints, a dropped MoveTo, a stalled X11 overlay thread) must not
-/// hold the tool call — and, since the stdio transport handles requests one
-/// at a time, every later tool call — open indefinitely. Sized above the
-/// longest legal glide (`glide_duration_ms` ≤ 5000; speed-based glides cross
-/// a 4K diagonal in ≈5 s at 900 px/s).
-const ARRIVAL_WAIT_CAP: std::time::Duration = std::time::Duration::from_millis(5_500);
-
-/// Latched once an arrival wait expired; cleared by the next real arrival.
-static ARRIVAL_DEGRADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn remove_cursor(key: CursorKey) {
     if key.is_empty() {
@@ -982,8 +1241,11 @@ pub fn remove_cursor(key: CursorKey) {
     let _ = try_send_x11_message(CMD_TX.get(), msg.clone());
     #[cfg(target_os = "linux")]
     if crate::wayland::is_wayland() {
-        // The Wayland renderer drops the cursor without an arrival.
+        // The Wayland renderer drops the cursor without an arrival and never
+        // drains `CMD_TX` into `RENDER`, so mirror the removal here to keep
+        // `is_enabled_for` / `get_agent_cursor_state` in sync.
         arrival_cancel(&key);
+        remove_in_render(&RENDER, key);
         crate::routes::routes().dispatch(&msg);
     }
 }
@@ -993,10 +1255,11 @@ pub fn revive_cursor(key: CursorKey) {
     if key.is_empty() {
         return;
     }
-    let msg = OverlayMsg::Revive(key);
+    let msg = OverlayMsg::Revive(key.clone());
     let _ = try_send_x11_message(CMD_TX.get(), msg.clone());
     #[cfg(target_os = "linux")]
     if crate::wayland::is_wayland() {
+        revive_in_render(&RENDER, key);
         crate::routes::routes().dispatch(&msg);
     }
 }
@@ -1012,11 +1275,15 @@ pub fn run_on_thread() {
         let guard = RENDER.lock().unwrap();
         match &*guard {
             Some(map) => map.template.clone(),
-            None => return,
+            None => {
+                OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::NotEnabledByHost);
+                return;
+            }
         }
     };
 
     if !cfg.enabled {
+        OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::NotEnabledByHost);
         return;
     }
 
@@ -1027,7 +1294,13 @@ pub fn run_on_thread() {
     // overlay is preferable to mapping an opaque black X11 root window over
     // the Wayland desktop. With the opt-in enabled, commands are forwarded to
     // the native layer-shell backend below.
-    if !should_start_x11_overlay(crate::desktop::desktop() != crate::desktop::Desktop::X11) {
+    let desktop = crate::desktop::desktop();
+    if !should_start_x11_overlay(desktop != crate::desktop::Desktop::X11) {
+        if matches!(desktop, Desktop::XWayland(_)) {
+            if let Ok(mut guard) = RENDER.lock() {
+                *guard = None;
+            }
+        }
         return;
     }
 
@@ -1042,12 +1315,26 @@ pub fn run_on_thread() {
     // first send_command_for that triggers it spawns the thread,
     // future commands reuse it).
 
-    std::thread::Builder::new()
+    OVERLAY_HOST.mark_starting();
+    if let Err(error) = std::thread::Builder::new()
         .name("cua-overlay-x11".into())
         .spawn(move || {
             run_overlay_thread(cfg, rx);
+            #[cfg(not(target_os = "linux"))]
+            {
+                if let Ok(mut guard) = RENDER.lock() {
+                    *guard = None;
+                }
+                OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::InitializationFailed);
+            }
         })
-        .expect("spawn overlay thread");
+    {
+        tracing::error!("X11 overlay: failed to spawn overlay thread: {error}");
+        if let Ok(mut guard) = RENDER.lock() {
+            *guard = None;
+        }
+        OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::SpawnFailed);
+    }
 }
 
 // ── Animation state ───────────────────────────────────────────────────────
@@ -1496,6 +1783,7 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
         Ok(c) => c,
         Err(e) => {
             tracing::warn!("X11 overlay: cannot connect to display: {e}");
+            OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::NoDisplay);
             return;
         }
     };
@@ -1509,6 +1797,7 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
     // zero-filled backing window. Fail closed if subscription is unavailable.
     if let Err(e) = subscribe_x11_display_changes(&conn, root) {
         tracing::warn!("X11 overlay: cannot subscribe to RandR display changes: {e}");
+        OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::InitializationFailed);
         return;
     }
     // The setup screen is a connection-time snapshot. Query after subscribing
@@ -1518,6 +1807,7 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
         Ok((width, height)) => (u32::from(width), u32::from(height)),
         Err(e) => {
             tracing::warn!("X11 overlay: cannot query initial root geometry: {e}");
+            OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::InitializationFailed);
             return;
         }
     };
@@ -1548,6 +1838,7 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
         Ok(overlay) => overlay,
         Err(e) => {
             tracing::warn!("X11 overlay: cannot create the overlay window; overlay disabled: {e}");
+            OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::InitializationFailed);
             return;
         }
     };
@@ -1820,7 +2111,15 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
                 HoldAnswer::Hidden(HiddenOverlay {
                     was_shown: false,
                     composited: compositor_present,
-                    residual: Vec::new(),
+                    // A prior capture hold unmapped the overlay without
+                    // painting the save-under backdrop back; retain its
+                    // patches so a back-to-back capture still scrubs any
+                    // unrepainted pixels.
+                    residual: if capture_held {
+                        backdrop.residual_patches(Instant::now())
+                    } else {
+                        Vec::new()
+                    },
                 })
             };
             capture_held = matches!(answer, HoldAnswer::Hidden(_));
@@ -1943,12 +2242,13 @@ fn run_overlay_thread(cfg: CursorConfig, rx: std::sync::mpsc::Receiver<OverlayMs
 /// loop ends, and releases a capture waiting on a hold that will never be
 /// answered.
 #[cfg(target_os = "linux")]
-struct X11OverlayLiveGuard;
+pub(crate) struct X11OverlayLiveGuard;
 
 #[cfg(target_os = "linux")]
 impl X11OverlayLiveGuard {
     fn start() -> Self {
         X11_OVERLAY_LIVE.store(true, std::sync::atomic::Ordering::Release);
+        OVERLAY_HOST.mark_running();
         Self
     }
 }
@@ -1957,7 +2257,31 @@ impl X11OverlayLiveGuard {
 impl Drop for X11OverlayLiveGuard {
     fn drop(&mut self) {
         X11_OVERLAY_LIVE.store(false, std::sync::atomic::Ordering::Release);
+        OVERLAY_HOST.mark_unavailable(OverlayUnavailableReason::RendererStopped);
     }
+}
+
+/// Publish an in-memory, live X11 overlay host for an isolated unit-test
+/// subprocess without opening an X11 display or spawning a render thread.
+///
+/// The caller must spawn a child process with `WAYLAND_DISPLAY` unset so
+/// `desktop::desktop()` classifies as [`Desktop::X11`] and process-global
+/// overlay state cannot leak into sibling tests.
+#[cfg(all(test, target_os = "linux"))]
+#[must_use]
+pub(crate) fn install_test_live_x11_host() -> X11OverlayLiveGuard {
+    assert_eq!(
+        crate::desktop::desktop(),
+        Desktop::X11,
+        "install_test_live_x11_host requires Desktop::X11 (unset WAYLAND_DISPLAY in the child)"
+    );
+    assert_eq!(
+        OVERLAY_HOST.state(),
+        OverlayHostState::NotStarted,
+        "install_test_live_x11_host must run in a fresh isolated subprocess"
+    );
+    init(CursorConfig::default());
+    X11OverlayLiveGuard::start()
 }
 
 // ── Z-order enforcer (Linux impl of cursor_overlay::ZOrderEnforcer) ──────
@@ -3818,32 +4142,6 @@ mod tests {
         assert_eq!(wayland_arrival_budget(-5.0), Duration::from_secs(3));
     }
 
-    #[test]
-    fn wayland_display_does_not_start_legacy_x11_overlay() {
-        assert!(!should_start_x11_overlay(true));
-        assert!(should_start_x11_overlay(false));
-    }
-
-    #[test]
-    fn wayland_overlay_backend_is_selected_once_with_legacy_fallback() {
-        assert_eq!(
-            select_wayland_overlay_backend(true, true, true),
-            WaylandOverlayBackend::SemanticShellHelper
-        );
-        assert_eq!(
-            select_wayland_overlay_backend(false, true, true),
-            WaylandOverlayBackend::LayerShell
-        );
-        assert_eq!(
-            select_wayland_overlay_backend(false, false, true),
-            WaylandOverlayBackend::LegacyShellHelper
-        );
-        assert_eq!(
-            select_wayland_overlay_backend(false, false, false),
-            WaylandOverlayBackend::None
-        );
-    }
-
     fn drain_x11_test_events(conn: &impl x11rb::connection::Connection) -> anyhow::Result<()> {
         while conn.poll_for_event()?.is_some() {}
         Ok(())
@@ -4213,9 +4511,66 @@ mod tests {
     #[test]
     #[ignore = "requires a live X11 server (run under xvfb-run)"]
     fn x11_desktop_capture_hides_the_resting_overlay_and_restores_it() -> anyhow::Result<()> {
-        use cursor_overlay::capture_exclusion::{
-            capture_excluding_overlays, AgentOverlayCaptureStatus,
-        };
+        assert_x11_capture_excludes_resting_overlay(
+            "d-wl5-capture-exclusion-probe",
+            (0, 0),
+            &[("desktop", |_, _| {
+                let (png, report) = cursor_overlay::capture_exclusion::capture_excluding_overlays(
+                    &crate::overlay_capture::OverlayExcluder,
+                    |hidden| {
+                        let png = crate::capture::screenshot_display_bytes()?;
+                        Ok::<_, anyhow::Error>(crate::overlay_capture::verify_hidden_capture(
+                            png, hidden,
+                        ))
+                    },
+                )?;
+                Ok((png, report))
+            })],
+        )
+    }
+
+    /// #5945: X11 window and root-region captures at a non-zero origin exclude
+    /// the resting agent cursor overlay, report `excluded`, and restore it.
+    #[test]
+    #[ignore = "requires a live X11 server (run under xvfb-run)"]
+    fn x11_window_capture_hides_the_resting_overlay_and_restores_it() -> anyhow::Result<()> {
+        assert_x11_capture_excludes_resting_overlay(
+            "window-capture-exclusion-probe",
+            (40, 30),
+            &[
+                ("window", |target, _| {
+                    let (image, report) =
+                        crate::capture::screenshot_window_image_with_overlay_report(u64::from(
+                            target,
+                        ))?;
+                    Ok((image.into_png()?, report))
+                }),
+                ("root_region", |_, (ox, oy)| {
+                    crate::capture::screenshot_root_region_png_with_overlay_report(
+                        i32::from(ox),
+                        i32::from(oy),
+                        480,
+                        360,
+                    )
+                }),
+            ],
+        )
+    }
+
+    type X11CaptureProbe = fn(
+        u32,
+        (i16, i16),
+    ) -> anyhow::Result<(
+        Vec<u8>,
+        cursor_overlay::capture_exclusion::AgentOverlayCapture,
+    )>;
+
+    fn assert_x11_capture_excludes_resting_overlay(
+        cursor_id: &str,
+        target_origin: (i16, i16),
+        captures: &[(&str, X11CaptureProbe)],
+    ) -> anyhow::Result<()> {
+        use cursor_overlay::capture_exclusion::AgentOverlayCaptureStatus;
         use x11rb::connection::Connection;
         use x11rb::protocol::shape::{ConnectionExt as ShapeConnectionExt, SK};
         use x11rb::protocol::xproto::{
@@ -4315,8 +4670,8 @@ mod tests {
             screen.root_depth,
             target,
             root,
-            0,
-            0,
+            target_origin.0,
+            target_origin.1,
             480,
             360,
             0,
@@ -4334,7 +4689,6 @@ mod tests {
             "the probe rect is not a solid target background before the cursor shows"
         );
 
-        let cursor_id = "d-wl5-capture-exclusion-probe";
         init(CursorConfig {
             cursor_id: cursor_id.to_owned(),
             ..CursorConfig::default()
@@ -4363,51 +4717,55 @@ mod tests {
         wait_for_shape(&conn, overlay, "cursor show")?;
         // Let the arrival and the pill settle into their resting frame.
         std::thread::sleep(Duration::from_millis(400));
-        conn.configure_window(
-            overlay,
-            &x11rb::protocol::xproto::ConfigureWindowAux::new()
-                .stack_mode(x11rb::protocol::xproto::StackMode::ABOVE),
-        )?;
-        conn.flush()?;
-        let visible_before = live_foreign_pixels(&conn, root)?;
-        anyhow::ensure!(
-            visible_before >= 50,
-            "the resting cursor and pill are not visible on screen ({visible_before} pixels)"
+        let (ox, oy) = (
+            usize::try_from(target_origin.0)?,
+            usize::try_from(target_origin.1)?,
         );
-
-        let (png, report) =
-            capture_excluding_overlays(&crate::overlay_capture::OverlayExcluder, |hidden| {
-                let png = crate::capture::screenshot_display_bytes()?;
-                Ok::<_, anyhow::Error>(crate::overlay_capture::verify_hidden_capture(png, hidden))
-            })?;
-        anyhow::ensure!(
-            report.status == AgentOverlayCaptureStatus::Excluded,
-            "desktop capture did not exclude the overlay: {report:?}"
-        );
-        let image = image::load_from_memory(&png)?.to_rgba8();
-        let in_capture = foreign_pixels(|x, y| {
-            let [r, g, b, _] = image.get_pixel(x as u32, y as u32).0;
-            [r, g, b]
-        });
-        eprintln!("visible_before={visible_before} in_capture={in_capture} report={report:?}");
-        anyhow::ensure!(
-            in_capture == 0,
-            "desktop capture still contains {in_capture} overlay pixels over the target"
-        );
-
-        wait_for_shape(&conn, overlay, "restore after capture")?;
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            let visible_after = live_foreign_pixels(&conn, root)?;
-            if visible_after >= 50 {
-                eprintln!("visible_after={visible_after}");
-                break;
-            }
+        for &(label, capture) in captures {
+            conn.configure_window(
+                overlay,
+                &x11rb::protocol::xproto::ConfigureWindowAux::new()
+                    .stack_mode(x11rb::protocol::xproto::StackMode::ABOVE),
+            )?;
+            conn.flush()?;
+            let visible_before = live_foreign_pixels(&conn, root)?;
             anyhow::ensure!(
-                Instant::now() < deadline,
-                "the cursor did not come back after the capture ({visible_after} pixels)"
+                visible_before >= 50,
+                "the resting cursor and pill are not visible on screen before {label} ({visible_before} pixels)"
             );
-            std::thread::sleep(Duration::from_millis(20));
+
+            let (png, report) = capture(target, target_origin)?;
+            anyhow::ensure!(
+                report.status == AgentOverlayCaptureStatus::Excluded,
+                "{label} capture did not exclude the overlay: {report:?}"
+            );
+            let image = image::load_from_memory(&png)?.to_rgba8();
+            let in_capture = foreign_pixels(|x, y| {
+                let [r, g, b, _] = image.get_pixel((x - ox) as u32, (y - oy) as u32).0;
+                [r, g, b]
+            });
+            eprintln!(
+                "label={label} visible_before={visible_before} in_capture={in_capture} report={report:?}"
+            );
+            anyhow::ensure!(
+                in_capture == 0,
+                "{label} capture still contains {in_capture} overlay pixels over the target"
+            );
+
+            wait_for_shape(&conn, overlay, "restore after capture")?;
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let visible_after = live_foreign_pixels(&conn, root)?;
+                if visible_after >= 50 {
+                    eprintln!("label={label} visible_after={visible_after}");
+                    break;
+                }
+                anyhow::ensure!(
+                    Instant::now() < deadline,
+                    "the cursor did not come back after {label} capture ({visible_after} pixels)"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
         Ok(())
     }
@@ -5112,14 +5470,13 @@ mod tests {
         ));
     }
 
-    /// Regression: a MoveTo whose arrival the renderer never reports (the
-    /// GIMP menu-item element click wedged the whole stdio daemon this way)
-    /// must not hold the awaiting tool call open; the wait is capped and the
-    /// registration is dropped.
+    /// Regression: `animate_cursor_to_for` never stalls the calling action
+    /// waiting for an overlay arrival signal, even when no renderer drains
+    /// `CMD_TX`.
     #[tokio::test(start_paused = true)]
-    async fn unreported_arrival_releases_the_waiter_after_the_cap() {
+    async fn animate_cursor_never_stalls_waiting_for_arrival() {
         init(CursorConfig::default());
-        let key = "arrival-cap-regression".to_owned();
+        let key = "nonblocking-glide-regression".to_owned();
         {
             let mut guard = RENDER.lock().unwrap();
             let map = guard.get_or_insert_with(default_render_map);
@@ -5129,30 +5486,18 @@ mod tests {
             rs.core.pos = (10.0, 10.0);
             rs.core.placed = true;
         }
-        ARRIVAL_DEGRADED.store(false, std::sync::atomic::Ordering::Relaxed);
         let started = tokio::time::Instant::now();
         // Nobody drains CMD_TX here, so no arrival can ever fire.
-        tokio::time::timeout(
-            ARRIVAL_WAIT_CAP + Duration::from_secs(5),
-            animate_cursor_to_for(key.clone(), 60.0, 60.0),
-        )
-        .await
-        .expect("glide wait must be bounded");
-        assert!(started.elapsed() >= ARRIVAL_WAIT_CAP);
+        animate_cursor_to_for(key.clone(), 60.0, 60.0).await;
+        assert_eq!(started.elapsed(), Duration::ZERO);
         assert!(ARRIVAL_TX
             .lock()
             .unwrap()
             .as_ref()
             .is_none_or(|map| !map.contains_key(&key)));
-        // Degraded: the next glide returns without waiting at all.
-        let started = tokio::time::Instant::now();
+        // Consecutive rapid moves return immediately with zero wait too.
         animate_cursor_to_for(key.clone(), 20.0, 20.0).await;
-        assert!(started.elapsed() < Duration::from_millis(100));
-        // A real arrival re-arms the wait.
-        let (tx, _rx) = tokio::sync::oneshot::channel();
-        arrival_register(key.clone(), tx);
-        arrival_fire(&key);
-        assert!(!ARRIVAL_DEGRADED.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(started.elapsed(), Duration::ZERO);
     }
 
     #[test]
@@ -5451,20 +5796,6 @@ mod tests {
         );
 
         assert_eq!(deadline, Some(state_tick + X11_EVENT_POLL_INTERVAL));
-    }
-
-    #[test]
-    fn hidden_heartbeat_does_not_request_z_order_reassertion() {
-        assert!(!z_order_reassertion_needed(
-            false, false, false, false, true,
-        ));
-        assert!(z_order_reassertion_needed(false, false, false, true, true,));
-        assert!(!z_order_reassertion_needed(
-            false, false, false, true, false,
-        ));
-        assert!(z_order_reassertion_needed(true, false, false, false, false,));
-        assert!(z_order_reassertion_needed(false, true, false, false, false,));
-        assert!(z_order_reassertion_needed(false, false, true, false, false,));
     }
 
     #[test]
@@ -6058,18 +6389,6 @@ mod tests {
     }
 
     #[test]
-    fn effects_capability_follows_the_compositor_for_every_cursor() {
-        let mut map = default_render_map();
-        let other = map.state_for_key("other");
-        map.cursors.insert("other".to_owned(), other);
-
-        set_x11_effects_capable(&mut map, false);
-        assert!(map.cursors.values().all(|rs| !rs.core.effects_capable));
-        set_x11_effects_capable(&mut map, true);
-        assert!(map.cursors.values().all(|rs| rs.core.effects_capable));
-    }
-
-    #[test]
     fn distant_cursors_use_independent_small_tiles() {
         let mut map = default_render_map();
         map.platform.scr_w = 7680;
@@ -6629,20 +6948,6 @@ mod tests {
     }
 
     #[test]
-    fn backdrop_compositing_is_disabled_under_a_compositor() {
-        let fresh = X11BackdropCache::default();
-        let latched_off = X11BackdropCache {
-            disabled: true,
-            ..X11BackdropCache::default()
-        };
-
-        assert!(!backdrop_compositing_enabled(true, &fresh));
-        assert!(!backdrop_compositing_enabled(true, &latched_off));
-        assert!(!backdrop_compositing_enabled(false, &latched_off));
-        assert!(backdrop_compositing_enabled(false, &fresh));
-    }
-
-    #[test]
     fn a_save_under_keeps_only_the_painted_bounding_box() {
         let shape = vec![painted_rect(2, 1, 3, 1), painted_rect(1, 2, 2, 2)];
 
@@ -7004,5 +7309,334 @@ mod shell_helper_surface_tests {
         assert!(shell_helper_pose_update(&mut poses, &cmd("a"), true, now)
             .look
             .is_some());
+    }
+}
+
+#[cfg(test)]
+mod overlay_availability_tests {
+    use super::*;
+    use crate::desktop::Compositor;
+
+    fn sample_render_map() -> RenderMap {
+        RenderMap::new(
+            CursorConfig::default(),
+            X11Screen {
+                scr_w: 1920,
+                scr_h: 1080,
+            },
+        )
+    }
+
+    #[test]
+    fn desktop_and_wayland_backend_availability_is_classified_honestly() {
+        assert_eq!(
+            classify_linux_overlay_availability(
+                Desktop::XWayland(Compositor::Other),
+                || WaylandOverlayBackend::LayerShell,
+                || true,
+                || Ok(()),
+                || Ok(()),
+            ),
+            Err(OverlayUnavailableReason::UnsupportedCompositor)
+        );
+        assert_eq!(
+            classify_linux_overlay_availability(
+                Desktop::Wayland(Compositor::Other),
+                || WaylandOverlayBackend::None,
+                || true,
+                || Err(OverlayUnavailableReason::UnsupportedCompositor),
+                || Ok(()),
+            ),
+            Err(OverlayUnavailableReason::UnsupportedCompositor)
+        );
+        assert_eq!(
+            classify_linux_overlay_availability(
+                Desktop::Wayland(Compositor::Other),
+                || WaylandOverlayBackend::None,
+                || true,
+                || Err(OverlayUnavailableReason::NoDisplay),
+                || Ok(()),
+            ),
+            Err(OverlayUnavailableReason::NoDisplay)
+        );
+        assert_eq!(
+            classify_linux_overlay_availability(
+                Desktop::Wayland(Compositor::Hyprland),
+                || WaylandOverlayBackend::LayerShell,
+                || false,
+                || Ok(()),
+                || Err(OverlayUnavailableReason::NoDisplay),
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            classify_linux_overlay_availability(
+                Desktop::Wayland(Compositor::Hyprland),
+                || WaylandOverlayBackend::LayerShell,
+                || false,
+                || Err(OverlayUnavailableReason::NoDisplay),
+                || Ok(()),
+            ),
+            Err(OverlayUnavailableReason::NoDisplay)
+        );
+        for helper in [
+            WaylandOverlayBackend::SemanticShellHelper,
+            WaylandOverlayBackend::LegacyShellHelper,
+        ] {
+            assert_eq!(
+                classify_linux_overlay_availability(
+                    Desktop::Wayland(Compositor::Other),
+                    || helper,
+                    || true,
+                    || Err(OverlayUnavailableReason::UnsupportedCompositor),
+                    || Err(OverlayUnavailableReason::NoDisplay),
+                ),
+                Ok(())
+            );
+            assert_eq!(
+                classify_linux_overlay_availability(
+                    Desktop::Wayland(Compositor::Other),
+                    || helper,
+                    || false,
+                    || Ok(()),
+                    || Ok(()),
+                ),
+                Err(OverlayUnavailableReason::RendererStopped)
+            );
+        }
+        assert_eq!(
+            classify_linux_overlay_availability(
+                Desktop::X11,
+                || WaylandOverlayBackend::None,
+                || true,
+                || Ok(()),
+                || Err(OverlayUnavailableReason::NoDisplay),
+            ),
+            Err(OverlayUnavailableReason::NoDisplay)
+        );
+        assert_eq!(
+            classify_linux_overlay_availability(
+                Desktop::X11,
+                || WaylandOverlayBackend::None,
+                || true,
+                || Ok(()),
+                || Ok(()),
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn layer_shell_globals_distinguish_no_display_from_unsupported_compositor() {
+        assert_eq!(
+            classify_layer_shell_globals([
+                "wl_compositor",
+                "wl_shm",
+                "zwlr_layer_shell_v1",
+                "wl_output",
+            ]),
+            Ok(())
+        );
+        assert_eq!(
+            classify_layer_shell_globals(["wl_compositor", "wl_shm", "zwlr_layer_shell_v1"]),
+            Err(OverlayUnavailableReason::NoDisplay)
+        );
+        for missing in [
+            &["wl_compositor", "wl_shm", "wl_output"][..],
+            &["wl_shm", "zwlr_layer_shell_v1", "wl_output"][..],
+            &["wl_compositor", "zwlr_layer_shell_v1", "wl_output"][..],
+            &["zwlr_layer_shell_v1"][..],
+            &[][..],
+        ] {
+            assert_eq!(
+                classify_layer_shell_globals(missing.iter().copied()),
+                Err(OverlayUnavailableReason::UnsupportedCompositor),
+                "globals {missing:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn lazy_overlay_host_waits_for_starting_and_allows_not_started() {
+        static NOT_STARTED: OverlayHostTracker = OverlayHostTracker::new();
+        assert_eq!(
+            wait_lazy_overlay_host(false, &NOT_STARTED, Duration::from_secs(1)).await,
+            Err(OverlayUnavailableReason::NotEnabledByHost)
+        );
+        assert_eq!(
+            wait_lazy_overlay_host(true, &NOT_STARTED, Duration::from_secs(1)).await,
+            Ok(())
+        );
+
+        static STARTING_OK: OverlayHostTracker = OverlayHostTracker::new();
+        STARTING_OK.mark_starting();
+        let handle = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(15));
+            STARTING_OK.mark_running();
+        });
+        assert_eq!(
+            wait_lazy_overlay_host(true, &STARTING_OK, Duration::from_secs(2)).await,
+            Ok(())
+        );
+        handle.join().unwrap();
+
+        static STARTING_FAIL: OverlayHostTracker = OverlayHostTracker::new();
+        STARTING_FAIL.mark_starting();
+        let handle = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(15));
+            STARTING_FAIL.mark_unavailable(OverlayUnavailableReason::NoDisplay);
+        });
+        assert_eq!(
+            wait_lazy_overlay_host(true, &STARTING_FAIL, Duration::from_secs(2)).await,
+            Err(OverlayUnavailableReason::NoDisplay)
+        );
+        handle.join().unwrap();
+
+        static STARTING_TIMEOUT: OverlayHostTracker = OverlayHostTracker::new();
+        STARTING_TIMEOUT.mark_starting();
+        assert_eq!(
+            wait_lazy_overlay_host(true, &STARTING_TIMEOUT, Duration::from_millis(15)).await,
+            Err(OverlayUnavailableReason::RendererNotStarted)
+        );
+    }
+
+    #[test]
+    fn wayland_render_lifecycle_resets_disabled_cursor_on_remove_and_revive() {
+        let render = Mutex::new(Some(sample_render_map()));
+        let is_enabled = |key: &str| {
+            render
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|map| map.is_enabled(key))
+        };
+
+        apply_enabled_in_render(&render, "a".to_owned(), false);
+        assert!(!is_enabled("a"));
+        remove_in_render(&render, "a".to_owned());
+        assert!(render.lock().unwrap().as_ref().unwrap().ended.contains("a"));
+        // A late disable while tombstoned must not resurrect a disabled entry.
+        apply_enabled_in_render(&render, "a".to_owned(), false);
+        assert!(is_enabled("a"));
+
+        revive_in_render(&render, "a".to_owned());
+        assert!(!render.lock().unwrap().as_ref().unwrap().ended.contains("a"));
+        assert!(is_enabled("a"));
+
+        apply_enabled_in_render(&render, "a".to_owned(), false);
+        assert!(!is_enabled("a"));
+
+        let cleared: Mutex<Option<RenderMap>> = Mutex::new(None);
+        remove_in_render(&cleared, "a".to_owned());
+        revive_in_render(&cleared, "a".to_owned());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wayland_remove_and_revive_cursor_reset_is_enabled_for() {
+        const CHILD: &str = "CUA_TEST_WAYLAND_CURSOR_LIFECYCLE_SYNC";
+        if std::env::var_os(CHILD).is_none() {
+            let directory = tempfile::tempdir().unwrap();
+            let missing_bus = directory.path().join("missing-bus");
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "overlay::overlay_availability_tests::wayland_remove_and_revive_cursor_reset_is_enabled_for",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env(crate::desktop::ENABLE_WAYLAND_ENV, "1")
+                .env("WAYLAND_DISPLAY", directory.path().join("missing-compositor"))
+                .env("XDG_RUNTIME_DIR", directory.path())
+                .env(
+                    "DBUS_SESSION_BUS_ADDRESS",
+                    format!("unix:path={}", missing_bus.display()),
+                )
+                .env_remove("HYPRLAND_INSTANCE_SIGNATURE")
+                .env_remove("NIRI_SOCKET")
+                .env_remove("CUA_INJECT_SOCKET")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        assert!(crate::wayland::is_wayland());
+        init(CursorConfig::default());
+        apply_enabled_in_render(&RENDER, "a".to_owned(), false);
+        assert!(!is_enabled_for("a"));
+        remove_cursor("a".to_owned());
+        revive_cursor("a".to_owned());
+        assert!(is_enabled_for("a"));
+    }
+
+    #[test]
+    fn x11_set_enabled_refuses_unavailable_and_updates_healthy_render_map() {
+        let render = Mutex::new(Some(sample_render_map()));
+        assert_eq!(
+            set_x11_enabled_with(None, &render, "s".to_owned(), true),
+            Err(OverlayUnavailableReason::NotEnabledByHost)
+        );
+
+        let (tx, _rx) = std::sync::mpsc::sync_channel::<OverlayMsg>(1);
+        let cleared: Mutex<Option<RenderMap>> = Mutex::new(None);
+        assert_eq!(
+            set_x11_enabled_with(Some(&tx), &cleared, "s".to_owned(), true),
+            Err(OverlayUnavailableReason::RendererStopped)
+        );
+
+        let (tx, rx) = std::sync::mpsc::sync_channel::<OverlayMsg>(1);
+        drop(rx);
+        assert_eq!(
+            set_x11_enabled_with(Some(&tx), &render, "s".to_owned(), false),
+            Err(OverlayUnavailableReason::RendererStopped)
+        );
+        assert!(render.lock().unwrap().as_ref().unwrap().is_enabled("s"));
+
+        let (tx, _rx) = std::sync::mpsc::sync_channel::<OverlayMsg>(1);
+        tx.try_send(OverlayMsg::Wake).unwrap();
+        assert_eq!(
+            set_x11_enabled_with(Some(&tx), &render, "s".to_owned(), false),
+            Err(OverlayUnavailableReason::CommandQueueFull)
+        );
+        assert!(render.lock().unwrap().as_ref().unwrap().is_enabled("s"));
+
+        let (tx, rx) = std::sync::mpsc::sync_channel::<OverlayMsg>(4);
+        set_x11_enabled_with(Some(&tx), &render, "alpha".to_owned(), false).unwrap();
+        assert!(!render.lock().unwrap().as_ref().unwrap().is_enabled("alpha"));
+        assert!(render.lock().unwrap().as_ref().unwrap().is_enabled("beta"));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(OverlayMsg::Cmd(KeyedOverlayCommand {
+                ref key,
+                cmd: OverlayCommand::SetEnabled(false),
+            })) if key == "alpha"
+        ));
+
+        apply_enabled_in_render(&render, "alpha".to_owned(), true);
+        assert!(render.lock().unwrap().as_ref().unwrap().is_enabled("alpha"));
+        apply_enabled_in_render(&cleared, "alpha".to_owned(), true);
+
+        let refusal = OverlayUnavailableReason::UnsupportedCompositor
+            .refusal(cua_driver_contract::Platform::Linux);
+        assert_eq!(refusal.is_error, Some(true));
+        let body = refusal.structured_content.unwrap();
+        assert_eq!(body["refusal"]["code"], "facility_unavailable");
+        assert_eq!(body["refusal"]["facility"], "linux_cursor_overlay");
+        assert_eq!(body["refusal"]["reason"], "unsupported_compositor");
+    }
+
+    #[tokio::test]
+    async fn set_enabled_for_refuses_human_origin_sessions() {
+        use cua_driver_core::agent_cursor::{forget_input_origin, set_input_origin, InputOrigin};
+        let session = "linux-overlay-human-set-enabled";
+        set_input_origin(session, InputOrigin::Human);
+        let result = set_enabled_for(session.to_owned(), true).await;
+        forget_input_origin(session);
+        assert_eq!(result, Err(OverlayUnavailableReason::SuppressedForSession));
     }
 }

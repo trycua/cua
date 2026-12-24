@@ -96,7 +96,17 @@ def test_release_workflow_runs_the_script_from_main_in_its_own_job() -> None:
     assert "sync_cua_sandbox_driver_bound" not in workflow.split("\n  driver-bound:\n", 1)[0]
 
 
-def test_driver_release_branch_refreshes_when_the_bound_changes() -> None:
+def test_bound_change_only_refreshes_the_driver_branch_once_certified(tmp_path, monkeypatch) -> None:
     import release_branch_needs_rebase as rebase
+    from .test_release_branch_needs_rebase import CONFIG, commit, run
 
-    assert "libs/python/cua-sandbox/pyproject.toml" in rebase.EXTRA_PATHS["cua-driver-rs"]
+    run(tmp_path, "init", "-q", "-b", "main")
+    commit(tmp_path, rebase.driver.VERSION_FILE, "0.55.0\n")
+    run(tmp_path, "checkout", "-qb", "release")
+    commit(tmp_path, rebase.driver.VERSION_FILE, "0.56.0\n")
+    run(tmp_path, "checkout", "-q", "main")
+    commit(tmp_path, PYPROJECT, "new driver bound\n")
+    monkeypatch.chdir(tmp_path)
+    args = (CONFIG, rebase.driver.RELEASE_BRANCH, "main", "release")
+    assert rebase.decide(*args, onto="main^")[0] == "keep"
+    assert rebase.decide(*args, onto="main")[0] == "rebase"

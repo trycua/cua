@@ -12,8 +12,7 @@
 //! action.
 //!
 //! This module owns no platform objects and performs no I/O, so the complete
-//! state-policy matrix is testable in ordinary CI. See
-//! `docs/macos-background-input-v1-plan.md` for the design contract.
+//! state-policy matrix is testable in ordinary CI.
 
 use serde_json::{json, Value};
 
@@ -394,7 +393,7 @@ pub fn decide_background_input(
                     format!(
                         "pid {} owns {} other eligible top-level window(s); process-scoped \
                          key events cannot be proven to reach window {} and could mutate a \
-                         sibling window. Use an exact element action, the page tool for \
+                         sibling window. Use an exact element action, browser_cdp for \
                          browser content, or delivery_mode:\"foreground\"",
                         target.pid, facts.competing_keyboard_destinations, target.window_id
                     ),

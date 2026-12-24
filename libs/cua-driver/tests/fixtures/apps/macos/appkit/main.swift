@@ -30,7 +30,9 @@
 //   exit           — NSButton terminates the app
 //   save_sheet     — opt-in (CUA_APPKIT_SAVE_SHEET=1): a button that opens an
 //                    NSSavePanel as a sheet on the main window; the label
-//                    records what the panel returned (#3351, #4392)
+//                    records what the panel returned (#3351, #4392). Also
+//                    adds Window > Record Command (ctrl+cmd+J), a menu
+//                    command that stays enabled under the sheet (#10054)
 //   jev_use_tasks  — opt-in (CUA_APPKIT_TASK_STATE=<path>): a labeled Note
 //                    field with a Save button and Small/Medium/Large radio
 //                    buttons, plus an app-owned JSON state file rewritten on
@@ -981,6 +983,10 @@ final class HarnessWindowController: NSObject, NSTextFieldDelegate, NSTableViewD
         menuActionLabel.stringValue = "menu_action=window_arrange_left"
     }
 
+    @objc func onRecordCommand(_ sender: NSMenuItem) {
+        menuActionLabel.stringValue = "menu_action=window_record_command"
+    }
+
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         if menuItem.action == #selector(onArrangeLeft(_:)) {
             // Real macOS Window-menu commands are contextual: the application
@@ -1220,6 +1226,16 @@ func installMenuBar(target: HarnessWindowController) {
     arrangeMenu.addItem(leftItem)
     arrangeItem.submenu = arrangeMenu
     windowMenu.addItem(arrangeItem)
+    if ProcessInfo.processInfo.environment[kSaveSheetEnv] == "1" {
+        let recordItem = NSMenuItem(
+            title: "Record Command",
+            action: #selector(HarnessWindowController.onRecordCommand(_:)),
+            keyEquivalent: "j"
+        )
+        recordItem.keyEquivalentModifierMask = [.command, .control]
+        recordItem.target = target
+        windowMenu.addItem(recordItem)
+    }
     windowItem.submenu = windowMenu
     main.addItem(windowItem)
     NSApp.mainMenu = main

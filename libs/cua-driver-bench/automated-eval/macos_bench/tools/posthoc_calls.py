@@ -27,7 +27,6 @@ OBSERVE_CUA = {
     "zoom",
     "list_windows",
     "list_apps",
-    "get_accessibility_tree",
     "verify_state",
     "get_window_info",
     "get_screen_size",

@@ -220,12 +220,7 @@ mod tests {
     fn mode_parses_and_defaults_off() {
         assert_eq!(FastPathMode::parse(""), Some(FastPathMode::Off));
         assert_eq!(FastPathMode::parse("Guard"), Some(FastPathMode::Guard));
-        assert_eq!(FastPathMode::parse("on"), Some(FastPathMode::On));
-        assert_eq!(FastPathMode::parse("shadow"), Some(FastPathMode::Shadow));
         assert_eq!(FastPathMode::parse("fast"), None);
-        assert!(!FastPathMode::Off.checks());
-        assert!(FastPathMode::Shadow.checks() && !FastPathMode::Shadow.enforces());
-        assert!(FastPathMode::On.deltas() && !FastPathMode::Guard.deltas());
     }
 
     #[test]

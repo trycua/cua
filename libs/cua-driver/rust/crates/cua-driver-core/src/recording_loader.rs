@@ -244,8 +244,7 @@ fn load_clicks(dir: &Path) -> Vec<ClickEvent> {
 fn parse_click_turn(action_path: &Path) -> Option<ClickEvent> {
     let text = std::fs::read_to_string(action_path).ok()?;
     let v: Value = serde_json::from_str(&text).ok()?;
-    let tool = v.get("tool")?.as_str()?;
-    if !is_click_class_tool(tool) {
+    if !is_recorded_click(&v) {
         return None;
     }
 
@@ -298,15 +297,12 @@ fn parse_screen_from_summary(summary: &str) -> Option<(f64, f64)> {
     Some((x, y))
 }
 
-fn is_click_class_tool(name: &str) -> bool {
-    matches!(name, "click" | "double_click" | "right_click")
-}
-
-fn is_click_or_type_class_tool(name: &str) -> bool {
+/// Existing trajectories can contain the old dedicated gesture names.
+pub fn is_recorded_click(action: &Value) -> bool {
     matches!(
-        name,
-        "click" | "double_click" | "right_click" | "type_text" | "type_text_chars"
-    )
+        action["tool"].as_str(),
+        Some("click" | "double_click" | "right_click")
+    ) && action["arguments"]["button"] != "none"
 }
 
 // ── turn-*/action.json → action spans ────────────────────────────────────────
@@ -342,8 +338,7 @@ fn load_action_spans(dir: &Path) -> Vec<ActionSpan> {
 fn parse_action_span(action_path: &Path) -> Option<ActionSpan> {
     let text = std::fs::read_to_string(action_path).ok()?;
     let v: Value = serde_json::from_str(&text).ok()?;
-    let tool = v.get("tool")?.as_str()?;
-    if !is_click_or_type_class_tool(tool) {
+    if v["tool"] != "type_text" && !is_recorded_click(&v) {
         return None;
     }
 
@@ -438,6 +433,21 @@ mod tests {
     fn write(path: &Path, text: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn hover_is_not_a_click_or_a_zoom_target_in_a_recording() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("action.json");
+        write(
+            &path,
+            r#"{"tool":"click","arguments":{"x":2,"y":3,"button":"none"},"t_ms_from_session_start":7}"#,
+        );
+        assert!(parse_click_turn(&path).is_none());
+        assert!(parse_action_span(&path).is_none());
+        for tool in ["click", "double_click", "right_click"] {
+            assert!(is_recorded_click(&serde_json::json!({"tool":tool})));
+        }
     }
 
     #[test]

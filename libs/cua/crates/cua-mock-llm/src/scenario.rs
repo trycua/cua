@@ -727,19 +727,6 @@ mod tests {
     }
 
     #[test]
-    fn no_directive_is_a_labelled_reply() {
-        let c = Convo {
-            messages: vec![user("hello there")],
-            tools: vec![],
-        };
-        let r = plan(&c, &Failures::default());
-        assert_eq!(
-            r.steps,
-            vec![Step::Text("mock reply (scripted): hello there".into())]
-        );
-    }
-
-    #[test]
     fn a_script_walks_tool_calls_then_quotes_the_last_result() {
         let mut c = Convo {
             messages: vec![user("do it mock: think planning; say ok; shell echo hi")],

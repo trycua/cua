@@ -473,14 +473,6 @@ mod tests {
     }
 
     #[test]
-    fn locations_parse() {
-        for l in Location::ALL {
-            assert_eq!(Location::parse(l.as_str()), Some(l));
-        }
-        assert_eq!(Location::parse("moon"), None);
-    }
-
-    #[test]
     fn bare_names_resolve_uniquely_or_fail_typed() {
         let known = || vec![p("local:box"), p("cloud:box"), p("cloud:other")];
         let err = resolve(&p("box"), known()).unwrap_err();

@@ -32,7 +32,6 @@ def test_sandbox_info_location_kind_and_runtime():
         "gvisor",
         "local:a",
     )
-    assert not hasattr(info, "where"), "SandboxInfo.where never shipped"
 
 
 # ── options ──────────────────────────────────────────────────────────────

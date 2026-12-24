@@ -67,7 +67,7 @@ pub struct Local {
     _dirs: Vec<tempfile::TempDir>,
 }
 
-/// A tool provider with a fake `get_screen_size` (a tool cua-driver's
+/// A tool provider with a fake `get_desktop_state` (a tool cua-driver's
 /// authorization has reviewed as read-only) and an unreviewed `echo` that
 /// cua-driver's authorization must refuse. No platform effects.
 pub struct FakeTools;
@@ -77,9 +77,9 @@ impl cua_driver_core::server::ToolProvider for FakeTools {
     fn tools_list(&self) -> Value {
         json!({
             "tools": [{
-                "name": "get_screen_size",
+                "name": "get_desktop_state",
                 "description": "Fake screen size.",
-                "inputSchema": {"type": "object", "properties": {}},
+                "inputSchema": {"type": "object", "properties": {"metadata_only": {"enum": ["display"]}}},
                 "annotations": {"readOnlyHint": true, "destructiveHint": false},
             }, {
                 "name": "echo",
@@ -93,7 +93,7 @@ impl cua_driver_core::server::ToolProvider for FakeTools {
 
     async fn invoke_tool(&self, name: &str, arguments: Value) -> Result<Value, String> {
         match name {
-            "get_screen_size" => Ok(json!({
+            "get_desktop_state" if arguments["metadata_only"] == "display" => Ok(json!({
                 "content": [{"type": "text", "text": "1280x800"}],
                 "structuredContent": {"width": 1280, "height": 800, "scale_factor": 1.0},
             })),

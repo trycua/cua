@@ -3,13 +3,13 @@
 
 //! Desktop-target pointer input drives the user's real pointer.
 //!
-//! `move_cursor`, `click`, `drag` and `scroll` with a desktop target post
+//! `hover`, `click`, `drag` and `scroll` with a desktop target post
 //! their events at a screen point through the real pointer. Over a window of
 //! the app the user is in (the frontmost one), that is ordinary foreground
 //! work. Over a window of another app it is background work done with the
 //! user's pointer: the pointer jumps out from under the user, and a click also
 //! activates that app. Bench v2 caught this on Chrome pages: when the browser
-//! route was refused, agents hovered the page with a desktop `move_cursor`
+//! route was refused, agents hovered the page with a desktop `hover`
 //! and moved the user's pointer (PR-03: 10 of 31 trials).
 //!
 //! So a desktop-target pointer action whose point lands on a window of an
@@ -76,7 +76,7 @@ pub(crate) fn refusal_for(
     }
     let (x, y) = point;
     let event_kind = match tool {
-        "move_cursor" => "pointer_move",
+        "hover" => "pointer_move",
         "drag" => "drag",
         "scroll" => "scroll",
         _ => "click",
@@ -98,8 +98,7 @@ pub(crate) fn refusal_for(
         let message = format!(
             "{lead} {app} is a web browser: act on the page with the browser tools, which leave \
              the user's pointer alone. Call get_browser_state with pid {pid} and window_id {wid}, \
-             then browser_pointer (hover, drag, scroll, double or right click), browser_click or \
-             browser_type with its target_id and tab_id. If get_browser_state refuses, make the \
+             then browser_cdp (Input.dispatchMouseEvent or Input.insertText) with its target_id and tab_id. If get_browser_state refuses, make the \
              browser_prepare call in its detail.next_call. If browser_prepare refuses too, this \
              page cannot be driven in the background right now: say so rather than taking the \
              user's pointer.",
@@ -112,7 +111,7 @@ pub(crate) fn refusal_for(
                 "code": "background_unavailable",
                 "event_kind": event_kind,
                 "window": window,
-                "suggestion": "Use the browser tools: get_browser_state, then browser_pointer, browser_click or browser_type.",
+                "suggestion": "Use the browser tools: get_browser_state, then browser_cdp.",
                 "escalation": {
                     "recommended": "page",
                     "reason": "the point is on a background web browser page; the browser tools act on it without the user's pointer",
@@ -131,7 +130,7 @@ pub(crate) fn refusal_for(
          to hand over the pointer.",
         pid = under.pid,
         wid = under.window_id,
-        move_note = if tool == "move_cursor" {
+        move_note = if tool == "hover" {
             " (it moves only the agent cursor and hovers through a background route where one \
              exists)"
         } else {
@@ -203,7 +202,7 @@ mod tests {
     fn a_desktop_move_over_a_background_chrome_names_the_browser_route() {
         // Bench v2 PR-03: Chrome on the user's Space, another app in front.
         let refusal = refusal_for(
-            "move_cursor",
+            "hover",
             (384.0, 490.0),
             Some(&chrome()),
             Some(1),
@@ -214,7 +213,7 @@ mod tests {
         let message = text(&refusal);
         assert!(message.contains("Nothing was sent"));
         assert!(message.contains("get_browser_state with pid 8601 and window_id 659"));
-        assert!(message.contains("browser_pointer (hover"));
+        assert!(message.contains("browser_cdp (Input.dispatchMouseEvent"));
         assert!(message.contains("detail.next_call"));
         assert!(!message.contains("delivery_mode:\"foreground\""));
         let structured = refusal.structured_content.unwrap();
@@ -228,7 +227,7 @@ mod tests {
     #[test]
     fn a_desktop_pointer_action_over_another_background_app_offers_a_window_target() {
         for (tool, kind) in [
-            ("move_cursor", "pointer_move"),
+            ("hover", "pointer_move"),
             ("click", "click"),
             ("drag", "drag"),
             ("scroll", "scroll"),
@@ -257,7 +256,7 @@ mod tests {
     fn the_frontmost_app_foreground_delivery_and_bare_desktop_are_unchanged() {
         // The app the user is in: ordinary foreground work.
         assert!(refusal_for(
-            "move_cursor",
+            "hover",
             (1.0, 1.0),
             Some(&chrome()),
             Some(8601),
@@ -266,7 +265,7 @@ mod tests {
         .is_none());
         // The caller explicitly accepted using the real pointer.
         assert!(refusal_for(
-            "move_cursor",
+            "hover",
             (1.0, 1.0),
             Some(&chrome()),
             Some(1),
@@ -275,7 +274,7 @@ mod tests {
         .is_none());
         // No window under the point.
         assert!(refusal_for(
-            "move_cursor",
+            "hover",
             (1.0, 1.0),
             None,
             Some(1),

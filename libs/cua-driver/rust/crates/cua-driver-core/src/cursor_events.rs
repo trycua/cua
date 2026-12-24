@@ -36,7 +36,7 @@ pub enum CursorEvent {
         selection: CursorThemeSelection,
     },
     /// Initial motion from `start_session.cursor_motion`, in the field shape
-    /// of `set_agent_cursor_motion` without `session`.
+    /// of `set_agent_cursor.motion`.
     SelectMotion {
         session: String,
         motion: Value,
@@ -166,8 +166,7 @@ fn brings_app_to_front(name: &str) -> bool {
     matches!(name, "bring_to_front" | "activate_app" | "browser_activate")
 }
 
-/// The keys a key tool presses together: `hotkey`'s `keys` (an array, or a
-/// `cmd+c` string), or `press_key`'s `modifiers` plus `key`.
+/// The modifiers and key pressed together.
 fn pressed_keys(args: &Value) -> Vec<String> {
     let strings = |value: Option<&Value>| -> Vec<String> {
         match value {
@@ -185,10 +184,6 @@ fn pressed_keys(args: &Value) -> Vec<String> {
             _ => Vec::new(),
         }
     };
-    let keys = strings(args.get("keys"));
-    if !keys.is_empty() {
-        return keys;
-    }
     let mut keys = strings(args.get("modifiers"));
     keys.extend(strings(args.get("key")));
     keys
@@ -290,7 +285,10 @@ mod tests {
     fn key_combos_follow_their_action_and_bare_keys_emit_none() {
         let _guard = test_sink_guard();
         let events = capture(|| {
-            begin_tool("hotkey", &json!({"session":"run","keys":["cmd","c"]}));
+            begin_tool(
+                "press_key",
+                &json!({"session":"run","modifiers":["cmd"],"key":"c"}),
+            );
             begin_tool(
                 "press_key",
                 &json!({"session":"run","key":"v","modifiers":["cmd"]}),

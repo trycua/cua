@@ -2,8 +2,7 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 //! The one place that turns window-local screenshot pixels into screen
-//! coordinates for the pixel rungs (`click`, `double_click`, `right_click`,
-//! `drag`, `scroll`).
+//! coordinates for the pixel rungs (`click`, `drag`, `scroll`).
 //!
 //! Issue #2237: each of those tools carried a byte-identical copy of this
 //! translation, and every copy silently reinterpreted window-local pixels as
@@ -24,6 +23,7 @@ pub struct WindowPxFrame {
     pub bounds: WindowBounds,
     /// Physical capture pixels per logical point (1.0 non-Retina, 2.0 Retina).
     pub scale: f64,
+    pub native_size: (u32, u32),
 }
 
 impl WindowPxFrame {
@@ -106,27 +106,38 @@ pub fn validate_capture_frame(
     }
 }
 
-/// Resolve `window_id`'s screen origin and capture scale. Blocking: enumerates
-/// CGWindowList and takes one window capture to measure the scale.
+/// Resolve the live origin and scale on a blocking worker.
 pub fn resolve_window_px_frame(window_id: u32) -> Result<WindowPxFrame, PxFrameError> {
-    let bounds = crate::windows::window_bounds_by_id(window_id)
-        .filter(|b| b.width > 0.0 && b.height > 0.0)
+    resolve(None, window_id)
+}
+
+fn resolve(pid: Option<i32>, window_id: u32) -> Result<WindowPxFrame, PxFrameError> {
+    let info = crate::windows::describe_window(window_id)
+        .filter(|w| {
+            pid.is_none_or(|pid| w.pid == pid) && w.bounds.width > 0. && w.bounds.height > 0.
+        })
         .ok_or(PxFrameError::WindowNotFound { window_id })?;
-    // A window-local point is meaningful only when the current capture proves
-    // the same frame and scale. Never guess 1× on capture failure.
-    let png = crate::capture::screenshot_window_bytes(window_id).map_err(|e| {
-        PxFrameError::CaptureUnavailable {
-            window_id,
-            reason: e.to_string(),
-        }
-    })?;
-    let (pw, ph) =
-        crate::capture::png_dimensions(&png).map_err(|e| PxFrameError::CaptureUnavailable {
-            window_id,
-            reason: e.to_string(),
-        })?;
-    let scale = validate_capture_frame(window_id, &bounds, pw, ph)?;
-    Ok(WindowPxFrame { bounds, scale })
+    let cached = cua_driver_core::desktop_state::DesktopMode::foreground()
+        .then(|| crate::capture::cached_window_dimensions(&info))
+        .flatten();
+    // Keep raw pixels on a miss. Encoding a PNG to immediately decode its
+    // dimensions used to dominate this branch.
+    let native_size = match cached {
+        Some(size) => size,
+        None => crate::capture::screenshot_window_image(window_id)
+            .and_then(|raw| raw.dimensions())
+            .map_err(|e| PxFrameError::CaptureUnavailable {
+                window_id,
+                reason: e.to_string(),
+            })?,
+    };
+    let bounds = info.bounds;
+    let scale = validate_capture_frame(window_id, &bounds, native_size.0, native_size.1)?;
+    Ok(WindowPxFrame {
+        bounds,
+        scale,
+        native_size,
+    })
 }
 
 /// The shared refusal for a pixel action whose window cannot be framed.
@@ -209,8 +220,10 @@ pub fn error_structured(error: &PxFrameError) -> serde_json::Value {
 
 /// Resolve the frame off the async path, mapping both the task error and the
 /// refusal onto a `ToolResult` the caller can return directly.
-pub async fn resolve_or_refuse(window_id: u32) -> Result<WindowPxFrame, ToolResult> {
-    match tokio::task::spawn_blocking(move || resolve_window_px_frame(window_id)).await {
+pub async fn resolve_or_refuse(pid: i32, window_id: u32) -> Result<WindowPxFrame, ToolResult> {
+    match cua_driver_core::desktop_state::spawn_blocking(move || resolve(Some(pid), window_id))
+        .await
+    {
         Ok(Ok(frame)) => Ok(frame),
         Ok(Err(e)) => Err(refusal(&e)),
         Err(e) => Err(ToolResult::error(format!(
@@ -232,6 +245,7 @@ mod tests {
                 height: 500.0,
             },
             scale,
+            native_size: ((500. * scale) as u32, (500. * scale) as u32),
         }
     }
 

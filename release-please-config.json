@@ -35,6 +35,7 @@
       "bump-minor-pre-major": true,
       "version-file": "rust/VERSION",
       "changelog-path": "rust/CHANGELOG.md",
+      "skip-github-release": true,
       "exclude-paths": [
         "libs/cua-driver/docs",
         "libs/cua-driver/examples",
@@ -308,11 +309,6 @@
           "type": "toml",
           "path": "Cargo.toml",
           "jsonpath": "$.workspace.package.version"
-        },
-        {
-          "type": "toml",
-          "path": "/libs/cua-spacesd/Cargo.lock",
-          "jsonpath": "$.package[?(@.name.value=='cua-oidc')].version"
         },
         {
           "type": "toml",

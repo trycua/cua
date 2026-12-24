@@ -107,8 +107,15 @@ fn advertise_accessibility_to_session(mode: AdvertiseMode) -> anyhow::Result<()>
 
 async fn advertise_accessibility(mode: AdvertiseMode) -> anyhow::Result<()> {
     let session_bus = zbus::Connection::session().await?;
+    advertise_accessibility_on(&session_bus, mode).await
+}
+
+async fn advertise_accessibility_on(
+    session_bus: &zbus::Connection,
+    mode: AdvertiseMode,
+) -> anyhow::Result<()> {
     let status = zbus::Proxy::new(
-        &session_bus,
+        session_bus,
         ACCESSIBILITY_BUS_SERVICE,
         ACCESSIBILITY_BUS_OBJECT,
         ACCESSIBILITY_STATUS_INTERFACE,
@@ -118,10 +125,17 @@ async fn advertise_accessibility(mode: AdvertiseMode) -> anyhow::Result<()> {
     // Don't clobber a screen reader the user is already running: only write when
     // a flag is currently false, so an active Orca session stays authoritative
     // and we avoid emitting a redundant PropertiesChanged.
+    //
+    // `ScreenReaderEnabled` is only a convenience for toolkits that wait on it: at-spi2-core 2.62 no longer has the
+    // property, and a failed write there must not keep `IsEnabled` from being set, which is the flag that populates the
+    // tree (#9617).
     if mode == AdvertiseMode::All && !is_flag_set(&status, SCREEN_READER_ENABLED_PROPERTY).await {
-        status
+        if let Err(error) = status
             .set_property(SCREEN_READER_ENABLED_PROPERTY, true)
-            .await?;
+            .await
+        {
+            tracing::debug!(%error, "ScreenReaderEnabled is not writable here; setting IsEnabled only");
+        }
     }
     if !is_flag_set(&status, ACCESSIBILITY_IS_ENABLED_PROPERTY).await {
         status
@@ -189,7 +203,7 @@ async fn is_flag_set(status: &zbus::Proxy<'_>, property: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{advertise_mode_from, AdvertiseMode};
+    use super::{advertise_accessibility_on, advertise_mode_from, AdvertiseMode};
 
     #[test]
     fn gnome_default_does_not_claim_a_screen_reader() {
@@ -260,5 +274,121 @@ mod tests {
             advertise_mode_from(true, Some("all"), Some("KDE")),
             AdvertiseMode::None
         );
+    }
+
+    /// A session bus of its own, so the test touches nothing of the host's. `None` when `dbus-daemon` is not installed.
+    struct PrivateBus {
+        child: std::process::Child,
+        address: String,
+        _dir: tempfile::TempDir,
+    }
+
+    impl PrivateBus {
+        fn start() -> Option<Self> {
+            use std::io::BufRead as _;
+            // Explicit config: a sandbox (Nix) has no session.conf, and then
+            // `dbus-daemon --session` exits without printing an address.
+            let dir = tempfile::tempdir().ok()?;
+            let config = dir.path().join("bus.conf");
+            std::fs::write(
+                &config,
+                format!(
+                    "<busconfig><type>session</type>\
+                     <listen>unix:dir={}</listen><auth>EXTERNAL</auth>\
+                     <policy context=\"default\"><allow send_destination=\"*\" eavesdrop=\"true\"/>\
+                     <allow eavesdrop=\"true\"/><allow own=\"*\"/></policy></busconfig>",
+                    dir.path().display()
+                ),
+            )
+            .ok()?;
+            let mut child = match std::process::Command::new("dbus-daemon")
+                .arg(format!("--config-file={}", config.display()))
+                .args(["--nofork", "--print-address=1"])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                Ok(child) => child,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+                Err(error) => panic!("private test bus: {error}"),
+            };
+            let mut address = String::new();
+            std::io::BufReader::new(child.stdout.take()?)
+                .read_line(&mut address)
+                .ok()?;
+            let address = address.trim().to_owned();
+            assert!(!address.is_empty(), "dbus-daemon printed no address");
+            Some(Self {
+                child,
+                address,
+                _dir: dir,
+            })
+        }
+    }
+
+    impl Drop for PrivateBus {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    /// `org.a11y.Status` as at-spi2-core 2.62 has it: `IsEnabled` and nothing else.
+    struct StatusWithoutScreenReader {
+        is_enabled: bool,
+    }
+
+    #[zbus::interface(name = "org.a11y.Status")]
+    impl StatusWithoutScreenReader {
+        #[zbus(property)]
+        fn is_enabled(&self) -> bool {
+            self.is_enabled
+        }
+
+        #[zbus(property)]
+        fn set_is_enabled(&mut self, value: bool) {
+            self.is_enabled = value;
+        }
+    }
+
+    #[test]
+    fn is_enabled_is_still_set_when_the_status_has_no_screen_reader_property() {
+        let Some(bus) = PrivateBus::start() else {
+            eprintln!("skipped: no dbus-daemon");
+            return;
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let service = zbus::connection::Builder::address(bus.address.as_str())
+                .unwrap()
+                .name("org.a11y.Bus")
+                .unwrap()
+                .serve_at(
+                    "/org/a11y/bus",
+                    StatusWithoutScreenReader { is_enabled: false },
+                )
+                .unwrap()
+                .build()
+                .await
+                .unwrap();
+            let client = zbus::connection::Builder::address(bus.address.as_str())
+                .unwrap()
+                .build()
+                .await
+                .unwrap();
+            // The default mode on KDE: it asks for ScreenReaderEnabled first.
+            advertise_accessibility_on(&client, AdvertiseMode::All)
+                .await
+                .expect("a missing ScreenReaderEnabled must not fail the advertisement");
+            let status = service
+                .object_server()
+                .interface::<_, StatusWithoutScreenReader>("/org/a11y/bus")
+                .await
+                .unwrap();
+            assert!(status.get().await.is_enabled, "IsEnabled was not set");
+        });
     }
 }

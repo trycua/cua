@@ -252,13 +252,6 @@ function PointerSection({ driver, settings }: { driver: DriverHook; settings: Po
           control={<Switch checked={settings.float} disabled={off} onCheckedChange={(on) => change("float", on)} aria-label="Float while it thinks" />}
         />
       ) : null}
-      {settings.marks !== null ? (
-        <SettingRow
-          label="Show what it's doing"
-          dim={off}
-          control={<Switch checked={settings.marks} disabled={off} onCheckedChange={(on) => change("marks", on)} aria-label="Show what it's doing" />}
-        />
-      ) : null}
       {settings.rotate !== null ? (
         <SettingRow
           label="Tilt while moving"

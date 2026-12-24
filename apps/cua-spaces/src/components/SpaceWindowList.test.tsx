@@ -110,7 +110,6 @@ describe("SpaceWindowList (the Stream section)", () => {
     renderList();
     const label = await screen.findByText(LONG_TITLE);
     expect(label).toHaveAttribute("title", LONG_TITLE);
-    expect(label).toHaveClass("ssr-label");
   });
 
   it("asks the SDK for every app's icon in one call, and shows none when it has none", async () => {

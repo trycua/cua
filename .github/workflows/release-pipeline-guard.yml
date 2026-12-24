@@ -16,6 +16,8 @@ on:
   workflow_dispatch:
 
 permissions:
+  actions: read
+  statuses: read
   contents: read
   issues: write
   pull-requests: read
@@ -61,6 +63,16 @@ jobs:
               problems+="- Empty draft release \`$tag\` (id $id) is $((age/3600)) h old with 0 assets."$'\n'
             fi
           done <<< "$drafts"
+
+          # Check deferred Driver attempts on this existing hourly schedule.
+          # A missed webhook or a missing result must never look like a release.
+          if [[ "$REPO" == trycua/cua ]]; then
+            staging=$(python3 .github/scripts/cua_driver_staging.py timeouts)
+            if [[ -n "$staging" ]]; then
+              problems+="$staging"$'\n'
+              echo "::error title=Driver staging smoke timeout::$staging"
+            fi
+          fi
 
           # The installer feed must follow the newest stable CLI release.
           feed_rc=0

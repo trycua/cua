@@ -330,6 +330,28 @@
       window.__CUA_E2E_FIXTURE_JOURNAL_URL || '';
     if (!journalUrl) return;
 
+    // The Rust runner requests a new document between compatible cells.
+    // Keep the native window and process, but rebuild the DOM, JS closures,
+    // selection and event handlers. Never replay an input through the driver.
+    const reusable = journalUrl.endsWith('?reuse');
+    const generation = reusable ? Number(new URL(window.location.href).searchParams.get('cuaDocument')) : 0;
+    let navigating = false;
+    const checkForReset = async () => {
+      if (navigating) return;
+      try {
+        const response = await fetch(new URL('/generation', journalUrl), { cache: 'no-store' });
+        const next = Number(await response.text());
+        if (response.ok && Number.isSafeInteger(next) && next === generation + 1 && !navigating) {
+          const fresh = new URL(window.location.href);
+          fresh.searchParams.set('cuaDocument', String(next));
+          navigating = true;
+          window.location.replace(fresh.href);
+        }
+      } catch {
+        // A host unable to acknowledge the reset is replaced by a cold one.
+      }
+    };
+
     const collapsedLayout = element => {
       const style = getComputedStyle(element);
       const root = document.documentElement.getBoundingClientRect();
@@ -369,6 +391,13 @@
         }
         state[element.dataset.cuaId] = entry;
       });
+      if (reusable) {
+        state.__cua_document = {
+          generation,
+          focused: document.hasFocus() && document.activeElement === document.querySelector('[autofocus]') &&
+            !window.scrollX && !window.scrollY && window.getSelection()?.isCollapsed === true,
+        };
+      }
       if (window.cuaE2E?.publishFixtureState) {
         window.cuaE2E.publishFixtureState(state);
         return;
@@ -400,6 +429,7 @@
     // backed by a custom scheme can otherwise keep the initial page load open
     // while the first loopback request is in flight.
     window.addEventListener('load', () => {
+      if (reusable) setInterval(checkForReset, 150);
       setInterval(queuePublish, 250);
       queuePublish();
     }, { once: true });

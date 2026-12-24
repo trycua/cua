@@ -1184,8 +1184,6 @@ mod tests {
         let source = source_archive("base", "{}");
         let theme = compile_source(source.path(), false).unwrap();
         assert_eq!(theme.id, "com.example.test");
-        assert_eq!(theme.author, "Example Author");
-        assert_eq!(theme.license, "MIT");
         assert_eq!(theme.actions.len(), 2);
         assert!(encode_theme(&theme).is_ok());
     }

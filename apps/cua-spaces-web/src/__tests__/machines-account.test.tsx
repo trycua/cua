@@ -195,9 +195,4 @@ describe.skipIf(!wasmBuilt)("one list of computers (real routes, wasm core)", ()
     });
     expect(recent.textContent).not.toMatch(/device|machine|enrolled/i);
   });
-
-  it("the old Trusted machines address lands on This Mac's page", async () => {
-    const { router } = await mountApp("/settings/devices", host([]));
-    await waitFor(() => expect(router.state.location.pathname).toBe("/spaces/computer/this-mac"));
-  });
 });

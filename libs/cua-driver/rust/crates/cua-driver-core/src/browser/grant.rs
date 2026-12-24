@@ -102,7 +102,13 @@ impl ExistingProfileGrant {
     }
 
     fn belongs_to(&self, session: &str) -> bool {
-        self.public_session == session || self.transport_session == session
+        self.public_session == session
+            || (self.transport_session == session
+                && !matches!(
+                    crate::session::episode_status(&self.public_session),
+                    crate::session::EpisodeStatus::Live(_)
+                        | crate::session::EpisodeStatus::Ending(_)
+                ))
     }
 
     fn expired(&self, now: Instant) -> bool {
@@ -935,5 +941,82 @@ mod tests {
             grants.keep_in_use(&both, later),
             "an attached holder keeps it"
         );
+    }
+
+    #[test]
+    fn idle_transport_implicit_session_does_not_end_grant_of_live_public_session() {
+        use crate::session::{
+            begin_session_dispatch_with_ttl, end_sessions_for_owner, evict_idle_with_prefix,
+            SessionClientKind, SessionEndReason, SessionTransport,
+        };
+
+        let transport_id = "__cua_runtime_grant_test_9913:mcp-transport";
+        let public_id = "__cua_runtime_grant_test_9913:public-s";
+
+        // 1. A sessionless call creates an implicit episode keyed by the transport id.
+        let implicit_guard = begin_session_dispatch_with_ttl(
+            transport_id,
+            None,
+            transport_id,
+            true,
+            SessionTransport::McpStdio,
+            SessionClientKind::Mcp,
+            Duration::ZERO,
+        )
+        .expect("implicit transport episode starts");
+        drop(implicit_guard);
+
+        // 2. A labelled call starts a live public session on the same transport.
+        let public_guard = begin_session_dispatch_with_ttl(
+            public_id,
+            Some("public-s"),
+            transport_id,
+            false,
+            SessionTransport::McpStdio,
+            SessionClientKind::Mcp,
+            Duration::from_secs(3600),
+        )
+        .expect("public session starts");
+        drop(public_guard);
+
+        let grants = ExistingProfileGrants::new();
+        grants.mint(
+            public_id,
+            Some(transport_id),
+            42,
+            9,
+            fingerprint(42),
+            "chromium".to_owned(),
+            BrowserProduct::GoogleChrome,
+            "ws://127.0.0.1:1/devtools/browser/9913".to_owned(),
+            false,
+            None,
+        );
+
+        // 3. The implicit transport episode idles out while the public session stays live.
+        let evicted = evict_idle_with_prefix(Duration::ZERO, transport_id);
+        assert_eq!(evicted, vec![transport_id.to_owned()]);
+        let ended = grants.end_session(transport_id);
+        assert!(
+            ended.parked.is_empty() && ended.released.is_empty(),
+            "ending an idle implicit transport episode must not revoke a live public session's grant"
+        );
+        assert!(
+            matches!(
+                grants.lookup(public_id, Some(transport_id), 42),
+                GrantLookup::Live(_)
+            ),
+            "live public session must keep its existing-profile grant"
+        );
+
+        // 4. Ending the public session (e.g. via transport close or explicit end) ends the grant.
+        let closed = end_sessions_for_owner(transport_id, SessionEndReason::ProcessExit);
+        assert!(closed >= 1);
+        let ended = grants.end_session(public_id);
+        assert_eq!(ended.parked.len(), 1);
+        assert!(matches!(
+            grants.lookup(public_id, Some(transport_id), 42),
+            GrantLookup::Missing
+        ));
     }
 }

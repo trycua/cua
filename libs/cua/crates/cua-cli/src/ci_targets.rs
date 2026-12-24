@@ -441,6 +441,9 @@ async fn link_cloud(
                 crate::util::open_browser(url);
             }
         }
+        if c.provider.status == "failed" {
+            return Ok(false);
+        }
         if kind != Kind::Aws {
             // Google Cloud and Azure: a person runs the printed step, then
             // runs this again with the ids it prints.

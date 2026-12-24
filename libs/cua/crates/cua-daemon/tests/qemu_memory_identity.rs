@@ -256,6 +256,7 @@ async fn restored_and_forked_vms_are_distinct_machines() {
                 &ClaimIdentity {
                     token: Some(tb2.clone()),
                     hostname: None,
+                    create_id: None,
                 },
             )
             .await

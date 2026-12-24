@@ -1118,47 +1118,20 @@ pub async fn serve_socket(broker: Arc<Broker>, path: std::path::PathBuf) {
     // while it exits (a stale file is replaced at once): retry, bounded.
     #[cfg(unix)]
     {
-        let mut tries = 0;
-        let listener = loop {
-            match cua_keyvault::ipc::bind(&path).await {
-                Ok(l) => break Some(l),
-                Err(e) if tries < 40 => {
-                    tries += 1;
-                    tracing::debug!(error = %e, "keyvault: socket busy, retrying");
-                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                }
-                // Still held after 10 s: by a daemon this one replaced that
-                // never exited (it outlived an app update, #4950). This
-                // daemon is the one its cua home runs, so that one is ended.
-                Err(e) if tries == 40 => {
-                    tries += 1;
-                    let p = path.clone();
-                    let ended = tokio::task::spawn_blocking(move || {
-                        cua_daemon::socket_listener_pid(&p).filter(|&pid| {
-                            pid != std::process::id()
-                                && cua_daemon::terminate_daemon(
-                                    pid,
-                                    std::time::Duration::from_secs(3),
-                                )
-                        })
-                    })
-                    .await
-                    .ok()
-                    .flatten();
-                    match ended {
-                        Some(pid) => tracing::warn!(
-                            pid,
-                            "keyvault: ended an old cua daemon that still held the socket"
-                        ),
-                        None => tracing::debug!(error = %e, "keyvault: socket busy"),
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, path = %path.display(), "keyvault: socket not served");
-                    break None;
-                }
-            }
-        };
+        let listener = bind_socket_with_reclaim(
+            &path,
+            40,
+            std::time::Duration::from_millis(250),
+            |p| async move {
+                let me = std::process::id();
+                tokio::task::spawn_blocking(move || {
+                    reclaim_socket_owner(&p, me, std::time::Duration::from_secs(3))
+                })
+                .await
+                .unwrap_or(SocketReclaim::NoListener)
+            },
+        )
+        .await;
         if let Some(listener) = listener {
             cua_keyvault::ipc::serve(listener, broker, policy).await;
         }
@@ -1178,6 +1151,134 @@ pub async fn serve_socket(broker: Arc<Broker>, path: std::path::PathBuf) {
     {
         let _ = (broker, policy);
         tracing::info!(path = %path.display(), "keyvault: no external socket on this OS");
+    }
+}
+
+#[cfg(unix)]
+async fn bind_socket_with_reclaim<F, Fut>(
+    path: &std::path::Path,
+    max_busy_tries: u32,
+    retry_delay: std::time::Duration,
+    mut reclaim: F,
+) -> Option<tokio::net::UnixListener>
+where
+    F: FnMut(std::path::PathBuf) -> Fut,
+    Fut: std::future::Future<Output = SocketReclaim>,
+{
+    let mut tries = 0u32;
+    let mut reclaimed = false;
+    loop {
+        match cua_keyvault::ipc::bind(path).await {
+            Ok(l) => return Some(l),
+            Err(e) if !reclaimed && tries < max_busy_tries => {
+                tries += 1;
+                tracing::debug!(error = %e, "keyvault: socket busy, retrying");
+                tokio::time::sleep(retry_delay).await;
+            }
+            // Still held after retrying: by a daemon this one replaced that
+            // never exited (it outlived an app update, #4950). Only end it
+            // after confirming this process actually owns this home's
+            // `daemon.json` (and no other pid holds `daemon.lock`), so a
+            // superseded orphan can never kill the active daemon.
+            Err(e) if !reclaimed => {
+                reclaimed = true;
+                tries = 0;
+                match reclaim(path.to_path_buf()).await {
+                    SocketReclaim::Ended(pid) => tracing::warn!(
+                        pid,
+                        "keyvault: ended an old cua daemon that still held the socket"
+                    ),
+                    SocketReclaim::NotOwner { owner } => {
+                        tracing::warn!(
+                            ?owner,
+                            path = %path.display(),
+                            "keyvault: refusing to reclaim socket; this daemon is not the active owner"
+                        );
+                        return None;
+                    }
+                    SocketReclaim::NotEnded(pid) => {
+                        tracing::warn!(
+                            pid,
+                            error = %e,
+                            path = %path.display(),
+                            "keyvault: could not end the process holding the socket; socket not served"
+                        );
+                        return None;
+                    }
+                    SocketReclaim::NoListener => {
+                        // The previous daemon may have exited between `bind`
+                        // and `reclaim_socket_owner`: retry once cleanly.
+                        tracing::debug!(
+                            error = %e,
+                            path = %path.display(),
+                            "keyvault: previous listener gone before reclaim; retrying bind once"
+                        );
+                        match cua_keyvault::ipc::bind(path).await {
+                            Ok(l) => return Some(l),
+                            Err(retry_err) => {
+                                tracing::warn!(
+                                    error = %retry_err,
+                                    path = %path.display(),
+                                    "keyvault: socket not served"
+                                );
+                                return None;
+                            }
+                        }
+                    }
+                }
+            }
+            // After confirming the old daemon exited, allow a brief window
+            // for the kernel to release its Unix socket before giving up.
+            Err(e) if tries < 8 => {
+                tries += 1;
+                tracing::debug!(error = %e, "keyvault: waiting for released socket");
+                tokio::time::sleep(retry_delay).await;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, path = %path.display(), "keyvault: socket not served");
+                return None;
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SocketReclaim {
+    Ended(u32),
+    NotOwner { owner: Option<u32> },
+    NotEnded(u32),
+    NoListener,
+}
+
+#[cfg(unix)]
+fn reclaim_socket_owner(
+    path: &std::path::Path,
+    me: u32,
+    grace: std::time::Duration,
+) -> SocketReclaim {
+    let Some(dir) = path.parent() else {
+        return SocketReclaim::NotOwner { owner: None };
+    };
+    let owner = cua_daemon::Discovery::read(&dir.join("daemon.json")).map(|d| d.pid);
+    if owner != Some(me) {
+        return SocketReclaim::NotOwner { owner };
+    }
+    if let Some(held) = cua_daemon::InstanceLock::holder(&dir.join("daemon.lock"))
+        && held.pid != Some(me)
+    {
+        return SocketReclaim::NotOwner { owner: held.pid };
+    }
+    let Some(pid) = cua_daemon::socket_listener_pid(path) else {
+        return SocketReclaim::NoListener;
+    };
+    if pid == me {
+        return SocketReclaim::NotEnded(pid);
+    }
+    if cua_daemon::terminate_daemon(pid, grace) && !cua_daemon::pid_alive(pid) {
+        SocketReclaim::Ended(pid)
+    } else {
+        SocketReclaim::NotEnded(pid)
     }
 }
 
@@ -1417,5 +1518,201 @@ mod tests {
         assert_eq!(dbg.macos_requirement, "identifier \"com.example.test\"");
         assert!(!trust_policy_for(true, Some("  ".into())).is_test_policy);
         assert!(!trust_policy_for(true, None).is_test_policy);
+    }
+
+    #[cfg(unix)]
+    fn write_discovery(dir: &std::path::Path, pid: u32) {
+        cua_daemon::Discovery {
+            pid,
+            socket_path: Some(dir.join("cua.sock").display().to_string()),
+            loopback_url: None,
+            token: Some("t".into()),
+            version: "0".into(),
+        }
+        .write(&dir.join("daemon.json"))
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    struct StubListener {
+        pid: u32,
+        stop: std::path::PathBuf,
+        exited: std::sync::mpsc::Receiver<()>,
+    }
+
+    #[cfg(unix)]
+    impl Drop for StubListener {
+        fn drop(&mut self) {
+            let _ = std::fs::write(&self.stop, b"1");
+            let _ = self.exited.recv_timeout(std::time::Duration::from_secs(5));
+        }
+    }
+
+    #[cfg(unix)]
+    fn spawn_socket_daemon(
+        dir: &std::path::Path,
+        sock: &std::path::Path,
+        name: &str,
+    ) -> StubListener {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join(name);
+        let stop = dir.join(format!("{name}.stop"));
+        std::fs::write(
+            &script,
+            format!(
+                "#!/usr/bin/env python3\nimport os, signal, socket, time\n\
+                 signal.signal(signal.SIGTERM, signal.SIG_IGN)\n\
+                 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n\
+                 s.bind({:?})\n\
+                 s.listen(4)\n\
+                 while not os.path.exists({:?}):\n    time.sleep(0.05)\n",
+                sock.display().to_string(),
+                stop.display().to_string(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut child = std::process::Command::new(&script)
+            .args(["daemon", "start", "--foreground"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let (tx, exited) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = child.wait();
+            let _ = tx.send(());
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !cua_daemon::socket_listening(sock) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(cua_daemon::socket_listening(sock), "stub listener started");
+        StubListener { pid, stop, exited }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_owner_never_reclaims_keyvault_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("keyvault.sock");
+        let stub = spawn_socket_daemon(dir.path(), &sock, "cua");
+        let grace = std::time::Duration::from_millis(200);
+        // Missing discovery file: refused, listener untouched.
+        assert_eq!(
+            reclaim_socket_owner(&sock, std::process::id(), grace),
+            SocketReclaim::NotOwner { owner: None }
+        );
+        assert!(cua_daemon::pid_alive(stub.pid));
+        // Discovery names the listener, not us: refused, listener untouched.
+        write_discovery(dir.path(), stub.pid);
+        assert_eq!(
+            reclaim_socket_owner(&sock, std::process::id(), grace),
+            SocketReclaim::NotOwner {
+                owner: Some(stub.pid)
+            }
+        );
+        assert!(cua_daemon::pid_alive(stub.pid));
+        // Discovery names us, but daemon.lock is held by another pid: refused.
+        write_discovery(dir.path(), std::process::id());
+        let lock_path = dir.path().join("daemon.lock");
+        let _lock =
+            cua_daemon::InstanceLock::acquire(&lock_path, std::time::Duration::ZERO).unwrap();
+        std::fs::write(&lock_path, stub.pid.to_string()).unwrap();
+        assert_eq!(
+            reclaim_socket_owner(&sock, std::process::id(), grace),
+            SocketReclaim::NotOwner {
+                owner: Some(stub.pid)
+            }
+        );
+        assert!(cua_daemon::pid_alive(stub.pid));
+        // Discovery names us, and daemon.lock is held by a concurrent starter
+        // that has not written its pid yet (`held.pid == None`): refused.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&lock_path)
+            .unwrap();
+        assert_eq!(
+            cua_daemon::InstanceLock::holder(&lock_path).and_then(|h| h.pid),
+            None
+        );
+        assert_eq!(
+            reclaim_socket_owner(&sock, std::process::id(), grace),
+            SocketReclaim::NotOwner { owner: None }
+        );
+        assert!(cua_daemon::pid_alive(stub.pid));
+        drop(stub);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bind_retries_once_when_reclaim_reports_no_listener() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("keyvault.sock");
+        // Old listener disappears right as reclaim runs (leaving a stale path):
+        // bind retries once and succeeds.
+        let mut old = Some(std::os::unix::net::UnixListener::bind(&sock).unwrap());
+        let mut reclaim_calls = 0u32;
+        let bound =
+            bind_socket_with_reclaim(&sock, 0, std::time::Duration::from_millis(10), |_| {
+                reclaim_calls += 1;
+                drop(old.take());
+                async { SocketReclaim::NoListener }
+            })
+            .await;
+        assert_eq!(reclaim_calls, 1);
+        assert!(bound.is_some(), "single retry should bind after old exit");
+        drop(bound);
+        let _ = std::fs::remove_file(&sock);
+
+        // If another listener still holds the path, retry once and give up.
+        let _still_bound = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let mut calls2 = 0u32;
+        let bound2 =
+            bind_socket_with_reclaim(&sock, 0, std::time::Duration::from_millis(10), |_| {
+                calls2 += 1;
+                async { SocketReclaim::NoListener }
+            })
+            .await;
+        assert_eq!(calls2, 1);
+        assert!(bound2.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_reclaims_keyvault_socket_only_from_a_cua_daemon_and_confirms_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("keyvault.sock");
+        write_discovery(dir.path(), std::process::id());
+
+        // Non-daemon listener is never terminated.
+        let other = spawn_socket_daemon(dir.path(), &sock, "other");
+        assert_eq!(
+            reclaim_socket_owner(
+                &sock,
+                std::process::id(),
+                std::time::Duration::from_millis(200),
+            ),
+            SocketReclaim::NotEnded(other.pid)
+        );
+        assert!(cua_daemon::pid_alive(other.pid));
+        drop(other);
+        let _ = std::fs::remove_file(&sock);
+
+        // Stubborn cua daemon (ignores SIGTERM) is ended and confirmed exited.
+        let daemon = spawn_socket_daemon(dir.path(), &sock, "cua");
+        assert_eq!(
+            reclaim_socket_owner(
+                &sock,
+                std::process::id(),
+                std::time::Duration::from_millis(500),
+            ),
+            SocketReclaim::Ended(daemon.pid)
+        );
+        assert!(!cua_daemon::pid_alive(daemon.pid));
+        drop(daemon);
     }
 }

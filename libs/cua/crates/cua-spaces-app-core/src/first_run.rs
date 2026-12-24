@@ -2468,7 +2468,7 @@ mod tests {
         );
         assert_eq!(
             c.alternatives[1].command.as_deref(),
-            Some("cua spaces create linux --on local")
+            Some("cua-spaces spaces create linux --on local")
         );
         // Still looking: no alternatives yet.
         let looking = connect(&FirstRunInput {
@@ -3210,7 +3210,7 @@ mod tests {
             }),
             "cua-local"
         );
-        assert_eq!(cli_name(&FirstRunInput::default()), "cua");
+        assert_eq!(cli_name(&FirstRunInput::default()), "cua-spaces");
         assert_eq!(
             cli_first_space("cua-local"),
             "cua-local spaces create linux --on local"

@@ -1658,6 +1658,35 @@ pub fn resolve_image_with(
     )
 }
 
+/// The guest OS the image catalog records for `image`, ignoring a local
+/// backend prefix such as `vm:` or `lume:` (and skipping `disk:`, which names
+/// a host file rather than a registry reference).
+fn catalog_os_of(image: &str) -> Option<String> {
+    let trimmed = image.trim();
+    let bare = match trimmed.split_once(':') {
+        Some(("disk", r)) if !r.starts_with("//") => return None,
+        Some((p, r))
+            if matches!(p, "container" | "docker" | "vm" | "lume") && !r.starts_with("//") =>
+        {
+            r
+        }
+        _ => trimmed,
+    };
+    cua_image::catalog::catalog_os(bare)
+}
+
+/// [`resolve_image`] with a fallback to the image catalog for the guest OS
+/// when `image` is a full catalog reference (such as
+/// `ghcr.io/trycua/windows:11`) rather than a short alias (`windows:11`).
+pub(crate) fn resolve_image_os(
+    image: &str,
+    tier: Option<&str>,
+) -> Result<(String, Option<String>), CuaError> {
+    let (resolved, os) = resolve_image(image, tier)?;
+    let os = os.or_else(|| catalog_os_of(&resolved));
+    Ok((resolved, os))
+}
+
 fn word_error(e: cua_image::ImageError) -> CuaError {
     match e {
         cua_image::ImageError::NotPublished { .. } => CuaError::ImageNotPublished(e.to_string()),
@@ -1904,10 +1933,9 @@ pub fn creates_vm_here(cmd: &SandboxCmd) -> bool {
     if !matches!(a.on, None | Some(On::Local)) {
         return false;
     }
-    let Ok((resolved, os)) = resolve_image(image, a.tier.as_deref()) else {
+    let Ok((_, os)) = resolve_image_os(image, a.tier.as_deref()) else {
         return false;
     };
-    let os = os.or_else(|| cua_image::catalog::catalog_os(&resolved));
     matches!(os.as_deref(), Some("windows" | "macos"))
 }
 
@@ -1963,15 +1991,10 @@ async fn create(
             ));
         }
         if let Some(image) = image {
-            let (resolved, os) = resolve_image(&image, a.tier.as_deref())?;
+            let (resolved, os) = resolve_image_os(&image, a.tier.as_deref())?;
             if cua.embedded_runtime().is_some()
                 && on == On::Local
-                && matches!(
-                    os.clone()
-                        .or_else(|| cua_image::catalog::catalog_os(&resolved))
-                        .as_deref(),
-                    Some("windows" | "macos")
-                )
+                && matches!(os.as_deref(), Some("windows" | "macos"))
             {
                 return Err(CuaError::InvalidArgument(EMBEDDED_VM_REFUSED.into()));
             }
@@ -2209,7 +2232,7 @@ async fn create(
                     out,
                     format!(
                         "\nBrowser ready ({}): session {}, target_id {}, tab_id {}\n\
-                         Drive it from an agent with the cua MCP server: call_tool {{\"space\": \"{}\", \"tool\": \"browser_navigate\", ...}}\n\
+                         Drive it from an agent with the cua MCP server: call_tool {{\"space\": \"{}\", \"tool\": \"browser_cdp\", ...}} with the IDs above, method and params\n\
                          (see the cua-sandboxes skill), watch it with `cua sb view {}`.",
                         b["url"].as_str().unwrap_or("about:blank"),
                         b["session"].as_str().unwrap_or_default(),
@@ -2636,7 +2659,7 @@ pub async fn run(
                 env,
                 json,
             } => {
-                let (resolved, os) = resolve_image(&image, None)?;
+                let (resolved, os) = resolve_image_os(&image, None)?;
                 let options = cua_sdk::PoolCreateOptions {
                     name,
                     on: on.map(|o| o.to_string()),
@@ -4196,6 +4219,111 @@ mod tests {
         assert_eq!(r, "ghcr.io/trycua/windows:11");
         assert_eq!(os.as_deref(), Some("windows"));
         assert!(cua_image::windows::build::local_build_target(&r).is_some());
+        // Full catalog references (not only short aliases) also resolve their OS.
+        for (input, want_ref, want_os) in [
+            (
+                "ghcr.io/trycua/windows:11",
+                "ghcr.io/trycua/windows:11",
+                Some("windows"),
+            ),
+            ("windows:11", "ghcr.io/trycua/windows:11", Some("windows")),
+            (
+                "vm:ghcr.io/trycua/windows:11",
+                "vm:ghcr.io/trycua/windows:11",
+                Some("windows"),
+            ),
+            (
+                "ghcr.io/trycua/windows:10",
+                "ghcr.io/trycua/windows:10",
+                Some("windows"),
+            ),
+            (
+                "ghcr.io/trycua/windows:2022",
+                "ghcr.io/trycua/windows:2022",
+                Some("windows"),
+            ),
+            (
+                "ghcr.io/trycua/windows:2025",
+                "ghcr.io/trycua/windows:2025",
+                Some("windows"),
+            ),
+            (
+                "ghcr.io/trycua/macos:26",
+                "ghcr.io/trycua/macos:26",
+                Some("macos"),
+            ),
+            (
+                "lume:ghcr.io/trycua/macos:26",
+                "lume:ghcr.io/trycua/macos:26",
+                Some("macos"),
+            ),
+            ("disk:/tmp/windows.qcow2", "disk:/tmp/windows.qcow2", None),
+            ("python:3.12-slim", "python:3.12-slim", None),
+        ] {
+            let (got_ref, got_os) = resolve_image_os(input, None).unwrap();
+            assert_eq!(got_ref, want_ref, "input={input}");
+            assert_eq!(got_os.as_deref(), want_os, "input={input}");
+        }
+    }
+
+    #[tokio::test]
+    async fn cli_create_propagates_windows_os_for_full_ref_and_alias() {
+        let home = tempfile::tempdir().unwrap();
+        let local = Arc::new(FakeRuntime {
+            port: 3211,
+            started: Mutex::new(vec![]),
+            deleted: Mutex::new(vec![]),
+            running: Mutex::new(BTreeMap::new()),
+        });
+        let runtime = cua_daemon::Runtime::new(cua_daemon::RuntimeConfig {
+            local: Some(local.clone()),
+            state_dir: Some(home.path().join("sandboxes")),
+            spaces_home: Some(home.path().join("spaces")),
+            ..Default::default()
+        })
+        .unwrap();
+        let server = cua_daemon::server::start(
+            runtime,
+            cua_daemon::server::ServerConfig {
+                socket_path: None,
+                loopback: Some("127.0.0.1:0".parse().unwrap()),
+                token: "fixture".into(),
+                discovery_path: Some(home.path().join("daemon.json")),
+                bridge_ticket_ttl: std::time::Duration::from_secs(30),
+            },
+        )
+        .await
+        .unwrap();
+        let cua = Arc::new(
+            Cua::connect(server.loopback_url.clone(), Some(server.token.clone())).unwrap(),
+        );
+        for (image, name) in [
+            ("ghcr.io/trycua/windows:11", "w11-full"),
+            ("windows:11", "w11-short"),
+        ] {
+            let mut out = Vec::new();
+            let args = CreateArgs {
+                image: Some(image.into()),
+                on: Some(On::Local),
+                kind: Some(Kind::Auto),
+                runtime: Some(Runtime::Auto),
+                name: Some(name.into()),
+                ..Default::default()
+            };
+            create(&cua, args, false, true, &mut out).await.unwrap();
+        }
+        server.shutdown();
+        let started = local.started.lock().unwrap();
+        assert_eq!(started.len(), 2);
+        for (spec, expected_name) in started.iter().zip(["w11-full", "w11-short"]) {
+            assert_eq!(spec.name, expected_name);
+            assert_eq!(spec.image, "ghcr.io/trycua/windows:11");
+            assert_eq!(spec.os, "windows", "spec for {expected_name} lost os");
+            assert!(
+                !spec.env.contains_key("CUA_ENV_TOKEN"),
+                "windows create for {expected_name} should not mint a cloud-init token"
+            );
+        }
     }
 
     #[tokio::test]
@@ -4324,16 +4452,9 @@ mod tests {
         assert_eq!(t.a.runtime, Some(Runtime::Qemu));
         let t = p(&["--on", "direct:[::1]:3211"]).unwrap();
         assert_eq!(t.a.on, Some(On::Direct("[::1]:3211".into())));
-        // Engines and kinds are not locations; the error points at the flag.
-        for (bad, hint) in [
-            ("qemu", "--runtime qemu"),
-            ("lume", "--runtime lume"),
-            ("docker", "--kind container"),
-            ("vm", "--kind vm"),
-        ] {
-            let e = p(&["--on", bad]).err().unwrap().to_string();
-            assert!(e.contains(hint), "{bad}: {e}");
-        }
+        // A kind is not a location; the error points at the flag.
+        let e = p(&["--on", "vm"]).err().unwrap().to_string();
+        assert!(e.contains("--kind vm"), "{e}");
         assert!(
             p(&["--kind", "qemu"])
                 .err()
@@ -4348,33 +4469,6 @@ mod tests {
                 .to_string()
                 .contains("--kind vm")
         );
-        // The flags `create` never shipped are gone.
-        for gone in ["--vm", "--container", "--provider", "--url", "--local"] {
-            assert!(p(&[gone]).is_err(), "{gone}");
-        }
-    }
-
-    #[test]
-    fn launch_keeps_its_shipped_flags_as_deprecated_aliases() {
-        use clap::Parser;
-        #[derive(Parser)]
-        struct T {
-            #[command(flatten)]
-            a: LaunchArgs,
-        }
-        let p = |args: &[&str]| {
-            T::try_parse_from(["t", "linux"].iter().chain(args))
-                .unwrap()
-                .a
-        };
-        let c = p(&[]).into_create().unwrap();
-        assert_eq!((c.on, c.kind), (None, None), "launch uses the user default");
-        let c = p(&["--local", "--vm"]).into_create().unwrap();
-        assert_eq!((c.on, c.kind), (Some(On::Local), Some(Kind::Vm)));
-        let c = p(&["--on", "local", "--kind", "container"])
-            .into_create()
-            .unwrap();
-        assert_eq!((c.on, c.kind), (Some(On::Local), Some(Kind::Container)));
     }
 
     #[test]
@@ -4458,33 +4552,7 @@ mod tests {
             a: CreateArgs,
         }
         let p = |args: &[&str]| T::try_parse_from(["t", "linux"].iter().chain(args));
-        assert!(!p(&[]).unwrap().a.keep_on_failure);
-        assert!(p(&["--keep-on-failure"]).unwrap().a.keep_on_failure);
-        assert!(!p(&[]).unwrap().a.headless);
-        assert!(p(&["--headless"]).unwrap().a.headless);
         assert!(p(&["--headless", "--view"]).is_err(), "no desktop to view");
-        let launch = LaunchArgs {
-            image: Some("linux".into()),
-            local: false,
-            on: None,
-            pool: None,
-            name: Some("cua-e2e-x".into()),
-            vm: false,
-            kind: None,
-            runtime: None,
-            cpu: None,
-            memory: None,
-            disk: None,
-            region: None,
-            ports: vec![],
-            ttl: Some(600),
-            keep_on_failure: true,
-            ended: EndedCloudArgs::default(),
-        };
-        let create = launch.into_create().unwrap();
-        assert!(create.keep_on_failure);
-        assert_eq!(create.ttl, Some(600), "launch passes --ttl on");
-
         let info = SandboxInfo {
             name: "cua-e2e-kept".into(),
             kind: "container".into(),
@@ -4823,8 +4891,6 @@ mod tests {
     fn default_images_are_overridable_by_env() {
         let env = |name: &str| match name {
             "CUA_IMAGE_LINUX" => Some("registry.example/linux:1".to_string()),
-            // The old name still works (deprecated).
-            "CUA_DEFAULT_WINDOWS_IMAGE" => Some(" registry.example/windows:2 ".to_string()),
             _ => None,
         };
         let (linux, os) = resolve_image_with("linux", None, env).unwrap();
@@ -4834,9 +4900,6 @@ mod tests {
             resolve_image_with("ubuntu", None, env).unwrap().0,
             "registry.example/linux:1"
         );
-        let (windows, os) = resolve_image_with("windows", None, env).unwrap();
-        assert_eq!(windows, "registry.example/windows:2");
-        assert_eq!(os.as_deref(), Some("windows"));
         // An empty override is ignored.
         let empty = |_: &str| Some("  ".to_string());
         assert_eq!(

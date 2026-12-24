@@ -204,6 +204,13 @@ impl AxWindowId {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn nested_sheet(own: u32, enclosing: u32, root: u32) -> Self {
+        let mut id = Self::sheet(own, root);
+        id.enclosing_sheets[0] = enclosing;
+        id
+    }
+
     /// Whether a request addressed to `window_id` covers this window.
     pub fn is(self, window_id: u32) -> bool {
         self.own == window_id
@@ -225,6 +232,35 @@ pub(crate) unsafe fn owning_window_id(window: AXUIElementRef) -> Option<AxWindow
         MAX_SHEET_NESTING,
         role_of,
         parent_of,
+        |element| ax_get_window_id(element.as_ptr() as AXUIElementRef),
+    )
+}
+
+/// Like [`owning_window_id`], applying `timeout_seconds` to `window` and each
+/// freshly copied `AXParent` along the sheet chain so direct callers remain
+/// bounded without altering a process-wide timeout.
+///
+/// # Safety
+///
+/// `window` must be a valid `AXUIElementRef` for the duration of the call and
+/// owned exclusively by the caller (its messaging timeout is updated in place).
+pub(crate) unsafe fn owning_window_id_with_timeout(
+    window: AXUIElementRef,
+    timeout_seconds: f32,
+) -> Option<AxWindowId> {
+    let _ = super::bindings::AXUIElementSetMessagingTimeout(window, timeout_seconds);
+    resolve_owning_window(
+        RetainedElement::retain(window as usize),
+        MAX_SHEET_NESTING,
+        role_of,
+        |element| {
+            let parent = parent_of(element)?;
+            let _ = super::bindings::AXUIElementSetMessagingTimeout(
+                parent.as_ptr() as AXUIElementRef,
+                timeout_seconds,
+            );
+            Some(parent)
+        },
         |element| ax_get_window_id(element.as_ptr() as AXUIElementRef),
     )
 }
@@ -498,6 +534,15 @@ fn resolve_owning_window<E>(
     }
 }
 
+/// The same parent chain proves sheet coverage and whether a press can
+/// affect a web page. Keep the window only for a live AXWebArea ancestor.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SheetTarget<E> {
+    Blocked,
+    Clear,
+    Web(E),
+}
+
 /// Whether an attached sheet blocks `element` from input.
 ///
 /// Element ownership maps a sheet's controls to the window it is attached to
@@ -509,13 +554,9 @@ fn resolve_owning_window<E>(
 /// a failed read of it does not. Which window the element belongs to is the
 /// exact-target gate's question, not this one. `None` means a role, parent or
 /// child list could not be read; callers refuse.
-///
-/// # Safety
-///
-/// `element` must be a valid `AXUIElementRef` for the duration of the call.
-pub unsafe fn element_blocked_by_sheet(element: AXUIElementRef) -> Option<bool> {
-    blocked_by_sheet(
-        RetainedElement::retain(element as usize),
+pub(crate) fn sheet_target(element: &RetainedElement) -> Option<SheetTarget<RetainedElement>> {
+    inspect_ancestry(
+        unsafe { RetainedElement::retain(element.as_ptr()) },
         role_of,
         parent_of,
         is_absent,
@@ -539,34 +580,41 @@ pub unsafe fn element_blocked_by_sheet(element: AXUIElementRef) -> Option<bool> 
     )
 }
 
-/// The ancestry walk behind [`element_blocked_by_sheet`], over any element
+/// The ancestry walk behind [`sheet_target`], over any element
 /// type so tests can drive it with a fake tree.
-fn blocked_by_sheet<E>(
+fn inspect_ancestry<E>(
     start: E,
     role: impl Fn(&E) -> Option<String>,
     parent: impl Fn(&E) -> Option<E>,
     absent: impl Fn(&E, &str) -> bool,
     children: impl Fn(&E) -> Option<Vec<E>>,
     same: impl Fn(&E, &E) -> bool,
-) -> Option<bool> {
+) -> Option<SheetTarget<E>> {
+    let mut web = false;
     let mut ancestry = vec![start];
     for _ in 0..MAX_ANCESTRY_DEPTH {
         let current = ancestry.last()?;
         let current_role = role(current)?;
+        web |= current_role == "AXWebArea";
         if matches!(current_role.as_str(), "AXWindow" | "AXSheet") {
             for child in children(current)? {
                 if role(&child)? == "AXSheet" && !ancestry.iter().any(|a| same(a, &child)) {
-                    return Some(true);
+                    return Some(SheetTarget::Blocked);
                 }
             }
         }
         if matches!(current_role.as_str(), "AXWindow" | "AXApplication") {
-            return Some(false);
+            return Some(if web && current_role == "AXWindow" {
+                SheetTarget::Web(ancestry.pop()?)
+            } else {
+                SheetTarget::Clear
+            });
         }
         let Some(next) = parent(current) else {
             // A context or Catalyst menu has no parent and draws above every
             // window, so no sheet can cover it.
-            return (current_role == "AXMenu" && absent(current, "AXParent")).then_some(false);
+            return (current_role == "AXMenu" && absent(current, "AXParent"))
+                .then_some(SheetTarget::Clear);
         };
         if ancestry.iter().any(|a| same(a, &next)) {
             return None;
@@ -1282,7 +1330,15 @@ mod tests {
         start: usize,
         parent_absent: impl Fn(&usize) -> bool,
     ) -> Option<bool> {
-        super::blocked_by_sheet(
+        inspect(tree, start, parent_absent).map(|target| target == super::SheetTarget::Blocked)
+    }
+
+    fn inspect(
+        tree: &[SheetNode],
+        start: usize,
+        parent_absent: impl Fn(&usize) -> bool,
+    ) -> Option<super::SheetTarget<usize>> {
+        super::inspect_ancestry(
             start,
             |&i| (tree[i].0 != "?").then(|| tree[i].0.to_owned()),
             |&i| tree[i].1,
@@ -1290,6 +1346,22 @@ mod tests {
             |&i| Some((0..tree.len()).filter(|&c| tree[c].1 == Some(i)).collect()),
             |a, b| a == b,
         )
+    }
+
+    #[test]
+    fn only_an_unblocked_web_descendant_supplies_a_page_window() {
+        use super::SheetTarget::*;
+        let tree = [
+            ("AXWindow", None),
+            ("AXWebArea", Some(0)),
+            ("AXButton", Some(1)),
+            ("AXButton", Some(0)),
+            ("AXSheet", Some(0)),
+        ];
+        assert_eq!(inspect(&tree[..4], 2, |_| false), Some(Web(0)));
+        // A web sibling is not an ancestor of a browser toolbar button.
+        assert_eq!(inspect(&tree[..4], 3, |_| false), Some(Clear));
+        assert_eq!(inspect(&tree, 2, |_| false), Some(Blocked));
     }
 
     #[test]

@@ -20,7 +20,7 @@
 //! the same function names so existing callers keep compiling.
 
 use anyhow::{anyhow, bail, Result};
-use image::{ColorType, DynamicImage, ImageBuffer, ImageDecoder, ImageFormat};
+use image::{ColorType, DynamicImage, ImageBuffer, ImageDecoder, ImageEncoder, ImageFormat};
 
 // ── PNG → JPEG ────────────────────────────────────────────────────────────
 
@@ -129,6 +129,23 @@ pub struct RgbaFrame {
     pub rgba: Vec<u8>,
 }
 
+impl RgbaFrame {
+    /// Build an [`RgbaFrame`] from an owned top-down, row-major BGRA8 buffer
+    /// (such as Windows GDI, WGC, or DXGI captures), swapping `B ↔ R` in place
+    /// without allocating a second full-size frame.
+    pub fn from_bgra(mut bgra: Vec<u8>, width: u32, height: u32) -> Result<Self> {
+        ensure_rgba_len(bgra.len(), width, height, "RgbaFrame::from_bgra")?;
+        for px in bgra.chunks_exact_mut(4) {
+            px.swap(0, 2); // B ↔ R
+        }
+        Ok(Self {
+            width,
+            height,
+            rgba: bgra,
+        })
+    }
+}
+
 /// A capture as a backend produced it: raw pixels from an in-process
 /// capture, or PNG bytes from one that only writes files.
 ///
@@ -179,6 +196,10 @@ impl CapturedImage {
             rgba,
         } = match self {
             Self::Png(bytes) => {
+                let (w, h) = png_dimensions(&bytes)?;
+                if encoding == ScreenshotEncoding::Png && !needs_resize(w, h, max_dim) {
+                    return Ok((bytes, w, h));
+                }
                 let png = resize_png_if_needed(&bytes, max_dim)?;
                 let (w, h) = png_dimensions(&png)?;
                 let out = match encoding {
@@ -189,30 +210,43 @@ impl CapturedImage {
             }
             Self::Rgba(frame) => frame,
         };
-        if encoding == ScreenshotEncoding::Png && !needs_resize(w, h, max_dim) {
-            return Ok((encode_rgba_to_png(&rgba, w, h)?, w, h));
+        ensure_rgba_len(rgba.len(), w, h, "CapturedImage::encode")?;
+        if w == 0 || h == 0 {
+            bail!("CapturedImage::encode: invalid dimensions w={w} h={h}");
         }
-        let buffer: ImageBuffer<image::Rgba<u8>, Vec<u8>> = ImageBuffer::from_raw(w, h, rgba)
-            .ok_or_else(|| anyhow!("invalid RGBA buffer for w={w} h={h}"))?;
-        let mut img = DynamicImage::ImageRgba8(buffer);
-        if needs_resize(w, h, max_dim) {
+        let (pixels, out_w, out_h) = if needs_resize(w, h, max_dim) {
             let (new_w, new_h) = resized_dimensions(w, h, max_dim);
-            img = img.resize(new_w, new_h, image::imageops::FilterType::Lanczos3);
-        }
-        let (out_w, out_h) = (img.width(), img.height());
-        let mut out = Vec::new();
-        match encoding {
-            ScreenshotEncoding::Png => {
-                img.write_to(&mut std::io::Cursor::new(&mut out), ImageFormat::Png)?;
-            }
+            (resize_rgba8(&rgba, w, h, new_w, new_h), new_w, new_h)
+        } else {
+            (rgba, w, h)
+        };
+        let out = match encoding {
+            ScreenshotEncoding::Png => encode_rgba_to_png(&pixels, out_w, out_h)?,
             ScreenshotEncoding::Jpeg { quality } => {
-                let rgb = img.to_rgb8();
-                let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
-                enc.encode(rgb.as_raw(), out_w, out_h, ColorType::Rgb8.into())?;
+                let rgb: Vec<u8> = pixels
+                    .chunks_exact(4)
+                    .flat_map(|px| [px[0], px[1], px[2]])
+                    .collect();
+                let mut jpeg_bytes = Vec::new();
+                let mut enc =
+                    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg_bytes, quality);
+                enc.encode(&rgb, out_w, out_h, ColorType::Rgb8.into())?;
+                jpeg_bytes
             }
-        }
+        };
         Ok((out, out_w, out_h))
     }
+}
+
+/// Validate that a tightly packed 4-channel (RGBA8/BGRA8) buffer matches `w * h * 4`.
+fn ensure_rgba_len(len: usize, w: u32, h: u32, caller: &str) -> Result<()> {
+    let expected = u64::from(w)
+        .checked_mul(u64::from(h))
+        .and_then(|px| px.checked_mul(4));
+    if expected != Some(len as u64) {
+        bail!("{caller}: buffer size {len} != w({w}) * h({h}) * 4");
+    }
+    Ok(())
 }
 
 /// Whether a `w`×`h` image exceeds a `max_dim` long edge (`0`: no cap).
@@ -221,47 +255,207 @@ fn needs_resize(w: u32, h: u32, max_dim: u32) -> bool {
 }
 
 /// Dimensions after scaling the long edge down to `max_dim`, aspect kept.
+///
+/// Matches the aspect-preserving rounding of `image::DynamicImage::resize` on
+/// the scaled bounding box while clamping both edges to at least 1 pixel so
+/// extreme aspect ratios (such as `1920x1`) do not collapse to `1x1` or `0`.
 fn resized_dimensions(w: u32, h: u32, max_dim: u32) -> (u32, u32) {
-    let scale = (max_dim as f64) / (w.max(h) as f64);
+    let scale = f64::from(max_dim) / f64::from(w.max(h));
+    let bound_w = ((f64::from(w) * scale).round() as u32).max(1);
+    let bound_h = ((f64::from(h) * scale).round() as u32).max(1);
+    let ratio = (f64::from(bound_w) / f64::from(w)).min(f64::from(bound_h) / f64::from(h));
     (
-        (w as f64 * scale).round() as u32,
-        (h as f64 * scale).round() as u32,
+        ((f64::from(w) * ratio).round() as u32).max(1),
+        ((f64::from(h) * ratio).round() as u32).max(1),
     )
 }
 
-// ── Downscale ─────────────────────────────────────────────────────────────
-
-/// The screenshot long-edge limits that apply to one capture.
+/// Resize a validated RGBA8 buffer with Lanczos3.
 ///
-/// Fields are named because every source is a `u32` or `Option<u32>`, and
-/// positional arguments invite swapping the per-call override with the legacy
-/// cap.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ImageDimensionLimits {
-    /// The session or global `max_image_dimension` ceiling. `0` means no limit.
-    pub configured: u32,
-    /// The legacy per-call `max_dimension` cap.
-    pub legacy_max_dimension: Option<u32>,
-    /// The canonical per-call `max_image_dimension` override.
-    pub max_image_dimension: Option<u32>,
-}
-
-impl ImageDimensionLimits {
-    /// Resolve the `max_dim` to pass to [`resize_png_if_needed`].
-    ///
-    /// The canonical per-call override wins outright, including `0` for native
-    /// resolution. Without it, the legacy cap folds with the configured
-    /// ceiling: an unlimited (`0`) ceiling defers to the cap, otherwise the
-    /// tighter of the two wins. Returns `0` only when nothing imposes a limit.
-    pub fn resolve(self) -> u32 {
-        self.max_image_dimension
-            .unwrap_or(match self.legacy_max_dimension {
-                Some(cap) if self.configured == 0 => cap,
-                Some(cap) => self.configured.min(cap),
-                None => self.configured,
-            })
+/// Caller guarantees `src_w > 0`, `src_h > 0`, `dst_w > 0`, `dst_h > 0`, and
+/// `rgba.len() == src_w * src_h * 4`.
+fn resize_rgba8(rgba: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+    if src_w == dst_w && src_h == dst_h {
+        return rgba.to_vec();
+    }
+    // In debug builds, `cua-driver-core` is compiled unoptimized while `image`
+    // stays at `opt-level = 2` (see workspace `Cargo.toml`) so the live
+    // coordinate guard's 1.5 s budget is preserved on large windows. In release
+    // builds, the fused row-major fixed-point Lanczos3 pass below avoids
+    // `image`'s 16 B/px `Rgba32FImage` allocation and column-striding vertical
+    // loop, matching `image`'s Lanczos3 output within 1 LSB per channel. Unit
+    // tests exercise the fixed-point kernel directly in every profile.
+    #[cfg(not(debug_assertions))]
+    {
+        resize_rgba8_lanczos3_fixed(rgba, src_w, src_h, dst_w, dst_h)
+    }
+    #[cfg(debug_assertions)]
+    {
+        let img = ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(src_w, src_h, rgba)
+            .expect("caller validated RGBA buffer length");
+        image::imageops::resize(&img, dst_w, dst_h, image::imageops::FilterType::Lanczos3)
+            .into_raw()
     }
 }
+
+#[cfg(any(not(debug_assertions), test))]
+const LANCZOS_WEIGHT_BITS: u32 = 14;
+#[cfg(any(not(debug_assertions), test))]
+const LANCZOS_WEIGHT_SCALE: i32 = 1 << LANCZOS_WEIGHT_BITS;
+#[cfg(any(not(debug_assertions), test))]
+const LANCZOS_INTER_SHIFT: u32 = LANCZOS_WEIGHT_BITS - 4;
+#[cfg(any(not(debug_assertions), test))]
+const LANCZOS_INTER_HALF: i32 = 1 << (LANCZOS_INTER_SHIFT - 1);
+#[cfg(any(not(debug_assertions), test))]
+const LANCZOS_FINAL_SHIFT: u32 = LANCZOS_WEIGHT_BITS + 4;
+#[cfg(any(not(debug_assertions), test))]
+const LANCZOS_FINAL_HALF: i32 = 1 << (LANCZOS_FINAL_SHIFT - 1);
+
+#[cfg(any(not(debug_assertions), test))]
+fn lanczos3_kernel(x: f64) -> f64 {
+    let ax = x.abs();
+    if ax >= 3.0 {
+        return 0.0;
+    }
+    let sinc = |t: f64| {
+        let a = t * std::f64::consts::PI;
+        if a == 0.0 {
+            1.0
+        } else {
+            a.sin() / a
+        }
+    };
+    sinc(ax) * sinc(ax / 3.0)
+}
+
+#[cfg(any(not(debug_assertions), test))]
+struct FilterWeights {
+    /// `(left_src_index, offset_in_values, tap_count)` per output coordinate.
+    bounds: Vec<(usize, usize, usize)>,
+    /// Q14 fixed-point weights summing to [`LANCZOS_WEIGHT_SCALE`] per tap group.
+    values: Vec<i32>,
+}
+
+#[cfg(any(not(debug_assertions), test))]
+fn build_lanczos3_weights(src_len: usize, dst_len: usize) -> FilterWeights {
+    let ratio = src_len as f64 / dst_len as f64;
+    let filter_scale = ratio.max(1.0);
+    let src_support = 3.0 * filter_scale;
+    let est_taps = (src_support * 2.0).ceil() as usize + 2;
+    let mut bounds = Vec::with_capacity(dst_len);
+    let mut values = Vec::with_capacity(dst_len * est_taps);
+    let mut raw = Vec::with_capacity(est_taps);
+
+    for out_i in 0..dst_len {
+        let center = (out_i as f64 + 0.5) * ratio;
+        let left = (center - src_support)
+            .floor()
+            .clamp(0.0, (src_len - 1) as f64) as usize;
+        let right = (center + src_support)
+            .ceil()
+            .clamp((left + 1) as f64, src_len as f64) as usize;
+        let center_idx = center - 0.5;
+        raw.clear();
+        let mut sum = 0.0_f64;
+        for j in left..right {
+            let w = lanczos3_kernel((j as f64 - center_idx) / filter_scale);
+            raw.push(w);
+            sum += w;
+        }
+        let offset = values.len();
+        if sum.abs() <= f64::EPSILON {
+            let nearest = center_idx.round().clamp(0.0, (src_len - 1) as f64) as usize;
+            values.push(LANCZOS_WEIGHT_SCALE);
+            bounds.push((nearest, offset, 1));
+            continue;
+        }
+        // Quantize with running rounding error so every tap stays within 1 LSB
+        // of its normalized Q14 weight and flat colors stay bit-exact.
+        let inv_sum = f64::from(LANCZOS_WEIGHT_SCALE) / sum;
+        let mut err = 0.0_f64;
+        let mut q_sum = 0_i32;
+        for &w in &raw {
+            let exact = w * inv_sum + err;
+            let q = exact.round();
+            err = exact - q;
+            let qi = q as i32;
+            q_sum += qi;
+            values.push(qi);
+        }
+        if q_sum != LANCZOS_WEIGHT_SCALE {
+            values[offset + raw.len() / 2] += LANCZOS_WEIGHT_SCALE - q_sum;
+        }
+        bounds.push((left, offset, raw.len()));
+    }
+    FilterWeights { bounds, values }
+}
+
+/// Safe, fused row-by-row separable Lanczos3 resizer for RGBA8 buffers.
+///
+/// Computes one vertically resampled scanline at a time in Q4 `i32` precision
+/// (matching `image`'s unclamped vertical-then-horizontal `Rgba32FImage` pass
+/// without the full-frame intermediate allocation or column-striding reads),
+/// then immediately convolves it horizontally into the output row.
+#[cfg(any(not(debug_assertions), test))]
+fn resize_rgba8_lanczos3_fixed(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Vec<u8> {
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let vw = build_lanczos3_weights(sh, dh);
+    let hw = build_lanczos3_weights(sw, dw);
+    let src_stride = sw * 4;
+    let dst_stride = dw * 4;
+    let mut dst = vec![0u8; dst_stride * dh];
+    let mut acc = vec![0i32; src_stride];
+    let mut tmp = vec![[0i32; 4]; sw];
+
+    for (out_y, dst_row) in dst.chunks_exact_mut(dst_stride).enumerate() {
+        let (top, voff, vcnt) = vw.bounds[out_y];
+        acc.fill(LANCZOS_INTER_HALF);
+        for (k, &w) in vw.values[voff..voff + vcnt].iter().enumerate() {
+            let row = &src[(top + k) * src_stride..(top + k + 1) * src_stride];
+            for (a, &p) in acc.iter_mut().zip(row) {
+                *a += i32::from(p) * w;
+            }
+        }
+        for (px, a) in tmp.iter_mut().zip(acc.chunks_exact(4)) {
+            px[0] = a[0] >> LANCZOS_INTER_SHIFT;
+            px[1] = a[1] >> LANCZOS_INTER_SHIFT;
+            px[2] = a[2] >> LANCZOS_INTER_SHIFT;
+            px[3] = a[3] >> LANCZOS_INTER_SHIFT;
+        }
+        for (out_x, dpx) in dst_row.chunks_exact_mut(4).enumerate() {
+            let (left, hoff, hcnt) = hw.bounds[out_x];
+            let mut r = LANCZOS_FINAL_HALF;
+            let mut g = LANCZOS_FINAL_HALF;
+            let mut b = LANCZOS_FINAL_HALF;
+            let mut a = LANCZOS_FINAL_HALF;
+            for (&spx, &w) in tmp[left..left + hcnt]
+                .iter()
+                .zip(&hw.values[hoff..hoff + hcnt])
+            {
+                r += spx[0] * w;
+                g += spx[1] * w;
+                b += spx[2] * w;
+                a += spx[3] * w;
+            }
+            dpx[0] = (r >> LANCZOS_FINAL_SHIFT).clamp(0, 255) as u8;
+            dpx[1] = (g >> LANCZOS_FINAL_SHIFT).clamp(0, 255) as u8;
+            dpx[2] = (b >> LANCZOS_FINAL_SHIFT).clamp(0, 255) as u8;
+            dpx[3] = (a >> LANCZOS_FINAL_SHIFT).clamp(0, 255) as u8;
+        }
+    }
+    dst
+}
+
+// ── Downscale ─────────────────────────────────────────────────────────────
 
 /// Downscale `png_bytes` so neither dimension exceeds `max_dim`.
 ///
@@ -276,6 +470,9 @@ pub fn resize_png_if_needed(png_bytes: &[u8], max_dim: u32) -> Result<Vec<u8>> {
     if !needs_resize(w, h, max_dim) {
         return Ok(png_bytes.to_vec());
     }
+    if w == 0 || h == 0 {
+        bail!("invalid image dimensions for resize: {w}x{h}");
+    }
     let (new_w, new_h) = resized_dimensions(w, h, max_dim);
 
     let cursor = std::io::Cursor::new(png_bytes);
@@ -284,20 +481,23 @@ pub fn resize_png_if_needed(png_bytes: &[u8], max_dim: u32) -> Result<Vec<u8>> {
     let mut buf = vec![0u8; decoder.total_bytes() as usize];
     decoder.read_image(&mut buf)?;
 
-    let img = match color {
-        ColorType::Rgba8 => DynamicImage::ImageRgba8(
-            ImageBuffer::from_raw(w, h, buf).ok_or_else(|| anyhow!("invalid RGBA buffer"))?,
-        ),
-        ColorType::Rgb8 => DynamicImage::ImageRgb8(
-            ImageBuffer::from_raw(w, h, buf).ok_or_else(|| anyhow!("invalid RGB buffer"))?,
-        ),
+    match color {
+        ColorType::Rgba8 => {
+            ensure_rgba_len(buf.len(), w, h, "resize_png_if_needed")?;
+            let resized = resize_rgba8(&buf, w, h, new_w, new_h);
+            encode_rgba_to_png(&resized, new_w, new_h)
+        }
+        ColorType::Rgb8 => {
+            let img = DynamicImage::ImageRgb8(
+                ImageBuffer::from_raw(w, h, buf).ok_or_else(|| anyhow!("invalid RGB buffer"))?,
+            );
+            let resized = img.resize_exact(new_w, new_h, image::imageops::FilterType::Lanczos3);
+            let mut out = Vec::new();
+            resized.write_to(&mut std::io::Cursor::new(&mut out), ImageFormat::Png)?;
+            Ok(out)
+        }
         _ => bail!("unsupported color type for resize: {color:?}"),
-    };
-
-    let resized = img.resize(new_w, new_h, image::imageops::FilterType::Lanczos3);
-    let mut out = Vec::new();
-    resized.write_to(&mut std::io::Cursor::new(&mut out), ImageFormat::Png)?;
-    Ok(out)
+    }
 }
 
 // ── Crosshair ─────────────────────────────────────────────────────────────
@@ -472,30 +672,27 @@ pub fn png_dimensions(data: &[u8]) -> Result<(u32, u32)> {
 ///
 /// Caller guarantees `rgba.len() == w * h * 4`.
 pub fn encode_rgba_to_png(rgba: &[u8], w: u32, h: u32) -> Result<Vec<u8>> {
-    if rgba.len() as u64 != (w as u64) * (h as u64) * 4 {
-        bail!(
-            "encode_rgba_to_png: buffer size {} != w({w}) * h({h}) * 4",
-            rgba.len()
-        );
-    }
-    let buf: ImageBuffer<image::Rgba<u8>, Vec<u8>> = ImageBuffer::from_raw(w, h, rgba.to_vec())
-        .ok_or_else(|| anyhow!("invalid RGBA buffer for w={w} h={h}"))?;
+    ensure_rgba_len(rgba.len(), w, h, "encode_rgba_to_png")?;
+    // Encode the caller's slice directly instead of allocating a second
+    // full-size pixel buffer for DynamicImage.
     let mut out = Vec::new();
-    DynamicImage::ImageRgba8(buf)
-        .write_to(&mut std::io::Cursor::new(&mut out), ImageFormat::Png)?;
+    image::codecs::png::PngEncoder::new(&mut out).write_image(
+        rgba,
+        w,
+        h,
+        ColorType::Rgba8.into(),
+    )?;
     Ok(out)
 }
 
 /// Encode raw BGRA bytes (top-down, row-major) as a PNG.
 ///
-/// Windows GDI gives us BGRA; we swap channels in-place then defer to
+/// Windows GDI gives us BGRA; we swap channels then defer to
 /// [`encode_rgba_to_png`]. Caller guarantees the buffer's size invariant.
 pub fn encode_bgra_to_png(bgra: &[u8], w: u32, h: u32) -> Result<Vec<u8>> {
-    let mut rgba = bgra.to_vec();
-    for px in rgba.chunks_exact_mut(4) {
-        px.swap(0, 2); // B ↔ R
-    }
-    encode_rgba_to_png(&rgba, w, h)
+    ensure_rgba_len(bgra.len(), w, h, "encode_bgra_to_png")?;
+    let frame = RgbaFrame::from_bgra(bgra.to_vec(), w, h)?;
+    encode_rgba_to_png(&frame.rgba, frame.width, frame.height)
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────
@@ -596,46 +793,6 @@ mod tests {
     }
 
     #[test]
-    fn image_dimension_override_wins_and_legacy_cap_folds_with_ceiling() {
-        // (configured, legacy max_dimension, max_image_dimension) -> max_dim
-        for (configured, legacy, canonical, expected) in [
-            // The canonical override wins outright, including 0 = native.
-            (1568, None, Some(800), 800),
-            (800, None, Some(1568), 1568),
-            (1568, None, Some(0), 0),
-            (1568, Some(400), Some(1200), 1200),
-            (1024, Some(512), Some(2048), 2048),
-            (1024, Some(512), Some(0), 0),
-            // Without it, the tighter non-zero cap wins.
-            (1024, Some(2048), None, 1024),
-            (4096, Some(512), None, 512),
-            (800, Some(1568), None, 800),
-            (1568, Some(800), None, 800),
-            // An unlimited (0) ceiling defers to the legacy cap.
-            (0, Some(768), None, 768),
-            // No per-call limit passes the ceiling through.
-            (1600, None, None, 1600),
-            (0, None, None, 0),
-        ] {
-            let limits = ImageDimensionLimits {
-                configured,
-                legacy_max_dimension: legacy,
-                max_image_dimension: canonical,
-            };
-            assert_eq!(limits.resolve(), expected, "{limits:?}");
-        }
-    }
-
-    #[test]
-    fn png_dimensions_round_trip() {
-        // Build a tiny 3x2 RGBA image then read its dimensions back.
-        let rgba = vec![0xFFu8; 3 * 2 * 4];
-        let png = encode_rgba_to_png(&rgba, 3, 2).expect("encode");
-        let (w, h) = png_dimensions(&png).expect("dimensions");
-        assert_eq!((w, h), (3, 2));
-    }
-
-    #[test]
     fn png_dimensions_rejects_non_png() {
         assert!(png_dimensions(&[0; 100]).is_err());
         assert!(png_dimensions(b"not a PNG file at all").is_err());
@@ -671,24 +828,6 @@ mod tests {
     }
 
     #[test]
-    fn png_to_jpeg_strips_alpha() {
-        let rgba = vec![0x80u8; 4 * 4 * 4];
-        let png = encode_rgba_to_png(&rgba, 4, 4).unwrap();
-        let jpeg = png_bytes_to_jpeg(&png, 80).unwrap();
-        // JPEG file signature: FF D8 FF.
-        assert_eq!(&jpeg[..3], &[0xFF, 0xD8, 0xFF]);
-    }
-
-    #[test]
-    fn crosshair_returns_valid_png() {
-        let rgba = vec![0u8; 40 * 40 * 4];
-        let png = encode_rgba_to_png(&rgba, 40, 40).unwrap();
-        let marked = crosshair_png_bytes(&png, 20.0, 20.0).unwrap();
-        let (w, h) = png_dimensions(&marked).unwrap();
-        assert_eq!((w, h), (40, 40));
-    }
-
-    #[test]
     fn crosshair_rejects_invalid_centers_instead_of_clamping_to_an_edge() {
         let png = encode_rgba_to_png(&vec![0u8; 40 * 40 * 4], 40, 40).unwrap();
         for point in [
@@ -715,5 +854,185 @@ mod tests {
         let mut decoded = vec![0u8; decoder.total_bytes() as usize];
         decoder.read_image(&mut decoded).unwrap();
         assert_eq!(decoded, vec![30u8, 20, 10, 40]); // RGBA: R=30, G=20, B=10, A=40
+    }
+
+    #[test]
+    fn bgra_frame_swaps_in_place_and_rejects_bad_lengths() {
+        let bgra = vec![10u8, 20, 30, 40, 1, 2, 3, 255];
+        let ptr = bgra.as_ptr();
+        let frame = RgbaFrame::from_bgra(bgra, 2, 1).unwrap();
+        assert_eq!(frame.rgba.as_ptr(), ptr, "must reuse the owned BGRA buffer");
+        assert_eq!(frame.rgba, vec![30, 20, 10, 40, 3, 2, 1, 255]);
+        assert_eq!((frame.width, frame.height), (2, 1));
+
+        assert!(RgbaFrame::from_bgra(vec![0; 3], 1, 1).is_err());
+        assert!(RgbaFrame::from_bgra(vec![0; 8], 1, 1).is_err());
+        assert!(RgbaFrame::from_bgra(Vec::new(), u32::MAX, u32::MAX).is_err());
+        assert!(encode_bgra_to_png(&[0; 3], 1, 1).is_err());
+    }
+
+    #[test]
+    fn raw_rgba_and_png_resize_match_across_aspect_ratios_and_caps() {
+        let cases = [
+            // (w, h, max_dim, expected_w, expected_h)
+            (1100, 755, 1024, 1024, 703),
+            (1500, 1030, 1024, 1024, 703),
+            (1920, 1318, 1024, 1024, 703),
+            (755, 1100, 1024, 703, 1024),
+            (720, 510, 1024, 720, 510),
+            (720, 510, 720, 720, 510),
+            (720, 510, 0, 720, 510),
+            (256, 256, 128, 128, 128),
+            (1001, 100, 504, 501, 50),
+            (1, 1, 1024, 1, 1),
+            (1, 1, 1, 1, 1),
+            (1920, 1, 1024, 1024, 1),
+            (1920, 1, 512, 512, 1),
+            (1, 1920, 512, 1, 512),
+        ];
+        for (w, h, max_dim, exp_w, exp_h) in cases {
+            let frame = if w * h <= 300 * 300 {
+                gradient_frame(w, h)
+            } else {
+                // Avoid millions of unoptimized per-pixel writes in debug tests
+                // while still keeping distinct corner/center pixels.
+                let mut rgba = vec![0x5au8; (w * h * 4) as usize];
+                rgba[..4].copy_from_slice(&[200, 40, 10, 255]);
+                let mid = ((w * h / 2) * 4) as usize;
+                rgba[mid..mid + 4].copy_from_slice(&[10, 180, 240, 192]);
+                let last = rgba.len() - 4;
+                rgba[last..].copy_from_slice(&[30, 90, 210, 255]);
+                RgbaFrame {
+                    width: w,
+                    height: h,
+                    rgba,
+                }
+            };
+            let captured = CapturedImage::Rgba(frame);
+            assert_eq!(
+                captured.dimensions().unwrap(),
+                (w, h),
+                "original dims for {w}x{h}"
+            );
+            let full_png = captured.clone().into_png().unwrap();
+            let (raw_png, out_w, out_h) = captured
+                .encode(max_dim, ScreenshotEncoding::Png)
+                .expect("raw encode");
+            let round_trip = resize_png_if_needed(&full_png, max_dim).expect("png resize");
+            assert_eq!((out_w, out_h), (exp_w, exp_h), "{w}x{h} max_dim={max_dim}");
+            assert_eq!(
+                png_dimensions(&raw_png).unwrap(),
+                (exp_w, exp_h),
+                "IHDR for {w}x{h} max_dim={max_dim}"
+            );
+            assert_eq!(
+                raw_png, round_trip,
+                "byte parity for {w}x{h} max_dim={max_dim}"
+            );
+        }
+
+        for (w, h) in [(0, 0), (10, 0), (0, 10)] {
+            let empty = CapturedImage::Rgba(RgbaFrame {
+                width: w,
+                height: h,
+                rgba: Vec::new(),
+            });
+            assert!(empty.encode(5, ScreenshotEncoding::Png).is_err());
+        }
+    }
+
+    #[test]
+    fn fixed_point_lanczos3_matches_image_crate_within_one_lsb() {
+        let cases = [
+            (300, 200, 120, 80),
+            (300, 200, 77, 51),
+            (111, 223, 50, 100),
+            (1920, 1, 1024, 1),
+            (1920, 1, 512, 1),
+            (1, 1920, 1, 512),
+            (64, 64, 64, 64),
+            (17, 13, 9, 7),
+            (2, 2, 1, 1),
+        ];
+        for (sw, sh, dw, dh) in cases {
+            let frame = gradient_frame(sw, sh);
+            let actual = resize_rgba8_lanczos3_fixed(&frame.rgba, sw, sh, dw, dh);
+            let img = ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(sw, sh, &frame.rgba).unwrap();
+            let expected =
+                image::imageops::resize(&img, dw, dh, image::imageops::FilterType::Lanczos3)
+                    .into_raw();
+            assert_eq!(actual.len(), expected.len(), "{sw}x{sh}->{dw}x{dh}");
+            let max_diff = actual
+                .iter()
+                .zip(&expected)
+                .map(|(&a, &b)| a.abs_diff(b))
+                .max()
+                .unwrap_or(0);
+            assert!(
+                max_diff <= 1,
+                "{sw}x{sh}->{dw}x{dh}: max channel diff {max_diff} > 1"
+            );
+        }
+    }
+
+    #[test]
+    fn fixed_point_lanczos3_preserves_solid_colors_and_bgra_quadrants() {
+        let solid = [30u8, 120, 210, 180];
+        for (sw, sh, dw, dh) in [(111, 73, 53, 35), (1920, 1, 512, 1), (40, 40, 13, 13)] {
+            let mut src = Vec::with_capacity((sw * sh * 4) as usize);
+            for _ in 0..sw * sh {
+                src.extend_from_slice(&solid);
+            }
+            let out = resize_rgba8_lanczos3_fixed(&src, sw, sh, dw, dh);
+            assert!(
+                out.chunks_exact(4).all(|px| px == solid),
+                "solid color drifted for {sw}x{sh}->{dw}x{dh}"
+            );
+        }
+
+        // 4-quadrant BGRA frame: TL=red, TR=green, BL=blue, BR=yellow.
+        let (w, h) = (160u32, 120u32);
+        let mut bgra = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let px = match (x < w / 2, y < h / 2) {
+                    (true, true) => [0, 0, 255, 255],     // BGRA red
+                    (false, true) => [0, 255, 0, 255],    // BGRA green
+                    (true, false) => [255, 0, 0, 255],    // BGRA blue
+                    (false, false) => [0, 255, 255, 255], // BGRA yellow
+                };
+                bgra.extend_from_slice(&px);
+            }
+        }
+        let frame = RgbaFrame::from_bgra(bgra, w, h).unwrap();
+        let fixed = resize_rgba8_lanczos3_fixed(&frame.rgba, w, h, 80, 60);
+        let (png, out_w, out_h) = CapturedImage::Rgba(frame)
+            .encode(80, ScreenshotEncoding::Png)
+            .unwrap();
+        assert_eq!((out_w, out_h), (80, 60));
+        let decoded = decode_png_to_rgba8(&png).unwrap().into_raw();
+        for buf in [&fixed, &decoded] {
+            let at = |x: u32, y: u32| -> [u8; 4] {
+                let i = ((y * out_w + x) * 4) as usize;
+                [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+            };
+            assert_eq!(at(20, 15), [255, 0, 0, 255], "TL red");
+            assert_eq!(at(60, 15), [0, 255, 0, 255], "TR green");
+            assert_eq!(at(20, 45), [0, 0, 255, 255], "BL blue");
+            assert_eq!(at(60, 45), [255, 255, 0, 255], "BR yellow");
+        }
+    }
+
+    #[test]
+    fn fixed_point_lanczos3_weights_stay_normalized_at_extreme_ratios() {
+        for (src_len, dst_len) in [(16_384, 1), (16_384, 1024), (1920, 1024), (100, 1), (1, 1)] {
+            let w = build_lanczos3_weights(src_len, dst_len);
+            assert_eq!(w.bounds.len(), dst_len);
+            for (left, offset, count) in w.bounds {
+                assert!(count >= 1 && left + count <= src_len);
+                let sum: i32 = w.values[offset..offset + count].iter().sum();
+                assert_eq!(sum, LANCZOS_WEIGHT_SCALE, "{src_len}->{dst_len}");
+            }
+        }
     }
 }

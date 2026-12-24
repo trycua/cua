@@ -367,7 +367,7 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "sandbox_create",
         permission: "sandbox:create",
-        description: "Create a sandbox from any image. `on` says where (local, the default unless the user configured another with `cua config set default.on`), `kind` what (auto, container, vm, microvm) and `runtime` which engine (auto, or gvisor, runc, qemu, lume, firecracker, vz, containerization); an impossible combination fails and lists the valid values. To browse the web, pass browser=true (and optionally url): it starts the canonical Linux image, registers it as a Space, launches Chromium with a throwaway profile inside it and returns the space, session, target_id and tab_id to pass to call_tool with the in-sandbox browser tools (browser_navigate, get_browser_state, browser_click, browser_type). Pass command, env and services to run a server in it, for example an MCP server: services {\"mcp\": 8765}. Without browser=true it does not register a Space: to reach its MCP server with list_tools/call_tool (service=\"mcp\"), use create_space instead (same arguments), or add this one with add_space (address local:<name>).",
+        description: "Create a sandbox from any image. `on` says where (local, the default unless the user configured another with `cua config set default.on`), `kind` what (auto, container, vm, microvm) and `runtime` which engine (auto, or gvisor, runc, qemu, lume, firecracker, vz, containerization); an impossible combination fails and lists the valid values. To browse the web, pass browser=true (and optionally url): it starts the canonical Linux image, registers it as a Space, launches Chromium with a throwaway profile inside it and returns the space, session, target_id and tab_id to pass to call_tool with the in-sandbox browser_cdp tool (Page.navigate, Runtime.evaluate, Input.*). The returned next.call_tool reads the page. Pass command, env and services to run a server in it, for example an MCP server: services {\"mcp\": 8765}. Without browser=true it does not register a Space: to reach its MCP server with list_tools/call_tool (service=\"mcp\"), use create_space instead (same arguments), or add this one with add_space (address local:<name>).",
         params: &[
             (
                 "browser",
@@ -1456,7 +1456,7 @@ impl Server {
                             "sandbox_pool_create needs an image".into(),
                         ));
                     }
-                    let (img, os) = sandbox::resolve_image(image, None)?;
+                    let (img, os) = sandbox::resolve_image_os(image, None)?;
                     let text =
                         |k: &str| a[k].as_str().filter(|s| !s.is_empty()).map(str::to_string);
                     let options = cua_sdk::PoolCreateOptions {
@@ -1544,7 +1544,7 @@ impl Server {
                     if let Some(p) = pool {
                         o.pool = Some(p.into());
                     } else {
-                        let (img, os) = sandbox::resolve_image(&image, None)?;
+                        let (img, os) = sandbox::resolve_image_os(&image, None)?;
                         o.image = img;
                         o.os = os;
                     }
@@ -2365,14 +2365,6 @@ mod tests {
             schema["properties"]["kind"]["enum"],
             json!(["auto", "container", "vm", "microvm"])
         );
-        // It creates a sandbox and says so: no Space is registered.
-        let d = TOOLS
-            .iter()
-            .find(|t| t.name == "sandbox_create")
-            .unwrap()
-            .description;
-        assert!(d.contains("local, the default"), "{d}");
-        assert!(d.contains("does not register a Space"), "{d}");
     }
 
     /// `space_run` checks what it is given before asking the daemon, and

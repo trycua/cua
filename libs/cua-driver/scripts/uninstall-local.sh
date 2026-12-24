@@ -10,8 +10,7 @@ FORCE=0
 VALIDATE_ONLY=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --keep-tcc) RESET_TCC=0 ;;
-        --reset-permissions|--reset-tcc) RESET_TCC=1 ;;
+        --reset-permissions) RESET_TCC=1 ;;
         --force) FORCE=1 ;;
         --validate-only) VALIDATE_ONLY=1 ;;
         --help|-h)

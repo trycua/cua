@@ -1,129 +1,63 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use async_trait::async_trait;
-use cua_driver_core::{
-    protocol::ToolResult,
-    tool::{Tool, ToolDef},
-};
+use cua_driver_contract::{WINDOW_KIND_PASSIVE_POPUP, WINDOW_KIND_SHARING_INDICATOR};
+use cua_driver_core::protocol::ToolResult;
 use serde_json::Value;
+use std::collections::HashMap;
 
-pub struct ListWindowsTool;
+type WindowKinds = HashMap<u32, &'static str>;
 
-static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
+use cua_driver_core::os_backend::{WindowFilter, WindowList};
 
-fn def() -> &'static ToolDef {
-    DEF.get_or_init(|| ToolDef {
-        name: "list_windows".into(),
-        description: "List top-level windows known to WindowServer, including off-screen ones (minimized, other Space, hidden): without `pid`, normal windows (layer 0) and modal panels (visible, panel-sized layer-8 windows: alerts, open and save panels, app-modal dialogs); with `pid`, every layer. Use it to find a `pid` and `window_id` for get_window_state; filter with `app` or `pid`, because an unfiltered call lists every window on the host. AppKit-internal helper windows and the driver's own overlay are omitted. The window-sharing indicator macOS attaches to an app while something captures it is listed with kind \"window_sharing_indicator\"; it is not one of the app's windows, so skip it when picking one.\n\
-            \n\
-            Per record: window_id, pid, app_name, title, bounds, layer, z_index, is_on_screen, space_ids, current_space_id, on_current_space, and kind on a window-sharing indicator. For the frontmost window take the maximum integer z_index; null means stacking is unavailable, so do not infer it from array order.".into(),
-        input_schema: serde_json::json!({
-            "type": "object",
-            "properties": {
-                "pid": {
-                    "type": "integer",
-                    "description": "Only this pid's windows, on every layer."
-                },
-                "app": {
-                    "type": "string",
-                    "description": cua_driver_core::tool_args::LIST_WINDOWS_APP_FILTER_DESCRIPTION
-                },
-                "on_screen_only": {
-                    "type": "boolean",
-                    "description": "Drop windows not on the current Space."
-                }
-            },
-            "additionalProperties": false
-        }),
-        read_only: true,
-        destructive: false,
-        idempotent: true,
-        open_world: false,
-    })
-}
+pub(super) fn windows(filter: WindowFilter) -> Result<WindowList, ToolResult> {
+    let pid_filter = filter.pid.map(|v| v as i32);
+    let on_screen_only = filter.on_screen_only;
+    let enumeration = match pid_filter {
+        Some(pid) => crate::windows::pid_windows_with_space_snapshot(pid, on_screen_only),
+        None => crate::windows::listed_windows_with_space_snapshot(on_screen_only),
+    };
+    let current_space_id = enumeration.current_space_id;
+    let mut windows = enumeration.windows;
 
-#[async_trait]
-impl Tool for ListWindowsTool {
-    fn def(&self) -> &ToolDef {
-        def()
-    }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
-        use cua_driver_core::tool_args::ArgsExt;
-        let pid_filter: Option<i32> = args.opt_i64("pid").map(|v| v as i32);
-        let on_screen_only = args.bool_or("on_screen_only", false);
-
-        let enumeration = match pid_filter {
-            Some(pid) => crate::windows::pid_windows_with_space_snapshot(pid, on_screen_only),
-            None => crate::windows::listed_windows_with_space_snapshot(on_screen_only),
-        };
-        let current_space_id = enumeration.current_space_id;
-        let mut windows = enumeration.windows;
-
-        // The driver's own windows (the agent cursor overlay) are not targets.
-        let own_pid = std::process::id() as i32;
-        windows.retain(|w| w.pid != own_pid);
-        if let Some(filter) = args.opt_str("app") {
-            let mut owners = std::collections::HashMap::new();
-            windows.retain(|w| {
-                let (bundle_id, bundle_names) = owners.entry(w.pid).or_insert_with(|| {
-                    (
-                        crate::apps::bundle_id_for_pid(w.pid),
-                        crate::apps::bundle_names_for_pid(w.pid),
-                    )
-                });
-                let names: Vec<&str> = std::iter::once(w.app_name.as_str())
-                    .chain(bundle_names.iter().map(String::as_str))
-                    .collect();
-                cua_driver_core::tool_args::app_filter_matches(
-                    &filter,
-                    &names,
-                    bundle_id.as_deref(),
+    // The driver's own windows (the agent cursor overlay) are not targets.
+    let own_pid = std::process::id() as i32;
+    windows.retain(|w| w.pid != own_pid);
+    if let Some(filter) = filter.app {
+        let mut owners = std::collections::HashMap::new();
+        windows.retain(|w| {
+            let (bundle_id, bundle_names) = owners.entry(w.pid).or_insert_with(|| {
+                (
+                    crate::apps::bundle_id_for_pid(w.pid),
+                    crate::apps::bundle_names_for_pid(w.pid),
                 )
             });
-        }
-        crate::windows::retain_ax_reachable(&mut windows, current_space_id);
-        crate::windows::normalize_z_indices(&mut windows);
-
-        let indicators = crate::windows::window_sharing_indicator_ids();
-        let windows_json: Vec<Value> = windows
-            .iter()
-            .map(|w| classified_window_record_json(w, &indicators))
-            .collect();
-
-        ToolResult::text(format_window_list(&windows, &indicators)).with_structured(
-            serde_json::json!({
-                "windows": windows_json,
-                "current_space_id": current_space_id
-            }),
-        )
+            let names: Vec<&str> = std::iter::once(w.app_name.as_str())
+                .chain(bundle_names.iter().map(String::as_str))
+                .collect();
+            cua_driver_core::tool_args::app_filter_matches(&filter, &names, bundle_id.as_deref())
+        });
     }
-}
+    crate::windows::retain_ax_reachable(&mut windows, current_space_id);
+    crate::windows::normalize_z_indices(&mut windows);
 
-fn format_window_list(
-    windows: &[crate::windows::WindowInfo],
-    indicators: &std::collections::HashSet<u32>,
-) -> String {
-    let mut lines = vec![format!("Found {} window(s).", windows.len())];
-    for w in windows {
-        let title = if w.title.is_empty() {
-            "(no title)".to_owned()
-        } else {
-            format!("\"{}\"", w.title)
-        };
-        let tag = if w.is_on_screen { "" } else { " [off-screen]" };
-        let kind = if indicators.contains(&w.window_id) {
-            " [window-sharing indicator]"
-        } else {
-            ""
-        };
-        lines.push(format!(
-            "- {} (pid {}) {} [window_id: {}]{tag}{kind}",
-            w.app_name, w.pid, title, w.window_id
-        ));
+    let mut kinds = WindowKinds::new();
+    for id in crate::events::passive_popup_ids(&windows) {
+        kinds.insert(id, WINDOW_KIND_PASSIVE_POPUP);
     }
-    lines.join("\n")
+    for id in crate::windows::window_sharing_indicator_ids() {
+        kinds.insert(id, WINDOW_KIND_SHARING_INDICATOR);
+    }
+    let windows_json: Vec<Value> = windows
+        .iter()
+        .map(|w| classified_window_record_json(w, &kinds))
+        .collect();
+
+    Ok(WindowList {
+        records: windows_json,
+        current_space_id,
+        notes: Vec::new(),
+    })
 }
 
 pub(super) fn window_record_json(w: &crate::windows::WindowInfo) -> Value {
@@ -147,14 +81,11 @@ pub(super) fn window_record_json(w: &crate::windows::WindowInfo) -> Value {
     })
 }
 
-/// [`window_record_json`] plus `kind` when `w` is a window-sharing indicator.
-fn classified_window_record_json(
-    w: &crate::windows::WindowInfo,
-    indicators: &std::collections::HashSet<u32>,
-) -> Value {
+/// [`window_record_json`] plus `kind` for auxiliary surfaces.
+fn classified_window_record_json(w: &crate::windows::WindowInfo, kinds: &WindowKinds) -> Value {
     let mut record = window_record_json(w);
-    if indicators.contains(&w.window_id) {
-        record["kind"] = cua_driver_contract::WINDOW_KIND_SHARING_INDICATOR.into();
+    if let Some(&kind) = kinds.get(&w.window_id) {
+        record["kind"] = kind.into();
     }
     record
 }
@@ -176,38 +107,6 @@ mod tests {
 
         let z: Vec<_> = windows.iter().map(|window| window.z_index).collect();
         assert_eq!(z, [Some(1), Some(0)]);
-    }
-
-    #[test]
-    fn window_record_includes_observed_z_index() {
-        let window = crate::windows::WindowInfo {
-            window_id: 42,
-            pid: 123,
-            app_name: "Example".into(),
-            title: "Document".into(),
-            bounds: crate::windows::WindowBounds {
-                x: 1.0,
-                y: 2.0,
-                width: 300.0,
-                height: 200.0,
-            },
-            layer: 0,
-            z_index: Some(7),
-            is_on_screen: true,
-            current_space_id: Some(1),
-            on_current_space: Some(true),
-            space_ids: Some(vec![1]),
-        };
-
-        assert_eq!(window_record_json(&window)["z_index"], serde_json::json!(7));
-        assert_eq!(
-            window_record_json(&window)["current_space_id"],
-            serde_json::json!(1)
-        );
-        assert_eq!(
-            window_record_json(&window)["on_current_space"],
-            serde_json::json!(true)
-        );
     }
 
     fn window(
@@ -250,22 +149,24 @@ mod tests {
     }
 
     #[test]
-    fn empty_list_keeps_the_count_only_header() {
-        assert_eq!(
-            format_window_list(&[], &Default::default()),
-            "Found 0 window(s)."
-        );
-    }
-
-    #[test]
     fn text_lists_one_row_per_window_with_ids_and_screen_state() {
+        let format_window_list = |windows: &[crate::windows::WindowInfo], kinds: &WindowKinds| {
+            WindowList {
+                records: windows
+                    .iter()
+                    .map(|w| classified_window_record_json(w, kinds))
+                    .collect(),
+                ..Default::default()
+            }
+            .summary(cua_driver_contract::Platform::Macos)
+        };
         let text = format_window_list(
             &[
                 window(10700, 65305, "Calculator", "Calculator", true),
                 window(10701, 65305, "Calculator", "", false),
                 window(10871, 65305, "Calculator", "Window", true),
             ],
-            &std::collections::HashSet::from([10871]),
+            &WindowKinds::from([(10871, WINDOW_KIND_SHARING_INDICATOR)]),
         );
         assert_eq!(
             text,
@@ -279,12 +180,20 @@ mod tests {
     /// Issue #3909: the indicator row stays listed, tagged so callers can
     /// skip it; ordinary rows carry no kind.
     #[test]
-    fn only_the_sharing_indicator_record_carries_a_kind() {
-        let indicators = std::collections::HashSet::from([10871]);
+    fn only_auxiliary_windows_carry_a_kind() {
+        let kinds = WindowKinds::from([
+            (10871, WINDOW_KIND_SHARING_INDICATOR),
+            (10872, WINDOW_KIND_PASSIVE_POPUP),
+        ]);
         let indicator = window(10871, 758, "TextEdit", "Window", true);
         let document = window(10870, 758, "TextEdit", "Untitled", true);
-        let tagged = classified_window_record_json(&indicator, &indicators);
-        let plain = classified_window_record_json(&document, &indicators);
+        let popup = window(10872, 758, "Helium", "", true);
+        let tagged = classified_window_record_json(&indicator, &kinds);
+        let plain = classified_window_record_json(&document, &kinds);
+        assert_eq!(
+            classified_window_record_json(&popup, &kinds)["kind"],
+            "passive_popup"
+        );
         assert_eq!(
             tagged["kind"],
             serde_json::json!("window_sharing_indicator")

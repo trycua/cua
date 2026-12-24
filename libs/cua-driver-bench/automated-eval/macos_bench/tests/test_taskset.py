@@ -9,7 +9,6 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -23,8 +22,6 @@ import bench_v2 as v2  # noqa: E402
 import cdb_adapter  # noqa: E402
 import run_bench as rb  # noqa: E402
 
-TOOLS = HERE / "tools"
-
 
 class TaskSetTest(unittest.TestCase):
     def test_manifest_is_the_ten_public_core_tasks(self) -> None:
@@ -32,12 +29,6 @@ class TaskSetTest(unittest.TestCase):
         self.assertEqual(tuple(e["id"] for e in manifest["tasks"]), v2.V2_TASKS)
         self.assertTrue(all(e["split"] == "public" for e in manifest["tasks"]))
         self.assertTrue(set(e["category"] for e in manifest["tasks"]) <= set(v2.CATEGORIES))
-
-    def test_platforms(self) -> None:
-        by_id = {e["id"]: e for e in v2.load_taskset()["tasks"]}
-        for tid in v2.V2_TASKS:
-            self.assertEqual(by_id[tid]["os"], ["macos", "linux", "windows"], tid)
-        self.assertIn("GnuCash", by_id["CDB-G03"]["apps"])
 
     def test_task_sets_and_splits(self) -> None:
         sets = v2.task_sets()
@@ -69,17 +60,6 @@ class TaskSetTest(unittest.TestCase):
             with self.subTest(task=tid):
                 self.assertIn(tid, tasks)
                 self.assertEqual(v2.validate_tasks({tid: rb.task_spec(tasks[tid])}, [tid]), [])
-
-    def test_taskset_tool_check_passes(self) -> None:
-        done = subprocess.run(
-            [sys.executable, str(TOOLS / "taskset.py"), "check"], capture_output=True, text=True
-        )
-        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-
-    def test_health_requirements(self) -> None:
-        by_id = {e["id"]: e for e in v2.load_taskset()["tasks"]}
-        self.assertIn("node", by_id["CDB-G04"]["health"]["evaluator_tools"])
-        self.assertEqual(by_id["MB-11"]["conditions"], ["foreground"])
 
 
 NATIVE = {

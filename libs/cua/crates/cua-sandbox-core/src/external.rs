@@ -1688,6 +1688,26 @@ impl LocalRuntime for WithExternal {
         }
     }
 
+    async fn delete_if_owned(
+        &self,
+        name: &str,
+        create_id: &str,
+    ) -> RuntimeResult<crate::DeleteOwned> {
+        match self.owner(name).await {
+            Some(rt) => {
+                let r = rt.delete_if_owned(name, create_id).await;
+                if matches!(
+                    r,
+                    Ok(crate::DeleteOwned::Deleted | crate::DeleteOwned::NotFound)
+                ) {
+                    self.forget(name);
+                }
+                r
+            }
+            None => self.inner.delete_if_owned(name, create_id).await,
+        }
+    }
+
     async fn endpoints(&self, name: &str) -> RuntimeResult<LocalEndpoints> {
         match self.owner(name).await {
             Some(rt) => rt.endpoints(name).await,
@@ -1875,6 +1895,7 @@ mod tests {
             mounts: vec![],
             forkable: false,
             keep_files: None,
+            create_id: None,
         };
         let v = start_request(&spec).unwrap();
         assert!(v.get("registry_credentials").is_none());

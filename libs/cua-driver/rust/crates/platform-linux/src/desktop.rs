@@ -74,7 +74,7 @@ pub fn desktop() -> Desktop {
 /// Classify again after this process rewrote its display variables, as the
 /// nested session does once it has started.
 pub(crate) fn reclassify() -> Desktop {
-    let desktop = classify(|name| std::env::var_os(name));
+    let desktop = classify(|name| std::env::var_os(name), hyprland_serves_display);
     *DESKTOP.write().unwrap_or_else(PoisonError::into_inner) = Some(desktop);
     crate::routes::rebuild(desktop);
     desktop
@@ -95,18 +95,50 @@ fn opted_in(value: Option<&str>) -> bool {
     })
 }
 
-fn classify(var: impl Fn(&str) -> Option<OsString>) -> Desktop {
+/// Whether a live Hyprland instance serves `WAYLAND_DISPLAY`.
+fn hyprland_serves_display() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        crate::wayland::hyprland::serves_wayland_display()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// `hyprland_serves_display` is asked only when a desktop name is the one sign
+/// of Hyprland.
+fn classify(
+    var: impl Fn(&str) -> Option<OsString>,
+    hyprland_serves_display: impl FnOnce() -> bool,
+) -> Desktop {
     if var("WAYLAND_DISPLAY").is_none() {
         return Desktop::X11;
     }
     let text = |name| var(name).and_then(|value| value.into_string().ok());
     let set = |name| var(name).is_some_and(|value| !value.is_empty());
+    // A Hyprland session whose HYPRLAND_INSTANCE_SIGNATURE is unset or empty
+    // (for example a service started before the compositor) still names
+    // itself in the desktop variables. Without reachable IPC (for example in a
+    // sandbox) the name alone would only cost it the generic Wayland routes.
+    let names_hyprland = |name| {
+        text(name).is_some_and(|value| {
+            value
+                .split(':')
+                .any(|part| part.trim().eq_ignore_ascii_case("hyprland"))
+        })
+    };
     let compositor = if text("CUA_INJECT_SOCKET").is_some_and(|socket| !socket.is_empty()) {
         Compositor::Injected
     } else if set("HYPRLAND_INSTANCE_SIGNATURE") {
         Compositor::Hyprland
     } else if set("NIRI_SOCKET") {
         Compositor::Niri
+    } else if (names_hyprland("XDG_CURRENT_DESKTOP") || names_hyprland("XDG_SESSION_DESKTOP"))
+        && hyprland_serves_display()
+    {
+        Compositor::Hyprland
     } else {
         Compositor::Other
     };
@@ -169,7 +201,9 @@ mod tests {
     }
 
     fn classify_env(vars: &[(&str, &str)]) -> Desktop {
-        classify(env(vars))
+        classify(env(vars), || {
+            panic!("no Hyprland probe expected for {vars:?}")
+        })
     }
 
     const WAYLAND: [(&str, &str); 2] = [
@@ -239,6 +273,48 @@ mod tests {
                 ("HYPRLAND_INSTANCE_SIGNATURE", "abc")
             ]),
             Desktop::XWayland(Compositor::Hyprland)
+        );
+    }
+
+    #[test]
+    fn a_desktop_name_is_hyprland_only_when_an_instance_serves_the_display() {
+        for named in [
+            &[("XDG_CURRENT_DESKTOP", "Hyprland")][..],
+            &[("XDG_SESSION_DESKTOP", "Hyprland")],
+            &[
+                ("HYPRLAND_INSTANCE_SIGNATURE", ""),
+                ("XDG_CURRENT_DESKTOP", "wlroots:hyprland"),
+            ],
+        ] {
+            let vars = [&WAYLAND[..], named].concat();
+            for (served, expected) in [(true, Compositor::Hyprland), (false, Compositor::Other)] {
+                assert_eq!(
+                    classify(env(&vars), || served),
+                    Desktop::Wayland(expected),
+                    "{named:?}"
+                );
+            }
+        }
+        // Any stronger evidence decides without a probe.
+        for (name, value, expected) in [
+            ("NIRI_SOCKET", "/run/niri.sock", Compositor::Niri),
+            ("CUA_INJECT_SOCKET", "/run/cua.sock", Compositor::Injected),
+            ("HYPRLAND_INSTANCE_SIGNATURE", "abc", Compositor::Hyprland),
+        ] {
+            let extra = [(name, value), ("XDG_CURRENT_DESKTOP", "Hyprland")];
+            assert_eq!(
+                classify_env(&[&WAYLAND[..], &extra].concat()),
+                Desktop::Wayland(expected),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            classify_env(&[&WAYLAND[..], &[("XDG_CURRENT_DESKTOP", "GNOME")]].concat()),
+            Desktop::Wayland(Compositor::Other)
+        );
+        assert_eq!(
+            classify_env(&[("XDG_CURRENT_DESKTOP", "Hyprland")]),
+            Desktop::X11
         );
     }
 

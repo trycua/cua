@@ -1,3 +1,4 @@
+import Foundation
 @preconcurrency import NIOCore
 @preconcurrency import NIOConcurrencyHelpers
 @preconcurrency import NIOEmbedded
@@ -58,16 +59,6 @@ func sshCommandEscaping() {
 
     // Arguments with single quotes
     #expect(SSH.shellEscape("don't") == "'don'\\''t'")
-
-    // Multi-token commands formatting
-    let command = ["/usr/bin/test", "two words", "=", "two words"]
-    let formatted = SSH.formatRemoteCommand(command)
-    #expect(formatted == "/usr/bin/test 'two words' = 'two words'")
-
-    // bash -c script and positional args
-    let bashCmd = ["/bin/bash", "-c", "test \"$1\" = \"two words\"", "argv0", "two words"]
-    let formattedBash = SSH.formatRemoteCommand(bashCmd)
-    #expect(formattedBash == "/bin/bash -c 'test \"$1\" = \"two words\"' argv0 'two words'")
 }
 
 @Test("A single lume ssh command argument reaches the remote shell unchanged")
@@ -104,4 +95,86 @@ func sshMultipleArgumentsKeepBoundaries() throws {
             == "/bin/bash -c 'test \"$1\" = \"two words\"' argv0 'two words'")
 
     #expect(SSH.formatRemoteCommand(["printf", "%s|", "", "a'b", "$HOME"]) == "printf '%s|' '' 'a'\\''b' '$HOME'")
+}
+
+@Test("SSHClient.effectiveConnectTimeout clamps connect timeout to command timeout")
+func sshEffectiveConnectTimeout() {
+    #expect(SSHClient.effectiveConnectTimeout(connectTimeout: 30, commandTimeout: 5) == 5)
+    #expect(SSHClient.effectiveConnectTimeout(connectTimeout: 3, commandTimeout: 10) == 3)
+    #expect(SSHClient.effectiveConnectTimeout(connectTimeout: 30, commandTimeout: 0.25) == 0.25)
+    #expect(SSHClient.effectiveConnectTimeout(connectTimeout: 30, commandTimeout: 0) == 30)
+    #expect(SSHClient.effectiveConnectTimeout(connectTimeout: 30, commandTimeout: .infinity) == 30)
+    #expect(SSHClient.effectiveConnectTimeout(connectTimeout: .nan, commandTimeout: 0) == 30)
+}
+
+@Test("SSHClient.execute times out on an established TCP connection that stalls before SSH handshake")
+func executeTimesOutOnHungEstablishedConnection() async throws {
+    let accepted = NIOLockedValueBox<[Channel]>([])
+    let peerClosedPromise = MultiThreadedEventLoopGroup.singleton.next().makePromise(of: Double.self)
+    defer {
+        peerClosedPromise.fail(CancellationError())
+    }
+    let server = try await ServerBootstrap(group: MultiThreadedEventLoopGroup.singleton)
+        .serverChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
+        .childChannelInitializer { channel in
+            let acceptedAt = NIODeadline.now()
+            accepted.withLockedValue { $0.append(channel) }
+            channel.closeFuture.whenComplete { _ in
+                let elapsed = Double((NIODeadline.now() - acceptedAt).nanoseconds) / 1_000_000_000
+                peerClosedPromise.succeed(elapsed)
+            }
+            return channel.eventLoop.makeSucceededVoidFuture()
+        }
+        .bind(host: "127.0.0.1", port: 0)
+        .get()
+    defer {
+        for channel in accepted.withLockedValue({ $0 }) {
+            channel.close(promise: nil)
+        }
+        server.close(promise: nil)
+    }
+
+    let port = try #require(server.localAddress?.port)
+    let client = SSHClient(host: "127.0.0.1", port: UInt16(port), connectTimeout: 30)
+
+    do {
+        _ = try await client.execute(command: "echo hi", timeout: 0.3)
+        Issue.record("Expected SSHError.timeout on hung established connection")
+    } catch SSHError.timeout {
+        // Expected
+    }
+
+    // Measure timeout enforcement on NIO's dedicated event loop rather than
+    // wall-clock async resumption time, which can be delayed under heavy
+    // parallel test load when other tests saturate Swift's cooperative pool.
+    let closeElapsed = try await peerClosedPromise.futureResult.get()
+    #expect(closeElapsed < 5)
+    #expect(accepted.withLockedValue { !$0.isEmpty })
+}
+
+@Test("SSHClient.execute fails promptly when peer closes right after TCP accept")
+func executeFailsWhenPeerClosesBeforeHandshake() async throws {
+    let server = try await ServerBootstrap(group: MultiThreadedEventLoopGroup.singleton)
+        .serverChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
+        .childChannelInitializer { channel in
+            channel.close()
+        }
+        .bind(host: "127.0.0.1", port: 0)
+        .get()
+    defer {
+        server.close(promise: nil)
+    }
+
+    let port = try #require(server.localAddress?.port)
+    let client = SSHClient(host: "127.0.0.1", port: UInt16(port), connectTimeout: 5)
+
+    do {
+        _ = try await client.execute(command: "echo hi", timeout: 5)
+        Issue.record("Expected connection failure when peer closes immediately")
+    } catch let error as SSHError {
+        guard case .connectionFailed = error else {
+            Issue.record("Expected SSHError.connectionFailed, got \(error)")
+            return
+        }
+    }
 }

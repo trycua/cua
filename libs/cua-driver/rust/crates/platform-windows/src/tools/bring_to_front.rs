@@ -1,81 +1,18 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use async_trait::async_trait;
-use cua_driver_core::{
-    protocol::ToolResult,
-    tool::{Tool, ToolDef},
-};
-use serde_json::{json, Value};
+use cua_driver_core::{os_backend::ActivateWindow, protocol::ToolResult};
+use serde_json::json;
 
-// ── bring_to_front ────────────────────────────────────────────────────────
-
-pub struct BringToFrontTool;
-static BTF_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
-
-#[async_trait]
-impl Tool for BringToFrontTool {
-    fn def(&self) -> &ToolDef {
-        BTF_DEF.get_or_init(|| ToolDef {
-            name: "bring_to_front".into(),
-            description: "Activate `pid`'s window (or `window_id` if specified) -- bring it to \
-                the OS foreground. \n\n\
-                **This deliberately breaks the no-foreground contract.** It is not part of \
-                the normal input ladder. For an ordinary `background_unavailable` response, \
-                retry only the refused action with `delivery_mode:\"foreground\"`; the input \
-                tool performs its own activate, act, and restore sequence. Use \
-                `bring_to_front` only for a focus-proxy surface that must remain foreground \
-                across multiple calls, such as an RDP or Windows App session, or when repeated \
-                action-scoped activation prevents the remote surface from accepting input. \n\n\
-                Implementation uses the `AttachThreadInput` trick to bypass Windows' \
-                foreground-lock when the daemon is not at UIAccess integrity. Returns \
-                structured `{previous_fg_hwnd, now_fg_hwnd}` so callers can later restore. \
-                Windows only; macOS / Linux return an error pointing at platform-native \
-                alternatives.".into(),
-            input_schema: json!({"type":"object","required":["pid"],"properties":{
-                "pid":{"type":"integer","description":"Target process ID."},
-                "window_id":{"type":"integer","description":"Optional HWND. Defaults to pid's first visible top-level window."}
-            },"additionalProperties":false}),
-            read_only: false,
-            destructive: false,
-            idempotent: true,
-            open_world: false,
-        })
-    }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
-        use cua_driver_core::tool_args::ArgsExt;
-        let pid = match args.require_u32("pid") {
-            Ok(v) => v,
-            Err(e) => return e,
+impl super::backend::Native {
+    pub(super) async fn bring_to_front(&self, target: ActivateWindow) -> ToolResult {
+        let pid = target.pid;
+        let hwnd = match super::impl_::input_window(pid, target.window_id).await {
+            Ok(hwnd) => hwnd,
+            Err(error) => return error,
         };
-        let hwnd_opt = args.opt_u64("window_id");
-
-        // Resolve hwnd: explicit, or auto from pid.
-        let hwnd = match hwnd_opt {
-            Some(h) => h,
-            None => {
-                let windows =
-                    tokio::task::spawn_blocking(move || crate::win32::list_windows(Some(pid)))
-                        .await
-                        .unwrap_or_default();
-                match windows.first() {
-                    Some(w) => w.hwnd,
-                    None => {
-                        return ToolResult::error(format!(
-                            "bring_to_front: no windows found for pid {pid}. Provide window_id."
-                        ))
-                    }
-                }
-            }
-        };
-
-        // Run the foreground swap on a blocking thread. The AttachThreadInput
-        // trick mirrors `send_key_synthesized` (input/keyboard.rs:313-345)
-        // and is validated by `flash-repro/16-edge-launch-fg.ps1` for the
-        // Edge launch focus-steal recovery case.
-        let outcome =
-            tokio::task::spawn_blocking(move || -> Result<(u64, u64, bool, bool), String> {
+        let outcome = cua_driver_core::desktop_state::spawn_blocking(
+            move || -> Result<(u64, u64, bool, bool), String> {
                 use windows::Win32::Foundation::HWND;
                 use windows::Win32::Graphics::Dwm::DwmFlush;
                 use windows::Win32::UI::WindowsAndMessaging::{
@@ -154,8 +91,9 @@ impl Tool for BringToFrontTool {
                     let _ = unsafe { DwmFlush() };
                 }
                 Ok((prev_fg_addr, now_fg.0 as u64, raised, was_minimized))
-            })
-            .await;
+            },
+        )
+        .await;
 
         match outcome {
             Ok(Ok((prev, now, raised, restored))) => {

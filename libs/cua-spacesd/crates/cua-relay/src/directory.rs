@@ -6,7 +6,7 @@
 //! its machine token. Persisted as JSON (atomic replace) when a state file
 //! is configured; in memory otherwise.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
@@ -543,6 +543,32 @@ impl Directory {
     /// A record by id.
     pub fn get(&self, id: &str) -> Option<MachineRecord> {
         self.records.lock().expect("directory").get(id).cloned()
+    }
+
+    /// Inserts a record directly (tests).
+    #[cfg(test)]
+    pub(crate) fn insert_for_test(&self, record: MachineRecord) {
+        self.records
+            .lock()
+            .expect("directory")
+            .insert(record.id.clone(), record);
+    }
+
+    /// Looks up every distinct id in `ids` under a single directory lock.
+    pub(crate) fn get_many<'a>(
+        &self,
+        ids: impl IntoIterator<Item = &'a str>,
+    ) -> HashMap<String, MachineRecord> {
+        let records = self.records.lock().expect("directory");
+        let mut out = HashMap::new();
+        for id in ids {
+            if !out.contains_key(id) {
+                if let Some(r) = records.get(id) {
+                    out.insert(id.to_owned(), r.clone());
+                }
+            }
+        }
+        out
     }
 
     /// Every record.

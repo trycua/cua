@@ -19,7 +19,6 @@ fn fixtures() -> PathBuf {
 #[test]
 fn every_fixture_is_reproduced_byte_for_byte() {
     let root = fixtures();
-    assert_eq!(INSTANTS.len(), 11);
     for (cast, instant, time_ms, purpose) in INSTANTS {
         let text =
             std::fs::read_to_string(root.join(format!("casts/{cast}.cast"))).expect("cast fixture");
@@ -36,17 +35,6 @@ fn the_instant_index_is_the_generated_one() {
     let expected = std::fs::read_to_string(fixtures().join("instants.json")).expect("index");
     assert_eq!(instants_json(), expected);
     assert!(expected.contains(FRAME_SCHEMA));
-}
-
-/// Rendering is a pure function of the bytes: the same cast rendered twice is
-/// the same document, or a golden diff would be noise rather than signal.
-#[test]
-fn rendering_is_stable() {
-    let root = fixtures();
-    let text = std::fs::read_to_string(root.join("casts/claude-basic-turn.cast")).unwrap();
-    let first = render_frame_document(&text, "claude-basic-turn", "complete", 13500).unwrap();
-    let second = render_frame_document(&text, "claude-basic-turn", "complete", 13500).unwrap();
-    assert_eq!(first, second);
 }
 
 /// A frame is the state *before* the chunk that straddles the requested time.

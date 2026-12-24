@@ -41,14 +41,15 @@
 //! notice. So the guard also taps each guarded target and drops the notices
 //! whose thief is the driver itself; the menu stays open through the lookup.
 
+use cua_driver_core::desktop_state::{desktop, FocusOps, OrderWatch};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::focus_arbiter::{Decision, Epoch, UndoWatch};
 use crate::input::skylight;
+use cua_driver_core::desktop_state::{Decision, UndoWatch};
 
 /// How long a guarded target's tap hides the driver's own theft after an id
 /// lookup starts. Outside that window the notice passes: the target may be the
@@ -197,6 +198,9 @@ fn restore_front_if_raised(target: i32, front: i32) -> bool {
         return false;
     }
     let restored = put_front_window_back(front);
+    if restored {
+        crate::cursor::overlay::request_repin();
+    }
     RESTORED.fetch_add(1, Ordering::Relaxed);
     tracing::debug!(
         target,
@@ -232,7 +236,7 @@ fn revert_self_activation(target: i32, front: i32, watch: &UndoWatch) -> bool {
     // The driver activated an app since `watch` was armed, or the user may
     // have switched to the target themselves (a click on its window, or
     // Cmd-Tab).
-    if watch.decide() == Decision::Leave {
+    if watch.decide(crate::focus_guard::user_switched_recently) == Decision::Leave {
         return false;
     }
     let started = Instant::now();
@@ -264,107 +268,23 @@ fn revert_self_activation(target: i32, front: i32, watch: &UndoWatch) -> bool {
     true
 }
 
-/// How long the order stays watched after a guarded action ends. A target
-/// can raise a window a moment after the call that caused it returns (a
-/// banner, a sheet, or a menu that a renderer process opens later).
-const ORDER_WATCH: Duration = Duration::from_millis(2500);
-const ORDER_POLL: Duration = Duration::from_millis(20);
-const MAX_RESTORES_PER_WATCH: u32 = 3;
-
-/// One target's watch after a guarded action.
-#[derive(Clone)]
-struct Watch {
-    until: Instant,
-    front: i32,
-    /// Also restore the window order (off when the user had put the target
-    /// above their window before the action).
-    order: bool,
-    /// The action's right to undo the target's changes.
-    undo: UndoWatch,
-}
-
-/// Keep restoring the user's window above `target`, and undoing the target's
-/// self-activation, for a short while after the action. One watcher per
-/// target; a later action extends it.
-fn watch_order_after_action(target: i32, front: i32, order: bool, undo: UndoWatch) {
-    static WATCHING: OnceLock<Mutex<HashMap<i32, Watch>>> = OnceLock::new();
-    let watching = WATCHING.get_or_init(|| Mutex::new(HashMap::new()));
-    let watch = Watch {
-        until: Instant::now() + ORDER_WATCH,
-        front,
-        order,
-        undo,
-    };
-    {
-        let mut map = watching
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let running = map.contains_key(&target);
-        map.insert(target, watch);
-        if running {
-            return;
-        }
-    }
-    let spawned = std::thread::Builder::new()
-        .name("cua-order-watch".into())
-        .spawn(move || {
-            // Some apps re-raise right after each restore (a Chromium popup
-            // that stays open); cap the restores so the user's app is not
-            // re-activated in a loop.
-            let mut restores = 0;
-            let mut reverts = 0;
-            loop {
-                std::thread::sleep(ORDER_POLL);
-                let current = watching
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .get(&target)
-                    .cloned();
-                let Some(current) = current else { return };
-                if reverts < MAX_RESTORES_PER_WATCH
-                    && revert_self_activation(target, current.front, &current.undo)
-                {
-                    reverts += 1;
-                }
-                if current.order
-                    && restores < MAX_RESTORES_PER_WATCH
-                    && current.undo.epoch().is_current()
-                    && restore_front_if_raised(target, current.front)
-                {
-                    restores += 1;
-                }
-                let mut map = watching
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if map
-                    .get(&target)
-                    .is_none_or(|watch| Instant::now() >= watch.until)
-                {
-                    map.remove(&target);
-                    return;
-                }
-            }
-        });
-    if spawned.is_err() {
-        watching
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&target);
-    }
-}
-
-/// Wait until `pid` shows a menu-level window, or `budget` runs out.
 fn wait_for_menu_window(pid: i32, budget: Duration) {
     let deadline = Instant::now() + budget;
-    while Instant::now() < deadline {
-        // `visible_windows` lists layer 0 only; a menu is at layer 101.
+    loop {
+        // A menu is above the layer-zero windows in the regular list.
         if crate::windows::all_windows_any_layer()
             .iter()
             .any(|w| w.pid == pid && w.layer >= POPUP_MENU_LAYER && w.is_on_screen)
         {
             return;
         }
-        std::thread::sleep(Duration::from_millis(1));
+        let now = Instant::now();
+        if now >= deadline {
+            return;
+        }
+        let epoch = desktop().snapshot().epoch;
+        let next = deadline.min(now + Duration::from_millis(5));
+        desktop().until(next, |s| (s.epoch != epoch).then_some(()));
     }
 }
 
@@ -434,7 +354,7 @@ struct State {
     target_taps: HashMap<i32, Tap>,
     /// Guarded pid -> (live leases, end of the tail after the last lease,
     /// epoch when last armed).
-    guarded: HashMap<i32, (usize, Instant, Epoch)>,
+    guarded: HashMap<i32, (usize, Instant, u64)>,
     /// End of the window in which target taps drop the driver's own theft
     /// notice (see [`release_target_theft`]).
     lookup_until: Option<Instant>,
@@ -465,25 +385,16 @@ pub fn stats() -> Stats {
 }
 
 /// While alive, key-focus thefts by the guarded pid are handed back to the
-/// user's frontmost app. Dropping it starts a short tail (see [`TAIL`]).
+/// user's frontmost app and z-order watch coverage is active. Dropping it
+/// starts a short tail (see [`TAIL`]).
 pub struct Lease {
     pid: i32,
-    front: i32,
-    /// A target window already sat above the user's window when the action
-    /// started (the user arranged it so); then nothing is restored.
-    above_before: bool,
-    /// The action's right to undo. If the driver activated an app itself
-    /// since, or the user switched, the target's activation is not reverted.
-    undo: UndoWatch,
+    order: Option<OrderWatch>,
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        revert_self_activation(self.pid, self.front, &self.undo);
-        if !self.above_before && self.undo.epoch().is_current() {
-            restore_front_if_raised(self.pid, self.front);
-        }
-        watch_order_after_action(self.pid, self.front, !self.above_before, self.undo.clone());
+        drop(self.order.take());
         let mut st = lock();
         if let Some((leases, until, _)) = st.guarded.get_mut(&self.pid) {
             *leases = leases.saturating_sub(1);
@@ -499,7 +410,9 @@ impl Drop for Lease {
 /// when there is no other frontmost app, or when the SPIs or the event tap are
 /// unavailable; the action then runs exactly as before.
 pub fn protect(target_pid: i32) -> Option<Lease> {
-    if std::env::var_os("CUA_DRIVER_DISABLE_KEY_FOCUS_GUARD").is_some() {
+    if cua_driver_core::desktop_state::DesktopMode::foreground()
+        || std::env::var_os("CUA_DRIVER_DISABLE_KEY_FOCUS_GUARD").is_some()
+    {
         return None;
     }
     let own = std::process::id() as i32;
@@ -529,15 +442,10 @@ pub fn protect(target_pid: i32) -> Option<Lease> {
         entry.1 = Instant::now() + TAIL;
         entry.2 = epoch;
     }
-    let lease = Lease {
+    let mut lease = Lease {
         pid: target_pid,
-        front,
-        above_before: target_above_front(target_pid, front),
-        undo,
+        order: None,
     };
-    // Do not touch key focus here. This runs before every background action
-    // while the user may be typing, and any key event that reaches
-    // WindowServer while focus is away from their app is lost.
     if !ensure_tap(front) {
         return None;
     }
@@ -546,6 +454,19 @@ pub fn protect(target_pid: i32) -> Option<Lease> {
     if !ensure_target_tap(target_pid) {
         tracing::warn!(target_pid, "key-focus guard: target event tap unavailable");
     }
+    // If an active watch is already restoring `(target_pid, front)` in this
+    // epoch, preserve its ordering so a transient raise from an earlier
+    // step is not mistaken for the user's resting window order.
+    lease.order = desktop().guard_order(
+        target_pid,
+        front,
+        undo,
+        FocusOps {
+            raised: target_above_front,
+            revert: revert_self_activation,
+            restore: restore_front_if_raised,
+        },
+    );
     Some(lease)
 }
 
@@ -557,7 +478,7 @@ pub fn protect(target_pid: i32) -> Option<Lease> {
 /// of a refused background invoke_menu, then the foreground invoke_menu found
 /// its key-window-gated item disabled).
 fn is_guarded(pid: i32) -> bool {
-    let epoch = Epoch::now();
+    let epoch = cua_driver_core::desktop_state::desktop().activation();
     let st = lock();
     st.guarded.get(&pid).is_some_and(|&(leases, until, armed)| {
         guard_applies(leases, until, armed, Instant::now(), epoch)
@@ -565,7 +486,7 @@ fn is_guarded(pid: i32) -> bool {
 }
 
 /// Pure part of [`is_guarded`], for tests.
-fn guard_applies(leases: usize, until: Instant, armed: Epoch, now: Instant, epoch: Epoch) -> bool {
+fn guard_applies(leases: usize, until: Instant, armed: u64, now: Instant, epoch: u64) -> bool {
     armed == epoch && (leases > 0 || now < until)
 }
 
@@ -938,7 +859,10 @@ mod tests {
     fn an_intentional_activation_ends_the_guard() {
         let now = Instant::now();
         let later = now + Duration::from_secs(3);
-        let (e, next) = (Epoch::now(), Epoch::now().next());
+        let (e, next) = (
+            cua_driver_core::desktop_state::desktop().activation(),
+            cua_driver_core::desktop_state::desktop().activation() + 1,
+        );
         // Live lease or tail, same epoch: guarded.
         assert!(guard_applies(1, now, e, now, e));
         assert!(guard_applies(0, later, e, now, e));

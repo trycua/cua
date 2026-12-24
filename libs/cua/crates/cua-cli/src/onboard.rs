@@ -34,7 +34,10 @@ pub struct AwsArgs {
     /// connection's, 8).
     #[arg(long)]
     pub ttl_hours: Option<u32>,
-    /// An extra `key=value` tag on every resource. Repeatable.
+    /// An extra `key=value` tag applied only to each EC2 instance and its root
+    /// EBS volume (not the primary network interface, and not the shared pool
+    /// security group, VPC, subnets, route table or internet gateway).
+    /// Repeatable.
     #[arg(long = "tag", value_name = "KEY=VALUE")]
     pub tags: Vec<String>,
     /// Root disk in GiB (default 60 for CPU types, 100 for GPU types).

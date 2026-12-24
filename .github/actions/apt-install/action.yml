@@ -15,6 +15,11 @@ inputs:
   packages:
     description: "Packages to install, separated by spaces or newlines."
     required: true
+  install-only:
+    description: >-
+      Ensure these runtime packages are present. If any are missing, restore
+      the full build cache and install this list. Never save a partial cache.
+    default: ""
   save:
     description: "Set to 'false' to restore only."
     default: "true"
@@ -27,18 +32,37 @@ runs:
       shell: bash
       env:
         PACKAGES: ${{ inputs.packages }}
+        INSTALL_ONLY: ${{ inputs.install-only }}
       run: |
-        set -eu
-        pkgs="$(printf '%s' "$PACKAGES" | tr -s '[:space:]' '\n' | sed '/^$/d' | LC_ALL=C sort -u | tr '\n' ' ' | sed 's/ $//')"
+        set -euo pipefail
+        sorted_packages() {
+          printf '%s' "$1" | tr -s '[:space:]' '\n' | sed '/^$/d' | LC_ALL=C sort -u | paste -sd ' ' -
+        }
+        pkgs="$(sorted_packages "$PACKAGES")"
         [ -n "$pkgs" ] || { echo "::error::apt-install: no packages given"; exit 1; }
         sum="$(printf '%s' "$pkgs" | sha256sum | cut -c1-16)"
         prefix="apt-v1-${ImageOS:-$RUNNER_OS}-$RUNNER_ARCH-$sum-"
+        ready=false
+        if [ -n "$INSTALL_ONLY" ]; then
+          pkgs="$(sorted_packages "$INSTALL_ONLY")"
+          [ -n "$pkgs" ] || { echo "::error::apt-install: empty install-only list"; exit 1; }
+          # A hosted image may already have every runtime library. With
+          # pipefail, a missing package still fails even if all others match.
+          read -r -a runtime <<< "$pkgs"
+          if states="$(dpkg-query -W -f='${db:Status-Status}\n' -- "${runtime[@]}" 2>/dev/null | sort -u)" && [[ "$states" == installed ]]; then
+            echo "apt-install: all runtime packages already installed"
+            ready=true
+          fi
+        fi
         # Outside the runner's home, which apt's _apt sandbox user cannot
         # enter; owned by the runner so actions/cache can restore into it.
         dir=/var/cache/cua-apt-archives
-        sudo mkdir -p "$dir"
-        sudo chown "$(id -u):$(id -g)" "$dir"
+        if [[ "$ready" == false ]]; then
+          sudo mkdir -p "$dir"
+          sudo chown "$(id -u):$(id -g)" "$dir"
+        fi
         {
+          echo "ready=$ready"
           echo "packages=$pkgs"
           echo "dir=$dir"
           echo "prefix=$prefix"
@@ -46,12 +70,14 @@ runs:
         } >> "$GITHUB_OUTPUT"
     - name: Restore downloaded packages
       id: restore
-      uses: actions/cache/restore@v4
+      if: steps.plan.outputs.ready != 'true'
+      uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
         path: ${{ steps.plan.outputs.dir }}
         key: ${{ steps.plan.outputs.key }}
         restore-keys: ${{ steps.plan.outputs.prefix }}
     - name: Install packages
+      if: steps.plan.outputs.ready != 'true'
       shell: bash
       env:
         DIR: ${{ steps.plan.outputs.dir }}
@@ -62,47 +88,69 @@ runs:
         # apt downloads as its _apt sandbox user into partial/.
         sudo chown _apt "$DIR/partial" 2>/dev/null || true
         echo "restored $(find "$DIR" -maxdepth 1 -name '*.deb' | wc -l) package files"
-        opts=(-o "Dir::Cache::Archives=$DIR" -o APT::Keep-Downloaded-Packages=true
-          -o Acquire::Retries=3)
-        # A slow mirror used to hang this step until the job timeout, with
-        # no output saying why. Each attempt is capped at 5 minutes and says
-        # what it was doing; files already downloaded stay in $DIR, so the
-        # next attempt resumes instead of starting over.
-        ok=0
-        for attempt in 1 2 3; do
-          echo "apt-install: attempt $attempt of 3 (limit 300s)"
-          # shellcheck disable=SC2086 # the list is split into packages on purpose
-          if timeout 300 sudo apt-get update \
-            && timeout 300 sudo apt-get install -y --no-install-recommends "${opts[@]}" $PACKAGES; then
-            ok=1
-            break
+        read -r -a packages <<< "$PACKAGES"
+        opts=(-o "Dir::Cache::Archives=$DIR" -o APT::Keep-Downloaded-Packages=true)
+        network=(-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+        install=(sudo apt-get install -y --no-install-recommends "${opts[@]}")
+        # Keep the mirror deadline away from dpkg. The second invocation uses
+        # only local archives, even when a download took nearly five minutes.
+        fetch_and_unpack() {
+          phase=download
+          timeout 300 "${install[@]}" --download-only "${network[@]}" "$@" || return 1
+          phase=unpack
+          timeout 900 "${install[@]}" --no-download "$@"
+        }
+        install_packages() {
+          local repair=false
+          if (( attempt > 1 )); then
+            # An interrupted unpack blocks even --download-only. This is a
+            # no-op when nothing was left half configured.
+            phase="dpkg recovery"
+            timeout 900 sudo dpkg --configure -a || {
+              # A dependency may still be waiting to be unpacked. Only let
+              # apt try to resolve a package error, never a timeout or lock.
+              [[ $? == 1 ]] || return 1
+              repair=true
+            }
           fi
-          echo "::warning::apt-install attempt $attempt failed or timed out after 300s (slow or unreachable Ubuntu mirror); $(find "$DIR" -maxdepth 1 -name '*.deb' | wc -l) package files cached"
-          # The runner's default mirror (azure.archive.ubuntu.com) has had
-          # outages where it did not even resolve (11 Nov 2026), failing three
-          # attempts in a row. From the second attempt on, use Canonical's own
-          # archive instead; cached .deb files are mirror-independent.
-          if [ "$attempt" = 1 ]; then
+          phase=update
+          timeout 300 sudo apt-get update "${network[@]}" || return 1
+          if [[ "$repair" == true ]]; then
+            # Let apt resolve missing dependencies without package arguments
+            # and without removing anything from the runner.
+            fetch_and_unpack --fix-broken --no-remove || return 1
+          fi
+          fetch_and_unpack "${packages[@]}"
+        }
+        switched=false
+        for attempt in 1 2 3; do
+          echo "apt-install: attempt $attempt of 3 (300s per network step, 900s for dpkg)"
+          if install_packages; then break; fi
+          echo "::warning::apt-install: $phase failed or timed out on attempt $attempt; $(find "$DIR" -maxdepth 1 -name '*.deb' | wc -l) package files cached"
+          if (( attempt == 3 )); then
+            echo "::error::apt-install: $phase failed after 3 attempts"
+            exit 1
+          fi
+          # Fall back to Canonical's archive on the first network failure.
+          # Completed .debs are mirror-independent and survive the retry.
+          if [[ "$switched" == false && ( "$phase" == update || "$phase" == download ) ]]; then
             sudo sed -i -E \
               -e 's#mirror\+file:/etc/apt/apt-mirrors\.txt#http://archive.ubuntu.com/ubuntu/#' \
               -e 's#https?://azure\.archive\.ubuntu\.com/ubuntu/?#http://archive.ubuntu.com/ubuntu/#' \
               /etc/apt/sources.list /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list 2>/dev/null || true
+            switched=true
             echo "apt-install: switched to archive.ubuntu.com for the next attempts"
           fi
           sleep $((attempt * 10))
         done
-        if [ "$ok" != 1 ]; then
-          echo "::error::apt-install: no success after 3 attempts; the Ubuntu mirror is slow or unreachable, not a code failure. Re-run the job."
-          exit 1
-        fi
         # Drop files of versions the mirror no longer offers, so the entry
         # does not grow across images.
         sudo apt-get autoclean "${opts[@]}" >/dev/null
         sudo rm -rf "$DIR/partial" "$DIR/lock"
         sudo chown -R "$(id -u):$(id -g)" "$DIR"
     - name: Save downloaded packages
-      if: inputs.save != 'false' && steps.restore.outputs.cache-hit != 'true'
-      uses: actions/cache/save@v4
+      if: inputs.save != 'false' && inputs.install-only == '' && steps.restore.outputs.cache-hit != 'true'
+      uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
         path: ${{ steps.plan.outputs.dir }}
         key: ${{ steps.plan.outputs.key }}

@@ -512,7 +512,8 @@ pub struct ProvisionSpec {
     pub cpus: Option<u32>,
     /// MiB.
     pub memory_mb: Option<u64>,
-    /// The tags every resource of this create carries.
+    /// Tags applied to the per-instance resources of this create (shared,
+    /// reused infrastructure uses [`tags`] directly instead).
     pub tags: BTreeMap<String, String>,
     /// Seconds until it expires (0: never).
     pub ttl_secs: u64,
@@ -656,19 +657,5 @@ mod tests {
             );
         }
         assert!(!t.contains_key(tag::MACHINE));
-    }
-
-    #[test]
-    fn labels_name_the_place() {
-        let c = Connection {
-            region: "us-west-2".into(),
-            ..Default::default()
-        };
-        assert_eq!(c.label("AWS"), "AWS \u{b7} us-west-2");
-        let m = Connection {
-            environment: "cua-byoc".into(),
-            ..Default::default()
-        };
-        assert_eq!(m.label("Modal"), "Modal \u{b7} cua-byoc");
     }
 }

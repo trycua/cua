@@ -4,9 +4,7 @@
 use cua_driver_core::protocol::ToolResult;
 use serde_json::{json, Value};
 
-use super::impl_::{
-    element_target_rect, overlay_glide_to_target, pin_overlay_above, resolve_cursor_key,
-};
+use super::impl_::{element_target_rect, overlay_glide_to, pin_overlay_above, resolve_cursor_key};
 
 impl super::backend::Native {
     pub(super) async fn deliver_set_value(
@@ -65,13 +63,12 @@ impl super::backend::Native {
         {
             let (cx, cy) = admitted.center;
             pin_overlay_above(&cursor_key, hwnd);
-            overlay_glide_to_target(
+            overlay_glide_to(
                 &cursor_key,
                 cx as f64,
                 cy as f64,
                 element_target_rect(Some(&admitted), (0, 0)),
-            )
-            .await;
+            );
             if let Some(refusal) =
                 super::impl_::refuse_blocked_window(pid, hwnd, Some(&admitted), "set_value")
             {

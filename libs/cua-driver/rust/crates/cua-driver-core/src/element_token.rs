@@ -163,12 +163,6 @@ pub fn stale_token_without_pid(owner: TokenOwner) -> ToolResult {
     ToolResult::error(message).with_structured(structured)
 }
 
-/// [`stale_token_without_pid`] for a caller that cannot attribute the token at
-/// all (no snapshot store in reach).
-pub fn stale_token_unattributed() -> ToolResult {
-    stale_token_without_pid(TokenOwner::default())
-}
-
 /// Fill a missing `pid` from the call's `element_token`. A token names its
 /// snapshot, and so its window and process, so a token-only call needs no
 /// pid. An explicit `pid` wins and a call without a token is left as is (the
@@ -203,21 +197,6 @@ pub(crate) fn token_target_pid(
         .filter(|_| owner.live)
         .map(Some)
         .ok_or_else(|| stale_token_without_pid(owner))
-}
-
-/// [`fill_pid_from_token`] for a caller whose resolver reports only a pid.
-pub fn fill_pid_from_token_with(
-    args: &mut serde_json::Value,
-    pid_for_token: impl FnOnce(&serde_json::Value) -> Option<i32>,
-) -> Result<(), ToolResult> {
-    fill_pid_from_token(args, |args| {
-        let pid = pid_for_token(args);
-        TokenOwner {
-            pid,
-            current: Vec::new(),
-            live: pid.is_some(),
-        }
-    })
 }
 
 pub(crate) fn refusal(code: &str, message: String) -> ToolResult {

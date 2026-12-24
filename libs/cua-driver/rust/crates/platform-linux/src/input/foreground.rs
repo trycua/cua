@@ -86,12 +86,6 @@ impl ForegroundOptions {
             target_pid: None,
         }
     }
-
-    /// Name the process the target window belongs to (see `target_pid`).
-    pub fn for_pid(mut self, pid: u32) -> Self {
-        self.target_pid = Some(pid);
-        self
-    }
 }
 
 /// Where the X input focus was after the body ran.

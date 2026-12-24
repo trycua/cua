@@ -57,7 +57,6 @@ mod frame_status;
 pub(crate) use frame_status::frame_status;
 pub mod live;
 
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 pub use cua_driver_core::image_utils::{CapturedImage, RgbaFrame};
 use objc2::rc::autoreleasepool;
 use std::collections::HashMap;
@@ -1984,15 +1983,6 @@ fn screencapture_command(disabled: bool) -> anyhow::Result<Command> {
     Ok(Command::new(SCREENCAPTURE))
 }
 
-/// Capture a window by its `window_id` (CGWindowID).
-/// Returns (base64-encoded PNG, width, height) or an error.
-pub fn screenshot_window(window_id: u32) -> anyhow::Result<(String, u32, u32)> {
-    let bytes = screenshot_window_bytes(window_id)?;
-    let (w, h) = png_dimensions(&bytes)?;
-    let b64 = BASE64.encode(&bytes);
-    Ok((b64, w, h))
-}
-
 /// Capture the full main display.
 /// Returns raw PNG bytes or an error.
 pub fn screenshot_display_bytes() -> anyhow::Result<Vec<u8>> {
@@ -2462,24 +2452,11 @@ pub fn start_capture_warmup() {
     );
 }
 
-/// Capture the main display and return (base64-encoded PNG, width, height).
-pub fn screenshot_display() -> anyhow::Result<(String, u32, u32)> {
-    let bytes = screenshot_display_bytes()?;
-    let (w, h) = png_dimensions(&bytes)?;
-    let b64 = BASE64.encode(&bytes);
-    Ok((b64, w, h))
-}
-
 // PNG/JPEG/resize/crosshair helpers — re-exports of the shared
 // `cua_driver_core::image_utils` module. The previous file-local copies were
 // near-identical to the Windows and Linux versions; the dedup-audit
 // (2026-05) moved them all to one place. See
 // `CUA_DRIVER_RS_DEDUP_AUDIT.md` for the audit trail.
-
-/// Convert raw PNG bytes to JPEG at the given quality (1-95).
-pub fn png_bytes_to_jpeg(png_bytes: &[u8], quality: u8) -> anyhow::Result<Vec<u8>> {
-    cua_driver_core::image_utils::png_bytes_to_jpeg(png_bytes, quality)
-}
 
 /// Downscale `png_bytes` so neither dimension exceeds `max_dim`.
 /// If `max_dim == 0` or the image already fits, returns the original

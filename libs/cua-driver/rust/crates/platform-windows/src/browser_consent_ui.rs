@@ -132,10 +132,9 @@ fn native_button_properties(element_ptr: usize) -> Result<(String, bool), Browse
     };
 
     properties.map_err(|error| {
-        BrowserRefusal::new(
-            BrowserRefusalCode::BrowserWrongTargetRefused,
-            format!("could not prove a native Chromium consent button: {error}"),
-        )
+        BrowserRefusal::wrong_target(format!(
+            "could not prove a native Chromium consent button: {error}"
+        ))
     })
 }
 
@@ -228,8 +227,7 @@ where
             cancel: *cancel,
             title,
         })),
-        _ => Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserWrongTargetRefused,
+        _ => Err(BrowserRefusal::wrong_target(
             "multiple bound native Chromium consent prompts exposed structural allow actions",
         )),
     }
@@ -279,8 +277,7 @@ where
             BrowserRefusalCode::BrowserConsentRequired,
             "the remote-debugging consent prompt remained open after Allow",
         )),
-        Err(_) => Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserRouteUnavailable,
+        Err(_) => Err(BrowserRefusal::route_unavailable(
             "could not confirm that the remote-debugging consent prompt closed after Allow",
         )),
     }
@@ -299,10 +296,7 @@ unsafe fn invoke(element_ptr: usize) -> Result<(), BrowserRefusal> {
         .and_then(|pattern| pattern.Invoke());
 
     result.map_err(|error| {
-        BrowserRefusal::new(
-            BrowserRefusalCode::BrowserWrongTargetRefused,
-            format!("the exact browser consent action failed: {error}"),
-        )
+        BrowserRefusal::wrong_target(format!("the exact browser consent action failed: {error}"))
     })
 }
 
@@ -310,8 +304,7 @@ fn prove_window_owner(hwnd: u64, pid: u32) -> Result<(), BrowserRefusal> {
     let mut owner = 0u32;
     unsafe { GetWindowThreadProcessId(HWND(hwnd as *mut _), Some(&mut owner)) };
     if owner != pid {
-        return Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserBindingStale,
+        return Err(BrowserRefusal::binding_stale(
             "the approved browser window changed ownership before consent",
         ));
     }
@@ -332,8 +325,7 @@ pub fn dismiss(pid: u32, hwnd: u64) -> Result<bool, BrowserRefusal> {
         drop(nodes);
         dismissed = true;
         if Instant::now() >= deadline {
-            return Err(BrowserRefusal::new(
-                BrowserRefusalCode::BrowserWrongTargetRefused,
+            return Err(BrowserRefusal::wrong_target(
                 "the remote-debugging consent prompt remained after its exact cancel action",
             ));
         }
@@ -345,8 +337,7 @@ pub async fn handle(
     request: BrowserConsentRequest,
 ) -> Result<BrowserConsentOutcome, BrowserRefusal> {
     let pid = u32::try_from(request.pid).map_err(|_| {
-        BrowserRefusal::new(
-            BrowserRefusalCode::BrowserWrongTargetRefused,
+        BrowserRefusal::wrong_target(
             "the approved browser pid is outside the Windows process-id range",
         )
     })?;
@@ -358,10 +349,9 @@ pub async fn handle(
         let tree = tokio::task::spawn_blocking(move || WalkNodes::read(hwnd))
             .await
             .map_err(|error| {
-                BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserRouteUnavailable,
-                    format!("could not inspect the browser consent UI: {error}"),
-                )
+                BrowserRefusal::route_unavailable(format!(
+                    "could not inspect the browser consent UI: {error}"
+                ))
             })?;
         if let Some(actions) = exact_consent_actions_with(&tree, native_button_properties)? {
             let title = actions.title.to_owned();
@@ -383,10 +373,9 @@ pub async fn handle(
                 .map_err(|error| error.to_string())
                 .and_then(|result| result)
                 .map_err(|error| {
-                    BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserRouteUnavailable,
-                        format!("could not recheck the browser consent UI: {error}"),
-                    )
+                    BrowserRefusal::route_unavailable(format!(
+                        "could not recheck the browser consent UI: {error}"
+                    ))
                 })?;
                 prove_window_owner(hwnd, pid)?;
                 Ok(prompt_still_open(&nodes, &title))
@@ -395,9 +384,7 @@ pub async fn handle(
         }
         drop(tree);
         if Instant::now() >= deadline {
-            return Err(BrowserRefusal::new(
-                BrowserRefusalCode::BrowserWrongTargetRefused,
-                format!(
+            return Err(BrowserRefusal::wrong_target(format!(
                     "no exact Chromium remote-debugging consent prompt appeared for reconnect attempt {}",
                     request.attempt
                 ),

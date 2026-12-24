@@ -18,14 +18,11 @@
 //!   delivers `mouseEnter`/`mouseMove` straight to the renderer.
 
 use std::sync::Mutex;
-
-use core_foundation::base::{CFEqual, CFRelease, CFTypeRef};
-use cua_driver_core::damage_settle;
+use std::time::{Duration, Instant};
 
 use crate::ax::bindings::{
-    ax_get_window_id, copy_action_names, copy_bool_attr, copy_children, copy_element_attr,
-    copy_string_attr, kAXErrorSuccess, perform_action, AXUIElementCopyElementAtPosition,
-    AXUIElementCreateApplication, AXUIElementRef, AXUIElementSetMessagingTimeout,
+    ancestry, ax_get_window_id, copy_action_names, copy_bool_attr, copy_children,
+    copy_element_attr, copy_string_attr, kAXErrorSuccess, perform_action, AXUIElementRef, Ax,
 };
 
 /// How far up from the hit element to look for an element with alternate UI.
@@ -35,15 +32,14 @@ const SHOW_ALTERNATE: &str = "AXShowAlternateUI";
 const SHOW_DEFAULT: &str = "AXShowDefaultUI";
 /// How deep to count the target's subtree when checking for new controls.
 const SUBTREE_DEPTH: usize = 4;
-/// Longest wait for the window to repaint after `AXShowAlternateUI` before
-/// the subtree is counted again. The wait ends at the window's first changed
-/// frame when the damage watcher runs ([`crate::damage_watch`]).
-const REVEAL_SETTLE: std::time::Duration = std::time::Duration::from_millis(150);
+/// Longest wait for new controls after `AXShowAlternateUI`, and how often the
+/// subtree is counted meanwhile.
+const REVEAL_SETTLE: Duration = Duration::from_millis(150);
+const REVEAL_POLL: Duration = Duration::from_millis(25);
 
-/// The element whose alternate UI the last hover revealed: (pid, retained
-/// AXUIElementRef as usize). Moving the hover elsewhere restores its default
-/// UI, the way the pointer leaving it would.
-static REVEALED: Mutex<Option<(i32, usize)>> = Mutex::new(None);
+/// The element whose alternate UI the last hover revealed. Moving the hover
+/// elsewhere restores its default UI, the way the pointer leaving it would.
+static REVEALED: Mutex<Option<Ax>> = Mutex::new(None);
 
 /// What the AX route did.
 #[derive(Debug, Clone, PartialEq)]
@@ -75,130 +71,84 @@ pub fn reveal_alternate_ui(pid: i32, window_id: u32, x: f64, y: f64) -> Option<A
             restore_default_ui(None);
             return None;
         };
-        // Hiding another element's controls repaints the window too, so its
-        // first changed frame would not be this reveal: wait the fixed time.
-        let hid_previous = restore_default_ui(Some(target));
-        let elements_before = subtree_size(target, SUBTREE_DEPTH);
-        let armed = if hid_previous {
-            None
-        } else {
-            // Only a window nothing covers: damage inside its bounds is then
-            // its own repaint, not a caret blinking in a window in front.
-            crate::windows::uncovered_bounds(window_id)
-                .and_then(|bounds| crate::damage_watch::arm_for_window(&bounds))
-        };
-        if perform_action(target, SHOW_ALTERNATE) != kAXErrorSuccess {
-            CFRelease(target as CFTypeRef);
+        restore_default_ui(Some(&target));
+        let elements_before = subtree_size(*target, SUBTREE_DEPTH);
+        if perform_action(*target, SHOW_ALTERNATE) != kAXErrorSuccess {
             return None;
         }
         let reveal = AxReveal {
-            role: copy_string_attr(target, "AXRole").unwrap_or_default(),
-            label: first_label(target),
-            visible: copy_bool_attr(target, "AXAlternateUIVisible"),
+            role: copy_string_attr(*target, "AXRole").unwrap_or_default(),
+            label: first_label(*target),
+            visible: copy_bool_attr(*target, "AXAlternateUIVisible"),
             elements_before,
-            elements_after: {
-                damage_settle::settle(armed, REVEAL_SETTLE);
-                subtree_size(target, SUBTREE_DEPTH)
-            },
+            elements_after: settled_subtree_size(*target, elements_before),
         };
-        let mut slot = REVEALED.lock().unwrap_or_else(|e| e.into_inner());
-        match *slot {
-            Some((_, prev)) if CFEqual(prev as CFTypeRef, target as CFTypeRef) != 0 => {
-                CFRelease(target as CFTypeRef);
-            }
-            _ => *slot = Some((pid, target as usize)),
-        }
+        *REVEALED.lock().unwrap_or_else(|e| e.into_inner()) = Some(target);
         Some(reveal)
     }
 }
 
 /// The element under the point in window `window_id`, or its nearest
-/// ancestor, that advertises `AXShowAlternateUI`. Owned (+1) by the caller.
-unsafe fn alternate_ui_target(pid: i32, window_id: u32, x: f64, y: f64) -> Option<AXUIElementRef> {
-    let app = AXUIElementCreateApplication(pid);
-    if app.is_null() {
-        return None;
-    }
-    AXUIElementSetMessagingTimeout(app, AX_TIMEOUT_S);
-    let mut hit: AXUIElementRef = std::ptr::null_mut();
-    let err = AXUIElementCopyElementAtPosition(app, x as f32, y as f32, &mut hit);
-    CFRelease(app as CFTypeRef);
-    if err != kAXErrorSuccess || hit.is_null() {
-        return None;
-    }
+/// ancestor, that advertises `AXShowAlternateUI`.
+unsafe fn alternate_ui_target(pid: i32, window_id: u32, x: f64, y: f64) -> Option<Ax> {
+    let hit = Ax::app_within(pid, AX_TIMEOUT_S)?.at(x, y)?;
     // The point must land in the target window, not another window of the app.
-    let in_window = copy_element_attr(hit, "AXWindow").map(|w| {
-        let id = ax_get_window_id(w);
-        CFRelease(w as CFTypeRef);
-        id == Some(window_id)
-    });
-    if in_window != Some(true) {
-        CFRelease(hit as CFTypeRef);
+    if ax_get_window_id(*copy_element_attr(*hit, "AXWindow")?) != Some(window_id) {
         return None;
     }
-    let mut current = Some(hit);
-    for _ in 0..=ANCESTOR_DEPTH {
-        let el = current.take()?;
-        if advertises_alternate_ui(&copy_action_names(el)) {
-            return Some(el);
-        }
-        current = copy_element_attr(el, "AXParent");
-        CFRelease(el as CFTypeRef);
-    }
-    if let Some(el) = current {
-        CFRelease(el as CFTypeRef);
-    }
-    None
+    ancestry(*hit, ANCESTOR_DEPTH + 1)
+        .find(|element| advertises_alternate_ui(&copy_action_names(**element)))
 }
 
 /// Put the previously revealed element back to its default UI, unless it is
 /// `keep` (the element about to be revealed again).
-/// Hide the last revealed element's alternate UI unless it is `keep`.
-/// Returns whether it hid one.
-unsafe fn restore_default_ui(keep: Option<AXUIElementRef>) -> bool {
+unsafe fn restore_default_ui(keep: Option<&Ax>) {
     let mut slot = REVEALED.lock().unwrap_or_else(|e| e.into_inner());
-    let Some((_, prev)) = *slot else { return false };
-    if let Some(k) = keep {
-        if CFEqual(prev as CFTypeRef, k as CFTypeRef) != 0 {
-            return false;
-        }
+    if slot.as_ref() == keep {
+        return;
     }
-    perform_action(prev as AXUIElementRef, SHOW_DEFAULT);
-    CFRelease(prev as CFTypeRef);
-    *slot = None;
-    true
+    if let Some(previous) = slot.take() {
+        perform_action(*previous, SHOW_DEFAULT);
+    }
 }
 
 unsafe fn first_label(element: AXUIElementRef) -> String {
-    for attr in ["AXTitle", "AXDescription", "AXValue"] {
-        if let Some(s) = copy_string_attr(element, attr).filter(|s| !s.trim().is_empty()) {
-            return s;
-        }
+    let texts = ["AXTitle", "AXDescription", "AXValue"];
+    if let Some(label) = texts.into_iter().find_map(|attr| text(element, attr)) {
+        return label;
     }
     // Outline rows carry their label on a child (or grandchild) text element.
-    let mut label = String::new();
-    for child in copy_children(element) {
-        if label.is_empty() {
-            label = text_of(child);
-            if label.is_empty() {
-                for grandchild in copy_children(child) {
-                    if label.is_empty() {
-                        label = text_of(grandchild);
-                    }
-                    CFRelease(grandchild as CFTypeRef);
-                }
-            }
-        }
-        CFRelease(child as CFTypeRef);
-    }
-    label
+    copy_children(element)
+        .iter()
+        .find_map(|child| {
+            text_of(child).or_else(|| copy_children(**child).iter().find_map(|e| text_of(e)))
+        })
+        .unwrap_or_default()
 }
 
-unsafe fn text_of(element: AXUIElementRef) -> String {
-    copy_string_attr(element, "AXValue")
-        .or_else(|| copy_string_attr(element, "AXTitle"))
+unsafe fn text(element: AXUIElementRef, attr: &str) -> Option<String> {
+    copy_string_attr(element, attr).filter(|s| !s.trim().is_empty())
+}
+
+unsafe fn text_of(element: &Ax) -> Option<String> {
+    copy_string_attr(**element, "AXValue")
+        .or_else(|| copy_string_attr(**element, "AXTitle"))
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_default()
+}
+
+/// [`subtree_size`] once it has grown past `before` and stopped changing, or
+/// after [`REVEAL_SETTLE`].
+unsafe fn settled_subtree_size(element: AXUIElementRef, before: usize) -> usize {
+    let deadline = Instant::now() + REVEAL_SETTLE;
+    let mut last = before;
+    loop {
+        std::thread::sleep(REVEAL_POLL);
+        let now = subtree_size(element, SUBTREE_DEPTH);
+        if (now > before && now == last) || Instant::now() >= deadline {
+            return now;
+        }
+        last = now;
+    }
 }
 
 /// Number of elements under `element`, `depth` levels deep (bounded).
@@ -206,12 +156,10 @@ unsafe fn subtree_size(element: AXUIElementRef, depth: usize) -> usize {
     if depth == 0 {
         return 0;
     }
-    let mut n = 0;
-    for child in copy_children(element) {
-        n += 1 + subtree_size(child, depth - 1);
-        CFRelease(child as CFTypeRef);
-    }
-    n
+    copy_children(element)
+        .iter()
+        .map(|child| 1 + subtree_size(**child, depth - 1))
+        .sum()
 }
 
 impl AxReveal {

@@ -15,7 +15,7 @@ use cua_driver_core::browser::platform::{
     BrowserForegroundWatch, BrowserPlatform, ExistingProfileSetupRequest, IsolatedBrowserProcess,
     IsolatedLaunchForeground,
 };
-use cua_driver_core::browser::refusal::{BrowserRefusal, BrowserRefusalCode};
+use cua_driver_core::browser::refusal::BrowserRefusal;
 use cua_driver_core::browser::types::{
     BrowserClassification, BrowserEngineFamily, BrowserProduct, NativeOwnershipMethod,
     NativeOwnershipProof, NativeTitleShape, NativeWindowInfo, OwnedEndpoint, ProcessFingerprint,
@@ -193,10 +193,7 @@ where
         let mut error = cleanup_error
             .or_else(|| dismiss_error.clone())
             .unwrap_or_else(|| {
-                BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserWrongTargetRefused,
-                    "remote-debugging cleanup retained browser consent UI",
-                )
+                BrowserRefusal::wrong_target("remote-debugging cleanup retained browser consent UI")
             });
         error = add_consent_cleanup_detail(
             error,
@@ -681,10 +678,7 @@ fn default_user_data_dir(product: BrowserProduct) -> Option<PathBuf> {
 
 fn process_arguments(pid: i64) -> Result<Vec<Vec<u8>>, BrowserRefusal> {
     let pid = libc::pid_t::try_from(pid).map_err(|_| {
-        BrowserRefusal::new(
-            BrowserRefusalCode::BrowserWrongTargetRefused,
-            "browser pid is outside the macOS process-id range",
-        )
+        BrowserRefusal::wrong_target("browser pid is outside the macOS process-id range")
     })?;
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
     let mut size = 0usize;
@@ -699,10 +693,9 @@ fn process_arguments(pid: i64) -> Result<Vec<Vec<u8>>, BrowserRefusal> {
         )
     };
     if size_result != 0 || size < std::mem::size_of::<libc::c_int>() {
-        return Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserBindingStale,
-            format!("browser process {pid} arguments are unavailable"),
-        ));
+        return Err(BrowserRefusal::binding_stale(format!(
+            "browser process {pid} arguments are unavailable"
+        )));
     }
     let mut bytes = vec![0u8; size];
     let read_result = unsafe {
@@ -716,10 +709,9 @@ fn process_arguments(pid: i64) -> Result<Vec<Vec<u8>>, BrowserRefusal> {
         )
     };
     if read_result != 0 {
-        return Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserBindingStale,
-            format!("browser process {pid} arguments changed during inspection"),
-        ));
+        return Err(BrowserRefusal::binding_stale(format!(
+            "browser process {pid} arguments changed during inspection"
+        )));
     }
     bytes.truncate(size);
     let argc = libc::c_int::from_ne_bytes(
@@ -786,10 +778,9 @@ async fn user_data_dir_for_pid(
     })
     .await
     .map_err(|error| {
-        BrowserRefusal::new(
-            BrowserRefusalCode::BrowserRouteUnavailable,
-            format!("browser argument inspection task failed: {error}"),
-        )
+        BrowserRefusal::route_unavailable(format!(
+            "browser argument inspection task failed: {error}"
+        ))
     })?
 }
 
@@ -855,17 +846,15 @@ async fn process_details(pid: i64) -> Result<(String, String), BrowserRefusal> {
             )
         })?;
     if !output.status.success() {
-        return Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserBindingStale,
-            format!("browser process {pid} is no longer available"),
-        ));
+        return Err(BrowserRefusal::binding_stale(format!(
+            "browser process {pid} is no longer available"
+        )));
     }
     let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     if text.is_empty() {
-        return Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserBindingStale,
-            format!("browser process {pid} has no process identity"),
-        ));
+        return Err(BrowserRefusal::binding_stale(format!(
+            "browser process {pid} has no process identity"
+        )));
     }
     let split = text
         .char_indices()
@@ -933,15 +922,13 @@ fn devtools_active_port_read_refusal(error: &std::io::Error) -> BrowserRefusal {
     if error.raw_os_error() != Some(libc::EPERM) {
         return profile::port_read_error(error);
     }
-    BrowserRefusal::new(
-        BrowserRefusalCode::BrowserRouteUnavailable,
-        format!("{message}; {PROFILE_PROTECTION_HINT}"),
+    BrowserRefusal::route_unavailable(format!("{message}; {PROFILE_PROTECTION_HINT}")).with_detail(
+        serde_json::json!({
+            "resource": "browser_profile",
+            "os_error": libc::EPERM,
+            "hint": PROFILE_PROTECTION_HINT,
+        }),
     )
-    .with_detail(serde_json::json!({
-        "resource": "browser_profile",
-        "os_error": libc::EPERM,
-        "hint": PROFILE_PROTECTION_HINT,
-    }))
 }
 
 struct MacSetup(i32, u32, super::setup_ui::SetupUiHandle);
@@ -968,14 +955,12 @@ impl SetupUi for MacSetup {
 }
 fn setup_target(request: &ExistingProfileSetupRequest) -> Result<(i32, u32), BrowserRefusal> {
     let pid = i32::try_from(request.pid).map_err(|_| {
-        BrowserRefusal::new(
-            BrowserRefusalCode::BrowserWrongTargetRefused,
+        BrowserRefusal::wrong_target(
             "the approved browser pid is outside the macOS process-id range",
         )
     })?;
     let window_id = u32::try_from(request.window_id).map_err(|_| {
-        BrowserRefusal::new(
-            BrowserRefusalCode::BrowserWrongTargetRefused,
+        BrowserRefusal::wrong_target(
             "the approved browser window is outside the macOS window-id range",
         )
     })?;
@@ -1066,8 +1051,7 @@ impl BrowserPlatform for MacOsBrowserPlatform {
                 return Ok(executable);
             }
         }
-        Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserRouteUnavailable,
+        Err(BrowserRefusal::route_unavailable(
             "no vendor-signed system Chromium executable is available for isolated launch",
         ))
     }
@@ -1097,10 +1081,9 @@ impl BrowserPlatform for MacOsBrowserPlatform {
         // undone.
         let watch = cua_driver_core::desktop_state::UndoWatch::arm();
         let child = command.spawn().map_err(|error| {
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserRouteUnavailable,
-                format!("could not launch an isolated browser process: {error}"),
-            )
+            BrowserRefusal::route_unavailable(format!(
+                "could not launch an isolated browser process: {error}"
+            ))
         })?;
         if cua_driver_core::desktop_state::DesktopMode::foreground() {
             return Ok(Box::new(child));
@@ -1313,10 +1296,9 @@ impl BrowserPlatform for MacOsBrowserPlatform {
         window_id: u64,
     ) -> Result<NativeWindowInfo, BrowserRefusal> {
         let window_id_u32 = u32::try_from(window_id).map_err(|_| {
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserWrongTargetRefused,
-                format!("window_id {window_id} is outside the macOS window-id range"),
-            )
+            BrowserRefusal::wrong_target(format!(
+                "window_id {window_id} is outside the macOS window-id range"
+            ))
         })?;
         let window = tokio::task::spawn_blocking(move || {
             crate::windows::all_windows()
@@ -1327,24 +1309,21 @@ impl BrowserPlatform for MacOsBrowserPlatform {
         .ok()
         .flatten()
         .ok_or_else(|| {
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserBindingStale,
-                format!("macOS window {window_id} is no longer available"),
-            )
+            BrowserRefusal::binding_stale(format!(
+                "macOS window {window_id} is no longer available"
+            ))
         })?;
         if i64::from(window.pid) != pid {
-            return Err(BrowserRefusal::new(
-                BrowserRefusalCode::BrowserWrongTargetRefused,
-                format!("window {window_id} is not owned by pid {pid}"),
-            ));
+            return Err(BrowserRefusal::wrong_target(format!(
+                "window {window_id} is not owned by pid {pid}"
+            )));
         }
         tokio::task::spawn_blocking(move || native_browser_window(window))
             .await
             .map_err(|error| {
-                BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserRouteUnavailable,
-                    format!("could not read macOS browser window {window_id}: {error}"),
-                )
+                BrowserRefusal::route_unavailable(format!(
+                    "could not read macOS browser window {window_id}: {error}"
+                ))
             })
     }
 
@@ -1365,10 +1344,9 @@ impl BrowserPlatform for MacOsBrowserPlatform {
         })
         .await
         .map_err(|error| {
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserRouteUnavailable,
-                format!("could not enumerate macOS browser windows: {error}"),
-            )
+            BrowserRefusal::route_unavailable(format!(
+                "could not enumerate macOS browser windows: {error}"
+            ))
         })
     }
 
@@ -1382,10 +1360,9 @@ impl BrowserPlatform for MacOsBrowserPlatform {
         })
         .await
         .map_err(|error| {
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserRouteUnavailable,
-                format!("could not enumerate macOS browser windows: {error}"),
-            )
+            BrowserRefusal::route_unavailable(format!(
+                "could not enumerate macOS browser windows: {error}"
+            ))
         })?;
         Ok(Some(windows.len() == 1 && windows[0] == window_id))
     }
@@ -1460,6 +1437,7 @@ impl BrowserPlatform for MacOsBrowserPlatform {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cua_driver_core::browser::refusal::BrowserRefusalCode;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
@@ -1509,10 +1487,7 @@ mod tests {
         ]
         .into_iter();
         let error = run_failed_prepare_consent_cleanup(
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserWrongTargetRefused,
-                "prepare failed",
-            ),
+            BrowserRefusal::wrong_target("prepare failed"),
             4,
             || {
                 events.borrow_mut().push("dismiss");
@@ -1544,17 +1519,9 @@ mod tests {
     fn failed_prepare_cleanup_returns_bounded_evidence_for_retained_surfaces() {
         let mut rollback_calls = 0;
         let error = run_failed_prepare_consent_cleanup(
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserWrongTargetRefused,
-                "prepare failed",
-            ),
+            BrowserRefusal::wrong_target("prepare failed"),
             3,
-            || {
-                Err(BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserWrongTargetRefused,
-                    "ambiguous cancel actions",
-                ))
-            },
+            || Err(BrowserRefusal::wrong_target("ambiguous cancel actions")),
             |error| {
                 rollback_calls += 1;
                 error
@@ -1642,12 +1609,7 @@ mod tests {
     fn reported_scan_error_cannot_become_successful_cleanup() {
         let error = run_committed_consent_cleanup(
             1,
-            || {
-                Err(BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserWrongTargetRefused,
-                    "truncated scan",
-                ))
-            },
+            || Err(BrowserRefusal::wrong_target("truncated scan")),
             || Ok(true),
             Vec::new,
             || {},
@@ -1666,12 +1628,7 @@ mod tests {
                 "original prepare failure",
             ),
             1,
-            || {
-                Err(BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserWrongTargetRefused,
-                    "truncated scan",
-                ))
-            },
+            || Err(BrowserRefusal::wrong_target("truncated scan")),
             |error| {
                 rolled_back = true;
                 error

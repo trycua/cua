@@ -6,9 +6,8 @@ use cua_driver_core::protocol::ToolResult;
 use serde_json::{json, Value};
 
 use super::impl_::{
-    element_target_rect, focus_cached_element_for_foreground, overlay_glide_to_target,
-    pin_overlay_above, position_keyboard_cursor, resolve_cursor_key,
-    resolve_onscreen_point_with_scroll,
+    element_target_rect, focus_cached_element_for_foreground, overlay_glide_to, pin_overlay_above,
+    position_keyboard_cursor, resolve_cursor_key, resolve_onscreen_point_with_scroll,
 };
 
 impl super::backend::Native {
@@ -98,13 +97,12 @@ impl super::backend::Native {
         if let Some(element) = admitted.as_ref() {
             let (cx, cy) = element.center;
             pin_overlay_above(&cursor_key, hwnd);
-            overlay_glide_to_target(
+            overlay_glide_to(
                 &cursor_key,
                 cx as f64,
                 cy as f64,
                 element_target_rect(Some(element), (0, 0)),
-            )
-            .await;
+            );
             if let Some(refusal) =
                 super::impl_::refuse_blocked_window(pid, hwnd, admitted.as_ref(), "type_text")
             {
@@ -1295,44 +1293,26 @@ fn read_cached_element_value(
 
 /// Read the currently-focused UIA element's `ValuePattern` value **iff it
 /// belongs to `expect_pid`**, for type_text read-back verification.
-/// Self-contained COM (STA) init/teardown so it can be called from a
-/// `spawn_blocking` worker. Returns `None` if UIA is unreachable, nothing is
+/// Returns `None` if UIA is unreachable, nothing is
 /// focused, the focused element is owned by a different process (e.g. the
 /// target is backgrounded and system focus is on the user's foreground app —
 /// we must NOT read that element's value), or the focused element exposes no
 /// `ValuePattern` (most rich-text/document surfaces). Callers treat `None` as
-/// "could not confirm" rather than failure. Mirrors the focused-element read in
-/// the `debug_window_info` tool.
+/// "could not confirm" rather than failure.
 fn read_focused_value_uia(expect_pid: u32) -> Option<String> {
     use windows::core::Interface;
-    use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
-        COINIT_APARTMENTTHREADED,
-    };
-    use windows::Win32::UI::Accessibility::{
-        CUIAutomation, IUIAutomation, IUIAutomationValuePattern, UIA_ValuePatternId,
-    };
+    use windows::Win32::UI::Accessibility::{IUIAutomationValuePattern, UIA_ValuePatternId};
 
-    let coinit_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
-    let value = (|| -> Option<String> {
-        let uia: IUIAutomation =
-            unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok()?;
-        let focused = unsafe { uia.GetFocusedElement() }.ok()?;
-        // Scope to the target: system focus may be on a different app when the
-        // target is backgrounded; reading that element would give a bogus verdict.
-        if unsafe { focused.CurrentProcessId() }.ok()? as u32 != expect_pid {
+    let read = crate::uia::nav::with_client(|client| unsafe {
+        let focused = client.automation.GetFocusedElement().ok()?;
+        if focused.CurrentProcessId().ok()? as u32 != expect_pid {
             return None;
         }
-        let pattern = unsafe { focused.GetCurrentPattern(UIA_ValuePatternId) }.ok()?;
-        let vp: IUIAutomationValuePattern = pattern.cast().ok()?;
-        Some(unsafe { vp.CurrentValue() }.ok()?.to_string())
-    })();
-    if coinit_ok {
-        unsafe {
-            CoUninitialize();
-        }
-    }
-    value
+        let pattern = focused.GetCurrentPattern(UIA_ValuePatternId).ok()?;
+        let pattern: IUIAutomationValuePattern = pattern.cast().ok()?;
+        Some(pattern.CurrentValue().ok()?.to_string())
+    });
+    read.ok().flatten()
 }
 
 #[cfg(test)]

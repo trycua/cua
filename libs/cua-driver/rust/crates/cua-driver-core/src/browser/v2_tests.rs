@@ -2170,10 +2170,7 @@ async fn owned_endpoint_transitions_refuse_before_dispatch() {
                     "browser_endpoint_owner_mismatch",
                 ),
                 _ => (
-                    Err(BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserRouteUnavailable,
-                        "unreadable profile",
-                    )),
+                    Err(BrowserRefusal::route_unavailable("unreadable profile")),
                     "browser_route_unavailable",
                 ),
             };

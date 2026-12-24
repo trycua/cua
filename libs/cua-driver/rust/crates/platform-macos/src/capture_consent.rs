@@ -53,8 +53,7 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::permission_observation::DirectCaptureEvidenceStore;
@@ -83,6 +82,25 @@ const APPROVALS_READ_TIMEOUT: Duration = Duration::from_secs(1);
 /// The one reader of the approvals file, shared by every capture.
 static APPROVALS_READER: BoundedFileReader = BoundedFileReader::new();
 
+/// What this process already worked out about the alert.
+struct Answers {
+    /// Captures may run: consent is recorded, or the check cannot tell.
+    allowed: bool,
+    /// Captures are known not to raise the alert.
+    consented: bool,
+    /// The last refusal, reused for [`NEGATIVE_RECHECK`].
+    refused: Option<(Instant, String)>,
+}
+
+fn answers() -> MutexGuard<'static, Answers> {
+    static ANSWERS: Mutex<Answers> = Mutex::new(Answers {
+        allowed: false,
+        consented: false,
+        refused: None,
+    });
+    ANSWERS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Error when an implicit capture would raise the consent alert, `None` when
 /// the capture may run.
 pub fn capture_blocked_reason() -> Option<String> {
@@ -93,10 +111,7 @@ pub fn capture_blocked_reason() -> Option<String> {
 /// `timeout` (at most `APPROVALS_READ_TIMEOUT`) so a caller's unified capture
 /// deadline cannot be overrun.
 pub fn capture_blocked_reason_within(timeout: Duration) -> Option<String> {
-    static RECORDED: AtomicBool = AtomicBool::new(false);
-    static LAST_MISS: Mutex<Option<(Instant, String)>> = Mutex::new(None);
-
-    if RECORDED.load(Ordering::Relaxed) {
+    if answers().allowed {
         return None;
     }
     if std::env::var(ALLOW_ALERT_ENV).is_ok_and(|value| value == "1") {
@@ -108,14 +123,12 @@ pub fn capture_blocked_reason_within(timeout: Duration) -> Option<String> {
         return None;
     };
     if !macos_has_direct_capture_consent() {
-        RECORDED.store(true, Ordering::Relaxed);
+        answers().allowed = true;
         return None;
     }
-    if let Ok(last) = LAST_MISS.lock() {
-        if let Some((at, message)) = last.as_ref() {
-            if at.elapsed() < NEGATIVE_RECHECK {
-                return Some(message.clone());
-            }
+    if let Some((at, message)) = &answers().refused {
+        if at.elapsed() < NEGATIVE_RECHECK {
+            return Some(message.clone());
         }
     }
     let read_timeout = timeout.min(APPROVALS_READ_TIMEOUT);
@@ -133,7 +146,7 @@ pub fn capture_blocked_reason_within(timeout: Duration) -> Option<String> {
         read_timeout,
     ) {
         ConsentState::Recorded | ConsentState::Unknown => {
-            RECORDED.store(true, Ordering::Relaxed);
+            answers().allowed = true;
             return None;
         }
         ConsentState::Missing => blocked_message(&bundle),
@@ -141,9 +154,7 @@ pub fn capture_blocked_reason_within(timeout: Duration) -> Option<String> {
         // sharing the read still in flight if the file has not opened yet.
         ConsentState::TimedOut => unreadable_message_for(read_timeout),
     };
-    if let Ok(mut last) = LAST_MISS.lock() {
-        *last = Some((Instant::now(), message.clone()));
-    }
+    answers().refused = Some((Instant::now(), message.clone()));
     Some(message)
 }
 
@@ -153,9 +164,7 @@ pub fn capture_blocked_reason_within(timeout: Duration) -> Option<String> {
 /// (an unknown macOS version, a bare binary, an unreadable approvals file,
 /// the alert override) is no, for optional captures the user never asked for.
 pub fn direct_capture_consented() -> bool {
-    static CONSENTED: AtomicBool = AtomicBool::new(false);
-
-    if CONSENTED.load(Ordering::Relaxed) {
+    if answers().consented {
         return true;
     }
     let before_alert = crate::tools::macos_product_version()
@@ -173,7 +182,7 @@ pub fn direct_capture_consented() -> bool {
             })
         });
     if consented {
-        CONSENTED.store(true, Ordering::Relaxed);
+        answers().consented = true;
     }
     consented
 }
@@ -181,12 +190,9 @@ pub fn direct_capture_consented() -> bool {
 /// Where `replayd` keeps its approvals for this user, or `None` when neither
 /// the account record nor `HOME` names a home directory.
 fn approvals_path() -> Option<PathBuf> {
-    static ACCOUNT_HOME: OnceLock<Option<String>> = OnceLock::new();
-    let account_home = ACCOUNT_HOME.get_or_init(|| {
-        // SAFETY: geteuid has no preconditions and cannot fail.
-        let uid = unsafe { libc::geteuid() };
-        crate::apps::launch_env::user_account(uid).map(|account| account.home)
-    });
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    let account_home = crate::apps::launch_env::user_account(uid).map(|account| account.home);
     let home = resolve_account_home(account_home.as_deref(), std::env::var_os("HOME"))?;
     Some(home.join(APPROVALS_RELATIVE_PATH))
 }

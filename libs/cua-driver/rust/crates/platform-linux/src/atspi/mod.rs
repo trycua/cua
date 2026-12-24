@@ -960,12 +960,7 @@ pub fn focus_token(req: crate::input::Request<'_>, pid: u32, token: &TokenElemen
     )
 }
 
-/// Type into the token's editable.
-pub fn type_into_token(pid: u32, token: &TokenElement, text: &str) -> Result<()> {
-    type_into_token_target(crate::input::Request::default(), pid, token, text).map(drop)
-}
-
-/// Like [`type_into_token`], returning the exact accessible written (including
+/// Write `text` into `token`, returning the exact accessible written (including
 /// when `token` re-resolved by index) and its pre-write snapshot for read-back.
 pub(crate) fn type_into_token_target(
     req: crate::input::Request<'_>,
@@ -1027,13 +1022,6 @@ pub(crate) fn read_readback_ref(
     budget: std::time::Duration,
 ) -> crate::type_text_readback::ReadbackValue {
     native::read_readback_ref(object_ref, budget)
-}
-
-/// [`set_value`] on the token's element. `Err` messages starting with
-/// [`native::NO_VALUE_ROUTE`] mean the element has no accessibility write
-/// route at all.
-pub fn set_value_token(pid: u32, token: &TokenElement, value: &str) -> Result<()> {
-    write_token_value(pid, token, value).map(drop)
 }
 
 /// Return the exact option label when a selection was made. The match

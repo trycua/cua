@@ -50,7 +50,7 @@ pub struct BrowserEngine {
     pub(crate) protected_resource_ownership: Arc<crate::consent::ProtectedResourceOwnershipStore>,
     mutation_gates: KeyedGates<(ProcessFingerprint, String)>,
     reconnect_gates: ReconnectGates,
-    session_end_hook: Mutex<Option<crate::session::SessionEndHookRegistration>>,
+    session_end_hook: Mutex<Option<crate::session::HookRegistration>>,
     weak_self: Weak<Self>,
 }
 
@@ -153,7 +153,7 @@ pub(super) fn unsupported_engine_refusal(
             "engine_route_unavailable",
         ),
     };
-    BrowserRefusal::new(BrowserRefusalCode::BrowserRouteUnavailable, message).with_detail(json!({
+    BrowserRefusal::route_unavailable(message).with_detail(json!({
         "operation": operation,
         "engine_family": classification.engine,
         "product": classification.product_kind,

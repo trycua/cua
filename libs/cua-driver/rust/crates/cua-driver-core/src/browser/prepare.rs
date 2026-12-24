@@ -262,8 +262,7 @@ where
         })?,
     };
     if outcome != BrowserConsentOutcome::Accepted {
-        return Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserWrongTargetRefused,
+        return Err(BrowserRefusal::wrong_target(
             "browser consent action did not produce a confirmed outcome",
         ));
     }
@@ -273,8 +272,7 @@ where
         None => tokio::time::timeout(AUTOMATIC_CONSENT_BOUND, claim.as_mut())
             .await
             .map_err(|_| {
-                BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserWrongTargetRefused,
+                BrowserRefusal::wrong_target(
                     "browser reconnect did not settle after confirmed consent",
                 )
             })?,
@@ -725,8 +723,7 @@ fn profile_root() -> Result<PathBuf, BrowserRefusal> {
         })
         .map(|path| path.join("cua-driver").join("browser-profiles"));
     root.ok_or_else(|| {
-        BrowserRefusal::new(
-            BrowserRefusalCode::BrowserRouteUnavailable,
+        BrowserRefusal::route_unavailable(
             "could not resolve the current user's driver-owned profile directory",
         )
     })
@@ -870,8 +867,7 @@ fn driver_owned_browser_command(
 ) -> Result<Command, BrowserRefusal> {
     let under_root = profile.path.parent() == Some(root);
     if !under_root || !profile_matches_marker(&profile.path, &profile.marker) {
-        return Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserRouteUnavailable,
+        return Err(BrowserRefusal::route_unavailable(
             "refusing to launch a browser on a profile that is not proven driver-owned; \
              attach to the user's own browser with strategy=existing_profile instead",
         ));
@@ -937,15 +933,12 @@ impl IsolatedLaunchBreaker {
         };
         let retry_after = open_until.duration_since(now).as_secs().max(1);
         let last = state.last_failure.as_deref().unwrap_or("unknown");
-        Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserRouteUnavailable,
-            format!(
-                "Cua Driver stopped launching isolated browsers after {} failed launches in a row \
+        Err(BrowserRefusal::route_unavailable(format!(
+            "Cua Driver stopped launching isolated browsers after {} failed launches in a row \
                  (last failure: {last}). Fix the cause before retrying; the next launch is \
                  allowed in {retry_after}s.",
-                state.consecutive_failures
-            ),
-        )
+            state.consecutive_failures
+        ))
         .with_detail(serde_json::json!({
             "reason": "isolated_launch_backoff",
             "consecutive_failures": state.consecutive_failures,
@@ -999,8 +992,7 @@ fn security_prompt_refusal(already_open: bool) -> BrowserRefusal {
              browser's Safe Storage prompt).",
         )
     };
-    BrowserRefusal::new(BrowserRefusalCode::BrowserRouteUnavailable, message)
-        .with_detail(serde_json::json!({ "reason": reason }))
+    BrowserRefusal::route_unavailable(message).with_detail(serde_json::json!({ "reason": reason }))
 }
 
 /// Switches that keep a driver-owned profile free of extensions and of the
@@ -1082,19 +1074,17 @@ fn write_profile_marker(path: &Path, marker: &ProfileMarker) -> Result<(), Brows
         options.mode(0o600);
     }
     let mut file = options.open(&marker_path).map_err(|error| {
-        BrowserRefusal::new(
-            BrowserRefusalCode::BrowserRouteUnavailable,
-            format!("could not create the isolated profile ownership marker: {error}"),
-        )
+        BrowserRefusal::route_unavailable(format!(
+            "could not create the isolated profile ownership marker: {error}"
+        ))
     })?;
     let bytes = serde_json::to_vec(marker).expect("serialize profile marker");
     file.write_all(&bytes)
         .and_then(|_| file.sync_all())
         .map_err(|error| {
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserRouteUnavailable,
-                format!("could not persist the isolated profile ownership marker: {error}"),
-            )
+            BrowserRefusal::route_unavailable(format!(
+                "could not persist the isolated profile ownership marker: {error}"
+            ))
         })
 }
 
@@ -1102,30 +1092,26 @@ fn prepare_profile(profile: &PrepareProfile) -> Result<PreparedProfile, BrowserR
     validate_profile(profile)?;
     let root = profile_root()?;
     fs::create_dir_all(&root).map_err(|error| {
-        BrowserRefusal::new(
-            BrowserRefusalCode::BrowserRouteUnavailable,
-            format!("could not create the driver-owned profile root: {error}"),
-        )
+        BrowserRefusal::route_unavailable(format!(
+            "could not create the driver-owned profile root: {error}"
+        ))
     })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).map_err(|error| {
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserRouteUnavailable,
-                format!("could not restrict the driver-owned profile root: {error}"),
-            )
+            BrowserRefusal::route_unavailable(format!(
+                "could not restrict the driver-owned profile root: {error}"
+            ))
         })?;
     }
     let root_metadata = fs::symlink_metadata(&root).map_err(|error| {
-        BrowserRefusal::new(
-            BrowserRefusalCode::BrowserRouteUnavailable,
-            format!("could not inspect the driver-owned profile root: {error}"),
-        )
+        BrowserRefusal::route_unavailable(format!(
+            "could not inspect the driver-owned profile root: {error}"
+        ))
     })?;
     if root_metadata.file_type().is_symlink() || !root_metadata.is_dir() {
-        return Err(BrowserRefusal::new(
-            BrowserRefusalCode::BrowserRouteUnavailable,
+        return Err(BrowserRefusal::route_unavailable(
             "the driver-owned profile root is not a real directory",
         ));
     }
@@ -1143,42 +1129,37 @@ fn prepare_profile(profile: &PrepareProfile) -> Result<PreparedProfile, BrowserR
         if profile.mode != PrepareProfileMode::IsolatedNamed
             || !profile_matches_marker(&path, &marker)
         {
-            return Err(BrowserRefusal::new(
-                BrowserRefusalCode::BrowserRouteUnavailable,
+            return Err(BrowserRefusal::route_unavailable(
                 "the requested profile directory exists but is not proven driver-owned",
             ));
         }
         false
     } else {
         fs::create_dir(&path).map_err(|error| {
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserRouteUnavailable,
-                format!("could not create an isolated browser profile: {error}"),
-            )
+            BrowserRefusal::route_unavailable(format!(
+                "could not create an isolated browser profile: {error}"
+            ))
         })?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             if let Err(error) = fs::set_permissions(&path, fs::Permissions::from_mode(0o700)) {
                 let _ = fs::remove_dir(&path);
-                return Err(BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserRouteUnavailable,
-                    format!("could not restrict the isolated browser profile: {error}"),
-                ));
+                return Err(BrowserRefusal::route_unavailable(format!(
+                    "could not restrict the isolated browser profile: {error}"
+                )));
             }
         }
         let is_empty = fs::read_dir(&path)
             .map_err(|error| {
-                BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserRouteUnavailable,
-                    format!("could not verify the isolated browser profile: {error}"),
-                )
+                BrowserRefusal::route_unavailable(format!(
+                    "could not verify the isolated browser profile: {error}"
+                ))
             })?
             .next()
             .is_none();
         if !is_empty {
-            return Err(BrowserRefusal::new(
-                BrowserRefusalCode::BrowserRouteUnavailable,
+            return Err(BrowserRefusal::route_unavailable(
                 "new isolated browser profile was not empty",
             ));
         }
@@ -1218,10 +1199,9 @@ async fn wait_for_spawned_endpoint(
             return Err(security_prompt_refusal(false));
         }
         if let Some(status) = try_wait_isolated_browser(child).map_err(|error| {
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserRouteUnavailable,
-                format!("could not inspect the isolated browser process: {error}"),
-            )
+            BrowserRefusal::route_unavailable(format!(
+                "could not inspect the isolated browser process: {error}"
+            ))
         })? {
             if clean_spawn_exit_can_be_launcher_handoff(&status) {
                 // Edge on Windows ARM can transfer the browser role to a
@@ -1230,10 +1210,9 @@ async fn wait_for_spawned_endpoint(
                 // listener and its descendant ownership are attested below.
                 observed_clean_launcher_exit = true;
             } else {
-                return Err(BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserRouteUnavailable,
-                    format!("isolated browser exited before exposing DevTools ({status})"),
-                ));
+                return Err(BrowserRefusal::route_unavailable(format!(
+                    "isolated browser exited before exposing DevTools ({status})"
+                )));
             }
         }
         let mut port_file_text = None;
@@ -1242,12 +1221,9 @@ async fn wait_for_spawned_endpoint(
                 port_file_text = fs::read_to_string(&port_file).ok();
             })
             .map_err(|error| {
-                BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserRouteUnavailable,
-                    format!(
-                        "could not read the isolated browser profile with the browser's token: {error}"
-                    ),
-                )
+                BrowserRefusal::route_unavailable(format!(
+                    "could not read the isolated browser profile with the browser's token: {error}"
+                ))
             })?;
         if let Some(text) = port_file_text {
             let mut lines = text.lines();
@@ -1277,8 +1253,7 @@ async fn wait_for_spawned_endpoint(
             }
         }
         if Instant::now() >= deadline {
-            return Err(BrowserRefusal::new(
-                BrowserRefusalCode::BrowserRouteUnavailable,
+            return Err(BrowserRefusal::route_unavailable(
                 if observed_clean_launcher_exit {
                     "isolated browser launcher exited cleanly, but its process tree did not expose a loopback DevTools endpoint before timeout"
                 } else {
@@ -1431,8 +1406,7 @@ impl BrowserEngine {
             return self.attach_existing_profile(request).await;
         }
         if request.strategy.is_some() {
-            return Err(BrowserRefusal::new(
-                BrowserRefusalCode::BrowserRouteUnavailable,
+            return Err(BrowserRefusal::route_unavailable(
                 "the requested browser preparation strategy is unsupported",
             ));
         }
@@ -1483,8 +1457,7 @@ impl BrowserEngine {
                 .await?
                 .executable
                 .ok_or_else(|| {
-                    BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserRouteUnavailable,
+                    BrowserRefusal::route_unavailable(
                         "could not prove the requested browser executable for isolated launch",
                     )
                 })?
@@ -1883,8 +1856,7 @@ impl BrowserEngine {
         self.native_window_checked(target.pid, target.window_id)
             .await?;
         if self.platform.process_fingerprint(target.pid).await? != *expected {
-            return Err(BrowserRefusal::new(
-                BrowserRefusalCode::BrowserBindingStale,
+            return Err(BrowserRefusal::binding_stale(
                 "the approved browser process changed while remote debugging was being enabled",
             ));
         }
@@ -2267,10 +2239,7 @@ mod tests {
                     BrowserRefusalCode::BrowserEndpointOwnerMismatch,
                     "malformed second read",
                 )),
-                _ => Err(BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserRouteUnavailable,
-                    "unreadable second read",
-                )),
+                _ => Err(BrowserRefusal::route_unavailable("unreadable second read")),
             };
             f.state.lock().unwrap().endpoint_responses = [first, Ok(Some(endpoint.clone()))].into();
             let result = attest_spawned_endpoint(&f.engine, 1, endpoint.clone()).await;
@@ -2325,8 +2294,7 @@ mod tests {
             });
             let consent = async move {
                 if consent_error {
-                    Err(BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserWrongTargetRefused,
+                    Err(BrowserRefusal::wrong_target(
                         "no exact consent prompt was readable",
                     ))
                 } else {
@@ -2429,8 +2397,7 @@ mod tests {
                         // The prompt is not in the tree yet; this observation
                         // spends its whole bound looking for it.
                         tokio::time::sleep(AUTOMATIC_CONSENT_BOUND * 2).await;
-                        return Err(BrowserRefusal::new(
-                            BrowserRefusalCode::BrowserWrongTargetRefused,
+                        return Err(BrowserRefusal::wrong_target(
                             "no exact consent prompt appeared",
                         ));
                     }
@@ -2464,8 +2431,7 @@ mod tests {
                 counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 // Fails at once, so the loop must pace itself.
                 async {
-                    Err::<BrowserConsentOutcome, _>(BrowserRefusal::new(
-                        BrowserRefusalCode::BrowserWrongTargetRefused,
+                    Err::<BrowserConsentOutcome, _>(BrowserRefusal::wrong_target(
                         "no exact consent prompt appeared",
                     ))
                 }
@@ -2503,13 +2469,11 @@ mod tests {
                     async move {
                         if started_press {
                             action.perform(|| ());
-                            Err(BrowserRefusal::new(
-                                BrowserRefusalCode::BrowserWrongTargetRefused,
+                            Err(BrowserRefusal::wrong_target(
                                 "the exact Allow action failed",
                             ))
                         } else {
-                            Err(BrowserRefusal::new(
-                                BrowserRefusalCode::BrowserRouteUnavailable,
+                            Err(BrowserRefusal::route_unavailable(
                                 "this platform cannot read the prompt",
                             ))
                         }
@@ -2539,8 +2503,7 @@ mod tests {
                 Err::<u8, _>(anyhow::anyhow!("handshake rejected"))
             },
             |_| async {
-                Err::<BrowserConsentOutcome, _>(BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserWrongTargetRefused,
+                Err::<BrowserConsentOutcome, _>(BrowserRefusal::wrong_target(
                     "no exact consent prompt appeared",
                 ))
             },
@@ -2767,10 +2730,7 @@ mod tests {
         });
         let consent = async {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            Err(BrowserRefusal::new(
-                BrowserRefusalCode::BrowserWrongTargetRefused,
-                "no consent surface",
-            ))
+            Err(BrowserRefusal::wrong_target("no consent surface"))
         };
         let (result, displayed) = claim_with_optional_consent(
             &mut claim,
@@ -2993,11 +2953,8 @@ mod tests {
     #[test]
     fn setup_side_effects_are_preserved_on_refusal() {
         let error = with_setup_side_effects(
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserBindingStale,
-                "fixture binding changed",
-            )
-            .with_detail(serde_json::json!({"original": true})),
+            BrowserRefusal::binding_stale("fixture binding changed")
+                .with_detail(serde_json::json!({"original": true})),
             &ExistingProfileSetupOutcome {
                 opened_setup_page: true,
                 closed_setup_page: true,

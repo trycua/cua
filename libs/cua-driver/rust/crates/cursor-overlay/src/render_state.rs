@@ -13,8 +13,7 @@
 //! - [`RenderStateCore`] — the platform-agnostic animation and semantic state.
 //! - [`RenderStateCore::tick_motion`] — advances the planned
 //!   [`Trajectory`](crate::trajectory::Trajectory), click effects and the
-//!   idle fade on every platform; returns whether the cursor just arrived
-//!   (so the caller can fire arrival signals).
+//!   idle fade on every platform.
 //! - [`RenderStateCore::apply_command_base`] — the OverlayCommand match arms
 //!   that all three platforms implement identically (MoveTo / ClickPulse /
 //!   SetEnabled / SetMotion / SetTheme / semantic action events / PinAbove /
@@ -42,7 +41,7 @@ use crate::{
     BadgeMode, CompiledTheme, CursorAction, CursorConfig, CursorOptions, CursorVisualState,
     DeliveryModifier, MotionConfig, OverlayCommand, SessionBadgeInput, TargetModifier,
 };
-use cua_driver_core::agent_cursor::AgentCursorVisibility;
+use cua_driver_core::agent_cursor::{AgentCursorVisibility, AGENT_CURSOR_HIDDEN_ALPHA};
 use std::sync::Arc;
 
 pub const SESSION_BADGE_HOLD_SECS: f64 = 2.0;
@@ -437,13 +436,22 @@ impl RenderStateCore {
     /// Whether the cursor currently paints pixels: user-visible, placed,
     /// and not fully idle-faded.
     pub fn is_revealed(&self) -> bool {
-        self.visible && self.placed && self.idle_alpha >= 0.004
+        self.visible && self.placed && self.idle_alpha >= AGENT_CURSOR_HIDDEN_ALPHA
     }
 
-    /// Whether an action should glide this cursor and wait for its arrival:
-    /// enabled at launch, not turned off at runtime, and placed. A cursor
-    /// turned off with `SetEnabled(false)` never animates, so an action never
-    /// waits for a glide nobody can see (#4276).
+    /// Whether these pixels are on a screen the person is looking at: the
+    /// cursor is on at launch too, its target is on their Space, and its
+    /// position is a real one.
+    pub fn is_shown(&self) -> bool {
+        self.cfg.enabled
+            && self.is_revealed()
+            && !self.pinned_target_off_workspace
+            && self.pos.0.is_finite()
+            && self.pos.1.is_finite()
+    }
+
+    /// Whether an action should glide this cursor: enabled at launch, not
+    /// turned off at runtime, and placed (#4276).
     pub fn animates(&self) -> bool {
         self.cfg.enabled && self.visible && self.placed
     }
@@ -963,9 +971,8 @@ impl RenderStateCore {
     /// planned trajectory, age click effects, and run the idle fade.
     ///
     /// Returns `true` on the tick the cursor arrives (the hotspot first
-    /// reaches the target), so the caller can fire the arrival oneshot that
-    /// unblocks `animate_cursor_to`. Any follow-through or settle keeps
-    /// playing after that, during the click.
+    /// reaches the target). Any follow-through or settle keeps playing after
+    /// that, during the click.
     pub fn tick_motion(&mut self, dt: f64) -> bool {
         let dt = if dt.is_finite() { dt.max(0.0) } else { 0.0 };
         let mut fire_arrival = false;

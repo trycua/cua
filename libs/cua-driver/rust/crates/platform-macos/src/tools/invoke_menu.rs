@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use core_foundation::base::{CFEqual, CFRelease, CFTypeRef};
-
 use cua_driver_core::{
     action_record::ActionEffect, action_record::ActionEvidence,
     action_record::ActionExecutionRecord, action_record::ActionTransport,
@@ -10,6 +8,7 @@ use cua_driver_core::{
     protocol::ToolResult,
 };
 
+use cua_driver_core::pacing::poll_until;
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -18,37 +17,29 @@ use std::{
     time::Duration,
 };
 
-use super::menu_equivalent::{copy_cmd_modifiers, item_matches_combo, Combo, MAX_ITEMS};
+use super::menu_equivalent::{
+    copy_cmd_modifiers, item_matches_combo, semantic_items, Combo, MAX_ITEMS,
+};
 use crate::ax::bindings::{
-    ax_get_window_id, copy_action_names, copy_ax_windows, copy_ax_windows_including,
-    copy_bool_attr, copy_children, copy_children_limited, copy_element_attr, copy_string_attr,
-    kAXErrorSuccess, perform_action, set_bool_attr_true, AXUIElementCreateApplication,
-    AXUIElementRef, AXUIElementSetMessagingTimeout,
+    ax_get_window_id, copy_action_names, copy_bool_attr, copy_children, copy_children_limited,
+    copy_element_attr, copy_string_attr, kAXErrorSuccess, listed_window, perform_action,
+    set_bool_attr_true, window_of_app, AXUIElementRef, Ax,
 };
 use crate::ax::exact_target::{owning_window_id_with_timeout, AxWindowId};
-use crate::ax::snapshot::RetainedElement;
-
 use crate::ax::responsiveness::AX_MESSAGING_TIMEOUT_SECONDS;
 const MAIN_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
 
-unsafe fn set_messaging_timeout(element: AXUIElementRef) {
-    let _ = AXUIElementSetMessagingTimeout(element, AX_MESSAGING_TIMEOUT_SECONDS);
+/// `element` with the walker's messaging timeout, so an app that stops
+/// answering cannot hold a menu read for the system default.
+fn bounded(element: Ax) -> Ax {
+    element.set_timeout(AX_MESSAGING_TIMEOUT_SECONDS);
+    element
 }
 
-/// Return the semantic menu children of an AX node. AppKit inserts an
-/// untitled `AXMenu` container between a menu-bar/submenu item and its items;
-/// callers express paths in visible labels, so that container is transparent.
-unsafe fn semantic_children(parent: AXUIElementRef) -> Vec<AXUIElementRef> {
-    let mut out = Vec::new();
-    for child in copy_children(parent) {
-        if copy_string_attr(child, "AXRole").as_deref() == Some("AXMenu") {
-            out.extend(copy_children(child));
-            CFRelease(child as CFTypeRef);
-        } else {
-            out.push(child);
-        }
-    }
-    out
+fn app_element(pid: i32) -> Result<Ax, String> {
+    Ax::app(pid)
+        .map(bounded)
+        .ok_or_else(|| "invoke_menu: target application is unavailable".into())
 }
 
 /// A menu title as paths compare it: trimmed, with three periods read as
@@ -133,13 +124,6 @@ fn missing_segment_error(depth: usize, prefix: &[String], titles: &[String]) -> 
     )
 }
 
-unsafe fn resolve_exact_prefix(
-    menu_bar: AXUIElementRef,
-    prefix: &[String],
-) -> Result<AXUIElementRef, String> {
-    resolve_prefix(menu_bar, prefix, None)
-}
-
 /// Upper bound on siblings inspected when matching or verifying an
 /// ellipsis-renamed shortcut item.
 const MAX_SHORTCUT_SIBLINGS: usize = MAX_ITEMS;
@@ -177,99 +161,66 @@ fn adds_ellipsis(previous: &str, current: &str) -> bool {
         && menu_title_key(current).strip_suffix('…') == Some(previous.as_str())
 }
 
-unsafe fn has_shortcut(item: AXUIElementRef, combo: &Combo) -> Option<bool> {
-    item_matches_combo(item, combo)
-}
-
+/// The item at `prefix` in the live menu bar of `app`. Every hop resolves from
+/// the app root again, because opening a menu can replace its AX objects.
 unsafe fn resolve_prefix(
-    menu_bar: AXUIElementRef,
+    app: &Ax,
     prefix: &[String],
     shortcut: Option<&Combo>,
-) -> Result<AXUIElementRef, String> {
-    let mut current = menu_bar;
-    let mut owns_current = false;
-
+) -> Result<Ax, String> {
+    if prefix.is_empty() {
+        return Err("invoke_menu: path is empty".into());
+    }
+    let mut current = copy_element_attr(**app, "AXMenuBar")
+        .map(bounded)
+        .ok_or("invoke_menu: target exposes no AXMenuBar")?;
     for (depth, segment) in prefix.iter().enumerate() {
-        let children = semantic_children(current);
-        if owns_current {
-            CFRelease(current as CFTypeRef);
-        }
-
+        let mut children = semantic_items(*current);
         let titles: Vec<String> = children
             .iter()
-            .map(|&child| copy_string_attr(child, "AXTitle").unwrap_or_default())
+            .map(|child| copy_string_attr(**child, "AXTitle").unwrap_or_default())
             .collect();
         let picked = match (pick_title(&titles, segment), shortcut) {
             (TitleMatch::None, Some(combo))
                 if depth + 1 == prefix.len() && children.len() <= MAX_SHORTCUT_SIBLINGS =>
             {
                 pick_shortcut(&titles, segment, |i| {
-                    set_messaging_timeout(children[i]);
-                    has_shortcut(children[i], combo)
+                    children[i].set_timeout(AX_MESSAGING_TIMEOUT_SECONDS);
+                    item_matches_combo(*children[i], combo)
                 })
             }
             (picked, _) => picked,
         };
-        let mut chosen = None;
-        for (index, child) in children.into_iter().enumerate() {
-            if matches!(picked, TitleMatch::One(i) if i == index) {
-                chosen = Some(child);
-            } else {
-                CFRelease(child as CFTypeRef);
+        current = match picked {
+            TitleMatch::One(index) => children.swap_remove(index),
+            TitleMatch::Ambiguous => {
+                return Err(format!("invoke_menu: path segment {depth} is ambiguous"))
             }
-        }
-
-        match (picked, chosen) {
-            (TitleMatch::One(_), Some(child)) => current = child,
-            (TitleMatch::Ambiguous, _) => {
-                return Err(format!("invoke_menu: path segment {depth} is ambiguous"));
-            }
-            _ => return Err(missing_segment_error(depth, prefix, &titles)),
-        }
-        owns_current = true;
+            TitleMatch::None => return Err(missing_segment_error(depth, prefix, &titles)),
+        };
     }
-
-    if owns_current {
-        Ok(current)
-    } else {
-        Err("invoke_menu: path is empty".into())
-    }
+    Ok(bounded(current))
 }
 
 /// Close the menu a failed path opened from the menu bar item `top` with
 /// AXCancel on that item's menu (which also ends its submenus), and read the
 /// result back from WindowServer's window list. Menu windows in
 /// `menus_before` were on screen before this call and do not count.
-unsafe fn close_opened_menu(
-    app: AXUIElementRef,
-    pid: i32,
-    top: &str,
-    menus_before: &[u32],
-) -> Option<bool> {
+unsafe fn close_opened_menu(app: &Ax, pid: i32, top: &str, menus_before: &[u32]) -> Option<bool> {
     // An action that reported an error can still open its menu a moment
     // later; give it the same settle time as a hop before looking.
     std::thread::sleep(Duration::from_millis(80));
     if crate::windows::new_menu_windows(pid, menus_before)? == 0 {
         return Some(true);
     }
-    let item = copy_element_attr(app, "AXMenuBar").and_then(|bar| {
-        set_messaging_timeout(bar);
-        let item = resolve_exact_prefix(bar, std::slice::from_ref(&top.to_owned())).ok();
-        CFRelease(bar as CFTypeRef);
-        item
-    });
-    let Some(item) = item else {
+    let Ok(item) = resolve_prefix(app, std::slice::from_ref(&top.to_owned()), None) else {
         return Some(false);
     };
-    set_messaging_timeout(item);
-    for child in copy_children(item) {
-        set_messaging_timeout(child);
-        if copy_string_attr(child, "AXRole").as_deref() == Some("AXMenu") {
-            let _ = perform_action(child, "AXCancel");
+    for child in copy_children(*item).into_iter().map(bounded) {
+        if copy_string_attr(*child, "AXRole").as_deref() == Some("AXMenu") {
+            let _ = perform_action(*child, "AXCancel");
         }
-        CFRelease(child as CFTypeRef);
     }
-    CFRelease(item as CFTypeRef);
     crate::windows::wait_for_new_menus_closed(pid, menus_before)
 }
 
@@ -295,12 +246,7 @@ fn choose_action(actions: &[String], final_segment: bool) -> Option<&'static str
 }
 
 unsafe fn invoke_path(pid: i32, path: &[String]) -> Result<(), String> {
-    let app = AXUIElementCreateApplication(pid);
-    if app.is_null() {
-        return Err("invoke_menu: target application is unavailable".into());
-    }
-    set_messaging_timeout(app);
-
+    let app = app_element(pid)?;
     // Whether this call pressed a menu item (a press that reports an error
     // can still open its menu), so a failure must close what it opened.
     let mut pressed = false;
@@ -309,34 +255,16 @@ unsafe fn invoke_path(pid: i32, path: &[String]) -> Result<(), String> {
     let menus_before = crate::windows::menu_window_ids(pid).unwrap_or_default();
     let result = (|| {
         for depth in 0..path.len() {
-            // Resolve from the live app root for every hop. Opening a menu can
-            // replace its AX objects and reorder unrelated snapshot indices.
-            let menu_bar = copy_element_attr(app, "AXMenuBar")
-                .ok_or_else(|| "invoke_menu: target exposes no AXMenuBar".to_owned())?;
-            set_messaging_timeout(menu_bar);
-            let target = resolve_exact_prefix(menu_bar, &path[..=depth]);
-            CFRelease(menu_bar as CFTypeRef);
-            let target = target?;
-            set_messaging_timeout(target);
-
-            if copy_bool_attr(target, "AXEnabled") == Some(false) {
-                CFRelease(target as CFTypeRef);
+            let target = resolve_prefix(&app, &path[..=depth], None)?;
+            if copy_bool_attr(*target, "AXEnabled") == Some(false) {
                 return Err(format!("invoke_menu: path segment {depth} is disabled"));
             }
-            let actions = copy_action_names(target);
-            let action = choose_action(&actions, depth + 1 == path.len()).ok_or_else(|| {
-                format!("invoke_menu: path segment {depth} has no usable native menu action")
-            });
-            let action = match action {
-                Ok(action) => action,
-                Err(error) => {
-                    CFRelease(target as CFTypeRef);
-                    return Err(error);
-                }
-            };
+            let action = choose_action(&copy_action_names(*target), depth + 1 == path.len())
+                .ok_or_else(|| {
+                    format!("invoke_menu: path segment {depth} has no usable native menu action")
+                })?;
             pressed = true;
-            let error = perform_action(target, action);
-            CFRelease(target as CFTypeRef);
+            let error = perform_action(*target, action);
             if error != kAXErrorSuccess {
                 return Err(format!(
                     "invoke_menu: native action for path segment {depth} failed with AX error {error}"
@@ -352,16 +280,13 @@ unsafe fn invoke_path(pid: i32, path: &[String]) -> Result<(), String> {
     // A failure after a hop opened a menu: close it, so the app is not left
     // tracking a menu (where the next menu command reports success and does
     // nothing).
-    let result = result.map_err(|error| {
+    result.map_err(|error| {
         if !pressed {
             return error;
         }
-        let closed = close_opened_menu(app, pid, &path[0], &menus_before);
+        let closed = close_opened_menu(&app, pid, &path[0], &menus_before);
         failure_after_press(error, &path[0], closed)
-    });
-
-    CFRelease(app as CFTypeRef);
-    result
+    })
 }
 
 fn select_frontmost_pid(
@@ -405,36 +330,18 @@ fn live_frontmost_app() -> Option<i32> {
 /// only the requested AX window, then require an exact focused-window readback
 /// before menu resolution proceeds.
 fn focus_ax_window(pid: i32, window_id: u32) -> Result<(), String> {
+    let app = app_element(pid)?;
     unsafe {
-        let app = AXUIElementCreateApplication(pid);
-        if app.is_null() {
-            return Err("invoke_menu: target application is unavailable".into());
-        }
-        set_messaging_timeout(app);
-
-        let mut target = None;
-        for window in copy_ax_windows(app) {
-            if target.is_none() && ax_get_window_id(window) == Some(window_id) {
-                target = Some(window);
-            } else {
-                CFRelease(window as CFTypeRef);
-            }
-        }
-        CFRelease(app as CFTypeRef);
-
-        let Some(target) = target else {
-            return Err("invoke_menu: target accessibility window is unavailable".into());
-        };
-        set_messaging_timeout(target);
-
+        let target = listed_window(*app, window_id)
+            .map(bounded)
+            .ok_or("invoke_menu: target accessibility window is unavailable")?;
         // SkyLight has requested native key status for this exact window. AX
         // raise/main/focus completes the corresponding visible and semantic
         // state; these writes remain best-effort for applications that expose
         // only a subset of the attributes.
-        let _ = perform_action(target, "AXRaise");
-        let _ = set_bool_attr_true(target, "AXMain");
-        let _ = set_bool_attr_true(target, "AXFocused");
-        CFRelease(target as CFTypeRef);
+        let _ = perform_action(*target, "AXRaise");
+        let _ = set_bool_attr_true(*target, "AXMain");
+        let _ = set_bool_attr_true(*target, "AXFocused");
     }
     Ok(())
 }
@@ -630,6 +537,12 @@ enum BackgroundPressError {
     },
 }
 
+impl From<String> for BackgroundPressError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
 /// Make `window_id` the app's key window before a background menu command.
 /// The returned scope hands key back when dropped; the caller keeps it only
 /// once the command was dispatched.
@@ -641,25 +554,19 @@ fn make_menu_window_key(
     if live_frontmost_app().or_else(crate::apps::frontmost_pid) == Some(pid) {
         return Ok(None);
     }
-    if let Some((focused, main)) = unsafe { read_live_menu_window_pair(pid) } {
-        match classify_menu_window(window_id, focused, main) {
-            MenuWindowStatus::Confirmed { .. } => return Ok(None),
-            MenuWindowStatus::BlockedBySheet {
-                focused: sheet,
-                main: main_id,
-            } => {
-                // An attached modal sheet holds focus over this window; refuse
-                // without posting key-window records that cannot move key off
-                // the sheet.
-                return Err(BackgroundPressError::UnboundWindow {
-                    requested: window_id,
-                    focused: Some(sheet),
-                    main: Some(main_id),
-                    confirmed: Some(sheet),
-                });
-            }
-            MenuWindowStatus::Other => {}
+    match live_menu_window_status(pid, window_id) {
+        MenuWindowStatus::Confirmed { .. } => return Ok(None),
+        // An attached modal sheet holds focus over this window; refuse without
+        // posting key-window records that cannot move key off the sheet.
+        MenuWindowStatus::BlockedBySheet { focused, main } => {
+            return Err(BackgroundPressError::UnboundWindow {
+                requested: window_id,
+                focused: Some(focused),
+                main: Some(main),
+                confirmed: Some(focused),
+            });
         }
+        MenuWindowStatus::Other => {}
     }
     match admission.admit(|| super::key_scope(pid, Some(window_id)))? {
         Ok(scope) => Ok(scope),
@@ -765,7 +672,7 @@ fn has_unique_shortcut_sibling(
 }
 
 unsafe fn check_shortcut(
-    item: AXUIElementRef,
+    item: &Ax,
     shortcut: Option<&Combo>,
     path: &mut [String],
 ) -> Result<(), BackgroundPressError> {
@@ -774,31 +681,24 @@ unsafe fn check_shortcut(
     };
     let changed = || BackgroundPressError::Other(SHORTCUT_CHANGED_ERROR.into());
     let last = path.last_mut().ok_or_else(changed)?;
-    let title = copy_string_attr(item, "AXTitle").ok_or_else(changed)?;
-    if has_shortcut(item, combo) != Some(true) {
+    let title = copy_string_attr(**item, "AXTitle").ok_or_else(changed)?;
+    if item_matches_combo(**item, combo) != Some(true) {
         return Err(changed());
     }
     if adds_ellipsis(last, &title) {
-        if copy_bool_attr(item, "AXEnabled") != Some(true) {
+        if copy_bool_attr(**item, "AXEnabled") != Some(true) {
             return Err(changed());
         }
         // Another item can acquire the shortcut while this one is enabling.
-        let parent = copy_element_attr(item, "AXParent").ok_or_else(changed)?;
-        set_messaging_timeout(parent);
-        let siblings = copy_children_limited(parent, MAX_SHORTCUT_SIBLINGS + 1);
-        CFRelease(parent as CFTypeRef);
-        let unique = has_unique_shortcut_sibling(siblings.len(), MAX_SHORTCUT_SIBLINGS, |index| {
-            let sibling = siblings[index];
-            set_messaging_timeout(sibling);
-            (
-                CFEqual(sibling as CFTypeRef, item as CFTypeRef) != 0,
-                has_shortcut(sibling, combo),
-            )
-        });
-        for sibling in siblings {
-            CFRelease(sibling as CFTypeRef);
-        }
-        if !unique {
+        let parent = copy_element_attr(**item, "AXParent")
+            .map(bounded)
+            .ok_or_else(changed)?;
+        let siblings = copy_children_limited(*parent, MAX_SHORTCUT_SIBLINGS + 1);
+        if !has_unique_shortcut_sibling(siblings.len(), MAX_SHORTCUT_SIBLINGS, |index| {
+            let sibling = &siblings[index];
+            sibling.set_timeout(AX_MESSAGING_TIMEOUT_SECONDS);
+            (sibling == item, item_matches_combo(**sibling, combo))
+        }) {
             return Err(changed());
         }
         *last = title;
@@ -894,14 +794,6 @@ fn require_menu_window(
     }
 }
 
-/// Adopt an already-retained (`+1`) `AXUIElementRef` into a [`RetainedElement`]
-/// so every exit path releases it.
-unsafe fn adopt_ax(element: AXUIElementRef) -> RetainedElement {
-    let retained = RetainedElement::retain(element as usize);
-    CFRelease(element as CFTypeRef);
-    retained
-}
-
 /// Resolve `AXFocusedWindow` against `AXMainWindow`, returning `None` when
 /// `own` is unreadable and keeping `own` intact so an unmapped `AXSheet` never
 /// collapses into its parent window's ID.
@@ -925,41 +817,22 @@ fn resolve_focused_menu_window(
 
 /// Read `AXFocusedWindow` (with verified sheet ancestry when it differs from
 /// `AXMainWindow`) and `AXMainWindow` from `app` under bounded AX timeouts.
-unsafe fn read_live_menu_window_pair_from_app(
-    app: AXUIElementRef,
-) -> (Option<AxWindowId>, Option<u32>) {
-    let main = copy_element_attr(app, "AXMainWindow").and_then(|window| {
-        let retained = adopt_ax(window);
-        let ptr = retained.as_ptr() as AXUIElementRef;
-        set_messaging_timeout(ptr);
-        ax_get_window_id(ptr)
-    });
-    let focused = copy_element_attr(app, "AXFocusedWindow").and_then(|window| {
-        let retained = adopt_ax(window);
-        let ptr = retained.as_ptr() as AXUIElementRef;
-        set_messaging_timeout(ptr);
-        resolve_focused_menu_window(ax_get_window_id(ptr), main, || {
-            owning_window_id_with_timeout(ptr, AX_MESSAGING_TIMEOUT_SECONDS)
+unsafe fn read_live_menu_window_pair(app: &Ax) -> (Option<AxWindowId>, Option<u32>) {
+    let window = |name| copy_element_attr(**app, name).map(bounded);
+    let main = window("AXMainWindow").and_then(|window| ax_get_window_id(*window));
+    let focused = window("AXFocusedWindow").and_then(|window| {
+        resolve_focused_menu_window(ax_get_window_id(*window), main, || {
+            owning_window_id_with_timeout(*window, AX_MESSAGING_TIMEOUT_SECONDS)
         })
     });
     (focused, main)
 }
 
-unsafe fn read_live_menu_window_pair(pid: i32) -> Option<(Option<AxWindowId>, Option<u32>)> {
-    let app = AXUIElementCreateApplication(pid);
-    if app.is_null() {
-        return None;
-    }
-    let retained = adopt_ax(app);
-    let ptr = retained.as_ptr() as AXUIElementRef;
-    set_messaging_timeout(ptr);
-    Some(read_live_menu_window_pair_from_app(ptr))
-}
-
 /// Inspect `pid`'s live focused/main menu context for `window_id` under
 /// bounded AX timeouts.
 pub(super) fn live_menu_window_status(pid: i32, window_id: u32) -> MenuWindowStatus {
-    unsafe { read_live_menu_window_pair(pid) }.map_or(MenuWindowStatus::Other, |(focused, main)| {
+    app_element(pid).map_or(MenuWindowStatus::Other, |app| {
+        let (focused, main) = unsafe { read_live_menu_window_pair(&app) };
         classify_menu_window(window_id, focused, main)
     })
 }
@@ -987,11 +860,8 @@ pub(super) async fn refuse_blocked_by_sheet(
     )
 }
 
-unsafe fn require_live_menu_window(
-    app: AXUIElementRef,
-    requested: u32,
-) -> Result<(), BackgroundPressError> {
-    let (focused, main) = read_live_menu_window_pair_from_app(app);
+unsafe fn require_live_menu_window(app: &Ax, requested: u32) -> Result<(), BackgroundPressError> {
+    let (focused, main) = read_live_menu_window_pair(app);
     require_menu_window(requested, focused, main)
 }
 
@@ -1082,129 +952,57 @@ unsafe fn invoke_path_in_background(
     admission: &PressAdmission,
     menu_left_open: &mut bool,
 ) -> Result<PressedItem, BackgroundPressError> {
-    let app = AXUIElementCreateApplication(pid);
-    if app.is_null() {
-        return Err(BackgroundPressError::Other(
-            "invoke_menu: target application is unavailable".into(),
-        ));
-    }
-    set_messaging_timeout(app);
-    if let Err(error) = require_live_menu_window(app, window_id) {
-        CFRelease(app as CFTypeRef);
-        return Err(error);
-    }
-    let menu_bar = copy_element_attr(app, "AXMenuBar");
-    CFRelease(app as CFTypeRef);
-    let menu_bar = menu_bar.ok_or_else(|| {
-        BackgroundPressError::Other("invoke_menu: target exposes no AXMenuBar".to_owned())
-    })?;
-    set_messaging_timeout(menu_bar);
-    let target = resolve_prefix(menu_bar, path, shortcut);
-    CFRelease(menu_bar as CFTypeRef);
-    let target = target.map_err(BackgroundPressError::Other)?;
-    set_messaging_timeout(target);
-    let is_save = item_is_save(target);
-    let mut primed = false;
+    let app = app_element(pid)?;
+    require_live_menu_window(&app, window_id)?;
+    let target = resolve_prefix(&app, path, shortcut)?;
+    let is_save = item_is_save(*target);
     // The activation record may have gone out even when a later make-key
     // record failed, so the defocus is owed whenever the records were tried.
     let mut records_tried = false;
     // Menu windows on screen before this call opened any, once it does.
     let mut menus_before: Option<Vec<u32>> = None;
     let result = (|| {
+        let mut primed = false;
         // Preserve enablement priming for an already-bound document. The
         // context check above prevents this from switching to a sibling after
         // resolving that sibling's menu; the check below revalidates dispatch.
-        if copy_bool_attr(target, "AXEnabled") == Some(false) && !admission.is_cancelled() {
+        if copy_bool_attr(*target, "AXEnabled") == Some(false) && !admission.is_cancelled() {
             // Path lookup is several AX round trips: confirm the window is
             // still the menu context before the records, so they never make
             // a window key that the check below would then accept.
-            let app = AXUIElementCreateApplication(pid);
-            if app.is_null() {
-                return Err(BackgroundPressError::Other(
-                    "invoke_menu: target application is unavailable".into(),
-                ));
-            }
-            set_messaging_timeout(app);
-            let bound = require_live_menu_window(app, window_id);
-            CFRelease(app as CFTypeRef);
-            bound?;
-            let posted = admission.admit(|| {
+            require_live_menu_window(&app, window_id)?;
+            primed = admission.admit(|| {
                 records_tried = true;
                 crate::input::skylight::post_window_key_records(pid, None, window_id)
             })?;
-            if posted {
-                primed = true;
-                wait_until_enabled(target);
+            if primed {
+                wait_until_enabled(*target);
             }
         }
-        let enabled = copy_bool_attr(target, "AXEnabled") != Some(false);
-        if enabled {
-            check_shortcut(target, shortcut, path)?;
-        } else if !primed {
-            return Err(disabled_in_background(path, is_save));
-        }
-        // Revalidate after path resolution, immediately before the menu opens
-        // or the item is pressed. Never fix a mismatch by silently switching
-        // documents.
-        let app = AXUIElementCreateApplication(pid);
-        if app.is_null() {
-            return Err(BackgroundPressError::Other(
-                "invoke_menu: target application is unavailable before dispatch".into(),
-            ));
-        }
-        set_messaging_timeout(app);
-        let bound = (|| -> Result<Option<&'static str>, BackgroundPressError> {
-            require_live_menu_window(app, window_id)?;
-            if !enabled {
-                return Ok(None);
+        let opened_menus = copy_bool_attr(*target, "AXEnabled") == Some(false);
+        if !opened_menus {
+            check_shortcut(&target, shortcut, path)?;
+            press_final_item(&app, window_id, &target, admission)?;
+        } else {
+            if !primed {
+                return Err(disabled_in_background(path, is_save));
             }
-            let actions = copy_action_names(target);
-            let action = choose_action(&actions, true).ok_or_else(|| {
-                BackgroundPressError::Other(
-                    "invoke_menu: the final menu item has no usable native menu action".to_owned(),
-                )
-            })?;
-            // The action query is an AX round trip: re-read the context after
-            // it, immediately before the press.
-            require_live_menu_window(app, window_id)?;
-            Ok(Some(action))
-        })();
-        CFRelease(app as CFTypeRef);
-        let Some(action) = bound? else {
+            // Never fix a mismatch by silently switching documents.
+            require_live_menu_window(&app, window_id)?;
             menus_before = Some(crate::windows::menu_window_ids(pid).unwrap_or_default());
-            return match press_in_opened_menus(pid, window_id, path, shortcut, admission)? {
-                true => Ok(PressedItem {
-                    is_save,
-                    opened_menus: true,
-                }),
-                false => Err(disabled_in_background(path, is_save)),
-            };
-        };
-        let error = admission.admit(|| perform_action(target, action))?;
-        if error != kAXErrorSuccess {
-            return Err(BackgroundPressError::Other(format!(
-                "invoke_menu: native action for the final menu item failed with AX error {error}"
-            )));
+            if !press_in_opened_menus(&app, window_id, path, shortcut, admission)? {
+                return Err(disabled_in_background(path, is_save));
+            }
         }
         Ok(PressedItem {
             is_save,
-            opened_menus: false,
+            opened_menus,
         })
     })();
-    CFRelease(target as CFTypeRef);
     if let Some(before) = menus_before {
         // The press closes the menu; a disabled item or a failure leaves it
         // open on the user's screen.
-        let app = AXUIElementCreateApplication(pid);
-        let closed = if app.is_null() {
-            None
-        } else {
-            set_messaging_timeout(app);
-            let closed = close_opened_menu(app, pid, &path[0], &before);
-            CFRelease(app as CFTypeRef);
-            closed
-        };
-        *menu_left_open = closed != Some(true);
+        *menu_left_open = close_opened_menu(&app, pid, &path[0], &before) != Some(true);
     }
     if records_tried {
         // The app still believes it is active; tell it otherwise so it does
@@ -1213,6 +1011,28 @@ unsafe fn invoke_path_in_background(
         defocus_if_still_background(pid, window_id);
     }
     result
+}
+
+/// Press the final item. The action query is an AX round trip, and a wait for
+/// the item can outlast a document closing or key moving to a sibling, so the
+/// window context is read again immediately before the press.
+unsafe fn press_final_item(
+    app: &Ax,
+    window_id: u32,
+    item: &Ax,
+    admission: &PressAdmission,
+) -> Result<(), BackgroundPressError> {
+    let action = choose_action(&copy_action_names(**item), true).ok_or_else(|| {
+        "invoke_menu: the final menu item has no usable native menu action".to_owned()
+    })?;
+    require_live_menu_window(app, window_id)?;
+    let error = admission.admit(|| perform_action(**item, action))?;
+    if error != kAXErrorSuccess {
+        return Err(BackgroundPressError::Other(format!(
+            "invoke_menu: native action for the final menu item failed with AX error {error}"
+        )));
+    }
+    Ok(())
 }
 
 fn disabled_in_background(path: &[String], is_save: bool) -> BackgroundPressError {
@@ -1226,11 +1046,9 @@ fn disabled_in_background(path: &[String], is_save: bool) -> BackgroundPressErro
 }
 
 unsafe fn wait_until_enabled(item: AXUIElementRef) {
-    let mut waited = Duration::ZERO;
-    while waited < ENABLE_WAIT && copy_bool_attr(item, "AXEnabled") == Some(false) {
-        std::thread::sleep(ENABLE_POLL);
-        waited += ENABLE_POLL;
-    }
+    poll_until(ENABLE_WAIT, ENABLE_POLL, || {
+        (copy_bool_attr(item, "AXEnabled") != Some(false)).then_some(())
+    });
 }
 
 /// Whether `item` opens a menu: a menu bar item, or a menu item that holds a
@@ -1238,14 +1056,9 @@ unsafe fn wait_until_enabled(item: AXUIElementRef) {
 unsafe fn opens_menu(item: AXUIElementRef) -> bool {
     match copy_string_attr(item, "AXRole").as_deref() {
         Some("AXMenuBarItem") => true,
-        Some("AXMenuItem") => {
-            let mut submenu = false;
-            for child in copy_children(item) {
-                submenu |= copy_string_attr(child, "AXRole").as_deref() == Some("AXMenu");
-                CFRelease(child as CFTypeRef);
-            }
-            submenu
-        }
+        Some("AXMenuItem") => copy_children(item)
+            .iter()
+            .any(|child| copy_string_attr(**child, "AXRole").as_deref() == Some("AXMenu")),
         _ => false,
     }
 }
@@ -1291,139 +1104,70 @@ fn submenu_level_is_disabled(
 /// whatever menu is left open. Each opening and the press are admitted
 /// separately, and the window context is re-read right before the press.
 unsafe fn press_in_opened_menus(
-    pid: i32,
+    app: &Ax,
     window_id: u32,
     path: &mut [String],
     shortcut: Option<&Combo>,
     admission: &PressAdmission,
 ) -> Result<bool, BackgroundPressError> {
-    let app = AXUIElementCreateApplication(pid);
-    if app.is_null() {
-        return Err(BackgroundPressError::Other(
-            "invoke_menu: target application is unavailable".into(),
-        ));
-    }
-    set_messaging_timeout(app);
-    // Resolve from the live app root for every hop: opening a menu can
-    // replace its AX objects.
-    let resolve = |prefix: &[String],
-                   combo: Option<&Combo>|
-     -> Result<AXUIElementRef, BackgroundPressError> {
-        let menu_bar = copy_element_attr(app, "AXMenuBar").ok_or_else(|| {
-            BackgroundPressError::Other("invoke_menu: target exposes no AXMenuBar".to_owned())
-        })?;
-        set_messaging_timeout(menu_bar);
-        let item = resolve_prefix(menu_bar, prefix, combo);
-        CFRelease(menu_bar as CFTypeRef);
-        let item = item.map_err(BackgroundPressError::Other)?;
-        set_messaging_timeout(item);
-        Ok(item)
-    };
-    let result = (|| {
-        for depth in 0..path.len().saturating_sub(1) {
-            let level = resolve(&path[..=depth], None)?;
-            let is_menu = opens_menu(level);
-            // Inside an already-opened parent menu (`depth > 0`), AppKit has
-            // validated `level`. Check the window context before treating a
-            // disabled submenu (such as Edit > Find while a modal sheet is
-            // open) as `Disabled`, so a focus mismatch still fails with
-            // `window_not_key`.
-            if depth > 0
-                && submenu_level_is_disabled(
-                    is_menu,
-                    depth,
-                    copy_bool_attr(level, "AXEnabled"),
-                    false,
-                )
-            {
-                CFRelease(level as CFTypeRef);
-                require_live_menu_window(app, window_id)?;
-                return Ok(false);
-            }
-            let actions = copy_action_names(level);
-            // Opening a menu can replace its children: only open an item
-            // that still opens a menu, so a same-titled command that took
-            // its place is never pressed, and only for the requested window.
-            let opened = if is_menu {
-                require_live_menu_window(app, window_id).and_then(|()| {
-                    admission.admit(|| {
-                        choose_action(&actions, false)
-                            .is_some_and(|action| perform_action(level, action) == kAXErrorSuccess)
-                    })
-                })
-            } else {
-                Ok(false)
-            };
-            let disabled = matches!(opened, Ok(false))
-                && submenu_level_is_disabled(
-                    is_menu,
-                    depth,
-                    copy_bool_attr(level, "AXEnabled"),
-                    true,
-                );
-            CFRelease(level as CFTypeRef);
-            if !opened? {
-                if disabled {
-                    return Ok(false);
-                }
-                return Err(BackgroundPressError::Other(format!(
-                    "invoke_menu: path segment {depth} could not be opened in the background"
-                )));
-            }
-            std::thread::sleep(Duration::from_millis(80));
-        }
-        let item = resolve(path, shortcut)?;
-        wait_until_enabled(item);
-        let pressed = (|| {
-            if !verify_opened_item_before_press(copy_bool_attr(item, "AXEnabled"), || {
-                check_shortcut(item, shortcut, path)
-            })? {
-                return Ok(false);
-            }
-            let actions = copy_action_names(item);
-            let action = choose_action(&actions, true).ok_or_else(|| {
-                BackgroundPressError::Other(
-                    "invoke_menu: the final menu item has no usable native menu action".to_owned(),
-                )
-            })?;
-            // The wait above can outlast a document closing or key moving to
-            // a sibling: re-read the context immediately before the press.
+    for depth in 0..path.len().saturating_sub(1) {
+        let level = resolve_prefix(app, &path[..=depth], None)?;
+        let is_menu = opens_menu(*level);
+        let disabled = |open_failed| {
+            submenu_level_is_disabled(
+                is_menu,
+                depth,
+                copy_bool_attr(*level, "AXEnabled"),
+                open_failed,
+            )
+        };
+        // Inside an already-opened parent menu (`depth > 0`), AppKit has
+        // validated `level`. Check the window context before treating a
+        // disabled submenu (such as Edit > Find while a modal sheet is
+        // open) as `Disabled`, so a focus mismatch still fails with
+        // `window_not_key`.
+        if depth > 0 && disabled(false) {
             require_live_menu_window(app, window_id)?;
-            match admission.admit(|| perform_action(item, action))? {
-                error if error == kAXErrorSuccess => Ok(true),
-                error => Err(BackgroundPressError::Other(format!(
-                    "invoke_menu: native action for the final menu item failed with AX error \
-                     {error}"
-                ))),
+            return Ok(false);
+        }
+        // Opening a menu can replace its children: only open an item
+        // that still opens a menu, so a same-titled command that took
+        // its place is never pressed, and only for the requested window.
+        let mut opened = false;
+        if is_menu {
+            let action = choose_action(&copy_action_names(*level), false);
+            require_live_menu_window(app, window_id)?;
+            opened = admission.admit(|| {
+                action.is_some_and(|action| perform_action(*level, action) == kAXErrorSuccess)
+            })?;
+        }
+        if !opened {
+            if disabled(true) {
+                return Ok(false);
             }
-        })();
-        CFRelease(item as CFTypeRef);
-        pressed
-    })();
-    CFRelease(app as CFTypeRef);
-    result
+            return Err(BackgroundPressError::Other(format!(
+                "invoke_menu: path segment {depth} could not be opened in the background"
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    let item = resolve_prefix(app, path, shortcut)?;
+    wait_until_enabled(*item);
+    let enabled = copy_bool_attr(*item, "AXEnabled");
+    if !verify_opened_item_before_press(enabled, || check_shortcut(&item, shortcut, path))? {
+        return Ok(false);
+    }
+    press_final_item(app, window_id, &item, admission)?;
+    Ok(true)
 }
 
 /// The file behind a document window (its `AXDocument` URL), if any.
 fn document_path_of_window(pid: i32, window_id: u32) -> Option<std::path::PathBuf> {
-    unsafe {
-        let app = AXUIElementCreateApplication(pid);
-        if app.is_null() {
-            return None;
-        }
-        set_messaging_timeout(app);
-        let mut url = None;
-        // `AXWindows` omits a window on another Space; the probe recovers it.
-        for window in copy_ax_windows_including(app, pid, window_id) {
-            if url.is_none() && ax_get_window_id(window) == Some(window_id) {
-                url = copy_string_attr(window, "AXDocument");
-            }
-            CFRelease(window as CFTypeRef);
-        }
-        CFRelease(app as CFTypeRef);
-        url.as_deref()
-            .and_then(crate::apple_events::file_url_to_path)
-    }
+    let app = app_element(pid).ok()?;
+    // `AXWindows` omits a window on another Space; the probe recovers it.
+    let window = unsafe { window_of_app(*app, pid, window_id) }?;
+    let url = unsafe { copy_string_attr(*window, "AXDocument") }?;
+    crate::apple_events::file_url_to_path(&url)
 }
 
 /// How a background menu command was asked for, so the result can say it.

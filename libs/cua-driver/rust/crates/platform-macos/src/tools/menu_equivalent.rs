@@ -4,22 +4,19 @@
 //! Find the menu item a key combination stands for.
 //!
 //! Background key events reach a window's views but never its app's menu key
-//! equivalents (see `input::keyboard::press_key_no_auth`). A background
-//! `cmd+s` to TextEdit was reported as "Pressed" and saved nothing, and a
+//! equivalents. A background `cmd+s` to TextEdit was reported as "Pressed" and saved nothing, and a
 //! background `press_key` with `cmd+a` was silently dropped (#7892). When a
 //! combo is a menu item's key equivalent, `press_key` acts on that
 //! menu item through accessibility instead, or refuse when macOS keeps the item
 //! disabled in the background.
 
-use core_foundation::base::{CFRelease, CFTypeRef};
 use cua_driver_core::protocol::ToolResult;
 use serde_json::Value;
 
 use crate::apps;
 use crate::ax::bindings::{
     copy_bool_attr, copy_children, copy_element_attr, copy_number_attr_checked, copy_string_attr,
-    kAXErrorAttributeUnsupported, kAXErrorNoValue, AXError, AXUIElementCreateApplication,
-    AXUIElementRef, AXUIElementSetMessagingTimeout,
+    kAXErrorAttributeUnsupported, kAXErrorNoValue, AXError, AXUIElementRef, Ax,
 };
 
 /// `kAXMenuItemModifier*` bits of `AXMenuItemCmdModifiers`.
@@ -159,39 +156,29 @@ pub(super) struct MenuMatch {
 /// Apple menu is skipped: its commands belong to the system.
 pub(super) fn find(pid: i32, combo: &Combo) -> Option<MenuMatch> {
     unsafe {
-        let app = AXUIElementCreateApplication(pid);
-        if app.is_null() {
-            return None;
-        }
-        let _ = AXUIElementSetMessagingTimeout(app, 1.0);
-        let bar = copy_element_attr(app, "AXMenuBar");
-        CFRelease(app as CFTypeRef);
-        let bar = bar?;
+        let bar = copy_element_attr(*Ax::app_within(pid, 1.0)?, "AXMenuBar")?;
         let mut found: Option<MenuMatch> = None;
         let mut budget = MAX_ITEMS;
-        for (index, top) in semantic_items(bar).into_iter().enumerate() {
-            let title = copy_string_attr(top, "AXTitle").unwrap_or_default();
+        for (index, top) in semantic_items(*bar).into_iter().enumerate() {
+            let title = copy_string_attr(*top, "AXTitle").unwrap_or_default();
             if index > 0 || title != "Apple" {
-                search(top, vec![title], combo, &mut found, &mut budget, 0);
+                search(*top, vec![title], combo, &mut found, &mut budget, 0);
             }
-            CFRelease(top as CFTypeRef);
             if found.as_ref().is_some_and(|m| m.enabled) {
                 break;
             }
         }
-        CFRelease(bar as CFTypeRef);
         found
     }
 }
 
 /// The items under a menu bar item or submenu item (through the untitled
 /// `AXMenu` container AppKit puts between them).
-unsafe fn semantic_items(parent: AXUIElementRef) -> Vec<AXUIElementRef> {
+pub(super) unsafe fn semantic_items(parent: AXUIElementRef) -> Vec<Ax> {
     let mut out = Vec::new();
     for child in copy_children(parent) {
-        if copy_string_attr(child, "AXRole").as_deref() == Some("AXMenu") {
-            out.extend(copy_children(child));
-            CFRelease(child as CFTypeRef);
+        if copy_string_attr(*child, "AXRole").as_deref() == Some("AXMenu") {
+            out.extend(copy_children(*child));
         } else {
             out.push(child);
         }
@@ -209,30 +196,25 @@ unsafe fn search(
 ) {
     for item in semantic_items(parent) {
         if *budget == 0 || found.as_ref().is_some_and(|m| m.enabled) {
-            CFRelease(item as CFTypeRef);
-            continue;
+            return;
         }
         *budget -= 1;
-        let title = copy_string_attr(item, "AXTitle").unwrap_or_default();
-        let cmd_char = copy_string_attr(item, "AXMenuItemCmdChar").unwrap_or_default();
+        let title = copy_string_attr(*item, "AXTitle").unwrap_or_default();
+        let cmd_char = copy_string_attr(*item, "AXMenuItemCmdChar").unwrap_or_default();
         if !cmd_char.is_empty() {
-            if combo.matches_with_modifiers(&cmd_char, || copy_cmd_modifiers(item)) == Some(true) {
-                let enabled = copy_bool_attr(item, "AXEnabled") != Some(false);
+            if combo.matches_with_modifiers(&cmd_char, || copy_cmd_modifiers(*item)) == Some(true) {
+                let enabled = copy_bool_attr(*item, "AXEnabled") != Some(false);
                 if found.is_none() || enabled {
-                    let mut item_path = path.clone();
-                    item_path.push(title.clone());
-                    *found = Some(MenuMatch {
-                        path: item_path,
-                        enabled,
-                    });
+                    let mut path = path.clone();
+                    path.push(title);
+                    *found = Some(MenuMatch { path, enabled });
                 }
             }
         } else if depth < 2 && !title.is_empty() {
             let mut sub_path = path.clone();
             sub_path.push(title);
-            search(item, sub_path, combo, found, budget, depth + 1);
+            search(*item, sub_path, combo, found, budget, depth + 1);
         }
-        CFRelease(item as CFTypeRef);
     }
 }
 

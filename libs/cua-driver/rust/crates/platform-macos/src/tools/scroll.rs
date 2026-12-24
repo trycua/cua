@@ -3,8 +3,8 @@
 
 #[cfg(test)]
 use async_trait::async_trait;
-use core_foundation::base::{CFRelease, CFTypeRef};
 use cua_driver_contract::{ScrollBy, ScrollDirection};
+use cua_driver_core::background_input::BackgroundAction;
 use cua_driver_core::desktop_state::{spawn_blocking, Dispatch};
 use cua_driver_core::protocol::ToolResult;
 #[cfg(test)]
@@ -16,10 +16,12 @@ use std::sync::Arc;
 
 use crate::ax::bindings::{
     copy_children, copy_element_attr, copy_string_attr, kAXErrorSuccess, perform_action,
-    AXUIElementRef,
+    AXUIElementRef, Ax,
 };
 use crate::focus_guard;
+use crate::input::mouse::Aim;
 use crate::window_change_detector::WindowChangeDetector;
+use crate::windows::window_bounds_by_id;
 
 #[cfg(test)]
 use super::ToolState;
@@ -32,8 +34,8 @@ const WHEEL_STEP_PAGE_PX: i32 = 600;
 const SCROLL_PRE_FOCUS_SETTLE: std::time::Duration = std::time::Duration::from_millis(30);
 const SCROLL_KEY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
 
-fn keyboard_fallback_action() -> cua_driver_core::background_input::BackgroundAction {
-    super::window_keyboard_action(cua_driver_core::background_input::BackgroundAction::GenericKey)
+fn keyboard_fallback_action() -> BackgroundAction {
+    super::window_keyboard_action(BackgroundAction::GenericKey)
 }
 
 /// Run `work` while keeping `scope` and `lease` alive, dropping `scope`
@@ -121,16 +123,37 @@ fn send_background_scroll_keystrokes(
     )
 }
 
-/// Resolved pixel-wheel target in screen space, plus optional window-local
-/// stamp + window id for backgrounded delivery.
+/// Where a targeted wheel goes.
 struct WheelTarget {
-    screen_x: f64,
-    screen_y: f64,
-    win_local: Option<(f64, f64)>,
-    wid: Option<u32>,
+    aim: Aim,
     /// Element screen rect `[x, y, w, h]` for the cursor glide; `None` for
     /// pixel targets.
     rect: Option<[f64; 4]>,
+}
+
+/// The exact-window gate of one background scroll. It keeps the per-pid
+/// mutation lease from the first action it admits, and proves the target again
+/// for each later one.
+struct Gate {
+    pid: i32,
+    /// `None` when nothing is gated: foreground delivery, or no window.
+    window: Option<u32>,
+    element: Option<usize>,
+    lease: Option<super::BackgroundMutationLease>,
+}
+
+impl Gate {
+    async fn admit(&mut self, action: BackgroundAction) -> Result<(), ToolResult> {
+        let Some(wid) = self.window else {
+            return Ok(());
+        };
+        if let Some(lease) = &self.lease {
+            return lease.gate_again(wid, self.element, action).await;
+        }
+        let gate = super::gate_background_window_action(self.pid, wid, self.element, action);
+        self.lease = Some(gate.await?);
+        Ok(())
+    }
 }
 
 /// Wheel point for an element: the center of its part inside the window, or
@@ -272,73 +295,36 @@ impl super::backend::Native {
                 || (chromium_browser && !wheel_reaches_window(pid, window_id)));
         let pre_focus_ptr: Option<usize> = pre_focus_guard.as_ref().map(|g| g.as_ptr());
 
-        let mut _mutation_lease: Option<super::BackgroundMutationLease> = None;
+        let mut gate = Gate {
+            pid,
+            window: window_id.filter(|_| !delivery_mode.is_foreground()),
+            element: pre_focus_ptr,
+            lease: None,
+        };
 
         // AppKit exposes vertical scroll-bar buttons beneath the text area's
         // AXScrollArea parent. Pressing those controls is a true
         // background-safe scroll: no activation, z-order change, or cursor move.
         if matches!(direction, "up" | "down") {
             if let (Some(element_guard), Some(wid)) = (pre_focus_guard.clone(), window_id) {
-                if !delivery_mode.is_foreground() {
-                    if let Some(lease) = _mutation_lease.as_ref() {
-                        if let Err(refusal_result) = lease
-                            .gate_again(
-                                wid,
-                                pre_focus_ptr,
-                                cua_driver_core::background_input::BackgroundAction::AxSemantic,
-                            )
-                            .await
-                        {
-                            return refusal_result;
-                        }
-                    } else {
-                        match super::gate_background_window_action(
-                            pid,
-                            wid,
-                            pre_focus_ptr,
-                            cua_driver_core::background_input::BackgroundAction::AxSemantic,
-                        )
-                        .await
-                        {
-                            Ok(lease) => _mutation_lease = Some(lease),
-                            Err(refusal_result) => return refusal_result,
-                        }
-                    }
+                if let Err(refusal) = gate.admit(BackgroundAction::AxSemantic).await {
+                    return refusal;
                 }
                 let foreground = delivery_mode.is_foreground();
                 let ax_result = spawn_blocking(move || -> anyhow::Result<(bool, bool)> {
-                    if foreground {
-                        let mut delivered = false;
-                        let fronted = crate::input::skylight::with_foreground_assist(
-                            pid as libc::pid_t,
-                            wid,
-                            || {
-                                delivered = unsafe {
-                                    scroll_native_text_area(
-                                        element_guard.as_ptr() as AXUIElementRef,
-                                        direction,
-                                        by,
-                                        amount,
-                                    )
-                                };
-                                std::thread::sleep(std::time::Duration::from_millis(100));
-                                Ok(())
-                            },
-                        )?;
-                        Ok((delivered, fronted))
-                    } else {
-                        Ok((
-                            unsafe {
-                                scroll_native_text_area(
-                                    element_guard.as_ptr() as AXUIElementRef,
-                                    direction,
-                                    by,
-                                    amount,
-                                )
-                            },
-                            false,
-                        ))
+                    let element = element_guard.as_ptr() as AXUIElementRef;
+                    let scroll =
+                        || unsafe { scroll_native_text_area(element, direction, by, amount) };
+                    if !foreground {
+                        return Ok((scroll(), false));
                     }
+                    let mut delivered = false;
+                    let fronted = crate::input::skylight::with_foreground_assist(pid, wid, || {
+                        delivered = scroll();
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                        Ok(())
+                    })?;
+                    Ok((delivered, fronted))
                 })
                 .await;
                 match ax_result {
@@ -376,38 +362,9 @@ impl super::backend::Native {
             // cached element still belongs to the exact requested window before
             // AXScrollToVisible for every direction, then keep the lease for the
             // stricter pointer revalidation below.
-            let semantic_gate = if !delivery_mode.is_foreground() {
-                if let Some(wid) = window_id {
-                    if let Some(lease) = _mutation_lease.as_ref() {
-                        lease
-                            .gate_again(
-                                wid,
-                                Some(element_ptr),
-                                cua_driver_core::background_input::BackgroundAction::AxSemantic,
-                            )
-                            .await
-                    } else {
-                        match super::gate_background_window_action(
-                            pid,
-                            wid,
-                            Some(element_ptr),
-                            cua_driver_core::background_input::BackgroundAction::AxSemantic,
-                        )
-                        .await
-                        {
-                            Ok(lease) => {
-                                _mutation_lease = Some(lease);
-                                Ok(())
-                            }
-                            Err(refusal) => Err(refusal),
-                        }
-                    }
-                } else {
-                    Ok(())
-                }
-            } else {
-                Ok(())
-            };
+            if let Err(refusal) = gate.admit(BackgroundAction::AxSemantic).await {
+                return refusal;
+            }
             // Element path: wheel at the center of the element's part inside the
             // window. Both AX coordinates and window bounds are logical top-left
             // points, so no Retina scaling is needed here.
@@ -420,7 +377,6 @@ impl super::backend::Native {
                 // reveal the target before taking the screen-space center;
                 // otherwise the wheel is posted outside the rendered window
                 // and nested overflow regions never receive it.
-                semantic_gate?;
                 unsafe {
                     crate::ax::bindings::perform_action(
                         element_ptr as AXUIElementRef,
@@ -431,34 +387,30 @@ impl super::backend::Native {
                 let rect = unsafe {
                     crate::ax::bindings::element_screen_rect(element_ptr as AXUIElementRef)
                 };
-                let bounds = wid.and_then(crate::windows::window_bounds_by_id);
+                let bounds = wid.and_then(window_bounds_by_id);
                 let window = bounds.as_ref().map(|b| [b.x, b.y, b.width, b.height]);
-                Ok(rect.map(|rect| {
-                    let (cx, cy) = element_wheel_point(rect, window);
-                    let win_local = bounds.as_ref().map(|b| (cx - b.x, cy - b.y));
+                rect.map(|rect| {
+                    let point = element_wheel_point(rect, window);
+                    let aim = match wid.zip(bounds.as_ref()) {
+                        Some((wid, bounds)) => Aim::over(wid, point, bounds),
+                        None => Aim::desktop(point.0, point.1),
+                    };
                     WheelTarget {
-                        screen_x: cx,
-                        screen_y: cy,
-                        win_local,
-                        wid,
+                        aim,
                         rect: Some(rect),
                     }
-                }))
+                })
             });
-            match target_task.await {
-                Ok(Ok(target)) => target,
-                Ok(Err(refusal)) => return refusal,
-                Err(_) => None,
-            }
+            target_task.await.ok().flatten()
         } else if let Some((mut cx, mut cy)) = point {
             // Targeted x,y are window-local screenshot pixels and REQUIRE a
             // window_id to anchor the window→screen conversion (schema contract).
             // Without one, refuse rather than scrolling at screen-absolute coords.
-            if window_id.is_none() {
+            let Some(wid) = window_id else {
                 return ToolResult::error(
                     "window_id is required when scrolling by window-local x,y pixels.".to_string(),
                 );
-            }
+            };
             // Pixel path: x,y are window-local screenshot pixels. Mirror the
             // click pixel path — undo any session downscale, then translate
             // through the shared window frame (which refuses a window with no
@@ -469,21 +421,11 @@ impl super::backend::Native {
             };
             cx *= ratio;
             cy *= ratio;
-            let Some(wid) = window_id else {
-                // Unreachable: the None case refused above. Kept explicit so a
-                // future edit cannot reintroduce the screen-absolute fallback.
-                return ToolResult::error(
-                    "window_id is required when scrolling by window-local x,y pixels.".to_string(),
-                );
-            };
             match super::px_frame::resolve_or_refuse(pid, wid).await {
                 Ok(frame) => {
-                    let (sx, sy, lx, ly) = frame.to_screen(cx, cy);
+                    let (screen, local) = frame.to_screen(cx, cy);
                     Some(WheelTarget {
-                        screen_x: sx,
-                        screen_y: sy,
-                        win_local: Some((lx, ly)),
-                        wid: Some(wid),
+                        aim: Aim::in_window(wid, screen, local),
                         rect: None,
                     })
                 }
@@ -493,6 +435,7 @@ impl super::backend::Native {
             None
         };
 
+        let distance = (step.unsigned_abs() as usize * amount) as f64;
         if use_ax_scroll && wheel_target.is_none() {
             // A named element that cannot be placed on screen must not fall back
             // to the window's center: that can scroll a different pane.
@@ -503,138 +446,78 @@ impl super::backend::Native {
                         .to_string(),
                 );
             }
-            return background_reveal_scroll(
-                pid,
-                window_id,
-                None,
-                direction,
-                (step.unsigned_abs() as usize * amount) as f64,
-                pre_focus_ptr,
-                &mut _mutation_lease,
-            )
-            .await;
+            return background_reveal_scroll(&mut gate, None, direction, distance).await;
         }
 
         if let Some(target) = wheel_target {
+            let aim = target.aim;
+            let (screen_x, screen_y) = aim.screen;
             if !delivery_mode.is_foreground() {
-                if let Some(wid) = target.wid {
-                    if let (Some((lx, ly)), Some(bounds)) =
-                        (target.win_local, crate::windows::window_bounds_by_id(wid))
+                if let Some(((wid, local), bounds)) = aim
+                    .window
+                    .and_then(|window| Some((window, window_bounds_by_id(window.0)?)))
+                {
+                    if let Err(refusal) =
+                        super::px_frame::refuse_outside("scroll", wid, local, &bounds)
                     {
-                        if lx < 0.0 || ly < 0.0 || lx > bounds.width || ly > bounds.height {
-                            return ToolResult::error(format!(
-                                "scroll: window-local point ({lx:.1}, {ly:.1}) pt lies outside \
-                                 window {wid}'s {:.0}×{:.0} pt frame; background delivery \
-                                 refused",
-                                bounds.width, bounds.height
-                            ));
-                        }
+                        return refusal;
                     }
-                    if !use_ax_scroll {
-                        let action =
-                            cua_driver_core::background_input::BackgroundAction::WindowPointer;
-                        // The semantic reveal gate does not authorize pointer
-                        // delivery. Revalidate the stricter route immediately
-                        // before proceeding to wheel dispatch.
-                        if let Some(lease) = _mutation_lease.as_ref() {
-                            if let Err(refusal_result) =
-                                lease.gate_again(wid, pre_focus_ptr, action).await
-                            {
-                                return refusal_result;
-                            }
-                        } else {
-                            match super::gate_background_window_action(
-                                pid,
-                                wid,
-                                pre_focus_ptr,
-                                action,
-                            )
-                            .await
-                            {
-                                Ok(lease) => _mutation_lease = Some(lease),
-                                Err(refusal_result) => return refusal_result,
-                            }
-                        }
+                }
+                // The semantic reveal gate does not authorize pointer
+                // delivery. Revalidate the stricter route immediately
+                // before proceeding to wheel dispatch.
+                if !use_ax_scroll {
+                    if let Err(refusal) = gate.admit(BackgroundAction::WindowPointer).await {
+                        return refusal;
                     }
                 }
             }
             let cursor_key = super::cursor_tools::resolve_cursor_key(&args);
             // Pin + glide the agent-cursor overlay to the target for visibility
             // (overlay only — does NOT move the hardware cursor). Mirrors click.
-            if let Some(wid) = target.wid {
+            if let Some(wid) = window_id {
                 crate::cursor::overlay::send_command(
                     cursor_key.clone(),
                     cursor_overlay::OverlayCommand::PinAbove(wid as u64),
                 );
             }
-            crate::cursor::overlay::animate_cursor_to_target(
+            crate::cursor::overlay::animate_cursor_to(
                 cursor_key.clone(),
-                target.screen_x,
-                target.screen_y,
+                screen_x,
+                screen_y,
                 target.rect,
             );
-            self.state.cursor_registry.update_position(
-                &cursor_key,
-                target.screen_x,
-                target.screen_y,
-            );
+            self.state
+                .cursor_registry
+                .update_position(&cursor_key, screen_x, screen_y);
 
             // The cursor glide takes time; if the owner moved the browser out of
             // the front meanwhile, the wheel would now be dropped.
-            if use_ax_scroll || (chromium_browser && !wheel_reaches_window(pid, target.wid)) {
-                return background_reveal_scroll(
-                    pid,
-                    window_id,
-                    Some((target.screen_x, target.screen_y)),
-                    direction,
-                    (step.unsigned_abs() as usize * amount) as f64,
-                    pre_focus_ptr,
-                    &mut _mutation_lease,
-                )
-                .await;
+            if use_ax_scroll || (chromium_browser && !wheel_reaches_window(pid, window_id)) {
+                let at = Some(aim.screen);
+                return background_reveal_scroll(&mut gate, at, direction, distance).await;
             }
 
             let prior_front = focus_guard::prior_front();
             let snapshot = WindowChangeDetector::snapshot(prior_front);
 
-            let WheelTarget {
-                screen_x,
-                screen_y,
-                win_local,
-                wid,
-                ..
-            } = target;
-            let amount_ticks = amount;
-            let fg = delivery_mode.is_foreground() && wid.is_some();
+            let fg = delivery_mode.is_foreground() && window_id.is_some();
             let result = focus_guard::with_focus_suppressed(
                 Some(pid),
                 prior_front,
                 "scroll.CGScrollWheel",
                 || async move {
                     spawn_blocking(move || -> anyhow::Result<()> {
-                        let do_it = move || -> anyhow::Result<()> {
-                            crate::input::mouse::scroll_wheel_at_xy(
-                                pid,
-                                screen_x,
-                                screen_y,
-                                win_local,
-                                wid,
-                                delta_y,
-                                delta_x,
-                                amount_ticks,
-                            )
+                        let wheel = || {
+                            crate::input::mouse::scroll_wheel_at(pid, aim, delta_y, delta_x, amount)
                         };
                         // Foreground rung: brief front → wheel → restore prior frontmost.
-                        match (fg, wid) {
-                            (true, Some(w)) => {
-                                crate::input::skylight::with_foreground_assist(
-                                    pid as libc::pid_t,
-                                    w,
-                                    do_it,
-                                )?;
-                                Ok(())
+                        match window_id.filter(|_| fg) {
+                            Some(wid) => {
+                                crate::input::skylight::with_foreground_assist(pid, wid, wheel)
+                                    .map(drop)
                             }
-                            _ => do_it(),
+                            None => wheel(),
                         }
                     })
                     .await
@@ -659,46 +542,16 @@ impl super::backend::Native {
             };
         }
 
-        if !delivery_mode.is_foreground() {
-            if let Some(wid) = window_id {
-                if let Some(lease) = _mutation_lease.as_ref() {
-                    if let Err(refusal_result) = lease
-                        .gate_again(wid, pre_focus_ptr, keyboard_fallback_action())
-                        .await
-                    {
-                        return refusal_result;
-                    }
-                } else {
-                    match super::gate_background_window_action(
-                        pid,
-                        wid,
-                        pre_focus_ptr,
-                        keyboard_fallback_action(),
-                    )
-                    .await
-                    {
-                        Ok(lease) => _mutation_lease = Some(lease),
-                        Err(refusal_result) => return refusal_result,
-                    }
-                }
-            }
+        if let Err(refusal) = gate.admit(keyboard_fallback_action()).await {
+            return refusal;
         }
 
         // The lease wait above takes time; a browser the owner moved out of the
         // front meanwhile would drop these keystrokes. Without a point, the
         // accessibility route scrolls at the window's center, so a call that
         // named an element is refused instead (it may sit in another pane).
-        let scroll_distance = (step.unsigned_abs() as usize * amount) as f64;
         if chromium_browser && !wheel_reaches_window(pid, window_id) {
-            return fallback_chromium_left_front(
-                pid,
-                window_id,
-                direction,
-                scroll_distance,
-                pre_focus_ptr,
-                &mut _mutation_lease,
-            )
-            .await;
+            return fallback_chromium_left_front(&mut gate, direction, distance).await;
         }
 
         // Match press_key's exact-window transport before any focus write or
@@ -719,15 +572,7 @@ impl super::backend::Native {
             && !wheel_reaches_window(pid, window_id)
         {
             let _ = spawn_blocking(move || drop(key_scope)).await;
-            return fallback_chromium_left_front(
-                pid,
-                window_id,
-                direction,
-                scroll_distance,
-                pre_focus_ptr,
-                &mut _mutation_lease,
-            )
-            .await;
+            return fallback_chromium_left_front(&mut gate, direction, distance).await;
         }
 
         // ── Focus-suppression wrap (Swift WindowChangeDetector + FocusGuard) ──
@@ -744,7 +589,7 @@ impl super::backend::Native {
         // tool call cannot release the per-PID lock before the worker finishes
         // posting keys and drops `key_scope` (matching `set_value`), while a
         // finished call still holds the lease through observation below.
-        let _mutation_lease = _mutation_lease.map(Arc::new);
+        let _mutation_lease = gate.lease.map(Arc::new);
         let worker_lease = _mutation_lease.clone();
 
         let result = focus_guard::with_focus_suppressed(
@@ -830,29 +675,17 @@ fn wheel_reaches_window(pid: i32, window_id: Option<u32>) -> bool {
 }
 
 async fn fallback_chromium_left_front(
-    pid: i32,
-    window_id: Option<u32>,
+    gate: &mut Gate,
     direction: &str,
     distance: f64,
-    pre_focus_ptr: Option<usize>,
-    lease: &mut Option<super::BackgroundMutationLease>,
 ) -> ToolResult {
-    if pre_focus_ptr.is_some() {
+    if gate.element.is_some() {
         return ToolResult::error(
             "scroll: the browser window left the front during the call; retry the scroll"
                 .to_string(),
         );
     }
-    background_reveal_scroll(
-        pid,
-        window_id,
-        None,
-        direction,
-        distance,
-        pre_focus_ptr,
-        lease,
-    )
-    .await
+    background_reveal_scroll(gate, None, direction, distance).await
 }
 
 /// Background scroll for Electron/Chromium windows, which drop background
@@ -860,13 +693,10 @@ async fn fallback_chromium_left_front(
 /// container under `point` (the window's center when there is no target)
 /// through accessibility. Refuses as before when no container moves.
 async fn background_reveal_scroll(
-    pid: i32,
-    window_id: Option<u32>,
+    gate: &mut Gate,
     point: Option<(f64, f64)>,
     direction: &str,
     distance: f64,
-    pre_focus_ptr: Option<usize>,
-    lease: &mut Option<super::BackgroundMutationLease>,
 ) -> ToolResult {
     let unavailable = || {
         cua_driver_core::delivery::background_unavailable_result_with_suggestion(
@@ -877,7 +707,8 @@ async fn background_reveal_scroll(
             ELECTRON_BACKGROUND_SCROLL_SUGGESTION,
         )
     };
-    let window = window_id.and_then(crate::windows::window_bounds_by_id);
+    let (pid, window_id) = (gate.pid, gate.window);
+    let window = window_id.and_then(window_bounds_by_id);
     let Some(point) = point.or_else(|| {
         window
             .as_ref()
@@ -885,29 +716,8 @@ async fn background_reveal_scroll(
     }) else {
         return unavailable();
     };
-    if let Some(wid) = window_id {
-        let gate = match lease.as_ref() {
-            Some(lease) => {
-                lease
-                    .gate_again(
-                        wid,
-                        pre_focus_ptr,
-                        cua_driver_core::background_input::BackgroundAction::AxSemantic,
-                    )
-                    .await
-            }
-            None => super::gate_background_window_action(
-                pid,
-                wid,
-                pre_focus_ptr,
-                cua_driver_core::background_input::BackgroundAction::AxSemantic,
-            )
-            .await
-            .map(|granted| *lease = Some(granted)),
-        };
-        if let Err(refusal) = gate {
-            return refusal;
-        }
+    if let Err(refusal) = gate.admit(BackgroundAction::AxSemantic).await {
+        return refusal;
     }
     let window_rect = window.map(|b| [b.x, b.y, b.width, b.height]);
     let direction_owned = direction.to_owned();
@@ -963,16 +773,11 @@ unsafe fn scroll_native_text_area(
     let Some(scroll_area) = copy_element_attr(element, "AXParent") else {
         return false;
     };
-    if copy_string_attr(scroll_area, "AXRole").as_deref() != Some("AXScrollArea") {
-        CFRelease(scroll_area as CFTypeRef);
+    if copy_string_attr(*scroll_area, "AXRole").as_deref() != Some("AXScrollArea") {
         return false;
     }
     let mut buttons = Vec::new();
-    collect_ax_buttons(scroll_area, 0, &mut buttons);
-    CFRelease(scroll_area as CFTypeRef);
-    if buttons.is_empty() {
-        return false;
-    }
+    collect_ax_buttons(*scroll_area, 0, &mut buttons);
 
     let reverse = direction == "up";
     let base = if by == "page" && buttons.len() >= 4 {
@@ -981,40 +786,33 @@ unsafe fn scroll_native_text_area(
         0
     };
     let index = base + usize::from(reverse);
-    let mut delivered = false;
-    if let Some(target) = buttons.get(index).copied() {
-        for sent in 0..amount.max(1) {
-            if sent != 0 {
-                std::thread::sleep(std::time::Duration::from_millis(30));
-            }
-            if perform_action(target, "AXPress") != kAXErrorSuccess {
-                break;
-            }
-            delivered = true;
+    let Some(target) = buttons.get(index) else {
+        return false;
+    };
+    for sent in 0..amount.max(1) {
+        if sent != 0 {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        if perform_action(**target, "AXPress") != kAXErrorSuccess {
+            return sent != 0;
         }
     }
-    for button in buttons {
-        CFRelease(button as CFTypeRef);
-    }
-    delivered
+    true
 }
 
-unsafe fn collect_ax_buttons(
-    element: AXUIElementRef,
-    depth: usize,
-    buttons: &mut Vec<AXUIElementRef>,
-) {
-    if depth >= 4 || buttons.len() >= 4 {
+/// The first four buttons under `element`.
+unsafe fn collect_ax_buttons(element: AXUIElementRef, depth: usize, buttons: &mut Vec<Ax>) {
+    if depth >= 4 {
         return;
     }
     for child in copy_children(element) {
         if buttons.len() >= 4 {
-            CFRelease(child as CFTypeRef);
-        } else if copy_string_attr(child, "AXRole").as_deref() == Some("AXButton") {
+            return;
+        }
+        if copy_string_attr(*child, "AXRole").as_deref() == Some("AXButton") {
             buttons.push(child);
         } else {
-            collect_ax_buttons(child, depth + 1, buttons);
-            CFRelease(child as CFTypeRef);
+            collect_ax_buttons(*child, depth + 1, buttons);
         }
     }
 }

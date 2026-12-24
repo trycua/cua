@@ -50,7 +50,7 @@ impl Native {
                 .remember_position(&cursor_key, x, y);
         }
         crate::overlay::send_command(cursor_key.clone(), cursor_overlay::OverlayCommand::Unpin);
-        crate::overlay::animate_cursor_to(cursor_key.clone(), x, y).await;
+        crate::overlay::animate_cursor_to(cursor_key.clone(), x, y, None);
         let shown = if cursor_key.is_empty() {
             "default"
         } else {

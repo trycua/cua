@@ -5,8 +5,7 @@ use std::{path::Path, process::Command, sync::Arc};
 
 use cua_driver_core::{
     recording::RecordingSession,
-    recording_tools::{GetRecordingStateTool, StartRecordingTool, StopRecordingTool},
-    tool::Tool,
+    recording_tools::{get_recording_state, start_recording, stop_recording},
     video::set_video_backend_factory,
     video_ffmpeg::FfmpegVideoBackendFactory,
 };
@@ -162,18 +161,17 @@ fn run_in_child_process(test_name: &str, mode: &str) {
 async fn record_with_encoder(output_dir: &Path) -> (Value, Value) {
     set_video_backend_factory(Box::new(FfmpegVideoBackendFactory));
     let session = Arc::new(RecordingSession::new());
-    let started = StartRecordingTool::new(session.clone())
-        .invoke(json!({"output_dir": output_dir, "record_video": true}))
-        .await;
+    let started = start_recording(
+        &session,
+        &json!({"output_dir": output_dir, "record_video": true}),
+    );
     assert_eq!(
         started.structured_content.as_ref().unwrap()["video_active"],
         true,
         "{started:?}"
     );
-    let stopped = StopRecordingTool::new(session.clone())
-        .invoke(json!({}))
-        .await;
-    let state = GetRecordingStateTool::new(session).invoke(json!({})).await;
+    let stopped = stop_recording(&session);
+    let state = get_recording_state(&session);
     (
         serde_json::to_value(stopped).unwrap(),
         state.structured_content.unwrap(),

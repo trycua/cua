@@ -19,7 +19,7 @@ pub(crate) use crate::input::action::spawn_blocking_bounded;
 pub(crate) use crate::wayland::AimedPoint;
 use cursor_overlay::CursorRegistry;
 
-use super::{check_permissions::CheckPermissionsTool, parallel_mouse_drag::ParallelMouseDragTool};
+use super::{check_permissions, parallel_mouse_drag::ParallelMouseDragTool};
 
 fn window_target_candidates_for_pid(
     windows: impl IntoIterator<Item = crate::x11::WindowInfo>,
@@ -320,9 +320,7 @@ pub(super) fn cursor_controls(state: &ToolState) -> cursor_overlay::tools::Sessi
             (overlay::is_enabled_for(key), remembered)
         }),
         send: registry_sender(state.cursor_registry.clone(), overlay::send_command_for),
-        motion: overlay::current_motion_for,
-        label_visible: overlay::current_show_session_label_for,
-        theme: overlay::current_theme_state_for,
+        views: &overlay::OVERLAY,
     }
 }
 
@@ -4157,33 +4155,10 @@ pub(crate) fn overlay_snap_to_for(cursor_id: &str, sx: f64, sy: f64, heading: Op
     );
 }
 
-/// [`overlay_move_to_for`] with the targeted element's screen rect
-/// `[x, y, width, height]` (same space as `sx`/`sy`).
-pub(crate) fn overlay_move_to_target_for(
-    cursor_id: &str,
-    sx: f64,
-    sy: f64,
-    heading: Option<f64>,
-    target: Option<[f64; 4]>,
-) {
-    crate::overlay::send_command_for(
-        cursor_id.to_owned(),
-        cursor_overlay::OverlayCommand::MoveTo {
-            x: sx,
-            y: sy,
-            end_heading_radians: heading.unwrap_or(std::f64::consts::FRAC_PI_4),
-            target,
-        },
-    );
-}
-
-pub(crate) async fn overlay_glide_to_for(cursor_id: &str, sx: f64, sy: f64) {
-    overlay_glide_to_target_for(cursor_id, sx, sy, None).await;
-}
-
-/// [`overlay_glide_to_for`] with the targeted element's screen rect
-/// `[x, y, width, height]` (same space as `sx`/`sy`); `None` for pixel actions.
-async fn overlay_glide_to_target_for(cursor_id: &str, sx: f64, sy: f64, target: Option<[f64; 4]>) {
+/// Glide `cursor_id`'s cursor to the screen point `(sx, sy)` without holding up
+/// the calling action. `target` is the targeted element's screen rect
+/// `[x, y, width, height]`, or `None` for pixel actions.
+pub(crate) fn overlay_glide_to_for(cursor_id: &str, sx: f64, sy: f64, target: Option<[f64; 4]>) {
     if cursor_id.is_empty() {
         return;
     }
@@ -4197,7 +4172,15 @@ async fn overlay_glide_to_target_for(cursor_id: &str, sx: f64, sy: f64, target: 
     // let the Linux overlay layer select the semantic helper, layer-shell, or
     // older helper fallback without an interpolated stream fighting it.
     if crate::wayland::is_wayland() {
-        overlay_move_to_target_for(cursor_id, sx, sy, None, target);
+        crate::overlay::send_command_for(
+            cursor_id.to_owned(),
+            cursor_overlay::OverlayCommand::MoveTo {
+                x: sx,
+                y: sy,
+                end_heading_radians: std::f64::consts::FRAC_PI_4,
+                target,
+            },
+        );
         return;
     }
     let pos = crate::overlay::current_position_for(cursor_id);
@@ -4208,7 +4191,7 @@ async fn overlay_glide_to_target_for(cursor_id: &str, sx: f64, sy: f64, target: 
         );
         return;
     }
-    crate::overlay::animate_cursor_to_target_for(cursor_id.to_owned(), sx, sy, target).await;
+    crate::overlay::animate_cursor_to_for(cursor_id.to_owned(), sx, sy, target);
 }
 
 /// The compositor snapshot a desktop-scope action is addressed in. One
@@ -4408,7 +4391,7 @@ pub(crate) async fn reveal_pointer_action_target_for(
     }
     state.cursor_registry.set_enabled(cursor_id, true);
     state.cursor_registry.update_position(cursor_id, sx, sy);
-    overlay_glide_to_target_for(cursor_id, sx, sy, target).await;
+    overlay_glide_to_for(cursor_id, sx, sy, target);
     if click_pulse {
         CursorRegistry::emit_cursor_event(cursor_id, sx, sy, true);
         crate::overlay::send_command_for(
@@ -4998,12 +4981,11 @@ pub(crate) fn build_registry_with_provider_and_overlay(
     cursor_overlay::tools::bind_sessions(
         &mut r,
         state.cursor_registry.clone(),
-        crate::overlay::is_visible_for_session,
-        crate::overlay::current_motion_for,
+        &crate::overlay::OVERLAY,
         crate::overlay::remove_cursor,
         crate::overlay::revive_cursor,
     );
-    r.retain_session_end_hook(cua_driver_core::session::register_scoped_session_end_hook(
+    r.retain_hook(cua_driver_core::session::register_scoped_session_end_hook(
         |id| {
             crate::input::forget_master_pointer(id);
             crate::wayland::hyprland_input::cleanup_session(id);
@@ -5033,9 +5015,7 @@ pub(crate) fn build_registry_with_provider_and_overlay(
         (
             Drag,
             screen_lock_guarded(crate::security_prompt::SecurityPromptGuardTool::new(
-                ParallelMouseDragTool {
-                    state: state.clone(),
-                },
+                ParallelMouseDragTool::new(state.clone()),
             )),
         ),
         |tool| match tool.operation {
@@ -5050,7 +5030,10 @@ pub(crate) fn build_registry_with_provider_and_overlay(
             _ => Box::new(tool),
         },
     );
-    r.register(Box::new(CheckPermissionsTool));
+    r.register_handler(
+        check_permissions::def(),
+        check_permissions::check_permissions,
+    );
     // `health_report` — single-call cross-platform driver diagnostics.
     // Stable schema_version="1" contract for downstream consumers. Linux skips
     // tcc_* and bundle_identity with "not applicable on Linux".

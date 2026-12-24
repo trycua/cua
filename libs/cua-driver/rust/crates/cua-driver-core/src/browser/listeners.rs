@@ -182,10 +182,7 @@ mod tests {
         let result = probe
             .owns(9222, || {
                 calls.fetch_add(1, Ordering::Relaxed);
-                std::future::ready(Err(BrowserRefusal::new(
-                    BrowserRefusalCode::BrowserRouteUnavailable,
-                    "no socket table",
-                )))
+                std::future::ready(Err(BrowserRefusal::route_unavailable("no socket table")))
             })
             .await;
         assert_eq!(

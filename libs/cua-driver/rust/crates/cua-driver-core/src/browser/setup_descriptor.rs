@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use super::{BrowserProduct, BrowserRefusal, BrowserRefusalCode};
+use super::{BrowserProduct, BrowserRefusal};
 
 /// Cold browser profiles can spend several seconds initializing their internal
 /// DevTools page. Keep one bounded timeout across platform adapters so a slow
@@ -32,9 +32,7 @@ pub struct BrowserSetupDescriptor {
 
 impl BrowserSetupDescriptor {
     pub fn setup_not_ready(&self) -> BrowserRefusal {
-        BrowserRefusal::new(
-            BrowserRefusalCode::BrowserWrongTargetRefused,
-            format!(
+        BrowserRefusal::wrong_target(format!(
                 "the exact {} remote-debugging setup page did not become ready. Check {} in the approved window.",
                 self.product_name, self.setup_url,
             ),

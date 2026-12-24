@@ -521,26 +521,6 @@ fn mouse_hit_in(
     )
 }
 
-/// Bounds of on-screen window `target` when no other visible window in front
-/// of it overlaps them; `None` when one does or the window is not on screen.
-/// Windows of `own_pid` (the driver's overlays) do not count.
-pub(crate) fn uncovered_bounds(target: u32) -> Option<WindowBounds> {
-    uncovered_in(&on_screen_descriptions(), target, std::process::id() as i32)
-}
-
-/// [`uncovered_bounds`] over a front-to-back on-screen window list.
-fn uncovered_in(windows: &[WindowDescription], target: u32, own_pid: i32) -> Option<WindowBounds> {
-    let at = windows
-        .iter()
-        .position(|window| window.window_id == target)?;
-    let bounds = windows[at].bounds.clone();
-    windows[..at]
-        .iter()
-        .filter(|window| window.pid != own_pid && window.is_on_screen && window.alpha > 0.0)
-        .all(|window| overlap_area(&window.bounds, &bounds) <= 0.0)
-        .then_some(bounds)
-}
-
 /// The front-most visible window of any layer containing screen point
 /// `(x, y)`, skipping the driver's own windows (the cursor overlay). A
 /// floating panel over the point is what a desktop click there would hit.
@@ -1243,23 +1223,14 @@ pub enum WindowOwner {
     Unknown,
 }
 
-/// Pure form of [`resolve_window_owner`] over an already-enumerated window
-/// list, so the ownership decision is testable without a WindowServer.
-pub fn resolve_window_owner_in(windows: &[WindowInfo], pid: i32, window_id: u32) -> WindowOwner {
-    match windows.iter().find(|w| w.window_id == window_id) {
-        None => WindowOwner::Unknown,
-        Some(w) if w.pid == pid => WindowOwner::SamePid,
-        Some(w) => WindowOwner::ForeignPid {
-            owner_pid: w.pid,
-            owner_app_name: w.app_name.clone(),
-        },
-    }
-}
-
 /// Resolve whether `pid` really owns `window_id`. Blocking (one WindowServer
 /// lookup of that window).
 pub fn resolve_window_owner(pid: i32, window_id: u32) -> WindowOwner {
-    match describe_window(window_id) {
+    window_owner(describe_window(window_id), pid)
+}
+
+fn window_owner(window: Option<WindowDescription>, pid: i32) -> WindowOwner {
+    match window {
         None => WindowOwner::Unknown,
         Some(w) if w.pid == pid => WindowOwner::SamePid,
         Some(w) => WindowOwner::ForeignPid {
@@ -1769,7 +1740,7 @@ mod tests {
             );
             assert_eq!(
                 resolve_window_owner(window.pid, window.window_id),
-                resolve_window_owner_in(&listed, window.pid, window.window_id)
+                window_owner(described, window.pid)
             );
         }
         assert_eq!(describe_window(u32::MAX), None);
@@ -2063,33 +2034,6 @@ mod tests {
     }
 
     #[test]
-    fn a_window_in_front_that_overlaps_covers_the_target() {
-        let target = surface(10, 42, "Target", 0, 0., 0.);
-        let apart = surface(20, 99, "Elsewhere", 0, 500., 500.);
-        let over = surface(21, 99, "In front", 0, 100., 50.);
-        let overlay = surface(30, 7, "", 25, 50., 20.);
-        let transparent = WindowDescription {
-            alpha: 0.0,
-            ..surface(22, 99, "", 0, 50., 20.)
-        };
-        assert_eq!(
-            uncovered_in(
-                &[apart.clone(), overlay, transparent, target.clone()],
-                10,
-                7
-            ),
-            Some(target.bounds.clone())
-        );
-        assert_eq!(uncovered_in(&[over.clone(), target.clone()], 10, 7), None);
-        assert_eq!(
-            uncovered_in(&[target.clone(), over], 10, 7),
-            Some(target.bounds.clone()),
-            "a window behind the target does not cover it"
-        );
-        assert_eq!(uncovered_in(&[apart], 10, 7), None, "not on screen");
-    }
-
-    #[test]
     fn the_topmost_window_at_a_point_counts_floating_layers() {
         let panel = surface(20, 99, "", 3, 100., 50.);
         let overlay = surface(30, 7, "", 25, 100., 50.);
@@ -2327,28 +2271,20 @@ mod tests {
     /// caller must be told the real owner pid, not handed TextEdit's menu bar.
     #[test]
     fn owner_detects_out_of_process_panel_host() {
-        let windows = vec![
-            window(41, 800, "TextEdit"),
-            window(42, 900, "Open and Save Panel Service"),
-        ];
+        let panel = WindowDescription {
+            app_name: "Open and Save Panel Service".into(),
+            ..surface(42, 900, "", 0, 0., 0.)
+        };
         assert_eq!(
-            resolve_window_owner_in(&windows, 800, 42),
+            window_owner(Some(panel.clone()), 800),
             WindowOwner::ForeignPid {
                 owner_pid: 900,
                 owner_app_name: "Open and Save Panel Service".into(),
             }
         );
-    }
-
-    #[test]
-    fn owner_is_unknown_after_the_window_closes() {
-        // Stale id: it was enumerated once, then the panel was dismissed.
-        let before = vec![window(42, 900, "Open and Save Panel Service")];
-        assert_eq!(
-            resolve_window_owner_in(&before, 900, 42),
-            WindowOwner::SamePid
-        );
-        assert_eq!(resolve_window_owner_in(&[], 900, 42), WindowOwner::Unknown);
+        assert_eq!(window_owner(Some(panel), 900), WindowOwner::SamePid);
+        // A stale id: the panel was dismissed.
+        assert_eq!(window_owner(None, 900), WindowOwner::Unknown);
     }
 
     #[test]

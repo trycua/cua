@@ -77,7 +77,6 @@ pub(crate) fn build_registry_with_provider_and_overlay(
                 }
             }
         });
-        cua_driver_core::cursor_hook::declare_cursor_hook_emitter();
         return impl_::build_registry_with_provider_and_overlay(provider, cursor_overlay_enabled);
     }
 

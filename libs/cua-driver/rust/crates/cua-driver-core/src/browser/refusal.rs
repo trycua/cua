@@ -102,6 +102,21 @@ impl BrowserRefusal {
         }
     }
 
+    /// The approved browser, window or control is not the one acted on.
+    pub fn wrong_target(message: impl Into<String>) -> Self {
+        Self::new(BrowserRefusalCode::BrowserWrongTargetRefused, message)
+    }
+
+    /// This route to the browser cannot be used now.
+    pub fn route_unavailable(message: impl Into<String>) -> Self {
+        Self::new(BrowserRefusalCode::BrowserRouteUnavailable, message)
+    }
+
+    /// The binding no longer names a live target.
+    pub fn binding_stale(message: impl Into<String>) -> Self {
+        Self::new(BrowserRefusalCode::BrowserBindingStale, message)
+    }
+
     pub fn with_detail(mut self, detail: Value) -> Self {
         self.detail = Some(detail);
         self
@@ -179,10 +194,7 @@ pub fn inspection_spawn_refusal(
 ) -> BrowserRefusal {
     let base = base_message.into();
     if !is_descriptor_exhaustion(error) {
-        return BrowserRefusal::new(
-            BrowserRefusalCode::BrowserRouteUnavailable,
-            format!("{base}: {error}"),
-        );
+        return BrowserRefusal::route_unavailable(format!("{base}: {error}"));
     }
     let message = format!(
         "{base}: {error}; file-descriptor table exhausted while starting `{command}`; {DESCRIPTOR_EXHAUSTION_HINT}"
@@ -222,8 +234,7 @@ pub fn inspection_spawn_refusal(
         "hint".to_owned(),
         serde_json::Value::String(DESCRIPTOR_EXHAUSTION_HINT.to_owned()),
     );
-    BrowserRefusal::new(BrowserRefusalCode::BrowserRouteUnavailable, message)
-        .with_detail(Value::Object(detail))
+    BrowserRefusal::route_unavailable(message).with_detail(Value::Object(detail))
 }
 
 impl BrowserRefusal {
@@ -340,8 +351,7 @@ mod tests {
 
     #[test]
     fn detail_is_omitted_when_absent() {
-        let refusal =
-            BrowserRefusal::new(BrowserRefusalCode::BrowserBindingStale, "binding not live");
+        let refusal = BrowserRefusal::binding_stale("binding not live");
         let v = serde_json::to_value(&refusal).unwrap();
         assert!(
             v.get("detail").is_none(),

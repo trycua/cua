@@ -6,11 +6,11 @@
 //! window contents leave the observer.
 
 use crate::ax::{
-    bindings::{self, AXUIElementRef},
+    bindings::{self, AXUIElementRef, Ax},
     exact_target::AxWindowId,
 };
 use core_foundation::{
-    base::{CFGetTypeID, CFRelease, CFTypeRef, TCFType},
+    base::{CFRelease, CFTypeRef, TCFType},
     runloop::{kCFRunLoopDefaultMode, CFRunLoop, CFRunLoopSource, CFRunLoopSourceRef},
     string::{CFString, CFStringRef},
 };
@@ -150,16 +150,6 @@ enum AxStringAttr<T> {
     Failed,
 }
 
-impl AxStringAttr<String> {
-    fn as_deref(&self) -> AxStringAttr<&str> {
-        match self {
-            Self::Present(value) => AxStringAttr::Present(value.as_str()),
-            Self::Absent => AxStringAttr::Absent,
-            Self::Failed => AxStringAttr::Failed,
-        }
-    }
-}
-
 impl<T: AsRef<str>> AxStringAttr<T> {
     fn is_untitled(&self) -> bool {
         match self {
@@ -168,10 +158,6 @@ impl<T: AsRef<str>> AxStringAttr<T> {
             Self::Failed => false,
         }
     }
-}
-
-fn is_absent_ax_error(err: bindings::AXError) -> bool {
-    err == bindings::kAXErrorNoValue || err == bindings::kAXErrorAttributeUnsupported
 }
 
 /// Read a string AX attribute in one IPC, distinguishing a present string,
@@ -185,46 +171,24 @@ unsafe fn copy_string_attr_status(
     element: AXUIElementRef,
     attr_name: &str,
 ) -> AxStringAttr<String> {
-    let attr = CFString::new(attr_name);
-    let mut value: CFTypeRef = std::ptr::null();
-    let err =
-        bindings::AXUIElementCopyAttributeValue(element, attr.as_concrete_TypeRef(), &mut value);
-    if is_absent_ax_error(err) {
-        if !value.is_null() {
-            CFRelease(value);
+    match bindings::read_attr(element, attr_name) {
+        Err(error) if bindings::is_absent_value_error(error) => AxStringAttr::Absent,
+        Ok(Some(value)) => {
+            bindings::string_of(&value).map_or(AxStringAttr::Failed, AxStringAttr::Present)
         }
-        return AxStringAttr::Absent;
+        _ => AxStringAttr::Failed,
     }
-    if err != bindings::kAXErrorSuccess || value.is_null() {
-        if !value.is_null() {
-            CFRelease(value);
-        }
-        return AxStringAttr::Failed;
-    }
-    if CFGetTypeID(value) != CFString::type_id() {
-        CFRelease(value);
-        return AxStringAttr::Failed;
-    }
-    AxStringAttr::Present(CFString::wrap_under_create_rule(value as _).to_string())
 }
 
 /// Read `pid`'s `AXFocusedWindow` with [`AX_READ_TIMEOUT_SECONDS`] applied to
 /// both the application handle and the returned window so a stalled app cannot
 /// block `cua-ax-events`.
 fn focused_window_id_of_pid_bounded(pid: i32) -> Option<AxWindowId> {
+    let app = Ax::app_within(pid, AX_READ_TIMEOUT_SECONDS)?;
     unsafe {
-        let app = bindings::AXUIElementCreateApplication(pid);
-        if app.is_null() {
-            return None;
-        }
-        let _ = bindings::AXUIElementSetMessagingTimeout(app, AX_READ_TIMEOUT_SECONDS);
-        let window = bindings::copy_element_attr(app, "AXFocusedWindow");
-        CFRelease(app.cast());
-        let window = window?;
-        let _ = bindings::AXUIElementSetMessagingTimeout(window, AX_READ_TIMEOUT_SECONDS);
-        let window_id = crate::ax::exact_target::owning_window_id(window);
-        CFRelease(window.cast());
-        window_id
+        let window = bindings::copy_element_attr(*app, "AXFocusedWindow")?;
+        window.set_timeout(AX_READ_TIMEOUT_SECONDS);
+        crate::ax::exact_target::owning_window_id(*window)
     }
 }
 
@@ -238,24 +202,6 @@ struct WindowCandidate<'a> {
     layer: i32,
     cg_title: &'a str,
     ax_modal: Option<bool>,
-}
-
-/// Accessibility and WindowServer facts for a newly created window.
-#[derive(Clone, Copy)]
-struct CreatedWindow<'a> {
-    id: u32,
-    pid: i32,
-    owner_pid: i32,
-    layer: i32,
-    cg_title: &'a str,
-    ax_modal: Option<bool>,
-    ax_role: Option<&'a str>,
-    ax_subrole: Option<&'a str>,
-    ax_title: AxStringAttr<&'a str>,
-    ax_main: Option<bool>,
-    ax_focused: Option<bool>,
-    close_button_absent: bool,
-    focused_window: Option<AxWindowId>,
 }
 
 fn has_passive_popup_window_info(
@@ -272,30 +218,6 @@ fn is_other_focused_window(focused_window: Option<AxWindowId>, window_id: u32) -
     focused_window.is_some_and(|focused| focused.own != 0 && !focused.is(window_id))
 }
 
-/// True only when a newly created window is positively proven to be a
-/// non-modal, untitled, chrome-less layer-0 `AXUnknown` popup owned by the
-/// observed process (such as Chrome's omnibox suggestion dropdown) while
-/// another window of the same process keeps `AXFocusedWindow`.
-///
-/// Unreadable or missing attributes fail closed (`false`) so real windows,
-/// dialogs, sheets, and focus-taking bubbles still publish `Event::Open`.
-fn is_passive_auxiliary_popup(window: &CreatedWindow<'_>) -> bool {
-    has_passive_popup_window_info(
-        window.id,
-        window.pid,
-        window.owner_pid,
-        window.layer,
-        window.cg_title,
-    ) && window.ax_modal == Some(false)
-        && window.ax_role == Some("AXWindow")
-        && window.ax_subrole == Some("AXUnknown")
-        && window.ax_title.is_untitled()
-        && window.ax_main == Some(false)
-        && window.ax_focused == Some(false)
-        && window.close_button_absent
-        && is_other_focused_window(window.focused_window, window.id)
-}
-
 trait PopupProbes {
     fn ax_role(&mut self) -> Option<String>;
     fn ax_subrole(&mut self) -> Option<String>;
@@ -306,62 +228,32 @@ trait PopupProbes {
     fn focused_window(&mut self) -> Option<AxWindowId>;
 }
 
-/// Evaluate passive-popup classification with strict short-circuiting so each
-/// AX IPC runs only when every earlier check succeeded.
+/// True only when a newly created window is positively proven to be a
+/// non-modal, untitled, chrome-less layer-0 `AXUnknown` popup owned by the
+/// observed process (such as Chrome's omnibox suggestion dropdown) while
+/// another window of the same process keeps `AXFocusedWindow`.
+///
+/// Each AX IPC runs only when every earlier check succeeded. Unreadable or
+/// missing attributes fail closed (`false`) so real windows, dialogs, sheets,
+/// and focus-taking bubbles still publish `Event::Open`.
 fn classify_passive_auxiliary_popup(
     candidate: WindowCandidate<'_>,
     probes: &mut impl PopupProbes,
 ) -> bool {
-    if !has_passive_popup_window_info(
+    has_passive_popup_window_info(
         candidate.id,
         candidate.pid,
         candidate.owner_pid,
         candidate.layer,
         candidate.cg_title,
-    ) || candidate.ax_modal != Some(false)
-    {
-        return false;
-    }
-    let ax_role = probes.ax_role();
-    if ax_role.as_deref() != Some("AXWindow") {
-        return false;
-    }
-    let ax_subrole = probes.ax_subrole();
-    if ax_subrole.as_deref() != Some("AXUnknown") {
-        return false;
-    }
-    let ax_title = probes.ax_title();
-    if !ax_title.is_untitled() {
-        return false;
-    }
-    let ax_main = probes.ax_main();
-    if ax_main != Some(false) {
-        return false;
-    }
-    let ax_focused = probes.ax_focused();
-    if ax_focused != Some(false) {
-        return false;
-    }
-    let close_button_absent = probes.close_button_absent();
-    if !close_button_absent {
-        return false;
-    }
-    let focused_window = probes.focused_window();
-    is_passive_auxiliary_popup(&CreatedWindow {
-        id: candidate.id,
-        pid: candidate.pid,
-        owner_pid: candidate.owner_pid,
-        layer: candidate.layer,
-        cg_title: candidate.cg_title,
-        ax_modal: candidate.ax_modal,
-        ax_role: ax_role.as_deref(),
-        ax_subrole: ax_subrole.as_deref(),
-        ax_title: ax_title.as_deref(),
-        ax_main,
-        ax_focused,
-        close_button_absent,
-        focused_window,
-    })
+    ) && candidate.ax_modal == Some(false)
+        && probes.ax_role().as_deref() == Some("AXWindow")
+        && probes.ax_subrole().as_deref() == Some("AXUnknown")
+        && probes.ax_title().is_untitled()
+        && probes.ax_main() == Some(false)
+        && probes.ax_focused() == Some(false)
+        && probes.close_button_absent()
+        && is_other_focused_window(probes.focused_window(), candidate.id)
 }
 
 struct LivePopupProbes {
@@ -443,25 +335,22 @@ pub(crate) fn passive_popup_ids(windows: &[crate::windows::WindowInfo]) -> HashS
     }
     let mut ids = HashSet::new();
     for (pid, candidates) in candidates {
-        // SAFETY: the application and each returned AX window are retained
-        // for the duration of their reads and released exactly once below.
+        // SAFETY: the application and each returned AX window are owned for
+        // the duration of their reads.
         unsafe {
             if !bindings::AXIsProcessTrusted() {
                 break;
             }
-            let app = bindings::AXUIElementCreateApplication(pid);
-            if app.is_null() {
+            let Some(app) = Ax::app_within(pid, AX_READ_TIMEOUT_SECONDS) else {
                 continue;
-            }
-            let _ = bindings::AXUIElementSetMessagingTimeout(app, AX_READ_TIMEOUT_SECONDS);
+            };
             // Some apps expose a window only through AXChildren. Reuse the
             // exact-target lookup, without probing for off-Space windows.
-            let (elements, _) = bindings::copy_ax_window_union(app, pid, None);
-            CFRelease(app.cast());
+            let (elements, _) = bindings::copy_ax_window_union(*app, pid, None);
             for element in elements {
-                let _ = bindings::AXUIElementSetMessagingTimeout(element, AX_READ_TIMEOUT_SECONDS);
+                element.set_timeout(AX_READ_TIMEOUT_SECONDS);
                 if let Some(w) =
-                    bindings::ax_get_window_id(element).and_then(|id| candidates.get(&id))
+                    bindings::ax_get_window_id(*element).and_then(|id| candidates.get(&id))
                 {
                     let candidate = WindowCandidate {
                         id: w.window_id,
@@ -469,16 +358,18 @@ pub(crate) fn passive_popup_ids(windows: &[crate::windows::WindowInfo]) -> HashS
                         owner_pid: w.pid,
                         layer: w.layer,
                         cg_title: &w.title,
-                        ax_modal: bindings::copy_bool_attr(element, "AXModal"),
+                        ax_modal: bindings::copy_bool_attr(*element, "AXModal"),
                     };
                     if classify_passive_auxiliary_popup(
                         candidate,
-                        &mut LivePopupProbes { element, pid },
+                        &mut LivePopupProbes {
+                            element: *element,
+                            pid,
+                        },
                     ) {
                         ids.insert(w.window_id);
                     }
                 }
-                CFRelease(element.cast());
             }
         }
     }
@@ -778,11 +669,32 @@ pub(crate) fn watch(target: Window) {
 #[cfg(test)]
 mod tests {
     use super::{
-        classify_passive_auxiliary_popup, is_absent_ax_error, is_passive_auxiliary_popup,
-        AxStringAttr, CreatedWindow, FilterState, PopupProbes, WindowCandidate,
+        classify_passive_auxiliary_popup, AxStringAttr, FilterState, PopupProbes, WindowCandidate,
     };
     use crate::ax::{bindings, exact_target::AxWindowId};
     use cua_driver_core::desktop_state::{Event, Window};
+
+    /// Accessibility and WindowServer facts for a newly created window.
+    #[derive(Clone, Copy)]
+    struct CreatedWindow<'a> {
+        id: u32,
+        pid: i32,
+        owner_pid: i32,
+        layer: i32,
+        cg_title: &'a str,
+        ax_modal: Option<bool>,
+        ax_role: Option<&'a str>,
+        ax_subrole: Option<&'a str>,
+        ax_title: AxStringAttr<&'a str>,
+        ax_main: Option<bool>,
+        ax_focused: Option<bool>,
+        close_button_absent: bool,
+        focused_window: Option<AxWindowId>,
+    }
+
+    fn is_passive_auxiliary_popup(window: &CreatedWindow<'_>) -> bool {
+        classify_passive_auxiliary_popup(candidate_of(window), &mut RecordingProbes::new(*window))
+    }
 
     fn omnibox_popup() -> CreatedWindow<'static> {
         CreatedWindow {
@@ -1105,8 +1017,10 @@ mod tests {
 
     #[test]
     fn only_no_value_and_unsupported_count_as_absent_ax_title() {
-        assert!(is_absent_ax_error(bindings::kAXErrorNoValue));
-        assert!(is_absent_ax_error(bindings::kAXErrorAttributeUnsupported));
+        assert!(bindings::is_absent_value_error(bindings::kAXErrorNoValue));
+        assert!(bindings::is_absent_value_error(
+            bindings::kAXErrorAttributeUnsupported
+        ));
         for err in [
             bindings::kAXErrorSuccess,
             bindings::kAXErrorFailure,
@@ -1114,7 +1028,7 @@ mod tests {
             bindings::kAXErrorInvalidUIElement,
             bindings::kAXErrorAPIDisabled,
         ] {
-            assert!(!is_absent_ax_error(err), "err {err}");
+            assert!(!bindings::is_absent_value_error(err), "err {err}");
         }
     }
 

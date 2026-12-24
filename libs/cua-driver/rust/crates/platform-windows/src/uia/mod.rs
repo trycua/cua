@@ -14,33 +14,28 @@
 //! Uses IUIAutomation COM interface (available Windows 7+).
 //! Uses IUIAutomationCacheRequest to batch-fetch each element's properties in
 //! one RPC (avoids per-property cross-process calls that make Chrome's
-//! 5000-node tree take >4s when reading each property individually). The
-//! walk fetches one element per call, never a cached subtree: the target
-//! builds a cached subtree on its own UI thread and cannot be told to stop.
+//! 5000-node tree take >4s when reading each property individually). See
+//! [`nav`] for which children may arrive together.
 
-use cua_driver_core::accessibility::walk::{anonymous_wrapper, child_depths, visit_siblings, Walk};
+use cua_driver_core::accessibility::walk::{anonymous_wrapper, child_depths, Walk};
 use cua_driver_core::accessibility::{Frame, Node};
 use cua_driver_core::walk_budget::WalkBudget;
-use windows::core::{Interface, HRESULT};
-use windows::Win32::Foundation::{HWND, RPC_E_CHANGED_MODE, TRUE};
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
-};
+use windows::core::Interface;
+use windows::Win32::Foundation::{HWND, TRUE};
 use windows::Win32::System::Variant::{VARIANT, VT_BOOL, VT_BSTR, VT_I4};
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
-    IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
-    IUIAutomationSelectionItemPattern, IUIAutomationTreeWalker, ToggleState_Off, ToggleState_On,
-    TreeScope_Children, TreeScope_Element, UIA_AutomationIdPropertyId,
-    UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId,
-    UIA_HelpTextPropertyId, UIA_InvokePatternId, UIA_IsEnabledPropertyId,
-    UIA_IsExpandCollapsePatternAvailablePropertyId, UIA_IsInvokePatternAvailablePropertyId,
-    UIA_IsPasswordPropertyId, UIA_IsRangeValuePatternAvailablePropertyId,
-    UIA_IsScrollPatternAvailablePropertyId, UIA_IsSelectionItemPatternAvailablePropertyId,
-    UIA_IsTextPatternAvailablePropertyId, UIA_IsTogglePatternAvailablePropertyId,
-    UIA_IsValuePatternAvailablePropertyId, UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId,
-    UIA_SelectionItemIsSelectedPropertyId, UIA_SelectionItemPatternId,
-    UIA_ToggleToggleStatePropertyId, UIA_ValueValuePropertyId, UIA_PROPERTY_ID,
+    IUIAutomationElement, IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
+    IUIAutomationSelectionItemPattern, ToggleState_Off, ToggleState_On, TreeScope_Children,
+    UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId,
+    UIA_ExpandCollapsePatternId, UIA_HelpTextPropertyId, UIA_InvokePatternId,
+    UIA_IsEnabledPropertyId, UIA_IsExpandCollapsePatternAvailablePropertyId,
+    UIA_IsInvokePatternAvailablePropertyId, UIA_IsPasswordPropertyId,
+    UIA_IsRangeValuePatternAvailablePropertyId, UIA_IsScrollPatternAvailablePropertyId,
+    UIA_IsSelectionItemPatternAvailablePropertyId, UIA_IsTextPatternAvailablePropertyId,
+    UIA_IsTogglePatternAvailablePropertyId, UIA_IsValuePatternAvailablePropertyId,
+    UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId, UIA_SelectionItemIsSelectedPropertyId,
+    UIA_SelectionItemPatternId, UIA_ToggleToggleStatePropertyId, UIA_ValueValuePropertyId,
+    UIA_PROPERTY_ID,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongW, IsChild, IsWindow, IsWindowVisible, BS_3STATE, BS_AUTO3STATE, BS_AUTOCHECKBOX,
@@ -49,6 +44,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 pub mod fg_bypass;
 pub(crate) mod focused_document;
+pub(crate) mod nav;
 pub mod scroll;
 pub mod snapshot;
 mod tooltip;
@@ -348,29 +344,6 @@ pub(crate) fn walk_window_state(
     unsafe { walk_tree_unsafe(hwnd, query, max_depth, budget, Some(pid)) }
 }
 
-/// Join this thread to the MTA unless COM is already up on it, and pin the
-/// process-wide MTA so direct `uia::*` callers stay protected when worker
-/// threads retire. The init is never paired with `CoUninitialize`: retained
-/// element pointers in the walk result outlive the call. `RPC_E_CHANGED_MODE`
-/// means the thread is already an STA, where UIA works and the init took no
-/// reference to release.
-unsafe fn ensure_com() -> Result<(), String> {
-    com_init_result(CoInitializeEx(None, COINIT_MULTITHREADED))?;
-    crate::pin_mta_or_warn();
-    Ok(())
-}
-
-fn com_init_result(hr: HRESULT) -> Result<(), String> {
-    if hr.is_ok() || hr == RPC_E_CHANGED_MODE {
-        Ok(())
-    } else {
-        Err(format!(
-            "COM init failed: {}",
-            windows::core::Error::from(hr)
-        ))
-    }
-}
-
 unsafe fn walk_tree_unsafe(
     hwnd: u64,
     query: Option<&str>,
@@ -378,84 +351,23 @@ unsafe fn walk_tree_unsafe(
     budget: &mut WalkBudget,
     popup_pid: Option<u32>,
 ) -> UiaTreeResult {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, GWL_EXSTYLE, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    };
+    let hwnd_win = HWND(hwnd as *mut _);
     // Layered + noactivate + toolwindow overlays (the Wails floating ball in
     // #5783) have been seen to crash uiautomationcore.dll during the subtree
     // walk, taking the daemon down. Walk them through MSAA, like SAL windows.
-    {
-        use windows::Win32::UI::WindowsAndMessaging::{
-            GetWindowLongPtrW, GWL_EXSTYLE, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-        };
-        let hwnd_win = windows::Win32::Foundation::HWND(hwnd as *mut _);
-        let style = GetWindowLongPtrW(hwnd_win, GWL_EXSTYLE) as u32;
-        let mask = WS_EX_LAYERED.0 | WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0;
-        if style & mask == mask {
-            return crate::msaa::walk_msaa_tree_budgeted(hwnd, query, max_depth, budget);
-        }
-    }
-
-    if let Err(e) = ensure_com() {
-        return UiaTreeResult {
-            tree_markdown: e,
-            nodes: Vec::new(),
-            elements_complete: false,
-        };
-    }
-
-    let automation: IUIAutomation =
-        match CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) {
-            Ok(a) => a,
-            Err(e) => {
-                return UiaTreeResult {
-                    tree_markdown: format!("UIA init failed: {e}"),
-                    nodes: Vec::new(),
-                    elements_complete: false,
-                }
-            }
-        };
-
-    // A cache request that fetches one element's properties in
-    // one RPC.
-    let (cache_req, cache_request_complete) = match node_cache_request(&automation) {
-        Ok(r) => r,
-        Err(e) => {
-            return UiaTreeResult {
-                tree_markdown: format!("CreateCacheRequest failed: {e}"),
-                nodes: Vec::new(),
-                elements_complete: false,
-            }
-        }
-    };
-
-    // One element per call. A subtree (or children) scope makes the target
-    // build every descendant inside one call on its UI thread. A provider
-    // whose children never end (the list in Paint's "Edit colours" dialog)
-    // then spins there for good, and the target stays hung after the driver
-    // gives up or exits. Fetched one at a time, the walk budget stops it.
-    let walker = match automation.ControlViewWalker() {
-        Ok(w) => w,
-        Err(e) => {
-            return UiaTreeResult {
-                tree_markdown: format!("ControlViewWalker failed: {e}"),
-                nodes: Vec::new(),
-                elements_complete: false,
-            }
-        }
-    };
-    let nav = CachedNav {
-        walker: &walker,
-        cache_req: &cache_req,
-        native_only: false,
-    };
-
-    let hwnd_win = windows::Win32::Foundation::HWND(hwnd as *mut _);
+    let mask = WS_EX_LAYERED.0 | WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0;
+    let floating_overlay = GetWindowLongPtrW(hwnd_win, GWL_EXSTYLE) as u32 & mask == mask;
 
     // SAL (LibreOffice / OpenOffice) fallback: ALL SAL-class windows go
     // through the MSAA walker.
     //
     // Two reasons:
     //   1. **Hang avoidance** for SALSUBFRAME / SALMENU / SALTMPSUBFRAME —
-    //      VCL's UIA provider hangs on `BuildUpdatedCache(TreeScope.Subtree)`
-    //      under the daemon's MTA pool, wasting the timeout_ms walk budget.
+    //      VCL's UIA provider hangs on cached reads under the daemon's MTA
+    //      pool, wasting the timeout_ms walk budget.
     //   2. **Role fidelity** for SALFRAME (main document window, Recovery
     //      dialog) — UIA technically walks fine, but the built-in
     //      MSAA→UIA proxy collapses `ROLE_SYSTEM_BUTTONDROPDOWN` (0x38) to
@@ -468,67 +380,64 @@ unsafe fn walk_tree_unsafe(
     // The UIA pattern dispatches we lose for SALFRAME (Toggle / Select /
     // ExpandCollapse) only matter for WinUI3 controls, which VCL doesn't
     // host. Net win.
-    let sal_class: bool = {
-        use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
-        let mut buf = [0u16; 64];
-        let n = GetClassNameW(hwnd_win, &mut buf);
-        n > 0 && String::from_utf16_lossy(&buf[..n as usize]).starts_with("SAL")
-    };
-    if sal_class {
+    if floating_overlay || crate::win32::combo::class_name(hwnd as isize).starts_with("SAL") {
         return crate::msaa::walk_msaa_tree_budgeted(hwnd, query, max_depth, budget);
     }
 
-    // Two-call sequence (ElementFromHandle + BuildUpdatedCache) instead of
-    // the atomic ElementFromHandleBuildCache. Empirically, the single-call
-    // batched variant hangs against SAL even in CLI in-process tests;
-    // the two-call path works in-process. Kept for non-SAL targets where
-    // the difference matters for performance-sensitive providers.
-    let uncached = match automation.ElementFromHandle(hwnd_win) {
-        Ok(e) => e,
-        Err(e) => {
-            return UiaTreeResult {
-                tree_markdown: format!("ElementFromHandle failed: {e}"),
-                nodes: Vec::new(),
-                elements_complete: false,
-            }
-        }
-    };
+    nav::with_client(|client| walk_client(client, hwnd_win, query, max_depth, budget, popup_pid))
+        .unwrap_or_else(unread_tree)
+}
+
+fn unread_tree(why: String) -> UiaTreeResult {
+    UiaTreeResult {
+        tree_markdown: why,
+        nodes: Vec::new(),
+        elements_complete: false,
+    }
+}
+
+unsafe fn walk_client(
+    client: &nav::Client,
+    hwnd: HWND,
+    query: Option<&str>,
+    max_depth: usize,
+    budget: &mut WalkBudget,
+    popup_pid: Option<u32>,
+) -> UiaTreeResult {
     // A single transient provider error (commonly E_FAIL / 0x80004005 from a
     // control rebuilding its automation subtree mid-walk) must not take down
     // the whole snapshot — the same call usually succeeds a beat later. Retry
-    // the root's cache build a few times with a short backoff before giving up,
-    // so one misbehaving provider doesn't force the agent down to pixel mode.
-    // See #1881. A later node that fails is skipped and marks the tree
-    // incomplete.
-    let root_elem = {
-        const MAX_ATTEMPTS: u32 = 3;
-        let mut attempt = 0u32;
-        loop {
-            match uncached.BuildUpdatedCache(&cache_req) {
-                Ok(e) => break e,
-                Err(e) => {
-                    attempt += 1;
-                    if attempt >= MAX_ATTEMPTS {
-                        return UiaTreeResult {
-                            tree_markdown: format!(
-                                "BuildUpdatedCache failed after {attempt} attempts: {e}"
-                            ),
-                            nodes: Vec::new(),
-                            elements_complete: false,
-                        };
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(40));
-                }
+    // the root a few times with a short backoff before giving up, so one
+    // misbehaving provider doesn't force the agent down to pixel mode. See
+    // #1881. A later node that fails is skipped and marks the tree incomplete.
+    const MAX_ATTEMPTS: u32 = 3;
+    let mut attempt = 1;
+    let root_elem = loop {
+        match client
+            .automation
+            .ElementFromHandleBuildCache(hwnd, &client.one)
+        {
+            Ok(root) => break root,
+            Err(e) if attempt == MAX_ATTEMPTS || !IsWindow(Some(hwnd)).as_bool() => {
+                return unread_tree(format!(
+                    "ElementFromHandle failed after {attempt} attempts: {e}"
+                ))
             }
+            Err(_) => attempt += 1,
         }
+        std::thread::sleep(std::time::Duration::from_millis(40));
     };
 
     let mut state = WalkState::new(budget, max_depth);
     if let Some(q) = query {
         state.budget.count_matches(q);
     }
-    state.complete = cache_request_complete;
-    walk_cached_bounded(&nav, &root_elem, 0, 0, None, false, &mut state);
+    state.complete = client.complete;
+    let whole_window = Walker {
+        client,
+        native_only: false,
+    };
+    whole_window.walk_root(&root_elem, &mut state);
 
     // A hosted CoreWindow can expose its XAML controls under a separate
     // desktop root. Only a replacement tree can restart its query count.
@@ -536,11 +445,11 @@ unsafe fn walk_tree_unsafe(
         state.mark_incomplete();
         if (state.budget.counts_matches() || !state.exhausted())
             && !state.budget.expired()
-            && IsWindow(Some(hwnd_win)).as_bool()
+            && IsWindow(Some(hwnd)).as_bool()
         {
             state.budget.restart_matches();
             let mut fallback = WalkState::new(state.budget, max_depth);
-            walk_window_roots(&automation, &nav, hwnd_win, &mut fallback);
+            whole_window.walk_window_roots(hwnd, &mut fallback);
             if fallback.indexed > 0 {
                 release_walk_nodes(std::mem::replace(&mut state.nodes, fallback.nodes));
                 state.indexed = fallback.indexed;
@@ -553,7 +462,7 @@ unsafe fn walk_tree_unsafe(
 
     if let Some(pid) = popup_pid {
         if state.can_fetch() && !state.nodes.iter().any(|n| n.control_type == "ToolTip") {
-            if let Some(text) = tooltip::text(pid, hwnd_win) {
+            if let Some(text) = tooltip::text(pid, hwnd) {
                 tooltip::append(text, &mut state);
             }
         }
@@ -576,200 +485,136 @@ fn root_belongs_to_window(
     native.is_some_and(|hwnd| !hwnd.0.is_null() && (hwnd == target || is_child(target, hwnd)))
 }
 
-unsafe fn walk_window_roots(
-    automation: &IUIAutomation,
-    nav: &CachedNav<'_>,
-    target: HWND,
-    walk_state: &mut WalkState<'_>,
-) {
-    let root = match automation.GetRootElement() {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::debug!(target: "uia", "GetRootElement failed: {e}");
-            walk_state.mark_incomplete();
-            return;
-        }
-    };
-    let true_cond = match automation.CreateTrueCondition() {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::debug!(target: "uia", "CreateTrueCondition failed: {e}");
-            walk_state.mark_incomplete();
-            return;
-        }
-    };
-    let kids = match root.FindAll(TreeScope_Children, &true_cond) {
-        Ok(a) => a,
-        Err(e) => {
-            tracing::debug!(target: "uia", "root.FindAll(Children) failed: {e}");
-            walk_state.mark_incomplete();
-            return;
-        }
-    };
-    let count = match kids.Length() {
-        Ok(count) => count,
-        Err(e) => {
-            tracing::debug!(target: "uia", "root child count failed: {e}");
-            walk_state.mark_incomplete();
-            return;
-        }
-    };
-    for i in 0..count {
-        if !walk_state.can_fetch() {
-            break;
-        }
-        let elem = match kids.GetElement(i) {
-            Ok(e) => e,
-            Err(e) => {
-                tracing::debug!(target: "uia", "root child {i} fetch failed: {e}");
-                walk_state.mark_incomplete();
-                continue;
-            }
-        };
-        if !root_belongs_to_window(
-            target,
-            elem.CurrentNativeWindowHandle().ok(),
-            |parent, child| IsChild(parent, child).as_bool(),
-        ) {
-            continue;
-        }
-        let cached = match elem.BuildUpdatedCache(nav.cache_req) {
-            Ok(e) => e,
-            Err(e) => {
-                tracing::debug!(target: "uia", "BuildUpdatedCache on root child {i} failed: {e}");
-                walk_state.mark_incomplete();
-                continue;
-            }
-        };
-        walk_cached_bounded(nav, &cached, 0, 0, None, false, walk_state);
-    }
-}
-
-/// Walk `element` and its descendants. Returns `false` when no sibling after
-/// `element` can be visited (see [`visit_siblings`]): the walk refused
-/// `element` itself, or the budget ran out below it.
-unsafe fn walk_cached_bounded(
-    nav: &CachedNav<'_>,
-    element: &IUIAutomationElement,
+/// One element's place in the walk.
+struct Place {
     depth: usize,
     logical_depth: usize,
     parent_index: Option<usize>,
     in_web_content: bool,
-    walk_state: &mut WalkState<'_>,
-) -> bool {
-    if !walk_state.enter(depth, logical_depth) {
-        return false;
-    }
-
-    let emitted = emit_cached_node(
-        element,
-        depth,
-        parent_index,
-        in_web_content,
-        walk_state,
-        !nav.native_only,
-    );
-    if !walk_state.can_fetch() {
-        return false;
-    }
-    // Native browser evidence stops at Document itself. Never ask a page
-    // for even its first child or treat page-controlled nodes as chrome.
-    if nav.native_only && (emitted.document || depth == DEFAULT_MAX_DEPTH) {
-        return true;
-    }
-    let (child_depth, child_logical_depth) =
-        child_depths(depth, logical_depth, emitted.anonymous_wrapper);
-    let child_in_web_content = in_web_content || emitted.document;
-
-    let walked = visit_siblings(
-        nav.first_child(element),
-        |child| nav.next_sibling(child),
-        |child| {
-            walk_cached_bounded(
-                nav,
-                child,
-                child_depth,
-                child_logical_depth,
-                emitted.parent,
-                child_in_web_content,
-                walk_state,
-            )
-        },
-    );
-    if walked.is_err() {
-        walk_state.mark_incomplete();
-    }
-    walk_state.can_fetch()
+    /// Fetched together with its descendants (see [`nav::Client::visit_children`]).
+    loaded: bool,
 }
 
-/// Fetches control-view elements one call each, with the node properties cached
-/// in the same call (see [`node_cache_request`]).
-struct CachedNav<'a> {
-    walker: &'a IUIAutomationTreeWalker,
-    cache_req: &'a IUIAutomationCacheRequest,
+struct Walker<'a> {
+    client: &'a nav::Client,
     native_only: bool,
 }
 
-impl CachedNav<'_> {
-    unsafe fn first_child(
-        &self,
-        element: &IUIAutomationElement,
-    ) -> windows::core::Result<Option<IUIAutomationElement>> {
-        let mut raw = std::ptr::null_mut();
-        (Interface::vtable(self.walker).GetFirstChildElementBuildCache)(
-            Interface::as_raw(self.walker),
-            Interface::as_raw(element),
-            Interface::as_raw(self.cache_req),
-            &mut raw,
-        )
-        .ok()?;
-        Ok((!raw.is_null()).then(|| IUIAutomationElement::from_raw(raw)))
+impl Walker<'_> {
+    unsafe fn walk_root(&self, element: &IUIAutomationElement, state: &mut WalkState<'_>) {
+        let root = Place {
+            depth: 0,
+            logical_depth: 0,
+            parent_index: None,
+            in_web_content: false,
+            loaded: false,
+        };
+        self.walk(element, root, state);
     }
 
-    unsafe fn next_sibling(
+    /// Walk the desktop's other roots that belong to `target`.
+    unsafe fn walk_window_roots(&self, target: HWND, state: &mut WalkState<'_>) {
+        let automation = &self.client.automation;
+        let roots = automation
+            .GetRootElement()
+            .and_then(|root| root.FindAll(TreeScope_Children, &automation.CreateTrueCondition()?))
+            .and_then(|roots| Ok((0..roots.Length()?).map(move |i| roots.GetElement(i))));
+        let roots = match roots {
+            Ok(roots) => roots,
+            Err(e) => {
+                tracing::debug!(target: "uia", "desktop roots unavailable: {e}");
+                state.mark_incomplete();
+                return;
+            }
+        };
+        for root in roots {
+            if !state.can_fetch() {
+                break;
+            }
+            let cached = root.and_then(|root| {
+                let ours = root_belongs_to_window(
+                    target,
+                    root.CurrentNativeWindowHandle().ok(),
+                    |parent, child| IsChild(parent, child).as_bool(),
+                );
+                ours.then(|| root.BuildUpdatedCache(&self.client.one))
+                    .transpose()
+            });
+            match cached {
+                Ok(Some(root)) => self.walk_root(&root, state),
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::debug!(target: "uia", "desktop root fetch failed: {e}");
+                    state.mark_incomplete();
+                }
+            }
+        }
+    }
+
+    /// Walk `element` and its descendants. Returns `false` when no sibling
+    /// after `element` can be visited: the walk refused `element` itself, or
+    /// the budget ran out below it.
+    unsafe fn walk(
         &self,
         element: &IUIAutomationElement,
-    ) -> windows::core::Result<Option<IUIAutomationElement>> {
-        let mut raw = std::ptr::null_mut();
-        (Interface::vtable(self.walker).GetNextSiblingElementBuildCache)(
-            Interface::as_raw(self.walker),
-            Interface::as_raw(element),
-            Interface::as_raw(self.cache_req),
-            &mut raw,
-        )
-        .ok()?;
-        Ok((!raw.is_null()).then(|| IUIAutomationElement::from_raw(raw)))
+        place: Place,
+        state: &mut WalkState<'_>,
+    ) -> bool {
+        if !state.enter(place.depth, place.logical_depth) {
+            return false;
+        }
+        let emitted = emit_cached_node(
+            element,
+            place.depth,
+            place.parent_index,
+            place.in_web_content,
+            state,
+            !self.native_only,
+        );
+        if !state.can_fetch() {
+            return false;
+        }
+        // Native browser evidence stops at Document itself. Never ask a page
+        // for even its first child or treat page-controlled nodes as chrome.
+        if self.native_only && (emitted.document || place.depth == DEFAULT_MAX_DEPTH) {
+            return true;
+        }
+        let (depth, logical_depth) =
+            child_depths(place.depth, place.logical_depth, emitted.anonymous_wrapper);
+        let in_web_content = place.in_web_content || emitted.document;
+        let walked = self
+            .client
+            .visit_children(element, place.loaded, |child, loaded| {
+                let child_place = Place {
+                    depth,
+                    logical_depth,
+                    parent_index: emitted.parent,
+                    in_web_content,
+                    loaded,
+                };
+                self.walk(child, child_place, state)
+            });
+        if walked.is_err() {
+            state.mark_incomplete();
+        }
+        state.can_fetch()
     }
 }
 
-/// Cache request carrying every property the node projection
-/// reads. Every navigation RPC must fetch exactly one element.
-unsafe fn node_cache_request(
-    automation: &IUIAutomation,
-) -> windows::core::Result<(IUIAutomationCacheRequest, bool)> {
-    let cache_req = automation.CreateCacheRequest()?;
-    cache_req.SetTreeScope(TreeScope_Element)?;
-    let mut complete = true;
-    for prop in &[
-        UIA_ControlTypePropertyId,
-        UIA_NamePropertyId,
-        UIA_ValueValuePropertyId,
-        UIA_AutomationIdPropertyId,
-        UIA_HelpTextPropertyId,
-        UIA_IsEnabledPropertyId,
-        UIA_IsPasswordPropertyId,
-        UIA_BoundingRectanglePropertyId,
-        UIA_NativeWindowHandlePropertyId,
-        UIA_ToggleToggleStatePropertyId,
-        UIA_SelectionItemIsSelectedPropertyId,
-    ] {
-        complete &= cache_req.AddProperty(*prop).is_ok();
-    }
-    for &(property, _) in ACTIONS {
-        complete &= cache_req.AddProperty(property).is_ok();
-    }
-    Ok((cache_req, complete))
-}
+/// The properties the node projection reads, besides [`ACTIONS`].
+const NODE_PROPERTIES: &[UIA_PROPERTY_ID] = &[
+    UIA_ControlTypePropertyId,
+    UIA_NamePropertyId,
+    UIA_ValueValuePropertyId,
+    UIA_AutomationIdPropertyId,
+    UIA_HelpTextPropertyId,
+    UIA_IsEnabledPropertyId,
+    UIA_IsPasswordPropertyId,
+    UIA_BoundingRectanglePropertyId,
+    UIA_NativeWindowHandlePropertyId,
+    UIA_ToggleToggleStatePropertyId,
+    UIA_SelectionItemIsSelectedPropertyId,
+];
 
 /// Walk only a window's native (non-renderer) accessibility tree.
 ///
@@ -785,36 +630,26 @@ unsafe fn node_cache_request(
 /// Returns `Err` when any native level cannot be read. A partial native tree
 /// would misstate tab topology, so callers must treat it as unavailable.
 pub fn walk_native_tree(hwnd: u64) -> Result<Vec<UiaNode>, String> {
-    unsafe {
-        ensure_com()?;
-        let automation: IUIAutomation =
-            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
-                .map_err(|e| format!("UIA init failed: {e}"))?;
-        let (cache_req, complete) = node_cache_request(&automation)
-            .map_err(|e| format!("CreateCacheRequest failed: {e}"))?;
-        let walker = automation
-            .ControlViewWalker()
-            .map_err(|e| format!("ControlViewWalker failed: {e}"))?;
-        let nav = CachedNav {
-            walker: &walker,
-            cache_req: &cache_req,
-            native_only: true,
-        };
-        let root = automation
-            .ElementFromHandle(HWND(hwnd as *mut _))
-            .and_then(|element| element.BuildUpdatedCache(&cache_req))
+    nav::with_client(|client| unsafe {
+        let root = client
+            .automation
+            .ElementFromHandleBuildCache(HWND(hwnd as *mut _), &client.one)
             .map_err(|e| format!("native UIA root could not be read: {e}"))?;
         let mut budget = WalkBudget::nodes_only(DEFAULT_MAX_TOTAL_ELEMENTS);
         let mut state = WalkState::new(&mut budget, DEFAULT_MAX_DEPTH);
-        state.complete = complete;
-        walk_cached_bounded(&nav, &root, 0, 0, None, false, &mut state);
+        state.complete = client.complete;
+        let native = Walker {
+            client,
+            native_only: true,
+        };
+        native.walk_root(&root, &mut state);
         if state.complete {
             Ok(state.nodes)
         } else {
             release_walk_nodes(state.nodes);
             Err("the native UIA tree was incomplete".to_owned())
         }
-    }
+    })?
 }
 
 /// What [`emit_cached_node`] tells the walker about one element.
@@ -1356,37 +1191,6 @@ mod tests {
             format_node_line(&item),
             "- ListItem \"Archived\" [id=itmArchived selected=true]"
         );
-    }
-
-    #[test]
-    fn com_init_accepts_an_existing_apartment_of_either_mode() {
-        use windows::Win32::Foundation::{E_OUTOFMEMORY, S_FALSE, S_OK};
-        assert!(com_init_result(S_OK).is_ok());
-        assert!(com_init_result(S_FALSE).is_ok());
-        assert!(com_init_result(RPC_E_CHANGED_MODE).is_ok());
-        assert!(com_init_result(E_OUTOFMEMORY)
-            .unwrap_err()
-            .starts_with("COM init failed"));
-    }
-
-    #[test]
-    fn uia_is_usable_on_a_thread_already_in_an_sta() {
-        use windows::Win32::System::Com::{CoUninitialize, COINIT_APARTMENTTHREADED};
-        std::thread::spawn(|| unsafe {
-            assert!(CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok());
-            assert_eq!(
-                CoInitializeEx(None, COINIT_MULTITHREADED),
-                RPC_E_CHANGED_MODE
-            );
-            assert_eq!(ensure_com(), Ok(()));
-            let automation: windows::core::Result<IUIAutomation> =
-                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER);
-            assert!(automation.is_ok());
-            drop(automation);
-            CoUninitialize();
-        })
-        .join()
-        .unwrap();
     }
 
     #[test]

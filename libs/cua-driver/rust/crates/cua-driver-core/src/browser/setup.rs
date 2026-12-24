@@ -39,16 +39,14 @@ pub trait TemporaryTab: Sized + Send + 'static {
         // After unconfirmed input even a second shortcut can compound a
         // late key event. Do not retry it during rollback.
         if self.input_may_be_unread() == Some(true) || !self.setup_page_active() {
-            return Err(BrowserRefusal::new(
-                BrowserRefusalCode::BrowserWrongTargetRefused,
+            return Err(BrowserRefusal::wrong_target(
                 "the temporary setup page was no longer exact before cleanup",
             ));
         }
         self.close_tab().map_err(|error| {
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserWrongTargetRefused,
-                format!("could not close the exact temporary setup tab: {error}"),
-            )
+            BrowserRefusal::wrong_target(format!(
+                "could not close the exact temporary setup tab: {error}"
+            ))
         })?;
         Ok(Some(true))
     }
@@ -92,10 +90,7 @@ pub struct PendingSetup {
 }
 
 fn failed(operation: &str, error: tokio::task::JoinError) -> BrowserRefusal {
-    BrowserRefusal::new(
-        BrowserRefusalCode::BrowserRouteUnavailable,
-        format!("could not {operation}: {error}"),
-    )
+    BrowserRefusal::route_unavailable(format!("could not {operation}: {error}"))
 }
 
 impl PendingSetup {
@@ -171,9 +166,7 @@ impl Drop for PendingSetup {
         };
         runtime.spawn_blocking(move || {
             let _lease = reservation;
-            let error = BrowserRefusal::new(
-                BrowserRefusalCode::BrowserBindingStale,
-                "the existing-profile setup request ended before commit; rolling back its exact pending setup",
+            let error = BrowserRefusal::binding_stale("the existing-profile setup request ended before commit; rolling back its exact pending setup",
             );
             ui.rollback(error, consent_possible)
         });
@@ -212,13 +205,10 @@ where
 impl ExistingProfileSetupRequest {
     pub fn descriptor(&self) -> Result<&'static BrowserSetupDescriptor, BrowserRefusal> {
         existing_profile_setup_descriptor(self.browser).ok_or_else(|| {
-            BrowserRefusal::new(
-                BrowserRefusalCode::BrowserRouteUnavailable,
-                format!(
-                    "approved existing-profile setup is not implemented for {:?}",
-                    self.browser
-                ),
-            )
+            BrowserRefusal::route_unavailable(format!(
+                "approved existing-profile setup is not implemented for {:?}",
+                self.browser
+            ))
         })
     }
 }

@@ -21,12 +21,13 @@ use crate::permissions::status::{
 pub const PERMISSIONS_HOST_REQUEST_ARG: &str = "__permissions-host-request";
 
 pub struct CheckPermissionsTool {
+    def: ToolDef,
     state: Arc<ToolState>,
 }
 
 impl CheckPermissionsTool {
     pub fn new(state: Arc<ToolState>) -> Self {
-        Self { state }
+        Self { def: def(), state }
     }
 }
 
@@ -418,10 +419,8 @@ fn permission_source(
     })
 }
 
-static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
-
-fn def() -> &'static ToolDef {
-    DEF.get_or_init(|| ToolDef {
+fn def() -> ToolDef {
+    ToolDef {
         name: "check_permissions".into(),
         description: "Report TCC permission status and Secure Event Input state. Read-only by default. \
             Only a trusted setup route can request Accessibility and Screen Recording.\n\n\
@@ -465,13 +464,13 @@ fn def() -> &'static ToolDef {
         destructive: false,
         idempotent: true,
         open_world: false,
-    })
+    }
 }
 
 #[async_trait]
 impl Tool for CheckPermissionsTool {
     fn def(&self) -> &ToolDef {
-        def()
+        &self.def
     }
 
     async fn protected_resource_ownership(

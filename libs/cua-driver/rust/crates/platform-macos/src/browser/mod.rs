@@ -11,29 +11,27 @@ pub(crate) use electron::execute_main;
 pub use electron::is_electron;
 pub use platform::MacOsBrowserPlatform;
 
-/// The AX walk retains a reference for every indexed row. Keep those
-/// references alive through an action, including exits via cancellation.
-struct BrowserTree(crate::ax::tree::TreeWalkResult);
+use crate::ax::bindings::{kAXErrorSuccess, perform_action, Ax};
+use crate::ax::tree::AXNode;
 
-impl std::ops::Deref for BrowserTree {
-    type Target = crate::ax::tree::TreeWalkResult;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
+/// What an accessibility row says: its title, value, description and help.
+fn texts(node: &AXNode) -> [Option<&str>; 4] {
+    [&node.title, &node.value, &node.description, &node.help].map(|text| text.as_deref())
 }
 
-impl Drop for BrowserTree {
-    fn drop(&mut self) {
-        use core_foundation::base::{CFRelease, CFTypeRef};
-        for node in self
-            .nodes
-            .iter()
-            .filter(|node| node.element_index.is_some())
-        {
-            unsafe { CFRelease(node.element_ptr as CFTypeRef) };
-        }
-    }
+/// The row at `index` and everything below it.
+fn subtree(nodes: &[AXNode], index: usize) -> &[AXNode] {
+    let below = &nodes[index + 1..];
+    let end = below
+        .iter()
+        .position(|node| node.depth <= nodes[index].depth)
+        .unwrap_or(below.len());
+    &nodes[index..=index + end]
+}
+
+/// Press `element`; false when it became stale or refused.
+fn press(element: &Ax) -> bool {
+    unsafe { perform_action(**element, "AXPress") == kAXErrorSuccess }
 }
 
 const MACOS_LSOF_PATH: &str = "/usr/sbin/lsof";

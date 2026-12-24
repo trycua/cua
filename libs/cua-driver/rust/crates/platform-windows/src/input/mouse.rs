@@ -370,42 +370,12 @@ fn post_click_on(hwnd: HWND, x: i32, y: i32, count: usize, button: &str) -> Resu
     Ok(())
 }
 
-/// Post a press-drag-release gesture via PostMessage.
-///
-/// Coordinates are root-hwnd client-area relative.
-#[allow(clippy::too_many_arguments)]
-pub fn post_drag(
-    hwnd: u64,
-    from_x: i32,
-    from_y: i32,
-    to_x: i32,
-    to_y: i32,
-    duration_ms: u64,
-    steps: usize,
-    button: &str,
-) -> Result<()> {
-    let root = HWND(hwnd as *mut _);
-    post_drag_on(
-        root,
-        root,
-        POINT {
-            x: from_x,
-            y: from_y,
-        },
-        POINT { x: to_x, y: to_y },
-        duration_ms,
-        steps,
-        button,
-    )
-}
-
 /// Press-drag-release via PostMessage, resolving the **deepest child** at the
 /// drag-start screen point and posting in that child's client coordinates.
 ///
-/// `post_drag` (above) posts to the top-level frame, so a child-windowed
-/// control (a WinForms `Panel`, a Win32 child canvas, …) never sees the drag —
-/// the frame gets messages over a region it doesn't own and ignores them. This
-/// variant mirrors `post_click`: it hit-tests down to the deepest descendant
+/// A child-windowed control (a WinForms `Panel`, a Win32 child canvas, …)
+/// never sees a drag posted to its top-level frame, which ignores messages over
+/// a region it doesn't own. This mirrors `post_click`: it hit-tests down to the deepest descendant
 /// under the start point and targets that HWND for the whole gesture (a drag
 /// stays within one control), with each point converted to the child's own
 /// client space. Endpoints are given in **screen** coordinates.

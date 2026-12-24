@@ -242,7 +242,7 @@ pub fn register<B: OsBackend>(
 ) {
     use Operation::*;
     let os = backend.clone();
-    registry.retain_session_end_hook(crate::session::register_scoped_session_end_hook(
+    registry.retain_hook(crate::session::register_scoped_session_end_hook(
         move |id| {
             os.snapshots().retire_session_screenshots(id);
             crate::agent_cursor::forget_input_origin(id);

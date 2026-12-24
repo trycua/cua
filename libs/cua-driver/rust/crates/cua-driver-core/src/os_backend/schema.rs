@@ -128,9 +128,10 @@ impl Operation {
                     that handles scrollbars correctly responds to this. Swift uses synthesized keystrokes (PageDown \
                     / arrow keys) via auth-signed SLEventPostToPid; both approaches reach backgrounded \
                     windows.\n\nMapping: `by: \"page\"` → SB_PAGEDOWN/UP/LEFT/RIGHT × amount; `by: \"line\"` → \
-                    SB_LINEDOWN/UP/LEFT/RIGHT × amount.\n\nNote: `element_token` is accepted for cross-platform \
-                    parity but currently no-op on Windows (UIA SetFocus not wired up yet — same caveat as \
-                    `press_key`).",
+                    SB_LINEDOWN/UP/LEFT/RIGHT × amount.\n\n`element_token` resolves the snapshot \
+                    element and its window, then scrolls that element through UIA ScrollPattern; when the \
+                    element has no UIA scroll route, scroll falls back to the window-level path for its \
+                    delivery_mode.",
                 Macos => "Scroll the target pid.\n- Targeted wheel: pass `element_token` (preferred) or window-local `x, \
                     y`. Sends a real wheel event at that point, so it scrolls whatever is under it. The only way to \
                     scroll nested `overflow:auto` regions in web views.\n- Keystroke: no target, just pid + \
@@ -345,9 +346,10 @@ impl Operation {
             Launch => match platform {
                 Linux => "Launch a Linux app in the background. Provide launch_path (preferred — round-trip the value \
                     from list_apps), name (tried as a direct command, then matched against installed .desktop \
-                    applications, then handed to xdg-open if it is a URL or existing file path), bundle_id (ignored \
-                    on Linux), or urls (list of URLs to open). Resolution precedence: launch_path > name > \
-                    bundle_id. Errors when the name resolves to nothing launchable.",
+                    applications, then handed to xdg-open if it is a URL or existing file path), or urls (list of \
+                    URLs to open). Resolution precedence: urls > launch_path > name. bundle_id is accepted but \
+                    ignored on Linux, so it cannot launch an app by itself. Errors when the name resolves to \
+                    nothing launchable.",
                 Windows => "Launch a Windows app hidden — the driver never brings the target to the foreground, the \
                     target's window is launched with SW_SHOWNOACTIVATE so it does not steal focus from whatever is \
                     currently frontmost.\n\nProvide either `bundle_id` / `name` / `aumid` (resolved as below) or \
@@ -878,7 +880,8 @@ impl Operation {
                         list_apps). Used only when bundle_id is absent.",
                 })},
                 "bundle_id": {"type": "string", "description": (match platform {
-                    Linux => "Ignored on Linux (macOS/Windows concept).",
+                    Linux => "Accepted but ignored on Linux (macOS/Windows concept); pass launch_path, \
+                        name or urls to launch.",
                     Windows => "App User Model ID (AUMID) for a packaged app — pattern \
                         `{PackageFamilyName}!{ApplicationId}`, e.g. \
                         `Microsoft.WindowsNotepad_8wekyb3d8bbwe!App`. Falls back to a `name` alias if no `!` is \
@@ -927,8 +930,9 @@ impl Operation {
                 if matches!(self, Launch) {
                     properties["launch_path"] = json!({"type": "string",
                         "description": "Round-trip the `launch_path` returned by `list_apps` — the Exec= \
-                        command from the .desktop file with XDG field codes already stripped. Highest \
-                        precedence on Linux; spawned directly via the system shell."});
+                        command from the .desktop file with XDG field codes already stripped. Takes \
+                        precedence over name (urls, when given, win); split on whitespace and spawned \
+                        directly, without a shell."});
                 }
             }
             Windows => {
@@ -1074,3 +1078,13 @@ const DRAG_DELIVERY: &str = "Window-scoped drag on macOS: \"background\" (defaul
      the window, drives the physical pointer through the gesture, then restores the prior \
      frontmost app; use it only when a background drag had no effect. Desktop scope ignores \
      this field.";
+
+// Windows resolves the snapshot element and tries UIA ScrollPattern before the
+// window-level fallback, so the catalog must not call the token a no-op.
+#[test]
+fn windows_scroll_describes_the_element_token_uia_route() {
+    let def = Scroll.definition(Windows);
+    assert!(def.description.contains("through UIA ScrollPattern"));
+    assert!(!def.description.contains("no-op"));
+    assert!(def.input_schema["properties"]["element_token"].is_object());
+}

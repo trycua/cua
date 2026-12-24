@@ -248,6 +248,36 @@ mod launch_app_tests {
         assert!(match_installed_app(&apps, "gnome-calculator").is_none());
         assert!(match_installed_app(&apps, "").is_none());
     }
+
+    // bundle_id stays an accepted input, but on Linux it cannot launch an app
+    // by itself, so the catalog must not rank it in the resolution precedence.
+    #[tokio::test]
+    async fn bundle_id_alone_is_accepted_but_launches_nothing() {
+        use cua_driver_core::os_backend::{Launch, Operation};
+        let def = Operation::Launch.definition(cua_driver_contract::Platform::Linux);
+        assert!(def.input_schema["properties"]["bundle_id"].is_object());
+        assert!(def
+            .description
+            .contains("Resolution precedence: urls > launch_path > name."));
+        assert!(def.description.contains("cannot launch an app by itself"));
+
+        let result = launch(Launch {
+            launch_path: None,
+            path: None,
+            name: None,
+            bundle_id: Some("org.gnome.Calculator".into()),
+            aumid: None,
+            urls: Vec::new(),
+            additional_arguments: Vec::new(),
+            start_minimized: false,
+            creates_new_instance: false,
+            webkit_inspector_port: None,
+        })
+        .await;
+        assert_eq!(result.is_error, Some(true));
+        let text = serde_json::to_value(&result.content).unwrap()[0]["text"].clone();
+        assert_eq!(text, "Provide at least one of: launch_path, name, or urls.");
+    }
 }
 
 pub(super) async fn launch(launch: cua_driver_core::os_backend::Launch) -> ToolResult {

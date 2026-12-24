@@ -541,6 +541,11 @@ impl super::backend::Native {
         let ax_started = std::time::Instant::now();
         let (tree_result, prepared_snapshot) = if want_tree {
             let q = view.key.query.clone();
+            // An ordinary read lists what the window shows. A search, a full
+            // read and `verify_state` also need the rows scrolled out of view.
+            let read_hidden_rows = view.options.full_output
+                || observation_only
+                || q.as_deref().is_some_and(|q| !q.trim().is_empty());
             // `timeout_ms` bounds the walk itself: it returns the partial tree
             // when the budget runs out. The outer deadline is only a backstop
             // for an AX call that ignores the per-element messaging timeout
@@ -553,6 +558,7 @@ impl super::backend::Native {
                     max_depth,
                     cua_driver_core::walk_budget::WalkBudget::new(timeout_ms, max_elements),
                     true,
+                    read_hidden_rows,
                 );
                 let payload = crate::ax::snapshot::AxSnapshot::from_nodes(&tree.nodes);
                 (tree, payload)

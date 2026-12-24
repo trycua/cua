@@ -202,7 +202,8 @@ impl Operation {
                 Macos => "Read a window's AX tree and screenshot. Cross-check virtualized rows against the image. Prefer \
                     element_token `<snapshot_id>:N` for row [N]. A new tree replaces this session's tokens for that \
                     window. Use `since:\"latest\"` for changes or `query` to narrow a large tree. Truncated results \
-                    are partial.\n\nFor window_id_not_found with stale_pid_alive=false refresh both IDs via \
+                    are partial. rows_not_read counts list rows scrolled out of view. Scroll or use `query` to reach \
+                    them.\n\nFor window_id_not_found with stale_pid_alive=false refresh both IDs via \
                     list_windows. window_owner_pid_mismatch gives owner_pid (Open/Save panels may have another \
                     owner). For ax_window_unresolved or ax_app_launching retry the read. A popup's ax_host_window_id \
                     identifies its tree. Closed menus expose only titles. Use invoke_menu for a known path.\n\nFor \

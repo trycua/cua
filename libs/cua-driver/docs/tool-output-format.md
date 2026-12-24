@@ -43,6 +43,15 @@ the tree. This includes `full_output:true` and empty trees when a snapshot was
 published; observation-only reads without a snapshot omit the field. Programs should
 still read `snapshot_id` and `element_token` from `structuredContent`.
 
+On macOS, an ordinary `get_window_state` read of a native list or table
+returns its visible and selected rows. The application builds a row scrolled
+out of view only when something reads it, so those rows are left alone and
+`rows_not_read` counts them across the window's lists. It is absent when every
+row was read, and it does not set `truncated`: a larger budget reads no more
+rows. The text header repeats the count. Scroll to the rows, or pass `query` or
+`full_output: true`, which read them after the rest of the window, within
+`timeout_ms`.
+
 On Windows, `get_window_state.elements_complete` is true only when the
 unprojected UI Automation walk visited every exposed node without a traversal
 bound, timeout, or enumeration failure skipping a node or subtree. Reaching

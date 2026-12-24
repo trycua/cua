@@ -592,8 +592,13 @@ pub fn pid_command(pid: u32) -> Option<String> {
     }
 }
 
-/// Send a signal (`TERM`, `KILL`, ...) to a pid.
+/// Send a signal (`TERM`, `KILL`, ...) to a pid. Refuses PID 0 (the caller's
+/// process group), PID 1 (init), and any value outside `i32` (which would wrap
+/// negative as `pid_t`).
 pub fn signal(pid: u32, sig: &str) {
+    if pid <= 1 || i32::try_from(pid).is_err() {
+        return;
+    }
     #[cfg(windows)]
     {
         // No `kill` on Windows: a TERM or KILL ends the process (and its children).
@@ -852,5 +857,12 @@ mod tests {
     fn which_finds_sh() {
         assert!(which("sh").is_some());
         assert!(which("definitely-not-a-binary-cua").is_none());
+    }
+
+    #[test]
+    fn signal_ignores_invalid_and_system_pids() {
+        signal(0, "KILL");
+        signal(1, "KILL");
+        signal(u32::MAX, "KILL");
     }
 }

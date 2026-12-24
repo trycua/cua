@@ -1,80 +1,58 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! FocusGuard — Rust port of Swift's `FocusGuard.withFocusSuppressed`
-//! (`libs/cua-driver/Sources/CuaDriverCore/Focus/FocusGuard.swift`).
-//!
-//! ## What this does
-//!
-//! Wraps an individual AX-action call (the inside of a click / type /
-//! set_value / drag dispatch) with a **targeted** focus-steal suppression
-//! lease. Catches the case where dispatching an AX attribute write
-//! triggers a reflexive self-activation in the target app — Safari /
-//! WebKit will sometimes pull itself to the front when an
-//! `AXSelectedText` write hits a focused input, even when the AX call
-//! itself doesn't go through `NSApp.activate(…)`.
-//!
-//! ## Layering relative to Swift
-//!
-//! Swift's `FocusGuard.withFocusSuppressed` does three things:
-//!
-//! 1. **Enablement** — set `AXManualAccessibility` /
-//!    `AXEnhancedUserInterface` on the app root so Chromium/Electron
-//!    targets respond to attribute-level dispatch.
-//! 2. **Synthetic focus** — write `AXFocused` / `AXMain` on the
-//!    enclosing window + element before the action, restore after.
-//!    Makes AppKit behave as if the action came from a focused
-//!    process, preventing reflex activations.
-//! 3. **Reactive** — arm `SystemFocusStealPreventer` with a targeted
-//!    entry. If the target self-activates anyway, re-activates the
-//!    prior frontmost.
-//!
-//! This Rust port only ships **layer 3** (the reactive suppressor).
-//! Layers 1+2 require AX assertion + AX attribute write/restore machinery
-//! that isn't yet ported — and empirically the layer-3 reactive guard
-//! catches the majority of side-effects when combined with
-//! `WindowChangeDetector`'s wildcard lease at the snapshot→detect
-//! boundary. This gap is a known, intentional limitation.
-//!
-//! ## Why this is a separate module
-//!
-//! `focus_steal::with_suppression` already exists as a thin closure
-//! API around the dispatcher. `focus_guard::with_focus_suppressed`
-//! wraps it with:
-//!
-//! 1. A "is target already frontmost?" check so we don't arm a useless
-//!    self→self suppressor (matches Swift's `isTargetFrontmost` guard).
-//! 2. A 50 ms grace period for delayed activations. The suppressor
-//!    expires on the desktop clock without holding up the result.
-//! 3. A static `origin` label for tracing — call sites pass a short
-//!    string like `"click.AXPress"` so leaked leases / late-firing
-//!    observers can be traced back to the caller.
+//! macOS activation notifications and hardware activity for the shared
+//! desktop policy. Event taps and AppKit observers own their native handles.
 
+use cua_driver_core::desktop_state::DesktopMode;
 use std::time::Duration;
 
 use crate::apps;
 use crate::focus_steal;
+use cua_driver_core::desktop_state::SuppressionLease;
 
-/// Wrap an async closure `f` with a targeted focus-steal suppressor.
-///
-/// - `target_pid` — the pid the action is dispatched to. `Some(pid)` is
-///   the standard case; `None` skips the targeted entry entirely
-///   (caller relies on the surrounding `WindowChangeDetector` wildcard
-///   lease).
-/// - `prior_frontmost` — the pid to restore focus to if the target
-///   activates. Typically captured from `apps::frontmost_pid()` before
-///   the snapshot.
-/// - `origin` — short static label for tracing, e.g. `"click.AXPress"`.
-/// - `f` — the action to run with suppression armed.
-///
-/// Returns whatever `f` returns. The observer expires 50ms after `f`
-/// resolves so any in-flight reflex activation is observed before
-/// suppression ends.
-///
-/// If `target_pid` is already the frontmost app (no point fighting
-/// ourselves) or `prior_frontmost` is `None` (no app to restore to),
-/// the function still runs `f` — just without the lease. This keeps
-/// the call sites simple (no per-tool `if frontmost == target` ladders).
+/// Protection stays on the same blocking worker as a synchronous action.
+/// Dropping an unfinished guard releases both leases immediately.
+#[derive(Default)]
+pub(crate) struct FocusGuard {
+    lease: Option<SuppressionLease>,
+    key_focus: Option<crate::key_focus_guard::Lease>,
+}
+
+impl FocusGuard {
+    fn arm(target: i32, prior: Option<i32>, origin: &'static str) -> Self {
+        Self {
+            lease: prior.and_then(|pid| {
+                focus_steal::suppress(
+                    Some(target),
+                    None,
+                    pid,
+                    origin,
+                    cua_driver_core::desktop_state::UndoWatch::arm(),
+                    None,
+                )
+            }),
+            key_focus: None,
+        }
+    }
+
+    pub(crate) fn protect(target: i32, prior: Option<i32>, origin: &'static str) -> Self {
+        if DesktopMode::foreground() || prior == Some(target) {
+            return Self::default();
+        }
+        let mut guard = Self::arm(target, prior, origin);
+        guard.key_focus = crate::key_focus_guard::protect(target);
+        guard
+    }
+
+    pub(crate) fn finish(self) {
+        if let Some(lease) = self.lease {
+            lease.expire_after(Duration::from_millis(50));
+        }
+    }
+}
+
+/// Keep suppression alive through the asynchronous action.
 pub async fn with_focus_suppressed<F, Fut, R>(
     target_pid: Option<i32>,
     prior_frontmost: Option<i32>,
@@ -85,32 +63,24 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = R>,
 {
-    let lease = match (target_pid, prior_frontmost) {
-        (Some(tp), Some(prior)) if tp != prior => {
-            Some(focus_steal::begin_suppression(Some(tp), prior, origin))
-        }
-        _ => None,
-    };
-
-    // Hand key focus back to the user's app if the target opens a menu
-    // (popup, select, context menu) while it is in the background.
-    let _key_focus = match target_pid {
-        Some(tp) if prior_frontmost != Some(tp) => {
-            tokio::task::spawn_blocking(move || crate::key_focus_guard::protect(tp))
-                .await
-                .ok()
-                .flatten()
-        }
-        _ => None,
-    };
-
-    let result = f().await;
-
-    // Keep listening for a reflex activation without holding up the
-    // response. Cancellation before completion still drops the lease.
-    if let Some(lease) = lease {
-        lease.expire_after(Duration::from_millis(50));
+    if DesktopMode::foreground() {
+        return f().await;
     }
+    let guard = match target_pid {
+        Some(tp) if prior_frontmost != Some(tp) => {
+            let mut guard = FocusGuard::arm(tp, prior_frontmost, origin);
+            guard.key_focus = cua_driver_core::desktop_state::spawn_blocking(move || {
+                crate::key_focus_guard::protect(tp)
+            })
+            .await
+            .ok()
+            .flatten();
+            guard
+        }
+        _ => FocusGuard::default(),
+    };
+    let result = f().await;
+    guard.finish();
     result
 }
 
@@ -132,6 +102,75 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = R>,
 {
-    let prior = apps::frontmost_pid();
+    let prior = prior_front();
     with_focus_suppressed(target_pid, prior, origin, f).await
+}
+
+pub(crate) fn prior_front() -> Option<i32> {
+    DesktopMode::prior(apps::frontmost_pid)
+}
+
+/// A hardware mouse-down or modifier change within this long before an
+/// activation means the user may have caused it.
+const USER_SWITCH_WINDOW_S: f64 = 1.0;
+
+#[link(name = "ApplicationServices", kind = "framework")]
+extern "C" {
+    fn CGEventSourceSecondsSinceLastEventType(state: i32, event_type: u32) -> f64;
+    fn CGEventSourceButtonState(state: i32, button: u32) -> bool;
+}
+
+/// The event types that mean the user is working the mouse or keyboard:
+/// button down and up (left, right, other), drags, key down and up, modifier
+/// changes and scrolling. Pointer motion is read separately, with a shorter
+/// threshold: a hand that has just moved the pointer is about to click or type,
+/// but a pointer at rest on a trackpad is not a gesture to wait out.
+const USER_INPUT_EVENTS: [u32; 13] = [1, 2, 3, 4, 6, 7, 10, 11, 12, 22, 25, 26, 27];
+
+/// What the user is doing with the real hardware right now, for
+/// [`cua_driver_core::user_activity`]: whether a mouse button is down, and how
+/// long ago the last button, key, modifier or scroll event was.
+///
+/// Both readings come from the HID system state, which counts only events
+/// that entered through the HID layer (the hardware). Events the driver posts
+/// straight to a process (`SLEventPostToPid`, the route of every background
+/// action) never enter it, so they are not mistaken for the user. A driver
+/// action that posts at the HID tap (foreground delivery, a desktop-scope
+/// click) is visible here; that errs toward waiting, never toward flashing.
+pub fn user_activity() -> cua_driver_core::user_activity::Activity {
+    const HID_SYSTEM_STATE: i32 = 1;
+    let button_held =
+        (0..3).any(|button| unsafe { CGEventSourceButtonState(HID_SYSTEM_STATE, button) });
+    let since_last_input = USER_INPUT_EVENTS
+        .into_iter()
+        .map(|kind| unsafe { CGEventSourceSecondsSinceLastEventType(HID_SYSTEM_STATE, kind) })
+        .filter(|since| since.is_finite() && *since >= 0.0)
+        .min_by(f64::total_cmp)
+        .map(std::time::Duration::from_secs_f64);
+    let since_pointer_motion = {
+        const MOUSE_MOVED: u32 = 5;
+        let since =
+            unsafe { CGEventSourceSecondsSinceLastEventType(HID_SYSTEM_STATE, MOUSE_MOVED) };
+        (since.is_finite() && since >= 0.0).then(|| std::time::Duration::from_secs_f64(since))
+    };
+    cua_driver_core::user_activity::Activity {
+        button_held,
+        since_last_input,
+        since_pointer_motion,
+    }
+}
+
+/// Whether the user pressed a mouse button or a modifier key on the real
+/// hardware just now. Events the driver posts to a pid do not count.
+pub(crate) fn user_switched_recently() -> bool {
+    const HID_SYSTEM_STATE: i32 = 1;
+    const LEFT_MOUSE_DOWN: u32 = 1;
+    const RIGHT_MOUSE_DOWN: u32 = 3;
+    const FLAGS_CHANGED: u32 = 12;
+    [LEFT_MOUSE_DOWN, RIGHT_MOUSE_DOWN, FLAGS_CHANGED]
+        .into_iter()
+        .any(|kind| {
+            let since = unsafe { CGEventSourceSecondsSinceLastEventType(HID_SYSTEM_STATE, kind) };
+            since.is_finite() && since < USER_SWITCH_WINDOW_S
+        })
 }

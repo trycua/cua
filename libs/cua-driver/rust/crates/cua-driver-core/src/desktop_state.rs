@@ -5,12 +5,18 @@
 //! is a reason to re-read the native fact, never proof of input delivery.
 //! See cua-driver/models/desktop_state.tla for the admission/cleanup boundary.
 
+mod activation;
+pub use activation::{Decision, UndoWatch};
 mod focus;
+mod order;
+pub use order::{FocusOps, OrderWatch};
+mod suppression;
+pub use suppression::{SuppressionFlags, SuppressionLease};
 mod watch;
 use focus::Loan;
 pub use focus::{
-    request, spawn_blocking, Dispatch, FocusCleanupError, Mode, OnDialog, PendingRelease, Release,
-    Worker, MAX_BORROW_DURATION, MAX_IDLE_GAP,
+    request, spawn_blocking, DesktopMode, Dispatch, FocusCleanupError, Mode, OnDialog,
+    PendingRelease, Release, Worker, MAX_BORROW_DURATION, MAX_IDLE_GAP,
 };
 use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
@@ -79,6 +85,10 @@ struct State {
 
 #[derive(Default)]
 pub struct DesktopState {
+    order: Mutex<order::WatchTable>,
+    detached: Mutex<Option<suppression::Pending>>,
+    suppression: OnceLock<std::sync::Arc<suppression::Dispatcher>>,
+    activation: std::sync::atomic::AtomicU64,
     feeder: OnceLock<fn(Window)>,
     state: Mutex<State>,
     changed: Condvar,

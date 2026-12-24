@@ -204,7 +204,7 @@ try {
   if (packed) {
     assert.deepEqual(
       tools.map((tool) => tool.name),
-      ['apps', 'computer', 'browser', 'recording']
+      ['apps', 'computer', 'browser']
     );
     // Nothing is selected, so computer refuses without touching the desktop.
     const unselected = await client.callTool({ name: 'computer', arguments: {} });

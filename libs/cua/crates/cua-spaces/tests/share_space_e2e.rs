@@ -214,7 +214,7 @@ async fn e2e_share_a_space_with_a_second_account() {
     );
     log.line(&format!("viewer shell refused: {refused}"));
     let refused_tool = bob_space
-        .call_tool(None, "move_cursor", Map::new(), None)
+        .call_tool(None, "click", Map::new(), None)
         .await
         .map(|r| format!("{:?}", r.content))
         .unwrap_err()
@@ -238,16 +238,17 @@ async fn e2e_share_a_space_with_a_second_account() {
     let moved = bob_space
         .call_tool(
             None,
-            "move_cursor",
+            "click",
             args(
-                json!({"x": 211, "y": 157, "target": {"kind": "desktop", "display_id": "primary"}}),
+                json!({"x": 211, "y": 157, "target": {"kind": "desktop", "display_id": "primary"},
+                        "delivery_mode": "foreground", "button": "none"}),
             ),
             Some(t),
         )
         .await
         .unwrap();
     log.line(&format!(
-        "editor move_cursor: is_error={} {}",
+        "editor hover: is_error={} {}",
         moved.is_error,
         serde_json::to_string(&moved.content).unwrap_or_default()
     ));

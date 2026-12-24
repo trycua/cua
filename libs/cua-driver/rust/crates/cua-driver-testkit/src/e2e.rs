@@ -1678,12 +1678,10 @@ fn validate_one_turn(
             "invalid semantic-click classification for {cell_id}/{turn_name}: action does not prove a single semantic dispatch without a point"
         ));
     }
-    if action.as_ref().is_some_and(|value| {
-        matches!(
-            value["tool"].as_str(),
-            Some("click" | "double_click" | "right_click")
-        )
-    }) {
+    if action
+        .as_ref()
+        .is_some_and(cua_driver_core::recording_loader::is_recorded_click)
+    {
         let refused_before_target_resolution = action.as_ref().is_some_and(|value| {
             value["result_error"].as_bool() == Some(true)
                 && value.get("click_point").is_none()

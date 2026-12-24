@@ -391,7 +391,7 @@ export interface CloudTarget {
   region?: string;
   project?: string;
   environment?: string;
-  /** `oidc` for AWS through Cua's issuer. */
+  /** Empty: the cloud's own local sign-in or token. */
   auth?: string;
   budget_usd_month?: number;
   /** The largest machine, `4x16`. */

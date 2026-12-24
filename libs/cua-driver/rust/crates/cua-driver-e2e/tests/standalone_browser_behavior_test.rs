@@ -1963,13 +1963,13 @@ fn run_native_omnibox_select_all(spec: &BrowserSpec) {
         fixture.driver.start_behavior_recording();
 
         let selected = fixture.driver.call(
-            "hotkey",
+            "press_key",
             serde_json::json!({
                 "pid": fixture.pid as i64,
                 "window_id": fixture.window_id,
                 "x": x,
                 "y": y,
-                "keys": ["cmd", "a"],
+                "key": "a", "modifiers": ["cmd"],
                 "delivery_mode": "foreground",
             }),
         );
@@ -2848,11 +2848,18 @@ fn run_existing_profile_attach(spec: &BrowserSpec) {
 }
 
 /// Helium has no setup descriptor, so an existing-profile attach without an
-/// endpoint refuses with `browser_route_unavailable` and no setup side effects.
+/// endpoint requires manual setup and has no setup side effects.
 fn assert_helium_route_refusal(refused: &ToolResponse) {
     assert_eq!(
         refused.structured()["refusal"]["code"],
-        "browser_route_unavailable",
+        "browser_requires_setup",
+        "{}",
+        refused.raw
+    );
+    assert!(
+        refused.structured()["refusal"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("helium://inspect/#remote-debugging")),
         "{}",
         refused.raw
     );
@@ -2863,9 +2870,8 @@ fn assert_helium_route_refusal(refused: &ToolResponse) {
     );
 }
 
-/// On macOS an existing-profile attach on the user's Space runs only while the
-/// browser is in front, so prove the route refusal there before the
-/// background oracles start (see `prepare_same_space_attachment`).
+/// On macOS also verify the setup guidance with Helium in front before
+/// the background oracles start.
 fn helium_refusal_in_front(
     fixture: &mut BrowserFixture,
     request: &serde_json::Value,
@@ -2883,25 +2889,16 @@ fn helium_refusal_in_front(
     Some(refused)
 }
 
-/// The background attempt under the oracles. On macOS it meets the same-Space
-/// guard and the route refusal proven in front is the observation; elsewhere
-/// the background attempt itself is the route refusal.
+/// A missing endpoint takes precedence over the macOS same-Space guard.
+/// Preserve the in-front observation when the test collected one.
 fn helium_background_refusal(
     fixture: &mut BrowserFixture,
     request: &serde_json::Value,
     foreground_refusal: Option<ToolResponse>,
 ) -> ToolResponse {
     let refused = fixture.driver.call("browser_prepare", request.clone());
-    match foreground_refusal {
-        Some(foreground) => {
-            assert_same_space_background_refusal(&refused);
-            foreground
-        }
-        None => {
-            assert_helium_route_refusal(&refused);
-            refused
-        }
-    }
+    assert_helium_route_refusal(&refused);
+    foreground_refusal.unwrap_or(refused)
 }
 
 fn run_helium_missing_active_port_refusal(spec: &BrowserSpec) {
@@ -2913,7 +2910,7 @@ fn run_helium_missing_active_port_refusal(spec: &BrowserSpec) {
         refusal_case(
             &spec.name,
             "browser_prepare_missing_active_port",
-            RefusalCode::BrowserRouteUnavailable,
+            RefusalCode::BrowserRequiresSetup,
         ),
         |evidence| {
             let mut fixture = launch_browser(spec, &scenario);
@@ -2940,7 +2937,7 @@ fn run_helium_missing_active_port_refusal(spec: &BrowserSpec) {
                 let refused = helium_background_refusal(fixture, &request, foreground_refusal);
                 wait_for_text(&fixture.server, "lbl-counter", "counter=0");
                 Observation::refused(
-                    RefusalCode::BrowserRouteUnavailable,
+                    RefusalCode::BrowserRequiresSetup,
                     vec![OracleKind::FixtureState],
                     refused.text(),
                     Evidence::default(),
@@ -2956,7 +2953,7 @@ fn run_helium_setup_refusal(spec: &BrowserSpec) {
         refusal_case(
             &spec.name,
             "browser_prepare_existing_profile_setup",
-            RefusalCode::BrowserRouteUnavailable,
+            RefusalCode::BrowserRequiresSetup,
         ),
         |evidence| {
             let mut fixture = launch_unprepared_browser(spec, &scenario);
@@ -2988,7 +2985,7 @@ fn run_helium_setup_refusal(spec: &BrowserSpec) {
                     windows.raw
                 );
                 Observation::refused(
-                    RefusalCode::BrowserRouteUnavailable,
+                    RefusalCode::BrowserRequiresSetup,
                     vec![OracleKind::FixtureState],
                     refused.text(),
                     Evidence::default(),

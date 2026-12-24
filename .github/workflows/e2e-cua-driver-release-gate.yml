@@ -44,6 +44,7 @@ on:
       - ".github/actions/download-fresh-artifact/**"
       - ".github/actions/rust-cache/**"
       - ".github/actions/rust-cache-save/**"
+      - ".github/actions/windows-fast-driver/**"
       - ".github/scripts/cua_driver_e2e_gate_paths.py"
       - ".github/scripts/cua_driver_certification.py"
       - ".github/scripts/cua_driver_pr_gate.py"

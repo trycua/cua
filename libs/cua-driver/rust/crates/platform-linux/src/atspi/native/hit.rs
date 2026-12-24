@@ -20,7 +20,7 @@ use super::{
     accessible_for, accessible_role_name, app_for_pid, call, runtime, shared_connection,
     RawObjectRef,
 };
-use crate::pointer_shape_map::RoleSample;
+use cua_driver_core::pointer_shape_map::RoleSample;
 
 /// Budget for resolving a pid's application accessible (cached afterwards).
 const APP_BUDGET: Duration = Duration::from_millis(400);

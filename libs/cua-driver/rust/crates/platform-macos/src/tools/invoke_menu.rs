@@ -1,18 +1,15 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use async_trait::async_trait;
 use core_foundation::base::{CFEqual, CFRelease, CFTypeRef};
-use cua_driver_contract::InvokeMenuInput;
+
 use cua_driver_core::{
-    action_record::{
-        ActionEffect, ActionEvidence, ActionExecutionRecord, ActionTransport, ActualDelivery,
-        EvidenceKind, RequestedDelivery,
-    },
+    action_record::ActionEffect, action_record::ActionEvidence,
+    action_record::ActionExecutionRecord, action_record::ActionTransport,
+    action_record::ActualDelivery, action_record::EvidenceKind, action_record::RequestedDelivery,
     protocol::ToolResult,
-    tool::{Tool, ToolDef},
 };
-use serde_json::Value;
+
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -31,64 +28,11 @@ use crate::ax::bindings::{
 use crate::ax::exact_target::{owning_window_id_with_timeout, AxWindowId};
 use crate::ax::snapshot::RetainedElement;
 
-/// `invoke_menu` opens closed menus on purpose (that is its job), so the
-/// closed-menu read-gating in `may_read_children` does not apply here.
-///
-/// When the app's main thread is frozen, the AX calls inside
-/// `resolve_exact_prefix` and `perform_action` time out with
-/// `kAXErrorCannotComplete`, and the error is reported to the caller directly
-/// as a path-resolution or action failure. There is no separate upfront
-/// `app_unresponsive` probe: the tool detects an unresponsive app from the
-/// real AX interactions it performs, the same way `get_window_state` detects
-/// it from its `AXWindows` fetch (after the WindowServer ownership check).
-///
-/// For foreground delivery on an already-focused frozen window,
-/// `focus_exact_window` will time out in its `exact_window_is_ready` poll
-/// (the window never becomes stably key), and the tool reports that the
-/// window did not become stably key. This is accurate: a frozen main thread
-/// cannot process the AXRaise/AXMain/AXFocused mutations.
-pub struct InvokeMenuTool;
-
 use crate::ax::responsiveness::AX_MESSAGING_TIMEOUT_SECONDS;
 const MAIN_QUEUE_TIMEOUT: Duration = Duration::from_secs(5);
 
 unsafe fn set_messaging_timeout(element: AXUIElementRef) {
     let _ = AXUIElementSetMessagingTimeout(element, AX_MESSAGING_TIMEOUT_SECONDS);
-}
-
-static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
-
-fn def() -> &'static ToolDef {
-    DEF.get_or_init(|| {
-        let contract =
-            cua_driver_contract::tool_contract("invoke_menu").expect("invoke_menu contract");
-        ToolDef {
-            name: contract.name,
-            description: contract.description,
-            input_schema: contract.input_schema,
-            read_only: contract.annotations.read_only,
-            destructive: contract.annotations.destructive,
-            idempotent: contract.annotations.idempotent,
-            open_world: contract.annotations.open_world,
-        }
-    })
-}
-
-fn normalized_path(path: Vec<String>) -> Result<Vec<String>, String> {
-    if path.is_empty() || path.len() > 16 {
-        return Err("invoke_menu: path must contain between 1 and 16 segments".into());
-    }
-    path.into_iter()
-        .enumerate()
-        .map(|(index, segment)| {
-            let segment = segment.trim();
-            if segment.is_empty() {
-                Err(format!("invoke_menu: path segment {index} is empty"))
-            } else {
-                Ok(segment.to_owned())
-            }
-        })
-        .collect()
 }
 
 /// Return the semantic menu children of an AX node. AppKit inserts an
@@ -604,7 +548,7 @@ fn background_unavailable(reason: String) -> ToolResult {
         "{reason}. invoke_menu does not activate a background app: macOS keeps this menu item \
          unavailable while the app is behind the user's window. If the user allows it, call \
          bring_to_front for this window first, then invoke_menu, or send the app's keyboard \
-         shortcut with hotkey and delivery_mode:\"foreground\". A background hotkey does not \
+         shortcut with press_key and delivery_mode:\"foreground\". A background hotkey does not \
          help: the disabled item ignores its shortcut too. Otherwise use the control in the \
          window."
     );
@@ -774,7 +718,7 @@ async fn run_admitted<T: Send + 'static>(
     let admission = PressAdmission::default();
     let _cancel = CancelOnDrop(admission.clone());
     let lane = cua_driver_core::tool::DesktopLease::current();
-    tokio::task::spawn_blocking(move || {
+    cua_driver_core::desktop_state::spawn_blocking(move || {
         let _held = (mutation, lane);
         work(&admission)
     })
@@ -1028,7 +972,7 @@ pub(super) async fn refuse_blocked_by_sheet(
     focused_sheet: u32,
     main: u32,
 ) -> ToolResult {
-    let off_space = tokio::task::spawn_blocking(move || {
+    let off_space = cua_driver_core::desktop_state::spawn_blocking(move || {
         crate::windows::window_on_current_space_by_id(requested) == Some(false)
     })
     .await
@@ -1487,7 +1431,7 @@ fn document_path_of_window(pid: i32, window_id: u32) -> Option<std::path::PathBu
 pub(super) enum MenuRequest {
     /// `invoke_menu` with a path.
     Path,
-    /// `hotkey` with this combo, which is the item's key equivalent.
+    /// `press_key` with this combo, which is the item's key equivalent.
     KeyEquivalent(String, Combo),
 }
 
@@ -1512,7 +1456,7 @@ impl MenuRequest {
 /// with `background_unavailable`.
 ///
 /// `make_key`: first make `window_id` the app's key window inside the app
-/// (no activation, no raise), as `hotkey` does (CUA-1767), and leave it key,
+/// (no activation, no raise), as `press_key` does (CUA-1767), and leave it key,
 /// as a click on it would. Done in the admitted worker, under the pid's
 /// mutation lease, and skipped when the app has come to the front since the
 /// route was chosen or the window already is the menu context.
@@ -1524,10 +1468,12 @@ pub(super) async fn run_in_background(
     make_key: bool,
 ) -> ToolResult {
     let mutation = Arc::new(super::acquire_background_mutation(pid).await);
-    let document = tokio::task::spawn_blocking(move || document_path_of_window(pid, window_id))
-        .await
-        .ok()
-        .flatten();
+    let document = cua_driver_core::desktop_state::spawn_blocking(move || {
+        document_path_of_window(pid, window_id)
+    })
+    .await
+    .ok()
+    .flatten();
     let before = document
         .as_deref()
         .and_then(crate::apple_events::modified_time);
@@ -1582,7 +1528,7 @@ pub(super) async fn run_in_background(
     let mut result = match outcome {
         Ok(Ok(PressedItem { is_save: true, .. })) if document.is_some() => {
             let file = document.clone().expect("checked");
-            let written = tokio::task::spawn_blocking(move || {
+            let written = cua_driver_core::desktop_state::spawn_blocking(move || {
                 crate::apple_events::wait_for_new_mtime(&file, before, Duration::from_secs(2))
             })
             .await
@@ -1642,7 +1588,7 @@ pub(super) async fn run_in_background(
                 crate::apps::get_app_name_for_pid(pid).unwrap_or_else(|| "the app".into());
             let save_file = file.clone();
             let save_app = app_name.clone();
-            let saved = tokio::task::spawn_blocking(move || {
+            let saved = cua_driver_core::desktop_state::spawn_blocking(move || {
                 crate::apple_events::save_document(&bundle_id, &save_app, &save_file)
             })
             .await;
@@ -1680,7 +1626,7 @@ pub(super) async fn run_in_background(
             main,
             confirmed,
         })) => {
-            let off_space = tokio::task::spawn_blocking(move || {
+            let off_space = cua_driver_core::desktop_state::spawn_blocking(move || {
                 crate::windows::window_on_current_space_by_id(requested) == Some(false)
             })
             .await
@@ -1718,7 +1664,7 @@ pub(super) async fn run_in_background(
 /// whatever it reports otherwise: the menu may still take the next input.
 /// The warning leads the first text block, which a successful action's
 /// public result carries as its summary; a refusal also gets
-/// `menu_may_be_open`, which `hotkey` reads before falling back to keys.
+/// `menu_may_be_open`, which `press_key` reads before falling back to keys.
 fn warn_menu_may_be_open(result: &mut ToolResult, top: &str) {
     let warning = format!(
         "The {top} menu this call opened may still be open: press escape on the window before \
@@ -1767,56 +1713,36 @@ fn background_success(
     )
 }
 
-fn refusal(message: String) -> ToolResult {
-    ToolResult::error(message.clone()).with_structured(serde_json::json!({
-        "status": "refused",
-        "refusal": { "code": "menu_path_unavailable", "message": message }
-    }))
-}
-
-#[async_trait]
-impl Tool for InvokeMenuTool {
-    fn def(&self) -> &ToolDef {
-        def()
+use cua_driver_core::os_backend::menu_refusal as refusal;
+pub(super) async fn menu(menu: cua_driver_core::os_backend::Menu) -> ToolResult {
+    let cua_driver_core::os_backend::Menu {
+        pid,
+        window_id,
+        path,
+        prompt,
+        ..
+    } = menu;
+    let pid = match i32::try_from(pid) {
+        Ok(pid) => pid,
+        Err(_) => return refusal("invoke_menu: pid is out of range".into()),
+    };
+    if let Err(refusal) = crate::security_prompt::refuse_pid(prompt, pid) {
+        return refusal;
+    }
+    let window_id = match u32::try_from(window_id) {
+        Ok(window_id) => window_id,
+        Err(_) => return refusal("invoke_menu: window_id is out of range".into()),
+    };
+    if crate::windows::describe_window(window_id).is_none_or(|w| w.pid != pid) {
+        return refusal("invoke_menu: window_id does not belong to pid".into());
     }
 
-    async fn invoke(&self, args: Value) -> ToolResult {
-        // The menu bar belongs to the app: with only a pid, use its focused
-        // window.
-        let mut args = args;
-        super::default_window_for_pid(&mut args);
-        let prompt = cua_driver_core::security_prompt::PromptInput::from_args(&args);
-        let input: InvokeMenuInput =
-            match cua_driver_core::tool_args::parse_typed_input("invoke_menu", args) {
-                Ok(input) => input,
-                Err(result) => return result,
-            };
-        let path = match normalized_path(input.path) {
-            Ok(path) => path,
-            Err(error) => return refusal(error),
-        };
-        let pid = match i32::try_from(input.pid) {
-            Ok(pid) => pid,
-            Err(_) => return refusal("invoke_menu: pid is out of range".into()),
-        };
-        if let Err(refusal) = crate::security_prompt::refuse_pid(prompt, pid) {
-            return refusal;
-        }
-        let window_id = match u32::try_from(input.window_id) {
-            Ok(window_id) => window_id,
-            Err(_) => return refusal("invoke_menu: window_id is out of range".into()),
-        };
-        if !crate::windows::all_windows()
-            .iter()
-            .any(|window| window.pid == pid && window.window_id == window_id)
-        {
-            return refusal("invoke_menu: window_id does not belong to pid".into());
-        }
-
-        // A background target: invoke the item without activating the app or
-        // raising its window. When macOS keeps the item unavailable to a
-        // background app, refuse and say so instead of activating it.
-        let (app_in_front, route) = tokio::task::spawn_blocking(move || {
+    // A background target: invoke the item without activating the app or
+    // raising its window. When macOS keeps the item unavailable to a
+    // background app, refuse and say so instead of activating it.
+    let direct = cua_driver_core::desktop_state::DesktopMode::foreground();
+    if !direct {
+        let (app_in_front, route) = cua_driver_core::desktop_state::spawn_blocking(move || {
             let app_in_front =
                 live_frontmost_app().or_else(crate::apps::frontmost_pid) == Some(pid);
             let route = menu_route(
@@ -1830,41 +1756,43 @@ impl Tool for InvokeMenuTool {
         if route == MenuRoute::Background {
             return run_in_background(pid, window_id, path, MenuRequest::Path, !app_in_front).await;
         }
+    }
+    let outcome = cua_driver_core::desktop_state::spawn_blocking(move || {
+        let prior_frontmost = cua_driver_core::desktop_state::DesktopMode::prior(|| {
+            live_frontmost_app().or_else(crate::apps::frontmost_pid)
+        });
+        let prior_frontmost_window = prior_frontmost.and_then(|prior| {
+            crate::ax::bindings::focused_window_id_of_pid(prior).map(|window| window.own)
+        });
+        let needs_activation = prior_frontmost != Some(pid);
 
-        let outcome = tokio::task::spawn_blocking(move || {
-            let prior_frontmost = live_frontmost_app().or_else(crate::apps::frontmost_pid);
-            let prior_frontmost_window = prior_frontmost.and_then(|prior| {
-                crate::ax::bindings::focused_window_id_of_pid(prior).map(|window| window.own)
-            });
-            let needs_activation = prior_frontmost != Some(pid);
+        let result =
+            focus_exact_window(pid, window_id).and_then(|()| unsafe { invoke_path(pid, &path) });
 
-            let result = focus_exact_window(pid, window_id)
-                .and_then(|()| unsafe { invoke_path(pid, &path) });
-
-            // Restore the exact prior key window when one was observable,
-            // including across applications. Falling back to app activation
-            // preserves the previous behavior for apps without an AX window.
-            if let Some(prior_pid) = prior_frontmost {
-                if restores_prior_window(
-                    prior_pid,
-                    prior_frontmost_window,
-                    pid,
-                    window_id,
-                    result.is_ok(),
-                ) {
-                    let restored_exact = prior_frontmost_window.is_some_and(|prior_window_id| {
-                        focus_exact_window(prior_pid, prior_window_id).is_ok()
-                    });
-                    if needs_activation && !restored_exact {
-                        let _ = crate::apps::activate_pid(prior_pid);
-                    }
+        // Restore the exact prior key window when one was observable,
+        // including across applications. Falling back to app activation
+        // preserves the previous behavior for apps without an AX window.
+        if let Some(prior_pid) = prior_frontmost {
+            if restores_prior_window(
+                prior_pid,
+                prior_frontmost_window,
+                pid,
+                window_id,
+                result.is_ok(),
+            ) {
+                let restored_exact = prior_frontmost_window.is_some_and(|prior_window_id| {
+                    focus_exact_window(prior_pid, prior_window_id).is_ok()
+                });
+                if needs_activation && !restored_exact {
+                    let _ = crate::apps::activate_pid(prior_pid);
                 }
             }
-            result
-        })
-        .await;
+        }
+        result
+    })
+    .await;
 
-        match outcome {
+    match outcome {
             Ok(Ok(())) => ToolResult::text(
                 "Resolved the live native menu path and dispatched its final accessibility action; verify the command's semantic effect from fresh state.",
             )
@@ -1885,7 +1813,6 @@ impl Tool for InvokeMenuTool {
             Ok(Err(error)) => refusal(error),
             Err(error) => refusal(format!("invoke_menu: blocking task failed: {error}")),
         }
-    }
 }
 
 #[cfg(test)]
@@ -2482,15 +2409,6 @@ mod tests {
             cancelled.admit(|| 7),
             Err(BackgroundPressError::Other(message)) if message.contains("cancelled")
         ));
-    }
-
-    #[test]
-    fn path_normalization_rejects_empty_segments() {
-        assert_eq!(
-            normalized_path(vec![" Window ".into(), " Left ".into()]).unwrap(),
-            vec!["Window", "Left"]
-        );
-        assert!(normalized_path(vec!["Window".into(), "  ".into()]).is_err());
     }
 
     #[test]

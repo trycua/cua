@@ -525,6 +525,13 @@ fn current_window_capture_identity(
 ) -> anyhow::Result<WindowCaptureIdentity> {
     let info = crate::windows::describe_window(window_id)
         .ok_or_else(|| anyhow::anyhow!("WindowServer no longer lists window id {window_id}"))?;
+    Ok(window_capture_identity(&info, mode))
+}
+
+fn window_capture_identity(
+    info: &crate::windows::WindowDescription,
+    mode: WindowCaptureMode,
+) -> WindowCaptureIdentity {
     let frame = screencapturekit::cg::CGRect::new(
         info.bounds.x,
         info.bounds.y,
@@ -539,14 +546,26 @@ fn current_window_capture_identity(
         &candidates,
         current_main_display_id(),
     );
-    Ok(WindowCaptureIdentity::new(
+    WindowCaptureIdentity::new(
         mode,
         info.pid,
         info.layer,
         info.is_on_screen,
         frame,
         display,
-    ))
+    )
+}
+
+/// A capture plan can supply dimensions for a foreground pointer action
+/// only while the entire live identity still matches. No screen read, AX
+/// query or second window lookup on a warm hit.
+pub(crate) fn cached_window_dimensions(
+    info: &crate::windows::WindowDescription,
+) -> Option<(u32, u32)> {
+    let mode = WindowCaptureMode::Snapshot;
+    let plan = lock_window_plan_cache().get_cloned_at(&(info.window_id, mode), Instant::now())?;
+    (plan.identity == window_capture_identity(info, mode))
+        .then(|| (plan.config.width(), plan.config.height()))
 }
 
 const WINDOW_PLAN_CACHE_TTL: Duration = Duration::from_secs(2);
@@ -1861,13 +1880,6 @@ pub fn resize_png_if_needed(png_bytes: &[u8], max_dim: u32) -> anyhow::Result<Ve
 /// matching the click tool's convention.
 pub fn write_crosshair_png(png_bytes: &[u8], cx: f64, cy: f64, path: &str) -> anyhow::Result<()> {
     cua_driver_core::image_utils::write_crosshair_png(png_bytes, cx, cy, path)
-}
-
-/// Draw a red crosshair at pixel (cx, cy) on a PNG image and return the
-/// modified PNG bytes. Used by recording's click-marker callback to
-/// produce click.png.
-pub fn crosshair_png_bytes(png_bytes: &[u8], cx: f64, cy: f64) -> anyhow::Result<Vec<u8>> {
-    cua_driver_core::image_utils::crosshair_png_bytes(png_bytes, cx, cy)
 }
 
 /// Parse width and height from a PNG file's IHDR chunk.

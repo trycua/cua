@@ -407,3 +407,54 @@ async fn a_duplicate_security_group_is_the_one_to_use() {
     }
     assert_eq!(s.lock().unwrap().groups.len(), 1);
 }
+
+/// Under legacy default-VPC mode (`CUA_SECURE_DEFAULT=0`), custom `--tag`
+/// entries still apply only to the EC2 instance and its root EBS volume, not
+/// to the primary network interface or the shared pool security group.
+#[tokio::test]
+async fn custom_host_tags_apply_only_to_instance_and_volume() {
+    let _legacy = legacy();
+    let (url, s) = fake_with_default_subnets().await;
+    let aws = Aws::with_endpoint(&url, "AKIDTEST", "secret");
+    let mut tags = model::tags("owner1", "host:aws-1", "", 1_900_000_000);
+    tags.insert(model::tag::ROLE.into(), model::ROLE_HOST.into());
+    for (k, v) in cua_byoc::hosts::user_tags(&["team=ml".into()]).unwrap() {
+        tags.entry(k).or_insert(v);
+    }
+    let host = ProvisionSpec {
+        name: "cua-host-aws-1-abcdef".into(),
+        machine_type: "c7i.large".into(),
+        disk_gb: 60,
+        user_data: "#!/bin/bash\n".into(),
+        tags,
+        arch: "amd64".into(),
+        peer_ports: Some((0, 65535)),
+        role: model::ROLE_HOST.into(),
+        ..Default::default()
+    };
+    let made = aws.provision(&conn(), &host).await.unwrap();
+    assert_eq!(made.len(), 2);
+    assert_eq!(made[0].tags.get("team").map(String::as_str), Some("ml"));
+    assert!(!made[1].tags.contains_key("team"), "{:?}", made[1].tags);
+
+    let run = calls_to(&s, "RunInstances").pop().unwrap();
+    let mut spec_types: Vec<String> = (1..)
+        .map_while(|n| {
+            run.get(&format!("TagSpecification.{n}.ResourceType"))
+                .cloned()
+        })
+        .collect();
+    spec_types.sort();
+    assert_eq!(spec_types, ["instance", "volume"]);
+    assert_eq!(
+        spec_tags(&run, "instance").get("team").map(String::as_str),
+        Some("ml")
+    );
+    assert_eq!(
+        spec_tags(&run, "volume").get("team").map(String::as_str),
+        Some("ml")
+    );
+
+    let (_, _, gtags) = s.lock().unwrap().groups[&made[1].id].clone();
+    assert!(!gtags.contains_key("team"), "{gtags:?}");
+}

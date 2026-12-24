@@ -34,7 +34,6 @@ pub mod niri;
 pub use niri::keyboard::call_budget as niri_keyboard_budget;
 pub(crate) use niri::AimedPoint;
 pub mod overlay;
-pub mod persistent_vptr;
 pub(crate) mod portal;
 pub mod portal_screenshot;
 mod primary_seat;
@@ -283,14 +282,12 @@ fn listed_window_registry() -> &'static Mutex<HashMap<(u32, u64), u64>> {
 fn remember_listed_windows(windows: &[WindowInfo]) {
     if let Ok(mut registry) = listed_window_registry().lock() {
         for window in windows {
-            if let Some((pid, instance_id)) = window.pid.and_then(|pid| {
-                crate::proc_fs::process_instance_id(pid).map(|instance_id| (pid, instance_id))
-            }) {
-                registry.retain(|&(existing_pid, existing_xid), _| {
-                    existing_xid != window.xid || existing_pid == pid
-                });
-                registry.insert((pid, window.xid), instance_id);
-            }
+            crate::foreign_toplevel_pid::update_listed_window_registry(
+                &mut registry,
+                window.xid,
+                window.pid,
+                crate::proc_fs::process_instance_id,
+            );
         }
     }
 }
@@ -1333,10 +1330,46 @@ fn wayland_window_crop(xid: u64) -> anyhow::Result<WaylandWindowCrop> {
 }
 
 /// Copy the toplevel an ext-foreign-toplevel-list window_id names, or `None`
-/// when the window was not listed through that protocol.
-fn ext_toplevel_capture(xid: u64) -> Option<anyhow::Result<Vec<u8>>> {
-    let identifier = ext_toplevel::identifier_for(xid).or_else(|| umbriel_ipc::raw_id_for(xid))?;
-    Some(ext_screencopy::screenshot_toplevel(&identifier))
+/// when the window was not listed through that protocol. When an explicit
+/// `pid` is provided, fail closed unless that PID is the live, verified owner
+/// of `xid`.
+fn ext_toplevel_capture(xid: u64, pid: Option<u32>) -> Option<anyhow::Result<Vec<u8>>> {
+    if let Some(identifier) = ext_toplevel::identifier_for(xid) {
+        if let Some(pid) = pid {
+            if let Err(error) = crate::foreign_toplevel_pid::verify_capture_ownership(
+                pid,
+                xid,
+                listed_pid_ownership(pid, xid),
+            ) {
+                return Some(Err(error));
+            }
+        }
+        return Some(ext_screencopy::screenshot_toplevel(&identifier));
+    }
+    if !umbriel_ipc::is_session() {
+        return None;
+    }
+    let window = umbriel_ipc::window_for_id(xid);
+    if let Some(pid) = pid {
+        let recorded_instance = listed_window_registry()
+            .lock()
+            .ok()
+            .and_then(|registry| registry.get(&(pid, xid)).copied());
+        let ownership = crate::foreign_toplevel_pid::umbriel_window_pid_ownership(
+            pid,
+            window.as_ref().map(|w| w.pid),
+            recorded_instance,
+            crate::proc_fs::process_instance_id,
+            crate::proc_fs::is_process_live,
+        );
+        if let Err(error) =
+            crate::foreign_toplevel_pid::verify_capture_ownership(pid, xid, ownership)
+        {
+            return Some(Err(error));
+        }
+    }
+    let window = window?;
+    Some(ext_screencopy::screenshot_toplevel(&window.raw_id))
 }
 
 /// The compositor's own copy of an ext-listed toplevel. No crop is needed,
@@ -1424,7 +1457,7 @@ impl WindowRoute {
                     None => Outcome::NotApplicable,
                 }
             }
-            WindowRoute::ExtToplevel => ext_toplevel_window(xid, ext_toplevel_capture(xid)),
+            WindowRoute::ExtToplevel => ext_toplevel_window(xid, ext_toplevel_capture(xid, pid)),
             WindowRoute::OutputCrop => crop_attested_window(xid, wayland_window_crop, || {
                 crate::routes::routes().capture_display()
             })
@@ -1913,14 +1946,6 @@ impl VptrSession {
         self.done = true;
         self.vptr.destroy();
         self.sync()
-    }
-
-    /// Hand the connection and the virtual pointer, with its pressed
-    /// buttons, to an owner that keeps them across calls.
-    fn keep(mut self) -> (Connection, ZwlrVirtualPointerV1) {
-        self.done = true;
-        self.held.clear();
-        (self.conn.clone(), self.vptr.clone())
     }
 
     /// Layout point -> clamped `motion_absolute` coordinates.
@@ -2561,8 +2586,15 @@ fn refresh_wlr_registry(state: &State, window_id: u64, atspi_windows: &[WindowIn
         .lock()
         .map(|registry| registry.clone())
         .unwrap_or_default();
-    let enriched =
+    let mut enriched =
         enrich_native_windows(wlr_windows_from_state(state), atspi_windows.to_vec(), false);
+    if !is_inject_mode()
+        && enriched
+            .iter()
+            .any(|w| w.pid.is_none() && !w.app_name.trim().is_empty())
+    {
+        ext_toplevel::correlate_unmatched_wlr_windows(&mut enriched, Some(atspi_windows));
+    }
     let mut to_remember = Vec::new();
     for window in enriched {
         let live_title = undecorated_native_title(&window);
@@ -2918,17 +2950,6 @@ pub fn click_focused(at: AimedPoint, count: u32, button: u8) -> anyhow::Result<(
     click_vptr(None, at, count, button, None)
 }
 
-/// The niri pointer space now, read on an attested connection, or `None`
-/// off niri.
-fn niri_pointer_space_now() -> anyhow::Result<Option<(i32, i32, u32, u32)>> {
-    if !niri::is_session() {
-        return Ok(None);
-    }
-    niri::pointer_space()
-        .map(Some)
-        .map_err(niri::input_unavailable)
-}
-
 /// Refuse when the compositor's pointer space no longer matches the extent
 /// the session scales `motion_absolute` by: every motion would land elsewhere.
 fn pointer_space_holds(
@@ -3095,7 +3116,7 @@ fn click_vptr(
         },
     )?;
     // Keep the synthetic-cursor registry in sync with the warp we just
-    // performed so a subsequent `get_cursor_position` reflects reality.
+    // performed so a subsequent pointer metadata read reflects reality.
     record_synth_cursor(sess.origin_x + px as i32, sess.origin_y + py as i32);
     sess.finish()
 }
@@ -3296,7 +3317,7 @@ fn scroll_vptr(
 
 /// Last cursor position the agent warped to via `move_cursor_absolute`.
 /// Wayland exposes no protocol for clients to read the real global cursor
-/// position; a Wayland-conformant `get_cursor_position` can therefore only
+/// position; a Wayland-conformant pointer metadata read can therefore only
 /// report what THIS process synthesized. Updated every `motion_absolute`
 /// emitted from `move_cursor_absolute` / `click` / `drag`.
 static SYNTH_CURSOR_POS: std::sync::OnceLock<std::sync::Mutex<Option<(i32, i32)>>> =
@@ -3497,7 +3518,7 @@ fn drag_vptr(
         |sess| sess.release(btn),
     )?;
     // Sync the synthetic-cursor registry with the drag endpoint so a
-    // subsequent `get_cursor_position` reports where we left the pointer.
+    // subsequent pointer metadata read reports where we left the pointer.
     record_synth_cursor(origin_x + tx as i32, origin_y + ty as i32);
     sess.release(btn)?;
     sess.finish()
@@ -5554,11 +5575,19 @@ pub(crate) fn list_windows_checked_with_note(
                             }
                         }
                     } else {
-                        enrich_native_windows(
+                        let mut enriched = enrich_native_windows(
                             ws,
                             wayland_atspi_windows(filter_pid),
                             is_inject_mode(),
-                        )
+                        );
+                        if !is_inject_mode()
+                            && enriched
+                                .iter()
+                                .any(|w| w.pid.is_none() && !w.app_name.trim().is_empty())
+                        {
+                            ext_toplevel::correlate_unmatched_wlr_windows(&mut enriched, None);
+                        }
+                        enriched
                     };
                     NativeListing::Windows(ws)
                 }
@@ -7200,6 +7229,22 @@ mod tests {
                 owner_pid: Some(pid),
             }
         );
+
+        // When a later listing reports pid=None for the same window, evict it.
+        remember_listed_windows(&[WindowInfo {
+            xid: window_id,
+            pid: None,
+            app_name: "chromium".into(),
+            title: "New Tab [chromium]".into(),
+            is_on_screen: true,
+            z_index: None,
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        }]);
+        assert!(!window_was_listed_for_pid(pid, window_id));
+        assert_eq!(listed_pid_ownership(pid, window_id), PidOwnership::Unknown);
     }
 
     #[test]
@@ -7304,6 +7349,42 @@ mod tests {
              4026531840: ext toplevel capture: compositor does not expose \
              ext_foreign_toplevel_image_capture_source_manager_v1"
         );
+    }
+
+    #[test]
+    fn ext_toplevel_capture_refuses_unproven_and_mismatched_pid() {
+        let id = ext_toplevel::test_register_identifier("opaque-9668-ownership");
+        let self_pid = std::process::id();
+
+        // Unattributed toplevel: requesting capture with any explicit PID fails closed.
+        let Outcome::Refused(unknown) =
+            ext_toplevel_window(id, ext_toplevel_capture(id, Some(self_pid)))
+        else {
+            panic!("unattributed ext toplevel capture must fail closed");
+        };
+        assert!(is_surface_identity_unproven(&unknown), "{unknown}");
+        assert!(unknown.to_string().contains("cannot verify"), "{unknown}");
+
+        // Record self_pid as the live owner; a different PID must still be refused.
+        remember_listed_windows(&[WindowInfo {
+            xid: id,
+            pid: Some(self_pid),
+            app_name: "com.system76.CosmicTerm".into(),
+            title: "Terminal".into(),
+            is_on_screen: true,
+            z_index: None,
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        }]);
+        let Outcome::Refused(wrong) =
+            ext_toplevel_window(id, ext_toplevel_capture(id, Some(u32::MAX - 3)))
+        else {
+            panic!("mismatched PID ext toplevel capture must fail closed");
+        };
+        assert!(is_surface_identity_unproven(&wrong), "{wrong}");
+        assert!(wrong.to_string().contains("belongs to pid"), "{wrong}");
     }
 
     #[test]

@@ -80,11 +80,11 @@ if (-not [string]::IsNullOrWhiteSpace($env:CUA_E2E_SOURCE_SHA)) {
 $shared = $suite -in @("shared", "all")
 $runSharedChecks = $shared -and $env:CUA_E2E_SHARED_SHARD -ne "tauri"
 $nativeShard = if ($env:CUA_E2E_NATIVE_SHARD) { $env:CUA_E2E_NATIVE_SHARD } else { "all" }
-if ($nativeShard -notin @("all", "wpf-winui3", "webview2") -or ($suite -ne "native" -and $nativeShard -ne "all")) {
+if ($nativeShard -notin @("all", "wpf", "webview2-winui3") -or ($suite -ne "native" -and $nativeShard -ne "all")) {
     throw "Unsupported native shard $nativeShard for $suite"
 }
-$runNative = $suite -in @("native", "all") -and $nativeShard -ne "webview2"
-$runWeb = $suite -in @("native", "all") -and $nativeShard -ne "wpf-winui3"
+$runWpf = $suite -in @("native", "all") -and $nativeShard -ne "webview2-winui3"
+$runWebAndWinUI = $suite -in @("native", "all") -and $nativeShard -ne "wpf"
 Remove-Item Env:CUA_E2E_EXPECTED_MIN_CELLS -ErrorAction SilentlyContinue
 if ($shared -and [string]::IsNullOrWhiteSpace($env:CUA_E2E_CELL_FILTER)) {
     if ($env:CUA_E2E_SHARED_SHARD -in @("electron", "tauri")) {
@@ -137,8 +137,8 @@ if (-not $NoBuild) {
         }
         "native" {
             "electron"
-            if ($runNative) { @("wpf", "winui3") }
-            if ($runWeb) { "webview" }
+            if ($runWpf) { "wpf" }
+            if ($runWebAndWinUI) { @("webview", "winui3") }
         }
         "capture" { @("wpf", "electron") }
         default { @("wpf", "winui3", "webview", "electron", "tauri") }
@@ -154,16 +154,14 @@ $requiredFixtures += Join-Path $env:CUA_TEST_APPS_ROOT "harness-electron\CuaTest
 if (($suite -in @("shared", "all")) -and (Test-HarnessWanted "tauri")) {
     $requiredFixtures += Join-Path $env:CUA_TEST_APPS_ROOT "harness-tauri\CuaTestHarness.Tauri.exe"
 }
-if ($runNative -or $suite -eq "capture") {
+if ($runWpf -or $suite -eq "capture") {
     $requiredFixtures += Join-Path $env:CUA_TEST_APPS_ROOT "harness-wpf\CuaTestHarness.Wpf.exe"
 }
-if ($runWeb -or ($shared -and (Test-HarnessWanted "webview"))) {
+if ($runWebAndWinUI -or ($shared -and (Test-HarnessWanted "webview"))) {
     $requiredFixtures += Join-Path $env:CUA_TEST_APPS_ROOT "harness-webview\CuaTestHarness.WebView.exe"
 }
-if ($runNative) {
-    $requiredFixtures += @(
-        (Join-Path $env:CUA_TEST_APPS_ROOT "harness-winui3\CuaTestHarness.WinUI3.exe")
-    )
+if ($runWebAndWinUI) {
+    $requiredFixtures += Join-Path $env:CUA_TEST_APPS_ROOT "harness-winui3\CuaTestHarness.WinUI3.exe"
 }
 foreach ($fixture in $requiredFixtures) {
     if (-not (Test-Path $fixture)) { throw "Required fixture was not built: $fixture" }
@@ -394,7 +392,7 @@ if ($shared) {
     )
 }
 
-if ($runNative) {
+if ($runWpf) {
     Invoke-CargoTest "Windows installed-app discovery deadline" @(
         "test", "-p", "cua-driver", "--test", "protocol_tools_call_test", "--",
         "--ignored", "--exact", "tools_call_list_apps", "--nocapture", "--test-threads=1"
@@ -411,16 +409,16 @@ if ($runNative) {
         "test", "-p", "cua-driver-e2e", "--test", "menu_hotkey_windows_test", "--",
         "--ignored", "--nocapture", "--test-threads=1"
     )
-    Invoke-CargoTest "WinUI3 harnesses" @(
-        "test", "-p", "cua-driver-e2e", "--test", "harness_winui3_test", "--",
-        "--ignored", "--nocapture", "--test-threads=1"
-    )
     Invoke-CargoTest "Windows agent cursor" @(
         "test", "-p", "cua-driver-e2e", "--test", "agent_cursor_windows_test", "--",
         "--ignored", "--nocapture", "--test-threads=1"
     )
 }
-if ($runWeb) {
+if ($runWebAndWinUI) {
+    Invoke-CargoTest "WinUI3 harnesses" @(
+        "test", "-p", "cua-driver-e2e", "--test", "harness_winui3_test", "--",
+        "--ignored", "--nocapture", "--test-threads=1"
+    )
     Invoke-CargoTest "Windows web harnesses" @(
         "test", "-p", "cua-driver-e2e", "--test", "harness_web_test", "--",
         "--ignored", "--nocapture", "--test-threads=1"

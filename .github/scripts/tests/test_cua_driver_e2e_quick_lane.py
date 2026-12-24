@@ -424,7 +424,7 @@ class MetadataOnlyPR(unittest.TestCase):
                    release_pr(labels=[{"name": "autorelease: pending"}, {"name": "e2e-gate"}])):
             self.assertFalse(may_skip(world("pull_request", pr=pr)))
         for path in ("docs/content/docs/cua-driver/reference/a.mdx", "scripts/docs-generators/runner.ts",
-                     "libs/cua-spacesd/crates/cua-oidc/Dockerfile", "tests/e2e/local-runtimes/tests/oci_any.rs",
+                     "libs/cua-spacesd/crates/cua-relay/Dockerfile", "tests/e2e/local-runtimes/tests/oci_any.rs",
                      ".github/workflows/ci-driver-release-pr.yml", "libs/cua-driver/rust/crates/cua-driver/src/main.rs"):
             self.assertFalse(may_skip(world("pull_request", files=RELEASE + [path],
                                             pr=release_pr(changed_files=len(RELEASE) + 1))), path)
@@ -436,7 +436,6 @@ class MetadataOnlyPR(unittest.TestCase):
             "ci-cua-oci-spacesd.yml": ["static"],
             "ci-platform-linux-portability.yml": ["platform-linux-off-linux"],
             "ci-test-scripts.yml": ["macos-uninstall", "windows-uninstall"],
-            "ci-cua-oidc.yml": ["postgres-and-kms", "image"],
             "ci-cua-driver-quick.yml": ["focused"],
         }
         call = "./.github/workflows/ci-driver-release-pr.yml"

@@ -1,6 +1,6 @@
 ---
 title: "Pointer, cursor and browser"
-description: "Pointer gestures, the agent cursor, page reads and browser commands."
+description: "Pointer gestures, the agent cursor and browser commands."
 ---
 
 {/*
@@ -15,17 +15,9 @@ import { Tab, Tabs } from 'fumadocs-ui/components/tabs';
 | --- | --- | --- |
 | [`drag`](#drag) | Drag between window screenshot points. | macOS, Linux, Windows |
 | [`scroll`](#scroll) | Scroll the target pid. | macOS, Linux, Windows |
-| [`move_cursor`](#move_cursor) | Move a cursor to (x, y). | macOS, Linux, Windows |
-| [`mouse_button_down`](#mouse_button_down) | Press and hold a mouse button at (x,y) via background X11 delivery. | Linux |
-| [`mouse_button_up`](#mouse_button_up) | Release a previously-held mouse button via background X11 delivery. | Linux |
-| [`mouse_drag`](#mouse_drag) | Move a previously-held mouse button to a new point via background X11 delivery. | Linux |
 | [`parallel_mouse_drag`](#parallel_mouse_drag) | Run multiple mouse drag gestures concurrently via Linux MPX/XI2 virtual master pointers. | Linux |
-| [`set_agent_cursor_enabled`](#set_agent_cursor_enabled) | Show or hide the agent cursor owned by a session. | macOS, Linux, Windows |
-| [`set_agent_cursor_motion`](#set_agent_cursor_motion) | Configure the movement style, timing, effects and visibility timing for a session cursor. | macOS, Linux, Windows |
-| [`set_agent_cursor_theme`](#set_agent_cursor_theme) | Select an already-installed cursor theme for a session. | macOS, Linux, Windows |
-| [`set_agent_cursor_badge`](#set_agent_cursor_badge) | Show or hide the session label text beneath a session's cursor. | macOS, Linux, Windows |
+| [`set_agent_cursor`](#set_agent_cursor) | Update visibility, motion, installed theme or badge for one session's cursor. | macOS, Linux, Windows |
 | [`get_agent_cursor_state`](#get_agent_cursor_state) | Return the session cursor's theme, semantic playback, position, visibility, motion, and badge settings. | macOS, Linux, Windows |
-| [`page`](#page) | Read-only legacy browser compatibility tool: read a page's text or query its DOM. | macOS, Linux, Windows |
 | [`get_browser_state`](#get_browser_state) | Bind a native browser window by pid and window_id. | macOS, Linux, Windows |
 | [`browser_prepare`](#browser_prepare) | Attach the browser tools to a browser. | macOS, Linux, Windows |
 | [`browser_cdp`](#browser_cdp) | Send one policy-filtered Chrome DevTools Protocol command to an exactly bound tab. | macOS, Linux, Windows |
@@ -34,7 +26,7 @@ Served by `cua-driver mcp`; see [MCP tools](/cua-driver/reference/mcp-tools) for
 
 ## Pointer tools
 
-Drag, scroll, move the pointer, and press or release buttons.
+Drag and scroll.
 
 ### `drag`
 
@@ -43,7 +35,7 @@ Effect: destructive. Platforms: macOS, Linux, Windows.
 <Tabs items={['macOS', 'Linux', 'Windows']} groupId="platform" persist>
 <Tab value="macOS">
 
-Drag between window screenshot points. Use from_zoom:true for zoom pixels. Modifiers stay held. Increase duration_ms and steps for a slower, smoother drag.
+Drag between window screenshot points. Modifiers stay held. Increase duration_ms and steps for a slower, smoother drag.
 
 Background window drags leave the physical pointer and frontmost window in place. Electron uses the app’s main process for pointer capture and HTML5 drops. An unresolved native drag session returns background_unavailable (drag_and_drop_session). For an already bound browser tab use browser_cdp with Input.dispatchMouseEvent. Check the image or AX tree before retrying. Retry in foreground only if nothing changed. This fronts the window and moves the physical pointer. Limits and fallbacks: `get_guide({topic:"drag"})`.
 
@@ -56,7 +48,6 @@ Background window drags leave the physical pointer and frontmost window in place
 | <span id="drag--macos--duration_ms"></span>`duration_ms` | `integer` |  | Wall-clock duration of the drag path between mouseDown and mouseUp. Default: 500. Range: 0 to 10000. |
 | <span id="drag--macos--from_x"></span>`from_x` | `number` | required | Drag-start X in window-local screenshot pixels. Top-left origin. |
 | <span id="drag--macos--from_y"></span>`from_y` | `number` | required | Drag-start Y in window-local screenshot pixels. Top-left origin. |
-| <span id="drag--macos--from_zoom"></span>`from_zoom` | `boolean` |  | When true, coordinates are in the last zoom image for this pid; driver maps back to window coordinates. |
 | <span id="drag--macos--modifier"></span>`modifier` | `string[]` |  | Modifier keys held across the entire gesture: cmd/shift/option/ctrl. |
 | <span id="drag--macos--pid"></span>`pid` | `integer` |  | Target process ID. |
 | <span id="drag--macos--post_action_wait"></span>`post_action_wait` | `"default" \| "none"` |  | "none" skips waiting for a new window, menu, dialog or foreground change. A later window change may be reported on the same caller's next action for that process. |
@@ -82,7 +73,6 @@ Drag between window screenshot points. The X11 background virtual pointer (mpx_p
 | <span id="drag--linux--duration_ms"></span>`duration_ms` | `integer` |  | Total drag duration. Default: 500. Range: 0 to 10000. |
 | <span id="drag--linux--from_x"></span>`from_x` | `number` | required | Drag start X: window-local pixels of the target window's own get_window_state screenshot; pass scope:"desktop" for get_desktop_state pixels. |
 | <span id="drag--linux--from_y"></span>`from_y` | `number` | required | Drag start Y (same frame as from_x). |
-| <span id="drag--linux--from_zoom"></span>`from_zoom` | `boolean` |  | Set true after a zoom call to auto-translate zoom-image pixel coordinates back to full-window space. |
 | <span id="drag--linux--modifier"></span>`modifier` | `string[]` |  | Modifier keys held during the action: cmd, shift, option/alt, ctrl. |
 | <span id="drag--linux--pid"></span>`pid` | `integer` |  | Target process ID. Required unless scope is "desktop". |
 | <span id="drag--linux--scope"></span>`scope` | `"window" \| "desktop"` | `"window"` | Use "desktop" with no pid/window_id for get_desktop_state screen coordinates. Default "window". |
@@ -94,7 +84,7 @@ Drag between window screenshot points. The X11 background virtual pointer (mpx_p
 </Tab>
 <Tab value="Windows">
 
-Drag between window screenshot points. Use from_zoom:true for zoom pixels. Background title-bar moves, border resizes and modified drags return background_unavailable. Foreground activates the window and refuses with foreground_unavailable if the start is still covered. Foreground and desktop drags use SendInput to hold modifiers through release. Limits and fallbacks: `get_guide({topic:"drag"})`.
+Drag between window screenshot points. Background title-bar moves, border resizes and modified drags return background_unavailable. Foreground activates the window and refuses with foreground_unavailable if the start is still covered. Foreground and desktop drags use SendInput to hold modifiers through release. Limits and fallbacks: `get_guide({topic:"drag"})`.
 
 **Windows parameters**
 
@@ -105,7 +95,6 @@ Drag between window screenshot points. Use from_zoom:true for zoom pixels. Backg
 | <span id="drag--windows--duration_ms"></span>`duration_ms` | `integer` |  | Wall-clock duration of drag path. Default: 500. Range: 0 to 10000. |
 | <span id="drag--windows--from_x"></span>`from_x` | `number` | required | Drag-start X in window-local screenshot pixels. |
 | <span id="drag--windows--from_y"></span>`from_y` | `number` | required | Drag-start Y in window-local screenshot pixels. |
-| <span id="drag--windows--from_zoom"></span>`from_zoom` | `boolean` |  | When true, coordinates are in the last zoom image for this pid. |
 | <span id="drag--windows--modifier"></span>`modifier` | `string[]` |  | Modifier keys held during the action: cmd, shift, option/alt, ctrl. |
 | <span id="drag--windows--pid"></span>`pid` | `integer` |  | Target process ID. |
 | <span id="drag--windows--scope"></span>`scope` | `"window" \| "desktop"` |  | Use desktop with no pid/window_id for screen-absolute coordinates. |
@@ -234,149 +223,6 @@ Note: `element_token` is accepted for cross-platform parity but currently no-op 
 {"direction":"up"}
 ```
 
-### `move_cursor`
-
-Effect: mutating, idempotent. Platforms: macOS, Linux, Windows.
-
-<Tabs items={['macOS', 'Linux', 'Windows']} groupId="platform" persist>
-<Tab value="macOS">
-
-Move a cursor to (x, y). With target &#123;kind: "window", pid, window_id&#125;, x/y are window screenshot pixels (as for click) and only the agent cursor moves there; in a background app it also hovers through a route that leaves the real pointer alone where one exists (AXShowAlternateUI on the element under the point, or an Electron page) and says so. Without a target, moves only the agent cursor overlay, in screen points. Other macOS hover and tooltips follow the real pointer, so most background apps see no hover; for a web page in Chrome, Edge or Brave use browser_cdp with Input.dispatchMouseEvent instead. With scope=desktop, moves the user's real OS pointer in get_desktop_state screenshot coordinates; over a window of an app that is not in front it refuses unless delivery_mode is "foreground".
-
-**macOS parameters**
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| <span id="move_cursor--macos--delivery_mode"></span>`delivery_mode` | `"background" \| "foreground"` |  | Desktop scope only. Default "background": refuses, before moving anything, when the point is over a window of an app that is not in front, since that would move the user's pointer. "foreground": move the real pointer anyway; only when nobody is using this screen or the user agreed. |
-| <span id="move_cursor--macos--scope"></span>`scope` | `"window" \| "desktop"` | `"window"` | "window" (default) moves only the agent cursor overlay; "desktop" moves the real OS pointer. |
-| <span id="move_cursor--macos--x"></span>`x` | `number` | required | Destination X. Window target: window screenshot pixels. No target: screen points for the agent cursor overlay. Desktop scope: get_desktop_state screenshot pixels. |
-
-</Tab>
-<Tab value="Linux">
-
-With target &#123;kind:"window",pid,window_id&#125;, hover at window screenshot x/y using a separate pointer on X11 or Hyprland. Check hover_delivered. Other Wayland compositors return hover_unavailable. X11 waits dwell_ms and reports tooltip, popup, focus and region changes. Read the window for newly revealed element tokens.
-
-Without a target, screen x/y move only the overlay. Only explicit scope:"desktop" moves the user's pointer in get_desktop_state coordinates. On X11 use that scope with dwell_ms for GTK3 tooltips.
-
-**Linux parameters**
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| <span id="move_cursor--linux--dwell_ms"></span>`dwell_ms` | `integer` |  | X11 only (window target, or scope=desktop): how long to wait for the app to react (tooltips need about 500-700 ms) before the call reads the result. Default 900. The call returns as soon as a tooltip has appeared and painted. Range: 50 to 5000. |
-| <span id="move_cursor--linux--scope"></span>`scope` | `"window" \| "desktop"` | `"window"` | "window" (default) moves only the agent cursor overlay; "desktop" moves the real OS pointer. |
-| <span id="move_cursor--linux--x"></span>`x` | `number` | required | Destination X. Window target: window screenshot pixels. No target: screen coordinates of the agent cursor overlay. Desktop scope: get_desktop_state screenshot pixels. |
-
-</Tab>
-<Tab value="Windows">
-
-Move the agent cursor overlay to (x, y). Does NOT move the real mouse cursor.
-
-**Windows parameters**
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| <span id="move_cursor--windows--scope"></span>`scope` | `"window" \| "desktop"` |  | desktop moves the real OS pointer; window moves only the agent overlay. |
-| <span id="move_cursor--windows--x"></span>`x` | `number` | required | Destination X. Window scope: screen coordinates of the agent cursor overlay. Desktop scope: get_desktop_state screenshot pixels. |
-
-</Tab>
-</Tabs>
-
-**Parameters on every platform**
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| <span id="move_cursor--coordinate_space"></span>`coordinate_space` | `object` |  | Pixel dimensions of the screenshot image your coordinates were read from, when a host or model client rescaled the image returned by get_window_state or get_desktop_state. Omit when coordinates are already in the returned screenshot's screenshot_width x screenshot_height space. The driver scales each axis from this space into the returned screenshot before applying its own capture scale, preventing drift from host-side resizing. |
-| <span id="move_cursor--coordinate_space-height"></span>`coordinate_space.height` | `number` |  | Positive height of the rescaled screenshot (or coordinate grid) in which y coordinates are measured. Minimum: 0. |
-| <span id="move_cursor--coordinate_space-width"></span>`coordinate_space.width` | `number` |  | Positive width of the rescaled screenshot (or coordinate grid) in which x coordinates are measured. Minimum: 0. |
-| <span id="move_cursor--cursor_id"></span>`cursor_id` | `string` |  | Cursor instance to move. Default: 'default'. |
-| <span id="move_cursor--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. |
-| <span id="move_cursor--target"></span>`target` | `object` |  | Per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the primary desktop (`kind="desktop"`, `display_id="primary"`). |
-| <span id="move_cursor--target-display_id"></span>`target.display_id` | `string` |  |  |
-| <span id="move_cursor--target-kind"></span>`target.kind` | `"window" \| "desktop"` |  |  |
-| <span id="move_cursor--target-pid"></span>`target.pid` | `integer` |  | Minimum: 0. |
-| <span id="move_cursor--target-window_id"></span>`target.window_id` | `integer` |  | Minimum: 0. |
-| <span id="move_cursor--y"></span>`y` | `number` | required | Destination Y, in the same space as x. |
-
-**Example arguments**
-
-```json
-{"x":100,"y":200}
-```
-
-### `mouse_button_down`
-
-Press and hold a mouse button at (x,y) via background X11 delivery. Does not release the button; pair with mouse_drag / mouse_button_up. Returns the current held-button state.
-
-Effect: destructive. Platforms: Linux.
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| <span id="mouse_button_down--button"></span>`button` | `"left" \| "right" \| "middle"` |  | Mouse button. Default "left". |
-| <span id="mouse_button_down--coordinate_frame"></span>`coordinate_frame` | `"window" \| "desktop"` |  | Use get_window_state pixels (default) or "desktop" for get_desktop_state pixels translated to the target window. scope:"desktop" with pid/window_id also translates. |
-| <span id="mouse_button_down--coordinate_space"></span>`coordinate_space` | `object` |  | Pixel dimensions of the screenshot image your coordinates were read from, when a host or model client rescaled the image returned by get_window_state or get_desktop_state. Omit when coordinates are already in the returned screenshot's screenshot_width x screenshot_height space. The driver scales each axis from this space into the returned screenshot before applying its own capture scale, preventing drift from host-side resizing. |
-| <span id="mouse_button_down--coordinate_space-height"></span>`coordinate_space.height` | `number` |  | Positive height of the rescaled screenshot (or coordinate grid) in which y coordinates are measured. Minimum: 0. |
-| <span id="mouse_button_down--coordinate_space-width"></span>`coordinate_space.width` | `number` |  | Positive width of the rescaled screenshot (or coordinate grid) in which x coordinates are measured. Minimum: 0. |
-| <span id="mouse_button_down--cursor_id"></span>`cursor_id` | `string` |  | Optional multi-cursor instance id. Default: 'default'. |
-| <span id="mouse_button_down--from_zoom"></span>`from_zoom` | `boolean` |  | Set true after a zoom call to auto-translate zoom-image pixel coordinates back to full-window space. |
-| <span id="mouse_button_down--pid"></span>`pid` | `integer` | required | Target process ID. |
-| <span id="mouse_button_down--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. When both are present, session takes precedence over cursor_id. |
-| <span id="mouse_button_down--window_id"></span>`window_id` | `integer` | required | Window id from list_windows. |
-| <span id="mouse_button_down--x"></span>`x` | `number` | required | Window-local pixel X of the target window's own get_window_state screenshot (0..screenshot_width). For get_desktop_state pixels pass scope:"desktop" (or coordinate_frame:"desktop"). |
-| <span id="mouse_button_down--y"></span>`y` | `number` | required | Window-local pixel Y of the target window's own get_window_state screenshot (0..screenshot_height); see x. |
-
-**Example arguments**
-
-```json
-{"pid":1,"window_id":1,"x":100,"y":200}
-```
-
-### `mouse_button_up`
-
-Release a previously-held mouse button via background X11 delivery. If x/y are omitted, releases at the last held position. Returns the current held-button state.
-
-Effect: destructive. Platforms: Linux.
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| <span id="mouse_button_up--coordinate_frame"></span>`coordinate_frame` | `"window" \| "desktop"` |  | Use get_window_state pixels (default) or "desktop" for get_desktop_state pixels translated to the target window. scope:"desktop" with pid/window_id also translates. |
-| <span id="mouse_button_up--coordinate_space"></span>`coordinate_space` | `object` |  | Pixel dimensions of the screenshot image your coordinates were read from, when a host or model client rescaled the image returned by get_window_state or get_desktop_state. Omit when coordinates are already in the returned screenshot's screenshot_width x screenshot_height space. The driver scales each axis from this space into the returned screenshot before applying its own capture scale, preventing drift from host-side resizing. |
-| <span id="mouse_button_up--coordinate_space-height"></span>`coordinate_space.height` | `number` |  | Positive height of the rescaled screenshot (or coordinate grid) in which y coordinates are measured. Minimum: 0. |
-| <span id="mouse_button_up--coordinate_space-width"></span>`coordinate_space.width` | `number` |  | Positive width of the rescaled screenshot (or coordinate grid) in which x coordinates are measured. Minimum: 0. |
-| <span id="mouse_button_up--cursor_id"></span>`cursor_id` | `string` |  | Optional multi-cursor instance id. Default: 'default'. |
-| <span id="mouse_button_up--from_zoom"></span>`from_zoom` | `boolean` |  | Set true after a zoom call to auto-translate zoom-image pixel coordinates back to full-window space. |
-| <span id="mouse_button_up--pid"></span>`pid` | `integer` |  | Optional process ID; must match the held button's target. |
-| <span id="mouse_button_up--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. When both are present, session takes precedence over cursor_id. |
-| <span id="mouse_button_up--window_id"></span>`window_id` | `integer` |  | Optional window id; must match the held button's target. |
-| <span id="mouse_button_up--x"></span>`x` | `number` |  | Window-local pixel X of the target window's own get_window_state screenshot (0..screenshot_width). For get_desktop_state pixels pass scope:"desktop" (or coordinate_frame:"desktop"). |
-| <span id="mouse_button_up--y"></span>`y` | `number` |  | Window-local pixel Y of the target window's own get_window_state screenshot (0..screenshot_height); see x. |
-
-### `mouse_drag`
-
-Move a previously-held mouse button to a new point via background X11 delivery. Requires an active mouse_button_down state; does not release the button. Returns the updated held-button state.
-
-Effect: destructive. Platforms: Linux.
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| <span id="mouse_drag--coordinate_space"></span>`coordinate_space` | `object` |  | Pixel dimensions of the screenshot image your coordinates were read from, when a host or model client rescaled the image returned by get_window_state or get_desktop_state. Omit when coordinates are already in the returned screenshot's screenshot_width x screenshot_height space. The driver scales each axis from this space into the returned screenshot before applying its own capture scale, preventing drift from host-side resizing. |
-| <span id="mouse_drag--coordinate_space-height"></span>`coordinate_space.height` | `number` |  | Positive height of the rescaled screenshot (or coordinate grid) in which y coordinates are measured. Minimum: 0. |
-| <span id="mouse_drag--coordinate_space-width"></span>`coordinate_space.width` | `number` |  | Positive width of the rescaled screenshot (or coordinate grid) in which x coordinates are measured. Minimum: 0. |
-| <span id="mouse_drag--cursor_id"></span>`cursor_id` | `string` |  | Optional multi-cursor instance id. Default: 'default'. |
-| <span id="mouse_drag--duration_ms"></span>`duration_ms` | `integer` |  | Total drag duration. Default: 500. Range: 0 to 10000. |
-| <span id="mouse_drag--from_zoom"></span>`from_zoom` | `boolean` |  | Set true after a zoom call to auto-translate zoom-image pixel coordinates back to full-window space. |
-| <span id="mouse_drag--pid"></span>`pid` | `integer` |  | Optional process ID; must match the held button's target. |
-| <span id="mouse_drag--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. When both are present, session takes precedence over cursor_id. |
-| <span id="mouse_drag--steps"></span>`steps` | `integer` |  | Intermediate MotionNotify events. Default: 20. Range: 1 to 200. |
-| <span id="mouse_drag--window_id"></span>`window_id` | `integer` |  | Optional window id; must match the held button's target. |
-| <span id="mouse_drag--x"></span>`x` | `number` | required | Window-local pixel X of the target window's own get_window_state screenshot (0..screenshot_width). For get_desktop_state pixels pass scope:"desktop" (or coordinate_frame:"desktop"). |
-| <span id="mouse_drag--y"></span>`y` | `number` | required | Window-local pixel Y of the target window's own get_window_state screenshot (0..screenshot_height); see x. |
-
-**Example arguments**
-
-```json
-{"x":100,"y":200}
-```
-
 ### `parallel_mouse_drag`
 
 Run multiple mouse drag gestures concurrently via Linux MPX/XI2 virtual master pointers. Each drag item runs on its own session-scoped master pointer (true same-window concurrent draws on X11). Each item presses once, glides continuously through its whole path, and releases once: one smooth held drag, not a chain of clicks. A path is given either as a straight segment (from_x/from_y → to_x/to_y) or as a function `fn` = y(x) sampled over [x_from, x_to] in window-local pixels (e.g. fn:"x" is a diagonal, fn:"300+120*sin(x/40)" a sine wave). Functions support + - * / ^, sin/cos/tan, sqrt, abs, exp, ln, pi, e.
@@ -398,89 +244,39 @@ Effect: destructive. Platforms: Linux.
 
 Show, animate and style the agent cursor.
 
-### `set_agent_cursor_enabled`
+### `set_agent_cursor`
 
-Show or hide the agent cursor owned by a session.
-
-Effect: mutating, idempotent. Platforms: macOS, Linux, Windows.
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| <span id="set_agent_cursor_enabled--enabled"></span>`enabled` | `boolean` | required | `true` shows the session's agent cursor overlay; `false` hides it. |
-| <span id="set_agent_cursor_enabled--session"></span>`session` | `string` | required | Public label of the session that owns the cursor. |
-
-**Example arguments**
-
-```json
-{"session":"<session>","enabled":false}
-```
-
-### `set_agent_cursor_motion`
-
-Configure the movement style, timing, effects and visibility timing for a session cursor.
+Update visibility, motion, installed theme or badge for one session's cursor. Omitted settings are unchanged.
 
 Effect: mutating, idempotent. Platforms: macOS, Linux, Windows.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| <span id="set_agent_cursor_motion--arc_flow"></span>`arc_flow` | `number` |  | Added to the arc asymmetry of `signature_arc`, `spring_settle` and `comet_swoop`: positive moves the apex toward the destination. Clamped to -1..1 (default 0). |
-| <span id="set_agent_cursor_motion--arc_size"></span>`arc_size` | `number` |  | Scales the arc of `signature_arc`, `spring_settle` and `comet_swoop`: 0.25 (default) keeps the style's arc, 0 is a straight line, 0.5 doubles it. Clamped to 0..1. |
-| <span id="set_agent_cursor_motion--dwell_after_click_ms"></span>`dwell_after_click_ms` | `number` |  | Pause after a click animation, in milliseconds. Clamped to 0..5000 (default 80). |
-| <span id="set_agent_cursor_motion--effects"></span>`effects` | `object` |  | Turn effects on or off. Omit a field to keep it; `"default"` restores the style default. |
-| <span id="set_agent_cursor_motion--effects-glow"></span>`effects.glow` | `"on" \| "off" \| "default"` |  | Soft glow around the cursor that grows with speed. |
-| <span id="set_agent_cursor_motion--effects-magnet"></span>`effects.magnet` | `"on" \| "off" \| "default"` |  | Target glow when the `magnetic` style locks on. |
-| <span id="set_agent_cursor_motion--effects-ripple"></span>`effects.ripple` | `"on" \| "off" \| "default"` |  | Ring that expands from the hotspot on click. |
-| <span id="set_agent_cursor_motion--effects-squish"></span>`effects.squish` | `"on" \| "off" \| "default"` |  | Brief scale-down of the cursor on click. |
-| <span id="set_agent_cursor_motion--effects-trail"></span>`effects.trail` | `"on" \| "off" \| "default"` |  | Short fading trail behind the cursor. |
-| <span id="set_agent_cursor_motion--end_handle"></span>`end_handle` | `number` |  | Arc control-point offset from the end, as a fraction of the distance, for `signature_arc`, `spring_settle` and `comet_swoop`. Clamped to 0..1 (default 0.3). |
-| <span id="set_agent_cursor_motion--glide_duration_ms"></span>`glide_duration_ms` | `number` |  | Move duration in milliseconds for `fixed` timing (1430 ms when 0, the default). A nonzero value with `native` or the default `steady` timing also fixes the duration. Clamped to 0..5000. |
-| <span id="set_agent_cursor_motion--idle_hide_ms"></span>`idle_hide_ms` | `number` |  | Hide the cursor after this many idle milliseconds; 0 never hides it. Clamped to 0..60000 (default 15000). |
-| <span id="set_agent_cursor_motion--session"></span>`session` | `string` | required | Public label of the session that owns the cursor. Omitted or null motion fields keep their current value. |
-| <span id="set_agent_cursor_motion--spring"></span>`spring` | `number` |  | Arrival spring damping for `classic`: 1 is critically damped, 0.3 is bouncy. Clamped to 0.3..1 (default 0.72). |
-| <span id="set_agent_cursor_motion--start_handle"></span>`start_handle` | `number` |  | Arc control-point offset from the start, as a fraction of the distance, for `signature_arc`, `spring_settle` and `comet_swoop`. Clamped to 0..1 (default 0.3). |
-| <span id="set_agent_cursor_motion--style"></span>`style` | `"signature_arc" \| "spring_settle" \| "magnetic" \| "comet_swoop" \| "adaptive" \| "classic"` |  | Trajectory style. `signature_arc` (default) is one arc with a small follow-through; `spring_settle` lands with one soft bounce; `magnetic` is pulled into the target; `comet_swoop` is a wide arc with a short trail; `adaptive` picks a careful approach for small targets and a swoop for long moves; `classic` is the previous Dubins glide. When the theme's reduced motion is on, every move is a short straight glide with no effects. |
-| <span id="set_agent_cursor_motion--timing"></span>`timing` | `"native" \| "fitts" \| "fixed" \| "relaxed" \| "steady" \| "calm" \| "deliberate"` |  | `steady` (default) keeps the style's timing but makes every move take at least 600 ms, with a gentler ease; `relaxed` and `calm` do the same with a 450 or 750 ms floor. `native` uses the style's own timing; `fitts` scales the move time with distance and target size; `deliberate` is a slower Fitts curve (450..1300 ms); `fixed` uses glide_duration_ms (1430 ms when 0). |
-| <span id="set_agent_cursor_motion--turn_radius"></span>`turn_radius` | `number` |  | Minimum turning radius of the `classic` glide path, in points; smaller turns tighter. Clamped to 1..1000 (default 80). |
+| <span id="set_agent_cursor--badge"></span>`badge` | `object` |  | Cursor badge settings for a session. |
+| <span id="set_agent_cursor--badge-show_session_label"></span>`badge.show_session_label` | `boolean` |  | `false` hides the session label text beneath the cursor, including its initial and hover reveals. The cursor and its delivery and target chips still show. Omit to keep the current value (`true` for a new session). |
+| <span id="set_agent_cursor--enabled"></span>`enabled` | `boolean` |  | Show or hide the cursor overlay for this session. |
+| <span id="set_agent_cursor--motion"></span>`motion` | `object` |  | Cursor motion applied at session start or updated in a running session. |
+| <span id="set_agent_cursor--motion-arc_flow"></span>`motion.arc_flow` | `number` |  | Added to the arc asymmetry of `signature_arc`, `spring_settle` and `comet_swoop`: positive moves the apex toward the destination. Clamped to -1..1 (default 0). |
+| <span id="set_agent_cursor--motion-arc_size"></span>`motion.arc_size` | `number` |  | Scales the arc of `signature_arc`, `spring_settle` and `comet_swoop`: 0.25 (default) keeps the style's arc, 0 is a straight line, 0.5 doubles it. Clamped to 0..1. |
+| <span id="set_agent_cursor--motion-dwell_after_click_ms"></span>`motion.dwell_after_click_ms` | `number` |  | Pause after a click animation, in milliseconds. Clamped to 0..5000 (default 80). |
+| <span id="set_agent_cursor--motion-effects"></span>`motion.effects` | `object` |  | Turn effects on or off. Omit a field to keep it; `"default"` restores the style default. |
+| <span id="set_agent_cursor--motion-end_handle"></span>`motion.end_handle` | `number` |  | Arc control-point offset from the end, as a fraction of the distance, for `signature_arc`, `spring_settle` and `comet_swoop`. Clamped to 0..1 (default 0.3). |
+| <span id="set_agent_cursor--motion-glide_duration_ms"></span>`motion.glide_duration_ms` | `number` |  | Move duration in milliseconds for `fixed` timing (1430 ms when 0, the default). A nonzero value with `native` or the default `steady` timing also fixes the duration. Clamped to 0..5000. |
+| <span id="set_agent_cursor--motion-idle_hide_ms"></span>`motion.idle_hide_ms` | `number` |  | Hide the cursor after this many idle milliseconds; 0 never hides it. Clamped to 0..60000 (default 15000). |
+| <span id="set_agent_cursor--motion-spring"></span>`motion.spring` | `number` |  | Arrival spring damping for `classic`: 1 is critically damped, 0.3 is bouncy. Clamped to 0.3..1 (default 0.72). |
+| <span id="set_agent_cursor--motion-start_handle"></span>`motion.start_handle` | `number` |  | Arc control-point offset from the start, as a fraction of the distance, for `signature_arc`, `spring_settle` and `comet_swoop`. Clamped to 0..1 (default 0.3). |
+| <span id="set_agent_cursor--motion-style"></span>`motion.style` | `"signature_arc" \| "spring_settle" \| "magnetic" \| "comet_swoop" \| "adaptive" \| "classic"` |  | Trajectory style. `signature_arc` (default) is one arc with a small follow-through; `spring_settle` lands with one soft bounce; `magnetic` is pulled into the target; `comet_swoop` is a wide arc with a short trail; `adaptive` picks a careful approach for small targets and a swoop for long moves; `classic` is the previous Dubins glide. When the theme's reduced motion is on, every move is a short straight glide with no effects. |
+| <span id="set_agent_cursor--motion-timing"></span>`motion.timing` | `"native" \| "fitts" \| "fixed" \| "relaxed" \| "steady" \| "calm" \| "deliberate"` |  | `steady` (default) keeps the style's timing but makes every move take at least 600 ms, with a gentler ease; `relaxed` and `calm` do the same with a 450 or 750 ms floor. `native` uses the style's own timing; `fitts` scales the move time with distance and target size; `deliberate` is a slower Fitts curve (450..1300 ms); `fixed` uses glide_duration_ms (1430 ms when 0). |
+| <span id="set_agent_cursor--motion-turn_radius"></span>`motion.turn_radius` | `number` |  | Minimum turning radius of the `classic` glide path, in points; smaller turns tighter. Clamped to 1..1000 (default 80). |
+| <span id="set_agent_cursor--session"></span>`session` | `string` | required | Session that owns the cursor. Omitted settings keep their current values. |
+| <span id="set_agent_cursor--theme"></span>`theme` | `object` |  | Select a preinstalled theme and its reduced motion preference. |
+| <span id="set_agent_cursor--theme-reduced_motion"></span>`theme.reduced_motion` | `"auto" \| "on" \| "off"` | `"auto"` |  |
+| <span id="set_agent_cursor--theme-theme_id"></span>`theme.theme_id` | `string` |  |  |
 
 **Example arguments**
 
 ```json
 {"session":"<session>"}
-```
-
-### `set_agent_cursor_theme`
-
-Select an already-installed cursor theme for a session.
-
-Effect: mutating, idempotent. Platforms: macOS, Linux, Windows.
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| <span id="set_agent_cursor_theme--reduced_motion"></span>`reduced_motion` | `"auto" \| "on" \| "off"` | `"auto"` | Theme animation policy: `on` uses the theme's reduced-motion frames, `off` always animates, `auto` (default) leaves the choice to the host. |
-| <span id="set_agent_cursor_theme--session"></span>`session` | `string` | required | Public label of the session that owns the cursor. |
-| <span id="set_agent_cursor_theme--theme_id"></span>`theme_id` | `string` | required | Id of an installed cursor theme (see `cua-driver cursor-theme list`). |
-
-**Example arguments**
-
-```json
-{"session":"<session>","theme_id":"<theme_id>"}
-```
-
-### `set_agent_cursor_badge`
-
-Show or hide the session label text beneath a session's cursor.
-
-Effect: mutating, idempotent. Platforms: macOS, Linux, Windows.
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| <span id="set_agent_cursor_badge--session"></span>`session` | `string` | required | Public label of the session that owns the cursor. |
-| <span id="set_agent_cursor_badge--show_session_label"></span>`show_session_label` | `boolean` | required | `false` hides the session label text beneath the cursor, including its initial and hover reveals; `true` shows it again with a fresh reveal. The cursor and its delivery and target chips still show. The session's name is unchanged. |
-
-**Example arguments**
-
-```json
-{"session":"<session>","show_session_label":false}
 ```
 
 ### `get_agent_cursor_state`
@@ -499,34 +295,9 @@ Effect: read-only, idempotent. Platforms: macOS, Linux, Windows.
 {"session":"<session>"}
 ```
 
-## Page and browser tools
+## Browser tools
 
 Prepare a browser, bind a window and send CDP commands to a tab.
-
-### `page`
-
-Read-only legacy browser compatibility tool: read a page's text or query its DOM. For Chromium, bind with get_browser_state and send commands with browser_cdp. Use page for read-only access to Safari and Firefox. Supports Chrome, Brave, Edge, Safari (via AppleScript on macOS), Electron apps (via CDP), Chromium/Firefox on Windows (via UIA), and WKWebView/Tauri/AT-SPI fallbacks.
-
-Actions:
-- get_text: Extract visible text from the page. On macOS, structuredContent.source identifies javascript, cdp, or ax_fallback; a successful AX fallback preserves the triggering error and truncation state in structuredContent.
-- query_dom: Find elements matching a CSS selector, with the same macOS fallback metadata contract as get_text. The macOS AX fallback applies only `*` (or a blank selector) and bare tag selectors and refuses any other selector instead of returning every element.
-
-Effect: mutating. Platforms: macOS, Linux, Windows.
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| <span id="page--action"></span>`action` | `"get_text" \| "query_dom"` | required | Action to perform. |
-| <span id="page--attributes"></span>`attributes` | `string[]` |  | Element attributes to include in query_dom results. |
-| <span id="page--css_selector"></span>`css_selector` | `string` |  | CSS selector for query_dom (e.g. 'a', 'button', 'input', 'h1'-'h6', 'p', 'img', 'select', '*'). |
-| <span id="page--pid"></span>`pid` | `integer` |  | Target process ID. |
-| <span id="page--session"></span>`session` | `string` |  | For multi-call work, prefer a short public session label and repeat it on every call that accepts it. |
-| <span id="page--window_id"></span>`window_id` | `integer` |  | Target window ID from list_windows. |
-
-**Example arguments**
-
-```json
-{"action":"get_text"}
-```
 
 ### `get_browser_state`
 

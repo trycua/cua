@@ -1,40 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use async_trait::async_trait;
 use core_foundation::base::{CFRelease, CFTypeRef};
 use cua_driver_contract::SetWindowFrameInput;
-use cua_driver_core::{
-    action_record::{
-        effect_from_value_readback, ActionEvidence, ActionExecutionRecord, ActionTransport,
-        ActualDelivery, EvidenceKind, RequestedDelivery,
-    },
-    protocol::ToolResult,
-    tool::{Tool, ToolDef},
-};
-use serde_json::Value;
-
 pub(crate) mod parking;
-
-pub struct SetWindowFrameTool;
-
-static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
-
-fn def() -> &'static ToolDef {
-    DEF.get_or_init(|| {
-        let contract = cua_driver_contract::tool_contract("set_window_frame")
-            .expect("set_window_frame contract");
-        ToolDef {
-            name: contract.name,
-            description: contract.description,
-            input_schema: contract.input_schema,
-            read_only: contract.annotations.read_only,
-            destructive: contract.annotations.destructive,
-            idempotent: contract.annotations.idempotent,
-            open_world: contract.annotations.open_world,
-        }
-    })
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Frame {
@@ -419,65 +388,30 @@ fn apply_frame(
     }
 }
 
-fn action_record(outcome: &FrameOutcome) -> ActionExecutionRecord {
-    let effect = effect_from_value_readback(
-        outcome.confirmed,
-        outcome.changed,
-        outcome.observed.is_some(),
-    );
-    let mut builder = ActionExecutionRecord::builder(
-        effect,
-        ActionTransport::MacosAxWindowFrame,
-        RequestedDelivery::NotApplicable,
-    )
-    .actual_delivery(ActualDelivery::NotApplicable)
-    .detail(format!(
-        "requested={:?} observed={:?} mutation_errors={:?}",
-        outcome.requested, outcome.observed, outcome.mutation_errors,
-    ));
-    if outcome.observed.is_some() {
-        builder = builder.evidence(ActionEvidence {
-            kind: EvidenceKind::ValueReadback,
-            detail: if outcome.confirmed {
-                "WindowServer matched the requested frame within 2 points".into()
+fn readback(outcome: FrameOutcome) -> cua_driver_core::os_backend::FrameReadback {
+    FrameReadback {
+        transport: ActionTransport::MacosAxWindowFrame,
+        confirmed: outcome.confirmed,
+        changed: outcome.changed,
+        evidence: outcome.observed.map(|_| {
+            if outcome.confirmed {
+                "WindowServer matched the requested frame within 2 points"
             } else {
-                "WindowServer returned a frame that did not match the request".into()
-            },
-        });
+                "WindowServer returned a frame that did not match the request"
+            }
+        }),
+        detail: format!(
+            "requested={:?} observed={:?} mutation_errors={:?}",
+            outcome.requested, outcome.observed, outcome.mutation_errors,
+        ),
     }
-    builder.build().expect("set_window_frame record is valid")
 }
 
-#[async_trait]
-impl Tool for SetWindowFrameTool {
-    fn def(&self) -> &ToolDef {
-        def()
-    }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
-        let input: SetWindowFrameInput =
-            match cua_driver_core::tool_args::parse_typed_input("set_window_frame", args) {
-                Ok(input) => input,
-                Err(result) => return result,
-            };
-        let outcome = match tokio::task::spawn_blocking(move || mutate_and_verify(&input)).await {
-            Ok(Ok(outcome)) => outcome,
-            Ok(Err(error)) => return ToolResult::error(format!("set_window_frame: {error}")),
-            Err(error) => {
-                return ToolResult::error(format!(
-                    "set_window_frame: blocking task failed: {error}"
-                ));
-            }
-        };
-        ToolResult::text(if outcome.confirmed {
-            "Set and verified the requested window frame."
-        } else if outcome.observed.is_none() {
-            "The native window mutation was attempted, but its resulting frame could not be read back."
-        } else {
-            "The window frame did not settle at the requested geometry."
-        })
-        .with_action_record(action_record(&outcome))
-    }
+use cua_driver_core::{action_record::ActionTransport, os_backend::FrameReadback};
+pub(super) fn set_frame(
+    input: cua_driver_contract::SetWindowFrameInput,
+) -> Result<FrameReadback, String> {
+    mutate_and_verify(&input).map(readback)
 }
 
 #[cfg(test)]
@@ -693,13 +627,14 @@ mod tests {
             width: 800.0,
             height: 600.0,
         };
-        let record = action_record(&FrameOutcome {
+        let record = readback(FrameOutcome {
             requested: frame,
             observed: None,
             confirmed: false,
             changed: false,
             mutation_errors: vec!["AXPosition timed out".into()],
-        });
+        })
+        .record();
         let projection = record.stable_projection().expect("valid projection");
         assert_eq!(
             projection.effect,

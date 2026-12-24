@@ -31,7 +31,7 @@ mod v2_tests;
 
 pub use adapter_support::{
     fetch_json_version_ws_url, is_electron_app_layout, is_firefox, loopback_websocket_port,
-    parse_devtools_active_port,
+    node_inspector_ws_url, parse_devtools_active_port,
 };
 pub use engine::BrowserEngine;
 pub use platform::{

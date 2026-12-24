@@ -863,10 +863,7 @@ async fn authenticated_connection(
                     req.args.unwrap_or_else(|| serde_json::json!({})),
                 ) {
                     Ok(grant) => {
-                        let surface = lanes::Surface::Live {
-                            pid: grant.pid,
-                            foreground: grant.foreground,
-                        };
+                        let surface = lanes::Surface::Live(grant);
                         let _ =
                             crate::live::accept(reg, surface, lines.into_inner(), writer, false)
                                 .await;
@@ -2007,18 +2004,18 @@ pub fn run_stop_cmd(socket_path: &str) {
         Ok(StopOutcome::Stopped) => wait_for_release(socket_path),
         Ok(StopOutcome::NotRunning(presence)) => {
             report_not_serving(socket_path, presence);
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
         Ok(StopOutcome::StillStarting) => {
             eprintln!(
                 "Cua Driver daemon on {socket_path} is still starting after {}s; run `cua-driver stop` again",
                 STOP_STARTING_WAIT.as_secs()
             );
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
         Err(e) => {
             eprintln!("stop: {e}");
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
@@ -2060,7 +2057,7 @@ pub(crate) fn wait_for_release(socket_path: &str) {
         }
         if std::time::Instant::now() >= deadline {
             eprintln!("Cua Driver daemon did not release socket within 2s");
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
@@ -2089,7 +2086,7 @@ pub fn run_status_cmd(socket_path: &str, pid_file_path: Option<&str>) {
                 "  hint: the named pipe accepts only the Windows account that owns the daemon. \
                  Run `whoami /user` in this shell and in the interactive desktop; the SIDs must match."
             );
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
         println!("Cua Driver daemon is running");
         println!("  socket: {socket_path}");
@@ -2169,7 +2166,7 @@ pub fn run_status_cmd(socket_path: &str, pid_file_path: Option<&str>) {
         }
     } else {
         report_not_serving(socket_path, presence);
-        std::process::exit(1);
+        crate::cli::exit(1);
     }
 }
 
@@ -2261,11 +2258,11 @@ pub fn run_sessions_list_cmd(socket_path: &str, json: bool) {
                     .error
                     .unwrap_or_else(|| "session listing failed".to_owned())
             );
-            std::process::exit(response.exit_code.unwrap_or(1));
+            crate::cli::exit(response.exit_code.unwrap_or(1));
         }
         Err(error) => {
             eprintln!("session listing failed: {error}");
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
@@ -2300,11 +2297,11 @@ pub fn run_revoke_cmd(socket_path: &str, session: Option<&str>, all: bool) {
                     .error
                     .unwrap_or_else(|| "authorization revocation failed".to_owned())
             );
-            std::process::exit(response.exit_code.unwrap_or(1));
+            crate::cli::exit(response.exit_code.unwrap_or(1));
         }
         Err(error) => {
             eprintln!("authorization revocation failed: {error}");
-            std::process::exit(1);
+            crate::cli::exit(1);
         }
     }
 }
@@ -3418,7 +3415,7 @@ mod permission_gate_tests {
         let probe = |session| {
             request(
                 "call",
-                Some("get_screen_size"),
+                Some("list_windows"),
                 Some(serde_json::json!({})),
                 session,
             )
@@ -3528,7 +3525,7 @@ mod permission_gate_tests {
     async fn a_late_grant_reopens_tool_calls_without_a_restart() {
         let _guard = crate::test_runtime_lock().lock().await;
         let (driver, _sdk, calls) = crate::probe_sdk().await;
-        let call = || driver.call_tool("get_screen_size".into(), "{}".into());
+        let call = || driver.call_tool("list_windows".into(), "{}".into());
         let refused = |result: cua_driver_sdk::ToolResult| {
             let value: serde_json::Value = serde_json::from_str(&result.raw_json).unwrap();
             refusal_code(&value) == Some("permissions_pending")
@@ -3571,7 +3568,7 @@ mod permission_gate_tests {
         let call = || {
             connection
                 .session
-                .call_tool("get_screen_size".into(), "{}".into())
+                .call_tool("list_windows".into(), "{}".into())
         };
 
         driver.set_awaiting_permissions(true);
@@ -3710,11 +3707,7 @@ mod permission_gate_tests {
         );
         assert!(bound.ok, "parent peer must bind: {:?}", bound.error);
 
-        let pending = tool_result(send(
-            "trusted_session_call",
-            Some("get_screen_size"),
-            probe(),
-        ));
+        let pending = tool_result(send("trusted_session_call", Some("list_windows"), probe()));
         assert_eq!(refusal_code(&pending), Some("permissions_pending"));
 
         let mut stdin = child.0.stdin.take().unwrap();
@@ -3722,11 +3715,7 @@ mod permission_gate_tests {
         // A refused call never reaches the tool, so polling keeps the
         // child's exactly-once count meaningful.
         let opened = loop {
-            let result = tool_result(send(
-                "trusted_session_call",
-                Some("get_screen_size"),
-                probe(),
-            ));
+            let result = tool_result(send("trusted_session_call", Some("list_windows"), probe()));
             if refusal_code(&result) != Some("permissions_pending") {
                 break result;
             }

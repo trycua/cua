@@ -506,7 +506,7 @@ impl QemuRuntime {
             spec.memory_mb.saturating_mul(1 << 20) + crate::disk::VM_CREATE_ESTIMATE,
             "record a golden VM snapshot",
         )?;
-        Self::clean_stale_recordings(&root);
+        Self::clean_stale_recordings(&root, &self.cfg.root).await;
         let tmp = root.join(format!("{REC_PREFIX}{}", super::unique_suffix()));
         std::fs::create_dir_all(&tmp)?;
         let mut tpl = QemuState {
@@ -645,6 +645,7 @@ impl QemuRuntime {
                 Self::wait_exit(pid, Duration::from_secs(5)).await;
             }
             tpl.pid = None;
+            Self::end_netns(&mut tpl, &self.cfg.root, &tmp).await;
             let _ = std::fs::remove_file(tmp.join("seed.iso"));
             std::fs::write(
                 tmp.join("meta.json"),
@@ -676,22 +677,27 @@ impl QemuRuntime {
 
     /// Removes recordings a process that died left behind (an hour old),
     /// stopping their template VM if it still runs.
-    fn clean_stale_recordings(root: &Path) {
+    async fn clean_stale_recordings(root: &Path, qemu_root: &Path) {
         let Ok(rd) = std::fs::read_dir(root) else {
             return;
         };
-        for e in rd.flatten() {
-            let p = e.path();
-            let stale = e.file_name().to_string_lossy().starts_with(REC_PREFIX)
-                && std::fs::metadata(&p)
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|t| t.elapsed().ok())
-                    .is_some_and(|age| age > STALE_RECORDING);
-            if !stale {
-                continue;
-            }
-            if let Some(pid) = std::fs::read_to_string(p.join("qemu.pid"))
+        let stale_dirs: Vec<PathBuf> = rd
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                let stale = e.file_name().to_string_lossy().starts_with(REC_PREFIX)
+                    && std::fs::metadata(&p)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age > STALE_RECORDING);
+                stale.then_some(p)
+            })
+            .collect();
+        for p in stale_dirs {
+            let pidfile = p.join("qemu.pid");
+            let mut parent_pasta = None;
+            if let Some(pid) = std::fs::read_to_string(&pidfile)
                 .ok()
                 .and_then(|s| s.trim().parse::<u32>().ok())
                 .filter(|pid| host::pid_alive(*pid))
@@ -700,7 +706,30 @@ impl QemuRuntime {
                     host::pid_command(*pid).is_some_and(|c| c.contains(&p.display().to_string()))
                 })
             {
+                parent_pasta = crate::pasta::parent_qemu_pasta(pid, qemu_root);
                 host::signal(pid, "KILL");
+            }
+            #[cfg(unix)]
+            crate::nsfwd::stop(&p);
+            let target = crate::pasta::Target::Qemu {
+                root: qemu_root,
+                pidfile: &pidfile,
+            };
+            let recorded = crate::pasta::read_pid(&p);
+            let mut all_gone = true;
+            if let Some((pid, starttime)) = recorded
+                && !crate::pasta::stop_process(pid, starttime, target).await
+            {
+                all_gone = false;
+            }
+            if let Some((pid, starttime)) = parent_pasta
+                && recorded.is_none_or(|(rp, _)| rp != pid)
+                && !crate::pasta::stop_process(pid, Some(starttime), target).await
+            {
+                all_gone = false;
+            }
+            if all_gone {
+                crate::pasta::clear_pid(&p);
             }
             tracing::debug!(dir = %p.display(), "removing a stale golden recording");
             let _ = std::fs::remove_dir_all(&p);

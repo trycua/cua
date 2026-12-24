@@ -70,9 +70,9 @@ const CLICK_DELAY_MS: u64 = 35;
 pub(crate) const DOUBLE_CLICK_DELAY_MS: u64 = 50;
 
 /// How `type_text` paces key delivery on X11 (see
-/// [`cua_driver_core::type_pacing`] for the shared contract). The default,
+/// [`cua_driver_core::pacing`] for the shared contract). The default,
 /// `delay_ms` 0, sends keys back to back with a server round trip every
-/// [`cua_driver_core::type_pacing::BATCH_UNITS`] keys. A positive `delay_ms`
+/// [`cua_driver_core::pacing::BATCH_UNITS`] keys. A positive `delay_ms`
 /// holds each key [`KEY_DELAY_MS`] and then waits `delay_ms`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TypePacing {
@@ -82,12 +82,12 @@ pub struct TypePacing {
 impl TypePacing {
     pub fn from_args(args: &serde_json::Value) -> Self {
         Self {
-            delay_ms: cua_driver_core::type_pacing::delay_from_args(args),
+            delay_ms: cua_driver_core::pacing::delay_from_args(args),
         }
     }
 
     pub fn is_batched(self) -> bool {
-        cua_driver_core::type_pacing::is_batched(self.delay_ms)
+        cua_driver_core::pacing::is_batched(self.delay_ms)
     }
 
     /// How long a key stays down before its release.
@@ -108,7 +108,7 @@ impl TypePacing {
     /// server round trip before the next one. Never in paced mode, where each
     /// key already has its own pause.
     pub(crate) fn batch_boundary(self, sent: usize) -> bool {
-        self.is_batched() && sent.is_multiple_of(cua_driver_core::type_pacing::BATCH_UNITS)
+        self.is_batched() && sent.is_multiple_of(cua_driver_core::pacing::BATCH_UNITS)
     }
 }
 const PING_TIMEOUT: Duration = Duration::from_secs(1);

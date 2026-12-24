@@ -43,6 +43,7 @@ pub mod confusable;
 pub mod crypto;
 pub mod embedded;
 pub mod ipc;
+mod linux_appimage;
 #[cfg(target_os = "macos")]
 pub mod macos;
 pub mod model;

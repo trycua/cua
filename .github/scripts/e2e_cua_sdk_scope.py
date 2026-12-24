@@ -1,15 +1,12 @@
 #!/usr/bin/env python3
-"""Decide whether a pull request needs the `E2E: cua SDK` suite (about 77 minutes).
+"""Decide whether a pull request needs the `E2E: cua SDK` suite.
 
 The workflow's `paths:` filter (e2e-cua-sdk.yml) decides whether the workflow
 starts at all. Every entry in it is an input of the suite except one:
-`docs/content/docs/**`. The suite reads the docs only through the fenced code
-blocks of the pages (tests/e2e/cua-sdk/docs/extract.py: the `docs` lane runs
-the blocks tagged test="..." and the coverage check joins them back to the
-tags), so a page edit can change a result only if it changes a fence. This
-script keeps the docs entry in the filter, so a PR that does change a tagged
-block, or adds or removes one, still runs the suite, and drops it for
-prose-only edits.
+`docs/content/docs/**`. The suite runs the test= blocks from
+tests/e2e/cua-sdk/docs/extract.py in page order and joins results by block ID.
+Prose, skipped examples and unassociated illustrations can change independently.
+CI: Check Docs Links already validates standalone cli-shape blocks on MDX pages.
 
 Output (stdout and $GITHUB_OUTPUT): `run=true|false` and `reason=...`.
 
@@ -18,10 +15,9 @@ It runs the suite (fails closed) when:
   * the changed-file list is empty, or any file or git object cannot be read;
   * any changed path matches PATHS (the suite's non-docs inputs; a test pins
     this list to the workflow's `paths:`);
-  * a changed docs page has a different fence list (language, info string, code)
-    at the base and at the head, and either side has a test="..." fence;
-  * a docs page is added, deleted, renamed or copied and either side has a
-    test="..." fence.
+  * a changed docs page changes a runnable block or its linked output, outside
+    the standalone CLI check;
+  * a tagged page is renamed or copied, or a required guide loses its last tag.
 
 Changed files outside both lists (the repo README, other apps) are ignored, as
 the workflow's own `paths:` filter ignores them. Docs files that are not pages
@@ -210,26 +206,50 @@ def _tagged(fences) -> bool:
     return any("test" in f.attrs for f in fences)
 
 
-def _signature(fences) -> list[tuple[str, str, bool]]:
-    return [(f.info, f.code, f.generated) for f in fences]
+def _cli_only(f) -> bool:
+    # cli_shape.py reads *.mdx only. Leave generated blocks, mixed lanes and
+    # anything with setup or session metadata on the conservative path.
+    return (
+        f.page.endswith(".mdx")
+        and not f.generated
+        and f.disposition == "test"
+        and f.attrs["test"] == "cli-shape"
+        and bool(f.block_id)
+        and f.attrs.keys() <= {"test", "id", "title"}
+    )
+
+
+def _signature(fences) -> list[tuple[str, str, str, bool]]:
+    # Order matters for cumulative sessions. The full info string retains
+    # language, flags, preludes, env and every attribute. Only a test without
+    # a stable ID depends on its absolute fence index (see extract.Block.id).
+    signature = []
+    for f in fences:
+        if "test" in f.attrs and not _cli_only(f):
+            signature.append((f.qualified_id, f.info, f.code, f.generated))
+        elif "output-of" in f.attrs:
+            signature.append((f.attrs["output-of"], f.info, f.code, f.generated))
+    return signature
 
 
 def page_effect(change: Change, read: Reader, extract) -> Optional[str]:
     """Why this docs page change can change a suite result, or None."""
     base_path = change.old_path or change.path
-    base = head = None
+    base, head = [], []
     if change.status != "A":
         base = _fences(extract, read("base", base_path), base_path)
     if change.status != "D":
         head = _fences(extract, read("head", change.path), change.path)
-    sides = [f for f in (base, head) if f is not None]
-    if not any(_tagged(f) for f in sides):
+    if not (_tagged(base) or _tagged(head)):
         return None  # no tagged block before or after: nothing the suite runs
-    if change.status == "M":
-        if _signature(base) != _signature(head):
-            return f"{change.path} changes a code block on a page with tagged blocks"
-        return None  # prose only
-    return f"{change.path} ({change.status}) has tagged blocks"
+    if change.status not in ("M", "A", "D"):
+        return f"{change.path} ({change.status}) has tagged blocks"
+    # test_guides_are_tagged also counts CLI blocks toward the last tag.
+    if not _tagged(head) and change.path.removeprefix(DOCS_ROOT) in extract.GUIDES:
+        return f"{change.path} loses its last tagged block"
+    if _signature(base) != _signature(head):
+        return f"{change.path} changes a runnable block or its output"
+    return None
 
 
 def decide(
@@ -263,7 +283,7 @@ def decide(
                     return True, why
         except Exception as exc:  # noqa: BLE001 - any doubt runs the suite
             return True, f"cannot compare docs blocks ({exc}), failing closed"
-        return False, f"{len(pages)} docs page(s) changed prose only; no tagged block changed"
+        return False, f"{len(pages)} docs page(s) leave SDK blocks unchanged (CLI shape checked by CI: Check Docs Links)"
     return False, "no changed path is an input of the suite"
 
 

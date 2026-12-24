@@ -616,8 +616,11 @@ struct InputExperiment::Impl {
         if (version >= 2 && !seat->inert) seat->wl->sendName(kProduction ?
             (self.lane == 0 ? "Cua-Agent" : "Cua-Agent-2") :
             (self.lane == 0 ? "Cua-Test-Agent" : "Cua-Test-Agent-2"));
-        seat->wl->sendCapabilities(static_cast<wl_seat_capability>(self.retired || seat->inert ? 0 :
-            WL_SEAT_CAPABILITY_POINTER | (self.keyboard_state ? WL_SEAT_CAPABILITY_KEYBOARD : 0)));
+        const std::uint32_t capabilities = (self.retired || seat->inert)
+            ? 0u
+            : static_cast<std::uint32_t>(WL_SEAT_CAPABILITY_POINTER)
+                | (self.keyboard_state ? static_cast<std::uint32_t>(WL_SEAT_CAPABILITY_KEYBOARD) : 0u);
+        seat->wl->sendCapabilities(static_cast<wl_seat_capability>(capabilities));
         self.seats.push_back(std::move(seat));
     }
     template <class T> void add_inert_resource(CWlSeat* seat, std::uint32_t id) {

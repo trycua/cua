@@ -300,7 +300,7 @@ impl ActionExecutionRecord {
         ActionExecutionRecordBuilder::new(effect, transport, requested_delivery)
     }
 
-    /// A `move_cursor` record. A cursor move gives an app nothing to confirm,
+    /// A `hover` record. A cursor move gives an app nothing to confirm,
     /// so the effect is unverifiable and no app delivery applies, whether the
     /// user's real pointer or only the drawn agent cursor moved.
     pub fn cursor_move(transport: ActionTransport, args: &serde_json::Value) -> Self {
@@ -489,9 +489,9 @@ impl ActionExecutionRecord {
             return None;
         }
         let effect = legacy_effect(structured);
-        // Every successful `move_cursor` producer attaches its own record;
+        // Every successful `hover` producer attaches its own record;
         // only its refusals still come through here.
-        if tool_name == "move_cursor" && effect != ActionEffect::Refused {
+        if tool_name == "click" && args["button"] == "none" && effect != ActionEffect::Refused {
             return None;
         }
         let requested_delivery = requested_delivery(args);
@@ -825,9 +825,10 @@ fn transport_from_legacy(
                 ActionTransport::LinuxXTest
             }
         }
-        // Only move_cursor refusals reach here: an agent-cursor or window
+        // Only hover refusals reach here: an agent-cursor or window
         // move was aimed at the overlay.
-        "" if tool_name == "move_cursor"
+        "" if tool_name == "click"
+            && args["button"] == "none"
             && args.get("scope").and_then(serde_json::Value::as_str) != Some("desktop") =>
         {
             ActionTransport::AgentCursorOverlay
@@ -841,7 +842,7 @@ fn transport_from_legacy(
                 ActionTransport::LinuxXTest
             }
         }
-        "" if matches!(tool_name, "type_text" | "press_key" | "hotkey") => {
+        "" if matches!(tool_name, "type_text" | "press_key") => {
             if cfg!(target_os = "macos") {
                 ActionTransport::MacosCgEventPid
             } else if cfg!(target_os = "windows") {
@@ -869,15 +870,7 @@ fn transport_from_legacy(
         }
         "" if matches!(
             tool_name,
-            "click"
-                | "double_click"
-                | "right_click"
-                | "scroll"
-                | "drag"
-                | "mouse_drag"
-                | "parallel_mouse_drag"
-                | "mouse_button_down"
-                | "mouse_button_up"
+            "click" | "scroll" | "drag" | "parallel_mouse_drag"
         ) =>
         {
             if cfg!(target_os = "macos") {
@@ -1533,12 +1526,12 @@ mod tests {
         );
     }
 
-    /// What every `move_cursor` producer publishes: only a cursor moved, so
+    /// What every `hover` producer publishes: only a cursor moved, so
     /// no effect is provable and no app delivery applies. The route is
     /// global input for the user's real pointer and synthetic events for the
     /// drawn agent cursor, including window-target hover moves.
     #[test]
-    fn move_cursor_publishes_the_pinned_cursor_projection() {
+    fn hover_publishes_the_pinned_cursor_projection() {
         let projection = |route: &str| {
             serde_json::json!({
                 "effect": "unverifiable",
@@ -1563,17 +1556,17 @@ mod tests {
         }
     }
 
-    /// A `move_cursor` producer builds its own record; a text-only result
+    /// A `hover` producer builds its own record; a text-only result
     /// no longer normalizes, so a producer that drops its record fails at
     /// the dispatch seam instead of publishing a guessed route.
     #[test]
-    fn move_cursor_is_not_interpreted_from_legacy_payloads() {
+    fn hover_is_not_interpreted_from_legacy_payloads() {
         for args in [
-            serde_json::json!({"x": 1, "y": 1}),
-            serde_json::json!({"x": 1, "y": 1, "scope": "desktop"}),
+            serde_json::json!({"button":"none","x": 1, "y": 1}),
+            serde_json::json!({"button":"none","x": 1, "y": 1, "scope": "desktop"}),
         ] {
             assert_eq!(
-                ActionExecutionRecord::from_legacy("move_cursor", &args, &serde_json::Value::Null),
+                ActionExecutionRecord::from_legacy("click", &args, &serde_json::Value::Null),
                 None,
                 "{args}"
             );
@@ -1583,10 +1576,10 @@ mod tests {
     /// A refused agent-cursor move, such as macOS without its overlay
     /// host, still records a refusal on the overlay route.
     #[test]
-    fn move_cursor_refusal_normalizes_on_the_overlay_route() {
+    fn hover_refusal_normalizes_on_the_overlay_route() {
         let record = ActionExecutionRecord::from_legacy(
-            "move_cursor",
-            &serde_json::json!({"x": 10, "y": 20}),
+            "click",
+            &serde_json::json!({"button":"none","x": 10, "y": 20}),
             &serde_json::json!({
                 "status": "refused",
                 "refusal": {
@@ -1596,7 +1589,7 @@ mod tests {
                 }
             }),
         )
-        .expect("a move_cursor refusal normalizes");
+        .expect("a hover refusal normalizes");
         assert_eq!(record.effect, ActionEffect::Refused);
         assert_eq!(record.transport, ActionTransport::AgentCursorOverlay);
     }
@@ -1716,16 +1709,10 @@ mod tests {
     fn legacy_pointer_and_key_acknowledgements_cannot_become_confirmed() {
         for tool in [
             "click",
-            "double_click",
-            "right_click",
             "scroll",
             "drag",
-            "mouse_drag",
             "parallel_mouse_drag",
-            "mouse_button_down",
-            "mouse_button_up",
             "press_key",
-            "hotkey",
         ] {
             let record = ActionExecutionRecord::from_legacy(
                 tool,
@@ -1794,8 +1781,8 @@ mod tests {
         // Linux MPX real-pointer click that opened a context menu: the popup
         // appearing is window-change evidence, so `confirmed` survives.
         let record = ActionExecutionRecord::from_legacy(
-            "right_click",
-            &serde_json::json!({"delivery_mode": "background"}),
+            "click",
+            &serde_json::json!({"delivery_mode": "background", "button":"right"}),
             &serde_json::json!({
                 "path": "mpx_pointer",
                 "verified": true,
@@ -2061,17 +2048,11 @@ mod tests {
     fn every_legacy_text_only_action_is_conservatively_unverifiable() {
         let tools = [
             "click",
-            "double_click",
-            "right_click",
             "scroll",
             "drag",
-            "mouse_drag",
             "parallel_mouse_drag",
-            "mouse_button_down",
-            "mouse_button_up",
             "type_text",
             "press_key",
-            "hotkey",
             "set_value",
         ];
 

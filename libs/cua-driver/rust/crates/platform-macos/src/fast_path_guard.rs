@@ -13,7 +13,7 @@ use crate::ax::bindings::{
     kAXErrorInvalidUIElement, AXUIElementCopyAttributeValue, AXUIElementCopyElementAtPosition,
     AXUIElementCreateApplication, AXUIElementRef, AXUIElementSetMessagingTimeout,
 };
-use crate::ax::tree::{copy_title_element_text, title_or_title_element, AXNode};
+use crate::ax::tree::{title_element_text, title_or_title_element, AXNode};
 use crate::windows::WindowCover;
 use core_foundation::base::{CFEqual, CFRelease, CFTypeRef, TCFType};
 use core_foundation::string::CFString;
@@ -172,7 +172,12 @@ unsafe fn observe(element: AXUIElementRef) -> ElementObservation {
     let title = title_or_title_element(
         copy_string_attr(element, "AXTitle").as_deref(),
         description.as_deref(),
-        || copy_title_element_text(element, CHECK_TIMEOUT_S),
+        || {
+            title_element_text(
+                copy_element_attr(element, "AXTitleUIElement")?,
+                CHECK_TIMEOUT_S,
+            )
+        },
     );
     ElementObservation {
         valid: true,
@@ -220,6 +225,90 @@ pub(crate) unsafe fn is_self_or_ancestor(hit: AXUIElementRef, target: AXUIElemen
         CFRelease(p as CFTypeRef);
     }
     found
+}
+
+/// How many `AXParent` hops upward from an `AXLink` may match an enclosing text
+/// element when `AXUIElementCopyElementAtPosition` collapses an inline SwiftUI
+/// link hit onto its parent `AXStaticText` (or `AXTextArea`).
+const MAX_LINK_TEXT_ANCESTORS: usize = 3;
+
+fn is_link_text_container_role(role: &str) -> bool {
+    matches!(role, "AXStaticText" | "AXTextArea")
+}
+
+/// Whether `hit` is a tightly bounded enclosing text container of `link`
+/// without crossing any generic layout or clipping container (`AXGroup`,
+/// `AXScrollArea`, `AXSheet`, `AXWindow`, `AXWebArea`, etc.).
+fn is_enclosing_link_text<E>(
+    hit: &E,
+    link: &E,
+    mut parent: impl FnMut(&E) -> Option<E>,
+    mut role: impl FnMut(&E) -> Option<String>,
+    mut same: impl FnMut(&E, &E) -> bool,
+) -> bool {
+    let mut next = parent(link);
+    for _ in 0..MAX_LINK_TEXT_ANCESTORS {
+        let Some(current) = next else {
+            return false;
+        };
+        let Some(current_role) = role(&current) else {
+            return false;
+        };
+        if !is_link_text_container_role(&current_role) {
+            return false;
+        }
+        if same(&current, hit) {
+            return true;
+        }
+        next = parent(&current);
+    }
+    false
+}
+
+/// Whether `hit` is an enclosing `AXStaticText` (or `AXTextArea`) parent of
+/// `link` within [`MAX_LINK_TEXT_ANCESTORS`] text-only hops.
+///
+/// For inline SwiftUI `AXLink` nodes, `AXUIElementCopyElementAtPosition` often
+/// returns the enclosing `AXStaticText` instead of the `AXLink` child itself.
+unsafe fn is_link_text_ancestor(hit: AXUIElementRef, link: AXUIElementRef) -> bool {
+    struct AxRef {
+        ptr: AXUIElementRef,
+        owned: bool,
+    }
+    impl Drop for AxRef {
+        fn drop(&mut self) {
+            if self.owned && !self.ptr.is_null() {
+                unsafe { CFRelease(self.ptr as CFTypeRef) };
+            }
+        }
+    }
+    let hit_ref = AxRef {
+        ptr: hit,
+        owned: false,
+    };
+    let link_ref = AxRef {
+        ptr: link,
+        owned: false,
+    };
+    is_enclosing_link_text(
+        &hit_ref,
+        &link_ref,
+        |node| copy_element_attr(node.ptr, "AXParent").map(|ptr| AxRef { ptr, owned: true }),
+        |node| copy_string_attr(node.ptr, "AXRole"),
+        |a, b| CFEqual(a.ptr as CFTypeRef, b.ptr as CFTypeRef) != 0,
+    )
+}
+
+fn hit_outcome_for_element(
+    role: &str,
+    self_or_ancestor: bool,
+    enclosing_link_text: impl FnOnce() -> bool,
+) -> HitOutcome {
+    if self_or_ancestor || (role == "AXLink" && enclosing_link_text()) {
+        HitOutcome::Target
+    } else {
+        HitOutcome::Other
+    }
 }
 
 /// Whether `hit` or one of its ancestors matches the fingerprint's role and
@@ -513,14 +602,14 @@ fn finish(
 
 /// The token path: check the cached element against its fingerprint.
 /// `pixel` is true when the action is delivered as a pointer event at the
-/// element's centre (button=middle) rather than an AX action.
-pub async fn guard_element(
+/// element's centre (middle click, multiple clicks or a pixel-routed AXLink).
+pub(crate) fn guard_element(
     store: &GuardStore,
-    tool: &str,
     pid: i32,
     window_id: u32,
     args: &Value,
     element_ptr: usize,
+    target: &crate::ax::snapshot::ClickTarget<'_>,
     pixel: bool,
 ) -> Outcome {
     if !fp::mode().checks() {
@@ -547,10 +636,17 @@ pub async fn guard_element(
             relocate: None,
         };
     };
-    let tool = tool.to_owned();
-    let verdict = tokio::task::spawn_blocking(move || unsafe {
+    let verdict = unsafe {
+        let identity = target.identity;
         let element = element_ptr as AXUIElementRef;
-        let now = observe(element);
+        let now = ElementObservation {
+            valid: true,
+            role: Some(identity.role.clone()),
+            label: label_of(identity.title.as_deref(), identity.description.as_deref()),
+            identifier: identity.identifier.clone().filter(|s| !s.is_empty()),
+            frame: target.frame.map(Rect::from_array),
+            ..Default::default()
+        };
         let delivery = if pixel {
             Delivery::Pixel
         } else {
@@ -561,11 +657,11 @@ pub async fn guard_element(
                 let (cx, cy) = f.center();
                 match hit_test(pid, cx, cy) {
                     Some(h) => {
-                        let out = if is_self_or_ancestor(h, element) {
-                            HitOutcome::Target
-                        } else {
-                            HitOutcome::Other
-                        };
+                        let out = hit_outcome_for_element(
+                            &identity.role,
+                            is_self_or_ancestor(h, element),
+                            || is_link_text_ancestor(h, element),
+                        );
                         CFRelease(h as CFTypeRef);
                         out
                     }
@@ -589,11 +685,9 @@ pub async fn guard_element(
             }
         }
         verdict
-    })
-    .await
-    .unwrap_or(Verdict::Ok);
+    };
     finish(
-        &tool,
+        "click",
         verdict,
         Some(TargetClass::Rich),
         "ax",
@@ -899,5 +993,163 @@ mod tests {
         assert!(occluded_result("click", &err).is_none());
         assert!(err.to_string().contains("input interrupted"));
         assert_eq!(waits, 0);
+    }
+
+    #[test]
+    fn axlink_hit_accepts_bounded_enclosing_text_parent_only() {
+        #[derive(Clone, Copy)]
+        struct Node {
+            parent: Option<usize>,
+            role: Option<&'static str>,
+        }
+        // 0: AXWindow
+        // 1: AXGroup (parent 0)
+        // 2: AXScrollArea (parent 1)
+        // 3: AXStaticText (parent 2)
+        // 4: AXLink (parent 3)
+        // 5: sibling AXStaticText (parent 2)
+        // 6: AXTextArea (parent 2)
+        // 7: AXLink (parent 6)
+        // 8: AXStaticText (parent 3) -- hop 2
+        // 9: AXStaticText (parent 8) -- hop 1
+        // 10: AXLink (parent 9)
+        // 11: AXStaticText (parent 9)
+        // 12: AXLink (parent 11) -- node 3 is 4 hops away (> MAX_LINK_TEXT_ANCESTORS)
+        // 13: AXStaticText (parent 0)
+        // 14: AXGroup (parent 13)
+        // 15: AXLink (parent 14) -- separated from AXStaticText by AXGroup
+        // 16: AXSheet (parent 0)
+        // 17: AXLink (parent 16)
+        // 18: None role (parent 3)
+        // 19: AXLink (parent 18)
+        let tree = [
+            Node {
+                parent: None,
+                role: Some("AXWindow"),
+            },
+            Node {
+                parent: Some(0),
+                role: Some("AXGroup"),
+            },
+            Node {
+                parent: Some(1),
+                role: Some("AXScrollArea"),
+            },
+            Node {
+                parent: Some(2),
+                role: Some("AXStaticText"),
+            },
+            Node {
+                parent: Some(3),
+                role: Some("AXLink"),
+            },
+            Node {
+                parent: Some(2),
+                role: Some("AXStaticText"),
+            },
+            Node {
+                parent: Some(2),
+                role: Some("AXTextArea"),
+            },
+            Node {
+                parent: Some(6),
+                role: Some("AXLink"),
+            },
+            Node {
+                parent: Some(3),
+                role: Some("AXStaticText"),
+            },
+            Node {
+                parent: Some(8),
+                role: Some("AXStaticText"),
+            },
+            Node {
+                parent: Some(9),
+                role: Some("AXLink"),
+            },
+            Node {
+                parent: Some(9),
+                role: Some("AXStaticText"),
+            },
+            Node {
+                parent: Some(11),
+                role: Some("AXLink"),
+            },
+            Node {
+                parent: Some(0),
+                role: Some("AXStaticText"),
+            },
+            Node {
+                parent: Some(13),
+                role: Some("AXGroup"),
+            },
+            Node {
+                parent: Some(14),
+                role: Some("AXLink"),
+            },
+            Node {
+                parent: Some(0),
+                role: Some("AXSheet"),
+            },
+            Node {
+                parent: Some(16),
+                role: Some("AXLink"),
+            },
+            Node {
+                parent: Some(3),
+                role: None,
+            },
+            Node {
+                parent: Some(18),
+                role: Some("AXLink"),
+            },
+        ];
+        let matches = |hit: usize, link: usize| {
+            is_enclosing_link_text(
+                &hit,
+                &link,
+                |&id| tree[id].parent,
+                |&id| tree[id].role.map(str::to_owned),
+                |a, b| a == b,
+            )
+        };
+
+        // Direct AXStaticText and AXTextArea parents match.
+        assert!(matches(3, 4));
+        assert!(matches(6, 7));
+        // Nested text up to MAX_LINK_TEXT_ANCESTORS (3 hops) matches; 4 hops fails.
+        assert!(matches(3, 10));
+        assert!(!matches(3, 12));
+        // Sibling static text and unrelated nodes fail.
+        assert!(!matches(5, 4));
+        // Generic containers never match, even when direct or enclosing.
+        for container in [0, 1, 2] {
+            assert!(!matches(container, 4), "container {container}");
+        }
+        assert!(!matches(16, 17));
+        assert!(!matches(14, 15));
+        // Walk stops at generic containers and unreadable roles.
+        assert!(!matches(13, 15));
+        assert!(!matches(3, 19));
+
+        // Only AXLink consults the enclosing-text fallback; self-or-ancestor skips it.
+        assert_eq!(
+            hit_outcome_for_element("AXLink", false, || matches(3, 4)),
+            HitOutcome::Target
+        );
+        assert_eq!(
+            hit_outcome_for_element("AXLink", false, || matches(2, 4)),
+            HitOutcome::Other
+        );
+        assert_eq!(
+            hit_outcome_for_element("AXLink", true, || panic!("must skip when already matched")),
+            HitOutcome::Target
+        );
+        assert_eq!(
+            hit_outcome_for_element("AXButton", false, || {
+                panic!("must not check enclosing text for non-link")
+            }),
+            HitOutcome::Other
+        );
     }
 }

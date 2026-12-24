@@ -264,7 +264,7 @@ pub(crate) fn chromium_delivery_decision(
 }
 
 /// Return true when Chromium presence blocks posting a classic Win32 `HMENU`
-/// `WM_COMMAND` shortcut for an explicit, window-level background `hotkey`.
+/// `WM_COMMAND` shortcut for an explicit, window-level background shortcut.
 ///
 /// Only hybrid hosts exposing a classic Win32 `HMENU` reach this check (ribbon-
 /// only hosts without a classic `HMENU` return `None` earlier). A background

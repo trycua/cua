@@ -54,9 +54,19 @@ on, and all hold.
 | `IdentityBound` | No input reaches a process other than the one the session is bound to. |
 | `StructureGuarded` | No input after a window opened or closed, or the target moved. |
 | `SurfaceGuarded` | No coordinate input while a modal covers the window. |
-| `AnchorGuarded` | The first coordinate input lands on the view's pixels. |
+| `AnchorGuarded` | Before the first input, the guarded pixels match the view at all planned targets. |
 | `SingleUse` | A view starts at most one plan. |
 | `NoFalseRefusal` | A title change, the plan's own input or a failed preview capture never refuses a valid plan. |
+
+The model's window set excludes macOS sharing indicators and proven passive
+popups. Unclassified windows and dialogs remain in the set.
+
+The model's `pixels` represents the areas checked by the plan. Clicks,
+point-targeted typing and hovers check a 65×65 square centered on each
+target, clipped to the image. Scrolling requires matching image dimensions
+and a fresh surface. Drags and mixed coordinate plans check the whole
+frame. A repaint outside the checked areas leaves `pixels` unchanged.
+A change in image dimensions always invalidates the comparison.
 
 Each control configuration drops one rule of the code, and the named
 invariant fails with a counterexample:

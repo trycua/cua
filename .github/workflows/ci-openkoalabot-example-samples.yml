@@ -98,6 +98,7 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
+      - uses: ./.github/actions/wasm-bindgen
       - name: Build the cua SDK (native and wasm) and @trycua/cua
         run: |
           (cd libs/cua && cargo build --locked --release -p cua-sdk-native)
@@ -106,7 +107,6 @@ jobs:
           node ../scripts/stage-uniffi-library.mjs --only=node
           npm run build
           command -v wasm-pack >/dev/null || curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors --connect-timeout 20 https://rustwasm.github.io/wasm-pack/installer/init.sh | sh -s -- -f
-          command -v wasm-bindgen >/dev/null || cargo install --locked wasm-bindgen-cli --version 0.2.126
           npm run build:browser
       - name: Test the sample
         working-directory: examples/openkoalabot-example-ts

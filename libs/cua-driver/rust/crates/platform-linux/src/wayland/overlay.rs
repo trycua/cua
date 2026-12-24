@@ -14,7 +14,7 @@
 //! either fall through to the X11 path (XWayland) or the nested-compositor
 //! mode that spawns labwc internally.
 //!
-//! Architecture mirrors the existing `wayland/persistent_vptr.rs`: one
+//! One
 //! owner thread (`cua-overlay-wl`) holds the wayland Connection +
 //! EventQueue + layer surface; commands flow in over a `crossbeam-channel`.
 //! The render core wakes at frame cadence only while pixels can change;
@@ -29,6 +29,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{bounded, Receiver, Sender};
+use cua_driver_core::agent_cursor::{
+    OverlayHostState, OverlayHostTracker, OverlayUnavailableReason, DEFAULT_OVERLAY_STARTUP_TIMEOUT,
+};
 use cursor_overlay::{
     CursorConfig, CursorKey, CursorMap, MsgOutcome, OverlayCommand, OverlayMsg, RenderStateCore,
     ScreenFrame,
@@ -77,13 +80,22 @@ enum WlOverlayCmd {
     },
 }
 
-static TX: OnceLock<Sender<WlOverlayCmd>> = OnceLock::new();
+static TX: OnceLock<Option<Sender<WlOverlayCmd>>> = OnceLock::new();
 // Starts false deliberately: the platform registration path must explicitly
 // opt the native Wayland overlay in with the daemon's CursorConfig. This keeps
 // lazy forwarding from bypassing --no-overlay before any window exists.
 static CONFIG_ENABLED: AtomicBool = AtomicBool::new(false);
 static CONFIG_TEMPLATE: OnceLock<CursorConfig> = OnceLock::new();
-static LAYER_SHELL_AVAILABLE: OnceLock<bool> = OnceLock::new();
+static LAYER_SHELL_PROBE: OnceLock<Result<(), OverlayUnavailableReason>> = OnceLock::new();
+static OWNER_STATUS: OverlayHostTracker = OverlayHostTracker::new();
+
+struct WlOverlayOwnerGuard;
+
+impl Drop for WlOverlayOwnerGuard {
+    fn drop(&mut self) {
+        OWNER_STATUS.mark_unavailable(OverlayUnavailableReason::RendererStopped);
+    }
+}
 
 struct LayerShellProbe;
 
@@ -99,22 +111,32 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for LayerShellProbe {
     }
 }
 
-/// Probe once so a queued command is never mistaken for a usable layer-shell
-/// backend. This lets an older compositor helper remain a real fallback when
-/// the compositor does not advertise `zwlr_layer_shell_v1`.
-pub fn available() -> bool {
-    *LAYER_SHELL_AVAILABLE.get_or_init(|| {
+/// Probe the compositor's advertised Wayland globals once without binding or
+/// creating any surface. Distinguishes an unreachable display or zero
+/// `wl_output`s (`NoDisplay`) from a compositor missing `wl_compositor`,
+/// `wl_shm`, or `zwlr_layer_shell_v1` (`UnsupportedCompositor`).
+pub(crate) fn probe() -> Result<(), OverlayUnavailableReason> {
+    *LAYER_SHELL_PROBE.get_or_init(|| {
         let Ok(conn) = Connection::connect_to_env() else {
-            return false;
+            return Err(OverlayUnavailableReason::NoDisplay);
         };
         let Ok((globals, _queue)) = registry_queue_init::<LayerShellProbe>(&conn) else {
-            return false;
+            return Err(OverlayUnavailableReason::InitializationFailed);
         };
         globals.contents().with_list(|list| {
-            list.iter()
-                .any(|global| global.interface == "zwlr_layer_shell_v1")
+            crate::overlay::classify_layer_shell_globals(
+                list.iter().map(|global| global.interface.as_str()),
+            )
         })
     })
+}
+
+/// Probe once so a queued command is never mistaken for a usable layer-shell
+/// backend. This lets an older compositor helper remain a real fallback when
+/// the compositor does not advertise `zwlr_layer_shell_v1`, `wl_compositor`,
+/// `wl_shm`, or an active `wl_output`.
+pub fn available() -> bool {
+    probe().is_ok()
 }
 
 pub fn set_config(config: CursorConfig) {
@@ -123,7 +145,34 @@ pub fn set_config(config: CursorConfig) {
 }
 
 fn tx() -> Option<&'static Sender<WlOverlayCmd>> {
-    TX.get()
+    TX.get().and_then(Option::as_ref)
+}
+
+/// Current availability of the native layer-shell overlay owner.
+/// Does not spawn the lazy owner thread on its own; `NotStarted` counts as
+/// ready once the caller has already confirmed [`available()`] is true and
+/// `CONFIG_ENABLED` is set.
+pub fn availability() -> Result<(), OverlayUnavailableReason> {
+    if !CONFIG_ENABLED.load(Ordering::Acquire) {
+        return Err(OverlayUnavailableReason::NotEnabledByHost);
+    }
+    if let OverlayHostState::Unavailable(reason) = OWNER_STATUS.state() {
+        return Err(reason);
+    }
+    Ok(())
+}
+
+/// Async availability check for explicit cursor-overlay tools. Treats a cold
+/// lazy owner (`NotStarted`) as ready without spawning or connecting, and
+/// awaits [`OWNER_STATUS`] when the owner thread is actively connecting after
+/// its first positioned command (`Starting`).
+pub async fn availability_async() -> Result<(), OverlayUnavailableReason> {
+    crate::overlay::wait_lazy_overlay_host(
+        CONFIG_ENABLED.load(Ordering::Acquire),
+        &OWNER_STATUS,
+        DEFAULT_OVERLAY_STARTUP_TIMEOUT,
+    )
+    .await
 }
 
 /// Lazily start the owner thread. Idempotent — safe to call from every
@@ -135,20 +184,63 @@ pub fn ensure_started() -> bool {
     }
     TX.get_or_init(|| {
         let (tx, rx) = bounded::<WlOverlayCmd>(64);
-        thread::Builder::new()
+        match thread::Builder::new()
             .name("cua-overlay-wl".into())
             .spawn(move || {
+                let _guard = WlOverlayOwnerGuard;
                 if let Err(e) = owner_thread(rx) {
                     tracing::warn!("cua-overlay-wl thread exited with error: {e}");
+                    let reason = if OWNER_STATUS.state() == OverlayHostState::Running {
+                        OverlayUnavailableReason::RendererStopped
+                    } else {
+                        OverlayUnavailableReason::InitializationFailed
+                    };
+                    OWNER_STATUS.mark_unavailable(reason);
                 }
                 // No frame will ever be painted again: unblock every pointer
                 // action still waiting for its glide to arrive.
                 crate::overlay::release_all_arrivals();
-            })
-            .expect("spawn cua-overlay-wl thread");
-        tx
+            }) {
+            Ok(_) => Some(tx),
+            Err(error) => {
+                tracing::warn!("failed to spawn cua-overlay-wl thread: {error}");
+                OWNER_STATUS.mark_unavailable(OverlayUnavailableReason::SpawnFailed);
+                None
+            }
+        }
     });
-    true
+    tx().is_some()
+}
+
+/// Forward `msg` to the layer-shell owner thread and report why it could not
+/// be delivered (disabled, spawn failed, renderer exited, or queue full).
+pub fn try_forward(msg: &OverlayMsg) -> Result<(), OverlayUnavailableReason> {
+    availability()?;
+    if !should_forward(true, msg) {
+        return Ok(());
+    }
+    if !ensure_started() {
+        return Err(match OWNER_STATUS.state() {
+            OverlayHostState::Unavailable(reason) => reason,
+            _ => OverlayUnavailableReason::NotEnabledByHost,
+        });
+    }
+    let Some(tx) = tx() else {
+        return Err(OverlayUnavailableReason::SpawnFailed);
+    };
+    let Some(cmd) = map_overlay_msg(msg) else {
+        return Ok(());
+    };
+    match tx.try_send(cmd) {
+        Ok(()) => Ok(()),
+        Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+            OWNER_STATUS.mark_unavailable(OverlayUnavailableReason::RendererStopped);
+            Err(OverlayUnavailableReason::RendererStopped)
+        }
+        Err(crossbeam_channel::TrySendError::Full(_)) => {
+            Err(OverlayUnavailableReason::CommandQueueFull)
+        }
+    }
 }
 
 /// Translate a generic [`OverlayMsg`] (the cross-platform command shape)
@@ -856,28 +948,32 @@ fn owner_thread(rx: Receiver<WlOverlayCmd>) -> anyhow::Result<()> {
     let Some(first_command) = wait_for_renderer_command(&rx, &mut state) else {
         return Ok(());
     };
+    OWNER_STATUS.mark_starting();
 
     dbg("connecting after positioned cursor command");
-    let conn = Connection::connect_to_env()?;
+    let conn = Connection::connect_to_env().inspect_err(|_| {
+        OWNER_STATUS.mark_unavailable(OverlayUnavailableReason::NoDisplay);
+    })?;
     let mut queue = conn.new_event_queue::<OverlayState>();
     let qh = queue.handle();
     let _registry = conn.display().get_registry(&qh, ());
 
     queue.roundtrip(&mut state)?;
 
-    state
-        .compositor
-        .clone()
-        .ok_or_else(|| anyhow::anyhow!("compositor does not expose wl_compositor"))?;
-    let shm = state
-        .shm
-        .clone()
-        .ok_or_else(|| anyhow::anyhow!("compositor does not expose wl_shm"))?;
-    state
-        .layer_shell
-        .clone()
-        .ok_or_else(|| anyhow::anyhow!("compositor does not expose zwlr_layer_shell_v1"))?;
+    state.compositor.clone().ok_or_else(|| {
+        OWNER_STATUS.mark_unavailable(OverlayUnavailableReason::UnsupportedCompositor);
+        anyhow::anyhow!("compositor does not expose wl_compositor")
+    })?;
+    let shm = state.shm.clone().ok_or_else(|| {
+        OWNER_STATUS.mark_unavailable(OverlayUnavailableReason::UnsupportedCompositor);
+        anyhow::anyhow!("compositor does not expose wl_shm")
+    })?;
+    state.layer_shell.clone().ok_or_else(|| {
+        OWNER_STATUS.mark_unavailable(OverlayUnavailableReason::UnsupportedCompositor);
+        anyhow::anyhow!("compositor does not expose zwlr_layer_shell_v1")
+    })?;
     if state.outputs.is_empty() {
+        OWNER_STATUS.mark_unavailable(OverlayUnavailableReason::NoDisplay);
         anyhow::bail!("compositor exposed no wl_output");
     }
 
@@ -905,6 +1001,7 @@ fn owner_thread(rx: Receiver<WlOverlayCmd>) -> anyhow::Result<()> {
         .filter(|output| output.configured_size.is_some())
         .count();
     if configured_outputs == 0 {
+        OWNER_STATUS.mark_unavailable(OverlayUnavailableReason::NoDisplay);
         anyhow::bail!("no layer surface received a configure event");
     }
     dbg(&format!("configured outputs: {configured_outputs}"));
@@ -916,6 +1013,7 @@ fn owner_thread(rx: Receiver<WlOverlayCmd>) -> anyhow::Result<()> {
     // selected on an output can share this same first frame.
     redraw(&mut state, &shm, &qh)?;
     queue.roundtrip(&mut state)?;
+    OWNER_STATUS.mark_running();
 
     // Demand-driven main loop. Stable cursors perform only a cheap Wayland
     // maintenance roundtrip once per second so output topology changes are

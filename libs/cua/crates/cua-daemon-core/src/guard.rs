@@ -227,24 +227,43 @@ fn now_secs() -> u64 {
 }
 
 /// Stops the process of a VM (TERM, then KILL), after checking that the pid
-/// is still that VM.
+/// is still that VM, and cleans up its parent `pasta` helper on Linux if any.
 async fn end_process(vm: &HostVm) -> Result<(), String> {
     if !hostvms::still_running(vm) {
         return Ok(());
     }
-    cua_vmm::host::signal(vm.pid, "TERM");
-    for _ in 0..20 {
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        if !hostvms::still_running(vm) {
-            return Ok(());
+    let pasta = cua_vmm::pasta::parent_qemu_pasta(vm.pid, &vm.root);
+    let stopped = async {
+        cua_vmm::host::signal(vm.pid, "TERM");
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            if !hostvms::still_running(vm) {
+                return Ok(());
+            }
         }
+        cua_vmm::host::signal(vm.pid, "KILL");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if hostvms::still_running(vm) {
+            return Err(format!("pid {} did not exit", vm.pid));
+        }
+        Ok(())
     }
-    cua_vmm::host::signal(vm.pid, "KILL");
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    if hostvms::still_running(vm) {
-        return Err(format!("pid {} did not exit", vm.pid));
+    .await;
+    if stopped.is_ok()
+        && let Some((ppid, starttime)) = pasta
+    {
+        let pidfile = vm.dir().join("qemu.pid");
+        let _ = cua_vmm::pasta::stop_process(
+            ppid,
+            Some(starttime),
+            cua_vmm::pasta::Target::Qemu {
+                root: &vm.root,
+                pidfile: &pidfile,
+            },
+        )
+        .await;
     }
-    Ok(())
+    stopped
 }
 
 /// Ends one VM: the process, its disk and its records. Verifies first that
@@ -346,7 +365,7 @@ pub async fn sweep_home(
 /// with VMs on this host that has no daemon. Never touches another home
 /// that has a live daemon.
 pub async fn sweep(own: &Path, own_serving: bool, policy: &Policy, dry_run: bool) -> Vec<Ended> {
-    sweep_vms(
+    let ended = sweep_vms(
         own,
         own_serving,
         hostvms::host_vms(),
@@ -354,14 +373,57 @@ pub async fn sweep(own: &Path, own_serving: bool, policy: &Policy, dry_run: bool
         policy,
         dry_run,
     )
-    .await
+    .await;
+    if !dry_run {
+        reap_orphan_pastas(own, true).await;
+    }
+    ended
 }
 
 /// [`sweep`] for `home` alone: another home's VMs and VMs whose home was
 /// deleted are not looked at.
 pub async fn sweep_own(home: &Path, serving: bool, policy: &Policy, dry_run: bool) -> Vec<Ended> {
     let vms = hostvms::vms_of(&home.join("vmm").join("qemu"));
-    sweep_vms(home, serving, vms, Vec::new(), policy, dry_run).await
+    let ended = sweep_vms(home, serving, vms, Vec::new(), policy, dry_run).await;
+    if !dry_run {
+        reap_orphan_pastas(home, false).await;
+    }
+    ended
+}
+
+fn should_reap_orphan_pasta(
+    own_root: &Path,
+    host_wide: bool,
+    orphan_root: &Path,
+    orphan_home: &Path,
+    home_exists: bool,
+    home_daemon_alive: bool,
+) -> bool {
+    if orphan_root == own_root {
+        return true;
+    }
+    host_wide && !orphan_home.as_os_str().is_empty() && (!home_exists || !home_daemon_alive)
+}
+
+async fn reap_orphan_pastas(own: &Path, host_wide: bool) {
+    let own_root = own.join("vmm").join("qemu");
+    for orphan in cua_vmm::pasta::orphan_pastas() {
+        let home = orphan.home();
+        let exists = !home.as_os_str().is_empty() && home.exists();
+        let serving = host_wide && exists && orphan.root != own_root && daemon_alive(&home);
+        if !should_reap_orphan_pasta(&own_root, host_wide, &orphan.root, &home, exists, serving) {
+            continue;
+        }
+        if cua_vmm::pasta::reap_orphan(&orphan).await {
+            tracing::info!(
+                vm = %orphan.name,
+                pid = orphan.pid,
+                home = %home.display(),
+                age_secs = orphan.age.as_secs(),
+                "ended an orphaned pasta helper"
+            );
+        }
+    }
 }
 
 /// [`sweep`] over the VMs it is given (what `host_vms` and `homeless_vms`
@@ -557,5 +619,50 @@ mod tests {
             j(&vm("cua-pool-9", 600), &r, true, Some(false)),
             Some(Reason::Unrecorded)
         );
+    }
+
+    #[test]
+    fn orphan_pasta_reap_respects_home_and_daemon_scope() {
+        let own = Path::new("/a/vmm/qemu");
+        assert!(should_reap_orphan_pasta(
+            own,
+            false,
+            own,
+            Path::new("/a"),
+            true,
+            true
+        ));
+        assert!(!should_reap_orphan_pasta(
+            own,
+            false,
+            Path::new("/b/vmm/qemu"),
+            Path::new("/b"),
+            true,
+            false
+        ));
+        assert!(!should_reap_orphan_pasta(
+            own,
+            true,
+            Path::new("/b/vmm/qemu"),
+            Path::new("/b"),
+            true,
+            true
+        ));
+        assert!(should_reap_orphan_pasta(
+            own,
+            true,
+            Path::new("/b/vmm/qemu"),
+            Path::new("/b"),
+            true,
+            false
+        ));
+        assert!(should_reap_orphan_pasta(
+            own,
+            true,
+            Path::new("/gone/vmm/qemu"),
+            Path::new("/gone"),
+            false,
+            false
+        ));
     }
 }

@@ -189,7 +189,7 @@ describe.skipIf(!wasmBuilt)("New Space (wasm core)", () => {
     await waitFor(() => expect(hooks.wizard.view?.placementId).toBe("local"));
   });
 
-  it("connects AWS from its sheet: the page to open, then the account id, then it is offered in Run on", async () => {
+  it("connects AWS from its sheet using the local CLI sign-in, then it is offered in Run on", async () => {
     const calls: { op: string; args: unknown }[] = [];
     const opened: string[] = [];
     const { hooks } = mount(await testCore(), 4, {}, (base) => ({
@@ -205,9 +205,9 @@ describe.skipIf(!wasmBuilt)("New Space (wasm core)", () => {
     act(() => hooks.connect.show());
     await waitFor(() =>
       expect(hooks.connect.view?.rows.map((r) => [r.id, r.auth, r.note])).toEqual([
-        ["aws", "OIDC", ""],
-        ["gcp", "OIDC", "Coming soon"],
-        ["azure", "OIDC", "Coming soon"],
+        ["aws", "CLI", ""],
+        ["gcp", "CLI", "Coming soon"],
+        ["azure", "CLI", "Unavailable"],
         ["hetzner", "API token", ""],
         ["modal", "API token", ""],
       ]),
@@ -217,6 +217,7 @@ describe.skipIf(!wasmBuilt)("New Space (wasm core)", () => {
     await act(() => hooks.connect.send({ type: "choose", id: "aws" }));
     const v = () => hooks.connect.view!;
     expect(v().title).toBe("Connect AWS");
+    expect(v().primaryLabel).toBe("Connect");
     expect(v().fields.map((f) => [f.id, f.value])).toEqual([
       ["place", "us-west-2"],
       ["budget", "200"],
@@ -227,20 +228,13 @@ describe.skipIf(!wasmBuilt)("New Space (wasm core)", () => {
     expect(v().prompt).toContain("$300 monthly budget");
 
     await act(() => hooks.connect.send({ type: "press" }));
-    await waitFor(() => expect(v().trust).not.toBeNull());
-    expect(calls.find((c) => c.op === "clouds.connect")?.args).toMatchObject({
-      target: { provider: "aws", auth: "oidc", region: "us-west-2", budget_usd_month: 300, max_size: "4x16" },
-    });
-    expect(opened).toHaveLength(1);
-    expect(opened[0]).toContain("console.aws.amazon.com");
-    expect(v().primaryEnabled).toBe(false);
-
-    await act(() => hooks.connect.send({ type: "set-account-id", text: "210987654321" }));
-    await act(() => hooks.connect.send({ type: "press" }));
     await waitFor(() => expect(hooks.connect.open).toBe(false));
-    expect(calls.filter((c) => c.op === "clouds.connect").at(-1)?.args).toMatchObject({ target: { account_id: "210987654321", check: true } });
-    // The page to open opened once, not again for the check.
-    expect(opened).toHaveLength(1);
+    const connectCall = calls.find((c) => c.op === "clouds.connect")?.args as { target: Record<string, unknown> } | undefined;
+    expect(connectCall).toMatchObject({
+      target: { provider: "aws", region: "us-west-2", budget_usd_month: 300, max_size: "4x16" },
+    });
+    expect(connectCall?.target.auth).toBeUndefined();
+    expect(opened).toHaveLength(0);
     await waitFor(() => expect(hooks.wizard.env.clouds!.map((c) => c.name)).toEqual(["aws"]));
   });
 

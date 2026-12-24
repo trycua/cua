@@ -418,25 +418,55 @@ pub unsafe fn copy_stringish_attr(
     result
 }
 
+/// Whether a failed `AXUIElementCopyActionNames` call proves the element
+/// exposes no actions, rather than failing to answer (timeout, stale handle,
+/// API disabled, or generic failure).
+pub(crate) fn is_absent_action_names_error(error: AXError) -> bool {
+    matches!(
+        error,
+        kAXErrorNoValue
+            | kAXErrorAttributeUnsupported
+            | kAXErrorActionUnsupported
+            | kAXErrorNotImplemented
+    )
+}
+
+/// Get the action names for an AX element, preserving AX errors so callers can
+/// distinguish an empty action list from an IPC failure or stale handle.
+///
+/// # Safety
+///
+/// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
+pub unsafe fn copy_action_names_checked(element: AXUIElementRef) -> Result<Vec<String>, AXError> {
+    let mut names: CFArrayRef = std::ptr::null_mut();
+    let err = AXUIElementCopyActionNames(element, &mut names);
+    if err != kAXErrorSuccess || names.is_null() {
+        if !names.is_null() {
+            CFRelease(names as CFTypeRef);
+        }
+        return Err(if err == kAXErrorSuccess {
+            kAXErrorFailure
+        } else {
+            err
+        });
+    }
+    // Use CFArray<CFStr> (the typed wrapper) to satisfy FromVoid bound.
+    let arr = CFArray::<CFStr>::wrap_under_create_rule(names);
+    Ok((0..arr.len())
+        .filter_map(|i| {
+            let cf = arr.get(i)?;
+            Some(cf.to_string())
+        })
+        .collect())
+}
+
 /// Get the action names for an AX element.
 ///
 /// # Safety
 ///
 /// `element` must be a valid, live `AXUIElementRef` for the duration of the call.
 pub unsafe fn copy_action_names(element: AXUIElementRef) -> Vec<String> {
-    let mut names: CFArrayRef = std::ptr::null_mut();
-    let err = AXUIElementCopyActionNames(element, &mut names);
-    if err != kAXErrorSuccess || names.is_null() {
-        return vec![];
-    }
-    // Use CFArray<CFStr> (the typed wrapper) to satisfy FromVoid bound.
-    let arr = CFArray::<CFStr>::wrap_under_create_rule(names);
-    (0..arr.len())
-        .filter_map(|i| {
-            let cf = arr.get(i)?;
-            Some(cf.to_string())
-        })
-        .collect()
+    copy_action_names_checked(element).unwrap_or_default()
 }
 
 /// Validate an AX screen frame `[x, y, width, height]`, rejecting non-finite
@@ -453,7 +483,7 @@ pub(crate) fn finite_screen_rect(x: f64, y: f64, w: f64, h: f64) -> Option<[f64;
     finite_screen_frame(x, y, w, h).filter(|[_, _, w, h]| *w >= 1.0 && *h >= 1.0)
 }
 
-fn finite_screen_center([x, y, w, h]: [f64; 4]) -> Option<(f64, f64)> {
+pub(crate) fn finite_screen_center([x, y, w, h]: [f64; 4]) -> Option<(f64, f64)> {
     let cx = x + w / 2.0;
     let cy = y + h / 2.0;
     (cx.is_finite() && cy.is_finite()).then_some((cx, cy))
@@ -2144,5 +2174,27 @@ mod tests {
             finite_screen_center([-100.0, 20.0, 40.0, 10.0]),
             Some((-80.0, 25.0))
         );
+    }
+
+    #[test]
+    fn only_explicit_absence_errors_confirm_empty_action_names() {
+        for absent in [
+            kAXErrorNoValue,
+            kAXErrorAttributeUnsupported,
+            kAXErrorActionUnsupported,
+            kAXErrorNotImplemented,
+        ] {
+            assert!(is_absent_action_names_error(absent), "{absent}");
+        }
+        for failure in [
+            kAXErrorSuccess,
+            kAXErrorFailure,
+            kAXErrorIllegalArgument,
+            kAXErrorInvalidUIElement,
+            kAXErrorCannotComplete,
+            kAXErrorAPIDisabled,
+        ] {
+            assert!(!is_absent_action_names_error(failure), "{failure}");
+        }
     }
 }

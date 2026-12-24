@@ -3,6 +3,7 @@
 
 //! Acting `browser_prepare` implementation for driver-owned Chromium profiles.
 
+use crate::desktop_state::DesktopMode;
 use std::fs::{self, OpenOptions};
 use std::future::Future;
 use std::io::Write;
@@ -24,7 +25,8 @@ use super::platform::{
 };
 use super::refusal::{BrowserRefusal, BrowserRefusalCode};
 use super::types::{
-    BrowserEngineFamily, EndpointOwnershipMethod, EndpointOwnershipProof, OwnedEndpoint,
+    BrowserEngineFamily, BrowserProduct, EndpointOwnershipMethod, EndpointOwnershipProof,
+    OwnedEndpoint,
 };
 use super::BrowserEngine;
 
@@ -1596,7 +1598,7 @@ impl BrowserEngine {
                 return Err(error);
             }
         };
-        let previous_front = self.platform.frontmost_app_pid();
+        let previous_front = DesktopMode::prior(|| self.platform.frontmost_app_pid());
         let mut child = match self
             .platform
             .spawn_isolated_browser(command, &prepared_profile.path)
@@ -1614,7 +1616,8 @@ impl BrowserEngine {
         };
         let child_pid = i64::from(child.id());
         let previous_front = previous_front.filter(|front| *front != child_pid);
-        let foreground_watch = self.platform.watch_browser_foreground(child_pid);
+        let foreground_watch =
+            DesktopMode::prior(|| self.platform.watch_browser_foreground(child_pid));
         let launched =
             match wait_for_spawned_endpoint(child.as_mut(), &prepared_profile.path, &self.platform)
                 .await
@@ -1640,12 +1643,16 @@ impl BrowserEngine {
             .as_ref()
             .ok()
             .map(|endpoint| endpoint.ownership.owner_pid);
-        let (mut child, launch_fg) = tokio::task::spawn_blocking(move || {
-            let report = child.finish_launch_foreground(runtime_pid);
-            (child, report)
-        })
-        .await
-        .expect("isolated launch foreground task panicked");
+        let (mut child, launch_fg) = if DesktopMode::foreground() {
+            (child, IsolatedLaunchForeground::default())
+        } else {
+            tokio::task::spawn_blocking(move || {
+                let report = child.finish_launch_foreground(runtime_pid);
+                (child, report)
+            })
+            .await
+            .expect("isolated launch foreground task panicked")
+        };
         let watch_saw = foreground_watch.is_some_and(|watch| watch.finish());
         let (foregrounded_window, restored_frontmost_app) = finalize_isolated_launch_foreground(
             &self.platform,
@@ -1773,6 +1780,9 @@ impl BrowserEngine {
         &self,
         request: PrepareRequest,
     ) -> Result<PrepareOutcome, BrowserRefusal> {
+        if DesktopMode::foreground() && request.foreground {
+            return self.attach_existing_profile_checked(request, false).await;
+        }
         let browser_pid = request.pid;
         // Where the platform can guard it (macOS: the browser window is on
         // another Space), attach in the background under the guard instead of
@@ -1824,7 +1834,7 @@ impl BrowserEngine {
 
     /// Refuse a background attachment the platform cannot make without
     /// bringing the browser in front of the user's app. Runs after the
-    /// read-only target proofs and before discovery, setup or any connection,
+    /// read-only target proofs and before setup or any WebSocket connection,
     /// so a refusal has no visible effect.
     fn existing_profile_background_check(
         &self,
@@ -1962,7 +1972,11 @@ impl BrowserEngine {
             ));
         }
         self.native_window_checked(pid, window_id).await?;
-        self.existing_profile_background_check(pid, request.foreground || guarded)?;
+        let automatic =
+            super::existing_profile_setup_descriptor(classification.product_kind).is_some();
+        if automatic {
+            self.existing_profile_background_check(pid, request.foreground || guarded)?;
+        }
         let fingerprint = self.platform.process_fingerprint(pid).await?;
         let mut setup = ExistingProfileSetupOutcome::default();
         let setup_request = ExistingProfileSetupRequest {
@@ -1975,6 +1989,27 @@ impl BrowserEngine {
             .platform
             .discover_existing_profile_endpoint(pid)
             .await?;
+        if !automatic {
+            // Discovery is read-only. Don't ask to bring a browser forward
+            // for a consent prompt it cannot show without an endpoint.
+            if endpoint.is_none() {
+                let message = match classification.product_kind {
+                    BrowserProduct::Helium => "Helium has no verified DevTools endpoint. Ask the \
+                        user to enable remote debugging at helium://inspect/#remote-debugging in \
+                        this instance, then retry. Otherwise use the native window."
+                        .to_owned(),
+                    product => format!(
+                        "{product:?} has no verified DevTools endpoint. Enable remote debugging \
+                         manually in this app before retrying, or use the native window."
+                    ),
+                };
+                return Err(BrowserRefusal::new(
+                    BrowserRefusalCode::BrowserRequiresSetup,
+                    message,
+                ));
+            }
+            self.existing_profile_background_check(pid, request.foreground || guarded)?;
+        }
         if endpoint.is_none() {
             setup = self
                 .platform

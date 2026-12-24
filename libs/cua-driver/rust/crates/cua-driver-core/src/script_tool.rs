@@ -73,7 +73,6 @@ const READ_TOOLS: &[&str] = &[
     "list_windows",
     "get_window_state",
     "verify_state",
-    "zoom",
 ];
 
 /// Whether the tool is offered: yes, unless the person running the driver
@@ -167,8 +166,8 @@ impl Tool for RunScriptTool {
                 waitFor({role?,name?,text?,gone?,value?,timeout_ms?}) or verify(predicate | predicates) \
                 for checks.\n\
                 Use app.click(t), doubleClick(t), rightClick(t), typeText(text,t?), pressKey(key,t?), \
-                hotkey(keys), scroll(t,direction,amount?), setValue(t,value), drag([x,y],[x,y]) or \
-                zoom([x1,y1,x2,y2]). Target `t` can be {role,name,nth?} (fresh lookup, 3 s), an element \
+                hotkey(keys), scroll(t,direction,amount?), setValue(t,value), drag([x,y],[x,y]). \
+                Target `t` can be {role,name,nth?} (fresh lookup, 3 s), an element \
                 token, a row from app.getState() or window pixels [x,y]. `cua.call(tool,args)` runs \
                 allowed driver tools.\n\
                 \n\
@@ -466,13 +465,12 @@ impl<'a> Api<'a> {
         // The script decides what follows after it receives the result.
         // Its own reads (`getState`, `waitFor`) see what an action opened.
         let pacing = if BATCHABLE_TOOLS.contains(&tool) {
-            crate::step_pacing::StepPacing::Batched
+            crate::pacing::StepPacing::Batched
         } else {
-            crate::step_pacing::StepPacing::Single
+            crate::pacing::StepPacing::Single
         };
         let result =
-            crate::step_pacing::scope(pacing, self.registry.invoke(tool, Value::Object(args)))
-                .await;
+            crate::pacing::scope(pacing, self.registry.invoke(tool, Value::Object(args))).await;
         let mut text = String::new();
         for content in &result.content {
             match content {

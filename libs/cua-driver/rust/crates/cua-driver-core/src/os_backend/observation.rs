@@ -1,0 +1,453 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
+//! Capture and observation have different lifetimes. A preview must never
+//! publish a screenshot transform or replace an actionable tree revision.
+
+use super::OsBackend;
+use crate::{
+    image_utils::ScreenshotEncoding,
+    protocol::{Content, ToolResult},
+    snapshot_store::{SnapshotPayload, SnapshotStore, SnapshotUpdate},
+    tool_args::{desktop_state_input, ArgsExt},
+    walk_defaults::{self, WalkDefaults, WalkLimits},
+    window_state_view::{self, ViewContext, ViewKey, ViewOptions},
+};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use cua_driver_contract::{AgentOverlayCapture, DesktopMetadata, Platform};
+use serde_json::{json, Value};
+
+fn output_path(platform: Platform, path: String) -> String {
+    if platform != Platform::Windows {
+        if let Some(relative) = path.strip_prefix("~/") {
+            return format!("{}/{relative}", std::env::var("HOME").unwrap_or_default());
+        }
+    }
+    path
+}
+
+pub struct WindowRead {
+    pub args: Value,
+    pub pid: u32,
+    pub window_id: Option<u64>,
+    pub session_id: Option<String>,
+    pub screenshot_out_file: Option<String>,
+    pub should_capture: bool,
+    pub max_image_dimension: Option<u32>,
+    pub encoding: ScreenshotEncoding,
+    pub defaults: WalkDefaults,
+    pub view: WindowView,
+}
+
+pub struct WindowView {
+    pub options: ViewOptions,
+    pub key: ViewKey,
+    pub observation_only: bool,
+    pub display_only: bool,
+}
+
+impl WindowRead {
+    pub(super) fn parse(
+        args: Value,
+        platform: Platform,
+        limits: WalkLimits,
+    ) -> Result<Self, ToolResult> {
+        let display_only = window_state_view::display_only(&args)?;
+        let observation_only = display_only || args["_observation_only"] == true;
+        let pid = args.require_u32("pid")?;
+        let window_id = match platform {
+            Platform::Linux => args.opt_u64("window_id"),
+            Platform::Windows => Some(args.require_u64("window_id")?),
+            Platform::Macos => Some(u64::from(args.require_u32("window_id")?)),
+        };
+        let max_image_dimension=args.get("max_image_dimension").map(|value|{
+            value.as_u64().and_then(|v| u32::try_from(v).ok()).ok_or_else(|| {
+                ToolResult::error(
+                    "get_window_state.max_image_dimension must be an integer from 0 through 4294967295."
+                ).with_structured(json!({"code":"invalid_arguments"}))
+            })
+        }).transpose()?;
+        let options = ViewOptions::from_args(&args)?;
+        let screenshot_out_file = args
+            .opt_str("screenshot_out_file")
+            .map(|p| output_path(platform, p));
+        let should_capture = args["include_screenshot"] != false || screenshot_out_file.is_some();
+        if !options.tree_read && !should_capture {
+            return Err(ToolResult::error(
+                "Nothing to return: both include_accessibility_tree:false and \
+                 include_screenshot:false. Set at least one to true, or pass \
+                 screenshot_out_file to force a capture.",
+            ));
+        }
+        let encoding = ScreenshotEncoding::from_args(
+            "screenshot_format",
+            args.get("screenshot_format"),
+            "screenshot_quality",
+            args.get("screenshot_quality"),
+        )
+        .map_err(|detail| {
+            ToolResult::error(format!("get_window_state: {detail}")).with_structured(json!({
+                "code": "invalid_arguments", "tool": "get_window_state", "detail": detail,
+            }))
+        })?;
+        let defaults = walk_defaults::active();
+        let key = ViewKey {
+            query: args.opt_str("query"),
+            max_elements: options.max_elements(&args, limits, defaults, observation_only),
+            max_depth: options.max_depth(&args, limits, defaults, observation_only),
+        };
+        Ok(Self {
+            pid,
+            window_id,
+            session_id: args.opt_str("_session_id"),
+            args,
+            screenshot_out_file,
+            should_capture,
+            max_image_dimension,
+            encoding,
+            defaults,
+            view: WindowView {
+                options,
+                key,
+                observation_only,
+                display_only,
+            },
+        })
+    }
+}
+
+impl WindowView {
+    pub fn snapshot<S: SnapshotPayload + Default>(
+        &self,
+        store: &SnapshotStore<S>,
+        (pid, window_id): (i32, u64),
+        session: Option<&str>,
+        tree: Option<S>,
+        scale: Option<f64>,
+        window_size: Option<(f64, f64)>,
+    ) -> SnapshotUpdate {
+        if self.observation_only {
+            return SnapshotUpdate::default();
+        }
+        store.record_read(pid, window_id, session, tree, scale, window_size)
+    }
+
+    pub fn finish(
+        self,
+        pid: i64,
+        window_id: u64,
+        mut content: Vec<Content>,
+        mut structured: Value,
+        focus_probe: Option<&dyn Fn() -> Option<String>>,
+        missing: Option<String>,
+    ) -> ToolResult {
+        crate::element_frame::publish_window_coordinate_frame(&mut structured);
+        if self.display_only {
+            window_state_view::mark_display_only(&mut structured);
+        }
+        if let Some(reason) = missing {
+            return ToolResult::error(reason).with_structured(structured);
+        }
+        if !self.observation_only {
+            window_state_view::apply(
+                &self.options,
+                &ViewContext {
+                    pid,
+                    window_id,
+                    key: self.key,
+                    focus_probe,
+                },
+                &mut content,
+                &mut structured,
+            );
+        }
+        response(content, structured)
+    }
+}
+
+fn response(content: Vec<Content>, structured: Value) -> ToolResult {
+    ToolResult {
+        content,
+        is_error: None,
+        structured_content: Some(structured),
+        action_record: None,
+    }
+}
+
+/// Encoded pixels, original capture pixels and desktop input units are
+/// independent on scaled displays.
+pub struct DesktopImage {
+    pub png: Vec<u8>,
+    pub size: (u32, u32),
+    pub original: (u32, u32),
+    pub screen: (u32, u32),
+    pub scale: f64,
+    pub overlay: AgentOverlayCapture,
+    pub extra: Value,
+    pub note: String,
+    pub windows: String,
+}
+
+pub(super) async fn desktop<B: OsBackend>(os: &B, args: Value) -> Result<ToolResult, ToolResult> {
+    let input = desktop_state_input(args.clone())?;
+    match input.metadata_only {
+        Some(DesktopMetadata::Display) => return Ok(os.display_info().await),
+        Some(DesktopMetadata::Pointer) => return Ok(os.pointer_location().await),
+        None => {}
+    }
+    let file = input
+        .screenshot_out_file
+        .map(|path| output_path(B::PLATFORM, path));
+    let os = os.clone();
+    crate::desktop_state::spawn_blocking(move || {
+        let session = args.get("_session_id").and_then(Value::as_str);
+        let image = os.capture(session, input.max_image_dimension)?;
+        let (w, h) = image.size;
+        let (sw, sh) = image.screen;
+        let mut content = Vec::with_capacity(2);
+        let mut data = image.extra;
+        if let Some(path) = &file {
+            std::fs::write(path, &image.png)
+                .map_err(|e| ToolResult::error(format!("Desktop screenshot failed: {e}")))?;
+            data["screenshot_file_path"] = json!(path);
+        } else {
+            content.push(Content::image_png(STANDARD.encode(&image.png)));
+        }
+        let native = if B::PLATFORM == Platform::Windows {
+            image.original
+        } else {
+            image.screen
+        };
+        if let Some(id) = os.publish_desktop(&args, image.png, image.size, native)? {
+            data["capture_id"] = json!(id);
+        }
+        data["platform"] = json!(B::PLATFORM);
+        data["display"] = json!("primary");
+        data["screenshot_width"] = json!(w);
+        data["screenshot_height"] = json!(h);
+        data["screen_width"] = json!(sw);
+        data["screen_height"] = json!(sh);
+        data["scale_factor"] = json!(image.scale);
+        data["screenshot_mime_type"] = json!("image/png");
+        data["agent_overlay_capture"] = json!(image.overlay);
+        if image.original != image.size {
+            data["screenshot_original_width"] = json!(image.original.0);
+            data["screenshot_original_height"] = json!(image.original.1);
+        }
+        let mut note = String::new();
+        append_summary_note(&mut note, &image.overlay);
+        note.push_str(&image.note);
+        let mut summary = match B::PLATFORM {
+            Platform::Linux => {
+                let frame_scale = f64::from(sw) / f64::from(w.max(1));
+                data["frame_scale"] = json!(frame_scale);
+                if (frame_scale - 1.0).abs() > 0.001 {
+                    note.insert_str(
+                        0,
+                        &format!(
+                            "; x/y for scope:\"desktop\" actions are pixels of THIS screenshot \
+                         (mapped ×{frame_scale:.2} back to the screen automatically)"
+                        ),
+                    );
+                }
+                let output = file.map(|p| format!(" written to {p}")).unwrap_or_default();
+                format!(
+                    "✅ Desktop screenshot {w}x{h}{output} (screen {sw}x{sh}{note}){}",
+                    image.windows
+                )
+            }
+            Platform::Macos => format!(
+                "desktop screenshot {w}x{h} px (screen {sw}x{sh} pts @ {}x){note}",
+                image.scale
+            ),
+            Platform::Windows => {
+                format!("desktop screenshot {w}x{h} px (screen {sw}x{sh} px){note}")
+            }
+        };
+        if let Some(capture_id) = data.get("capture_id").and_then(Value::as_str) {
+            window_state_view::append_capture_id(&mut summary, capture_id);
+        }
+        content.push(Content::text(summary));
+        Ok(response(content, data))
+    })
+    .await
+    .map_err(|e| ToolResult::error(format!("Desktop screenshot task error: {e}")))?
+}
+
+/// Append the one-line caveat an agent reading only the text content needs:
+/// nothing for a clean capture, the reason when overlay pixels may be present.
+pub fn append_summary_note(summary: &mut String, report: &AgentOverlayCapture) {
+    if report.is_clean() {
+        return;
+    }
+    summary.push_str("; the Driver's agent cursor overlay may appear in this image");
+    if let Some(reason) = &report.reason {
+        summary.push_str(" (");
+        summary.push_str(reason);
+        summary.push(')');
+    }
+}
+
+/// Write the image once, or embed it. Both paths use the same geometry
+/// and snapshot transform. Native code may also retain the original bytes
+/// for capture-bound input.
+pub struct WindowImage {
+    pub size: (u32, u32),
+    pub original: (u32, u32),
+    file: Option<String>,
+    image: Option<Content>,
+    encoding: ScreenshotEncoding,
+}
+
+impl WindowImage {
+    pub fn encode(
+        bytes: &[u8],
+        size: (u32, u32),
+        original: (u32, u32),
+        encoding: ScreenshotEncoding,
+        file: Option<String>,
+    ) -> std::io::Result<Self> {
+        let image = if let Some(path) = &file {
+            std::fs::write(path, bytes)?;
+            None
+        } else {
+            let data = STANDARD.encode(bytes);
+            Some(match encoding {
+                ScreenshotEncoding::Png => Content::image_png(data),
+                ScreenshotEncoding::Jpeg { .. } => Content::image_jpeg(data),
+            })
+        };
+        Ok(Self {
+            size,
+            original,
+            encoding,
+            file,
+            image,
+        })
+    }
+
+    pub fn capture_scale(&self) -> f64 {
+        crate::element_frame::capture_scale(self.size, self.original)
+    }
+    pub fn delivered_scale(&self) -> f64 {
+        crate::element_frame::delivered_scale(self.size, self.original)
+    }
+
+    pub fn take_content(&mut self) -> Option<Content> {
+        self.image.take()
+    }
+
+    pub fn append(&mut self, content: &mut Vec<Content>, pid: u32, window_id: u64) {
+        if let Some(image) = self.take_content() {
+            content.push(image);
+        } else if let Some(fp) = &self.file {
+            let (w, h) = self.size;
+            content.push(Content::text(format!(
+                "window_id={window_id} pid={pid} size={w}x{h} screenshot written to {fp}"
+            )));
+        }
+    }
+
+    pub fn publish(
+        self,
+        structured: &mut Value,
+        view: &WindowView,
+        frame_valid: bool,
+        capture_id: Option<String>,
+    ) {
+        let (w, h) = self.size;
+        structured["screenshot_width"] = json!(w);
+        structured["screenshot_height"] = json!(h);
+        structured["screenshot_frame_valid"] = json!(frame_valid);
+        structured["screenshot_mime_type"] = json!(self.encoding.mime_type());
+        crate::element_frame::publish_frame_dimensions(structured, self.size, self.original);
+        if !view.observation_only {
+            crate::element_frame::publish_coordinate_space(structured, w, h);
+        }
+        if let Some(id) = capture_id {
+            structured["capture_id"] = Value::String(id);
+        }
+        if let Some(path) = self.file {
+            structured["screenshot_file_path"] = Value::String(path);
+        }
+    }
+}
+
+/// A screenshot-only refresh retains the current tree. A replacement
+/// reports exactly the revisions that lost their element tokens.
+impl SnapshotUpdate {
+    pub fn append(self, content: &mut Vec<Content>, structured: &mut Value) {
+        use crate::element_token::format_snapshot_id;
+        if let Some(id) = self.id.filter(|_| self.refreshed) {
+            let sid = format_snapshot_id(id);
+            content.push(Content::text(format!("Screenshot only: snapshot {sid} keeps its rows, and its element_tokens ({sid}:N) stay valid.")));
+            structured["snapshot_id"] = json!(sid);
+            structured["screenshot_refreshed_snapshot"] = json!(true);
+        }
+        let ids: Vec<_> = self
+            .invalidated
+            .into_iter()
+            .map(format_snapshot_id)
+            .collect();
+        if !ids.is_empty() {
+            content.push(Content::text(format!(
+                "Invalidated snapshots {}: their element_tokens are stale.",
+                ids.join(", ")
+            )));
+            structured["invalidated_snapshot_ids"] = json!(ids);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_and_inline_captures_share_one_transform_and_one_payload() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("shot.png");
+        let limits = WalkLimits {
+            max_elements: 20,
+            max_depth: None,
+        };
+        for platform in [Platform::Linux, Platform::Windows, Platform::Macos] {
+            let args = json!({"pid":1,"window_id":2,"include_accessibility_tree":false,"include_screenshot":false});
+            assert!(WindowRead::parse(args.clone(), platform, limits).is_err());
+            for file in [false, true] {
+                let mut args = args.clone();
+                if file {
+                    args["screenshot_out_file"] = json!(path);
+                } else {
+                    args["include_screenshot"] = json!(true);
+                }
+                let read = WindowRead::parse(args, platform, limits).unwrap();
+                assert!(read.should_capture);
+                let mut shot = WindowImage::encode(
+                    b"png",
+                    (80, 60),
+                    (160, 120),
+                    read.encoding,
+                    read.screenshot_out_file,
+                )
+                .unwrap();
+                assert_eq!((shot.capture_scale(), shot.delivered_scale()), (2., 0.5));
+                if file {
+                    assert!(shot.take_content().is_none());
+                    assert_eq!(std::fs::read(&path).unwrap(), b"png");
+                } else {
+                    assert!(
+                        matches!(shot.take_content(),Some(Content::Image{data,..}) if data=="cG5n")
+                    );
+                    assert!(shot.take_content().is_none());
+                }
+                let mut metadata = json!({});
+                shot.publish(&mut metadata, &read.view, true, Some("capture".into()));
+                assert_eq!(metadata["screenshot_width"], 80);
+                assert_eq!(metadata["screenshot_height"], 60);
+                assert_eq!(metadata["capture_id"], "capture");
+                assert_eq!(metadata.get("screenshot_file_path").is_some(), file);
+            }
+        }
+    }
+}

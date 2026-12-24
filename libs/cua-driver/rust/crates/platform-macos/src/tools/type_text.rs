@@ -27,16 +27,9 @@
 //! Pass `delay_ms` when you explicitly need per-character pacing
 //! (e.g., to trigger live-search debounce handlers).
 
-use async_trait::async_trait;
-use cua_driver_contract::TypeTextInput;
 use cua_driver_core::desktop_state::spawn_blocking;
-use cua_driver_core::{
-    protocol::ToolResult,
-    tool::{Tool, ToolDef},
-    tool_args::parse_typed_projection,
-};
+use cua_driver_core::protocol::ToolResult;
 use serde_json::Value;
-use std::sync::Arc;
 
 use crate::apps;
 use crate::ax::bindings::{
@@ -48,69 +41,6 @@ use crate::window_change_detector::WindowChangeDetector;
 use core_foundation::base::CFRelease;
 use cua_driver_core::background_input::BackgroundRefusal;
 use cua_driver_core::security_prompt::PromptInput;
-
-use super::ToolState;
-
-pub struct TypeTextTool {
-    pub state: Arc<ToolState>,
-}
-
-impl TypeTextTool {
-    pub fn new(state: Arc<ToolState>) -> Self {
-        Self { state }
-    }
-}
-
-static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
-
-fn def() -> &'static ToolDef {
-    DEF.get_or_init(|| ToolDef {
-        name: "type_text".into(),
-        description: "Insert at the token or focused element with AXSelectedText. For special keys use press_key \
-            or hotkey. If AX is unsupported or unsafe, use key events within the transport budget. \
-            Longer inputs return a safe chunk size. target_focus_unconfirmed means no key was sent.\n\
-            \n\
-            AX echoes cannot confirm web input. Inspect the screenshot for an unverifiable result or \
-            use get_browser_state and browser_cdp with Input.insertText. Some web views refuse background delivery. For \
-            embedded web fields, x/y without a token clicks then types. Open closed controls with AX \
-            first. Use foreground only if background delivery fails.".into(),
-        input_schema: serde_json::json!({
-            "type": "object",
-            "required": ["text"],
-            "properties": {
-                "session": cua_driver_core::tool_schema::session_schema(),
-                "pid":  { "type": "integer", "description": "Target process ID." },
-                "text": { "type": "string",  "description": "Text to insert." },
-                "literal": { "type": "boolean", "description": "Type text exactly as given; by default a trailing run of unbalanced agent-protocol closing tags is dropped." },
-                "window_id": {
-                    "type": "integer",
-                    "description": "Window ID. Omit with element_token."
-                },
-                "element_token": cua_driver_core::tool_schema::element_token_schema(),
-                "x": { "type": "number", "description": "Screenshot-pixel X of the field (get_window_state PNG, as in click). With y and no element_token, pixel-clicks to focus, then types." },
-                "y": { "type": "number", "description": "Screenshot-pixel Y (see x)." },
-                "delay_ms": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "maximum": 200,
-                    "description": "Ms between characters in the CGEvent fallback. Default 0: characters go in batched key events, fast. Set a positive value for one paced key per character (debounced search boxes)."
-                },
-                "scope": { "type": "string", "enum": ["window", "desktop"], "default": "window", "description": "\"desktop\" with no pid/window_id types into the frontmost app." },
-                "delivery_mode": {
-                    "type": "string",
-                    "enum": ["background", "foreground"],
-                    "description": "Default \"background\": AX insert, then CGEvent keys, no focus steal. \"foreground\": front the window, type, restore; last resort for surfaces (WhatsApp/Catalyst) where background keys do not land."
-                },
-                "locked_input": super::locked_input_schema()
-            },
-            "additionalProperties": false
-        }),
-        read_only:   false,
-        destructive: true,
-        idempotent:  false,
-        open_world:  true,
-    })
-}
 
 fn key_forwarder_delivery_error(
     forwarder: Option<KeyForwarder>,
@@ -151,24 +81,24 @@ fn key_forwarder_delivery_error(
     )
 }
 
-#[async_trait]
-impl Tool for TypeTextTool {
-    fn def(&self) -> &ToolDef {
-        def()
-    }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
+impl super::backend::Native {
+    pub(super) async fn deliver_type_text(
+        &self,
+        input: cua_driver_core::os_backend::Input<Self, String>,
+    ) -> ToolResult {
         use cua_driver_core::tool_args::ArgsExt;
-        if args.opt_str("scope").as_deref() == Some("desktop")
-            && args.get("pid").is_none()
-            && args.get("window_id").is_none()
-        {
-            let input = match parse_typed_projection::<TypeTextInput>("type_text", &args) {
-                Ok(input) => input,
-                Err(result) => return result,
-            };
-            let text = cua_driver_core::text_sanitize::strip_unless_literal(&input.text, &args)
-                .into_owned();
+        let cua_driver_core::os_backend::Input {
+            args,
+            action,
+            desktop,
+            pid,
+            window_id,
+            element: resolved,
+            point,
+            delivery,
+        } = input;
+        let text = action;
+        if desktop {
             let delay_ms = args.u64_or("delay_ms", DEFAULT_DELAY_MS).min(200);
             if let Some(refusal) = synthesis_preflight(
                 TextDeliveryRoute::UnicodeSynthesis,
@@ -184,14 +114,10 @@ impl Tool for TypeTextTool {
             })
             .await;
             return match result {
-                Ok(Ok(())) => {
-                    ToolResult::text("Typed text into the frontmost desktop application.")
-                        .with_structured(serde_json::json!({
-                            "scope": "desktop",
-                            "path": "hid",
-                            "effect": "unverifiable"
-                        }))
-                }
+                Ok(Ok(())) => cua_driver_core::os_backend::desktop_input_result(
+                    "Typed text into the frontmost desktop application.",
+                    "hid",
+                ),
                 Ok(Err(error)) => {
                     crate::security_prompt::tool_result(&error).unwrap_or_else(|| {
                         ToolResult::error(format!("desktop type_text failed: {error}"))
@@ -200,30 +126,15 @@ impl Tool for TypeTextTool {
                 Err(error) => ToolResult::error(format!("desktop type_text task failed: {error}")),
             };
         }
-        let pid = match super::target_pid(&self.state, &args) {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
-        let text_raw = match args.require_str("text") {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
-        // Strip trailing agent-protocol closing tags — see
-        // cua_driver_core::text_sanitize docs for rationale.
-        let text =
-            cua_driver_core::text_sanitize::strip_unless_literal(&text_raw, &args).into_owned();
-        let window_id_arg = args.opt_u64("window_id");
-        let resolved = match self.state.snapshots.resolve(pid, &args) {
-            Ok(r) => r,
-            Err(e) => return e,
-        };
-        let (element_index, window_id, element_guard) = resolved.into_parts(window_id_arg);
+        let pid = pid as i32;
+        let delivery_mode = delivery;
+        let (element_index, window_id, element_guard) = resolved.into_parts(window_id);
         let window_id = match super::native_window_id(window_id) {
             Ok(window_id) => window_id,
             Err(error) => return error,
         };
         let delay_ms = args.u64_or("delay_ms", DEFAULT_DELAY_MS);
-        let delivery_mode = super::DeliveryMode::parse(args.opt_str("delivery_mode").as_deref());
+
         if let Some(error) = key_forwarder_delivery_error(
             crate::input::keyboard::key_forwarder_for_pid(pid),
             delivery_mode.is_foreground(),
@@ -235,14 +146,6 @@ impl Tool for TypeTextTool {
         // Argument-shape errors are reported before any gating or retained
         // lookups: a malformed call must fail the same way regardless of
         // background-target state.
-        let px = args.get("x").and_then(|v| v.as_f64());
-        let py = args.get("y").and_then(|v| v.as_f64());
-        if px.is_some() && py.is_some() && element_index.is_some() {
-            return ToolResult::error(
-                "Pass either element_token (ax) or x,y (px) to type_text, not both.",
-            );
-        }
-
         let element_guard = element_guard.zip(element_index);
 
         // ── Exact-target background gate (macOS background input v1) ──
@@ -281,36 +184,33 @@ impl Tool for TypeTextTool {
         // Pass x,y (no element_token) for an *element px action*: pixel-click the
         // field to give the Chromium/Electron renderer the real keyboard focus the
         // AX path can't, then fall through to the focused-element type path (which
-        // escalates AX → CGEvent and lands once focused). Reuses ClickTool's exact
+        // escalates AX → CGEvent and lands once focused). Reuses the click handler's exact
         // coordinate translation + delivery_mode, so it lands on the same pixel a
         // px-click would.
-        let used_pixel_focus = px.is_some() && py.is_some();
+        let used_pixel_focus = point.is_some();
         if let (true, Some(wid), true) = (under_lock, window_id, used_pixel_focus) {
             return super::locked_pixel_refusal(pid, wid);
         }
-        if let (Some(cx), Some(cy)) = (px, py) {
+        if let Some(point) = point {
             // The px form has no exact element for a semantic-only write; when
             // the keyboard rung is refused, refuse before the focus click too.
             if let BackgroundKeyboardPolicy::SemanticOnly(ref refusal) = keyboard_policy {
                 let wid = window_id.expect("gate ran only with window_id");
                 return super::background_refusal_result(pid, wid, refusal);
             }
-            let from_zoom = args
-                .get("from_zoom")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+
             if let Err(e) = super::focus_by_pixel(
                 &self.state,
-                pid,
-                window_id,
-                cx,
-                cy,
+                cua_driver_core::os_backend::FocusClick {
+                    pid: pid as u32,
+                    window_id: window_id.map(u64::from),
+                    point,
+                    parent: &args,
+                    native: false,
+                },
                 delivery_mode.is_foreground(),
-                args.opt_str("session"),
-                args.opt_str("_session_id"),
-                from_zoom,
-                false,
                 _mutation_lease.as_ref(),
+                None,
             )
             .await
             {
@@ -324,7 +224,7 @@ impl Tool for TypeTextTool {
             .map(|(g, idx)| (g.as_ptr(), Some(*idx)));
 
         let electron_background_ax_unsafe = element_ptr.is_some()
-            && crate::browser::electron_js::ElectronJs::is_electron(pid)
+            && crate::browser::is_electron(pid)
             && electron_background_ax_ancestry_is_unsafe(classify_target_web_area(
                 pid,
                 element_ptr,
@@ -358,35 +258,8 @@ impl Tool for TypeTextTool {
         }
 
         if let (Some((element, _)), Some(wid)) = (element_guard.as_ref(), window_id) {
-            let center_guard = element.clone();
-            if let Ok((Some((screen_x, screen_y)), target_rect)) = spawn_blocking(move || unsafe {
-                let el = center_guard.as_ptr() as AXUIElementRef;
-                (
-                    crate::ax::bindings::element_screen_center(el),
-                    crate::ax::bindings::element_screen_rect(el),
-                )
-            })
-            .await
-            {
-                let cursor_key = super::cursor_tools::resolve_cursor_key(&args);
-                crate::cursor::overlay::send_command(
-                    cursor_key.clone(),
-                    cursor_overlay::OverlayCommand::PinAbove(wid as u64),
-                );
-                crate::cursor::overlay::animate_cursor_to_target(
-                    cursor_key.clone(),
-                    screen_x,
-                    screen_y,
-                    target_rect,
-                )
-                .await;
-                self.state
-                    .cursor_registry
-                    .update_position(&cursor_key, screen_x, screen_y);
-            }
+            super::cursor_tools::position_element_cursor(&self.state, &args, wid, element).await;
         }
-        // Untargeted text still gives a named session visible feedback: its
-        // remembered position, or the window centre on the first action.
         if element_guard.is_none() && !used_pixel_focus {
             super::cursor_tools::position_keyboard_cursor(&self.state, &args, window_id, None)
                 .await;
@@ -399,7 +272,7 @@ impl Tool for TypeTextTool {
         // Chrome/Safari's "Save Password?" prompt, both of which open
         // helper windows. Wrap so callers see them in the result suffix
         // and the wildcard suppressor catches reflex activations.
-        let prior_front = apps::frontmost_pid();
+        let prior_front = focus_guard::prior_front();
         let snapshot = WindowChangeDetector::snapshot(prior_front);
 
         // Terminal-emulator short-circuit: when the target pid belongs
@@ -441,7 +314,7 @@ impl Tool for TypeTextTool {
         )
         .await;
 
-        let changes = super::finish_window_observation(snapshot).await;
+        let changes = snapshot.detect_async().await;
 
         // Unwrap the delivery envelope: a structured refusal means no
         // actuator ran and the caller gets the exact reason.
@@ -501,8 +374,7 @@ impl Tool for TypeTextTool {
                 let verified = verification.verified;
                 let untrusted_web_readback = verification.untrusted_web_readback;
                 let web_rung = advises_web_rung(untrusted_web_readback, is_terminal_target);
-                let electron_web_content =
-                    web_rung && crate::browser::electron_js::ElectronJs::is_electron(pid);
+                let electron_web_content = web_rung && crate::browser::is_electron(pid);
                 let (unconfirmed_note, foreground_next) =
                     unconfirmed_advice(path, is_terminal_target);
 
@@ -547,11 +419,7 @@ impl Tool for TypeTextTool {
                 } else {
                     ""
                 };
-                ToolResult::text(format!(
-                    "{mark} {char_count} char(s){detail}.{note}{commit_note}{}",
-                    changes.result_suffix()
-                ))
-                .with_structured({
+                changes.result(format!("{mark} {char_count} char(s){detail}.{note}{commit_note}"), {
                     // `effect` mirrors `verified`'s read-back tri-state: a TRUSTED
                     // positive read-back is "confirmed"; an unreadable/unchanged
                     // AXValue, a dropped CGEvent rung, or an Electron AX echo we
@@ -573,7 +441,7 @@ impl Tool for TypeTextTool {
                     }
                     if web_rung {
                         // Web-content AXValue read-back. A real browser TAB → the
-                        // `page` tool (drives the DOM via CDP) is the reliable rung;
+                        // browser_cdp route can reach the DOM directly.
                         // an embedded web view (Electron, no CDP) → the element px
                         // action. It's a renderer/DOM-focus problem, never a
                         // foreground one.
@@ -1347,14 +1215,14 @@ pub(super) fn window_focus_is_browser_chrome_field(pid: i32, window_id: u32) -> 
 /// typing rung must activate fully (see the browser branch of the rung).
 pub(super) fn is_browser_pid(pid: i32) -> bool {
     let bundle_id = apps::bundle_id_for_pid(pid).unwrap_or_default();
-    crate::browser::browser_js::BrowserJs::supports(&bundle_id) || is_chromium_identity(&bundle_id)
+    bundle_id == "com.apple.Safari" || is_chromium_identity(&bundle_id)
 }
 
 /// Whether `pid` runs a Chromium renderer: a Chrome-family browser or an
 /// Electron app.
 pub(super) fn is_chromium_embedder(pid: i32) -> bool {
     let bundle_id = apps::bundle_id_for_pid(pid).unwrap_or_default();
-    is_chromium_identity(&bundle_id) || crate::browser::electron_js::ElectronJs::is_electron(pid)
+    is_chromium_identity(&bundle_id) || crate::browser::is_electron(pid)
 }
 
 /// How the CGEvent rung packages text into synthetic Unicode keyboard events
@@ -2056,7 +1924,8 @@ fn type_text_in_key_window(
                 // then ask the previous app to take activation back. macOS may
                 // refuse that from a background process and leave the browser
                 // front, as it already did after a foreground omnibox Return.
-                let previous_pid = apps::frontmost_pid().filter(|previous| *previous != pid);
+                let previous_pid =
+                    crate::focus_guard::prior_front().filter(|previous| *previous != pid);
                 let remembered = match element_ptr_and_idx {
                     Some(_) => None,
                     None => unsafe { crate::ax::exact_target::focused_element_in_window(pid, wid) },
@@ -2065,8 +1934,10 @@ fn type_text_in_key_window(
                 // part of what activation resets: keep it too.
                 let selection = remembered
                     .and_then(|element| unsafe { copy_raw_attr(element, SELECTED_RANGE) });
-                super::bring_to_front::activate_exact_window_blocking(pid, wid);
-                await_front_settled(pid, wid);
+                if !cua_driver_core::desktop_state::DesktopMode::foreground() {
+                    super::bring_to_front::activate_exact_window_blocking(pid, wid);
+                    await_front_settled(pid, wid);
+                }
                 let mut typed_delivery = (false, None);
                 let fronted = crate::input::skylight::with_foreground_assist_prepared(
                     pid as libc::pid_t,

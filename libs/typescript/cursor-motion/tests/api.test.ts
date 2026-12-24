@@ -35,12 +35,14 @@ describe('api', () => {
     expect(s.cursorMotion).toBe(
       'cua-driver cursor motion --session demo --style comet_swoop --timing fitts --effects glow=on'
     );
-    expect(s.setAgentCursorMotion).toEqual({
+    expect(s.setAgentCursor).toEqual({
       session: 'demo',
-      style: 'comet_swoop',
-      timing: 'fitts',
-      arc_size: 0.4,
-      effects: { glow: true },
+      motion: {
+        style: 'comet_swoop',
+        timing: 'fitts',
+        arc_size: 0.4,
+        effects: { glow: true },
+      },
     });
     expect(s.callOnly).toEqual(['arc_size']);
   });

@@ -41,15 +41,7 @@ fn token_accepting_tools_advertise_element_token_in_schema_and_capabilities() {
     // Tools that gained `element_token` in Surface 6. Keep in sync with
     // the per-platform schema additions + the centralised
     // `default_capabilities_for` map in cua-driver-core.
-    const TOKEN_TOOLS: &[&str] = &[
-        "click",
-        "double_click",
-        "right_click",
-        "scroll",
-        "type_text",
-        "press_key",
-        "set_value",
-    ];
+    const TOKEN_TOOLS: &[&str] = &["click", "scroll", "type_text", "press_key", "set_value"];
 
     for tool_name in TOKEN_TOOLS {
         let tool = tools

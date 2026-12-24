@@ -1511,13 +1511,6 @@ pub fn resize_png_if_needed(png_bytes: &[u8], max_dim: u32) -> Result<Vec<u8>> {
     cua_driver_core::image_utils::resize_png_if_needed(png_bytes, max_dim)
 }
 
-/// Draw a red crosshair at pixel (cx, cy) on a PNG image and return
-/// modified PNG bytes. Used by recording's click-marker callback to
-/// produce click.png.
-pub fn crosshair_png_bytes(png_bytes: &[u8], cx: f64, cy: f64) -> Result<Vec<u8>> {
-    cua_driver_core::image_utils::crosshair_png_bytes(png_bytes, cx, cy)
-}
-
 /// Parse width and height from a PNG IHDR chunk.
 ///
 /// Suffixed `_pub` because an older private `png_dimensions` predated

@@ -39,19 +39,12 @@ fn all_expected_tools_registered() {
         "get_window_state",
         "launch_app",
         "click",
-        "double_click",
-        "right_click",
         "type_text",
         "press_key",
-        "hotkey",
         "set_value",
         "scroll",
-        "zoom",
-        "get_screen_size",
-        "get_cursor_position",
-        "move_cursor",
-        "set_agent_cursor_enabled",
-        "set_agent_cursor_motion",
+        "get_desktop_state",
+        "set_agent_cursor",
         "get_agent_cursor_state",
         "check_permissions",
         "get_config",
@@ -60,8 +53,26 @@ fn all_expected_tools_registered() {
         "stop_recording",
         "get_recording_state",
         "run_steps",
-        "page",
     ];
+    for removed in [
+        "page",
+        "double_click",
+        "right_click",
+        "hotkey",
+        "mouse_button_down",
+        "mouse_button_up",
+        "mouse_drag",
+        "zoom",
+        "get_screen_size",
+        "get_cursor_position",
+        "move_cursor",
+        "set_agent_cursor_enabled",
+        "set_agent_cursor_motion",
+        "set_agent_cursor_badge",
+        "set_agent_cursor_theme",
+    ] {
+        assert!(!names.contains(&removed), "obsolete tool {removed}");
+    }
     for name in expected {
         assert!(
             names.contains(name),
@@ -93,38 +104,5 @@ fn tools_call_unknown_tool() {
     assert_eq!(
         resp["result"]["content"][0]["text"],
         "Unknown tool: nonexistent_tool"
-    );
-}
-
-#[test]
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-fn page_unknown_action_error() {
-    //! Verify the cross-platform `page` tool is registered and rejects an
-    //! unknown action with a meaningful error.
-    let Some(mut d) = RawDriver::spawn() else {
-        return;
-    };
-
-    d.send(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
-    d.recv();
-
-    d.send(&serde_json::json!({
-        "jsonrpc":"2.0","id":2,"method":"tools/call",
-        "params":{"name":"page","arguments":{
-            "pid": 1,
-            "window_id": 0,
-            "action": "definitely_not_a_real_action"
-        }}
-    }));
-    let resp = d.recv();
-
-    assert!(
-        resp["result"]["isError"].as_bool().unwrap_or(false),
-        "expected isError=true for unknown action: {resp:?}"
-    );
-    let text = resp["result"]["content"][0]["text"].as_str().unwrap_or("");
-    assert!(
-        text.to_ascii_lowercase().contains("unknown action"),
-        "error text should mention 'Unknown action': {text}"
     );
 }

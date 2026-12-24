@@ -80,7 +80,7 @@ payload states its frame (`coordinate_frame:"window"`, plus `frame_note` with `v
 of the pointer tools are pixels of THIS screenshot. Closed menus are listed
 with a `description` ("closed menu with N items…") and are not walked;
 click the menu (a real press) and read the popup by its window_id.
-`press_key` / `hotkey` that map a new top-level report it as `window_opened`
+`press_key` that map a new top-level report it as `window_opened`
 with `window_change` evidence. Action results carry the same text as
 `summary` inside `structuredContent`, for clients that only show that.
 
@@ -99,16 +99,12 @@ high-resolution window the delivered image is a small fraction of native and
 fine controls stop being readable. Measured on a 3840x2342 window: `frame_scale`
 0.357, so a 24px toolbar icon arrives at ~8.6px and a 1px border at ~0.36px:
 sub-pixel for any reader, sighted or not. Check `frame_scale` in the
-`get_window_state` payload and, when a target is smaller than roughly 30px, frame
-it with `zoom` before choosing a coordinate. Zooming a 196x728 window-px region
-returned a 235x873 image (about 1.2x native), which restores a 24px icon to
-~29px. `zoom` takes screenshot pixels and the follow-up action needs
-`from_zoom: true`. It also requires a screenshot-owning snapshot from the same
-session first, and refuses with `screenshot_context_missing` otherwise, so
-`get_window_state` with a screenshot must precede the first `zoom`.
+`get_window_state` payload and request `max_image_dimension:0`
+for a native-size screenshot if a control is too small. Use the coordinates
+from the new screenshot.
 
 **When the active model takes no images.** Some clients drop image content
-entirely, so `get_window_state` and `zoom` return an image the reader never sees.
+entirely, so `get_window_state` returns an image the reader never sees.
 The loop still closes for most questions, and none of this needs a vision model:
 `verify_state` proves state and returns a real `satisfied` / `unsatisfied` /
 `unknown` verdict; an out-of-band read such as
@@ -132,7 +128,7 @@ neither `_NET_WM_PID` nor `WM_CLIENT_MACHINE` is attributed to the local
 
 **Keys while the app's own popup is open.** A Qt combo list / completer or a
 GTK/VCL menu holds a keyboard grab that makes the X server drop keys from the
-virtual keyboard. `press_key` / `hotkey` / `type_text` / `set_value` then go
+virtual keyboard. `press_key` / `type_text` / `set_value` then go
 through the core keyboard (`path: "xtest_core_grab"`, the result names the
 popup and states that the core focus and active window were verified
 unchanged), or, when another application holds the core focus, are refused
@@ -192,7 +188,7 @@ whose click opened a popup that is still mapped, as before #7358.
 
 ## Hover in the background (X11)
 
-`move_cursor` with `target:{kind:"window", pid, window_id}` and x,y in window
+`click` with `button:"none"` with `target:{kind:"window", pid, window_id}` and x,y in window
 screenshot pixels hovers the app through a **second XInput2 master pointer** of
 Cua's own (no uinput device is needed; verified on Xvfb + xfwm4).
 The user's core pointer, its position, the keyboard focus and the stacking
@@ -210,7 +206,7 @@ pointer was left: a click after a hover carries its own target (an
 pointer rests on them, so read them with `get_window_state` right away.
 
 `get_window_state` rows end with `@(cx,cy) WxH` (centre and size in window
-screenshot pixels, the x,y that `click` and `move_cursor` take), so a
+screenshot pixels, the x,y that `click` takes), so a
 text-only model can aim a hover from the text alone.
 
 The hover pointer rests where it was put until the next hover or the end of
@@ -223,8 +219,8 @@ Limits, stated rather than papered over:
 | Surface | Background hover |
 |---|---|
 | X11 / XWayland client, XFCE or any EWMH WM | yes (second master pointer); refuses `target_occluded` / `point_outside_window` before sending anything |
-| X11, `move_cursor {scope:"desktop", x, y, dwell_ms}` | warps the user's REAL pointer with XTEST (desktop screenshot pixels), waits and returns the same observation; the way to see a GTK3 tooltip |
-| X11 tooltips in the background | **not shown for GTK3**: the second pointer's enter/leave/motion reach the app (`query-tooltip` fires, hover styles and hover-only controls react) but GTK3 displays a tooltip only for the user's own pointer. The reply says `[code hover_tooltip_not_shown]`; repeat as `move_cursor {scope:"desktop", x, y, dwell_ms}` to read it (moves the user's pointer for `dwell_ms`; explicit user authorization applies). Qt and others not verified |
+| X11, `click {button:"none", scope:"desktop", x, y, dwell_ms}` | warps the user's REAL pointer with XTEST (desktop screenshot pixels), waits and returns the same observation; the way to see a GTK3 tooltip |
+| X11 tooltips in the background | **not shown for GTK3**: the second pointer's enter/leave/motion reach the app (`query-tooltip` fires, hover styles and hover-only controls react) but GTK3 displays a tooltip only for the user's own pointer. The reply says `[code hover_tooltip_not_shown]`; repeat as `click {button:"none", scope:"desktop", x, y, dwell_ms}` to read it (moves the user's pointer for `dwell_ms`; explicit user authorization applies). Qt and others not verified |
 | Hyprland with the Cua plugin | yes (agent seat), unchanged |
 | XWayland clients under a compositor | not verified: XWayland masters are driven by the compositor, so `XIWarpPointer` on an added master may not move; treat as `hover_unavailable` unless the reply says `hover_delivered` |
 | Other Wayland compositors (GNOME, KDE, niri, sway) | no per-window hover without moving the compositor's pointer: the reply has `hover_delivered:false`, `code:"hover_unavailable"`; only the drawn agent cursor moved |
@@ -353,7 +349,7 @@ backend from compositor capabilities:
 **Desktop `type_text` gives the exact text or a refusal.** A refused text sends
 no key at all and returns `code: "foreground_unavailable"`, `effect: "none"` and
 a detail ending in `nothing was typed`, on libei, niri, wtype and Hyprland alike.
-Enter such text with `set_value`, or `clipboard_write` and then `hotkey ctrl+v`.
+Enter such text with `set_value`, or `clipboard_write` and then `press_key({key:"v",modifiers:["ctrl"]})`.
 
 - On libei, keys follow the active layout and the lock keys. KWin 6.8 and Mutter
   report them over libei. When nothing has been reported yet, the driver taps
@@ -572,7 +568,7 @@ that names the remedy.
   input refuse; desktop-scope pointer input and capture are not refused.
 - `coordinate_frame:"desktop"` with a window target refuses.
 - Foreground actions activate the target, act, and give focus back to the
-  window that had it. `right_click` and `set_value` leave the target focused,
+  window that had it. `click` with `button:"right"` and `set_value` leave the target focused,
   as on Sway: giving focus back would close the menu they opened. Text and keys
   use niri's own keymap, and focus is checked before every key.
 - `list_windows` gives tiled windows 0x0 bounds, and a tiled window reads

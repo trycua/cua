@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Parity check for `set_agent_cursor_enabled` + `set_agent_cursor_motion`.
+//! Exercise a session cursor update and its validation errors.
 
 #[cfg(target_os = "windows")]
 use std::io::{Read, Write};
@@ -45,52 +45,21 @@ fn main() {
             .unwrap_or_default()
     }
 
-    // 1. set_agent_cursor_enabled missing field error.
-    let r1 = req(
+    let empty = req(
         &mut pipe,
-        r#"{"method":"call","name":"set_agent_cursor_enabled","args":{}}"#,
+        r#"{"method":"call","name":"set_agent_cursor","args":{"session":"parity"}}"#,
     );
-    let e1 = extract_text(&serde_json::from_str(r1.trim()).unwrap());
-    assert!(
-        e1.to_lowercase().contains("enabled") && e1.to_lowercase().contains("required"),
-        "Missing-enabled wording wrong: {e1:?}"
-    );
-    println!("Missing-enabled err OK");
+    let response: serde_json::Value = serde_json::from_str(&empty).unwrap();
+    assert_eq!(response["result"]["isError"], true);
 
-    // 2. set_agent_cursor_enabled true.
-    let r2 = req(
-        &mut pipe,
-        r#"{"method":"call","name":"set_agent_cursor_enabled","args":{"enabled":true}}"#,
-    );
-    let t2 = extract_text(&serde_json::from_str(r2.trim()).unwrap());
-    assert_eq!(t2, "✅ Agent cursor enabled.", "Enabled text wrong: {t2:?}");
-    println!("Enabled OK");
-
-    // 3. set_agent_cursor_enabled false.
-    let r3 = req(
-        &mut pipe,
-        r#"{"method":"call","name":"set_agent_cursor_enabled","args":{"enabled":false}}"#,
-    );
-    let t3 = extract_text(&serde_json::from_str(r3.trim()).unwrap());
-    assert_eq!(
-        t3, "✅ Agent cursor disabled.",
-        "Disabled text wrong: {t3:?}"
-    );
-    println!("Disabled OK");
-
-    // Re-enable for subsequent tests.
-    let _ = req(
-        &mut pipe,
-        r#"{"method":"call","name":"set_agent_cursor_enabled","args":{"enabled":true}}"#,
-    );
-
-    // 4. set_agent_cursor_motion: tune knobs, style, timing and effects.
+    // Update visibility and motion together on one session.
     let r4 = req(
         &mut pipe,
-        r#"{"method":"call","name":"set_agent_cursor_motion","args":{"session":"parity","start_handle":0.4,"arc_size":0.3,"spring":0.8,"glide_duration_ms":500,"style":"dc-comet-swoop","timing":"fixed","effects":{"trail":false}}}"#,
+        r#"{"method":"call","name":"set_agent_cursor","args":{"session":"parity","enabled":true,"motion":{"start_handle":0.4,"arc_size":0.3,"spring":0.8,"glide_duration_ms":500,"style":"dc-comet-swoop","timing":"fixed","effects":{"trail":false}}}}"#,
     );
     let v4: serde_json::Value = serde_json::from_str(r4.trim()).unwrap();
     println!("Motion resp: {:?}", extract_text(&v4));
+    assert_eq!(v4["result"]["structuredContent"]["enabled"], true);
     let motion = v4
         .pointer("/result/structuredContent/motion")
         .expect("structuredContent.motion");
@@ -103,15 +72,15 @@ fn main() {
     assert_eq!(motion["effects"]["trail"], false);
     assert!(motion["effects"]["ripple"].is_boolean());
 
-    // 5. An unknown style is a tool error.
+    // An unknown style is a tool error.
     let r5 = req(
         &mut pipe,
-        r#"{"method":"call","name":"set_agent_cursor_motion","args":{"session":"parity","style":"zigzag"}}"#,
+        r#"{"method":"call","name":"set_agent_cursor","args":{"session":"parity","motion":{"style":"zigzag"}}}"#,
     );
     let e5 = extract_text(&serde_json::from_str(r5.trim()).unwrap());
     assert!(e5.contains("zigzag"), "Unknown-style error wrong: {e5:?}");
 
-    println!("\n✅ PASS: set_agent_cursor_enabled + set_agent_cursor_motion");
+    println!("\n✅ PASS: set_agent_cursor");
 }
 
 #[cfg(not(target_os = "windows"))]

@@ -3,7 +3,7 @@
 
 //! Linux [`PointerShapeBackend`]: what cursor the guest would show at a
 //! point, for multiplayer presence. Tables and per-session support live in
-//! [`crate::pointer_shape_map`].
+//! [`cua_driver_core::pointer_shape_map`].
 //!
 //! - X11: top-level window under the point from `_NET_CLIENT_LIST_STACKING`,
 //!   resize bands on the WM frame, AT-SPI element chain in screen
@@ -28,7 +28,7 @@ use x11rb::protocol::xtest::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 
 use crate::atspi::native::hit::{chain_at_point, HitCoords};
-use crate::pointer_shape_map::{shape_for_atspi_chain, shape_for_xcursor_name};
+use cua_driver_core::pointer_shape_map::{shape_for_atspi_chain, shape_for_xcursor_name};
 
 /// AT-SPI descent budget per hit-test.
 const HIT_BUDGET: Duration = Duration::from_millis(80);
@@ -466,6 +466,33 @@ mod tests {
     //! throwaway container display (`CUA_POINTER_SHAPE_LIVE=1`), never on a
     //! developer desktop. Fixture layout comes from env vars the harness
     //! sets: `CUA_PS_ENTRY`, `CUA_PS_BUTTON`, `CUA_PS_TERMINAL` as `x,y`.
+    //!
+    //! ## Linux support and limitations
+    //!
+    //! | Session | Hit-test | Real cursor | Probe (warp) |
+    //! |---|---|---|---|
+    //! | X11 (Xorg, Xvfb, Xtigervnc) | AT-SPI element at point + window-frame edges (`_NET_CLIENT_LIST_STACKING`, `_NET_FRAME_EXTENTS`) | XFixes cursor name | XTest motion |
+    //! | Wayland, Hyprland | AT-SPI in window coordinates + client frames from `hyprctl clients` | none | none |
+    //! | Wayland, GNOME / KDE / other | none | none | none |
+    //!
+    //! - X11: the real-cursor readout depends on the cursor carrying a name
+    //!   (libXcursor names theme cursors; a toolkit that uploads a bare bitmap
+    //!   reports no name, which reads as "unknown", and the caller falls back to
+    //!   the hit-test). Edges assume every managed, non-maximized normal window is
+    //!   resizable; fixed-size dialogs still report resize at their border.
+    //!   Client-side-decorated windows (GTK headerbars) get a 4 px band because
+    //!   their resize margin lives inside `_GTK_FRAME_EXTENTS`.
+    //! - Plain push buttons: GTK and Qt draw the arrow over them, but presence
+    //!   renders the pointing hand for buttons (the product rule: "clickable ->
+    //!   hand"), so a button hovered by another participant shows the hand even
+    //!   where the guest would show the arrow.
+    //! - Wayland: the compositor owns the cursor image and never exposes it to
+    //!   clients, and clients cannot move the pointer, so neither the real cursor
+    //!   nor the probe exists. Hyprland exposes window geometry and stacking
+    //!   (focus history approximates z-order, so a floating window behind the
+    //!   focused one can be missed) and AT-SPI answers in window coordinates.
+    //!   GNOME and KDE expose no window geometry to clients, so no hit-test runs
+    //!   there and every cursor is the arrow.
     use super::*;
 
     fn live() -> bool {

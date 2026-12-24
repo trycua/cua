@@ -155,7 +155,7 @@ fn scroll_amount_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({ "type": "integer", "minimum": 1, "maximum": 50 })
 }
 
-fn cursor_theme_id_schema(_: &mut SchemaGenerator) -> Schema {
+pub(crate) fn cursor_theme_id_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({ "type": "string", "minLength": 1, "maxLength": 200 })
 }
 
@@ -197,6 +197,7 @@ pub enum ClickButton {
     Left,
     Right,
     Middle,
+    None,
 }
 
 impl ClickButton {
@@ -205,6 +206,7 @@ impl ClickButton {
             Self::Left => "left",
             Self::Right => "right",
             Self::Middle => "middle",
+            Self::None => "none",
         }
     }
 }
@@ -259,14 +261,14 @@ pub struct StartSessionInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor_theme: Option<CursorThemeSelection>,
     /// Optional initial cursor motion (style, timing, effects and tuning). The host applies it
-    /// before the cursor is first made visible. A later `set_agent_cursor_motion` call wins;
+    /// before the cursor is first made visible. A later `set_agent_cursor` call wins;
     /// this wins over the saved default (`cursor.motion.*` in the driver config) and the
     /// built-in `signature_arc`. Reduced motion always wins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor_motion: Option<CursorMotionSelection>,
     /// Optional initial cursor badge settings. The host applies them before the cursor is
     /// first made visible. Omitted fields keep the session's current value; a new session
-    /// shows its label. A later `set_agent_cursor_badge` call wins.
+    /// shows its label. A later `set_agent_cursor` call wins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor_badge: Option<CursorBadgeSelection>,
 }
@@ -315,20 +317,48 @@ pub struct EndSessionInput {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
 #[serde(deny_unknown_fields)]
-pub struct SetAgentCursorEnabledInput {
-    /// Public label of the session that owns the cursor.
+pub struct SetAgentCursorInput {
+    /// Session that owns the cursor. Omitted settings keep their current values.
     pub session: String,
-    /// `true` shows the session's agent cursor overlay; `false` hides it.
-    pub enabled: bool,
+    /// Show or hide the cursor overlay for this session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[uniffi(default = None)]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[uniffi(default = None)]
+    pub motion: Option<CursorMotionSelection>,
+    /// Select a preinstalled theme and its reduced motion preference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[uniffi(default = None)]
+    pub theme: Option<CursorThemeSelection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[uniffi(default = None)]
+    pub badge: Option<CursorBadgeSelection>,
 }
 
-impl ToolInput for SetAgentCursorEnabledInput {
-    const TOOL_NAME: &'static str = "set_agent_cursor_enabled";
+impl ToolInput for SetAgentCursorInput {
+    const TOOL_NAME: &'static str = "set_agent_cursor";
+
+    fn validate(&self) -> Result<(), String> {
+        if self.session.is_empty() {
+            return Err("A cursor session is required.".into());
+        }
+        if self.enabled.is_none()
+            && self.motion.is_none()
+            && self.theme.is_none()
+            && self
+                .badge
+                .as_ref()
+                .and_then(|b| b.show_session_label)
+                .is_none()
+        {
+            return Err("Supply enabled, motion, theme or badge.show_session_label.".into());
+        }
+        Ok(())
+    }
 }
 
-/// Cursor motion for a session, with the fields of `set_agent_cursor_motion` minus `session`.
-/// Omitted or null fields keep the saved default (`cursor.motion.*` in the driver config), then
-/// the built-in `signature_arc`.
+/// Cursor motion applied at session start or updated in a running session.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
 #[serde(deny_unknown_fields)]
 pub struct CursorMotionSelection {
@@ -389,93 +419,7 @@ pub struct CursorMotionSelection {
     pub turn_radius: Option<f64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
-#[serde(deny_unknown_fields)]
-pub struct SetAgentCursorMotionInput {
-    /// Public label of the session that owns the cursor. Omitted or null motion fields keep
-    /// their current value.
-    pub session: String,
-    /// Trajectory style. `signature_arc` (default) is one arc with a small follow-through;
-    /// `spring_settle` lands with one soft bounce; `magnetic` is pulled into the target;
-    /// `comet_swoop` is a wide arc with a short trail; `adaptive` picks a careful approach for
-    /// small targets and a swoop for long moves; `classic` is the previous Dubins glide. When
-    /// the theme's reduced motion is on, every move is a short straight glide with no effects.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(schema_with = "cursor_motion_style_schema")]
-    pub style: Option<crate::CursorMotionStyle>,
-    /// `steady` (default) keeps the style's timing but makes every move take at least 600 ms,
-    /// with a gentler ease; `relaxed` and `calm` do the same with a 450 or 750 ms floor.
-    /// `native` uses the style's own timing; `fitts` scales the move time with distance and
-    /// target size; `deliberate` is a slower Fitts curve (450..1300 ms); `fixed` uses
-    /// glide_duration_ms (1430 ms when 0).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(schema_with = "cursor_motion_timing_schema")]
-    pub timing: Option<crate::CursorMotionTiming>,
-    /// Turn effects on or off. Omit a field to keep it; `"default"` restores the style default.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effects: Option<crate::CursorMotionEffects>,
-    /// Arc control-point offset from the start, as a fraction of the distance, for
-    /// `signature_arc`, `spring_settle` and `comet_swoop`. Clamped to 0..1 (default 0.3).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub start_handle: Option<f64>,
-    /// Arc control-point offset from the end, as a fraction of the distance, for
-    /// `signature_arc`, `spring_settle` and `comet_swoop`. Clamped to 0..1 (default 0.3).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub end_handle: Option<f64>,
-    /// Scales the arc of `signature_arc`, `spring_settle` and `comet_swoop`: 0.25 (default)
-    /// keeps the style's arc, 0 is a straight line, 0.5 doubles it. Clamped to 0..1.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub arc_size: Option<f64>,
-    /// Added to the arc asymmetry of `signature_arc`, `spring_settle` and `comet_swoop`:
-    /// positive moves the apex toward the destination. Clamped to -1..1 (default 0).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub arc_flow: Option<f64>,
-    /// Arrival spring damping for `classic`: 1 is critically damped, 0.3 is bouncy. Clamped
-    /// to 0.3..1 (default 0.72).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub spring: Option<f64>,
-    /// Move duration in milliseconds for `fixed` timing (1430 ms when 0, the default). A
-    /// nonzero value with `native` or the default `steady` timing also fixes the duration.
-    /// Clamped to 0..5000.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub glide_duration_ms: Option<f64>,
-    /// Pause after a click animation, in milliseconds. Clamped to 0..5000 (default 80).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub dwell_after_click_ms: Option<f64>,
-    /// Hide the cursor after this many idle milliseconds; 0 never hides it. Clamped to
-    /// 0..60000 (default 15000).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub idle_hide_ms: Option<f64>,
-    /// Minimum turning radius of the `classic` glide path, in points; smaller turns tighter.
-    /// Clamped to 1..1000 (default 80).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub turn_radius: Option<f64>,
-}
-
-impl ToolInput for SetAgentCursorMotionInput {
-    const TOOL_NAME: &'static str = "set_agent_cursor_motion";
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
-#[serde(deny_unknown_fields)]
-pub struct SetAgentCursorThemeInput {
-    /// Public label of the session that owns the cursor.
-    pub session: String,
-    /// Id of an installed cursor theme (see `cua-driver cursor-theme list`).
-    #[schemars(schema_with = "cursor_theme_id_schema")]
-    pub theme_id: String,
-    /// Theme animation policy: `on` uses the theme's reduced-motion frames, `off` always
-    /// animates, `auto` (default) leaves the choice to the host.
-    #[serde(default)]
-    pub reduced_motion: crate::CursorReducedMotion,
-}
-
-impl ToolInput for SetAgentCursorThemeInput {
-    const TOOL_NAME: &'static str = "set_agent_cursor_theme";
-}
-
-/// Cursor badge settings for a session, with the fields of `set_agent_cursor_badge` minus
-/// `session`.
+/// Cursor badge settings for a session.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
 #[serde(deny_unknown_fields)]
 pub struct CursorBadgeSelection {
@@ -484,21 +428,6 @@ pub struct CursorBadgeSelection {
     /// the current value (`true` for a new session).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub show_session_label: Option<bool>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
-#[serde(deny_unknown_fields)]
-pub struct SetAgentCursorBadgeInput {
-    /// Public label of the session that owns the cursor.
-    pub session: String,
-    /// `false` hides the session label text beneath the cursor, including its initial and
-    /// hover reveals; `true` shows it again with a fresh reveal. The cursor and its delivery
-    /// and target chips still show. The session's name is unchanged.
-    pub show_session_label: bool,
-}
-
-impl ToolInput for SetAgentCursorBadgeInput {
-    const TOOL_NAME: &'static str = "set_agent_cursor_badge";
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
@@ -537,63 +466,35 @@ pub struct GetDesktopStateInput {
     #[schemars(schema_with = "nonnegative_integer_schema")]
     #[uniffi(default = None)]
     pub max_image_dimension: Option<u32>,
+    /// Read only display geometry or pointer position, without capturing pixels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[uniffi(default = None)]
+    #[schemars(with = "DesktopMetadata")]
+    pub metadata_only: Option<DesktopMetadata>,
 }
 
 fn nonnegative_integer_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({ "type": "integer", "minimum": 0 })
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, JsonSchema, PartialEq, Eq, uniffi::Enum)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopMetadata {
+    Display,
+    Pointer,
+}
+
 impl ToolInput for GetDesktopStateInput {
     const TOOL_NAME: &'static str = "get_desktop_state";
-}
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
-#[serde(deny_unknown_fields)]
-pub struct GetScreenSizeInput {
-    /// For multi-call work, prefer a short public session label and repeat it on every call that
-    /// accepts it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(schema_with = "string_schema")]
-    pub session: Option<String>,
-}
-
-impl ToolInput for GetScreenSizeInput {
-    const TOOL_NAME: &'static str = "get_screen_size";
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
-#[serde(deny_unknown_fields)]
-pub struct GetCursorPositionInput {
-    /// For multi-call work, prefer a short public session label and repeat it on every call that
-    /// accepts it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(schema_with = "string_schema")]
-    pub session: Option<String>,
-}
-
-impl ToolInput for GetCursorPositionInput {
-    const TOOL_NAME: &'static str = "get_cursor_position";
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
-#[serde(deny_unknown_fields)]
-pub struct MoveCursorInput {
-    /// Destination X: window-local screenshot pixels for a window target, native
-    /// get_desktop_state screenshot pixels for the desktop.
-    #[schemars(schema_with = "number_schema")]
-    pub x: f64,
-    /// Destination Y, in the same space as `x`.
-    #[schemars(schema_with = "number_schema")]
-    pub y: f64,
-    /// Per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the
-    /// primary desktop (`kind="desktop"`, `display_id="primary"`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target: Option<ActionTarget>,
-    /// For multi-call work, prefer a short public session label and repeat it on every call that
-    /// accepts it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(schema_with = "string_schema")]
-    pub session: Option<String>,
+    fn validate(&self) -> Result<(), String> {
+        if self.metadata_only.is_some()
+            && (self.screenshot_out_file.is_some() || self.max_image_dimension.is_some())
+        {
+            return Err("metadata_only cannot be combined with screenshot options".into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
@@ -662,10 +563,6 @@ pub struct InvokeMenuInput {
 
 impl ToolInput for InvokeMenuInput {
     const TOOL_NAME: &'static str = "invoke_menu";
-}
-
-impl ToolInput for MoveCursorInput {
-    const TOOL_NAME: &'static str = "move_cursor";
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq)]
@@ -832,6 +729,13 @@ impl ToolInput for ClickInput {
                 return Err("element clicks require an exact window target".into());
             }
         }
+        if self.button == Some(ClickButton::None)
+            && (self.count.is_some() || !matches!(self.position, ClickPosition::Coordinates { .. }))
+        {
+            return Err(
+                "hover requires x and y without a count, capture_id or element_token".into(),
+            );
+        }
         if self.count.is_some_and(|count| !(1..=3).contains(&count)) {
             return Err("click count must be between 1 and 3".into());
         }
@@ -866,15 +770,26 @@ pub struct DragInput {
     #[schemars(schema_with = "drag_steps_schema")]
     pub steps: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(schema_with = "click_button_schema")]
+    #[schemars(schema_with = "drag_button_schema")]
     pub button: Option<ClickButton>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "string_list_schema")]
     pub modifier: Option<Vec<String>>,
 }
 
+fn drag_button_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"type":"string","enum":["left","right","middle"]})
+}
+
 impl ToolInput for DragInput {
     const TOOL_NAME: &'static str = "drag";
+
+    fn validate(&self) -> Result<(), String> {
+        if self.button == Some(ClickButton::None) {
+            return Err("drag requires a mouse button".into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
@@ -1003,69 +918,11 @@ impl ToolInput for PressKeyInput {
     const TOOL_NAME: &'static str = "press_key";
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, uniffi::Record)]
-#[serde(deny_unknown_fields)]
-pub struct HotkeyInput {
-    // Enforced by the parser as well as the schema so a typed input can never
-    // carry a combination the platform runtimes would refuse. Not a doc
-    // comment: that would become a schema description and change the
-    // published contract.
-    #[schemars(length(min = 2))]
-    #[serde(deserialize_with = "at_least_two_keys")]
-    pub keys: Vec<String>,
-    /// Per-call target: an exact window (`kind="window"`, `pid`, `window_id`) or the
-    /// primary desktop (`kind="desktop"`, `display_id="primary"`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target: Option<ActionTarget>,
-    /// For multi-call work, prefer a short public session label and repeat it on every call that
-    /// accepts it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(schema_with = "string_schema")]
-    pub session: Option<String>,
-}
-
-impl ToolInput for HotkeyInput {
-    const TOOL_NAME: &'static str = "hotkey";
-}
-
-fn at_least_two_keys<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Vec<String>, D::Error> {
-    let keys = Vec::<String>::deserialize(deserializer)?;
-    if keys.len() < 2 {
-        return Err(serde::de::Error::custom(
-            "hotkey.keys must contain at least two keys",
-        ));
-    }
-    Ok(keys)
-}
-
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
     use super::*;
-
-    /// Found by the tool-call boundary fuzzer: the published schema and every
-    /// platform runtime require at least two keys, but the contract parser
-    /// accepted any count, so `{"keys": []}` passed typed validation.
-    #[test]
-    fn hotkey_parser_enforces_the_published_two_key_minimum() {
-        for keys in [json!([]), json!(["ctrl"])] {
-            let error = serde_json::from_value::<HotkeyInput>(json!({"keys": keys}))
-                .expect_err("fewer than two keys must be rejected");
-            assert!(
-                error.to_string().contains("at least two keys"),
-                "unexpected error for {keys}: {error}"
-            );
-        }
-        let parsed: HotkeyInput = serde_json::from_value(json!({"keys": ["ctrl", "c"]})).unwrap();
-        assert_eq!(parsed.keys, vec!["ctrl", "c"]);
-        assert_eq!(
-            HotkeyInput::input_schema()["properties"]["keys"]["minItems"],
-            2
-        );
-    }
 
     #[test]
     fn typed_click_round_trips_flat_native_wire_and_exact_window_id() {
@@ -1156,7 +1013,7 @@ mod tests {
         assert!(schema["properties"]["target"].get("anyOf").is_none());
         assert_eq!(
             schema["properties"]["button"],
-            json!({ "type": "string", "enum": ["left", "right", "middle"] })
+            json!({ "type": "string", "enum": ["left", "right", "middle", "none"] })
         );
         assert_eq!(
             schema["properties"]["count"],
@@ -1213,7 +1070,7 @@ mod tests {
         assert_eq!(object["required"], json!([]));
         assert_eq!(object["additionalProperties"], true);
 
-        let target = MoveCursorInput::input_schema()["properties"]["target"].clone();
+        let target = ClickInput::input_schema()["properties"]["target"].clone();
         assert_eq!(target["type"], "object");
         assert!(target.get("anyOf").is_none());
         assert!(target.get("oneOf").is_none());
@@ -1221,7 +1078,9 @@ mod tests {
             target["properties"]["kind"]["enum"],
             json!(["window", "desktop"])
         );
-        let effects = SetAgentCursorMotionInput::input_schema()["properties"]["effects"].clone();
+        let effects = SetAgentCursorInput::input_schema()["properties"]["motion"]["properties"]
+            ["effects"]
+            .clone();
         assert_eq!(effects["properties"]["trail"]["type"], "string");
         assert_eq!(
             effects["properties"]["trail"]["enum"],

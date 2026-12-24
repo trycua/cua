@@ -705,7 +705,7 @@ fi
         verify = workflow.split("\n  verify-release-artifacts:\n", 1)[1].split(
             "\n  verify-mcp-client-discovery:\n", 1
         )[0]
-        self.assertIn("pattern: cua-driver-rs-*", verify)
+        self.assertIn('pattern: "{cua-driver-rs-*,cua-hyprland-plugin-source}"', verify)
         for job in gates:
             self.assertIn(job, verify.split("    steps:", 1)[0])
 
@@ -750,7 +750,7 @@ fi
             len(expected["baseTools"]), len(set(expected["baseTools"]))
         )
         self.assertEqual(
-            expected["packedTools"], ["apps", "browser", "computer", "recording"]
+            expected["packedTools"], ["apps", "browser", "computer"]
         )
 
     def test_installer_compatibility_runs_current_installers_on_releases(

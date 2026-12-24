@@ -65,7 +65,7 @@ widget and tapped it, so the actuation lags the dispatch. Three things make it
 land on the beat anyway:
 
 1. **Fixed-duration glide.** Every cursor is pinned to a known, constant flight
-   time via `set_agent_cursor_motion {"glide_duration_ms": 200}`, so a 3-pixel
+   time via `set_agent_cursor {"session":"crimson","motion":{"timing":"fixed","glide_duration_ms":200}}`, so a 3-pixel
    nudge and a cross-strip leap both arrive in the same 200 ms, making the
    latency *predictable enough to sequence*.
 
@@ -171,9 +171,7 @@ Each track's session is a **cua-driver palette name** (`crimson`, `amber`,
 automatically (`Palette::for_instance(session)`), the same trick the
 multi-cursor demo uses. The instrument window's accent and the Transport legend
 reuse that palette's colour, so the cursor, its window, and the legend all read
-as one colour. (`cursor_color` on `set_agent_cursor_motion` only records a value;
-it doesn't repaint the overlay (true on macOS and Windows alike), so we key by
-palette name instead.)
+as one colour.
 
 ## Honest caveats
 

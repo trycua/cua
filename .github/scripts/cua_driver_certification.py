@@ -28,6 +28,7 @@ DESKTOP_ACTIONS = (
     ".github/actions/download-fresh-artifact/",
     ".github/actions/rust-cache/",
     ".github/actions/rust-cache-save/",
+    ".github/actions/windows-fast-driver/",
 )
 MAX_AGE = dt.timedelta(days=14)  # lifetime of the hosted desktop evidence
 STABLE = re.compile(r"refs/tags/cua-driver-rs-v([0-9]+\.[0-9]+\.[0-9]+)")

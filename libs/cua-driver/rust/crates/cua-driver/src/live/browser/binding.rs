@@ -135,13 +135,51 @@ pub(super) fn error_code(error: &anyhow::Error) -> Option<&str> {
     error.downcast_ref::<Refusal>().map(|e| e.code.as_str())
 }
 
+// The full registry can suggest launching an isolated copy of an Electron
+// app. The packed tool only attaches to the window the actor selected.
+fn needs_profile_setup(data: &Value) -> bool {
+    let refusal = &data["refusal"];
+    matches!(
+        refusal["code"].as_str(),
+        Some("browser_requires_setup" | "browser_consent_required")
+    ) && refusal["detail"]["reason"] != "embedded_application_endpoint_closed"
+}
+
+// Full-registry refusals may recommend tools and arguments that the packed
+// surface doesn't expose. Preserve all other messages and refusal codes.
+fn packed_advice(refusal: &Value) -> Option<&'static str> {
+    let detail = &refusal["detail"];
+    match detail["reason"].as_str() {
+        Some("embedded_application_endpoint_closed") => Some(
+            "This Electron app has no DevTools endpoint. Use computer, or ask the user \
+             to restart the app with --remote-debugging-port=0 before retrying.",
+        ),
+        Some("launch_grant_required") if detail["launch_grant"] == "existing-profile" => Some(
+            "Use apps to select this browser and control it with computer. To allow profile \
+             attachment, the host must restart the driver with --grant existing-profile.",
+        ),
+        _ if refusal["code"] == "background_unavailable"
+            && detail["background_attach_requires"] == "browser_window_on_another_space" =>
+        {
+            Some(
+                "Connecting may bring the browser forward for a consent prompt. Use computer, \
+                 or ask the user to bring the browser to the front before retrying.",
+            )
+        }
+        _ => None,
+    }
+}
+
 fn accepted(reply: &ToolResult, data: &Value) -> Result<()> {
     if reply.is_error
         || matches!(data["status"].as_str(), Some("refused" | "partial"))
         || !data["refusal"].is_null()
     {
-        let reason = data["refusal"]["message"].as_str().unwrap_or(&reply.text);
-        let code = data["refusal"]["code"]
+        let refusal = &data["refusal"];
+        let reason = packed_advice(refusal)
+            .or_else(|| refusal["message"].as_str())
+            .unwrap_or(&reply.text);
+        let code = refusal["code"]
             .as_str()
             .or_else(|| data["code"].as_str())
             .unwrap_or("command_failed");
@@ -153,6 +191,18 @@ fn accepted(reply: &ToolResult, data: &Value) -> Result<()> {
     }
     ensure!(data.is_object(), "Missing browser receipt");
     Ok(())
+}
+
+// Only this preflight refusal proves that setup did nothing and needs
+// the same browser in front. Never retry a consent or input failure.
+fn needs_prompt_focus(data: &Value, pid: u32) -> bool {
+    let refusal = &data["refusal"];
+    let detail = &refusal["detail"];
+    refusal["code"] == "background_unavailable"
+        && detail["background_attach_requires"] == "browser_window_on_another_space"
+        && detail["browser_pid"] == pid
+        && detail["alternative_delivery_mode"] == "foreground"
+        && detail["visible_effects"] == false
 }
 
 impl Host<'_> {
@@ -192,23 +242,39 @@ impl Host<'_> {
         Ok((data, reply))
     }
 
-    // This is the only automatic retry. It runs before any step is dispatched,
-    // never in response to failure or uncertain delivery of an input command.
-    pub(super) async fn attach(&mut self) -> Result<()> {
-        let window = match self.live.browser_window().await {
+    // Resolve a single window for the entire batch before dispatching steps.
+    pub(super) async fn attach(&mut self, selector: Option<&request::Selector>) -> Result<()> {
+        let window = match self.live.browser_window(selector).await {
             Ok(window) => window,
             Err(error) => {
-                self.live.browser.detach();
+                if selector.is_none() {
+                    self.live.browser.detach();
+                }
                 return Err(error);
             }
         };
+        let explicit = selector.is_some();
+        if explicit {
+            self.live.bind(window.pid).await?;
+        }
+        // A selector must not activate an app that lacks a grant or an
+        // endpoint. Only a verified DevTools prompt can need focus earlier.
+        let focused_for_prompt = self.attach_window(window, explicit).await?;
+        if explicit && !focused_for_prompt && self.live.driver.check_focus(self.desktop).is_ok() {
+            self.live.driver.focus_window(window.id).await?;
+        }
+        Ok(())
+    }
+
+    // Returns whether setup already activated the requested window.
+    async fn attach_window(&mut self, window: discovery::Window, explicit: bool) -> Result<bool> {
         if self.live.browser.attached().is_some_and(|b| {
             b.driver.target.pid == window.pid
                 && b.window_id == window.id
                 && b.driver.target.verify().is_ok()
         }) {
             match self.refresh_tabs().await {
-                Ok(()) => return Ok(()),
+                Ok(()) => return Ok(false),
                 Err(e)
                     if matches!(
                         error_code(&e),
@@ -227,21 +293,31 @@ impl Host<'_> {
         }
         self.live.browser.detach();
         let mut driver = self.live.driver.clone();
-        if self.live.selected() != Some(window.pid) {
+        if !explicit && self.live.selected() != Some(window.pid) {
             driver.target = Arc::new(Target::select(window.pid)?);
         }
         let anchor = json!({"pid":window.pid,"window_id":window.id});
         let (mut data, mut reply) = self
             .send(&driver, "get_browser_state", anchor.clone())
             .await?;
-        if matches!(
-            data["refusal"]["code"].as_str(),
-            Some("browser_requires_setup" | "browser_consent_required")
-        ) {
-            let mut setup = anchor.clone();
-            setup["strategy"] = json!({"kind":"existing_profile"});
-            setup["delivery_mode"] = json!(self.delivery());
-            let (prep, receipt) = self.send(&driver, "browser_prepare", setup).await?;
+        let mut focused_for_prompt = false;
+        if needs_profile_setup(&data) {
+            let setup = super::profile_args(anchor.clone(), driver.foreground);
+            let (mut prep, mut receipt) = self.send(&driver, "browser_prepare", setup).await?;
+            if !driver.foreground && needs_prompt_focus(&prep, window.pid) {
+                driver.check_focus(self.desktop).map_err(|reason| Refusal {
+                    code: "background_unavailable".into(),
+                    message: format!(
+                        "The DevTools approval prompt needs this browser in front. {reason} Use computer, or ask the user to bring the browser forward."
+                    ),
+                })?;
+                driver.focus_window(window.id).await?;
+                focused_for_prompt = true;
+                // Only setup may use foreground delivery under --allow-foreground.
+                // Page actions keep the connection's original delivery mode.
+                let setup = super::profile_args(anchor.clone(), true);
+                (prep, receipt) = self.send(&driver, "browser_prepare", setup).await?;
+            }
             accepted(&receipt, &prep)?;
             ensure!(
                 prep["prepared"] == true,
@@ -271,7 +347,7 @@ impl Host<'_> {
             pinned,
             last_view: None,
         }));
-        Ok(())
+        Ok(focused_for_prompt)
     }
 
     pub(super) async fn refresh_tabs(&mut self) -> Result<()> {
@@ -333,6 +409,44 @@ impl Host<'_> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_a_matching_no_effects_preflight_can_trigger_automatic_focus() {
+        let data = json!({"refusal":{
+            "code":"background_unavailable",
+            "detail":{"browser_pid":12,"visible_effects":false,"alternative_delivery_mode":"foreground",
+                "background_attach_requires":"browser_window_on_another_space"}
+        }});
+        assert!(needs_prompt_focus(&data, 12));
+        assert!(!needs_prompt_focus(&data, 13));
+        for field in [
+            "background_attach_requires",
+            "browser_pid",
+            "visible_effects",
+            "alternative_delivery_mode",
+        ] {
+            let mut incomplete = data.clone();
+            incomplete["refusal"]["detail"]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            assert!(!needs_prompt_focus(&incomplete, 12));
+        }
+        let mut effect = data.clone();
+        effect["refusal"]["detail"]["visible_effects"] = json!(true);
+        assert!(!needs_prompt_focus(&effect, 12));
+        let mut denied = data;
+        denied["refusal"]["code"] = json!("browser_consent_required");
+        assert!(!needs_prompt_focus(&denied, 12));
+    }
+
+    #[test]
+    fn a_missing_helium_endpoint_preserves_setup_guidance_without_requesting_focus() {
+        let message = "Enable remote debugging at helium://inspect/#remote-debugging";
+        let data = json!({"refusal":{"code":"browser_requires_setup","message":message}});
+        assert!(!needs_prompt_focus(&data, 12));
+        assert_eq!(packed_advice(&data["refusal"]), None);
+    }
+
     fn tab(id: &str, active: bool) -> Tab {
         Tab {
             id: String::new(),
@@ -341,6 +455,32 @@ mod tests {
             url: String::new(),
             active: Some(active),
         }
+    }
+
+    #[test]
+    fn an_embedded_app_without_an_endpoint_cannot_use_existing_profile_setup() {
+        let mut data = json!({"refusal":{
+            "code":"browser_requires_setup",
+            "detail":{"reason":"embedded_application_endpoint_closed"}
+        }});
+        assert!(!needs_profile_setup(&data));
+        assert!(packed_advice(&data["refusal"])
+            .unwrap()
+            .contains("--remote-debugging-port=0"));
+        data["refusal"]["detail"] = json!({"attachment":"needs_setup"});
+        assert!(needs_profile_setup(&data));
+        data["refusal"]["code"] = json!("browser_consent_required");
+        assert!(needs_profile_setup(&data));
+    }
+
+    #[test]
+    fn only_an_attach_foreground_refusal_suggests_bringing_the_browser_forward() {
+        let mut refusal = json!({"code":"background_unavailable"});
+        assert_eq!(packed_advice(&refusal), None);
+        refusal["detail"] = json!({"background_attach_requires":"browser_window_on_another_space"});
+        assert!(packed_advice(&refusal).unwrap().contains("computer"));
+        refusal["code"] = json!("browser_requires_setup");
+        assert_eq!(packed_advice(&refusal), None);
     }
 
     #[test]

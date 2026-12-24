@@ -6,7 +6,7 @@
 //! - **Hit-test ("ax")**: the frontmost layer-0 window containing the point
 //!   (CGWindowList) names the owning process; `AXUIElementCopyElementAtPosition`
 //!   on that application's element finds the element, and
-//!   [`crate::pointer_shape_map`] maps its role (walking up to three generic
+//!   [`cua_driver_core::pointer_shape_map`] maps its role (walking up to three generic
 //!   parents). Window edges come from the same window's frame. The query goes
 //!   through the application element rather than the system-wide one so its
 //!   50 ms messaging timeout stays per element: setting a timeout on the
@@ -45,7 +45,7 @@ use crate::ax::bindings::{
     is_attribute_settable, kAXErrorSuccess, AXIsProcessTrusted, AXUIElementCopyElementAtPosition,
     AXUIElementCreateApplication, AXUIElementRef, AXUIElementSetMessagingTimeout,
 };
-use crate::pointer_shape_map::{is_generic_role, resolve_ax_chain, AxNode};
+use cua_driver_core::pointer_shape_map::{is_generic_role, resolve_ax_chain, AxNode};
 
 /// Per-element AX messaging timeout for the hit-test, in seconds.
 const AX_TIMEOUT_S: f32 = 0.05;

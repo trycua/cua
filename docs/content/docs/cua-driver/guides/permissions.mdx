@@ -54,7 +54,7 @@ What `standard` allows:
 | Upload, download, screenshot, record to validated paths | Allow |
 | Terminate a process this runtime launched | Allow (fingerprint rechecked) |
 | Attach to a logged-in Chromium profile | Needs `--grant existing-profile` or host approval |
-| Terminate a foreign process; raise an OS permission prompt from a tool; legacy page mutations; unknown risky operations | Deny |
+| Terminate a foreign process; raise an OS permission prompt from a tool; unknown risky operations | Deny |
 
 Input that would land on a macOS security or consent prompt (an administrator
 password sheet, a privacy "would like to access" alert, an Accessibility or
@@ -161,8 +161,8 @@ resources:
   A manifest that lists `resources.browser.origins` limits browser work to the bound tab tools.
   It checks `Page.navigate` destinations and refuses `Runtime.evaluate`,
   `Runtime.callFunctionOn` and `Page.navigateToHistoryEntry`.
-  Generic input and observation (`click`, `type_text`, `get_window_state`, `get_desktop_state`,
-  `page`, and similar) see whatever tab is open, so the runtime refuses to start with both. Run
+  Desktop tools such as `click`, `type_text`, `get_window_state`, and `get_desktop_state` can
+  access whichever tab is open, so the runtime refuses to start with both. Run
   browser work and desktop work in two runtimes, and scope the desktop one away from the browser
   with `desktop.display: false`. A standard runtime without a manifest can type into any window,
   which defeats another runtime's origin list.

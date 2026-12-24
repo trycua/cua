@@ -37,13 +37,10 @@ pub const UI_TREE_REVISION_ARG: &str = "ui_tree_revision";
 /// Actions that accept [`UI_TREE_REVISION_ARG`].
 pub const UI_TREE_REVISION_TOOLS: &[&str] = &[
     "click",
-    "double_click",
-    "right_click",
     "drag",
     "scroll",
     "type_text",
     "press_key",
-    "hotkey",
     "set_value",
 ];
 

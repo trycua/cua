@@ -18,7 +18,7 @@ mod schema;
 mod window;
 
 pub use apps::{AppList, Applications, Launch, WindowFilter};
-pub use observation::{append_summary_note, DesktopImage, WindowImage, WindowRead};
+pub use observation::{append_summary_note, DesktopImage, WindowImage, WindowRead, WindowView};
 pub use window::{menu_refusal, ActivateWindow, FrameReadback, Menu, WindowList};
 
 use crate::{

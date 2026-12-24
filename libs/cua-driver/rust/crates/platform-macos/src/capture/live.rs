@@ -76,10 +76,8 @@ fn start(
     let mode = WindowCaptureMode::LiveStream;
     let identity = current_window_capture_identity(window, mode)?;
     ensure!(identity.pid == i32::try_from(pid)?, "window owner changed");
-    ensure!(
-        window_stream_consented(|| has_verified_preview(window, identity.pid)),
-        "window stream needs direct capture consent"
-    );
+    let consented = || window_stream_consented(|| has_verified_preview(window, identity.pid));
+    ensure!(consented(), "window stream needs direct capture consent");
     let cached = lock_window_plan_cache().get_cloned_at(&(window, mode), Instant::now());
     let plan = match cached {
         Some(plan) if plan.identity == identity => plan,
@@ -148,6 +146,11 @@ fn start(
     ensure!(
         !ready.is_closed() && current_window_capture_identity(window, mode)? == identity,
         "window subscription expired"
+    );
+    // Building the filter can outlast the preview that allowed this stream.
+    ensure!(
+        consented(),
+        "window preview expired before the stream started"
     );
     stream
         .start_capture()

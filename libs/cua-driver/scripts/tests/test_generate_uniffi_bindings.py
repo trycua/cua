@@ -66,6 +66,9 @@ childProcess.spawnSync = (command, args, options) => {
   assert.equal(options.shell, undefined, "generator must preserve argument boundaries");
   appendFileSync(process.env.CUA_TEST_CALLS, JSON.stringify({ command, args, cwd: options.cwd }) + "\n");
   if (args[0] === "build") {
+    if (process.env.CUA_TEST_MODE === "spawn-error") {
+      return { status: null, error: new Error("test Cargo executable unavailable") };
+    }
     if (process.env.CUA_TEST_REAL_CARGO === "1") {
       return realSpawnSync(command, args, options);
     }
@@ -83,7 +86,9 @@ childProcess.spawnSync = (command, args, options) => {
       messages.push({ ...artifact, filenames: [process.env.CUA_TEST_LIBRARY + ".other.dll"] });
     }
     return {
-      status: process.env.CUA_TEST_MODE === "failed" ? 1 : 0,
+      status: process.env.CUA_TEST_MODE === "signalled" ? null
+        : process.env.CUA_TEST_MODE === "failed" ? 1 : 0,
+      signal: process.env.CUA_TEST_MODE === "signalled" ? "SIGTERM" : null,
       stdout: process.env.CUA_TEST_MODE === "malformed" ? "not JSON\n"
         : messages.map(message => JSON.stringify(message)).join("\n") + "\n",
     };
@@ -204,7 +209,16 @@ def test_both_generators_use_the_reported_artifact(
 
 
 @pytest.mark.parametrize(
-    "mode", ["failed", "no-artifact", "ambiguous", "malformed", "missing-library"]
+    "mode",
+    [
+        "failed",
+        "spawn-error",
+        "signalled",
+        "no-artifact",
+        "ambiguous",
+        "malformed",
+        "missing-library",
+    ],
 )
 def test_bad_build_never_falls_back_to_a_stale_library(tmp_path: Path, mode: str) -> None:
     script, library, environment, calls = _prepare_generator(tmp_path, layout="custom")

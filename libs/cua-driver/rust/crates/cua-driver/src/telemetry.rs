@@ -42,6 +42,13 @@ const DAILY_ROLLUP_INTERVAL_SECS: u64 = 24 * 60 * 60;
 const DAILY_FLUSH_RETRY_BACKOFF_SECS: u64 = 60 * 60;
 const DAILY_EVENT_CAP_PER_INSTALL: u32 = 10;
 const MAX_ROLLUP_MAP_KEYS: usize = 128;
+const ROLLUP_LOCK_RETRY_TIMEOUT: Duration = Duration::from_millis(50);
+const ROLLUP_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(2);
+const MAX_ROLLUP_FILE_BYTES: u64 = 64 * 1024;
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
 const HOME_SUBDIRECTORY: &str = ".cua-driver";
 const LEGACY_HOME_SUBDIRECTORY: &str = ".cua-driver-rs";
@@ -1518,50 +1525,92 @@ impl RollupCounts {
             && self.update_checks_unavailable == 0
     }
 
-    fn merge_from(&mut self, other: &Self) {
-        self.cli_commands_total = self
-            .cli_commands_total
-            .saturating_add(other.cli_commands_total);
-        self.cli_errors_total = self.cli_errors_total.saturating_add(other.cli_errors_total);
-        merge_bounded_map(&mut self.cli_commands, &other.cli_commands);
-        self.tool_calls_total = self.tool_calls_total.saturating_add(other.tool_calls_total);
-        self.tool_errors_total = self
-            .tool_errors_total
-            .saturating_add(other.tool_errors_total);
+    fn subtract_from(&mut self, flushed: &Self) {
+        let Self {
+            cli_commands_total,
+            cli_errors_total,
+            cli_commands,
+            tool_calls_total,
+            tool_errors_total,
+            computer_actions_total,
+            tool_calls,
+            transports,
+            modalities,
+            sessions_started,
+            sessions_ended,
+            sessions_explicit,
+            sessions_implicit,
+            mcp_sessions_started,
+            mcp_clients,
+            mcp_startups_total,
+            mcp_startup_errors,
+            serve_starts,
+            update_checks_total,
+            update_checks_available,
+            update_checks_unavailable,
+        } = flushed;
+        self.cli_commands_total = self.cli_commands_total.saturating_sub(*cli_commands_total);
+        self.cli_errors_total = self.cli_errors_total.saturating_sub(*cli_errors_total);
+        subtract_bounded_map(&mut self.cli_commands, cli_commands);
+        self.tool_calls_total = self.tool_calls_total.saturating_sub(*tool_calls_total);
+        self.tool_errors_total = self.tool_errors_total.saturating_sub(*tool_errors_total);
         self.computer_actions_total = self
             .computer_actions_total
-            .saturating_add(other.computer_actions_total);
-        merge_bounded_map(&mut self.tool_calls, &other.tool_calls);
-        merge_bounded_map(&mut self.transports, &other.transports);
-        merge_bounded_map(&mut self.modalities, &other.modalities);
-        self.sessions_started = self.sessions_started.saturating_add(other.sessions_started);
-        self.sessions_ended = self.sessions_ended.saturating_add(other.sessions_ended);
-        self.sessions_explicit = self
-            .sessions_explicit
-            .saturating_add(other.sessions_explicit);
-        self.sessions_implicit = self
-            .sessions_implicit
-            .saturating_add(other.sessions_implicit);
+            .saturating_sub(*computer_actions_total);
+        subtract_bounded_map(&mut self.tool_calls, tool_calls);
+        subtract_bounded_map(&mut self.transports, transports);
+        subtract_bounded_map(&mut self.modalities, modalities);
+        self.sessions_started = self.sessions_started.saturating_sub(*sessions_started);
+        self.sessions_ended = self.sessions_ended.saturating_sub(*sessions_ended);
+        self.sessions_explicit = self.sessions_explicit.saturating_sub(*sessions_explicit);
+        self.sessions_implicit = self.sessions_implicit.saturating_sub(*sessions_implicit);
         self.mcp_sessions_started = self
             .mcp_sessions_started
-            .saturating_add(other.mcp_sessions_started);
-        merge_bounded_map(&mut self.mcp_clients, &other.mcp_clients);
-        self.mcp_startups_total = self
-            .mcp_startups_total
-            .saturating_add(other.mcp_startups_total);
-        self.mcp_startup_errors = self
-            .mcp_startup_errors
-            .saturating_add(other.mcp_startup_errors);
-        self.serve_starts = self.serve_starts.saturating_add(other.serve_starts);
+            .saturating_sub(*mcp_sessions_started);
+        subtract_bounded_map(&mut self.mcp_clients, mcp_clients);
+        self.mcp_startups_total = self.mcp_startups_total.saturating_sub(*mcp_startups_total);
+        self.mcp_startup_errors = self.mcp_startup_errors.saturating_sub(*mcp_startup_errors);
+        self.serve_starts = self.serve_starts.saturating_sub(*serve_starts);
         self.update_checks_total = self
             .update_checks_total
-            .saturating_add(other.update_checks_total);
+            .saturating_sub(*update_checks_total);
         self.update_checks_available = self
             .update_checks_available
-            .saturating_add(other.update_checks_available);
+            .saturating_sub(*update_checks_available);
         self.update_checks_unavailable = self
             .update_checks_unavailable
-            .saturating_add(other.update_checks_unavailable);
+            .saturating_sub(*update_checks_unavailable);
+    }
+
+    fn clamp_maps(&mut self) {
+        let Self {
+            cli_commands,
+            tool_calls,
+            transports,
+            modalities,
+            mcp_clients,
+            cli_commands_total: _,
+            cli_errors_total: _,
+            tool_calls_total: _,
+            tool_errors_total: _,
+            computer_actions_total: _,
+            sessions_started: _,
+            sessions_ended: _,
+            sessions_explicit: _,
+            sessions_implicit: _,
+            mcp_sessions_started: _,
+            mcp_startups_total: _,
+            mcp_startup_errors: _,
+            serve_starts: _,
+            update_checks_total: _,
+            update_checks_available: _,
+            update_checks_unavailable: _,
+        } = self;
+        clamp_bounded_map(cli_commands);
+        clamp_bounded_map(tool_calls);
+        clamp_bounded_map(transports);
+        clamp_bounded_map(modalities);
+        clamp_bounded_map(mcp_clients);
     }
 }
 
@@ -1604,8 +1653,6 @@ impl Default for DailyRollupState {
 struct PendingRollupFlush {
     counts: RollupCounts,
     window_duration_secs: u64,
-    previous_window_started: Option<u64>,
-    previous_last_flush: Option<u64>,
 }
 
 impl DailyRollupState {
@@ -1679,35 +1726,142 @@ fn increment_bounded_map(map: &mut BTreeMap<String, u64>, key: &str, delta: u64)
         *entry = entry.saturating_add(delta);
         return;
     }
-    if map.len() < MAX_ROLLUP_MAP_KEYS {
+    // Reserve one slot for `"other"` so the map never exceeds MAX_ROLLUP_MAP_KEYS.
+    let can_insert_key = if key == "other" || map.contains_key("other") {
+        map.len() < MAX_ROLLUP_MAP_KEYS
+    } else {
+        map.len() + 1 < MAX_ROLLUP_MAP_KEYS
+    };
+    if can_insert_key {
         map.insert(key.to_owned(), delta);
+    } else if map.len() >= MAX_ROLLUP_MAP_KEYS && !map.contains_key("other") {
+        let mut overflow = delta;
+        while map.len() >= MAX_ROLLUP_MAP_KEYS {
+            if let Some((_, value)) = map.pop_last() {
+                overflow = overflow.saturating_add(value);
+            }
+        }
+        map.insert("other".to_owned(), overflow);
     } else {
         let entry = map.entry("other".to_owned()).or_insert(0);
         *entry = entry.saturating_add(delta);
     }
 }
 
-fn merge_bounded_map(target: &mut BTreeMap<String, u64>, source: &BTreeMap<String, u64>) {
-    for (key, value) in source {
-        increment_bounded_map(target, key, *value);
+fn clamp_bounded_map(map: &mut BTreeMap<String, u64>) {
+    let needs_clamp = map.len() > MAX_ROLLUP_MAP_KEYS
+        || (map.len() == MAX_ROLLUP_MAP_KEYS && !map.contains_key("other"))
+        || map.values().any(|value| *value == 0);
+    if !needs_clamp {
+        return;
+    }
+    let mut clamped = BTreeMap::new();
+    for (key, value) in std::mem::take(map) {
+        increment_bounded_map(&mut clamped, &key, value);
+    }
+    *map = clamped;
+}
+
+fn subtract_bounded_map(target: &mut BTreeMap<String, u64>, flushed: &BTreeMap<String, u64>) {
+    for (key, amount) in flushed {
+        if *amount == 0 {
+            continue;
+        }
+        if let Some(entry) = target.get_mut(key) {
+            *entry = entry.saturating_sub(*amount);
+            if *entry == 0 {
+                target.remove(key);
+            }
+        }
     }
 }
 
-fn read_rollup_state(home: &Path) -> DailyRollupState {
+fn load_rollup_state(home: &Path) -> Result<DailyRollupState, String> {
+    use std::io::Read as _;
+
     let path = home.join(ROLLUP_FILE_NAME);
-    let Ok(contents) = std::fs::read_to_string(path) else {
-        return DailyRollupState::default();
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = match options.open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(DailyRollupState::default());
+        }
+        Err(error) => {
+            return Err(format!("failed to open {}: {error}", path.display()));
+        }
     };
-    serde_json::from_str::<DailyRollupState>(&contents)
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("failed to inspect {}: {error}", path.display()))?;
+    if is_symlink_or_reparse(&metadata) || !metadata.file_type().is_file() {
+        return Err(format!(
+            "refusing to read telemetry rollup from non-regular path {}",
+            path.display()
+        ));
+    }
+    if metadata.len() > MAX_ROLLUP_FILE_BYTES {
+        return Err(format!(
+            "refusing to read oversized telemetry rollup ({} bytes)",
+            metadata.len()
+        ));
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_ROLLUP_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("failed to read {}: {error}", path.display()))?;
+    if bytes.len() as u64 > MAX_ROLLUP_FILE_BYTES {
+        return Err(format!(
+            "refusing to read oversized telemetry rollup (>{MAX_ROLLUP_FILE_BYTES} bytes)"
+        ));
+    }
+    Ok(serde_json::from_slice::<DailyRollupState>(&bytes)
         .map(|mut state| {
             state.version = ROLLUP_STATE_VERSION;
+            state.counts.clamp_maps();
             state
         })
-        .unwrap_or_default()
+        .unwrap_or_default())
+}
+
+#[cfg(test)]
+fn read_rollup_state(home: &Path) -> DailyRollupState {
+    load_rollup_state(home).unwrap_or_default()
 }
 
 fn write_rollup_state(home: &Path, state: &DailyRollupState) -> Result<(), String> {
     write_json_atomic(&home.join(ROLLUP_FILE_NAME), state)
+}
+
+fn try_lock_bounded(
+    file: &File,
+    timeout: Duration,
+    interval: Duration,
+) -> Result<bool, std::io::Error> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(true),
+            Err(TryLockError::WouldBlock) => {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    return Ok(false);
+                }
+                std::thread::sleep((deadline - now).min(interval));
+            }
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+    }
 }
 
 fn with_rollup_lock<R>(home: &Path, operation: impl FnOnce() -> R) -> Option<R> {
@@ -1718,20 +1872,35 @@ fn with_rollup_lock<R>(home: &Path, operation: impl FnOnce() -> R) -> Option<R> 
             return None;
         }
     };
-    if let Err(error) = lock.lock() {
-        debug_log(format_args!("failed to lock telemetry rollup: {error}"));
-        return None;
+    match try_lock_bounded(&lock, ROLLUP_LOCK_RETRY_TIMEOUT, ROLLUP_LOCK_RETRY_INTERVAL) {
+        Ok(true) => Some(operation()),
+        Ok(false) => {
+            debug_log(format_args!("telemetry rollup lock busy; skipping update"));
+            None
+        }
+        Err(error) => {
+            debug_log(format_args!("failed to lock telemetry rollup: {error}"));
+            None
+        }
     }
-    Some(operation())
 }
 
 fn has_daily_budget_available(home: &Path, now: u64) -> bool {
-    with_rollup_lock(home, || read_rollup_state(home).has_budget(now)).unwrap_or(false)
+    with_rollup_lock(home, || {
+        load_rollup_state(home).is_ok_and(|state| state.has_budget(now))
+    })
+    .unwrap_or(false)
 }
 
 fn reserve_daily_budget(home: &Path, now: u64) -> bool {
     with_rollup_lock(home, || {
-        let mut state = read_rollup_state(home);
+        let mut state = match load_rollup_state(home) {
+            Ok(state) => state,
+            Err(error) => {
+                debug_log(format_args!("failed to read telemetry budget: {error}"));
+                return false;
+            }
+        };
         if !state.try_reserve_budget(now) {
             return false;
         }
@@ -1750,24 +1919,27 @@ fn update_rollup_and_claim_flush(
     mutate: impl FnOnce(&mut RollupCounts),
 ) -> Option<PendingRollupFlush> {
     with_rollup_lock(home, || {
-        let mut state = read_rollup_state(home);
+        let mut state = match load_rollup_state(home) {
+            Ok(state) => state,
+            Err(error) => {
+                debug_log(format_args!("failed to read telemetry rollup: {error}"));
+                return None;
+            }
+        };
         mutate(&mut state.counts);
         if state.window_started_epoch_secs.is_none() && !state.counts.is_empty() {
             state.window_started_epoch_secs = Some(now);
         }
+        // Keep counts and last_flush_epoch_secs intact until HTTP 2xx confirms
+        // delivery so cli::exit or shutdown timeouts never drop accumulated data.
         let pending = if state.flush_due(now) && state.try_reserve_budget(now) {
-            let previous_window_started = state.window_started_epoch_secs.take();
-            let previous_last_flush = state.last_flush_epoch_secs;
-            let window_duration_secs =
-                previous_window_started.map_or(0, |started| now.saturating_sub(started));
-            let counts = std::mem::take(&mut state.counts);
-            state.last_flush_epoch_secs = Some(now);
+            let window_duration_secs = state
+                .window_started_epoch_secs
+                .map_or(0, |started| now.saturating_sub(started));
             state.last_flush_attempt_epoch_secs = Some(now);
             Some(PendingRollupFlush {
-                counts,
+                counts: state.counts.clone(),
                 window_duration_secs,
-                previous_window_started,
-                previous_last_flush,
             })
         } else {
             None
@@ -1781,26 +1953,33 @@ fn update_rollup_and_claim_flush(
     .flatten()
 }
 
-fn restore_failed_flush(home: &Path, pending: &PendingRollupFlush, attempt_now: u64) {
+fn commit_rollup_flush(home: &Path, pending: &PendingRollupFlush, attempt_now: u64) {
     let _ = with_rollup_lock(home, || {
-        let mut state = read_rollup_state(home);
-        state.counts.merge_from(&pending.counts);
-        state.window_started_epoch_secs = match (
-            state.window_started_epoch_secs,
-            pending.previous_window_started,
-        ) {
-            (Some(current), Some(previous)) => Some(current.min(previous)),
-            (Some(current), None) => Some(current),
-            (None, Some(previous)) => Some(previous),
-            (None, None) => None,
+        let mut state = match load_rollup_state(home) {
+            Ok(state) => state,
+            Err(error) => {
+                debug_log(format_args!(
+                    "failed to read telemetry rollup after delivery: {error}"
+                ));
+                return;
+            }
         };
-        if state.last_flush_epoch_secs == Some(attempt_now) {
-            state.last_flush_epoch_secs = pending.previous_last_flush;
+        // Ignore stale or duplicate confirmations (for example after reset-id
+        // or after a later retry attempt claimed a superset of counts).
+        if state.last_flush_attempt_epoch_secs != Some(attempt_now) {
+            return;
         }
-        state.last_flush_attempt_epoch_secs = Some(attempt_now);
+        state.counts.subtract_from(&pending.counts);
+        state.last_flush_epoch_secs = Some(attempt_now);
+        state.last_flush_attempt_epoch_secs = None;
+        state.window_started_epoch_secs = if state.counts.is_empty() {
+            None
+        } else {
+            Some(attempt_now)
+        };
         if let Err(error) = write_rollup_state(home, &state) {
             debug_log(format_args!(
-                "failed to restore telemetry rollup after delivery error: {error}"
+                "failed to commit telemetry rollup after delivery: {error}"
             ));
         }
     });
@@ -1904,9 +2083,9 @@ where
     let properties = daily_summary_properties(&pending.counts, pending.window_duration_secs);
     let payload = build_payload(event::DAILY_SUMMARY, &properties, identity, transport);
     if post_success(post, &payload, event::DAILY_SUMMARY) {
+        commit_rollup_flush(home, &pending, now);
         true
     } else {
-        restore_failed_flush(home, &pending, now);
         false
     }
 }
@@ -2287,8 +2466,8 @@ fn spawn_payload(event_name: &'static str, payload: Value) {
 fn spawn_rollup_payload(home: PathBuf, pending: PendingRollupFlush, now: u64, payload: Value) {
     dispatch_background_task(move || {
         let mut poster = post_to_posthog;
-        if !post_success(&mut poster, &payload, event::DAILY_SUMMARY) {
-            restore_failed_flush(&home, &pending, now);
+        if post_success(&mut poster, &payload, event::DAILY_SUMMARY) {
+            commit_rollup_flush(&home, &pending, now);
         }
     });
 }
@@ -2411,26 +2590,93 @@ fn persisted_enabled() -> Option<bool> {
         .and_then(Value::as_bool)
 }
 
+fn is_symlink_or_reparse(metadata: &std::fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        if (metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn reject_symlink_or_non_regular_dest(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if is_symlink_or_reparse(&metadata) || !metadata.file_type().is_file() {
+                return Err(format!(
+                    "refusing to write telemetry file at non-regular path {}",
+                    path.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("failed to inspect {}: {error}", path.display())),
+    }
+}
+
 fn write_json_atomic<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or_else(|| "invalid config path".to_owned())?;
     std::fs::create_dir_all(parent)
         .map_err(|error| format!("failed to create {}: {error}", parent.display()))?;
+    reject_symlink_or_non_regular_dest(path)?;
     let temporary = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4()));
     let json = serde_json::to_vec_pretty(value).map_err(|error| error.to_string())?;
+    let mut created_temporary = false;
     let result = (|| {
-        std::fs::write(&temporary, json)
-            .map_err(|error| format!("failed to write {}: {error}", temporary.display()))?;
-        #[cfg(windows)]
-        if path.exists() {
-            std::fs::remove_file(path)
-                .map_err(|error| format!("failed to replace {}: {error}", path.display()))?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let mut file = options
+            .open(&temporary)
+            .map_err(|error| format!("failed to create {}: {error}", temporary.display()))?;
+        created_temporary = true;
+        file.write_all(&json)
+            .map_err(|error| format!("failed to write {}: {error}", temporary.display()))?;
+        file.flush()
+            .map_err(|error| format!("failed to write {}: {error}", temporary.display()))?;
+        drop(file);
+        #[cfg(windows)]
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) => {
+                if is_symlink_or_reparse(&metadata) || !metadata.file_type().is_file() {
+                    return Err(format!(
+                        "refusing to write telemetry file at non-regular path {}",
+                        path.display()
+                    ));
+                }
+                std::fs::remove_file(path)
+                    .map_err(|error| format!("failed to replace {}: {error}", path.display()))?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!("failed to replace {}: {error}", path.display()));
+            }
+        }
+        #[cfg(not(windows))]
+        reject_symlink_or_non_regular_dest(path)?;
         std::fs::rename(&temporary, path)
             .map_err(|error| format!("failed to replace {}: {error}", path.display()))
     })();
-    if result.is_err() {
+    if result.is_err() && created_temporary {
         let _ = std::fs::remove_file(&temporary);
     }
     result
@@ -2456,13 +2702,36 @@ fn write_marker(path: &Path) -> Result<(), String> {
 fn open_lock_file(home: &Path, name: &str) -> Result<File, String> {
     std::fs::create_dir_all(home)
         .map_err(|error| format!("failed to create {}: {error}", home.display()))?;
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(home.join(name))
-        .map_err(|error| format!("failed to open telemetry state lock: {error}"))
+    let path = home.join(name);
+    #[cfg(windows)]
+    reject_symlink_or_non_regular_dest(&path)?;
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options
+        .open(&path)
+        .map_err(|error| format!("failed to open telemetry state lock: {error}"))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("failed to inspect telemetry state lock: {error}"))?;
+    if is_symlink_or_reparse(&metadata) || !metadata.file_type().is_file() {
+        return Err(format!(
+            "refusing to use non-regular telemetry state lock {}",
+            path.display()
+        ));
+    }
+    Ok(file)
 }
 
 fn try_lifecycle_lock(home: &Path) -> Option<File> {
@@ -3276,6 +3545,8 @@ mod tests {
             assert!(read_install_id().is_none());
             assert!(!home.join(INSTALLATION_RECORDED_FILE_NAME).exists());
             assert!(!home.join(ROLLUP_FILE_NAME).exists());
+            assert!(home.join(TELEMETRY_IDENTITY_LOCK_FILE_NAME).exists());
+            assert!(home.join(ROLLUP_LOCK_FILE_NAME).exists());
         });
     }
 
@@ -4182,9 +4453,55 @@ mod tests {
             for index in 0..(MAX_ROLLUP_MAP_KEYS + 20) {
                 increment_bounded_map(&mut map, &format!("tool_{index}"), 1);
             }
-            assert!(map.len() <= MAX_ROLLUP_MAP_KEYS + 1);
+            assert_eq!(map.len(), MAX_ROLLUP_MAP_KEYS);
             assert_eq!(map.values().sum::<u64>(), (MAX_ROLLUP_MAP_KEYS + 20) as u64);
-            assert_eq!(map.get("other"), Some(&20));
+            assert_eq!(map.get("other"), Some(&21));
+
+            // Even if a caller supplies MAX_ROLLUP_MAP_KEYS keys without "other",
+            // incrementing another key folds overflow into "other" within the cap.
+            let mut full_without_other = BTreeMap::new();
+            for index in 0..MAX_ROLLUP_MAP_KEYS {
+                full_without_other.insert(format!("k_{index:03}"), 1);
+            }
+            increment_bounded_map(&mut full_without_other, "extra", 5);
+            assert_eq!(full_without_other.len(), MAX_ROLLUP_MAP_KEYS);
+            assert_eq!(full_without_other.get("other"), Some(&6));
+            assert_eq!(
+                full_without_other.values().sum::<u64>(),
+                (MAX_ROLLUP_MAP_KEYS + 5) as u64
+            );
+
+            // Deserializing an oversized map on disk clamps to MAX_ROLLUP_MAP_KEYS
+            // and drops zero-valued entries while preserving the total count.
+            let mut raw_state = DailyRollupState::default();
+            for index in 0..(MAX_ROLLUP_MAP_KEYS + 40) {
+                raw_state
+                    .counts
+                    .tool_calls
+                    .insert(format!("t{index:03}"), 2);
+            }
+            raw_state.counts.tool_calls.insert("zero_tool".into(), 0);
+            std::fs::write(
+                home.join(ROLLUP_FILE_NAME),
+                serde_json::to_vec(&raw_state).unwrap(),
+            )
+            .unwrap();
+            let loaded = read_rollup_state(&home);
+            assert_eq!(loaded.counts.tool_calls.len(), MAX_ROLLUP_MAP_KEYS);
+            assert!(loaded.counts.tool_calls.contains_key("other"));
+            assert!(!loaded.counts.tool_calls.contains_key("zero_tool"));
+            assert_eq!(
+                loaded.counts.tool_calls.values().sum::<u64>(),
+                ((MAX_ROLLUP_MAP_KEYS + 40) * 2) as u64
+            );
+
+            // Oversized files exceeding MAX_ROLLUP_FILE_BYTES fail closed.
+            let mut oversized = vec![b' '; (MAX_ROLLUP_FILE_BYTES as usize) + 16];
+            oversized[0] = b'{';
+            oversized[1] = b'}';
+            std::fs::write(home.join(ROLLUP_FILE_NAME), &oversized).unwrap();
+            assert!(load_rollup_state(&home).is_err());
+            assert_eq!(read_rollup_state(&home), DailyRollupState::default());
 
             std::fs::write(home.join(ROLLUP_FILE_NAME), "{not-valid-json").unwrap();
             assert!(
@@ -4236,12 +4553,23 @@ mod tests {
                     let home = Arc::clone(&home);
                     std::thread::spawn(move || {
                         for _ in 0..10 {
-                            assert!(update_rollup_and_claim_flush(
-                                home.as_ref(),
-                                1_700_000_000,
-                                |counts| counts.cli_commands_total += 1,
-                            )
-                            .is_none());
+                            let deadline = Instant::now() + Duration::from_secs(10);
+                            let mut applied = false;
+                            while !applied {
+                                assert!(
+                                    Instant::now() < deadline,
+                                    "timed out waiting to apply concurrent rollup increment"
+                                );
+                                assert!(update_rollup_and_claim_flush(
+                                    home.as_ref(),
+                                    1_700_000_000,
+                                    |counts| {
+                                        counts.cli_commands_total += 1;
+                                        applied = true;
+                                    },
+                                )
+                                .is_none());
+                            }
                         }
                     })
                 })
@@ -4253,6 +4581,367 @@ mod tests {
                 read_rollup_state(home.as_ref()).counts.cli_commands_total,
                 80
             );
+        });
+    }
+
+    #[test]
+    fn rollup_update_skips_promptly_when_lock_is_held() {
+        let _guard = env_lock();
+        with_isolated_home(|root| {
+            let home = root.join(HOME_SUBDIRECTORY);
+            std::fs::create_dir_all(&home).unwrap();
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let lock_home = home.clone();
+            let holder = std::thread::spawn(move || {
+                let lock = open_lock_file(&lock_home, ROLLUP_LOCK_FILE_NAME).unwrap();
+                lock.lock().unwrap();
+                ready_tx.send(()).unwrap();
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            });
+            ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            let started = Instant::now();
+            let mut mutated = false;
+            let pending = update_rollup_and_claim_flush(&home, 1_700_000_000, |counts| {
+                mutated = true;
+                counts.cli_commands_total += 1;
+            });
+            let elapsed = started.elapsed();
+
+            let _ = release_tx.send(());
+            holder.join().unwrap();
+
+            assert!(pending.is_none());
+            assert!(!mutated);
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "expected bounded non-blocking lock attempt, took {elapsed:?}"
+            );
+            assert!(!home.join(ROLLUP_FILE_NAME).exists());
+
+            // Once the lock is released, subsequent updates succeed normally.
+            assert!(
+                update_rollup_and_claim_flush(&home, 1_700_000_000, |counts| {
+                    counts.cli_commands_total += 1;
+                })
+                .is_none()
+            );
+            assert_eq!(read_rollup_state(&home).counts.cli_commands_total, 1);
+        });
+    }
+
+    #[test]
+    fn rollup_counts_persist_until_confirmed_2xx_and_preserve_in_flight_increments() {
+        let _guard = env_lock();
+        with_isolated_home(|root| {
+            let home = root.join(HOME_SUBDIRECTORY);
+            std::fs::create_dir_all(&home).unwrap();
+            let identity = InstallationIdentity {
+                id: uuid::Uuid::new_v4().to_string(),
+                persisted: true,
+            };
+            let t0 = 1_700_000_000u64;
+            let t1 = t0 + DAILY_ROLLUP_INTERVAL_SECS;
+
+            assert!(update_rollup_and_claim_flush(&home, t0, |counts| {
+                counts.cli_commands_total += 3;
+                increment_bounded_map(&mut counts.cli_commands, "call", 3);
+                counts.tool_calls_total += 2;
+                increment_bounded_map(&mut counts.tool_calls, "click", 2);
+            })
+            .is_none());
+
+            // Claim a flush and simulate process exit/timeout before any HTTP response.
+            let aborted = update_rollup_and_claim_flush(&home, t1, |counts| {
+                counts.cli_commands_total += 2;
+                increment_bounded_map(&mut counts.cli_commands, "call", 2);
+            })
+            .expect("flush must be claimed after 24h");
+            assert_eq!(aborted.counts.cli_commands_total, 5);
+            assert_eq!(aborted.counts.cli_commands.get("call"), Some(&5));
+            drop(aborted);
+
+            let after_abort = read_rollup_state(&home);
+            assert_eq!(after_abort.counts.cli_commands_total, 5);
+            assert_eq!(after_abort.counts.cli_commands.get("call"), Some(&5));
+            assert_eq!(after_abort.counts.tool_calls_total, 2);
+            assert_eq!(after_abort.counts.tool_calls.get("click"), Some(&2));
+            assert_eq!(after_abort.last_flush_epoch_secs, None);
+            assert_eq!(after_abort.last_flush_attempt_epoch_secs, Some(t1));
+            assert_eq!(after_abort.window_started_epoch_secs, Some(t0));
+            assert_eq!(after_abort.budget_events_sent, 1);
+
+            // Within the 1h retry backoff, new increments accumulate without re-claiming.
+            assert!(update_rollup_and_claim_flush(&home, t1 + 60, |counts| {
+                counts.cli_commands_total += 1;
+            })
+            .is_none());
+            assert_eq!(read_rollup_state(&home).counts.cli_commands_total, 6);
+
+            // Non-2xx response leaves all counts intact and advances attempt timestamp only.
+            let t2 = t1 + DAILY_FLUSH_RETRY_BACKOFF_SECS;
+            assert!(!record_rollup_for_identity_with(
+                &home,
+                &identity,
+                Transport::Cli,
+                t2,
+                |counts| counts.cli_commands_total += 1,
+                &mut |_| Ok(500),
+            ));
+            let after_error = read_rollup_state(&home);
+            assert_eq!(after_error.counts.cli_commands_total, 7);
+            assert_eq!(after_error.last_flush_epoch_secs, None);
+            assert_eq!(after_error.last_flush_attempt_epoch_secs, Some(t2));
+            assert_eq!(after_error.budget_events_sent, 2);
+
+            // After backoff expires, claim flush and record concurrent increments during flight.
+            let t3 = t2 + DAILY_FLUSH_RETRY_BACKOFF_SECS;
+            let in_flight = update_rollup_and_claim_flush(&home, t3, |counts| {
+                counts.cli_commands_total += 1;
+                increment_bounded_map(&mut counts.cli_commands, "call", 1);
+            })
+            .expect("flush must be claimed after backoff");
+            assert_eq!(in_flight.counts.cli_commands_total, 8);
+            assert_eq!(in_flight.counts.cli_commands.get("call"), Some(&6));
+
+            assert!(update_rollup_and_claim_flush(&home, t3 + 1, |counts| {
+                counts.cli_commands_total += 4;
+                increment_bounded_map(&mut counts.cli_commands, "call", 1);
+                increment_bounded_map(&mut counts.cli_commands, "status", 3);
+                counts.tool_calls_total += 1;
+                increment_bounded_map(&mut counts.tool_calls, "type_text", 1);
+            })
+            .is_none());
+
+            // Confirming 2xx subtracts only the claimed snapshot and removes zeroed keys.
+            commit_rollup_flush(&home, &in_flight, t3);
+            let after_commit = read_rollup_state(&home);
+            assert_eq!(after_commit.counts.cli_commands_total, 4);
+            assert_eq!(after_commit.counts.cli_commands.get("call"), Some(&1));
+            assert_eq!(after_commit.counts.cli_commands.get("status"), Some(&3));
+            assert_eq!(after_commit.counts.tool_calls_total, 1);
+            assert!(!after_commit.counts.tool_calls.contains_key("click"));
+            assert_eq!(after_commit.counts.tool_calls.get("type_text"), Some(&1));
+            assert_eq!(after_commit.last_flush_epoch_secs, Some(t3));
+            assert_eq!(after_commit.last_flush_attempt_epoch_secs, None);
+            assert_eq!(after_commit.window_started_epoch_secs, Some(t3));
+
+            // Duplicate confirmation is a no-op.
+            commit_rollup_flush(&home, &in_flight, t3);
+            assert_eq!(read_rollup_state(&home).counts.cli_commands_total, 4);
+
+            // reset-id while a flush is in flight ignores the stale 2xx confirmation.
+            let t4 = t3 + DAILY_ROLLUP_INTERVAL_SECS;
+            let stale = update_rollup_and_claim_flush(&home, t4, |counts| {
+                counts.cli_commands_total += 1;
+            })
+            .expect("flush due after 24h");
+            reset_id_in_homes(&home, None).unwrap();
+            assert!(!home.join(ROLLUP_FILE_NAME).exists());
+            commit_rollup_flush(&home, &stale, t4);
+            assert!(!home.join(ROLLUP_FILE_NAME).exists());
+            assert!(update_rollup_and_claim_flush(&home, t4 + 1, |counts| {
+                counts.cli_commands_total += 2;
+            })
+            .is_none());
+            commit_rollup_flush(&home, &stale, t4);
+            assert_eq!(read_rollup_state(&home).counts.cli_commands_total, 2);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollup_refuses_symlinks_and_fifos_and_sets_private_mode() {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::{symlink, FileTypeExt as _, PermissionsExt as _};
+
+        let _guard = env_lock();
+        let has_temp_files = |dir: &Path| {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .any(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
+        };
+        let identity = InstallationIdentity {
+            id: uuid::Uuid::new_v4().to_string(),
+            persisted: true,
+        };
+        let t0 = 1_700_000_000u64;
+        let t1 = t0 + DAILY_ROLLUP_INTERVAL_SECS;
+        let mut due_state = DailyRollupState {
+            window_started_epoch_secs: Some(t0),
+            ..DailyRollupState::default()
+        };
+        due_state.counts.cli_commands_total = 99;
+        let due_json = serde_json::to_vec(&due_state).unwrap();
+
+        with_isolated_home(|root| {
+            // 1. Existing symlink at .telemetry_rollup.lock
+            let home1 = root.join("case-lock-existing");
+            std::fs::create_dir_all(&home1).unwrap();
+            let lock_target = root.join("lock-target.txt");
+            std::fs::write(&lock_target, b"keep-lock-target").unwrap();
+            symlink(&lock_target, home1.join(ROLLUP_LOCK_FILE_NAME)).unwrap();
+            assert!(open_lock_file(&home1, ROLLUP_LOCK_FILE_NAME).is_err());
+            assert!(!has_daily_budget_available(&home1, t1));
+            assert!(!reserve_daily_budget(&home1, t1));
+            let mut posts = 0usize;
+            assert!(!record_rollup_for_identity_with(
+                &home1,
+                &identity,
+                Transport::Cli,
+                t1,
+                |counts| counts.cli_commands_total += 1,
+                &mut |_| {
+                    posts += 1;
+                    Ok(200)
+                },
+            ));
+            assert_eq!(posts, 0);
+            assert_eq!(std::fs::read(&lock_target).unwrap(), b"keep-lock-target");
+            assert!(home1
+                .join(ROLLUP_LOCK_FILE_NAME)
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert!(!has_temp_files(&home1));
+
+            // 2. Dangling symlink at .telemetry_rollup.lock
+            let home2 = root.join("case-lock-dangling");
+            std::fs::create_dir_all(&home2).unwrap();
+            let missing_lock_target = root.join("missing-lock-target.txt");
+            symlink(&missing_lock_target, home2.join(ROLLUP_LOCK_FILE_NAME)).unwrap();
+            assert!(open_lock_file(&home2, ROLLUP_LOCK_FILE_NAME).is_err());
+            assert!(!record_rollup_for_identity_with(
+                &home2,
+                &identity,
+                Transport::Cli,
+                t1,
+                |counts| counts.cli_commands_total += 1,
+                &mut |_| {
+                    posts += 1;
+                    Ok(200)
+                },
+            ));
+            assert_eq!(posts, 0);
+            assert!(missing_lock_target.symlink_metadata().is_err());
+            assert!(home2
+                .join(ROLLUP_LOCK_FILE_NAME)
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink());
+
+            // 3. Existing symlink at telemetry_rollup.json (pointing to flush-due state)
+            let home3 = root.join("case-rollup-existing");
+            std::fs::create_dir_all(&home3).unwrap();
+            let rollup_target = root.join("rollup-target.json");
+            std::fs::write(&rollup_target, &due_json).unwrap();
+            symlink(&rollup_target, home3.join(ROLLUP_FILE_NAME)).unwrap();
+            assert!(load_rollup_state(&home3).is_err());
+            assert!(write_json_atomic(&home3.join(ROLLUP_FILE_NAME), &due_state).is_err());
+            assert!(!has_daily_budget_available(&home3, t1));
+            assert!(!reserve_daily_budget(&home3, t1));
+            assert!(!record_rollup_for_identity_with(
+                &home3,
+                &identity,
+                Transport::Cli,
+                t1,
+                |counts| counts.cli_commands_total += 1,
+                &mut |_| {
+                    posts += 1;
+                    Ok(200)
+                },
+            ));
+            assert_eq!(posts, 0);
+            assert_eq!(std::fs::read(&rollup_target).unwrap(), due_json);
+            assert!(home3
+                .join(ROLLUP_FILE_NAME)
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert!(!has_temp_files(&home3));
+
+            // 4. Dangling symlink at telemetry_rollup.json
+            let home4 = root.join("case-rollup-dangling");
+            std::fs::create_dir_all(&home4).unwrap();
+            let missing_rollup_target = root.join("missing-rollup-target.json");
+            symlink(&missing_rollup_target, home4.join(ROLLUP_FILE_NAME)).unwrap();
+            assert!(load_rollup_state(&home4).is_err());
+            assert!(write_json_atomic(&home4.join(ROLLUP_FILE_NAME), &due_state).is_err());
+            assert!(!record_rollup_for_identity_with(
+                &home4,
+                &identity,
+                Transport::Cli,
+                t1,
+                |counts| counts.cli_commands_total += 1,
+                &mut |_| {
+                    posts += 1;
+                    Ok(200)
+                },
+            ));
+            assert_eq!(posts, 0);
+            assert!(missing_rollup_target.symlink_metadata().is_err());
+            assert!(home4
+                .join(ROLLUP_FILE_NAME)
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert!(!has_temp_files(&home4));
+
+            // 5. FIFOs at telemetry_rollup.json and .telemetry_rollup.lock fail closed without blocking
+            let home5 = root.join("case-fifo");
+            std::fs::create_dir_all(&home5).unwrap();
+            let rollup_fifo = home5.join(ROLLUP_FILE_NAME);
+            let c_rollup_fifo = std::ffi::CString::new(rollup_fifo.as_os_str().as_bytes()).unwrap();
+            assert_eq!(
+                unsafe { libc::mkfifo(c_rollup_fifo.as_ptr(), 0o600 as libc::mode_t) },
+                0
+            );
+            assert!(load_rollup_state(&home5).is_err());
+            assert!(write_json_atomic(&rollup_fifo, &due_state).is_err());
+            assert!(rollup_fifo
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_fifo());
+            assert!(!has_temp_files(&home5));
+
+            let lock_fifo = home5.join(ROLLUP_LOCK_FILE_NAME);
+            let c_lock_fifo = std::ffi::CString::new(lock_fifo.as_os_str().as_bytes()).unwrap();
+            assert_eq!(
+                unsafe { libc::mkfifo(c_lock_fifo.as_ptr(), 0o600 as libc::mode_t) },
+                0
+            );
+            assert!(open_lock_file(&home5, ROLLUP_LOCK_FILE_NAME).is_err());
+            assert!(lock_fifo.symlink_metadata().unwrap().file_type().is_fifo());
+
+            // 6. Newly created lock and rollup files use 0600 permissions
+            let home6 = root.join("case-mode");
+            assert!(update_rollup_and_claim_flush(&home6, t0, |counts| {
+                counts.cli_commands_total += 1;
+            })
+            .is_none());
+            let lock_mode = home6
+                .join(ROLLUP_LOCK_FILE_NAME)
+                .symlink_metadata()
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let rollup_mode = home6
+                .join(ROLLUP_FILE_NAME)
+                .symlink_metadata()
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(lock_mode, 0o600);
+            assert_eq!(rollup_mode, 0o600);
         });
     }
 

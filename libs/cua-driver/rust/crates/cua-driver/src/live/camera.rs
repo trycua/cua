@@ -594,6 +594,7 @@ async fn read_preview(
     settings.apply(&mut args);
     let result = call(driver, "get_window_state", args).await?;
     let data = structured(&result)?;
+    ensure!(data["status"] != "refused", "{}", result.text);
     ensure!(data["display_only"] == true, "preview unavailable");
     if let Some(watch) = watch.filter(|_| !result.is_error) {
         watch.observe(driver, window, &data).await;
@@ -996,5 +997,32 @@ mod tests {
                 .to_string(),
             "verification stream ended"
         );
+    }
+
+    #[tokio::test]
+    async fn a_refused_preview_reports_the_drivers_reason() {
+        let sdk = crate::sdk_adapter::host_driver();
+        // The driver refuses its own process. `sort` waits on its open stdin.
+        let mut app = std::process::Command::new("sort")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let target = crate::live::target::Target::bind(app.id()).unwrap();
+        let mut driver = Driver::new(sdk.clone(), target, crate::live::Grant::default());
+        // One shared label, held by the first transport.
+        driver.transport = Some("mcp-holder".into());
+        let _ = read_preview(&driver, 1, None, Capture::default()).await;
+        driver.transport = Some("mcp-refused".into());
+        let error = read_preview(&driver, 1, None, Capture::default())
+            .await
+            .unwrap_err();
+        app.kill().unwrap();
+        app.wait().unwrap();
+        assert!(
+            error.to_string().contains("is live on another connection"),
+            "{error}"
+        );
+        sdk.shutdown().await.unwrap();
     }
 }

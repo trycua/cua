@@ -31,12 +31,12 @@ Start locally with **Cua Driver**, then scale the same MCP workflow to **Dedicat
     <tr>
       <td align="center" valign="top" width="33.33%">
         <a href="https://cua.ai/cloud#access">
-          <img src="img/card-cua-cloud.webp" alt="Cua Cloud: dedicated macOS in the cloud — isolated Apple Silicon desktops for parallel agent runs" width="100%">
+          <img src="img/card-cua-cloud.webp" alt="Cua Cloud: dedicated macOS in the cloud, isolated Apple Silicon desktops for parallel agent runs" width="100%">
         </a>
       </td>
       <td align="center" valign="top" width="33.33%">
         <a href="#cua-live">
-          <img src="img/card-cua-live.webp" alt="Cua Live: voice and vision for your Mac — talk or type from desktop or phone while your agent works live" width="100%">
+          <img src="img/card-cua-live.webp" alt="Cua Live: voice and vision for your Mac, talk or type from desktop or phone while your agent works live" width="100%">
         </a>
       </td>
       <td align="center" valign="top" width="33.33%">
@@ -53,7 +53,7 @@ Start locally with **Cua Driver**, then scale the same MCP workflow to **Dedicat
       </td>
       <td align="center" valign="top" width="33.33%">
         <a href="https://cua.ai/spaces">
-          <img src="img/card-cua-spaces.webp" alt="Cua Spaces: full desktops on machines you own — free bring-your-own-computer desktop app" width="100%">
+          <img src="img/card-cua-spaces.webp" alt="Cua Spaces: full desktops on machines you own, free bring-your-own-computer desktop app" width="100%">
         </a>
       </td>
       <td align="center" valign="top" width="33.33%">

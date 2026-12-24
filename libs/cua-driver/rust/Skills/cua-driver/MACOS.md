@@ -527,7 +527,7 @@ Send these steps in plain words:
 2. In the **Set up Cua Driver** window, click **Open System Settings**.
    If macOS asks you to confirm a change, enter your password or use Touch ID.
 3. In **Privacy & Security**, give CuaDriver permission to control apps.
-   - **macOS 27.3 or later** — If **Accessibility** opens with an empty
+   - **macOS 27.3 or later:** if **Accessibility** opens with an empty
      list and no **+** button, go back to **Privacy & Security**.
      Open **System & App Protection Override**.
      - To add CuaDriver, click **+**, select `/Applications/CuaDriver.app`,
@@ -539,10 +539,9 @@ Send these steps in plain words:
        requests yourself or **At Any Time** for unattended access.
        Click **Done** if shown.
        See [Apple's guide to per-app access](https://support.apple.com/en-us/149699).
-   - **Otherwise, including earlier versions of macOS** — Open
+   - **Otherwise, including earlier versions of macOS:** open
      **Accessibility**. If CuaDriver isn't listed, click **+** and select
-     `/Applications/CuaDriver.app`.
-     Turn on **CuaDriver**.
+     `/Applications/CuaDriver.app`. Turn on **CuaDriver**.
 4. In **Privacy & Security**, open **Screen & System Audio Recording**.
    If CuaDriver isn't listed, click **+** and select `/Applications/CuaDriver.app`.
    Turn on **CuaDriver**. If macOS offers **Quit & Reopen**, click it.

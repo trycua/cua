@@ -7,6 +7,7 @@ use crate::{
         effect_from_value_readback, ActionEvidence, ActionExecutionRecord, ActionTransport,
         ActualDelivery, EvidenceKind, RequestedDelivery,
     },
+    call::Call,
     delivery::DeliveryMode,
     protocol::ToolResult,
     security_prompt::PromptInput,
@@ -24,9 +25,18 @@ pub struct Menu {
 }
 
 impl Menu {
-    pub(super) fn parse(args: Value) -> Result<Self, ToolResult> {
+    pub(super) fn parse(
+        mut args: Value,
+        default_window: impl FnOnce(u32) -> Option<u64>,
+    ) -> Result<Self, ToolResult> {
         let prompt = PromptInput::from_args(&args);
         let delivery = DeliveryMode::from_args(&args);
+        if args["window_id"].is_null() {
+            let pid = args["pid"].as_u64().and_then(|pid| pid.try_into().ok());
+            if let Some(window) = pid.and_then(default_window) {
+                args["window_id"] = window.into();
+            }
+        }
         let input: InvokeMenuInput = parse_typed_input("invoke_menu", args)?;
         if !(1..=16).contains(&input.path.len()) {
             return Err(menu_refusal(
@@ -126,11 +136,11 @@ pub(super) async fn set_frame(
 pub struct ActivateWindow {
     pub pid: u32,
     pub window_id: Option<u64>,
-    pub args: Value,
+    pub call: Call,
 }
 
 impl ActivateWindow {
-    pub(super) fn parse(args: Value, platform: Platform) -> Result<Self, ToolResult> {
+    pub(super) fn parse(args: &Value, platform: Platform) -> Result<Self, ToolResult> {
         use crate::tool_args::ArgsExt;
         let pid = match args.get("pid").and_then(Value::as_i64) {
             Some(pid)
@@ -162,7 +172,7 @@ impl ActivateWindow {
         Ok(Self {
             pid,
             window_id,
-            args,
+            call: Call::parse(args),
         })
     }
 }
@@ -281,11 +291,14 @@ mod tests {
 
     #[test]
     fn menu_trims_labels_and_rejects_empty_or_unbounded_paths() {
-        let parse = |path: Value| Menu::parse(json!({"pid":1, "window_id":2, "path":path}));
-        assert_eq!(
-            parse(json!([" Window ", " Left "])).unwrap().path,
-            ["Window", "Left"]
-        );
+        let parse = |path: Value| {
+            Menu::parse(json!({"pid":1, "path":path}), |pid| {
+                Some(u64::from(pid) + 1)
+            })
+        };
+        let menu = parse(json!([" Window ", " Left "])).unwrap();
+        assert_eq!(menu.path, ["Window", "Left"]);
+        assert_eq!(menu.window_id, 2, "a pid alone means the app's own window");
         for path in [json!([]), json!(["Window", "  "]), json!(vec!["X"; 17])] {
             assert!(parse(path).is_err());
         }
@@ -293,7 +306,7 @@ mod tests {
 
     #[test]
     fn native_target_width_and_legacy_pid_rules_apply_before_activation() {
-        let parse = |platform, args| ActivateWindow::parse(args, platform);
+        let parse = |platform, args: Value| ActivateWindow::parse(&args, platform);
         let window = json!({"pid":42,"window_id":1u64<<32});
         assert!(parse(Platform::Macos, window.clone()).is_err());
         assert_eq!(

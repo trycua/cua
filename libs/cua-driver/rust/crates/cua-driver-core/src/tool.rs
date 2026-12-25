@@ -1739,14 +1739,16 @@ impl ToolRegistry {
     ) {
         let captures = self.capture_service();
         let resolve_binding = Arc::new(move |args: &Value| {
-            captures.binding_from_args(args).map_err(|error| {
-                crate::perception_client::error(
-                    cua_driver_contract::VisualParseErrorCode::CaptureGenerationMismatch,
-                    "capture session binding is unavailable",
-                    false,
-                    Some(error.to_string()),
-                )
-            })
+            captures
+                .session_binding(args["_session_id"].as_str())
+                .map_err(|error| {
+                    crate::perception_client::error(
+                        cua_driver_contract::VisualParseErrorCode::CaptureGenerationMismatch,
+                        "capture session binding is unavailable",
+                        false,
+                        Some(error.to_string()),
+                    )
+                })
         });
         self.register_perception_tool_with_binding_resolver(client, resolve_binding);
     }
@@ -3904,7 +3906,7 @@ mod runtime_isolation_tests {
                 return result.with_action_record(
                     crate::action_record::ActionExecutionRecord::cursor_move(
                         crate::action_record::ActionTransport::MacosCgEventHid,
-                        &args,
+                        &crate::call::Call::parse(&args),
                     ),
                 );
             }

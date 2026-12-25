@@ -55,10 +55,6 @@ use crate::input::skylight;
 /// frontmost app by then, and dropping a key-focus change there leaves AppKit
 /// with a stale key window.
 const LOOKUP_WINDOW: Duration = Duration::from_millis(500);
-/// How long a target stays guarded after the action that armed it ends.
-/// AppKit opens a pressed popup's menu from a delayed perform that runs just
-/// after the accessibility call returns.
-const TAIL: Duration = Duration::from_secs(3);
 /// Older ids tried after the newest one when another app stole in between.
 const ID_SLACK: i32 = 3;
 /// Longest wait for the thief's menu window before releasing the theft.
@@ -318,9 +314,6 @@ struct State {
     taps: HashMap<i32, usize>,
     /// The app that held key focus when a target was last guarded.
     front: Option<i32>,
-    /// Guarded pid -> (live leases, end of the tail after the last lease,
-    /// epoch when last armed).
-    guarded: HashMap<i32, (usize, Instant, u64)>,
     /// End of the window in which taps drop the driver's own theft notice
     /// (see [`release_target_theft`]).
     lookup_until: Option<Instant>,
@@ -335,24 +328,9 @@ fn lock() -> std::sync::MutexGuard<'static, State> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// While alive, key-focus thefts by the guarded pid are handed back to the
-/// user's frontmost app and z-order watch coverage is active. Dropping it
-/// starts a short tail (see [`TAIL`]).
-pub struct Lease {
-    pid: i32,
-    order: Option<OrderWatch>,
-}
-
-impl Drop for Lease {
-    fn drop(&mut self) {
-        drop(self.order.take());
-        let mut st = lock();
-        if let Some((leases, until, _)) = st.guarded.get_mut(&self.pid) {
-            *leases = leases.saturating_sub(1);
-            *until = Instant::now() + TAIL;
-        }
-    }
-}
+/// While alive and shortly after, key-focus thefts by the guarded pid are handed
+/// back to the user's frontmost app and the window order is watched.
+pub type Lease = OrderWatch;
 
 /// Guard the user's key focus while the driver acts on `target_pid` in the
 /// background. Returns `None` (no guard) when the target is the frontmost app,
@@ -377,43 +355,27 @@ pub fn protect(target_pid: i32) -> Option<Lease> {
     if holder != front || front == target_pid || front == own {
         return None;
     }
-    // Register first, so an idle tap cannot stop right after ensure_tap.
-    let undo = UndoWatch::arm();
-    {
-        let mut st = lock();
-        st.front = Some(front);
-        let epoch = undo.epoch();
-        let entry = st
-            .guarded
-            .entry(target_pid)
-            .or_insert((0, Instant::now(), epoch));
-        entry.0 += 1;
-        entry.1 = Instant::now() + TAIL;
-        entry.2 = epoch;
-    }
-    let mut lease = Lease {
-        pid: target_pid,
-        order: None,
-    };
+    lock().front = Some(front);
+    // Watch first, so an idle tap cannot stop right after ensure_tap. If an
+    // active watch is already restoring `(target_pid, front)` in this epoch,
+    // its ordering is preserved, so a transient raise from an earlier step is
+    // not mistaken for the user's resting window order.
+    let lease = desktop().guard_order(
+        target_pid,
+        front,
+        UndoWatch::arm(),
+        FocusOps {
+            raised: target_window_above_front,
+            revert: revert_now,
+            restore: restore_front_if_raised,
+        },
+    )?;
     if !ensure_tap(front) {
         return None;
     }
     // Arming this tap does not move key focus either. Without it, the
     // driver's id lookup would close the target's menu.
     ensure_tap(target_pid);
-    // If an active watch is already restoring `(target_pid, front)` in this
-    // epoch, preserve its ordering so a transient raise from an earlier
-    // step is not mistaken for the user's resting window order.
-    lease.order = desktop().guard_order(
-        target_pid,
-        front,
-        undo,
-        FocusOps {
-            raised: target_window_above_front,
-            revert: revert_now,
-            restore: restore_front_if_raised,
-        },
-    );
     Some(lease)
 }
 
@@ -425,16 +387,7 @@ pub fn protect(target_pid: i32) -> Option<Lease> {
 /// of a refused background invoke_menu, then the foreground invoke_menu found
 /// its key-window-gated item disabled).
 fn is_guarded(pid: i32) -> bool {
-    let epoch = cua_driver_core::desktop_state::desktop().activation();
-    let st = lock();
-    st.guarded.get(&pid).is_some_and(|&(leases, until, armed)| {
-        guard_applies(leases, until, armed, Instant::now(), epoch)
-    })
-}
-
-/// Pure part of [`is_guarded`], for tests.
-fn guard_applies(leases: usize, until: Instant, armed: u64, now: Instant, epoch: u64) -> bool {
-    armed == epoch && (leases > 0 || now < until)
+    desktop().guards(Some(pid))
 }
 
 /// Release the theft a guarded target just made. Only called once the tap
@@ -595,14 +548,10 @@ fn ensure_tap(pid: i32) -> bool {
 }
 
 /// Whether the tap on `pid` is still wanted, so the driver keeps no tap on
-/// the user's app between tasks. Forgets it when it is not, under the lock
-/// [`protect`] registers with.
+/// the user's app between tasks. Forgets it when it is not.
 fn keep_tap(pid: i32, port: usize) -> bool {
     let mut st = lock();
-    let now = Instant::now();
-    st.guarded
-        .retain(|_, (leases, until, _)| *leases > 0 || now < *until);
-    let wanted = st.guarded.contains_key(&pid) || (st.front == Some(pid) && !st.guarded.is_empty());
+    let wanted = is_guarded(pid) || (st.front == Some(pid) && desktop().guards(None));
     if st.taps.get(&pid) != Some(&port) {
         return false;
     }
@@ -710,39 +659,27 @@ mod tests {
     fn a_tap_ends_with_the_last_guarded_target() {
         const FRONT: i32 = -71;
         const TARGET: i32 = -72;
-        let far = Instant::now() + Duration::from_secs(60);
+        const DONE: i32 = -73;
+        let untouched = FocusOps {
+            raised: |_, _| false,
+            revert: |_, _, _| false,
+            restore: |_, _| false,
+        };
+        let guard = desktop().guard_order(TARGET, FRONT, UndoWatch::arm(), untouched);
         {
             let mut st = lock();
             st.front = Some(FRONT);
-            st.taps.extend([(FRONT, 1), (TARGET, 2)]);
-            st.guarded.insert(TARGET, (1, Instant::now(), 0));
+            st.taps.extend([(FRONT, 1), (TARGET, 2), (DONE, 3)]);
         }
         assert!(keep_tap(FRONT, 1) && keep_tap(TARGET, 2), "a live lease");
-        assert!(!keep_tap(TARGET, 3), "not the registered tap");
-        lock().guarded.insert(TARGET, (0, far, 0));
+        assert!(!keep_tap(TARGET, 4), "not the registered tap");
+        drop(guard);
         assert!(keep_tap(TARGET, 2), "the tail after the lease");
-        lock().guarded.insert(TARGET, (0, Instant::now(), 0));
-        assert!(!keep_tap(TARGET, 2) && !keep_tap(FRONT, 1));
-        assert!(lock().taps.is_empty());
-    }
-
-    #[test]
-    fn an_intentional_activation_ends_the_guard() {
-        let now = Instant::now();
-        let later = now + Duration::from_secs(3);
-        let (e, next) = (
-            cua_driver_core::desktop_state::desktop().activation(),
-            cua_driver_core::desktop_state::desktop().activation() + 1,
-        );
-        // Live lease or tail, same epoch: guarded.
-        assert!(guard_applies(1, now, e, now, e));
-        assert!(guard_applies(0, later, e, now, e));
-        // The driver activated an app since (bring_to_front in the tail):
-        // the target's key-focus change is that activation, not a menu.
-        assert!(!guard_applies(0, later, e, now, next));
-        assert!(!guard_applies(1, later, e, now, next));
-        // Tail over.
-        assert!(!guard_applies(0, now, e, later, e));
+        assert!(!keep_tap(DONE, 3), "nothing acts on it");
+        let mut st = lock();
+        assert!(!st.taps.contains_key(&DONE));
+        st.taps.clear();
+        st.front = None;
     }
 
     #[test]

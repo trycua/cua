@@ -373,13 +373,13 @@ impl ToolState {
 
 pub(crate) fn screenshot_scale(
     state: &ToolState,
-    args: &Value,
+    call: &cua_driver_core::call::Call,
     pid: u32,
     window_id: Option<u64>,
 ) -> Result<f64, ToolResult> {
     state
         .snapshots
-        .screenshot_scale(pid as i32, window_id, args)
+        .screenshot_scale(pid as i32, window_id, call)
         .map_err(|missing| {
             // A tiled niri window never has a screenshot: say why instead of
             // asking for the get_window_state read that cannot give one.
@@ -823,10 +823,6 @@ pub(crate) fn element_screen_center_and_rect(
         .ok_or_else(|| anyhow::anyhow!("element [{}] reports empty screen bounds", token.index))
 }
 
-pub(crate) fn coordinate_frame_is_desktop(args: &Value) -> bool {
-    args.get("coordinate_frame").and_then(Value::as_str) == Some("desktop")
-}
-
 pub(crate) fn window_scope_unproven_refusal(tool: &str, xid: u64, reason: &str) -> ToolResult {
     let message = format!(
         "{tool}: the element's membership in window_id {xid} is unproven ({reason}); \
@@ -853,6 +849,7 @@ pub(crate) async fn prove_token_element(
         window_id,
         element_index,
         element,
+        ..
     } = resolved
     else {
         return Ok(None);
@@ -953,13 +950,6 @@ pub(crate) fn window_local_to_screen(xid: u64, x: f64, y: f64) -> anyhow::Result
         .translate_coordinates(xid as u32, root, 0, 0)?
         .reply()?;
     Ok((reply.dst_x as f64 + x, reply.dst_y as f64 + y))
-}
-
-/// Either `coordinate_frame:"desktop"` or `scope:"desktop"` marks `x,y` as
-/// desktop (screen) pixels; both are translated exactly once by the caller.
-pub(crate) fn desktop_frame_requested(args: &Value) -> bool {
-    coordinate_frame_is_desktop(args)
-        || args.get("scope").and_then(Value::as_str) == Some("desktop")
 }
 
 /// Convert desktop (screen) coordinates to `xid`'s window-local frame so the
@@ -1472,49 +1462,9 @@ pub(crate) fn apply_foreground_report(v: &mut Value, report: &crate::input::Fore
     v["evidence"] = json!(items);
 }
 
-pub(crate) use cua_driver_core::os_backend::invalid_pointer_arguments;
-
-/// `Some(refusal)` when a pointer tool reached its coordinate path without
-/// both `x` and `y` (and, by construction, without an element).
-pub(crate) fn require_point_args(tool: &str, args: &Value) -> Option<ToolResult> {
-    let present = |name: &str| args.get(name).is_some_and(|v| v.is_number());
-    match (present("x"), present("y")) {
-        (true, true) => None,
-        (false, false) => Some(invalid_pointer_arguments(
-            tool,
-            "no element_token and no x/y were given (a `target_id` is not an \
-             element handle)",
-        )),
-        (true, false) => Some(invalid_pointer_arguments(tool, "x was given without y")),
-        (false, true) => Some(invalid_pointer_arguments(tool, "y was given without x")),
-    }
-}
-
 #[cfg(test)]
-mod pointer_argument_tests {
+mod foreground_evidence_tests {
     use super::*;
-
-    #[test]
-    fn pid_only_pointer_call_is_refused_not_clicked_at_origin() {
-        let refusal = require_point_args("click", &json!({"target_id": "s1:147", "pid": 1867}))
-            .expect("refused");
-        assert_eq!(refusal.is_error, Some(true));
-        let structured = refusal.structured_content.expect("structured");
-        assert_eq!(structured["code"], "invalid_arguments");
-        assert_eq!(structured["effect"], "refused");
-        assert!(structured["accepted_forms"].as_array().unwrap().len() == 3);
-    }
-
-    #[test]
-    fn complete_point_passes() {
-        assert!(require_point_args(
-            "click",
-            &json!({"pid": 1, "window_id": 2, "x": 3, "y": 4.5})
-        )
-        .is_none());
-        assert!(require_point_args("click", &json!({"x": 1, "y": null})).is_some());
-        assert!(require_point_args("click", &json!({"y": 1})).is_some());
-    }
 
     #[test]
     fn foreground_report_becomes_evidence() {
@@ -3614,7 +3564,7 @@ pub(crate) fn isolated_hyprland_task_error(
 }
 
 pub(crate) fn spawn_isolated_hyprland(
-    args: &Value,
+    call: &cua_driver_core::call::Call,
     work: impl FnOnce(crate::wayland::hyprland_input::ActionCancellation) -> anyhow::Result<Value>
         + Send
         + 'static,
@@ -3626,12 +3576,11 @@ pub(crate) fn spawn_isolated_hyprland(
     ToolResult,
 > {
     use cua_driver_core::session;
-    let owner = named_session_cursor_key(args)
+    let owner = call
+        .named_cursor()
+        .map(str::to_owned)
         .ok_or_else(|| isolated_hyprland_refusal("authenticated lifecycle required"))?;
-    let transport_owner = args
-        .get("_transport_session_id")
-        .and_then(Value::as_str)
-        .unwrap_or(&owner);
+    let transport_owner = call.transport().unwrap_or(&owner);
     let snapshot = session::session_snapshot(&owner, transport_owner, std::time::Duration::ZERO)
         .ok_or_else(|| isolated_hyprland_refusal("admitted lifecycle required"))?;
     // Retain admission before spawning: aborting the async caller must not
@@ -3654,13 +3603,13 @@ pub(crate) fn spawn_isolated_hyprland(
 }
 
 pub(crate) async fn isolated_hyprland_action(
-    args: &Value,
+    call: &cua_driver_core::call::Call,
     pid: u32,
     xid: u64,
     action: crate::wayland::hyprland_input::Action,
 ) -> ToolResult {
-    let owner = named_session_cursor_key(args);
-    let (_cancellation, dispatch) = match spawn_isolated_hyprland(args, move |cancellation| {
+    let owner = call.named_cursor().map(str::to_owned);
+    let (_cancellation, dispatch) = match spawn_isolated_hyprland(call, move |cancellation| {
         crate::wayland::hyprland_input::execute(owner, pid, xid, action, cancellation)
     }) {
         Ok(dispatch) => dispatch,
@@ -3682,7 +3631,7 @@ pub(crate) fn foreground_hyprland_refusal(detail: impl Into<String>) -> ToolResu
 }
 
 pub(crate) async fn foreground_hyprland_action(
-    args: &Value,
+    call: &cua_driver_core::call::Call,
     pid: u32,
     xid: u64,
     action: crate::wayland::hyprland_input::Action,
@@ -3690,8 +3639,8 @@ pub(crate) async fn foreground_hyprland_action(
     if !crate::wayland::hyprland_input::enabled() {
         return foreground_hyprland_refusal("production Hyprland input plugin is unavailable");
     }
-    let owner = named_session_cursor_key(args);
-    let (_cancellation, dispatch) = match spawn_isolated_hyprland(args, move |cancellation| {
+    let owner = call.named_cursor().map(str::to_owned);
+    let (_cancellation, dispatch) = match spawn_isolated_hyprland(call, move |cancellation| {
         crate::wayland::hyprland_input::execute_foreground(owner, pid, xid, action, cancellation)
     }) {
         Ok(dispatch) => dispatch,
@@ -3736,7 +3685,7 @@ pub(crate) fn foreground_hyprland_key(
 
 pub(crate) async fn focus_hyprland_foreground(
     state: &Arc<ToolState>,
-    args: &Value,
+    call: &cua_driver_core::call::Call,
     pid: u32,
     xid: u64,
     element: Option<crate::atspi::TokenElement>,
@@ -3748,11 +3697,11 @@ pub(crate) async fn focus_hyprland_foreground(
         ));
     }
     if let Some((x, y)) = pixel {
-        return focus_by_pixel(state, pid, Some(xid), (x, y), true, args).await;
+        return focus_by_pixel(state, pid, Some(xid), (x, y), true, call).await;
     }
     if let Some(element) = element {
         let activation = foreground_hyprland_action(
-            args,
+            call,
             pid,
             xid,
             crate::wayland::hyprland_input::Action::Activate,
@@ -3791,7 +3740,9 @@ async fn isolated_worker_retains_lifecycle_until_native_work_exits() {
     let (started, ready) = tokio::sync::oneshot::channel();
     let (release, released) = std::sync::mpsc::channel();
     let (cancellation, dispatch) = spawn_isolated_hyprland(
-        &json!({"_session_id":sid,"_transport_session_id":owner}),
+        &cua_driver_core::call::Call::parse(
+            &json!({"_session_id":sid,"_transport_session_id":owner}),
+        ),
         move |_| {
             started.send(()).unwrap();
             released.recv().unwrap();
@@ -3848,8 +3799,8 @@ fn background_keyboard_refusal_names_missing_atspi_bus() {
 #[test]
 fn nested_inject_focus_point_maps_screenshot_pixels_or_refuses() {
     let state = ToolState::new();
-    let args = json!({ "pid": 41, "window_id": 9, "x": 387.0, "y": 133.5 });
-    let refusal = nested_inject_focus_point(&state, &args, 41, 9, (387.0, 133.5))
+    let call = cua_driver_core::call::Call::default();
+    let refusal = nested_inject_focus_point(&state, &call, 41, 9, (387.0, 133.5))
         .expect_err("a point read off no screenshot must not be clicked");
     assert_eq!(
         refusal.structured_content.as_ref().unwrap()["code"],
@@ -3866,7 +3817,7 @@ fn nested_inject_focus_point_maps_screenshot_pixels_or_refuses() {
         Some(2.0),
     );
     assert_eq!(
-        nested_inject_focus_point(&state, &args, 41, 9, (387.0, 133.5)).unwrap(),
+        nested_inject_focus_point(&state, &call, 41, 9, (387.0, 133.5)).unwrap(),
         (774.0, 267.0)
     );
 }
@@ -4131,17 +4082,8 @@ fn uinput_failure_has_a_stable_structured_code() {
     );
 }
 
-pub(crate) fn resolve_cursor_key(args: &Value) -> String {
-    cua_driver_core::agent_cursor::input_cursor_key(args, cua_driver_contract::Platform::Linux)
-}
-
-/// Return the cursor key only for a lifecycle-owned session. Cursor positioning
-/// for keyboard actions deliberately does not opt anonymous calls or the
-/// legacy cursor_id-only path into session semantics. The proxy-minted
-/// `_session_id` is trusted lifecycle state and must behave like a public named
-/// session for cursor ownership.
-pub(crate) fn named_session_cursor_key(args: &Value) -> Option<String> {
-    cursor_overlay::named_session_cursor_key(args)
+pub(crate) fn resolve_cursor_key(call: &cua_driver_core::call::Call) -> String {
+    call.cursor_key(cua_driver_contract::Platform::Linux)
 }
 
 pub(crate) fn overlay_snap_to_for(cursor_id: &str, sx: f64, sy: f64, heading: Option<f64>) {
@@ -4463,7 +4405,7 @@ pub(crate) fn explicit_keyboard_cursor_target(
 /// embedder publishing presence learns the position, so a viewer sees the
 /// agent's cursor go to the field it is about to type into.
 pub(crate) async fn announce_keyboard_target(
-    args: &Value,
+    call: &cua_driver_core::call::Call,
     pid: u32,
     xid: u64,
     element: Option<crate::atspi::TokenElement>,
@@ -4474,7 +4416,7 @@ pub(crate) async fn announce_keyboard_target(
     {
         return;
     }
-    let cursor_id = resolve_cursor_key(args);
+    let cursor_id = resolve_cursor_key(call);
     let target = tokio::task::spawn_blocking(move || {
         explicit_keyboard_cursor_target(pid, xid, element.as_ref(), pixel_target)
             .or_else(|| (xid != 0).then(|| keyboard_window_center(xid)).flatten())
@@ -4489,7 +4431,7 @@ pub(crate) async fn announce_keyboard_target(
 
 pub(crate) async fn position_named_session_keyboard_cursor(
     state: &ToolState,
-    args: &Value,
+    call: &cua_driver_core::call::Call,
     pid: u32,
     xid: u64,
     element: Option<crate::atspi::TokenElement>,
@@ -4499,12 +4441,12 @@ pub(crate) async fn position_named_session_keyboard_cursor(
     if !cua_driver_core::desktop_state::Dispatch::draw_cursor() {
         return;
     }
-    let named_cursor_id = named_session_cursor_key(args);
+    let named_cursor_id = call.named_cursor().map(str::to_owned);
     let cursor_id = match named_cursor_id {
         Some(ref cursor_id) => cursor_id.clone(),
-        None if preserve_legacy_element_visual && element.is_some() => resolve_cursor_key(args),
+        None if preserve_legacy_element_visual && element.is_some() => resolve_cursor_key(call),
         None => {
-            announce_keyboard_target(args, pid, xid, element, pixel_target).await;
+            announce_keyboard_target(call, pid, xid, element, pixel_target).await;
             return;
         }
     };
@@ -4754,7 +4696,7 @@ pub(crate) async fn focus_by_pixel(
     window_id: Option<u64>,
     point: (f64, f64),
     foreground: bool,
-    parent: &Value,
+    parent: &cua_driver_core::call::Call,
 ) -> Result<(), ToolResult> {
     let click = cua_driver_core::os_backend::FocusClick {
         pid,
@@ -4783,16 +4725,16 @@ pub(crate) async fn focus_by_pixel(
 /// no screenshot is refused instead of clicking an arbitrary spot.
 pub(crate) fn nested_inject_focus_point(
     state: &ToolState,
-    args: &Value,
+    call: &cua_driver_core::call::Call,
     pid: u32,
     window_id: u64,
     (x, y): (f64, f64),
 ) -> Result<(f64, f64), ToolResult> {
-    if desktop_frame_requested(args) {
+    if call.desktop_frame {
         return desktop_to_window_local(window_id, x, y)
             .map_err(|error| desktop_frame_unmapped(window_id, error));
     }
-    screenshot_scale(state, args, pid, Some(window_id)).map(|scale| (x * scale, y * scale))
+    screenshot_scale(state, call, pid, Some(window_id)).map(|scale| (x * scale, y * scale))
 }
 
 /// Establish widget-local focus inside a nested-compositor target without
@@ -4801,7 +4743,7 @@ pub(crate) fn nested_inject_focus_point(
 /// by [`nested_inject_focus_point`].
 pub(crate) async fn focus_nested_inject_target(
     state: &ToolState,
-    args: &Value,
+    call: &cua_driver_core::call::Call,
     pid: u32,
     window_id: u64,
     element: Option<crate::atspi::TokenElement>,
@@ -4824,7 +4766,7 @@ pub(crate) async fn focus_nested_inject_target(
         };
     }
     if let Some(pixel) = pixel {
-        let (x, y) = nested_inject_focus_point(state, args, pid, window_id, pixel)?;
+        let (x, y) = nested_inject_focus_point(state, call, pid, window_id, pixel)?;
         return match tokio::task::spawn_blocking(move || {
             crate::wayland::inject_click(crate::input::Request::default(), pid, x, y, 1, 1)
         })
@@ -4968,9 +4910,12 @@ pub(crate) fn build_registry_with_provider_and_overlay(
                 if let Some(pid) = pid {
                     let pid = u32::try_from(pid).ok()?;
                     // Match the action's screenshot scale before mapping into the recording.
-                    if let Ok(ratio) =
-                        screenshot_scale(&state, args, pid, args.opt_u64("window_id"))
-                    {
+                    if let Ok(ratio) = screenshot_scale(
+                        &state,
+                        &cua_driver_core::call::Call::parse(args),
+                        pid,
+                        args.opt_u64("window_id"),
+                    ) {
                         x *= ratio;
                         y *= ratio;
                     }
@@ -5048,7 +4993,11 @@ pub(crate) fn build_registry_with_provider_and_overlay(
         None,
         super::get_window_state::WALK_LIMITS,
         cursor_overlay::cursor_options::SavedCursorDefaults,
-        |args| crate::overlay::is_enabled_for(&resolve_cursor_key(args)),
+        |args| {
+            crate::overlay::is_enabled_for(&resolve_cursor_key(
+                &cua_driver_core::call::Call::parse(args),
+            ))
+        },
     );
     let browser_engine = cua_driver_core::browser::BrowserEngine::new_with_runtime_services(
         Arc::new(crate::browser_platform::LinuxBrowserPlatform),

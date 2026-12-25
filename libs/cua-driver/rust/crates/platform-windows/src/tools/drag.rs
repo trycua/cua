@@ -43,7 +43,7 @@ async fn track_overlay_drag(
 impl super::backend::Native {
     pub(super) async fn deliver_drag(&self, drag: cua_driver_core::os_backend::Drag) -> ToolResult {
         let cua_driver_core::os_backend::Drag {
-            args,
+            call,
             pid,
             window_id,
             points,
@@ -51,11 +51,11 @@ impl super::backend::Native {
             modifiers,
             duration_ms,
             steps,
-            delivery,
         } = drag;
+        let delivery = call.delivery;
         let [(from_x, from_y), (to_x, to_y)] = points;
         use crate::input::delivery::{DeliveryMode, EventKind};
-        let cursor_key = resolve_cursor_key(&args);
+        let cursor_key = resolve_cursor_key(&call);
         let button = button_str;
         let Some(pid) = pid else {
             let (from_x, from_y, to_x, to_y) =
@@ -114,7 +114,7 @@ impl super::backend::Native {
             }));
         }
 
-        let ratio = match screenshot_scale(&self.state, &args, pid, window_id) {
+        let ratio = match screenshot_scale(&self.state, &call, pid, window_id) {
             Ok(scale) => scale,
             Err(refusal) => return refusal,
         };

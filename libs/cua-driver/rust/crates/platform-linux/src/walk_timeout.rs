@@ -22,7 +22,6 @@
 
 use cua_driver_core::walk_budget::CHROMIUM_COLD_START_TIMEOUT_MS;
 use cua_driver_core::walk_defaults::WalkDefaults;
-use serde_json::Value;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -218,11 +217,14 @@ pub(crate) fn cold_start_budget_ms(is_chromium: bool) -> u64 {
 /// finally `TIMEOUT_MS_DEFAULT` (1000 ms) for warm walks.
 pub(crate) fn resolve_walk_timeout_ms(
     defaults: WalkDefaults,
-    explicit: Option<&Value>,
+    requested: Option<u64>,
     is_cold: bool,
     is_chromium: bool,
 ) -> u64 {
-    defaults.resolve_timeout(explicit, is_cold.then(|| cold_start_budget_ms(is_chromium)))
+    defaults.resolve_timeout(
+        requested,
+        is_cold.then(|| cold_start_budget_ms(is_chromium)),
+    )
 }
 
 /// Whether a finished walk should transition `(pid, window_id)` from cold to
@@ -285,8 +287,7 @@ pub(crate) fn web_content_pending_note(pending: bool) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cua_driver_core::tool_schema::{TIMEOUT_MS_DEFAULT, TIMEOUT_MS_MAX, TIMEOUT_MS_MIN};
-    use serde_json::json;
+    use cua_driver_core::tool_schema::TIMEOUT_MS_DEFAULT;
 
     #[test]
     fn cold_chromium_first_walk_gets_extended_budget_and_warm_returns_to_default() {
@@ -343,20 +344,12 @@ mod tests {
         let defaults = WalkDefaults::default();
         for (cold, chromium) in [(true, true), (true, false), (false, true), (false, false)] {
             assert_eq!(
-                resolve_walk_timeout_ms(defaults, Some(&json!(250)), cold, chromium),
+                resolve_walk_timeout_ms(defaults, Some(250), cold, chromium),
                 250
             );
             assert_eq!(
-                resolve_walk_timeout_ms(defaults, Some(&json!(7_500)), cold, chromium),
+                resolve_walk_timeout_ms(defaults, Some(7_500), cold, chromium),
                 7_500
-            );
-            assert_eq!(
-                resolve_walk_timeout_ms(defaults, Some(&json!(1)), cold, chromium),
-                TIMEOUT_MS_MIN
-            );
-            assert_eq!(
-                resolve_walk_timeout_ms(defaults, Some(&json!(999_999)), cold, chromium),
-                TIMEOUT_MS_MAX
             );
         }
 
@@ -367,7 +360,7 @@ mod tests {
         assert_eq!(resolve_walk_timeout_ms(saved, None, true, true), 1_500);
         assert_eq!(resolve_walk_timeout_ms(saved, None, false, false), 1_500);
         assert_eq!(
-            resolve_walk_timeout_ms(saved, Some(&json!(3_000)), true, true),
+            resolve_walk_timeout_ms(saved, Some(3_000), true, true),
             3_000
         );
     }

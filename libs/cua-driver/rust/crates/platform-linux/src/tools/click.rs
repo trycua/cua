@@ -1,22 +1,21 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use cua_driver_core::{protocol::ToolResult, tool_args::ArgsExt as _};
+use cua_driver_core::protocol::ToolResult;
 use serde_json::json;
 
 use super::impl_::{
     apply_foreground_report, atspi_click_outcome_unknown, atspi_outcome_unknown,
     attach_focus_guard, capture_admission_error, checked_element_local_coords, coordinate_scale,
-    desktop_click_awaits_cursor_arrival, desktop_frame_requested, desktop_frame_unmapped,
-    desktop_input_space, desktop_to_window_local, element_is_menu_role, element_needs_real_click,
-    element_screen_center, foreground_budget, foreground_hyprland_action,
-    foreground_hyprland_refusal, foreground_structured, hyprland_foreground, input_error_result,
-    isolated_hyprland_action, isolated_hyprland_background, isolated_hyprland_refusal,
-    isolated_hyprland_result, isolated_hyprland_task_error,
-    keys_refused_for_focused_app_while_action_runs, keys_refused_while_action_runs,
-    named_session_cursor_key, non_ax_escalation, note_action_still_running, parse_mouse_button,
-    prepare_desktop_click_cursor, prove_token_element, push_evidence, refuse_if_disabled,
-    require_point_args, resolve_cursor_key, resolve_element_local_coords,
+    desktop_click_awaits_cursor_arrival, desktop_frame_unmapped, desktop_input_space,
+    desktop_to_window_local, element_is_menu_role, element_needs_real_click, element_screen_center,
+    foreground_budget, foreground_hyprland_action, foreground_hyprland_refusal,
+    foreground_structured, hyprland_foreground, input_error_result, isolated_hyprland_action,
+    isolated_hyprland_background, isolated_hyprland_refusal, isolated_hyprland_result,
+    isolated_hyprland_task_error, keys_refused_for_focused_app_while_action_runs,
+    keys_refused_while_action_runs, non_ax_escalation, note_action_still_running,
+    parse_mouse_button, prepare_desktop_click_cursor, prove_token_element, push_evidence,
+    refuse_if_disabled, resolve_cursor_key, resolve_element_local_coords,
     reveal_pointer_action_for, reveal_pointer_action_target_for, screenshot_scale,
     spawn_blocking_bounded, spawn_isolated_hyprland, synthetic_pointer_is_dropped,
     unavailable_chromium_background, unavailable_wayland_focused_input_background,
@@ -207,6 +206,7 @@ mod token_window_scope_tests {
                 window_id,
                 element_index,
                 element,
+                ..
             }) = snapshots.resolve(PID as i32, &args)
             else {
                 panic!("the token for window {window} resolves to its element");
@@ -1109,23 +1109,22 @@ impl super::backend::Native {
     ) -> ToolResult {
         use cua_driver_core::os_backend::{Click, Input};
         let Input {
-            args,
+            call,
             desktop,
             pid,
             window_id,
             element: resolved,
             point,
-            delivery,
             action:
                 Click {
                     button,
                     count,
                     modifiers,
-                    capture_id: capture_id_arg,
                     ..
                 },
         } = input;
-        let cursor_id = resolve_cursor_key(&args);
+        let delivery = call.delivery;
+        let cursor_id = resolve_cursor_key(&call);
         let button = parse_mouse_button(&button);
         if desktop {
             let (x, y) = point.expect("desktop click requires a point");
@@ -1142,11 +1141,11 @@ impl super::backend::Native {
                     return ToolResult::error(format!("desktop-scope click failed: {error}"))
                 }
             };
-            let (action_x, action_y) = if let Some(capture_id) = args.opt_str("capture_id") {
+            let (action_x, action_y) = if let Some(capture_id) = call.capture_id.as_deref() {
                 match crate::capture_action_frame::admit_desktop_click(
                     &self.state.capture_service,
-                    &args,
-                    &capture_id,
+                    &call,
+                    capture_id,
                     x,
                     y,
                 ) {
@@ -1497,7 +1496,7 @@ impl super::backend::Native {
                     }
                 };
                 return foreground_hyprland_action(
-                    &args,
+                    &call,
                     pid,
                     xid,
                     crate::wayland::hyprland_input::Action::Click {
@@ -1521,9 +1520,9 @@ impl super::backend::Native {
                         "an exact window_id or window-bound element token is required",
                     );
                 };
-                let owner = named_session_cursor_key(&args);
+                let owner = call.named_cursor().map(str::to_owned);
                 let (_cancellation, dispatch) =
-                    match spawn_isolated_hyprland(&args, move |cancellation| {
+                    match spawn_isolated_hyprland(&call, move |cancellation| {
                         let (_, x, y) = resolve_element_local_coords(pid, &token, Some(exact_xid))?;
                         crate::wayland::hyprland_input::execute(
                             owner,
@@ -1627,17 +1626,14 @@ impl super::backend::Native {
         };
 
         // Coordinate-based path.
-        if let Some(refusal) = require_point_args("click", &args) {
-            return refusal;
-        }
         let xid = match window_id {
             Some(v) => v,
             None => return ToolResult::error("Provide either element_token or window_id + x/y."),
         };
-        let desktop_frame = desktop_frame_requested(&args);
+        let desktop_frame = call.desktop_frame;
 
-        let (mut x, mut y) = point.expect("checked point");
-        if capture_id_arg.is_some() && desktop_frame {
+        let (mut x, mut y) = point.expect("a click has an element or a point");
+        if call.capture_id.is_some() && desktop_frame {
             return ToolResult::error(
                 "click.capture_id cannot be combined with desktop-frame coordinates; use coordinates from the published capture.",
             )
@@ -1653,7 +1649,7 @@ impl super::backend::Native {
             if let Some(refusal) = native_refusal {
                 return refusal;
             }
-        } else if let Some(capture_id) = capture_id_arg.clone() {
+        } else if let Some(capture_id) = call.capture_id.as_deref() {
             if let Some(refusal) = native_refusal {
                 return refusal;
             }
@@ -1664,8 +1660,8 @@ impl super::backend::Native {
             let admitted = if chromium_atspi_only {
                 crate::capture_action_frame::preview_window_click(
                     &self.state.capture_service,
-                    &args,
-                    &capture_id,
+                    &call,
+                    capture_id,
                     pid,
                     xid,
                     x,
@@ -1674,8 +1670,8 @@ impl super::backend::Native {
             } else {
                 crate::capture_action_frame::admit_window_click(
                     &self.state.capture_service,
-                    &args,
-                    &capture_id,
+                    &call,
+                    capture_id,
                     pid,
                     xid,
                     x,
@@ -1688,7 +1684,7 @@ impl super::backend::Native {
             }
         } else {
             let scale = match coordinate_scale(native_refusal, || {
-                screenshot_scale(&self.state, &args, pid, Some(xid))
+                screenshot_scale(&self.state, &call, pid, Some(xid))
             }) {
                 Ok(scale) => scale,
                 Err(refusal) => return refusal,
@@ -1756,7 +1752,7 @@ impl super::backend::Native {
                 return foreground_hyprland_refusal("an exact window_id is required");
             }
             return foreground_hyprland_action(
-                &args,
+                &call,
                 pid,
                 xid,
                 crate::wayland::hyprland_input::Action::Click {
@@ -1805,7 +1801,7 @@ impl super::backend::Native {
                 }
             }
             return isolated_hyprland_action(
-                &args,
+                &call,
                 pid,
                 xid,
                 crate::wayland::hyprland_input::Action::Click {
@@ -1993,12 +1989,12 @@ impl super::backend::Native {
                 Ok(Ok(("background_unavailable_chromium", _, _, _)))
             )
         {
-            if let Some(capture_id) = capture_id_arg.as_deref() {
+            if let Some(capture_id) = call.capture_id.as_deref() {
                 // Dispatched (or failed after dispatch): the capture is spent
                 // exactly as a plain admission would have spent it.
                 let _ = crate::capture_action_frame::admit_window_click(
                     &self.state.capture_service,
-                    &args,
+                    &call,
                     capture_id,
                     pid,
                     xid,

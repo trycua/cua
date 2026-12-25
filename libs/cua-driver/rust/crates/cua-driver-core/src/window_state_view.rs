@@ -1982,7 +1982,8 @@ mod tests {
                 ResolvedElement::Element {
                     window_id: 7,
                     element_index: 1,
-                    element: 1
+                    element: 1,
+                    ..
                 }
             ));
             let wrong_window = json!({"element_token": format!("{handle}:1"), "window_id": 8});

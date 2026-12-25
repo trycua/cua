@@ -11,7 +11,7 @@
 
 use cua_driver_core::desktop_state::spawn_blocking;
 use cua_driver_core::interactive_input::PointerButton;
-use cua_driver_core::{protocol::ToolResult, tool::Tool};
+use cua_driver_core::protocol::ToolResult;
 use serde_json::Value;
 
 #[cfg(test)]
@@ -27,12 +27,13 @@ use crate::input::mouse::{
 };
 use crate::window_change_detector::WindowChangeDetector;
 use cua_driver_core::pacing::poll_until;
-use cua_driver_core::security_prompt::PromptInput;
 
 impl super::backend::Native {
     pub(super) async fn deliver_drag(&self, drag: cua_driver_core::os_backend::Drag) -> ToolResult {
+        let mut in_front = drag.clone();
+        in_front.call.delivery = cua_driver_core::delivery::DeliveryMode::Foreground;
         let cua_driver_core::os_backend::Drag {
-            args,
+            call,
             pid,
             window_id,
             points,
@@ -40,22 +41,21 @@ impl super::backend::Native {
             modifiers,
             duration_ms,
             steps,
-            delivery,
         } = drag;
         let [(from_x, from_y), (to_x, to_y)] = points;
-        let cursor_key = super::cursor_tools::resolve_cursor_key(&args);
+        let cursor_key = super::cursor_tools::resolve_cursor_key(&call);
         let Some(button) = button_named(&button_str) else {
             return ToolResult::error(format!(
                 "Unknown button \"{button_str}\" — expected left, right, or middle."
             ));
         };
-        let prompt = PromptInput::from_args(&args);
+        let prompt = call.prompt;
         let Some(pid) = pid else {
             let (from_x, from_y) = super::desktop_screenshot_point(from_x, from_y);
             let (to_x, to_y) = super::desktop_screenshot_point(to_x, to_y);
             if let Some(refusal) = super::desktop_pointer_guard::check(
                 "drag",
-                &args,
+                &call,
                 vec![(from_x, from_y), (to_x, to_y)],
             )
             .await
@@ -105,13 +105,13 @@ impl super::backend::Native {
             };
         };
         let pid = pid as i32;
-        let delivery_mode = delivery;
+        let delivery_mode = call.delivery;
         let fg = delivery_mode.is_foreground();
         let Some(wid) = window_id.and_then(|w| u32::try_from(w).ok()) else {
             return window_id_required(fg);
         };
         let window_id = Some(wid);
-        let ratio = match super::screenshot_scale(&self.state, &args, pid, window_id) {
+        let ratio = match super::screenshot_scale(&self.state, &call, pid, window_id) {
             Ok(scale) => scale,
             Err(refusal) => return refusal,
         };
@@ -341,7 +341,7 @@ impl super::backend::Native {
                 if cua_driver_core::delivery::brief_foreground_allowed()
                     && delivery_mode.allows_escalation() =>
             {
-                self.brief_foreground_drag(&args, pid, wid, prior_front)
+                self.brief_foreground_drag(in_front, pid, wid, prior_front)
                     .await
             }
             Ok(Ok(BackgroundDrag::SessionOpen)) => {
@@ -387,7 +387,7 @@ impl super::backend::Native {
     /// app and the pointer back. Check both and report the step in the result.
     async fn brief_foreground_drag(
         &self,
-        args: &Value,
+        drag: cua_driver_core::os_backend::Drag,
         pid: i32,
         wid: u32,
         prior_front: Option<i32>,
@@ -403,14 +403,7 @@ impl super::backend::Native {
             "drag: background drop impossible (drag-and-drop session); \
              operator allowed a brief foreground step"
         );
-        let mut foreground_args = args.clone();
-        foreground_args["delivery_mode"] = serde_json::json!("foreground");
-        let mut result = cua_driver_core::os_backend::DesktopTool::new(
-            self.clone(),
-            cua_driver_core::os_backend::Operation::Drag,
-        )
-        .invoke(foreground_args)
-        .await;
+        let mut result = cua_driver_core::os_backend::OsBackend::drag(self, drag).await;
 
         // The foreground drag leaves the pointer on the drop point (after the
         // drop has finished, see `await_drag_session_end`); this step promised
@@ -701,6 +694,7 @@ fn window_id_required(foreground: bool) -> ToolResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cua_driver_core::tool::Tool as _;
 
     #[tokio::test]
     async fn window_drag_without_window_id_is_refused_in_both_modes() {

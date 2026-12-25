@@ -4,7 +4,7 @@
 use crate::foreground_error::foreground_input_error;
 use cua_driver_core::desktop_state::spawn_blocking;
 use cua_driver_core::protocol::ToolResult;
-use serde_json::{json, Value};
+use serde_json::json;
 
 use super::impl_::{
     bitmap_to_screen, focus_cached_element_for_foreground, position_keyboard_cursor,
@@ -132,18 +132,17 @@ impl super::backend::Native {
         &self,
         input: cua_driver_core::os_backend::Input<Self, cua_driver_core::os_backend::Key>,
     ) -> ToolResult {
-        use cua_driver_core::tool_args::ArgsExt;
         let cua_driver_core::os_backend::Input {
-            args,
+            call,
             action,
             desktop,
             pid,
             window_id,
             element: resolved,
             point,
-            delivery,
         } = input;
-        let cua_driver_core::os_backend::Key { key, modifiers } = action;
+        let delivery = call.delivery;
+        let cua_driver_core::os_backend::Key { key, modifiers, .. } = action;
         use crate::input::delivery::EventKind;
         if desktop {
             let mods = modifiers;
@@ -151,7 +150,7 @@ impl super::backend::Native {
                 Ok(hwnd) => hwnd,
                 Err(error) => return ToolResult::error(error.to_string()),
             };
-            position_keyboard_cursor(&self.state, &args, hwnd, None).await;
+            position_keyboard_cursor(&self.state, &call, hwnd, None).await;
             let key_display = key.clone();
             return match spawn_blocking(move || {
                 let modifiers: Vec<&str> = mods.iter().map(String::as_str).collect();
@@ -179,7 +178,7 @@ impl super::backend::Native {
             pid,
             hwnd_opt,
             point,
-            &args,
+            &call,
             delivery.is_foreground(),
         )
         .await
@@ -258,13 +257,9 @@ impl super::backend::Native {
             // it for input aimed at a control or a guessed window of the PID.
             if has_modifiers
                 && elem_idx.is_none()
-                && args.get("x").is_none()
-                && args.get("y").is_none()
-                && matches!(
-                    args.get("scope").and_then(Value::as_str),
-                    None | Some("window")
-                )
-                && args.opt_u64("window_id") == Some(hwnd)
+                && point.is_none()
+                && !call.desktop_scope
+                && window_id == Some(hwnd)
             {
                 let mut full_keys = mods;
                 full_keys.push(key);
@@ -294,7 +289,7 @@ impl super::backend::Native {
             let element_center = admitted
                 .as_ref()
                 .map(|element| (element.center.0 as f64, element.center.1 as f64));
-            position_keyboard_cursor(&self.state, &args, hwnd, element_center).await;
+            position_keyboard_cursor(&self.state, &call, hwnd, element_center).await;
         }
 
         // Embedded WebView keys need the renderer's actual focus target,
@@ -356,7 +351,7 @@ impl super::backend::Native {
                 pid,
                 window_id: Some(hwnd),
                 point: (px as f64, py as f64),
-                parent: &args,
+                parent: &call,
                 native: true,
             };
             if let Err(error) = click.send(self, false).await {

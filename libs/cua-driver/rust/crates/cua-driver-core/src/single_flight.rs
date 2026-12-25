@@ -25,7 +25,7 @@ enum Gate {
     Open,
     /// One worker holds the gate. `timed_out` means its caller gave up on it,
     /// not that it stopped: it still holds the gate until its call returns.
-    Busy { timed_out: bool },
+    Busy { target: u64, timed_out: bool },
     /// A timed-out worker returned; new work is refused until `until`.
     Cooling { until: Instant },
 }
@@ -50,14 +50,26 @@ impl SingleFlight {
     /// or the recovery cooldown is running. Move the permit into the worker so
     /// the gate stays closed until the blocking call returns.
     pub fn try_acquire(self: &Arc<Self>) -> Option<SingleFlightPermit> {
+        self.try_acquire_for(0).ok()
+    }
+
+    /// [`Self::try_acquire`] for work on `target`. A refusal names the target
+    /// of the worker that holds the gate, if one does.
+    pub fn try_acquire_for(
+        self: &Arc<Self>,
+        target: u64,
+    ) -> Result<SingleFlightPermit, Option<u64>> {
         let mut gate = self.lock();
         match *gate {
-            Gate::Busy { .. } => return None,
-            Gate::Cooling { until } if Instant::now() < until => return None,
+            Gate::Busy { target, .. } => return Err(Some(target)),
+            Gate::Cooling { until } if Instant::now() < until => return Err(None),
             Gate::Open | Gate::Cooling { .. } => {}
         }
-        *gate = Gate::Busy { timed_out: false };
-        Some(SingleFlightPermit {
+        *gate = Gate::Busy {
+            target,
+            timed_out: false,
+        };
+        Ok(SingleFlightPermit {
             gate: Arc::clone(self),
             timed_out: Arc::new(AtomicBool::new(false)),
         })
@@ -119,7 +131,13 @@ impl SingleFlightPermit {
 impl Drop for SingleFlightPermit {
     fn drop(&mut self) {
         let mut gate = self.gate.lock();
-        *gate = if *gate == (Gate::Busy { timed_out: true }) {
+        *gate = if matches!(
+            *gate,
+            Gate::Busy {
+                timed_out: true,
+                ..
+            }
+        ) {
             self.gate.after_timeout()
         } else {
             Gate::Open
@@ -143,7 +161,10 @@ impl SingleFlightDeadline {
         self.timed_out.store(true, Ordering::Release);
         let mut gate = self.gate.lock();
         *gate = match *gate {
-            Gate::Busy { .. } => Gate::Busy { timed_out: true },
+            Gate::Busy { target, .. } => Gate::Busy {
+                target,
+                timed_out: true,
+            },
             Gate::Open | Gate::Cooling { .. } => self.gate.after_timeout(),
         };
     }
@@ -163,7 +184,13 @@ mod tests {
         assert_eq!(state(&gate), Gate::Open);
 
         let permit = gate.try_acquire().expect("open gate admits");
-        assert_eq!(state(&gate), Gate::Busy { timed_out: false });
+        assert!(matches!(
+            state(&gate),
+            Gate::Busy {
+                timed_out: false,
+                ..
+            }
+        ));
         assert!(gate.is_in_flight());
         assert!(gate.try_acquire().is_none(), "second worker must wait");
 
@@ -180,7 +207,13 @@ mod tests {
         let deadline = permit.deadline();
 
         deadline.expire();
-        assert_eq!(state(&gate), Gate::Busy { timed_out: true });
+        assert!(matches!(
+            state(&gate),
+            Gate::Busy {
+                timed_out: true,
+                ..
+            }
+        ));
         assert!(permit.timed_out());
         assert!(permit.timeout_flag().load(Ordering::Acquire));
         assert!(gate.is_in_flight(), "a timeout does not stop the worker");
@@ -193,7 +226,13 @@ mod tests {
 
         std::thread::sleep(Duration::from_millis(80));
         let permit = gate.try_acquire().expect("gate recovers after cooldown");
-        assert_eq!(state(&gate), Gate::Busy { timed_out: false });
+        assert!(matches!(
+            state(&gate),
+            Gate::Busy {
+                timed_out: false,
+                ..
+            }
+        ));
         drop(permit);
         assert_eq!(state(&gate), Gate::Open);
     }
@@ -216,7 +255,13 @@ mod tests {
         let gate = Arc::new(SingleFlight::new(Duration::ZERO));
         let permit = gate.try_acquire().unwrap();
         permit.deadline().expire();
-        assert_eq!(state(&gate), Gate::Busy { timed_out: true });
+        assert!(matches!(
+            state(&gate),
+            Gate::Busy {
+                timed_out: true,
+                ..
+            }
+        ));
         assert!(gate.try_acquire().is_none());
         drop(permit);
         assert_eq!(state(&gate), Gate::Open);

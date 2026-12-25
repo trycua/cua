@@ -72,9 +72,7 @@ pub(crate) fn build_registry_with_provider_and_overlay(
         // publish the agent's cursor as presence without polling.
         cua_driver_core::desktop_state::desktop().install(|_| {
             if crate::desktop::desktop() == crate::desktop::Desktop::X11 {
-                if let Err(error) = crate::input::focus_guard::events::start() {
-                    tracing::debug!(%error, "desktop events unavailable");
-                }
+                crate::input::focus_guard::events::start();
             }
         });
         return impl_::build_registry_with_provider_and_overlay(provider, cursor_overlay_enabled);

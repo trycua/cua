@@ -18,10 +18,10 @@ pub mod keyboard;
 pub(crate) mod menu_shortcut;
 pub mod mouse;
 
-pub(crate) use inject::{force_foreground_assisted, force_foreground_attached};
+pub(crate) use inject::{force_foreground_assisted, force_foreground_attached, hold_foreground};
 pub use inject::{
     inject_click_screen, point_in_window_bounds, point_on_virtual_desktop, window_is_iconic,
-    ForegroundLockGuard, NoActivateGuard,
+    NoActivateGuard,
 };
 pub use keyboard::{
     exe_path_routes_as_xaml, has_xaml_descendant_window, is_packaged_exe_path, is_xaml_host_class,

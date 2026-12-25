@@ -77,7 +77,43 @@ impl Drop for SuppressionLease {
     }
 }
 
+/// While any is alive, no other process can take the foreground.
+pub struct ForegroundHold {
+    machine: &'static BackgroundMachine,
+    lock: fn(bool) -> bool,
+}
+
+impl Drop for ForegroundHold {
+    fn drop(&mut self) {
+        let mut holders = self.machine.foreground_holds();
+        *holders -= 1;
+        if *holders == 0 {
+            (self.lock)(false);
+        }
+    }
+}
+
 impl BackgroundMachine {
+    fn foreground_holds(&self) -> std::sync::MutexGuard<'_, usize> {
+        self.foreground_holds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Overlapping background launches share the one native lock. `lock` takes
+    /// it (`true`), for the first of them, and releases it after the last.
+    pub fn hold_foreground(&'static self, lock: fn(bool) -> bool) -> Option<ForegroundHold> {
+        let mut holders = self.foreground_holds();
+        if *holders == 0 && !lock(true) {
+            return None;
+        }
+        *holders += 1;
+        Some(ForegroundHold {
+            machine: self,
+            lock,
+        })
+    }
+
     fn pending(&self) -> std::sync::MutexGuard<'_, Option<Pending>> {
         self.detached
             .lock()
@@ -527,5 +563,23 @@ mod tests {
             true
         });
         assert!(restored.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn overlapping_launches_share_one_foreground_lock() {
+        use std::sync::atomic::AtomicI32;
+        static LOCKED: AtomicI32 = AtomicI32::new(0);
+        let machine: &'static BackgroundMachine = Box::leak(Box::default());
+        let lock = |take: bool| {
+            LOCKED.fetch_add(if take { 1 } else { -1 }, Ordering::SeqCst);
+            true
+        };
+        assert!(machine.hold_foreground(|_| false).is_none(), "refused");
+        let first = machine.hold_foreground(lock).unwrap();
+        let second = machine.hold_foreground(lock).unwrap();
+        drop(first);
+        assert_eq!(LOCKED.load(Ordering::SeqCst), 1);
+        drop(second);
+        assert_eq!(LOCKED.load(Ordering::SeqCst), 0);
     }
 }

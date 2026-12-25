@@ -7,11 +7,13 @@
 
 mod activation;
 pub use activation::{Decision, UndoWatch};
+mod feed;
+pub use feed::{Bounds, Ready};
 mod focus;
 mod order;
 pub use order::{FocusOps, OrderWatch};
 mod suppression;
-pub use suppression::{SuppressionFlags, SuppressionLease};
+pub use suppression::{ForegroundHold, SuppressionFlags, SuppressionLease};
 mod watch;
 use super::{DesktopMode, Dispatch};
 use focus::Loan;
@@ -94,6 +96,9 @@ pub struct BackgroundMachine {
     suppression: OnceLock<std::sync::Arc<suppression::Dispatcher>>,
     activation: std::sync::atomic::AtomicU64,
     feeder: OnceLock<fn(Window)>,
+    source: Mutex<Option<feed::Source>>,
+    filter: Mutex<feed::Filter>,
+    foreground_holds: Mutex<usize>,
     state: Mutex<State>,
     changed: Condvar,
     wake: Notify,

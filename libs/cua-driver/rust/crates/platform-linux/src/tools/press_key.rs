@@ -80,22 +80,22 @@ impl super::backend::Native {
     ) -> ToolResult {
         let resolved_element_index = input.index();
         let cua_driver_core::os_backend::Input {
-            args,
+            call,
             action,
             desktop,
             pid,
             window_id,
             element: resolved,
             point,
-            delivery,
         } = input;
-        let cua_driver_core::os_backend::Key { key, modifiers } = action;
+        let delivery = call.delivery;
+        let cua_driver_core::os_backend::Key { key, modifiers, .. } = action;
         if desktop {
             let display = key.clone();
             if let Some(refusal) = keys_refused_for_focused_app_while_action_runs().await {
                 return refusal;
             }
-            position_named_session_keyboard_cursor(&self.state, &args, 0, 0, None, None, false)
+            position_named_session_keyboard_cursor(&self.state, &call, 0, 0, None, None, false)
                 .await;
             let wayland = crate::wayland::is_wayland();
             let path = if wayland { "wayland_focused" } else { "xtest" };
@@ -146,18 +146,15 @@ impl super::backend::Native {
                     "an exact window_id is required for isolated keys",
                 );
             }
-            if resolved_element_index.is_some()
-                || args.get("x").is_some()
-                || args.get("y").is_some()
-            {
+            if resolved_element_index.is_some() || point.is_some() {
                 return isolated_hyprland_refusal(
                     "isolated keys address the exact top-level; first click the child explicitly",
                 );
             }
-            position_named_session_keyboard_cursor(&self.state, &args, pid, xid, None, None, false)
+            position_named_session_keyboard_cursor(&self.state, &call, pid, xid, None, None, false)
                 .await;
             return isolated_hyprland_action(
-                &args,
+                &call,
                 pid,
                 xid,
                 crate::wayland::hyprland_input::Action::Key {
@@ -196,14 +193,14 @@ impl super::backend::Native {
                 Err(error) => return error,
             };
             if let Err(error) =
-                focus_hyprland_foreground(&self.state, &args, pid, xid, token.clone(), point).await
+                focus_hyprland_foreground(&self.state, &call, pid, xid, token.clone(), point).await
             {
                 return error;
             }
             if point.is_none() {
                 position_named_session_keyboard_cursor(
                     &self.state,
-                    &args,
+                    &call,
                     pid,
                     xid,
                     token.clone(),
@@ -212,12 +209,12 @@ impl super::backend::Native {
                 )
                 .await;
             }
-            return foreground_hyprland_action(&args, pid, xid, action).await;
+            return foreground_hyprland_action(&call, pid, xid, action).await;
         }
 
         position_named_session_keyboard_cursor(
             &self.state,
-            &args,
+            &call,
             pid,
             xid,
             token.clone(),
@@ -230,7 +227,7 @@ impl super::backend::Native {
         // Preserve legacy modifiers by promoting the request to a chord.
         if crate::wayland::is_inject_mode() {
             if let Err(error) =
-                focus_nested_inject_target(&self.state, &args, pid, xid, token.clone(), point).await
+                focus_nested_inject_target(&self.state, &call, pid, xid, token.clone(), point).await
             {
                 return error;
             }
@@ -269,7 +266,7 @@ impl super::backend::Native {
                 Some(xid),
                 point,
                 delivery.is_foreground(),
-                &args,
+                &call,
             )
             .await
             {
@@ -346,7 +343,7 @@ impl super::backend::Native {
         }
 
         let key_for_task = key.clone();
-        let cursor_id = resolve_cursor_key(&args);
+        let cursor_id = resolve_cursor_key(&call);
         // Foreground delivery is one atomic activate-and-XTest transaction.
         // A preceding PX click establishes internal widget focus and gives the
         // prior top-level back; this transaction activates the target again,

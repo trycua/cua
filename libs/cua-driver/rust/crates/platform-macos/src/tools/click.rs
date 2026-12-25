@@ -916,24 +916,23 @@ impl super::backend::Native {
         fast_path: &mut Option<Value>,
     ) -> ToolResult {
         use cua_driver_core::os_backend::{Click, Input};
-        use cua_driver_core::tool_args::ArgsExt;
         let Input {
-            args,
+            call,
             desktop,
             pid,
             window_id,
             element: resolved,
             point,
-            delivery,
             action:
                 Click {
                     button,
                     count,
                     modifiers,
                     action,
-                    capture_id,
+                    debug_image_out,
                 },
         } = input;
+        let capture_id = call.capture_id.as_deref();
         if desktop {
             let (sx_shot, sy_shot) = point.expect("desktop click requires a point");
             // ── Desktop-screenshot pixels → logical screen points ──────────────
@@ -947,11 +946,11 @@ impl super::backend::Native {
             // window-under-point hit test (logical CGWindow bounds), the cursor
             // warp, and the CGEvent post — operates in LOGICAL screen points,
             // so native pixels must be divided by the backing scale.
-            let (sx, sy) = if let Some(ref capture_id) = capture_id {
+            let (sx, sy) = if let Some(capture_id) = capture_id {
                 match self
                     .state
                     .capture_bindings
-                    .admit_desktop_click(capture_id, &args, sx_shot, sy_shot)
+                    .admit_desktop_click(capture_id, &call, sx_shot, sy_shot)
                 {
                     Ok(point) => point,
                     Err(refusal) => return refusal,
@@ -960,13 +959,13 @@ impl super::backend::Native {
                 super::desktop_screenshot_point(sx_shot, sy_shot)
             };
             if let Some(refusal) =
-                super::desktop_pointer_guard::check("click", &args, vec![(sx, sy)]).await
+                super::desktop_pointer_guard::check("click", &call, vec![(sx, sy)]).await
             {
                 return refusal;
             }
             // Glide the session's agent cursor to the screen point for visibility.
             if Dispatch::draw_cursor() {
-                let cursor_key = super::cursor_tools::resolve_cursor_key(&args);
+                let cursor_key = super::cursor_tools::resolve_cursor_key(&call);
                 crate::cursor::overlay::animate_cursor_to(cursor_key.clone(), sx, sy, None);
                 self.state
                     .cursor_registry
@@ -976,7 +975,7 @@ impl super::backend::Native {
                 self.state.cursor_registry.note_press(&cursor_key, sx, sy);
             }
             let pointer = button_named(&button).unwrap_or(PointerButton::Left);
-            let prompt = PromptInput::from_args(&args);
+            let prompt = call.prompt;
             let result = spawn_blocking(move || {
                 // Desktop scope is explicitly foreground and vision-driven: post
                 // at the global HID tap so WindowServer delivers to the window
@@ -1015,21 +1014,25 @@ impl super::backend::Native {
         }
 
         let pid = pid as i32;
-        let cursor_key = super::cursor_tools::resolve_cursor_key(&args);
+        let cursor_key = super::cursor_tools::resolve_cursor_key(&call);
+        let snapshot_id = match &resolved {
+            cua_driver_core::element_token::ResolvedElement::Element { snapshot_id, .. } => {
+                Some(*snapshot_id)
+            }
+            cua_driver_core::element_token::ResolvedElement::None => None,
+        };
         let (element_index, window_id, element_guard) = resolved.into_parts(window_id);
         let window_id = match super::native_window_id(window_id) {
             Ok(window_id) => window_id,
             Err(error) => return error,
         };
-        let (x, y) = point.unzip();
         if element_guard.is_none() {
             if let Err(error) = validate_click_action(&action, None) {
                 return ToolResult::error(format!("click: {error}"));
             }
         }
         let button_str = button;
-        let delivery_mode = delivery;
-        let debug_image_out = args.opt_str("debug_image_out");
+        let delivery_mode = call.delivery;
 
         // PID-routed key transitions can look correct for one AX poll and then
         // collapse to a plain click once AppKit resolves the gesture. Refuse
@@ -1050,19 +1053,15 @@ impl super::backend::Native {
             }));
         }
 
-        if let (Some(idx), Some(wid), Some(element_guard)) =
-            (element_index, window_id, element_guard)
+        if let (Some(snapshot_id), Some(idx), Some(wid), Some(element_guard)) =
+            (snapshot_id, element_index, window_id, element_guard)
         {
             let foreground = delivery_mode.is_foreground();
-            let lease = if foreground {
-                None
-            } else {
-                Some(super::acquire_background_mutation(pid).await)
-            };
-            let prompt = PromptInput::from_args(&args);
+            let prompt = call.prompt;
             let click = ElementClick {
                 pid,
                 wid,
+                snapshot_id,
                 idx,
                 element: element_guard,
                 foreground,
@@ -1074,19 +1073,16 @@ impl super::backend::Native {
                 prompt,
             };
             let state = self.state.clone();
-            // Keep the lease and retained element on the worker through
-            // dispatch and handback, even if the async caller goes away. A link
-            // without AXPress hands the lease right back, so ownership stays
-            // unbroken across the pixel-click handoff.
+            // The worker keeps the desktop lane and the retained element through
+            // dispatch and handback, even if the async caller goes away.
             match spawn_blocking(move || {
                 let mut summary = None;
-                let outcome = click.run(&state, &args, &mut summary);
-                let lease = lease.filter(|_| outcome.is_ok());
-                (outcome, summary, lease)
+                let outcome = click.run(&state, &mut summary);
+                (outcome, summary)
             })
             .await
             {
-                Ok((outcome, summary, lease)) => {
+                Ok((outcome, summary)) => {
                     *fast_path = summary;
                     let (aim, origin) = match outcome {
                         Ok(link) => link,
@@ -1104,11 +1100,12 @@ impl super::backend::Native {
                         prompt,
                         element: Some(origin),
                     };
-                    self.dispatch_pixel_click(click, lease, fast_path).await
+                    self.dispatch_pixel_click(click, fast_path).await
                 }
                 Err(e) => ToolResult::error(format!("Task error: {e}")),
             }
-        } else if let (Some(mut cx), Some(mut cy)) = (x, y) {
+        } else {
+            let (mut cx, mut cy) = point.expect("a click has an element or a point");
             // ── Pixel path ─────────────────────────────────────────────────
 
             if capture_id.is_some() && debug_image_out.is_some() {
@@ -1130,7 +1127,7 @@ impl super::backend::Native {
                         // matches the resize the calling session sees in
                         // get_window_state (precedence: session override > global).
                         let max_dim = self.state.session_config.effective_max_image_dimension(
-                            args.opt_str("_session_id").as_deref(),
+                            call.session(),
                             &self.state.config.read().unwrap(),
                         );
                         let dbg_path_c = dbg_path.clone();
@@ -1158,7 +1155,7 @@ impl super::backend::Native {
             }
 
             if capture_id.is_none() {
-                let ratio = match super::screenshot_scale(&self.state, &args, pid, window_id) {
+                let ratio = match super::screenshot_scale(&self.state, &call, pid, window_id) {
                     Ok(ratio) => ratio,
                     Err(refusal) => return refusal,
                 };
@@ -1173,10 +1170,10 @@ impl super::backend::Native {
                     Ok(frame) => frame,
                     Err(refusal) => return refusal,
                 };
-                if let Some(id) = &capture_id {
+                if let Some(id) = capture_id {
                     (cx, cy) = match self.state.capture_bindings.admit_window_click(
                         id,
-                        &args,
+                        &call,
                         pid,
                         wid,
                         frame.native_size,
@@ -1211,34 +1208,20 @@ impl super::backend::Native {
             // hit-test or routed events land on a same-process sibling. Gate
             // BEFORE the AX hit-test backend and any cursor/dispatch work.
             // delivery_mode:"foreground" stays the explicit last resort.
-            let mutation_lease = if !delivery_mode.is_foreground()
-                && !crate::background_mutation::held_by_current_task(pid)
-            {
-                if let Some(wid) = window_id {
-                    match super::gate_background_window_action(
-                        pid,
-                        wid,
-                        None,
-                        cua_driver_core::background_input::BackgroundAction::WindowPointer,
-                    )
-                    .await
-                    {
-                        Ok(lease) => Some(lease),
-                        Err(refusal_result) => return refusal_result,
-                    }
-                } else {
-                    None
+            if let Some(wid) = window_id.filter(|_| !delivery_mode.is_foreground()) {
+                let action = cua_driver_core::background_input::BackgroundAction::WindowPointer;
+                let gate = super::gate_background_window_action(pid, wid, None, action);
+                if let Err(refusal) = gate.await {
+                    return refusal;
                 }
-            } else {
-                None
-            };
+            }
 
             // Fast path: window guards, then the AX or pixel check at the
             // point, before the cursor moves (so hover cannot change the crop).
             if let Some((wid, local)) = aim.window {
                 match crate::fast_path_guard::guard_pixel(
                     self.state.guard_store.clone(),
-                    args.opt_str("_session_id"),
+                    call.session().map(str::to_owned),
                     "click",
                     pid,
                     wid,
@@ -1268,13 +1251,10 @@ impl super::backend::Native {
                 modifiers,
                 delivery_mode,
                 cursor_key,
-                prompt: PromptInput::from_args(&args),
+                prompt: call.prompt,
                 element: None,
             };
-            self.dispatch_pixel_click(click, mutation_lease, fast_path)
-                .await
-        } else {
-            ToolResult::error("Provide either element_token or (x + y). pid is required for x,y clicks; an element_token carries its own pid.")
+            self.dispatch_pixel_click(click, fast_path).await
         }
     }
 
@@ -1287,7 +1267,6 @@ impl super::backend::Native {
     async fn dispatch_pixel_click(
         &self,
         req: PixelClickRequest,
-        _mutation_lease: Option<super::BackgroundMutationLease>,
         fast_path: &mut Option<Value>,
     ) -> ToolResult {
         let PixelClickRequest {
@@ -1831,6 +1810,7 @@ enum NoopSuspicion {
 struct ElementClick {
     pid: i32,
     wid: u32,
+    snapshot_id: u32,
     idx: usize,
     element: RetainedElement,
     action: String,
@@ -1867,7 +1847,6 @@ impl ElementClick {
     fn run(
         mut self,
         state: &ToolState,
-        args: &Value,
         fast_path: &mut Option<Value>,
     ) -> Result<(Aim, PixelElementOrigin), ToolResult> {
         let (pid, wid, idx) = (self.pid, self.wid, self.idx);
@@ -1906,7 +1885,7 @@ impl ElementClick {
             &state.guard_store,
             pid,
             wid,
-            args,
+            (self.snapshot_id, idx),
             ptr,
             &target,
             pointer.is_some() || route_link_to_pixel,

@@ -10,7 +10,7 @@ impl super::backend::Native {
         let ActivateWindow {
             pid,
             window_id,
-            args,
+            call,
         } = target;
         if crate::wayland::is_wayland() {
             if crate::wayland::hyprland::is_session() {
@@ -18,7 +18,7 @@ impl super::backend::Native {
                     return foreground_hyprland_refusal("an exact window_id is required");
                 };
                 return foreground_hyprland_action(
-                    &args,
+                    &call,
                     pid,
                     window_id,
                     crate::wayland::hyprland_input::Action::Activate,

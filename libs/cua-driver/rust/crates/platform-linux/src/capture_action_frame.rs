@@ -5,7 +5,6 @@ use cua_driver_core::capture_runtime::{
     CaptureActionRequest, CapturePublication, CaptureService, CaptureTarget,
     EncodedScreenshotDimensions, NativeActionDimensions, ScreenshotToActionTransform,
 };
-use serde_json::Value;
 
 fn window_target(pid: u32, window_id: u64) -> CaptureTarget {
     CaptureTarget::Window { pid, window_id }
@@ -13,7 +12,7 @@ fn window_target(pid: u32, window_id: u64) -> CaptureTarget {
 
 fn publish(
     service: &CaptureService,
-    args: &Value,
+    call: &cua_driver_core::call::Call,
     png_bytes: &[u8],
     target: CaptureTarget,
     encoded_dimensions: (u32, u32),
@@ -25,7 +24,7 @@ fn publish(
         crate::interaction::policy::Scope::Capture,
         crate::interaction::facts::Fact::Unknown("capture needs no focus".into()),
     )?;
-    let binding = service.binding_from_args(args)?;
+    let binding = service.session_binding(call.session())?;
     let capture_id = service.publish(CapturePublication {
         png_bytes: png_bytes.to_vec(),
         target,
@@ -46,7 +45,7 @@ fn publish(
 
 pub fn publish_window(
     service: &CaptureService,
-    args: &Value,
+    call: &cua_driver_core::call::Call,
     png_bytes: &[u8],
     pid: u32,
     window_id: u64,
@@ -55,7 +54,7 @@ pub fn publish_window(
 ) -> anyhow::Result<String> {
     publish(
         service,
-        args,
+        call,
         png_bytes,
         window_target(pid, window_id),
         encoded_dimensions,
@@ -66,7 +65,7 @@ pub fn publish_window(
 
 pub fn publish_desktop(
     service: &CaptureService,
-    args: &Value,
+    call: &cua_driver_core::call::Call,
     png_bytes: &[u8],
     encoded_dimensions: (u32, u32),
     native_action_dimensions: (u32, u32),
@@ -74,7 +73,7 @@ pub fn publish_desktop(
     // The desktop screenshot can be downsized below the action frame.
     publish(
         service,
-        args,
+        call,
         png_bytes,
         CaptureTarget::PrimaryDesktop,
         encoded_dimensions,
@@ -115,7 +114,7 @@ enum CaptureSpend {
 
 fn admit(
     service: &CaptureService,
-    args: &Value,
+    call: &cua_driver_core::call::Call,
     capture_id: &str,
     target: CaptureTarget,
     screenshot_point: (f64, f64),
@@ -124,7 +123,7 @@ fn admit(
     let current_native_action_dimensions = live_action_dimensions(&target)?;
     admit_with_live_dimensions(
         service,
-        args,
+        call,
         capture_id,
         target,
         current_native_action_dimensions,
@@ -135,14 +134,14 @@ fn admit(
 
 fn admit_with_live_dimensions(
     service: &CaptureService,
-    args: &Value,
+    call: &cua_driver_core::call::Call,
     capture_id: &str,
     target: CaptureTarget,
     current_native_action_dimensions: NativeActionDimensions,
     (screenshot_x, screenshot_y): (f64, f64),
     spend: CaptureSpend,
 ) -> anyhow::Result<(f64, f64)> {
-    let binding = service.binding_from_args(args)?;
+    let binding = service.session_binding(call.session())?;
     let capture_id = service.parse_capture_id(capture_id)?;
     let request = CaptureActionRequest {
         capture_id,
@@ -213,7 +212,7 @@ fn select_desktop_action_dimensions(
 
 pub fn admit_window_click(
     service: &CaptureService,
-    args: &Value,
+    call: &cua_driver_core::call::Call,
     capture_id: &str,
     pid: u32,
     window_id: u64,
@@ -222,7 +221,7 @@ pub fn admit_window_click(
 ) -> anyhow::Result<(f64, f64)> {
     admit(
         service,
-        args,
+        call,
         capture_id,
         window_target(pid, window_id),
         (screenshot_x, screenshot_y),
@@ -235,7 +234,7 @@ pub fn admit_window_click(
 /// [`admit_window_click`] once the click has been dispatched.
 pub fn preview_window_click(
     service: &CaptureService,
-    args: &Value,
+    call: &cua_driver_core::call::Call,
     capture_id: &str,
     pid: u32,
     window_id: u64,
@@ -244,7 +243,7 @@ pub fn preview_window_click(
 ) -> anyhow::Result<(f64, f64)> {
     admit(
         service,
-        args,
+        call,
         capture_id,
         window_target(pid, window_id),
         (screenshot_x, screenshot_y),
@@ -254,14 +253,14 @@ pub fn preview_window_click(
 
 pub fn admit_desktop_click(
     service: &CaptureService,
-    args: &Value,
+    call: &cua_driver_core::call::Call,
     capture_id: &str,
     screenshot_x: f64,
     screenshot_y: f64,
 ) -> anyhow::Result<(f64, f64)> {
     admit(
         service,
-        args,
+        call,
         capture_id,
         CaptureTarget::PrimaryDesktop,
         (screenshot_x, screenshot_y),
@@ -292,13 +291,13 @@ mod tests {
             .expect("encode fixture")
     }
 
-    fn args(session: &str) -> Value {
-        serde_json::json!({"_session_id": session})
+    fn args(session: &str) -> cua_driver_core::call::Call {
+        cua_driver_core::call::Call::parse(&serde_json::json!({"_session_id": session}))
     }
 
     fn admit_window(
         service: &CaptureService,
-        args: &Value,
+        args: &cua_driver_core::call::Call,
         capture_id: &str,
         pid: u32,
         window_id: u64,
@@ -318,7 +317,7 @@ mod tests {
 
     fn admit_desktop(
         service: &CaptureService,
-        args: &Value,
+        args: &cua_driver_core::call::Call,
         capture_id: &str,
         point: (f64, f64),
         native: (u32, u32),
@@ -348,7 +347,7 @@ mod tests {
             (4, 4),
         )
         .expect("publish window capture");
-        let binding = service.binding_from_args(&args("digest")).unwrap();
+        let binding = service.session_binding(args("digest").session()).unwrap();
         let capture = service
             .read_for_perception(service.parse_capture_id(&id).unwrap(), &binding)
             .expect("read published capture");
@@ -387,7 +386,7 @@ mod tests {
         let call_args = args("retired");
         let id = publish_desktop(&service, &call_args, &png(3, 2, 0x77), (3, 2), (3, 2)).unwrap();
 
-        let binding = service.binding_from_args(&call_args).unwrap();
+        let binding = service.session_binding(call_args.session()).unwrap();
         service.retire_session(&binding);
 
         assert!(admit_desktop(&service, &call_args, &id, (1.0, 1.0), (3, 2)).is_err());
@@ -492,7 +491,7 @@ mod tests {
         let service = CaptureService::default();
         let normalized = png(4, 3, 0x18);
         let id = publish_desktop(&service, &args("desktop"), &normalized, (4, 3), (4, 3)).unwrap();
-        let binding = service.binding_from_args(&args("desktop")).unwrap();
+        let binding = service.session_binding(args("desktop").session()).unwrap();
         let capture = service
             .read_for_perception(service.parse_capture_id(&id).unwrap(), &binding)
             .unwrap();

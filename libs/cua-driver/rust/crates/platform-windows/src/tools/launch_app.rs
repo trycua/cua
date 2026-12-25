@@ -467,15 +467,11 @@ pub(super) async fn launch(launch: cua_driver_core::os_backend::Launch) -> ToolR
     // Strict no-activation is available only for the desktop launch path.
     // UWP activation is broker-controlled and retains its existing
     // restore-after-activation behavior.
-    let mut foreground_lock = if start_minimized && aumid_for_uwp.is_none() {
-        Some(crate::input::ForegroundLockGuard::acquire())
-    } else {
-        None
-    };
-    if foreground_lock
-        .as_ref()
-        .is_some_and(|guard| !guard.acquired())
-    {
+    let lock_foreground = start_minimized && aumid_for_uwp.is_none();
+    let mut foreground_lock = lock_foreground
+        .then(crate::input::hold_foreground)
+        .flatten();
+    if lock_foreground && foreground_lock.is_none() {
         return ToolResult::error(
             "Background minimized launch is unavailable because Windows did not grant the \
                  foreground lock required to prevent the new process from activating. No process \

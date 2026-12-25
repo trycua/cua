@@ -8,7 +8,6 @@
 //! Cursor motion never blocks dispatch. See `Skills/cua-driver/EMBEDDING.md`.
 
 use crate::desktop_state::Dispatch;
-use serde_json::Value;
 use std::{
     future::Future,
     ops::Range,
@@ -201,11 +200,8 @@ pub enum UnitKind {
 
 /// The `delay_ms` a call asked for: the default when absent, clamped to
 /// [`MAX_DELAY_MS`].
-pub fn delay_from_args(args: &Value) -> u64 {
-    args.get("delay_ms")
-        .and_then(Value::as_u64)
-        .unwrap_or(DEFAULT_DELAY_MS)
-        .min(MAX_DELAY_MS)
+pub fn delay(requested: Option<u64>) -> u64 {
+    requested.unwrap_or(DEFAULT_DELAY_MS).min(MAX_DELAY_MS)
 }
 
 /// Whether `delay_ms` selects batched delivery.
@@ -459,9 +455,9 @@ mod tests {
 
     #[test]
     fn default_is_batched_and_clamped() {
-        assert_eq!(delay_from_args(&serde_json::json!({})), 0);
-        assert_eq!(delay_from_args(&serde_json::json!({"delay_ms": 30})), 30);
-        assert_eq!(delay_from_args(&serde_json::json!({"delay_ms": 9000})), 200);
+        assert_eq!(delay(None), 0);
+        assert_eq!(delay(Some(30)), 30);
+        assert_eq!(delay(Some(9000)), 200);
         assert!(is_batched(0));
         assert!(!is_batched(1));
     }

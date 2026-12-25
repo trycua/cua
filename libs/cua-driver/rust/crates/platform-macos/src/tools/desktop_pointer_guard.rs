@@ -23,7 +23,7 @@ use cua_driver_core::{
     delivery::{background_unavailable_result, DeliveryMode},
     protocol::ToolResult,
 };
-use serde_json::{json, Value};
+use serde_json::json;
 
 /// The window under a desktop point, as the guard needs it.
 #[derive(Clone, Debug, PartialEq)]
@@ -150,10 +150,10 @@ pub(crate) fn refusal_for(
 /// app, or `None` when every point may proceed.
 pub(crate) async fn check(
     tool: &'static str,
-    args: &Value,
+    call: &cua_driver_core::call::Call,
     points: Vec<(f64, f64)>,
 ) -> Option<ToolResult> {
-    let delivery = DeliveryMode::from_args(args);
+    let delivery = call.delivery;
     if delivery.is_foreground() {
         return None;
     }

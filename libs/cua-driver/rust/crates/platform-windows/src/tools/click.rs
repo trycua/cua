@@ -4,7 +4,7 @@
 use crate::foreground_error::foreground_input_error;
 use cua_driver_core::desktop_state::spawn_blocking;
 use cua_driver_core::{action_record::ActionTransport, protocol::ToolResult};
-use serde_json::{json, Value};
+use serde_json::json;
 
 use windows::Win32::UI::Accessibility::{
     UIA_ButtonControlTypeId, UIA_PaneControlTypeId, UIA_CONTROLTYPE_ID,
@@ -519,22 +519,17 @@ impl super::backend::Native {
     /// Button presses and overlay-only hovers share the capture bitmap frame.
     pub(super) fn window_point(
         &self,
-        args: &Value,
+        call: &cua_driver_core::call::Call,
         pid: u32,
         hwnd: u64,
         (x, y): (f64, f64),
         capture_point: Option<(f64, f64)>,
     ) -> Result<(i32, i32), ToolResult> {
-        use cua_driver_core::tool_args::ArgsExt;
         let (px, py) = if let Some((mapped_x, mapped_y)) = capture_point {
             crate::capture_admission::round_action_point(mapped_x, mapped_y)
                 .map_err(capture_admission_refusal)?
         } else {
-            let ratio = if args.bool_or("_native_coordinates", false) {
-                1.0
-            } else {
-                screenshot_scale(&self.state, args, pid, Some(hwnd))?
-            };
+            let ratio = screenshot_scale(&self.state, call, pid, Some(hwnd))?;
             ((x * ratio) as i32, (y * ratio) as i32)
         };
         Ok(bitmap_to_screen(hwnd, px, py))
@@ -550,27 +545,28 @@ impl super::backend::Native {
         use crate::uia::snapshot::SnapshotKind;
         use cua_driver_core::os_backend::{Click, Input};
         let Input {
-            args,
+            call,
             desktop,
             pid,
             window_id,
             element: resolved,
             point,
-            delivery,
             action:
                 Click {
                     button,
                     count,
                     modifiers,
+                    action,
                     ..
                 },
         } = input;
-        let cursor_key = resolve_cursor_key(&args);
+        let delivery = call.delivery;
+        let cursor_key = resolve_cursor_key(&call);
         if desktop {
             let (x, y) = point.expect("desktop click requires a point");
             let capture_point = match self.state.capture_bridge.as_ref() {
                 Some(bridge) => match bridge.admit_click(
-                    &args,
+                    &call,
                     crate::capture_admission::WindowsCaptureTarget::PrimaryDesktop,
                     x,
                     y,
@@ -578,7 +574,7 @@ impl super::backend::Native {
                     Ok(point) => point,
                     Err(error) => return capture_admission_refusal(error),
                 },
-                None if args.get("capture_id").is_some() => {
+                None if call.capture_id.is_some() => {
                     return capture_admission_refusal(anyhow::anyhow!(
                         "capture service is unavailable"
                     ))
@@ -685,10 +681,7 @@ impl super::backend::Native {
         // half) instead of the center (press half). Defaults to first
         // action in the element's `actions=[...]` list, which preserves
         // existing semantics for UIA elements.
-        let action_req = args
-            .get("action")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
+        let expand = action == "expand";
 
         // Resolve HWND: explicit, or auto from pid.
         let hwnd = match hwnd_opt {
@@ -713,7 +706,7 @@ impl super::backend::Native {
                 }
             }
         };
-        let capture_point = if args.get("capture_id").is_some() {
+        let capture_point = if call.capture_id.is_some() {
             if elem_idx.is_some() || x.is_none() || y.is_none() || hwnd_opt.is_none() {
                 return capture_admission_refusal(anyhow::anyhow!(
                     "capture_id requires x, y, and an exact window_id; element actions are not capture-bound"
@@ -725,7 +718,7 @@ impl super::backend::Native {
                 ));
             };
             match bridge.admit_click(
-                &args,
+                &call,
                 crate::capture_admission::WindowsCaptureTarget::Window {
                     pid,
                     window_id: hwnd,
@@ -771,7 +764,7 @@ impl super::backend::Native {
                 const ROLE_BUTTONMENU: i32 = 0x39;
                 const ROLE_BUTTONDROPDOWNGRID: i32 = 0x3A;
                 const ROLE_SPLITBUTTON: i32 = 0x3E;
-                let want_expand = action_req.as_deref() == Some("expand");
+                let want_expand = expand;
                 let is_dropdown_role = matches!(
                     role,
                     Some(
@@ -920,7 +913,7 @@ impl super::backend::Native {
             // even when foreground delivery was allowed; this reliably opens
             // WPF/WinUI menus and tree nodes whose visual click target is
             // transient or scroll-adjusted.
-            if action_req.as_deref() == Some("expand") {
+            if expand {
                 let expand = spawn_blocking({
                     let admitted = admitted.clone();
                     move || -> anyhow::Result<()> {
@@ -1260,8 +1253,9 @@ impl super::backend::Native {
                 Ok(Err(error)) => ToolResult::error(error.to_string()),
                 Err(error) => ToolResult::error(format!("Task error: {error}")),
             }
-        } else if let (Some(x), Some(y)) = (x, y) {
-            let (sx_i, sy_i) = match self.window_point(&args, pid, hwnd, (x, y), capture_point) {
+        } else {
+            let (x, y) = point.expect("a click has an element or a point");
+            let (sx_i, sy_i) = match self.window_point(&call, pid, hwnd, (x, y), capture_point) {
                 Ok(point) => point,
                 Err(refusal) => return refusal,
             };
@@ -1484,9 +1478,6 @@ impl super::backend::Native {
                 Ok(Err(e)) => ToolResult::error(e.to_string()),
                 Err(e) => ToolResult::error(format!("Task error: {e}")),
             }
-        } else {
-            // Match Swift's error wording for the missing-target case.
-            ToolResult::error("Provide element_token or (x, y) to address the click target.")
         }
     }
 }

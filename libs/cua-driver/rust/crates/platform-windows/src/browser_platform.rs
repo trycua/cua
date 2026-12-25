@@ -33,6 +33,7 @@ use cua_driver_core::browser::{
     setup::{self, PendingSetup},
     BrowserSetupDescriptor,
 };
+use cua_driver_core::desktop_state::ForegroundHold;
 
 use crate::browser_installation_path::{
     plain_windows_path, resolve_installation, InstallationEntry, InstallationFs,
@@ -186,7 +187,7 @@ fn observe_with_descendant_check(
     lock_focus_guard(state).observe(current)
 }
 
-fn release_foreground_lock(lock: &Mutex<Option<crate::input::ForegroundLockGuard>>) {
+fn release_foreground_lock(lock: &Mutex<Option<ForegroundHold>>) {
     if let Ok(mut slot) = lock.lock() {
         *slot = None;
     }
@@ -194,7 +195,7 @@ fn release_foreground_lock(lock: &Mutex<Option<crate::input::ForegroundLockGuard
 
 fn poll_and_restore_windows_launch(
     state: &Mutex<LaunchFocusGuard>,
-    foreground_lock: &Mutex<Option<crate::input::ForegroundLockGuard>>,
+    foreground_lock: &Mutex<Option<ForegroundHold>>,
     last_restore_attempt: &mut Option<Instant>,
     min_restore_gap: Duration,
 ) -> LaunchFocusStep {
@@ -239,7 +240,7 @@ fn poll_and_restore_windows_launch(
 struct GuardedWindowsBrowserProcess {
     child: Box<dyn IsolatedBrowserProcess>,
     state: Arc<Mutex<LaunchFocusGuard>>,
-    foreground_lock: Arc<Mutex<Option<crate::input::ForegroundLockGuard>>>,
+    foreground_lock: Arc<Mutex<Option<ForegroundHold>>>,
     stop: Arc<AtomicBool>,
     watcher: Option<std::thread::JoinHandle<()>>,
 }
@@ -248,11 +249,11 @@ impl GuardedWindowsBrowserProcess {
     fn start(
         child: Box<dyn IsolatedBrowserProcess>,
         prior: Option<ForegroundWindow>,
-        foreground_lock: crate::input::ForegroundLockGuard,
+        foreground_lock: Option<ForegroundHold>,
     ) -> Self {
         let child_pid = child.id();
         let state = Arc::new(Mutex::new(LaunchFocusGuard::new(prior, child_pid)));
-        let foreground_lock = Arc::new(Mutex::new(Some(foreground_lock)));
+        let foreground_lock = Arc::new(Mutex::new(foreground_lock));
         let stop = Arc::new(AtomicBool::new(false));
         let watcher = if child_pid != 0 {
             let watch_state = Arc::clone(&state);
@@ -1995,12 +1996,8 @@ impl BrowserPlatform for WindowsBrowserPlatform {
         if let BrowserLaunchContext::StandardUser(token) = &context {
             require_profile_writable(token, profile)?;
         }
-        let isolation = (!cua_driver_core::desktop_state::DesktopMode::foreground()).then(|| {
-            (
-                current_foreground_window(),
-                crate::input::ForegroundLockGuard::acquire(),
-            )
-        });
+        let isolation = (!cua_driver_core::desktop_state::DesktopMode::foreground())
+            .then(|| (current_foreground_window(), crate::input::hold_foreground()));
         let child: Box<dyn IsolatedBrowserProcess> = match context {
             BrowserLaunchContext::Driver => {
                 let can_use_no_activate = isolation.is_some()

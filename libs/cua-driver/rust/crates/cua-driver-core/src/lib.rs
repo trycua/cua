@@ -70,6 +70,7 @@ pub mod batch_tools;
 pub mod blocking;
 pub mod browser;
 pub mod build_info;
+pub mod call;
 pub(crate) mod capture_registry;
 pub mod capture_runtime;
 pub mod clipboard;

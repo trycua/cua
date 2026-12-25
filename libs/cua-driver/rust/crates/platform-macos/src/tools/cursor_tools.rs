@@ -8,12 +8,11 @@ use crate::ax::{
     bindings::{element_screen_rect, finite_screen_center, AXUIElementRef},
     snapshot::RetainedElement,
 };
-use serde_json::Value;
 
 /// Resolve the cursor identity from the current session. The removed
 /// `cursor_id` alias is intentionally not accepted by the new contract.
-pub(crate) fn resolve_cursor_key(args: &Value) -> String {
-    cua_driver_core::agent_cursor::input_cursor_key(args, cua_driver_contract::Platform::Macos)
+pub(crate) fn resolve_cursor_key(call: &cua_driver_core::call::Call) -> String {
+    call.cursor_key(cua_driver_contract::Platform::Macos)
 }
 
 async fn element_rect(element: &RetainedElement) -> Option<[f64; 4]> {
@@ -28,11 +27,11 @@ async fn element_rect(element: &RetainedElement) -> Option<[f64; 4]> {
 
 pub(super) async fn position_element_cursor(
     state: &ToolState,
-    args: &Value,
+    call: &cua_driver_core::call::Call,
     window_id: u32,
     element: &RetainedElement,
 ) {
-    let key = resolve_cursor_key(args);
+    let key = resolve_cursor_key(call);
     if !crate::cursor::overlay::draws_cursor(&key) {
         return;
     }
@@ -58,11 +57,11 @@ pub(super) async fn position_element_cursor(
 /// never affect the input result.
 pub(crate) async fn position_keyboard_cursor(
     state: &ToolState,
-    args: &Value,
+    call: &cua_driver_core::call::Call,
     window_id: Option<u32>,
     element: Option<&RetainedElement>,
 ) {
-    let Some(cursor_key) = cursor_overlay::named_session_cursor_key(args) else {
+    let Some(cursor_key) = call.named_cursor() else {
         return;
     };
     let explicit = match element {
@@ -71,7 +70,7 @@ pub(crate) async fn position_keyboard_cursor(
     };
     let remembered = state
         .cursor_registry
-        .get(&cursor_key)
+        .get(cursor_key)
         .and_then(|cursor| cursor.x.zip(cursor.y));
     let (window_center, pointer) =
         if cursor_overlay::keyboard_cursor_target(explicit, remembered, None, None).is_none() {
@@ -99,19 +98,22 @@ pub(crate) async fn position_keyboard_cursor(
     };
     if let Some(wid) = window_id {
         crate::cursor::overlay::send_command(
-            cursor_key.clone(),
+            cursor_key.to_owned(),
             cursor_overlay::OverlayCommand::PinAbove(u64::from(wid)),
         );
     }
-    crate::cursor::overlay::animate_cursor_to(cursor_key.clone(), x, y, None);
-    state.cursor_registry.update_position(&cursor_key, x, y);
+    crate::cursor::overlay::animate_cursor_to(cursor_key.to_owned(), x, y, None);
+    state.cursor_registry.update_position(cursor_key, x, y);
 }
 
 /// Place a named session's cursor before a desktop-scope keyboard action
 /// (no pid or window_id): the input goes to the frontmost app, so the cursor
 /// goes to that app's focused window.
-pub(crate) async fn position_desktop_keyboard_cursor(state: &ToolState, args: &Value) {
-    if cursor_overlay::named_session_cursor_key(args).is_none() {
+pub(crate) async fn position_desktop_keyboard_cursor(
+    state: &ToolState,
+    call: &cua_driver_core::call::Call,
+) {
+    if call.named_cursor().is_none() {
         return;
     }
     let window_id = tokio::task::spawn_blocking(|| {
@@ -121,7 +123,7 @@ pub(crate) async fn position_desktop_keyboard_cursor(state: &ToolState, args: &V
     .await
     .ok()
     .flatten();
-    position_keyboard_cursor(state, args, window_id, None).await;
+    position_keyboard_cursor(state, call, window_id, None).await;
 }
 
 /// Current hardware pointer location in global display points.
@@ -158,39 +160,7 @@ pub(super) fn controls(state: &ToolState) -> cursor_overlay::tools::SessionCurso
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_cursor_key;
     use serde_json::json;
-
-    #[test]
-    fn anonymous_calls_share_a_stable_auto_session() {
-        let first = resolve_cursor_key(&json!({}));
-        let second = resolve_cursor_key(&json!({ "x": 1 }));
-        assert!(first.starts_with("auto-"));
-        assert_eq!(first, second);
-    }
-
-    #[test]
-    fn explicit_session_wins_over_injected_session() {
-        assert_eq!(
-            resolve_cursor_key(&json!({
-                "session": "explicit",
-                "_session_id": "injected"
-            })),
-            "explicit"
-        );
-        assert_eq!(
-            resolve_cursor_key(&json!({"_session_id": "implicit-lease"})),
-            "implicit-lease"
-        );
-    }
-
-    #[test]
-    fn removed_cursor_id_alias_is_not_an_identity_source() {
-        assert_ne!(
-            resolve_cursor_key(&json!({ "cursor_id": "legacy" })),
-            "legacy"
-        );
-    }
 
     #[tokio::test]
     async fn get_agent_cursor_state_refuses_human_origin_sessions() {

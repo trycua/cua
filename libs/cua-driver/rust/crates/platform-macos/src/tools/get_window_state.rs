@@ -105,20 +105,15 @@ fn frame_update(
     screenshot_frame_error: Option<&super::px_frame::PxFrameError>,
     capture_timed_out: bool,
 ) -> FrameUpdate {
-    if let Some(scale) = screenshot_resize_scale {
-        FrameUpdate::Captured { scale, geometry }
-    } else if let Some(error) = screenshot_frame_error {
-        FrameUpdate::Failed {
-            code: screenshot_error_code(error).to_owned(),
-            timed_out: capture_timed_out
-                && matches!(
-                    error,
-                    super::px_frame::PxFrameError::CaptureUnavailable { .. }
-                ),
-        }
-    } else {
-        FrameUpdate::Omitted { geometry }
-    }
+    let failed = screenshot_frame_error.map(|error| {
+        let timed_out = capture_timed_out
+            && matches!(
+                error,
+                super::px_frame::PxFrameError::CaptureUnavailable { .. }
+            );
+        (screenshot_error_code(error), timed_out)
+    });
+    FrameUpdate::of_read(screenshot_resize_scale, failed, geometry)
 }
 
 fn record_screenshot_only_failure(
@@ -447,17 +442,20 @@ impl super::backend::Native {
         request: cua_driver_core::os_backend::WindowRead,
     ) -> ToolResult {
         let cua_driver_core::os_backend::WindowRead {
-            args,
+            call,
             pid,
             window_id,
-            session_id,
+            timeout_ms,
+            capture_timeout_ms,
             screenshot_out_file,
             should_capture,
+            optional_capture,
             max_image_dimension,
             encoding,
             defaults: walk_defaults,
             view,
         } = request;
+        let session_id = call.session().map(str::to_owned);
         let call_started = std::time::Instant::now();
         let max_elements = view.key.max_elements;
         let observation_only = view.observation_only;
@@ -471,19 +469,7 @@ impl super::backend::Native {
             .key
             .max_depth
             .unwrap_or(crate::ax::tree::DEFAULT_MAX_DEPTH);
-        let timeout_ms = walk_defaults.resolve_timeout(args.get("timeout_ms"), None);
-        let capture_timeout_ms = match cua_driver_core::tool_schema::parse_capture_timeout_ms(
-            args.get("capture_timeout_ms"),
-        ) {
-            Ok(ms) => ms,
-            Err(detail) => {
-                return ToolResult::error(detail.clone()).with_structured(serde_json::json!({
-                    "code": "invalid_arguments",
-                    "tool": "get_window_state",
-                    "detail": detail,
-                }));
-            }
-        };
+        let timeout_ms = walk_defaults.resolve_timeout(timeout_ms, None);
         let jpeg = encoding != cua_driver_core::image_utils::ScreenshotEncoding::Png;
         // Issue #2237: pre-flight the requested window against WindowServer
         // BEFORE the (timeout_ms-bounded) AX walk. An id that no window carries, or
@@ -521,13 +507,13 @@ impl super::backend::Native {
         };
         // Fast path `on`: re-reads skip the screenshot unless asked for one.
         let should_capture = should_capture
-            && !cua_driver_core::fast_path::wire::skip_reread_screenshot(
-                &self.state.guard_store,
-                &args,
-                session_id.as_deref(),
-                pid,
-                u64::from(window_id),
-            );
+            && !(optional_capture
+                && cua_driver_core::fast_path::wire::skip_reread_screenshot(
+                    &self.state.guard_store,
+                    session_id.as_deref(),
+                    pid,
+                    u64::from(window_id),
+                ));
         // Start the screenshot grab before the tree walk so the two overlap:
         // ScreenCaptureKit and the accessibility walk use independent system
         // services, and the read otherwise pays for them one after the other.
@@ -894,7 +880,7 @@ impl super::backend::Native {
         let capture_id = match (snapshot_id, screenshot.as_mut().filter(|_| !jpeg)) {
             (Some(_), Some(shot)) => {
                 match self.state.capture_bindings.publish_window(
-                    &args,
+                    &call,
                     pid,
                     window_id,
                     std::mem::take(&mut shot.bytes),

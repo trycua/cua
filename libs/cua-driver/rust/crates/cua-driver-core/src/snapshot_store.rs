@@ -79,6 +79,25 @@ pub enum FrameUpdate {
     Failed { code: String, timed_out: bool },
 }
 
+impl FrameUpdate {
+    /// The frame of a read that delivered an image at `scale`, failed to with
+    /// an error code and whether it timed out, or asked for none.
+    pub fn of_read(
+        scale: Option<f64>,
+        failed: Option<(&str, bool)>,
+        geometry: Option<WindowGeometry>,
+    ) -> Self {
+        match (scale, failed) {
+            (Some(scale), _) => Self::Captured { scale, geometry },
+            (None, Some((code, timed_out))) => Self::Failed {
+                code: code.to_owned(),
+                timed_out,
+            },
+            (None, None) => Self::Omitted { geometry },
+        }
+    }
+}
+
 /// What one window read did to the rows element tokens name.
 pub enum Rows<S> {
     /// The read walked no tree, so the current rows stand.
@@ -893,17 +912,13 @@ impl<S: SnapshotPayload> SnapshotStore<S> {
         &self,
         pid: i32,
         window_id: Option<u64>,
-        args: &serde_json::Value,
+        call: &crate::call::Call,
     ) -> Result<f64, ToolResult> {
-        if args.get(NATIVE_WINDOW_PIXELS_ARG) == Some(&serde_json::Value::Bool(true)) {
+        if call.pixels == crate::call::Pixels::Native {
             return Ok(1.0);
         }
-        self.screenshot_context(
-            pid,
-            window_id,
-            args.get("_session_id").and_then(serde_json::Value::as_str),
-        )
-        .map(|context| context.scale)
+        self.screenshot_context(pid, window_id, call.session())
+            .map(|context| context.scale)
     }
 
     /// Drop everything an ended session read, returning how many snapshots
@@ -1085,6 +1100,7 @@ impl<S: SnapshotPayload> SnapshotStore<S> {
             .retain(element_index)
             .ok_or_else(|| out_of_range_refusal(snapshot, element_index))?;
         Ok(ResolvedElement::Element {
+            snapshot_id: snapshot.id,
             window_id: snapshot.window_id,
             element_index,
             element,
@@ -1679,7 +1695,7 @@ mod tests {
             args.as_object_mut()
                 .unwrap()
                 .extend(extra.as_object().unwrap().clone());
-            args
+            crate::call::Call::parse(&args)
         };
         let refusal = cache
             .screenshot_scale(10, Some(20), &session(serde_json::json!({})))
@@ -1952,7 +1968,8 @@ mod tests {
             ResolvedElement::Element {
                 window_id: 20,
                 element_index: 2,
-                element: 102
+                element: 102,
+                ..
             }
         ));
 

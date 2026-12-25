@@ -81,9 +81,9 @@ pub struct TypePacing {
 }
 
 impl TypePacing {
-    pub fn from_args(args: &serde_json::Value) -> Self {
+    pub fn requested(delay_ms: Option<u64>) -> Self {
         Self {
-            delay_ms: cua_driver_core::pacing::delay_from_args(args),
+            delay_ms: cua_driver_core::pacing::delay(delay_ms),
         }
     }
 
@@ -5917,15 +5917,12 @@ mod type_pacing_tests {
         assert!(pacing.is_batched());
         assert_eq!(pacing.hold(), Duration::ZERO);
         assert_eq!(pacing.gap(), Duration::ZERO);
-        assert_eq!(
-            TypePacing::from_args(&serde_json::json!({})),
-            TypePacing::default()
-        );
+        assert_eq!(TypePacing::requested(None), TypePacing::default());
     }
 
     #[test]
     fn a_positive_delay_holds_each_key_and_waits() {
-        let pacing = TypePacing::from_args(&serde_json::json!({"delay_ms": 30}));
+        let pacing = TypePacing::requested(Some(30));
         assert!(!pacing.is_batched());
         assert_eq!(pacing.hold(), Duration::from_millis(KEY_DELAY_MS));
         assert_eq!(pacing.gap(), Duration::from_millis(30));
@@ -5943,7 +5940,7 @@ mod type_pacing_tests {
 
     #[test]
     fn the_delay_is_clamped() {
-        let pacing = TypePacing::from_args(&serde_json::json!({"delay_ms": 100_000}));
+        let pacing = TypePacing::requested(Some(100_000));
         assert_eq!(pacing.delay_ms, 200);
     }
 }

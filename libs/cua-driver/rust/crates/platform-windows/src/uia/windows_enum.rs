@@ -12,7 +12,7 @@
 #![allow(non_upper_case_globals)]
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -284,27 +284,15 @@ where
     F: FnOnce(Arc<AtomicBool>) -> T + Send + 'static,
 {
     static GATE: OnceLock<Arc<SingleFlight>> = OnceLock::new();
-    // The window of the last admitted probe, written together with its
-    // admission, so it names the probe that holds the gate.
-    static ADMITTED_TARGET: Mutex<u64> = Mutex::new(0);
     const FOCUSED_DOCUMENT_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-    let permit = {
-        let mut admitted = ADMITTED_TARGET
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let Some(permit) = GATE
-            .get_or_init(|| Arc::new(SingleFlight::new(Duration::ZERO)))
-            .try_acquire()
-        else {
-            tracing::debug!(
-                target: "uia_windows_enum",
-                "UIA focused document typing skipped while another provider call is in flight"
-            );
-            return Err((UiaDeadlineError::Busy, *admitted == target));
-        };
-        *admitted = target;
-        permit
-    };
+    let gate = GATE.get_or_init(|| Arc::new(SingleFlight::new(Duration::ZERO)));
+    let permit = gate.try_acquire_for(target).map_err(|holder| {
+        tracing::debug!(
+            target: "uia_windows_enum",
+            "UIA focused document typing skipped while another provider call is in flight"
+        );
+        (UiaDeadlineError::Busy, holder == Some(target))
+    })?;
     run_uia_admitted(
         permit,
         "focused document typing",

@@ -642,17 +642,18 @@ impl super::backend::Native {
         request: cua_driver_core::os_backend::WindowRead,
     ) -> ToolResult {
         let cua_driver_core::os_backend::WindowRead {
-            args,
+            call,
             pid,
             window_id,
-            session_id,
+            timeout_ms: requested_timeout,
             screenshot_out_file,
             should_capture,
             max_image_dimension,
-            encoding: _,
             defaults: walk_defaults,
             view,
+            ..
         } = request;
+        let session_id = call.session().map(str::to_owned);
         let max_elements = view.key.max_elements;
         let observation_only = view.observation_only;
         let want_tree = view.options.tree_read;
@@ -784,7 +785,7 @@ impl super::backend::Native {
                 .unwrap()
                 .is_warm(pid, xid, instance_id);
         let is_chromium_known =
-            if is_cold && args.get("timeout_ms").is_none() && walk_defaults.timeout_ms.is_none() {
+            if is_cold && requested_timeout.is_none() && walk_defaults.timeout_ms.is_none() {
                 let app_name = wayland_app_name.clone();
                 Some(
                     tokio::task::spawn_blocking(move || {
@@ -798,7 +799,7 @@ impl super::backend::Native {
             };
         let timeout_ms = crate::walk_timeout::resolve_walk_timeout_ms(
             walk_defaults,
-            args.get("timeout_ms"),
+            requested_timeout,
             is_cold,
             is_chromium_known.unwrap_or(false),
         );
@@ -925,7 +926,7 @@ impl super::backend::Native {
                             } else {
                                 crate::capture_action_frame::publish_window(
                                     &state_for_capture.capture_service,
-                                    &args,
+                                    &call,
                                     &png,
                                     pid,
                                     xid,
@@ -1002,24 +1003,14 @@ impl super::backend::Native {
                 let screenshot_error_payload = screenshot_error
                     .as_ref()
                     .map(|error| window_capture_error(xid, error));
-                let frame_input = if let Some((image, _)) = shot_opt.as_ref() {
-                    FrameUpdate::Captured {
-                        scale: image.capture_scale(),
-                        geometry,
-                    }
-                } else if let Some(payload) = screenshot_error_payload.as_ref() {
-                    let code = payload
-                        .get("code")
-                        .and_then(Value::as_str)
-                        .unwrap_or("px_capture_unavailable")
-                        .to_owned();
-                    FrameUpdate::Failed {
-                        code,
-                        timed_out: false,
-                    }
-                } else {
-                    FrameUpdate::Omitted { geometry }
-                };
+                let frame_input = FrameUpdate::of_read(
+                    shot_opt.as_ref().map(|(image, _)| image.capture_scale()),
+                    screenshot_error_payload.as_ref().map(|error| {
+                        let code = error["code"].as_str();
+                        (code.unwrap_or("px_capture_unavailable"), false)
+                    }),
+                    geometry,
+                );
                 // A walk for a different window retires this session's old rows.
                 let rows = match &tree_opt {
                     Some(tr) if binds_window && !observation_only => Rows::Replace(

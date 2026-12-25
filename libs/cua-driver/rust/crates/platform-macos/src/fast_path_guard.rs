@@ -532,7 +532,7 @@ pub(crate) fn guard_element(
     store: &GuardStore,
     pid: i32,
     window_id: u32,
-    args: &Value,
+    (snapshot_id, index): (u32, usize),
     element_ptr: usize,
     target: &crate::ax::snapshot::ClickTarget<'_>,
     pixel: bool,
@@ -544,16 +544,6 @@ pub(crate) fn guard_element(
         };
     }
     let started = Instant::now();
-    let token = args
-        .get("element_token")
-        .and_then(Value::as_str)
-        .and_then(cua_driver_core::element_token::parse_token);
-    let Some((snapshot_id, index)) = token else {
-        return Outcome::Proceed {
-            summary: None,
-            relocate: None,
-        };
-    };
     let Some((_, _, want)) = store.element(snapshot_id, index) else {
         // Read before the flag was on: nothing to compare.
         return Outcome::Proceed {

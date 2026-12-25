@@ -1027,18 +1027,13 @@ impl CaptureService {
         self.binding(session_id, generation)
     }
 
-    /// Resolve trusted runtime arguments after the dispatch boundary has
-    /// replaced the public session label with `_session_id`.
-    pub fn binding_from_args(
+    /// The current binding of the runtime session (`_session_id`) that the
+    /// dispatch boundary put on a call. A public label is not a binding.
+    pub fn session_binding(
         &self,
-        args: &serde_json::Value,
+        session: Option<&str>,
     ) -> Result<CaptureBinding, CaptureStoreError> {
-        let session_id = args
-            .get("_session_id")
-            .and_then(serde_json::Value::as_str)
-            .filter(|value| !value.trim().is_empty())
-            .ok_or(CaptureStoreError::InvalidBinding)?;
-        self.current_binding(Arc::<str>::from(session_id))
+        self.current_binding(session.ok_or(CaptureStoreError::InvalidBinding)?)
     }
 
     pub fn publish(&self, publication: CapturePublication) -> Result<CaptureId, CaptureStoreError> {
@@ -1101,7 +1096,7 @@ impl CaptureService {
             Ok(id) => id,
             Err(error) => return Some(error.wire_code()),
         };
-        let Ok(binding) = self.binding_from_args(args) else {
+        let Ok(binding) = self.session_binding(args["_session_id"].as_str()) else {
             return Some("capture_binding_failed");
         };
         self.registry
@@ -2023,20 +2018,18 @@ mod tests {
     #[test]
     fn service_owns_session_generation_and_advances_it_on_retirement() {
         let service = CaptureService::new(config(4, 10_000)).unwrap();
-        let first = service
-            .binding_from_args(&serde_json::json!({"_session_id": "runtime/session-a"}))
-            .unwrap();
+        let first = service.session_binding(Some("runtime/session-a")).unwrap();
         assert_eq!(first.session_generation(), 1);
         assert_eq!(service.retire_session_id("runtime/session-a"), 0);
         let second = service.current_binding("runtime/session-a").unwrap();
         assert_eq!(second.session_generation(), 2);
         assert_eq!(first.runtime_generation(), second.runtime_generation());
-        assert_eq!(
-            service
-                .binding_from_args(&serde_json::json!({"session": "public-forgery"}))
-                .unwrap_err(),
-            CaptureStoreError::InvalidBinding
-        );
+        for missing in [None, Some(" ")] {
+            assert_eq!(
+                service.session_binding(missing).unwrap_err(),
+                CaptureStoreError::InvalidBinding
+            );
+        }
     }
 
     #[test]
@@ -2156,7 +2149,9 @@ mod tests {
         let clock = Arc::new(ManualClock::default());
         let service = CaptureService::with_clock(config(4, 10_000), clock.clone()).unwrap();
         let args = serde_json::json!({"_session_id": "predict"});
-        let binding = service.binding_from_args(&args).unwrap();
+        let binding = service
+            .session_binding(args["_session_id"].as_str())
+            .unwrap();
         let publish = || {
             service
                 .publish(CapturePublication {

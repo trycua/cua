@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use windows::core::BOOL;
 use windows::Win32::Foundation::{FALSE, HWND, LPARAM, TRUE, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    IsWindowEnabled, MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+    IsWindowEnabled, MapVirtualKeyW, SendInput, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
     KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE,
     KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, VIRTUAL_KEY,
 };
@@ -1860,34 +1860,59 @@ enum Press {
 
 /// A single printable character with no modifiers must type that character,
 /// so it is resolved on the target thread's keyboard layout (#6181): on Thai
-/// Kedmanee VK_3 types '-', and on AZERTY '3' needs Shift. Named keys and
-/// chords such as ctrl+s stay on their virtual keys.
+/// Kedmanee VK_3 types '-', and on AZERTY '3' needs Shift. Chords with ASCII
+/// punctuation also use that layout, see [`punctuation_chord_on_layout`].
+/// Named keys and other chords such as ctrl+s stay on their virtual keys.
 fn resolve_press(target: HWND, key: &str, modifiers: &[&str]) -> Result<Press> {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetKeyboardLayout, MapVirtualKeyExW, VkKeyScanExW,
-    };
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardLayout, VkKeyScanExW};
+    let target_layout = || unsafe { GetKeyboardLayout(GetWindowThreadProcessId(target, None)) };
     let mut chars = key.chars();
     if let (Some(ch), None, true) = (chars.next(), chars.next(), modifiers.is_empty()) {
         if !ch.is_control() {
             // Letter names are case-insensitive, as on the other platforms:
             // "A" types what "a" types and does not add Shift.
             let ch = ch.to_ascii_lowercase();
-            let hkl = unsafe { GetKeyboardLayout(GetWindowThreadProcessId(target, None)) };
+            let hkl = target_layout();
             let vk = u16::try_from(ch as u32).ok().and_then(|unit| {
                 crate::keycodes::unshifted_layout_key(unsafe { VkKeyScanExW(unit, hkl) })
             });
             return Ok(match vk {
-                Some(vk) => Press::Key {
-                    vk: VIRTUAL_KEY(vk),
-                    scan: unsafe { MapVirtualKeyExW(vk as u32, MAPVK_VK_TO_VSC, Some(hkl)) },
-                },
+                Some(vk) => key_on_layout(vk, hkl),
                 None => Press::Text(ch),
             });
+        }
+    }
+    if !modifiers.is_empty() {
+        if let Some(press) = punctuation_chord_on_layout(key, target_layout) {
+            return Ok(press);
         }
     }
     let vk = key_name_to_vk(key)?;
     let scan = unsafe { MapVirtualKeyW(vk.0 as u32, MAPVK_VK_TO_VSC) };
     Ok(Press::Key { vk, scan })
+}
+
+/// The key to press with modifiers for ASCII punctuation, or `None`, without
+/// reading the layout, for any other key.
+fn punctuation_chord_on_layout(key: &str, layout: impl FnOnce() -> HKL) -> Option<Press> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::VkKeyScanExW;
+    let us_vk = crate::keycodes::ascii_oem_punctuation_virtual_key_code(key)?;
+    let hkl = layout();
+    let scan_of = |ch: u8| unsafe { VkKeyScanExW(ch.into(), hkl) };
+    let vk = crate::keycodes::punctuation_chord_virtual_key_code(
+        us_vk,
+        scan_of(key.as_bytes()[0]),
+        || scan_of(b'a'),
+    );
+    Some(key_on_layout(vk, hkl))
+}
+
+fn key_on_layout(vk: u16, hkl: HKL) -> Press {
+    use windows::Win32::UI::Input::KeyboardAndMouse::MapVirtualKeyExW;
+    Press::Key {
+        vk: VIRTUAL_KEY(vk),
+        scan: unsafe { MapVirtualKeyExW(vk as u32, MAPVK_VK_TO_VSC, Some(hkl)) },
+    }
 }
 
 fn key_name_to_vk(key: &str) -> Result<VIRTUAL_KEY> {
@@ -1897,13 +1922,6 @@ fn key_name_to_vk(key: &str) -> Result<VIRTUAL_KEY> {
     // directly so it does not depend on the daemon thread having a current
     // keyboard layout, which VkKeyScanW requires.
     if let Some(vk) = crate::keycodes::ascii_alphanumeric_virtual_key_code(key) {
-        return Ok(VIRTUAL_KEY(vk));
-    }
-    // Resolve standard US-ANSI OEM punctuation physical VK codes directly so
-    // modifier chords (ctrl+/, ctrl+[, ctrl+], ctrl+-, ctrl+=, ctrl+;) work
-    // reliably even when the daemon thread's active layout is non-Latin
-    // (e.g. Russian ЙЦУКЕН where '['/'/' map to Cyrillic or shifted keys).
-    if let Some(vk) = crate::keycodes::ascii_oem_punctuation_virtual_key_code(key) {
         return Ok(VIRTUAL_KEY(vk));
     }
 

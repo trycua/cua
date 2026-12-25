@@ -16,17 +16,11 @@ pub(crate) fn ascii_alphanumeric_virtual_key_code(key: &str) -> Option<u16> {
     }
 }
 
-/// Return the physical Windows OEM virtual-key code for standard US-ANSI
-/// punctuation used in modifier chords (`ctrl+/`, `ctrl+[`, `ctrl+]`,
-/// `ctrl+-`, `ctrl+=`, `ctrl+;`, ``ctrl+` ``).
+/// The virtual key that types an ASCII punctuation character on the US layout.
 ///
-/// On non-Latin Windows layouts such as Russian (`ЙЦУКЕН`), keys like `[`,
-/// `]`, `;`, `'`, and `` ` `` produce Cyrillic letters, so `VkKeyScanW`
-/// returns `-1` (`Unknown key`), and `/` resolves to `Shift+VK_OEM_5` instead
-/// of `VK_OEM_2`. Resolving these OEM virtual-key codes directly keeps
-/// modifier chords working regardless of the daemon thread's active layout,
-/// while unmodified single-character presses still flow through
-/// `resolve_press` (`VkKeyScanExW` / Unicode text fallback).
+/// Other layouts move these characters: UK types `'` with VK_OEM_3. Chords
+/// send this key only when the target's layout is no guide; see
+/// [`punctuation_chord_virtual_key_code`].
 pub(crate) fn ascii_oem_punctuation_virtual_key_code(key: &str) -> Option<u16> {
     let [byte] = key.as_bytes() else {
         return None;
@@ -57,6 +51,24 @@ pub(crate) fn ascii_oem_punctuation_virtual_key_code(key: &str) -> Option<u16> {
 pub(crate) fn unshifted_layout_key(vk_scan: i16) -> Option<u16> {
     let [vk, shift_state] = vk_scan.to_le_bytes();
     (shift_state == 0 && !(0x60..=0x6F).contains(&vk)).then_some(vk as u16)
+}
+
+/// The virtual key to press for a chord with an ASCII punctuation character,
+/// given its US key, its `VkKeyScanExW` result on the target's layout, and the
+/// same result for 'a'.
+///
+/// A layout that does not type 'a' unshifted is non-Latin, and apps read its
+/// chords by US key: Russian types '.' with VK_OEM_2, which they take as
+/// ctrl+/.
+pub(crate) fn punctuation_chord_virtual_key_code(
+    us_vk: u16,
+    vk_scan: i16,
+    a_scan: impl FnOnce() -> i16,
+) -> u16 {
+    match unshifted_layout_key(vk_scan) {
+        Some(vk) if vk != us_vk && unshifted_layout_key(a_scan()).is_some() => vk,
+        _ => us_vk,
+    }
 }
 
 #[cfg(test)]
@@ -93,10 +105,7 @@ mod tests {
     }
 
     #[test]
-    fn maps_standard_oem_punctuation_independent_of_keyboard_layout() {
-        // Keys that become Cyrillic letters or shifted symbols on Russian ЙЦУКЕН
-        // must still resolve to their physical Windows OEM virtual-key codes for
-        // modifier chords such as ctrl+/, ctrl+[, ctrl+], ctrl+-, ctrl+=.
+    fn maps_ascii_punctuation_to_us_virtual_keys() {
         assert_eq!(ascii_oem_punctuation_virtual_key_code(";"), Some(0xBA));
         assert_eq!(ascii_oem_punctuation_virtual_key_code("="), Some(0xBB));
         assert_eq!(ascii_oem_punctuation_virtual_key_code(","), Some(0xBC));
@@ -115,5 +124,56 @@ mod tests {
         for key in ["", "a", "0", " ", "enter", "ж", "х"] {
             assert_eq!(ascii_oem_punctuation_virtual_key_code(key), None);
         }
+    }
+
+    #[test]
+    fn punctuation_chord_uses_the_us_key_on_a_non_latin_layout() {
+        // Russian has no '[', types '.' with VK_OEM_2 and '/' with
+        // Shift+VK_OEM_5, and has no 'a'.
+        assert_eq!(punctuation_chord_virtual_key_code(0xDB, -1, || -1), 0xDB);
+        assert_eq!(
+            punctuation_chord_virtual_key_code(0xBE, 0x00BF, || -1),
+            0xBE
+        );
+        assert_eq!(
+            punctuation_chord_virtual_key_code(0xBF, 0x01DC, || -1),
+            0xBF
+        );
+    }
+
+    #[test]
+    fn punctuation_chord_follows_a_latin_layout() {
+        // UK "'" and '`', then AZERTY ';'.
+        for (us_vk, vk_scan, vk) in [
+            (0xDE, 0x00C0, 0xC0),
+            (0xC0, 0x00DF, 0xDF),
+            (0xBA, 0x00BE, 0xBE),
+        ] {
+            assert_eq!(
+                punctuation_chord_virtual_key_code(us_vk, vk_scan, || 0x0041),
+                vk
+            );
+        }
+    }
+
+    #[test]
+    fn punctuation_chord_uses_the_us_key_when_the_layout_needs_shift() {
+        // German '/' is Shift+7 and '=' is Shift+0.
+        assert_eq!(
+            punctuation_chord_virtual_key_code(0xBF, 0x0137, || 0x0041),
+            0xBF
+        );
+        assert_eq!(
+            punctuation_chord_virtual_key_code(0xBB, 0x0130, || 0x0041),
+            0xBB
+        );
+    }
+
+    #[test]
+    fn punctuation_chord_on_its_us_key_does_not_look_up_the_letter() {
+        assert_eq!(
+            punctuation_chord_virtual_key_code(0xBF, 0x00BF, || panic!("looked up 'a'")),
+            0xBF
+        );
     }
 }

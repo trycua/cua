@@ -947,7 +947,7 @@ pub fn send_key_synthesized_after_focus(
 /// `send_key_synthesized` returns, so the caller gets an honest error instead
 /// of a false success. Required for VCL/LibreOffice document grids and other
 /// targets where PostMessage WM_CHAR is silently dropped.
-/// Attached delivery sends batches of UTF-16 units and keys, each read-confirmed.
+/// Attached delivery waits for each UTF-16 unit or key to be read.
 pub fn send_text_synthesized(hwnd: u64, text: &str) -> Result<()> {
     send_text_synthesized_after_focus(hwnd, text, || Ok(()))
 }
@@ -962,10 +962,8 @@ pub fn send_text_synthesized_after_focus(
     send_text_synthesized_paced_after_focus(hwnd, text, pacing::DEFAULT_DELAY_MS, focus)
 }
 
-/// [`send_text_synthesized_after_focus`] with the `delay_ms` contract: 0 sends
-/// batches of up to [`pacing::BATCH_UNITS`] units per SendInput (each
-/// batch read-confirmed through the drain sentinel), a positive value sends
-/// one unit at a time and pauses `delay_ms` after each.
+/// A positive `delay_ms` adds a pause between read-confirmed units.
+/// Zero sends the next unit as soon as the target reads the previous one.
 pub fn send_text_synthesized_paced_after_focus(
     hwnd: u64,
     text: &str,
@@ -992,15 +990,9 @@ pub fn send_text_synthesized_paced_after_focus(
     let n = units.len();
 
     with_confirmed_foreground(target, "text delivery", focus, |att, ft, turn| unsafe {
+        let mut sends = foreground_events(&units, att.is_some())?;
         if let Some(att) = att {
-            let ranges = if pacing::is_batched(delay_ms) {
-                pacing::plan_chunks(&unit_kinds(&units), pacing::BATCH_UNITS)
-            } else {
-                (0..n).map(|i| i..i + 1).collect()
-            };
-            for range in ranges {
-                let k = range.start;
-                let batch = &units[range.clone()];
+            for (k, events) in sends.enumerate() {
                 let actual = GetForegroundWindow();
                 if !foreground_matches_target_or_owned_window(ft, actual.0 as usize as u64) {
                     *turn = TypingTurn::Lost;
@@ -1013,7 +1005,6 @@ pub fn send_text_synthesized_paced_after_focus(
                         ),
                     ));
                 }
-                let events = batch_events(batch);
                 Dispatch::current().admit()?;
                 let read = att.send_and_await_read(&events, Duration::from_secs(2));
                 *turn = match read {
@@ -1021,13 +1012,12 @@ pub fn send_text_synthesized_paced_after_focus(
                     UnitRead::Short(0) => *turn,
                     UnitRead::Short(_) | UnitRead::Stalled => TypingTurn::Undrained,
                 };
-                let first = k + 1;
-                let last = range.end;
+                let index = k + 1;
                 match read {
                     UnitRead::Read => {}
                     UnitRead::Short(sent) => bail!(
-                        "SendInput inserted only {sent} of {total} key events for text units \
-                         {first}..{last} of {n} ({k} earlier units were read). Windows blocked \
+                        "SendInput inserted only {sent} of {total} key events for text unit \
+                         {index} of {n} ({k} earlier units were read). Windows blocked \
                          the rest: the target runs at a higher integrity level than the Driver \
                          (UIPI), or the input desktop is locked or showing a secure prompt. To \
                          drive an elevated app, run the Driver elevated (the default autostart \
@@ -1043,16 +1033,16 @@ pub fn send_text_synthesized_paced_after_focus(
                             return Err(foreign_foreground_error(
                                 actual,
                                 &format!(
-                                    "the target did not read text units {first}..{last} of {n} \
-                                     within 2000 ms; {k} earlier units were read. Those units \
-                                     were inserted and may still appear in another window."
+                                    "the target did not read text unit {index} of {n} \
+                                     within 2000 ms; {k} earlier units were read. That unit \
+                                     was inserted and may still appear in another window."
                                 ),
                             ));
                         }
                         return Err(ForegroundError::TextStalled(format!(
-                            "the target did not read text units \
-                             {first}..{last} of {n} within 2000 ms; {k} earlier units were read. \
-                             Those units were inserted and may still appear in the target. \
+                            "the target did not read text unit \
+                             {index} of {n} within 2000 ms; {k} earlier units were read. \
+                             That unit was inserted and may still appear in the target. \
                              Nothing was retried; inspect the target before sending the rest. \
                              Foreground window now: {fg}. {detail}",
                             fg = window_label(actual),
@@ -1061,18 +1051,18 @@ pub fn send_text_synthesized_paced_after_focus(
                         .into());
                     }
                 }
-                if delay_ms > 0 && last < n {
+                if delay_ms > 0 && index < n {
                     sleep(Duration::from_millis(delay_ms));
                 }
             }
             return Ok(());
         }
-        let mut events = Vec::with_capacity(n * 2);
-        for unit in &units {
-            events.extend_from_slice(&unit_events(unit)[..2]);
-        }
+        // A single unit needs no inter-packet barrier. Without an attachment
+        // there is no way to observe a sentinel, so omit it.
+        let single = sends.next().expect("nonempty text");
+        let events = &single[..2];
         Dispatch::current().admit()?;
-        let sent = SendInput(&events, std::mem::size_of::<INPUT>() as i32);
+        let sent = SendInput(events, std::mem::size_of::<INPUT>() as i32);
         if sent > 0 {
             *turn = TypingTurn::Undrained;
         }
@@ -1725,17 +1715,17 @@ fn unit_down_up(unit: &TextUnit) -> (INPUT, INPUT) {
     }
 }
 
-/// One batch's key events followed by one drain sentinel, for a single SendInput.
-fn batch_events(units: &[TextUnit]) -> Vec<INPUT> {
-    let mut events = Vec::with_capacity(units.len() * 2 + 2);
-    for unit in units {
-        let (d, u) = unit_down_up(unit);
-        events.push(d);
-        events.push(u);
+/// Packaged Notepad can read several VK_PACKETs before TranslateMessage,
+/// making earlier characters repeat the last packet (#4830, #9078). Keep
+/// only one unit in flight even when the caller requests no extra delay.
+fn foreground_events(
+    units: &[TextUnit],
+    attached: bool,
+) -> Result<impl Iterator<Item = [INPUT; 4]> + '_> {
+    if !attached && units.len() > 1 {
+        refuse_foreground!("Windows could not attach to the target input queue to confirm each text unit; no input was sent");
     }
-    events.push(sentinel_key_input(false));
-    events.push(sentinel_key_input(true));
-    events
+    Ok(units.iter().map(unit_events))
 }
 
 /// Build a single Unicode keyboard INPUT struct for one UTF-16 code unit,
@@ -2093,7 +2083,7 @@ mod text_unit_tests {
     }
 
     #[test]
-    fn batches_never_split_a_surrogate_pair_or_cross_a_key() {
+    fn background_batches_never_split_a_surrogate_pair_or_cross_a_key() {
         let text = format!(
             "{}\u{1F600}\n{}\t{}",
             "a".repeat(15),
@@ -2118,10 +2108,43 @@ mod text_unit_tests {
             if let Some(TextUnit::Packet(last)) = batch.last() {
                 assert!(!(0xD800..=0xDBFF).contains(last));
             }
-            // One SendInput per batch: two events per unit plus the sentinel pair.
-            assert_eq!(batch_events(batch).len(), batch.len() * 2 + 2);
         }
         assert_eq!(next, units.len());
+    }
+
+    #[test]
+    fn foreground_read_ahead_cannot_repeat_the_last_packet() {
+        for text in [
+            "Send the report to the team today.",
+            " demo test 123, x-y.z_1 Hello World!",
+            "x-y.z_1🙂",
+        ] {
+            let units = text_units(text);
+            let mut received = Vec::new();
+            for events in foreground_events(&units, true).unwrap() {
+                // A reader can dequeue all packets before translating the first.
+                let keys = events.map(|event| unsafe { event.Anonymous.ki });
+                assert_eq!(keys[2].wVk, DRAIN_SENTINEL_VK);
+                assert_eq!(keys[3].wVk, DRAIN_SENTINEL_VK);
+                received.push(keys[0].wScan);
+            }
+            assert_eq!(received, text.encode_utf16().collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn unattached_foreground_refuses_multiple_units_before_sending() {
+        assert_eq!(
+            foreground_events(&text_units("x"), false).unwrap().count(),
+            1
+        );
+        let units = text_units("xy");
+        let err = foreground_events(&units, false).err().expect("must refuse");
+        assert!(matches!(
+            err.downcast_ref::<ForegroundError>(),
+            Some(ForegroundError::Refused(_))
+        ));
+        assert_eq!(err.to_string(), "foreground_unavailable: Windows could not attach to the target input queue to confirm each text unit; no input was sent");
     }
 
     #[test]

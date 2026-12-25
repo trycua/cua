@@ -29,7 +29,6 @@ impl FocusGuard {
                     pid,
                     origin,
                     cua_driver_core::desktop_state::UndoWatch::arm(),
-                    None,
                 )
             }),
             key_focus: None,
@@ -82,28 +81,6 @@ where
     let result = f().await;
     guard.finish();
     result
-}
-
-/// Convenience wrapper that captures the current frontmost via
-/// `apps::frontmost_pid()` at call time. Use when the caller doesn't
-/// already have a `prior_frontmost` from a surrounding snapshot —
-/// e.g. tools that only opt into the layer-3 guard without the
-/// snapshot/detect cycle.
-///
-/// Most action tools should prefer `with_focus_suppressed` with an
-/// explicit `prior_frontmost` captured *before* the snapshot, so the
-/// wildcard lease + targeted lease both restore to the same pid.
-pub async fn with_focus_suppressed_now<F, Fut, R>(
-    target_pid: Option<i32>,
-    origin: &'static str,
-    f: F,
-) -> R
-where
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = R>,
-{
-    let prior = prior_front();
-    with_focus_suppressed(target_pid, prior, origin, f).await
 }
 
 pub(crate) fn prior_front() -> Option<i32> {

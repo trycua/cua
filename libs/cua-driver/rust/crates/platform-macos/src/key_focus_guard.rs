@@ -87,24 +87,6 @@ fn target_above_front_in(windows: &[crate::windows::WindowInfo], target: i32, fr
     }
 }
 
-/// Put the user's window back above a background target that raised its
-/// window (AppKit orders a popup menu's window group to the front, which
-/// lifts its parent window). The user's app raises its own focused window,
-/// which restores the order without an activation or a key change; the
-/// target's menu stays open. Only if that fails, re-activate the user's app
-/// with all its windows, a request the system may ignore.
-pub fn restore_order_now(target: i32, front: i32, watch: &UndoWatch) -> bool {
-    // NSWorkspace's frontmost reading can lag inside the daemon; the caller
-    // has already checked WindowServer's front process. Each step rechecks
-    // `watch`, so a driver activation meanwhile is not undone.
-    if !target_window_above_front(target, front) || !watch.is_armed() {
-        return false;
-    }
-    let raise_watch = watch.clone();
-    crate::ax::bindings::raise_focused_window_of_pid_if(front, move || raise_watch.is_armed())
-        || (watch.is_armed() && activate_with_all_windows(front))
-}
-
 fn activate(pid: i32, options: NSApplicationActivationOptions) -> bool {
     unsafe { NSRunningApplication::runningApplicationWithProcessIdentifier(pid) }
         .is_some_and(|app| unsafe { app.activateWithOptions(options) })
@@ -122,9 +104,9 @@ fn activate_with_all_windows(front: i32) -> bool {
 ///
 /// A menu that opens in an app that is not frontmost (a popup button, a
 /// `<select>`) makes WindowServer order the menu's window group to the front,
-/// and that group includes the window the menu belongs to. [`restore_order_now`]
-/// puts the user's window back about 20 ms later, but the raise is on screen
-/// for a frame or two first, so a background action must not open such a
+/// and that group includes the window the menu belongs to. The guard puts the
+/// user's window back about 20 ms later, but the raise is on screen for a frame
+/// or two first, so a background action must not open such a
 /// menu. Nothing is raised when the app is frontmost or when no other app's
 /// window sits above `window_id`.
 pub fn menu_open_would_raise(pid: i32, window_id: u32) -> bool {

@@ -871,13 +871,23 @@ pub fn resolve_uwp_app_pid(host_pid: u32, frame_hwnd: u64) -> Option<u32> {
 /// window the frame class and reparenting that app's window under it.
 pub(crate) fn hosted_app_pid(host_pid: u32, frame_hwnd: u64) -> Option<u32> {
     let host = super::apps::process_executable_path(host_pid)?;
-    let trusted = crate::browser_platform::system_directory_path()
-        .ok()?
-        .join("ApplicationFrameHost.exe");
+    let trusted = system_directory()?.join("ApplicationFrameHost.exe");
     if !host.eq_ignore_ascii_case(&trusted.to_string_lossy()) {
         return None;
     }
     resolve_uwp_app_pid(host_pid, frame_hwnd)
+}
+
+fn system_directory() -> Option<std::path::PathBuf> {
+    let mut buffer = [0u16; 260];
+    // SAFETY: the buffer outlives the call, which reports the size it needs.
+    let length = unsafe {
+        windows::Win32::System::SystemInformation::GetSystemDirectoryW(Some(&mut buffer))
+    };
+    let path = buffer
+        .get(..length as usize)
+        .filter(|path| !path.is_empty())?;
+    Some(String::from_utf16_lossy(path).into())
 }
 
 fn trusted_windows_directory() -> Option<String> {

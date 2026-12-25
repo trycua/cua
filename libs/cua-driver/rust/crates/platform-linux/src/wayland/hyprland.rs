@@ -860,15 +860,11 @@ pub fn window_for_address(address: u64) -> Option<Window> {
         .find(|w| w.address == address)
 }
 
-/// The window and its rect in the space Chromium's `Browser.getWindowBounds`
-/// reports on Hyprland: offset from its output's layout origin, in that
-/// output's device pixels. The rect is `None` when the window's output is not
-/// in the layout, so its geometry cannot be put in that space.
-pub fn browser_window(address: u64) -> Option<(Window, Option<[f64; 4]>)> {
-    let window = window_for_address(address)?;
-    let monitors: Vec<DisplayMonitor> = query("j/monitors").unwrap_or_default();
-    let bounds = output_device_rect(&window, &monitors);
-    Some((window, bounds))
+/// The window's rect as Chromium's `Browser.getWindowBounds` reports it.
+/// `None` when the window's output is not in the layout.
+pub fn browser_bounds(address: u64) -> Option<[f64; 4]> {
+    let monitors: Vec<DisplayMonitor> = query("j/monitors").ok()?;
+    output_device_rect(&window_for_address(address)?, &monitors)
 }
 
 /// Chromium on Hyprland reports window bounds relative to the window's own

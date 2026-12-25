@@ -8,21 +8,12 @@
 use super::{BackgroundMachine, Decision, DesktopMode, UndoWatch};
 use std::{
     collections::HashMap,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
-    },
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 const ENTRY_DEADLINE: Duration = Duration::from_secs(5);
 const JANITOR_TICK: Duration = Duration::from_secs(1);
-
-#[derive(Clone, Debug)]
-pub struct SuppressionFlags {
-    pub came_forward: Arc<AtomicBool>,
-    pub restored: Arc<AtomicBool>,
-}
 
 #[derive(Clone, Debug)]
 struct Entry {
@@ -31,7 +22,6 @@ struct Entry {
     restore_to: i32,
     deadline: Instant,
     watch: UndoWatch,
-    observed: Option<SuppressionFlags>,
 }
 
 #[derive(Default)]
@@ -150,13 +140,12 @@ impl BackgroundMachine {
         prior: i32,
         origin: &'static str,
         watch: UndoWatch,
-        observed: Option<SuppressionFlags>,
     ) -> Option<SuppressionLease> {
         if DesktopMode::foreground() || !watch.is_armed() {
             return None;
         }
         let dispatcher = self.suppression.get_or_init(Default::default);
-        let handle = dispatcher.add_entry(target, allowed, prior, origin, watch, observed);
+        let handle = dispatcher.add_entry(target, allowed, prior, origin, watch);
         Some(SuppressionLease {
             handle,
             dispatcher: dispatcher.clone(),
@@ -193,7 +182,6 @@ impl Dispatcher {
         restore_to: i32,
         origin: &'static str,
         watch: UndoWatch,
-        observed: Option<SuppressionFlags>,
     ) -> u64 {
         tracing::trace!(
             target_pid,
@@ -213,7 +201,6 @@ impl Dispatcher {
                 restore_to,
                 deadline: Instant::now() + ENTRY_DEADLINE,
                 watch,
-                observed,
             },
         );
         // An early call on an OS thread may have no Tokio runtime. Retry on
@@ -253,19 +240,12 @@ impl Dispatcher {
         state
             .active
             .values()
-            .filter_map(|e| {
-                if e.allowed_pid == Some(activated_pid)
-                    || !e
-                        .target_pid
+            .filter(|e| {
+                e.allowed_pid != Some(activated_pid)
+                    && e.target_pid
                         .map_or(activated_pid != e.restore_to, |pid| pid == activated_pid)
-                {
-                    return None;
-                }
-                if let Some(flags) = &e.observed {
-                    flags.came_forward.store(true, Ordering::SeqCst);
-                }
-                Some(e.clone())
             })
+            .cloned()
             .collect()
     }
 }
@@ -279,12 +259,8 @@ fn dispatch_matches(
     // One restore can trigger another activation. Recheck each entry at
     // admission, outside the table lock and after any earlier callback.
     for entry in dispatcher.snapshot_match_targets(activated_pid) {
-        if !may_undo(&entry.watch) {
-            continue;
-        }
-        let did_restore = restore(entry.restore_to);
-        if let Some(flags) = entry.observed {
-            flags.restored.store(did_restore, Ordering::SeqCst);
+        if may_undo(&entry.watch) {
+            restore(entry.restore_to);
         }
     }
 }
@@ -298,10 +274,10 @@ impl Dispatcher {
         self.lock().active.len()
     }
     fn add(self: &Arc<Self>, target: Option<i32>, prior: i32, origin: &'static str) -> u64 {
-        self.add_entry(target, None, prior, origin, UndoWatch::arm(), None)
+        self.add_entry(target, None, prior, origin, UndoWatch::arm())
     }
     fn add_allowing(self: &Arc<Self>, allowed: i32, prior: i32, origin: &'static str) -> u64 {
-        self.add_entry(None, Some(allowed), prior, origin, UndoWatch::arm(), None)
+        self.add_entry(None, Some(allowed), prior, origin, UndoWatch::arm())
     }
     fn snapshot_matches(&self, pid: i32, may_undo: impl Fn(&UndoWatch) -> bool) -> Vec<i32> {
         self.snapshot_match_targets(pid)
@@ -427,7 +403,6 @@ mod tests {
                     restore_to: 7,
                     deadline: Instant::now() - Duration::from_secs(1),
                     watch: UndoWatch::arm(),
-                    observed: None,
                 },
             );
         }
@@ -514,60 +489,8 @@ mod tests {
     }
 
     #[test]
-    fn observed_suppression_tracks_match_and_restore_outcome() {
-        let d = Arc::new(Dispatcher::new());
-        let came_forward = Arc::new(AtomicBool::new(false));
-        let restored = Arc::new(AtomicBool::new(false));
-        let _h = d.add_entry(
-            Some(42),
-            None,
-            7,
-            "test.obs",
-            UndoWatch::arm(),
-            Some(SuppressionFlags {
-                came_forward: Arc::clone(&came_forward),
-                restored: Arc::clone(&restored),
-            }),
-        );
-        // Unrelated pid leaves both flags false.
-        dispatch_matches(&d, 99, ANY, |_| true);
-        assert!(!came_forward.load(Ordering::SeqCst));
-        assert!(!restored.load(Ordering::SeqCst));
-
-        // Target matched but watch disallowed undo: came_forward is recorded,
-        // restored stays false, and restore callback does not run.
-        let restore_calls = std::sync::atomic::AtomicUsize::new(0);
-        dispatch_matches(
-            &d,
-            42,
-            |_| false,
-            |_| {
-                restore_calls.fetch_add(1, Ordering::SeqCst);
-                true
-            },
-        );
-        assert!(came_forward.load(Ordering::SeqCst));
-        assert!(!restored.load(Ordering::SeqCst));
-        assert_eq!(restore_calls.load(Ordering::SeqCst), 0);
-
-        // Target matched and restore failed: restored stays false.
-        dispatch_matches(&d, 42, ANY, |pid| {
-            assert_eq!(pid, 7);
-            false
-        });
-        assert!(!restored.load(Ordering::SeqCst));
-
-        // Target matched and restore succeeded: restored flips true.
-        dispatch_matches(&d, 42, ANY, |pid| {
-            assert_eq!(pid, 7);
-            true
-        });
-        assert!(restored.load(Ordering::SeqCst));
-    }
-
-    #[test]
     fn overlapping_launches_share_one_foreground_lock() {
-        use std::sync::atomic::AtomicI32;
+        use std::sync::atomic::{AtomicI32, Ordering};
         static LOCKED: AtomicI32 = AtomicI32::new(0);
         let machine: &'static BackgroundMachine = Box::leak(Box::default());
         let lock = |take: bool| {

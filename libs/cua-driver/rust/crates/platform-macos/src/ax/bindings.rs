@@ -409,16 +409,6 @@ fn coerce_binary_value(value: &CFType) -> Option<bool> {
     }
 }
 
-/// Read a boolean-valued AX attribute (CFBoolean, or a 0/1 CFNumber).
-///
-/// # Safety
-///
-/// `element` must be a valid, retained `AXUIElementRef` for the duration of
-/// the call.
-pub unsafe fn copy_binary_attr(element: AXUIElementRef, attr_name: &str) -> Option<bool> {
-    coerce_binary_value(&copy_attr(element, attr_name).ok()?)
-}
-
 /// A copied AX attribute represented for both existing string-only consumers
 /// and the wider structured control-state response.
 #[derive(Debug, PartialEq, Eq)]
@@ -629,17 +619,8 @@ pub fn focused_window_id_of_pid(pid: i32) -> Option<super::exact_target::AxWindo
 ///
 /// When `pid` is this process, the raise runs on the AppKit main queue.
 pub fn raise_focused_window_of_pid(pid: i32) -> bool {
-    raise_focused_window_of_pid_if(pid, || true)
-}
-
-/// [`raise_focused_window_of_pid`], raising only if `proceed` still holds
-/// once the window is found, right before `AXRaise`.
-pub fn raise_focused_window_of_pid_if(
-    pid: i32,
-    proceed: impl Fn() -> bool + Send + 'static,
-) -> bool {
     super::main_thread::run_ax_mutation(pid, OWN_WINDOW_RAISE_TIMEOUT, move || {
-        raise_focused_window_of_pid_here(pid, &proceed)
+        raise_focused_window_of_pid_here(pid)
     })
     .unwrap_or(false)
 }
@@ -648,7 +629,7 @@ pub fn raise_focused_window_of_pid_if(
 /// windows; a stalled main thread must not hang the calling worker.
 const OWN_WINDOW_RAISE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
-fn raise_focused_window_of_pid_here(pid: i32, proceed: &dyn Fn() -> bool) -> bool {
+fn raise_focused_window_of_pid_here(pid: i32) -> bool {
     // A busy app must not stall the caller's order watch.
     const TIMEOUT_SECONDS: f32 = 0.25;
     let Some(app) = Ax::app_within(pid, TIMEOUT_SECONDS) else {
@@ -661,7 +642,7 @@ fn raise_focused_window_of_pid_here(pid: i32, proceed: &dyn Fn() -> bool) -> boo
             return false;
         };
         window.set_timeout(TIMEOUT_SECONDS);
-        proceed() && perform_action(*window, "AXRaise") == kAXErrorSuccess
+        perform_action(*window, "AXRaise") == kAXErrorSuccess
     }
 }
 

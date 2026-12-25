@@ -118,12 +118,6 @@ pub fn list_window_infos() -> Option<Vec<WindowInfo>> {
     list_window_infos_checked().ok().flatten()
 }
 
-pub fn trusted_window_for_id(pid: u32, token: u64) -> Option<KwinWindow> {
-    snapshot_for_owner(&helper_owner()?)?
-        .into_iter()
-        .find(|window| window.pid == pid && window.token == token)
-}
-
 fn helper_owner() -> Option<String> {
     helper_owner_from(1)
 }

@@ -7,7 +7,7 @@
 //! Kept outside the Windows-only `win32` module so its unit tests run on every
 //! host without a Win32 runtime.
 
-use crate::browser_installation_path::{drive_components, same_components};
+use crate::drive_path::{drive_components, same_components};
 
 /// Top-level Win32 window class used by File Explorer windows.
 pub(crate) const EXPLORER_WINDOW_CLASS: &str = "CabinetWClass";

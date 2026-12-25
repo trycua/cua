@@ -12,8 +12,8 @@ use background::Owner;
 pub use background::{
     desktop, request, BackgroundMachine as DesktopState, Bounds, Decision, DesktopSnapshot,
     DesktopUpdate, DesktopWatch, Event, FocusCleanupError, FocusOps, ForegroundHold, FrameHandle,
-    Mode, OnDialog, OrderWatch, PendingRelease, Ready, Release, Repaint, SuppressionFlags,
-    SuppressionLease, UndoWatch, Window, Worker, MAX_BORROW_DURATION, MAX_IDLE_GAP,
+    Mode, OnDialog, OrderWatch, PendingRelease, Ready, Release, Repaint, SuppressionLease,
+    UndoWatch, Window, Worker, MAX_BORROW_DURATION, MAX_IDLE_GAP,
 };
 use std::future::Future;
 use std::sync::{Arc, OnceLock};

@@ -765,17 +765,16 @@ static RULES: &[Rule] = &[
         build: |c| {
             match c.named_prepare_call() {
             Some(named) => RecoveryHint::new(
-                "No browser endpoint is attached to this window yet. Make the browser_prepare call in \
-                 next_call; it attaches, or refuses with nothing changed and says why. Do not switch \
-                 to desktop pointer tools.",
+                "This app has no DevTools endpoint. The browser_prepare call in next_call launches a \
+                 separate copy with one. Do not switch to desktop pointer tools.",
             )
             .call(Some(named)),
             None => RecoveryHint::new(
-                "No browser endpoint is attached to this window yet. Call browser_prepare with this pid \
-                 and window_id; it attaches, or refuses with nothing changed and says why. Do not switch \
-                 to desktop pointer tools.",
+                "The driver cannot reach this browser's DevTools endpoint, and only the user can \
+                 change that, as the refusal says. Meanwhile read the page with get_window_state and \
+                 act by element_token.",
             )
-            .call(c.attach_browser()),
+            .call(c.read_window()),
         }
         },
     },
@@ -836,26 +835,6 @@ static RULES: &[Rule] = &[
                 "This CDP command is unavailable. Check the method, parameters and current tab. Bind again with get_browser_state if the tab changed.",
             )
             .call(c.bind_page())
-        },
-    },
-    Rule {
-        codes: &["browser_reconnect_exhausted"],
-        build: |c| {
-            RecoveryHint::new(
-                "The browser connection dropped and did not come back. Bind again with get_browser_state; \
-                 if it refuses, run browser_prepare from its next_call.",
-            )
-            .call(c.bind_page())
-        },
-    },
-    Rule {
-        codes: &["browser_endpoint_owner_mismatch"],
-        build: |c| {
-            RecoveryHint::new(
-                "The DevTools endpoint found is not provably this browser's, so it was refused. Act \
-                 through get_window_state and the accessibility tree instead.",
-            )
-            .call(c.read_window())
         },
     },
     Rule {
@@ -976,9 +955,9 @@ fn browser_consent_required(c: &Ctx) -> RecoveryHint {
         .and_then(Value::as_str);
     if c.tool == "browser_prepare" && reason == Some("browser_consent_unanswered") {
         return RecoveryHint::new(
-            "Nobody answered the browser's \"Allow remote debugging?\" prompt in time, so the driver \
-             closed it. Ask the user to click Allow, then retry browser_prepare once. Meanwhile read \
-             the page with get_window_state.",
+            "Nobody answered the browser's \"Allow remote debugging?\" prompt in time. Ask the user to \
+             click Allow, then retry browser_prepare once. Meanwhile read the page with \
+             get_window_state.",
         )
         .call(c.attach_browser());
     }

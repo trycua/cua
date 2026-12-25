@@ -60,12 +60,6 @@ pub mod proc_fs;
 pub mod browser_platform;
 
 #[cfg(target_os = "linux")]
-mod browser_setup_ui;
-
-#[cfg(target_os = "linux")]
-mod browser_consent_ui;
-
-#[cfg(target_os = "linux")]
 pub mod installed_apps;
 
 #[cfg(target_os = "linux")]
@@ -115,11 +109,6 @@ pub mod wayland;
 // their unit tests run on every host.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) mod wayland_display;
-
-// Pure generic-Wayland foreign-toplevel browser cardinality rules; un-gated so
-// their unit tests run on every host.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) mod wayland_browser_cardinality;
 
 // Pure generic-Wayland foreign-toplevel PID correlation, systemd user unit
 // parsing, XDG desktop-entry Exec parsing, and capture ownership verification;

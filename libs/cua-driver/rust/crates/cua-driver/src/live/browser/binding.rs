@@ -144,7 +144,9 @@ fn accepted(reply: &ToolResult, data: &Value) -> Result<()> {
         || !data["refusal"].is_null()
     {
         let refusal = &data["refusal"];
-        let reason = packed_advice(refusal)
+        let advice = packed_advice(refusal);
+        let reason = advice
+            .as_deref()
             .or_else(|| refusal["message"].as_str())
             .unwrap_or(&reply.text);
         let code = refusal["code"]
@@ -260,7 +262,7 @@ impl Host<'_> {
         if needs_profile_setup(&data) {
             let setup = profile_args(anchor.clone(), driver.foreground);
             let (mut prep, mut receipt) = self.send(&driver, "browser_prepare", setup).await?;
-            if !driver.foreground && needs_prompt_focus(&prep, window.pid) {
+            if !driver.foreground && needs_prompt_focus(&prep) {
                 driver.check_focus(self.desktop).map_err(|reason| Refusal {
                     code: "background_unavailable".into(),
                     message: format!(

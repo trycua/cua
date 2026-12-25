@@ -565,12 +565,9 @@ pub(super) async fn launch(launch: cua_driver_core::os_backend::Launch) -> ToolR
                 let pre_launch_explorer_hwnds = explorer_target
                     .then(crate::win32::snapshot_visible_explorer_windows)
                     .flatten();
-                use windows::core::{PCWSTR, PWSTR};
+                use windows::core::PCWSTR;
                 use windows::Win32::Foundation::CloseHandle;
-                use windows::Win32::System::Threading::{
-                    CreateProcessW, GetProcessId, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
-                    STARTF_USESHOWWINDOW, STARTUPINFOW,
-                };
+                use windows::Win32::System::Threading::GetProcessId;
                 use windows::Win32::UI::Shell::{
                     ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOCLOSEPROCESS,
                     SHELLEXECUTEINFOW,
@@ -597,41 +594,15 @@ pub(super) async fn launch(launch: cua_driver_core::os_backend::Launch) -> ToolR
                     } else {
                         format!(r#""{target}" {extra_for_shell}"#)
                     };
-                    if let AppLaunchToken::StandardUser(token) = &launch_token {
-                        crate::standard_user_launch::create_process(
-                            token,
-                            target,
-                            &command_line_text,
-                            n_show_for_shell,
-                        )
-                        .map_err(anyhow::Error::msg)?
-                    } else {
-                        let mut command_line = to_wide(&command_line_text);
-                        let startup = STARTUPINFOW {
-                            cb: std::mem::size_of::<STARTUPINFOW>() as u32,
-                            dwFlags: STARTF_USESHOWWINDOW,
-                            wShowWindow: n_show_for_shell as u16,
-                            ..Default::default()
-                        };
-                        let mut process = PROCESS_INFORMATION::default();
-                        unsafe {
-                            CreateProcessW(
-                                PCWSTR(file_w.as_ptr()),
-                                Some(PWSTR(command_line.as_mut_ptr())),
-                                None,
-                                None,
-                                false,
-                                PROCESS_CREATION_FLAGS(0),
-                                None,
-                                PCWSTR::null(),
-                                &startup,
-                                &mut process,
-                            )?;
-                            let _ = CloseHandle(process.hThread);
-                            let _ = CloseHandle(process.hProcess);
-                        }
-                        process.dwProcessId
-                    }
+                    let wide = |text: &str| text.encode_utf16().collect::<Vec<_>>();
+                    crate::standard_user_launch::create_process(
+                        &launch_token,
+                        &wide(target),
+                        wide(&command_line_text),
+                        n_show_for_shell,
+                    )
+                    .map_err(anyhow::Error::msg)?
+                    .0
                 } else if let AppLaunchToken::StandardUser(token) = &launch_token {
                     let file = target_for_shell
                         .as_deref()

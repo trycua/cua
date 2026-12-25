@@ -13,9 +13,8 @@ Discovery checks access without connecting to a debugging endpoint.
 | Status | Next step |
 | --- | --- |
 | `grant_required` | Select the PID with `apps` and use `computer`. By default, `cua-driver serve` starts in standard mode without `--grant existing-profile`. Only the host can supply that grant at startup. |
-| `available` | The host allows attachment and the driver has a setup path for this product. Call `browser` with `{}` to verify the window and connect. The browser may still require user consent. |
 | `attached` | Use `browser` to continue on the bound window. |
-| `endpoint_required` | The driver cannot enable remote debugging for this product. Use `browser` only if the browser or embedded app already exposes a DevTools endpoint. Otherwise use `computer`. |
+| `endpoint_required` | Call `browser` with `{}`. It attaches if the browser offers a DevTools endpoint and otherwise says that remote debugging is off. Only the user can turn it on. Until then use `computer`. |
 | `unavailable` | Use `computer`. The engine, window selection or host policy prevents attachment. |
 
 In bounded mode, the approved manifest must cover the profile and tools.
@@ -31,9 +30,9 @@ If multiple processes match the name, use a PID. The selection also applies to
 
 Window activation requires separate host permission. With
 `cua-driver mcp --allow-foreground`, the driver can bring a browser forward
-for DevTools approval, activate a successfully attached target, and honor
-`"focus":true` on an `apps` selection or launch. A missing profile grant or
-a missing endpoint in a browser such as Helium leaves the window in place.
+for its remote-debugging prompt, activate a successfully attached target, and
+honor `"focus":true` on an `apps` selection or launch. A missing profile grant
+or endpoint leaves the window in place.
 Native input and capture stay in background mode. The broader `--foreground`
 option also permits real pointer movement and screen crops that can include
 overlapping windows.
@@ -71,11 +70,12 @@ only returns an image when you request `"image":true`.
 ## Use the full registry
 
 The following sections cover the SDK and `cua-driver mcp --legacy-mcp`.
-The full registry exposes three browser tools. `browser_prepare` sets up a
-browser, `get_browser_state` verifies the native window and lists its tabs,
+The full registry exposes three browser tools. `browser_prepare` launches a
+separate browser or attaches to a running one, `get_browser_state` matches a
+native window to its browser window and lists its tabs,
 and `browser_cdp` sends a permitted Chrome DevTools Protocol (CDP) command
 to one bound Chromium or Electron tab.
-Safari, Firefox, Tauri, WKWebView, WebKitGTK, and split-process WebView2 hosts
+Safari, Firefox, Tauri, WKWebView, WebKitGTK, and WebView2 hosts
 return `browser_route_unavailable`; use the native
 [accessibility and pixel actions](/cua-driver/concepts/how-cua-driver-works)
 there.
@@ -102,7 +102,7 @@ get_browser_state({"pid": 844, "window_id": 10725, "session": "research-1"})
 
 Keep the returned opaque `target_id` and the `tab_id` whose `active` is `true`.
 `active: null` means the window title cannot tell tabs apart: choose a tab
-explicitly. Mutation needs `binding_quality: "exact"`.
+explicitly. A bind either matches one browser window exactly or refuses.
 
 If tabs open or close, call `get_browser_state` with the original `pid`,
 `window_id` and `session` plus `refresh_target_id` set to the returned target.
@@ -148,73 +148,33 @@ page loaded. Browser chrome and permission prompts use the native tools.
 
 ## Use an isolated browser
 
-When `get_browser_state` returns `browser_requires_setup`, start a separate
-driver-owned Chromium profile. It never touches the person's profile:
+Start a separate browser on a profile of the driver's own. It never touches the
+person's profile:
 
 ```jsonc skip="pseudo"
 browser_prepare({
-  "pid": 844, "session": "research-1", "allow_launch": true,
+  "session": "research-1", "allow_launch": true,
   "profile": {"mode": "isolated_new"}
 })
 ```
 
-Without a `pid`, the driver launches only a system install of Chrome or Edge
-(system Chromium on Linux), or Brave, and checks it before launch. On macOS it
-checks the app's code signature (Brave from `/Applications`). On Windows it
-checks the Authenticode publisher of an all-users install under Program Files.
-On Linux it checks that the executable and its parent directories are
-root-owned and not group- or world-writable (Brave from its own package under
-`/opt/brave.com`). Brave's default Windows installer installs per user, and Snap
-and Flatpak installs are not covered; the driver refuses those.
+Without a `pid`, the driver starts the first installed Google Chrome, Microsoft
+Edge, Brave or Chromium. With the `pid` of a running browser or Electron app, it
+starts that executable. An elevated driver on Windows starts the browser as a
+standard user.
 
-Bind the window of the returned `prepared_pid`. An `isolated_new` profile is
-deleted when the session ends; use `{"mode": "isolated_named", "name": "research"}`
-to keep it. Do not pass remote-debugging flags through `launch_app`: they are
-refused.
+List the windows of the returned `prepared_pid` and bind one. The browser and
+its `isolated_new` profile end with the session: on `end_session`, when the
+connection closes, or after the idle limit in
+`lifecycle.idle_expires_in_seconds`. Use
+`{"mode": "isolated_named", "name": "research"}` to keep the profile's files for
+a later launch. Do not pass remote-debugging flags through `launch_app`: they
+are refused.
 
 An isolated browser keeps its passwords and cookies away from the system
 keychain (on macOS it starts with `--use-mock-keychain`, on Linux with
-`--password-store=basic`), so launching one never shows a Keychain prompt.
-If a Keychain or password prompt is already on screen, or one appears while
-the browser starts, `browser_prepare` stops with `browser_route_unavailable`
-(`detail.reason` is `security_prompt_open` or `security_prompt_appeared`)
-instead of launching more browsers. The driver never answers these prompts;
-ask the person to close it. After three failed launches in a row, further
-launches are refused for a back-off that starts at 30 seconds
-(`detail.reason` is `isolated_launch_backoff`, with `retry_after_seconds`).
-Fix the cause before retrying.
-
-An isolated browser starts with extensions, background networking and
-component updates off. The exception is a browser whose administrator forces
-extensions through managed policy (`ExtensionInstallForcelist`, or an
-`ExtensionSettings` entry with `installation_mode` `force_installed` or
-`normal_installed`). Then the browser starts with all three on, so it installs
-those extensions, and an `isolated_named` profile keeps them across relaunches.
-Only policy a standard user cannot write counts:
-
-| Platform | Policy source |
-| --- | --- |
-| Linux | `*.json` files in the browser's `/etc/.../policies/managed` directory (for example `/etc/opt/chrome/policies/managed`). The file and every directory above it must be root-owned and not group- or world-writable. |
-| macOS | Forced values in the browser's managed preferences domain (`com.google.Chrome`, `com.microsoft.Edge`), set by a configuration profile or in `/Library/Managed Preferences`. |
-| Windows | `HKLM\SOFTWARE\Policies\Google\Chrome` or `HKLM\SOFTWARE\Policies\Microsoft\Edge`. |
-
-Other managed policies apply to isolated browsers either way. With extensions
-on, the browser's own extension rules decide what else can be installed; an
-administrator who wants only the forced ones can add
-`"ExtensionInstallBlocklist": ["*"]` to the same policy. The driver never
-passes `--load-extension`.
-
-The result's optional `lifecycle` object describes how long the browser
-process lives: `owner` is `session`, `idle_expires_in_seconds` is how long the
-session may stay idle after this call before it and the browser end,
-`process_ends_with_session` is `true`, and
-`profile_persists_after_session` is `true` only for `isolated_named`. The
-value is advisory, not a lease. `get_session` reports the remaining time later
-but does not keep the browser alive, and explicit `end_session`, disconnect,
-revocation, or shutdown ends the browser earlier. A named profile keeps its
-files, not the process or its open pages. Attachments to an existing profile
-or endpoint the driver did not launch, and sessions already ending, have no
-`lifecycle`.
+`--password-store=basic`). Policies an administrator set for the browser still
+apply, including forced extensions.
 
 ## Attach to a logged-in profile
 
@@ -227,8 +187,8 @@ Relaunching the browser yourself with `--remote-debugging-port` does not reach
 that profile. Chrome and Edge ignore the flag on their default user-data
 directory: no listener opens and no `DevToolsActivePort` file is written. The
 flag works only with a different `--user-data-dir`, which is a different,
-signed-out profile. The browser's own remote-debugging switch, which
-`browser_prepare` drives below, is the route into the real profile.
+signed-out profile. The browser's own remote-debugging switch is the route into
+the real profile. It needs Chromium 144 or later.
 
 <Callout type="warn">
   Attachment is an explicit boundary. It needs `--grant existing-profile` at launch (standard),
@@ -277,7 +237,12 @@ For a standalone standard-mode launch instead, use
 `cua-driver serve --grant existing-profile`. On macOS with the
 [LaunchAgent](/cua-driver/guides/operate#keep-it-running) installed, `mcp`
 starts the agent's daemon instead, so put `--grant existing-profile` in the
-agent's `serve` arguments. Then request the exact window:
+agent's `serve` arguments.
+
+Then ask the user to open `chrome://inspect/#remote-debugging` in that browser
+(`edge://`, `brave://` or `helium://` for those) and turn on **Allow remote
+debugging for this browser instance**. The driver never changes this setting,
+and never restarts the browser or edits its profile. Request the exact window:
 
 ```jsonc skip="pseudo"
 browser_prepare({
@@ -286,63 +251,41 @@ browser_prepare({
 })
 ```
 
-If the browser has no DevTools endpoint, the driver opens a temporary tab at
-`chrome://inspect/#remote-debugging` (or `edge://…`, `brave://…`), turns on **Allow remote
-debugging for this browser instance**, proves the new listener is loopback and
-owned by that process, and closes the tab. It presses only the browser's own
-consent button. On Chrome 144 and later it connects through the running
-profile's auto-connect endpoint. It never restarts, copies, or edits the
-profile. The result's `side_effects` reports what it did (for example
-`enabled_remote_debugging`, `foregrounded_window`). On macOS, if Chrome hides
-that page's accessibility tree, a bounded pixel click on the setup page may
-briefly foreground the approved window and then restore focus.
+The browser asks the user to allow the connection, and the call waits up to two
+minutes for the answer. The driver never answers for them. It connects only to
+an endpoint that the approved process itself listens on, on loopback. Sessions
+that use the browser at the same time share one connection, so they show one
+prompt. The connection closes when the last of them ends, and the next session
+prompts again.
 
-After `attached_existing_profile`, bind again with `get_browser_state`; old
-ids are invalid. The grant lives in memory: it expires after 30 minutes idle or
-8 hours, and ends with the session or runtime. If the driver enabled remote
-debugging, it attempts to restore the setting after the last session ends.
-A setting the user enabled remains on.
+After `attached_existing_profile`, bind again with `get_browser_state`.
 
-Supported: Chrome and Edge on macOS, Windows, and Linux X11; Chrome on GNOME
-Wayland; Chrome, Edge, and Chromium on Sway; Brave on macOS, Windows, and Linux
-X11. On Linux, the desktop's accessibility bus must be on before the browser
-starts (`gsettings set org.gnome.desktop.interface toolkit-accessibility true`);
-Cua Driver turns on the browser's accessibility tree itself, so no
-`--force-renderer-accessibility` flag is needed. On macOS, setup recognizes
-English UI labels only. On Windows, setup does not depend on the UI language. On
-Linux, setup accepts a localized browser, but the browser's internal setup page
-must show its English heading and checkbox.
+On macOS the prompt comes in front of the app the user works in. While the
+browser is not in front, `browser_prepare` therefore refuses with
+`background_unavailable`. Pass `delivery_mode: "foreground"` when the user
+agreed or nobody uses the screen. A browser that was started with
+`--remote-debugging-port` shows no prompt.
 
-For Helium on Linux and macOS, the user can enable remote debugging at
-`helium://inspect/#remote-debugging`. With the grant, `apps` reports
-`endpoint_required` until attachment. Only `browser` checks that the profile's
-`DevToolsActivePort` endpoint belongs to the approved process.
-The default profile is `~/.config/net.imput.helium` on Linux
-and `~/Library/Application Support/net.imput.helium` on macOS. Windows Helium is
-not recognized.
-
-On macOS 27 and later, reading the Chrome and Edge profile folders needs Full
-Disk Access or a per-app grant, so attachment through the daemon refuses with
-`browser_route_unavailable` until CuaDriver.app has that access. Grant it Full
+On macOS 27 and later, reading the browser's profile folder needs Full Disk
+Access or a per-app grant. Without it, attachment through the daemon refuses
+with `detail.reason: "browser_profile_unreadable"`. Grant CuaDriver.app Full
 Disk Access in System Settings, then restart the daemon. A runtime started with
 `cua-driver mcp --direct` reads the folder with its host app's access instead.
 
-Dia is supported on macOS. Its setup page is `dia://inspect/#remote-debugging`,
-opened and closed through Dia's AppleScript, and its checkbox is clicked with
-the window briefly in front, so `delivery_mode: "foreground"` is required while
-remote debugging is off. Dia shows its own **Allow debugging connection?**
-prompt, which the driver accepts. Arc is not supported: it has no Chromium
-browser window to host the connection prompt, so it rejects every connection.
+Chrome, Edge, Brave, Chromium and Vivaldi are found in their default profile
+folders, as are Helium on macOS and Linux and Dia on macOS. Any other Chromium
+browser works when it runs with `--user-data-dir`. Arc rejects every
+connection.
 
 ## Refusals
 
 | Code | Meaning |
 | --- | --- |
-| `browser_requires_setup` | No approved endpoint: call `browser_prepare`. |
-| `browser_consent_required` | Existing profile without a grant, host approval, or matching manifest. |
-| `browser_consent_revoked` | The host denied, or the browser's prompt was dismissed. |
+| `browser_requires_setup` | The browser offers no reachable endpoint. `detail.reason` says why, such as `remote_debugging_off`. |
+| `browser_consent_required` | Call `browser_prepare` first, or its attachment lacks a grant, host approval, matching manifest or the user's answer. |
+| `browser_consent_revoked` | The user declined the browser's prompt. |
 | `browser_binding_stale`, `browser_tab_not_found` | Bind the window again and check the current tabs. |
-| `browser_wrong_target_refused`, `browser_endpoint_owner_mismatch` | Window, prompt, or endpoint identity is not exact. |
+| `browser_wrong_target_refused`, `browser_binding_ambiguous` | No browser window, or more than one, matches that native window. |
 | `background_unavailable` | The command may activate the browser. Ask before using foreground delivery. |
 | `browser_route_unavailable` | No CDP route for this engine or platform. |
 | `browser_origin_outside_scope` | The tab left the manifest's origins; mutation pauses. |

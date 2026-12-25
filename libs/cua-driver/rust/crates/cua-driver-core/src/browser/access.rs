@@ -4,7 +4,7 @@
 //! Process-only CDP capability reporting and attachment policy. This layer
 //! never opens a connection, changes the foreground, or asks for approval.
 
-use super::{existing_profile_setup_descriptor, types::BrowserProcessRole, BrowserClassification};
+use super::types::{BrowserClassification, BrowserProcessRole};
 use crate::{
     authorization::{authorize_tool_call_with_context, launch_grant_enabled, PermissionMode},
     session_authorization::{configured_registry, EffectiveAuthorizationContext},
@@ -25,7 +25,7 @@ pub fn profile_args(mut anchor: Value, foreground: bool) -> Value {
 }
 
 pub fn supported(class: &BrowserClassification) -> bool {
-    class.supports_cdp
+    class.supports_cdp()
         && matches!(
             class.process_role,
             BrowserProcessRole::StandaloneConsumer | BrowserProcessRole::EmbeddedApplication
@@ -60,7 +60,7 @@ impl Access {
         if self.prepare && self.needs_grant() {
             "Select a PID with apps, then use computer. For browser.cdp=grant_required, the host must start the driver with --grant existing-profile to enable browser attachment."
         } else {
-            "Check apps first. Use browser for browser.cdp=available or attached. For endpoint_required, use browser only if remote debugging is already enabled. Otherwise select a PID with apps, then use computer."
+            "Check apps first. Use browser for browser.cdp=attached or endpoint_required. If browser reports that remote debugging is off, select a PID with apps, then use computer."
         }
     }
 
@@ -80,8 +80,8 @@ impl Access {
         {
             return "unavailable";
         }
-        // An embedded app can bind directly if it already exposes an owned
-        // endpoint. A launch grant alone cannot open one in Electron.
+        // Listing apps never reads a profile or opens a connection, so it
+        // cannot tell whether an endpoint is open.
         if class.process_role == BrowserProcessRole::EmbeddedApplication {
             return "endpoint_required";
         }
@@ -92,11 +92,8 @@ impl Access {
             "unavailable"
         } else if self.needs_grant() {
             "grant_required"
-        } else if existing_profile_setup_descriptor(class.product_kind).is_none() {
-            // Listing apps never reads a profile or opens a CDP connection.
-            "endpoint_required"
         } else {
-            "available"
+            "endpoint_required"
         }
     }
 }
@@ -113,97 +110,69 @@ pub fn needs_profile_setup(data: &Value) -> bool {
 
 // Full-registry refusals may recommend tools and arguments that the packed
 // surface doesn't expose. Preserve all other messages and refusal codes.
-pub fn packed_advice(refusal: &Value) -> Option<&'static str> {
+pub fn packed_advice(refusal: &Value) -> Option<String> {
     let detail = &refusal["detail"];
-    match detail["reason"].as_str() {
-        Some("embedded_application_endpoint_closed") => Some(
+    let advice = match detail["reason"].as_str() {
+        Some("embedded_application_endpoint_closed") => {
             "This Electron app has no DevTools endpoint. Use computer, or ask the user \
-             to restart the app with --remote-debugging-port=0 before retrying.",
-        ),
-        Some("launch_grant_required") if detail["launch_grant"] == "existing-profile" => Some(
-            "Use apps to select this browser and control it with computer. To allow profile \
-             attachment, the host must restart the driver with --grant existing-profile.",
-        ),
-        _ if refusal["code"] == "background_unavailable"
-            && detail["background_attach_requires"] == "browser_window_on_another_space" =>
-        {
-            Some(
-                "Connecting may bring the browser forward for a consent prompt. Use computer, \
-                 or ask the user to bring the browser to the front before retrying.",
-            )
+             to restart the app with --remote-debugging-port=0 before retrying."
         }
-        _ => None,
-    }
+        Some("launch_grant_required") if detail["launch_grant"] == "existing-profile" => {
+            "Use apps to select this browser and control it with computer. To allow profile \
+             attachment, the host must restart the driver with --grant existing-profile."
+        }
+        Some("remote_debugging_off") => {
+            let page = detail["settings_page"].as_str()?;
+            return Some(format!(
+                "Remote debugging is off in this browser. Use computer, or ask the user to turn \
+                 it on at {page} before retrying."
+            ));
+        }
+        Some("prompt_needs_foreground") => {
+            "Connecting may bring the browser forward for a consent prompt. Use computer, \
+             or ask the user to bring the browser to the front before retrying."
+        }
+        _ => return None,
+    };
+    Some(advice.to_owned())
 }
 
-// Only this preflight refusal proves that setup did nothing and needs
-// the same browser in front. Never retry a consent or input failure.
-pub fn needs_prompt_focus(data: &Value, pid: u32) -> bool {
-    let refusal = &data["refusal"];
-    let detail = &refusal["detail"];
-    refusal["code"] == "background_unavailable"
-        && detail["background_attach_requires"] == "browser_window_on_another_space"
-        && detail["browser_pid"] == pid
-        && detail["alternative_delivery_mode"] == "foreground"
-        && detail["visible_effects"] == false
+// Only this refusal proves that nothing happened yet and that the browser
+// must come forward first. Never retry a declined prompt or failed input.
+pub fn needs_prompt_focus(data: &Value) -> bool {
+    data["refusal"]["detail"]["reason"] == "prompt_needs_foreground"
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
-        browser::{BrowserEngineFamily, BrowserProduct},
         session_authorization::{SessionAuthorizationRegistry, SessionModeCeiling},
         session_manifest::load_manifest,
     };
     use std::time::Duration;
 
-    fn chromium() -> BrowserClassification {
-        BrowserClassification {
-            is_browser: true,
-            engine: BrowserEngineFamily::Chromium,
-            product_kind: BrowserProduct::GoogleChrome,
-            product: None,
-            channel: None,
-            process_role: BrowserProcessRole::StandaloneConsumer,
-            supports_cdp: true,
-        }
+    fn class(identity: &str) -> BrowserClassification {
+        BrowserClassification::of(identity, false, &[])
     }
 
     #[test]
-    fn hints_distinguish_profile_grants_from_embedded_endpoints() {
+    fn hints_distinguish_profile_grants_from_endpoints() {
         let mut access = Access::configured(true).unwrap();
-        let mut class = chromium();
-        let status = |access: &Access, class: &BrowserClassification| {
-            access.status(class, json!({"pid":42,"window_id":7}), false)
+        let status = |access: &Access, identity: &str| {
+            access.status(&class(identity), json!({"pid":42,"window_id":7}), false)
         };
-        assert_eq!(status(&access, &class), "grant_required");
-        class.product_kind = BrowserProduct::Helium;
-        assert_eq!(status(&access, &class), "grant_required");
+        assert_eq!(status(&access, "/opt/google/chrome"), "grant_required");
+        assert_eq!(status(&access, "/opt/electron"), "endpoint_required");
         access.grant = true;
-        for product in [
-            BrowserProduct::Helium,
-            BrowserProduct::Arc,
-            BrowserProduct::Opera,
-            BrowserProduct::Vivaldi,
-        ] {
-            class.product_kind = product;
-            assert_eq!(status(&access, &class), "endpoint_required");
-        }
-        class.product_kind = BrowserProduct::GoogleChrome;
-        assert_eq!(status(&access, &class), "available");
+        assert_eq!(status(&access, "/opt/google/chrome"), "endpoint_required");
+        assert_eq!(status(&access, "/usr/bin/firefox"), "unavailable");
         assert_eq!(
-            access.status(&class, json!({"pid":42,"window_id":null}), false),
+            access.status(&class("chrome"), json!({"pid":42,"window_id":null}), false),
             "unavailable"
         );
         access.prepare = false;
-        assert_eq!(status(&access, &class), "unavailable");
-        access.grant = false;
-        class.product_kind = BrowserProduct::Electron;
-        class.process_role = BrowserProcessRole::EmbeddedApplication;
-        assert_eq!(status(&access, &class), "endpoint_required");
-        class.supports_cdp = false;
-        assert_eq!(status(&access, &class), "unavailable");
+        assert_eq!(status(&access, "/opt/google/chrome"), "unavailable");
     }
 
     #[test]
@@ -241,73 +210,39 @@ resources:
                 prepare: true,
                 grant: mode == Standard,
             };
-            let status = |id| access.status(&chromium(), json!({"pid":42,"window_id":id}), false);
-            assert_eq!(status(7), "available");
+            let status =
+                |id| access.status(&class("chrome"), json!({"pid":42,"window_id":id}), false);
+            assert_eq!(status(7), "endpoint_required");
             assert_eq!(status(8), "unavailable");
         }
     }
 
     #[test]
-    fn only_a_matching_no_effects_preflight_can_trigger_automatic_focus() {
-        let data = json!({"refusal":{
-            "code":"background_unavailable",
-            "detail":{"browser_pid":12,"visible_effects":false,"alternative_delivery_mode":"foreground",
-                "background_attach_requires":"browser_window_on_another_space"}
-        }});
-        assert!(needs_prompt_focus(&data, 12));
-        assert!(!needs_prompt_focus(&data, 13));
-        for field in [
-            "background_attach_requires",
-            "browser_pid",
-            "visible_effects",
-            "alternative_delivery_mode",
-        ] {
-            let mut incomplete = data.clone();
-            incomplete["refusal"]["detail"]
-                .as_object_mut()
-                .unwrap()
-                .remove(field);
-            assert!(!needs_prompt_focus(&incomplete, 12));
-        }
-        let mut effect = data.clone();
-        effect["refusal"]["detail"]["visible_effects"] = json!(true);
-        assert!(!needs_prompt_focus(&effect, 12));
-        let mut denied = data;
-        denied["refusal"]["code"] = json!("browser_consent_required");
-        assert!(!needs_prompt_focus(&denied, 12));
-    }
-
-    #[test]
-    fn a_missing_helium_endpoint_preserves_setup_guidance_without_requesting_focus() {
-        let message = "Enable remote debugging at helium://inspect/#remote-debugging";
-        let data = json!({"refusal":{"code":"browser_requires_setup","message":message}});
-        assert!(!needs_prompt_focus(&data, 12));
-        assert_eq!(packed_advice(&data["refusal"]), None);
-    }
-
-    #[test]
     fn an_embedded_app_without_an_endpoint_cannot_use_existing_profile_setup() {
-        let mut data = json!({"refusal":{
-            "code":"browser_requires_setup",
-            "detail":{"reason":"embedded_application_endpoint_closed"}
-        }});
-        assert!(!needs_profile_setup(&data));
-        assert!(packed_advice(&data["refusal"])
+        let refusal =
+            |code: &str, reason: &str| json!({"refusal":{"code":code, "detail":{"reason":reason}}});
+        let closed = refusal(
+            "browser_requires_setup",
+            "embedded_application_endpoint_closed",
+        );
+        assert!(!needs_profile_setup(&closed));
+        assert!(packed_advice(&closed["refusal"])
             .unwrap()
             .contains("--remote-debugging-port=0"));
-        data["refusal"]["detail"] = json!({"attachment":"needs_setup"});
-        assert!(needs_profile_setup(&data));
-        data["refusal"]["code"] = json!("browser_consent_required");
-        assert!(needs_profile_setup(&data));
+        assert!(needs_profile_setup(&refusal(
+            "browser_consent_required",
+            ""
+        )));
     }
 
     #[test]
-    fn only_an_attach_foreground_refusal_suggests_bringing_the_browser_forward() {
-        let mut refusal = json!({"code":"background_unavailable"});
-        assert_eq!(packed_advice(&refusal), None);
-        refusal["detail"] = json!({"background_attach_requires":"browser_window_on_another_space"});
-        assert!(packed_advice(&refusal).unwrap().contains("computer"));
-        refusal["code"] = json!("browser_requires_setup");
-        assert_eq!(packed_advice(&refusal), None);
+    fn only_the_prompt_refusal_asks_for_focus() {
+        let refusal = |reason: &str| json!({"refusal":{"code":"background_unavailable", "detail":{"reason":reason}}});
+        assert!(needs_prompt_focus(&refusal("prompt_needs_foreground")));
+        assert!(!needs_prompt_focus(&refusal("something_else")));
+        let off = json!({"detail":{"reason":"remote_debugging_off",
+            "settings_page":"edge://inspect/#remote-debugging"}});
+        assert!(packed_advice(&off).unwrap().contains("at edge://inspect/"));
+        assert_eq!(packed_advice(&refusal("something_else")["refusal"]), None);
     }
 }

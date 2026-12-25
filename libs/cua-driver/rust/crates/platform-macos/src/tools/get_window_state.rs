@@ -547,10 +547,7 @@ impl super::backend::Native {
                     q.as_deref(),
                     max_depth,
                     cua_driver_core::walk_budget::WalkBudget::new(timeout_ms, max_elements),
-                    crate::ax::tree::Reach {
-                        web_content: true,
-                        every_row,
-                    },
+                    every_row,
                 );
                 let payload = crate::ax::snapshot::AxSnapshot::from_nodes(&tree.nodes);
                 (tree, payload)

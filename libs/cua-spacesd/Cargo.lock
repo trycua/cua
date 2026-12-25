@@ -1413,7 +1413,6 @@ dependencies = [
  "futures-util",
  "icu_normalizer",
  "image",
- "indexmap",
  "jsonschema",
  "libc",
  "memmap2",

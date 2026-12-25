@@ -438,27 +438,6 @@ pub fn walk_tree_bounded(
     )
 }
 
-pub(crate) fn walk_native_chrome_bounded(
-    pid: i32,
-    window_id: u32,
-    max_elements: usize,
-) -> TreeWalkResult {
-    walk_tree_reaching(
-        pid,
-        Some((
-            window_id,
-            crate::windows::resolve_window_owner(pid, window_id),
-        )),
-        None,
-        DEFAULT_MAX_DEPTH,
-        WalkBudget::nodes_only(max_elements),
-        Reach {
-            web_content: false,
-            ..Reach::default()
-        },
-    )
-}
-
 /// [`walk_tree_bounded`] under a caller's [`WalkBudget`]: the walk also stops
 /// when the budget's `timeout_ms` runs out, returning the partial tree. Each
 /// AX call is bounded by the per-element messaging timeout, so the walk
@@ -471,36 +450,20 @@ pub fn walk_tree_budgeted(
     budget: WalkBudget,
 ) -> TreeWalkResult {
     let window = window_id.map(|id| (id, crate::windows::resolve_window_owner(pid, id)));
-    walk_tree_reaching(pid, window, query, max_depth, budget, Reach::default())
+    walk_tree_reaching(pid, window, query, max_depth, budget, true)
 }
 
-/// How far into a window a walk goes.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Reach {
-    /// Enter web documents, not only the app's own chrome.
-    pub(crate) web_content: bool,
-    /// List every row of a native table, list or outline. Without it only the
-    /// rows in view are walked: each of the others costs round trips of its
-    /// own, and a long table keeps thousands of them out of sight.
-    pub(crate) every_row: bool,
-}
-
-impl Default for Reach {
-    fn default() -> Self {
-        Self {
-            web_content: true,
-            every_row: true,
-        }
-    }
-}
-
+/// [`walk_tree_budgeted`] for a resolved window. `every_row` lists every row
+/// of a native table, list or outline. Without it only the rows in view are
+/// walked: each of the others costs round trips of its own, and a long table
+/// keeps thousands of them out of sight.
 pub(crate) fn walk_tree_reaching(
     pid: i32,
     window: Option<(u32, crate::windows::WindowOwner)>,
     query: Option<&str>,
     max_depth: usize,
     mut budget: WalkBudget,
-    reach: Reach,
+    every_row: bool,
 ) -> TreeWalkResult {
     let (window_id, mut first_owner) = window.unzip();
     super::responsiveness::install_default_messaging_timeout();
@@ -649,7 +612,7 @@ pub(crate) fn walk_tree_reaching(
         // A hidden or covered Chromium window holds back the page changes of
         // the last action until it is asked something; ask first so the walk
         // reads the page as it is now.
-        if reach.web_content && super::enablement::chromium_web_process(pid) {
+        if super::enablement::chromium_web_process(pid) {
             for child in walk_these.iter().take(MAX_WEB_FLUSH_WINDOWS) {
                 if copy_string_attr(**child, "AXRole").as_deref() == Some("AXWindow") {
                     super::enablement::flush_pending_web_updates(pid, **child);
@@ -676,7 +639,7 @@ pub(crate) fn walk_tree_reaching(
                 false,
                 false,
                 &mut tree,
-                reach,
+                every_row,
                 &mut rows_out_of_view,
             );
         }
@@ -946,7 +909,7 @@ unsafe fn walk_element(
     in_native_menu: bool,
     in_web_content: bool,
     tree: &mut Walk<'_, AXNode>,
-    reach: Reach,
+    every_row: bool,
     rows_out_of_view: &mut usize,
 ) {
     if !tree.enter(depth, walk_depth) {
@@ -982,9 +945,6 @@ unsafe fn walk_element(
     // `role="menuitem"` maps to AXMenuItem but is NOT a native AppKit menu,
     // so its children must always be read inside web content.
     let in_web_content = in_web_content || is_web_content_role(&role);
-    if in_web_content && !reach.web_content {
-        return;
-    }
 
     // Sticky: once inside a native menu subtree (outside web content),
     // all descendants use Deferred so intermediate wrappers (AXGroup,
@@ -1049,7 +1009,7 @@ unsafe fn walk_element(
     drop(attrs);
     // A web table's rows are all laid out, and its "visible" ones are all of
     // them, so only native containers are worth asking.
-    if !reach.every_row && !in_web_content && has_rows(&role) && !children.is_empty() {
+    if !every_row && !in_web_content && has_rows(&role) && !children.is_empty() {
         if let Some((rows, visible)) = copy_rows(**element) {
             let left_out;
             (children, left_out) = children_in_view(children, rows, &visible);
@@ -1067,7 +1027,7 @@ unsafe fn walk_element(
             in_native_menu,
             in_web_content,
             tree,
-            reach,
+            every_row,
             rows_out_of_view,
         );
     }
@@ -1368,8 +1328,6 @@ mod tests {
         for remedy in ["query", "full_output:true", "scroll"] {
             assert!(note.contains(remedy), "{note}");
         }
-        // Reads that search or check never leave a row out.
-        assert!(Reach::default().every_row && Reach::default().web_content);
     }
 
     #[test]

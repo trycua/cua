@@ -826,7 +826,8 @@ impl BackgroundMachine {
         state.view.focus.map(|focused| focused == dialog)
     }
 
-    pub fn borrowed(&self) -> bool {
+    #[cfg(test)]
+    fn borrowed(&self) -> bool {
         self.lock()
             .loan
             .as_ref()

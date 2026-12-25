@@ -188,7 +188,7 @@ impl super::backend::Native {
         let value_for_refusal = value.clone();
 
         let result = KEY_FOCUS
-            .suppressed_over(
+            .suppressed(
                 Some(pid),
                 prior_front,
                 "set_value.AXValue",
@@ -342,7 +342,7 @@ async fn calc_set_value(
     let snapshot = WindowChangeDetector::snapshot_with_windows(prior_front, &mut pre_calc_windows);
     let typed_address = address.clone();
     let result = KEY_FOCUS
-        .suppressed_over(
+        .suppressed(
             Some(pid),
             prior_front,
             "set_value.calc_cell",

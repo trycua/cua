@@ -18,7 +18,7 @@ use cua_driver_core::tool::Tool;
 use cua_driver_core::{
     desktop_state::{
         desktop,
-        exact_front::{self, Front, Outcome},
+        foreground::{await_process, confirm_front, remains_front, Front, Outcome},
         DesktopSnapshot, Window,
     },
     protocol::ToolResult,
@@ -293,7 +293,7 @@ fn wait_for_exact_window(
         pid: pid as u32,
         id: window_id.into(),
     };
-    let (observation, timed_out) = exact_front::confirm(
+    let (observation, timed_out) = confirm_front(
         target,
         before,
         || observe_exact_window(pid, window_id),
@@ -490,7 +490,7 @@ impl super::backend::Native {
                 }));
             }
 
-            if let Some((request_accepted, confirmed)) = exact_front::already(
+            if let Some((request_accepted, confirmed)) = remains_front(
                 || observe_exact_window(pid, window_id),
                 |seen| already_front(*seen, pid, window_id),
                 || {
@@ -554,7 +554,7 @@ impl super::backend::Native {
         let request_accepted = unsafe {
             app.activateWithOptions(NSApplicationActivationOptions::NSApplicationActivateAllWindows)
         };
-        let activated = exact_front::await_process(|| crate::apps::frontmost_pid() == Some(pid));
+        let activated = await_process(|| crate::apps::frontmost_pid() == Some(pid));
         let structured = json!({
             "status": if activated { "activated" } else if request_accepted { "partial" } else { "failed" },
             "code": if activated { "bring_to_front_process_verified" } else { "bring_to_front_process_unverified" },
@@ -580,6 +580,7 @@ impl super::backend::Native {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cua_driver_core::desktop_state::foreground::FRONT_TIMEOUT;
     use std::time::Instant;
 
     const NO_WAIT: Duration = Duration::ZERO;
@@ -780,7 +781,7 @@ mod tests {
             "run through own_process_activation_does_not_block_the_async_worker"
         );
         // A Prohibited app never activates, so the process check polls for
-        // the whole exact_front::TIMEOUT.
+        // the whole FRONT_TIMEOUT.
         unsafe {
             let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
             let _: bool = msg_send![app, setActivationPolicy: 2i64];
@@ -811,10 +812,7 @@ mod tests {
         });
         let structured = result.structured_content.expect("structured result");
         assert_eq!(structured["code"], "bring_to_front_process_unverified");
-        assert!(
-            elapsed >= exact_front::TIMEOUT,
-            "poll ended early: {elapsed:?}"
-        );
+        assert!(elapsed >= FRONT_TIMEOUT, "poll ended early: {elapsed:?}");
         // One worker thread: a blocked invoke lets the ticker run zero times.
         assert!(
             ticks_during >= 20,
@@ -837,7 +835,7 @@ mod tests {
             started.elapsed()
         });
         assert!(
-            lane_wait >= exact_front::TIMEOUT / 2,
+            lane_wait >= FRONT_TIMEOUT / 2,
             "lane handed on while the worker still ran: {lane_wait:?}"
         );
     }

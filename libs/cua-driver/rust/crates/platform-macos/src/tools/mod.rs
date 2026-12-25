@@ -1086,6 +1086,7 @@ pub(crate) async fn focus_by_pixel(
                 Some(pid),
                 prior_front,
                 "focus_by_pixel.AXFocused",
+                None,
                 || async move {
                     cua_driver_core::desktop_state::spawn_blocking(move || {
                         let err = unsafe {

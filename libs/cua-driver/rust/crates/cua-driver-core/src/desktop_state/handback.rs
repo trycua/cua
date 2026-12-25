@@ -23,10 +23,10 @@
 //! `same_app_dialog`. A toolkit keyboard grab held by an open menu cannot be
 //! undone without closing the menu, so it is reported as `grab_held_by`.
 
-use super::report::{unrestored_reason, FocusGuardReport, SameAppWindow};
+use super::loan::OnDialog;
 use super::{desktop, Dispatch, Mode, Release, Window, Worker};
-use anyhow::{ensure, Result};
-use std::cell::Cell;
+use anyhow::{bail, ensure, Result};
+use serde_json::json;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -101,47 +101,6 @@ pub enum Owed {
     Exact,
 }
 
-/// What a focus guard does with focus that changed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Disposition {
-    /// The action closed the window that held the focus: nothing to restore.
-    PriorClosed,
-    /// The action opened a dialog transient for the window that held the
-    /// focus, and the dialog took the focus. A modal blocks its parent, so
-    /// giving the focus back cannot hold; the dialog is the action's effect.
-    ModalOfPrior,
-    /// The target app owned the focus before and still does: it opened one
-    /// of its own windows (a dialog). Not an intrusion; leave it.
-    SameAppDialog,
-    /// A popup the action opened holds a keyboard grab: restoring cannot
-    /// take effect until it closes, and closing it would undo the action.
-    GrabHeld,
-    Restore,
-}
-
-/// Whether changed focus is restored. The same-app rule applies only when
-/// the target pid owned the focus before the action *and* owns it now: a
-/// move from a decoy (another pid) into the target's dialog is a steal, as
-/// is a move from the target to anything else. Unknown owners never qualify.
-fn disposition(
-    prior_closed: bool,
-    modal_of_prior: bool,
-    target_pid: Option<u32>,
-    previous_owner: Option<u32>,
-    new_owner: Option<u32>,
-    grab_held: bool,
-) -> Disposition {
-    match (target_pid, previous_owner, new_owner) {
-        _ if prior_closed => Disposition::PriorClosed,
-        _ if modal_of_prior => Disposition::ModalOfPrior,
-        (Some(target), Some(previous), Some(new)) if previous == target && new == target => {
-            Disposition::SameAppDialog
-        }
-        _ if grab_held => Disposition::GrabHeld,
-        _ => Disposition::Restore,
-    }
-}
-
 fn known(pid: u32) -> Option<u32> {
     (pid != 0).then_some(pid)
 }
@@ -157,24 +116,10 @@ pub fn restore<S: SavedFocus>(
     mapping_until: Option<Instant>,
     still_safe: impl FnOnce() -> bool,
 ) -> FocusGuardReport {
-    if saved.prior().id == 0 {
+    let prior = saved.prior();
+    if prior.id == 0 {
         return FocusGuardReport::default();
     }
-    let started = Instant::now();
-    let mut report = hand_back(saved, native, target_pid, owed, mapping_until, still_safe);
-    report.elapsed_ms = started.elapsed().as_millis() as u64;
-    report
-}
-
-fn hand_back<S: SavedFocus>(
-    saved: &S,
-    native: &S::Native,
-    target_pid: Option<u32>,
-    owed: Owed,
-    mapping_until: Option<Instant>,
-    still_safe: impl FnOnce() -> bool,
-) -> FocusGuardReport {
-    let prior = saved.prior();
     let prior_owner = known(prior.pid);
     let intrusion = owed == Owed::Intrusion;
     let mut report = FocusGuardReport::default();
@@ -186,41 +131,27 @@ fn hand_back<S: SavedFocus>(
         focused,
     };
     let topmost = |windows: &[u64]| {
-        let pid = target_pid?;
-        windows
-            .iter()
-            .rev()
-            .copied()
-            .find(|w| native.owner(*w) == Some(pid))
+        let owned = |w: &&u64| target_pid.is_some() && native.owner(**w) == target_pid;
+        windows.iter().rev().find(owned).copied()
     };
     // When the target already owned focus, its own new window is
     // sufficient evidence without waiting for it to be focused.
-    let own_window = if changes.is_empty() && prior_owner == target_pid {
-        topmost(&opened)
-    } else {
-        None
-    };
+    let own_window = (changes.is_empty() && prior_owner == target_pid)
+        .then(|| topmost(&opened))
+        .flatten();
     // A just-created window may still be waiting to be mapped. Only an
     // actual new window needs this longer guard.
     if intrusion && changes.is_empty() && !opened.is_empty() && own_window.is_none() {
         let deadline = Dispatch::current().limit(Instant::now() + MAPPING_GUARD);
-        desktop().confirm(
-            mapping_until.map_or(deadline, |end| end.min(deadline)),
-            || {
-                changes = saved.changes(native, false);
-                opened = saved.new_windows(native);
-                !changes.is_empty() || opened.is_empty()
-            },
-        );
+        let deadline = mapping_until.map_or(deadline, |end| end.min(deadline));
+        desktop().confirm(deadline, || {
+            changes = saved.changes(native, false);
+            opened = saved.new_windows(native);
+            !changes.is_empty() || opened.is_empty()
+        });
     }
     let popups = saved.new_popups(native, target_pid.filter(|_| !intrusion));
-    if !popups.is_empty() {
-        report.grab_held_by = popups
-            .iter()
-            .find_map(|w| native.popup_pid(*w))
-            .or(target_pid);
-    }
-
+    report.grab_held_by = grabbed_by(native, &popups, target_pid);
     if changes.is_empty() {
         report.same_app_window = own_window.map(|w| describe(w, false));
         return report;
@@ -233,49 +164,47 @@ fn hand_back<S: SavedFocus>(
     let focused = native.focused();
     report.same_app_window = topmost(&opened).map(|w| describe(w, focused == Some(w)));
 
-    // The action closed the window that held the focus (Escape / OK on a
-    // dialog): nothing to restore to, the desktop already moved on.
-    let closed = !native.viewable(prior.id);
-    // The action opened a dialog over the window that held the focus and the
-    // dialog took it: giving focus to the blocked parent can never hold.
-    let dialog = native.focused_dialog(prior.id, focused).or_else(|| {
-        focused.filter(|&w| {
-            intrusion
-                && target_pid.is_none()
-                && w != prior.id
-                && prior_owner.is_some_and(|pid| native.own_dialog(pid, w))
-        })
-    });
-    let new_owner = focused.and_then(|w| native.owner(w));
+    let owner = focused.and_then(|w| native.owner(w));
     let record_only = saved.record_only(native);
-    if !record_only && user_switched(saved, native, new_owner, owed) {
+    if !record_only && user_switched(saved, native, owner, owed) {
         report.user_selection = true;
         return report;
     }
-    match disposition(
-        closed,
-        dialog.is_some(),
-        target_pid.filter(|_| intrusion),
-        prior_owner,
-        new_owner.filter(|_| !record_only),
-        report.grab_held_by.is_some(),
-    ) {
-        Disposition::PriorClosed => {
-            report.closed_window = Some(prior.id);
-            report.same_app_window = focused.map(|w| describe(w, true));
-            return report;
-        }
-        Disposition::ModalOfPrior => {
-            report.modal_for = Some(prior.id);
-            report.same_app_window = dialog.map(|w| describe(w, true));
-            return report;
-        }
-        Disposition::SameAppDialog => {
-            report.same_app_window = focused.map(|w| describe(w, true));
-            return report;
-        }
-        Disposition::GrabHeld => return report,
-        Disposition::Restore => {}
+    // The action closed the window that held the focus (Escape / OK on a
+    // dialog): nothing to restore to, the desktop already moved on.
+    if !native.viewable(prior.id) {
+        report.closed_window = Some(prior.id);
+        report.same_app_window = focused.map(|w| describe(w, true));
+        return report;
+    }
+    // The action opened a dialog over the window that held the focus and the
+    // dialog took it. A modal blocks its parent, so giving the focus back can
+    // never hold, whoever owns the dialog.
+    let own_dialog = |w: &u64| {
+        intrusion
+            && target_pid.is_none()
+            && *w != prior.id
+            && prior_owner.is_some_and(|pid| native.own_dialog(pid, *w))
+    };
+    let dialog = native.focused_dialog(prior.id, focused);
+    if let Some(dialog) = dialog.or_else(|| focused.filter(own_dialog)) {
+        report.modal_for = Some(prior.id);
+        report.same_app_window = Some(describe(dialog, true));
+        return report;
+    }
+    // The target owned the focus before the action *and* owns it now: it opened
+    // one of its own windows. A move from a decoy (another pid) into the
+    // target's dialog is a steal, as is a move from the target to anything
+    // else. Unknown owners never qualify.
+    let stayed = target_pid.is_some() && target_pid == prior_owner && target_pid == owner;
+    if intrusion && stayed && !record_only {
+        report.same_app_window = focused.map(|w| describe(w, true));
+        return report;
+    }
+    // A popup the action opened holds a keyboard grab: restoring cannot take
+    // effect until it closes, and closing it would undo the action.
+    if report.grab_held_by.is_some() {
+        return report;
     }
 
     let before = desktop().snapshot();
@@ -302,6 +231,13 @@ fn hand_back<S: SavedFocus>(
     report
 }
 
+/// The process whose popup holds a grab, as far as `popups` say it themselves,
+/// else `pid`.
+fn grabbed_by<N: FocusNative>(native: &N, popups: &[u64], pid: Option<u32>) -> Option<u32> {
+    let stated = popups.iter().find_map(|w| native.popup_pid(*w));
+    stated.or(pid.filter(|_| !popups.is_empty()))
+}
+
 /// The user, not the action, chose the current focus. A background guard
 /// must also yield when the user chose the guarded target itself. In the
 /// foreground the driver's own input resets the idle clock, so activity
@@ -316,15 +252,11 @@ fn user_switched<S: SavedFocus>(
         return false;
     }
     let background = owed == Owed::Intrusion;
-    let since = if background {
-        saved.captured()
-    } else {
-        let Some(last) = desktop().last_foreground_input() else {
-            return false;
-        };
-        last
+    let since = match background {
+        true => Some(saved.captured()),
+        false => desktop().last_foreground_input(),
     };
-    user_activity_after_input(background, since.elapsed(), native.idle())
+    since.is_some_and(|since| user_activity_after_input(background, since.elapsed(), native.idle()))
 }
 
 fn user_activity_after_input(background: bool, elapsed: Duration, idle: Option<Duration>) -> bool {
@@ -354,38 +286,18 @@ pub fn restore_if_changed<S: SavedFocus>(
     let Ok(native) = S::Native::open() else {
         return FocusGuardReport::default();
     };
-    if let Some(deadline) = wait_until {
-        let budget = Dispatch::current()
-            .limit(deadline)
-            .saturating_duration_since(Instant::now());
-        if !budget.is_zero() {
-            native.subscribe();
-            let seen = Cell::new(desktop().snapshot().epoch);
-            wait_for_activity(
-                budget,
-                ASYNC_WAIT_POLL,
-                Instant::now,
-                || {
-                    seen.set(desktop().snapshot().epoch);
-                    !saved.changes(&native, false).is_empty()
-                        || !saved.new_windows(&native).is_empty()
-                        || !native.viewable(saved.prior().id)
-                },
-                |until| {
-                    let epoch = seen.get();
-                    desktop().until(until, |s| (s.epoch > epoch).then_some(()));
-                },
-            );
-        }
+    let limit = wait_until.map(|deadline| Dispatch::current().limit(deadline));
+    if let Some(limit) = limit.filter(|limit| *limit > Instant::now()) {
+        native.subscribe();
+        desktop().poll(limit, ASYNC_WAIT_POLL, || {
+            (!saved.changes(&native, false).is_empty()
+                || !saved.new_windows(&native).is_empty()
+                || !native.viewable(saved.prior().id))
+            .then_some(())
+        });
     }
-    restore(
-        saved,
-        &native,
-        target_pid,
-        Owed::Intrusion,
-        wait_until,
-        || true,
-    )
+    let owed = Owed::Intrusion;
+    restore(saved, &native, target_pid, owed, wait_until, || true)
 }
 
 /// The process whose popup opened after a foreground action on `target`, or
@@ -396,9 +308,7 @@ pub fn popup_after<S: SavedFocus>(saved: &S, target: Window) -> Option<u32> {
     let mut popup = None;
     desktop().confirm(desktop().guard_until(MENU_GUARD), || {
         let popups = saved.new_popups(&native, pid);
-        popup = (!popups.is_empty())
-            .then(|| popups.iter().find_map(|w| native.popup_pid(*w)).or(pid))
-            .flatten();
+        popup = grabbed_by(&native, &popups, pid);
         popup.is_some() || native.active().is_some_and(|w| w != target.id)
     });
     popup
@@ -435,7 +345,7 @@ fn restore_late_dialog<S: SavedFocus>(saved: &S, target: Window, dialog: Window)
             && native.active() == Some(dialog.id)
             && desktop().late_dialog_selected(dialog) == Some(true)
     });
-    unrestored_reason(Some(&report)).map_or(Ok(()), |why| Err(anyhow::anyhow!(why)))
+    report.verify()
 }
 
 /// Focus an action holds on loan from the user.
@@ -467,35 +377,27 @@ pub fn borrow<S: SavedFocus + Send + Sync + 'static>(
     let borrowed = window.id != 0 && window.id != target.id;
     let report_menu = borrowed && !crate::pacing::in_batch();
     let saved = prior.as_ref().filter(|_| report_menu).cloned();
-    let worker = Worker::begin_with_modal_guard(
-        target,
-        window,
-        if borrowed {
-            Mode::Borrowed
-        } else {
-            Mode::Active
-        },
-        move |release| {
-            let Some(saved) = prior.filter(|p| p.prior().id != 0) else {
-                return Ok(None);
-            };
-            if borrowed && (!report_menu || release == Release::Interrupted) {
-                popup_after(&*saved, target);
-            }
-            let restored = S::Native::open()
-                .ok()
-                .map(|x| restore(&*saved, &x, known(target.pid), Owed::Exact, None, || true));
-            if let Some(why) = unrestored_reason(restored.as_ref()) {
-                anyhow::bail!("{why}");
-            }
-            if borrowed && restored.is_some_and(|r| r.restored) {
-                return Ok(Some(Box::new(move |dialog| {
-                    restore_late_dialog(&*saved, target, dialog)
-                })));
-            }
-            Ok(None)
-        },
-    )?;
+    let mode = if borrowed {
+        Mode::Borrowed
+    } else {
+        Mode::Active
+    };
+    let worker = Worker::begin_with_modal_guard(target, window, mode, move |release| {
+        let Some(saved) = prior.filter(|p| p.prior().id != 0) else {
+            return Ok(None);
+        };
+        if borrowed && (!report_menu || release == Release::Interrupted) {
+            popup_after(&*saved, target);
+        }
+        let Ok(native) = S::Native::open() else {
+            bail!("the display could not be opened");
+        };
+        let pid = known(target.pid);
+        let report = restore(&*saved, &native, pid, Owed::Exact, None, || true);
+        report.verify()?;
+        let late = move |dialog| restore_late_dialog(&*saved, target, dialog);
+        Ok((borrowed && report.restored).then(|| Box::new(late) as OnDialog))
+    })?;
     let may_activate = worker.first && window.id != target.id;
     Ok(Borrowed {
         worker,
@@ -538,7 +440,7 @@ pub fn guard_background<S: SavedFocus + Send + Sync + 'static, T>(
             {
                 let report = restore(&*saved, &native, target_pid, Owed::Intrusion, None, || true);
                 ensure!(
-                    unrestored_reason(Some(&report)).is_none(),
+                    report.verify().is_ok(),
                     "background target retained the focus"
                 );
             }
@@ -588,39 +490,192 @@ fn handback_wait(release: Release, prior_closed: bool, input_moved: bool) -> Dur
     }
 }
 
-/// Poll `ready` until it returns `true` or `wait` elapses according to `now`.
-/// Between probes, `pause` sleeps until the earlier of `deadline` and
-/// `now() + tick` (or wakes early on a desktop event).
-fn wait_for_activity(
-    wait: Duration,
-    tick: Duration,
-    mut now: impl FnMut() -> Instant,
-    mut ready: impl FnMut() -> bool,
-    mut pause: impl FnMut(Instant),
-) -> bool {
-    if ready() {
-        return true;
+// ── The report ───────────────────────────────────────────────────────────────
+
+/// A window of the target application that appeared or took the focus.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SameAppWindow {
+    pub window: u64,
+    pub title: String,
+    /// It received the desktop focus (else it was merely mapped).
+    pub focused: bool,
+}
+
+/// Outcome of the post-action check and restore.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FocusGuardReport {
+    /// The core focus, active window or stacking top moved after the action.
+    pub changed: bool,
+    /// They were moved back (verified stable) before the tool returned.
+    pub restored: bool,
+    /// The user selected the current foreground during delivery.
+    pub user_selection: bool,
+    /// Human-readable list of what moved (`focus 0x..->0x..`, ...).
+    pub changes: Vec<String>,
+    /// A new override-redirect popup (menu, combo list) appeared, so its
+    /// toolkit now holds a keyboard grab that cannot be released without
+    /// closing it; the pid that owns it (falls back to the action's target).
+    pub grab_held_by: Option<u32>,
+    /// The target application opened (and possibly focused) one of its own
+    /// windows; the guard left it alone.
+    pub same_app_window: Option<SameAppWindow>,
+    /// The window that held the focus before the action no longer exists
+    /// (the action closed a dialog); there is nothing to restore to, the
+    /// focus went to `same_app_window` / wherever the WM put it.
+    pub closed_window: Option<u64>,
+    /// The action opened a dialog transient for the window that held the
+    /// focus (`WM_TRANSIENT_FOR`), and the dialog took the focus: that window
+    /// is blocked by the dialog, so the focus was left on it. The dialog is
+    /// `same_app_window`.
+    pub modal_for: Option<u64>,
+}
+
+impl FocusGuardReport {
+    /// What became of the focus, once something moved.
+    pub fn outcome(&self) -> Option<&'static str> {
+        let own_focused = self.same_app_window.as_ref().is_some_and(|w| w.focused);
+        let outcomes = [
+            (self.user_selection, "user_selection"),
+            (self.closed_window.is_some(), "window_closed"),
+            (self.modal_for.is_some(), "modal_dialog"),
+            (own_focused, "same_app_dialog"),
+            (self.restored, "restored"),
+            (self.grab_held_by.is_some(), "grab_held"),
+            (true, "not_restored"),
+        ];
+        let known = outcomes.iter().find(|(holds, _)| *holds)?;
+        self.changed.then_some(known.1)
     }
-    if wait.is_zero() {
-        return false;
+
+    pub fn to_json(&self) -> serde_json::Value {
+        let mut v = json!({
+            "focus_changed": self.changed,
+            "focus_restored": self.restored,
+        });
+        if let Some(outcome) = self.outcome() {
+            v["focus_outcome"] = json!(outcome);
+        }
+        if !self.changes.is_empty() {
+            v["focus_changes"] = json!(self.changes);
+        }
+        if let Some(pid) = self.grab_held_by {
+            v["grab_held_by"] = json!(pid);
+        }
+        if let Some(closed) = self.closed_window {
+            v["focus_window_closed"] = json!(closed);
+        }
+        if let Some(parent) = self.modal_for {
+            v["focus_modal_for"] = json!(parent);
+        }
+        if let Some(window) = &self.same_app_window {
+            v["app_window_opened"] = json!({
+                "window_id": window.window,
+                "title": window.title,
+                "focused": window.focused,
+            });
+        }
+        v
     }
-    let deadline = now() + wait;
-    loop {
-        let current = now();
-        if current >= deadline {
-            return false;
+
+    /// A `window_change` evidence item when the target application mapped or
+    /// focused one of its own windows, or closed the one holding the focus:
+    /// the public action contract keeps `evidence[]`, while the flat guard
+    /// fields are reduced away.
+    pub fn evidence_item(&self) -> Option<serde_json::Value> {
+        let own = self.same_app_window.as_ref();
+        let detail = match (self.closed_window, self.modal_for) {
+            (Some(closed), _) => format!(
+                "window {closed}, which held the focus, was closed by the action{}",
+                own.map_or_else(String::new, |w| format!("; the focus moved to {w}"))
+            ),
+            (None, Some(parent)) => format!(
+                "the action opened dialog {} over window {parent}, which held the focus; \
+                 the dialog now holds it",
+                own?
+            ),
+            (None, None) if own?.focused => {
+                format!("the application opened and focused its own window {}", own?)
+            }
+            (None, None) => format!("the application opened its own window {}", own?),
+        };
+        Some(json!({ "kind": "window_change", "detail": detail }))
+    }
+
+    /// One sentence for the tool's text content; empty when nothing moved.
+    pub fn summary(&self) -> String {
+        let changes = self.changes.join(", ");
+        let own = self.same_app_window.as_ref().map(|w| w.to_string());
+        let window = own.as_deref().unwrap_or("another window");
+        let mut s = match self.outcome() {
+            Some("user_selection") => " User input changed focus. The selection was left in \
+                 place (focus_outcome=user_selection)."
+                .to_owned(),
+            Some("window_closed") => format!(
+                " The window that held the focus ({}) was closed by this action \
+                 (focus_outcome=window_closed); the focus moved to {window}.",
+                self.closed_window.unwrap_or(0)
+            ),
+            Some("modal_dialog") => format!(
+                " The action opened dialog {window} over the window that held the focus ({}), \
+                 and the dialog now holds the focus (focus_outcome=modal_dialog, left in place).",
+                self.modal_for.unwrap_or(0)
+            ),
+            Some("same_app_dialog") => format!(
+                " The application opened its own window {window} and it now holds the focus \
+                 (focus_outcome=same_app_dialog, left in place); pid-only type_text/press_key \
+                 go to that window."
+            ),
+            Some("grab_held") => format!(
+                " The application moved the desktop focus ({changes}) and its open popup holds \
+                 the keyboard grab, so it was left in place (focus_outcome=grab_held)."
+            ),
+            Some("restored") => format!(
+                " The application moved the desktop focus ({changes}); it was restored to the \
+                 previous window (focus_outcome=restored)."
+            ),
+            Some(_) => format!(
+                " The application moved the desktop focus ({changes}); restoring it did not \
+                 hold (focus_outcome=not_restored)."
+            ),
+            None if own.is_some() => format!(" The application opened its own window {window}."),
+            None => String::new(),
+        };
+        if let Some(pid) = self.grab_held_by {
+            s.push_str(&format!(
+                " A popup menu is open, so pid {pid} holds a keyboard grab until it closes."
+            ));
         }
-        pause(deadline.min(current + tick));
-        if ready() {
-            return true;
-        }
+        s
+    }
+
+    /// Whether the handback held. The previous window may have closed or yielded
+    /// to a dialog, menu or user selection. Only an unexplained transfer of
+    /// focus is a failure.
+    fn verify(&self) -> Result<()> {
+        let explained = self.restored
+            || self.user_selection
+            || self.closed_window.is_some()
+            || self.modal_for.is_some()
+            || self.grab_held_by.is_some();
+        ensure!(
+            !self.changed || explained,
+            "not_restored ({})",
+            self.changes.join(", ")
+        );
+        Ok(())
+    }
+}
+
+impl std::fmt::Display for SameAppWindow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} \"{}\"", self.window, self.title)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     /// A desktop of windows as `(id, pid, title)`; the last one is topmost.
     #[derive(Default)]
@@ -772,8 +827,8 @@ mod tests {
         let report = intrusion(&saved, &desk, Some(7));
         assert_eq!(report.outcome(), Some("not_restored"));
         assert_eq!(
-            unrestored_reason(Some(&report)).as_deref(),
-            Some("not_restored (focus 1->2)")
+            report.verify().unwrap_err().to_string(),
+            "not_restored (focus 1->2)"
         );
     }
 
@@ -942,160 +997,233 @@ mod tests {
         );
     }
 
+    /// The focus moved from window 1 of `previous` to window 2 of `new`, where
+    /// zero is an unknown owner, in answer to a background action on `target`.
+    fn moved(target: Option<u32>, previous: u32, new: u32, change: impl Fn(&mut Desk)) -> String {
+        let mut desk = desk(previous, 2);
+        desk.windows[1].1 = new;
+        change(&mut desk);
+        let report = intrusion(&saved(previous), &desk, target);
+        report.outcome().expect("the focus moved").to_owned()
+    }
+
+    fn quiet(_: &mut Desk) {}
+
+    fn grab(desk: &mut Desk) {
+        desk.popups.push((9, Some(50)));
+    }
+
+    fn close_prior(desk: &mut Desk) {
+        desk.windows.remove(0);
+    }
+
     #[test]
-    fn a_viewable_prior_keeps_the_wait_for_a_third_app_takeover() {
+    fn a_third_apps_takeover_goes_back_unless_the_prior_closed() {
         assert_eq!(handback_wait(Release::Interrupted, false, true), MENU_GUARD);
-        assert_eq!(
-            disposition(false, false, Some(7), Some(7), Some(3), false),
-            Disposition::Restore
-        );
-        assert_eq!(
-            disposition(true, false, Some(7), Some(7), Some(3), false),
-            Disposition::PriorClosed
-        );
+        assert_eq!(moved(Some(7), 7, 3, quiet), "restored");
+        assert_eq!(moved(Some(7), 7, 3, close_prior), "window_closed");
     }
 
     #[test]
     fn same_app_rule_only_when_the_target_owned_the_focus_before_and_after() {
-        assert_eq!(
-            disposition(false, false, Some(7), Some(7), Some(7), true),
-            Disposition::SameAppDialog
-        );
-        assert_eq!(
-            disposition(true, false, Some(7), Some(7), Some(7), true),
-            Disposition::PriorClosed
-        );
+        assert_eq!(moved(Some(7), 7, 7, quiet), "same_app_dialog");
+        assert_eq!(moved(Some(7), 7, 7, grab), "same_app_dialog");
+        let closed = |desk: &mut Desk| {
+            grab(desk);
+            close_prior(desk);
+        };
+        assert_eq!(moved(Some(7), 7, 7, closed), "window_closed");
         for (target, previous, new) in [
-            (Some(7), Some(3), Some(7)),
-            (Some(7), Some(7), Some(3)),
-            (Some(7), None, Some(7)),
-            (Some(7), Some(7), None),
-            (None, Some(7), Some(7)),
+            (Some(7), 3, 7),
+            (Some(7), 7, 3),
+            (Some(7), 0, 7),
+            (Some(7), 7, 0),
+            (None, 7, 7),
         ] {
-            assert_eq!(
-                disposition(false, false, target, previous, new, false),
-                Disposition::Restore
-            );
-            assert_eq!(
-                disposition(false, false, target, previous, new, true),
-                Disposition::GrabHeld
-            );
+            assert_eq!(moved(target, previous, new, quiet), "restored");
+            assert_eq!(moved(target, previous, new, grab), "grab_held");
         }
     }
 
     #[test]
     fn a_modal_of_the_prior_window_is_left_whoever_owns_it() {
-        for (target, previous, new, grab) in [
-            (Some(7), Some(7), Some(7), false),
-            (Some(7), Some(3), Some(3), false),
-            (None, None, None, false),
-            (Some(7), Some(7), Some(7), true),
-        ] {
-            assert_eq!(
-                disposition(false, true, target, previous, new, grab),
-                Disposition::ModalOfPrior
-            );
+        let modal = |desk: &mut Desk| desk.dialog_of.push((2, 1));
+        for (target, previous, new) in [(Some(7), 7, 7), (Some(7), 3, 3), (None, 0, 0)] {
+            assert_eq!(moved(target, previous, new, modal), "modal_dialog");
         }
-        assert_eq!(
-            disposition(true, true, None, None, None, false),
-            Disposition::PriorClosed
+        let with_menu = |desk: &mut Desk| {
+            modal(desk);
+            grab(desk);
+        };
+        assert_eq!(moved(Some(7), 7, 7, with_menu), "modal_dialog");
+        let closed = |desk: &mut Desk| {
+            modal(desk);
+            close_prior(desk);
+        };
+        assert_eq!(moved(None, 0, 0, closed), "window_closed");
+    }
+
+    #[test]
+    fn report_json_and_summary_name_what_moved() {
+        let report = FocusGuardReport {
+            changed: true,
+            restored: true,
+            changes: vec!["focus 0x1->0x2".into()],
+            grab_held_by: Some(42),
+            ..Default::default()
+        };
+        let json = report.to_json();
+        assert_eq!(json["focus_changed"], true);
+        assert_eq!(json["focus_restored"], true);
+        assert_eq!(json["focus_outcome"], "restored");
+        assert_eq!(json["grab_held_by"], 42);
+        assert_eq!(json["focus_changes"][0], "focus 0x1->0x2");
+        assert!(report.evidence_item().is_none());
+        let summary = report.summary();
+        assert!(summary.contains("restored"), "{summary}");
+        assert!(summary.contains("pid 42"), "{summary}");
+    }
+
+    #[test]
+    fn quiet_report_is_silent() {
+        let report = FocusGuardReport::default();
+        assert_eq!(report.summary(), "");
+        let json = report.to_json();
+        assert_eq!(json["focus_changed"], false);
+        assert!(json.get("focus_outcome").is_none());
+        assert!(json.get("grab_held_by").is_none());
+        assert!(json.get("focus_changes").is_none());
+    }
+
+    #[test]
+    fn same_app_dialog_is_reported_not_restored() {
+        let report = FocusGuardReport {
+            changed: true,
+            changes: vec!["active 0x1->0x2".into()],
+            same_app_window: Some(SameAppWindow {
+                window: 2,
+                title: "Brightness-Contrast".into(),
+                focused: true,
+            }),
+            ..Default::default()
+        };
+        let json = report.to_json();
+        assert_eq!(json["focus_outcome"], "same_app_dialog");
+        assert_eq!(json["app_window_opened"]["window_id"], 2);
+        assert_eq!(json["app_window_opened"]["focused"], true);
+        let evidence = report.evidence_item().expect("window_change evidence");
+        assert_eq!(evidence["kind"], "window_change");
+        assert!(evidence["detail"]
+            .as_str()
+            .unwrap()
+            .contains("Brightness-Contrast"));
+        let summary = report.summary();
+        assert!(summary.contains("same_app_dialog"), "{summary}");
+        assert!(summary.contains("Brightness-Contrast"), "{summary}");
+        assert!(!summary.contains("restored"), "{summary}");
+    }
+
+    #[test]
+    fn mapped_but_unfocused_own_window_is_mentioned_without_a_focus_outcome() {
+        let report = FocusGuardReport {
+            same_app_window: Some(SameAppWindow {
+                window: 9,
+                title: "Format Cells".into(),
+                focused: false,
+            }),
+            ..FocusGuardReport::default()
+        };
+        assert!(report.outcome().is_none());
+        assert!(report.summary().contains("Format Cells"));
+        assert!(report.evidence_item().is_some());
+    }
+
+    #[test]
+    fn a_closed_focus_holder_is_window_closed_evidence_not_a_failed_restore() {
+        let report = FocusGuardReport {
+            changed: true,
+            restored: false,
+            changes: vec!["focus 0x2->0x1".into()],
+            closed_window: Some(2),
+            same_app_window: Some(SameAppWindow {
+                window: 1,
+                title: "GNU Image Manipulation Program".into(),
+                focused: true,
+            }),
+            ..FocusGuardReport::default()
+        };
+        assert_eq!(report.outcome(), Some("window_closed"));
+        assert_eq!(report.to_json()["focus_outcome"], "window_closed");
+        assert_eq!(report.to_json()["focus_window_closed"], 2);
+        let evidence = report.evidence_item().unwrap();
+        assert!(evidence["detail"].as_str().unwrap().contains("closed"));
+        assert!(report.summary().contains("window_closed"));
+        assert!(!report.summary().contains("not_restored"));
+    }
+
+    #[test]
+    fn a_modal_over_the_prior_window_is_modal_dialog_not_a_failed_restore() {
+        let report = FocusGuardReport {
+            changed: true,
+            restored: false,
+            changes: vec!["active 0x1->0x2".into()],
+            modal_for: Some(1),
+            same_app_window: Some(SameAppWindow {
+                window: 2,
+                title: "Confirm".into(),
+                focused: true,
+            }),
+            ..FocusGuardReport::default()
+        };
+        assert_eq!(report.outcome(), Some("modal_dialog"));
+        let json = report.to_json();
+        assert_eq!(json["focus_outcome"], "modal_dialog");
+        assert_eq!(json["focus_modal_for"], 1);
+        let evidence = report.evidence_item().unwrap();
+        assert!(evidence["detail"].as_str().unwrap().contains("Confirm"));
+        let summary = report.summary();
+        assert!(summary.contains("modal_dialog"), "{summary}");
+        assert!(!summary.contains("not_restored"), "{summary}");
+    }
+
+    #[test]
+    fn a_popup_grab_is_reported_instead_of_a_failed_restore() {
+        let report = FocusGuardReport {
+            changed: true,
+            changes: vec!["active 0x1->0x2".into()],
+            grab_held_by: Some(77),
+            ..Default::default()
+        };
+        assert_eq!(report.outcome(), Some("grab_held"));
+        assert_eq!(report.to_json()["focus_outcome"], "grab_held");
+        let summary = report.summary();
+        assert!(summary.contains("focus_outcome=grab_held"), "{summary}");
+        assert!(
+            summary.contains("pid 77 holds a keyboard grab"),
+            "{summary}"
         );
     }
 
     #[test]
-    fn wait_for_activity_exits_early_and_respects_budget() {
-        let ms = Duration::from_millis;
-        let start = Instant::now();
-
-        // Already ready: zero pauses, single probe.
-        let clock = Cell::new(start);
-        let probes = Cell::new(0usize);
-        let pauses = Cell::new(0usize);
-        let seen = wait_for_activity(
-            ms(1500),
-            ms(25),
-            || clock.get(),
-            || {
-                probes.set(probes.get() + 1);
-                true
-            },
-            |until| {
-                pauses.set(pauses.get() + 1);
-                clock.set(until);
-            },
-        );
-        assert!(seen);
+    fn a_dialog_opened_over_the_prior_window_is_not_a_failed_restore() {
+        let moved = FocusGuardReport {
+            changed: true,
+            changes: vec!["active 0x1->0x2".into()],
+            ..FocusGuardReport::default()
+        };
         assert_eq!(
-            (probes.get(), pauses.get(), clock.get() - start),
-            (1, 0, Duration::ZERO)
+            moved.verify().unwrap_err().to_string(),
+            "not_restored (active 0x1->0x2)"
         );
-
-        // Zero budget and not ready: zero pauses, single probe.
-        probes.set(0);
-        pauses.set(0);
-        let seen = wait_for_activity(
-            Duration::ZERO,
-            ms(25),
-            || clock.get(),
-            || {
-                probes.set(probes.get() + 1);
-                false
-            },
-            |_| pauses.set(pauses.get() + 1),
-        );
-        assert!(!seen);
-        assert_eq!((probes.get(), pauses.get()), (1, 0));
-
-        // Ready on the 3rd probe: stops after 2 ticks without burning the 1500ms cap.
-        clock.set(start);
-        probes.set(0);
-        pauses.set(0);
-        let seen = wait_for_activity(
-            ms(1500),
-            ms(25),
-            || clock.get(),
-            || {
-                let n = probes.get() + 1;
-                probes.set(n);
-                n >= 3
-            },
-            |until| {
-                pauses.set(pauses.get() + 1);
-                clock.set(until);
-            },
-        );
-        assert!(seen);
-        assert_eq!(
-            (probes.get(), pauses.get(), clock.get() - start),
-            (3, 2, ms(50))
-        );
-
-        // Never ready with non-multiple budget: stops exactly at deadline without overshoot.
-        clock.set(start);
-        pauses.set(0);
-        let seen = wait_for_activity(
-            ms(60),
-            ms(25),
-            || clock.get(),
-            || false,
-            |until| {
-                pauses.set(pauses.get() + 1);
-                clock.set(until);
-            },
-        );
-        assert!(!seen);
-        assert_eq!((pauses.get(), clock.get() - start), (3, ms(60)));
-
-        // Ready right after the final pause hits deadline: still observed.
-        clock.set(start);
-        let seen = wait_for_activity(
-            ms(50),
-            ms(25),
-            || clock.get(),
-            || clock.get() >= start + ms(50),
-            |until| clock.set(until),
-        );
-        assert!(seen);
-        assert_eq!(clock.get() - start, ms(50));
+        let modal = FocusGuardReport {
+            modal_for: Some(1),
+            ..moved.clone()
+        };
+        assert!(modal.verify().is_ok());
+        let restored = FocusGuardReport {
+            restored: true,
+            ..moved
+        };
+        assert!(restored.verify().is_ok());
     }
 }

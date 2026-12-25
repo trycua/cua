@@ -874,8 +874,7 @@ impl BackgroundPixelFocus {
                 .is_some()
                 && self
                     .undo
-                    .decide(crate::hid_activity::user_switched_recently)
-                    == cua_driver_core::desktop_state::Decision::Undo;
+                    .may_undo(crate::hid_activity::user_switched_recently);
         if reactivated {
             let _ = apps::reactivate_app(user);
             let ms = std::time::Duration::from_millis;
@@ -1377,55 +1376,54 @@ impl super::backend::Native {
             let focus_only = action == "focus";
             let target =
                 spawn_blocking(move || resolve_hit_test_target(pid, wid, x, y, focus_only)).await;
-            let failure = match target {
-                Ok(Some(target)) => {
-                    // Match the element-token AX path: an AXPress or
-                    // AXFocused write can cause a background app to
-                    // self-activate or open a window. Arm suppression and
-                    // window observation only after resolving an
-                    // actionable target so hit-test misses fall through to
-                    // the raw pixel path without double-suppression or an
-                    // observation wait.
-                    let prior_front = KEY_FOCUS.prior();
-                    hit_test_prior_front = prior_front;
-                    let snapshot = WindowChangeDetector::snapshot_with_windows(
-                        prior_front,
-                        &mut pre_click_windows,
-                    );
-                    let watch_page = watches_page_after_press();
-                    let press =
-                        move || dispatch_hit_test_target(pid, target, focus_only, watch_page);
-                    let stack = pre_click_windows.as_deref().map(stacked);
-                    let dispatched = KEY_FOCUS
-                        .suppressed_over(Some(pid), prior_front, "click.px_hit_test", stack, || {
-                            spawn_blocking(press)
-                        })
-                        .await;
-                    let changes = snapshot.detect_async().await;
-                    if let Some(result) = dispatched
-                        .as_ref()
-                        .ok()
-                        .and_then(|outcome| hit_test_press_result(outcome, focus_only, &changes))
-                    {
-                        overlay(cursor_overlay::OverlayCommand::ClickPulse { x, y });
-                        return result;
+            let failure =
+                match target {
+                    Ok(Some(target)) => {
+                        // Match the element-token AX path: an AXPress or
+                        // AXFocused write can cause a background app to
+                        // self-activate or open a window. Arm suppression and
+                        // window observation only after resolving an
+                        // actionable target so hit-test misses fall through to
+                        // the raw pixel path without double-suppression or an
+                        // observation wait.
+                        let prior_front = KEY_FOCUS.prior();
+                        hit_test_prior_front = prior_front;
+                        let snapshot = WindowChangeDetector::snapshot_with_windows(
+                            prior_front,
+                            &mut pre_click_windows,
+                        );
+                        let watch_page = watches_page_after_press();
+                        let press =
+                            move || dispatch_hit_test_target(pid, target, focus_only, watch_page);
+                        let stack = pre_click_windows.as_deref().map(stacked);
+                        let dispatched = KEY_FOCUS
+                            .suppressed(Some(pid), prior_front, "click.px_hit_test", stack, || {
+                                spawn_blocking(press)
+                            })
+                            .await;
+                        let changes = snapshot.detect_async().await;
+                        if let Some(result) = dispatched.as_ref().ok().and_then(|outcome| {
+                            hit_test_press_result(outcome, focus_only, &changes)
+                        }) {
+                            overlay(cursor_overlay::OverlayCommand::ClickPulse { x, y });
+                            return result;
+                        }
+                        // The AX dispatch attempt may have mutated window state
+                        // before falling through to the routed pixel path.
+                        pre_click_windows.clear();
+                        dispatched.err()
                     }
-                    // The AX dispatch attempt may have mutated window state
-                    // before falling through to the routed pixel path.
-                    pre_click_windows.clear();
-                    dispatched.err()
-                }
-                Ok(None) => {
-                    // Re-read on-screen windows after a cross-process AX probe
-                    // miss so popup occlusion cannot see stale state.
-                    pre_click_windows.clear();
-                    None
-                }
-                Err(error) => {
-                    pre_click_windows.clear();
-                    Some(error)
-                }
-            };
+                    Ok(None) => {
+                        // Re-read on-screen windows after a cross-process AX probe
+                        // miss so popup occlusion cannot see stale state.
+                        pre_click_windows.clear();
+                        None
+                    }
+                    Err(error) => {
+                        pre_click_windows.clear();
+                        Some(error)
+                    }
+                };
             if focus_only {
                 return ToolResult::error(match failure {
                     Some(error) => format!("Background PX focus failed: {error}"),
@@ -1623,7 +1621,7 @@ impl super::backend::Native {
         };
         let stack = pre_click_windows.as_deref().map(stacked);
         let result = KEY_FOCUS
-            .suppressed_over(
+            .suppressed(
                 (activation_policy == PixelActivationPolicy::SuppressTarget).then_some(pid),
                 prior_front,
                 "click.pixel",

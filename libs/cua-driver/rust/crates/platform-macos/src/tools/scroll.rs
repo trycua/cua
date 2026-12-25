@@ -497,7 +497,7 @@ impl super::backend::Native {
 
             let fg = delivery_mode.is_foreground() && window_id.is_some();
             let result = KEY_FOCUS
-                .suppressed_over(
+                .suppressed(
                     Some(pid),
                     prior_front,
                     "scroll.CGScrollWheel",
@@ -595,7 +595,7 @@ impl super::backend::Native {
         let snapshot =
             WindowChangeDetector::snapshot_with_windows(prior_front, &mut pre_scroll_windows);
         let result = KEY_FOCUS
-            .suppressed_over(
+            .suppressed(
                 Some(pid),
                 prior_front,
                 "scroll.CGEvent",

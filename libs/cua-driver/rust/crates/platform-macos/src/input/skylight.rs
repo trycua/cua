@@ -12,7 +12,7 @@
 //! failure, and event posts fall back to the public `CGEvent::post_to_pid`.
 
 use core_graphics::geometry::CGPoint;
-use cua_driver_core::desktop_state::app_activation::ActivationLease;
+use cua_driver_core::desktop_state::foreground::ActivationLease;
 use cua_driver_core::desktop_state::foreground::Turn;
 use cua_driver_core::desktop_state::{desktop, Dispatch, Mode, Window, Worker};
 use cua_driver_core::pacing::poll_until;

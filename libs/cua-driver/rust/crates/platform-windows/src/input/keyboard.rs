@@ -40,7 +40,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::win32::edit::{is_edit_class, ES_READONLY};
 use crate::win32::{foreground_matches_target_or_owned_window, windows::ForegroundTarget};
-use cua_driver_core::desktop_state::typing_turn::{
+use cua_driver_core::desktop_state::foreground::{
     restores_previous, ForegroundNotRestored, TypingTurn,
 };
 use cua_driver_core::pacing;

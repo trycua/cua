@@ -50,7 +50,10 @@ stateDiagram-v2
 The shared event stream can serve read-only subscribers in either state.
 Only the background machine owns the focus loan, activation generation,
 suppression leases and order watchers. The request’s cancellation signal
-and the physical input lane apply in both states.
+and the physical input lane apply in both states. In
+`cua-driver-core/src/desktop_state/machine.rs` one clock, `era`, is both the
+mode and the activation generation: it is odd while the desktop is isolated,
+and a right to undo lasts for the era it was armed in.
 
 The `desktop_mode` model covers two actions on one target, either host policy,
 three delivery choices, cursor opt-in, cancellation, user intervention and

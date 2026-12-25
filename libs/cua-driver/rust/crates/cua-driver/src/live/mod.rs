@@ -928,7 +928,8 @@ impl Live {
         };
         // Subscribe before the authoritative window read. A modal can
         // open without repainting its parent.
-        let mut events = cua_driver_core::desktop_state::desktop().subscribe();
+        let desktop = cua_driver_core::desktop_state::desktop();
+        let mut seen = desktop.snapshot();
         loop {
             let now = self.windows(log).await?;
             if !stable(&self.windows, &now, camera.window)
@@ -938,7 +939,7 @@ impl Live {
                 return Ok(now);
             }
             let ready = tokio::select! {
-                _ = events.structure_changed(Duration::from_millis(120)) => false,
+                _ = desktop.structure_changed(&mut seen, Duration::from_millis(120)) => false,
                 _ = tokio::time::sleep_until(end) => true,
                 _ = async {
                     match until {

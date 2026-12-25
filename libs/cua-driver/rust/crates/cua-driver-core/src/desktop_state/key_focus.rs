@@ -1,0 +1,896 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
+//! Keep the user's key window while the driver acts on an app behind it, on
+//! desktops where a process can take key focus or activate itself.
+//!
+//! A background target can disturb the user in three ways, and no client can
+//! forbid any of them. It can take key focus for a menu, so the user's typing
+//! stops landing in their window. It can raise its window over theirs, which
+//! opening that menu also does. And it can make itself the active app. The
+//! guard undoes each one within a frame or two, unless the user or the driver
+//! asked for it ([`UndoWatch`]).
+//!
+//! **Thefts.** While a target is guarded, a listener on the user's app is
+//! told when that app lost key focus. If the target took it, the notice is
+//! swallowed, so the user's window never resigns, and the theft is released
+//! once the menu is on screen: the menu stays open and is still operable
+//! through accessibility. Released earlier, the menu's window group would be
+//! ordered to the front, over the user's window.
+//!
+//! Theft ids come from one session-wide counter that only the thief learns.
+//! The guard finds the target's id only after the listener reported the
+//! theft: it takes and releases key focus itself, which draws the next id,
+//! and then releases the newest live theft below that. By then the target's
+//! menu holds the keyboard already, so the round trip costs the user nothing.
+//! Arming the guard never moves key focus: a user's keystroke that arrived in
+//! that instant would go to the driver and be lost.
+//!
+//! The driver's own theft would tell the target, whose menu is open, that it
+//! lost key focus, and end the menu. So each guarded target has a listener
+//! too, which swallows the notices whose thief is the driver itself, but only
+//! during a lookup: at any other time the app must see them, or its menu items
+//! validate against a stale key window.
+
+use super::{
+    desktop, spawn_blocking, DesktopMode, DesktopState, Event, OrderWatch, SuppressionLease,
+    UndoWatch, Window,
+};
+use std::future::Future;
+use std::time::{Duration, Instant};
+
+/// How long a guarded target's listener hides the driver's own theft after an
+/// id lookup starts. Outside that window the notice passes: the target may be
+/// the frontmost app by then, and dropping a key-focus change there leaves it
+/// with a stale key window.
+const LOOKUP_WINDOW: Duration = Duration::from_millis(500);
+/// Older ids tried after the newest one when another app stole in between.
+const ID_SLACK: i32 = 3;
+/// Longest wait for the thief's menu window before releasing the theft.
+const MENU_WAIT: Duration = Duration::from_millis(150);
+const MENU_POLL: Duration = Duration::from_millis(5);
+/// Late activations by the target still answer the action this long after it.
+const ACTIVATION_TAIL: Duration = Duration::from_millis(50);
+
+/// One window on screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StackedWindow {
+    pub pid: i32,
+    pub id: u32,
+    /// An ordinary window with a visible area, not a menu, a panel level or a
+    /// helper window.
+    pub ordinary: bool,
+}
+
+/// Every window on screen, front to back, at one moment. An action that has
+/// read it already hands it on, so the checks before one input share a single
+/// read. It is stale after anything that sleeps, activates or sends input.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WindowStack(pub Vec<StackedWindow>);
+
+impl WindowStack {
+    /// Whether an ordinary window of `target` sits above every one of `front`.
+    pub fn raised(&self, target: i32, front: i32) -> bool {
+        let top = |pid: i32| self.0.iter().position(|w| w.pid == pid && w.ordinary);
+        matches!((top(target), top(front)), (Some(t), Some(f)) if t < f)
+    }
+
+    /// Whether another app's ordinary window sits above `window` of `pid`.
+    pub fn covered(&self, pid: i32, window: u32) -> bool {
+        let target = |w: &StackedWindow| w.id == window && w.pid == pid;
+        self.0.iter().position(target).is_some_and(|target| {
+            let above = &self.0[..target];
+            above.iter().any(|w| w.pid != pid && w.ordinary)
+        })
+    }
+}
+
+/// What the guard asks of the window server. Each method is one native read
+/// or request; what follows from it is decided here.
+pub trait KeyFocusNative: Sync {
+    /// The native guard can work here, and is not turned off.
+    fn available(&self) -> bool;
+    /// Report every app activation to [`KeyFocus::activated`] from now on.
+    fn observe(&self);
+    /// Report key-focus losses of `pid` to [`KeyFocus::lost`], from a listener
+    /// that lives as long as [`KeyFocus::keep_listener`] says.
+    fn listen(&self, pid: i32) -> bool;
+
+    /// The app in front, as the desktop shell reports it.
+    fn frontmost(&self) -> Option<i32>;
+    /// The window server's front process. It knows of an activation long
+    /// before [`Self::frontmost`] does.
+    fn front_process(&self) -> Option<i32>;
+    /// The process that holds key focus.
+    fn key_holder(&self) -> Option<i32>;
+    /// The window of `pid` that is key, or would be.
+    fn key_window(&self, pid: i32) -> Option<u32>;
+    /// Every window on screen, in every layer.
+    fn stack(&self) -> WindowStack;
+    fn menu_shown(&self, pid: i32) -> bool;
+    /// The user clicked or changed a modifier on the real hardware just now,
+    /// so an app switch may be theirs.
+    fn user_switched(&self) -> bool;
+
+    /// Make `window` of `pid` frontmost and key.
+    fn return_key(&self, pid: i32, window: u32) -> bool;
+    /// Ask for `pid` to be activated, a request the system may ignore.
+    fn activate(&self, pid: i32, all_windows: bool) -> bool;
+    /// Let `pid` raise its own focused window, without an activation or a key
+    /// change.
+    fn raise(&self, pid: i32) -> bool;
+    /// The user's window went back over the target's.
+    fn reordered(&self) {}
+
+    /// Take key focus on the driver's own connection and return the theft id.
+    fn steal(&self) -> Option<i32>;
+    /// Release a theft by id, whoever made it. Whether it was live.
+    fn release(&self, theft: i32) -> bool;
+}
+
+/// How often the guard has undone a background target's raise or
+/// self-activation since the process started. An action compares these before
+/// and after to tell the caller that the user's window was disturbed and put
+/// back.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Undone {
+    /// The target's window was raised over the user's window and put back.
+    pub raises: u64,
+    /// The target activated itself and the user's app was made active again.
+    pub activations: u64,
+}
+
+/// What the guard remembers between actions.
+#[derive(Default)]
+pub(super) struct Keys {
+    /// Processes and the native handles of the listeners on them. One sits on
+    /// the app that holds key focus and on each guarded target; its own thread
+    /// removes it once neither applies (see [`KeyFocus::keep_listener`]).
+    listeners: Vec<(i32, usize)>,
+    /// The app that held key focus when a target was last guarded.
+    front: Option<i32>,
+    /// End of the window in which listeners drop the driver's own theft.
+    lookup_until: Option<Instant>,
+    undone: Undone,
+}
+
+/// Release the newest live theft older than `own`, trying [`ID_SLACK`] older
+/// ids too in case another app stole in between. `release` says whether the
+/// id was live.
+fn release_newest_below(own: i32, mut release: impl FnMut(i32) -> bool) -> Option<i32> {
+    (1..=ID_SLACK + 1)
+        .map(|back| own.wrapping_sub(back))
+        .find(|&id| id != 0 && release(id))
+}
+
+/// The guard over one window server.
+#[derive(Clone, Copy)]
+pub struct KeyFocus {
+    native: &'static dyn KeyFocusNative,
+    /// A desktop other than the process-wide one, for tests.
+    desktop: Option<&'static DesktopState>,
+}
+
+impl KeyFocus {
+    pub const fn new(native: &'static dyn KeyFocusNative) -> Self {
+        Self {
+            native,
+            desktop: None,
+        }
+    }
+
+    pub(super) fn desktop(self) -> &'static DesktopState {
+        self.desktop.unwrap_or_else(desktop)
+    }
+
+    fn with_keys<T>(self, f: impl FnOnce(&mut Keys) -> T) -> T {
+        f(&mut self.desktop().lock().keys)
+    }
+
+    /// The app to give the front back to, unless the host leaves focus alone.
+    pub fn prior(self) -> Option<i32> {
+        DesktopMode::prior(|| self.native.frontmost())
+    }
+
+    pub fn undone(self) -> Undone {
+        self.with_keys(|keys| keys.undone)
+    }
+
+    /// Whether an ordinary window of `target` sits above the topmost one of
+    /// `front`.
+    pub(super) fn raised(self, target: i32, front: i32) -> bool {
+        self.native.stack().raised(target, front)
+    }
+
+    /// Whether opening a menu in `window` of the background app `pid` would
+    /// raise that window over another app's window.
+    ///
+    /// The window server orders a menu's window group to the front, and that
+    /// group includes the window the menu belongs to. The guard puts the
+    /// user's window back about 20 ms later, but the raise is on screen for a
+    /// frame or two first, so a background action must not open such a menu.
+    /// Nothing is raised when the app is frontmost or when no other app's
+    /// window sits above `window`. `stack` is asked only when that is open.
+    pub fn menu_would_raise(
+        self,
+        pid: i32,
+        window: u32,
+        stack: impl FnOnce() -> WindowStack,
+    ) -> bool {
+        self.native.frontmost() != Some(pid) && stack().covered(pid, window)
+    }
+
+    /// Guard the user's key focus while the driver acts on `target` in the
+    /// background, and for a short tail after the returned watch is dropped.
+    /// `None` when the target is the app in front, when there is no other app
+    /// in front, or when the native guard is unavailable; the action then runs
+    /// exactly as it would without one. `stack` is the window order the caller
+    /// has just read, if it has.
+    pub fn protect(self, target: i32, stack: Option<&WindowStack>) -> Option<OrderWatch> {
+        if DesktopMode::foreground() || !self.native.available() {
+            return None;
+        }
+        // Listen to the process that holds key focus now. That is the one the
+        // window server tells when a menu steals it, and it may be a panel of
+        // another app than the one in front. Guard only when it is the app in
+        // front: a launcher-style panel would otherwise see the id lookup.
+        let front = self.native.frontmost()?;
+        let holder = self.native.key_holder().unwrap_or(front);
+        if holder != front || front == target || front == std::process::id() as i32 {
+            return None;
+        }
+        self.with_keys(|keys| keys.front = Some(front));
+        // Watch first, so an idle listener cannot stop right after it was
+        // found. If an active watch already restores `(target, front)` in this
+        // epoch, its ordering is preserved, so a transient raise from an
+        // earlier step is not mistaken for the user's resting window order.
+        let undo = UndoWatch::arm_on(|| self.desktop());
+        let watch = self.desktop().guard_order(target, front, undo, self, stack);
+        if !self.listen(front) {
+            return None;
+        }
+        // Without this one, the driver's id lookup would close the target's
+        // menu.
+        self.listen(target);
+        Some(watch)
+    }
+
+    fn listen(self, pid: i32) -> bool {
+        self.listener(pid).is_some() || self.native.listen(pid)
+    }
+
+    /// The live listener on `pid`.
+    pub fn listener(self, pid: i32) -> Option<usize> {
+        self.with_keys(|keys| {
+            let of = keys.listeners.iter().find(|live| live.0 == pid);
+            of.map(|&(_, listener)| listener)
+        })
+    }
+
+    /// `listener` receives the notices of `pid` from now on.
+    pub fn add_listener(self, pid: i32, listener: usize) {
+        self.with_keys(|keys| {
+            keys.listeners.retain(|live| live.0 != pid);
+            keys.listeners.push((pid, listener));
+        });
+    }
+
+    pub fn remove_listener(self, listener: usize) {
+        self.with_keys(|keys| keys.listeners.retain(|live| live.1 != listener));
+    }
+
+    /// Whether `listener` on `pid` is still wanted, so the driver keeps none
+    /// on the user's app between tasks. Forgets it when it is not.
+    pub fn keep_listener(self, pid: i32, listener: usize) -> bool {
+        let state = &mut *self.desktop().lock();
+        let (rights, keys) = (&state.rights, &mut state.keys);
+        let wanted = rights.guards(Some(pid)) || (keys.front == Some(pid) && rights.guards(None));
+        let live = keys.listeners.contains(&(pid, listener));
+        if !wanted {
+            keys.listeners.retain(|live| *live != (pid, listener));
+        }
+        live && wanted
+    }
+
+    /// The app `listening`, the user's or a guarded target, was told that
+    /// `thief` took key focus from it. Whether to swallow that notice.
+    ///
+    /// A theft by a target is only one to release while the driver acts on
+    /// that target in the background. Once the driver has itself activated an
+    /// app since, the theft is that activation, and releasing it would leave
+    /// the target active without a key window.
+    pub fn lost(self, listening: i32, thief: i64) -> bool {
+        // A malformed pid is nobody's.
+        let Ok(thief) = i32::try_from(thief) else {
+            return false;
+        };
+        let state = self.desktop().lock();
+        if thief == std::process::id() as i32 {
+            let lookup = state.keys.lookup_until;
+            return lookup.is_some_and(|until| Instant::now() < until);
+        }
+        let taken = state.keys.front == Some(listening) && state.rights.guards(Some(thief));
+        drop(state);
+        let release = std::thread::Builder::new().name("cua-key-focus-release".into());
+        taken
+            && release
+                .spawn(move || self.take_back(thief, listening))
+                .is_ok()
+    }
+
+    /// Give key focus back to `front` once the thief's menu is on screen.
+    fn take_back(self, thief: i32, front: i32) {
+        self.wait_for_menu(thief);
+        self.restore_raise(thief, front);
+        let released = self.release_theft();
+        tracing::debug!(thief, released, "background key-focus theft");
+    }
+
+    fn wait_for_menu(self, pid: i32) {
+        self.desktop()
+            .poll(Instant::now() + MENU_WAIT, MENU_POLL, || {
+                self.native.menu_shown(pid).then_some(())
+            });
+    }
+
+    /// Release the theft a guarded target just made. Only once a listener
+    /// reported it, so the target's menu holds the keyboard already: the
+    /// target's theft is the newest live one below the driver's next id.
+    fn release_theft(self) -> bool {
+        self.with_keys(|keys| keys.lookup_until = Some(Instant::now() + LOOKUP_WINDOW));
+        let Some(own) = self.native.steal() else {
+            return false;
+        };
+        self.native.release(own);
+        release_newest_below(own, |id| self.native.release(id)).is_some()
+    }
+
+    /// Put the user's window back above a target that raised its own while
+    /// the user's app stayed in front.
+    pub(super) fn restore_raise(self, target: i32, front: i32) -> bool {
+        if self.native.frontmost() != Some(front) || !self.raised(target, front) {
+            return false;
+        }
+        let restored = self.native.raise(front) || self.native.activate(front, true);
+        if restored {
+            self.native.reordered();
+        }
+        self.with_keys(|keys| keys.undone.raises += 1);
+        tracing::debug!(
+            target,
+            front,
+            restored,
+            "restored the user's window above a background target"
+        );
+        true
+    }
+
+    /// Undo a background target's self-activation: make the user's window
+    /// frontmost and key again. `undo` says whether the activation is the
+    /// target's own.
+    pub(super) fn revert(self, target: i32, front: i32, undo: &UndoWatch) -> bool {
+        if target == front || self.native.front_process() != Some(target) {
+            return false;
+        }
+        // The driver activated an app since `undo` was armed, or the user may
+        // have switched to the target themselves.
+        if !undo.may_undo(|| self.native.user_switched()) {
+            return false;
+        }
+        let started = Instant::now();
+        // Front the exact window first: activating the app is only a request.
+        let window = self.native.key_window(front);
+        let restored = window.is_some_and(|window| self.native.return_key(front, window))
+            && self.native.front_process() == Some(front);
+        if !restored {
+            self.native.activate(front, false);
+        }
+        self.with_keys(|keys| keys.undone.activations += 1);
+        tracing::debug!(
+            target,
+            front,
+            restored,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "reverted a background target's self-activation"
+        );
+        true
+    }
+
+    /// The shell reported that `pid` was activated. Runs on the observer's
+    /// thread, so it may block.
+    pub fn activated(self, pid: i32) {
+        self.desktop().publish(Event::Focus(Window {
+            pid: pid as u32,
+            id: 0,
+        }));
+        self.desktop().activation_changed(
+            pid,
+            || self.native.user_switched(),
+            |prior| {
+                self.with_keys(|keys| keys.undone.activations += 1);
+                self.native.activate(prior, false);
+            },
+        );
+    }
+
+    /// Undo activations by `target`, or by any app but `prior` and `allowed`,
+    /// until the lease ends.
+    pub fn suppress(
+        self,
+        target: Option<i32>,
+        allowed: Option<i32>,
+        prior: i32,
+        origin: &'static str,
+        undo: UndoWatch,
+    ) -> Option<SuppressionLease> {
+        if !undo.is_armed() {
+            return None;
+        }
+        self.native.observe();
+        tracing::trace!(target, allowed, prior, origin, "watching activations");
+        Some(self.desktop().suppress(target, allowed, prior, undo))
+    }
+
+    /// Both protections for an action that runs on this blocking worker, unless
+    /// `target` already is the user's app. For `stack` see [`Self::protect`].
+    pub fn guard(
+        self,
+        target: i32,
+        prior: Option<i32>,
+        origin: &'static str,
+        stack: Option<&WindowStack>,
+    ) -> FocusGuard {
+        if DesktopMode::foreground() || prior == Some(target) {
+            return FocusGuard::default();
+        }
+        let undo = UndoWatch::arm_on(|| self.desktop());
+        FocusGuard {
+            lease: prior.and_then(|prior| self.suppress(Some(target), None, prior, origin, undo)),
+            _key_focus: self.protect(target, stack),
+        }
+    }
+
+    /// Both protections for as long as the asynchronous `action` runs. None
+    /// without a `target`.
+    pub async fn suppressed<F, Fut, R>(
+        self,
+        target: Option<i32>,
+        prior: Option<i32>,
+        origin: &'static str,
+        stack: Option<WindowStack>,
+        action: F,
+    ) -> R
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = R>,
+    {
+        let guard = match target.filter(|_| !DesktopMode::foreground() && prior != target) {
+            Some(target) => {
+                spawn_blocking(move || self.guard(target, prior, origin, stack.as_ref()))
+                    .await
+                    .unwrap_or_default()
+            }
+            None => FocusGuard::default(),
+        };
+        let result = action().await;
+        guard.finish();
+        result
+    }
+}
+
+/// Suppression and key-focus protection of one action. Dropping an unfinished
+/// guard releases both at once.
+#[derive(Default)]
+pub struct FocusGuard {
+    lease: Option<SuppressionLease>,
+    _key_focus: Option<OrderWatch>,
+}
+
+impl FocusGuard {
+    /// The action is over; a late activation in answer to it is still undone.
+    pub fn finish(self) {
+        if let Some(lease) = self.lease {
+            lease.expire_after(ACTIVATION_TAIL);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+
+    pub(in crate::desktop_state) const USER: i32 = -71;
+    pub(in crate::desktop_state) const TARGET: i32 = -72;
+    const OTHER: i32 = -73;
+
+    /// A window server that moves only when a test or the guard moves it.
+    pub(in crate::desktop_state) struct Desk {
+        pub(in crate::desktop_state) front: Option<i32>,
+        pub(in crate::desktop_state) key: Option<i32>,
+        pub(in crate::desktop_state) stack: WindowStack,
+        pub(in crate::desktop_state) user_switched: bool,
+        /// Whether fronting an exact window works.
+        pub(in crate::desktop_state) obeys: bool,
+        menu: bool,
+        thefts: Vec<i32>,
+        next_theft: i32,
+        pub(in crate::desktop_state) calls: Vec<String>,
+    }
+
+    impl Desk {
+        /// Put the windows of `pid` in front of all others.
+        pub(in crate::desktop_state) fn lift(&mut self, pid: i32) {
+            self.stack.0.sort_by_key(|w| w.pid != pid);
+        }
+    }
+
+    pub(in crate::desktop_state) struct Fake {
+        desk: Mutex<Desk>,
+        machine: &'static DesktopState,
+    }
+
+    impl Fake {
+        pub(in crate::desktop_state) fn desk(&self) -> MutexGuard<'_, Desk> {
+            self.desk.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        fn called(&self, call: &str) -> usize {
+            self.desk().calls.iter().filter(|c| *c == call).count()
+        }
+
+        fn call(&self, call: String) {
+            self.desk().calls.push(call);
+        }
+    }
+
+    pub(in crate::desktop_state) fn win(pid: i32, ordinary: bool, id: u32) -> StackedWindow {
+        StackedWindow { pid, id, ordinary }
+    }
+
+    /// Front to back.
+    pub(in crate::desktop_state) fn stack(windows: &[StackedWindow]) -> WindowStack {
+        WindowStack(windows.to_vec())
+    }
+
+    /// The user's window over the target's, on a desktop of its own.
+    pub(in crate::desktop_state) fn desk() -> (&'static Fake, KeyFocus) {
+        let fake: &'static Fake = Box::leak(Box::new(Fake {
+            machine: Box::leak(Box::default()),
+            desk: Mutex::new(Desk {
+                front: Some(USER),
+                key: Some(USER),
+                stack: stack(&[win(USER, true, 5), win(TARGET, true, 3)]),
+                user_switched: false,
+                obeys: true,
+                menu: false,
+                thefts: Vec::new(),
+                next_theft: 40,
+                calls: Vec::new(),
+            }),
+        }));
+        let guard = KeyFocus {
+            native: fake,
+            desktop: Some(fake.machine),
+        };
+        (fake, guard)
+    }
+
+    impl KeyFocusNative for Fake {
+        fn available(&self) -> bool {
+            true
+        }
+        fn observe(&self) {}
+        fn listen(&self, pid: i32) -> bool {
+            self.call(format!("listen {pid}"));
+            let keys = &mut self.machine.lock().keys;
+            keys.listeners.push((pid, pid.unsigned_abs() as usize));
+            true
+        }
+        fn frontmost(&self) -> Option<i32> {
+            self.desk().front
+        }
+        fn front_process(&self) -> Option<i32> {
+            self.desk().front
+        }
+        fn key_holder(&self) -> Option<i32> {
+            self.desk().key
+        }
+        fn key_window(&self, pid: i32) -> Option<u32> {
+            let desk = self.desk();
+            desk.stack.0.iter().find(|w| w.pid == pid).map(|w| w.id)
+        }
+        fn stack(&self) -> WindowStack {
+            self.desk().stack.clone()
+        }
+        fn menu_shown(&self, _: i32) -> bool {
+            self.desk().menu
+        }
+        fn user_switched(&self) -> bool {
+            self.desk().user_switched
+        }
+        fn return_key(&self, pid: i32, _: u32) -> bool {
+            self.call(format!("return_key {pid}"));
+            let mut desk = self.desk();
+            if desk.obeys {
+                (desk.front, desk.key) = (Some(pid), Some(pid));
+            }
+            desk.obeys
+        }
+        fn activate(&self, pid: i32, all_windows: bool) -> bool {
+            self.call(format!("activate {pid} {all_windows}"));
+            true
+        }
+        fn raise(&self, pid: i32) -> bool {
+            self.call(format!("raise {pid}"));
+            let mut desk = self.desk();
+            if !desk.obeys {
+                return false;
+            }
+            desk.lift(pid);
+            true
+        }
+        fn steal(&self) -> Option<i32> {
+            self.call("steal".into());
+            let mut desk = self.desk();
+            desk.next_theft += 1;
+            let id = desk.next_theft;
+            desk.thefts.push(id);
+            Some(id)
+        }
+        fn release(&self, theft: i32) -> bool {
+            self.call(format!("release {theft}"));
+            let mut desk = self.desk();
+            let live = desk.thefts.contains(&theft);
+            desk.thefts.retain(|id| *id != theft);
+            live
+        }
+    }
+
+    fn eventually(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn the_targets_theft_is_the_newest_live_one_below_the_drivers() {
+        // The target stole id 41 and the driver's lookup took 42.
+        let mut tried = Vec::new();
+        let released = release_newest_below(42, |id| {
+            tried.push(id);
+            id == 41
+        });
+        assert_eq!(released, Some(41));
+        assert_eq!(tried, vec![41]);
+
+        // Another app stole in between and already let go: skip its id.
+        assert_eq!(release_newest_below(42, |id| id == 40), Some(40));
+
+        // Nothing live within reach: nothing is released, and the search never
+        // goes further back than the slack allows.
+        let mut tried = Vec::new();
+        let released = release_newest_below(42, |id| {
+            tried.push(id);
+            false
+        });
+        assert_eq!(released, None);
+        assert_eq!(tried, vec![41, 40, 39, 38]);
+
+        // Id 0 means "no theft" and is never released.
+        let mut tried = Vec::new();
+        release_newest_below(2, |id| {
+            tried.push(id);
+            false
+        });
+        assert!(!tried.contains(&0));
+    }
+
+    #[test]
+    fn a_target_window_above_the_users_window_is_detected() {
+        let raised = stack(&[win(42, true, 5), win(7, true, 4), win(7, true, 3)]);
+        assert!(raised.raised(42, 7));
+        let below = stack(&[win(7, true, 5), win(42, true, 3)]);
+        assert!(!below.raised(42, 7));
+        // A menu-level window does not count; only ordinary windows are raised.
+        let menu_only = stack(&[win(42, false, 9), win(7, true, 4), win(42, true, 2)]);
+        assert!(!menu_only.raised(42, 7));
+        // Without a window of either app there is nothing to restore.
+        assert!(!stack(&[win(42, true, 9)]).raised(42, 7));
+    }
+
+    #[test]
+    fn a_menu_would_raise_a_window_that_another_app_covers() {
+        // The target's window 3 sits under the user's window 5.
+        let under = stack(&[win(7, true, 5), win(42, true, 3)]);
+        assert!(under.covered(42, 3));
+        // Already in front of every other app's window: nothing moves.
+        let on_top = stack(&[win(42, true, 5), win(7, true, 3)]);
+        assert!(!on_top.covered(42, 5));
+        // The target's own windows, menus and the menu bar do not count.
+        let own_and_menus = stack(&[
+            win(7, false, 7),
+            win(7, false, 6),
+            win(42, true, 4),
+            win(42, true, 3),
+        ]);
+        assert!(!own_and_menus.covered(42, 3));
+        // A window that is not on screen is not judged here.
+        assert!(!under.covered(42, 99));
+
+        let (fake, guard) = desk();
+        assert!(guard.menu_would_raise(TARGET, 3, || fake.stack()));
+        fake.desk().front = Some(TARGET);
+        let unread = || panic!("the app in front needs no window order");
+        assert!(!guard.menu_would_raise(TARGET, 3, unread));
+    }
+
+    #[test]
+    fn only_the_targets_own_activation_is_reverted() {
+        let (fake, guard) = desk();
+        let revert = |target, front| guard.revert(target, front, &UndoWatch::arm());
+        // The user's app is still in front, or a third app took it (not ours to
+        // undo), or nothing is known.
+        for front in [Some(USER), Some(OTHER), None] {
+            fake.desk().front = front;
+            assert!(!revert(TARGET, USER));
+        }
+        fake.desk().front = Some(TARGET);
+        // A target that is the user's app is never reverted.
+        assert!(!revert(TARGET, TARGET));
+        fake.desk().user_switched = true;
+        assert!(!revert(TARGET, USER), "the user's own switch");
+        fake.desk().user_switched = false;
+        assert!(fake.desk().calls.is_empty());
+
+        let before = guard.undone();
+        assert!(revert(TARGET, USER));
+        assert_eq!(fake.desk().front, Some(USER));
+        assert_eq!(fake.desk().calls, [format!("return_key {USER}")]);
+        assert_eq!(guard.undone().activations, before.activations + 1);
+
+        // Fronting the exact window failed: ask for the app.
+        (fake.desk().front, fake.desk().obeys) = (Some(TARGET), false);
+        assert!(revert(TARGET, USER));
+        assert_eq!(fake.called(&format!("activate {USER} false")), 1);
+    }
+
+    #[test]
+    fn a_raise_is_put_back_only_while_the_users_app_is_in_front() {
+        let (fake, guard) = desk();
+        assert!(!guard.restore_raise(TARGET, USER), "nothing was raised");
+        fake.desk().lift(TARGET);
+        fake.desk().front = Some(OTHER);
+        assert!(
+            !guard.restore_raise(TARGET, USER),
+            "a third app is in front"
+        );
+        assert!(fake.desk().calls.is_empty());
+
+        fake.desk().front = Some(USER);
+        let before = guard.undone();
+        assert!(guard.restore_raise(TARGET, USER));
+        assert!(!guard.raised(TARGET, USER));
+        assert_eq!(guard.undone().raises, before.raises + 1);
+
+        // The app cannot raise its own window: activate it with all of them.
+        fake.desk().lift(TARGET);
+        fake.desk().obeys = false;
+        assert!(guard.restore_raise(TARGET, USER));
+        assert_eq!(fake.called(&format!("activate {USER} true")), 1);
+    }
+
+    /// Arming the guard runs before every background action, while the user may
+    /// be typing. It must not steal key focus: a key event that reached the
+    /// window server in that instant would go to the driver and be lost.
+    #[test]
+    fn arming_the_guard_listens_but_never_moves_key_focus() {
+        let (fake, guard) = desk();
+        let watch = guard.protect(TARGET, None).expect("guarded");
+        let listening = [format!("listen {USER}"), format!("listen {TARGET}")];
+        assert_eq!(fake.desk().calls, listening);
+        drop(guard.protect(TARGET, None).expect("again"));
+        assert_eq!(fake.desk().calls, listening, "one listener per app");
+        drop(watch);
+        assert!(guard.protect(USER, None).is_none(), "the app in front");
+        fake.desk().key = Some(OTHER);
+        assert!(
+            guard.protect(TARGET, None).is_none(),
+            "a panel holds key focus"
+        );
+    }
+
+    #[test]
+    fn a_targets_theft_is_swallowed_and_released_once_its_menu_shows() {
+        let (fake, guard) = desk();
+        let own = i64::from(std::process::id() as i32);
+        let watch = guard.protect(TARGET, None).expect("guarded");
+        // The target opened a menu, which also lifted its window.
+        let theft = fake.steal().expect("a theft");
+        {
+            let mut desk = fake.desk();
+            desk.calls.clear();
+            desk.lift(TARGET);
+            desk.menu = true;
+        }
+        assert!(!guard.lost(USER, own), "no lookup is running");
+        assert!(!guard.lost(USER, i64::from(OTHER)), "another app's theft");
+        assert!(!guard.lost(USER, i64::MAX), "a malformed pid");
+        assert!(!guard.lost(TARGET, i64::from(TARGET)), "not the user's app");
+        assert!(guard.lost(USER, i64::from(TARGET)));
+        eventually("the theft is released", || {
+            fake.called(&format!("release {theft}")) == 1
+        });
+        assert!(fake.desk().thefts.is_empty());
+        assert!(!guard.raised(TARGET, USER));
+        // The driver's own lookup must not close the target's menu.
+        assert!(guard.lost(TARGET, own));
+        drop(watch);
+    }
+
+    /// A listener lives as long as a guarded target needs it, and a newer one on
+    /// the same process retires the older one.
+    #[test]
+    fn a_listener_ends_with_the_last_guarded_target() {
+        let (_, guard) = desk();
+        let watch = guard
+            .desktop()
+            .guard_order(TARGET, USER, UndoWatch::arm(), guard, None);
+        guard.with_keys(|keys| keys.front = Some(USER));
+        for (pid, listener) in [(USER, 1), (TARGET, 2), (OTHER, 3)] {
+            guard.add_listener(pid, listener);
+        }
+        assert!(
+            guard.keep_listener(USER, 1) && guard.keep_listener(TARGET, 2),
+            "a live lease"
+        );
+        assert!(!guard.keep_listener(TARGET, 4), "not the registered one");
+        drop(watch);
+        assert!(guard.keep_listener(TARGET, 2), "the tail after the lease");
+        assert!(!guard.keep_listener(OTHER, 3), "nothing acts on it");
+        assert_eq!(guard.listener(OTHER), None);
+        guard.remove_listener(2);
+        assert_eq!(guard.listener(TARGET), None);
+    }
+
+    #[test]
+    fn an_activation_is_undone_only_for_its_app() {
+        let (fake, guard) = desk();
+        let lease = guard.guard(TARGET, Some(USER), "test.activated", None);
+        let before = guard.undone();
+        guard.activated(TARGET);
+        assert_eq!(fake.called(&format!("activate {USER} false")), 1);
+        assert_eq!(guard.undone().activations, before.activations + 1);
+        guard.activated(OTHER);
+        assert_eq!(fake.called(&format!("activate {USER} false")), 1);
+        drop(lease);
+        guard.activated(TARGET);
+        assert_eq!(fake.called(&format!("activate {USER} false")), 1, "over");
+    }
+
+    #[tokio::test]
+    async fn an_action_is_protected_until_shortly_after_it_ends() {
+        let (fake, guard) = desk();
+        let undone = || fake.called(&format!("activate {USER} false"));
+        let action = || async { guard.activated(TARGET) };
+        guard
+            .suppressed(Some(TARGET), Some(USER), "test.suppressed", None, action)
+            .await;
+        assert_eq!(undone(), 1);
+        guard.activated(TARGET);
+        assert_eq!(undone(), 2, "a late answer to the action");
+        // Neither the user's own app nor a foreground host is guarded.
+        guard
+            .suppressed(Some(USER), Some(USER), "test.own", None, || async {
+                guard.activated(USER)
+            })
+            .await;
+        tokio::time::sleep(ACTIVATION_TAIL * 2).await;
+        DesktopMode::Foreground
+            .scope(guard.suppressed(Some(TARGET), Some(USER), "test.direct", None, action))
+            .await;
+        assert_eq!(undone(), 2);
+    }
+}

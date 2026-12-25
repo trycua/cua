@@ -1,0 +1,253 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Cua AI, Inc.
+
+//! Main-thread (`harness = false`) regression test verifying that:
+//! 1. `platform_macos::run_main_runloop()` pumps `CFRunLoopGetMain()` and
+//!    `_dispatch_main_q` on OS thread 0 without initializing `NSApp`.
+//! 2. Calling `platform_macos::events::watch` from the main thread returns
+//!    immediately without deadlocking.
+//! 3. Calling `platform_macos::events::watch` while the main run loop is not
+//!    running fails fast without marking `desktop()` connected.
+//! 4. Rapid alternating and concurrent `events::watch(pid_a)` / `watch(pid_b)`
+//!    cycles complete cleanly with `_dispatch_main_q` active and responsive.
+//! 5. `CFRunLoopStop(CFRunLoopGetMain())` exits `run_main_runloop()` cleanly.
+
+#[cfg(not(target_os = "macos"))]
+fn main() {}
+
+#[cfg(target_os = "macos")]
+fn main() {
+    native::run();
+}
+
+#[cfg(target_os = "macos")]
+mod native {
+    use core_foundation::runloop::{CFRunLoopGetMain, CFRunLoopStop};
+    use cua_driver_core::desktop_state::{desktop, Window};
+    use objc2_foundation::MainThreadMarker;
+    use std::ffi::c_void;
+    use std::process::{Child, Command};
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    #[link(name = "System", kind = "framework")]
+    extern "C" {
+        static _dispatch_main_q: u8;
+        fn dispatch_async_f(
+            queue: *const c_void,
+            context: *mut c_void,
+            work: unsafe extern "C" fn(*mut c_void),
+        );
+    }
+
+    #[link(name = "AppKit", kind = "framework")]
+    extern "C" {
+        static NSApp: *const c_void;
+    }
+
+    struct ChildGuard(Child);
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn spawn_sleeper() -> ChildGuard {
+        ChildGuard(
+            Command::new("/bin/sleep")
+                .arg("30")
+                .spawn()
+                .expect("spawn /bin/sleep target process"),
+        )
+    }
+
+    unsafe extern "C" fn run_boxed<F: FnOnce()>(ctx: *mut c_void) {
+        let work = unsafe { Box::from_raw(ctx.cast::<F>()) };
+        work();
+    }
+
+    fn dispatch_main_sync<F, T>(timeout: Duration, work: F) -> T
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let boxed = Box::new(move || {
+            let _ = tx.send(work());
+        });
+        fn enqueue<G: FnOnce() + Send + 'static>(work: Box<G>) {
+            let ctx = Box::into_raw(work).cast::<c_void>();
+            unsafe {
+                dispatch_async_f(
+                    &raw const _dispatch_main_q as *const c_void,
+                    ctx,
+                    run_boxed::<G>,
+                );
+            }
+        }
+        enqueue(boxed);
+        rx.recv_timeout(timeout)
+            .expect("main dispatch queue barrier timed out")
+    }
+
+    pub fn run() {
+        assert!(
+            MainThreadMarker::new().is_some(),
+            "ax_observer_main_runloop must execute on OS thread 0"
+        );
+        let main_thread_id = thread::current().id();
+        let trusted = unsafe { platform_macos::ax::bindings::AXIsProcessTrusted() };
+
+        // Self-deadlock guard on thread 0 before the run loop starts.
+        let started = Instant::now();
+        platform_macos::events::watch(Window {
+            pid: std::process::id(),
+            id: 0,
+        });
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "watch on main thread blocked: {:?}",
+            started.elapsed()
+        );
+
+        // Off-main watch/subscribe before run_main_runloop() starts must fail fast and stay disconnected.
+        let before_started = Instant::now();
+        thread::spawn(|| {
+            let pid = std::process::id();
+            platform_macos::events::watch(Window { pid, id: 0 });
+            assert!(!desktop().feed(
+                "cua-ax-events-pre",
+                pid,
+                Duration::from_secs(5),
+                move |ready| platform_macos::events::subscribe_for_test(pid, ready),
+            ));
+        })
+        .join()
+        .unwrap();
+        assert!(
+            before_started.elapsed() < Duration::from_millis(500),
+            "watch without active main run loop blocked: {:?}",
+            before_started.elapsed()
+        );
+        assert!(
+            !desktop().snapshot().connected,
+            "desktop must stay disconnected before run_main_runloop starts"
+        );
+
+        let worker = thread::spawn(move || {
+            // Confirm `run_main_runloop()` entered and drains `_dispatch_main_q`
+            // on OS thread 0 without initializing `NSApp`.
+            let (ran_on, ns_app_is_null) = dispatch_main_sync(Duration::from_secs(5), || {
+                let is_null = unsafe { (&raw const NSApp).read_volatile().is_null() };
+                (thread::current().id(), is_null)
+            });
+            assert_eq!(ran_on, main_thread_id, "block did not execute on thread 0");
+            assert!(ns_app_is_null, "run_main_runloop must not initialize NSApp");
+
+            let child_a = spawn_sleeper();
+            let child_b = spawn_sleeper();
+            let pid_a = child_a.0.id();
+            let pid_b = child_b.0.id();
+
+            let stress_started = Instant::now();
+            const ALTERNATING_ROUNDS: usize = 50;
+            for i in 0..ALTERNATING_ROUNDS {
+                platform_macos::events::watch(Window { pid: pid_a, id: 0 });
+                platform_macos::events::watch(Window { pid: pid_b, id: 0 });
+                if i % 10 == 0 {
+                    let ping = dispatch_main_sync(Duration::from_secs(2), move || i);
+                    assert_eq!(ping, i);
+                }
+            }
+
+            // Exercise the full `AXObserver` create/add/attach/detach/remove/
+            // invalidate lifecycle through `desktop().feed` even when the test
+            // binary has no Accessibility TCC grant.
+            let feed_subscribe = |pid: u32| {
+                let _ =
+                    desktop().feed("cua-ax-events", pid, Duration::from_secs(2), move |ready| {
+                        platform_macos::events::subscribe_for_test(pid, ready);
+                    });
+            };
+            const SUBSCRIBE_ROUNDS: usize = 50;
+            for i in 0..SUBSCRIBE_ROUNDS {
+                feed_subscribe(pid_a);
+                feed_subscribe(pid_b);
+                if i % 10 == 0 {
+                    let ping = dispatch_main_sync(Duration::from_secs(2), move || i);
+                    assert_eq!(ping, i);
+                }
+            }
+
+            // Concurrent switches across two threads must serialize cleanly.
+            const CONCURRENT_PER_THREAD: usize = 20;
+            let t1 = thread::spawn(move || {
+                for _ in 0..CONCURRENT_PER_THREAD {
+                    platform_macos::events::watch(Window { pid: pid_a, id: 0 });
+                    feed_subscribe(pid_a);
+                }
+            });
+            let t2 = thread::spawn(move || {
+                for _ in 0..CONCURRENT_PER_THREAD {
+                    platform_macos::events::watch(Window { pid: pid_b, id: 0 });
+                    feed_subscribe(pid_b);
+                }
+            });
+            t1.join().unwrap();
+            t2.join().unwrap();
+
+            // Self-deadlock guard while the main run loop is actively pumping.
+            dispatch_main_sync(Duration::from_secs(2), move || {
+                platform_macos::events::watch(Window { pid: pid_a, id: 0 });
+            });
+
+            // Wait for any active observer to stop cleanly on the active main run loop.
+            let _ = desktop().feed("cua-ax-events-drain", 0, Duration::from_secs(2), |_| {});
+            drop(child_a);
+            drop(child_b);
+
+            let elapsed = stress_started.elapsed();
+
+            // Stop `CFRunLoopGetMain()` from inside `_dispatch_main_q` so the
+            // stop cannot race ahead of `CFRunLoop::run_current()`.
+            dispatch_main_sync(Duration::from_secs(2), || unsafe {
+                CFRunLoopStop(CFRunLoopGetMain());
+            });
+            elapsed
+        });
+
+        platform_macos::run_main_runloop();
+        let elapsed = worker.join().expect("worker thread panicked");
+
+        // After `run_main_runloop()` exits, `watch` and `subscribe` must fail fast again.
+        let after_started = Instant::now();
+        thread::spawn(|| {
+            let pid = std::process::id();
+            platform_macos::events::watch(Window { pid, id: 0 });
+            assert!(!desktop().feed(
+                "cua-ax-events-post",
+                pid,
+                Duration::from_secs(5),
+                move |ready| platform_macos::events::subscribe_for_test(pid, ready),
+            ));
+        })
+        .join()
+        .unwrap();
+        assert!(
+            after_started.elapsed() < Duration::from_secs(2),
+            "watch after run_main_runloop exit blocked: {:?}",
+            after_started.elapsed()
+        );
+        assert!(
+            !desktop().snapshot().connected,
+            "desktop must be disconnected after run_main_runloop exits"
+        );
+
+        println!(
+            "ax_observer_main_runloop: passed (trusted={trusted}, alternating=100, concurrent=40, elapsed={elapsed:?})"
+        );
+    }
+}

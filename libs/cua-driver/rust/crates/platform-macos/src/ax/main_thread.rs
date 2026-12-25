@@ -26,7 +26,8 @@ use std::{
 /// [`ACTIVE_DRIVER_LOOPS`] is non-zero — not before `NSApp.run()`, after
 /// `runModalForWindow:` returns in `--no-overlay` mode, or after an early exit.
 static DRIVER_OWNED_NSAPP: AtomicBool = AtomicBool::new(false);
-/// Number of active driver-owned AppKit run loops on the main thread.
+/// Number of active driver-owned run loops (AppKit or `CFRunLoopGetMain()`) on
+/// the main thread.
 static ACTIVE_DRIVER_LOOPS: AtomicUsize = AtomicUsize::new(0);
 /// Count of timed-out queued requests whose callbacks have not yet drained from
 /// `_dispatch_main_q`. While non-zero, later callers fail fast without queueing
@@ -66,13 +67,14 @@ pub(crate) fn claim_driver_nsapp() {
 }
 
 /// Scope guard marking the main dispatch queue as actively drained while a
-/// driver-owned AppKit loop (`run` or `runModalForWindow:`) executes.
+/// driver-owned main-thread loop (`NSApp.run`, `runModalForWindow:`, or
+/// [`run_main_runloop`]) executes.
 pub(crate) struct MainLoopGuard {
     _not_send: PhantomData<*mut ()>,
 }
 
-/// Enter a driver-owned main-thread AppKit run loop. Drop the returned guard as
-/// soon as the loop exits so workers stop queueing onto an unpumped main queue.
+/// Enter a driver-owned main-thread run loop. Drop the returned guard as soon
+/// as the loop exits so workers stop queueing onto an unpumped main queue.
 pub(crate) fn enter_main_loop() -> MainLoopGuard {
     ACTIVE_DRIVER_LOOPS.fetch_add(1, Ordering::AcqRel);
     MainLoopGuard {
@@ -84,6 +86,64 @@ impl Drop for MainLoopGuard {
     fn drop(&mut self) {
         ACTIVE_DRIVER_LOOPS.fetch_sub(1, Ordering::AcqRel);
     }
+}
+
+extern "C" fn keepalive_timer_noop(
+    _timer: core_foundation::runloop::CFRunLoopTimerRef,
+    _info: *mut c_void,
+) {
+}
+
+struct MainRunLoopTimerGuard {
+    run_loop: core_foundation::runloop::CFRunLoop,
+    timer: core_foundation::runloop::CFRunLoopTimer,
+}
+
+impl Drop for MainRunLoopTimerGuard {
+    fn drop(&mut self) {
+        use core_foundation::base::TCFType;
+        use core_foundation::runloop::{kCFRunLoopDefaultMode, CFRunLoopTimerInvalidate};
+        unsafe {
+            self.run_loop
+                .remove_timer(&self.timer, kCFRunLoopDefaultMode);
+            CFRunLoopTimerInvalidate(self.timer.as_concrete_TypeRef());
+        }
+    }
+}
+
+/// Pump `CFRunLoopGetMain()` and `_dispatch_main_q` on the OS main thread
+/// without initializing `NSApplication`.
+///
+/// Safe in headless, SSH, and `--no-overlay` processes: `NSApp` remains nil so
+/// `can_run_appkit_on_main_thread()` stays `false`, while
+/// `main_queue_available()` is `true` for the duration of the loop. A
+/// distant-future keepalive timer prevents `CFRunLoopRun()` from exiting when
+/// no sources are attached; it is removed and invalidated on exit (for example
+/// after `CFRunLoopStop(CFRunLoopGetMain())`).
+pub fn run_main_runloop() {
+    use core_foundation::{
+        date::CFAbsoluteTimeGetCurrent,
+        runloop::{kCFRunLoopDefaultMode, CFRunLoop, CFRunLoopTimer},
+    };
+    const KEEPALIVE_INTERVAL_SECS: f64 = 1e9;
+    let _mtm = objc2_foundation::MainThreadMarker::new()
+        .expect("run_main_runloop must be called from the main thread");
+    let fire_date = unsafe { CFAbsoluteTimeGetCurrent() } + KEEPALIVE_INTERVAL_SECS;
+    let timer = CFRunLoopTimer::new(
+        fire_date,
+        KEEPALIVE_INTERVAL_SECS,
+        0,
+        0,
+        keepalive_timer_noop,
+        std::ptr::null_mut(),
+    );
+    let run_loop = CFRunLoop::get_main();
+    unsafe {
+        run_loop.add_timer(&timer, kCFRunLoopDefaultMode);
+    }
+    let _timer_guard = MainRunLoopTimerGuard { run_loop, timer };
+    let _main_loop = enter_main_loop();
+    CFRunLoop::run_current();
 }
 
 fn main_queue_pumped_for(
@@ -269,6 +329,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn run_main_runloop_requires_main_thread() {
+        let result = std::thread::spawn(run_main_runloop).join();
+        assert!(result.is_err(), "run_main_runloop must panic off thread 0");
+    }
+
+    #[test]
     fn only_own_process_off_main_thread_is_queued() {
         let own = std::process::id() as i32;
         assert!(needs_main_queue(own, false));
@@ -322,10 +388,12 @@ mod tests {
         assert!(main_queue_pumped_for(false, 0, true));
         assert!(!main_queue_pumped_for(true, 0, false));
         assert!(!main_queue_pumped_for(true, 0, true));
-        // Any active driver loop (including nested modals) counts as pumped.
+        // Any active driver loop (including nested modals and headless CFRunLoop) counts as pumped.
         assert!(main_queue_pumped_for(true, 1, true));
         assert!(main_queue_pumped_for(true, 2, true));
         assert!(main_queue_pumped_for(false, 1, true));
+        assert!(main_queue_pumped_for(false, 1, false));
+        assert!(main_queue_pumped_for(true, 1, false));
 
         // NSWindow hit-testing requires NSApp even on the main thread.
         assert!(!can_run_appkit_for(true, false, false));

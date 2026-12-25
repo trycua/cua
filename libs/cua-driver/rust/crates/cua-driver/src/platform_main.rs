@@ -33,8 +33,10 @@ pub(crate) trait PlatformMainHooks {
     /// Run `work` for the rest of the process and return the exit code.
     ///
     /// `work` runs on its own thread. On macOS the process exits with its
-    /// code, while the main thread runs `on_main` and then, when `on_main`
-    /// returns `true`, the AppKit overlay. Elsewhere the main thread joins
+    /// code, while the main thread runs `on_main`, then the AppKit overlay
+    /// when `on_main` returns `true`, and otherwise (or after an early return)
+    /// pumps `CFRunLoopGetMain()` and `_dispatch_main_q` via
+    /// `platform_macos::run_main_runloop()`. Elsewhere the main thread joins
     /// `work` and `on_main` never runs. A panic in `work` exits 101.
     fn run_long_lived(
         work: impl FnOnce() -> i32 + Send + 'static,
@@ -94,6 +96,9 @@ impl PlatformMainHooks for Platform {
             .expect("spawn long-lived worker thread");
         if on_main() {
             platform_macos::cursor::overlay::run_on_main_thread();
+        }
+        while !worker.is_finished() {
+            platform_macos::run_main_runloop();
         }
         let _ = worker.join();
         101

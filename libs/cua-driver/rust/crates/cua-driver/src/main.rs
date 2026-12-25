@@ -357,11 +357,31 @@ fn direct_driver() -> anyhow::Result<Arc<cua_driver_sdk::CuaDriver>> {
 }
 
 fn run_mcp_direct(text_only: bool) -> anyhow::Result<()> {
-    let driver = direct_driver()?;
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
-    runtime.block_on(proxy::run_direct(driver, text_only))
+    let run = move || -> anyhow::Result<()> {
+        let driver = direct_driver()?;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(proxy::run_direct(driver, text_only))
+    };
+    // Keep `CFRunLoopGetMain()` and `_dispatch_main_q` pumped for AX observers
+    // and ScreenCaptureKit while the worker owns stdio EOF and process exit.
+    #[cfg(target_os = "macos")]
+    {
+        let code = Platform::run_long_lived(
+            move || match run() {
+                Ok(()) => 0,
+                Err(error) => {
+                    eprintln!("cua-driver-rs: {error}");
+                    1
+                }
+            },
+            || false,
+        );
+        std::process::exit(code);
+    }
+    #[cfg(not(target_os = "macos"))]
+    run()
 }
 
 #[cfg(target_os = "windows")]

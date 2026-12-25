@@ -10,9 +10,9 @@ name: "Docs: Swift, Kotlin and Rust blocks compile"
 # through the driver's own manifest loader
 # (cua-driver-core/tests/docs_capability_manifests.rs), which CI: Rust Linux
 # unit runs only for driver changes.
-# The Cua Driver SDK guide's TypeScript blocks type-check against the SDK
-# source (libs/cua-driver/typescript/test/docs-types.mjs), so a guide-only
-# change cannot reintroduce a cleanup example that fails to compile.
+# The Cua Driver SDK guide and TypeScript README blocks type-check against the
+# SDK source (libs/cua-driver/typescript/test/docs-types.mjs), so a guide- or
+# README-only change cannot reintroduce a cleanup example that fails to compile.
 
 on:
   pull_request:
@@ -23,6 +23,8 @@ on:
       - "libs/cua/crates/**"
       - "libs/cua/Cargo.toml"
       - "libs/cua/Cargo.lock"
+      - "libs/cua-driver/typescript/README.md"
+      - "libs/cua-driver/typescript/test/docs-types.mjs"
       - "tests/e2e/cua-sdk/docs/compile_lane.py"
       - "tests/e2e/cua-sdk/docs/extract.py"
       - "tests/e2e/cua-sdk/docs/preludes/**"

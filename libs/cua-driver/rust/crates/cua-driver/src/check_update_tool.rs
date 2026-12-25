@@ -59,7 +59,12 @@ async fn check_for_update(_args: Value) -> ToolResult {
     crate::version_check::capture_update_state(&state, crate::telemetry::UpdateCheckSource::Mcp);
 
     let summary = if let Some(err) = &state.error {
-        format!("Update check unavailable: {err}")
+        match &state.latest_version {
+            Some(latest) => {
+                format!("Update check unavailable: {err}\nLast known release: {latest} (cached).")
+            }
+            None => format!("Update check unavailable: {err}"),
+        }
     } else if state.update_available {
         let latest = state.latest_version.as_deref().unwrap_or("?");
         format!(

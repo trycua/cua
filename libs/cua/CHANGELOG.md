@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.35.2](https://github.com/trycua/cua/compare/cua-sdk-v0.35.1...cua-sdk-v0.35.2) (2026-12-25)
+
+
+### Bug Fixes
+
+* **cua-daemon-core:** cut a long error to fit in a status ([#9203](https://github.com/trycua/cua/issues/9203)) ([41f2453](https://github.com/trycua/cua/commit/41f2453a5d93a39080f6f35cf0d21223403d64a7))
+* **cua-sdk:** keep presence cursors off QUIC through a daemon passthrough ([#8944](https://github.com/trycua/cua/issues/8944)) ([f5c9e0a](https://github.com/trycua/cua/commit/f5c9e0a2bf021e108a85a45439cad88584dd7eae))
+* **spaces:** cancel the volume relay after guest detach ([#8962](https://github.com/trycua/cua/issues/8962)) ([2d5d993](https://github.com/trycua/cua/commit/2d5d993f30c1280886efdb6cc9498909a2ec5c21))
+
 ## [0.35.1](https://github.com/trycua/cua/compare/cua-sdk-v0.35.0...cua-sdk-v0.35.1) (2026-12-25)
 
 

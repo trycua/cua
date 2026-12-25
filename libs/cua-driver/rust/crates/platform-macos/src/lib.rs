@@ -33,7 +33,8 @@ pub mod display_awake;
 #[cfg(target_os = "macos")]
 pub mod document_edit;
 #[cfg(target_os = "macos")]
-mod events;
+#[doc(hidden)]
+pub mod events;
 #[cfg(target_os = "macos")]
 pub mod fast_path_guard;
 #[cfg(target_os = "macos")]
@@ -74,6 +75,9 @@ pub mod window_change_detector;
 mod window_kind;
 #[cfg(target_os = "macos")]
 pub mod windows;
+
+#[cfg(target_os = "macos")]
+pub use ax::main_thread::{run_main_runloop, stop_main_runloop};
 
 use cua_driver_core::tool::ToolRegistry;
 

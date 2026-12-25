@@ -9,8 +9,9 @@
 
 use super::{BackgroundMachine, Event};
 use std::collections::{HashMap, VecDeque};
-use std::sync::{mpsc, Mutex, MutexGuard};
-use std::thread::{self, JoinHandle};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle, ThreadId};
 use std::time::Duration;
 
 /// Rounded `(x, y, width, height)` of a window the user can see.
@@ -105,6 +106,41 @@ pub(super) struct Source {
     thread: JoinHandle<()>,
 }
 
+pub(super) enum Slot {
+    Active(Source),
+    Draining(JoinHandle<()>),
+}
+
+impl Slot {
+    fn thread_id(&self) -> ThreadId {
+        match self {
+            Self::Active(source) => source.thread.thread().id(),
+            Self::Draining(thread) => thread.thread().id(),
+        }
+    }
+}
+
+struct SourceExitGuard<'a> {
+    machine: &'a BackgroundMachine,
+    exited: Arc<AtomicBool>,
+}
+
+impl Drop for SourceExitGuard<'_> {
+    fn drop(&mut self) {
+        // Only acquires `source -> state`, never `source_transition`, so a
+        // caller joining this thread under `source_transition` (after dropping
+        // `source`) cannot deadlock.
+        let mut slot = lock(&self.machine.source);
+        self.exited.store(true, Ordering::Release);
+        let current = thread::current().id();
+        if let Some(removed) = slot.take_if(|entry| entry.thread_id() == current) {
+            if matches!(removed, Slot::Active(_)) {
+                self.machine.set_connected(false);
+            }
+        }
+    }
+}
+
 /// A source thread's report that it has subscribed.
 pub struct Ready(mpsc::SyncSender<(bool, Stop)>);
 
@@ -123,7 +159,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl BackgroundMachine {
     /// Keep one native source running for `scope`, on a thread of its own,
     /// and report whether the desktop is subscribed. A source for another
-    /// scope is stopped first. `run` returns when its subscription ends.
+    /// scope (or a timed-out previous source that is still draining) is
+    /// stopped and joined before the next source thread is spawned. `run`
+    /// returns when its subscription ends.
     pub fn feed(
         &'static self,
         name: &str,
@@ -131,41 +169,108 @@ impl BackgroundMachine {
         wait: Duration,
         run: impl FnOnce(Ready) + Send + 'static,
     ) -> bool {
-        let mut slot = lock(&self.source);
-        let live = |s: &Source| s.scope == scope && !s.thread.is_finished();
-        if slot.as_ref().is_some_and(live) {
-            return self.snapshot().connected;
-        }
-        if let Some(previous) = slot.take() {
-            (previous.stop)();
-        }
-        let (ready, started) = mpsc::sync_channel(0);
-        let thread = thread::Builder::new().name(name.into()).spawn(move || {
-            run(Ready(ready));
+        // Lock order is strictly `source_transition -> source -> state`.
+        let _transition = lock(&self.source_transition);
+
+        let previous = {
             let mut slot = lock(&self.source);
-            let current = thread::current().id();
-            if slot
-                .take_if(|s| s.thread.thread().id() == current)
-                .is_some()
-            {
-                self.set_connected(false);
+            if matches!(
+                slot.as_ref(),
+                Some(Slot::Active(source)) if source.scope == scope && !source.thread.is_finished()
+            ) {
+                return self.snapshot().connected;
             }
-        });
-        let started = started.recv_timeout(wait);
-        let connected = matches!(started, Ok((true, _)));
-        *slot = thread
-            .ok()
-            .zip(started.ok())
-            .map(|(thread, (_, stop))| Source {
-                scope,
-                stop,
-                thread,
-            });
-        self.set_connected(connected);
-        if !connected {
-            tracing::warn!(name, "could not subscribe to desktop events");
+            slot.take()
+        };
+
+        // Drop `self.source` before stopping/joining so the previous thread's
+        // exit hook can acquire `self.source` without deadlocking.
+        if let Some(previous) = previous {
+            match previous {
+                Slot::Active(source) => {
+                    (source.stop)();
+                    let _ = source.thread.join();
+                }
+                Slot::Draining(thread) => {
+                    let _ = thread.join();
+                }
+            }
         }
-        connected
+
+        let (ready, started) = mpsc::sync_channel(0);
+        let exited = Arc::new(AtomicBool::new(false));
+        let thread_exited = Arc::clone(&exited);
+        let thread = thread::Builder::new().name(name.into()).spawn(move || {
+            let _exit = SourceExitGuard {
+                machine: self,
+                exited: thread_exited,
+            };
+            run(Ready(ready));
+        });
+        let Ok(thread) = thread else {
+            let _slot = lock(&self.source);
+            self.set_connected(false);
+            tracing::warn!(name, "could not spawn desktop events thread");
+            return false;
+        };
+
+        let outcome = started.recv_timeout(wait);
+        // Drop the receiver before re-acquiring `self.source` so a late
+        // `Ready::up` after timeout observes `false` and tears down promptly.
+        drop(started);
+
+        match outcome {
+            Ok((connected, stop)) => {
+                let mut finished = None;
+                {
+                    let mut slot = lock(&self.source);
+                    if exited.load(Ordering::Acquire) {
+                        finished = Some(thread);
+                        self.set_connected(false);
+                    } else {
+                        *slot = Some(Slot::Active(Source {
+                            scope,
+                            stop,
+                            thread,
+                        }));
+                        self.set_connected(connected);
+                    }
+                }
+                if let Some(thread) = finished {
+                    let _ = thread.join();
+                }
+                if !connected {
+                    tracing::warn!(name, "could not subscribe to desktop events");
+                }
+                connected
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let mut finished = None;
+                {
+                    let mut slot = lock(&self.source);
+                    if exited.load(Ordering::Acquire) {
+                        finished = Some(thread);
+                    } else {
+                        *slot = Some(Slot::Draining(thread));
+                    }
+                    self.set_connected(false);
+                }
+                if let Some(thread) = finished {
+                    let _ = thread.join();
+                }
+                tracing::warn!(name, "could not subscribe to desktop events");
+                false
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let _ = thread.join();
+                {
+                    let _slot = lock(&self.source);
+                    self.set_connected(false);
+                }
+                tracing::warn!(name, "could not subscribe to desktop events");
+                false
+            }
+        }
     }
 
     fn set_connected(&self, connected: bool) {
@@ -344,5 +449,166 @@ mod tests {
             })
         };
         assert!(ended().is_some(), "its thread returned");
+    }
+
+    #[test]
+    fn switching_scopes_joins_previous_source_before_spawning_next() {
+        use std::sync::atomic::AtomicUsize;
+
+        let machine: &'static BackgroundMachine = Box::leak(Box::default());
+        let wait = Duration::from_secs(5);
+        let current = Arc::new(AtomicUsize::new(0));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+        let teardowns = Arc::new(AtomicUsize::new(0));
+
+        let mut initial_epoch = None;
+        for scope in 1..=50u32 {
+            let current_ref = Arc::clone(&current);
+            let max_ref = Arc::clone(&max_concurrent);
+            let teardowns_ref = Arc::clone(&teardowns);
+            assert!(machine.feed("switch", scope, wait, move |ready| {
+                let active = current_ref.fetch_add(1, Ordering::AcqRel) + 1;
+                max_ref.fetch_max(active, Ordering::AcqRel);
+                let (stop_tx, stop_rx) = mpsc::sync_channel::<()>(1);
+                if ready.up(true, move || {
+                    let _ = stop_tx.try_send(());
+                }) {
+                    let _ = stop_rx.recv();
+                }
+                thread::yield_now();
+                teardowns_ref.fetch_add(1, Ordering::AcqRel);
+                current_ref.fetch_sub(1, Ordering::AcqRel);
+            }));
+            let epoch = machine.snapshot().epoch;
+            if let Some(expected) = initial_epoch {
+                assert_eq!(epoch, expected, "scope switch must not emit disconnect");
+            } else {
+                initial_epoch = Some(epoch);
+            }
+            assert_eq!(
+                teardowns.load(Ordering::Acquire),
+                (scope - 1) as usize,
+                "previous source must finish teardown before next source starts"
+            );
+        }
+
+        // Stop the final active source cleanly.
+        assert!(!machine.feed("stop", 999, wait, |_| {}));
+        assert_eq!(max_concurrent.load(Ordering::Acquire), 1);
+        assert_eq!(current.load(Ordering::Acquire), 0);
+        assert_eq!(teardowns.load(Ordering::Acquire), 50);
+    }
+
+    #[test]
+    fn timeout_tracks_draining_thread_and_prevents_overlap() {
+        use std::sync::atomic::AtomicUsize;
+
+        let machine: &'static BackgroundMachine = Box::leak(Box::default());
+        let current = Arc::new(AtomicUsize::new(0));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+        let late_ready_accepted = Arc::new(AtomicBool::new(true));
+        let next_started = Arc::new(AtomicBool::new(false));
+        let (entered_tx, entered_rx) = mpsc::sync_channel::<()>(1);
+        let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+
+        let c1 = Arc::clone(&current);
+        let m1 = Arc::clone(&max_concurrent);
+        let late = Arc::clone(&late_ready_accepted);
+        let first = machine.feed("slow", 1, Duration::from_millis(25), move |ready| {
+            let active = c1.fetch_add(1, Ordering::AcqRel) + 1;
+            m1.fetch_max(active, Ordering::AcqRel);
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+            let accepted = ready.up(true, || {});
+            late.store(accepted, Ordering::Release);
+            c1.fetch_sub(1, Ordering::AcqRel);
+        });
+        assert!(!first);
+        assert!(!machine.snapshot().connected);
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("slow source started");
+
+        let c2 = Arc::clone(&current);
+        let m2 = Arc::clone(&max_concurrent);
+        let ns = Arc::clone(&next_started);
+        let waiter = thread::spawn(move || {
+            machine.feed("next", 2, Duration::from_secs(5), move |ready| {
+                ns.store(true, Ordering::Release);
+                let active = c2.fetch_add(1, Ordering::AcqRel) + 1;
+                m2.fetch_max(active, Ordering::AcqRel);
+                let _ = ready.up(true, || {});
+                c2.fetch_sub(1, Ordering::AcqRel);
+            })
+        });
+
+        // Give the waiter a moment to hit `source_transition` and join the
+        // draining thread; the next source must still not have started.
+        thread::sleep(Duration::from_millis(30));
+        assert!(
+            !next_started.load(Ordering::Acquire),
+            "next source must wait until the draining thread exits"
+        );
+
+        release_tx.send(()).unwrap();
+        assert!(waiter.join().unwrap());
+        assert!(next_started.load(Ordering::Acquire));
+        assert!(
+            !late_ready_accepted.load(Ordering::Acquire),
+            "late Ready::up after timeout must return false"
+        );
+        assert_eq!(max_concurrent.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn early_stop_before_park_does_not_leak() {
+        use std::sync::atomic::AtomicUsize;
+
+        let machine: &'static BackgroundMachine = Box::leak(Box::default());
+        let wait = Duration::from_secs(5);
+        let current = Arc::new(AtomicUsize::new(0));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+        let first_exited = Arc::new(AtomicBool::new(false));
+        let (stopped_tx, stopped_rx) = mpsc::sync_channel::<()>(1);
+        let (allow_park_tx, allow_park_rx) = mpsc::sync_channel::<()>(1);
+
+        let c1 = Arc::clone(&current);
+        let m1 = Arc::clone(&max_concurrent);
+        let exited = Arc::clone(&first_exited);
+        assert!(machine.feed("early", 1, wait, move |ready| {
+            let active = c1.fetch_add(1, Ordering::AcqRel) + 1;
+            m1.fetch_max(active, Ordering::AcqRel);
+            let (stop_tx, stop_rx) = mpsc::sync_channel::<()>(1);
+            if ready.up(true, move || {
+                let _ = stop_tx.try_send(());
+                let _ = stopped_tx.send(());
+            }) {
+                // Delay parking until the caller has already invoked `stop`.
+                let _ = allow_park_rx.recv();
+                let _ = stop_rx.recv();
+            }
+            exited.store(true, Ordering::Release);
+            c1.fetch_sub(1, Ordering::AcqRel);
+        }));
+
+        let c2 = Arc::clone(&current);
+        let m2 = Arc::clone(&max_concurrent);
+        let switcher = thread::spawn(move || {
+            machine.feed("replacement", 2, wait, move |ready| {
+                let active = c2.fetch_add(1, Ordering::AcqRel) + 1;
+                m2.fetch_max(active, Ordering::AcqRel);
+                let _ = ready.up(true, || {});
+                c2.fetch_sub(1, Ordering::AcqRel);
+            })
+        });
+
+        stopped_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("stop callback fired before source parked");
+        allow_park_tx.send(()).unwrap();
+
+        assert!(switcher.join().unwrap());
+        assert!(first_exited.load(Ordering::Acquire));
+        assert_eq!(max_concurrent.load(Ordering::Acquire), 1);
     }
 }

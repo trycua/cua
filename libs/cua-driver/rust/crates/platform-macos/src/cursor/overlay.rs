@@ -426,7 +426,10 @@ pub fn animate_cursor_to(key: CursorKey, x: f64, y: f64, target: Option<[f64; 4]
 }
 
 /// Block the calling thread (must be the OS main thread) running the AppKit
-/// event loop and the overlay window.  Never returns normally.
+/// event loop and the overlay window.  Never returns normally: when the overlay
+/// is disabled, there is no graphic-session access, or AppKit exits early, it
+/// falls through to [`crate::run_main_runloop`] so `CFRunLoopGetMain()` and
+/// `_dispatch_main_q` stay pumped without initializing `NSApplication`.
 ///
 /// Call this from `main()` after spawning the tokio background thread.
 pub fn run_on_main_thread() {
@@ -437,18 +440,18 @@ pub fn run_on_main_thread() {
         OVERLAY
             .state
             .mark_unavailable(OverlayUnavailableReason::NotEnabledByHost);
-        loop {
-            std::thread::park();
-        }
+        crate::run_main_runloop();
+        return;
     };
 
     // AppKit's `+[NSApplication sharedApplication]` registers the process with
     // the Window Server and ABORTS the whole process (SIGABRT in
     // `_RegisterApplication`) when there's no graphic-session access — e.g.
     // `mcp` run as a stdio child from SSH, a LaunchDaemon, or headless CI.
-    // Detect that without touching AppKit and run headless: the MCP server
-    // keeps serving on its background thread while this thread just parks,
-    // exactly as it does when the overlay is disabled. See issue #1724.
+    // Detect that without touching AppKit and pump only `CFRunLoopGetMain()` /
+    // `_dispatch_main_q` while the worker keeps serving (and without returning
+    // early to callers that rely on this call owning the main thread). See
+    // issue #1724.
     if !crate::session::has_graphic_access() {
         tracing::warn!(
             "no Window Server / graphic-session access — skipping cursor \
@@ -457,15 +460,17 @@ pub fn run_on_main_thread() {
         OVERLAY
             .state
             .mark_unavailable(OverlayUnavailableReason::NoGraphicAccess);
-        loop {
-            std::thread::park();
-        }
+        crate::run_main_runloop();
+        return;
     }
 
     // ------------------------------------------------------------------
     // AppKit setup (all on the main thread).
     // ------------------------------------------------------------------
     unsafe { run_appkit(rx) };
+    // Keep pumping `CFRunLoopGetMain()` / `_dispatch_main_q` if `run_appkit`
+    // returned early (e.g. `NoDisplay`, `SpawnFailed`) or `NSApp.run()` exited.
+    crate::run_main_runloop();
 }
 
 // ── Animation / render state ──────────────────────────────────────────────

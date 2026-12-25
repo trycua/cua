@@ -372,8 +372,7 @@ impl super::backend::Native {
                     "focus_without_raise": focus_without_raise
                 }),
             ),
-            Ok(Err(e)) => crate::security_prompt::tool_result(&e)
-                .unwrap_or_else(|| ToolResult::error(format!("drag failed: {e}"))),
+            Ok(Err(e)) => delivery_failed(e),
             Err(e) => ToolResult::error(format!("Task error: {e}")),
         }
     }
@@ -675,6 +674,12 @@ fn drag_and_drop_session_result(pid: i32, wid: u32, suffix: String) -> ToolResul
     )
 }
 
+fn delivery_failed(error: anyhow::Error) -> ToolResult {
+    crate::security_prompt::tool_result(&error)
+        .or_else(|| crate::input::skylight::foreground_target_tool_result(&error))
+        .unwrap_or_else(|| ToolResult::error(format!("drag failed: {error}")))
+}
+
 fn window_id_required(foreground: bool) -> ToolResult {
     let mode = if foreground {
         "foreground"
@@ -735,5 +740,57 @@ mod tests {
         let failed = super::brief_foreground_note(false, Some(false));
         assert!(failed.contains("did NOT come back"));
         assert!(failed.contains("did NOT return"));
+    }
+
+    #[test]
+    fn foreground_hid_drag_maps_dead_and_mismatched_windows_to_structured_refusals() {
+        let pid = std::process::id() as libc::pid_t;
+        let start = std::time::Instant::now();
+        let err = crate::input::skylight::with_foreground_hid_activation(pid, 0, || {
+            panic!("must not dispatch a drag to a closed window")
+        })
+        .unwrap_err();
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(200),
+            "dead window must fail fast without waiting for focus settle"
+        );
+        let failure = delivery_failed(err);
+        assert_eq!(failure.is_error, Some(true));
+        let structured = failure.structured_content.expect("structured refusal");
+        assert_eq!(structured["code"], "window_not_found");
+        assert_eq!(structured["effect"], "refused");
+        assert_eq!(structured["dispatched"], false);
+        assert_eq!(structured["pid"], pid);
+        assert_eq!(structured["window_id"], 0);
+        assert_eq!(
+            structured["message"],
+            "window_id 0 is closed, stale, or unknown"
+        );
+
+        let mismatch = delivery_failed(
+            crate::input::skylight::check_window_owner_from(
+                42,
+                122,
+                crate::windows::WindowOwner::ForeignPid {
+                    owner_pid: 99,
+                    owner_app_name: "Browser".into(),
+                },
+            )
+            .unwrap_err()
+            .into(),
+        );
+        assert_eq!(mismatch.is_error, Some(true));
+        let mismatch_structured = mismatch.structured_content.expect("structured refusal");
+        assert_eq!(mismatch_structured["code"], "window_pid_mismatch");
+        assert_eq!(mismatch_structured["effect"], "refused");
+        assert_eq!(mismatch_structured["dispatched"], false);
+        assert_eq!(mismatch_structured["pid"], 42);
+        assert_eq!(mismatch_structured["window_id"], 122);
+        assert_eq!(mismatch_structured["owner_pid"], 99);
+        assert_eq!(mismatch_structured["owner_app_name"], "Browser");
+
+        let other = delivery_failed(anyhow::anyhow!("window never focused"));
+        assert_eq!(other.is_error, Some(true));
+        assert!(other.structured_content.is_none());
     }
 }

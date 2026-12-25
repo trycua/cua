@@ -51,6 +51,21 @@ class Percentiles(unittest.TestCase):
         self.assertEqual((p["min"], p["p50"], p["max"]), (1.0, 3.0, 5.0))
 
 
+class Density(unittest.TestCase):
+    def test_secondary_runtime_reports_peak_not_last_step(self):
+        with tempfile.TemporaryDirectory() as d:
+            for kind, rows in (("microvm", [(5, 1280), (3, 768)]), ("gvisor", [(8, 2048), (4, 1024)])):
+                with open(os.path.join(d, f"density-{kind}.jsonl"), "w") as f:
+                    for running, mem in rows:
+                        f.write(json.dumps({"running": running, "mem_used_mb": mem}) + "\n")
+            c, s = br.convert_density(d)
+        self.assertEqual(c["value"], 5)
+        self.assertEqual(c["extra"]["gvisor_max_running"], 8)
+        self.assertEqual(c["extra"]["mib_per_space"], 256.0)
+        self.assertEqual(c["extra"]["gvisor_mib_per_space"], 256.0)
+        self.assertEqual(len(s), 4)
+
+
 class VmDensity(unittest.TestCase):
     def test_committed_runs_match_their_summaries(self):
         base = load("spaces-startup", "baseline", "macos-m2max-96g.json")

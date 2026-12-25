@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.45.11](https://github.com/trycua/cua/compare/cua-spaces-v0.45.10...cua-spaces-v0.45.11) (2026-12-25)
+
+
+### Bug Fixes
+
+* **spaces:** start Linux with the GPU off after the GPU process fails ([#9002](https://github.com/trycua/cua/issues/9002)) ([39c052c](https://github.com/trycua/cua/commit/39c052c4ce6fc3b6f87abc2c4f64f7bcbfd0164e))
+
 ## [0.45.10](https://github.com/trycua/cua/compare/cua-spaces-v0.45.9...cua-spaces-v0.45.10) (2026-12-25)
 
 

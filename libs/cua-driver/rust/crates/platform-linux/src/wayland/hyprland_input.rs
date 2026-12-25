@@ -9,11 +9,15 @@ use std::collections::HashMap;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::{Duration, Instant};
 
+use super::agent_seat::{
+    unknown_dispatch, Action, ActionCancellation, ActionCancelled, DeliveryRoute, DispatchUnknown,
+    Input, LaneBusy, HOVER_UNSUPPORTED,
+};
 use super::hyprland_compatibility::Admission;
+use super::text_keys::{key_to_evdev, Modifier};
 use anyhow::{bail, ensure, Context, Result};
 use cua_driver_core::desktop_state::foreground::operation_deadline;
 use serde_json::{json, Value};
@@ -30,28 +34,6 @@ const TEXT_ACTION_GAP: Duration = Duration::from_millis(25);
 const MAX_PACKET: usize = 2048;
 const MAX_LANES: usize = 2;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DeliveryRoute {
-    Background,
-    Foreground,
-}
-
-impl DeliveryRoute {
-    fn mode(self) -> &'static str {
-        match self {
-            Self::Background => "background",
-            Self::Foreground => "foreground",
-        }
-    }
-
-    fn acknowledgement(self) -> &'static str {
-        match self {
-            Self::Background => "synthetic_events",
-            Self::Foreground => "primary_foreground",
-        }
-    }
-}
-
 fn validate_target_route(target: &Value, route: DeliveryRoute) -> Result<()> {
     if route == DeliveryRoute::Foreground {
         ensure!(
@@ -61,183 +43,6 @@ fn validate_target_route(target: &Value, route: DeliveryRoute) -> Result<()> {
     }
     Ok(())
 }
-
-/// Validate the whole string before dispatching any keys. Physical key delivery
-/// uses the compositor's keyboard layout; these codes describe US ASCII keys.
-pub(crate) fn text_actions(text: &str) -> Result<Vec<Action>> {
-    let text = super::text_keys::typable_text(text)?;
-    if text.len() > 4096 || !text.is_ascii() {
-        return Err(super::text_keys::refused(
-            "Hyprland text takes at most 4096 ASCII bytes",
-        ));
-    }
-    text.bytes()
-        .map(|byte| {
-            let (keycode, shift) = match byte {
-                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' => (
-                    super::text_keys::key_to_evdev(&(byte as char).to_string())
-                        .context("unsupported text key")?,
-                    byte.is_ascii_uppercase(),
-                ),
-                b' ' => (57, false),
-                b'\t' => (15, false),
-                b'\n' => (28, false),
-                b'-' => (12, false),
-                b'_' => (12, true),
-                b'=' => (13, false),
-                b'+' => (13, true),
-                b'[' => (26, false),
-                b'{' => (26, true),
-                b']' => (27, false),
-                b'}' => (27, true),
-                b';' => (39, false),
-                b':' => (39, true),
-                b'\'' => (40, false),
-                b'"' => (40, true),
-                b'`' => (41, false),
-                b'~' => (41, true),
-                b'\\' => (43, false),
-                b'|' => (43, true),
-                b',' => (51, false),
-                b'<' => (51, true),
-                b'.' => (52, false),
-                b'>' => (52, true),
-                b'/' => (53, false),
-                b'?' => (53, true),
-                b'!' => (2, true),
-                b'@' => (3, true),
-                b'#' => (4, true),
-                b'$' => (5, true),
-                b'%' => (6, true),
-                b'^' => (7, true),
-                b'&' => (8, true),
-                b'*' => (9, true),
-                b'(' => (10, true),
-                b')' => (11, true),
-                other => {
-                    return Err(super::text_keys::refused(format!(
-                        "Hyprland text has no key for {:?}",
-                        char::from(other)
-                    )))
-                }
-            };
-            Ok(Action::TextKey { keycode, shift })
-        })
-        .collect()
-}
-
-/// Wheel detents per `by: "page"` unit. This is the same documented
-/// approximation the Windows foreground fallback uses (page = 3 detents); it is
-/// not a toolkit-measured viewport fraction, and callers must not treat a page
-/// as an exact viewport.
-pub(crate) const PAGE_WHEEL_DETENTS: usize = 3;
-/// Public scroll `amount` bound (before the page multiplier).
-const MAX_SCROLL_AMOUNT: usize = 50;
-/// One protocol packet carries at most 100 detents (|value| <= 1000 at 10 per
-/// detent). Larger requests are decomposed, never clamped.
-const MAX_DETENTS_PER_PACKET: usize = 100;
-
-/// Validate the whole request before dispatching anything, then expand it to
-/// wheel packets. `amount` is the public 1..=50 count of lines or pages. A page
-/// request that exceeds one packet becomes several consecutive same-direction
-/// packets whose detents sum exactly to `amount * PAGE_WHEEL_DETENTS`.
-pub(crate) fn scroll_actions(
-    point: Option<(f64, f64)>,
-    direction: &str,
-    amount: usize,
-    by: cua_driver_contract::ScrollBy,
-) -> Result<Vec<Action>> {
-    ensure!(
-        (1..=MAX_SCROLL_AMOUNT).contains(&amount),
-        "unsupported scroll amount"
-    );
-    ensure!(
-        matches!(direction, "up" | "down" | "left" | "right"),
-        "unsupported scroll direction"
-    );
-    let mut remaining = match by {
-        cua_driver_contract::ScrollBy::Line => amount,
-        cua_driver_contract::ScrollBy::Page => amount * PAGE_WHEEL_DETENTS,
-    };
-    let mut actions = Vec::new();
-    while remaining > 0 {
-        let chunk = remaining.min(MAX_DETENTS_PER_PACKET);
-        actions.push(Action::Scroll {
-            point,
-            direction: direction.to_owned(),
-            amount: chunk,
-        });
-        remaining -= chunk;
-    }
-    Ok(actions)
-}
-
-/// Cancellation belongs to one invocation, never to its session's next call.
-#[derive(Clone, Default)]
-pub(crate) struct ActionCancellation(Arc<AtomicBool>);
-
-pub(crate) struct CancelOnDrop(ActionCancellation);
-
-impl ActionCancellation {
-    pub(crate) fn invocation() -> (CancelOnDrop, Self) {
-        let cancellation = Self::default();
-        (CancelOnDrop(cancellation.clone()), cancellation)
-    }
-
-    fn check(&self) -> Result<()> {
-        if self.0.load(Ordering::Acquire) {
-            return Err(ActionCancelled.into());
-        }
-        Ok(())
-    }
-}
-
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        self.0 .0.store(true, Ordering::Release);
-    }
-}
-
-#[derive(Debug)]
-pub(crate) struct ActionCancelled;
-
-impl std::fmt::Display for ActionCancelled {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Hyprland input invocation cancelled")
-    }
-}
-
-impl std::error::Error for ActionCancelled {}
-
-/// Both reservations are explicitly occupied; no target or action was sent.
-#[derive(Debug)]
-pub(crate) struct LaneBusy;
-
-impl std::fmt::Display for LaneBusy {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("both isolated input lanes are in use; end an owning session first")
-    }
-}
-
-impl std::error::Error for LaneBusy {}
-
-/// A sent action has no trustworthy final reply. The count describes only
-/// acknowledged gesture phases (drag start, completed text keys, or completed
-/// wheel packets of a multi-packet scroll), never a
-/// total event count or proof that no later events landed.
-#[derive(Debug)]
-pub struct DispatchUnknown {
-    pub acknowledged_phases: u32,
-    detail: String,
-}
-
-impl std::fmt::Display for DispatchUnknown {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}; final input delivery is unknown", self.detail)
-    }
-}
-
-impl std::error::Error for DispatchUnknown {}
 
 /// The plugin's fixed failure detail and availability predicate for an
 /// uncertain foreground reply. Only plain identifiers are carried; the
@@ -259,14 +64,6 @@ fn partial_unknown_cause(reply: &Value) -> String {
         (None, Some(unavailable)) => format!(" (unavailable: {unavailable})"),
         (None, None) => String::new(),
     }
-}
-
-pub(crate) fn unknown_dispatch(error: anyhow::Error, acknowledged_phases: u32) -> anyhow::Error {
-    DispatchUnknown {
-        acknowledged_phases,
-        detail: error.to_string(),
-    }
-    .into()
 }
 
 pub fn enabled() -> bool {
@@ -338,49 +135,6 @@ impl InputProtocol {
         })
     }
 }
-
-/// Coordinates are window-local logical units. Hyprland's existing capture()
-/// normalizes physical buffers to logical dimensions; tool routes undo only
-/// the later preview resize (or zoom), so no additional scale division belongs
-/// here. TARGET bounds and revision remain authoritative at dispatch.
-pub enum Action {
-    Activate,
-    TextKey {
-        keycode: u32,
-        shift: bool,
-    },
-    Click {
-        x: f64,
-        y: f64,
-        button: u32,
-        count: usize,
-    },
-    Key {
-        key: String,
-        modifiers: Vec<String>,
-    },
-    Scroll {
-        point: Option<(f64, f64)>,
-        direction: String,
-        amount: usize,
-    },
-    Drag {
-        from: (f64, f64),
-        to: (f64, f64),
-        duration_ms: u64,
-    },
-    /// Pointer enter and motion on the lane's agent seat, no button. The lane
-    /// keeps passive pointer focus there, so hover state persists. Background
-    /// only, and only when the plugin's HELLO advertises `hover`.
-    Hover {
-        x: f64,
-        y: f64,
-    },
-}
-
-/// The refusal for a hover the connected plugin cannot perform. Plugins built
-/// before `HOVER` existed omit `hover` from HELLO; nothing is sent.
-pub(crate) const HOVER_UNSUPPORTED: &str = "hover_unsupported";
 
 struct Client {
     socket: socket2::Socket,
@@ -877,16 +631,19 @@ impl Action {
                 format!("CLICK {prefix} {x} {y} {button} {count}")
             }
             Self::Key { key, modifiers } => {
-                let keycode = super::text_keys::key_to_evdev(key)
+                let keycode = key_to_evdev(key)
                     .context("key has no evdev mapping; Unicode text is unsupported")?;
                 let mut mask = 0;
                 for modifier in modifiers {
-                    mask |= match modifier.to_ascii_lowercase().as_str() {
-                        "shift" => 1,
-                        "ctrl" | "control" => 2,
-                        "alt" | "option" => 4,
-                        "super" | "meta" | "cmd" | "command" | "win" => 8,
-                        _ => bail!("unsupported modifier"),
+                    let named = match modifier.to_ascii_lowercase().as_str() {
+                        "option" => Some(Modifier::Alt),
+                        name => Modifier::named(name),
+                    };
+                    mask |= match named.context("unsupported modifier")? {
+                        Modifier::Shift => 1,
+                        Modifier::Ctrl => 2,
+                        Modifier::Alt => 4,
+                        Modifier::Logo => 8,
                     };
                 }
                 format!("KEY {prefix} {keycode} {mask}")
@@ -899,13 +656,9 @@ impl Action {
                 let (x, y) = (*position).unwrap_or((width / 2.0, height / 2.0));
                 point(x, y)?;
                 ensure!((1..=100).contains(amount), "unsupported scroll amount");
-                let (axis, sign) = match direction.as_str() {
-                    "up" => (0, -1),
-                    "down" => (0, 1),
-                    "left" => (1, -1),
-                    "right" => (1, 1),
-                    _ => bail!("unsupported scroll direction"),
-                };
+                let (axis, sign) = super::pointer::wheel(direction)
+                    .map_err(|_| anyhow::anyhow!("unsupported scroll direction"))?;
+                let axis = u32::from(axis);
                 let value = *amount as i32 * 10 * sign;
                 format!("SCROLL {prefix} {x} {y} {axis} {value}")
             }
@@ -1037,216 +790,17 @@ pub fn cleanup_runtime(prefix: &str) {
     }
 }
 
-/// Only same-lifecycle actions serialize. Independent authenticated sessions
-/// use independent sockets/seats and may overlap. Never retry unknown effects.
-pub(crate) fn execute(
-    owner: Option<String>,
-    pid: u32,
-    address: u64,
-    action: Action,
-    cancellation: ActionCancellation,
-) -> Result<Value> {
-    execute_with_started(owner, pid, address, action, None, cancellation)
-}
-
-pub(crate) fn execute_with_started(
-    owner: Option<String>,
-    pid: u32,
-    address: u64,
-    action: Action,
-    started: Option<tokio::sync::oneshot::Sender<()>>,
-    cancellation: ActionCancellation,
-) -> Result<Value> {
-    execute_routed(
-        owner,
-        pid,
-        address,
-        action,
-        started,
-        cancellation,
-        DeliveryRoute::Background,
-    )
-}
-
-pub(crate) fn execute_foreground(
-    owner: Option<String>,
-    pid: u32,
-    address: u64,
-    action: Action,
-    cancellation: ActionCancellation,
-) -> Result<Value> {
-    execute_foreground_with_started(owner, pid, address, action, None, cancellation)
-}
-
-pub(crate) fn execute_foreground_with_started(
-    owner: Option<String>,
-    pid: u32,
-    address: u64,
-    action: Action,
-    started: Option<tokio::sync::oneshot::Sender<()>>,
-    cancellation: ActionCancellation,
-) -> Result<Value> {
-    execute_routed(
-        owner,
-        pid,
-        address,
-        action,
-        started,
-        cancellation,
-        DeliveryRoute::Foreground,
-    )
-}
-
-fn execute_routed(
-    owner: Option<String>,
-    pid: u32,
-    address: u64,
-    action: Action,
-    started: Option<tokio::sync::oneshot::Sender<()>>,
-    cancellation: ActionCancellation,
-    route: DeliveryRoute,
-) -> Result<Value> {
-    execute_actions_routed(
-        owner,
-        (pid, address),
-        vec![action],
-        started,
-        cancellation,
-        route,
-        false,
-    )
-}
-
-pub(crate) fn execute_foreground_text(
-    owner: Option<String>,
-    pid: u32,
-    address: u64,
-    text: &str,
-    cancellation: ActionCancellation,
-) -> Result<Value> {
-    execute_text_routed(
-        owner,
-        pid,
-        address,
-        text,
-        cancellation,
-        DeliveryRoute::Foreground,
-    )
-}
-
-pub(crate) fn execute_background_text(
-    owner: Option<String>,
-    pid: u32,
-    address: u64,
-    text: &str,
-    cancellation: ActionCancellation,
-) -> Result<Value> {
-    execute_text_routed(
-        owner,
-        pid,
-        address,
-        text,
-        cancellation,
-        DeliveryRoute::Background,
-    )
-}
-
-pub(crate) fn execute_scroll(
-    owner: Option<String>,
-    pid: u32,
-    address: u64,
-    actions: Vec<Action>,
-    cancellation: ActionCancellation,
-) -> Result<Value> {
-    execute_scroll_routed(
-        owner,
-        pid,
-        address,
-        actions,
-        cancellation,
-        DeliveryRoute::Background,
-    )
-}
-
-pub(crate) fn execute_foreground_scroll(
-    owner: Option<String>,
-    pid: u32,
-    address: u64,
-    actions: Vec<Action>,
-    cancellation: ActionCancellation,
-) -> Result<Value> {
-    execute_scroll_routed(
-        owner,
-        pid,
-        address,
-        actions,
-        cancellation,
-        DeliveryRoute::Foreground,
-    )
-}
-
-/// One packet keeps the single-action reply; several run as a paced sequence
-/// whose `delivered_count` counts acknowledged wheel packets, not detents.
-fn execute_scroll_routed(
-    owner: Option<String>,
-    pid: u32,
-    address: u64,
-    actions: Vec<Action>,
-    cancellation: ActionCancellation,
-    route: DeliveryRoute,
-) -> Result<Value> {
-    ensure!(
-        !actions.is_empty() && actions.iter().all(|a| matches!(a, Action::Scroll { .. })),
-        "scroll requires wheel actions"
-    );
-    let sequence = actions.len() > 1;
-    execute_actions_routed(
-        owner,
-        (pid, address),
-        actions,
-        None,
-        cancellation,
-        route,
-        sequence,
-    )
-}
-
-fn execute_text_routed(
-    owner: Option<String>,
-    pid: u32,
-    address: u64,
-    text: &str,
-    cancellation: ActionCancellation,
-    route: DeliveryRoute,
-) -> Result<Value> {
-    let actions = text_actions(text)?;
-    ensure!(
-        !actions.is_empty(),
-        "{} text must not be empty",
-        route.mode()
-    );
-    execute_actions_routed(
-        owner,
-        (pid, address),
-        actions,
-        None,
-        cancellation,
-        route,
-        true,
-    )
-}
-
 /// `target` is the exact (pid, Hyprland window address) the actions go to.
-fn execute_actions_routed(
+pub(super) fn execute(
     owner: Option<String>,
     target: (u32, u64),
-    actions: Vec<Action>,
+    input: Input,
+    route: DeliveryRoute,
     started: Option<tokio::sync::oneshot::Sender<()>>,
     cancellation: ActionCancellation,
-    route: DeliveryRoute,
-    text: bool,
 ) -> Result<Value> {
     let (pid, address) = target;
+    let Input { actions, paced } = input;
     cancellation.check()?;
     // Resolved before the client lock, so that a scan never runs under it.
     let instance_dir = input_dir().context("Hyprland isolated input is unavailable")?;
@@ -1298,7 +852,7 @@ fn execute_actions_routed(
         .context("missing input connection")?
         .cancellation = cancellation;
     let mut value =
-        dispatch_actions_in_slot(&mut slot, actions, started, route, text, Client::attest)?;
+        dispatch_actions_in_slot(&mut slot, actions, started, route, paced, Client::attest)?;
     if admission == Admission::User {
         value["admission"] = json!("user");
     }
@@ -1469,6 +1023,7 @@ fn terminal_connection_result(value: &Value) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::agent_seat::{scroll_actions, text_actions};
     use super::*;
     use std::cell::Cell;
     use std::os::fd::FromRawFd;
@@ -3623,7 +3178,7 @@ mod tests {
             !session::is_session_ended(sid),
             "cleanup still waits for the guard"
         );
-        drop(client); // execute_with_started drops exactly this connection on error.
+        drop(client); // execute drops exactly this connection on error.
         let mut byte = [0u8];
         assert_eq!(
             unsafe { libc::recv(peer.as_raw_fd(), byte.as_mut_ptr().cast(), 1, 0) },

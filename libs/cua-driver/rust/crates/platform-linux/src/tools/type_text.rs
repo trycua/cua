@@ -12,20 +12,23 @@ use crate::type_text_readback::{
     type_text_key_events_verdict_result, type_text_structured, type_text_verdict_result,
     AxTypeContext,
 };
+use crate::wayland::gate::{self, InputGate};
 
 use super::impl_::{
     announce_keyboard_target, atspi_text_outcome_unknown, atspi_up, atspi_write,
     attach_focus_guard, background_keyboard_refusal, background_virtual_text, focus_by_pixel,
-    focus_hyprland_foreground, focus_nested_inject_target, foreground_hyprland_refusal,
-    foreground_structured, hyprland_foreground, hyprland_input_result, inject_terminal_input,
-    input_error_result, is_chromium_embedder, is_popup_keyboard_grab, is_terminal_process,
-    is_webkitgtk_embedder, isolated_hyprland_background, isolated_hyprland_refusal,
-    isolated_hyprland_result, isolated_hyprland_task_error,
+    focus_nested_inject_target, foreground_structured, inject_terminal_input, input_error_result,
+    is_chromium_embedder, is_popup_keyboard_grab, is_terminal_process, is_webkitgtk_embedder,
     keys_refused_for_focused_app_while_action_runs, position_named_session_keyboard_cursor,
     prove_token_element, refuse_if_disabled, resolve_cursor_key, spawn_blocking_bounded,
-    spawn_isolated_hyprland, stale_observed_element, text_typing_budget,
-    unavailable_chromium_background, unavailable_wayland_focused_input_background,
-    unavailable_webkit_keyboard_background, with_cleanup_warning, KeyRoute,
+    stale_observed_element, text_typing_budget, unavailable_chromium_background,
+    unavailable_wayland_focused_input_background, unavailable_webkit_keyboard_background,
+    with_cleanup_warning, KeyRoute,
+};
+use super::seat_input;
+use crate::wayland::agent_seat::{
+    DeliveryRoute::{Background, Foreground},
+    Input,
 };
 
 /// What the Qt5 synthetic-focus workaround did: the AT-SPI write's own
@@ -147,14 +150,14 @@ fn bounded_step(req: crate::input::Request<'_>, cap: std::time::Duration) -> std
         .saturating_duration_since(std::time::Instant::now())
 }
 
-struct KwinReadbackHost<'a> {
+struct GatedReadbackHost<'a> {
     req: crate::input::Request<'a>,
-    window_id: u64,
+    gate: &'a dyn InputGate,
     object_ref: &'a crate::atspi::native::ObjectRef,
     deadline: std::time::Instant,
 }
 
-impl cua_driver_core::typed_text::ReadbackHost for KwinReadbackHost<'_> {
+impl cua_driver_core::typed_text::ReadbackHost for GatedReadbackHost<'_> {
     fn remaining(&mut self) -> std::time::Duration {
         self.deadline
             .saturating_duration_since(std::time::Instant::now())
@@ -165,11 +168,8 @@ impl cua_driver_core::typed_text::ReadbackHost for KwinReadbackHost<'_> {
     }
 
     fn still_focused(&mut self, timeout: std::time::Duration) -> bool {
-        crate::wayland::kwin_gate::holds_focus_for(
-            self.req,
-            self.window_id,
-            timeout.min(crate::kwin_input_ready::CLIENT_PROBE_STEP_TIMEOUT),
-        )
+        self.gate
+            .keeps_keyboard(self.req, timeout.min(gate::CLIENT_PROBE_STEP_TIMEOUT))
     }
 
     fn sleep(&mut self, duration: std::time::Duration) {
@@ -177,33 +177,49 @@ impl cua_driver_core::typed_text::ReadbackHost for KwinReadbackHost<'_> {
     }
 }
 
-/// Wait for a KWin foreground keystroke sequence to be observed by the input
-/// gate and (when a writable editable was snapshotted before typing) reflected
-/// in AT-SPI while `window_id` still holds focus, before the prior window is
+/// The accessible frame of a window that takes keys only inside its input
+/// gate. Resolved before activation, so the shared focus tracker is subscribed
+/// before the compositor sends the focus event.
+fn gated_frame(
+    req: crate::input::Request<'_>,
+    pid: u32,
+    window_id: u64,
+) -> Option<crate::atspi::native::ObjectRef> {
+    crate::atspi::window_frame(
+        pid,
+        window_id,
+        bounded_step(req, gate::FRAME_RESOLVE_BUDGET),
+    )
+}
+
+/// Wait for a gated keystroke sequence to be observed by the input gate and
+/// (when a writable editable was snapshotted before typing) reflected in
+/// AT-SPI while the window still holds focus, before the prior window is
 /// restored.
-fn verify_kwin_typed(
+fn verify_gated_typing(
     req: crate::input::Request<'_>,
     window_id: u64,
     text: &str,
     target: Option<&crate::atspi::WrittenEditable>,
     frame: Option<&crate::atspi::native::ObjectRef>,
 ) -> anyhow::Result<ReadbackVerdict> {
-    use crate::kwin_input_ready::{
+    use cua_driver_core::typed_text::poll_readback_guarded;
+    use gate::{
         format_focus_lost_after_send, GateDrain, KEY_READBACK_BUDGET, POST_SEND_SYNC_TIMEOUT,
     };
-    use cua_driver_core::typed_text::poll_readback_guarded;
-    match crate::wayland::kwin_gate::drain_expected_input(req, window_id) {
+    let gate = gate::armed(req, window_id)?;
+    match gate.drain(req) {
         GateDrain::Ready => {}
         GateDrain::Dropped | GateDrain::Incomplete => {
-            // `kwin_gate::gated` disarms right after this body returns and
-            // reports `input_interrupted` or `input_unverified` from the gate.
+            // The gate is disarmed right after this body returns and reports
+            // `input_interrupted` or `input_unverified` itself.
             return Ok(ReadbackVerdict::Unverifiable);
         }
     }
     if let Some(written) = target {
-        let mut host = KwinReadbackHost {
+        let mut host = GatedReadbackHost {
             req,
-            window_id,
+            gate,
             object_ref: &written.object_ref,
             deadline: req.deadline(KEY_READBACK_BUDGET),
         };
@@ -221,7 +237,7 @@ fn verify_kwin_typed(
     // perform one bounded state query so the client's main loop completes a
     // round-trip before focus is restored, without a blind sleep.
     if let Some(frame) = frame {
-        crate::atspi::sync_kwin_frame(frame, bounded_step(req, POST_SEND_SYNC_TIMEOUT));
+        crate::atspi::sync_frame(frame, bounded_step(req, POST_SEND_SYNC_TIMEOUT));
     }
     Ok(ReadbackVerdict::Unverifiable)
 }
@@ -280,8 +296,8 @@ fn type_text_routes_isolated_background_before_generic_wayland_refusal() {
         .unwrap()
         .1;
     let isolated = invoke
-        .find("isolated_hyprland_background(delivery)")
-        .expect("type_text must select isolated Hyprland background delivery");
+        .find("seat == Some(Background)")
+        .expect("type_text must select agent-seat background delivery");
     let generic = invoke
         .find("unavailable_wayland_focused_input_background")
         .expect("type_text must retain the generic Wayland refusal");
@@ -289,7 +305,7 @@ fn type_text_routes_isolated_background_before_generic_wayland_refusal() {
         isolated < generic,
         "the plugin route must run before the generic focused-input refusal"
     );
-    assert!(invoke.contains("execute_background_text"));
+    assert!(invoke.contains("Input::text(&text, Background)"));
 }
 
 #[cfg(test)]
@@ -384,38 +400,21 @@ impl super::backend::Native {
             return refusal;
         }
 
-        if isolated_hyprland_background(delivery) && resolved_elem_idx.is_none() && point.is_none()
-        {
+        let seat = seat_input::route(delivery);
+        if seat == Some(Background) && resolved_elem_idx.is_none() && point.is_none() {
             if xid_opt.is_none() {
-                return isolated_hyprland_refusal(
+                return seat_input::refusal(
+                    Background,
                     "an exact window_id is required for isolated text",
                 );
             }
-            match crate::wayland::hyprland_input::text_actions(&text) {
-                Ok(actions) if !actions.is_empty() => {}
-                Ok(_) => return isolated_hyprland_refusal("background text must not be empty"),
-                Err(error) => return isolated_hyprland_refusal(error.to_string()),
-            }
+            let input = match Input::text(&text, Background) {
+                Ok(input) => input,
+                Err(error) => return seat_input::refusal(Background, error.to_string()),
+            };
             position_named_session_keyboard_cursor(&self.state, &call, pid, xid, None, None, true)
                 .await;
-            let owner = call.named_cursor().map(str::to_owned);
-            let (_cancellation, dispatch) =
-                match spawn_isolated_hyprland(&call, move |cancellation| {
-                    crate::wayland::hyprland_input::execute_background_text(
-                        owner,
-                        pid,
-                        xid,
-                        &text,
-                        cancellation,
-                    )
-                }) {
-                    Ok(dispatch) => dispatch,
-                    Err(refusal) => return refusal,
-                };
-            return match dispatch.await {
-                Ok(result) => isolated_hyprland_result(result),
-                Err(error) => isolated_hyprland_task_error(error, false),
-            };
+            return seat_input::send(&call, pid, xid, Background, move || Ok(input)).await;
         }
         if let Some(refusal) = unavailable_chromium_background(pid, delivery) {
             return refusal;
@@ -426,9 +425,9 @@ impl super::backend::Native {
             }
         }
 
-        if hyprland_foreground(delivery) {
+        if seat == Some(Foreground) {
             if xid_opt.is_none() {
-                return foreground_hyprland_refusal("an exact window_id is required");
+                return seat_input::refusal(Foreground, "an exact window_id is required");
             }
             // Native editables retain their verifiable, addressed AT-SPI route.
             if !is_chromium_embedder(pid) && !is_webkitgtk_embedder(pid) {
@@ -473,13 +472,12 @@ impl super::backend::Native {
                     }
                 }
             }
-            match crate::wayland::hyprland_input::text_actions(&text) {
-                Ok(actions) if !actions.is_empty() => {}
-                Ok(_) => return foreground_hyprland_refusal("foreground text must not be empty"),
-                Err(error) => return foreground_hyprland_refusal(error.to_string()),
-            }
+            let input = match Input::text(&text, Foreground) {
+                Ok(input) => input,
+                Err(error) => return seat_input::refusal(Foreground, error.to_string()),
+            };
             if let Err(error) =
-                focus_hyprland_foreground(&self.state, &call, pid, xid, token.clone(), point).await
+                seat_input::focus(&self.state, &call, pid, xid, token.clone(), point).await
             {
                 return error;
             }
@@ -499,34 +497,7 @@ impl super::backend::Native {
             } else {
                 announce_keyboard_target(&call, pid, xid, token.clone(), point).await;
             }
-            let owner = call.named_cursor().map(str::to_owned);
-            let (_cancellation, dispatch) =
-                match spawn_isolated_hyprland(&call, move |cancellation| {
-                    crate::wayland::hyprland_input::execute_foreground_text(
-                        owner,
-                        pid,
-                        xid,
-                        &text,
-                        cancellation,
-                    )
-                }) {
-                    Ok(dispatch) => dispatch,
-                    Err(_) => {
-                        return foreground_hyprland_refusal(
-                            "authenticated admitted lifecycle required",
-                        )
-                    }
-                };
-            return hyprland_input_result(
-                match dispatch.await {
-                    Ok(result) => result,
-                    Err(error) => Err(crate::wayland::hyprland_input::unknown_dispatch(
-                        error.into(),
-                        0,
-                    )),
-                },
-                true,
-            );
+            return seat_input::send(&call, pid, xid, Foreground, move || Ok(input)).await;
         }
 
         position_named_session_keyboard_cursor(
@@ -655,16 +626,8 @@ impl super::backend::Native {
                     "type_text",
                     text_typing_budget(&text_w) + paced_extra(text_w.chars().count(), pacing),
                     move |req| {
-                        let kwin_target = crate::wayland::is_kwin_window(xid);
-                        let kwin_frame = kwin_target
-                            .then(|| {
-                                crate::atspi::kwin_window_frame(
-                                    pid,
-                                    xid,
-                                    bounded_step(req, crate::kwin_input_ready::FRAME_RESOLVE_BUDGET),
-                                )
-                            })
-                            .flatten();
+                        let gated = gate::required(xid);
+                        let frame = gated.then(|| gated_frame(req, pid, xid)).flatten();
                         crate::interaction::with_target_foreground(req,
                             pid,
                             xid,
@@ -675,17 +638,15 @@ impl super::backend::Native {
                                         "AT-SPI Component.GrabFocus returned false for element {idx}"
                                     );
                                 }
-                                if kwin_target {
-                                    crate::wayland::kwin_gate::confirm_keyboard_ready(req,
-                                        xid,
-                                        kwin_frame.as_ref(),
-                                    )?;
-                                    crate::wayland::kwin_gate::ensure_still_focused(req, xid)?;
+                                if gated {
+                                    let gate = gate::armed(req, xid)?;
+                                    gate.confirm_keyboard_ready(req, frame.as_ref())?;
+                                    gate.holds(req)?;
                                 }
                                 let route = wayland_focused_paced(req, &text_w, pacing)?;
-                                if kwin_target && !text_w.is_empty() {
+                                if gated && !text_w.is_empty() {
                                     let verdict =
-                                        verify_kwin_typed(req, xid, &text_w, None, kwin_frame.as_ref())?;
+                                        verify_gated_typing(req, xid, &text_w, None, frame.as_ref())?;
                                     return Ok((route, Some(verdict)));
                                 }
                                 Ok((route, None))
@@ -781,19 +742,8 @@ impl super::backend::Native {
                 "type_text",
                 text_typing_budget(&text_w) + paced_extra(text_w.chars().count(), pacing),
                 move |req| {
-                    let kwin_target = crate::wayland::is_kwin_window(xid);
-                    // Resolve the unique AT-SPI frame before activation so the
-                    // shared focus tracker is subscribed before KWin sends the
-                    // focus-enter event.
-                    let kwin_frame = kwin_target
-                        .then(|| {
-                            crate::atspi::kwin_window_frame(
-                                pid,
-                                xid,
-                                bounded_step(req, crate::kwin_input_ready::FRAME_RESOLVE_BUDGET),
-                            )
-                        })
-                        .flatten();
+                    let gated = gate::required(xid);
+                    let frame = gated.then(|| gated_frame(req, pid, xid)).flatten();
                     crate::interaction::with_target_foreground(
                         req,
                         pid,
@@ -808,26 +758,20 @@ impl super::backend::Native {
                                     );
                                 }
                             }
-                            if kwin_target {
-                                crate::wayland::kwin_gate::confirm_keyboard_ready(
-                                    req,
-                                    xid,
-                                    kwin_frame.as_ref(),
-                                )?;
+                            if gated {
+                                gate::armed(req, xid)?
+                                    .confirm_keyboard_ready(req, frame.as_ref())?;
                             }
-                            let readback_target = if kwin_target
+                            let readback_target = if gated
                                 && !chromium_or_webkit
                                 && cua_driver_core::typed_text::supports_key_readback(&text_w)
                             {
-                                let budget = bounded_step(
-                                    req,
-                                    crate::kwin_input_ready::FOCUS_SNAPSHOT_BUDGET,
-                                );
+                                let budget = bounded_step(req, gate::FOCUS_SNAPSHOT_BUDGET);
                                 match &element {
                                     Some(element) => crate::atspi::snapshot_token_editable(
                                         element, &text_w, budget,
                                     ),
-                                    None => kwin_frame.as_ref().and_then(|frame| {
+                                    None => frame.as_ref().and_then(|frame| {
                                         crate::atspi::snapshot_focused_editable_in_frame(
                                             frame, &text_w, budget,
                                         )
@@ -836,17 +780,17 @@ impl super::backend::Native {
                             } else {
                                 None
                             };
-                            if kwin_target {
-                                crate::wayland::kwin_gate::ensure_still_focused(req, xid)?;
+                            if gated {
+                                gate::armed(req, xid)?.holds(req)?;
                             }
                             let route = wayland_focused_paced(req, &text_w, pacing)?;
-                            if kwin_target && !text_w.is_empty() {
-                                let verdict = verify_kwin_typed(
+                            if gated && !text_w.is_empty() {
+                                let verdict = verify_gated_typing(
                                     req,
                                     xid,
                                     &text_w,
                                     readback_target.as_ref(),
-                                    kwin_frame.as_ref(),
+                                    frame.as_ref(),
                                 )?;
                                 return Ok((route, Some(verdict)));
                             }

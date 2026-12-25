@@ -28,7 +28,6 @@
 //! character there whatever the input route.
 
 use std::fs::File;
-use std::io::{Seek, SeekFrom, Write};
 use std::ops::RangeInclusive;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::FileExt;
@@ -42,10 +41,11 @@ use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum
 
 use super::super::text_keys::{
     chromium_receives, evdev_in, find_key, level_mods, refused, text_sym, with_line_feeds, xkb1,
-    Xkb1, CHROMIUM_CODES,
+    Modifier, Xkb1, CHROMIUM_CODES,
 };
 use super::super::virtual_keyboard::protocol::zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1;
 use super::super::virtual_keyboard::protocol::zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1;
+use super::super::virtual_keyboard::{keymap_file, KEY_PRESSED, KEY_RELEASED};
 
 /// The whole call's budget: setup, then this much per key.
 const CALL_BASE: Duration = Duration::from_secs(3);
@@ -57,9 +57,6 @@ pub fn call_budget(keys: usize) -> Duration {
     CALL_BASE + PER_KEY * u32::try_from(keys).unwrap_or(u32::MAX)
 }
 const MAX_KEYMAP: u32 = 1024 * 1024;
-
-const KEY_RELEASED: u32 = 0;
-const KEY_PRESSED: u32 = 1;
 
 // ── Planning ─────────────────────────────────────────────────────────────────
 
@@ -298,15 +295,8 @@ fn inert(map: &xkb::Keymap, code: xkb::Keycode) -> bool {
 }
 
 fn compile(map: &str) -> Result<xkb::Keymap> {
-    let context =
-        xkb::Context::new(xkb::CONTEXT_NO_DEFAULT_INCLUDES | xkb::CONTEXT_NO_ENVIRONMENT_NAMES);
-    xkb::Keymap::new_from_string(
-        &context,
-        map.to_owned(),
-        xkb::KEYMAP_FORMAT_TEXT_V1,
-        xkb::KEYMAP_COMPILE_NO_FLAGS,
-    )
-    .ok_or_else(|| refused("niri supplied a keymap libxkbcommon cannot compile"))
+    xkb::Keymap::compile(map)
+        .ok_or_else(|| refused("niri supplied a keymap libxkbcommon cannot compile"))
 }
 
 /// The key and modifiers that type `sym` in layout `group`. A virtual keyboard
@@ -328,7 +318,7 @@ fn find(xkb: &Xkb1, map: &xkb::Keymap, group: u32, sym: xkb::Keysym) -> Option<K
 /// `modifiers` held: in the active layout `group`, or else in the first other
 /// layout that has it, so `ctrl+c` still copies while a layout without Latin
 /// letters is active.
-fn plan_key(xkb: &Xkb1, map: &str, group: u32, modifiers: &[String], name: &str) -> Result<Key> {
+fn plan_key(xkb: &Xkb1, map: &str, group: u32, modifiers: &[Modifier], name: &str) -> Result<Key> {
     let keymap = compile(map)?;
     let sym = [xkb::KEYSYM_NO_FLAGS, xkb::KEYSYM_CASE_INSENSITIVE]
         .into_iter()
@@ -343,13 +333,7 @@ fn plan_key(xkb: &Xkb1, map: &str, group: u32, modifiers: &[String], name: &str)
         })
         .ok_or_else(|| refused(format!("key {name:?} is in no layout of niri's keymap")))?;
     for modifier in modifiers {
-        let name = match modifier.as_str() {
-            "ctrl" => xkb::MOD_NAME_CTRL,
-            "shift" => xkb::MOD_NAME_SHIFT,
-            "alt" => xkb::MOD_NAME_ALT,
-            "logo" => xkb::MOD_NAME_LOGO,
-            other => return Err(refused(format!("unsupported modifier {other:?}"))),
-        };
+        let name = modifier.in_keymap();
         key.modifiers |= 1_u32
             .checked_shl(keymap.mod_get_index(name))
             .ok_or_else(|| refused(format!("niri's keymap has no {name} modifier")))?;
@@ -378,14 +362,13 @@ pub(in crate::wayland) fn type_text(
     outcome(sent, total, typed, finished)
 }
 
-/// Press the key `name` (an X keysym name) with `modifiers` (`ctrl`,
-/// `shift`, `alt`, `logo`) held, into the niri window that has keyboard
+/// Press the key `name` (an X keysym name) with `modifiers` held, into the niri window that has keyboard
 /// focus, which must be `expected` when the caller activated one. The
 /// modifiers are held through the keyboard's modifier state.
 pub(in crate::wayland) fn press(
     req: crate::input::Request<'_>,
     expected: Option<u64>,
-    modifiers: &[String],
+    modifiers: &[Modifier],
     name: &str,
 ) -> Result<()> {
     let (_, sent, typed, finished) = run_session(req, expected, 1, |xkb, map, group| {
@@ -708,21 +691,6 @@ impl Strokes for Keyboard<'_> {
     }
 }
 
-fn keymap_file(map: &str) -> Result<File> {
-    let name = std::ffi::CString::new("cua-driver-niri-keymap")?;
-    // SAFETY: memfd_create with a valid C string; the fd is owned below.
-    let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    // SAFETY: fd is a freshly created, owned memfd.
-    let mut file = unsafe { <File as std::os::fd::FromRawFd>::from_raw_fd(fd) };
-    file.write_all(map.as_bytes())?;
-    file.write_all(&[0])?;
-    file.seek(SeekFrom::Start(0))?;
-    Ok(file)
-}
-
 fn read_keymap(fd: OwnedFd, size: u32) -> Result<Keymap, String> {
     if size == 0 || size > MAX_KEYMAP {
         return Err(format!(
@@ -972,10 +940,10 @@ mod tests {
 
     #[test]
     fn a_chord_goes_out_on_the_layouts_key_with_its_modifier() {
-        let copy = plan_key(xkb1().unwrap(), US_DE, 0, &["ctrl".into()], "c").unwrap();
+        let copy = plan_key(xkb1().unwrap(), US_DE, 0, &[Modifier::Ctrl], "c").unwrap();
         assert_eq!((copy.code, copy.modifiers, copy.group), (46, ctrl(), 0));
         // German has Z where US has Y.
-        let undo = plan_key(xkb1().unwrap(), US_DE, 1, &["ctrl".into()], "z").unwrap();
+        let undo = plan_key(xkb1().unwrap(), US_DE, 1, &[Modifier::Ctrl], "z").unwrap();
         assert_eq!((undo.code, undo.group), (21, 1));
         let enter = plan_key(xkb1().unwrap(), US_DE, 0, &[], "Return").unwrap();
         assert_eq!((enter.code, enter.modifiers), (ENTER, 0));
@@ -989,17 +957,13 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_key_or_modifier_refuses() {
-        for error in [
-            plan_key(xkb1().unwrap(), US_DE, 0, &[], "NoSuchKey").unwrap_err(),
-            plan_key(xkb1().unwrap(), US_DE, 0, &["hyper".into()], "a").unwrap_err(),
-        ] {
-            assert_eq!(
-                crate::input::foreground::error_code(&error),
-                Some(crate::input::foreground::CODE_UNAVAILABLE),
-                "{error}"
-            );
-        }
+    fn an_unknown_key_refuses() {
+        let error = plan_key(xkb1().unwrap(), US_DE, 0, &[], "NoSuchKey").unwrap_err();
+        assert_eq!(
+            crate::input::foreground::error_code(&error),
+            Some(crate::input::foreground::CODE_UNAVAILABLE),
+            "{error}"
+        );
     }
 
     #[derive(Default)]

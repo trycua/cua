@@ -4,9 +4,9 @@
 //! The desktop's logical layout as the active compositor reports it, and the
 //! space virtual-pointer coordinates are mapped into.
 
+use super::compositor::{owner, owner_route};
 use super::frame::{DesktopFrame, DesktopSnapshot};
-use super::{hyprland, is_wayland, logical_layout, niri, umbriel_ipc};
-use crate::routes::Backend;
+use super::{is_wayland, logical_layout};
 
 /// How one desktop-scope action is addressed: desktop-frame points (from
 /// `get_desktop_state`) convert to layout coordinates, and the virtual pointer
@@ -15,31 +15,26 @@ use crate::routes::Backend;
 #[derive(Clone, Debug, Default)]
 pub struct DesktopInputSpace {
     pub(super) snapshot: Option<DesktopSnapshot>,
-    kwin_distorted: Option<logical_layout::DistortedCapture>,
+    distorted: Option<logical_layout::DistortedCapture>,
 }
 
 impl DesktopInputSpace {
     pub fn current() -> anyhow::Result<Self> {
-        let snapshot = match ipc_layout_backend() {
-            Some(Backend::Hyprland) => hyprland::desktop_snapshot()?,
-            Some(Backend::Niri) => niri::desktop_snapshot()?,
-            Some(Backend::Umbriel) => umbriel_ipc::desktop_snapshot()?,
-            _ => {
-                let Some(layout) = logical_desktop_layout()? else {
-                    return Ok(Self::default());
-                };
-                return Ok(Self {
-                    snapshot: Some(DesktopSnapshot {
-                        frame: layout.frame,
-                        pointer: None,
-                    }),
-                    kwin_distorted: layout.distorted,
-                });
-            }
+        if let Some(owner) = owner() {
+            return Ok(Self {
+                snapshot: Some(owner.desktop_snapshot()?),
+                distorted: None,
+            });
+        }
+        let Some(layout) = logical_desktop_layout()? else {
+            return Ok(Self::default());
         };
         Ok(Self {
-            snapshot: Some(snapshot),
-            kwin_distorted: None,
+            snapshot: Some(DesktopSnapshot {
+                frame: layout.frame,
+                pointer: None,
+            }),
+            distorted: layout.distorted,
         })
     }
 
@@ -64,30 +59,15 @@ impl DesktopInputSpace {
                 || snapshot.frame.output_contains_layout(layout_x, layout_y),
             "desktop point ({x}, {y}) is not on a powered monitor in the current layout; call get_desktop_state again"
         );
-        if let Some(distorted) = &self.kwin_distorted {
+        if let Some(distorted) = &self.distorted {
             distorted.admit(&snapshot.frame, (x, y), (layout_x, layout_y))?;
         }
         Ok((layout_x, layout_y))
     }
 }
 
-/// The three IPC compositors resolve output names and origins themselves.
-/// Mutter and KWin expose logical rectangles through xdg-output.
-fn ipc_layout_backend() -> Option<Backend> {
-    if !is_wayland() {
-        return None;
-    }
-    if hyprland::is_session() {
-        Some(Backend::Hyprland)
-    } else if niri::is_session() {
-        Some(Backend::Niri)
-    } else if umbriel_ipc::is_session() {
-        Some(Backend::Umbriel)
-    } else {
-        None
-    }
-}
-
+/// The layout from the compositor's own IPC, else the logical rectangles
+/// Mutter and KWin expose through xdg-output.
 pub(crate) fn desktop_layout() -> anyhow::Result<Option<logical_layout::DesktopLayout>> {
     match ipc_layout()? {
         None if is_wayland() => logical_layout::desktop_layout(),
@@ -96,22 +76,10 @@ pub(crate) fn desktop_layout() -> anyhow::Result<Option<logical_layout::DesktopL
 }
 
 pub(crate) fn ipc_layout() -> anyhow::Result<Option<logical_layout::DesktopLayout>> {
-    let Some(backend) = ipc_layout_backend() else {
+    let Some((backend, owner)) = owner_route() else {
         return Ok(None);
     };
-    let (frame, composite) = match backend {
-        Backend::Hyprland => {
-            let plan = hyprland::desktop_capture_plan()?;
-            (plan.frame, plan.composite)
-        }
-        Backend::Niri => {
-            let frame = niri::desktop_snapshot()?.frame;
-            let composite = frame.outputs.len() > 1;
-            (frame, composite)
-        }
-        Backend::Umbriel => (umbriel_ipc::desktop_snapshot()?.frame, true),
-        _ => return Ok(None),
-    };
+    let (frame, composite) = owner.capture_layout()?;
     Ok(Some(logical_layout::DesktopLayout {
         backend,
         frame,
@@ -121,21 +89,18 @@ pub(crate) fn ipc_layout() -> anyhow::Result<Option<logical_layout::DesktopLayou
 }
 
 pub(super) fn logical_desktop_layout() -> anyhow::Result<Option<logical_layout::DesktopLayout>> {
-    if !is_wayland() || ipc_layout_backend().is_some() {
+    if !is_wayland() || owner().is_some() {
         return Ok(None);
     }
     logical_layout::desktop_layout()
 }
 
 pub(crate) fn screen_report() -> anyhow::Result<Option<(DesktopFrame, serde_json::Value)>> {
-    let report = match ipc_layout_backend() {
-        Some(Backend::Hyprland) => hyprland::screen_report()?,
-        Some(Backend::Niri) => niri::screen_report()?,
-        Some(Backend::Umbriel) => umbriel_ipc::screen_report()?,
-        _ if is_wayland() => return logical_layout::screen_report(),
-        _ => return Ok(None),
-    };
-    Ok(Some(report))
+    match owner() {
+        Some(owner) => owner.screen_report().map(Some),
+        None if is_wayland() => logical_layout::screen_report(),
+        None => Ok(None),
+    }
 }
 
 /// Pointer space for `zwlr_virtual_pointer_v1::motion_absolute`, as
@@ -150,12 +115,7 @@ pub(crate) fn screen_report() -> anyhow::Result<Option<(DesktopFrame, serde_json
 pub(super) fn virtual_pointer_space(
     output_mode: (u32, u32),
 ) -> anyhow::Result<(i32, i32, u32, u32)> {
-    let layout = match ipc_layout_backend() {
-        Some(Backend::Hyprland) => hyprland::pointer_space()?,
-        Some(Backend::Niri) => Some(niri::pointer_space()?),
-        Some(Backend::Umbriel) => Some(umbriel_ipc::pointer_space()?),
-        _ => None,
-    };
+    let layout = owner().map_or(Ok(None), |owner| owner.pointer_space())?;
     Ok(select_virtual_pointer_space(output_mode, layout))
 }
 
@@ -202,7 +162,7 @@ mod tests {
                 },
                 pointer: None,
             }),
-            kwin_distorted: None,
+            distorted: None,
         }
     }
 

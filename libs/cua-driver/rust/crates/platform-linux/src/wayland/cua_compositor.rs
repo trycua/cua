@@ -4,12 +4,19 @@
 //! The nested cua-compositor's control socket: input addressed to one surface
 //! without moving focus.
 
+use super::capture::surface_identity_unproven;
+use super::compositor::WaylandCompositor;
 use super::compositor_peer;
 use super::identity::{identity_for, ToplevelIdentity};
+use super::keyboard_route::{Keyboard, KeyboardVia};
 use super::pointer::{evdev_pointer_button, MAX_DRAG_STEPS};
 use super::windows::app_id_for_window;
 use crate::input::Request;
+use crate::routes::Outcome;
 use crate::x11::WindowInfo;
+use anyhow::Context as _;
+use cua_driver_core::image_utils::CapturedImage;
+use std::time::Duration;
 
 // ── Nested cua-compositor injection ────────────────────────────────────────
 //
@@ -90,13 +97,13 @@ pub(super) fn inject_focused_pid(req: Request<'_>) -> anyhow::Result<u32> {
 }
 
 fn inject_scroll_axis(direction: &str) -> anyhow::Result<(u32, f64)> {
-    match direction.to_ascii_lowercase().as_str() {
-        "up" => Ok((0, -15.0)),
-        "down" | "page" => Ok((0, 15.0)),
-        "left" => Ok((1, -15.0)),
-        "right" => Ok((1, 15.0)),
-        _ => anyhow::bail!("unsupported cua-compositor scroll direction {direction:?}"),
+    if direction.eq_ignore_ascii_case("page") {
+        return inject_scroll_axis("down");
     }
+    let (axis, sign) = super::pointer::wheel(direction).map_err(|_| {
+        anyhow::anyhow!("unsupported cua-compositor scroll direction {direction:?}")
+    })?;
+    Ok((u32::from(axis), f64::from(sign) * 15.0))
 }
 
 /// Desktop wheel lines for the nested compositor. The compositor hit-tests
@@ -701,6 +708,56 @@ pub fn inject_drag(
             steps,
         }],
     )
+}
+
+/// The nested cua-compositor as a [`WaylandCompositor`]: its control socket
+/// focuses, types and captures by the process that owns a surface.
+pub(super) struct Adapter;
+
+impl WaylandCompositor for Adapter {
+    fn detect(&self) -> bool {
+        is_inject_mode()
+    }
+
+    fn activate(&self, req: Request<'_>, _id: u64, pid: Option<u32>) -> Outcome<()> {
+        if !is_inject_mode() {
+            return Outcome::NotApplicable;
+        }
+        pid.context(
+            "foreground_unavailable: cua-compositor activation requires a verified target pid",
+        )
+        .and_then(|pid| inject_send(req, &[format!("f {pid}")]))
+        .map(|()| req.pause(Duration::from_millis(60)))
+        .into()
+    }
+
+    fn capture_window(&self, id: u64, pid: Option<u32>) -> Outcome<CapturedImage> {
+        super::cua_compositor_capture::capture(id, pid)
+            .map(CapturedImage::Rgba)
+            .map_err(|error| surface_identity_unproven(id, format!("cua-compositor: {error:#}")))
+            .into()
+    }
+
+    /// Keys and chords for the verified foreground target, so only without a
+    /// window to focus first.
+    fn send_keys(
+        &self,
+        req: Request<'_>,
+        window: Option<u64>,
+        keys: Keyboard<'_>,
+    ) -> Outcome<KeyboardVia> {
+        if window.is_some() || !is_inject_mode() {
+            return Outcome::NotApplicable;
+        }
+        inject_focused_pid(req)
+            .and_then(|pid| match keys {
+                Keyboard::Text(text) => inject_type_text(req, pid, text),
+                Keyboard::Key(key) => inject_press_key(req, pid, key),
+                Keyboard::Chord(keys) => inject_hotkey(req, pid, keys),
+            })
+            .map(|()| KeyboardVia::Compositor)
+            .into()
+    }
 }
 
 #[cfg(test)]

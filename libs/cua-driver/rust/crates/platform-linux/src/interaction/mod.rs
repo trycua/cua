@@ -7,13 +7,13 @@
 //! adapters supply mechanical save, focus and restore steps; X11 supplies
 //! activate and report steps.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 
 use crate::desktop::{Compositor, Desktop};
 use crate::input::{ForegroundOptions, ForegroundReport, Request};
-use cua_driver_core::desktop_state::foreground::{self, identity};
+use cua_driver_core::desktop_state::foreground;
 use cua_driver_core::desktop_state::{DesktopMode, Window};
 use cua_driver_core::screen_lock::{admit, LockScope};
 use cua_driver_core::tool::DesktopLease;
@@ -101,7 +101,6 @@ pub fn with_target_foreground<T>(
     mode: RestoreMode,
     body: impl FnOnce(Request<'_>) -> Result<T>,
 ) -> Result<T> {
-    use crate::wayland::{kwin_helper, niri, shell_helper, sway_ipc, umbriel_ipc};
     let req = Request {
         target: Some(Window { pid, id: window_id }),
         ..req
@@ -117,195 +116,14 @@ pub fn with_target_foreground<T>(
     }
     // Checked again once the target has focus.
     admit_lock(LockScope::TargetBoundInput, None)?;
-    let body = |req: Request<'_>| {
-        if !LockScope::WindowInput.needs_probe() {
-            return body(req);
+    let target = Window { pid, id: window_id };
+    crate::wayland::compositor::with_focus(req, target, |req| {
+        if LockScope::WindowInput.needs_probe() {
+            let focused = crate::wayland::compositor::holds_keyboard(window_id);
+            admit_lock(LockScope::WindowInput, focused)?;
         }
-        let focused = if niri::is_session() {
-            let focused = niri::keyboard_focus().ok();
-            focused.map(|focused| focused == Some(window_id))
-        } else {
-            Some(true)
-        };
-        admit_lock(LockScope::WindowInput, focused)?;
         body(req)
-    };
-    let confirm = || req.deadline(FOCUS_CONFIRM_CAP);
-    if niri::is_session() {
-        return transaction(
-            req,
-            &mut niri::ipc().for_input(req),
-            |ipc| niri::save_focus(ipc, pid, window_id),
-            |ipc, saved| match saved {
-                Some(saved) => niri::focus_saved(ipc, saved, niri::FOCUS_CONFIRM_TIMEOUT),
-                None => niri::activate(req, window_id, Some(pid)),
-            },
-            body,
-            niri::restore_saved,
-        );
-    }
-    let sway_windows = sway_ipc::list_windows_checked();
-    let tree_target = |windows: &[crate::wayland::window_tree::Window]| {
-        windows
-            .iter()
-            .find(|w| w.id == window_id)
-            .map(|w| (w.pid, w.id))
-    };
-    let target = (pid, window_id);
-    if let Ok(Some(windows)) = &sway_windows {
-        if let Some(seen) = tree_target(windows) {
-            identity(&target, Some(&seen))?;
-            return with_ipc_focus(req, target, sway_ipc::focused, sway_ipc::focus, body);
-        }
-    }
-    let umbriel_session = umbriel_ipc::is_session();
-    if let Some(seen) = umbriel_ipc::list_windows().as_deref().and_then(tree_target) {
-        identity(&target, Some(&seen))?;
-        return with_ipc_focus(req, target, umbriel_ipc::focused, umbriel_ipc::focus, body);
-    }
-    if crate::wayland::is_kwin_window(window_id) {
-        use crate::wayland::{kwin_capture, kwin_gate};
-        crate::wayland::refuse_kwin_input(window_id)?;
-        // Activation runs inside the input gate, so focus confirmed for the
-        // target stays bound to it: input that would reach another window if
-        // focus moves again is held back and fails the call.
-        return transaction(
-            req,
-            &mut (),
-            |()| {
-                let owner_id = kwin_capture::popup_owner(window_id)
-                    .and_then(|uuid| kwin_capture::known_id_for(&uuid));
-                Ok(Some(kwin_restore_target(
-                    window_id,
-                    kwin_gate::active_window()?,
-                    owner_id,
-                )))
-            },
-            |(), _| Ok(()),
-            |req| {
-                kwin_gate::gated(req, window_id, |req| {
-                    kwin_gate::activate_for_input(req, window_id, Some(pid))?;
-                    body(req)
-                })
-            },
-            |(), prior, _cleanup| prior.map_or(Ok(()), |prior| kwin_capture::activate(prior, None)),
-        );
-    }
-    let kwin_windows = kwin_helper::list_windows();
-    if kwin_windows.as_ref().is_some_and(|windows| {
-        windows
-            .iter()
-            .any(|window| window.pid == pid && window.token == window_id)
-    }) {
-        // A helper token has no activation route; KWin input goes through the
-        // window handles of the KWin capture adapter above.
-        return Err(append_kwin_registration_hint(
-            anyhow::anyhow!(
-                "foreground_unavailable: the target window is verified, but this compositor offers only focus-bound input; refusing raw input until a target-bound input path exists"
-            ),
-            true,
-        ));
-    }
-    let shell_windows = shell_helper::trusted_window_ids_for_pid(pid);
-    if shell_windows
-        .as_ref()
-        .is_some_and(|ids| ids.iter().filter(|&&id| id == window_id).count() == 1)
-    {
-        return with_ipc_focus(
-            req,
-            target,
-            |deadline| {
-                let prior = shell_helper::trusted_focus(deadline)?;
-                prior
-                    .and_then(|(pid, id)| pid.map(|pid| (pid, id)))
-                    .map(Some)
-                    .context("foreground_unavailable: the compositor exposes no restorable prior focus, so nothing was focused")
-            },
-            shell_helper::trusted_focus_window,
-            body,
-        );
-    }
-    let adapters = crate::wlr_foreign_toplevel::DedicatedAdapters {
-        wayland: crate::wayland::is_wayland(),
-        niri: false,
-        sway: !matches!(sway_windows, Ok(None)),
-        umbriel: umbriel_session,
-        hyprland: crate::wayland::hyprland::is_session(),
-        kwin: kwin_windows.is_some() || crate::wayland::kwin_capture::is_confirmed_session(),
-        gnome_shell: shell_windows.is_some(),
-        injected: crate::wayland::is_inject_mode(),
-    };
-    let wlr_session = if crate::wlr_foreign_toplevel::allow_generic_wlroots(adapters) {
-        crate::wayland::ForeignToplevelSession::open(pid, window_id, confirm())?
-    } else {
-        None
-    };
-    if let Some(mut session) = wlr_session {
-        return transaction(
-            req,
-            &mut session,
-            |session| match session.save(confirm())? {
-                crate::wlr_foreign_toplevel::SavePlan::AlreadyFocused => Ok(None),
-                crate::wlr_foreign_toplevel::SavePlan::NeedsActivation { prior } => Ok(Some(prior)),
-            },
-            |session, _| session.focus(confirm()),
-            body,
-            |session, prior, cleanup| session.restore(prior, cleanup),
-        );
-    }
-    Err(append_kwin_registration_hint(
-        anyhow::anyhow!(
-            "foreground_unavailable: no trusted Wayland compositor adapter can confirm exact target window {window_id} for pid {pid}; no global keyboard input was sent"
-        ),
-        crate::wayland::kwin_capture::is_confirmed_session(),
-    ))
-}
-
-/// Sway, Umbriel and the Shell helper all expose a restorable (PID, window ID).
-/// GNOME refuses a missing prior, while the tree adapters can start unfocused.
-fn with_ipc_focus<T>(
-    req: Request<'_>,
-    target: (u32, u64),
-    read: impl FnOnce(Instant) -> Result<Option<(u32, u64)>>,
-    focus: fn(u32, u64, Instant) -> Result<()>,
-    body: impl FnOnce(Request<'_>) -> Result<T>,
-) -> Result<T> {
-    transaction(
-        req,
-        &mut (),
-        |()| {
-            let prior = read(req.deadline(FOCUS_CONFIRM_CAP))?;
-            Ok((prior != Some(target)).then_some(prior))
-        },
-        |(), _| focus(target.0, target.1, req.deadline(FOCUS_CONFIRM_CAP)),
-        body,
-        |(), prior, cleanup| prior.map_or(Ok(()), |(pid, id)| focus(pid, id, cleanup)),
-    )
-}
-
-fn append_kwin_registration_hint(error: anyhow::Error, confirmed_kwin: bool) -> anyhow::Error {
-    let hint = confirmed_kwin
-        .then(crate::wayland::kwin_access::input_refusal_hint)
-        .flatten();
-    match hint {
-        Some(hint) => anyhow::anyhow!(
-            "{}",
-            crate::kwin_registration::append_hint(&error.to_string(), Some(&hint))
-        ),
-        None => error,
-    }
-}
-
-/// Which previously active KWin window to re-activate after an action on
-/// `window_id`. Re-activating `window_id` itself is a no-op, and re-activating
-/// a popup's verified owning top-level can dismiss a submenu or steal focus
-/// from a dialog opened by the action.
-fn kwin_restore_target(
-    window_id: u64,
-    prior: Option<u64>,
-    popup_owner: Option<u64>,
-) -> Option<u64> {
-    prior.filter(|prior| *prior != window_id && Some(*prior) != popup_owner)
+    })
 }
 
 /// The X11 foreground transaction (`delivery_mode:"foreground"`): activate
@@ -373,9 +191,6 @@ pub fn with_x11_foreground<T>(
     Ok((value, report))
 }
 
-/// How long a compositor may take to apply and report a focus change.
-const FOCUS_CONFIRM_CAP: Duration = Duration::from_millis(500);
-
 /// [`foreground::transaction`] for a Linux input request: it holds the desktop
 /// lane for the request's action, and the body's own requests borrow it.
 pub(crate) fn transaction<A, S, T>(
@@ -413,6 +228,7 @@ fn hold_transaction(req: Request<'_>) -> Result<DesktopLease> {
 mod tests {
     use super::*;
     use crate::input::action::Action;
+    use std::time::Duration;
 
     #[test]
     fn the_operation_deadline_never_passes_the_bound_action() {
@@ -494,15 +310,6 @@ mod tests {
             |(), _, _| Ok(()),
         );
         assert_eq!(sent.unwrap(), "click sent");
-    }
-
-    #[test]
-    fn kwin_restore_skips_the_target_and_a_popups_verified_owner() {
-        assert_eq!(kwin_restore_target(10, Some(10), None), None);
-        assert_eq!(kwin_restore_target(10, Some(20), None), Some(20));
-        assert_eq!(kwin_restore_target(10, Some(20), Some(20)), None);
-        assert_eq!(kwin_restore_target(10, Some(30), Some(20)), Some(30));
-        assert_eq!(kwin_restore_target(10, None, Some(20)), None);
     }
 
     #[test]

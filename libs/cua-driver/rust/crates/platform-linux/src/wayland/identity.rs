@@ -246,6 +246,14 @@ pub fn window_was_listed_for_pid(pid: u32, id: u64) -> bool {
     listed_pid_ownership(pid, id) == PidOwnership::Verified
 }
 
+/// `windows` without the popups a compositor listed: a menu or tooltip belongs to a window and is
+/// never the one a caller means by naming only its application.
+pub(crate) fn without_popups(mut windows: Vec<WindowInfo>) -> Vec<WindowInfo> {
+    let ids = self::windows();
+    windows.retain(|w| !matches!(ids.kwin(w.xid), Some((_, Source::KwinPopup(_)))));
+    windows
+}
+
 /// A popup or unknown position must not displace its application's last
 /// observed frame. Compositor geometry always takes precedence at lookup.
 pub fn remember_observed_window_origins(list: &[WindowInfo]) {

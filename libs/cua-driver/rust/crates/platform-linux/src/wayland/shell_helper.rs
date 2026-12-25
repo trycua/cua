@@ -31,7 +31,9 @@
 //! dedicated runtime; preview frames do not spawn subprocesses or poll for exit.
 
 use std::os::unix::fs::MetadataExt;
+mod adapter;
 mod transport;
+pub(super) use adapter::Adapter;
 use std::time::{Duration, Instant};
 
 use crate::x11::WindowInfo;

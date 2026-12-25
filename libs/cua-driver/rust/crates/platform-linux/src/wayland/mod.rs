@@ -14,7 +14,9 @@
 //! surfaces and return a typed identity error.
 
 mod activation;
+pub(crate) mod agent_seat;
 mod capture;
+pub(crate) mod compositor;
 mod compositor_peer;
 mod connection;
 mod cua_compositor;
@@ -24,15 +26,18 @@ pub mod ext_screencopy;
 pub mod ext_toplevel;
 mod foreign_toplevel;
 mod frame;
+pub(crate) mod gate;
+mod geometry;
 pub mod hyprland;
 pub mod hyprland_capture;
 mod hyprland_compatibility;
 pub mod hyprland_input;
 mod identity;
 pub mod keyboard_route;
+mod kwin;
 pub mod kwin_access;
 pub mod kwin_capture;
-pub(crate) mod kwin_gate;
+mod kwin_gate;
 pub mod kwin_helper;
 #[cfg(feature = "portal-input")]
 mod kwin_keystate;
@@ -71,8 +76,8 @@ pub use crate::desktop::ENABLE_WAYLAND_ENV;
 pub use activation::{
     activate_window, activate_window_for_input, activate_window_for_input_target,
 };
-pub(crate) use activation::{is_kwin_window, refuse_kwin_input};
 pub use capture::{is_surface_identity_unproven, SurfaceIdentityUnproven};
+pub(crate) use capture::{preview_window, WindowMinimized};
 pub use connection::{probe_managers, WaylandManagers};
 pub(crate) use cua_compositor::inject_target_for_window;
 pub use cua_compositor::{
@@ -80,8 +85,8 @@ pub use cua_compositor::{
     inject_press_key, inject_scroll, inject_socket_path, inject_type_text, is_inject_mode,
     InjectDrag,
 };
-pub use foreign_toplevel::list_windows;
-pub(crate) use foreign_toplevel::ForeignToplevelSession;
+pub use gate::AimedPoint;
+pub(crate) use identity::without_popups;
 pub use identity::{
     observed_window_origin, remember_observed_window_origins, window_was_listed_for_pid,
 };
@@ -91,17 +96,17 @@ pub use keyboard_route::{
 };
 pub use layout::DesktopInputSpace;
 pub(crate) use layout::{desktop_layout, ipc_layout, screen_report};
-pub use niri::keyboard::call_budget as niri_keyboard_budget;
-pub(crate) use niri::AimedPoint;
 pub use pointer::{
     click_focused, drag, evdev_pointer_button, last_synth_cursor_pos, scroll, scroll_at,
     PointerButton, VptrSession, NO_VPTR_MARKER,
 };
 pub(crate) use text_keys::NOTHING_TYPED;
-pub(crate) use windows::list_windows_checked_with_note;
 pub use windows::{
     app_id_for_window, list_windows_checked, list_windows_dispatch, window_geometry,
     window_local_to_output, wm_class_dispatch,
+};
+pub(crate) use windows::{
+    focused_pid, list_windows_checked_with_note, window_for_recording, window_pid,
 };
 
 /// Whether the GNOME/KDE RemoteDesktop + libei input backend is compiled in.

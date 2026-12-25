@@ -4,16 +4,14 @@
 //! Which route a Wayland keyboard call took, so a tool's reply names the
 //! route that really sent the keys instead of assuming one.
 
-use super::activation::{activate_window_for_input, kwin_bound};
-use super::cua_compositor::{
-    inject_focused_pid, inject_hotkey, inject_press_key, inject_type_text, is_inject_mode,
-};
+use super::activation::activate_window_for_input;
+use super::gate;
 #[cfg(feature = "portal-input")]
 use super::libei;
 #[cfg(feature = "portal-input")]
 use super::libei_input::{libei_hotkey, libei_press_key, libei_type_text};
-use super::text_keys::{chord_keysym, key_to_keysym, partition_modifiers};
-use super::{niri, text_keys, virtual_keyboard};
+use super::text_keys::{key_to_keysym, partition_modifiers, Modifier};
+use super::{text_keys, virtual_keyboard};
 use crate::input::Request;
 use crate::routes::{first_route, keyboard_routes, KeyboardRoute, Outcome};
 
@@ -54,7 +52,7 @@ pub(super) enum Keyboard<'a> {
 
 impl Keyboard<'_> {
     pub(super) fn send(self, req: Request<'_>, window: Option<u64>) -> anyhow::Result<KeyboardVia> {
-        kwin_bound(req, window, |req| {
+        gate::bound(req, window, |req| {
             if let Some(id) = window {
                 activate_window_for_input(req, id)?;
             }
@@ -74,26 +72,11 @@ impl Keyboard<'_> {
     ) -> Outcome<KeyboardVia> {
         use KeyboardRoute::*;
         match route {
-            Injected if window.is_none() && is_inject_mode() => inject_focused_pid(req)
-                .and_then(|pid| match self {
-                    Self::Text(text) => inject_type_text(req, pid, text),
-                    Self::Key(key) => inject_press_key(req, pid, key),
-                    Self::Chord(keys) => inject_hotkey(req, pid, keys),
-                })
-                .map(|()| KeyboardVia::Compositor)
-                .into(),
-            Niri if niri::is_session() => {
-                let target = window.or_else(|| req.target.map(|target| target.id));
-                match self {
-                    Self::Text(text) => niri::keyboard::type_text(req, target, text),
-                    Self::Key(key) => niri::keyboard::press(req, target, &[], &key_to_keysym(key)),
-                    Self::Chord(keys) => partition_modifiers(keys).and_then(|(mods, key)| {
-                        niri::keyboard::press(req, target, &mods, &chord_keysym(&key))
-                    }),
-                }
-                .map(|()| KeyboardVia::Niri)
-                .into()
-            }
+            Compositor(route) => route
+                .compositor()
+                .map_or(Outcome::NotApplicable, |compositor| {
+                    compositor.send_keys(req, window, self)
+                }),
             VirtualKeyboard if req.gate.is_none() => {
                 if let Self::Chord(keys) = self {
                     let (mods, key) = match partition_modifiers(keys) {
@@ -111,7 +94,7 @@ impl Keyboard<'_> {
         }
     }
 
-    /// KWin's gate only sees libei events. Re-confirm the target after
+    /// An armed input gate only sees libei events. Re-confirm the target after
     /// portal readiness, which can take long enough for focus to change.
     fn wtype(self, req: Request<'_>, window: Option<u64>) -> anyhow::Result<KeyboardVia> {
         let result = if req.gate.is_some() {
@@ -219,7 +202,7 @@ pub fn hotkey_focused(req: Request<'_>, keys: &[String]) -> anyhow::Result<Keybo
     Keyboard::Chord(keys).send(req, None)
 }
 
-pub(super) fn wtype_hotkey_args(mods: &[String], keysym: &str) -> Vec<String> {
+pub(super) fn wtype_hotkey_args(mods: &[Modifier], keysym: &str) -> Vec<String> {
     // Keep the same harmless first-event primer used by `press_key`. A fresh
     // virtual-keyboard object on headless seats can drop its first event. Give
     // wlroots one event cycle after the primer and modifier transitions;
@@ -228,7 +211,7 @@ pub(super) fn wtype_hotkey_args(mods: &[String], keysym: &str) -> Vec<String> {
     let mut args: Vec<String> = vec!["-k".into(), "Shift_L".into(), "-s".into(), "30".into()];
     for m in mods {
         args.push("-M".into());
-        args.push(m.clone());
+        args.push(m.name().into());
     }
     args.push("-s".into());
     args.push("20".into());
@@ -239,7 +222,7 @@ pub(super) fn wtype_hotkey_args(mods: &[String], keysym: &str) -> Vec<String> {
     // Release modifiers in reverse press order.
     for m in mods.iter().rev() {
         args.push("-m".into());
-        args.push(m.clone());
+        args.push(m.name().into());
     }
     args
 }
@@ -307,7 +290,7 @@ mod tests {
 
     #[test]
     fn wtype_hotkey_keeps_primer_chord_and_releases_in_order() {
-        let args = wtype_hotkey_args(&["ctrl".into(), "shift".into()], "7");
+        let args = wtype_hotkey_args(&[Modifier::Ctrl, Modifier::Shift], "7");
         assert_eq!(
             args,
             [

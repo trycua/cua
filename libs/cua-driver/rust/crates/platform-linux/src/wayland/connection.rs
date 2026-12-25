@@ -4,8 +4,9 @@
 //! One Wayland client connection: the registry state every wlroots operation
 //! shares, bounded round trips, and the globals the health report probes.
 
-use super::capture::logical_output_size;
-use super::{niri, primary_seat};
+use super::compositor::{owner, WaylandCompositor};
+use super::geometry::logical_output_size;
+use super::primary_seat;
 use std::collections::HashMap;
 use wayland_client::protocol::wl_buffer::WlBuffer;
 use wayland_client::protocol::wl_callback::WlCallback;
@@ -76,14 +77,14 @@ pub(super) struct State {
 
 wayland_client::delegate_dispatch!(State: [WlCallback: Answered] => Answered);
 
-// ── Bounded Wayland waits (niri) ─────────────────────────────────────────────
+// ── Bounded waits on an attested connection ──────────────────────────────────
 
-/// How long one round trip with niri may take.
-const NIRI_ROUNDTRIP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+/// How long one round trip with an attested compositor may take.
+const ATTESTED_ROUNDTRIP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// A niri pointer action's deadline when its worker serves no tool call
+/// An attested pointer action's deadline when its worker serves no tool call
 /// with one (see [`crate::input::action`]).
-pub(super) const NIRI_POINTER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
+pub(super) const ATTESTED_POINTER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
 
 /// The connection may still be usable after a timeout.
 #[derive(Debug)]
@@ -183,9 +184,9 @@ pub(super) fn poll_until<S: 'static>(
     }
 }
 
-/// Send `wl_display.sync` and dispatch until niri answers or `deadline`
-/// (at most [`NIRI_ROUNDTRIP_TIMEOUT`] away) passes. `EventQueue::roundtrip`
-/// blocks until the compositor answers, so a stalled niri would hang the
+/// Send `wl_display.sync` and dispatch until it is answered or `deadline`
+/// (at most [`ATTESTED_ROUNDTRIP_TIMEOUT`] away) passes. `EventQueue::roundtrip`
+/// blocks until the compositor answers, so a stalled one would hang the
 /// call and leave a pressed button held.
 pub(super) fn bounded_roundtrip<D>(
     connection: &Connection,
@@ -196,7 +197,7 @@ pub(super) fn bounded_roundtrip<D>(
 where
     D: Dispatch<WlCallback, Answered> + 'static,
 {
-    let deadline = deadline.min(std::time::Instant::now() + NIRI_ROUNDTRIP_TIMEOUT);
+    let deadline = deadline.min(std::time::Instant::now() + ATTESTED_ROUNDTRIP_TIMEOUT);
     let answered = Answered::default();
     connection.display().sync(&queue.handle(), answered.clone());
     if !poll_until(queue, state, deadline, |_| {
@@ -207,8 +208,8 @@ where
     Ok(())
 }
 
-/// A round trip bounded by `deadline` on niri; elsewhere the blocking one
-/// other compositors have always used.
+/// A round trip bounded by `deadline` on an attested connection; elsewhere
+/// the blocking one.
 pub(super) fn sync_by<S: Dispatch<WlCallback, Answered> + 'static>(
     connection: &Connection,
     queue: &mut wayland_client::EventQueue<S>,
@@ -221,13 +222,21 @@ pub(super) fn sync_by<S: Dispatch<WlCallback, Answered> + 'static>(
     }
 }
 
-/// The Wayland connection for capture or pointer input: on niri, a socket
-/// connected within a deadline and proven to reach the recognised niri.
-pub(super) fn wayland_connection(niri: bool) -> anyhow::Result<Connection> {
-    if niri {
-        return Ok(Connection::from_socket(niri::attested_wayland_socket()?)?);
+/// The session's compositor when it attests its connections.
+pub(super) fn attested() -> Option<&'static dyn WaylandCompositor> {
+    owner().filter(|owner| owner.attests_connections().is_some())
+}
+
+/// The Wayland connection for capture or pointer input: a socket connected
+/// within a deadline and proven to reach the recognised compositor when it is
+/// `attested`.
+pub(super) fn wayland_connection(
+    attested: Option<&'static dyn WaylandCompositor>,
+) -> anyhow::Result<Connection> {
+    match attested {
+        Some(compositor) => compositor.connect(),
+        None => Ok(Connection::connect_to_env()?),
     }
-    Ok(Connection::connect_to_env()?)
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for State {

@@ -154,7 +154,7 @@ tiled windows, overlapping floating windows, an open overview and more than one
 output are refused (see `libs/cua-driver/rust/Skills/cua-driver/LINUX.md`).
 Unit tests for bounded input workers and late-send refusal live in
 `platform-linux/src/input/action.rs` and `input/mod.rs`; niri pointer admission
-goes through `wayland::niri::prepare_target`. Window-coordinate niri input
+goes through the gate in `wayland/niri/gate.rs`. Window-coordinate niri input
 carries the window rectangle its point was translated against
 (`wayland::AimedPoint`) from the tool body to that gate.
 GNOME, KDE, real Xorg, Windows, and macOS use an existing graphical login. The

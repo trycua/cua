@@ -44,6 +44,8 @@ mod press_key;
 #[cfg(target_os = "linux")]
 mod scroll;
 #[cfg(target_os = "linux")]
+mod seat_input;
+#[cfg(target_os = "linux")]
 mod set_value;
 #[cfg(target_os = "linux")]
 mod set_window_frame;

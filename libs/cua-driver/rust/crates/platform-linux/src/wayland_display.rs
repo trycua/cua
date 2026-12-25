@@ -103,14 +103,14 @@ pub(crate) fn resolve_socket_path(
 
 /// Wayland compositor with an IPC socket attested against `WAYLAND_DISPLAY`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum WaylandCompositor {
+pub(crate) enum IpcCompositor {
     Niri,
     Hyprland,
     Sway,
     Umbriel,
 }
 
-impl WaylandCompositor {
+impl IpcCompositor {
     fn unavailable_prefix(self) -> &'static str {
         match self {
             Self::Niri => "niri window enumeration unavailable",
@@ -163,15 +163,15 @@ pub(crate) struct MissingDisplayContext<'a> {
     pub desktop_vars: [Option<&'a str>; 3],
     /// Probed state for each compositor whose IPC socket env var is set,
     /// ordered by precedence (`[Niri, Hyprland, Sway, Umbriel]`).
-    pub ipc_sockets: [(WaylandCompositor, Option<IpcSocketState>); 4],
+    pub ipc_sockets: [(IpcCompositor, Option<IpcSocketState>); 4],
 }
 
-fn declared_compositor(desktop_vars: &[Option<&str>]) -> Option<WaylandCompositor> {
-    const ORDER: [(&str, WaylandCompositor); 4] = [
-        ("niri", WaylandCompositor::Niri),
-        ("hyprland", WaylandCompositor::Hyprland),
-        ("sway", WaylandCompositor::Sway),
-        ("umbriel", WaylandCompositor::Umbriel),
+fn declared_compositor(desktop_vars: &[Option<&str>]) -> Option<IpcCompositor> {
+    const ORDER: [(&str, IpcCompositor); 4] = [
+        ("niri", IpcCompositor::Niri),
+        ("hyprland", IpcCompositor::Hyprland),
+        ("sway", IpcCompositor::Sway),
+        ("umbriel", IpcCompositor::Umbriel),
     ];
     let has_token = |needle: &str| {
         desktop_vars.iter().flatten().any(|value| {
@@ -273,7 +273,7 @@ pub(crate) fn missing_display_message(ctx: &MissingDisplayContext<'_>) -> Option
                  attested against the Wayland socket"
             ));
         }
-        if comp == WaylandCompositor::Hyprland {
+        if comp == IpcCompositor::Hyprland {
             return Some(format!(
                 "{prefix}: WAYLAND_DISPLAY {state_word}; export WAYLAND_DISPLAY \
                  (for example WAYLAND_DISPLAY=wayland-1) and HYPRLAND_INSTANCE_SIGNATURE for \
@@ -310,17 +310,17 @@ mod tests {
             session_type: None,
             desktop_vars: [None, None, None],
             ipc_sockets: [
-                (WaylandCompositor::Niri, None),
-                (WaylandCompositor::Hyprland, None),
-                (WaylandCompositor::Sway, None),
-                (WaylandCompositor::Umbriel, None),
+                (IpcCompositor::Niri, None),
+                (IpcCompositor::Hyprland, None),
+                (IpcCompositor::Sway, None),
+                (IpcCompositor::Umbriel, None),
             ],
         }
     }
 
     fn with_socket(
         mut ctx: MissingDisplayContext<'static>,
-        compositor: WaylandCompositor,
+        compositor: IpcCompositor,
         state: IpcSocketState,
     ) -> MissingDisplayContext<'static> {
         for (entry, slot) in &mut ctx.ipc_sockets {
@@ -452,7 +452,7 @@ mod tests {
         for display_set in [false, true] {
             let mut ctx = with_socket(
                 base_context(),
-                WaylandCompositor::Hyprland,
+                IpcCompositor::Hyprland,
                 IpcSocketState::Live,
             );
             ctx.display_set = display_set;
@@ -468,7 +468,7 @@ mod tests {
 
         let mut empty = with_socket(
             base_context(),
-            WaylandCompositor::Hyprland,
+            IpcCompositor::Hyprland,
             IpcSocketState::Live,
         );
         empty.wayland_display = WaylandDisplayState::Empty;
@@ -481,7 +481,7 @@ mod tests {
 
         let mut declared = with_socket(
             base_context(),
-            WaylandCompositor::Hyprland,
+            IpcCompositor::Hyprland,
             IpcSocketState::Absent,
         );
         declared.display_set = true;
@@ -505,7 +505,7 @@ mod tests {
 
         let absent_no_display = with_socket(
             base_context(),
-            WaylandCompositor::Hyprland,
+            IpcCompositor::Hyprland,
             IpcSocketState::Absent,
         );
         let message = missing_display_message(&absent_no_display).unwrap();
@@ -517,7 +517,7 @@ mod tests {
 
         let inconclusive = with_socket(
             base_context(),
-            WaylandCompositor::Hyprland,
+            IpcCompositor::Hyprland,
             IpcSocketState::Inconclusive,
         );
         let message = missing_display_message(&inconclusive).unwrap();
@@ -529,7 +529,7 @@ mod tests {
 
         let mut inherited = with_socket(
             base_context(),
-            WaylandCompositor::Hyprland,
+            IpcCompositor::Hyprland,
             IpcSocketState::Live,
         );
         inherited.wayland_socket_set = true;
@@ -546,7 +546,7 @@ mod tests {
 
         let mut not_opted_in = with_socket(
             base_context(),
-            WaylandCompositor::Hyprland,
+            IpcCompositor::Hyprland,
             IpcSocketState::Live,
         );
         not_opted_in.wayland_opted_in = false;
@@ -554,7 +554,7 @@ mod tests {
 
         let mut injected = with_socket(
             base_context(),
-            WaylandCompositor::Hyprland,
+            IpcCompositor::Hyprland,
             IpcSocketState::Live,
         );
         injected.injected = true;
@@ -562,7 +562,7 @@ mod tests {
 
         let mut present = with_socket(
             base_context(),
-            WaylandCompositor::Hyprland,
+            IpcCompositor::Hyprland,
             IpcSocketState::Live,
         );
         present.wayland_display = WaylandDisplayState::Present;
@@ -570,7 +570,7 @@ mod tests {
 
         let mut explicit_x11 = with_socket(
             base_context(),
-            WaylandCompositor::Hyprland,
+            IpcCompositor::Hyprland,
             IpcSocketState::Live,
         );
         explicit_x11.display_set = true;
@@ -579,7 +579,7 @@ mod tests {
 
         let mut stale_with_display = with_socket(
             base_context(),
-            WaylandCompositor::Hyprland,
+            IpcCompositor::Hyprland,
             IpcSocketState::Absent,
         );
         stale_with_display.display_set = true;
@@ -590,7 +590,7 @@ mod tests {
 
         let mut inconclusive_other_desktop = with_socket(
             base_context(),
-            WaylandCompositor::Hyprland,
+            IpcCompositor::Hyprland,
             IpcSocketState::Inconclusive,
         );
         inconclusive_other_desktop.display_set = true;
@@ -602,10 +602,10 @@ mod tests {
     fn missing_display_message_covers_other_compositors_and_niri_precedence() {
         let mut both_live = with_socket(
             base_context(),
-            WaylandCompositor::Hyprland,
+            IpcCompositor::Hyprland,
             IpcSocketState::Live,
         );
-        both_live = with_socket(both_live, WaylandCompositor::Niri, IpcSocketState::Live);
+        both_live = with_socket(both_live, IpcCompositor::Niri, IpcSocketState::Live);
         both_live.desktop_vars = [Some("Hyprland"), None, None];
         let message = missing_display_message(&both_live).unwrap();
         assert!(
@@ -615,11 +615,7 @@ mod tests {
             "{message}"
         );
 
-        let sway = with_socket(
-            base_context(),
-            WaylandCompositor::Sway,
-            IpcSocketState::Live,
-        );
+        let sway = with_socket(base_context(), IpcCompositor::Sway, IpcSocketState::Live);
         let message = missing_display_message(&sway).unwrap();
         assert!(
             message.starts_with("Sway IPC window enumeration unavailable:")
@@ -628,11 +624,7 @@ mod tests {
             "{message}"
         );
 
-        let umbriel = with_socket(
-            base_context(),
-            WaylandCompositor::Umbriel,
-            IpcSocketState::Live,
-        );
+        let umbriel = with_socket(base_context(), IpcCompositor::Umbriel, IpcSocketState::Live);
         let message = missing_display_message(&umbriel).unwrap();
         assert!(
             message.starts_with("Umbriel window enumeration unavailable:")

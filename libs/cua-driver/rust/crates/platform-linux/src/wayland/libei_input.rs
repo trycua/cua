@@ -4,11 +4,12 @@
 //! Pointer and keyboard calls that go out through libei.
 
 use super::connection::State;
-use super::kwin_gate;
+use super::gate::{expect_presses, passed};
 use super::libei;
-use super::pointer::{record_synth_cursor, PointerButton};
-use super::text_keys::key_to_evdev;
+use super::pointer::{record_synth_cursor, wheel, PointerButton};
+use super::text_keys::{chord, key_to_evdev, Modifier};
 use crate::input::Request;
+use wayland_client::protocol::wl_pointer::Axis;
 use wayland_client::Connection;
 
 /// Query one `wl_output`'s pixel dimensions via a short Wayland roundtrip,
@@ -87,12 +88,9 @@ pub(super) fn libei_click_point(
 
 pub(super) fn libei_scroll(req: Request<'_>, direction: &str, amount: u32) -> anyhow::Result<()> {
     // libei scroll is logical-unit deltas; mirror the wlroots ±10/tick step.
-    let (dx, dy): (f64, f64) = match direction.to_ascii_lowercase().as_str() {
-        "up" => (0.0, -10.0),
-        "down" => (0.0, 10.0),
-        "left" => (-10.0, 0.0),
-        "right" => (10.0, 0.0),
-        other => anyhow::bail!("unknown scroll direction: {other}"),
+    let (dx, dy) = match wheel(direction)? {
+        (Axis::HorizontalScroll, sign) => (f64::from(sign) * 10.0, 0.0),
+        (_, sign) => (0.0, f64::from(sign) * 10.0),
     };
     for i in 0..amount.max(1) {
         if i > 0 {
@@ -141,63 +139,50 @@ pub(super) fn libei_type_text(req: Request<'_>, text: &str) -> anyhow::Result<()
     if text.is_empty() {
         return Ok(());
     }
-    let baseline = kwin_gate::passed_baseline(req);
-    libei::type_text_counted(req, text).map(|presses| {
-        kwin_gate::note_expected_key_presses(req, baseline, presses);
-    })
+    let baseline = passed(req);
+    libei::type_text_counted(req, text).map(|presses| expect_presses(req, baseline, presses))
 }
 
 pub(super) fn libei_press_key(req: Request<'_>, key: &str) -> anyhow::Result<()> {
     let keycode = key_to_evdev(key)
         .ok_or_else(|| anyhow::anyhow!("no evdev keycode mapping for key '{key}' (libei path)"))?;
-    let baseline = kwin_gate::passed_baseline(req);
+    let baseline = passed(req);
     libei::Input::Keys(vec![
         libei::KeyTransition::Press(keycode),
         libei::KeyTransition::Release(keycode),
     ])
     .send(req)
-    .inspect(|()| {
-        kwin_gate::note_expected_key_presses(req, baseline, 1);
-    })
+    .inspect(|()| expect_presses(req, baseline, 1))
 }
 
 fn libei_hotkey_transitions(
-    mods: &[String],
+    mods: &[Modifier],
     key: &str,
 ) -> anyhow::Result<(Vec<libei::KeyTransition>, u64)> {
     use libei::KeyTransition::{Press, Release};
 
-    let mut modifier_codes = Vec::with_capacity(mods.len());
-    for modifier in mods {
-        let code = match modifier.as_str() {
-            "ctrl" => 29,
-            "shift" => 42,
-            "alt" => 56,
-            "logo" => 125,
-            other => anyhow::bail!("no evdev keycode mapping for modifier '{other}'"),
-        };
-        if !modifier_codes.contains(&code) {
-            modifier_codes.push(code);
-        }
-    }
-    let keycode = key_to_evdev(key)
+    let code = key_to_evdev(key)
         .ok_or_else(|| anyhow::anyhow!("no evdev keycode mapping for key '{key}' (libei path)"))?;
-    modifier_codes.retain(|&code| code != keycode);
-    let mut transitions = Vec::with_capacity(modifier_codes.len() * 2 + 2);
-    transitions.extend(modifier_codes.iter().copied().map(Press));
-    transitions.push(Press(keycode));
-    transitions.push(Release(keycode));
-    transitions.extend(modifier_codes.iter().rev().copied().map(Release));
-    let presses = (modifier_codes.len() as u64).saturating_add(1);
+    let transitions: Vec<_> = chord(mods, code)
+        .into_iter()
+        .map(|key| {
+            if key.pressed {
+                Press(key.code)
+            } else {
+                Release(key.code)
+            }
+        })
+        .collect();
+    let presses = transitions.len() as u64 / 2;
     Ok((transitions, presses))
 }
 
-pub(super) fn libei_hotkey(req: Request<'_>, mods: &[String], key: &str) -> anyhow::Result<()> {
+pub(super) fn libei_hotkey(req: Request<'_>, mods: &[Modifier], key: &str) -> anyhow::Result<()> {
     let (transitions, presses) = libei_hotkey_transitions(mods, key)?;
-    let baseline = kwin_gate::passed_baseline(req);
-    libei::Input::Keys(transitions).send(req).inspect(|()| {
-        kwin_gate::note_expected_key_presses(req, baseline, presses);
-    })
+    let baseline = passed(req);
+    libei::Input::Keys(transitions)
+        .send(req)
+        .inspect(|()| expect_presses(req, baseline, presses))
 }
 
 #[cfg(test)]
@@ -348,17 +333,12 @@ mod tests {
         );
         assert_eq!(presses, 5);
 
-        let dup_final_mods: Vec<String> = ["ctrl", "shift", "ctrl"]
-            .into_iter()
-            .map(String::from)
-            .collect();
+        let dup_final_mods = [Modifier::Ctrl, Modifier::Shift, Modifier::Ctrl];
         let (transitions, presses) = libei_hotkey_transitions(&dup_final_mods, "ctrl").unwrap();
         assert_eq!(
             transitions,
             vec![Press(42), Press(29), Release(29), Release(42)]
         );
         assert_eq!(presses, 2);
-
-        assert!(libei_hotkey_transitions(&["unknown".into()], "c").is_err());
     }
 }

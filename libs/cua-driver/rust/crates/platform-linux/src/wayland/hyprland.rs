@@ -6,7 +6,7 @@
 //! Native IDs are full compositor addresses, never title matches or truncated
 //! protocol object IDs. IPC and capture must belong to the same compositor.
 
-use crate::wayland_display::WaylandCompositor::Hyprland;
+use crate::wayland_display::IpcCompositor::Hyprland;
 use anyhow::{bail, Context, Result};
 use cua_driver_core::image_utils::{CapturedImage, RgbaFrame};
 use serde::Deserialize;
@@ -31,6 +31,9 @@ const MAX_REPLY_BYTES: usize = 4 * 1024 * 1024;
 use super::frame::valid_dimensions;
 pub use super::frame::{DesktopFrame, DesktopSnapshot, FrameOutput};
 use crate::routes::Backend;
+
+mod adapter;
+pub(super) use adapter::Adapter;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 struct Workspace {
@@ -146,7 +149,7 @@ impl DisplayMonitor {
             bail!("invalid Hyprland display dimensions");
         }
         let (width, height) =
-            super::capture::logical_output_size((self.width, self.height), self.transform);
+            super::geometry::logical_output_size((self.width, self.height), self.transform);
         let logical_width = (f64::from(width) / self.scale).round();
         let logical_height = (f64::from(height) / self.scale).round();
         if !logical_width.is_finite()
@@ -1005,7 +1008,7 @@ pub(super) fn capture(address: u64, pid: Option<u32>) -> Result<RgbaFrame> {
     if before != after {
         bail!("Hyprland target changed during capture; refresh the snapshot");
     }
-    super::capture::fit_window(
+    super::geometry::fit_window(
         pixels.into_rgba()?,
         (before.width, before.height),
         image::imageops::FilterType::Triangle,

@@ -3,7 +3,7 @@
 
 //! Output capture via `ext-image-copy-capture-v1` (staging protocol).
 //!
-//! The wlroots `zwlr_screencopy_manager_v1` capture path in `mod.rs` works
+//! The wlroots `zwlr_screencopy_manager_v1` capture path in [`super::capture`] works
 //! on wlroots compositors (sway, labwc) but is missing from compositors
 //! that don't speak wlroots protocols (GNOME mutter, KDE Plasma <6.2).
 //! The staging `ext-image-copy-capture-v1` protocol replaces wlr-screencopy
@@ -143,21 +143,13 @@ pub(super) fn capture_output() -> anyhow::Result<RgbaFrame> {
 /// `identifier` and return its RGBA pixels. The compositor copies that window's
 /// own content, so covering windows and other workspaces never show.
 pub(super) fn screenshot_toplevel(identifier: &str) -> anyhow::Result<RgbaFrame> {
-    toplevel_copy(Connection::connect_to_env()?, identifier, None)
+    screenshot_toplevel_on(Connection::connect_to_env()?, identifier, None)
 }
 
-/// [`screenshot_toplevel`] on the attested niri socket, with every round
-/// trip bounded by `deadline`, so a stalled niri ends the copy instead of
-/// hanging it.
-pub(super) fn screenshot_niri_toplevel(
-    identifier: &str,
-    deadline: std::time::Instant,
-) -> anyhow::Result<RgbaFrame> {
-    let conn = Connection::from_socket(super::niri::attested_wayland_socket()?)?;
-    toplevel_copy(conn, identifier, Some(deadline))
-}
-
-fn toplevel_copy(
+/// [`screenshot_toplevel`] on `conn`, with every round trip bounded by
+/// `deadline` when there is one, so a stalled compositor ends the copy instead
+/// of hanging it.
+pub(super) fn screenshot_toplevel_on(
     conn: Connection,
     identifier: &str,
     deadline: Option<std::time::Instant>,

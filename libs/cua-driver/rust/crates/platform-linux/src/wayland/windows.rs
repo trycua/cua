@@ -4,57 +4,51 @@
 //! What a window handle resolves to: its process, geometry, class and output
 //! position.
 
+use super::compositor::{ask, owner, owner_route, Bounds};
 use super::compositor_peer::session;
-use super::connection::ProtocolUnsupported;
 use super::cua_compositor::{apply_inject_geometry, inject_geometry, is_inject_mode};
-use super::foreign_toplevel::list_windows_with_sway;
+use super::gate::AimedPoint;
 use super::identity::identity_for;
 use super::identity::remember_listed_windows;
 use super::identity::windows as ids;
-use super::niri::AimedPoint;
-use super::{
-    compositor_peer, ext_toplevel, hyprland, is_wayland, kwin_access, kwin_capture, kwin_helper,
-    niri, shell_helper, sway_ipc, umbriel_ipc, window_tree,
-};
-use crate::routes::{Backend, Outcome};
+use super::{compositor_peer, ext_toplevel, hyprland, is_wayland, kwin, sway_ipc, window_tree};
+use crate::routes::{Backend, Outcome, LISTING_ROUTES, WINDOW_PID_ROUTES};
 use crate::x11::WindowInfo;
+use anyhow::Context as _;
 use std::collections::HashSet;
 
 /// Translate window-local screenshot coordinates into compositor output
-/// coordinates when the active compositor exposes the target geometry.
-/// On niri a window without a reported place (a tiled one) refuses: passing
-/// `(x, y)` through would aim window-local coordinates at the layout origin.
-/// On niri the point carries the rectangle used, so the pointer gate refuses
-/// if the window moved before the input is sent.
+/// coordinates when the active compositor exposes the target geometry. A
+/// compositor that aims itself refuses a window without a place, and its point
+/// carries the rectangle used, so the pointer gate refuses if the window moved
+/// before the input is sent.
 pub fn window_local_to_output(window_id: u64, x: i32, y: i32) -> anyhow::Result<AimedPoint> {
-    if niri::is_session() {
-        return niri::aim(window_id, x, y);
+    let aimed = owner().map_or(Outcome::NotApplicable, |owner| {
+        owner.aim(window_id, Some((x, y)))
+    });
+    match aimed {
+        Outcome::Done(point) => Ok(point),
+        Outcome::Refused(error) => Err(error),
+        Outcome::NotApplicable => Ok(window_geometry(window_id)
+            .map_or((x, y), |(window_x, window_y, _, _)| {
+                (window_x.saturating_add(x), window_y.saturating_add(y))
+            })
+            .into()),
     }
-    Ok(window_geometry(window_id)
-        .map(|(window_x, window_y, _, _)| (window_x.saturating_add(x), window_y.saturating_add(y)))
-        .unwrap_or((x, y))
-        .into())
+}
+
+/// The single match, `None` when none or several match.
+fn only<T>(mut matches: impl Iterator<Item = T>) -> Option<T> {
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
 }
 
 /// Resolve geometry through stable title/app identity when a foreign-toplevel
 /// object ID came from an earlier Wayland connection. Protocol object IDs are
 /// connection-local, so direct equality is only a fast path.
-pub fn window_geometry(window_id: u64) -> Option<(i32, i32, u32, u32)> {
-    if is_wayland() && hyprland::is_session() {
-        // Do not fall back to title, app-id, X11, or another compositor when
-        // an explicit native Hyprland address is missing.
-        return hyprland::window_for_address(window_id).map(|w| (w.x, w.y, w.width, w.height));
-    }
-    if niri::is_session() {
-        // Only a placed floating niri window has geometry. A tiled one has
-        // none, and no title or app-id match may supply it.
-        let placed = niri::window_for_id(window_id).ok()?.placement.ok()?;
-        return Some((
-            placed.rect.x,
-            placed.rect.y,
-            placed.rect.width,
-            placed.rect.height,
-        ));
+pub fn window_geometry(window_id: u64) -> Option<Bounds> {
+    if let Some(Outcome::Done(bounds)) = owner().map(|owner| owner.window_bounds(window_id)) {
+        return bounds;
     }
     if let Some(window) = window_tree::by_id(window_id) {
         return Some((window.x, window.y, window.width, window.height));
@@ -62,60 +56,58 @@ pub fn window_geometry(window_id: u64) -> Option<(i32, i32, u32, u32)> {
 
     let identity = identity_for(window_id);
     if let Some(identity) = identity.as_ref() {
-        if let Some(windows) = sway_ipc::list_windows() {
-            let title_matches = windows
-                .iter()
-                .filter(|window| !identity.title.is_empty() && window.title == identity.title)
-                .collect::<Vec<_>>();
-            if title_matches.len() == 1 {
-                let window = title_matches[0];
-                return Some((window.x, window.y, window.width, window.height));
-            }
-            let app_matches = windows
-                .iter()
-                .filter(|window| !identity.app_id.is_empty() && window.app_id == identity.app_id)
-                .collect::<Vec<_>>();
-            if app_matches.len() == 1 {
-                let window = app_matches[0];
-                return Some((window.x, window.y, window.width, window.height));
-            }
+        let windows = sway_ipc::list_windows().unwrap_or_default();
+        let window =
+            only(
+                windows
+                    .iter()
+                    .filter(|window| !identity.title.is_empty() && window.title == identity.title),
+            )
+            .or_else(|| {
+                only(windows.iter().filter(|window| {
+                    !identity.app_id.is_empty() && window.app_id == identity.app_id
+                }))
+            });
+        if let Some(window) = window {
+            return Some((window.x, window.y, window.width, window.height));
         }
     }
 
-    let windows = list_windows_dispatch(None);
-    if let Some(window) = windows
-        .iter()
-        .find(|window| window.xid == window_id && window.width > 0 && window.height > 0)
-    {
-        return Some((window.x, window.y, window.width, window.height));
+    let mut windows = list_windows_dispatch(None);
+    windows.retain(|window| window.width > 0 && window.height > 0);
+    let listed = windows.iter().find(|window| window.xid == window_id);
+    let window =
+        listed.or_else(|| {
+            let identity = identity.as_ref()?;
+            only(windows.iter().filter(|window| {
+                !identity.title.is_empty() && undecorated_native_title(window) == identity.title
+            }))
+            .or_else(|| {
+                only(windows.iter().filter(|window| {
+                    !identity.app_id.is_empty() && window.app_name == identity.app_id
+                }))
+            })
+        })?;
+    Some((window.x, window.y, window.width, window.height))
+}
+
+/// The window of `pid` a recording hook means by `window_id`. Compositor ids
+/// that outlive a connection name it exactly. A foreign-toplevel id is scoped
+/// to one connection and these hooks open a fresh one, so elsewhere the target
+/// is resolved again by pid.
+pub(crate) fn window_for_recording(pid: u32, window_id: Option<u64>) -> Option<WindowInfo> {
+    let mut windows = list_windows_dispatch(Some(pid));
+    if matches!(owner_route(), Some((Backend::Niri | Backend::Hyprland, _))) {
+        return match window_id {
+            Some(id) => windows.into_iter().find(|window| window.xid == id),
+            None if windows.len() == 1 => windows.pop(),
+            None => None,
+        };
     }
-    let identity = identity?;
-    let title_matches = windows
-        .iter()
-        .filter(|window| {
-            window.width > 0
-                && window.height > 0
-                && !identity.title.is_empty()
-                && undecorated_native_title(window) == identity.title
-        })
-        .collect::<Vec<_>>();
-    if title_matches.len() == 1 {
-        let window = title_matches[0];
-        return Some((window.x, window.y, window.width, window.height));
+    if let Some(window) = window_id.and_then(|id| kwin::window_for_recording(&windows, id)) {
+        return Some(window.clone());
     }
-    let app_matches = windows
-        .iter()
-        .filter(|window| {
-            window.width > 0
-                && window.height > 0
-                && !identity.app_id.is_empty()
-                && window.app_name == identity.app_id
-        })
-        .collect::<Vec<_>>();
-    (app_matches.len() == 1).then(|| {
-        let window = app_matches[0];
-        (window.x, window.y, window.width, window.height)
-    })
+    windows.into_iter().next()
 }
 
 /// Resolve a window_id to its xdg app_id via the stable identity registry that
@@ -176,7 +168,7 @@ fn reconcile_wayland_atspi_windows(mut windows: Vec<WindowInfo>) -> Vec<WindowIn
 
 /// Compositor geometry is in logical coordinates. Unknown placements
 /// have an empty rectangle, never a guessed origin or stacking order.
-fn window_info(
+pub(super) fn window_info(
     xid: u64,
     pid: Option<u32>,
     app_name: String,
@@ -198,36 +190,15 @@ fn window_info(
     }
 }
 
-/// Windows listed through ext-foreign-toplevel-list when the compositor can
-/// also copy each one by its handle. Callers handle Sway (which keeps its
-/// IPC-attested container ids) first, and the cua compositor / Umbriel keep
-/// their own targets, so none of those switch.
-pub(super) fn ext_capture_listing() -> Option<Vec<WindowInfo>> {
-    if is_inject_mode() || umbriel_ipc::is_session() {
-        return None;
-    }
-    let windows = match ext_toplevel::list_capturable_windows() {
-        Ok(windows) => windows?,
-        Err(error) => {
-            tracing::debug!("ext toplevel capture listing unavailable: {error:#}");
-            return None;
-        }
-    };
-    // wlroots activation still resolves a window by title and app_id.
-    for window in &windows {
-        ids().name(window.xid, &window.title, &window.app_name);
-    }
-    (!windows.is_empty()).then_some(windows)
-}
-
-fn apply_pid_filter(mut windows: Vec<WindowInfo>, filter_pid: Option<u32>) -> Vec<WindowInfo> {
+pub(super) fn apply_pid_filter(
+    mut windows: Vec<WindowInfo>,
+    filter_pid: Option<u32>,
+) -> Vec<WindowInfo> {
     if let Some(pid) = filter_pid {
         windows.retain(|window| window.pid == Some(pid));
     }
     windows
 }
-
-type Listing = (Vec<WindowInfo>, Option<String>);
 
 /// Fallible window enumeration: native Wayland when available, else X11.
 ///
@@ -240,8 +211,8 @@ pub fn list_windows_checked(filter_pid: Option<u32>) -> anyhow::Result<Vec<Windo
 
 fn check_missing_wayland_display() -> Option<String> {
     use crate::wayland_display::{
-        classify_display_env, missing_display_message, IpcSocketState, MissingDisplayContext,
-        WaylandCompositor, WaylandDisplayState,
+        classify_display_env, missing_display_message, IpcCompositor, IpcSocketState,
+        MissingDisplayContext, WaylandDisplayState,
     };
     use std::path::Path;
 
@@ -290,13 +261,10 @@ fn check_missing_wayland_display() -> Option<String> {
             desktop_session.as_deref(),
         ],
         ipc_sockets: [
-            (WaylandCompositor::Niri, probe_env_socket("NIRI_SOCKET")),
-            (WaylandCompositor::Hyprland, hyprland_state),
-            (WaylandCompositor::Sway, probe_env_socket("SWAYSOCK")),
-            (
-                WaylandCompositor::Umbriel,
-                probe_env_socket("UMBRIEL_SOCKET"),
-            ),
+            (IpcCompositor::Niri, probe_env_socket("NIRI_SOCKET")),
+            (IpcCompositor::Hyprland, hyprland_state),
+            (IpcCompositor::Sway, probe_env_socket("SWAYSOCK")),
+            (IpcCompositor::Umbriel, probe_env_socket("UMBRIEL_SOCKET")),
         ],
     };
     missing_display_message(&ctx)
@@ -308,191 +276,65 @@ fn check_missing_wayland_display() -> Option<String> {
 pub(crate) fn list_windows_checked_with_note(
     filter_pid: Option<u32>,
 ) -> anyhow::Result<(Vec<WindowInfo>, Option<String>)> {
-    use Backend::*;
     if let Some(message) = check_missing_wayland_display() {
         anyhow::bail!("{message}");
     }
-    let native = is_wayland();
-    // Dedicated IPC owns the ID namespace once recognized. In particular,
-    // a nested niri can inherit a Hyprland environment, and Sway IDs must
-    // take precedence over connection-local foreign toplevel handles.
-    let adapters: &[Backend] = if native {
-        &[Niri, Hyprland, Umbriel, Gnome, KWin, Sway, Ext, Wlr]
-    } else {
-        &[X11]
-    };
-    let full_since = filter_pid.is_none().then(std::time::Instant::now);
-    let result = crate::routes::first_route("window enumeration", adapters, |adapter| {
-        Outcome::optional(adapter.windows(filter_pid))
-    })?;
-    if native {
-        remember_listed_windows(&result.0, full_since);
+    if !is_wayland() {
+        return crate::x11::list_windows_checked(filter_pid)
+            .map(|windows| (windows, None))
+            .context("X11 window enumeration unavailable");
     }
+    let full_since = filter_pid.is_none().then(std::time::Instant::now);
+    let result = ask(&LISTING_ROUTES, |compositor| {
+        compositor.list_windows(filter_pid)
+    })
+    .unwrap_or_refuse(|| {
+        anyhow::anyhow!("no Linux window enumeration route applies to this desktop")
+    })?;
+    remember_listed_windows(&result.0, full_since);
     Ok(result)
 }
 
-impl Backend {
-    fn windows(self, pid: Option<u32>) -> anyhow::Result<Option<Listing>> {
-        use anyhow::Context as _;
-        let (windows, note) = match self {
-            Self::Niri if niri::is_session() => {
-                let ws = niri::list_windows().context("niri window enumeration unavailable")?;
-                (
-                    ws.into_iter()
-                        .map(|w| {
-                            let bounds = w
-                                .placement
-                                .map(|p| (p.rect.x, p.rect.y, p.rect.width, p.rect.height))
-                                .unwrap_or_default();
-                            window_info(w.id, w.pid, w.app_id, w.title, w.on_screen, bounds)
-                        })
-                        .collect(),
-                    None,
-                )
-            }
-            Self::Hyprland if hyprland::is_session() => {
-                let ws =
-                    hyprland::list_windows().context("Hyprland window enumeration unavailable")?;
-                (
-                    ws.into_iter()
-                        .map(|w| {
-                            window_info(
-                                w.address,
-                                Some(w.pid),
-                                w.app_id,
-                                w.title,
-                                w.visible,
-                                (w.x, w.y, w.width, w.height),
-                            )
-                        })
-                        .collect(),
-                    None,
-                )
-            }
-            Self::Umbriel if umbriel_ipc::is_session() => {
-                let ws = umbriel_ipc::list_windows_result()
-                    .context("Umbriel window enumeration unavailable")?;
-                (
-                    ws.into_iter()
-                        .map(|w| {
-                            window_info(
-                                w.id,
-                                Some(w.pid),
-                                w.app_id,
-                                w.title,
-                                w.visible,
-                                (w.x, w.y, w.width, w.height),
-                            )
-                        })
-                        .collect(),
-                    None,
-                )
-            }
-            Self::Gnome => return Ok(shell_helper::list_windows_checked(pid)?.map(|ws| (ws, None))),
-            Self::KWin => match kwin_windows()? {
-                Some(listing) => listing,
-                None => return Ok(None),
-            },
-            Self::Sway => {
-                let Some(sway) = sway_ipc::list_windows_checked()
-                    .context("Sway IPC window enumeration unavailable")?
-                else {
-                    return Ok(None);
-                };
-                let ws = list_windows_with_sway(Some(&sway))
-                    .context("Sway/wlroots window enumeration unavailable")?;
-                return Ok(Some((foreign_windows(ws, pid, Self::Sway), None)));
-            }
-            Self::Ext => {
-                return Ok(
-                    ext_capture_listing().map(|ws| (foreign_windows(ws, pid, Backend::Ext), None))
-                )
-            }
-            Self::Wlr => return Ok(Some((generic_windows(pid)?, None))),
-            Self::X11 => {
-                return Ok(Some((
-                    crate::x11::list_windows_checked(pid)
-                        .context("X11 window enumeration unavailable")?,
-                    None,
-                )))
-            }
-            _ => return Ok(None),
-        };
-        Ok(Some((apply_pid_filter(windows, pid), note)))
+/// The owning process of window `id`, read without AT-SPI so that a wedged
+/// application cannot stall the lookup.
+pub(crate) fn window_pid(id: u64) -> Option<u32> {
+    if id == 0 {
+        return None;
     }
-}
-
-fn kwin_windows() -> anyhow::Result<Option<Listing>> {
-    let failure = if kwin_capture::may_be_session() && kwin_access::allowed() {
-        match kwin_capture::list_windows() {
-            Ok(ws) => {
-                kwin_capture::mark_session_recognized();
-                return Ok(Some((ws, None)));
-            }
-            Err(error) => Some(error),
+    let pid = if is_wayland() {
+        match ask(&WINDOW_PID_ROUTES, |compositor| compositor.window_pid(id)) {
+            Outcome::Done(pid) => pid,
+            _ => crate::x11::window_pid(id),
         }
     } else {
-        None
+        crate::x11::window_pid(id).or_else(|| {
+            crate::x11::list_windows(None)
+                .into_iter()
+                .find(|window| window.xid == id)
+                .and_then(|window| window.pid)
+        })
     };
-    let hint = |error: &anyhow::Error| {
-        kwin_capture::is_protocol_unavailable(error)
-            .then(kwin_access::enumeration_fallback_hint)
-            .flatten()
-    };
-    if let Some(ws) = kwin_helper::list_window_infos_checked()? {
-        kwin_capture::mark_session_recognized();
-        let note = failure.and_then(|error| {
-            let hint = hint(&error);
-            tracing::warn!("KWin window enumeration unavailable ({error:#}); fell back to the read-only KWin helper. {}", hint.as_deref().unwrap_or_default());
-            hint.map(|hint| crate::kwin_registration::helper_fallback_note(&hint))
-        });
-        return Ok(Some((ws, note)));
-    }
-    if let Some(error) = failure {
-        if kwin_capture::is_confirmed_session() {
-            let context = crate::kwin_registration::append_hint(
-                "KWin window enumeration unavailable",
-                hint(&error).as_deref(),
-            );
-            tracing::warn!("{context}: {error:#}");
-            return Err(error.context(context));
-        }
-        tracing::debug!("KWin window enumeration unavailable: {error:#}");
-    }
-    Ok(None)
+    pid.filter(|&pid| pid != 0)
 }
 
-fn generic_windows(pid: Option<u32>) -> anyhow::Result<Vec<WindowInfo>> {
-    match list_windows_with_sway(Some(&[])) {
-        Ok(ws) if !ws.is_empty() => Ok(foreign_windows(ws, pid, Backend::Wlr)),
-        Ok(_) => {
-            // An empty supported list is still a successful observation.
-            let ws = ext_toplevel::list_windows().unwrap_or_else(|error| {
-                tracing::debug!(
-                    "ext toplevel fallback unavailable after empty wlr list: {error:#}"
-                );
-                Vec::new()
-            });
-            Ok(foreign_windows(ws, pid, Backend::Ext))
-        }
-        Err(wlr) if wlr.is::<ProtocolUnsupported>() => match ext_toplevel::list_windows() {
-            Ok(ws) => Ok(foreign_windows(ws, pid, Backend::Ext)),
-            Err(ext) => {
-                let error =
-                    anyhow::anyhow!("wlr provider failed ({wlr}); ext provider failed ({ext})");
-                if !ext.is::<ProtocolUnsupported>() || session().foreign_toplevel {
-                    return Err(error);
-                }
-                fallback_windows(pid, error)
-            }
-        },
-        Err(error) => Err(error.context("wlroots window enumeration unavailable")),
+/// The process that receives desktop keys, when the session can say.
+pub(crate) fn focused_pid() -> Option<u32> {
+    if !is_wayland() {
+        return crate::x11::active_window().and_then(window_pid);
+    }
+    match ask(&WINDOW_PID_ROUTES, |compositor| compositor.focused_pid()) {
+        Outcome::Done(pid) => pid,
+        _ => None,
     }
 }
 
 /// A native list may have no pid metadata. Read AT-SPI at most once for
 /// both the title join and the fallback when that join cannot resolve it.
-fn foreign_windows(mut ws: Vec<WindowInfo>, pid: Option<u32>, source: Backend) -> Vec<WindowInfo> {
+pub(super) fn foreign_windows(
+    mut ws: Vec<WindowInfo>,
+    pid: Option<u32>,
+    source: Backend,
+) -> Vec<WindowInfo> {
     session().foreign_toplevel = true;
     let mut accessible = None;
     if !ws.is_empty() {
@@ -526,11 +368,10 @@ fn foreign_windows(mut ws: Vec<WindowInfo>, pid: Option<u32>, source: Backend) -
     }
 }
 
-fn fallback_windows(
+pub(super) fn fallback_windows(
     filter_pid: Option<u32>,
     native_error: anyhow::Error,
 ) -> anyhow::Result<Vec<WindowInfo>> {
-    use anyhow::Context as _;
     tracing::debug!(
         "native Wayland protocols unavailable ({native_error}); trying AT-SPI registry"
     );

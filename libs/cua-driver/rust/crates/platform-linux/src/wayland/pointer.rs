@@ -6,16 +6,17 @@
 
 #[cfg(feature = "portal-input")]
 use super::activation::activate_window_for_input;
-use super::activation::kwin_bound;
+use super::compositor::{owner, WaylandCompositor};
 use super::compositor_peer::session;
 use super::connection::{
-    bounded_roundtrip, sync_by, wayland_connection, State, NIRI_POINTER_TIMEOUT,
+    attested, bounded_roundtrip, sync_by, wayland_connection, State, ATTESTED_POINTER_TIMEOUT,
 };
 use super::cua_compositor::{
     inject_drag_desktop, inject_scroll_desktop, inject_send, is_inject_mode,
 };
 use super::foreign_toplevel::matching_handle;
 use super::frame::DesktopSnapshot;
+use super::gate::{self, AimedPoint, InputGate, PointerTarget};
 use super::layout::{
     logical_desktop_layout, select_virtual_pointer_space, virtual_pointer_space, DesktopInputSpace,
 };
@@ -25,9 +26,7 @@ use super::libei;
 use super::libei_input::{
     libei_click, libei_click_point, libei_drag, libei_move_absolute, libei_scroll,
 };
-use super::niri::AimedPoint;
-use super::windows::window_geometry;
-use super::{hyprland, niri, umbriel_ipc, PORTAL_INPUT_ENABLED};
+use super::PORTAL_INPUT_ENABLED;
 use crate::input::Request;
 use crate::routes::{CursorReadout, CursorReadoutRoute, DesktopDrag, DesktopPointerRoute, Outcome};
 use cua_driver_core::action_record::ActionTransport;
@@ -67,22 +66,27 @@ fn with_libei_fallback<T>(
     #[cfg(feature = "portal-input")] fallback: impl FnOnce() -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     libei_recovery(
-        niri::is_session(),
+        attested_name(),
         f,
         #[cfg(feature = "portal-input")]
         fallback,
     )
 }
 
-/// [`with_libei_fallback`] for a session known to be (or not be) niri.
-/// libei finds its own EIS socket or portal, which nothing ties to the
-/// attested niri, so under niri the failure is refused instead.
+/// The compositor every connection of this session is proven to reach.
+fn attested_name() -> Option<&'static str> {
+    owner()?.attests_connections()
+}
+
+/// [`with_libei_fallback`] for a session whose connections are (or are not)
+/// `attested`. libei finds its own EIS socket or portal, which nothing ties to
+/// the attested compositor, so there the failure is refused instead.
 fn libei_recovery<T>(
-    on_niri: bool,
+    attested: Option<&str>,
     f: impl FnOnce() -> anyhow::Result<T>,
     #[cfg(feature = "portal-input")] fallback: impl FnOnce() -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    match virtual_pointer_outcome(on_niri, f()) {
+    match virtual_pointer_outcome(attested, f()) {
         Outcome::Done(value) => Ok(value),
         Outcome::Refused(error) => Err(error),
         #[cfg(feature = "portal-input")]
@@ -94,18 +98,20 @@ fn libei_recovery<T>(
 
 /// A virtual-pointer result as a route outcome: a compositor without the
 /// virtual pointer passes on to libei in a `portal-input` build, and is
-/// refused under niri or without the feature.
-fn virtual_pointer_outcome<T>(on_niri: bool, result: anyhow::Result<T>) -> Outcome<T> {
-    match result {
-        Err(e) if on_niri && is_no_vptr(&e) => Outcome::Refused(niri_refuses_libei(e.to_string())),
+/// refused under an attested one or without the feature.
+fn virtual_pointer_outcome<T>(attested: Option<&str>, result: anyhow::Result<T>) -> Outcome<T> {
+    match (attested, result) {
+        (Some(name), Err(e)) if is_no_vptr(&e) => {
+            Outcome::Refused(refuse_libei(name, &e.to_string()))
+        }
         #[cfg(feature = "portal-input")]
-        Err(e) if is_no_vptr(&e) => {
+        (None, Err(e)) if is_no_vptr(&e) => {
             tracing::info!(
                 "wlroots virtual-pointer unavailable ({e}); falling back to libei/portal"
             );
             Outcome::NotApplicable
         }
-        result => result.into(),
+        (_, result) => result.into(),
     }
 }
 
@@ -125,7 +131,7 @@ pub struct VptrSession {
     /// coordinates; [`VptrSession::abs`] converts them for `motion_absolute`.
     pub origin_x: i32,
     pub origin_y: i32,
-    /// On niri, the deadline every round trip is bounded by.
+    /// On an attested connection, the deadline every round trip is bounded by.
     deadline: Option<std::time::Instant>,
     /// Buttons pressed and not released yet: dropping the session releases
     /// them, whatever stopped the action.
@@ -249,7 +255,7 @@ impl VptrSession {
 
 impl Drop for VptrSession {
     /// An action that stopped early still releases what it pressed, on a
-    /// short deadline of its own on niri.
+    /// short deadline of its own on an attested connection.
     fn drop(&mut self) {
         if self.done {
             return;
@@ -288,26 +294,25 @@ fn open_vptr_session_in(
     activate_window_id: Option<u64>,
     snapshot: Option<&DesktopSnapshot>,
 ) -> anyhow::Result<VptrSession> {
-    let niri = niri::is_session();
-    let conn = wayland_connection(niri)?;
-    open_vptr_session_on(req, conn, niri, activate_window_id, snapshot)
+    let conn = wayland_connection(attested())?;
+    open_vptr_session_on(req, conn, owner(), activate_window_id, snapshot)
 }
 
 fn open_vptr_session_on(
     req: Request<'_>,
     conn: Connection,
-    niri: bool,
+    owner: Option<&'static dyn WaylandCompositor>,
     activate_window_id: Option<u64>,
     snapshot: Option<&DesktopSnapshot>,
 ) -> anyhow::Result<VptrSession> {
-    // A niri window is activated by the pointer gate, once the action is
-    // admitted; its id never reaches the foreign-toplevel match below.
-    let deadline = niri.then(|| {
-        req.action.map_or_else(
-            || std::time::Instant::now() + NIRI_POINTER_TIMEOUT,
-            |action| action.deadline(),
-        )
-    });
+    let deadline = owner
+        .and_then(WaylandCompositor::attests_connections)
+        .map(|_| {
+            req.action.map_or_else(
+                || std::time::Instant::now() + ATTESTED_POINTER_TIMEOUT,
+                |action| action.deadline(),
+            )
+        });
     let mut queue = conn.new_event_queue::<State>();
     let qh = queue.handle();
     conn.display().get_registry(&qh, ());
@@ -323,8 +328,8 @@ fn open_vptr_session_on(
     // `with_libei_fallback` re-routes through libei/portal. Requiring
     // foreign-toplevel up front would mask the marker and leave the libei
     // fallback dead. See #1982.
-    // KWin's input gate sees only libei input, so the virtual pointer stands
-    // down while one is armed.
+    // An armed input gate sees only libei input, so the virtual pointer
+    // stands down while there is one.
     let vptr_manager = state.vptr_manager.clone().filter(|_| req.gate.is_none());
     let mgr = vptr_manager.ok_or_else(|| {
         if PORTAL_INPUT_ENABLED {
@@ -350,10 +355,10 @@ fn open_vptr_session_on(
         }
     })?;
 
-    let umbriel = umbriel_ipc::is_session();
+    let owned = owner.is_some_and(WaylandCompositor::raises_for_pointer);
     // foreign-toplevel is only needed to activate a specific window before
     // synthesising input; require it only when a caller actually asks for that.
-    if activate_window_id.is_some() && !niri && !umbriel && state.manager.is_none() {
+    if activate_window_id.is_some() && !owned && state.manager.is_none() {
         anyhow::bail!("compositor does not expose zwlr_foreign_toplevel_manager_v1");
     }
 
@@ -361,9 +366,9 @@ fn open_vptr_session_on(
         anyhow::anyhow!("compositor exposed no wl_seat for virtual-pointer input")
     })?;
 
-    if let Some(id) = activate_window_id.filter(|_| !niri) {
-        if umbriel {
-            umbriel_ipc::activate(id, None)?;
+    if let Some(id) = activate_window_id {
+        if let Some(owner) = owner.filter(|_| owned) {
+            owner.raise_for_pointer(id)?;
         } else {
             let handle = matching_handle(&state, id)
                 .ok_or_else(|| anyhow::anyhow!("no native Wayland toplevel for window_id {id}"))?;
@@ -479,20 +484,6 @@ pub fn click_focused(
     click_vptr(req, None, at, count, button, None)
 }
 
-/// Refuse when the compositor's pointer space no longer matches the extent
-/// the session scales `motion_absolute` by: every motion would land elsewhere.
-pub(super) fn pointer_space_holds(
-    session: (i32, i32, u32, u32),
-    current: (i32, i32, u32, u32),
-) -> anyhow::Result<()> {
-    let current = select_virtual_pointer_space((1, 1), Some(current));
-    anyhow::ensure!(
-        session == current,
-        "foreground_unavailable: the niri pointer space changed from {session:?} to {current:?}; take a new screenshot"
-    );
-    Ok(())
-}
-
 /// Deliver the `count` events of one gesture, the presses of a click train
 /// or the ticks of a scroll, rechecking right before each one. `between`
 /// separates two events (a pause, and any motion that re-aims the pointer)
@@ -555,43 +546,38 @@ fn held_motions<S>(
 }
 
 /// The legacy wlroots route sends a click at `(0, 0)` to the output centre.
-/// On Hyprland and niri callers address the global layout, where `(0, 0)` is
-/// a real point (a window or bar at the top-left corner).
+/// On a compositor whose IPC reports its layout, callers address that layout,
+/// where `(0, 0)` is a real point (a window or bar at the top-left corner).
 fn centres_origin_click(x: i32, y: i32, layout_addressed: bool) -> bool {
     x == 0 && y == 0 && !layout_addressed
 }
 
-/// On niri, admit the action's pointer input through [`niri::prepare_target`]:
-/// input addressed to a window, by id or by an outer foreground target,
-/// proves each layout point lands on that window and then activates it.
-/// Desktop-scope input names no window: its points are pixels of the single
-/// output. Recheck the gate with [`niri_gate_holds`] before each event.
-fn niri_pointer_gate(
+/// Admit the action's pointer input on a compositor that can check it: input
+/// addressed to a window, by id or by an outer foreground target, proves each
+/// layout point lands on that window and then activates it. Desktop-scope
+/// input names no window. Recheck with [`gate::holds`] before each event.
+fn pointer_gate(
     req: Request<'_>,
     window_id: Option<u64>,
     desktop: Option<&DesktopInputSpace>,
     sess: &VptrSession,
     points: &[AimedPoint],
-) -> anyhow::Result<Option<niri::PointerGate>> {
-    if !niri::is_session() {
+) -> anyhow::Result<Option<Box<dyn InputGate>>> {
+    let Some(owner) = owner() else {
         return Ok(None);
-    }
+    };
     let window_id = window_id.or_else(|| {
         req.target
             .filter(|_| desktop.is_none())
             .map(|window| window.id)
     });
     let target = match (window_id, desktop) {
-        (Some(id), _) => niri::Target::Window(id),
-        (None, Some(_)) => niri::Target::Desktop,
-        (None, None) => niri::Target::Unaddressed,
+        (Some(id), _) => PointerTarget::Window(id),
+        (None, Some(_)) => PointerTarget::Desktop,
+        (None, None) => PointerTarget::Unaddressed,
     };
     let space = (sess.origin_x, sess.origin_y, sess.output_w, sess.output_h);
-    niri::prepare_target(req, target, space, points)
-}
-
-fn niri_gate_holds(gate: &mut Option<niri::PointerGate>) -> anyhow::Result<()> {
-    gate.as_mut().map_or(Ok(()), niri::PointerGate::holds)
+    owner.pointer_gate(req, target, space, points)
 }
 
 /// wlroots virtual-pointer implementation of [`click`]. Falls back to libei via
@@ -608,11 +594,7 @@ fn click_vptr(
     req.pause(std::time::Duration::from_millis(40));
     let (w, h) = (sess.output_w, sess.output_h);
     let (x, y) = at.point;
-    let centre = centres_origin_click(
-        x,
-        y,
-        hyprland::is_session() || niri::is_session() || umbriel_ipc::is_session(),
-    );
+    let centre = centres_origin_click(x, y, owner().is_some());
     let (px, py) = if centre {
         (w / 2, h / 2)
     } else {
@@ -623,7 +605,7 @@ fn click_vptr(
     } else {
         at
     };
-    let mut gate = niri_pointer_gate(req, window_id, desktop, &sess, &[aimed])?;
+    let gate = pointer_gate(req, window_id, desktop, &sess, &[aimed])?;
     let btn = evdev_pointer_button(button);
     sess.point_at(req, px, py)?;
     req.pause(std::time::Duration::from_millis(15));
@@ -637,7 +619,7 @@ fn click_vptr(
             req.pause(std::time::Duration::from_millis(15));
             Ok(())
         },
-        |_| niri_gate_holds(&mut gate),
+        |_| gate::holds(gate.as_deref(), req),
         |sess, _| {
             sess.press(req, btn)?;
             req.pause(std::time::Duration::from_millis(20));
@@ -674,7 +656,7 @@ pub fn scroll_at(
     amount: u32,
 ) -> anyhow::Result<()> {
     let direction = direction.to_string();
-    kwin_bound(req, Some(window_id), |req| {
+    gate::bound(req, Some(window_id), |req| {
         with_libei_fallback(
             || scroll_vptr(req, Some(window_id), point, &direction, amount, None),
             #[cfg(feature = "portal-input")]
@@ -690,6 +672,17 @@ pub fn scroll_at(
     })
 }
 
+/// The `wl_pointer` axis and the sign of one wheel detent in `direction`.
+pub(super) fn wheel(direction: &str) -> anyhow::Result<(Axis, i32)> {
+    Ok(match direction.to_ascii_lowercase().as_str() {
+        "up" => (Axis::VerticalScroll, -1),
+        "down" => (Axis::VerticalScroll, 1),
+        "left" => (Axis::HorizontalScroll, -1),
+        "right" => (Axis::HorizontalScroll, 1),
+        other => anyhow::bail!("unknown scroll direction: {other}"),
+    })
+}
+
 /// wlroots virtual-pointer implementation of [`scroll`].
 fn scroll_vptr(
     req: Request<'_>,
@@ -699,36 +692,27 @@ fn scroll_vptr(
     amount: u32,
     desktop: Option<&DesktopInputSpace>,
 ) -> anyhow::Result<()> {
-    // A niri window scroll without a point aims at the window's centre, so
-    // the wheel provably reaches the window rather than whatever is under the
-    // pointer.
-    let point = match (point, window_id) {
-        (None, Some(id)) if niri::is_session() => {
-            let (_, _, width, height) = window_geometry(id).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "foreground_unavailable: niri reports no on-screen place for window {id}; pass a point inside a floating window"
-                )
-            })?;
-            Some(niri::aim(id, (width / 2) as i32, (height / 2) as i32)?)
-        }
-        (point, _) => point,
+    // A window scroll without a point aims at the window's centre where the
+    // compositor can place it, so the wheel provably reaches the window rather
+    // than whatever is under the pointer.
+    let point = match (point, window_id, owner()) {
+        (None, Some(id), Some(owner)) => match owner.aim(id, None) {
+            Outcome::Done(centre) => Some(centre),
+            Outcome::Refused(error) => return Err(error),
+            Outcome::NotApplicable => None,
+        },
+        (point, ..) => point,
     };
     let mut sess = open_vptr_session_in(req, window_id, desktop.and_then(|d| d.snapshot.as_ref()))?;
     let mut gate = None;
     if let Some(aimed) = point {
         let (px, py) = sess.abs(aimed.point.0, aimed.point.1);
-        gate = niri_pointer_gate(req, window_id, desktop, &sess, &[aimed])?;
+        gate = pointer_gate(req, window_id, desktop, &sess, &[aimed])?;
         sess.point_at(req, px, py)?;
         record_synth_cursor(sess.origin_x + px as i32, sess.origin_y + py as i32);
         req.pause(std::time::Duration::from_millis(15));
     }
-    let (axis, sign): (Axis, i32) = match direction.to_ascii_lowercase().as_str() {
-        "up" => (Axis::VerticalScroll, -1),
-        "down" => (Axis::VerticalScroll, 1),
-        "left" => (Axis::HorizontalScroll, -1),
-        "right" => (Axis::HorizontalScroll, 1),
-        other => anyhow::bail!("unknown scroll direction: {other}"),
-    };
+    let (axis, sign) = wheel(direction)?;
     // axis_discrete: `value` is logical units (the wayland-rs wrapper
     // converts to wl_fixed internally); `discrete` is the tick count.
     let value: f64 = (sign as f64) * 10.0;
@@ -740,7 +724,7 @@ fn scroll_vptr(
             req.pause(std::time::Duration::from_millis(25));
             Ok(())
         },
-        |_| niri_gate_holds(&mut gate),
+        |_| gate::holds(gate.as_deref(), req),
         |sess, _| {
             sess.send(req, |vptr| {
                 vptr.axis_source(AxisSource::Wheel);
@@ -764,18 +748,15 @@ impl CursorReadoutRoute {
     /// Read the pointer on this route. An error carries the whole message.
     pub(crate) fn read(self) -> anyhow::Result<CursorReadout> {
         match self {
-            // Hyprland reports the real pointer over IPC; return it in the
-            // desktop-frame coordinates that get_desktop_state and desktop
-            // actions use. The synthetic registry holds layout coordinates,
-            // not the desktop frame, so a failed compositor query is an error.
-            CursorReadoutRoute::Hyprland => hyprland::cursor_position()
-                .and_then(|pos| {
-                    let (x, y) = hyprland::cursor_in_frame(&hyprland::desktop_frame()?, pos);
-                    Ok(CursorReadout::Compositor(x, y))
+            // The synthetic registry holds layout coordinates, not the
+            // desktop frame, so a failed compositor query is an error.
+            CursorReadoutRoute::Compositor(route) => route
+                .compositor()
+                .map_or(Outcome::NotApplicable, |compositor| {
+                    compositor.cursor_position()
                 })
-                .map_err(|e| {
-                    anyhow::anyhow!("Could not read the Hyprland pointer position: {e:#}")
-                }),
+                .map(|(x, y)| CursorReadout::Compositor(x, y))
+                .unwrap_or_refuse(|| anyhow::anyhow!("{route:?} does not report the pointer")),
             // Native Wayland has no protocol for clients to query the real
             // global cursor position, so report the synthetic registry that
             // records every `motion_absolute` this process emits.
@@ -819,7 +800,7 @@ fn move_cursor_absolute_vptr(
 ) -> anyhow::Result<()> {
     let mut sess = open_vptr_session_in(req, window_id, desktop.and_then(|d| d.snapshot.as_ref()))?;
     let (px, py) = sess.abs(x, y);
-    niri_pointer_gate(req, window_id, desktop, &sess, &[(x, y).into()])?;
+    pointer_gate(req, window_id, desktop, &sess, &[(x, y).into()])?;
     sess.motion(req, px, py)?;
     record_synth_cursor(sess.origin_x + px as i32, sess.origin_y + py as i32);
     sess.finish()
@@ -841,7 +822,7 @@ pub fn drag(
 ) -> anyhow::Result<()> {
     #[cfg(not(feature = "portal-input"))]
     let _ = duration_ms;
-    kwin_bound(req, Some(window_id), |req| {
+    gate::bound(req, Some(window_id), |req| {
         with_libei_fallback(
             || drag_vptr(req, Some(window_id), from, to, steps, button, None),
             #[cfg(feature = "portal-input")]
@@ -900,16 +881,16 @@ fn drag_vptr(
     let ((from_x, from_y), (to_x, to_y)) = (from.point, to.point);
     let (fx, fy) = clamp_xy(from_x, from_y);
     let (tx, ty) = clamp_xy(to_x, to_y);
-    let mut gate = niri_pointer_gate(req, window_id, desktop, &sess, &[from, to])?;
+    let gate = pointer_gate(req, window_id, desktop, &sess, &[from, to])?;
     sess.motion(req, fx, fy)?;
     req.pause(std::time::Duration::from_millis(15));
-    niri_gate_holds(&mut gate)?;
+    gate::holds(gate.as_deref(), req)?;
     sess.press(req, btn)?;
     let path = drag_path((from_x, from_y), (to_x, to_y), steps, (tx, ty), clamp_xy);
     held_motions(
         &mut sess,
         path,
-        |_| niri_gate_holds(&mut gate),
+        |_| gate::holds(gate.as_deref(), req),
         |sess, (x, y)| {
             sess.motion(req, x, y)?;
             req.pause(std::time::Duration::from_millis(8));
@@ -949,9 +930,8 @@ impl DesktopPointerRoute {
                     Ok(point) => point,
                     Err(error) => return Outcome::Refused(error),
                 };
-                let on_niri = niri::is_session();
                 virtual_pointer_outcome(
-                    on_niri,
+                    attested_name(),
                     click_vptr(req, None, (x, y).into(), count as u32, button, Some(space)),
                 )
             }
@@ -989,9 +969,8 @@ impl DesktopPointerRoute {
                     Ok(point) => point,
                     Err(error) => return Outcome::Refused(error),
                 };
-                let on_niri = niri::is_session();
                 virtual_pointer_outcome(
-                    on_niri,
+                    attested_name(),
                     scroll_vptr(
                         req,
                         None,
@@ -1058,9 +1037,8 @@ impl DesktopPointerRoute {
                     Ok(points) => points,
                     Err(error) => return Outcome::Refused(error),
                 };
-                let on_niri = niri::is_session();
                 virtual_pointer_outcome(
-                    on_niri,
+                    attested_name(),
                     drag_vptr(
                         req,
                         None,
@@ -1109,9 +1087,8 @@ impl DesktopPointerRoute {
                     Ok(point) => point,
                     Err(error) => return Outcome::Refused(error),
                 };
-                let on_niri = niri::is_session();
                 virtual_pointer_outcome(
-                    on_niri,
+                    attested_name(),
                     move_cursor_absolute_vptr(req, None, x, y, Some(space))
                         .map(|()| ActionTransport::LinuxWaylandVirtualPointer),
                 )
@@ -1129,11 +1106,11 @@ impl DesktopPointerRoute {
     }
 }
 
-/// Under niri, input goes only to the attested compositor: a failed
-/// attested route is refused, keeping its detail, rather than recovered.
-fn niri_refuses_libei(detail: String) -> anyhow::Error {
+/// Input goes only to the attested compositor `name`: a failed attested route
+/// is refused, keeping its detail, rather than recovered.
+fn refuse_libei(name: &str, detail: &str) -> anyhow::Error {
     anyhow::anyhow!(
-        "foreground_unavailable: {}; under niri the libei/portal fallback is refused because it is not attested",
+        "foreground_unavailable: {}; under {name} the libei/portal fallback is refused because it is not attested",
         detail.trim_end()
     )
 }
@@ -1156,7 +1133,7 @@ mod tests {
     #[test]
     fn niri_never_recovers_input_through_libei() {
         let pointed: anyhow::Result<()> = libei_recovery(
-            true,
+            Some("niri"),
             || anyhow::bail!("{}: none bound", NO_VPTR_MARKER),
             #[cfg(feature = "portal-input")]
             || panic!("libei must not run under niri"),
@@ -1319,19 +1296,6 @@ mod tests {
              foreground_unavailable: the niri pointer space changed"
         );
         assert_eq!(crate::input::foreground::error_code(&stopped), None);
-    }
-
-    #[test]
-    fn an_output_added_while_settling_refuses_the_pointer_input() {
-        pointer_space_holds((0, 0, 854, 480), (0, 0, 854, 480)).unwrap();
-        // The session scaled for one output; a second one doubles the extent,
-        // so (350, 80) would land near (700, 80).
-        assert_eq!(
-            pointer_space_holds((0, 0, 854, 480), (0, 0, 1707, 480))
-                .unwrap_err()
-                .to_string(),
-            "foreground_unavailable: the niri pointer space changed from (0, 0, 854, 480) to (0, 0, 1707, 480); take a new screenshot"
-        );
     }
 
     /// The pointer always moves before a desktop click or scroll, even when
@@ -1582,7 +1546,7 @@ mod tests {
             let mut sess = open_vptr_session_on(
                 crate::input::Request::default(),
                 conn,
-                false,
+                None,
                 None,
                 Some(&snap),
             )
@@ -1653,7 +1617,7 @@ mod tests {
             let mut sess = open_vptr_session_on(
                 crate::input::Request::default(),
                 conn,
-                false,
+                None,
                 None,
                 Some(&snap),
             )
@@ -1687,7 +1651,7 @@ mod tests {
             let sess = open_vptr_session_on(
                 crate::input::Request::default(),
                 conn,
-                false,
+                None,
                 None,
                 Some(&snap),
             )

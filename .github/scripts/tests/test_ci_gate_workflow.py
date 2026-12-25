@@ -447,6 +447,9 @@ HEAD_SHA = 'deadbeefcafe' + '0' * 28
 PARENT_SHA = 'a' * 40
 DRIVER_BOUND_REF = 'automation/cua-sandbox-driver-bound'
 POST_PUBLISH_INSTALLER_REF = 'post-publish-installer-50370010127-1'
+SPACES_BUNDLE_CUA_REF = 'chore/cua-spaces-bundle-cua-0.35.6'
+BENCH_IMAGE_CATALOG_REF = 'chore/bench-osworld-catalog-20261224-1234567'
+BENCH_IMAGE_CATALOG_WEB_REF = 'chore/bench-web-catalog-20261224-abcdef0'
 
 
 def driver_bound_files():
@@ -461,6 +464,18 @@ def post_publish_installer_files():
     sys.path.insert(0, str(ROOT / '.github/scripts'))
     import release_attribution
     return [{'filename': name, 'status': 'modified'} for name in sorted(release_attribution.INSTALLER_BOOKKEEPING_PATHS)]
+
+
+def spaces_bundle_cua_files():
+    return [{'filename': 'apps/cua-spaces-macos/BUNDLED_CUA_VERSION', 'status': 'modified'}]
+
+
+def bench_image_catalog_files(bench='osworld'):
+    return [
+        {'filename': 'libs/images/sandbox-images.json', 'status': 'modified'},
+        {'filename': f'libs/images/bench/{bench}/lock.json', 'status': 'modified'},
+        {'filename': 'libs/cua-bench/cua_bench/images.py', 'status': 'modified'},
+    ]
 
 
 def pr_payload(head_repo='test/repo', head_ref='feat/x', pr_labels='', login='someone', user_type='User',
@@ -485,6 +500,19 @@ def post_publish_installer_pr(**changes):
     return pr_payload(**{'head_ref': POST_PUBLISH_INSTALLER_REF, 'login': 'cua-release-bot[bot]', 'user_type': 'Bot',
                          'changed_files': 3,
                          'title': 'chore(cua-driver): advance published installer version to 0.77.0', **changes})
+
+
+def spaces_bundle_cua_pr(**changes):
+    return pr_payload(**{'head_ref': SPACES_BUNDLE_CUA_REF, 'login': 'cua-release-bot[bot]', 'user_type': 'Bot',
+                         'changed_files': 1,
+                         'title': 'fix(spaces-macos): bundle cua 0.35.6 in Cua Spaces', **changes})
+
+
+def bench_image_catalog_pr(bench='osworld', **changes):
+    ref = BENCH_IMAGE_CATALOG_REF if bench == 'osworld' else BENCH_IMAGE_CATALOG_WEB_REF
+    return pr_payload(**{'head_ref': ref, 'login': 'cua-release-bot[bot]', 'user_type': 'Bot',
+                         'changed_files': 3,
+                         'title': f'chore(images): catalog bench-{bench} 20261224-1234567', **changes})
 
 
 def run_local_ci(head_repo='test/repo', state='', require='true', head_ref='feat/x', pr_labels='', pr=None,
@@ -542,25 +570,39 @@ def test_every_pull_request_needs_a_sign_off_whoever_opens_it():
         assert word not in LOCAL_CI_FAST
         assert word not in LOCAL_CI_WAIT
     # Automated release-workflow exceptions for branches of this repository (the release App's
-    # driver-bound and post-publish installer pull requests) are decided only by helpers read from
-    # the base commit, so a pull request cannot widen them. The gate falls back to the local-ci
-    # status when a helper says anything else or fails.
+    # driver-bound, post-publish installer, Cua Spaces bundled cua, and benchmark image catalog
+    # pull requests) are decided only by helpers read from the base commit, so a pull request
+    # cannot widen them. The gate falls back to the local-ci status when a helper says anything
+    # else or fails.
     assert 'python3 -I base/.github/scripts/ci_gate_driver_bound.py' in LOCAL_CI_FAST
     assert 'python3 -I base/.github/scripts/ci_gate_post_publish_installer.py' in LOCAL_CI_FAST
-    assert LOCAL_CI_FAST.count('|| verdict=local') == 2
+    assert 'python3 -I base/.github/scripts/ci_gate_spaces_bundle_cua.py' in LOCAL_CI_FAST
+    assert 'python3 -I base/.github/scripts/ci_gate_bench_image_catalog.py' in LOCAL_CI_FAST
+    assert LOCAL_CI_FAST.count('|| verdict=local') == 4
     assert LOCAL_CI_FAST.count('kind=driver-bound') == 1
     assert LOCAL_CI_FAST.index('kind=driver-bound') > LOCAL_CI_FAST.index('if [[ "$verdict" == driver-bound ]]')
     assert LOCAL_CI_FAST.count('kind=post-publish-installer') == 1
     assert LOCAL_CI_FAST.index('kind=post-publish-installer') > LOCAL_CI_FAST.index('if [[ "$verdict" == post-publish-installer ]]')
+    assert LOCAL_CI_FAST.count('kind=spaces-bundle-cua') == 1
+    assert LOCAL_CI_FAST.index('kind=spaces-bundle-cua') > LOCAL_CI_FAST.index('if [[ "$verdict" == spaces-bundle-cua ]]')
+    assert LOCAL_CI_FAST.count('kind=bench-image-catalog') == 1
+    assert LOCAL_CI_FAST.index('kind=bench-image-catalog') > LOCAL_CI_FAST.index('if [[ "$verdict" == bench-image-catalog ]]')
     sparse = STEPS['Check out the selector from the base commit']['with']['sparse-checkout'].split()
     assert {
+        '/.github/scripts/ci_gate_bench_image_catalog.py',
         '/.github/scripts/ci_gate_driver_bound.py',
         '/.github/scripts/ci_gate_main_merge.py',
         '/.github/scripts/ci_gate_post_publish_installer.py',
+        '/.github/scripts/ci_gate_spaces_bundle_cua.py',
         '/.github/scripts/release_attribution.py',
         '/.github/scripts/sync_cua_sandbox_driver_bound.py',
     } <= set(sparse)
-    for helper_name in ('ci_gate_driver_bound.py', 'ci_gate_post_publish_installer.py'):
+    for helper_name in (
+        'ci_gate_bench_image_catalog.py',
+        'ci_gate_driver_bound.py',
+        'ci_gate_post_publish_installer.py',
+        'ci_gate_spaces_bundle_cua.py',
+    ):
         helper = (ROOT / '.github/scripts' / helper_name).read_text()
         for field in ('labels', '"title"', '"body"', 'trailer', 'commit"'):
             assert field not in helper, (helper_name, field)
@@ -732,7 +774,80 @@ def test_tampered_or_errored_post_publish_installer_pull_request_needs_local_ci(
     needs_local_ci(pr=post_publish_installer_pr(), files=files, base=tmp_path)
 
 
-@pytest.mark.parametrize('head_ref', [DRIVER_BOUND_REF, 'test/repo', 'feat/x'])
+def test_automated_spaces_bundle_cua_branch_uses_quick_run_sign_off():
+    files = spaces_bundle_cua_files()
+    missing = run_local_ci(pr=spaces_bundle_cua_pr(), files=files)
+    assert missing.returncode == 1 and missing.kind == 'spaces-bundle-cua', missing.stderr
+    assert 'no successful run on this head commit of the automated Cua Spaces bundled cua pull request' in missing.stdout
+    assert 'first-time contributor' not in missing.stdout
+    assert set(missing.source) == {'quick-run'}
+    assert run_local_ci(pr=spaces_bundle_cua_pr(), files=files, state='failure').returncode == 1
+    ok = run_local_ci(pr=spaces_bundle_cua_pr(), files=files, state='success')
+    assert ok.returncode == 0 and ok.kind == 'spaces-bundle-cua'
+    queued = run_local_ci(pr=spaces_bundle_cua_pr(), files=files, state='success',
+                          pr_head_sha='', queue_ref='refs/heads/gh-readonly-queue/main/pr-7-0123abcd')
+    assert queued.returncode == 0 and queued.kind == 'spaces-bundle-cua', queued.stderr
+
+
+def test_tampered_or_errored_spaces_bundle_cua_pull_request_needs_local_ci(tmp_path):
+    files = spaces_bundle_cua_files()
+    needs_local_ci(pr=spaces_bundle_cua_pr(head_ref='chore/cua-spaces-bundle-cua-driver'), files=files)
+    needs_local_ci(pr=spaces_bundle_cua_pr(head_ref='chore/cua-spaces-bundle-cua-01.2.3'), files=files)
+    needs_local_ci(pr=spaces_bundle_cua_pr(login='someone', user_type='User'), files=files)
+    needs_local_ci(pr=spaces_bundle_cua_pr(draft=True), files=files)
+    needs_local_ci(pr=spaces_bundle_cua_pr(changed_files=2),
+                   files=files + [{'filename': 'bin/ci', 'status': 'modified'}])
+    needs_local_ci(pr=spaces_bundle_cua_pr(changed_files=0), files=[])
+    needs_local_ci(pr=spaces_bundle_cua_pr(), files=[{'filename': files[0]['filename'], 'status': 'added'}])
+    needs_local_ci(pr=spaces_bundle_cua_pr(), files=[{'filename': files[0]['filename'], 'status': 'modified',
+                                                      'previous_filename': 'bin/ci'}])
+    needs_local_ci(pr=spaces_bundle_cua_pr(), files=files, files_fail=True)
+    needs_local_ci(pr=spaces_bundle_cua_pr(), files=files, base=tmp_path)
+
+
+@pytest.mark.parametrize('bench', ['osworld', 'web'])
+def test_automated_bench_image_catalog_branch_uses_quick_run_sign_off(bench):
+    files = bench_image_catalog_files(bench)
+    missing = run_local_ci(pr=bench_image_catalog_pr(bench), files=files)
+    assert missing.returncode == 1 and missing.kind == 'bench-image-catalog', missing.stderr
+    assert 'no successful run on this head commit of the automated benchmark image catalog pull request' in missing.stdout
+    assert 'first-time contributor' not in missing.stdout
+    assert set(missing.source) == {'quick-run'}
+    assert run_local_ci(pr=bench_image_catalog_pr(bench), files=files, state='failure').returncode == 1
+    ok = run_local_ci(pr=bench_image_catalog_pr(bench), files=files, state='success')
+    assert ok.returncode == 0 and ok.kind == 'bench-image-catalog'
+    lock_only = [{'filename': f'libs/images/bench/{bench}/lock.json', 'status': 'modified'}]
+    sub = run_local_ci(pr=bench_image_catalog_pr(bench, changed_files=1), files=lock_only, state='success')
+    assert sub.returncode == 0 and sub.kind == 'bench-image-catalog'
+    queued = run_local_ci(pr=bench_image_catalog_pr(bench), files=files, state='success',
+                          pr_head_sha='', queue_ref='refs/heads/gh-readonly-queue/main/pr-7-0123abcd')
+    assert queued.returncode == 0 and queued.kind == 'bench-image-catalog', queued.stderr
+
+
+def test_tampered_or_errored_bench_image_catalog_pull_request_needs_local_ci(tmp_path):
+    files = bench_image_catalog_files('osworld')
+    needs_local_ci(pr=bench_image_catalog_pr(head_ref='chore/bench-android-catalog-20261224-1234567'), files=files)
+    needs_local_ci(pr=bench_image_catalog_pr(head_ref='chore/bench-osworld-catalog-20261224-123456'), files=files)
+    needs_local_ci(pr=bench_image_catalog_pr(login='someone', user_type='User'), files=files)
+    needs_local_ci(pr=bench_image_catalog_pr(draft=True), files=files)
+    # Cross-bench lockfile mutation must be refused.
+    needs_local_ci(pr=bench_image_catalog_pr('osworld'), files=bench_image_catalog_files('web'))
+    needs_local_ci(pr=bench_image_catalog_pr('web'), files=bench_image_catalog_files('osworld'))
+    needs_local_ci(pr=bench_image_catalog_pr('osworld', changed_files=4),
+                   files=files + [{'filename': 'libs/images/bench/web/lock.json', 'status': 'modified'}])
+    # Missing required lockfile must be refused.
+    needs_local_ci(pr=bench_image_catalog_pr('osworld', changed_files=2),
+                   files=[files[0], files[2]])
+    needs_local_ci(pr=bench_image_catalog_pr(changed_files=4),
+                   files=files + [{'filename': 'bin/ci', 'status': 'modified'}])
+    needs_local_ci(pr=bench_image_catalog_pr(), files=files, files_fail=True)
+    needs_local_ci(pr=bench_image_catalog_pr(), files=files, base=tmp_path)
+
+
+@pytest.mark.parametrize('head_ref', [
+    DRIVER_BOUND_REF, POST_PUBLISH_INSTALLER_REF, SPACES_BUNDLE_CUA_REF,
+    BENCH_IMAGE_CATALOG_REF, 'test/repo', 'feat/x',
+])
 def test_a_fork_or_deleted_fork_never_takes_the_same_repository_path(head_ref):
     for head_repo in ('someone/fork', None, ''):
         done = run_local_ci(pr=driver_bound_pr(head_repo=head_repo, head_ref=head_ref), state='success')

@@ -123,10 +123,8 @@ impl MacPointerShapes {
     /// The frontmost normal window whose frame (grown by the edge band)
     /// contains the point: `(pid, frame)`.
     fn window_at(x: f64, y: f64) -> Option<(i32, ScreenRect)> {
-        let mut windows = crate::windows::visible_windows();
-        windows.sort_by_key(|w| std::cmp::Reverse(w.z_index));
         let own = std::process::id() as i32;
-        windows
+        crate::windows::on_screen_descriptions()
             .into_iter()
             .filter(|w| w.pid != own && w.layer == 0)
             .map(|w| {

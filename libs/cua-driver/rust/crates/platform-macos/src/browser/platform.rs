@@ -70,7 +70,7 @@ fn consent_surface_evidence(
 }
 
 fn visible_consent_surfaces(pid: i32) -> Vec<ConsentSurfaceEvidence> {
-    consent_surface_evidence(crate::windows::all_windows(), pid)
+    consent_surface_evidence(crate::windows::all_windows_without_spaces(), pid)
 }
 
 fn add_consent_cleanup_detail(
@@ -785,9 +785,18 @@ async fn user_data_dir_for_pid(
 }
 
 fn native_browser_window(window: crate::windows::WindowInfo) -> NativeWindowInfo {
-    let pid = i64::from(window.pid);
+    native_browser_window_from_fields(window.pid, window.window_id, window.title, window.bounds)
+}
+
+fn native_browser_window_from_fields(
+    owner_pid: i32,
+    window_id: u32,
+    title: String,
+    bounds: crate::windows::WindowBounds,
+) -> NativeWindowInfo {
+    let pid = i64::from(owner_pid);
     // Dia titles its windows "<profile>: <tab title>" and truncates them.
-    let title_shape = if crate::apps::bundle_id_for_pid(window.pid)
+    let title_shape = if crate::apps::bundle_id_for_pid(owner_pid)
         .is_some_and(|bundle_id| browser_product("", &bundle_id) == BrowserProduct::Dia)
     {
         NativeTitleShape::ProfilePrefixedTruncated
@@ -796,14 +805,9 @@ fn native_browser_window(window: crate::windows::WindowInfo) -> NativeWindowInfo
     };
     NativeWindowInfo {
         pid,
-        window_id: u64::from(window.window_id),
-        title: window.title,
-        bounds: Rect::new(
-            window.bounds.x,
-            window.bounds.y,
-            window.bounds.width,
-            window.bounds.height,
-        ),
+        window_id: u64::from(window_id),
+        title,
+        bounds: Rect::new(bounds.x, bounds.y, bounds.width, bounds.height),
         geometry_exact: true,
         ownership: NativeOwnershipProof {
             method: NativeOwnershipMethod::WindowServerOwner,
@@ -1301,9 +1305,7 @@ impl BrowserPlatform for MacOsBrowserPlatform {
             ))
         })?;
         let window = tokio::task::spawn_blocking(move || {
-            crate::windows::all_windows()
-                .into_iter()
-                .find(|window| window.window_id == window_id_u32)
+            crate::windows::describe_window(window_id_u32).filter(|window| window.layer == 0)
         })
         .await
         .ok()
@@ -1318,13 +1320,20 @@ impl BrowserPlatform for MacOsBrowserPlatform {
                 "window {window_id} is not owned by pid {pid}"
             )));
         }
-        tokio::task::spawn_blocking(move || native_browser_window(window))
-            .await
-            .map_err(|error| {
-                BrowserRefusal::route_unavailable(format!(
-                    "could not read macOS browser window {window_id}: {error}"
-                ))
-            })
+        tokio::task::spawn_blocking(move || {
+            native_browser_window_from_fields(
+                window.pid,
+                window.window_id,
+                window.title,
+                window.bounds,
+            )
+        })
+        .await
+        .map_err(|error| {
+            BrowserRefusal::route_unavailable(format!(
+                "could not read macOS browser window {window_id}: {error}"
+            ))
+        })
     }
 
     async fn native_windows(
@@ -1332,7 +1341,7 @@ impl BrowserPlatform for MacOsBrowserPlatform {
         pid: i64,
     ) -> Result<Option<Vec<NativeWindowInfo>>, BrowserRefusal> {
         tokio::task::spawn_blocking(move || {
-            let windows = crate::windows::all_windows();
+            let windows = crate::windows::all_windows_without_spaces();
             let ids = exact_browser_surface_ids(windows.clone(), pid);
             Some(
                 windows
@@ -1356,7 +1365,7 @@ impl BrowserPlatform for MacOsBrowserPlatform {
         window_id: u64,
     ) -> Result<Option<bool>, BrowserRefusal> {
         let windows = tokio::task::spawn_blocking(move || {
-            exact_browser_surface_ids(crate::windows::all_windows(), pid)
+            exact_browser_surface_ids(crate::windows::all_windows_without_spaces(), pid)
         })
         .await
         .map_err(|error| {

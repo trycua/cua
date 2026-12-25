@@ -528,9 +528,9 @@ pub fn watch(target: Window) {
             return;
         }
         desktop().seed(
-            crate::windows::visible_windows()
+            crate::windows::on_screen_descriptions()
                 .into_iter()
-                .filter(|w| w.pid == pid as i32)
+                .filter(|w| w.pid == pid as i32 && w.layer == 0)
                 .map(|w| (w.window_id.into(), Some(rounded(&w.bounds)))),
         );
         subscribe(pid, ready);

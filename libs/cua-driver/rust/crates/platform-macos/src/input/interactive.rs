@@ -188,9 +188,8 @@ fn target_window_bounds(config: &InteractiveInputConfig) -> Result<crate::window
             height,
         });
     }
-    crate::windows::all_windows()
-        .into_iter()
-        .find(|window| window.window_id == config.window_id && window.pid == config.pid)
+    crate::windows::describe_window(config.window_id)
+        .filter(|window| window.pid == config.pid && window.layer == 0)
         .map(|window| window.bounds)
         .ok_or_else(|| {
             InteractiveInputError::InvalidTarget(format!(

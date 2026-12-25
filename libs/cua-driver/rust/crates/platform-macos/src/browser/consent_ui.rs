@@ -372,7 +372,7 @@ impl ConsentTrees {
 
 fn read_consent_trees(pid: i32, window_id: u32) -> Result<ConsentTrees, BrowserRefusal> {
     let mut trees = ConsentTrees(Vec::new());
-    // all_windows() is layer-0 only; Dia's prompt floats above it.
+    // all_windows_without_spaces() is layer-0 only; Dia's prompt floats above it.
     let dia = crate::apps::bundle_id_for_pid(pid)
         .is_some_and(|bundle_id| bundle_id == "company.thebrowser.dia");
     let floating = if dia {
@@ -380,7 +380,7 @@ fn read_consent_trees(pid: i32, window_id: u32) -> Result<ConsentTrees, BrowserR
     } else {
         Vec::new()
     };
-    let windows = crate::windows::all_windows()
+    let windows = crate::windows::all_windows_without_spaces()
         .into_iter()
         .chain(floating.into_iter().filter(|window| window.layer > 0));
     for candidate in consent_surface_ids(windows, pid, window_id) {

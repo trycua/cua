@@ -51,6 +51,10 @@ pub struct WindowInfo {
 pub(crate) struct WindowEnumeration {
     pub(crate) windows: Vec<WindowInfo>,
     pub(crate) current_space_id: Option<u64>,
+    /// Unfiltered `kCGWindowListExcludeDesktopElements` descriptions captured in
+    /// the same `CGWindowListCopyWindowInfo` call when requested and
+    /// `kCGWindowListOptionOnScreenOnly` was not set.
+    pub(crate) all_descriptions: Option<Vec<WindowDescription>>,
 }
 
 // ── CGWindow option flags ─────────────────────────────────────────────────────
@@ -185,6 +189,7 @@ pub(crate) fn pid_layer0_windows_with_space_snapshot(pid: i32) -> WindowEnumerat
         Some(pid),
         true,
         false,
+        true,
     )
 }
 
@@ -194,11 +199,13 @@ pub(crate) fn pid_windows_with_space_snapshot(pid: i32, on_screen_only: bool) ->
     } else {
         0
     };
-    enumerate_windows(
+    enumerate_windows_inner(
         on_screen | kCGWindowListExcludeDesktopElements,
         LayerFilter::AnyLayer,
         Some(pid),
         true,
+        true,
+        !on_screen_only,
     )
 }
 
@@ -714,7 +721,16 @@ const INDICATOR_HEIGHT: std::ops::RangeInclusive<f64> = 12.0..=40.0;
 /// its bounds. Every window is described, whatever `list_windows` was asked
 /// to filter, because the service's window belongs to another process.
 pub(crate) fn window_sharing_indicator_ids() -> std::collections::HashSet<u32> {
-    sharing_indicators_in(&descriptions(kCGWindowListExcludeDesktopElements), |pid| {
+    window_sharing_indicator_ids_in(&descriptions(kCGWindowListExcludeDesktopElements))
+}
+
+/// [`window_sharing_indicator_ids`] over an already-fetched unfiltered
+/// `kCGWindowListExcludeDesktopElements` snapshot (every layer and owner,
+/// including off-screen windows).
+pub(crate) fn window_sharing_indicator_ids_in(
+    windows: &[WindowDescription],
+) -> std::collections::HashSet<u32> {
+    sharing_indicators_in(windows, |pid| {
         executable_for_pid(pid).as_deref() == Some(THEME_WIDGET_SERVICE_PATH)
     })
 }
@@ -746,6 +762,10 @@ fn sharing_indicators_in(
 }
 
 pub(crate) fn is_indicator_shaped(window: &WindowInfo) -> bool {
+    indicator_shaped(window.layer, &window.bounds)
+}
+
+pub(crate) fn is_description_indicator_shaped(window: &WindowDescription) -> bool {
     indicator_shaped(window.layer, &window.bounds)
 }
 
@@ -847,11 +867,13 @@ pub(crate) fn listed_windows_with_space_snapshot(on_screen_only: bool) -> Window
     } else {
         0
     };
-    enumerate_windows(
+    enumerate_windows_inner(
         on_screen | kCGWindowListExcludeDesktopElements,
         LayerFilter::ZeroAndModalPanels,
         None,
         true,
+        true,
+        !on_screen_only,
     )
 }
 
@@ -990,11 +1012,15 @@ fn enumerate_windows(
     pid_filter: Option<i32>,
     spaces: bool,
 ) -> WindowEnumeration {
-    enumerate_windows_inner(options, layers, pid_filter, spaces, true)
+    enumerate_windows_inner(options, layers, pid_filter, spaces, true, false)
 }
 
 fn should_fetch_live_z_order(options: u32, live_z_order: bool) -> bool {
     live_z_order && options & kCGWindowListOptionOnScreenOnly == 0
+}
+
+fn should_retain_all_descriptions(options: u32, retain_all_descriptions: bool) -> bool {
+    retain_all_descriptions && options == kCGWindowListExcludeDesktopElements
 }
 
 fn enumerate_windows_inner(
@@ -1003,6 +1029,7 @@ fn enumerate_windows_inner(
     pid_filter: Option<i32>,
     spaces: bool,
     live_z_order: bool,
+    retain_all_descriptions: bool,
 ) -> WindowEnumeration {
     use core_foundation::{
         array::CFArray,
@@ -1021,17 +1048,29 @@ fn enumerate_windows_inner(
         return WindowEnumeration {
             windows: vec![],
             current_space_id,
+            all_descriptions: None,
         };
     }
 
     let raw: CFArray<CFTypeRef> = unsafe { CFArray::wrap_under_create_rule(raw_ref as _) };
     let mut results = Vec::new();
+    let mut all_descriptions = should_retain_all_descriptions(options, retain_all_descriptions)
+        .then(|| Vec::with_capacity(raw.len() as usize));
 
     for item in raw.iter() {
         let Some(description) = parse_description(*item) else {
             continue;
         };
-        if !layers.admits(&description) {
+        let admitted = layers.admits(&description)
+            && pid_filter.is_none_or(|wanted| wanted == description.pid);
+        if let Some(all) = &mut all_descriptions {
+            if admitted {
+                all.push(description.clone());
+            } else {
+                all.push(description);
+                continue;
+            }
+        } else if !admitted {
             continue;
         }
         let WindowDescription {
@@ -1044,10 +1083,6 @@ fn enumerate_windows_inner(
             is_on_screen,
             ..
         } = description;
-
-        if pid_filter.is_some_and(|wanted| wanted != pid) {
-            continue;
-        }
 
         results.push(WindowInfo {
             window_id,
@@ -1079,8 +1114,8 @@ fn enumerate_windows_inner(
         for window in &mut results {
             let space_ids = query.window_space_ids(window.window_id);
             let display_space_id = space_ids
-                .as_ref()
-                .and_then(|_| query.current_space_for_window(window.window_id));
+                .as_deref()
+                .and_then(|ids| query.current_space_for_window(window.window_id, ids));
             apply_window_space_metadata(window, space_ids, display_space_id);
         }
     }
@@ -1088,22 +1123,82 @@ fn enumerate_windows_inner(
     WindowEnumeration {
         windows: results,
         current_space_id,
+        all_descriptions,
     }
+}
+
+/// Parse only `kCGWindowNumber` from one CGWindowList entry, matching
+/// `parse_description(item).map(|window| window.window_id)` without reading
+/// titles, owner names, or bounds.
+fn parse_window_id(
+    item: core_foundation::base::CFTypeRef,
+    dict_type: core_foundation::base::CFTypeID,
+    number_type: core_foundation::base::CFTypeID,
+    window_number_key: *const std::os::raw::c_void,
+) -> Option<u32> {
+    use core_foundation::{
+        base::{CFGetTypeID, TCFType},
+        dictionary::CFDictionary,
+        number::CFNumber,
+    };
+    use std::os::raw::c_void;
+
+    if item.is_null() || unsafe { CFGetTypeID(item) } != dict_type {
+        return None;
+    }
+    let dict: CFDictionary<*const c_void, *const c_void> =
+        unsafe { CFDictionary::wrap_under_get_rule(item as _) };
+    let window_id = dict
+        .find(window_number_key)
+        .and_then(|v| unsafe {
+            let v = *v;
+            if !v.is_null() && CFGetTypeID(v) == number_type {
+                CFNumber::wrap_under_get_rule(v as _).to_i64()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0) as u32;
+    Some(window_id)
+}
+
+fn window_ids_from_array(
+    raw: &core_foundation::array::CFArray<core_foundation::base::CFTypeRef>,
+) -> Vec<u32> {
+    use core_foundation::{
+        base::TCFType, dictionary::CFDictionary, number::CFNumber, string::CFString,
+    };
+    use std::os::raw::c_void;
+
+    let dict_type = CFDictionary::<*const c_void, *const c_void>::type_id();
+    let number_type = CFNumber::type_id();
+    let key = CFString::from_static_string("kCGWindowNumber");
+    let key_ref = key.as_concrete_TypeRef() as *const c_void;
+    let mut ids = Vec::with_capacity(raw.len() as usize);
+    for item in raw.iter() {
+        if let Some(id) = parse_window_id(*item, dict_type, number_type, key_ref) {
+            ids.push(id);
+        }
+    }
+    ids
 }
 
 /// Window ids from one on-screen pass, front to back. Unlike the all-windows
 /// list, this order follows a raise (#3471).
 fn on_screen_window_ids(options: u32) -> Vec<u32> {
-    enumerate_windows(
-        options | kCGWindowListOptionOnScreenOnly,
-        LayerFilter::AnyLayer,
-        None,
-        false,
-    )
-    .windows
-    .into_iter()
-    .map(|window| window.window_id)
-    .collect()
+    use core_foundation::{
+        array::CFArray,
+        base::{CFTypeRef, TCFType},
+    };
+
+    let raw_ref = unsafe {
+        CGWindowListCopyWindowInfo(options | kCGWindowListOptionOnScreenOnly, kCGNullWindowID)
+    };
+    if raw_ref.is_null() {
+        return Vec::new();
+    }
+    let raw: CFArray<CFTypeRef> = unsafe { CFArray::wrap_under_create_rule(raw_ref as _) };
+    window_ids_from_array(&raw)
 }
 
 /// Rank windows by their place in the live on-screen order. A window missing
@@ -1221,8 +1316,8 @@ pub(crate) fn on_current_space_for_description(window: &WindowDescription) -> Op
     let query = crate::input::skylight::SpaceQuery::new()?;
     let space_ids = query.window_space_ids(window.window_id);
     let display_space_id = space_ids
-        .as_ref()
-        .and_then(|_| query.current_space_for_window(window.window_id));
+        .as_deref()
+        .and_then(|ids| query.current_space_for_window(window.window_id, ids));
     window_on_current_space(space_ids.as_deref(), display_space_id)
 }
 
@@ -2601,5 +2696,90 @@ mod tests {
         );
         assert_eq!(second.map(|w| w.window_id), Some(50));
         assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn window_ids_from_array_matches_parse_description_order_and_edge_cases() {
+        use core_foundation::{
+            array::CFArray,
+            base::{CFTypeRef, TCFType},
+            dictionary::CFDictionary,
+            number::CFNumber,
+            string::CFString,
+        };
+        use std::os::raw::c_void;
+
+        let valid_first = CFDictionary::from_CFType_pairs(&[
+            (
+                CFString::new("kCGWindowNumber").as_CFType(),
+                CFNumber::from(42i64).as_CFType(),
+            ),
+            (
+                CFString::new("kCGWindowName").as_CFType(),
+                CFString::new("Front").as_CFType(),
+            ),
+            (
+                CFString::new("kCGWindowOwnerName").as_CFType(),
+                CFString::new("App").as_CFType(),
+            ),
+        ]);
+        let missing_number = CFDictionary::from_CFType_pairs(&[(
+            CFString::new("kCGWindowName").as_CFType(),
+            CFString::new("NoId").as_CFType(),
+        )]);
+        let wrong_number_type = CFDictionary::from_CFType_pairs(&[(
+            CFString::new("kCGWindowNumber").as_CFType(),
+            CFString::new("not-a-number").as_CFType(),
+        )]);
+        let valid_last = CFDictionary::from_CFType_pairs(&[(
+            CFString::new("kCGWindowNumber").as_CFType(),
+            CFNumber::from(9001i64).as_CFType(),
+        )]);
+        let non_dict = CFString::new("unexpected");
+
+        let refs = [
+            valid_first.as_CFTypeRef(),
+            non_dict.as_CFTypeRef(),
+            missing_number.as_CFTypeRef(),
+            wrong_number_type.as_CFTypeRef(),
+            valid_last.as_CFTypeRef(),
+        ];
+        let raw = CFArray::<CFTypeRef>::from_copyable(&refs);
+        let expected: Vec<u32> = raw
+            .iter()
+            .filter_map(|item| parse_description(*item).map(|window| window.window_id))
+            .collect();
+        assert_eq!(expected, vec![42, 0, 0, 9001]);
+        assert_eq!(window_ids_from_array(&raw), expected);
+
+        let dict_type = CFDictionary::<*const c_void, *const c_void>::type_id();
+        let number_type = CFNumber::type_id();
+        let key = CFString::from_static_string("kCGWindowNumber");
+        assert_eq!(
+            parse_window_id(
+                std::ptr::null(),
+                dict_type,
+                number_type,
+                key.as_concrete_TypeRef() as *const c_void,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn should_retain_all_descriptions_only_for_unfiltered_non_on_screen_pass() {
+        assert!(should_retain_all_descriptions(
+            kCGWindowListExcludeDesktopElements,
+            true
+        ));
+        assert!(!should_retain_all_descriptions(
+            kCGWindowListExcludeDesktopElements,
+            false
+        ));
+        assert!(!should_retain_all_descriptions(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+            true
+        ));
+        assert!(!should_retain_all_descriptions(0, true));
     }
 }

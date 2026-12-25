@@ -257,14 +257,17 @@ const BACKGROUND_HOVER_NOTE: &str = " The app is in the background, so it sees n
 /// overlay) are skipped.
 fn inactive_app_under_point(x: f64, y: f64) -> Option<String> {
     let own = std::process::id() as i32;
-    let under = crate::windows::visible_windows()
+    let under = crate::windows::on_screen_descriptions()
         .into_iter()
-        .filter(|w| w.layer == 0 && w.is_on_screen && w.pid != own)
-        .filter(|w| {
-            let b = &w.bounds;
-            x >= b.x && x < b.x + b.width && y >= b.y && y < b.y + b.height
-        })
-        .max_by_key(|w| w.z_index)?;
+        .find(|w| {
+            w.layer == 0
+                && w.is_on_screen
+                && w.pid != own
+                && x >= w.bounds.x
+                && x < w.bounds.x + w.bounds.width
+                && y >= w.bounds.y
+                && y < w.bounds.y + w.bounds.height
+        })?;
     (crate::apps::frontmost_pid() != Some(under.pid)).then_some(under.app_name)
 }
 

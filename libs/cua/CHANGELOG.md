@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.35.3](https://github.com/trycua/cua/compare/cua-sdk-v0.35.2...cua-sdk-v0.35.3) (2026-12-25)
+
+
+### Bug Fixes
+
+* **bench:** report peak running count for density runs ([#9922](https://github.com/trycua/cua/issues/9922)) ([c847bdd](https://github.com/trycua/cua/commit/c847bdd0378e9f7032e23066b8b2afb3db34df04))
+
 ## [0.35.2](https://github.com/trycua/cua/compare/cua-sdk-v0.35.1...cua-sdk-v0.35.2) (2026-12-25)
 
 

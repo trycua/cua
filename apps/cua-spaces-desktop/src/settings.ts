@@ -60,7 +60,8 @@ let cache: Settings | null = null;
 export function readSettings(): Settings {
   if (cache) return cache;
   try {
-    cache = JSON.parse(readFileSync(file(), "utf8")) as Settings;
+    const parsed: unknown = JSON.parse(readFileSync(file(), "utf8"));
+    cache = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Settings) : {};
   } catch {
     cache = {};
   }
@@ -71,7 +72,7 @@ export function writeSettings(patch: Partial<Settings>): void {
   cache = { ...readSettings(), ...patch };
   try {
     mkdirSync(path.dirname(file()), { recursive: true });
-    const tmp = `${file()}.tmp`;
+    const tmp = `${file()}.${process.pid}.tmp`;
     writeFileSync(tmp, JSON.stringify(cache, null, 2));
     renameSync(tmp, file());
   } catch (error) {

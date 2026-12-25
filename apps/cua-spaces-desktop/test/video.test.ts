@@ -39,15 +39,17 @@ describe("safe GPU mode (#6113)", () => {
   const failure = { chrome: "152.0.7977.167", reason: "launch-failed", at: "2026-12-01T00:00:00.000Z" };
 
   it("counts only a failed GPU process, not a quit, a kill or another child", () => {
-    for (const reason of ["crashed", "oom", "launch-failed", "integrity-failure"]) expect(isGpuFailure({ type: "GPU", reason })).toBe(true);
-    for (const reason of ["clean-exit", "killed", "abnormal-exit"]) expect(isGpuFailure({ type: "GPU", reason })).toBe(false);
+    for (const reason of ["crashed", "oom", "launch-failed", "integrity-failure", "abnormal-exit"]) expect(isGpuFailure({ type: "GPU", reason })).toBe(true);
+    for (const reason of ["clean-exit", "killed"]) expect(isGpuFailure({ type: "GPU", reason })).toBe(false);
     expect(isGpuFailure({ type: "Utility", reason: "crashed" })).toBe(false);
+    expect(isGpuFailure({ type: "Utility", reason: "abnormal-exit" })).toBe(false);
   });
 
   it("starts Linux with the GPU off after a GPU failure under the same Chromium, and retries after an update", () => {
     expect(safeGpuMode("linux", {}, undefined, failure.chrome)).toBe(false);
     expect(safeGpuMode("linux", {}, failure, failure.chrome)).toBe(true);
     expect(safeGpuMode("linux", {}, failure, "153.0.0.0")).toBe(false);
+    expect(safeGpuMode("linux", {}, { ...failure, chrome: "" }, "")).toBe(false);
     expect(safeGpuMode("darwin", {}, failure, failure.chrome)).toBe(false);
     expect(safeGpuMode("win32", {}, failure, failure.chrome)).toBe(false);
   });

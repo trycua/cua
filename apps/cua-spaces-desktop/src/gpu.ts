@@ -50,7 +50,7 @@ export interface GpuFailure {
 }
 
 /** The `child-process-gone` reasons that mean the GPU itself failed (not a quit, kill or clean exit). */
-export const GPU_FAILURE_REASONS = ["crashed", "oom", "launch-failed", "integrity-failure"];
+export const GPU_FAILURE_REASONS = ["crashed", "oom", "launch-failed", "integrity-failure", "abnormal-exit"];
 
 /** The GPU process went away because it failed (Electron's `child-process-gone` details). */
 export function isGpuFailure(details: { type: string; reason: string }): boolean {
@@ -61,7 +61,7 @@ export function isGpuFailure(details: { type: string; reason: string }): boolean
 export function safeGpuMode(platform: NodeJS.Platform, env: NodeJS.ProcessEnv, failure: GpuFailure | undefined, chrome: string): boolean {
   if (env.CUA_SPACES_GPU === "off") return true;
   if (env.CUA_SPACES_GPU === "on") return false;
-  return platform === "linux" && failure?.chrome === chrome;
+  return platform === "linux" && chrome.length > 0 && failure?.chrome === chrome;
 }
 
 /** Safe mode's switches: software compositing, no GPU sandbox (the reporter's working launch, #6113). */

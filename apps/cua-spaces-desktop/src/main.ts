@@ -91,9 +91,12 @@ initCrashReporting();
 // gives up on it and ends the app (#6113).
 const SAFE_GPU = safeGpuMode(process.platform, process.env, readSettings().gpuFailure, process.versions.chrome);
 applyGpuSwitches(app.commandLine, process.platform, process.env, SAFE_GPU);
-if (SAFE_GPU) console.warn("[cua-spaces] starting with the GPU off (safe GPU mode)");
+if (SAFE_GPU) {
+  app.disableHardwareAcceleration();
+  console.warn("[cua-spaces] starting with the GPU off (safe GPU mode)");
+}
 app.on("child-process-gone", (_event, details) => {
-  if (process.platform !== "linux" || SAFE_GPU || !isGpuFailure(details)) return;
+  if (process.platform !== "linux" || SAFE_GPU || isQuitting() || !isGpuFailure(details)) return;
   console.warn(`[cua-spaces] the GPU process failed (${details.reason}); the next launch starts with the GPU off`);
   if (readSettings().gpuFailure?.chrome === process.versions.chrome) return;
   writeSettings({ gpuFailure: { chrome: process.versions.chrome, reason: details.reason, at: new Date().toISOString() } });

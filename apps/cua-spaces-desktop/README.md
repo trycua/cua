@@ -761,6 +761,7 @@ Swift app's files stay as they are.
 | `CUA_SPACES_CAPTURE_ROUTES=<dir>` | Load every route in light and dark at 1440×900, check that the page is on the Electron bridge, save `capturePage` PNGs to `<dir>`, print a JSON report, then quit |
 | `CUA_SPACES_QUIT_AFTER_LOAD`      | Quit after the first load (used by `pnpm measure`)                                                                                                                |
 | `CUA_SPACES_AUTO_UPDATE=1`        | Turn on the updater                                                                                                                                               |
+| `CUA_SPACES_GPU`                  | `off` forces safe GPU mode (GPU and hardware decode off); `on` ignores a recorded Linux GPU failure ([docs/video.md](docs/video.md))                              |
 | `CUA_SPACES_VERSION`              | Build time: the version (default `package.json`); `X.Y.Z-suffix` is a beta (`beta*.yml`)                                                                          |
 | `CUA_SPACES_BUILD_NUMBER`         | Build time: the last part of CFBundleVersion and the Windows file version, `X.Y.Z.N` (default 0)                                                                  |
 | `GITHUB_REPOSITORY`               | Build time: the repository whose `cua-spaces-latest` release is the update feed (default `trycua/cua`)                                                            |

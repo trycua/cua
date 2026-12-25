@@ -211,7 +211,7 @@ pub fn is_session() -> bool {
     if let Some(known) = Hyprland.known() {
         return known;
     }
-    let deadline = crate::interaction::operation_deadline(QUERY_TIMEOUT);
+    let deadline = cua_driver_core::desktop_state::foreground::operation_deadline(QUERY_TIMEOUT);
     let ipc = connect_instance(deadline, None).map(|instance| instance.ipc);
     Hyprland.detect(ipc, is_hyprland_desktop(), deadline)
 }
@@ -355,7 +355,7 @@ fn connect_instance(deadline: Instant, wayland_peer: Option<libc::pid_t>) -> Res
 /// The directory of this session's instance, which also holds the input
 /// plugin's sockets.
 pub(super) fn instance_dir() -> Result<PathBuf> {
-    let deadline = crate::interaction::operation_deadline(QUERY_TIMEOUT);
+    let deadline = cua_driver_core::desktop_state::foreground::operation_deadline(QUERY_TIMEOUT);
     match connect_instance(deadline, None) {
         Ok(instance) => Ok(instance.dir),
         // Without a recovered instance the configured one stands: input to a
@@ -393,7 +393,7 @@ pub(super) fn wayland_connection() -> Result<wayland_client::Connection> {
 
 /// Bind the Wayland connection to the IPC compositor before accepting pixels.
 pub(super) fn verify_capture_peer(connection: &wayland_client::Connection) -> Result<()> {
-    let deadline = crate::interaction::operation_deadline(QUERY_TIMEOUT);
+    let deadline = cua_driver_core::desktop_state::foreground::operation_deadline(QUERY_TIMEOUT);
     let wayland_peer = peer_pid(connection.backend().poll_fd().as_raw_fd())?;
     attested_ipc_connection(deadline, wayland_peer).map(drop)
 }
@@ -425,7 +425,7 @@ fn query<T: serde::de::DeserializeOwned>(command: &str) -> Result<T> {
 
 /// What is left of `cap` once capped by the action's deadline.
 fn action_capped(cap: Duration) -> Result<Duration> {
-    query_time_remaining(crate::interaction::operation_deadline(cap))
+    query_time_remaining(cua_driver_core::desktop_state::foreground::operation_deadline(cap))
 }
 
 fn query_time_remaining(deadline: Instant) -> Result<Duration> {
@@ -454,7 +454,7 @@ fn query_with<T: serde::de::DeserializeOwned>(
     backoff: Duration,
     mut connect: impl FnMut(Instant) -> Result<UnixStream>,
 ) -> Result<T> {
-    let deadline = crate::interaction::operation_deadline(total);
+    let deadline = cua_driver_core::desktop_state::foreground::operation_deadline(total);
     // Keep this a closed list: a generic "j/" prefix also admits JSON-formatted
     // dispatch commands. JSON output does not imply a read-only operation.
     let read_only = matches!(
@@ -808,7 +808,7 @@ pub(super) fn cursor_in_frame(frame: &DesktopFrame, (x, y): (f64, f64)) -> (i32,
 /// Move the pointer (`dispatch movecursor`), no button state. For the
 /// presence shape probe only.
 pub fn move_cursor(x: f64, y: f64) -> Result<()> {
-    let deadline = crate::interaction::operation_deadline(QUERY_TIMEOUT);
+    let deadline = cua_driver_core::desktop_state::foreground::operation_deadline(QUERY_TIMEOUT);
     let mut ipc = attested_ipc_connection(deadline, wayland_peer_pid(deadline)?)?;
     let command = format!(
         "dispatch movecursor {} {}",
@@ -954,10 +954,7 @@ pub fn target_is_active(address: u64, pid: Option<u32>) -> Result<bool> {
         .get("address")
         .and_then(|v| v.as_str())
         .zip(active.get("pid").and_then(|v| v.as_u64()));
-    Ok(crate::interaction::policy::focused(
-        &(format!("0x{address:x}").as_str(), u64::from(target.pid)),
-        &crate::interaction::facts::Fact::Known(observed),
-    ))
+    Ok(observed == Some((format!("0x{address:x}").as_str(), u64::from(target.pid))))
 }
 
 /// Pid of the currently focused client window, or `Ok(None)` when no client

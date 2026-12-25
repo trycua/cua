@@ -1064,7 +1064,7 @@ pub fn frontmost_pid() -> Option<i32> {
 }
 
 /// Activate the app with `pid` at the driver's request (see
-/// [`crate::focus_guard::note_intentional`]). Returns `true` if the app was
+/// `BackgroundMachine::note_activation`). Returns `true` if the app was
 /// found and activate was attempted.
 pub fn activate_pid(pid: i32) -> bool {
     cua_driver_core::desktop_state::desktop().note_activation();

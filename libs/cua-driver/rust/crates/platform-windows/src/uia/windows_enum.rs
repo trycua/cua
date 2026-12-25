@@ -12,11 +12,10 @@
 #![allow(non_upper_case_globals)]
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, OnceLock};
-use std::thread;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use cua_driver_core::single_flight::{SingleFlight, SingleFlightPermit};
+use cua_driver_core::single_flight::{run_within, Claim, Refusal, SingleFlight, Unanswered};
 
 use anyhow::{bail, Context};
 use windows::core::Interface;
@@ -88,62 +87,60 @@ where
     T: Send + 'static,
     F: FnOnce(Arc<AtomicBool>) -> T + Send + 'static,
 {
-    let Some(permit) = gate.try_acquire() else {
-        tracing::debug!(
-            target: "uia_windows_enum",
-            "UIA {stage} skipped while another provider call is in flight"
-        );
-        return Err(UiaDeadlineError::Busy);
-    };
-    run_uia_admitted(permit, stage, timeout, fallback, f)
+    run_uia_for(gate, 0, stage, timeout, fallback, f).map_err(|(error, _)| error)
 }
 
-/// Run `f` on a dedicated thread that holds `permit` until `f` returns.
-fn run_uia_admitted<T, F>(
-    permit: SingleFlightPermit,
+/// [`run_uia_single_flight`] for `target`. The error carries whether the call
+/// it concerns is for `target`: always for a timeout, and for `Busy` only when
+/// the call still holding the gate was admitted for that window.
+fn run_uia_for<T, F>(
+    gate: &Arc<SingleFlight>,
+    target: u64,
     stage: &'static str,
     timeout: Duration,
     fallback: &'static str,
     f: F,
-) -> Result<T, UiaDeadlineError>
+) -> Result<T, (UiaDeadlineError, bool)>
 where
     T: Send + 'static,
     F: FnOnce(Arc<AtomicBool>) -> T + Send + 'static,
 {
-    let (tx, rx) = mpsc::channel();
-    let deadline = permit.deadline();
-    let worker_cancelled = permit.timeout_flag();
-    let spawn = thread::Builder::new()
-        .name(format!("cua-uia-{stage}"))
-        .spawn(crate::dpi::owned_thread(move || {
-            let result = f(worker_cancelled);
-            drop(permit);
-            let _ = tx.send(result);
-        }));
-
-    if let Err(e) = spawn {
-        // The unspawned closure, and with it the permit, is already dropped,
-        // which reopened the gate.
-        tracing::warn!(target: "uia_windows_enum", "failed to spawn UIA {stage} thread: {e}");
-        return Err(UiaDeadlineError::Unavailable);
-    }
-
-    match rx.recv_timeout(timeout) {
-        Ok(result) => Ok(result),
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            deadline.expire();
+    let name = format!("cua-uia-{stage}");
+    let answer = gate.run_for(target, &name, timeout, |cancelled| {
+        crate::dpi::owned_thread(move || f(cancelled))()
+    });
+    let failure = match answer {
+        Ok(Ok(result)) => return Ok(result),
+        Ok(Err(error)) => {
+            tracing::warn!(target: "uia_windows_enum", "UIA {stage} thread did not run: {error}");
+            UiaDeadlineError::Unavailable
+        }
+        Err(Unanswered::Refused(refusal)) => {
+            tracing::debug!(
+                target: "uia_windows_enum",
+                "UIA {stage} skipped while another provider call is in flight"
+            );
+            let same = matches!(refusal, Refusal::Busy { target: holder, .. } if holder == target);
+            return Err((UiaDeadlineError::Busy, same));
+        }
+        Err(Unanswered::NotStarted(e)) => {
+            tracing::warn!(target: "uia_windows_enum", "failed to spawn UIA {stage} thread: {e}");
+            UiaDeadlineError::Unavailable
+        }
+        Err(Unanswered::TimedOut) => {
             tracing::warn!(
                 target: "uia_windows_enum",
                 "UIA {stage} exceeded {}ms; falling back to {fallback}; no other UIA worker on this gate will start until this provider call returns",
                 timeout.as_millis()
             );
-            Err(UiaDeadlineError::Timeout)
+            UiaDeadlineError::Timeout
         }
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
+        Err(Unanswered::Lost) => {
             tracing::warn!(target: "uia_windows_enum", "UIA {stage} thread exited without a result");
-            Err(UiaDeadlineError::Unavailable)
+            UiaDeadlineError::Unavailable
         }
-    }
+    };
+    Err((failure, true))
 }
 
 fn run_uia_with_deadline<T, F>(
@@ -186,31 +183,9 @@ pub(crate) enum PatternActionWait<T> {
     NotStarted,
 }
 
-const PATTERN_ACTION_PENDING: u8 = 0;
-const PATTERN_ACTION_STARTED: u8 = 1;
-const PATTERN_ACTION_CANCELLED: u8 = 2;
-
-/// Passed to the worker of [`run_pattern_action_with_deadline`]. The worker
-/// calls [`PatternActionStart::begin`] right before the provider call and
-/// skips the call when it returns `false`.
-pub(crate) struct PatternActionStart(Arc<std::sync::atomic::AtomicU8>);
-
-impl PatternActionStart {
-    /// Claim the provider call. `false` once the caller's deadline has passed.
-    pub(crate) fn begin(&self) -> bool {
-        self.0
-            .compare_exchange(
-                PATTERN_ACTION_PENDING,
-                PATTERN_ACTION_STARTED,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
-    }
-}
-
 /// Run a pattern action on its own COM (MTA) thread and wait at most `timeout`
-/// for it.
+/// for it. `f` begins its [`Claim`] right before the provider call and skips
+/// the call when that answers `false`.
 ///
 /// This stays outside the process-wide UIA gate: a handler blocked on a modal
 /// dialog can hold its thread for as long as the dialog stays open, and the
@@ -223,35 +198,29 @@ pub(crate) fn run_pattern_action_with_deadline<T, F>(
 ) -> PatternActionWait<T>
 where
     T: Send + 'static,
-    F: FnOnce(&PatternActionStart) -> T + Send + 'static,
+    F: FnOnce(&Claim) -> T + Send + 'static,
 {
-    let state = Arc::new(std::sync::atomic::AtomicU8::new(PATTERN_ACTION_PENDING));
-    let start = PatternActionStart(state.clone());
-    let (tx, rx) = mpsc::channel();
-    let spawn = thread::Builder::new()
-        .name(format!("cua-uia-{stage}"))
-        .spawn(crate::dpi::owned_thread(move || {
+    let start = Claim::default();
+    let worker_start = start.clone();
+    let answer = run_within(
+        &format!("cua-uia-{stage}"),
+        timeout,
+        crate::dpi::owned_thread(move || {
             // `f` releases every interface it holds before it returns, so
             // they all drop before CoUninitialize.
             let _com = ComInit::new();
-            let _ = tx.send(f(&start));
-        }));
-    if let Err(e) = spawn {
-        tracing::warn!(target: "uia_windows_enum", "failed to spawn UIA {stage} thread: {e}");
-        return PatternActionWait::NotStarted;
+            f(&worker_start)
+        }),
+    );
+    match answer {
+        Ok(Ok(result)) => return PatternActionWait::Finished(result),
+        Err(Unanswered::NotStarted(e)) => {
+            tracing::warn!(target: "uia_windows_enum", "failed to spawn UIA {stage} thread: {e}");
+            return PatternActionWait::NotStarted;
+        }
+        _ => {}
     }
-    if let Ok(result) = rx.recv_timeout(timeout) {
-        return PatternActionWait::Finished(result);
-    }
-    let cancelled = state
-        .compare_exchange(
-            PATTERN_ACTION_PENDING,
-            PATTERN_ACTION_CANCELLED,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        )
-        .is_ok();
-    if cancelled {
+    if start.cancel() {
         tracing::warn!(
             target: "uia_windows_enum",
             "UIA {stage} provider did not answer within {}ms; nothing was sent",
@@ -272,9 +241,8 @@ where
 /// the coordinate Invoke route.
 pub(crate) const PATTERN_ACTION_TIMEOUT: Duration = SUBTREE_OP_TIMEOUT;
 
-/// Run a focused-document probe for `target`. The error carries whether the
-/// probe it concerns is for `target`: always for a timeout, and for `Busy`
-/// only when the probe still holding the gate was admitted for that window.
+/// Run a focused-document probe for `target` on its own gate. The error
+/// carries whether the probe it concerns is for `target`.
 pub(crate) fn run_focused_document_uia<T, F>(
     target: u64,
     f: F,
@@ -285,22 +253,14 @@ where
 {
     static GATE: OnceLock<Arc<SingleFlight>> = OnceLock::new();
     const FOCUSED_DOCUMENT_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-    let gate = GATE.get_or_init(|| Arc::new(SingleFlight::new(Duration::ZERO)));
-    let permit = gate.try_acquire_for(target).map_err(|holder| {
-        tracing::debug!(
-            target: "uia_windows_enum",
-            "UIA focused document typing skipped while another provider call is in flight"
-        );
-        (UiaDeadlineError::Busy, holder == Some(target))
-    })?;
-    run_uia_admitted(
-        permit,
+    run_uia_for(
+        GATE.get_or_init(|| Arc::new(SingleFlight::new(Duration::ZERO))),
+        target,
         "focused document typing",
         FOCUSED_DOCUMENT_PROBE_TIMEOUT,
         "an error without typing if no write started; otherwise an unknown-effect result without retry",
         f,
     )
-    .map_err(|error| (error, true))
 }
 
 struct ComInit {
@@ -1090,7 +1050,8 @@ fn point_shape_chain_unbounded(sx: i32, sy: i32) -> Option<PointShapeChain> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::{atomic::AtomicUsize, mpsc};
+    use std::thread;
     use std::time::Instant;
 
     #[test]

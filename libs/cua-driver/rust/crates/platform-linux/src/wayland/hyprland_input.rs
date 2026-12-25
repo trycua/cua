@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::{Duration, Instant};
 
 use super::hyprland_compatibility::Admission;
-use crate::interaction::operation_deadline;
 use anyhow::{bail, ensure, Context, Result};
+use cua_driver_core::desktop_state::foreground::operation_deadline;
 use serde_json::{json, Value};
 
 const TIMEOUT: Duration = Duration::from_secs(3);

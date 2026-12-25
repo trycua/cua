@@ -539,9 +539,12 @@ async fn recoverable_element_ax_miss_preserves_dispatch_deadline() {
         .unwrap();
 
         Dispatch::current().interrupt("test cleanup");
-        assert!(crate::interaction::operation_deadline(Duration::from_secs(3)) <= Instant::now());
+        assert!(
+            cua_driver_core::desktop_state::foreground::operation_deadline(Duration::from_secs(3))
+                <= Instant::now()
+        );
         let detached = tokio::task::spawn_blocking(|| {
-            crate::interaction::operation_deadline(Duration::from_secs(3))
+            cua_driver_core::desktop_state::foreground::operation_deadline(Duration::from_secs(3))
         })
         .await
         .unwrap();

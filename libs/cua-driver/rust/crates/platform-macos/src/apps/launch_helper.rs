@@ -256,27 +256,11 @@ pub(crate) fn launch_with_helper(
     let stderr = child.stderr.take().map(drain);
 
     let deadline = Instant::now() + COMPLETION_TIMEOUT + HELPER_GRACE;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() >= deadline => {
-                // `child` is the handle of the helper this call started and
-                // has not reaped yet, so the kill cannot reach another
-                // process.
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(LaunchError::Timeout);
-            }
-            Ok(None) => std::thread::sleep(HELPER_POLL_INTERVAL),
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(LaunchError::Helper(format!(
-                    "cannot wait for launch helper: {error}"
-                )));
-            }
-        }
-    };
+    // `child` is the handle of the helper this call started and has not reaped
+    // yet, so a kill cannot reach another process.
+    let status = cua_driver_core::process::wait_or_kill(&mut child, deadline, HELPER_POLL_INTERVAL)
+        .map_err(|error| LaunchError::Helper(format!("cannot wait for launch helper: {error}")))?
+        .ok_or(LaunchError::Timeout)?;
 
     let stdout = stdout.map(join_drain).unwrap_or_default();
     let stderr = stderr.map(join_drain).unwrap_or_default();

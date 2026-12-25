@@ -68,13 +68,15 @@ mod frame_status;
 pub(crate) use frame_status::frame_status;
 pub mod live;
 
+use cua_driver_core::capture_warmup::CaptureWarmup;
 pub use cua_driver_core::image_utils::{CapturedImage, RgbaFrame};
+use cua_driver_core::single_flight::{Refusal, SingleFlight, Unanswered};
 use objc2::rc::autoreleasepool;
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Bounded TTL map keyed by insertion time. Std-only; used for the warm SCK
@@ -369,25 +371,11 @@ fn run_command_with_deadline(
         .spawn()
         .map_err(|error| SubprocessError::Io(anyhow::Error::from(error)))?;
 
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok(status),
-            Ok(None) => {}
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(SubprocessError::Io(anyhow::Error::from(error)));
-            }
-        }
-        let Some(remaining) = remaining_budget(deadline) else {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(SubprocessError::TimedOut {
-                elapsed: started.elapsed(),
-            });
-        };
-        std::thread::sleep(remaining.min(SUBPROCESS_POLL_INTERVAL));
-    }
+    cua_driver_core::process::wait_or_kill(&mut child, deadline, SUBPROCESS_POLL_INTERVAL)
+        .map_err(|error| SubprocessError::Io(anyhow::Error::from(error)))?
+        .ok_or_else(|| SubprocessError::TimedOut {
+            elapsed: started.elapsed(),
+        })
 }
 
 fn read_trimmed_stderr(path: &std::path::Path) -> String {
@@ -761,84 +749,19 @@ const WINDOW_PLAN_CACHE_CAPACITY: usize = 32;
 pub const DEFAULT_WINDOW_CAPTURE_TIMEOUT: Duration =
     Duration::from_millis(cua_driver_core::tool_schema::CAPTURE_TIMEOUT_MS_DEFAULT);
 
-/// Permit at most one ScreenCaptureKit worker. If an Apple completion callback
-/// never fires, the timed-out worker keeps this permit, and every later request
-/// goes straight to the compatibility fallback instead of leaking more
-/// blocked threads. The refusal says whether the holder is a live capture or a
-/// worker its caller already gave up on.
-struct NativeCaptureGate {
-    tickets: AtomicU64,
-    state: Mutex<NativeCaptureState>,
-}
-
-/// `ticket` identifies one permit, so a caller that times out after its worker
-/// released the gate cannot mark a newer caller's permit as stalled.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum NativeCaptureState {
-    Idle,
-    InFlight { ticket: u64 },
-    Stalled { ticket: u64, since: Instant },
-}
-
-impl NativeCaptureGate {
-    const fn new() -> Self {
-        Self {
-            tickets: AtomicU64::new(0),
-            state: Mutex::new(NativeCaptureState::Idle),
-        }
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, NativeCaptureState> {
-        self.state
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-    }
-
-    /// On refusal, returns the state that holds the gate.
-    fn try_acquire(&'static self) -> Result<NativeCapturePermit, NativeCaptureState> {
-        let mut state = self.lock();
-        match *state {
-            NativeCaptureState::Idle => {
-                let ticket = self.tickets.fetch_add(1, Ordering::Relaxed);
-                *state = NativeCaptureState::InFlight { ticket };
-                Ok(NativeCapturePermit { gate: self, ticket })
-            }
-            held => Err(held),
-        }
-    }
-
-    fn mark_stalled(&self, ticket: u64) {
-        let mut state = self.lock();
-        if *state == (NativeCaptureState::InFlight { ticket }) {
-            *state = NativeCaptureState::Stalled {
-                ticket,
-                since: Instant::now(),
-            };
-        }
-    }
-}
-
-struct NativeCapturePermit {
-    gate: &'static NativeCaptureGate,
-    ticket: u64,
-}
-
-impl Drop for NativeCapturePermit {
-    fn drop(&mut self) {
-        *self.gate.lock() = NativeCaptureState::Idle;
-    }
-}
-
-fn native_capture_gate() -> &'static NativeCaptureGate {
-    static GATE: NativeCaptureGate = NativeCaptureGate::new();
-    &GATE
-}
+/// Permits at most one ScreenCaptureKit window worker. If an Apple completion
+/// callback never fires, the timed-out worker keeps the gate, and every later
+/// request goes straight to the compatibility fallback instead of leaking more
+/// blocked threads.
+static WINDOW_CAPTURE_GATE: LazyLock<Arc<SingleFlight>> = LazyLock::new(open_gate);
 
 /// Dedicated single-slot worker for `SLSHWCaptureWindowList`, keeping a blocked
 /// WindowServer capture from leaking extra threads or blocking ScreenCaptureKit.
-fn skylight_capture_gate() -> &'static NativeCaptureGate {
-    static GATE: NativeCaptureGate = NativeCaptureGate::new();
-    &GATE
+static SKYLIGHT_CAPTURE_GATE: LazyLock<Arc<SingleFlight>> = LazyLock::new(open_gate);
+
+/// A gate that reopens as soon as a timed-out worker returns.
+fn open_gate() -> Arc<SingleFlight> {
+    Arc::new(SingleFlight::new(Duration::ZERO))
 }
 
 #[derive(Debug)]
@@ -867,7 +790,7 @@ impl NativeWorkerError {
 }
 
 fn run_bounded_worker<T, F>(
-    gate: &'static NativeCaptureGate,
+    gate: &Arc<SingleFlight>,
     thread_name: &str,
     backend_label: &str,
     timeout: Duration,
@@ -877,52 +800,40 @@ where
     T: Send + 'static,
     F: FnOnce() -> anyhow::Result<T> + Send + 'static,
 {
+    let timed_out = || {
+        NativeWorkerError::TimedOut(format!(
+            "{backend_label} capture timed out after {} ms",
+            timeout.as_millis()
+        ))
+    };
     if timeout.is_zero() {
-        return Err(NativeWorkerError::TimedOut(format!(
-            "{backend_label} capture timed out after 0 ms"
-        )));
+        return Err(timed_out());
     }
-    let permit = gate.try_acquire().map_err(|held| match held {
-        NativeCaptureState::Stalled { since, .. } => NativeWorkerError::Stalled(format!(
+    match gate.run(thread_name, timeout, |_| autoreleasepool(|_| work())) {
+        Ok(result) => result.map_err(NativeWorkerError::Failed),
+        Err(Unanswered::Refused(Refusal::Busy {
+            stalled: Some(since),
+            ..
+        })) => Err(NativeWorkerError::Stalled(format!(
             "a timed-out {backend_label} worker is still blocked after {} ms",
             since.elapsed().as_millis()
-        )),
-        _ => NativeWorkerError::Busy(format!("{backend_label} capture already in flight")),
-    })?;
-    let ticket = permit.ticket;
-    let (sender, receiver) = mpsc::sync_channel(1);
-    std::thread::Builder::new()
-        .name(thread_name.into())
-        .spawn(move || {
-            let result = autoreleasepool(|_| work());
-            drop(permit);
-            let _ = sender.send(result);
-        })
-        .map_err(|error| {
-            NativeWorkerError::Failed(anyhow::anyhow!(
-                "failed to start {backend_label} worker: {error}"
-            ))
-        })?;
-
-    match receiver.recv_timeout(timeout) {
-        Ok(Ok(value)) => Ok(value),
-        Ok(Err(error)) => Err(NativeWorkerError::Failed(error)),
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            gate.mark_stalled(ticket);
-            Err(NativeWorkerError::TimedOut(format!(
-                "{backend_label} capture timed out after {} ms",
-                timeout.as_millis()
-            )))
-        }
-        Err(mpsc::RecvTimeoutError::Disconnected) => Err(NativeWorkerError::Failed(
-            anyhow::anyhow!("{backend_label} worker ended without a result"),
-        )),
+        ))),
+        Err(Unanswered::Refused(_)) => Err(NativeWorkerError::Busy(format!(
+            "{backend_label} capture already in flight"
+        ))),
+        Err(Unanswered::NotStarted(error)) => Err(NativeWorkerError::Failed(anyhow::anyhow!(
+            "failed to start {backend_label} worker: {error}"
+        ))),
+        Err(Unanswered::TimedOut) => Err(timed_out()),
+        Err(Unanswered::Lost) => Err(NativeWorkerError::Failed(anyhow::anyhow!(
+            "{backend_label} worker ended without a result"
+        ))),
     }
 }
 
 #[cfg(test)]
 fn run_native_capture_worker<T, F>(
-    gate: &'static NativeCaptureGate,
+    gate: &Arc<SingleFlight>,
     timeout: Duration,
     work: F,
 ) -> anyhow::Result<T>
@@ -1757,7 +1668,7 @@ fn screenshot_window_bytes_sck_within(
     let timeout = remaining_budget(deadline).unwrap_or(Duration::ZERO);
     let image = finish_bounded_worker_with(
         run_bounded_worker(
-            native_capture_gate(),
+            &WINDOW_CAPTURE_GATE,
             "cua-sck-window-capture",
             "ScreenCaptureKit",
             timeout,
@@ -1776,7 +1687,7 @@ fn screenshot_window_bytes_sck_within(
             ),
         }
     })?;
-    capture_warmup().mark_ready_if_not_already(elapsed_ms(started));
+    CAPTURE_WARMUP.mark_ready(elapsed_ms(started));
     Ok(image)
 }
 
@@ -2166,7 +2077,7 @@ fn screenshot_window_bytes_skylight_within(
     let timeout = remaining_budget(deadline).unwrap_or(Duration::ZERO);
     finish_bounded_worker_with(
         run_bounded_worker(
-            skylight_capture_gate(),
+            &SKYLIGHT_CAPTURE_GATE,
             "cua-skylight-window-capture",
             "SkyLight",
             timeout,
@@ -2360,10 +2271,7 @@ const DISPLAY_CAPTURE_NATIVE_TIMEOUT: Duration = Duration::from_secs(5);
 /// remain unchanged.
 const DISPLAY_HANDLE_CACHE_TTL: Duration = Duration::from_secs(15);
 
-fn display_capture_gate() -> &'static NativeCaptureGate {
-    static GATE: NativeCaptureGate = NativeCaptureGate::new();
-    &GATE
-}
+static DISPLAY_CAPTURE_GATE: LazyLock<Arc<SingleFlight>> = LazyLock::new(open_gate);
 
 /// Cheap CoreGraphics fingerprint for the cached main `SCDisplay` handle.
 ///
@@ -2792,7 +2700,7 @@ fn run_main_display_sck_worker(excluded_window_id: Option<u32>) -> anyhow::Resul
     let deadline = Instant::now() + DISPLAY_CAPTURE_NATIVE_TIMEOUT;
     let result = finish_bounded_worker_with(
         run_bounded_worker(
-            display_capture_gate(),
+            &DISPLAY_CAPTURE_GATE,
             "cua-sck-window-capture",
             "ScreenCaptureKit",
             DISPLAY_CAPTURE_NATIVE_TIMEOUT,
@@ -3050,189 +2958,14 @@ fn capture_probe_frame_inner() -> bool {
 /// probe. Matches `check_permissions`'s explicit direct-capture probe bound.
 const CAPTURE_WARMUP_TIMEOUT: Duration = Duration::from_secs(10);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum WarmupState {
-    NotStarted,
-    Warming,
-    Ready {
-        warmup_ms: u64,
-    },
-    Failed {
-        reason: String,
-        warmup_ms: Option<u64>,
-    },
-    Skipped {
-        reason: &'static str,
-    },
-}
-
-struct CaptureWarmup {
-    state: Mutex<WarmupState>,
-}
-
-impl CaptureWarmup {
-    const fn new() -> Self {
-        Self {
-            state: Mutex::new(WarmupState::NotStarted),
-        }
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, WarmupState> {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    fn readiness(&self) -> cua_driver_core::health_report::CaptureReadiness {
-        use cua_driver_core::health_report::CaptureReadiness;
-        match &*self.lock() {
-            WarmupState::NotStarted => CaptureReadiness {
-                ready: false,
-                reason: Some("not_started".into()),
-                warmup_ms: None,
-            },
-            WarmupState::Warming => CaptureReadiness {
-                ready: false,
-                reason: Some("warming".into()),
-                warmup_ms: None,
-            },
-            WarmupState::Ready { warmup_ms } => CaptureReadiness {
-                ready: true,
-                reason: None,
-                warmup_ms: Some(*warmup_ms),
-            },
-            WarmupState::Failed { reason, warmup_ms } => CaptureReadiness {
-                ready: false,
-                reason: Some(reason.clone()),
-                warmup_ms: *warmup_ms,
-            },
-            WarmupState::Skipped { reason } => CaptureReadiness {
-                ready: false,
-                reason: Some((*reason).into()),
-                warmup_ms: None,
-            },
-        }
-    }
-
-    fn begin(&self) -> bool {
-        let mut state = self.lock();
-        if matches!(*state, WarmupState::Warming | WarmupState::Ready { .. }) {
-            return false;
-        }
-        *state = WarmupState::Warming;
-        true
-    }
-
-    fn finish(&self, next: WarmupState) {
-        let mut state = self.lock();
-        if matches!(*state, WarmupState::Ready { .. }) {
-            return;
-        }
-        *state = next;
-    }
-
-    fn mark_ready_if_not_already(&self, warmup_ms: u64) {
-        self.finish(WarmupState::Ready { warmup_ms });
-    }
-
-    fn run_with<G, C, P>(&self, screen_recording: G, consent_recorded: C, probe: P)
-    where
-        G: FnOnce() -> bool,
-        C: FnOnce() -> bool,
-        P: FnOnce() -> Result<bool, &'static str>,
-    {
-        if !screen_recording() {
-            self.finish(WarmupState::Skipped {
-                reason: "screen_recording_not_granted",
-            });
-            return;
-        }
-        if !consent_recorded() {
-            self.finish(WarmupState::Skipped {
-                reason: "direct_capture_consent_not_recorded",
-            });
-            return;
-        }
-        let started = Instant::now();
-        match probe() {
-            Ok(true) => {
-                let warmup_ms = elapsed_ms(started);
-                tracing::info!(warmup_ms, "ScreenCaptureKit startup warm-up succeeded");
-                self.finish(WarmupState::Ready { warmup_ms });
-            }
-            Ok(false) => {
-                let warmup_ms = elapsed_ms(started);
-                tracing::warn!(
-                    warmup_ms,
-                    "ScreenCaptureKit startup warm-up probe returned no frame"
-                );
-                self.finish(WarmupState::Failed {
-                    reason: "probe_returned_no_frame".into(),
-                    warmup_ms: Some(warmup_ms),
-                });
-            }
-            Err(reason) => {
-                let warmup_ms = elapsed_ms(started);
-                tracing::warn!(warmup_ms, reason, "ScreenCaptureKit startup warm-up failed");
-                self.finish(WarmupState::Failed {
-                    reason: reason.into(),
-                    warmup_ms: Some(warmup_ms),
-                });
-            }
-        }
-    }
-
-    fn start_async<G, C, P>(
-        &'static self,
-        screen_recording: G,
-        consent_recorded: C,
-        probe: P,
-    ) -> bool
-    where
-        G: FnOnce() -> bool + Send + 'static,
-        C: FnOnce() -> bool + Send + 'static,
-        P: FnOnce() -> Result<bool, &'static str> + Send + 'static,
-    {
-        if !self.begin() {
-            return false;
-        }
-        let spawned = std::thread::Builder::new()
-            .name("cua-sck-warmup".into())
-            .spawn(move || {
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    self.run_with(screen_recording, consent_recorded, probe);
-                }));
-                if outcome.is_err() {
-                    self.finish(WarmupState::Failed {
-                        reason: "warmup_panicked".into(),
-                        warmup_ms: None,
-                    });
-                }
-            });
-        match spawned {
-            Ok(_) => true,
-            Err(error) => {
-                self.finish(WarmupState::Failed {
-                    reason: format!("spawn_failed: {error}"),
-                    warmup_ms: None,
-                });
-                false
-            }
-        }
-    }
-}
-
-fn capture_warmup() -> &'static CaptureWarmup {
-    static WARMUP: CaptureWarmup = CaptureWarmup::new();
-    &WARMUP
-}
+static CAPTURE_WARMUP: CaptureWarmup = CaptureWarmup::new();
 
 /// Cached process-wide ScreenCaptureKit warm-up readiness.
 ///
 /// Never initiates a capture probe; returns `ready: true` only after a real
 /// ScreenCaptureKit capture has completed in this process.
 pub fn capture_readiness() -> cua_driver_core::health_report::CaptureReadiness {
-    capture_warmup().readiness()
+    CAPTURE_WARMUP.readiness()
 }
 
 /// Trigger an asynchronous, non-blocking ScreenCaptureKit warm-up probe on the
@@ -3241,12 +2974,21 @@ pub fn capture_readiness() -> cua_driver_core::health_report::CaptureReadiness {
 ///
 /// Safe to call repeatedly; no-ops while already warming or once ready.
 pub fn start_capture_warmup() {
-    let _ = capture_warmup().start_async(
-        crate::permissions::status::screen_recording_granted,
-        crate::capture_consent::direct_capture_consented,
+    let blocked = || {
+        if !crate::permissions::status::screen_recording_granted() {
+            Some("screen_recording_not_granted")
+        } else if !crate::capture_consent::direct_capture_consented() {
+            Some("direct_capture_consent_not_recorded")
+        } else {
+            None
+        }
+    };
+    let _ = CAPTURE_WARMUP.start(
+        "cua-sck-warmup",
+        blocked,
         || match finish_bounded_worker_with(
             run_bounded_worker(
-                native_capture_gate(),
+                &WINDOW_CAPTURE_GATE,
                 "cua-sck-warmup-probe",
                 "ScreenCaptureKit",
                 CAPTURE_WARMUP_TIMEOUT,
@@ -3294,7 +3036,7 @@ mod tests {
     use super::*;
     use std::cell::Cell;
     use std::rc::Rc;
-    use std::sync::Arc;
+    use std::sync::mpsc;
 
     /// #5938: a person's `PATH` must not decide which program runs as `screencapture`.
     #[test]
@@ -4429,46 +4171,14 @@ mod tests {
     }
 
     #[test]
-    fn native_capture_gate_allows_only_one_worker_until_permit_drops() {
-        static GATE: NativeCaptureGate = NativeCaptureGate::new();
-
-        let permit = GATE.try_acquire().expect("first worker acquires gate");
-        assert!(
-            matches!(GATE.try_acquire(), Err(NativeCaptureState::InFlight { .. })),
-            "a second worker must fall back while the first is active"
-        );
-
-        drop(permit);
-        assert!(
-            GATE.try_acquire().is_ok(),
-            "gate reopens only when the worker-owned permit drops"
-        );
-    }
-
-    #[test]
-    fn late_timeout_cannot_mark_a_newer_permit_stalled() {
-        static GATE: NativeCaptureGate = NativeCaptureGate::new();
-
-        let stale_ticket = GATE.try_acquire().expect("first permit").ticket;
-        let current = GATE.try_acquire().expect("gate idle after drop");
-        GATE.mark_stalled(stale_ticket);
-        assert_eq!(
-            *GATE.lock(),
-            NativeCaptureState::InFlight {
-                ticket: current.ticket
-            }
-        );
-    }
-
-    #[test]
     fn pooled_native_worker_returns_work_result_and_error() {
-        static GATE: NativeCaptureGate = NativeCaptureGate::new();
+        let gate = open_gate();
 
-        let ok = run_native_capture_worker(&GATE, Duration::from_secs(5), || Ok(7u8));
+        let ok = run_native_capture_worker(&gate, Duration::from_secs(5), || Ok(7u8));
         assert_eq!(ok.expect("work result flows through the pooled worker"), 7);
 
         let err: anyhow::Result<u8> =
-            run_native_capture_worker(&GATE, Duration::from_secs(5), || {
+            run_native_capture_worker(&gate, Duration::from_secs(5), || {
                 Err(anyhow::anyhow!("boom"))
             });
         assert!(err
@@ -4478,63 +4188,31 @@ mod tests {
     }
 
     #[test]
-    fn timed_out_native_worker_blocks_replacement_until_original_returns() {
-        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
-
-        static GATE: NativeCaptureGate = NativeCaptureGate::new();
-        static SPAWNED_WORK: AtomicUsize = AtomicUsize::new(0);
-        let (started_sender, started_receiver) = mpsc::channel();
-        let (release_sender, release_receiver) = mpsc::channel();
-
-        let first_caller = std::thread::spawn(move || {
-            run_native_capture_worker(&GATE, Duration::from_millis(10), move || {
-                SPAWNED_WORK.fetch_add(1, AtomicOrdering::SeqCst);
-                started_sender.send(()).expect("worker reports it started");
-                release_receiver
-                    .recv()
-                    .expect("test releases stalled worker");
+    fn a_blocked_native_worker_times_out_then_refuses_as_stalled() {
+        let gate = open_gate();
+        let (release, blocked) = mpsc::channel::<()>();
+        let first = run_bounded_worker(
+            &gate,
+            "test-skylight-worker",
+            "SkyLight",
+            Duration::from_millis(50),
+            move || {
+                let _ = blocked.recv();
                 Ok(1u8)
-            })
-        });
-        started_receiver
-            .recv()
-            .expect("first worker starts before its timeout is observed");
-        let first = first_caller.join().expect("first caller joins");
-        assert!(first
-            .expect_err("stalled worker times out")
-            .to_string()
-            .contains("timed out"));
-
-        let second = run_native_capture_worker(&GATE, Duration::from_secs(1), || {
-            SPAWNED_WORK.fetch_add(1, AtomicOrdering::SeqCst);
-            Ok(2u8)
+            },
+        );
+        assert!(
+            matches!(&first, Err(NativeWorkerError::TimedOut(message)) if message == "SkyLight capture timed out after 50 ms"),
+            "{first:?}"
+        );
+        let second = run_native_capture_worker(&gate, Duration::from_secs(1), || {
+            unreachable!("a refused worker must not start") as anyhow::Result<u8>
         });
         assert!(second
-            .expect_err("replacement is refused while original remains blocked")
+            .unwrap_err()
             .to_string()
             .contains("timed-out ScreenCaptureKit worker is still blocked"));
-        assert_eq!(
-            SPAWNED_WORK.load(AtomicOrdering::SeqCst),
-            1,
-            "refused replacement must not spawn"
-        );
-
-        release_sender.send(()).expect("release original worker");
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while *GATE.lock() != NativeCaptureState::Idle && Instant::now() < deadline {
-            std::thread::yield_now();
-        }
-        assert_eq!(*GATE.lock(), NativeCaptureState::Idle);
-
-        assert_eq!(
-            run_native_capture_worker(&GATE, Duration::from_secs(1), || {
-                SPAWNED_WORK.fetch_add(1, AtomicOrdering::SeqCst);
-                Ok(3u8)
-            })
-            .expect("gate reopens after original worker returns"),
-            3
-        );
-        assert_eq!(SPAWNED_WORK.load(AtomicOrdering::SeqCst), 2);
+        release.send(()).expect("release the original worker");
     }
 
     #[test]
@@ -4785,151 +4463,6 @@ mod tests {
             .expect("failing command returns status");
         assert_eq!(status.code(), Some(2));
         assert_eq!(read_trimmed_stderr(&stderr_file), "capture-failed");
-    }
-
-    #[test]
-    fn blocked_skylight_worker_returns_at_budget_and_holds_one_thread() {
-        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
-
-        static GATE: NativeCaptureGate = NativeCaptureGate::new();
-        static SPAWNED: AtomicUsize = AtomicUsize::new(0);
-        let (started_tx, started_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-
-        let started = Instant::now();
-        let first = run_bounded_worker(
-            &GATE,
-            "test-skylight-worker",
-            "SkyLight",
-            Duration::from_millis(50),
-            move || {
-                SPAWNED.fetch_add(1, AtomicOrdering::SeqCst);
-                let _ = started_tx.send(());
-                let _ = release_rx.recv();
-                Ok(1u8)
-            },
-        );
-        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-        assert!(matches!(first, Err(NativeWorkerError::TimedOut(_))));
-        assert!(started.elapsed() < Duration::from_secs(2));
-
-        let second = run_bounded_worker(
-            &GATE,
-            "test-skylight-worker",
-            "SkyLight",
-            Duration::from_secs(1),
-            || {
-                SPAWNED.fetch_add(1, AtomicOrdering::SeqCst);
-                Ok(2u8)
-            },
-        );
-        assert!(matches!(second, Err(NativeWorkerError::Stalled(_))));
-        assert_eq!(SPAWNED.load(AtomicOrdering::SeqCst), 1);
-
-        let _ = release_tx.send(());
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while *GATE.lock() != NativeCaptureState::Idle && Instant::now() < deadline {
-            std::thread::yield_now();
-        }
-        assert_eq!(*GATE.lock(), NativeCaptureState::Idle);
-    }
-
-    #[test]
-    fn capture_warmup_transitions_only_after_completed_probe() {
-        static WARMUP: CaptureWarmup = CaptureWarmup::new();
-        let probe_calls = Arc::new(AtomicU64::new(0));
-
-        assert!(!WARMUP.readiness().ready);
-        assert_eq!(WARMUP.readiness().reason.as_deref(), Some("not_started"));
-
-        // Missing Screen Recording skips without invoking the probe.
-        assert!(WARMUP.begin());
-        let calls = Arc::clone(&probe_calls);
-        WARMUP.run_with(
-            || false,
-            || true,
-            move || {
-                calls.fetch_add(1, Ordering::SeqCst);
-                Ok(true)
-            },
-        );
-        assert!(!WARMUP.readiness().ready);
-        assert_eq!(
-            WARMUP.readiness().reason.as_deref(),
-            Some("screen_recording_not_granted")
-        );
-        assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
-
-        // Missing direct-capture consent skips without invoking the probe.
-        assert!(WARMUP.begin());
-        let calls = Arc::clone(&probe_calls);
-        WARMUP.run_with(
-            || true,
-            || false,
-            move || {
-                calls.fetch_add(1, Ordering::SeqCst);
-                Ok(true)
-            },
-        );
-        assert!(!WARMUP.readiness().ready);
-        assert_eq!(
-            WARMUP.readiness().reason.as_deref(),
-            Some("direct_capture_consent_not_recorded")
-        );
-        assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
-
-        // Failed probe keeps ready=false and records the reason.
-        assert!(WARMUP.begin());
-        WARMUP.run_with(|| true, || true, || Ok(false));
-        assert!(!WARMUP.readiness().ready);
-        assert_eq!(
-            WARMUP.readiness().reason.as_deref(),
-            Some("probe_returned_no_frame")
-        );
-
-        // Timed-out probe keeps ready=false and records the reason.
-        assert!(WARMUP.begin());
-        WARMUP.run_with(|| true, || true, || Err("probe_timed_out"));
-        assert!(!WARMUP.readiness().ready);
-        assert_eq!(
-            WARMUP.readiness().reason.as_deref(),
-            Some("probe_timed_out")
-        );
-
-        // Async warm-up is non-blocking, deduplicated while warming, and flips
-        // to ready=true only after the probe returns Ok(true).
-        let (entered_tx, entered_rx) = mpsc::channel();
-        let (finish_tx, finish_rx) = mpsc::channel();
-        let calls = Arc::clone(&probe_calls);
-        assert!(WARMUP.start_async(
-            || true,
-            || true,
-            move || {
-                calls.fetch_add(1, Ordering::SeqCst);
-                let _ = entered_tx.send(());
-                let _ = finish_rx.recv();
-                Ok(true)
-            },
-        ));
-        entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-        assert!(!WARMUP.readiness().ready);
-        assert_eq!(WARMUP.readiness().reason.as_deref(), Some("warming"));
-        assert!(!WARMUP.start_async(|| true, || true, || Ok(true)));
-
-        let _ = finish_tx.send(());
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while !WARMUP.readiness().ready && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let readiness = WARMUP.readiness();
-        assert!(readiness.ready);
-        assert_eq!(readiness.reason, None);
-        assert!(readiness.warmup_ms.is_some());
-        assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
-
-        // Once ready, subsequent start_async calls are no-ops.
-        assert!(!WARMUP.start_async(|| true, || true, || Ok(false)));
-        assert!(WARMUP.readiness().ready);
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -53,10 +53,11 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::permission_observation::DirectCaptureEvidenceStore;
+use cua_driver_core::single_flight::SharedCall;
 
 /// Machine-readable code carried in the capture error.
 pub const CONSENT_REQUIRED_CODE: &str = "direct_capture_consent_required";
@@ -80,7 +81,7 @@ const NEGATIVE_RECHECK: Duration = Duration::from_secs(2);
 const APPROVALS_READ_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// The one reader of the approvals file, shared by every capture.
-static APPROVALS_READER: BoundedFileReader = BoundedFileReader::new();
+static APPROVALS_READER: SharedCall<PathBuf, FileRead> = SharedCall::new();
 
 /// What this process already worked out about the alert.
 struct Answers {
@@ -272,107 +273,42 @@ impl ConsentState {
     }
 }
 
-/// Outcome of one bounded read of a file.
+/// Outcome of one read of a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum BoundedRead {
+enum FileRead {
     Bytes(Vec<u8>),
     NotFound,
     AccessDenied,
     Failed,
-    TimedOut,
 }
 
-/// One in-flight read, shared by every caller that asks while it runs.
-struct PendingRead {
-    path: PathBuf,
-    result: Mutex<Option<BoundedRead>>,
-    done: Condvar,
-}
-
-/// Reads a file on a worker thread and waits for it only up to a timeout.
-///
-/// At most one read runs at a time: a caller that arrives while a read is in
-/// flight waits on that read instead of starting another, so a file whose
-/// `open()` never returns costs one blocked thread, not one per call.
-struct BoundedFileReader {
-    pending: Mutex<Option<Arc<PendingRead>>>,
-}
-
-impl BoundedFileReader {
-    const fn new() -> Self {
-        Self {
-            pending: Mutex::new(None),
+fn read_file(path: &Path) -> FileRead {
+    match std::fs::read(path) {
+        Ok(bytes) => FileRead::Bytes(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => FileRead::NotFound,
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            FileRead::AccessDenied
         }
+        Err(_) => FileRead::Failed,
     }
+}
 
-    /// A read that could not be started or waited on reports `TimedOut`,
-    /// not `Failed`: neither says anything about the file, so the caller must
-    /// not treat it as an unparseable approvals file and latch capture on.
-    fn read(&'static self, path: &Path, timeout: Duration) -> BoundedRead {
-        let Some(pending) = self.join_or_start(path) else {
-            return BoundedRead::TimedOut;
-        };
-        let Ok(result) = pending.result.lock() else {
-            return BoundedRead::TimedOut;
-        };
-        let outcome = match pending
-            .done
-            .wait_timeout_while(result, timeout, |result| result.is_none())
-        {
-            Ok((result, _)) => result.clone().unwrap_or(BoundedRead::TimedOut),
-            Err(_) => BoundedRead::TimedOut,
-        };
-        outcome
-    }
-
-    /// The read in flight for `path`, or a new one started on a worker thread.
-    fn join_or_start(&'static self, path: &Path) -> Option<Arc<PendingRead>> {
-        let mut slot = self.pending.lock().ok()?;
-        if let Some(pending) = slot.as_ref().filter(|pending| pending.path == path) {
-            return Some(Arc::clone(pending));
-        }
-        let pending = Arc::new(PendingRead {
-            path: path.to_path_buf(),
-            result: Mutex::new(None),
-            done: Condvar::new(),
-        });
-        let worker = Arc::clone(&pending);
-        std::thread::Builder::new()
-            .name("cua-capture-approvals-read".into())
-            .spawn(move || {
-                let result = match std::fs::read(&worker.path) {
-                    Ok(bytes) => BoundedRead::Bytes(bytes),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        BoundedRead::NotFound
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                        BoundedRead::AccessDenied
-                    }
-                    Err(_) => BoundedRead::Failed,
-                };
-                // Publish and free the slot together, under the slot lock: a
-                // caller sees either this read in flight or no read at all,
-                // never a finished one it would reuse as a stale answer.
-                {
-                    let slot = self.pending.lock();
-                    if let Ok(mut done) = worker.result.lock() {
-                        *done = Some(result);
-                    }
-                    if let Ok(mut slot) = slot {
-                        if slot
-                            .as_ref()
-                            .is_some_and(|current| Arc::ptr_eq(current, &worker))
-                        {
-                            *slot = None;
-                        }
-                    }
-                }
-                worker.done.notify_all();
-            })
-            .ok()?;
-        *slot = Some(Arc::clone(&pending));
-        Some(pending)
-    }
+/// Read `path` on a worker thread shared by every capture that asks while it
+/// runs. `None`: not read within `timeout`, or the read could not be started.
+/// Neither says anything about the file, so the caller must not treat it as an
+/// unparseable approvals file and latch capture on.
+fn read_within(
+    reader: &'static SharedCall<PathBuf, FileRead>,
+    path: &Path,
+    timeout: Duration,
+) -> Option<FileRead> {
+    let file = path.to_path_buf();
+    reader.ask(
+        file.clone(),
+        "cua-capture-approvals-read",
+        timeout,
+        move || read_file(&file),
+    )
 }
 
 fn consent_state(
@@ -400,12 +336,12 @@ fn consent_state_within(
     if evidence.is_some_and(DirectCaptureEvidenceStore::records_consent_alert) {
         return ConsentState::Recorded;
     }
-    let bytes = match APPROVALS_READER.read(approvals, timeout) {
-        BoundedRead::Bytes(bytes) => bytes,
-        BoundedRead::NotFound => return ConsentState::Missing,
-        BoundedRead::AccessDenied => return ConsentState::AccessDenied,
-        BoundedRead::Failed => return ConsentState::Unknown,
-        BoundedRead::TimedOut => return ConsentState::TimedOut,
+    let bytes = match read_within(&APPROVALS_READER, approvals, timeout) {
+        Some(FileRead::Bytes(bytes)) => bytes,
+        Some(FileRead::NotFound) => return ConsentState::Missing,
+        Some(FileRead::AccessDenied) => return ConsentState::AccessDenied,
+        Some(FileRead::Failed) => return ConsentState::Unknown,
+        None => return ConsentState::TimedOut,
     };
     match approval_keys(&bytes) {
         Some(keys) if keys.iter().any(|key| key_names_app(key, bundle, bundle_id)) => {
@@ -636,8 +572,8 @@ mod tests {
     }
 
     #[test]
-    fn a_blocked_approvals_open_times_out_and_shares_one_read() {
-        static READER: BoundedFileReader = BoundedFileReader::new();
+    fn a_blocked_approvals_open_times_out_and_recovers() {
+        static READER: SharedCall<PathBuf, FileRead> = SharedCall::new();
         let dir = tempfile::tempdir().expect("tempdir");
         // Opening a FIFO for reading blocks until a writer opens it: the same
         // never-returning `open()` a wedged replayd leaves behind (#7596).
@@ -648,39 +584,29 @@ mod tests {
 
         let timeout = Duration::from_millis(200);
         let started = Instant::now();
-        assert_eq!(READER.read(&fifo, timeout), BoundedRead::TimedOut);
+        assert_eq!(read_within(&READER, &fifo, timeout), None);
         assert!(started.elapsed() < Duration::from_secs(5));
-        let first = READER
-            .pending
-            .lock()
-            .unwrap()
-            .clone()
-            .expect("the blocked read stays in flight");
 
-        // A second caller waits on the same read rather than starting another.
-        assert_eq!(READER.read(&fifo, timeout), BoundedRead::TimedOut);
-        let second = READER.pending.lock().unwrap().clone().unwrap();
-        assert!(Arc::ptr_eq(&first, &second));
-
-        // Once the file opens, the worker publishes its result and frees the
-        // slot together.
+        // A second caller waits on the same read, which answers both once the
+        // file opens.
+        let waiter = {
+            let fifo = fifo.clone();
+            std::thread::spawn(move || read_within(&READER, &fifo, Duration::from_secs(5)))
+        };
+        std::thread::sleep(Duration::from_millis(50));
         std::fs::write(&fifo, b"late").expect("unblock the reader");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while READER.pending.lock().unwrap().is_some() {
-            assert!(Instant::now() < deadline, "the worker never finished");
-            std::thread::sleep(Duration::from_millis(10));
-        }
         assert_eq!(
-            *first.result.lock().unwrap(),
-            Some(BoundedRead::Bytes(b"late".to_vec()))
+            waiter.join().unwrap(),
+            Some(FileRead::Bytes(b"late".to_vec()))
         );
 
+        let long = Duration::from_secs(5);
         let plain = dir.path().join("plain.plist");
-        assert_eq!(READER.read(&plain, timeout), BoundedRead::NotFound);
+        assert_eq!(read_within(&READER, &plain, long), Some(FileRead::NotFound));
         std::fs::write(&plain, b"ok").unwrap();
         assert_eq!(
-            READER.read(&plain, timeout),
-            BoundedRead::Bytes(b"ok".to_vec())
+            read_within(&READER, &plain, long),
+            Some(FileRead::Bytes(b"ok".to_vec()))
         );
     }
 

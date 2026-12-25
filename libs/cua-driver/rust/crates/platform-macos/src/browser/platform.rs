@@ -3,6 +3,7 @@
 
 //! Where macOS keeps browsers, their profiles and their process facts.
 
+use crate::key_focus_guard::KEY_FOCUS;
 use async_trait::async_trait;
 use cua_driver_core::browser::platform::BrowserChild;
 use cua_driver_core::browser::{
@@ -159,7 +160,7 @@ impl BrowserPlatform for MacOsBrowserPlatform {
     }
 
     fn launch(&self, mut command: Command) -> std::io::Result<Box<dyn BrowserChild>> {
-        let prior = crate::focus_guard::prior_front();
+        let prior = KEY_FOCUS.prior();
         let watch = cua_driver_core::desktop_state::UndoWatch::arm();
         let child = ManagedChild::builder()
             .kill_with_owner()
@@ -168,7 +169,7 @@ impl BrowserPlatform for MacOsBrowserPlatform {
         let pid = child.id() as i32;
         let lease = prior.and_then(|prior| {
             let origin = "browser_prepare.isolated";
-            crate::focus_steal::suppress(Some(pid), None, prior, origin, watch)
+            KEY_FOCUS.suppress(Some(pid), None, prior, origin, watch)
         });
         if lease.is_some() {
             std::thread::spawn(move || {

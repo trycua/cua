@@ -16,7 +16,7 @@
 //! in the open menu, so refusing it would leave the agent unable to use it.
 //! Pressing it opens the menu, and the raise lasts the same frame or two
 //! before the key-focus guard puts the user's window back. That is allowed
-//! only when it cannot interrupt the user: [`defer_menu_button`] first waits,
+//! only when it cannot interrupt the user: [`defer_menu_button_with_windows`] first waits,
 //! for a bounded time, until the user has stopped using the mouse and
 //! keyboard (`cua_driver_core::user_activity`), and returns the retryable
 //! `user_busy` result if they have not.
@@ -25,6 +25,7 @@ use cua_driver_core::protocol::ToolResult;
 use cua_driver_core::user_activity;
 
 use crate::ax::bindings::{copy_action_names, copy_string_attr, AXUIElementRef};
+use crate::key_focus_guard::menu_would_raise;
 
 /// `reason` of a refused popup (popup button, `<select>`).
 pub(super) const POPUP_MENU_WOULD_RAISE: &str = "popup_menu_would_raise_window";
@@ -124,11 +125,7 @@ fn defer_menu_button_with_windows(
     mut windows: Option<&mut crate::windows::OnScreenWindows>,
 ) -> Option<ToolResult> {
     if super::set_value::popup_menu_is_open(element)
-        || !crate::key_focus_guard::menu_open_would_raise_with_windows(
-            pid,
-            window_id,
-            windows.as_deref_mut(),
-        )
+        || !menu_would_raise(pid, window_id, windows.as_deref_mut())
     {
         return None;
     }
@@ -138,7 +135,7 @@ fn defer_menu_button_with_windows(
         cache.clear();
     }
     let policy = user_activity::Policy::DEFAULT;
-    match user_activity::wait_until_idle(&policy, crate::focus_guard::user_activity) {
+    match user_activity::wait_until_idle(&policy, crate::hid_activity::user_activity) {
         user_activity::Outcome::Idle { .. } => None,
         user_activity::Outcome::Busy { waited } => Some(user_activity::busy_result(
             &format!(
@@ -222,7 +219,7 @@ pub(super) fn background_menu_refusal_for_role_with_windows(
         || !unsafe { copy_action_names(element) }
             .iter()
             .any(|action| action == "AXShowMenu")
-        || !crate::key_focus_guard::menu_open_would_raise_with_windows(pid, window_id, windows)
+        || !menu_would_raise(pid, window_id, windows)
     {
         return None;
     }

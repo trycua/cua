@@ -3,6 +3,7 @@
 
 //! Real Linux tool implementations (compiled only on Linux).
 
+use cua_driver_core::desktop_state::foreground::FocusAfter;
 use cua_driver_core::{
     protocol::ToolResult,
     tool::{Tool, ToolRegistry},
@@ -300,7 +301,10 @@ fn pid_window_guarded<T: Tool + 'static>(tool: T, parts: &PidWindowGuardParts) -
 }
 
 fn screen_lock_guarded<T: Tool + 'static>(tool: T) -> Box<dyn Tool> {
-    Box::new(crate::screen_lock::ScreenLockGuardTool::new(tool))
+    Box::new(cua_driver_core::screen_lock::ScreenLockGuardTool::new(
+        tool,
+        crate::interaction::lock_probe::locked,
+    ))
 }
 
 impl crate::security_prompt::PromptTarget for ParallelMouseDragTool {}
@@ -330,7 +334,8 @@ pub struct ToolState {
     pub snapshots: Arc<Snapshots>,
     pub cursor_registry: Arc<CursorRegistry>,
     pub capture_service: Arc<cua_driver_core::capture_runtime::CaptureService>,
-    pub(crate) cold_start: std::sync::Mutex<crate::walk_timeout::ColdStartTracker>,
+    pub(crate) cold_start:
+        std::sync::Mutex<cua_driver_core::walk_budget::cold_start::ColdStartTracker>,
     pub config: Arc<RwLock<DriverConfig>>,
     /// Whether this runtime enabled the Linux cursor-overlay renderer.
     pub(crate) cursor_overlay_enabled: bool,
@@ -361,7 +366,9 @@ impl ToolState {
             snapshots,
             cursor_registry: Arc::new(CursorRegistry::new()),
             capture_service,
-            cold_start: std::sync::Mutex::new(crate::walk_timeout::ColdStartTracker::new()),
+            cold_start: std::sync::Mutex::new(
+                cua_driver_core::walk_budget::cold_start::ColdStartTracker::new(),
+            ),
             cursor_overlay_enabled,
             config: Arc::new(RwLock::new(DriverConfig::load(
                 super::get_window_state::WALK_LIMITS,
@@ -1300,7 +1307,7 @@ pub(crate) fn input_error_result(e: anyhow::Error) -> ToolResult {
         }
         return refusal;
     }
-    if let Some(refusal) = crate::screen_lock::refusal_from_message(&text) {
+    if let Some(refusal) = cua_driver_core::screen_lock::refusal_from_message(&text) {
         return refusal;
     }
     match crate::input::foreground::error_code(&e) {
@@ -1422,9 +1429,7 @@ pub(crate) fn apply_foreground_report(v: &mut Value, report: &crate::input::Fore
                 "detail": format!("focus_after={}; {change}", report.focus_after.as_str()),
             })
         }
-        None if report.focus_after == crate::input::FocusAfter::Elsewhere
-            && !report.keyboard_grabbed =>
-        {
+        None if report.focus_after == FocusAfter::Elsewhere && !report.keyboard_grabbed => {
             v["effect"] = json!("suspected_noop");
             v["warning"] = json!(
                 "input focus left the target process before the post-check; the input \
@@ -1472,7 +1477,7 @@ mod foreground_evidence_tests {
             already_active: false,
             retried_activation: false,
             confirm_ms: 12,
-            focus_after: crate::input::FocusAfter::SamePid,
+            focus_after: FocusAfter::SamePid,
             window_change: Some("appeared: window 9 \"Brightness-Contrast\"".into()),
             window_change_owned: true,
             menu_open: None,
@@ -1486,7 +1491,7 @@ mod foreground_evidence_tests {
             already_active: true,
             retried_activation: false,
             confirm_ms: 0,
-            focus_after: crate::input::FocusAfter::Target,
+            focus_after: FocusAfter::Target,
             window_change: None,
             window_change_owned: false,
             menu_open: None,
@@ -1499,7 +1504,7 @@ mod foreground_evidence_tests {
             already_active: true,
             retried_activation: false,
             confirm_ms: 0,
-            focus_after: crate::input::FocusAfter::Unknown,
+            focus_after: FocusAfter::Unknown,
             window_change: Some("closed: window 3 \"Format Cells\"".into()),
             window_change_owned: true,
             menu_open: None,
@@ -1523,20 +1528,20 @@ mod foreground_evidence_tests {
         };
         let v = foreground_structured(
             "x11_xtest_fg",
-            unattributed(crate::input::FocusAfter::Elsewhere),
+            unattributed(FocusAfter::Elsewhere),
             serde_json::Map::new(),
         );
         assert_eq!(v["effect"], "suspected_noop");
         let v = foreground_structured(
             "x11_xtest_fg",
-            unattributed(crate::input::FocusAfter::Unknown),
+            unattributed(FocusAfter::Unknown),
             serde_json::Map::new(),
         );
         assert_eq!(v["effect"], "unverifiable");
         assert_eq!(v["evidence"][0]["kind"], "native_api_result");
         let v = foreground_structured(
             "x11_xtest_fg",
-            unattributed(crate::input::FocusAfter::SamePid),
+            unattributed(FocusAfter::SamePid),
             serde_json::Map::new(),
         );
         assert_eq!(v["effect"], "confirmed");
@@ -1544,7 +1549,7 @@ mod foreground_evidence_tests {
             already_active: true,
             retried_activation: false,
             confirm_ms: 0,
-            focus_after: crate::input::FocusAfter::Elsewhere,
+            focus_after: FocusAfter::Elsewhere,
             window_change: None,
             window_change_owned: false,
             menu_open: None,
@@ -1559,7 +1564,7 @@ mod foreground_evidence_tests {
             already_active: true,
             retried_activation: false,
             confirm_ms: 0,
-            focus_after: crate::input::FocusAfter::Target,
+            focus_after: FocusAfter::Target,
             window_change: Some("appeared: popup window 7 (200x300 at 1,2)".into()),
             window_change_owned,
             menu_open: None,
@@ -1580,7 +1585,7 @@ mod foreground_evidence_tests {
         // Focus that left the target does not hide the grab either: the
         // keys still stay unproven, with the grab named, not a no-op.
         let elsewhere = crate::input::ForegroundReport {
-            focus_after: crate::input::FocusAfter::Elsewhere,
+            focus_after: FocusAfter::Elsewhere,
             ..grabbed(false)
         };
         let v = foreground_structured("x11_xtest_fg", elsewhere, serde_json::Map::new());
@@ -2004,7 +2009,11 @@ fn focused_input_pid() -> Option<u32> {
     if hyprland::is_session() {
         return hyprland::active_window_pid().ok().flatten();
     }
-    let deadline = || crate::interaction::operation_deadline(std::time::Duration::from_millis(500));
+    let deadline = || {
+        cua_driver_core::desktop_state::foreground::operation_deadline(
+            std::time::Duration::from_millis(500),
+        )
+    };
     if niri::is_session() {
         return niri::list_windows()
             .ok()?
@@ -3019,7 +3028,7 @@ pub(crate) fn linux_input_error(error: anyhow::Error) -> ToolResult {
             "code": crate::input::UINPUT_UNAVAILABLE_CODE,
         }));
     }
-    if let Some(refusal) = crate::screen_lock::refusal_from_error(&error) {
+    if let Some(refusal) = cua_driver_core::screen_lock::refusal_from_error(&error) {
         return refusal;
     }
     if let Some(occluded) = error.downcast_ref::<crate::input::TargetOccluded>() {
@@ -4142,8 +4151,8 @@ pub(crate) fn overlay_glide_to_for(cursor_id: &str, sx: f64, sy: f64, target: Op
 pub(crate) async fn desktop_input_space() -> anyhow::Result<crate::wayland::DesktopInputSpace> {
     cua_driver_core::desktop_state::spawn_blocking(|| {
         crate::interaction::admit_lock(
-            crate::interaction::policy::Scope::DesktopInput,
-            crate::interaction::facts::Fact::Unknown("desktop input addresses no window".into()),
+            cua_driver_core::screen_lock::LockScope::DesktopInput,
+            None,
         )?;
         if !crate::wayland::is_wayland() {
             return Ok(crate::wayland::DesktopInputSpace::default());
@@ -4797,7 +4806,7 @@ pub(crate) fn is_modifier(k: &str) -> bool {
 }
 
 /// Numeric-aware equality for the `set_value` read-back ("40" == "40.0").
-pub(crate) use crate::type_text_readback::values_agree;
+pub(crate) use cua_driver_core::typed_text::values_agree;
 
 /// Read the true X11 root-window size in pixels: (width, height).
 /// Shared by desktop metadata and screenshot reads.

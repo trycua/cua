@@ -395,10 +395,10 @@ pub(crate) fn list_same_uid_process_candidates(
         let is_chromium_or_electron = has_type_flag
             && (exe_name
                 .as_deref()
-                .is_some_and(crate::walk_timeout::is_chromium)
-                || crate::walk_timeout::is_chromium(&comm)
+                .is_some_and(crate::chromium::is_chromium)
+                || crate::chromium::is_chromium(&comm)
                 || crate::at_point_policy::cmdline_is_chromium_helper(&cmdline)
-                || crate::walk_timeout::is_chromium_or_electron(
+                || crate::chromium::is_chromium_or_electron(
                     exe_link.as_deref(),
                     Some(&comm),
                     None,

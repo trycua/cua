@@ -38,9 +38,9 @@ pub mod events;
 #[cfg(target_os = "macos")]
 pub mod fast_path_guard;
 #[cfg(target_os = "macos")]
-pub mod focus_guard;
-#[cfg(target_os = "macos")]
 pub mod focus_steal;
+#[cfg(target_os = "macos")]
+pub mod hid_activity;
 #[cfg(target_os = "macos")]
 pub mod input;
 #[cfg(target_os = "macos")]
@@ -59,8 +59,6 @@ pub mod running_image;
 pub mod security_prompt;
 #[cfg(target_os = "macos")]
 pub mod session;
-#[cfg(target_os = "macos")]
-pub mod session_resources;
 #[cfg(target_os = "macos")]
 pub mod terminal;
 #[cfg(target_os = "macos")]

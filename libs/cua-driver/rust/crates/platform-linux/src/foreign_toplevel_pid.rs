@@ -875,8 +875,8 @@ pub(crate) fn is_non_window_helper_process(proc: &ProcessCandidate) -> bool {
     let names = [exe_norm, (!comm_trim.is_empty()).then_some(comm_trim)];
 
     let is_chromium = proc.is_chromium_or_electron
-        || exe_norm.is_some_and(crate::walk_timeout::is_chromium)
-        || crate::walk_timeout::is_chromium(comm_trim);
+        || exe_norm.is_some_and(crate::chromium::is_chromium)
+        || crate::chromium::is_chromium(comm_trim);
     if cmdline_has_chromium_subprocess_type(&proc.cmdline, is_chromium) {
         return true;
     }

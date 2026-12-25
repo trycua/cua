@@ -212,7 +212,7 @@ pub fn list_windows_checked() -> Result<Option<Vec<Window>>> {
         );
         return Ok(None);
     }
-    match tree(crate::interaction::operation_deadline(QUERY_CAP)) {
+    match tree(cua_driver_core::desktop_state::foreground::operation_deadline(QUERY_CAP)) {
         Err(_) if Sway.known() == Some(false) => Ok(None),
         result => result.map(Some),
     }
@@ -238,7 +238,7 @@ pub fn focus(pid: u32, id: u64, deadline: Instant) -> Result<()> {
     request(RUN_COMMAND, command.as_bytes(), deadline)
         .and_then(|reply| command_outcome(&command, &reply))
         .with_context(|| format!("Sway refused to focus exact container {id}"))?;
-    if !crate::interaction::confirm_focus(deadline, (pid, id), focused) {
+    if !cua_driver_core::desktop_state::foreground::confirm_focus(deadline, (pid, id), focused) {
         bail!("Sway did not confirm focus on exact container {id}");
     }
     Ok(())

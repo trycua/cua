@@ -35,7 +35,7 @@ use crate::ax::bindings::{
     copy_string_attr, copy_url_attr, kAXErrorSuccess, perform_action, set_number_attr,
     set_range_attr, set_string_attr, AXUIElementRef, AXUIElementSetMessagingTimeout, Ax,
 };
-use crate::focus_guard;
+use crate::key_focus_guard::{menu_would_raise, stacked, KEY_FOCUS};
 use crate::window_change_detector::WindowChangeDetector;
 use cua_driver_core::pacing::poll_until;
 
@@ -180,37 +180,38 @@ impl super::backend::Native {
         // AXValue writes on popups / sliders can cause reflex activations
         // in Chromium-based apps; the AXPopUpButton path also AXPresses a
         // child option which can trigger app activation in some setups.
-        let prior_front = focus_guard::prior_front();
+        let prior_front = KEY_FOCUS.prior();
         let mut pre_set_windows = crate::windows::OnScreenWindows::default();
         let snapshot =
             WindowChangeDetector::snapshot_with_windows(prior_front, &mut pre_set_windows);
-        let undone_before = crate::key_focus_guard::undone();
+        let undone_before = KEY_FOCUS.undone();
         let value_for_refusal = value.clone();
 
-        let result = focus_guard::with_focus_suppressed_with_windows(
-            Some(pid),
-            prior_front,
-            "set_value.AXValue",
-            pre_set_windows,
-            || async move {
-                cua_driver_core::desktop_state::spawn_blocking(move || {
-                    let key_scope = take_key_window(pid, window_id, &plan)?;
-                    let outcome = set_value_blocking(
-                        element_guard.as_ptr(),
-                        element_index,
-                        pid,
-                        window_id,
-                        &value,
-                        plan,
-                        webkit_field,
-                    );
-                    drop(key_scope);
-                    Ok(outcome)
-                })
-                .await
-            },
-        )
-        .await;
+        let result = KEY_FOCUS
+            .suppressed_over(
+                Some(pid),
+                prior_front,
+                "set_value.AXValue",
+                pre_set_windows.as_deref().map(stacked),
+                || async move {
+                    cua_driver_core::desktop_state::spawn_blocking(move || {
+                        let key_scope = take_key_window(pid, window_id, &plan)?;
+                        let outcome = set_value_blocking(
+                            element_guard.as_ptr(),
+                            element_index,
+                            pid,
+                            window_id,
+                            &value,
+                            plan,
+                            webkit_field,
+                        );
+                        drop(key_scope);
+                        Ok(outcome)
+                    })
+                    .await
+                },
+            )
+            .await;
         let result = match result {
             Ok(Err(refusal)) => return refusal,
             Ok(Ok(outcome)) => Ok(outcome),
@@ -220,7 +221,7 @@ impl super::backend::Native {
         // Value verification is part of the write. Window observations
         // neither delay it nor turn a web accessibility echo into proof.
         let changes = snapshot.detect_async().await;
-        let disturbance = disturbance_note(undone_before, crate::key_focus_guard::undone());
+        let disturbance = disturbance_note(undone_before, KEY_FOCUS.undone());
 
         match result {
             Ok(Ok(outcome)) if outcome.not_applied && !ax_echo_surface => {
@@ -336,26 +337,27 @@ async fn calc_set_value(
         Ok(scope) => scope,
         Err(refusal) => return refusal,
     };
-    let prior_front = focus_guard::prior_front();
+    let prior_front = KEY_FOCUS.prior();
     let mut pre_calc_windows = crate::windows::OnScreenWindows::default();
     let snapshot = WindowChangeDetector::snapshot_with_windows(prior_front, &mut pre_calc_windows);
     let typed_address = address.clone();
-    let result = focus_guard::with_focus_suppressed_with_windows(
-        Some(pid),
-        prior_front,
-        "set_value.calc_cell",
-        pre_calc_windows,
-        || async move {
-            cua_driver_core::desktop_state::spawn_blocking(move || {
-                super::calc_cell::go_to_and_type(pid, &typed_address, text.as_deref())?;
-                Ok::<_, anyhow::Error>(text.map(|text| unsafe {
-                    super::calc_cell::read_back(element_guard.as_ptr() as AXUIElementRef, &text)
-                }))
-            })
-            .await
-        },
-    )
-    .await;
+    let result = KEY_FOCUS
+        .suppressed_over(
+            Some(pid),
+            prior_front,
+            "set_value.calc_cell",
+            pre_calc_windows.as_deref().map(stacked),
+            || async move {
+                cua_driver_core::desktop_state::spawn_blocking(move || {
+                    super::calc_cell::go_to_and_type(pid, &typed_address, text.as_deref())?;
+                    Ok::<_, anyhow::Error>(text.map(|text| unsafe {
+                        super::calc_cell::read_back(element_guard.as_ptr() as AXUIElementRef, &text)
+                    }))
+                })
+                .await
+            },
+        )
+        .await;
     let changes = snapshot.detect_async().await;
     let shown = match result {
         Ok(Ok(shown)) => shown,
@@ -440,8 +442,8 @@ fn calc_cell_record(verified: bool) -> ActionExecutionRecord {
 /// back. The counters are daemon-wide, so another action finishing at the
 /// same moment can be counted too; the report says "during this call".
 fn disturbance_note(
-    before: crate::key_focus_guard::Undone,
-    after: crate::key_focus_guard::Undone,
+    before: cua_driver_core::desktop_state::Undone,
+    after: cua_driver_core::desktop_state::Undone,
 ) -> Option<(&'static str, serde_json::Value)> {
     let raised = after.raises > before.raises;
     let activated = after.activations > before.activations;
@@ -1748,33 +1750,6 @@ fn probe_popup_close(
     classify_popup_close(ax_is_open(), remaining_menus)
 }
 
-/// Wait until `probe` stops reporting [`PopupCloseState::Open`] or `deadline`
-/// elapses. Snapshots `state`'s structural `epoch` before each probe so an
-/// `AXMenuClosed` notice racing the probe wakes immediately without sleeping
-/// out `poll`, while capping each wait to `poll` (and `deadline`) so missing or
-/// coalesced notifications still finish promptly.
-fn wait_until_popup_closed(
-    state: &cua_driver_core::desktop_state::DesktopState,
-    deadline: std::time::Instant,
-    poll: std::time::Duration,
-    mut probe: impl FnMut() -> PopupCloseState,
-) -> PopupCloseState {
-    loop {
-        let before = state.snapshot().epoch;
-        let close_state = probe();
-        if close_state != PopupCloseState::Open {
-            return close_state;
-        }
-        let now = std::time::Instant::now();
-        if now >= deadline {
-            return PopupCloseState::Open;
-        }
-        state.until(deadline.min(now + poll), |snapshot| {
-            (snapshot.epoch != before).then_some(())
-        });
-    }
-}
-
 /// Wait for a popup's menu to finish closing after an item accepts `AXPress`.
 /// Does not send `AXCancel` or Escape on timeout, because doing so would risk
 /// cancelling an in-flight selection on a slow host.
@@ -1784,18 +1759,16 @@ fn wait_for_popup_menu_closed(
     menu_watch: Option<&MenuWindowWatch>,
     deadline: std::time::Instant,
 ) -> PopupCloseState {
-    wait_until_popup_closed(
-        cua_driver_core::desktop_state::desktop(),
-        deadline,
-        POPUP_POLL_INTERVAL,
-        || {
-            probe_popup_close(
+    cua_driver_core::desktop_state::desktop()
+        .poll(deadline, POPUP_POLL_INTERVAL, || {
+            let state = probe_popup_close(
                 menu_watch,
                 || crate::windows::menu_window_ids(pid),
                 || popup_menu_is_open(popup),
-            )
-        },
-    )
+            );
+            (state != PopupCloseState::Open).then_some(state)
+        })
+        .unwrap_or(PopupCloseState::Open)
 }
 
 fn popup_selection_suffix(opened_menu: bool, close_state: PopupCloseState) -> &'static str {
@@ -1992,9 +1965,7 @@ pub(super) fn background_popup_open_refusal_with_windows(
         return popup_has_menu_children(element)
             .then(|| chromium_select_open_refusal(pid, window_id, element_index, element));
     }
-    if popup_menu_is_open(element)
-        || !crate::key_focus_guard::menu_open_would_raise_with_windows(pid, window_id, windows)
-    {
+    if popup_menu_is_open(element) || !menu_would_raise(pid, window_id, windows) {
         return None;
     }
     let current = unsafe { copy_string_attr(element, "AXValue") }.unwrap_or_default();
@@ -2480,13 +2451,7 @@ fn select_popup_option(
         // later. Choose the item by typing its title into the closed popup
         // instead; when AppKit does not take it, leave the popup as it is
         // and say why.
-        if !already_open
-            && crate::key_focus_guard::menu_open_would_raise_with_windows(
-                pid,
-                window_id,
-                Some(&mut pre_popup_windows),
-            )
-        {
+        if !already_open && menu_would_raise(pid, window_id, Some(&mut pre_popup_windows)) {
             drop(pre_popup_windows);
             let mut type_select = None;
             if !super::type_text::is_chromium_embedder(pid) {
@@ -2531,14 +2496,13 @@ fn select_popup_option(
         } else {
             drop(pre_popup_windows);
         }
-        let deadline = std::time::Instant::now() + POPUP_OPEN_TIMEOUT;
         let mut last_seen: Vec<(String, String)> = Vec::new();
         let mut stable_polls = 0;
-        loop {
+        poll_until(POPUP_OPEN_TIMEOUT, POPUP_POLL_INTERVAL, || {
             options = popup_options(element);
             let seen = option_pairs(&options);
             if matching_option(&seen, value).is_some() {
-                break;
+                return Some(());
             }
             // The menu is open once the list differs from the closed one; it
             // is complete once the list stops changing.
@@ -2548,16 +2512,10 @@ fn select_popup_option(
                 } else {
                     0
                 };
-                if stable_polls >= POPUP_STABLE_POLLS {
-                    break;
-                }
             }
             last_seen = seen;
-            if std::time::Instant::now() >= deadline {
-                break;
-            }
-            std::thread::sleep(POPUP_POLL_INTERVAL);
-        }
+            (stable_polls >= POPUP_STABLE_POLLS).then_some(())
+        });
         if options.is_empty() {
             if opened_menu {
                 dismiss_popup_menu(element, pid);
@@ -3035,19 +2993,13 @@ fn set_select_via_js(
     .map_err(|e| anyhow::anyhow!("osascript launch failed: {e}"))?;
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => {
-                if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    anyhow::bail!("osascript timed out after 10 seconds");
-                }
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            Err(e) => anyhow::bail!("osascript wait error: {e}"),
-        }
-    }
+    cua_driver_core::process::wait_or_kill(
+        &mut child,
+        deadline,
+        std::time::Duration::from_millis(50),
+    )
+    .map_err(|e| anyhow::anyhow!("osascript wait error: {e}"))?
+    .ok_or_else(|| anyhow::anyhow!("osascript timed out after 10 seconds"))?;
     let out = child
         .wait_with_output()
         .map_err(|e| anyhow::anyhow!("osascript output error: {e}"))?;
@@ -3370,161 +3322,6 @@ mod tests {
         assert!(unknown.contains("could not confirm"), "{unknown}");
     }
 
-    #[test]
-    fn popup_close_wait_returns_immediately_when_closed_or_unknown() {
-        use super::{wait_until_popup_closed, PopupCloseState};
-        use cua_driver_core::desktop_state::DesktopState;
-        use std::time::{Duration, Instant};
-
-        let state = DesktopState::default();
-        let expired = Instant::now() - Duration::from_millis(1);
-        for expected in [PopupCloseState::Closed, PopupCloseState::Unknown] {
-            let mut probes = 0;
-            let got = wait_until_popup_closed(&state, expired, Duration::from_secs(5), || {
-                probes += 1;
-                expected
-            });
-            assert_eq!(got, expected);
-            assert_eq!(probes, 1);
-        }
-    }
-
-    #[test]
-    fn popup_close_wait_wakes_immediately_on_menu_closed_event() {
-        use super::{wait_until_popup_closed, PopupCloseState};
-        use cua_driver_core::desktop_state::{DesktopState, Event, Window};
-        use std::sync::{
-            atomic::{AtomicBool, Ordering},
-            Arc,
-        };
-        use std::time::{Duration, Instant};
-
-        let state = Arc::new(DesktopState::default());
-        let closed = Arc::new(AtomicBool::new(false));
-        let notifier_state = Arc::clone(&state);
-        let notifier_closed = Arc::clone(&closed);
-        let notifier = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(20));
-            notifier_closed.store(true, Ordering::Release);
-            notifier_state.publish(Event::Menu(Window { pid: 42, id: 7 }, false));
-        });
-
-        let started = Instant::now();
-        let poll = Duration::from_secs(5);
-        let got = wait_until_popup_closed(&state, started + poll, poll, || {
-            if closed.load(Ordering::Acquire) {
-                PopupCloseState::Closed
-            } else {
-                PopupCloseState::Open
-            }
-        });
-        notifier.join().unwrap();
-        assert_eq!(got, PopupCloseState::Closed);
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "waited {:?} instead of waking on AXMenuClosed",
-            started.elapsed()
-        );
-    }
-
-    #[test]
-    fn popup_close_wait_catches_menu_closed_event_racing_a_probe() {
-        use super::{wait_until_popup_closed, PopupCloseState};
-        use cua_driver_core::desktop_state::{DesktopState, Event, Window};
-        use std::time::{Duration, Instant};
-
-        let state = DesktopState::default();
-        let started = Instant::now();
-        let poll = Duration::from_secs(5);
-        let mut probes = 0;
-        let got = wait_until_popup_closed(&state, started + poll, poll, || {
-            probes += 1;
-            if probes == 1 {
-                state.publish(Event::Menu(Window { pid: 42, id: 7 }, false));
-                PopupCloseState::Open
-            } else {
-                PopupCloseState::Closed
-            }
-        });
-        assert_eq!(got, PopupCloseState::Closed);
-        assert_eq!(probes, 2);
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "lost racing AXMenuClosed wakeup and waited {:?}",
-            started.elapsed()
-        );
-    }
-
-    #[test]
-    fn popup_close_wait_ignores_paint_and_cursor_events_and_falls_back_to_polling() {
-        use super::{wait_until_popup_closed, PopupCloseState};
-        use cua_driver_core::desktop_state::{DesktopState, Event};
-        use std::time::{Duration, Instant};
-
-        let state = DesktopState::default();
-        let started = Instant::now();
-        let poll = Duration::from_millis(20);
-        let mut probes = 0;
-        let got = wait_until_popup_closed(&state, started + Duration::from_secs(2), poll, || {
-            probes += 1;
-            if probes == 1 {
-                state.publish(Event::Paint(7));
-                state.publish(Event::Cursor);
-            }
-            if probes >= 3 {
-                PopupCloseState::Closed
-            } else {
-                PopupCloseState::Open
-            }
-        });
-        assert_eq!(got, PopupCloseState::Closed);
-        assert_eq!(probes, 3);
-        assert!(
-            started.elapsed() >= poll * 2,
-            "non-structural event woke popup close wait early: {:?}",
-            started.elapsed()
-        );
-    }
-
-    #[test]
-    fn popup_close_wait_returns_open_at_deadline_and_leaves_room_after_open_press_timeout() {
-        use super::{
-            wait_until_popup_closed, PopupCloseState, POPUP_PRESS_TIMEOUT_SECONDS,
-            POPUP_SELECT_CLOSE_TIMEOUT,
-        };
-        use cua_driver_core::desktop_state::DesktopState;
-        use std::time::{Duration, Instant};
-
-        assert!(POPUP_SELECT_CLOSE_TIMEOUT > Duration::from_secs_f32(POPUP_PRESS_TIMEOUT_SECONDS));
-
-        let state = DesktopState::default();
-        let mut probes = 0;
-        let got = wait_until_popup_closed(
-            &state,
-            Instant::now() + Duration::from_millis(25),
-            Duration::from_millis(10),
-            || {
-                probes += 1;
-                PopupCloseState::Open
-            },
-        );
-        assert_eq!(got, PopupCloseState::Open);
-        assert!(probes >= 2, "expected re-probe before timing out: {probes}");
-
-        let mut expired_probes = 0;
-        let got = wait_until_popup_closed(
-            &state,
-            Instant::now() - Duration::from_millis(1),
-            Duration::from_secs(5),
-            || {
-                expired_probes += 1;
-                PopupCloseState::Open
-            },
-        );
-        assert_eq!(got, PopupCloseState::Open);
-        assert_eq!(expired_probes, 1);
-    }
-
     use super::{
         apply_surface_trust, apply_verification_label, blank_ax_value_terminal, calc_cell_record,
         classify_write, commit_written_value, file_name_needs_rename, honest_verdict,
@@ -3707,6 +3504,13 @@ mod tests {
 
     /// kitty applied the write but shows no text while unfocused: the blank
     /// read-back is unverifiable, not a write the app refused.
+    #[test]
+    fn the_popup_close_wait_outlasts_the_open_press() {
+        use super::{POPUP_PRESS_TIMEOUT_SECONDS, POPUP_SELECT_CLOSE_TIMEOUT};
+        let press = std::time::Duration::from_secs_f32(POPUP_PRESS_TIMEOUT_SECONDS);
+        assert!(POPUP_SELECT_CLOSE_TIMEOUT > press);
+    }
+
     #[test]
     fn a_blank_terminal_read_back_is_unverifiable_not_unapplied() {
         let (verified, changed) = classify_write(Some(""), Some(""), "ax-test", false);
@@ -4127,7 +3931,7 @@ mod tests {
 
     #[test]
     fn a_raise_put_back_during_the_call_is_reported() {
-        use crate::key_focus_guard::Undone;
+        use cua_driver_core::desktop_state::Undone;
         let before = Undone {
             raises: 4,
             activations: 2,
@@ -4158,7 +3962,7 @@ mod tests {
 
     #[test]
     fn on_screen_menu_window_ids_reuses_shared_popup_snapshot() {
-        use super::{on_screen_menu_window_ids, MENU_WINDOW_LAYER};
+        use super::{on_screen_menu_window_ids, stacked, MENU_WINDOW_LAYER};
         let make_desc = |window_id, pid, layer, is_on_screen| crate::windows::WindowDescription {
             window_id,
             pid,
@@ -4187,7 +3991,7 @@ mod tests {
                 make_desc(4, 99, MENU_WINDOW_LAYER, true),
             ]
         });
-        assert!(!crate::key_focus_guard::window_below_another_app_descriptions(first, 42, 1));
+        assert!(!stacked(first).covered(42, 1));
         assert_eq!(
             on_screen_menu_window_ids(
                 cache.get_or_capture_with(|| panic!("must reuse popup snapshot")),

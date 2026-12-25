@@ -287,7 +287,7 @@ fn desktop_frame_from_outputs(raw_outputs: &[RawOutput]) -> Result<DesktopFrame>
 }
 
 pub fn desktop_snapshot() -> Result<DesktopSnapshot> {
-    let deadline = crate::interaction::operation_deadline(QUERY_CAP);
+    let deadline = cua_driver_core::desktop_state::foreground::operation_deadline(QUERY_CAP);
     let raw_outputs = query_outputs(deadline)?;
     let frame = desktop_frame_from_outputs(&raw_outputs)?;
     let pointer = Some(frame.bounds());
@@ -303,7 +303,7 @@ pub fn pointer_space() -> Result<(i32, i32, u32, u32)> {
 
 /// The desktop frame plus the monitor list `get_desktop_state` reports.
 pub fn screen_report() -> Result<(DesktopFrame, Value)> {
-    let deadline = crate::interaction::operation_deadline(QUERY_CAP);
+    let deadline = cua_driver_core::desktop_state::foreground::operation_deadline(QUERY_CAP);
     let raw_outputs = query_outputs(deadline)?;
     let frame = desktop_frame_from_outputs(&raw_outputs)?;
     let monitors: Vec<Value> = raw_outputs
@@ -351,13 +351,13 @@ pub fn is_session() -> bool {
     if std::env::var_os("UMBRIEL_SOCKET").is_none_or(|s| s.is_empty()) {
         return false;
     }
-    let deadline = crate::interaction::operation_deadline(QUERY_CAP);
+    let deadline = cua_driver_core::desktop_state::foreground::operation_deadline(QUERY_CAP);
     Umbriel.detect(connect(deadline), false, deadline)
 }
 
 /// Query attested Umbriel windows using the default query deadline.
 pub fn list_windows_result() -> Result<Vec<Window>> {
-    query_windows(crate::interaction::operation_deadline(QUERY_CAP))
+    query_windows(cua_driver_core::desktop_state::foreground::operation_deadline(QUERY_CAP))
 }
 
 pub fn list_windows() -> Option<Vec<Window>> {
@@ -385,7 +385,7 @@ pub fn activate(window_id: u64, target_pid: Option<u32>) -> Result<()> {
     activate_by(
         window_id,
         target_pid,
-        crate::interaction::operation_deadline(FOCUS_CAP),
+        cua_driver_core::desktop_state::foreground::operation_deadline(FOCUS_CAP),
     )
 }
 
@@ -412,7 +412,7 @@ fn activate_by(id: u64, pid: Option<u32>, deadline: Instant) -> Result<()> {
     .to_string();
     request(payload.as_bytes(), deadline)
         .with_context(|| format!("Umbriel refused to focus exact window {id}"))?;
-    if !crate::interaction::confirm_focus(deadline, (pid, id), focused) {
+    if !cua_driver_core::desktop_state::foreground::confirm_focus(deadline, (pid, id), focused) {
         bail!("Umbriel did not confirm focus on exact window {id}");
     }
     Ok(())

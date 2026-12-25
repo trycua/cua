@@ -712,7 +712,7 @@ pub(crate) fn key_scope(
             // (without being raised) before its window is made key.
             let activation = (crate::input::pointer_toolkit::detect(pid)
                 == Some(crate::input::pointer_toolkit::PointerReadingToolkit::GdkQuartz))
-            .then(|| crate::input::appkit_activation::ActivationLease::acquire(pid, wid))
+            .then(|| crate::input::appkit_activation::hold_active(pid, wid))
             .transpose()?;
             let mut scope =
                 crate::input::skylight::enter_exact_window_key(pid as libc::pid_t, wid)?;
@@ -1079,32 +1079,33 @@ pub(crate) async fn focus_by_pixel(
         // write so a subsequent foreground activation still records the true
         // prior frontmost app and restores it afterward (matching
         // the click handler's background hit-test focus rung).
-        let prior_front = crate::focus_guard::prior_front();
+        let prior_front = crate::key_focus_guard::KEY_FOCUS.prior();
         let write_target = element.clone();
-        let ax_written = crate::focus_guard::with_focus_suppressed(
-            Some(pid),
-            prior_front,
-            "focus_by_pixel.AXFocused",
-            || async move {
-                cua_driver_core::desktop_state::spawn_blocking(move || {
-                    let err = unsafe {
-                        crate::ax::bindings::set_bool_attr_true(
-                            write_target.as_ptr() as crate::ax::bindings::AXUIElementRef,
-                            "AXFocused",
-                        )
-                    };
-                    if err == crate::ax::bindings::kAXErrorSuccess {
-                        true
-                    } else {
-                        tracing::warn!("AXSetAttribute(AXFocused) returned {err}");
-                        false
-                    }
-                })
-                .await
-                .unwrap_or(false)
-            },
-        )
-        .await;
+        let ax_written = crate::key_focus_guard::KEY_FOCUS
+            .suppressed(
+                Some(pid),
+                prior_front,
+                "focus_by_pixel.AXFocused",
+                || async move {
+                    cua_driver_core::desktop_state::spawn_blocking(move || {
+                        let err = unsafe {
+                            crate::ax::bindings::set_bool_attr_true(
+                                write_target.as_ptr() as crate::ax::bindings::AXUIElementRef,
+                                "AXFocused",
+                            )
+                        };
+                        if err == crate::ax::bindings::kAXErrorSuccess {
+                            true
+                        } else {
+                            tracing::warn!("AXSetAttribute(AXFocused) returned {err}");
+                            false
+                        }
+                    })
+                    .await
+                    .unwrap_or(false)
+                },
+            )
+            .await;
         match decide_ax_focus_followup(ax_written, foreground) {
             AxFocusFollowup::AwaitConfirmation {
                 escalate_on_timeout,
@@ -1467,16 +1468,10 @@ async fn await_element_focus(
     target: &crate::ax::snapshot::RetainedElement,
     foreground: bool,
 ) -> bool {
-    let deadline = std::time::Instant::now() + PX_FOCUS_SETTLE;
-    loop {
-        tokio::time::sleep(PX_FOCUS_POLL).await;
-        if element_holds_keyboard_focus(pid, window_id, target, false, foreground).await {
-            return true;
-        }
-        if std::time::Instant::now() >= deadline {
-            return false;
-        }
-    }
+    cua_driver_core::pacing::poll_after(PX_FOCUS_SETTLE, PX_FOCUS_POLL, || {
+        element_holds_keyboard_focus(pid, window_id, target, false, foreground)
+    })
+    .await
 }
 
 /// Async wrapper around [`element_ptr_holds_keyboard_focus_sync`].
@@ -1573,16 +1568,10 @@ fn element_focus_matches(evidence: ElementFocusEvidence) -> bool {
 /// Wait up to [`PX_FOCUS_SETTLE`] for the focus-click to land on the point;
 /// whether it did.
 async fn await_pixel_focus(pid: i32, window_id: Option<u32>, x: f64, y: f64) -> bool {
-    let deadline = std::time::Instant::now() + PX_FOCUS_SETTLE;
-    loop {
-        tokio::time::sleep(PX_FOCUS_POLL).await;
-        if pixel_focus_landed(pid, window_id, x, y).await {
-            return true;
-        }
-        if std::time::Instant::now() >= deadline {
-            return false;
-        }
-    }
+    cua_driver_core::pacing::poll_after(PX_FOCUS_SETTLE, PX_FOCUS_POLL, || {
+        pixel_focus_landed(pid, window_id, x, y)
+    })
+    .await
 }
 
 /// Confirm that a focus pixel-click actually moved the application's focused

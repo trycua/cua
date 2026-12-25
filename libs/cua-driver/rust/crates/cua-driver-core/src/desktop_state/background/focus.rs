@@ -44,6 +44,9 @@ enum Phase {
     Restoring,
 }
 
+/// Why a loan ends when another window takes the focus.
+pub(super) const FOCUS_MOVED: &str = "focus moved away from the guarded window";
+
 #[derive(Default)]
 pub(in crate::desktop_state) struct Owner {
     // A direct request never attaches to the focus lane. Finishing it seals
@@ -287,7 +290,7 @@ impl Loan {
                         phase = ?self.phase,
                         "revoking focus loan: focus moved away from guarded window"
                     );
-                    self.revoke("focus moved away from the guarded window");
+                    self.revoke(FOCUS_MOVED);
                 } else if unchanged {
                     self.ticket = epoch;
                 }
@@ -358,6 +361,11 @@ impl Dispatch {
                 .await
                 .map_err(|_| anyhow::anyhow!("prior desktop action is still draining"))?;
         }
+    }
+
+    /// Why this request may send no more input, once it may not.
+    pub(super) fn stopped(&self) -> Option<&'static str> {
+        self.owner.as_ref()?.stopped.get().copied()
     }
 
     pub fn interrupt(&self, why: &'static str) {

@@ -150,6 +150,45 @@ pub fn poll_until<T>(
     }
 }
 
+/// Wait until `ready()` has answered yes for `stable`, asking every `poll`,
+/// blocking, for at most `timeout`. One no starts the stable time over.
+pub fn poll_until_held(
+    timeout: Duration,
+    poll: Duration,
+    stable: Duration,
+    mut ready: impl FnMut() -> bool,
+) -> bool {
+    let mut since = None;
+    poll_until(timeout, poll, || {
+        let now = Instant::now();
+        if !ready() {
+            since = None;
+            return None;
+        }
+        (now.duration_since(*since.get_or_insert(now)) >= stable).then_some(())
+    })
+    .is_some()
+}
+
+/// Ask `check` after every `poll`, without blocking the runtime, until it
+/// holds or `timeout` runs out: for a change that was only just requested.
+pub async fn poll_after<F: std::future::Future<Output = bool>>(
+    timeout: Duration,
+    poll: Duration,
+    mut check: impl FnMut() -> F,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        tokio::time::sleep(poll).await;
+        if check().await {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+    }
+}
+
 /// Gap between synthesized key events, in milliseconds.
 pub const KEY_GAP_ENV: &str = "CUA_DRIVER_KEY_GAP_MS";
 
@@ -335,6 +374,36 @@ mod tests {
         let started = Instant::now();
         assert_eq!(poll_until(ms(30), ms(5000), || None::<()>), None);
         assert!((ms(30)..ms(1000)).contains(&started.elapsed()));
+    }
+
+    #[test]
+    fn a_held_wait_starts_over_when_the_condition_lapses() {
+        let ms = Duration::from_millis;
+        let started = Instant::now();
+        let mut reads = 0;
+        let held = poll_until_held(ms(5000), ms(1), ms(20), || {
+            reads += 1;
+            reads != 4
+        });
+        assert!(held && reads > 5);
+        assert!(started.elapsed() >= ms(20));
+        assert!(!poll_until_held(ms(10), ms(1), ms(5000), || true));
+        assert!(!poll_until_held(ms(10), ms(1), ms(0), || false));
+    }
+
+    #[tokio::test]
+    async fn a_wait_after_a_request_never_reads_at_once() {
+        let ms = Duration::from_millis;
+        let started = Instant::now();
+        assert!(poll_after(ms(0), ms(10), || async { true }).await);
+        assert!(started.elapsed() >= ms(10));
+        let reads = std::cell::Cell::new(0);
+        let check = || {
+            reads.set(reads.get() + 1);
+            std::future::ready(false)
+        };
+        assert!(!poll_after(ms(25), ms(10), check).await);
+        assert!(reads.get() >= 2);
     }
 
     #[test]

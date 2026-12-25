@@ -59,7 +59,7 @@ pub fn is_session() -> bool {
     if let Some(known) = Niri.known() {
         return known;
     }
-    let deadline = crate::interaction::operation_deadline(QUERY_TIMEOUT);
+    let deadline = operation_deadline(QUERY_TIMEOUT);
     let Some(path) = socket_path(deadline) else {
         return false;
     };
@@ -77,9 +77,7 @@ pub(super) fn attested_connection(deadline: Instant) -> Result<UnixStream> {
 
 pub(in crate::wayland) fn attested_wayland_socket() -> Result<UnixStream> {
     let pinned = Niri.peer()?;
-    let socket = wayland_socket_with_timeout(
-        Niri.remaining(crate::interaction::operation_deadline(QUERY_TIMEOUT))?,
-    )?;
+    let socket = wayland_socket_with_timeout(Niri.remaining(operation_deadline(QUERY_TIMEOUT))?)?;
     let peer = peer_pid(socket.as_raw_fd())?;
     if peer != pinned {
         bail!("WAYLAND_DISPLAY is served by pid {peer}, not the recognised niri pid {pinned}");

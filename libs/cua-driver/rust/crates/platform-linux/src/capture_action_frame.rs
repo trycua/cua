@@ -20,10 +20,7 @@ fn publish(
     screenshot_to_action: ScreenshotToActionTransform,
 ) -> anyhow::Result<String> {
     #[cfg(target_os = "linux")]
-    crate::interaction::admit_lock(
-        crate::interaction::policy::Scope::Capture,
-        crate::interaction::facts::Fact::Unknown("capture needs no focus".into()),
-    )?;
+    crate::interaction::admit_lock(cua_driver_core::screen_lock::LockScope::Capture, None)?;
     let binding = service.session_binding(call.session())?;
     let capture_id = service.publish(CapturePublication {
         png_bytes: png_bytes.to_vec(),

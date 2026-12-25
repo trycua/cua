@@ -205,7 +205,7 @@ pub struct KeyboardDeliveryReport {
     pub skipped_characters: Vec<char>,
     /// What the background focus guard observed and restored around the
     /// delivery (attached by the tool layer; `None` when it did not run).
-    pub focus_guard: Option<super::focus_guard::FocusGuardReport>,
+    pub focus_guard: Option<super::FocusGuardReport>,
     /// Stuck input the virtual master still held from an earlier aborted
     /// action and that was released before this delivery (`button1`,
     /// `modifiers(...)`); see `release_stuck_virtual_input`.

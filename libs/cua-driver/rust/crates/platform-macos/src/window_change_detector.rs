@@ -22,7 +22,7 @@ use cua_driver_core::{
 };
 
 use crate::apps;
-use crate::focus_steal;
+use crate::key_focus_guard::KEY_FOCUS;
 use crate::windows::{self, OnScreenWindows, WindowDescription, WindowInfo};
 use cua_driver_core::desktop_state::SuppressionLease;
 
@@ -237,7 +237,7 @@ impl WindowChangeDetector {
     ///
     /// `prior_front` is the frontmost pid the **caller** already
     /// observed — typically captured one line earlier via
-    /// `apps::frontmost_pid()` for the surrounding `focus_guard`
+    /// `apps::frontmost_pid()` for the surrounding `KEY_FOCUS`
     /// lease. We use the caller's value (not a fresh re-read) so the
     /// wildcard suppressor's `restore_to` matches what the focus-guard
     /// lease saw; a race where another app became frontmost between
@@ -348,7 +348,7 @@ impl WindowChangeDetector {
         // login window), we skip the lease; foreground-change tracking
         // still runs.
         let lease = prior_front.filter(|_| suppress_focus).and_then(|prior| {
-            focus_steal::suppress(
+            KEY_FOCUS.suppress(
                 None,
                 allowed_pid,
                 prior,

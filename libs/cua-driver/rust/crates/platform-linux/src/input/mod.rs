@@ -34,8 +34,9 @@ pub(crate) use xtest_drag::send_gtk3_drag;
 /// auto/background/foreground semantics (embedders).
 pub mod targeted;
 
-pub use focus_guard::{FocusGuardReport, FocusSnapshot, SameAppWindow};
-pub use foreground::{FocusAfter, ForegroundOptions, ForegroundReport};
+pub use cua_driver_core::desktop_state::FocusGuardReport;
+pub use focus_guard::FocusSnapshot;
+pub use foreground::{ForegroundOptions, ForegroundReport};
 pub use hover::{
     clamp_dwell as clamp_hover_dwell, send_real_pointer_hover, send_virtual_pointer_hover,
     HoverObservation, HoverPopup, VirtualPointerHover, MPX_HOVER_PATH, REAL_HOVER_PATH,
@@ -2873,14 +2874,16 @@ fn step_and_confirm(
     if emit_relative_motion(req, device, dx, 0).is_err() {
         return false;
     }
-    let deadline = Instant::now() + Duration::from_millis(300);
-    while Instant::now() < deadline {
-        if master_input(display, ids.pointer_id).is_some_and(|state| state.position == expect) {
-            return true;
-        }
-        sleep(Duration::from_millis(2));
-    }
-    false
+    cua_driver_core::pacing::poll_until(
+        Duration::from_millis(300),
+        Duration::from_millis(2),
+        || {
+            master_input(display, ids.pointer_id)
+                .is_some_and(|state| state.position == expect)
+                .then_some(())
+        },
+    )
+    .is_some()
 }
 
 /// Make the uinput slave the master's last-used device before the first
@@ -5450,37 +5453,25 @@ exit 0"#,
     // deadline. Guarantees the driver task can never hang on a blocked Tk send,
     // regardless of whether the Tcl-level timer fired.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    loop {
-        match child.try_wait()? {
-            Some(status) => {
-                let mut stderr = String::new();
-                if let Some(mut err) = child.stderr.take() {
-                    use std::io::Read;
-                    let _ = err.read_to_string(&mut stderr);
-                }
-                if status.success() {
-                    return Ok(true);
-                }
-                // Target not registered or send timed out → not a usable Tk
-                // target; let the caller fall back to XSendEvent.
-                if stderr.contains("application named")
-                    || stderr.contains("no registered")
-                    || stderr.contains("timed out")
-                {
-                    return Ok(false);
-                }
-                anyhow::bail!("wish send failed: {}", stderr);
-            }
-            None => {
-                if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Ok(false);
-                }
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-        }
+    let poll = std::time::Duration::from_millis(50);
+    let Some(status) = cua_driver_core::process::wait_or_kill(&mut child, deadline, poll)? else {
+        return Ok(false);
+    };
+    if status.success() {
+        return Ok(true);
     }
+    let mut stderr = String::new();
+    if let Some(mut err) = child.stderr.take() {
+        use std::io::Read;
+        let _ = err.read_to_string(&mut stderr);
+    }
+    // Target not registered or send timed out → not a usable Tk target; let
+    // the caller fall back to XSendEvent.
+    let unusable = ["application named", "no registered", "timed out"];
+    if unusable.iter().any(|reason| stderr.contains(reason)) {
+        return Ok(false);
+    }
+    anyhow::bail!("wish send failed: {}", stderr);
 }
 
 #[cfg(test)]

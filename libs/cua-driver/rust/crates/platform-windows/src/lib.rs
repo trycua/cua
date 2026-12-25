@@ -33,7 +33,7 @@ pub mod diagnostics;
 pub mod dpi;
 #[cfg(target_os = "windows")]
 mod events;
-#[cfg(any(target_os = "windows", test))]
+#[cfg(target_os = "windows")]
 mod focus;
 pub mod health_report;
 pub mod overlay;
@@ -83,20 +83,11 @@ mod process_selection;
 #[cfg(any(target_os = "windows", test))]
 mod foreground_error;
 
-// Pure restore rule for foreground input turns; runs its table test on any host.
-#[cfg(any(target_os = "windows", test))]
-mod typing_turn;
-
 // Pure target-aware Chromium classification for hybrid native windows (e.g.
 // Win32/WPF/Office frames embedding CEF/WebView2 children); cfg-independent so
 // its unit tests run on any host.
 #[cfg(any(target_os = "windows", test))]
 mod hybrid_chromium;
-
-// Pure routing and refusal contract for untargeted background `type_text` on an
-// unfocused window; cfg-independent so its unit tests run on any host.
-#[cfg(any(target_os = "windows", test))]
-mod unfocused_text;
 
 #[cfg(target_os = "windows")]
 pub mod win32;

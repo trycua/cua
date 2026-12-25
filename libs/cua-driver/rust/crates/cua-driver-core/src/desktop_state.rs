@@ -5,15 +5,21 @@
 //! and the ordinary input lane. Background work owns its native guards until
 //! it drains, even if the caller disappears.
 
+pub mod app_activation;
 mod background;
+pub mod exact_front;
+pub mod foreground;
+pub mod typing_turn;
 use crate::tool::DesktopLease;
 pub(crate) use background::acquired;
 use background::Owner;
 pub use background::{
-    desktop, request, BackgroundMachine as DesktopState, Bounds, Decision, DesktopSnapshot,
-    DesktopUpdate, DesktopWatch, Event, FocusCleanupError, FocusOps, ForegroundHold, FrameHandle,
-    Mode, OnDialog, OrderWatch, PendingRelease, Ready, Release, Repaint, SuppressionLease,
-    UndoWatch, Window, Worker, MAX_BORROW_DURATION, MAX_IDLE_GAP,
+    desktop, handback, request, BackgroundMachine as DesktopState, Bounds, Decision,
+    DesktopSnapshot, DesktopUpdate, DesktopWatch, Event, FocusCleanupError, FocusGuard,
+    FocusGuardReport, ForegroundHold, FrameHandle, KeyFocus, KeyFocusNative, Mode, OnDialog,
+    OrderWatch, PendingRelease, Ready, Release, Repaint, SameAppWindow, StackedWindow,
+    SuppressionLease, UndoWatch, Undone, Window, WindowStack, Worker, MAX_BORROW_DURATION,
+    MAX_IDLE_GAP,
 };
 use std::future::Future;
 use std::sync::{Arc, OnceLock};

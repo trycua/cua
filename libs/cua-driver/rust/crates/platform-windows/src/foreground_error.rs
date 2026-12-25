@@ -5,7 +5,7 @@
 //! was never sent can be sent again, and input that was sent must not be
 //! (#10297).
 
-use crate::typing_turn::ForegroundNotRestored;
+use cua_driver_core::desktop_state::typing_turn::ForegroundNotRestored;
 use cua_driver_core::protocol::ToolResult;
 
 #[derive(Debug, thiserror::Error)]
@@ -79,7 +79,7 @@ pub(crate) fn foreground_input_error(error: anyhow::Error, window_id: u64) -> To
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::typing_turn::TypingTurn;
+    use cua_driver_core::desktop_state::typing_turn::TypingTurn;
     use serde_json::json;
 
     #[test]

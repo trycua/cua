@@ -21,6 +21,8 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
+use cua_driver_core::pacing::poll_until;
+
 use super::batch::{NodeAttr, NodeAttributes};
 use super::bindings::Ax;
 use super::menu_reads::{children_read_for, is_native_menu_subtree_root, may_read_children};
@@ -75,33 +77,20 @@ impl PageProbe {
     pub(crate) fn settle(&self, pressed_at: Instant) -> PageChange {
         watch(
             self.before,
+            SETTLE.saturating_sub(pressed_at.elapsed()),
             || unsafe { read_window(self.pid, &self.window) },
-            || SETTLE.saturating_sub(pressed_at.elapsed()),
-            std::thread::sleep,
         )
     }
 }
 
-/// Read until the page differs from `before` or no time is `remaining`.
+/// Read until the page differs from `before` or `limit` runs out.
 /// A read that fails makes the outcome `Unknown`.
-fn watch(
-    before: u64,
-    mut read: impl FnMut() -> Option<u64>,
-    mut remaining: impl FnMut() -> Duration,
-    mut sleep: impl FnMut(Duration),
-) -> PageChange {
-    loop {
-        match read() {
-            None => return PageChange::Unknown,
-            Some(now) if now != before => return PageChange::Changed,
-            Some(_) => {}
-        }
-        let left = remaining();
-        if left.is_zero() {
-            return PageChange::Unchanged;
-        }
-        sleep(POLL.min(left));
-    }
+fn watch(before: u64, limit: Duration, mut read: impl FnMut() -> Option<u64>) -> PageChange {
+    poll_until(limit, POLL, || match read() {
+        None => Some(PageChange::Unknown),
+        Some(now) => (now != before).then_some(PageChange::Changed),
+    })
+    .unwrap_or(PageChange::Unchanged)
 }
 
 /// The state of one node the digest covers. Focus is left out: the press
@@ -242,48 +231,33 @@ unsafe fn read_window(pid: i32, window: &Ax) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
 
-    /// Scripted reads against a fake clock that advances only when the watch
-    /// sleeps.
-    fn run(before: u64, reads: &[Option<u64>]) -> (PageChange, usize) {
-        let clock = Cell::new(Duration::ZERO);
-        let mut script = reads.iter().copied();
-        let count = Cell::new(0);
-        let outcome = watch(
-            before,
-            || {
-                count.set(count.get() + 1);
-                script.next().unwrap_or(Some(before))
-            },
-            || SETTLE.saturating_sub(clock.get()),
-            |d| clock.set(clock.get() + d),
-        );
-        (outcome, count.get())
+    /// Scripted reads, then the page as it was.
+    fn run(limit: Duration, reads: &[Option<u64>]) -> (PageChange, usize) {
+        let mut count = 0;
+        let outcome = watch(7, limit, || {
+            count += 1;
+            reads.get(count - 1).copied().unwrap_or(Some(7))
+        });
+        (outcome, count)
     }
 
     #[test]
     fn a_page_that_never_changes_is_unchanged_after_the_settle_window() {
-        let (outcome, reads) = run(7, &[]);
+        assert_eq!(run(Duration::ZERO, &[]), (PageChange::Unchanged, 1));
+        let (outcome, reads) = run(POLL, &[]);
         assert_eq!(outcome, PageChange::Unchanged);
-        let expected = SETTLE.as_millis().div_ceil(POLL.as_millis()) as usize + 1;
-        assert_eq!(
-            reads, expected,
-            "reads until the window is spent, then stops"
-        );
+        assert!(reads >= 2, "read once more when the window is spent");
     }
 
     #[test]
     fn a_change_ends_the_watch_at_once() {
-        let (outcome, reads) = run(7, &[Some(7), Some(9)]);
-        assert_eq!(outcome, PageChange::Changed);
-        assert_eq!(reads, 2);
+        assert_eq!(run(SETTLE, &[Some(7), Some(9)]), (PageChange::Changed, 2));
     }
 
     #[test]
     fn a_failed_read_is_unknown_never_a_noop() {
-        let (outcome, _) = run(7, &[Some(7), None]);
-        assert_eq!(outcome, PageChange::Unknown);
+        assert_eq!(run(SETTLE, &[Some(7), None]), (PageChange::Unknown, 2));
     }
 
     #[test]

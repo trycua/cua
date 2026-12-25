@@ -789,7 +789,7 @@ impl super::backend::Native {
                 let app_name = wayland_app_name.clone();
                 Some(
                     tokio::task::spawn_blocking(move || {
-                        crate::walk_timeout::is_chromium_process(pid, app_name.as_deref())
+                        crate::chromium::is_chromium_process(pid, app_name.as_deref())
                     })
                     .await
                     .unwrap_or(false),
@@ -797,7 +797,7 @@ impl super::backend::Native {
             } else {
                 None
             };
-        let timeout_ms = crate::walk_timeout::resolve_walk_timeout_ms(
+        let timeout_ms = cua_driver_core::walk_budget::cold_start::resolve_walk_timeout_ms(
             walk_defaults,
             requested_timeout,
             is_cold,
@@ -873,7 +873,7 @@ impl super::backend::Native {
                 let captured = if let Some((png, width, height)) = preview {
                     Ok((CapturedImage::Png(png), Some((width, height)), None))
                 } else if overlays.covers_window {
-                    crate::screen_lock::capture_with_lock_preserving_fallback(
+                    cua_driver_core::screen_lock::capture_with_lock_preserving_fallback(
                         || {
                             overlays
                                 .window_rect
@@ -920,7 +920,7 @@ impl super::backend::Native {
                         // Publish before writing `screenshot_out_file` so a
                         // concurrent lock transition never writes a stale PNG
                         // to disk and keeps the AT-SPI tree intact.
-                        match crate::screen_lock::publish_or_withhold_locked_screenshot(|| {
+                        match cua_driver_core::screen_lock::publish_or_withhold_locked_screenshot(|| {
                             if observation_only {
                                 Ok(None)
                             } else {
@@ -936,7 +936,7 @@ impl super::backend::Native {
                                 .map(Some)
                             }
                         })? {
-                            crate::screen_lock::ScreenshotPublish::Published(capture_id) => {
+                            cua_driver_core::screen_lock::ScreenshotPublish::Published(capture_id) => {
                                 overlay_capture = report;
                                 let image = WindowImage::encode(
                                     &png, (w, h), (orig_w, orig_h),
@@ -944,7 +944,7 @@ impl super::backend::Native {
                                 )?;
                                 Some((image, capture_id))
                             }
-                            crate::screen_lock::ScreenshotPublish::WithheldLocked(error) => {
+                            cua_driver_core::screen_lock::ScreenshotPublish::WithheldLocked(error) => {
                                 screenshot_error = Some(error);
                                 None
                             }
@@ -953,7 +953,7 @@ impl super::backend::Native {
                     Err(error)
                         if crate::wayland::is_surface_identity_unproven(&error)
                             || error.is::<crate::wayland::kwin_capture::WindowMinimized>()
-                            || crate::screen_lock::is_screen_locked_error(&error) =>
+                            || cua_driver_core::screen_lock::is_screen_locked_error(&error) =>
                     {
                         screenshot_error = Some(error);
                         None
@@ -1054,7 +1054,7 @@ impl super::backend::Native {
                     );
                     let source_reason =
                         describe_tree_source(&tr, binds_window, timeout_ms, &mut header);
-                    let cold_start_reason = crate::walk_timeout::cold_start_timeout_reason(
+                    let cold_start_reason = crate::chromium::cold_start_timeout_reason(
                         is_cold,
                         tr.truncated,
                         tr.truncation_reason.as_deref(),
@@ -1086,12 +1086,13 @@ impl super::backend::Native {
                     if is_cold && snapshot_id.is_some() {
                         let cold_budget = if tr.truncated
                             && tr.truncation_reason.as_deref() == Some("timeout")
-                            && timeout_ms < crate::walk_timeout::COLD_START_CHROMIUM_WALK_TIMEOUT_MS
+                            && timeout_ms
+                                < cua_driver_core::walk_budget::CHROMIUM_COLD_START_TIMEOUT_MS
                         {
                             let is_chromium = match is_chromium_known {
                                 Some(known) => known,
                                 None => tokio::task::spawn_blocking(move || {
-                                    crate::walk_timeout::is_chromium_process(
+                                    crate::chromium::is_chromium_process(
                                         pid,
                                         wayland_app_name.as_deref(),
                                     )
@@ -1099,11 +1100,13 @@ impl super::backend::Native {
                                 .await
                                 .unwrap_or(false),
                             };
-                            crate::walk_timeout::cold_start_budget_ms(is_chromium)
+                            cua_driver_core::walk_budget::cold_start::cold_start_budget_ms(
+                                is_chromium,
+                            )
                         } else {
-                            crate::walk_timeout::COLD_START_WALK_TIMEOUT_MS
+                            cua_driver_core::walk_budget::cold_start::COLD_START_TIMEOUT_MS
                         };
-                        if crate::walk_timeout::should_mark_warm(
+                        if cua_driver_core::walk_budget::cold_start::should_mark_warm(
                             true,
                             tr.truncated,
                             tr.truncation_reason.as_deref(),
@@ -1243,7 +1246,7 @@ impl super::backend::Native {
                         structured["escalation"] = non_ax_escalation();
                     }
                     if let Some(note) =
-                        crate::walk_timeout::web_content_pending_note(tr.web_content_pending)
+                        crate::chromium::web_content_pending_note(tr.web_content_pending)
                     {
                         structured["web_content_pending"] = json!(note);
                         content.push(cua_driver_core::protocol::Content::text(note));
@@ -1369,8 +1372,8 @@ fn describe_tree_source(
 /// One-line, model-facing explanation of a partial tree and what to do about
 /// it. Shared by the text header and the structured `degraded_reason`.
 fn window_capture_error(xid: u64, error: &anyhow::Error) -> Value {
-    if crate::screen_lock::is_screen_locked_error(error) {
-        return crate::screen_lock::window_screenshot_error_payload(xid, error);
+    if cua_driver_core::screen_lock::is_screen_locked_error(error) {
+        return cua_driver_core::screen_lock::window_screenshot_error_payload(xid, error);
     }
     if error.is::<crate::wayland::kwin_capture::WindowMinimized>() {
         return json!({
@@ -1618,9 +1621,9 @@ mod window_capture_dimension_tests {
 
     #[test]
     fn window_capture_error_reports_screen_locked_separately_from_minimized_and_wayland() {
-        let locked = crate::screen_lock::admit(
-            crate::screen_lock::LockScope::Capture,
-            &crate::screen_lock::LockState::Locked("org.gnome.ScreenSaver active".into()),
+        let locked = cua_driver_core::screen_lock::admit(
+            cua_driver_core::screen_lock::LockScope::Capture,
+            &cua_driver_core::screen_lock::LockState::Locked("org.gnome.ScreenSaver active".into()),
             None,
         )
         .unwrap_err();

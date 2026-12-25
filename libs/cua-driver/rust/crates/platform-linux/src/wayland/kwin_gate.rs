@@ -184,7 +184,7 @@ pub(crate) fn activate_for_input(
     kwin_capture::activate(window_id, pid)?;
     let deadline = req.deadline(COMPOSITOR_FOCUS_CONFIRM);
     let mut last_focus: Option<CompositorFocus> = None;
-    let focused = crate::interaction::confirm(deadline, |limit| {
+    let focused = cua_driver_core::desktop_state::foreground::confirm(deadline, |limit| {
         let step = limit
             .saturating_duration_since(Instant::now())
             .min(CLIENT_PROBE_STEP_TIMEOUT);

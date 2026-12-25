@@ -137,7 +137,7 @@ fn background_route() -> PostRoute {
 /// Hand one stamped event to its transport.
 fn dispatch_mouse_event(route: PostRoute, pid: i32, event: &CGEvent) {
     #[cfg(test)]
-    if post_sink::record(route, event) {
+    if post_sink::record(route, pid, event) {
         return;
     }
     if matches!(route, PostRoute::SkyLight | PostRoute::SkyLightAndPublic) {
@@ -941,13 +941,21 @@ pub fn drag_background(
     })
 }
 
-/// Drag through the global HID queue while the hardware cursor follows the
-/// path. With a window at both ends of `drag`, each event also carries that
-/// window's routing fields and `pid`. `observe` gets every pointer position,
-/// so the cursor overlay follows the same path and cadence.
+/// Drag through the global HID queue without warping the hardware cursor.
+///
+/// When targeting a window, the caller has already activated and focused it
+/// via `with_foreground_hid_activation`, so every event is posted unstamped in
+/// screen space through `PostRoute::Hid` (`pid = 0`). Calling
+/// `CGDisplayWarpMouseCursorPosition` during a drag suppresses motion deltas on
+/// physical displays and misplaces the cursor on off-console/headless macOS
+/// WindowServer sessions; instead, a leading `MouseMoved` event followed by a
+/// settle positions the pointer before press, and each `Dragged` event carries
+/// per-step integer `MOUSE_EVENT_DELTA_X`/`MOUSE_EVENT_DELTA_Y` values.
+/// `observe` gets every pointer position, so the cursor overlay follows the
+/// same path and cadence.
 pub fn drag_foreground(
     prompt: PromptInput,
-    pid: i32,
+    _pid: i32,
     drag: Drag<'_>,
     mut observe: impl FnMut(f64, f64),
 ) -> anyhow::Result<()> {
@@ -956,7 +964,6 @@ pub fn drag_foreground(
     // on a prompt would answer it.
     crate::security_prompt::refuse_point(prompt, from.0, from.1)?;
     crate::security_prompt::refuse_point(prompt, to.0, to.1)?;
-    let gesture = gesture_id();
     let step_delay = Duration::from_millis(drag.duration_ms / drag.steps.max(1) as u64);
 
     with_global_modifier_keys(drag.modifiers, |flags| {
@@ -966,46 +973,28 @@ pub fn drag_foreground(
             || dispatch.admit(),
             |spec| {
                 let point = CGPoint::new(spec.point.0, spec.point.1);
-                match spec.kind {
-                    // Keep WindowServer's hardware cursor and event stream
-                    // coupled. AppKit hit-tests some pointer-capture surfaces
-                    // against the actual cursor even when the HID event
-                    // carries an explicit location.
-                    PointerKind::Move => {
-                        let _ = warp_cursor(point);
-                        sleep(Duration::from_millis(40));
-                    }
-                    PointerKind::Dragged => {
-                        let _ = warp_cursor(point);
-                    }
-                    PointerKind::Up => sleep(Duration::from_millis(50)),
-                    PointerKind::Down => {}
+                if spec.kind == PointerKind::Up {
+                    sleep(Duration::from_millis(50));
                 }
-                let (button, click_state, subtype) = match spec.kind {
-                    PointerKind::Move => (PointerButton::Left, 0, 3),
-                    _ => (drag.button, 1, 0),
+                let (button, click_state) = match spec.kind {
+                    PointerKind::Move => (PointerButton::Left, 0),
+                    _ => (drag.button, 1),
                 };
                 let event =
                     global_mouse_event(event_type(button, spec.kind), point, cg_button(button))?;
                 event.set_flags(flags);
-                match drag.from.window.zip(drag.to.window) {
-                    Some(((wid, from), (_, to))) => {
-                        let stamp = WindowStamp {
-                            wid,
-                            location: between(from, to, spec.progress),
-                            gesture,
-                            click_state,
-                            button: button_number(button),
-                            subtype,
-                        };
-                        post_stamped(PostRoute::Hid, pid, &event, Some(stamp));
-                    }
-                    None => dispatch_mouse_event(PostRoute::Hid, 0, &event),
+                event.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, click_state);
+                if spec.kind == PointerKind::Dragged {
+                    event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_X, spec.delta.0);
+                    event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_Y, spec.delta.1);
                 }
+                dispatch_mouse_event(PostRoute::Hid, 0, &event);
                 Ok(())
             },
             |spec| match spec.kind {
-                PointerKind::Move => sleep(pacing::mouse_primer_settle()),
+                PointerKind::Move => {
+                    sleep(pacing::mouse_primer_settle().max(Duration::from_millis(40)));
+                }
                 PointerKind::Down => {
                     observe(spec.point.0, spec.point.1);
                     sleep(Duration::from_millis(16));
@@ -1029,7 +1018,7 @@ pub fn drag_foreground(
 struct ForegroundDragEvent {
     kind: PointerKind,
     point: (f64, f64),
-    progress: f64,
+    delta: (i64, i64),
 }
 
 /// Once down is posted, an error, unwind or revoked lease still owes
@@ -1049,6 +1038,7 @@ fn play_drag(
             if let Some(last) = self.held {
                 let _ = (self.post)(ForegroundDragEvent {
                     kind: PointerKind::Up,
+                    delta: (0, 0),
                     ..last
                 });
             }
@@ -1072,14 +1062,35 @@ fn foreground_drag_events(
     steps: usize,
 ) -> Vec<ForegroundDragEvent> {
     let steps = steps.max(1);
-    let event = |kind, progress| ForegroundDragEvent {
-        kind,
-        point: between(from, to, progress),
-        progress,
-    };
-    let mut events = vec![event(PointerKind::Move, 0.0), event(PointerKind::Down, 0.0)];
-    events.extend((1..=steps).map(|i| event(PointerKind::Dragged, i as f64 / steps as f64)));
-    events.push(event(PointerKind::Up, 1.0));
+    let mut events = vec![
+        ForegroundDragEvent {
+            kind: PointerKind::Move,
+            point: from,
+            delta: (0, 0),
+        },
+        ForegroundDragEvent {
+            kind: PointerKind::Down,
+            point: from,
+            delta: (0, 0),
+        },
+    ];
+    let mut prev = (from.0.round() as i64, from.1.round() as i64);
+    for i in 1..=steps {
+        let point = between(from, to, i as f64 / steps as f64);
+        let cur = (point.0.round() as i64, point.1.round() as i64);
+        let delta = (cur.0.saturating_sub(prev.0), cur.1.saturating_sub(prev.1));
+        prev = cur;
+        events.push(ForegroundDragEvent {
+            kind: PointerKind::Dragged,
+            point,
+            delta,
+        });
+    }
+    events.push(ForegroundDragEvent {
+        kind: PointerKind::Up,
+        point: to,
+        delta: (0, 0),
+    });
     events
 }
 
@@ -1213,11 +1224,19 @@ mod post_sink {
     struct State {
         skylight_available: bool,
         posted: Vec<Posted>,
+        /// Target pid argument handed to `dispatch_mouse_event`, parallel to `posted`.
+        pids: Vec<i32>,
         /// Hardware cursor warps, which a capture also swallows.
         warps: usize,
         /// Modifier flags carried by each posted event, parallel to `posted`.
         modifiers: Vec<u64>,
         window_routing: Vec<[i64; 4]>,
+        /// Field 40 (`EVENT_TARGET_UNIX_PROCESS_ID`), parallel to `posted`.
+        target_pids: Vec<i64>,
+        /// `MOUSE_EVENT_CLICK_STATE`, parallel to `posted`.
+        click_states: Vec<i64>,
+        /// `(MOUSE_EVENT_DELTA_X, MOUSE_EVENT_DELTA_Y)`, parallel to `posted`.
+        deltas: Vec<(i64, i64)>,
         locations: Vec<(f64, f64)>,
     }
 
@@ -1235,9 +1254,13 @@ mod post_sink {
                 *state.borrow_mut() = Some(State {
                     skylight_available,
                     posted: Vec::new(),
+                    pids: Vec::new(),
                     warps: 0,
                     modifiers: Vec::new(),
                     window_routing: Vec::new(),
+                    target_pids: Vec::new(),
+                    click_states: Vec::new(),
+                    deltas: Vec::new(),
                     locations: Vec::new(),
                 });
             });
@@ -1267,8 +1290,24 @@ mod post_sink {
             })
         }
 
+        pub(super) fn pids(&self) -> Vec<i32> {
+            STATE.with(|state| state.borrow().as_ref().unwrap().pids.clone())
+        }
+
         pub(super) fn window_routing(&self) -> Vec<[i64; 4]> {
             STATE.with(|state| state.borrow().as_ref().unwrap().window_routing.clone())
+        }
+
+        pub(super) fn target_pids(&self) -> Vec<i64> {
+            STATE.with(|state| state.borrow().as_ref().unwrap().target_pids.clone())
+        }
+
+        pub(super) fn click_states(&self) -> Vec<i64> {
+            STATE.with(|state| state.borrow().as_ref().unwrap().click_states.clone())
+        }
+
+        pub(super) fn deltas(&self) -> Vec<(i64, i64)> {
+            STATE.with(|state| state.borrow().as_ref().unwrap().deltas.clone())
         }
 
         /// Each posted event's screen location.
@@ -1311,7 +1350,7 @@ mod post_sink {
     }
 
     /// Record `event` when a capture is active; returns whether it did.
-    pub(super) fn record(route: PostRoute, event: &CGEvent) -> bool {
+    pub(super) fn record(route: PostRoute, pid: i32, event: &CGEvent) -> bool {
         STATE.with(|state| {
             let mut state = state.borrow_mut();
             let Some(state) = state.as_mut() else {
@@ -1322,12 +1361,21 @@ mod post_sink {
                 route,
                 button: event.get_integer_value_field(EventField::MOUSE_EVENT_BUTTON_NUMBER),
             });
+            state.pids.push(pid);
             state
                 .modifiers
                 .push(event.get_flags().bits() & MODIFIER_MASK);
             state
                 .window_routing
                 .push([51, 91, 92, 58].map(|field| event.get_integer_value_field(field)));
+            state.target_pids.push(event.get_integer_value_field(40));
+            state
+                .click_states
+                .push(event.get_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE));
+            state.deltas.push((
+                event.get_integer_value_field(EventField::MOUSE_EVENT_DELTA_X),
+                event.get_integer_value_field(EventField::MOUSE_EVENT_DELTA_Y),
+            ));
             let location = event.location();
             state.locations.push((location.x, location.y));
             true
@@ -1609,6 +1657,127 @@ mod tests {
         assert_eq!(events.len(), 4);
         assert_eq!(events[2].kind, PointerKind::Dragged);
         assert_eq!(events[2].point, (3.0, 4.0));
+        assert_eq!(events[2].delta, (2, 2));
+        assert_eq!(events[3].delta, (0, 0));
+    }
+
+    #[test]
+    fn foreground_drag_posts_unstamped_hid_events_with_deltas_and_no_cursor_warps() {
+        for (pid, path) in [
+            (4242, window_drag((10.0, 20.0), (40.0, 80.0), 3)),
+            (
+                0,
+                Drag {
+                    steps: 3,
+                    ..drag(Aim::desktop(10.0, 20.0), Aim::desktop(40.0, 80.0))
+                },
+            ),
+        ] {
+            let capture = Capture::start(true);
+            let mut observed = Vec::new();
+            drag_foreground(PromptInput::Allow, pid, path, |x, y| observed.push((x, y))).unwrap();
+
+            assert_eq!(
+                capture.warps(),
+                0,
+                "drag_foreground must not warp the cursor"
+            );
+            assert_eq!(
+                capture.posted(),
+                [
+                    Posted::new("MouseMoved", PostRoute::Hid, 0),
+                    Posted::new("LeftMouseDown", PostRoute::Hid, 0),
+                    Posted::new("LeftMouseDragged", PostRoute::Hid, 0),
+                    Posted::new("LeftMouseDragged", PostRoute::Hid, 0),
+                    Posted::new("LeftMouseDragged", PostRoute::Hid, 0),
+                    Posted::new("LeftMouseUp", PostRoute::Hid, 0),
+                ]
+            );
+            assert_eq!(capture.pids(), [0; 6], "HID drag must dispatch with pid 0");
+            assert_eq!(
+                capture.window_routing(),
+                [[0; 4]; 6],
+                "HID drag events must not carry window-routing stamps"
+            );
+            assert_eq!(
+                capture.target_pids(),
+                [0; 6],
+                "HID drag events must not carry a target pid stamp"
+            );
+            assert_eq!(capture.click_states(), [0, 1, 1, 1, 1, 1]);
+            assert_eq!(
+                capture.deltas(),
+                [(0, 0), (0, 0), (10, 20), (10, 20), (10, 20), (0, 0)]
+            );
+            assert_eq!(
+                capture.locations(),
+                [
+                    (10.0, 20.0),
+                    (10.0, 20.0),
+                    (20.0, 40.0),
+                    (30.0, 60.0),
+                    (40.0, 80.0),
+                    (40.0, 80.0),
+                ]
+            );
+            assert_eq!(
+                observed,
+                [(10.0, 20.0), (20.0, 40.0), (30.0, 60.0), (40.0, 80.0)]
+            );
+        }
+    }
+
+    #[test]
+    fn foreground_drag_deltas_accumulate_without_rounding_drift() {
+        let events = foreground_drag_events((0.0, 0.0), (10.0, -5.0), 3);
+        let deltas: Vec<_> = events
+            .iter()
+            .filter(|event| event.kind == PointerKind::Dragged)
+            .map(|event| event.delta)
+            .collect();
+        assert_eq!(deltas, [(3, -2), (4, -1), (3, -2)]);
+        assert_eq!(deltas.iter().map(|d| d.0).sum::<i64>(), 10);
+        assert_eq!(deltas.iter().map(|d| d.1).sum::<i64>(), -5);
+
+        // An aborted drag's synthetic Up releases with a zero delta.
+        let mut sent_deltas = Vec::new();
+        let mut calls = 0;
+        let _ = play_drag(
+            events,
+            || {
+                calls += 1;
+                anyhow::ensure!(calls < 4, "revoked");
+                Ok(())
+            },
+            |event| {
+                sent_deltas.push((event.kind, event.delta));
+                Ok(())
+            },
+            |_| {},
+        );
+        assert_eq!(sent_deltas.last(), Some(&(PointerKind::Up, (0, 0))));
+    }
+
+    #[test]
+    fn foreground_drag_deltas_saturate_on_extreme_coordinates() {
+        let single = foreground_drag_events((-1e20, -1e20), (1e20, 1e20), 1);
+        assert_eq!(single.len(), 4);
+        assert_eq!(single[0].delta, (0, 0));
+        assert_eq!(single[1].delta, (0, 0));
+        assert_eq!(single[2].kind, PointerKind::Dragged);
+        assert_eq!(single[2].delta, (i64::MAX, i64::MAX));
+        assert_eq!(single[3].delta, (0, 0));
+
+        let multi = foreground_drag_events((-1e20, -1e20), (1e20, 1e20), 3);
+        let deltas: Vec<_> = multi
+            .iter()
+            .filter(|event| event.kind == PointerKind::Dragged)
+            .map(|event| event.delta)
+            .collect();
+        assert_eq!(deltas, [(0, 0), (i64::MAX, i64::MAX), (0, 0)]);
+
+        let reverse = foreground_drag_events((1e20, 1e20), (-1e20, -1e20), 1);
+        assert_eq!(reverse[2].delta, (i64::MIN, i64::MIN));
     }
 
     #[test]

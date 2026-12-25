@@ -146,7 +146,13 @@ def test_macos_arch_builds_feed_only_the_universal_packager(cd: dict) -> None:
     assert upload["if-no-files-found"] == "error"
     # The release and archive verification jobs download every cua-driver-rs-* artifact.
     assert not upload["name"].startswith("cua-driver-rs-")
-    binaries = {"cua-driver", "cua-cursor-theme", "libcua_driver_sdk.dylib", "cua_driver_node_runtime.node"}
+    binaries = {
+        "cua-driver",
+        "cua-cursor-theme",
+        "cua-launch-helper",
+        "libcua_driver_sdk.dylib",
+        "cua_driver_node_runtime.node",
+    }
     root = "libs/cua-driver/rust/target/${{ matrix.target }}/release"
     assert set(upload["path"].splitlines()) == {f"{root}/{binary}" for binary in binaries}
 
@@ -162,9 +168,19 @@ def test_macos_arch_builds_feed_only_the_universal_packager(cd: dict) -> None:
     for arch, target in targets.items():
         name = upload["name"].replace("${{ matrix.arch }}", arch)
         assert downloads[name] == root.replace("${{ matrix.target }}", target)
-    assert 'chmod +x "$ARM64" "$X86" "$THEME_ARM64" "$THEME_X86"' in lipo["run"].split("lipo -create")[0]
+    assert (
+        'chmod +x "$ARM64" "$X86" "$THEME_ARM64" "$THEME_X86" "$HELPER_ARM64" "$HELPER_X86"'
+        in lipo["run"].split("lipo -create")[0]
+    )
     for binary in binaries:
         assert f"-output release/universal/{binary}" in lipo["run"]
+    sign = step(universal, "Codesign + notarize + staple CuaDriver.app")["run"]
+    helper_sign = sign.index("--identifier com.trycua.driver.launch-helper")
+    app_sign = sign.index("--entitlements scripts/CuaDriver.entitlements")
+    assert helper_sign < app_sign
+    helper_block = sign[:app_sign]
+    assert "--options runtime,library" in helper_block
+    assert "--entitlements" not in helper_block
     for job in ("verify-release-artifacts", "verify-macos-release-signatures", "release"):
         assert "build-macos-universal" in needs(jobs[job])
 

@@ -18,9 +18,11 @@ thread_local! {
 }
 
 use crate::{
-    dispatch_identity::{DispatchIdentity, RuntimeScope},
+    authority::{CallLease, CallRefusal},
+    dispatch_identity::DispatchIdentity,
     protocol::{Content, ToolResult},
     recording::{now_ms, RecordingSession},
+    session::DispatchRefusal,
 };
 
 /// Weak reference used by composite tools to dispatch through their owning registry.
@@ -1283,7 +1285,7 @@ impl TrustedInvocationEvidence {
         context: &crate::session_authorization::EffectiveAuthorizationContext,
     ) -> DispatchIdentity {
         DispatchIdentity::resolve(
-            RuntimeScope::new(context.runtime_scope_key()),
+            context.runtime_scope().clone(),
             self.session_id.as_deref(),
             self.transport_session_id
                 .as_deref()
@@ -2155,17 +2157,8 @@ impl ToolRegistry {
         // caller-forgeable here.
         crate::tool_args::sanitize_reserved_args(&mut args);
 
-        if crate::session::is_runtime_scope_suspended(&context.runtime_scope_key()) {
-            return protected_refusal(
-                "authorization_suspended",
-                "authorization for this Cua runtime has been suspended by revoke-all",
-            );
-        }
-        // The context's phase is the one authorization clock. Refuse before
-        // any lifecycle work so `start_session` cannot revive an episode
-        // that every later call would be denied in.
-        if let Some(refusal) = authorization_phase_refusal(context.phase()) {
-            return refusal;
+        if let Err(refusal) = crate::authority::check_context(context) {
+            return call_refusal(refusal, None);
         }
 
         let Some(tool) = self.tools.get(name) else {
@@ -2238,22 +2231,16 @@ impl ToolRegistry {
         if let (Some(session), Some(owner)) = (identity.lifecycle(), identity.owner()) {
             // A session its owner lost to the idle sweep, or a label its
             // closed owner transport released without `end_session`, is
-            // recreated at lifecycle admission below; every other ended
-            // episode refuses with the recovery that actually applies to its
-            // identity.
-            if !matches!(name, "start_session" | "end_session")
-                && crate::session::is_session_ended(session)
-            {
-                let refusal = match crate::session::next_call_refusal(session, owner) {
-                    None => None,
-                    // A closed transport can neither restart the label nor
-                    // pick a new one.
-                    Some(crate::session::DispatchRefusal::TransportClosed) => {
-                        Some(transport_closed_refusal())
-                    }
-                    Some(_) => Some(session_ended_refusal(identity.public_label())),
-                };
-                if let Some(mut result) = refusal {
+            // recreated at admission below; every other ended episode refuses
+            // with the recovery that actually applies to its identity.
+            if !matches!(name, "start_session" | "end_session") {
+                if let Some(refusal) = crate::session::ended_call_refusal(session, owner) {
+                    let mut result = match refusal {
+                        // A closed transport can neither restart the label
+                        // nor pick a new one.
+                        DispatchRefusal::TransportClosed => transport_closed_refusal(),
+                        _ => session_ended_refusal(identity.public_label()),
+                    };
                     restore_public_runtime_result(&mut result, runtime_prefix);
                     return result;
                 }
@@ -2362,45 +2349,10 @@ impl ToolRegistry {
         // Admit the call into its session before any resource adapter can ask
         // a person, so a call waiting on consent counts as in flight: neither
         // `end_session` nor the idle sweep ends the episode under it.
-        let lifecycle_dispatch = if session_requiring_tool(name) && name != "start_session" {
-            let (Some(session_id), Some(owner)) = (identity.lifecycle(), identity.owner()) else {
-                return protected_refusal(
-                    "session_unavailable",
-                    "an admitted session-requiring call has no lifecycle identity",
-                );
-            };
-            let public_label = identity.public_label();
-            let (transport, client_kind) = crate::session::infer_transport_metadata(owner);
-            let admitted = match context.lifecycle_idle_ttl_override() {
-                Some(idle_ttl) => crate::session::begin_session_dispatch_with_ttl(
-                    session_id,
-                    public_label,
-                    owner,
-                    public_label.is_none(),
-                    transport,
-                    client_kind,
-                    idle_ttl,
-                ),
-                None => crate::session::begin_session_dispatch(
-                    session_id,
-                    public_label,
-                    owner,
-                    public_label.is_none(),
-                    transport,
-                    client_kind,
-                ),
-            };
-            match admitted {
-                Ok(guard) => Some(guard),
-                Err(crate::session::DispatchRefusal::OwnedByOtherTransport(holder)) => {
-                    return session_owned_by_other_transport_refusal(public_label, holder);
-                }
-                Err(crate::session::DispatchRefusal::TransportClosed) => {
-                    return transport_closed_refusal();
-                }
-                Err(refusal) => {
-                    return protected_refusal("session_ended", refusal.message());
-                }
+        let lease = if session_requiring_tool(name) && name != "start_session" {
+            match crate::authority::enter_call(&identity, context) {
+                Ok(lease) => Some(lease),
+                Err(refusal) => return call_refusal(refusal, identity.public_label()),
             }
         } else {
             None
@@ -2551,15 +2503,8 @@ impl ToolRegistry {
 
         // An end that arrived while the person decided, or while another
         // adapter ran, wins: the call was admitted but never acts.
-        if lifecycle_dispatch.is_some()
-            && identity
-                .lifecycle()
-                .is_some_and(crate::session::is_session_ending)
-        {
-            return protected_refusal(
-                "session_ended",
-                crate::session::DispatchRefusal::Ending.message(),
-            );
+        if lease.as_ref().is_some_and(CallLease::is_ending) {
+            return call_refusal(CallRefusal::Session(DispatchRefusal::Ending), None);
         }
 
         // A queued text mutation can become stale while another agent is
@@ -2578,9 +2523,7 @@ impl ToolRegistry {
         }
 
         if let Err(phase) = context.commit_authorized_dispatch() {
-            return authorization_phase_refusal(phase).unwrap_or_else(|| {
-                permission_denied_result("authorization context is not active".to_owned())
-            });
+            return call_refusal(CallRefusal::Phase(phase), None);
         }
 
         // Capture start time for recording timestamps only after validation.
@@ -2752,7 +2695,7 @@ impl ToolRegistry {
                 result.structured_content.as_ref(),
             );
         }
-        drop(lifecycle_dispatch);
+        drop(lease);
         if result.action_record.is_none() {
             if let Some(structured) = result.structured_content.as_ref() {
                 result.action_record = crate::action_record::ActionExecutionRecord::from_legacy(
@@ -4928,29 +4871,21 @@ resources:
                 )
                 .unwrap(),
             );
-            let (host, connection) = authorization.trusted_in_process_binding();
             let transport = format!("auth-clock-{phase}");
             let ttl = if phase == "expired" {
                 Duration::from_millis(500)
             } else {
                 Duration::from_secs(60)
             };
-            authorization
-                .bind_delegated_session(
-                    &host,
-                    &connection,
-                    crate::session_authorization::DelegatedSessionRequest {
-                        public_session: "auth-clock".to_owned(),
-                        transport_session: transport.clone(),
-                        mode: PermissionMode::Standard,
-                        ttl,
-                        idle_ttl: ttl.min(Duration::from_secs(30)),
-                        capability_manifest: None,
-                    },
-                )
-                .unwrap();
             let context = authorization
-                .resolve_delegated(&connection, "auth-clock", &transport)
+                .delegate(crate::session_authorization::DelegatedSessionRequest {
+                    public_session: "auth-clock".to_owned(),
+                    transport_session: transport,
+                    mode: PermissionMode::Standard,
+                    ttl,
+                    idle_ttl: ttl.min(Duration::from_secs(30)),
+                    capability_manifest: None,
+                })
                 .unwrap();
             let prefix = format!("__cua_runtime_{}:", context.runtime_scope_key());
             let session = context.runtime_session_key("auth-clock");
@@ -4977,7 +4912,7 @@ resources:
             match phase {
                 "idle_expired" => context.backdate_idle_for_test(Duration::from_secs(31)),
                 "expired" => tokio::time::sleep(Duration::from_millis(600)).await,
-                _ => assert!(authorization.revoke_connection(&connection)),
+                _ => assert!(authorization.revoke(&context)),
             }
             let revived = start().await;
             assert_eq!(revived.is_error, Some(true), "{phase}: {revived:?}");
@@ -6360,15 +6295,12 @@ resources:
             {
                 return;
             }
-            let revived = crate::session::activate_or_revive_session_for_owner(
+            let revived = crate::session::start_session(&crate::session::SessionClaim::new(
                 ended,
                 Some("revived"),
                 ended,
-                false,
-                crate::session::SessionTransport::Daemon,
-                crate::session::SessionClientKind::Cli,
                 None,
-            );
+            ));
             if revived.is_ok() {
                 if let Some(ownership) = ownership.upgrade() {
                     ownership.mark_driver_owned_process(ended, fingerprint.clone());
@@ -7629,7 +7561,7 @@ fn transport_closed_refusal() -> ToolResult {
 /// `cua-driver call` then names. The session has not ended, so the
 /// `session_ended` recovery (`start_session` with the same label) would be
 /// refused too.
-pub(crate) fn session_owned_by_other_transport_refusal(
+fn session_owned_by_other_transport_refusal(
     public_label: Option<&str>,
     holder: crate::session::SessionTransport,
 ) -> ToolResult {
@@ -7654,20 +7586,35 @@ pub(crate) fn session_owned_by_other_transport_refusal(
     result
 }
 
-fn authorization_phase_refusal(
-    phase: crate::session_authorization::AuthorizationPhase,
-) -> Option<ToolResult> {
-    let (code, message) = phase.refusal()?;
-    Some(
-        ToolResult::error(message).with_structured(serde_json::json!({
-            "status": "refused",
-            "refusal": {
-                "code": code,
-                "message": message,
-                "authorization_phase": phase.as_str(),
+/// The refusal for a call its context or its session does not admit.
+pub(crate) fn call_refusal(refusal: CallRefusal, public_label: Option<&str>) -> ToolResult {
+    match refusal {
+        CallRefusal::Phase(phase) => match phase.refusal() {
+            Some((code, message)) => {
+                ToolResult::error(message).with_structured(serde_json::json!({
+                    "status": "refused",
+                    "refusal": {
+                        "code": code,
+                        "message": message,
+                        "authorization_phase": phase.as_str(),
+                    }
+                }))
             }
-        })),
-    )
+            None => permission_denied_result("authorization context is not active".to_owned()),
+        },
+        CallRefusal::NoSession => protected_refusal(
+            "session_unavailable",
+            "an admitted session-requiring call has no lifecycle identity",
+        ),
+        CallRefusal::Session(DispatchRefusal::OwnedByOtherTransport(holder)) => {
+            session_owned_by_other_transport_refusal(public_label, holder)
+        }
+        CallRefusal::Session(DispatchRefusal::TransportClosed) => transport_closed_refusal(),
+        CallRefusal::Session(refusal @ DispatchRefusal::Suspended) => {
+            protected_refusal("authorization_suspended", refusal.message())
+        }
+        CallRefusal::Session(refusal) => protected_refusal("session_ended", refusal.message()),
+    }
 }
 
 fn protected_refusal(code: &str, message: &str) -> ToolResult {
@@ -7955,7 +7902,7 @@ mod capability_tests {
         for name in TOOLS_REQUIRING_CAPABILITIES {
             let risk = crate::authorization::advertised_risk_for(name);
             assert_ne!(
-                risk.class,
+                risk,
                 crate::authorization::RiskClass::Unclassified,
                 "tool {name:?} must have a reviewed risk classification"
             );

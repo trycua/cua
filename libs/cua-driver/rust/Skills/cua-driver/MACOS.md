@@ -643,6 +643,9 @@ window that another app's window covers:
 - A web `<select>` in Chrome or an Electron app: `set_value` types the
   option's text into the closed control and the menu never opens. A
   `click` on it is refused (`select_menu_would_raise_window`).
+- A web menu button (`<button aria-haspopup="menu">`) is also an
+  `AXPopUpButton`, but the page draws its menu and no window rises: `click`
+  it, or `press_key` down, up, space or return on it, as usual.
 - A native popup button (`AXPopUpButton`): AppKit lists its items only
   while the menu is open. `set_value` chooses the item by typing its title
   into the closed popup (AppKit type-select) when the app takes it, and

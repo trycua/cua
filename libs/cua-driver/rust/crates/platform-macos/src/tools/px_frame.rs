@@ -128,6 +128,13 @@ pub fn resolve_window_px_frame(window_id: u32) -> Result<WindowPxFrame, PxFrameE
 }
 
 fn resolve(pid: Option<i32>, window_id: u32) -> Result<WindowPxFrame, PxFrameError> {
+    resolve_with_info(pid, window_id).map(|(frame, _)| frame)
+}
+
+fn resolve_with_info(
+    pid: Option<i32>,
+    window_id: u32,
+) -> Result<(WindowPxFrame, crate::windows::WindowDescription), PxFrameError> {
     let info = crate::windows::describe_window(window_id)
         .filter(|w| {
             pid.is_none_or(|pid| w.pid == pid) && w.bounds.width > 0. && w.bounds.height > 0.
@@ -143,11 +150,15 @@ fn resolve(pid: Option<i32>, window_id: u32) -> Result<WindowPxFrame, PxFrameErr
     // below instead.
     if cached.is_none() {
         if let Some((native_size, scale)) = crate::capture::computed_window_size(&info) {
-            return Ok(WindowPxFrame {
-                bounds: info.bounds,
-                scale,
-                native_size,
-            });
+            let bounds = info.bounds.clone();
+            return Ok((
+                WindowPxFrame {
+                    bounds,
+                    scale,
+                    native_size,
+                },
+                info,
+            ));
         }
     }
     // Keep raw pixels on a miss. Encoding a PNG to immediately decode its
@@ -172,13 +183,16 @@ fn resolve(pid: Option<i32>, window_id: u32) -> Result<WindowPxFrame, PxFrameErr
             })?
         }
     };
-    let bounds = info.bounds;
+    let bounds = info.bounds.clone();
     let scale = validate_capture_frame(window_id, &bounds, native_size.0, native_size.1)?;
-    Ok(WindowPxFrame {
-        bounds,
-        scale,
-        native_size,
-    })
+    Ok((
+        WindowPxFrame {
+            bounds,
+            scale,
+            native_size,
+        },
+        info,
+    ))
 }
 
 /// The shared refusal for a pixel action whose window cannot be framed.
@@ -262,10 +276,24 @@ pub fn error_structured(error: &PxFrameError) -> serde_json::Value {
 /// Resolve the frame off the async path, mapping both the task error and the
 /// refusal onto a `ToolResult` the caller can return directly.
 pub async fn resolve_or_refuse(pid: i32, window_id: u32) -> Result<WindowPxFrame, ToolResult> {
-    match cua_driver_core::desktop_state::spawn_blocking(move || resolve(Some(pid), window_id))
+    resolve_or_refuse_with_info(pid, window_id)
         .await
+        .map(|(frame, _)| frame)
+}
+
+/// Like [`resolve_or_refuse`], returning the verified `WindowDescription` so
+/// the caller can seed a request-scoped `ActionWindowSnapshot` without a second
+/// `describe_window` IPC in the background gate.
+pub(crate) async fn resolve_or_refuse_with_info(
+    pid: i32,
+    window_id: u32,
+) -> Result<(WindowPxFrame, crate::windows::WindowDescription), ToolResult> {
+    match cua_driver_core::desktop_state::spawn_blocking(move || {
+        resolve_with_info(Some(pid), window_id)
+    })
+    .await
     {
-        Ok(Ok(frame)) => Ok(frame),
+        Ok(Ok(resolved)) => Ok(resolved),
         Ok(Err(e)) => Err(refusal(&e)),
         Err(e) => Err(ToolResult::error(format!(
             "window frame lookup for window_id {window_id} failed: {e}. Not dispatching."

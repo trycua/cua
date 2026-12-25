@@ -207,12 +207,43 @@ pub fn accessibility_scope() -> AccessibilityScope {
 /// `check_permissions` report a false positive after `tccutil reset
 /// ScreenCapture com.trycua.driver`, and (b) short-circuited the
 /// startup permissions gate's prompt for users who had never granted SR.
+static SCREEN_RECORDING_GRANTED_CACHE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn screen_recording_granted_cached_with(
+    cache: &std::sync::atomic::AtomicBool,
+    probe: impl FnOnce() -> bool,
+) -> bool {
+    use std::sync::atomic::Ordering;
+    if cache.load(Ordering::Acquire) {
+        return true;
+    }
+    let granted = probe();
+    if granted {
+        cache.store(true, Ordering::Release);
+    }
+    granted
+}
+
 pub fn screen_recording_granted() -> bool {
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
         fn CGPreflightScreenCaptureAccess() -> bool;
     }
-    unsafe { CGPreflightScreenCaptureAccess() }
+    let granted = unsafe { CGPreflightScreenCaptureAccess() };
+    SCREEN_RECORDING_GRANTED_CACHE.store(granted, std::sync::atomic::Ordering::Release);
+    granted
+}
+
+/// Cached Screen Recording preflight for hot-path coordinate checks.
+///
+/// Once macOS reports the grant as active it does not revoke it mid-process
+/// without restarting the app, so caching a positive result avoids repeating
+/// `CGPreflightScreenCaptureAccess` on every pixel click. Negative results are
+/// never cached so a newly granted permission is observed immediately, and live
+/// calls to [`screen_recording_granted`] keep the cached bit in sync.
+pub(crate) fn screen_recording_granted_cached() -> bool {
+    screen_recording_granted_cached_with(&SCREEN_RECORDING_GRANTED_CACHE, screen_recording_granted)
 }
 
 /// Silent Input Monitoring preflight. Listening to input needs this grant;
@@ -309,6 +340,26 @@ pub fn request_next_missing(status: PermissionsStatus) -> Option<super::gate::Mi
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn screen_recording_granted_cache_only_caches_positive_grant() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let cache = AtomicBool::new(false);
+        let mut probes = 0usize;
+        assert!(!super::screen_recording_granted_cached_with(&cache, || {
+            probes += 1;
+            false
+        }));
+        assert!(!cache.load(Ordering::Acquire), "false must never be cached");
+        assert!(super::screen_recording_granted_cached_with(&cache, || {
+            probes += 1;
+            true
+        }));
+        assert!(cache.load(Ordering::Acquire));
+        assert!(super::screen_recording_granted_cached_with(&cache, || {
+            panic!("positive grant must be served from cache")
+        }));
+        assert_eq!(probes, 2);
+    }
     use super::*;
 
     #[test]

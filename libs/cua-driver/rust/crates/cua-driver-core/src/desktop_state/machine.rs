@@ -409,6 +409,31 @@ impl DesktopState {
         })
     }
 
+    /// Return every `Open` or `Modal` window published strictly after `epoch`,
+    /// together with whether the caller should fall back to a full scan because
+    /// the journal wrapped past `epoch + 1` or recorded a `WindowList` /
+    /// `Disconnected` transition.
+    pub fn window_events_since(&self, epoch: u64) -> (Vec<Window>, bool) {
+        let state = self.lock();
+        let mut needs_full_scan = if let Some(&(first, _, _)) = state.changes.front() {
+            first > epoch.saturating_add(1)
+        } else {
+            state.view.epoch > epoch
+        };
+        let mut opened = Vec::new();
+        for &(at, _, event) in &state.changes {
+            if at <= epoch {
+                continue;
+            }
+            match event {
+                Event::Open(w) | Event::Modal(w) if w.id != 0 => opened.push(w),
+                Event::WindowList | Event::Disconnected => needs_full_scan = true,
+                _ => {}
+            }
+        }
+        (opened, needs_full_scan)
+    }
+
     /// Only the native callback for this particular subscription may mark
     /// its frames ready. A global paint for a reused id cannot wake it.
     pub fn surface(&'static self, window: u64) -> (Repaint, watch::Receiver<u64>) {

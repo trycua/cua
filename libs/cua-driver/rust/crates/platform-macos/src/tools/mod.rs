@@ -544,6 +544,15 @@ fn default_window_for_pid_in(
 }
 
 /// The caller holds the desktop lane and retains any addressed element.
+/// Outcome of an admitted background exact-target gate.
+pub(crate) struct BackgroundGateOutcome {
+    pub(crate) under_lock: bool,
+    /// True when the gate retried at least once (i.e. paused between gathers).
+    pub(crate) retried: bool,
+    /// The target `WindowDescription` observed by the final gather attempt.
+    pub(crate) window: Option<crate::windows::WindowDescription>,
+}
+
 fn decide_background_window_action_blocking(
     pid: i32,
     window_id: u32,
@@ -551,13 +560,33 @@ fn decide_background_window_action_blocking(
     action: cua_driver_core::background_input::BackgroundAction,
     locked_input: bool,
 ) -> Result<bool, cua_driver_core::protocol::ToolResult> {
+    decide_background_window_action_blocking_with_window(
+        pid,
+        window_id,
+        element_ptr,
+        action,
+        locked_input,
+        None,
+    )
+    .map(|outcome| outcome.under_lock)
+}
+
+fn decide_background_window_action_blocking_with_window(
+    pid: i32,
+    window_id: u32,
+    element_ptr: Option<usize>,
+    action: cua_driver_core::background_input::BackgroundAction,
+    locked_input: bool,
+    initial_window: Option<crate::windows::WindowDescription>,
+) -> Result<BackgroundGateOutcome, cua_driver_core::protocol::ToolResult> {
     use cua_driver_core::background_input::{
         decide_background_input_under_lock, BackgroundInputDecision, ElementAncestry,
         ExactWindowTarget,
     };
     let target = ExactWindowTarget { pid, window_id };
-    let mut source = LiveFactSource::for_action(pid, window_id, element_ptr, action, locked_input);
-    let (facts, decision, _) = cua_driver_core::background_retry::decide_with_retry(
+    let mut source = LiveFactSource::for_action(pid, window_id, element_ptr, action, locked_input)
+        .with_initial_window(initial_window);
+    let (facts, decision, report) = cua_driver_core::background_retry::decide_with_retry(
         &mut source,
         cua_driver_core::background_retry::RetryPolicy::DEFAULT,
         |facts| {
@@ -582,7 +611,11 @@ fn decide_background_window_action_blocking(
     );
     let under_lock = locked_input && facts.screen_locked;
     match decision {
-        BackgroundInputDecision::Execute { .. } => Ok(under_lock),
+        BackgroundInputDecision::Execute { .. } => Ok(BackgroundGateOutcome {
+            under_lock,
+            retried: report.gathers > 1,
+            window: source.last_window.take(),
+        }),
         BackgroundInputDecision::Refuse(refusal) => {
             Err(background_refusal_result(pid, window_id, &refusal))
         }
@@ -600,6 +633,10 @@ pub(crate) struct LiveFactSource {
     count_competing_keyboard: bool,
     count_locked_siblings: bool,
     started: std::time::Instant,
+    /// Optional `WindowDescription` reused only on the first gather attempt;
+    /// any subsequent retry reads fresh from WindowServer.
+    initial_window: Option<crate::windows::WindowDescription>,
+    last_window: Option<crate::windows::WindowDescription>,
 }
 
 impl LiveFactSource {
@@ -611,7 +648,17 @@ impl LiveFactSource {
             count_competing_keyboard: true,
             count_locked_siblings: true,
             started: std::time::Instant::now(),
+            initial_window: None,
+            last_window: None,
         }
+    }
+
+    pub(crate) fn with_initial_window(
+        mut self,
+        window: Option<crate::windows::WindowDescription>,
+    ) -> Self {
+        self.initial_window = window;
+        self
     }
 
     fn for_action(
@@ -635,13 +682,16 @@ impl LiveFactSource {
 
 impl cua_driver_core::background_retry::FactSource for LiveFactSource {
     fn gather(&mut self) -> cua_driver_core::background_input::BackgroundTargetFacts {
-        crate::ax::exact_target::gather_background_facts_for(
+        let (facts, window) = crate::ax::exact_target::gather_background_facts_with_window(
             self.pid,
             self.window_id,
             self.element_ptr,
             self.count_competing_keyboard,
             self.count_locked_siblings,
-        )
+            self.initial_window.take(),
+        );
+        self.last_window = window;
+        facts
     }
     fn elapsed(&mut self) -> std::time::Duration {
         self.started.elapsed()
@@ -710,12 +760,16 @@ pub(crate) fn key_scope(
             // GTK 3 on Quartz routes keys through the window of the event
             // only while `NSApp` is active, so its app is told it is active
             // (without being raised) before its window is made key.
-            let activation = (crate::input::pointer_toolkit::detect(pid)
+            let toolkit = crate::input::pointer_toolkit::detect(pid);
+            let activation = (toolkit
                 == Some(crate::input::pointer_toolkit::PointerReadingToolkit::GdkQuartz))
             .then(|| crate::input::appkit_activation::hold_active(pid, wid))
             .transpose()?;
-            let mut scope =
-                crate::input::skylight::enter_exact_window_key(pid as libc::pid_t, wid)?;
+            let mut scope = crate::input::skylight::enter_exact_window_key_for_toolkit(
+                pid as libc::pid_t,
+                wid,
+                toolkit,
+            )?;
             if let Some(lease) = activation {
                 scope.hold_activation(lease);
             }
@@ -918,30 +972,45 @@ pub(crate) async fn gate_background_window_action(
     element_ptr: Option<usize>,
     action: cua_driver_core::background_input::BackgroundAction,
 ) -> Result<(), cua_driver_core::protocol::ToolResult> {
-    gate_background_keys(pid, window_id, element_ptr, action, false)
+    gate_background_keys_with_window(pid, window_id, element_ptr, action, false, None)
         .await
         .map(|_| ())
 }
 
-/// [`gate_background_window_action`] for pid-routed keys. With `locked_input`
-/// a locked session lets them through; `Ok(true)` says it was locked, so the
-/// caller skips the key-window records the lock leaves unconfirmable.
-pub(crate) async fn gate_background_keys(
+/// Like [`gate_background_window_action`], reusing a previously fetched
+/// `WindowDescription` on the first gather attempt and returning the final
+/// observed outcome.
+pub(crate) async fn gate_background_window_action_with_window(
+    pid: i32,
+    window_id: u32,
+    element_ptr: Option<usize>,
+    action: cua_driver_core::background_input::BackgroundAction,
+    initial_window: Option<crate::windows::WindowDescription>,
+) -> Result<BackgroundGateOutcome, cua_driver_core::protocol::ToolResult> {
+    gate_background_keys_with_window(pid, window_id, element_ptr, action, false, initial_window)
+        .await
+}
+
+/// [`gate_background_window_action`] for pid-routed keys, reusing an optional
+/// initial `WindowDescription` on the first gather attempt.
+pub(crate) async fn gate_background_keys_with_window(
     pid: i32,
     window_id: u32,
     element_ptr: Option<usize>,
     action: cua_driver_core::background_input::BackgroundAction,
     locked_input: bool,
-) -> Result<bool, cua_driver_core::protocol::ToolResult> {
+    initial_window: Option<crate::windows::WindowDescription>,
+) -> Result<BackgroundGateOutcome, cua_driver_core::protocol::ToolResult> {
     let element_guard =
         element_ptr.map(|ptr| unsafe { crate::ax::snapshot::RetainedElement::retain(ptr) });
     tokio::task::spawn_blocking(move || {
-        decide_background_window_action_blocking(
+        decide_background_window_action_blocking_with_window(
             pid,
             window_id,
             element_guard.as_ref().map(|guard| guard.as_ptr()),
             action,
             locked_input,
+            initial_window,
         )
     })
     .await
@@ -956,7 +1025,7 @@ pub(crate) async fn gate_background_keys(
 /// its pid's sole on-screen window, as the gate found it. Checked before every
 /// key goes out, since a window can open or the Mac unlock mid-call.
 pub(crate) fn locked_keys_may_send(pid: i32, window_id: u32) -> bool {
-    crate::session::screen_locked()
+    crate::session::screen_locked_fresh()
         && crate::ax::exact_target::locked_on_screen_siblings(
             window_id,
             crate::windows::pid_on_screen_windows_any_layer(pid),
@@ -1854,6 +1923,7 @@ pub(crate) fn register_all_with_overlay_reason(
     // from elements no caller sets a timeout on, so one blocked app cannot
     // hold a tool for the system's longer default.
     crate::ax::responsiveness::install_default_messaging_timeout();
+    crate::session::install_screen_lock_observer();
     cua_driver_core::desktop_state::desktop().install(crate::events::watch);
     let state = Arc::new(ToolState::new_with_runtime_services(
         registry.capture_service(),

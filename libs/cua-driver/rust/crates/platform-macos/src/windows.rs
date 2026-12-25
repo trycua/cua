@@ -468,6 +468,110 @@ impl OnScreenWindows {
     }
 }
 
+/// Request-scoped WindowServer snapshot shared across strictly contiguous
+/// pre-action checks in a single tool call (`px_frame`, background exact-target
+/// gating, popup occlusion, `KEY_FOCUS`, `BackgroundPixelFocus`, and
+/// `WindowChangeDetector`).
+///
+/// Captures `describe_window(wid)`, `front_process_pid()`, and lazily
+/// `on_screen_descriptions()` at most once per action, and clears them only
+/// across a genuinely sleeping or mutating step (such as AX dispatch,
+/// `activate_without_raise`, or a key-window prime).
+#[derive(Clone, Default)]
+pub(crate) struct ActionWindowSnapshot {
+    descriptions: std::collections::HashMap<u32, Option<WindowDescription>>,
+    front_process: Option<Option<i32>>,
+    on_screen: OnScreenWindows,
+}
+
+impl ActionWindowSnapshot {
+    /// Seed a freshly fetched `WindowDescription` into this request's snapshot.
+    pub(crate) fn seed_window_description(&mut self, description: WindowDescription) {
+        self.descriptions
+            .insert(description.window_id, Some(description));
+    }
+
+    /// Return a previously cached description for `window_id` without issuing
+    /// WindowServer IPC.
+    pub(crate) fn cached_window_description(&self, window_id: u32) -> Option<&WindowDescription> {
+        if let Some(cached) = self.descriptions.get(&window_id) {
+            return cached.as_ref();
+        }
+        self.on_screen
+            .as_deref()?
+            .iter()
+            .find(|w| w.window_id == window_id && w.layer >= 0)
+    }
+
+    /// Look up `window_id`, reusing any cached entry or already-captured
+    /// on-screen layer >= 0 description, otherwise calling `fetch` once.
+    #[cfg(test)]
+    pub(crate) fn window_description_with(
+        &mut self,
+        window_id: u32,
+        fetch: impl FnOnce(u32) -> Option<WindowDescription>,
+    ) -> Option<WindowDescription> {
+        if let Some(cached) = self.descriptions.get(&window_id) {
+            return cached.clone();
+        }
+        if let Some(found) = self
+            .on_screen
+            .as_deref()
+            .and_then(|list| {
+                list.iter()
+                    .find(|w| w.window_id == window_id && w.layer >= 0)
+            })
+            .cloned()
+        {
+            self.descriptions.insert(window_id, Some(found.clone()));
+            return Some(found);
+        }
+        let fetched = fetch(window_id);
+        self.descriptions.insert(window_id, fetched.clone());
+        fetched
+    }
+
+    /// Return the cached `front_process_pid()` result without issuing IPC
+    /// (`None` if not yet read; `Some(pid)` once read, even if `pid` was `None`).
+    pub(crate) fn cached_front_process_pid(&self) -> Option<Option<i32>> {
+        self.front_process
+    }
+
+    /// Read the frontmost process pid at most once per snapshot.
+    pub(crate) fn front_process_pid_with(
+        &mut self,
+        fetch: impl FnOnce() -> Option<i32>,
+    ) -> Option<i32> {
+        *self.front_process.get_or_insert_with(fetch)
+    }
+
+    /// Return the prior frontmost pid for background focus restoration (honoring
+    /// `DesktopMode::foreground()`), caching the read for downstream guards.
+    pub(crate) fn prior_front(&mut self) -> Option<i32> {
+        cua_driver_core::desktop_state::DesktopMode::prior(|| {
+            self.front_process_pid_with(crate::apps::frontmost_pid)
+        })
+    }
+
+    /// Borrow the request-scoped lazy on-screen window list.
+    pub(crate) fn on_screen(&self) -> &OnScreenWindows {
+        &self.on_screen
+    }
+
+    /// Mutably borrow the request-scoped lazy on-screen window list.
+    pub(crate) fn on_screen_mut(&mut self) -> &mut OnScreenWindows {
+        &mut self.on_screen
+    }
+
+    /// Discard cached state after a sleeping or mutating step (AX mutation,
+    /// focus-without-raise activation, key-scope record post, or retry pause).
+    pub(crate) fn invalidate_after_mutation(&mut self) {
+        self.descriptions.clear();
+        self.front_process = None;
+        self.on_screen.clear();
+    }
+}
+
 /// Every on-screen window, front to back, as WindowServer describes it.
 pub(crate) fn on_screen_descriptions() -> Vec<WindowDescription> {
     descriptions(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements)
@@ -1081,11 +1185,18 @@ fn enumerate_windows_inner(
     }
 
     if let Some(query) = &space_query {
+        let sole_space = query.sole_space_id();
         for window in &mut results {
-            let space_ids = query.window_space_ids(window.window_id);
-            let display_space_id = space_ids
-                .as_deref()
-                .and_then(|ids| query.current_space_for_window(window.window_id, ids));
+            let (space_ids, display_space_id) = match sole_space {
+                Some(space_id) if window.is_on_screen => (Some(vec![space_id]), Some(space_id)),
+                _ => {
+                    let space_ids = query.window_space_ids(window.window_id);
+                    let display_space_id = space_ids
+                        .as_deref()
+                        .and_then(|ids| query.current_space_for_window(window.window_id, ids));
+                    (space_ids, display_space_id)
+                }
+            };
             apply_window_space_metadata(window, space_ids, display_space_id);
         }
     }
@@ -1284,6 +1395,9 @@ pub(crate) fn on_current_space_for_description(window: &WindowDescription) -> Op
         return None;
     }
     let query = crate::input::skylight::SpaceQuery::new()?;
+    if window.is_on_screen && query.all_displays_single_space() {
+        return Some(true);
+    }
     let space_ids = query.window_space_ids(window.window_id);
     let display_space_id = space_ids
         .as_deref()
@@ -1380,7 +1494,7 @@ fn preflight_window_owner_with(
     }
 }
 
-fn window_owner(window: Option<WindowDescription>, pid: i32) -> WindowOwner {
+pub(crate) fn window_owner(window: Option<WindowDescription>, pid: i32) -> WindowOwner {
     match window {
         None => WindowOwner::Unknown,
         Some(w) if w.pid == pid => WindowOwner::SamePid,
@@ -1418,12 +1532,63 @@ fn is_open_save_panel_service(pid: i32) -> bool {
     })
 }
 
+/// Return `true` when any process running as the current effective UID is
+/// AppKit's `openAndSavePanelService` XPC helper (or `true` fail-closed if
+/// `proc_listpids` fails). Avoids calling `CGWindowListCopyWindowInfo` for the
+/// full non-desktop window list on every pixel click when no panel service is
+/// alive.
+fn current_user_pids() -> Option<Vec<i32>> {
+    // `<sys/proc_info.h>`: `#define PROC_UID_ONLY 4`.
+    const PROC_UID_ONLY: u32 = 4;
+    extern "C" {
+        fn proc_listpids(
+            kind: u32,
+            typeinfo: u32,
+            buffer: *mut std::ffi::c_void,
+            buffersize: libc::c_int,
+        ) -> libc::c_int;
+    }
+    let uid = unsafe { libc::geteuid() };
+    let needed = unsafe { proc_listpids(PROC_UID_ONLY, uid, std::ptr::null_mut(), 0) };
+    if needed < 0 {
+        return None;
+    }
+    let pid_size = std::mem::size_of::<i32>();
+    if needed == 0 {
+        return Some(Vec::new());
+    }
+    let capacity = (needed as usize / pid_size) + 32;
+    let mut pids = vec![0i32; capacity];
+    let buf_bytes = libc::c_int::try_from(capacity * pid_size).ok()?;
+    let written = unsafe { proc_listpids(PROC_UID_ONLY, uid, pids.as_mut_ptr().cast(), buf_bytes) };
+    if written < 0 {
+        return None;
+    }
+    pids.truncate((written as usize) / pid_size);
+    pids.retain(|pid| *pid > 0);
+    Some(pids)
+}
+
+fn any_open_save_panel_service_for_current_user() -> bool {
+    match current_user_pids() {
+        Some(pids) => pids.into_iter().any(is_open_save_panel_service),
+        // Fail closed to the full WindowServer window-list check when `proc_listpids` fails.
+        None => true,
+    }
+}
+
 /// Whether `window` is an Open or Save panel: owned by AppKit's panel service,
 /// or an app's own panel frame, which the service shadows with a window of the
-/// same bounds. That window is never on screen, so this reads the full
-/// non-desktop list in a single pass without allocating `WindowInfo` rows or
-/// running a second on-screen scan for live z-order.
+/// same bounds. Checks `window.pid` and whether the current user even has an
+/// `openAndSavePanelService` process before reading the full non-desktop
+/// WindowServer window list.
 pub(crate) fn is_open_save_panel(window: &WindowDescription) -> bool {
+    if is_open_save_panel_service(window.pid) {
+        return true;
+    }
+    if !any_open_save_panel_service_for_current_user() {
+        return false;
+    }
     is_open_save_panel_in(
         &descriptions(kCGWindowListExcludeDesktopElements),
         window,
@@ -2674,6 +2839,93 @@ mod tests {
         ];
         assert_eq!(frontmost_visible_layer0_window_id(&windows, 42), Some(4));
         assert_eq!(frontmost_visible_layer0_window_id(&windows, 7), None);
+    }
+
+    #[test]
+    fn action_window_snapshot_deduplicates_reads_and_clears_on_mutation() {
+        let make = |window_id, pid, layer| WindowDescription {
+            window_id,
+            pid,
+            app_name: "Safari".into(),
+            title: "Start Page".into(),
+            bounds: WindowBounds {
+                x: 10.0,
+                y: 20.0,
+                width: 800.0,
+                height: 600.0,
+            },
+            layer,
+            is_on_screen: true,
+            alpha: 1.0,
+        };
+        let mut snap = ActionWindowSnapshot::default();
+        assert_eq!(snap.cached_front_process_pid(), None);
+        assert_eq!(snap.cached_window_description(42), None);
+
+        // Front process is fetched once and cached for both Some and None.
+        let mut front_calls = 0usize;
+        assert_eq!(
+            snap.front_process_pid_with(|| {
+                front_calls += 1;
+                Some(100)
+            }),
+            Some(100)
+        );
+        assert_eq!(
+            snap.front_process_pid_with(|| panic!("front_process_pid must be cached")),
+            Some(100)
+        );
+        assert_eq!(snap.cached_front_process_pid(), Some(Some(100)));
+        assert_eq!(front_calls, 1);
+
+        // Window description is fetched once and cached for both Some and None.
+        let mut desc_calls = 0usize;
+        let first = snap.window_description_with(42, |id| {
+            desc_calls += 1;
+            Some(make(id, 100, 0))
+        });
+        assert_eq!(first.as_ref().map(|w| w.window_id), Some(42));
+        let second = snap.window_description_with(42, |_| panic!("describe_window must be cached"));
+        assert_eq!(second.as_ref().map(|w| w.window_id), Some(42));
+        assert_eq!(desc_calls, 1);
+        assert!(snap
+            .window_description_with(999, |_| {
+                desc_calls += 1;
+                None
+            })
+            .is_none());
+        assert!(snap
+            .window_description_with(999, |_| panic!("missing description must be cached"))
+            .is_none());
+        assert_eq!(desc_calls, 2);
+
+        // Already-captured on-screen list satisfies layer >= 0 lookups without IPC,
+        // while layer < 0 still falls back to describe_window.
+        let _ = snap
+            .on_screen_mut()
+            .get_or_capture_with(|| vec![make(77, 200, 0), make(78, 200, -1)]);
+        assert_eq!(snap.cached_window_description(77).map(|w| w.pid), Some(200));
+        assert_eq!(snap.cached_window_description(78), None);
+        assert_eq!(
+            snap.window_description_with(77, |_| panic!("must reuse on_screen entry"))
+                .map(|w| w.pid),
+            Some(200)
+        );
+
+        // Mutation invalidates all cached fields, and None frontmost is cached too.
+        snap.invalidate_after_mutation();
+        assert_eq!(snap.cached_front_process_pid(), None);
+        assert_eq!(snap.cached_window_description(42), None);
+        assert!(snap.on_screen().as_deref().is_none());
+        assert!(current_user_pids()
+            .expect("proc_listpids(PROC_UID_ONLY)")
+            .contains(&(std::process::id() as i32)));
+        assert_eq!(snap.front_process_pid_with(|| None), None);
+        assert_eq!(snap.cached_front_process_pid(), Some(None));
+        assert_eq!(
+            snap.front_process_pid_with(|| panic!("None frontmost must be cached")),
+            None
+        );
     }
 
     #[test]

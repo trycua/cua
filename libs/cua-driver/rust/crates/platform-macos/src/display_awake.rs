@@ -113,7 +113,7 @@ pub fn wake_for_capture() -> Result<(), DisplayAsleep> {
         return Err(DisplayAsleep);
     }
     if poll_until(SHIELD_WAIT, WAKE_POLL, || {
-        (!crate::session::screen_locked()).then_some(())
+        (!crate::session::screen_locked_fresh()).then_some(())
     })
     .is_some()
     {

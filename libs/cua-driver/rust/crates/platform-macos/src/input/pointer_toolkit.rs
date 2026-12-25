@@ -112,6 +112,21 @@ pub fn classify_image_path(path: &str) -> Option<PointerReadingToolkit> {
         .map(|_| PointerReadingToolkit::Tk)
 }
 
+/// Combined toolkit classification for one running process.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ProcessToolkitInfo {
+    /// Toolkit whose pointer events cannot be delivered via plain background
+    /// PID routing (Tk, LibreOffice VCL, GTK 3 Quartz).
+    pub(crate) pointer_reading: Option<PointerReadingToolkit>,
+    /// macOS Java AWT/Swing (`libawt_lwawt.dylib`), which reads delivered
+    /// `NSEvent` coordinates and takes normal mouse pacing without Chromium's
+    /// off-screen primer.
+    pub(crate) java_awt: bool,
+    /// Chromium, Electron, CEF, WebView2, or GPUI app that requires the
+    /// off-screen activation primer before a background left click.
+    pub(crate) needs_chromium_primer: bool,
+}
+
 /// Return `true` when `path` is macOS Java AWT's Lightweight AWT library
 /// (`libawt_lwawt.dylib`), which reads delivered `NSEvent` coordinates and
 /// accepts background mouse events without Chromium's off-screen activation
@@ -121,42 +136,237 @@ fn classify_java_awt_image_path(path: &str) -> bool {
     file.eq_ignore_ascii_case("libawt_lwawt.dylib")
 }
 
-/// Return the pointer-reading toolkit mapped into `pid`, if any.
-#[cfg(target_os = "macos")]
-pub fn detect(pid: i32) -> Option<PointerReadingToolkit> {
-    detect_matching(pid, classify_image_path)
+/// Return `true` when `path` is a mapped Chromium, Electron, CEF, WebView2, or
+/// GPUI framework/library whose background left clicks require the off-screen
+/// activation primer.
+pub(crate) fn classify_chromium_primer_image_path(path: &str) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    let lower = path.to_ascii_lowercase();
+    if [
+        "/electron framework.framework/",
+        "/chromium embedded framework.framework/",
+        "/mswebview2.framework/",
+        "/google chrome framework.framework/",
+        "/chromium framework.framework/",
+        "/brave browser framework.framework/",
+        "/microsoft edge framework.framework/",
+        "/vivaldi framework.framework/",
+        "/opera framework.framework/",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        return true;
+    }
+    let file = lower.rsplit('/').next().unwrap_or(&lower);
+    file == "libcef.dylib" || (file.starts_with("libgpui") && file.ends_with(".dylib"))
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn detect(_pid: i32) -> Option<PointerReadingToolkit> {
-    None
+/// Return `true` when an app's name, bundle identifier, or executable path
+/// identifies a GPUI application (such as Zed).
+pub(crate) fn is_gpui_identity(name: &str, bundle_id: &str, exe_path: Option<&str>) -> bool {
+    let bundle_lower = bundle_id.to_ascii_lowercase();
+    if bundle_lower == "dev.zed.zed"
+        || bundle_lower.starts_with("dev.zed.zed-")
+        || bundle_lower.starts_with("dev.zed.zed.")
+        || bundle_lower
+            .split(|ch: char| !ch.is_ascii_alphanumeric())
+            .any(|token| token == "gpui")
+    {
+        return true;
+    }
+    if name
+        .to_ascii_lowercase()
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .any(|token| token == "gpui")
+    {
+        return true;
+    }
+    exe_path.is_some_and(|path| {
+        let lower = path.to_ascii_lowercase();
+        lower.contains("/zed.app/")
+            || lower.contains("/zed preview.app/")
+            || lower.contains("/zed nightly.app/")
+    })
+}
+
+#[cfg(target_os = "macos")]
+type StartStamp = (u64, u64);
+
+#[cfg(target_os = "macos")]
+const MAX_CACHE_ENTRIES: usize = 128;
+
+#[cfg(target_os = "macos")]
+struct CachedToolkit {
+    stamp: StartStamp,
+    info: ProcessToolkitInfo,
+    last_used: u64,
+}
+
+#[cfg(target_os = "macos")]
+struct ToolkitCache {
+    clock: u64,
+    entries: std::collections::HashMap<i32, CachedToolkit>,
+}
+
+#[cfg(target_os = "macos")]
+impl ToolkitCache {
+    fn new() -> Self {
+        Self {
+            clock: 0,
+            entries: std::collections::HashMap::new(),
+        }
+    }
+
+    fn get_or_scan(
+        &mut self,
+        pid: i32,
+        stamp: Option<StartStamp>,
+        scan: impl FnOnce() -> (ProcessToolkitInfo, bool),
+    ) -> ProcessToolkitInfo {
+        if let Some(stamp) = stamp {
+            if let Some(entry) = self.entries.get_mut(&pid) {
+                if entry.stamp == stamp {
+                    self.clock = self.clock.wrapping_add(1);
+                    entry.last_used = self.clock;
+                    return entry.info;
+                }
+            }
+        }
+        let (info, cacheable) = scan();
+        if let Some(stamp) = stamp.filter(|_| cacheable) {
+            if !self.entries.contains_key(&pid) && self.entries.len() >= MAX_CACHE_ENTRIES {
+                if let Some((&oldest_pid, _)) =
+                    self.entries.iter().min_by_key(|(_, entry)| entry.last_used)
+                {
+                    self.entries.remove(&oldest_pid);
+                }
+            }
+            self.clock = self.clock.wrapping_add(1);
+            self.entries.insert(
+                pid,
+                CachedToolkit {
+                    stamp,
+                    info,
+                    last_used: self.clock,
+                },
+            );
+        }
+        info
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn toolkit_cache() -> &'static std::sync::Mutex<ToolkitCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<ToolkitCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(ToolkitCache::new()))
+}
+
+#[cfg(target_os = "macos")]
+fn is_chromium_or_gpui_identity(pid: i32) -> bool {
+    let bundle_id = crate::apps::bundle_id_for_pid(pid).unwrap_or_default();
+    let app_name = crate::apps::get_app_name_for_pid(pid).unwrap_or_default();
+    if crate::browser::platform::is_chromium(&app_name, &bundle_id)
+        || crate::apps::bundles_chromium_runtime(pid)
+    {
+        return true;
+    }
+    let exe_path = crate::apps::path_of_pid(pid);
+    is_gpui_identity(&app_name, &bundle_id, exe_path.as_deref())
+}
+
+#[cfg(target_os = "macos")]
+fn scan_process_toolkit(pid: i32) -> (ProcessToolkitInfo, bool) {
+    let mut java_awt = false;
+    let mut chromium_image = false;
+    let walk = detect_matching_status(pid, |path| {
+        java_awt |= classify_java_awt_image_path(path);
+        chromium_image |= classify_chromium_primer_image_path(path);
+        classify_image_path(path)
+    });
+    let completed = walk.is_some();
+    let pointer_reading = walk.flatten();
+    let needs_chromium_primer = chromium_image || is_chromium_or_gpui_identity(pid);
+    let info = ProcessToolkitInfo {
+        pointer_reading,
+        java_awt,
+        needs_chromium_primer,
+    };
+    // Cache whenever the region walk completed (positive or negative) or when a
+    // pointer-reading toolkit was already matched.
+    (info, completed || pointer_reading.is_some())
+}
+
+/// Return the cached toolkit classification for `pid`, keyed by `(pid,
+/// kernel start time)` so PID reuse cannot inherit stale results and repeated
+/// actions do not re-walk the target's VM regions.
+pub(crate) fn detect_info(pid: i32) -> ProcessToolkitInfo {
+    #[cfg(target_os = "macos")]
+    {
+        let stamp = crate::ax::enablement::process_start_stamp(pid);
+        let cache = toolkit_cache();
+        if let Some(stamp) = stamp {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            let hit = guard
+                .entries
+                .get(&pid)
+                .filter(|entry| entry.stamp == stamp)
+                .map(|entry| entry.info);
+            if let Some(info) = hit {
+                let tick = guard.clock.wrapping_add(1);
+                guard.clock = tick;
+                if let Some(entry) = guard.entries.get_mut(&pid) {
+                    entry.last_used = tick;
+                }
+                return info;
+            }
+        }
+        // Perform kernel/AppKit reads outside the cache mutex.
+        let (info, cacheable) = scan_process_toolkit(pid);
+        if let Some(stamp) = stamp.filter(|_| cacheable) {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = guard.get_or_scan(pid, Some(stamp), || (info, true));
+        }
+        info
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pid;
+        ProcessToolkitInfo::default()
+    }
+}
+
+/// Return the pointer-reading toolkit mapped into `pid`, if any.
+pub fn detect(pid: i32) -> Option<PointerReadingToolkit> {
+    detect_info(pid).pointer_reading
+}
+
+/// Return whether background left clicks to `pid` require Chromium's off-screen
+/// activation primer.
+pub(crate) fn needs_chromium_primer(pid: i32) -> bool {
+    detect_info(pid).needs_chromium_primer
 }
 
 /// Keep scanning after AWT so a toolkit that requires refusal or AppKit
 /// activation takes precedence even when both libraries are loaded.
+#[cfg(test)]
 pub(crate) fn detect_for_click(pid: i32) -> (Option<PointerReadingToolkit>, bool) {
-    #[cfg(target_os = "macos")]
-    {
-        let mut java_awt = false;
-        let toolkit = detect_matching(pid, |path| {
-            java_awt |= classify_java_awt_image_path(path);
-            classify_image_path(path)
-        });
-        (toolkit, java_awt)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        (detect(pid), false)
-    }
+    let info = detect_info(pid);
+    (info.pointer_reading, info.java_awt)
 }
 
 #[cfg(target_os = "macos")]
-fn detect_matching<T>(pid: i32, mut matcher: impl FnMut(&str) -> Option<T>) -> Option<T> {
+fn detect_matching_status<T>(
+    pid: i32,
+    mut matcher: impl FnMut(&str) -> Option<T>,
+) -> Option<Option<T>> {
     // Prefer the vnode-only flavor, which skips anonymous regions; fall back
     // to the full walk on kernels that reject it.
     match walk_regions_matching(pid, PROC_PIDREGIONPATHINFO2, &mut matcher) {
-        Some(found) => found,
-        None => walk_regions_matching(pid, PROC_PIDREGIONPATHINFO, &mut matcher).flatten(),
+        Some(found) => Some(found),
+        None => walk_regions_matching(pid, PROC_PIDREGIONPATHINFO, &mut matcher),
     }
 }
 
@@ -368,6 +578,119 @@ mod tests {
     #[test]
     fn is_java_awt_is_negative_for_a_non_java_process() {
         assert!(!detect_for_click(std::process::id() as i32).1);
+    }
+
+    #[test]
+    fn classifies_chromium_electron_cef_and_gpui_and_excludes_native() {
+        for path in [
+            "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Versions/130/Google Chrome Framework",
+            "/Applications/Visual Studio Code.app/Contents/Frameworks/Electron Framework.framework/Versions/A/Electron Framework",
+            "/Applications/App.app/Contents/Frameworks/Chromium Embedded Framework.framework/Chromium Embedded Framework",
+            "/Applications/App.app/Contents/Frameworks/libcef.dylib",
+            "/Applications/App.app/Contents/Frameworks/MSWebView2.framework/MSWebView2",
+            "/Applications/Brave Browser.app/Contents/Frameworks/Brave Browser Framework.framework/Brave Browser Framework",
+            "/Applications/Microsoft Edge.app/Contents/Frameworks/Microsoft Edge Framework.framework/Microsoft Edge Framework",
+        ] {
+            assert!(classify_chromium_primer_image_path(path), "{path}");
+        }
+        for path in [
+            "",
+            "/System/Library/Frameworks/WebKit.framework/Versions/A/WebKit",
+            "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit",
+            "/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app/Contents/MacOS/Safari",
+            "/usr/lib/libSystem.B.dylib",
+        ] {
+            assert!(!classify_chromium_primer_image_path(path), "{path}");
+        }
+        assert!(is_gpui_identity("Zed", "dev.zed.Zed", None));
+        assert!(is_gpui_identity("Zed Preview", "dev.zed.Zed-Preview", None));
+        assert!(is_gpui_identity(
+            "zed",
+            "",
+            Some("/Applications/Zed.app/Contents/MacOS/zed")
+        ));
+        assert!(!is_gpui_identity(
+            "Safari",
+            "com.apple.Safari",
+            Some("/Applications/Safari.app/Contents/MacOS/Safari")
+        ));
+        assert!(!is_gpui_identity("Finder", "com.apple.finder", None));
+        assert!(!is_gpui_identity(
+            "System Settings",
+            "com.apple.systempreferences",
+            None
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn toolkit_cache_hits_invalidates_on_pid_reuse_and_bounds_size() {
+        let mut cache = ToolkitCache::new();
+        let mut scans = 0usize;
+        let native = ProcessToolkitInfo::default();
+        let chromium = ProcessToolkitInfo {
+            needs_chromium_primer: true,
+            ..Default::default()
+        };
+
+        // Missing start stamp is never cached.
+        assert_eq!(
+            cache.get_or_scan(1, None, || {
+                scans += 1;
+                (native, true)
+            }),
+            native
+        );
+        assert_eq!(
+            cache.get_or_scan(1, None, || {
+                scans += 1;
+                (native, true)
+            }),
+            native
+        );
+        assert_eq!(scans, 2);
+
+        // Uncacheable (failed/unreadable) walk is not cached.
+        assert_eq!(
+            cache.get_or_scan(1, Some((10, 1)), || {
+                scans += 1;
+                (native, false)
+            }),
+            native
+        );
+        // Completed walk is cached and reused for matching (pid, stamp).
+        assert_eq!(
+            cache.get_or_scan(1, Some((10, 1)), || {
+                scans += 1;
+                (native, true)
+            }),
+            native
+        );
+        assert_eq!(
+            cache.get_or_scan(1, Some((10, 1)), || panic!("must hit toolkit cache")),
+            native
+        );
+        assert_eq!(scans, 4);
+
+        // Different start stamp (PID reuse) rescans and updates.
+        assert_eq!(
+            cache.get_or_scan(1, Some((20, 2)), || {
+                scans += 1;
+                (chromium, true)
+            }),
+            chromium
+        );
+        assert_eq!(
+            cache.get_or_scan(1, Some((20, 2)), || panic!("must hit updated cache")),
+            chromium
+        );
+        assert_eq!(scans, 5);
+
+        // Stays bounded at MAX_CACHE_ENTRIES by evicting the oldest entry.
+        for pid in 2..=(MAX_CACHE_ENTRIES as i32 + 10) {
+            cache.get_or_scan(pid, Some((1, pid as u64)), || (native, true));
+        }
+        assert_eq!(cache.entries.len(), MAX_CACHE_ENTRIES);
     }
 
     /// Loads `_tkinter` without creating any window. Skips when the host

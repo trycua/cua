@@ -579,6 +579,10 @@ struct DisplayCandidate {
     display_id: u32,
     frame: screencapturekit::cg::CGRect,
     scale_bits: u32,
+    /// Exact display-mode pixels-per-point ratio, or `None` when
+    /// `CGDisplayCopyDisplayMode` returned no usable mode. Cached alongside
+    /// `scale_bits` so `computed_window_size` never repeats a mode lookup.
+    known_scale: Option<f32>,
     /// True when `CGDisplayMirrorsDisplay` reports this display as a mirror
     /// destination rather than a source.
     is_mirrored: bool,
@@ -675,10 +679,12 @@ fn display_candidate_from_id_and_frame(
     use core_graphics::display::CGDisplay;
 
     let display = CGDisplay::new(display_id);
+    let known_scale = known_display_scale(&display);
     DisplayCandidate {
         display_id,
         frame,
-        scale_bits: scale_to_bits(display_point_pixel_scale(&display)),
+        scale_bits: scale_to_bits(known_scale.unwrap_or(1.0)),
+        known_scale,
         is_mirrored: display.mirrors_display() != 0,
     }
 }
@@ -729,6 +735,7 @@ fn lock_active_display_cache(
 
 fn invalidate_active_display_cache() {
     lock_active_display_cache(active_display_cache()).invalidate();
+    crate::input::skylight::invalidate_space_cache();
 }
 
 unsafe extern "C" fn display_reconfiguration_callback(
@@ -1996,22 +2003,116 @@ fn screenshot_window_bytes_sck_within(
 /// not follow from its bounds with certainty, or a capture would be refused
 /// for a missing consent or Screen Recording grant. The capture then answers,
 /// with its own error where it has one. Checks run cheapest first.
+/// Whether `window` could be an attached sheet, child window, or popup whose
+/// WindowServer parent id should be checked before computing its capture size
+/// from its bounds.
+///
+/// Ordinary on-screen, layer-0 windows with a regular non-empty title have no
+/// parent window, so skipping `SLSWindowQueryWindows` avoids two synchronous
+/// WindowServer IPCs per pixel click.
+fn might_be_child_or_sheet(window: &crate::windows::WindowDescription) -> bool {
+    if window.layer != 0 || !window.is_on_screen {
+        return true;
+    }
+    let title = window.title.trim();
+    title.is_empty()
+        || title.eq_ignore_ascii_case("open")
+        || title.eq_ignore_ascii_case("save")
+        || title.eq_ignore_ascii_case("save as")
+        || title.eq_ignore_ascii_case("export")
+        || title.eq_ignore_ascii_case("print")
+        || title.eq_ignore_ascii_case("alert")
+}
+
+struct CachedWindowParent {
+    pid: i32,
+    windows_epoch: u64,
+    fetched_at: Instant,
+    parent: Option<u32>,
+}
+
+const WINDOW_PARENT_CACHE_TTL: Duration = Duration::from_secs(5);
+const MAX_WINDOW_PARENT_CACHE_ENTRIES: usize = 64;
+
+fn cached_window_parent_with(
+    cache: &Mutex<HashMap<u32, CachedWindowParent>>,
+    window_id: u32,
+    pid: i32,
+    windows_epoch: u64,
+    now: Instant,
+    query: impl FnOnce(u32) -> Option<Option<u32>>,
+) -> Option<Option<u32>> {
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get(&window_id) {
+            if entry.pid == pid
+                && entry.windows_epoch == windows_epoch
+                && now
+                    .checked_duration_since(entry.fetched_at)
+                    .unwrap_or(Duration::ZERO)
+                    < WINDOW_PARENT_CACHE_TTL
+            {
+                return Some(entry.parent);
+            }
+        }
+    }
+    let result = query(window_id)?;
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if !guard.contains_key(&window_id) && guard.len() >= MAX_WINDOW_PARENT_CACHE_ENTRIES {
+        if let Some((&oldest, _)) = guard.iter().min_by_key(|(_, entry)| entry.fetched_at) {
+            guard.remove(&oldest);
+        }
+    }
+    guard.insert(
+        window_id,
+        CachedWindowParent {
+            pid,
+            windows_epoch,
+            fetched_at: now,
+            parent: result,
+        },
+    );
+    Some(result)
+}
+
+fn query_window_parent_cached(window: &crate::windows::WindowDescription) -> Option<Option<u32>> {
+    if !might_be_child_or_sheet(window) {
+        return Some(None);
+    }
+    static CACHE: OnceLock<Mutex<HashMap<u32, CachedWindowParent>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let windows_epoch = cua_driver_core::desktop_state::desktop()
+        .snapshot()
+        .windows_epoch;
+    cached_window_parent_with(
+        cache,
+        window.window_id,
+        window.pid,
+        windows_epoch,
+        Instant::now(),
+        crate::input::skylight::query_window_parent,
+    )
+}
+
 pub(crate) fn computed_window_size(
     window: &crate::windows::WindowDescription,
 ) -> Option<((u32, u32), f64)> {
     let (main_display_id, candidates) = active_display_snapshot();
     let size = computed_window_size_in(window, &candidates, main_display_id, |display_id| {
-        known_display_scale(&core_graphics::display::CGDisplay::new(display_id))
+        candidates
+            .iter()
+            .find(|candidate| candidate.display_id == display_id)
+            .and_then(|candidate| candidate.known_scale)
     })?;
     // Attached sheets and child windows, and Open/Save panels, are the
     // surfaces a capture has shown as something other than their bounds
     // (#2237, #9254).
     let certain = window_size_is_certain(
-        || crate::input::skylight::query_window_parent(window.window_id),
+        || query_window_parent_cached(window),
         || crate::windows::on_current_space_for_description(window),
         || crate::windows::is_open_save_panel(window),
         || refuse_without_direct_capture_consent().is_ok(),
-        crate::permissions::status::screen_recording_granted,
+        crate::permissions::status::screen_recording_granted_cached,
     );
     certain.then_some(size)
 }
@@ -4215,6 +4316,8 @@ mod tests {
             display_id,
             frame: screencapturekit::cg::CGRect::new(x, 0.0, width, height),
             scale_bits: scale_to_bits(scale),
+
+            known_scale: Some(scale),
             is_mirrored: false,
         };
         [
@@ -4512,6 +4615,8 @@ mod tests {
             display_id: 1,
             frame: display_frame,
             scale_bits: scale_to_bits(2.0),
+
+            known_scale: Some(2.0),
             is_mirrored: false,
         }];
 
@@ -4577,18 +4682,24 @@ mod tests {
             display_id: 10,
             frame: shared_frame,
             scale_bits: scale_to_bits(1.0),
+
+            known_scale: Some(1.0),
             is_mirrored: false,
         };
         let secondary_hi = DisplayCandidate {
             display_id: 2,
             frame: shared_frame,
             scale_bits: scale_to_bits(2.0),
+
+            known_scale: Some(2.0),
             is_mirrored: false,
         };
         let mirror_dest = DisplayCandidate {
             display_id: 1,
             frame: shared_frame,
             scale_bits: scale_to_bits(3.0),
+
+            known_scale: Some(3.0),
             is_mirrored: true,
         };
 
@@ -4639,6 +4750,8 @@ mod tests {
             display_id: 5,
             frame: shared_frame,
             scale_bits: scale_to_bits(2.0),
+
+            known_scale: Some(2.0),
             is_mirrored: false,
         };
         let (idx_e, _) = select_display_crop(
@@ -7169,6 +7282,90 @@ mod tests {
     }
 
     #[test]
+    fn might_be_child_or_sheet_and_window_parent_cache_contract() {
+        let make =
+            |title: &str, layer: i32, is_on_screen: bool| crate::windows::WindowDescription {
+                window_id: 10,
+                pid: 50,
+                app_name: "Safari".into(),
+                title: title.into(),
+                bounds: crate::windows::WindowBounds {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 800.0,
+                    height: 600.0,
+                },
+                layer,
+                is_on_screen,
+                alpha: 1.0,
+            };
+        assert!(!might_be_child_or_sheet(&make("Start Page", 0, true)));
+        assert!(!might_be_child_or_sheet(&make(
+            "Untitled — Edited",
+            0,
+            true
+        )));
+        assert!(might_be_child_or_sheet(&make("", 0, true)));
+        assert!(might_be_child_or_sheet(&make("   ", 0, true)));
+        assert!(might_be_child_or_sheet(&make("Start Page", 3, true)));
+        assert!(might_be_child_or_sheet(&make("Start Page", 0, false)));
+        for panel in ["Open", "save", "Save As", "Export", "Print", "Alert"] {
+            assert!(might_be_child_or_sheet(&make(panel, 0, true)), "{panel}");
+        }
+
+        let cache = Mutex::new(HashMap::new());
+        let t0 = Instant::now();
+        let queries = Cell::new(0u32);
+        // Failed query (None) is not cached.
+        assert_eq!(
+            cached_window_parent_with(&cache, 10, 50, 1, t0, |_| {
+                queries.set(queries.get() + 1);
+                None
+            }),
+            None
+        );
+        // Successful query is cached while (pid, windows_epoch) and TTL match.
+        assert_eq!(
+            cached_window_parent_with(&cache, 10, 50, 1, t0, |_| {
+                queries.set(queries.get() + 1);
+                Some(None)
+            }),
+            Some(None)
+        );
+        assert_eq!(
+            cached_window_parent_with(&cache, 10, 50, 1, t0 + Duration::from_secs(4), |_| {
+                panic!("parent cache must hit when pid, epoch, and TTL match")
+            }),
+            Some(None)
+        );
+        // Epoch change invalidates immediately.
+        assert_eq!(
+            cached_window_parent_with(&cache, 10, 50, 2, t0 + Duration::from_secs(4), |_| {
+                queries.set(queries.get() + 1);
+                Some(Some(99))
+            }),
+            Some(Some(99))
+        );
+        // PID change invalidates immediately.
+        assert_eq!(
+            cached_window_parent_with(&cache, 10, 51, 2, t0 + Duration::from_secs(4), |_| {
+                queries.set(queries.get() + 1);
+                Some(None)
+            }),
+            Some(None)
+        );
+        // TTL expiry refreshes.
+        assert_eq!(
+            cached_window_parent_with(&cache, 10, 51, 2, t0 + Duration::from_secs(10), |_| {
+                queries.set(queries.get() + 1);
+                Some(None)
+            }),
+            Some(None)
+        );
+        assert_eq!(queries.get(), 5);
+    }
+
+    #[test]
     fn active_display_cache_hits_expires_and_invalidates_on_reconfiguration() {
         let cache = Mutex::new(ActiveDisplayCache::new());
         let t0 = Instant::now();
@@ -7178,10 +7375,13 @@ mod tests {
             display_id: id,
             frame: screencapturekit::cg::CGRect::new(0.0, 0.0, 1920.0, 1080.0),
             scale_bits: scale_to_bits(2.0),
+
+            known_scale: Some(2.0),
             is_mirrored: false,
         };
 
         // Failed fetch (None) is not cached.
+        assert_eq!(candidate(1).known_scale, Some(2.0));
         assert!(active_display_snapshot_with(
             &cache,
             ACTIVE_DISPLAY_CACHE_TTL,

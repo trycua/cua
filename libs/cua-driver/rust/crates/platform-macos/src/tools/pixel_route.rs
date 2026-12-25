@@ -16,7 +16,7 @@
 
 use cua_driver_core::protocol::ToolResult;
 
-use crate::input::pointer_toolkit::PointerReadingToolkit;
+use crate::input::pointer_toolkit::{PointerReadingToolkit, ProcessToolkitInfo};
 
 /// Transport for a pixel click once any background AX hit-test backend has
 /// declined (or was not eligible).
@@ -26,9 +26,13 @@ pub(crate) enum PixelClickRoute {
     /// move the hardware pointer to the mapped global point, and post through
     /// the global HID event tap. The pointer stays at the target.
     ForegroundHid,
-    /// Background delivery routed to the target pid. The hardware pointer is
+    /// Background delivery routed to the target pid using standard mouse pacing
+    /// (no off-screen Chromium activation primer). The hardware pointer is
     /// never moved, so the result stays "not driver-verified".
     BackgroundPid,
+    /// Background delivery routed to a Chromium/Electron/CEF/GPUI pid using the
+    /// off-screen activation primer before the target press.
+    BackgroundChromium,
     /// AWT accepts native mouse events without the Chromium activation primer.
     BackgroundJavaAwt,
     /// Background left click on a GTK 3 (Quartz) app: hold the app
@@ -56,26 +60,27 @@ pub(crate) enum PointerGesture {
 pub(crate) fn pixel_click_route(
     effective_foreground: bool,
     has_window: bool,
-    (toolkit, java_awt): (Option<PointerReadingToolkit>, bool),
+    info: ProcessToolkitInfo,
     gesture: PointerGesture,
 ) -> PixelClickRoute {
     if effective_foreground && has_window {
         return PixelClickRoute::ForegroundHid;
     }
-    match toolkit {
+    match info.pointer_reading {
         Some(PointerReadingToolkit::GdkQuartz)
             if has_window && gesture == PointerGesture::LeftClick =>
         {
             PixelClickRoute::BackgroundAppKitActivated
         }
         Some(toolkit) if has_window => PixelClickRoute::RefuseBackground(toolkit),
-        None if has_window && java_awt => PixelClickRoute::BackgroundJavaAwt,
+        None if has_window && info.java_awt => PixelClickRoute::BackgroundJavaAwt,
+        None if has_window && info.needs_chromium_primer => PixelClickRoute::BackgroundChromium,
         _ => PixelClickRoute::BackgroundPid,
     }
 }
 
-/// Resolve the route for a live target, probing the toolkit only for
-/// window-addressed background clicks. Returns the structured refusal when
+/// Resolve the route for a live target, probing the cached toolkit info only
+/// for window-addressed background clicks. Returns the structured refusal when
 /// background delivery cannot reach the target.
 pub(crate) async fn resolve(
     pid: i32,
@@ -85,14 +90,14 @@ pub(crate) async fn resolve(
     gesture: PointerGesture,
 ) -> Result<PixelClickRoute, ToolResult> {
     let has_window = window_id.is_some();
-    let toolkit = if !effective_foreground && has_window {
-        tokio::task::spawn_blocking(move || crate::input::pointer_toolkit::detect_for_click(pid))
+    let info = if !effective_foreground && has_window {
+        tokio::task::spawn_blocking(move || crate::input::pointer_toolkit::detect_info(pid))
             .await
             .unwrap_or_default()
     } else {
-        (None, false)
+        ProcessToolkitInfo::default()
     };
-    match pixel_click_route(effective_foreground, has_window, toolkit, gesture) {
+    match pixel_click_route(effective_foreground, has_window, info, gesture) {
         PixelClickRoute::RefuseBackground(toolkit) => {
             Err(pointer_reading_background_refusal(pid, toolkit, event_kind))
         }
@@ -188,33 +193,61 @@ mod tests {
     /// real pointer move (Tk reads the hardware pointer), background clicks
     /// keep PID routing, and a known pointer-reading toolkit refuses
     /// background delivery instead of reporting an unverifiable success.
+    fn toolkit_info(
+        pointer_reading: Option<PointerReadingToolkit>,
+        java_awt: bool,
+        needs_chromium_primer: bool,
+    ) -> ProcessToolkitInfo {
+        ProcessToolkitInfo {
+            pointer_reading,
+            java_awt,
+            needs_chromium_primer,
+        }
+    }
+
     #[test]
     fn pixel_click_route_moves_pointer_only_for_foreground_and_refuses_tk_background() {
         let tk = Some(PointerReadingToolkit::Tk);
+        let native = ProcessToolkitInfo::default();
         assert_eq!(
-            pixel_click_route(true, true, (None, false), PointerGesture::LeftClick),
+            pixel_click_route(true, true, native, PointerGesture::LeftClick),
             PixelClickRoute::ForegroundHid
         );
         assert_eq!(
-            pixel_click_route(true, true, (tk, false), PointerGesture::LeftClick),
+            pixel_click_route(
+                true,
+                true,
+                toolkit_info(tk, false, false),
+                PointerGesture::LeftClick
+            ),
             PixelClickRoute::ForegroundHid,
             "foreground delivery moves the pointer, so Tk is supported"
         );
         assert_eq!(
-            pixel_click_route(false, true, (None, false), PointerGesture::LeftClick),
+            pixel_click_route(false, true, native, PointerGesture::LeftClick),
             PixelClickRoute::BackgroundPid
         );
         assert_eq!(
-            pixel_click_route(false, true, (tk, false), PointerGesture::LeftClick),
+            pixel_click_route(
+                false,
+                true,
+                toolkit_info(tk, false, false),
+                PointerGesture::LeftClick
+            ),
             PixelClickRoute::RefuseBackground(PointerReadingToolkit::Tk)
         );
         assert_eq!(
-            pixel_click_route(false, false, (tk, false), PointerGesture::LeftClick),
+            pixel_click_route(
+                false,
+                false,
+                toolkit_info(tk, false, false),
+                PointerGesture::LeftClick
+            ),
             PixelClickRoute::BackgroundPid,
             "legacy window-less pid clicks keep their established route"
         );
         assert_eq!(
-            pixel_click_route(true, false, (None, false), PointerGesture::LeftClick),
+            pixel_click_route(true, false, native, PointerGesture::LeftClick),
             PixelClickRoute::BackgroundPid,
             "foreground without an exact window cannot use the unaddressed HID tap"
         );
@@ -247,7 +280,7 @@ mod tests {
             pixel_click_route(
                 false,
                 true,
-                (Some(PointerReadingToolkit::Vcl), false),
+                toolkit_info(Some(PointerReadingToolkit::Vcl), false, false),
                 PointerGesture::LeftClick
             ),
             PixelClickRoute::RefuseBackground(PointerReadingToolkit::Vcl)
@@ -262,7 +295,7 @@ mod tests {
 
     #[test]
     fn awt_changes_only_window_addressed_background_pid_clicks() {
-        let awt = (None, true);
+        let awt = toolkit_info(None, true, false);
         for gesture in [PointerGesture::LeftClick, PointerGesture::Other] {
             assert_eq!(
                 pixel_click_route(false, true, awt, gesture),
@@ -280,7 +313,7 @@ mod tests {
                 pixel_click_route(
                     false,
                     true,
-                    (Some(PointerReadingToolkit::Tk), true),
+                    toolkit_info(Some(PointerReadingToolkit::Tk), true, false),
                     gesture
                 ),
                 PixelClickRoute::RefuseBackground(PointerReadingToolkit::Tk)
@@ -290,24 +323,24 @@ mod tests {
 
     #[test]
     fn gtk_left_clicks_take_the_activation_route_and_other_presses_refuse() {
-        let gdk = Some(PointerReadingToolkit::GdkQuartz);
+        let gdk = toolkit_info(Some(PointerReadingToolkit::GdkQuartz), false, false);
         assert_eq!(
-            pixel_click_route(false, true, (gdk, false), PointerGesture::LeftClick),
+            pixel_click_route(false, true, gdk, PointerGesture::LeftClick),
             PixelClickRoute::BackgroundAppKitActivated
         );
         assert_eq!(
-            pixel_click_route(false, true, (gdk, false), PointerGesture::Other),
+            pixel_click_route(false, true, gdk, PointerGesture::Other),
             PixelClickRoute::RefuseBackground(PointerReadingToolkit::GdkQuartz)
         );
         assert_eq!(
-            pixel_click_route(true, true, (gdk, false), PointerGesture::LeftClick),
+            pixel_click_route(true, true, gdk, PointerGesture::LeftClick),
             PixelClickRoute::ForegroundHid
         );
         assert_eq!(
             pixel_click_route(
                 false,
                 true,
-                (Some(PointerReadingToolkit::Vcl), false),
+                toolkit_info(Some(PointerReadingToolkit::Vcl), false, false),
                 PointerGesture::LeftClick
             ),
             PixelClickRoute::RefuseBackground(PointerReadingToolkit::Vcl),
@@ -317,6 +350,29 @@ mod tests {
             path_label(PixelClickRoute::BackgroundAppKitActivated),
             "appkit_activated"
         );
+    }
+
+    #[test]
+    fn chromium_route_is_scoped_to_chromium_primer_processes() {
+        let chromium = toolkit_info(None, false, true);
+        let native = ProcessToolkitInfo::default();
+        assert_eq!(
+            pixel_click_route(false, true, chromium, PointerGesture::LeftClick),
+            PixelClickRoute::BackgroundChromium
+        );
+        assert_eq!(
+            pixel_click_route(false, true, native, PointerGesture::LeftClick),
+            PixelClickRoute::BackgroundPid
+        );
+        assert_eq!(
+            pixel_click_route(true, true, chromium, PointerGesture::LeftClick),
+            PixelClickRoute::ForegroundHid
+        );
+        assert_eq!(
+            pixel_click_route(false, false, chromium, PointerGesture::LeftClick),
+            PixelClickRoute::BackgroundPid
+        );
+        assert_eq!(path_label(PixelClickRoute::BackgroundChromium), "cgevent");
     }
 
     #[test]

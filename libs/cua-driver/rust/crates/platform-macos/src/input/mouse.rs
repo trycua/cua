@@ -400,12 +400,32 @@ extern "C" {
 /// Returns whether the private focus-without-raise recipe succeeded. Event
 /// posting remains best-effort when the private APIs are unavailable.
 pub fn prepare_background_pixel_click(pid: i32, wid: u32) -> bool {
-    // No AppKit transition is needed when the exact target already has
-    // both WindowServer and AX focus. Never infer this from the pid alone.
-    if super::skylight::key_focus_pid() == Some(pid)
-        && super::skylight::front_process_matches(pid, wid) == Some(true)
-        && crate::ax::bindings::focused_window_id_of_pid(pid).is_some_and(|w| w.own == wid)
-    {
+    prepare_background_pixel_click_with(pid, wid, None, false)
+}
+
+/// Like [`prepare_background_pixel_click`], reusing `known_front` (from a
+/// request-scoped `ActionWindowSnapshot`) and `target_owner_verified` (whether
+/// this request already verified `wid` belongs to `pid`) to avoid repeating
+/// `front_process_pid` / `key_focus_pid` / `front_process_matches` IPCs.
+pub(crate) fn prepare_background_pixel_click_with(
+    pid: i32,
+    wid: u32,
+    known_front: Option<Option<i32>>,
+    target_owner_verified: bool,
+) -> bool {
+    // When the caller already observed that another process (or no process) is
+    // frontmost, the target cannot already hold both WindowServer and AX focus.
+    let front_could_match = match known_front {
+        Some(Some(front)) => front == pid,
+        Some(None) => false,
+        None => true,
+    };
+    let already_focused = front_could_match
+        && super::skylight::key_focus_pid() == Some(pid)
+        && ((known_front == Some(Some(pid)) && target_owner_verified)
+            || super::skylight::front_process_matches(pid, wid) == Some(true))
+        && crate::ax::bindings::focused_window_id_of_pid(pid).is_some_and(|w| w.own == wid);
+    if already_focused {
         return false;
     }
     // Post only the focus record to the target. The defocus record to the
@@ -684,7 +704,12 @@ impl Gesture {
 /// How a click posted to a pid must be delivered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PidClick {
+    /// Native AppKit/WebKit background click: leading `mouseMoved` plus target
+    /// down/up pairs with standard mouse pacing (no off-screen primer).
     Background,
+    /// Chromium/Electron/CEF/GPUI background click: leading `mouseMoved`,
+    /// off-screen `(-1, -1)` activation primer, and target down/up pairs.
+    BackgroundChromium,
     /// The target reads delivered `NSEvent` coordinates (Java AWT/Swing), and
     /// takes neither Chromium's activation primer nor its 1 ms tap.
     JavaAwt,
@@ -696,6 +721,19 @@ impl PidClick {
     pub fn routed(foreground: bool) -> Self {
         if foreground {
             Self::Foreground
+        } else {
+            Self::Background
+        }
+    }
+
+    /// Select the routed click posture for `pid`, enabling Chromium's
+    /// off-screen primer only for Chromium, Electron, CEF, WebView2, and GPUI
+    /// processes (using the cached per-process toolkit table).
+    pub fn routed_for_pid(pid: i32, foreground: bool) -> Self {
+        if foreground {
+            Self::Foreground
+        } else if super::pointer_toolkit::needs_chromium_primer(pid) {
+            Self::BackgroundChromium
         } else {
             Self::Background
         }
@@ -728,8 +766,11 @@ pub fn click_pid(
         (PointerButton::Left, _, PidClick::JavaAwt) => {
             (background_route(), ClickRecipe::mouse(true, 0), count)
         }
-        (PointerButton::Left, _, PidClick::Background) => {
+        (PointerButton::Left, _, PidClick::BackgroundChromium) => {
             (background_route(), ClickRecipe::CHROMIUM, count)
+        }
+        (PointerButton::Left, _, PidClick::Background) => {
+            (background_route(), ClickRecipe::mouse(false, 3), count)
         }
         (PointerButton::Right, _, PidClick::JavaAwt) => {
             (background_route(), ClickRecipe::mouse(false, 0), 1)
@@ -1551,7 +1592,7 @@ mod tests {
             in_window(),
             PointerButton::Left,
             2,
-            PidClick::Background,
+            PidClick::BackgroundChromium,
             &|| {
                 asked.set(asked.get() + 1);
                 false
@@ -1834,6 +1875,25 @@ mod tests {
             capture.posted(),
             [
                 Posted::new("MouseMoved", PostRoute::SkyLight, 0),
+                Posted::new("LeftMouseDown", PostRoute::SkyLight, 0),
+                Posted::new("LeftMouseUp", PostRoute::SkyLight, 0),
+            ]
+        );
+        assert_eq!(capture.locations(), [AT; 3]);
+    }
+
+    #[test]
+    fn chromium_background_left_click_includes_offscreen_primer_through_skylight() {
+        let capture = Capture::start(true);
+        click(
+            in_window(),
+            PointerButton::Left,
+            PidClick::BackgroundChromium,
+        );
+        assert_eq!(
+            capture.posted(),
+            [
+                Posted::new("MouseMoved", PostRoute::SkyLight, 0),
                 // Off-screen primer pair that satisfies Chromium's activation gate.
                 Posted::new("LeftMouseDown", PostRoute::SkyLight, 0),
                 Posted::new("LeftMouseUp", PostRoute::SkyLight, 0),
@@ -1841,6 +1901,7 @@ mod tests {
                 Posted::new("LeftMouseUp", PostRoute::SkyLight, 0),
             ]
         );
+        assert_eq!(capture.locations(), [AT, OFF_SCREEN, OFF_SCREEN, AT, AT]);
     }
 
     #[test]
@@ -1848,6 +1909,17 @@ mod tests {
         let capture = Capture::start(false);
         click(in_window(), PointerButton::Left, PidClick::Background);
         let posted = capture.posted();
+        assert_eq!(posted.len(), 3);
+        assert!(posted.iter().all(|p| p.route == PostRoute::PublicPid));
+
+        drop(capture);
+        let chromium = Capture::start(false);
+        click(
+            in_window(),
+            PointerButton::Left,
+            PidClick::BackgroundChromium,
+        );
+        let posted = chromium.posted();
         assert_eq!(posted.len(), 5);
         assert!(posted.iter().all(|p| p.route == PostRoute::PublicPid));
     }

@@ -5,8 +5,7 @@
 //! Cua's issuer with the sealed-token compare-and-swap ([`FakeIssuer`]) and
 //! the account's pool keys ([`FakePool`]: a key per generation, a new
 //! generation when a device is revoked, which then gets no newer key; an
-//! AEAD bound to the associated data, from `ring`). The pool keys
-//! themselves are tested in `cua-spaces-cli` (`cloud_tokens`).
+//! AEAD bound to the associated data, from `ring`).
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;

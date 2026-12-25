@@ -10,14 +10,12 @@
 
 use cua_driver_contract::{
     ActionResult, ClickInput, ClipboardReadInput, ClipboardWriteInput, DragInput, EndSessionInput,
-    EndSessionOutput, GetAgentCursorStateInput, GetCursorPositionInput, GetDesktopStateInput,
-    GetScreenSizeInput, GetSessionInput, GetWindowStateInput, HotkeyInput, InvokeMenuInput,
-    ListAppsInput, ListAppsOutput, ListSessionsInput, ListSessionsOutput, ListWindowsInput,
-    ListWindowsOutput, MoveCursorInput, ParseVisualRegionsInput, PressKeyInput, ScrollInput,
-    SessionOutput, SetAgentCursorBadgeInput, SetAgentCursorEnabledInput, SetAgentCursorMotionInput,
-    SetAgentCursorThemeInput, SetWindowFrameInput, SnapshotImage, StartSessionInput,
-    StartSessionOutput, ToolInput, ToolOutput, TypeTextInput, VerifyStateInput, VerifyStateOutput,
-    WindowStateOutput,
+    EndSessionOutput, GetAgentCursorStateInput, GetDesktopStateInput, GetSessionInput,
+    GetWindowStateInput, InvokeMenuInput, ListAppsInput, ListAppsOutput, ListSessionsInput,
+    ListSessionsOutput, ListWindowsInput, ListWindowsOutput, ParseVisualRegionsInput,
+    PressKeyInput, ScrollInput, SessionOutput, SetAgentCursorInput, SetWindowFrameInput,
+    SnapshotImage, StartSessionInput, StartSessionOutput, ToolInput, ToolOutput, TypeTextInput,
+    VerifyStateInput, VerifyStateOutput, WindowStateOutput,
 };
 use cua_driver_core::daemon::{
     is_daemon_listening, request_daemon_metadata, send_request, DaemonClientKind, DaemonMetadata,
@@ -356,17 +354,12 @@ impl DaemonBackend {
         // result from an earlier process generation.
         let socket_path = self.socket_path.clone();
         let request_path = socket_path.clone();
-        let metadata = tokio::task::spawn_blocking(move || request_daemon_metadata(&request_path))
+        let reply = tokio::task::spawn_blocking(move || request_daemon_metadata(&request_path))
             .await
             .map_err(|error| DriverError::Protocol {
                 reason: format!("daemon compatibility task failed: {error}"),
-            })?
-            .map_err(|error| DriverError::Transport {
-                socket_path,
-                reason: error.to_string(),
             })?;
-        validate_daemon_metadata(&metadata)?;
-        Ok(metadata)
+        check_daemon_metadata(&socket_path, reply)
     }
 }
 
@@ -382,6 +375,21 @@ impl Drop for DaemonBackend {
         };
         let _ = send_request(&self.socket_path, &request);
     }
+}
+
+/// Accept a daemon's answer to a metadata request only when it speaks this
+/// SDK's exact contract. For the CLI, which asks over its own connection.
+#[doc(hidden)]
+pub fn check_daemon_metadata(
+    socket_path: &str,
+    reply: Result<DaemonMetadata, impl std::fmt::Display>,
+) -> Result<DaemonMetadata, DriverError> {
+    let metadata = reply.map_err(|error| DriverError::Transport {
+        socket_path: socket_path.to_owned(),
+        reason: error.to_string(),
+    })?;
+    validate_daemon_metadata(&metadata)?;
+    Ok(metadata)
 }
 
 fn validate_daemon_metadata(metadata: &DaemonMetadata) -> Result<(), DriverError> {
@@ -627,11 +635,14 @@ pub struct PrivateWorkerOptions {
 pub struct DriverHostOptions {
     pub cursor: cursor_overlay::CursorConfig,
     /// The runtime owner is the embedding/direct host, so macOS permission
-    /// checks are status-only and the host owns all request/restart UX.
+    /// checks are status-only (the host owns all request/restart UX) and
+    /// Windows `check_permissions.source` attributes the call to `host` rather
+    /// than the standalone `cua-driver serve` daemon.
     pub host_owns_permission_ux: bool,
-    /// Advisory host identity shown in macOS permission diagnostics. It never
-    /// grants authority and is carried as immutable runtime configuration so
-    /// private workers do not mutate process-global environment state.
+    /// Advisory host identity shown in `check_permissions.source` diagnostics.
+    /// It never grants authority and is carried as immutable runtime
+    /// configuration so private workers do not mutate process-global
+    /// environment state.
     pub host_bundle_id: Option<String>,
     pub prepare_desktop_environment: bool,
     /// Temporary compatibility hook for daemon-only administrative tools.
@@ -667,11 +678,8 @@ macro_rules! desktop_tool_methods {
     ($callback:ident) => {
         $callback! {
             get_desktop_state: GetDesktopStateInput,
-            get_screen_size: GetScreenSizeInput,
-            get_cursor_position: GetCursorPositionInput,
             verify_state: VerifyStateInput,
             parse_visual_regions: ParseVisualRegionsInput,
-            move_cursor: MoveCursorInput,
             set_window_frame: SetWindowFrameInput,
             invoke_menu: InvokeMenuInput,
             drag: DragInput,
@@ -680,11 +688,7 @@ macro_rules! desktop_tool_methods {
             clipboard_write: ClipboardWriteInput,
             type_text: TypeTextInput,
             press_key: PressKeyInput,
-            hotkey: HotkeyInput,
-            set_agent_cursor_enabled: SetAgentCursorEnabledInput,
-            set_agent_cursor_motion: SetAgentCursorMotionInput,
-            set_agent_cursor_theme: SetAgentCursorThemeInput,
-            set_agent_cursor_badge: SetAgentCursorBadgeInput,
+            set_agent_cursor: SetAgentCursorInput,
             get_agent_cursor_state: GetAgentCursorStateInput,
         }
     };
@@ -1398,7 +1402,14 @@ impl CuaDriver {
     /// Canonical tool inventory for MCP and other protocol adapters.
     pub async fn list_tools_json(&self) -> Result<String, DriverError> {
         let result = match &self.backend {
-            DriverBackend::Embedded(runtime) => runtime.tools_list()?,
+            DriverBackend::Embedded(runtime) => {
+                let runtime = runtime.clone();
+                tokio::task::spawn_blocking(move || runtime.tools_list())
+                    .await
+                    .map_err(|error| DriverError::Protocol {
+                        reason: format!("list task failed: {error}"),
+                    })??
+            }
             DriverBackend::PrivateWorker(worker) => worker.list_tools().await?,
             DriverBackend::Remote(remote) => remote.list_tools().await?,
             DriverBackend::Daemon(daemon) => {
@@ -2145,13 +2156,16 @@ mod tests {
             .unwrap();
         let (screen, desktop, trusted_screen, trusted_desktop) = runtime.block_on(async {
             let screen = driver
-                .get_screen_size(GetScreenSizeInput {
+                .get_desktop_state(GetDesktopStateInput {
+                    metadata_only: Some(cua_driver_contract::DesktopMetadata::Display),
                     session: Some("dpi-embedded-abi".into()),
+                    ..Default::default()
                 })
                 .await
                 .unwrap();
             let desktop = driver
                 .get_desktop_state(GetDesktopStateInput {
+                    metadata_only: None,
                     session: Some("dpi-embedded-abi".into()),
                     screenshot_out_file: Some(output.to_string_lossy().into_owned()),
                     max_image_dimension: None,
@@ -2160,8 +2174,8 @@ mod tests {
                 .unwrap();
             let trusted_screen = driver
                 .call_tool_from_trusted_adapter(
-                    "get_screen_size",
-                    serde_json::json!({"session": "dpi-embedded-abi"}),
+                    "get_desktop_state",
+                    serde_json::json!({"session": "dpi-embedded-abi","metadata_only":"display"}),
                 )
                 .await
                 .unwrap();
@@ -2179,7 +2193,11 @@ mod tests {
             (screen, desktop, trusted_screen, trusted_desktop)
         });
 
-        assert!(!screen.is_error, "get_screen_size failed: {}", screen.text);
+        assert!(
+            !screen.is_error,
+            "get_desktop_state failed: {}",
+            screen.text
+        );
         assert!(
             !desktop.is_error,
             "get_desktop_state failed: {}",
@@ -2205,7 +2223,7 @@ mod tests {
 
         assert!(
             !trusted_screen.is_error,
-            "trusted-adapter get_screen_size failed: {}",
+            "trusted-adapter get_desktop_state failed: {}",
             trusted_screen.text
         );
         assert!(
@@ -2314,7 +2332,6 @@ mod tests {
         assert!(events[0].refusal_code.is_none());
     }
 
-    #[cfg(target_os = "macos")]
     fn configured_unrestricted_driver() -> Arc<CuaDriver> {
         CuaDriver::create_configured(ConfiguredDriverOptions {
             authorization: RuntimeAuthorizationOptions {
@@ -3059,6 +3076,7 @@ mod tests {
             CuaDriver::connect_with_client_kind(Some(socket), SdkClientKind::Python).unwrap();
         let result = driver
             .get_desktop_state(GetDesktopStateInput {
+                metadata_only: None,
                 session: Some("run-1".into()),
                 screenshot_out_file: None,
                 max_image_dimension: None,
@@ -3194,7 +3212,7 @@ mod tests {
     #[test]
     fn result_normalization_rejects_an_unsubstantiated_confirmation() {
         let error = normalize_result(
-            "browser_click",
+            "click",
             serde_json::json!({
                 "content": [{"type": "text", "text": "claimed success"}],
                 "structuredContent": {
@@ -3538,9 +3556,8 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn direct_macos_runtime_reports_cursor_overlay_facility_unavailable() {
+    async fn direct_runtime_reports_cursor_overlay_facility_unavailable() {
         let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.lock().await;
         // This test is about the unavailable host-owned cursor facility, not
         // protected input admission. Use an explicitly acknowledged
@@ -3548,16 +3565,18 @@ mod tests {
         let driver = configured_unrestricted_driver();
         for (tool, arguments) in [
             (
-                "set_agent_cursor_enabled",
+                "set_agent_cursor",
                 serde_json::json!({"enabled": true, "session": "direct-test"}),
             ),
             (
                 "get_agent_cursor_state",
                 serde_json::json!({"session": "direct-test"}),
             ),
+            #[cfg(target_os = "macos")]
             (
-                "move_cursor",
+                "click",
                 serde_json::json!({
+                    "button": "none",
                     "x": 10,
                     "y": 20,
                     "scope": "window",
@@ -3575,7 +3594,25 @@ mod tests {
                 Some("facility_unavailable"),
                 "{tool} returned the wrong structured refusal"
             );
+            let structured: Value =
+                serde_json::from_str(result.structured_json.as_deref().unwrap()).unwrap();
+            assert_eq!(
+                structured["refusal"]["facility"],
+                format!("{}_cursor_overlay", std::env::consts::OS)
+            );
+            assert_eq!(
+                structured["refusal"]["reason"], "not_enabled_by_host",
+                "{tool} returned unexpected refusal reason: {structured}"
+            );
         }
+        driver.shutdown().await.unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn direct_macos_runtime_leaves_capture_permission_to_the_host() {
+        let _runtime_test = crate::runtime::TEST_RUNTIME_LOCK.lock().await;
+        let driver = configured_unrestricted_driver();
         let permissions = driver
             .call_tool(
                 "check_permissions".into(),

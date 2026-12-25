@@ -10,16 +10,15 @@
 //! optional coordination mechanism inside the same trusted namespace.
 
 use crate::protocol::ToolResult;
-use crate::tool::{Tool, ToolDef};
+use crate::tool::{ToolDef, ToolRegistry};
 use crate::tool_args::parse_typed_input;
-use async_trait::async_trait;
 use cua_driver_contract::{
     CursorMotionStyle, EndSessionInput, GetSessionInput, ListSessionsInput, ListSessionsOutput,
     SessionClientKindOutput, SessionLifecycleState, SessionOutput, SessionTransportOutput,
     StartSessionInput,
 };
 use serde_json::{json, Value};
-use std::sync::OnceLock;
+use std::future::ready;
 
 /// Resolve the runtime-private lifecycle id injected at the trusted registry
 /// boundary. An explicit public label wins; otherwise the transport lease's
@@ -144,233 +143,199 @@ fn invalid_cursor_motion(args: &Value) -> Option<ToolResult> {
 
 // ── start_session ─────────────────────────────────────────────────────────────
 
-pub struct StartSessionTool;
-
-static START_DEF: OnceLock<ToolDef> = OnceLock::new();
-
-#[async_trait]
-impl Tool for StartSessionTool {
-    fn def(&self) -> &ToolDef {
-        START_DEF.get_or_init(|| session_tool_def("start_session"))
+fn start_session(args: Value) -> ToolResult {
+    let Some(id) = session_id_of(&args) else {
+        return ToolResult::error("start_session requires an authenticated transport lease or a non-empty `session` label.");
+    };
+    if let Some(error) = invalid_cursor_motion(&args) {
+        return error;
     }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
-        let Some(id) = session_id_of(&args) else {
-            return ToolResult::error("start_session requires an authenticated transport lease or a non-empty `session` label.");
-        };
-        if let Some(error) = invalid_cursor_motion(&args) {
-            return error;
+    let input = match parse_typed_input::<StartSessionInput>("start_session", args.clone()) {
+        Ok(input) => input,
+        Err(result) => return result,
+    };
+    let public_label = public_label_of(&args);
+    let owner = owner_transport_of(&args, &id);
+    let (transport, client_kind) = crate::session::infer_transport_metadata(&owner);
+    // Tombstone removal and owner binding are one atomic lifecycle
+    // transition. A guessed public label cannot be claimed in the gap
+    // between revival and activation.
+    let revived = match crate::session::activate_or_revive_session_for_owner(
+        &id,
+        public_label.as_deref(),
+        &owner,
+        public_label.is_none(),
+        transport,
+        client_kind,
+        lifecycle_idle_ttl_of(&args),
+    ) {
+        Ok(revived) => revived,
+        Err(crate::session::DispatchRefusal::OwnedByOtherTransport(holder)) => {
+            return crate::tool::session_owned_by_other_transport_refusal(
+                public_label.as_deref(),
+                holder,
+            );
         }
-        let input = match parse_typed_input::<StartSessionInput>("start_session", args.clone()) {
-            Ok(input) => input,
-            Err(result) => return result,
-        };
-        let public_label = public_label_of(&args);
-        let owner = owner_transport_of(&args, &id);
-        let (transport, client_kind) = crate::session::infer_transport_metadata(&owner);
-        // Tombstone removal and owner binding are one atomic lifecycle
-        // transition. A guessed public label cannot be claimed in the gap
-        // between revival and activation.
-        let revived = match crate::session::activate_or_revive_session_for_owner(
-            &id,
-            public_label.as_deref(),
-            &owner,
-            public_label.is_none(),
-            transport,
-            client_kind,
-            lifecycle_idle_ttl_of(&args),
-        ) {
-            Ok(revived) => revived,
-            Err(crate::session::DispatchRefusal::OwnedByOtherTransport(holder)) => {
-                return crate::tool::session_owned_by_other_transport_refusal(
-                    public_label.as_deref(),
-                    holder,
-                );
-            }
-            Err(_) => {
-                return ToolResult::error("session is not available to this transport")
-                    .with_structured(json!({ "code": "session_unavailable" }));
-            }
-        };
-        // Clear platform overlay tombstones only after successful revival.
-        if revived {
-            crate::session::fire_session_revive_for_owner(&id, &owner);
+        Err(_) => {
+            return ToolResult::error("session is not available to this transport")
+                .with_structured(json!({ "code": "session_unavailable" }));
         }
-        let structured = serde_json::to_value(cua_driver_contract::StartSessionOutput {
-            state: cua_driver_contract::SessionStateOutput {
-                session: response_session_label(&args, &id),
-            },
-            active: true,
-            revived,
-            cursor_motion: input.cursor_motion.clone(),
-            cursor_badge: input.cursor_badge.clone(),
-        })
-        .expect("start_session output serializes");
-        ToolResult::text(format!(
-            "✅ Session '{}' is active.",
-            public_label.as_deref().unwrap_or("implicit")
-        ))
-        .with_structured(structured)
+    };
+    // Clear platform overlay tombstones only after successful revival.
+    if revived {
+        crate::session::fire_session_revive_for_owner(&id, &owner);
     }
+    let structured = serde_json::to_value(cua_driver_contract::StartSessionOutput {
+        state: cua_driver_contract::SessionStateOutput {
+            session: response_session_label(&args, &id),
+        },
+        active: true,
+        revived,
+        cursor_motion: input.cursor_motion.clone(),
+        cursor_badge: input.cursor_badge.clone(),
+    })
+    .expect("start_session output serializes");
+    ToolResult::text(format!(
+        "✅ Session '{}' is active.",
+        public_label.as_deref().unwrap_or("implicit")
+    ))
+    .with_structured(structured)
 }
 
 // ── get_session / list_sessions ─────────────────────────────────────────────
 
-pub struct GetSessionTool;
-
-static GET_DEF: OnceLock<ToolDef> = OnceLock::new();
-
-#[async_trait]
-impl Tool for GetSessionTool {
-    fn def(&self) -> &ToolDef {
-        GET_DEF.get_or_init(|| session_tool_def("get_session"))
+fn get_session(args: Value) -> ToolResult {
+    if let Err(result) = parse_typed_input::<GetSessionInput>("get_session", args.clone()) {
+        return result;
     }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
-        if let Err(result) = parse_typed_input::<GetSessionInput>("get_session", args.clone()) {
-            return result;
-        }
-        let Some(id) = session_id_of(&args) else {
-            return ToolResult::error("no implicit session is attached to this transport")
-                .with_structured(json!({ "code": "session_not_started" }));
-        };
-        let owner = owner_transport_of(&args, &id);
-        let Some(snapshot) =
-            crate::session::session_snapshot(&id, &owner, crate::session::DEFAULT_SESSION_IDLE_TTL)
-        else {
-            return ToolResult::error("session is not visible to this transport")
-                .with_structured(json!({ "code": "session_not_started" }));
-        };
-        let output = lifecycle_output(snapshot);
-        ToolResult::text("Session is active.")
-            .with_structured(serde_json::to_value(output).expect("get_session output serializes"))
-    }
+    let Some(id) = session_id_of(&args) else {
+        return ToolResult::error("no implicit session is attached to this transport")
+            .with_structured(json!({ "code": "session_not_started" }));
+    };
+    let owner = owner_transport_of(&args, &id);
+    let Some(snapshot) =
+        crate::session::session_snapshot(&id, &owner, crate::session::DEFAULT_SESSION_IDLE_TTL)
+    else {
+        return ToolResult::error("session is not visible to this transport")
+            .with_structured(json!({ "code": "session_not_started" }));
+    };
+    let output = lifecycle_output(snapshot);
+    ToolResult::text("Session is active.")
+        .with_structured(serde_json::to_value(output).expect("get_session output serializes"))
 }
 
-pub struct ListSessionsTool;
-
-static LIST_DEF: OnceLock<ToolDef> = OnceLock::new();
-
-#[async_trait]
-impl Tool for ListSessionsTool {
-    fn def(&self) -> &ToolDef {
-        LIST_DEF.get_or_init(|| session_tool_def("list_sessions"))
+fn list_sessions(args: Value) -> ToolResult {
+    let input = match parse_typed_input::<ListSessionsInput>("list_sessions", args.clone()) {
+        Ok(input) => input,
+        Err(result) => return result,
+    };
+    let Some(owner) = args
+        .get("_transport_session_id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+    else {
+        return ToolResult::error("list_sessions requires an authenticated transport lease")
+            .with_structured(json!({ "code": "transport_lease_required" }));
+    };
+    let limit = input.limit.unwrap_or(50);
+    if limit == 0 || limit > 100 {
+        return ToolResult::error("list_sessions.limit must be from 1 to 100")
+            .with_structured(json!({ "code": "invalid_limit" }));
     }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
-        let input = match parse_typed_input::<ListSessionsInput>("list_sessions", args.clone()) {
-            Ok(input) => input,
-            Err(result) => return result,
-        };
-        let Some(owner) = args
-            .get("_transport_session_id")
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-        else {
-            return ToolResult::error("list_sessions requires an authenticated transport lease")
-                .with_structured(json!({ "code": "transport_lease_required" }));
-        };
-        let limit = input.limit.unwrap_or(50);
-        if limit == 0 || limit > 100 {
-            return ToolResult::error("list_sessions.limit must be from 1 to 100")
-                .with_structured(json!({ "code": "invalid_limit" }));
-        }
-        let offset = match input.cursor.as_deref() {
-            None => 0,
-            Some(cursor) => match cursor
-                .strip_prefix("o:")
-                .and_then(|v| v.parse::<usize>().ok())
-            {
-                Some(offset) => offset,
-                None => {
-                    return ToolResult::error("list_sessions.cursor is invalid")
-                        .with_structured(json!({ "code": "invalid_cursor" }))
-                }
-            },
-        };
-        let sessions =
-            crate::session::list_session_snapshots(owner, crate::session::DEFAULT_SESSION_IDLE_TTL);
-        let end = (offset + limit as usize).min(sessions.len());
-        let page = sessions
-            .get(offset..end)
-            .unwrap_or_default()
-            .iter()
-            .cloned()
-            .map(lifecycle_output)
-            .collect::<Vec<_>>();
-        let output = ListSessionsOutput {
-            sessions: page,
-            next_cursor: (end < sessions.len()).then(|| format!("o:{end}")),
-        };
-        ToolResult::text(format!("{} visible session(s).", output.sessions.len()))
-            .with_structured(serde_json::to_value(output).expect("list_sessions output serializes"))
-    }
+    let offset = match input.cursor.as_deref() {
+        None => 0,
+        Some(cursor) => match cursor
+            .strip_prefix("o:")
+            .and_then(|v| v.parse::<usize>().ok())
+        {
+            Some(offset) => offset,
+            None => {
+                return ToolResult::error("list_sessions.cursor is invalid")
+                    .with_structured(json!({ "code": "invalid_cursor" }))
+            }
+        },
+    };
+    let sessions =
+        crate::session::list_session_snapshots(owner, crate::session::DEFAULT_SESSION_IDLE_TTL);
+    let end = (offset + limit as usize).min(sessions.len());
+    let page = sessions
+        .get(offset..end)
+        .unwrap_or_default()
+        .iter()
+        .cloned()
+        .map(lifecycle_output)
+        .collect::<Vec<_>>();
+    let output = ListSessionsOutput {
+        sessions: page,
+        next_cursor: (end < sessions.len()).then(|| format!("o:{end}")),
+    };
+    ToolResult::text(format!("{} visible session(s).", output.sessions.len()))
+        .with_structured(serde_json::to_value(output).expect("list_sessions output serializes"))
 }
 
 // ── end_session ───────────────────────────────────────────────────────────────
 
-pub struct EndSessionTool;
-
-static END_DEF: OnceLock<ToolDef> = OnceLock::new();
-
-#[async_trait]
-impl Tool for EndSessionTool {
-    fn def(&self) -> &ToolDef {
-        END_DEF.get_or_init(|| session_tool_def("end_session"))
+fn end_session(args: Value) -> ToolResult {
+    let Some(id) = session_id_of(&args) else {
+        return ToolResult::error(
+            "end_session requires an attached implicit session or a non-empty `session` label.",
+        );
+    };
+    if let Err(result) = parse_typed_input::<EndSessionInput>("end_session", args.clone()) {
+        return result;
     }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
-        let Some(id) = session_id_of(&args) else {
-            return ToolResult::error(
-                "end_session requires an attached implicit session or a non-empty `session` label.",
-            );
-        };
-        if let Err(result) = parse_typed_input::<EndSessionInput>("end_session", args.clone()) {
-            return result;
-        }
-        let owner = owner_transport_of(&args, &id);
-        let owned = crate::session::end_session_for_owner(&id, &owner);
-        if owned {
-            let cleanup = if crate::session::is_session_ended(&id) {
-                crate::session::session_cleanup_status(&id)
-            } else {
-                crate::session::SessionCleanupReport {
-                    complete: false,
-                    in_progress: true,
-                    failures: Vec::new(),
-                }
-            };
-            if !cleanup.complete {
-                return ToolResult::error(if cleanup.in_progress {
-                    "Session is ending after its in-flight action completes; retry end_session for final cleanup status."
-                } else {
-                    "Session ended, but one or more cleanup hooks failed; retry end_session."
-                })
-                .with_structured(json!({
-                    "code": if cleanup.in_progress { "session_cleanup_pending" } else { "session_cleanup_partial" },
-                    "session": public_label_of(&args)
-                        .unwrap_or_else(|| crate::session::public_session_label(&id).to_owned()),
-                    "cleanup_complete": false,
-                    "cleanup_in_progress": cleanup.in_progress,
-                    // Hook names are stable, non-sensitive categories. Keep
-                    // implementation errors private because adapters may
-                    // include local paths or platform details in them.
-                    "failed_hooks": cleanup.failures.into_iter().map(|failure| json!({
-                        "hook": failure.hook,
-                        "error": "cleanup failed",
-                    })).collect::<Vec<_>>(),
-                }));
+    let owner = owner_transport_of(&args, &id);
+    let owned = crate::session::end_session_for_owner(&id, &owner);
+    if owned {
+        let cleanup = if crate::session::is_session_ended(&id) {
+            crate::session::session_cleanup_status(&id)
+        } else {
+            crate::session::SessionCleanupReport {
+                complete: false,
+                in_progress: true,
+                failures: Vec::new(),
             }
-        }
-        let response_label = response_session_label(&args, &id);
-        ToolResult::text(format!("✅ Session '{response_label}' ended.")).with_structured(
-            serde_json::to_value(cua_driver_contract::EndSessionOutput {
-                session: response_label,
-                active: false,
+        };
+        if !cleanup.complete {
+            return ToolResult::error(if cleanup.in_progress {
+                "Session is ending after its in-flight action completes; retry end_session for final cleanup status."
+            } else {
+                "Session ended, but one or more cleanup hooks failed; retry end_session."
             })
-            .expect("end_session output serializes"),
-        )
+            .with_structured(json!({
+                "code": if cleanup.in_progress { "session_cleanup_pending" } else { "session_cleanup_partial" },
+                "session": public_label_of(&args)
+                    .unwrap_or_else(|| crate::session::public_session_label(&id).to_owned()),
+                "cleanup_complete": false,
+                "cleanup_in_progress": cleanup.in_progress,
+                // Hook names are stable, non-sensitive categories. Keep
+                // implementation errors private because adapters may
+                // include local paths or platform details in them.
+                "failed_hooks": cleanup.failures.into_iter().map(|failure| json!({
+                    "hook": failure.hook,
+                    "error": "cleanup failed",
+                })).collect::<Vec<_>>(),
+            }));
+        }
     }
+    let response_label = response_session_label(&args, &id);
+    ToolResult::text(format!("✅ Session '{response_label}' ended.")).with_structured(
+        serde_json::to_value(cua_driver_contract::EndSessionOutput {
+            session: response_label,
+            active: false,
+        })
+        .expect("end_session output serializes"),
+    )
+}
+
+pub(crate) fn register(registry: &mut ToolRegistry) {
+    let mut add = |name, run: fn(Value) -> ToolResult| {
+        registry.register_handler(session_tool_def(name), move |args| ready(run(args)));
+    };
+    add("start_session", start_session);
+    add("get_session", get_session);
+    add("list_sessions", list_sessions);
+    add("end_session", end_session);
 }
 
 fn session_tool_def(name: &str) -> ToolDef {
@@ -410,83 +375,72 @@ mod tests {
         assert_eq!(session_id_of(&json!({ "session": "default" })), None);
     }
 
-    #[tokio::test]
-    async fn start_session_echoes_cursor_motion() {
+    #[test]
+    fn start_session_echoes_cursor_motion() {
         let id = format!("session-tool-motion-{}", std::process::id());
-        let result = StartSessionTool
-            .invoke(json!({
-                "session": id,
-                "cursor_motion": {"style": "magnetic", "timing": "fitts", "effects": {"trail": true}}
-            }))
-            .await;
+        let result = start_session(json!({
+            "session": id,
+            "cursor_motion": {"style": "magnetic", "timing": "fitts", "effects": {"trail": true}}
+        }));
         assert_ne!(result.is_error, Some(true));
         let structured = result.structured_content.as_ref().unwrap();
         assert_eq!(structured["cursor_motion"]["style"], "magnetic");
         assert_eq!(structured["cursor_motion"]["timing"], "fitts");
         assert_eq!(structured["cursor_motion"]["effects"]["trail"], "on");
-        EndSessionTool.invoke(json!({"session": id})).await;
+        end_session(json!({"session": id}));
 
         // Optional: absent unless the call set it.
         let plain_id = format!("session-tool-no-motion-{}", std::process::id());
-        let plain = StartSessionTool.invoke(json!({"session": plain_id})).await;
+        let plain = start_session(json!({"session": plain_id}));
         assert!(plain
             .structured_content
             .as_ref()
             .unwrap()
             .get("cursor_motion")
             .is_none());
-        EndSessionTool.invoke(json!({"session": plain_id})).await;
+        end_session(json!({"session": plain_id}));
     }
 
-    #[tokio::test]
-    async fn start_session_rejects_unknown_cursor_motion_with_allowed_values() {
+    #[test]
+    fn start_session_rejects_unknown_cursor_motion_with_allowed_values() {
         let id = format!("session-tool-bad-motion-{}", std::process::id());
-        let bad_style = StartSessionTool
-            .invoke(json!({"session": id, "cursor_motion": {"style": "wobble"}}))
-            .await;
+        let bad_style = start_session(json!({"session": id, "cursor_motion": {"style": "wobble"}}));
         assert_eq!(bad_style.is_error, Some(true));
         assert_eq!(result_code(&bad_style), Some("invalid_cursor_motion"));
         let message = format!("{:?}", bad_style.content);
         for style in CursorMotionStyle::ALL {
             assert!(message.contains(style.as_str()), "{message}");
         }
-        let bad_timing = StartSessionTool
-            .invoke(json!({"session": id, "cursor_motion": {"timing": "slow"}}))
-            .await;
+        let bad_timing = start_session(json!({"session": id, "cursor_motion": {"timing": "slow"}}));
         assert_eq!(result_code(&bad_timing), Some("invalid_cursor_motion"));
-        let bad_effect = StartSessionTool
-            .invoke(json!({"session": id, "cursor_motion": {"effects": {"sparkle": true}}}))
-            .await;
+        let bad_effect =
+            start_session(json!({"session": id, "cursor_motion": {"effects": {"sparkle": true}}}));
         assert_eq!(bad_effect.is_error, Some(true));
         // Nothing was started by a rejected call.
         assert!(!crate::session::has_session_activity(&id));
     }
 
-    #[tokio::test]
-    async fn implicit_start_does_not_expose_its_private_transport_identity() {
+    #[test]
+    fn implicit_start_does_not_expose_its_private_transport_identity() {
         let id = format!("private-implicit-session-{}", std::process::id());
         let owner = format!("private-transport-{}", std::process::id());
-        let result = StartSessionTool
-            .invoke(json!({
-                "_session_id": id.clone(),
-                "_transport_session_id": owner.clone(),
-            }))
-            .await;
+        let result = start_session(json!({
+            "_session_id": id.clone(),
+            "_transport_session_id": owner.clone(),
+        }));
         assert_ne!(result.is_error, Some(true));
         let structured = result.structured_content.as_ref().unwrap();
         assert_eq!(structured["session"], "implicit");
         let encoded = serde_json::to_string(structured).unwrap();
         assert!(!encoded.contains(&owner));
-        EndSessionTool
-            .invoke(json!({
-                "_session_id": id,
-                "_transport_session_id": owner,
-            }))
-            .await;
+        end_session(json!({
+            "_session_id": id,
+            "_transport_session_id": owner,
+        }));
     }
 
-    #[tokio::test]
-    async fn successful_explicit_revival_notifies_session_owned_subsystems_once() {
+    #[test]
+    fn successful_explicit_revival_notifies_session_owned_subsystems_once() {
         let id = format!("session-tool-revive-hook-{}", std::process::id());
         let notifications = Arc::new(AtomicUsize::new(0));
         let observed_id = id.clone();
@@ -496,14 +450,12 @@ mod tests {
                 notifications_for_hook.fetch_add(1, Ordering::SeqCst);
             }
         });
-        let start = StartSessionTool;
-
-        let fresh = start.invoke(json!({"session": id})).await;
+        let fresh = start_session(json!({"session": id}));
         assert_ne!(fresh.is_error, Some(true));
         assert_eq!(notifications.load(Ordering::SeqCst), 0);
 
-        EndSessionTool.invoke(json!({"session": id})).await;
-        let revived = start.invoke(json!({"session": id})).await;
+        end_session(json!({"session": id}));
+        let revived = start_session(json!({"session": id}));
         assert_ne!(revived.is_error, Some(true));
         assert_eq!(
             revived.structured_content.as_ref().unwrap()["revived"],
@@ -511,14 +463,14 @@ mod tests {
         );
         assert_eq!(notifications.load(Ordering::SeqCst), 1);
 
-        let idempotent = start.invoke(json!({"session": id})).await;
+        let idempotent = start_session(json!({"session": id}));
         assert_ne!(idempotent.is_error, Some(true));
         assert_eq!(notifications.load(Ordering::SeqCst), 1);
-        EndSessionTool.invoke(json!({"session": id})).await;
+        end_session(json!({"session": id}));
     }
 
-    #[tokio::test]
-    async fn cleanup_failure_response_redacts_adapter_error_details() {
+    #[test]
+    fn cleanup_failure_response_redacts_adapter_error_details() {
         let id = format!("session-tool-cleanup-redaction-{}", std::process::id());
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_for_hook = calls.clone();
@@ -536,25 +488,25 @@ mod tests {
                 }
             });
 
-        let started = StartSessionTool.invoke(json!({"session": id})).await;
+        let started = start_session(json!({"session": id}));
         assert_ne!(started.is_error, Some(true));
-        let ended = EndSessionTool.invoke(json!({"session": id})).await;
+        let ended = end_session(json!({"session": id}));
         assert_eq!(ended.is_error, Some(true));
         assert_eq!(result_code(&ended), Some("session_cleanup_partial"));
         let encoded = serde_json::to_string(&ended.structured_content).unwrap();
         assert!(encoded.contains("cleanup failed"));
         assert!(!encoded.contains("/Users/private"));
 
-        let second = EndSessionTool.invoke(json!({"session": id})).await;
+        let second = end_session(json!({"session": id}));
         assert_eq!(second.is_error, Some(true));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
-        let third = EndSessionTool.invoke(json!({"session": id})).await;
+        let third = end_session(json!({"session": id}));
         assert_ne!(third.is_error, Some(true));
         assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 
-    #[tokio::test]
-    async fn lifecycle_tools_do_not_expose_or_mutate_foreign_transport_sessions() {
+    #[test]
+    fn lifecycle_tools_do_not_expose_or_mutate_foreign_transport_sessions() {
         let id = format!("session-tool-owner-scope-{}", std::process::id());
         let owner_a = format!("http-owner-a-{}", std::process::id());
         let owner_b = format!("http-owner-b-{}", std::process::id());
@@ -563,7 +515,7 @@ mod tests {
             "_public_session_label": "shared-label",
             "_transport_session_id": owner_a,
         });
-        let started = StartSessionTool.invoke(owned_args.clone()).await;
+        let started = start_session(owned_args.clone());
         assert_ne!(started.is_error, Some(true));
 
         let foreign = json!({
@@ -571,19 +523,17 @@ mod tests {
             "_public_session_label": "shared-label",
             "_transport_session_id": owner_b
         });
-        let get = GetSessionTool.invoke(foreign.clone()).await;
+        let get = get_session(foreign.clone());
         assert_eq!(get.is_error, Some(true));
         assert_eq!(result_code(&get), Some("session_not_started"));
 
-        let list = ListSessionsTool
-            .invoke(json!({"_transport_session_id": owner_b}))
-            .await;
+        let list = list_sessions(json!({"_transport_session_id": owner_b}));
         assert_eq!(
             list.structured_content.as_ref().unwrap()["sessions"],
             json!([])
         );
 
-        let ended = EndSessionTool.invoke(foreign.clone()).await;
+        let ended = end_session(foreign.clone());
         assert_ne!(ended.is_error, Some(true), "end remains non-enumerating");
         assert!(crate::session::session_snapshot(
             &id,
@@ -592,13 +542,13 @@ mod tests {
         )
         .is_some());
 
-        let stolen = StartSessionTool.invoke(foreign).await;
+        let stolen = start_session(foreign);
         assert_eq!(stolen.is_error, Some(true));
         assert_eq!(
             stolen.structured_content.as_ref().unwrap()["refusal"]["code"],
             "session_owned_by_other_transport"
         );
 
-        EndSessionTool.invoke(owned_args).await;
+        end_session(owned_args);
     }
 }

@@ -1,3 +1,4 @@
+import { FIXTURE_ACTION } from './sources.js';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
@@ -29,9 +30,9 @@ function snapshot(value: string | null = null) {
   return {
     target_id: 'target',
     tab_id: 'tab',
-    refs: [
-      { role: 'textbox', name: 'verification value', ref: 'p1:0', value },
-      { role: 'button', name: 'Submit', ref: 'p1:1' },
+    controls: [
+      { role: 'textbox', name: 'verification value', objectId: 'p1:0', value },
+      { role: 'button', name: 'Submit', objectId: 'p1:1' },
     ],
   };
 }
@@ -43,7 +44,7 @@ function fixture(name: string): any {
 test('mock types before submitting', () => {
   const candidates = buildCandidates(snapshot(), 'expected');
   assert.equal(chooseMock(candidates).choice, 'type-verification-value');
-  assert.equal(candidates[0].arguments.ref, 'p1:0');
+  assert.equal((candidates[0].arguments.params as { objectId: string }).objectId, 'p1:0');
 });
 
 test('mock submits once the value matches', () => {
@@ -62,16 +63,22 @@ test('selected id resolves to the original immutable candidate arguments', () =>
   assert.deepEqual(selected.arguments, {
     target_id: 'target',
     tab_id: 'tab',
-    ref: 'p1:0',
-    text: 'expected',
-    replace: true,
+    method: 'Runtime.callFunctionOn',
+    params: {
+      objectId: 'p1:0',
+      functionDeclaration: FIXTURE_ACTION,
+      arguments: [{ value: 'expected' }],
+    },
   });
-  assert.throws(() => Object.assign(selected.arguments, { ref: 'changed' }));
+  assert.throws(() => Object.assign(selected.arguments.params as object, { objectId: 'changed' }));
   assert.throws(() => Object.assign(selected, { captureId: 'changed' }));
 });
 
 test('reserved candidates are always available', () => {
-  const candidates = buildCandidates({ target_id: 'target', tab_id: 'tab', refs: [] }, 'expected');
+  const candidates = buildCandidates(
+    { target_id: 'target', tab_id: 'tab', controls: [] },
+    'expected'
+  );
   assert.deepEqual(
     candidates.map((candidate) => candidate.id),
     ['reobserve', 'abstain']
@@ -84,7 +91,7 @@ test('visual fixture builds a candidate without claiming interactivity', () => {
   payload.regions[0].interactive = false;
   const visual = parseVisualRegions(payload, 'capture-submit', 7, 9);
   const page = snapshot('expected');
-  page.refs = page.refs.slice(0, 1);
+  page.controls = page.controls.slice(0, 1);
   const selected = validateChoice(
     'submit-form',
     buildCandidates(page, 'expected', visual, true),
@@ -112,7 +119,7 @@ test('Retina affine mapping keeps the original screenshot point (#4289)', () => 
   const visual = parseVisualRegions(payload, 'capture-submit', 7, 9);
   assert.deepEqual(visual.screenshotToAction, [0.5, 0, 0, 0.5, 100, 200]);
   const page = snapshot('expected');
-  page.refs = page.refs.slice(0, 1);
+  page.controls = page.controls.slice(0, 1);
   const selected = validateChoice(
     'submit-form',
     buildCandidates(page, 'expected', visual, true),
@@ -189,11 +196,11 @@ test('submit path depends on the DOM button ref', () => {
   );
   const withRef = buildCandidates(snapshot('expected'), 'expected', visual, true);
   assert.equal(withRef[0].id, 'submit-form');
-  assert.equal(withRef[0].tool, 'browser_click');
+  assert.equal(withRef[0].tool, 'browser_cdp');
   assert.equal(withRef[0].captureId, undefined);
 
   const page = snapshot('expected');
-  page.refs = page.refs.slice(0, 1);
+  page.controls = page.controls.slice(0, 1);
   const withoutRef = buildCandidates(page, 'expected', visual, true);
   assert.equal(withoutRef[0].id, 'submit-form');
   assert.equal(withoutRef[0].tool, 'click');
@@ -229,7 +236,7 @@ test('foreground escalation is a distinct visual candidate', () => {
     9
   );
   const page = snapshot('expected');
-  page.refs = page.refs.slice(0, 1);
+  page.controls = page.controls.slice(0, 1);
   const candidates = buildCandidates(page, 'expected', visual, true, 'foreground');
   assert.deepEqual(
     candidates.map((candidate) => candidate.id),
@@ -242,7 +249,7 @@ test('foreground escalation is a distinct visual candidate', () => {
   assert.equal(chooseMock(candidates).choice, 'submit-form-foreground');
   assert.equal(
     buildCandidates(snapshot('expected'), 'expected', visual, true, 'foreground')[0].tool,
-    'browser_click'
+    'browser_cdp'
   );
 });
 
@@ -251,7 +258,7 @@ test('ambiguous visual regions offer only reobserve and abstain', () => {
   for (const region of payload.regions) region.interactive = false;
   const visual = parseVisualRegions(payload, 'capture-ambiguous', 7, 9);
   const page = snapshot('expected');
-  page.refs = page.refs.slice(0, 1);
+  page.controls = page.controls.slice(0, 1);
   assert.deepEqual(
     buildCandidates(page, 'expected', visual, true).map((candidate) => candidate.id),
     ['reobserve', 'abstain']
@@ -264,7 +271,7 @@ test('non-Submit visual observation offers only reobserve and abstain', () => {
   payload.regions[0].interactive = true;
   const visual = parseVisualRegions(payload, 'capture-submit', 7, 9);
   const page = snapshot('expected');
-  page.refs = page.refs.slice(0, 1);
+  page.controls = page.controls.slice(0, 1);
   assert.deepEqual(
     buildCandidates(page, 'expected', visual, true).map((candidate) => candidate.id),
     ['reobserve', 'abstain']
@@ -279,7 +286,7 @@ test('visual candidate requires the capture-bound click contract', () => {
     9
   );
   const page = snapshot('expected');
-  page.refs = page.refs.slice(0, 1);
+  page.controls = page.controls.slice(0, 1);
   assert.deepEqual(
     buildCandidates(page, 'expected', visual).map((candidate) => candidate.id),
     ['reobserve', 'abstain']
@@ -294,7 +301,7 @@ test('null optionals and ASCII case rules match Python', () => {
     9
   );
   const page = snapshot('expected');
-  page.refs = page.refs.slice(0, 1);
+  page.controls = page.controls.slice(0, 1);
   const selected = validateChoice(
     'submit-form',
     buildCandidates(page, 'expected', visual, true),
@@ -326,7 +333,7 @@ test('capture-bound selection rejects a newer capture', () => {
     9
   );
   const page = snapshot('expected');
-  page.refs = page.refs.slice(0, 1);
+  page.controls = page.controls.slice(0, 1);
   assert.throws(
     () =>
       validateChoice('submit-form', buildCandidates(page, 'expected', visual, true), 'new-capture'),
@@ -365,7 +372,7 @@ test('live adapter sends one Choice keyed by executable candidate id', async () 
     },
   });
   const page = snapshot('expected');
-  page.refs = page.refs.slice(0, 1);
+  page.controls = page.controls.slice(0, 1);
   const visual = parseVisualRegions(
     fixture('parse-visual-regions-submit-v1.json'),
     'capture-submit',
@@ -418,9 +425,9 @@ test('driver repeats the explicit session label', async () => {
     },
   };
   const driver = new Driver(client as never, 'jev-test');
-  await driver.call('browser_type', { ref: 'p2:0' });
+  await driver.call('browser_cdp', { objectId: 'p2:0' });
   assert.deepEqual(calls, [
-    { name: 'browser_type', arguments: { ref: 'p2:0', session: 'jev-test' } },
+    { name: 'browser_cdp', arguments: { objectId: 'p2:0', session: 'jev-test' } },
   ]);
 });
 
@@ -586,11 +593,11 @@ test('driver errors carry the structured error code', async () => {
 });
 
 function pageWith(submitRef: boolean) {
-  const refs: { role: string; name: string; ref: string; value?: string }[] = [
-    { role: 'textbox', name: 'verification value', ref: 'p1:0', value: 'expected' },
+  const controls: { role: string; name: string; objectId: string; value?: string }[] = [
+    { role: 'textbox', name: 'verification value', objectId: 'p1:0', value: 'expected' },
   ];
-  if (submitRef) refs.push({ role: 'button', name: 'Submit', ref: 'p1:1' });
-  return { target_id: 'target', tab_id: 'tab', refs };
+  if (submitRef) controls.push({ role: 'button', name: 'Submit', objectId: 'p1:1' });
+  return { target_id: 'target', tab_id: 'tab', controls };
 }
 
 function recordingDriver(responses: unknown[] = []) {
@@ -610,7 +617,7 @@ test('visual parse runs only when it can contribute a candidate', async () => {
 
   let rec = recordingDriver();
   let step = await candidatesForStep(rec.driver, pageWith(true), 'expected', 7, 9, tools, true);
-  assert.equal(step.candidates[0].tool, 'browser_click');
+  assert.equal(step.candidates[0].tool, 'browser_cdp');
   assert.equal(step.visual, undefined);
   assert.deepEqual(step.status, { status: 'skipped', reason: 'page_structure_candidate' });
   step = await candidatesForStep(rec.driver, pageWith(false), 'expected', 7, 9, tools, true, 'off');
@@ -637,7 +644,7 @@ test('visual parse runs only when it can contribute a candidate', async () => {
   );
   assert.equal(step.status.status, 'ok');
   assert.equal(step.visual?.captureId, 'capture-submit');
-  assert.equal(step.candidates[0].tool, 'browser_click');
+  assert.equal(step.candidates[0].tool, 'browser_cdp');
 
   rec = recordingDriver([{ capture_id: 'capture-submit' }, payload()]);
   step = await candidatesForStep(
@@ -672,8 +679,8 @@ test('structured background refusal escalates but other errors do not', async ()
   const dom = {
     id: 'submit-form',
     description: 'dom',
-    tool: 'browser_click',
-    arguments: { ref: 'p1:1' },
+    tool: 'browser_cdp',
+    arguments: { objectId: 'p1:1' },
   };
   assert.equal(
     backgroundRefusalCode(background, new DriverToolError('refused', 'background_unavailable')),
@@ -767,7 +774,7 @@ test('provider delay then capture change refuses without an unbound retry', asyn
     true
   );
   const page = snapshot('expected');
-  page.refs = page.refs.slice(0, 1);
+  page.controls = page.controls.slice(0, 1);
   const candidate = validateChoice(
     'submit-form',
     buildCandidates(page, 'expected', visual, true),

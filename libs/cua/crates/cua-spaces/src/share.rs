@@ -641,7 +641,8 @@ impl Spaces {
                 cua_host::Error::InvalidArgument(m) => Error::invalid(m),
                 other => Error::Relay(other),
             })?;
-        s.spacesd()?
+        if let Err(e) = s
+            .spacesd()?
             .system()
             .attach_relay(cua_proto::env::v1::AttachRelayRequest {
                 relay_url: relay.url.clone(),
@@ -652,7 +653,13 @@ impl Spaces {
                 owner_email: reg.machine.owner.email.clone().unwrap_or_default(),
             })
             .await
-            .map_err(|e| Error::Env(cua_spacesd_client::Error::from(e)))?;
+        {
+            let err = cua_spacesd_client::Error::from(e);
+            if matches!(err, cua_spacesd_client::Error::Transport(_)) {
+                self.forget_stale_connection(&canonical).await;
+            }
+            return Err(Error::Env(err));
+        }
         // Re-read under the lock: Spaces attach side by side, and a Space
         // listed before keeps what was recorded about it.
         self.update_attached(|all| {

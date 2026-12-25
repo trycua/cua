@@ -94,11 +94,28 @@ async fn check_ax_capability() -> CheckEntry {
     let result = tokio::task::spawn_blocking(crate::diagnostics::ui_automation_available)
         .await
         .unwrap_or(Err("UIA probe task panicked".to_owned()));
+    ax_capability_entry(result)
+}
+
+fn ax_capability_entry(result: Result<(), String>) -> CheckEntry {
     match result {
         Ok(()) => CheckEntry::pass(
             NAME_AX_CAPABILITY,
             "UIAutomation is reachable; UI tree walking will succeed.",
         ),
+        Err(detail) if crate::diagnostics::is_degraded_ui_automation_error(&detail) => {
+            CheckEntry::fail(
+                NAME_AX_CAPABILITY,
+                "UIAutomation health probe timed out or is waiting on an earlier probe.",
+                "Retry `health_report` shortly; the UI Automation runtime did not answer \
+                 within the probe budget. Window listing and already-responsive target \
+                 windows may still work.",
+            )
+            .with_data(CheckData {
+                error_detail: Some(detail),
+                ..Default::default()
+            })
+        }
         Err(detail) => CheckEntry::fail(
             NAME_AX_CAPABILITY,
             "UIAutomation is not reachable; AX-driven tools will fail.",
@@ -269,5 +286,50 @@ mod tests {
             );
             assert_eq!(entry["message"], "not applicable on Windows");
         }
+    }
+
+    #[test]
+    fn ax_capability_distinguishes_ok_degraded_and_activation_failure() {
+        use cua_driver_core::health_report::CheckStatus;
+        use std::time::Duration;
+
+        let ok = ax_capability_entry(Ok(()));
+        assert_eq!(ok.status, CheckStatus::Pass);
+        assert!(ok.hint.is_none());
+        assert!(ok.data.is_none());
+
+        for degraded in [
+            crate::diagnostics::ui_automation_probe_timeout_error(Duration::from_secs(4)),
+            crate::diagnostics::UIA_HEALTH_PROBE_BUSY_ERROR.to_owned(),
+        ] {
+            let entry = ax_capability_entry(Err(degraded.clone()));
+            assert_eq!(entry.status, CheckStatus::Fail);
+            assert!(
+                entry.message.contains("health probe"),
+                "unexpected message: {}",
+                entry.message
+            );
+            let hint = entry.hint.as_deref().expect("fail entry carries hint");
+            assert!(
+                !hint.contains("Session 0"),
+                "timeout/busy hint should not blame Session 0: {hint}"
+            );
+            assert_eq!(
+                entry.data.and_then(|d| d.error_detail).as_deref(),
+                Some(degraded.as_str())
+            );
+        }
+
+        let hard = "CoCreateInstance(CUIAutomation) failed: Class not registered (0x80040154)";
+        let entry = ax_capability_entry(Err(hard.to_owned()));
+        assert_eq!(entry.status, CheckStatus::Fail);
+        assert!(entry
+            .hint
+            .as_deref()
+            .is_some_and(|hint| hint.contains("Session 0")));
+        assert_eq!(
+            entry.data.and_then(|d| d.error_detail).as_deref(),
+            Some(hard)
+        );
     }
 }

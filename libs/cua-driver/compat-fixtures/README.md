@@ -32,8 +32,14 @@ explicit background/foreground `InputDeliveryMode`. `click` returns
 `ActionResult` directly and raises `DriverError.Tool` for tool refusals. The
 Python click signature is updated accordingly; the TypeScript baseline did not
 freeze that method. Current language tests cover the new signatures and typed
-native-window discovery and observation. All other frozen package signatures,
-the CLI/MCP fixtures, and the baseline application fixtures remain unchanged.
+native-window discovery and observation.
+
+Contract 0.10 replaces the screen-size and pointer reads with
+`get_desktop_state(metadata_only="display" | "pointer")`, pointer motion with
+`click(button="none")`, and shortcut chords with `press_key` and `modifiers`.
+Use `set_agent_cursor` to patch settings on a named session and
+`get_agent_cursor_state` to read them. The package fixtures track the
+replacement methods and types. The baseline applications are unchanged.
 
 The released `cua-driver-rs-v0.28.2` UniFFI wire order is also frozen:
 `ClickPosition` uses `1=Coordinates` and `2=Element`; `CapturedCoordinates` is

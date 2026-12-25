@@ -160,7 +160,10 @@ async fn a_blocked_writer_cannot_delay_actor_revocation() {
             sdk: sdk.clone(),
             target: Arc::new(super::super::target::Target::unbound()),
             foreground: false,
+            allow_focus: false,
+            image: Default::default(),
             transport: None,
+            scope: super::super::new_scope(),
         };
         let (mut live, viewer) = super::super::new_session(driver, true);
         let (tx, rx) = mpsc::channel(8);
@@ -258,4 +261,42 @@ async fn state_and_interruption_share_the_receipt_sequence() {
         }
     }
     out.finish().await.unwrap();
+}
+
+#[tokio::test]
+async fn connections_on_one_daemon_do_not_share_live_sessions() {
+    let sdk = crate::sdk_adapter::host_driver();
+    for label in ["live-actor", "live-lookup", "live-preview"] {
+        for transport in ["mcp-first", "mcp-second", "mcp-first"] {
+            let driver = super::super::Driver {
+                sdk: sdk.clone(),
+                target: Arc::new(super::super::target::Target::unbound()),
+                foreground: false,
+                allow_focus: false,
+                image: Default::default(),
+                transport: Some(transport.into()),
+                scope: super::super::new_scope(),
+            };
+            let args = json!({"pid":1, "window_id":1, "session":label, "display_only":true});
+            let result = super::super::invoke(&driver, "get_window_state", args)
+                .await
+                .unwrap();
+            // The capture itself fails here. The session must not refuse it.
+            let data = super::super::structured(&result).unwrap_or_default();
+            assert_ne!(data["status"], "refused", "{label}: {}", result.text);
+        }
+    }
+    sdk.shutdown().await.unwrap();
+}
+
+#[test]
+fn only_live_labels_get_the_connection_suffix() {
+    let scoped = |session: &str| {
+        let mut args = json!({ "session": session });
+        super::super::scope_label(&mut args, "3f9a12bc", "mcp-first");
+        args["session"].clone()
+    };
+    assert_eq!(scoped("live-actor"), "live-actor-3f9a12bc");
+    // Browser calls act for the connection's own session.
+    assert_eq!(scoped("mcp-first"), "mcp-first");
 }

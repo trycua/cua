@@ -28,3 +28,13 @@ virtualStoreDirMaxLength: 40
 overrides:
   "undici@<7": ">=6.29.1 <7"
   "tar@<8.0.2": "8.0.5"
+  # GHSA-f27v-pv5m-c5g6: http-cache-semantics <4.3.0 improperly matches Vary wildcard values.
+  "http-cache-semantics@<4.3.0": ">=4.3.0 <5"
+  # Security: these ranges have open advisories; each override points at the
+  # first fixed release or newer.
+  "minimatch@>=7.4.0 <11.0.13": "11.0.13"
+  "glob@>=9.0.0 <14.0.6": "14.0.6"
+  "fast-uri@<3.1.9": "3.1.9"
+  "semver@>=6.0.0 <6.3.2": "6.3.2"
+  "semver@<5.7.3": "5.7.3"
+  "semver@>=7.0.0 <7.8.6": "7.8.6"

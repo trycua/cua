@@ -12,16 +12,16 @@
 //! not. The batch itself is only a thin ordered loop plus up-front validation.
 
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use async_trait::async_trait;
 use serde_json::{json, Map, Value};
+use tokio::time::Instant;
 
 use crate::{
     delivery::DeliveryMode,
     desktop_state::Dispatch,
     protocol::{Content, ToolResult},
-    tool::{RegistrySlot, Tool, ToolDef, ToolRegistry},
+    tool::{RegistrySlot, ToolDef, ToolRegistry},
 };
 
 pub mod locate;
@@ -48,15 +48,11 @@ pub async fn with_step_result<F: std::future::Future>(
 /// the batch has exactly one optional observation, at the end.
 pub const BATCHABLE_TOOLS: &[&str] = &[
     "click",
-    "double_click",
-    "right_click",
     "set_value",
     "type_text",
     "press_key",
-    "hotkey",
     "scroll",
     "drag",
-    "move_cursor",
 ];
 
 /// Most steps one call may carry. Keeps a batch inside client call timeouts.
@@ -73,8 +69,6 @@ const TOOL_ALIASES: &[(&str, &str)] = &[
     ("keypress", "press_key"),
     ("type", "type_text"),
     ("set", "set_value"),
-    ("hover", "move_cursor"),
-    ("mouse_move", "move_cursor"),
 ];
 /// Key names models write as a step's tool (`{"tool": "down"}`); such a step
 /// is a press_key of that key.
@@ -142,7 +136,6 @@ const OBSERVATION_TOOLS: &[&str] = &[
     "get_browser_state",
     "list_windows",
     "verify_state",
-    "zoom",
 ];
 /// Most `expect` checks one step may carry.
 pub const MAX_EXPECTS: usize = 4;
@@ -157,121 +150,109 @@ const BATCH_WINDOW_KEYS: &[&str] = &["pid", "window_id", "app", "window"];
 /// How long a stale element target may take to be found again by its label.
 const REFIND_TIMEOUT: Duration = Duration::from_millis(1_500);
 
-pub struct RunStepsTool {
-    registry: RegistrySlot,
-}
-
-impl RunStepsTool {
-    pub fn new(registry: RegistrySlot) -> Self {
-        Self { registry }
-    }
-}
-
-static DEF: OnceLock<ToolDef> = OnceLock::new();
-
-#[async_trait]
-impl Tool for RunStepsTool {
-    fn def(&self) -> &ToolDef {
-        DEF.get_or_init(|| ToolDef {
-            name: RUN_STEPS_TOOL.into(),
-            description: "Batch up to 64 known actions or checks in order (60 s total). Each action uses the same \
-                arguments and safeguards as a direct call. Results list each step and stop at the first \
-                failed lookup, action or check. Add `observe:{}` for a final window diff, even with one \
-                action. A blocking dialog may be read on failure. Intermediate reads are skipped. A final \
-                get_window_state becomes the observation and a final zoom runs after it.\n\
-                \n\
-                Use tokens from the preceding read before the UI changes. A stale token can be retried \
-                once on a unique role and label match. For controls revealed by earlier steps, use `role` \
-                and/or `name` for a fresh lookup. Names match case-insensitively, exact before substring. \
-                Ambiguous matches list candidates. Narrow the name or set `nth` (zero-based). Steps \
-                inherit the window. With `app` alone the frontmost window is used.\n\
-                \n\
-                `wait_for` polls before the action and `expect` after it (10 s max per check). `text` \
-                includes static rows. `gone:true` waits for disappearance.\n\
-                For example, \
-                {\"pid\":42,\"window_id\":7,\"steps\":[{\"set_value\":{\"name\":\"City\",\"value\":\"Lima\"}},{\"click\":{\"name\":\"Save\"},\"expect\":[{\"text\":\"Saved\"}]}],\"observe\":{}}"
-                .into(),
-            input_schema: json!({
-                "type": "object",
-                "required": ["steps"],
-                "properties": {
-                    "steps": {
-                        "type": "array",
-                        "minItems": 1,
-                        "maxItems": MAX_STEPS,
-                        "description": "Ordered {tool,args}, {tool,...args} or {<tool>:args} steps. May include wait_for, expect or timeout_ms. Check-only steps are allowed.",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "tool": { "type": "string", "enum": BATCHABLE_TOOLS, "description": "Action tool to run." },
-                                "args": { "type": "object", "description": "Arguments for that tool, as in a direct call, optionally with role/name/nth/app/window to name the target instead of pid/window_id/element_token." },
-                                "wait_for": { "type": "object", "description": "Check that must hold before the action: {role?, name?, text?, gone?, app?, window?, timeout_ms?}. Default timeout 5000 ms." },
-                                "expect": { "type": "array", "maxItems": 4, "items": {"type": "object"}, "description": "Up to 4 checks that must hold after the action: {role?, name?, text?, gone?, value?, value_contains?, enabled?, selected?, app?, window?, timeout_ms?}. Default timeout 2000 ms." },
-                                "timeout_ms": { "type": "integer", "minimum": 0, "maximum": 10000, "description": "How long a named target may take to appear. Default 3000." }
-                            },
-                            "additionalProperties": true
-                        }
-                    },
-                    "delay_ms": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "maximum": MAX_DELAY_MS,
-                        "description": "Pause between steps in milliseconds (not after the last). Default 0."
-                    },
-                    "pid": {
-                        "type": "integer",
-                        "description": "Default pid for steps that name no window (a step's own pid/window_id/app/window wins)."
-                    },
-                    "window_id": {
-                        "type": "integer",
-                        "description": "Default window_id for steps that name no window, with `pid`."
-                    },
-                    "app": {
-                        "type": "string",
-                        "description": "Default app (name or bundle id) for steps that name no window."
-                    },
-                    "window": {
-                        "type": "string",
-                        "description": "Default window title substring for steps that name no window."
-                    },
-                    "delivery_mode": {
-                        "type": "string",
-                        "enum": ["background", "foreground"],
-                        "description": "Default delivery_mode for steps whose tool takes one and that set none."
-                    },
-                    "foreground_fallback": {
-                        "type": "boolean",
-                        "description": "If background input is refused as unsupported, retry once in the foreground. Activates the window and may move the pointer. Default false."
-                    },
-                    "observe": {
+fn def() -> ToolDef {
+    ToolDef {
+        name: RUN_STEPS_TOOL.into(),
+        description: "Batch up to 64 known actions or checks in order (60 s total). Each action uses the same \
+            arguments and safeguards as a direct call. Results list each step and stop at the first \
+            failed lookup, action or check. Add `observe:{}` for a final window diff, even with one \
+            action. A blocking dialog may be read on failure. Intermediate reads are skipped. A final \
+            get_window_state becomes the observation.\n\
+            \n\
+            Use tokens from the preceding read before the UI changes. A stale token can be retried \
+            once on a unique role and label match. For controls revealed by earlier steps, use `role` \
+            and/or `name` for a fresh lookup. Names match case-insensitively, exact before substring. \
+            Ambiguous matches list candidates. Narrow the name or set `nth` (zero-based). Steps \
+            inherit the window. With `app` alone the frontmost window is used.\n\
+            \n\
+            `wait_for` polls before the action and `expect` after it (10 s max per check). `text` \
+            includes static rows. `gone:true` waits for disappearance.\n\
+            For example, \
+            {\"pid\":42,\"window_id\":7,\"steps\":[{\"set_value\":{\"name\":\"City\",\"value\":\"Lima\"}},{\"click\":{\"name\":\"Save\"},\"expect\":[{\"text\":\"Saved\"}]}],\"observe\":{}}"
+            .into(),
+        input_schema: json!({
+            "type": "object",
+            "required": ["steps"],
+            "properties": {
+                "steps": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": MAX_STEPS,
+                    "description": "Ordered {tool,args}, {tool,...args} or {<tool>:args} steps. May include wait_for, expect or timeout_ms. Check-only steps are allowed.",
+                    "items": {
                         "type": "object",
-                        "description": "Arguments for one final get_window_state. {} reads the last window with since=\"latest\", include_screenshot=false and max_elements=250. Use since=null for a full read or include_screenshot=true for an image. Omit to skip."
+                        "properties": {
+                            "tool": { "type": "string", "enum": BATCHABLE_TOOLS, "description": "Action tool to run." },
+                            "args": { "type": "object", "description": "Arguments for that tool, as in a direct call, optionally with role/name/nth/app/window to name the target instead of pid/window_id/element_token." },
+                            "wait_for": { "type": "object", "description": "Check that must hold before the action: {role?, name?, text?, gone?, app?, window?, timeout_ms?}. Default timeout 5000 ms." },
+                            "expect": { "type": "array", "maxItems": 4, "items": {"type": "object"}, "description": "Up to 4 checks that must hold after the action: {role?, name?, text?, gone?, value?, value_contains?, enabled?, selected?, app?, window?, timeout_ms?}. Default timeout 2000 ms." },
+                            "timeout_ms": { "type": "integer", "minimum": 0, "maximum": 10000, "description": "How long a named target may take to appear. Default 3000." }
+                        },
+                        "additionalProperties": true
                     }
                 },
-                "additionalProperties": false
-            }),
-            read_only: false,
-            destructive: true,
-            idempotent: false,
-            open_world: true,
-        })
+                "delay_ms": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": MAX_DELAY_MS,
+                    "description": "Pause between steps in milliseconds (not after the last). Default 0."
+                },
+                "pid": {
+                    "type": "integer",
+                    "description": "Default pid for steps that name no window (a step's own pid/window_id/app/window wins)."
+                },
+                "window_id": {
+                    "type": "integer",
+                    "description": "Default window_id for steps that name no window, with `pid`."
+                },
+                "app": {
+                    "type": "string",
+                    "description": "Default app (name or bundle id) for steps that name no window."
+                },
+                "window": {
+                    "type": "string",
+                    "description": "Default window title substring for steps that name no window."
+                },
+                "delivery_mode": {
+                    "type": "string",
+                    "enum": ["background", "foreground"],
+                    "description": "Default delivery_mode for steps whose tool takes one and that set none."
+                },
+                "foreground_fallback": {
+                    "type": "boolean",
+                    "description": "If background input is refused as unsupported, retry once in the foreground. Activates the window and may move the pointer. Default false."
+                },
+                "observe": {
+                    "type": "object",
+                    "description": "Arguments for one final get_window_state. {} reads the last window with since=\"latest\", include_screenshot=false and max_elements=250. Use since=null for a full read or include_screenshot=true for an image. Omit to skip."
+                }
+            },
+            "additionalProperties": false
+        }),
+        read_only: false,
+        destructive: true,
+        idempotent: false,
+        open_world: true,
     }
+}
 
-    async fn invoke(&self, args: Value) -> ToolResult {
-        let registry = match self.registry.lock().unwrap().upgrade() {
-            Some(registry) => registry,
-            None => {
-                return ToolResult::error(
-                    "run_steps is not available: registry not initialised yet.",
-                )
-            }
-        };
-        let plan = match Plan::parse(&registry, &args) {
-            Ok(plan) => plan,
-            Err(error) => return error.into_result(),
-        };
-        plan.run(&registry).await
-    }
+async fn run_steps(registry: RegistrySlot, args: Value) -> ToolResult {
+    let registry = match registry.lock().unwrap().upgrade() {
+        Some(registry) => registry,
+        None => {
+            return ToolResult::error("run_steps is not available: registry not initialised yet.")
+        }
+    };
+    let plan = match Plan::parse(&registry, &args) {
+        Ok(plan) => plan,
+        Err(error) => return error.into_result(),
+    };
+    plan.run(&registry).await
+}
+
+pub(crate) fn register(registry: &mut ToolRegistry) {
+    let slot = registry.registry_slot.clone();
+    registry.register_handler(def(), move |args| run_steps(slot.clone(), args));
 }
 
 /// One action of a step.
@@ -311,8 +292,6 @@ struct Plan {
     steps: Vec<Step>,
     delay: Duration,
     observe: Option<Value>,
-    /// Read-only calls (zoom) the batch ended with, run after `observe`.
-    tail_reads: Vec<(&'static str, Value)>,
     /// The window steps inherit when they name none.
     default_window: WindowSpec,
     /// Retry a step refused for background delivery once in the foreground.
@@ -443,14 +422,13 @@ impl Plan {
 
         // Reads the batch ends with are what `observe` is for: a trailing
         // get_window_state (or screenshot) becomes the observation, merged
-        // with an explicit `observe`, and a trailing zoom runs after it.
+        // with an explicit `observe`.
         let mut raw_steps = raw_steps.as_slice();
         let mut observe_value = match object.get("observe") {
             None | Some(Value::Null) | Some(Value::Bool(false)) => None,
             Some(value) => Some(value.clone()),
         };
         let mut trailing_observe: Option<Value> = None;
-        let mut tail_reads = Vec::new();
         while let [rest @ .., last] = raw_steps {
             if !rest.iter().any(|step| read_step(step).is_none()) {
                 break;
@@ -458,21 +436,13 @@ impl Plan {
             let Some((tool, args)) = read_step(last) else {
                 break;
             };
-            match tool {
-                OBSERVE_TOOL | "screenshot" => {
-                    // The latest trailing read wins; earlier ones are dropped.
-                    if trailing_observe.is_none() {
-                        let mut args = args;
-                        if tool == "screenshot" {
-                            args = json!({ "include_screenshot": true });
-                        }
-                        trailing_observe = Some(args);
-                    }
-                }
-                "zoom" => tail_reads.insert(0, ("zoom", args)),
-                // Other reads at the end (list_windows, verify_state, ...)
-                // add nothing a final observation does not show.
-                _ => {}
+            // Only the latest trailing observation matters.
+            if trailing_observe.is_none() && matches!(tool, OBSERVE_TOOL | "screenshot") {
+                trailing_observe = Some(if tool == "screenshot" {
+                    json!({ "include_screenshot": true })
+                } else {
+                    args
+                });
             }
             raw_steps = rest;
         }
@@ -551,16 +521,6 @@ impl Plan {
         if observe_value.is_none() && has_window {
             observe_value = skipped_observe;
         }
-        // zoom crops the window's latest screenshot, so the end read before
-        // it must take one.
-        if !tail_reads.is_empty() && has_window {
-            let mut with_screenshot = match observe_value.take() {
-                Some(Value::Object(object)) => object,
-                _ => Map::new(),
-            };
-            with_screenshot.insert("include_screenshot".into(), Value::Bool(true));
-            observe_value = Some(Value::Object(with_screenshot));
-        }
         // The observation's `window_id` is read before dispatch (#5617).
         if let Some(value) = observe_value.as_mut() {
             cua_driver_contract::window_id::normalize_window_id_args(value);
@@ -574,20 +534,10 @@ impl Plan {
                 session.as_deref(),
             )?),
         };
-        for (tool, args) in &mut tail_reads {
-            if let Some(def) = registry.get_def(tool) {
-                crate::tool::coerce_string_scalars(&def.input_schema, args);
-            }
-            prepare_args(args, session.as_deref())
-                .map_err(|message| PlanError::batch(format!("{tool}: {message}")))?;
-            crate::tool::normalize_argument_aliases(tool, args)
-                .map_err(|message| PlanError::batch(format!("{tool}: {message}")))?;
-        }
         Ok(Self {
             steps,
             delay: Duration::from_millis(delay_ms),
             observe,
-            tail_reads,
             default_window,
             foreground_fallback,
             session,
@@ -656,11 +606,11 @@ impl Plan {
                 // Mark position only. A continuous observer survives the
                 // final step, including a one-element batch.
                 let pacing = if index + 1 < total {
-                    crate::step_pacing::StepPacing::Batched
+                    crate::pacing::StepPacing::Batched
                 } else {
-                    crate::step_pacing::StepPacing::Single
+                    crate::pacing::StepPacing::Single
                 };
-                crate::step_pacing::scope(
+                crate::pacing::scope(
                     pacing,
                     run_step(
                         registry,
@@ -775,28 +725,8 @@ impl Plan {
             structured["observation"] = report;
         }
 
-        let mut tail_content = Vec::new();
-        let mut tail_reports = Vec::new();
-        for (tool, mut args) in self.tail_reads {
-            fill_observed_window(&mut args, last_window.as_ref());
-            let result = registry.invoke(tool, args).await;
-            let ok = result.is_error != Some(true);
-            let message = bounded_message(&result);
-            if ok {
-                lines.push(format!("{tool}: ok (below)"));
-                tail_content.extend(result.content);
-            } else {
-                lines.push(format!("{tool}: ERROR: {message}"));
-            }
-            tail_reports.push(json!({ "tool": tool, "ok": ok, "message": message }));
-        }
-        if !tail_reports.is_empty() {
-            structured["reads"] = Value::Array(tail_reports);
-        }
-
         let mut content = vec![Content::text(lines.join("\n"))];
         content.append(&mut observation_content);
-        content.append(&mut tail_content);
         if failed_step.is_some() {
             fit_error_text(&mut content, ERROR_TEXT_BUDGET);
         }
@@ -1274,7 +1204,7 @@ fn observation_summary(state: &Value) -> String {
     }
 }
 
-/// A step that only reads (get_window_state, zoom, a "screenshot", ...), in
+/// A step that only reads (get_window_state, a "screenshot", ...), in
 /// either step form, as (read tool, its arguments). A read with its own
 /// wait_for/expect is left to `parse_step`.
 fn read_step(step: &Value) -> Option<(&'static str, Value)> {
@@ -1667,7 +1597,7 @@ fn parse_step(
         })
         .map(|(key, _)| key)
         .collect();
-    // A flat step `{"tool": "hotkey", "keys": [...]}` carries the arguments
+    // A flat step `{"tool": "press_key", "key": "enter"}` carries the arguments
     // beside `tool`. With no `args`, those fields are the arguments; mixing
     // them with `args` stays an error.
     let args_absent = matches!(object.get("args"), None | Some(Value::Null));
@@ -1989,8 +1919,8 @@ fn parse_observe(
 
 /// Rewrite step shapes models send into the batchable tool they mean:
 /// `triple_click` is a click with count 3, a key name used as the tool
-/// (`{"tool": "down"}`) is a press_key of it, a one-key hotkey is a
-/// press_key, and a press_key of a printable symbol ("asterisk", "*") types
+/// (`{"tool": "down"}`) is a press_key of it.
+/// A press_key of a printable symbol ("asterisk", "*") types
 /// it, since most symbols need shift and are text rather than keys.
 fn rewrite_step<'a>(name: &'a str, args: &mut Value) -> &'a str {
     let Some(object) = args.as_object_mut() else {
@@ -2005,18 +1935,9 @@ fn rewrite_step<'a>(name: &'a str, args: &mut Value) -> &'a str {
         object.entry("key").or_insert(json!(key));
         return "press_key";
     }
-    let mut name = name;
-    if name == "hotkey" {
-        let single = match object.get("keys") {
-            Some(Value::Array(keys)) if keys.len() == 1 => keys[0].as_str().map(str::to_owned),
-            Some(Value::String(key)) if !key.contains('+') => Some(key.clone()),
-            _ => None,
-        };
-        if let Some(key) = single {
-            object.remove("keys");
-            object.insert("key".into(), json!(key));
-            name = "press_key";
-        }
+    if matches!(name, "hover" | "mouse_move") {
+        object.insert("button".into(), json!("none"));
+        return "click";
     }
     if name == "press_key" {
         let no_modifiers = object

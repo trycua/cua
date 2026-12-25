@@ -115,7 +115,7 @@ pub fn run(args: &[String]) {
                 r#"{"ok":false,"error":{"code":"internal_error","message":"serialize perception error","retryable":false}}"#.to_owned()
             })
         );
-        std::process::exit(exit_code);
+        crate::cli::exit(exit_code);
     }
 }
 

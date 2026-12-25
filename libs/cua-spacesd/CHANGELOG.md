@@ -1,5 +1,93 @@
 # Changelog
 
+## [0.23.4](https://github.com/trycua/cua/compare/cua-spacesd-v0.23.3...cua-spacesd-v0.23.4) (2026-12-25)
+
+
+### Performance Improvements
+
+* **cua-driver:** replace heavy browser attach stack with lean CDP codemode wrapper ([#10380](https://github.com/trycua/cua/issues/10380)) ([25cbc01](https://github.com/trycua/cua/commit/25cbc01ce530c2db116b43c0e73c93691599c1cf))
+
+## [0.23.3](https://github.com/trycua/cua/compare/cua-spacesd-v0.23.2...cua-spacesd-v0.23.3) (2026-12-25)
+
+
+### Bug Fixes
+
+* **cua-driver:** say when parse_visual_regions cannot work, and stop one session's captures evicting another's ([#9677](https://github.com/trycua/cua/issues/9677)) ([39aa832](https://github.com/trycua/cua/commit/39aa83294a0879c36b7f27555d896678b892f04a))
+
+## [0.23.2](https://github.com/trycua/cua/compare/cua-spacesd-v0.23.1...cua-spacesd-v0.23.2) (2026-12-25)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** stream niri desktops through the Wayland backend ([#9001](https://github.com/trycua/cua/issues/9001)) ([9cbe421](https://github.com/trycua/cua/commit/9cbe42171e92076ccdda1a5854a547ff3b07a7c9)), closes [#6111](https://github.com/trycua/cua/issues/6111)
+
+## [0.23.1](https://github.com/trycua/cua/compare/cua-spacesd-v0.23.0...cua-spacesd-v0.23.1) (2026-12-25)
+
+
+### Bug Fixes
+
+* **cua-driver:** close seven desktop bugs and type the platform interface ([#10340](https://github.com/trycua/cua/issues/10340)) ([2849801](https://github.com/trycua/cua/commit/28498017157daed6ef583f8e654138edead1d93e))
+
+## [0.23.0](https://github.com/trycua/cua/compare/cua-spacesd-v0.22.6...cua-spacesd-v0.23.0) (2026-12-24)
+
+
+### ⚠ BREAKING CHANGES
+
+* **cua-driver:** Use browser CDP for pages, click and press_key for gestures, get_desktop_state for display and pointer metadata, and set_agent_cursor for live cursor updates. Migrate Spaces, generated SDK bindings, CLI documentation, and test clients together.
+
+### Features
+
+* **cua-driver:** retire the page stack and consolidate desktop tools ([#10280](https://github.com/trycua/cua/issues/10280)) ([d283957](https://github.com/trycua/cua/commit/d2839575820c9eb8339412f42b1a704d81ee2919))
+
+## [0.22.6](https://github.com/trycua/cua/compare/cua-spacesd-v0.22.5...cua-spacesd-v0.22.6) (2026-12-23)
+
+
+### Bug Fixes
+
+* **relay,mesh:** eliminate mesh netmap recomputation stalls and delivery gaps ([#10240](https://github.com/trycua/cua/issues/10240)) ([af4ccfb](https://github.com/trycua/cua/commit/af4ccfb9309918c896e761d7e67f69b453fcda02)), closes [#6041](https://github.com/trycua/cua/issues/6041)
+
+## [0.22.5](https://github.com/trycua/cua/compare/cua-spacesd-v0.22.4...cua-spacesd-v0.22.5) (2026-12-23)
+
+
+### Bug Fixes
+
+* **cua-driver:** export Linux AT-SPI checked and expanded element states ([#10164](https://github.com/trycua/cua/issues/10164)) ([177cff4](https://github.com/trycua/cua/commit/177cff466d74a7f033b28fa9c7e940d345204671))
+
+## [0.22.4](https://github.com/trycua/cua/compare/cua-spacesd-v0.22.3...cua-spacesd-v0.22.4) (2026-12-23)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** fall back when VideoToolbox rejects ConstrainedBaseline ([#10166](https://github.com/trycua/cua/issues/10166)) ([dd61822](https://github.com/trycua/cua/commit/dd6182287e479b068cb7f3ddb37cbd551db9a2d1)), closes [#7087](https://github.com/trycua/cua/issues/7087)
+
+## [0.22.3](https://github.com/trycua/cua/compare/cua-spacesd-v0.22.2...cua-spacesd-v0.22.3) (2026-12-22)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** declare no frame reordering in the macOS H.264 SPS ([#10128](https://github.com/trycua/cua/issues/10128)) ([d4daf0c](https://github.com/trycua/cua/commit/d4daf0c8abc7c9ca33d7666fd35b908a1b8af703))
+
+## [0.22.2](https://github.com/trycua/cua/compare/cua-spacesd-v0.22.1...cua-spacesd-v0.22.2) (2026-12-22)
+
+
+### Bug Fixes
+
+* **cua-spacesd:** track clipboard writes in generation state ([#10087](https://github.com/trycua/cua/issues/10087)) ([2943182](https://github.com/trycua/cua/commit/29431825aa9b199f55a30d0d40b9af0f012b236d))
+
+## [0.22.1](https://github.com/trycua/cua/compare/cua-spacesd-v0.22.0...cua-spacesd-v0.22.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **deps:** bump rustls, cookie, and patchable Rust security deps ([#10042](https://github.com/trycua/cua/issues/10042)) ([adae146](https://github.com/trycua/cua/commit/adae146406f66b59243fe5e0803ceddd49150b6c))
+
+## [0.22.0](https://github.com/trycua/cua/compare/cua-spacesd-v0.21.0...cua-spacesd-v0.22.0) (2026-12-22)
+
+
+### Features
+
+* **cua-relay:** add pinned CORS and Cua Live companion phone routes ([#9987](https://github.com/trycua/cua/issues/9987)) ([053a8be](https://github.com/trycua/cua/commit/053a8be47daa2f89797cba39cd8fc9274dbd6b32))
+
 ## [0.21.0](https://github.com/trycua/cua/compare/cua-spacesd-v0.20.0...cua-spacesd-v0.21.0) (2026-12-21)
 
 

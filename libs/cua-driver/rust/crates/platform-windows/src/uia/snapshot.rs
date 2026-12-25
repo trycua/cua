@@ -19,25 +19,6 @@ pub struct RetainedElement {
     pub read_while_minimized: bool,
 }
 
-#[cfg(test)]
-impl RetainedElement {
-    pub(crate) fn detached(
-        kind: SnapshotKind,
-        center: (i32, i32),
-        read_while_minimized: bool,
-    ) -> Self {
-        Self {
-            ptr: 0,
-            kind,
-            center,
-            rect: None,
-            msaa_role: None,
-            in_web_content: false,
-            read_while_minimized,
-        }
-    }
-}
-
 impl RetainedElement {
     pub fn as_ptr(&self) -> usize {
         self.ptr
@@ -91,12 +72,6 @@ impl RetainedElement {
     /// The admitted element's own HWND or, for a windowless UIA element, the
     /// HWND of its nearest raw-view ancestor that has one.
     pub fn nearest_native_window_handle(&self) -> Option<u64> {
-        use windows::Win32::System::Com::{
-            CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
-            COINIT_MULTITHREADED,
-        };
-        use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
-
         if !self.is_uia() || self.ptr == 0 {
             return None;
         }
@@ -108,26 +83,18 @@ impl RetainedElement {
         };
         let element = unsafe { IUIAutomationElement::from_raw(self.ptr as *mut _) };
         let hwnd = handle_of(&element).or_else(|| {
-            let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-            // Every COM interface below drops inside this closure, before
-            // CoUninitialize.
-            let hwnd = (|| {
-                let automation: IUIAutomation =
-                    unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok()?;
-                let walker = unsafe { automation.RawViewWalker() }.ok()?;
-                let mut current = unsafe { walker.GetParentElement(&element) }.ok()?;
+            let read = super::nav::with_client(|client| unsafe {
+                let walker = client.automation.RawViewWalker().ok()?;
+                let mut current = walker.GetParentElement(&element).ok()?;
                 for _ in 0..64 {
                     if let Some(hwnd) = handle_of(&current) {
                         return Some(hwnd);
                     }
-                    current = unsafe { walker.GetParentElement(&current) }.ok()?;
+                    current = walker.GetParentElement(&current).ok()?;
                 }
                 None
-            })();
-            if com.is_ok() {
-                unsafe { CoUninitialize() };
-            }
-            hwnd
+            });
+            read.ok().flatten()
         });
         std::mem::forget(element);
         hwnd

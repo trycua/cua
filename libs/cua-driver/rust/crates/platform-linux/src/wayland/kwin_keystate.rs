@@ -14,7 +14,7 @@ use wayland_client::protocol::{wl_callback::WlCallback, wl_registry};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
 
 use self::protocol::org_kde_kwin_keystate::{Event, Key, OrgKdeKwinKeystate, State as KeyState};
-use super::Answered;
+use super::connection::Answered;
 
 mod protocol {
     use wayland_client;
@@ -51,13 +51,13 @@ pub(super) fn lock_keys() -> Option<LockKeys> {
     let mut queue = connection.new_event_queue();
     connection.display().get_registry(&queue.handle(), ());
     let mut state = State::default();
-    super::bounded_roundtrip(&connection, &mut queue, &mut state, deadline).ok()?;
+    super::connection::bounded_roundtrip(&connection, &mut queue, &mut state, deadline).ok()?;
     let keystate = state.keystate.clone()?;
     if keystate.version() < MODIFIERS_SINCE {
         return None;
     }
     keystate.fetchStates();
-    super::bounded_roundtrip(&connection, &mut queue, &mut state, deadline).ok()?;
+    super::connection::bounded_roundtrip(&connection, &mut queue, &mut state, deadline).ok()?;
     Some(state.locks)
 }
 

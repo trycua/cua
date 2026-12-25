@@ -243,6 +243,13 @@
       ],
       "expect": "^cua [0-9]"
     },
+    "cua-driver": {
+      "argv": [
+        "cua-driver",
+        "--version"
+      ],
+      "expect": "^cua-driver [0-9]"
+    },
     "curl": {
       "argv": [
         "/bin/sh",

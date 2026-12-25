@@ -30,6 +30,21 @@ fn request(id: u64, method: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"method":method,"params":{}})
 }
 
+#[test]
+fn default_and_foreground_grants_keep_the_released_wire_shape() {
+    for foreground in [false, true] {
+        let grant = lanes::LiveGrant {
+            foreground,
+            ..Default::default()
+        };
+        assert_eq!(json!(grant), json!({"pid":null,"foreground":foreground}));
+        assert_eq!(
+            json!(Surface::Live(grant)),
+            json!({"kind":"live","pid":null,"foreground":foreground})
+        );
+    }
+}
+
 #[tokio::test]
 async fn reject_bad_grants_before_handoff_and_mint_distinct_session_ids() {
     let driver = CliDriver::with_binary(env!("CARGO_BIN_EXE_cua-driver"));
@@ -43,6 +58,12 @@ async fn reject_bad_grants_before_handoff_and_mint_distinct_session_ids() {
         json!({"method":"session_begin","args":{"version":1,"surface":
             {"kind":"tools","text_only":false,"trusted":true}}}),
         json!({"method":"packed_mcp_stream","args":{"pid":"invalid"}}),
+        json!({"method":"session_begin","args":{"version":1,"surface":
+            {"kind":"live","foreground":false,"image":{"quality":96}}}}),
+        json!({"method":"packed_mcp_stream","args":{"image":{"quality":0}}}),
+        json!({"method":"packed_mcp_stream","args":{"image":{"format":"gif"}}}),
+        json!({"method":"packed_mcp_stream","args":{"image":{"format":{"jpeg":null}}}}),
+        json!({"method":"packed_mcp_stream","args":{"allow_foreground":"true"}}),
     ] {
         let mut stream = LocalIpcStream::connect(path, ConnectPolicy::REQUEST)
             .await
@@ -59,16 +80,10 @@ async fn reject_bad_grants_before_handoff_and_mint_distinct_session_ids() {
         assert_eq!(refusal["ok"], false, "{refusal}");
         assert!(refusal.get("result").is_none());
     }
-    let mut live = Client::connect(
-        path,
-        Surface::Live {
-            pid: None,
-            foreground: false,
-        },
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let mut live = Client::connect(path, Surface::Live(Default::default()))
+        .await
+        .unwrap()
+        .unwrap();
     let mut registry = Client::connect(path, Surface::Tools { text_only: true })
         .await
         .unwrap()
@@ -118,12 +133,12 @@ async fn a_native_client_cannot_widen_the_daemon_policy_or_manifest() {
     let manifest = directory.path().join("capabilities.yaml");
     std::fs::write(
         &policy,
-        "allow:\n  tools: [get_config, get_screen_size]\ndeny:\n  tools: [list_apps]\n",
+        "allow:\n  tools: [get_config, list_windows]\ndeny:\n  tools: [list_apps]\n",
     )
     .unwrap();
     std::fs::write(
         &manifest,
-        "version: 3\nallow:\n  tools: [get_config, list_apps]\ndeny:\n  tools: [get_screen_size]\n",
+        "version: 3\nallow:\n  tools: [get_config, list_apps]\ndeny:\n  tools: [list_windows]\n",
     )
     .unwrap();
     let driver = CliDriver::with_daemon_env(&[
@@ -138,10 +153,7 @@ async fn a_native_client_cannot_widen_the_daemon_policy_or_manifest() {
     let path = driver.daemon_socket().expect("policy daemon");
     for surface in [
         Surface::Tools { text_only: false },
-        Surface::Live {
-            pid: None,
-            foreground: false,
-        },
+        Surface::Live(Default::default()),
         Surface::Cli,
     ] {
         let mut client = Client::connect(path, surface).await.unwrap().unwrap();
@@ -158,10 +170,25 @@ async fn a_native_client_cannot_widen_the_daemon_policy_or_manifest() {
             assert!(tools.iter().any(|tool| tool["name"] == "get_config"));
             assert!(!tools.iter().any(|tool| tool["name"] == "list_apps"));
         }
+        if matches!(surface, Surface::Live(_)) {
+            lanes::send(&mut client.writer, &request(2, "tools/list"))
+                .await
+                .unwrap();
+            let list = reply(&mut client, 2).await;
+            assert!(list["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|t| t["name"] != "browser" && t["name"] != "browser_cdp"));
+            let mut command = request(10, "tools/call");
+            command["params"] = json!({"name":"browser","arguments":{}});
+            lanes::send(&mut client.writer, &command).await.unwrap();
+            assert_eq!(reply(&mut client, 10).await["error"]["code"], -32602);
+        }
         for (id, name) in [
             (3, "get_config"),
             (4, "list_apps"),
-            (5, "get_screen_size"),
+            (5, "list_windows"),
             (6, "get_config"),
         ] {
             let mut command = request(id, "tools/call");
@@ -225,4 +252,69 @@ async fn disconnect_releases_the_daemon_mapping_before_the_next_call() {
         .await
         .expect("stuck frame session");
     }
+}
+
+#[tokio::test]
+async fn browser_batches_respect_the_daemons_filtered_inventory() {
+    let directory = tempfile::tempdir().unwrap();
+    let policy = directory.path().join("policy.yaml");
+    std::fs::write(
+        &policy,
+        "allow:\n  tools: [get_browser_state, browser_cdp]\n",
+    )
+    .unwrap();
+    let driver =
+        CliDriver::with_daemon_env(&[("CUA_DRIVER_POLICY_FILE", policy.to_str().unwrap())]);
+    let mut client = Client::connect(
+        driver.daemon_socket().unwrap(),
+        Surface::Live(lanes::LiveGrant {
+            allow_foreground: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    for (id, method) in [(1, "initialize"), (2, "tools/list")] {
+        lanes::send(&mut client.writer, &request(id, method))
+            .await
+            .unwrap();
+    }
+    assert!(reply(&mut client, 1).await["result"].is_object());
+    let list = reply(&mut client, 2).await;
+    let tools = list["result"]["tools"].as_array().unwrap();
+    assert_eq!(
+        tools
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["apps", "computer", "browser"]
+    );
+    assert_eq!(
+        tools[0]["inputSchema"]["properties"]["focus"]["type"],
+        "boolean"
+    );
+    let properties = &tools[2]["inputSchema"]["properties"];
+    assert!(properties.get("script").is_none());
+    assert_eq!(properties["steps"]["type"], "array");
+    // The policy lets the packed browser dispatch its own CDP calls. It
+    // must not expose raw target/session routing or the old scripting API.
+    for (id, name, args) in [
+        (3, "browser", json!({"script":"return 42"})),
+        (4, "browser_cdp", json!({"method":"Page.reload"})),
+        (5, "get_browser_state", json!({})),
+        (6, "browser", json!({"steps":[{"sleep_ms":100}]})),
+    ] {
+        let mut command = request(id, "tools/call");
+        command["params"] = json!({"name":name,"arguments":args});
+        lanes::send(&mut client.writer, &command).await.unwrap();
+        let result = reply(&mut client, id).await;
+        assert_eq!(result["error"]["code"], -32602, "{result}");
+    }
+    let mut command = request(7, "tools/call");
+    command["params"] = json!({"name":"apps","arguments":{"focus":true,"select":1}});
+    lanes::send(&mut client.writer, &command).await.unwrap();
+    let result = reply(&mut client, 7).await;
+    assert_eq!(result["result"]["isError"], true, "{result}");
+    assert!(result.to_string().contains("not enabled"), "{result}");
 }

@@ -146,8 +146,8 @@ pub struct UpdateState {
     /// URL of the release notes page on GitHub. `None` when already
     /// up-to-date or the check failed.
     pub release_notes_url: Option<String>,
-    /// Human-readable reason an upstream check is unavailable or failed
-    /// without a cache. `None` on success / cache fallback.
+    /// Human-readable reason an upstream check is unavailable or failed.
+    /// `latest_version` may still carry the last cached answer (`cache_hit`).
     pub error: Option<String>,
 }
 
@@ -207,6 +207,18 @@ pub(crate) fn check_update_state_with_owner(
     no_cache: bool,
     owner: Option<crate::updater::UpdateOwner>,
 ) -> UpdateState {
+    check_update_state_with_fetch(no_cache, owner, fetch_latest_version_for)
+}
+
+/// [`check_update_state_with_owner`] with the release lookup injected, so
+/// tests can drive it without the network.
+fn check_update_state_with_fetch(
+    no_cache: bool,
+    owner: Option<crate::updater::UpdateOwner>,
+    fetch: impl FnOnce(
+        crate::release_channel::ReleaseChannel,
+    ) -> Result<String, crate::release_source::FetchError>,
+) -> UpdateState {
     let current = env!("CARGO_PKG_VERSION").to_owned();
     let now = unix_now();
     let checked_at = iso8601(now);
@@ -257,7 +269,7 @@ pub(crate) fn check_update_state_with_owner(
     let (latest, cache_hit, fetch_error) = if use_cache {
         (cached.latest_version.clone(), true, None)
     } else {
-        match fetch_latest_version_for(selected_channel) {
+        match fetch(selected_channel) {
             Ok(v) => {
                 // Persist on success so the next launch can reuse the answer.
                 persist_result(&cached, now, &current, selected_channel, &v);
@@ -269,15 +281,13 @@ pub(crate) fn check_update_state_with_owner(
                 persist_error(&cached, now);
                 // Fall back to a cached answer we still trust (same build and
                 // channel, not behind the running version) — better a slightly
-                // old answer than none. The error surfaces only otherwise.
-                match cached
+                // old answer than none, as long as the error is reported with it.
+                let fallback = cached
                     .latest_version
                     .clone()
-                    .filter(|_| cache_is_trustworthy(&cached, &current, selected_channel))
-                {
-                    Some(v) => (Some(v), true, None),
-                    None => (None, false, Some(e.to_string())),
-                }
+                    .filter(|_| cache_is_trustworthy(&cached, &current, selected_channel));
+                let cache_hit = fallback.is_some();
+                (fallback, cache_hit, Some(e.to_string()))
             }
         }
     };
@@ -1303,6 +1313,34 @@ mod tests {
             assert!(String::from_utf8(buf)
                 .unwrap()
                 .contains("v0.34.0 is available"));
+        });
+    }
+
+    #[test]
+    fn failed_lookup_reports_its_error_next_to_the_cached_version() {
+        with_isolated_home(|_| {
+            let current = env!("CARGO_PKG_VERSION");
+            let channel = crate::release_channel::selected().unwrap();
+            let mut cache = seeded(unix_now(), 60, current, Some(current));
+            cache.channel = Some(channel.as_str().into());
+            write_cache(&cache).unwrap();
+
+            // `--no-cache` skips the young cache, and the lookup fails.
+            let state = check_update_state_with_fetch(true, None, |_| {
+                Err(crate::release_source::FetchError::Other(
+                    "no matching release found".into(),
+                ))
+            });
+            assert_eq!(state.latest_version.as_deref(), Some(current));
+            assert!(state.cache_hit);
+            assert_eq!(state.error.as_deref(), Some("no matching release found"));
+
+            // A plain cache hit never looks upstream and is not an error.
+            let state = check_update_state_with_fetch(false, None, |_| {
+                panic!("a usable cache must not fetch")
+            });
+            assert!(state.cache_hit);
+            assert!(state.error.is_none());
         });
     }
 

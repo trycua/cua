@@ -1,25 +1,25 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
+use cua_driver_contract::Platform;
+use cua_driver_core::accessibility::Projection;
+use cua_driver_core::os_backend::WindowImage;
+use cua_driver_core::snapshot_store::{FrameUpdate, Rows, WindowGeometry};
+
 use crate::input::focus_guard::X as X11;
-use async_trait::async_trait;
+
 use cua_driver_core::{
-    image_utils::{CapturedImage, ScreenshotEncoding},
-    protocol::ToolResult,
-    tool::{Tool, ToolDef},
-    window_target::{
-        describe_candidates, resolve_pid_window_target, PidWindowTargetResolution,
-        WindowTargetCandidate,
-    },
+    image_utils::CapturedImage, image_utils::ScreenshotEncoding, protocol::ToolResult,
+    window_target::describe_candidates, window_target::resolve_pid_window_target,
+    window_target::PidWindowTargetResolution, window_target::WindowTargetCandidate,
 };
 use serde_json::{json, Value};
-use std::sync::Arc;
 
+#[cfg(test)]
+use super::impl_::ToolState;
 use super::impl_::{
-    framed_elements_first, non_ax_escalation, popup_menu_elements, rects_intersect, ToolState,
-    WindowOverlays,
+    framed_elements_first, non_ax_escalation, popup_menu_elements, rects_intersect, WindowOverlays,
 };
-use crate::routes::LinuxCapture as _;
 
 // ── get_window_state ─────────────────────────────────────────────────────────
 
@@ -52,14 +52,15 @@ fn megapixel_long_edge_cap(w: u32, h: u32, max_pixels: u64) -> Option<u32> {
     Some(edge)
 }
 
-/// The pid's topmost window when the KWin adapter listed it. Other compositors,
-/// and a KWin that doesn't let this executable enumerate, keep the existing choice.
-fn kwin_topmost_window(pid: u32) -> Option<u64> {
-    if !crate::wayland::is_wayland() || !crate::wayland::kwin_capture::may_be_session() {
+/// The pid's topmost window when a compositor that binds input to its windows
+/// listed it. Other compositors, and one that doesn't let this executable
+/// enumerate, keep the existing choice.
+fn listed_topmost_window(pid: u32) -> Option<u64> {
+    if !crate::wayland::gate::possible() {
         return None;
     }
     super::impl_::pid_fallback_window_resolver()(i64::from(pid))
-        .filter(|window| crate::wayland::kwin_capture::knows_window(*window))
+        .filter(|window| crate::wayland::gate::required(*window))
 }
 
 /// The window a pid-only read means when the input resolver chose none.
@@ -435,7 +436,7 @@ mod x11_screenshot_frame_tests {
 
 /// Append ` @(cx,cy) WxH` to each markdown row whose `[N]` has a
 /// `screenshot_frame`: the element's centre and size in the window screenshot's
-/// pixels, the space `move_cursor` / `click` x,y use. `None` when no row has
+/// pixels, the space `click` x,y use. `None` when no row has
 /// one (nothing changes). Rows keep their order and indices.
 fn annotate_markdown_with_frames(
     markdown: &str,
@@ -556,79 +557,6 @@ mod row_bounds_tests {
     }
 }
 
-/// Build a single structured element entry for `get_window_state`.
-/// Returns `None` when the node has no `element_index` (non-actionable rows).
-fn build_element_entry(
-    n: &crate::atspi::AtspiNode,
-    snapshot_id: Option<u32>,
-    bounds: Option<(i32, i32, u32, u32)>,
-) -> Option<serde_json::Value> {
-    let idx = n.element_index?;
-    // `label` mirrors what a human reading the markdown row would call this
-    // element: its name, else its description (Qt keeps a button's tooltip
-    // there: "Play"/"Pause"). Never its value: four spin buttons all labelled
-    // "0.0" cannot be told apart — such a control is `unlabelled` instead,
-    // with its place among its siblings in `description`.
-    let unlabelled = n.name.is_none()
-        && n.description
-            .as_deref()
-            .is_some_and(|d| d.starts_with(crate::atspi::native::UNLABELLED_NOTE_PREFIX));
-    let label = n
-        .name
-        .clone()
-        .or_else(|| n.description.clone().filter(|_| !unlabelled));
-    let mut entry = json!({
-        "element_index": idx,
-        "role": n.role,
-        "depth": n.depth,
-    });
-    if let Some(snapshot_id) = snapshot_id {
-        entry["element_token"] = json!(cua_driver_core::element_token::token_for(snapshot_id, idx));
-    }
-    if n.in_web_content {
-        entry["in_web_content"] = json!(true);
-    }
-    if let Some(label) = label {
-        entry["label"] = json!(label);
-    }
-    if unlabelled {
-        entry["unlabelled"] = json!(true);
-    }
-    // Surface the element's value separately from `label` (which collapses
-    // name→value→description): a field with both a name AND typed text would
-    // otherwise hide the text from a caller reading the structured side,
-    // leaving it only in tree_markdown. See the macOS get_window_state builder
-    // for the rationale.
-    if let Some(value) = n.value.clone().filter(|v| !v.is_empty()) {
-        entry["value"] = json!(value);
-    }
-    if let Some(enabled) = n.enabled {
-        entry["enabled"] = json!(enabled);
-    }
-    if let Some(selected) = n.selected {
-        entry["selected"] = json!(selected);
-    }
-    let actions: Vec<String> = n
-        .actions
-        .iter()
-        .filter(|a| !a.trim().is_empty())
-        .cloned()
-        .collect();
-    if !actions.is_empty() {
-        entry["actions"] = json!(actions);
-    }
-    if let Some(parent) = n.parent_element_index {
-        entry["parent_index"] = json!(parent);
-    }
-    if let Some((x, y, w, h)) = bounds {
-        entry["frame"] = json!({ "x": x, "y": y, "w": w, "h": h });
-    }
-    if let Some(description) = n.description.clone().filter(|d| !d.is_empty()) {
-        entry["description"] = json!(description);
-    }
-    Some(entry)
-}
-
 // Override-redirect windows include unrelated overlays, even unnamed
 // screen-sized ones. Resolve missing _NET_WM_PID via XRes before attributing
 // a popup to the app or switching to a screen capture.
@@ -698,12 +626,6 @@ fn window_observation(
     (out, target)
 }
 
-pub struct GetWindowStateTool {
-    pub(crate) state: Arc<ToolState>,
-}
-
-const COLD_START_WALK_TIMEOUT_MS: u64 = 2_000;
-
 /// The AT-SPI walker's own node budget when the caller gives none.
 const LINUX_DEFAULT_MAX_ELEMENTS: usize = 5_000;
 
@@ -715,64 +637,40 @@ pub(crate) const WALK_LIMITS: cua_driver_core::walk_defaults::WalkLimits =
         max_depth: None,
     };
 
-static GWS_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
-
-#[async_trait]
-impl Tool for GetWindowStateTool {
-    fn def(&self) -> &ToolDef {
-        GWS_DEF.get_or_init(|| ToolDef {
-            name: "get_window_state".into(),
-            description: "Read a window's AT-SPI tree and screenshot. Compare both. For row [N] use element_token \
-                `<snapshot_id>:N`. Each tree read replaces this session's tokens for that window. Use \
-                `since:\"latest\"` for changes or `query` to narrow a large tree. Truncated results are \
-                partial.\n\
-                \n\
-                `@(cx,cy) WxH` and screenshot_frame use the delivered image's pixels for clicks and \
-                hovers. `frame` uses screen coordinates. frame_scale reports resizing (default cap 1568 px \
-                and 1.15 MP). On Wayland, surface_identity_unproven omits the image when the surface \
-                cannot be identified.\n\
-                \n\
-                For an open context menu or popover, read the click result's `popup.window_id` to get its \
-                item tokens. These windows are absent from list_windows.".into(),
-            input_schema: cua_driver_core::window_state_view::extend_input_schema(json!({"type":"object","required":["pid"],"properties":{
-                "session": cua_driver_core::tool_schema::session_schema(),
-                "pid":{"type":"integer","description":"Process ID that owns the window."},
-                "window_id":{"type":"integer","description":"ID from list_windows or popup.window_id from a click. Defaults to the open popup, then the focused, active or largest window of pid."},
-                "include_accessibility_tree":{"type":"boolean",
-                    "description":"Default true. False returns only the screenshot and window metadata, preserving existing tokens. At least one of tree or screenshot is required."},
-                "include_screenshot":{"type":"boolean",
-                    "description":"Default true. False returns the tree only."},
-                "screenshot_out_file":{"type":"string",
-                    "description":"When set, write the PNG to this file path (~ expanded) instead of embedding base64 in the response. The structured output carries screenshot_file_path instead."},
-                "query":{"type":"string","description":"Case-insensitive substring (a|b for either). Returns matching rows and ancestors with original indices. Compare returned_element_count and total_element_count."},
-                "max_elements":{"type":"integer","minimum":1,"description":"Walk limit (default 250 or saved setting, 5000 with full_output). With query, limits matching rows instead (default 5000). timeout_ms bounds the search."},
-                "max_depth":{"type":"integer","minimum":1,"description":"AT-SPI depth excluding anonymous wrappers. Uncapped unless a default is saved for reads without query or full_output."},
-                "timeout_ms": cua_driver_core::tool_schema::timeout_ms_schema(),
-                "max_image_dimension":{"type":"integer","minimum":0,"description":"Override the screenshot long-edge limit in pixels. 0 gives native resolution."}
-            },"additionalProperties":false})),
-            read_only: true, destructive: false, idempotent: false, open_world: false,
-        })
-    }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
-        let display_only = match cua_driver_core::window_state_view::display_only(&args) {
-            Ok(display_only) => display_only,
-            Err(refusal) => return refusal,
-        };
-        use cua_driver_core::tool_args::ArgsExt;
-        let pid = match args.require_u32("pid") {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
+impl super::backend::Native {
+    pub(super) async fn observe_window(
+        &self,
+        request: cua_driver_core::os_backend::WindowRead,
+    ) -> ToolResult {
+        let cua_driver_core::os_backend::WindowRead {
+            call,
+            pid,
+            window_id,
+            timeout_ms: requested_timeout,
+            screenshot_out_file,
+            should_capture,
+            max_image_dimension,
+            defaults: walk_defaults,
+            view,
+            ..
+        } = request;
+        let session_id = call.session().map(str::to_owned);
+        let max_elements = view.key.max_elements;
+        let observation_only = view.observation_only;
+        let want_tree = view.options.tree_read;
+        let max_depth = view.key.max_depth;
+        let explicit_max_image_dimension = max_image_dimension.is_some();
+        let max_dim = max_image_dimension
+            .unwrap_or_else(|| self.state.config.read().unwrap().max_image_dimension);
         // `window_id` omitted: on KWin the pid's topmost window, else the open
         // popup menu of this pid when one is mapped (a context menu the caller
         // wants to read), else its focused / dialog / active / largest window.
-        let xid = match args.opt_u64("window_id") {
+        let xid = match window_id {
             Some(v) => v,
             None => {
                 let chosen = tokio::task::spawn_blocking(move || {
                     // A KWin handle first: X11's popup and focus reads can't choose among them.
-                    if let Some(window) = kwin_topmost_window(pid) {
+                    if let Some(window) = listed_topmost_window(pid) {
                         return PidRead::Window(window);
                     }
                     if let Some(popup) = X11::open().ok().and_then(|x| {
@@ -809,92 +707,38 @@ impl Tool for GetWindowStateTool {
                 }
             }
         };
-        let max_image_dimension = match args.get("max_image_dimension") {
-            None => None,
-            Some(value) => match value.as_u64().and_then(|value| u32::try_from(value).ok()) {
-                Some(value) => Some(value),
-                None => {
-                    return ToolResult::error(
-                        "get_window_state.max_image_dimension must be an integer from 0 through 4294967295.",
-                    )
-                    .with_structured(json!({ "code": "invalid_arguments" }))
-                }
-            },
-        };
-        let explicit_max_image_dimension = max_image_dimension.is_some();
-        let max_dim = max_image_dimension
-            .unwrap_or_else(|| self.state.config.read().unwrap().max_image_dimension);
-        let view = match cua_driver_core::window_state_view::ViewOptions::from_args(&args) {
-            Ok(view) => view,
-            Err(refusal) => return refusal,
-        };
-        let query = args.opt_str("query");
-        let session_id = args.opt_str("_session_id");
-        // include_screenshot (default true) — the perf opt-out. The tree+screenshot
-        // pair is the default; `include_screenshot:false` skips the grab and returns
-        // tree only (the cheap re-index path before an element ax action). A
-        // screenshot_out_file still forces a capture (to disk), regardless.
-        let include_screenshot = args.get("include_screenshot").and_then(|v| v.as_bool());
-        // `include_accessibility_tree` (default true) mirrors include_screenshot:
-        // set false to SKIP the AT-SPI walk and return just the screenshot +
-        // window metadata (the capture-only / preview path).
-        let want_tree = args
-            .get("include_accessibility_tree")
-            .and_then(|v| v.as_bool())
-            != Some(false);
-        // screenshot_out_file: when set, write the PNG to disk and surface the
-        // path instead of embedding base64 in the response. `~` expands.
-        let screenshot_out_file = args.opt_str("screenshot_out_file").map(|s| {
-            if let Some(rest) = s.strip_prefix("~/") {
-                let home = std::env::var("HOME").unwrap_or_default();
-                format!("{home}/{rest}")
-            } else {
-                s
-            }
-        });
-        // Optional caps — when omitted, the saved defaults or the AT-SPI
-        // walker's built-in ones apply (#22865). `display_only` is the public
-        // form of the internal observation-only read: pixels for a preview,
-        // with no snapshot or capture change.
-        let observation_only = display_only
-            || args
-                .get("_observation_only")
-                .and_then(|value| value.as_bool())
-                == Some(true);
-        let walk_defaults = cua_driver_core::walk_defaults::active();
-        let max_elements = view.max_elements(&args, WALK_LIMITS, walk_defaults, observation_only);
-        let max_depth = view.max_depth(&args, WALK_LIMITS, walk_defaults, observation_only);
-        let timeout_ms = walk_defaults.resolve_timeout(
-            args.get("timeout_ms"),
-            (!self
-                .state
-                .snapshots
-                .contains_semantic_window(pid as i32, xid))
-            .then_some(COLD_START_WALK_TIMEOUT_MS),
-        );
-        let walk_timeout = std::time::Duration::from_millis(timeout_ms);
-
         let process_is_live = crate::proc_fs::is_process_live(pid);
+        let is_wayland = crate::wayland::is_wayland();
+        let is_ext_toplevel =
+            is_wayland && crate::wayland::ext_toplevel::identifier_for(xid).is_some();
         // One connection for this observation. Do not cache window lists
         // across the AX walk or share an event queue with the desktop feed.
-        let probe = if crate::wayland::is_wayland() {
-            None
+        let (probe, wayland_meta) = if is_wayland {
+            // Run blocking compositor IPC off the Tokio worker thread (matching
+            // `list_windows` and the walk/capture block below) so a read-only
+            // `run_steps` post-failure `observe` does not inherit a stopped
+            // `Dispatch` whose `operation_deadline` is already `Instant::now()`.
+            // For `ext-foreign-toplevel-list-v1` targets, query unfiltered once
+            // so we see both attributed and unattributed (`pid = None`) records
+            // without a second `list_windows_dispatch` call.
+            let filter_pid = (!is_ext_toplevel).then_some(pid);
+            let meta = tokio::task::spawn_blocking(move || {
+                crate::wayland::list_windows_dispatch(filter_pid)
+            })
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .find(|w| w.xid == xid);
+            (None, meta)
         } else {
             match X11::open() {
-                Ok(x) => Some(x),
+                Ok(x) => (Some(x), None),
                 Err(error) => {
                     return ToolResult::error(format!("cannot observe X11 window: {error}"))
                 }
             }
         };
         let popup_meta = probe.as_ref().and_then(|x| x.popup_info(xid));
-        let wayland_meta = if probe.is_none() {
-            crate::wayland::list_windows_dispatch(Some(pid))
-                .into_iter()
-                .find(|w| w.xid == xid)
-        } else {
-            None
-        };
         let window_matches = if let Some(x) = &probe {
             crate::x11::window_belongs_to_pid_on(&x.conn, xid, pid)
                 || popup_meta.as_ref().is_some_and(|popup| popup.pid == Some(pid))
@@ -908,27 +752,62 @@ impl Tool for GetWindowStateTool {
                 || crate::wayland::window_was_listed_for_pid(pid, xid)
         };
         if !process_is_live || !window_matches {
+            if process_is_live
+                && is_ext_toplevel
+                && wayland_meta.as_ref().is_some_and(|w| w.pid.is_none())
+            {
+                return ToolResult::error(
+                    crate::foreign_toplevel_pid::unattributed_toplevel_message(pid, xid),
+                )
+                .with_structured(json!({
+                    "code": "window_owner_pid_mismatch",
+                    "window_id": xid,
+                    "pid": pid,
+                }));
+            }
             return ToolResult::error(format!(
                 "Window target pid {pid}, window_id {xid} is stale or no longer running; refresh list_windows."
             ));
         }
 
-        // By default walk the AT-SPI tree and capture the screenshot. The
-        // tree+screenshot pair is the default so the agent grounds on both and
-        // cross-checks the (sometimes-lying) tree against the frame. An explicit
-        // `include_screenshot:false` skips the grab; an unproven Wayland surface
-        // returns the tree with a typed screenshot error instead of unrelated pixels.
-        let should_capture = include_screenshot != Some(false) || screenshot_out_file.is_some();
-        if !want_tree && !should_capture {
-            return ToolResult::error(
-                "Nothing to return: both include_accessibility_tree:false and \
-                 include_screenshot:false. Set at least one to true, or pass \
-                 screenshot_out_file to force a capture.",
-            );
-        }
+        let wayland_app_name = wayland_meta
+            .as_ref()
+            .map(|meta| meta.app_name.as_str())
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned);
+        let instance_id = want_tree
+            .then(|| crate::proc_fs::process_instance_id(pid))
+            .flatten();
+        let is_cold = want_tree
+            && !self
+                .state
+                .cold_start
+                .lock()
+                .unwrap()
+                .is_warm(pid, xid, instance_id);
+        let is_chromium_known =
+            if is_cold && requested_timeout.is_none() && walk_defaults.timeout_ms.is_none() {
+                let app_name = wayland_app_name.clone();
+                Some(
+                    tokio::task::spawn_blocking(move || {
+                        crate::chromium::is_chromium_process(pid, app_name.as_deref())
+                    })
+                    .await
+                    .unwrap_or(false),
+                )
+            } else {
+                None
+            };
+        let timeout_ms = cua_driver_core::walk_budget::cold_start::resolve_walk_timeout_ms(
+            walk_defaults,
+            requested_timeout,
+            is_cold,
+            is_chromium_known.unwrap_or(false),
+        );
+        let walk_timeout = std::time::Duration::from_millis(timeout_ms);
         let state = self.state.clone();
         let state_for_capture = state.clone();
-        let query_for_walk = query.clone();
+        let query_for_walk = view.key.query.clone();
 
         let result = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
             // Skip the AT-SPI walk on the capture-only path
@@ -964,6 +843,7 @@ impl Tool for GetWindowStateTool {
             // binding must identify the bytes returned to the caller, including
             // any max-dimension resize, rather than the backend's raw frame.
             let mut screenshot_error = None;
+            let mut overlay_capture = None;
             // Same-pid popups (menus, combo lists) and transient dialogs mapped
             // over this window: listed for the caller, and when one overlaps
             // the window the screenshot is taken from the screen, since the
@@ -972,41 +852,60 @@ impl Tool for GetWindowStateTool {
                 Some(x) => window_observation(x, pid, xid),
                 None => (WindowOverlays::default(), wayland_meta),
             };
+            let geometry = match &probe {
+                Some(_) => overlays.window_rect.map(|(_, _, w, h)| ((w, h), 1.0)),
+                None => window_meta
+                    .as_ref()
+                    .map(|meta| (meta.width, meta.height))
+                    .zip(crate::wayland::desktop_layout().ok().flatten())
+                    .map(|(size, layout)| (size, layout.frame.scale)),
+            }
+            .filter(|((w, h), _)| *w != 0 && *h != 0)
+            .map(|((w, h), scale)| WindowGeometry::new((f64::from(w), f64::from(h)), scale));
             let screenshot = if should_capture {
                 // A screenshot-only read with a size cap (a live preview) asks
-                // a GNOME helper with API 10 to downscale in the compositor,
-                // and keeps the window's full size for frame_scale.
+                // the compositor to downscale where it can, and keeps the
+                // window's full size for frame_scale.
                 let preview = if !want_tree && max_dim > 0 && crate::wayland::is_wayland() {
-                    crate::wayland::shell_helper::screenshot_window_preview(xid, pid, max_dim)
+                    crate::wayland::preview_window(xid, pid, max_dim)
                 } else {
                     None
                 };
                 let captured = if let Some((png, width, height)) = preview {
-                    Ok((CapturedImage::Png(png), Some((width, height))))
+                    Ok((CapturedImage::Png(png), Some((width, height)), None))
                 } else if overlays.covers_window {
-                    overlays
-                        .window_rect
-                        .ok_or_else(|| anyhow::anyhow!("window geometry unavailable"))
-                        .and_then(|(x, y, w, h)| {
-                            crate::capture::screenshot_root_region_png(x, y, w, h)
-                        })
-                        .map(CapturedImage::Png)
-                        .or_else(|_| crate::routes::routes().capture_window_image(xid, Some(pid)))
-                        .map(|image| (image, None))
+                    cua_driver_core::screen_lock::capture_with_lock_preserving_fallback(
+                        || {
+                            overlays
+                                .window_rect
+                                .ok_or_else(|| anyhow::anyhow!("window geometry unavailable"))
+                                .and_then(|(x, y, w, h)| {
+                                    crate::capture::screenshot_root_region_png_with_overlay_report(
+                                        x, y, w, h,
+                                    )
+                                })
+                                .map(|(png, report)| (CapturedImage::Png(png), Some(report)))
+                        },
+                        || {
+                            crate::desktop::desktop()
+                                .capture_window_image_with_overlay_report(xid, Some(pid))
+                        },
+                    )
+                    .map(|(image, report)| (image, None, report))
                 } else {
-                    crate::routes::routes()
-                        .capture_window_image(xid, Some(pid))
-                        .map(|image| (image, None))
+                    crate::desktop::desktop()
+                        .capture_window_image_with_overlay_report(xid, Some(pid))
+                        .map(|(image, report)| (image, None, report))
                 };
                 match captured {
-                    Ok((raw, original_size)) => {
+                    Ok((raw, original_size, report)) => {
                         let (orig_w, orig_h) = match original_size {
                             Some(size) => size,
                             None => raw.dimensions()?,
                         };
                         // X11 can resize pixels directly. Only the final PNG
                         // is delivered and published as an action frame.
-                        let (png,w,h) = raw.encode(max_dim,ScreenshotEncoding::Png)?;
+                        let (png, w, h) = raw.encode(max_dim, ScreenshotEncoding::Png)?;
                         // An explicit per-call max_image_dimension (0 = native)
                         // is authoritative; the model-safe cap applies otherwise.
                         let cap = if explicit_max_image_dimension {
@@ -1019,31 +918,45 @@ impl Tool for GetWindowStateTool {
                             None => png,
                         };
                         let (w, h) = crate::capture::png_dimensions_pub(&png)?;
-                        let original_w = if w < orig_w { Some(orig_w) } else { None };
-                        let (b64, file_path) = if let Some(ref path) = screenshot_out_file {
-                            std::fs::write(path, &png)?;
-                            (None, Some(path.clone()))
-                        } else {
-                            use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-                            (Some(B64.encode(&png)), None)
-                        };
-                        let capture_id = if observation_only {
-                            None
-                        } else {
-                            Some(crate::capture_action_frame::publish_window(
-                                &state_for_capture.capture_service,
-                                &args,
-                                &png,
-                                pid,
-                                xid,
-                                (w, h),
-                                (orig_w, orig_h),
-                            )?)
-                        };
-                        Some((b64, file_path, w, h, original_w, capture_id))
+                        // Publish before writing `screenshot_out_file` so a
+                        // concurrent lock transition never writes a stale PNG
+                        // to disk and keeps the AT-SPI tree intact.
+                        match cua_driver_core::screen_lock::publish_or_withhold_locked_screenshot(|| {
+                            if observation_only {
+                                Ok(None)
+                            } else {
+                                crate::capture_action_frame::publish_window(
+                                    &state_for_capture.capture_service,
+                                    &call,
+                                    &png,
+                                    pid,
+                                    xid,
+                                    (w, h),
+                                    (orig_w, orig_h),
+                                )
+                                .map(Some)
+                            }
+                        })? {
+                            cua_driver_core::screen_lock::ScreenshotPublish::Published(capture_id) => {
+                                overlay_capture = report;
+                                let image = WindowImage::encode(
+                                    &png, (w, h), (orig_w, orig_h),
+                                    ScreenshotEncoding::Png, screenshot_out_file,
+                                )?;
+                                Some((image, capture_id))
+                            }
+                            cua_driver_core::screen_lock::ScreenshotPublish::WithheldLocked(error) => {
+                                screenshot_error = Some(error);
+                                None
+                            }
+                        }
                     }
-                    Err(error) if crate::wayland::is_surface_identity_unproven(&error) => {
-                        screenshot_error = Some(error.to_string());
+                    Err(error)
+                        if crate::wayland::is_surface_identity_unproven(&error)
+                            || error.is::<crate::wayland::WindowMinimized>()
+                            || cua_driver_core::screen_lock::is_screen_locked_error(&error) =>
+                    {
+                        screenshot_error = Some(error);
                         None
                     }
                     // The window passed the ownership check above and went
@@ -1069,7 +982,8 @@ impl Tool for GetWindowStateTool {
                 screenshot,
                 bounds,
                 screenshot_error,
-                (overlays, window_meta),
+                overlay_capture,
+                (overlays, window_meta, geometry),
                 binds_window,
             ))
         })
@@ -1081,45 +995,74 @@ impl Tool for GetWindowStateTool {
                 shot_opt,
                 bounds,
                 screenshot_error,
-                (overlays, window_meta),
+                overlay_capture,
+                (overlays, window_meta, geometry),
                 binds_window,
             ))) => {
                 let mut content = Vec::new();
                 let mut structured = json!({ "window_id": xid, "pid": pid });
-                let screenshot_scale = shot_opt.as_ref().map(|(_, _, w, _, original_w, _)| {
-                    original_w.map_or(1.0, |ow| ow as f64 / *w as f64)
-                });
-                let mut published_snapshot = false;
-                let mut invalidated = Vec::new();
+                let screenshot_error_payload = screenshot_error
+                    .as_ref()
+                    .map(|error| window_capture_error(xid, error));
+                let frame_input = FrameUpdate::of_read(
+                    shot_opt.as_ref().map(|(image, _)| image.capture_scale()),
+                    screenshot_error_payload.as_ref().map(|error| {
+                        let code = error["code"].as_str();
+                        (code.unwrap_or("px_capture_unavailable"), false)
+                    }),
+                    geometry,
+                );
+                // A walk for a different window retires this session's old rows.
+                let rows = match &tree_opt {
+                    Some(tr) if binds_window && !observation_only => Rows::Replace(
+                        crate::atspi::snapshot::update_snapshot(pid, xid, &tr.nodes, &tr.bounds),
+                    ),
+                    Some(_) if !observation_only => {
+                        crate::atspi::snapshot::forget_window(pid, xid);
+                        Rows::Retire
+                    }
+                    _ => Rows::Keep,
+                };
+                let update = view.snapshot(
+                    &state.snapshots,
+                    (pid as i32, xid),
+                    session_id.as_deref(),
+                    rows,
+                    frame_input,
+                );
+                let snapshot_id = update.id.filter(|_| binds_window);
 
                 if let Some(mut tr) = tree_opt {
-                    let source_trusted = tr.trusted;
-                    let source_degraded_reason = tr.degraded_reason.clone();
-                    let count = tr
-                        .nodes
-                        .iter()
-                        .filter(|n| n.element_index.is_some())
-                        .count();
+                    let bounds_by_idx: std::collections::HashMap<_, _> = bounds
+                        .into_iter()
+                        .map(|(i, x, y, w, h)| (i, (x, y, w, h)))
+                        .collect();
+                    let mut tree = Projection::new(
+                        tr.nodes.iter().map(|node| {
+                            node.row(
+                                node.element_index
+                                    .and_then(|i| bounds_by_idx.get(&i).copied()),
+                            )
+                        }),
+                        snapshot_id,
+                        view.key.query.as_deref(),
+                        &tr.tree_markdown,
+                    );
+                    let count = tree.total;
                     let mut header = format!(
                         "window_id={xid} pid={pid} elements={count} walk_ms={}\n",
                         tr.elapsed_ms
                     );
-                    if tr.truncated {
-                        header.push_str(&cua_driver_core::walk_budget::truncation_note(
-                            tr.truncation_reason.as_deref(),
-                            timeout_ms,
-                            tr.nodes_visited,
-                            tr.nodes_pending,
-                        ));
-                        header.push('\n');
-                    } else if let Some(reason) = &tr.frame_suppressed {
-                        header.push_str(&format!("⚠️ element frames omitted: {reason}\n"));
-                    } else if !tr.bounds_complete {
-                        header.push_str(
-                            "⚠️ bounds phase ran out of time: some elements have no frame \
-                             (element_token clicks still work; pixel targeting may not). \
-                             Retry with a larger timeout_ms if you need frames.\n",
-                        );
+                    let source_reason =
+                        describe_tree_source(&tr, binds_window, timeout_ms, &mut header);
+                    let cold_start_reason = crate::chromium::cold_start_timeout_reason(
+                        is_cold,
+                        tr.truncated,
+                        tr.truncation_reason.as_deref(),
+                        timeout_ms,
+                    );
+                    if let (None, Some(reason)) = (&source_reason, &cold_start_reason) {
+                        header.push_str(&format!("⚠️ {reason}\n"));
                     }
                     header.push('\n');
                     let markdown_slot = content.len();
@@ -1127,12 +1070,6 @@ impl Tool for GetWindowStateTool {
                     content.push(cua_driver_core::protocol::Content::text(
                         header + &tr.tree_markdown,
                     ));
-                    structured["element_count"] = json!(count);
-                    // `elements_complete` is a real claim now: a native walk that
-                    // finished without hitting the deadline / node budget saw
-                    // every node the application publishes. Truncated or
-                    // fallback trees keep negative existence unknown.
-                    structured["elements_complete"] = json!(tr.trusted && !tr.truncated);
                     structured["truncated"] = json!(tr.truncated);
                     if let Some(reason) = &tr.truncation_reason {
                         structured["truncation_reason"] = json!(reason);
@@ -1146,89 +1083,60 @@ impl Tool for GetWindowStateTool {
                     }
                     structured["walk_elapsed_ms"] = json!(tr.elapsed_ms as u64);
                     structured["timeout_ms"] = json!(timeout_ms);
-                    structured["tree_markdown"] = json!(tr.tree_markdown);
 
-                    // Elements bind to this window only when the walk proved
-                    // the window's scope (`snapshot_binds_window`).
-                    let target_scoped = binds_window;
-                    if !observation_only && !target_scoped {
-                        invalidated.extend(state.snapshots.remove(
-                            pid as i32,
-                            xid,
-                            session_id.as_deref(),
-                        ));
-                        crate::atspi::snapshot::forget_window(pid, xid);
-                    }
-                    let (snapshot_id, replaced) = (!observation_only && target_scoped)
-                        .then(|| {
-                            state.snapshots.publish_for_session(
-                                pid as i32,
-                                xid,
-                                crate::atspi::snapshot::update_snapshot(
-                                    pid, xid, &tr.nodes, &tr.bounds,
-                                ),
-                                session_id.as_deref(),
-                                screenshot_scale,
+                    if is_cold && snapshot_id.is_some() {
+                        let cold_budget = if tr.truncated
+                            && tr.truncation_reason.as_deref() == Some("timeout")
+                            && timeout_ms
+                                < cua_driver_core::walk_budget::CHROMIUM_COLD_START_TIMEOUT_MS
+                        {
+                            let is_chromium = match is_chromium_known {
+                                Some(known) => known,
+                                None => tokio::task::spawn_blocking(move || {
+                                    crate::chromium::is_chromium_process(
+                                        pid,
+                                        wayland_app_name.as_deref(),
+                                    )
+                                })
+                                .await
+                                .unwrap_or(false),
+                            };
+                            cua_driver_core::walk_budget::cold_start::cold_start_budget_ms(
+                                is_chromium,
                             )
-                        })
-                        .flatten()
-                        .unzip();
-                    published_snapshot = snapshot_id.is_some();
-                    invalidated.extend(replaced.into_iter().flatten());
+                        } else {
+                            cua_driver_core::walk_budget::cold_start::COLD_START_TIMEOUT_MS
+                        };
+                        if cua_driver_core::walk_budget::cold_start::should_mark_warm(
+                            true,
+                            tr.truncated,
+                            tr.truncation_reason.as_deref(),
+                            timeout_ms,
+                            cold_budget,
+                        ) {
+                            state
+                                .cold_start
+                                .lock()
+                                .unwrap()
+                                .mark_warm(pid, xid, instance_id);
+                        }
+                    }
 
-                    // Structured `elements` array: one entry per actionable node.
-                    // Shape: `{element_index, element_token, role, label,
-                    // depth, actions?, parent_index?, frame?: {x,y,w,h}}`. Frame is
-                    // included whenever AT-SPI Component.GetExtents(Screen)
-                    // reported usable bounds; omitted otherwise (some
-                    // toolkits leave bounds unset on hidden / virtual
-                    // elements).
-                    use std::collections::HashMap;
-                    // The walk produces screen extents (what the element
-                    // cache and hit-tests compare against). The published
-                    // `frame` is the element's screen rectangle, as on macOS and
-                    // Windows; `screenshot_frame` (added below) is the same
-                    // rectangle in pixels of the screenshot in this response,
-                    // the space of the pointer tools' window-local x/y. The
-                    // window-local origin is the X11 window's root-relative
-                    // origin, the one `window_bounds` and
-                    // `coordinate_frame:"desktop"` translation use. A popup
-                    // (override-redirect) window is not in the WM's client
-                    // list; when its origin cannot be read, the popup's own
-                    // screen rectangle is the origin.
+                    // Convert the original screen frames into screenshot pixels.
+                    // A popup outside the WM client list provides its own origin.
                     let x11_window = (!crate::wayland::is_wayland())
                         .then(|| crate::atspi::native::x11_window_geometry(xid))
                         .flatten();
-                    let bounds_by_idx: HashMap<usize, (i32, i32, u32, u32)> = bounds
-                        .into_iter()
-                        .map(|(i, x, y, w, h)| (i, (x, y, w, h)))
-                        .collect();
-                    let elements: Vec<serde_json::Value> = tr
-                        .nodes
-                        .iter()
-                        .filter_map(|n| {
-                            build_element_entry(
-                                n,
-                                snapshot_id,
-                                bounds_by_idx.get(&n.element_index?).copied(),
-                            )
-                        })
-                        .collect();
-                    let elements = cua_driver_core::element_query::project_elements_for_query(
-                        elements,
-                        query.as_deref(),
-                        &tr.tree_markdown,
-                    );
-                    let elements = framed_elements_first(elements);
+                    let elements = framed_elements_first(tree.elements);
                     // Screenshot pixels: the capture is the window's own X11
                     // drawable (screen pixels), downsized by delivered/native.
                     let elements = match (x11_window, &popup_meta, shot_opt.as_ref()) {
-                        (Some(window), _, Some((_, _, w, h, orig_w, _))) => {
-                            let scale = orig_w.map_or(1.0, |ow| *w as f64 / ow as f64);
-                            with_x11_screenshot_frames(window, elements, (*w, *h), scale)
+                        (Some(window), _, Some((image, _))) => {
+                            let scale = image.delivered_scale();
+                            with_x11_screenshot_frames(window, elements, image.size, scale)
                         }
-                        (None, Some(popup), Some((_, _, w, _, orig_w, _))) => {
-                            let scale = orig_w.map_or(1.0, |ow| *w as f64 / ow as f64);
+                        (None, Some(popup), Some((image, _))) => {
+                            let scale = image.delivered_scale();
                             cua_driver_core::element_frame::with_screenshot_frames(
                                 elements,
                                 (f64::from(popup.x), f64::from(popup.y)),
@@ -1250,22 +1158,20 @@ impl Tool for GetWindowStateTool {
                         ),
                         _ => elements,
                     };
-                    structured["total_element_count"] = json!(count);
-                    structured["returned_element_count"] = json!(elements.len());
                     // Row bounds in the default text tree: a text-only model
                     // addresses a hover or pixel target from the row alone,
-                    // in the same window screenshot pixels `move_cursor` and
-                    // `click` take (read from `screenshot_frame`).
+                    // in the same window screenshot pixels that
+                    // `click` takes (read from `screenshot_frame`).
                     // Display-only rows (labels, hot zones, icons) carry a
                     // frame too; their screenshot pixels use the same origin
                     // and scale as the elements', unless the toolkit reports
                     // DIPs (then the rows stay unannotated).
                     let display_frames: Vec<Option<(i64, i64, i64, i64)>> =
-                        match (x11_window, shot_opt.as_ref(), query.as_deref()) {
-                            (Some(window), Some((_, _, w, _, orig_w, _)), None)
+                        match (x11_window, shot_opt.as_ref(), view.key.query.as_deref()) {
+                            (Some(window), Some((image, _)), None)
                                 if dip_window_frame(window, &elements).is_none() =>
                             {
-                                let scale = orig_w.map_or(1.0, |ow| *w as f64 / ow as f64);
+                                let scale = image.delivered_scale();
                                 tr.observations
                                     .iter()
                                     .map(|row| {
@@ -1286,31 +1192,18 @@ impl Tool for GetWindowStateTool {
                     {
                         content[markdown_slot] =
                             cua_driver_core::protocol::Content::text(markdown_header + &annotated);
-                        structured["tree_markdown"] = json!(annotated);
+                        tr.tree_markdown = annotated;
                         structured["tree_markdown_bounds"] =
                             json!("center_x,center_y wxh in window screenshot pixels");
                     }
-                    structured["elements"] = json!(elements);
-                    // Display-only rows of a window-scoped native walk. An
-                    // application-wide tree would mix in other windows' text.
-                    if target_scoped && tr.trusted {
-                        cua_driver_core::element_query::publish_observations(
-                            &mut structured,
-                            std::mem::take(&mut tr.observations),
-                            query.as_deref(),
-                        );
-                    }
-                    // Surface 6: snapshot id mirror for debug correlation.
-                    if let Some(snapshot_id) = snapshot_id {
-                        structured["snapshot_id"] = json!(
-                            cua_driver_core::element_token::format_snapshot_id(snapshot_id)
-                        );
-                    }
-                    structured["_note"] = json!(
-                        "Prefer `elements` — `tree_markdown` will continue to work \
-                         but new fields will only be added to the structured side. \
-                         Use `max_elements` / `max_depth` to bound the \
-                         AT-SPI walk on apps with very large trees."
+                    tree.elements = elements;
+                    // The application-wide fallback can contain other windows' text.
+                    tree.observations = (binds_window && tr.trusted).then_some(tr.observations);
+                    tree.publish(
+                        &mut structured,
+                        Platform::Linux,
+                        tr.tree_markdown,
+                        tr.trusted && !tr.truncated,
                     );
                     // Best-effort-background ladder parity with macOS/Windows: an
                     // AT-SPI walk that ran but found zero actionable elements is
@@ -1319,18 +1212,12 @@ impl Tool for GetWindowStateTool {
                     // daemon isn't on the desktop session bus so the registry is
                     // empty), or it's a non-AX surface (canvas/WebGL). Mark it
                     // degraded so callers don't read `elements: []` as authoritative.
-                    if !target_scoped {
+                    if let Some(reason) = source_reason {
                         structured["degraded"] = json!(true);
-                        structured["degraded_reason"] = json!("accessibility_window_identity_unproven: tree is application-scoped; exact-window element tokens and bounds are unavailable");
-                    } else if !source_trusted {
+                        structured["degraded_reason"] = json!(reason);
+                    } else if let Some(reason) = cold_start_reason {
                         structured["degraded"] = json!(true);
-                        structured["degraded_reason"] = json!(source_degraded_reason
-                            .unwrap_or_else(|| {
-                                "x11_property_fallback_partial: AT-SPI was unavailable and \
-                                 Cua Driver only recovered window metadata. Treat it as \
-                                 discovery evidence; it cannot prove checked state."
-                                    .to_owned()
-                            }));
+                        structured["degraded_reason"] = json!(reason);
                     } else if count == 0 && tr.truncated {
                         structured["degraded"] = json!(true);
                         structured["degraded_reason"] =
@@ -1359,90 +1246,31 @@ impl Tool for GetWindowStateTool {
                         // Wayland → foreground) — see non_ax_escalation.
                         structured["escalation"] = non_ax_escalation();
                     }
+                    if let Some(note) =
+                        crate::chromium::web_content_pending_note(tr.web_content_pending)
+                    {
+                        structured["web_content_pending"] = json!(note);
+                        content.push(cua_driver_core::protocol::Content::text(note));
+                    }
                 }
 
-                // A screenshot-only read adds an image but no element rows: it
-                // refreshes the current snapshot's pixel frame in place and
-                // keeps its tokens valid. Only a window with no element
-                // snapshot yet gets a new capture-only one.
-                let mut refreshed = None;
-                if let (false, false, Some(scale)) =
-                    (observation_only, published_snapshot, screenshot_scale)
-                {
-                    refreshed = state.snapshots.refresh_screenshot_for_session(
-                        pid as i32,
-                        xid,
-                        session_id.as_deref(),
-                        scale,
-                        None,
-                    );
-                    if refreshed.is_none() {
-                        if let Some((_, replaced)) = state.snapshots.publish_capture_for_session(
-                            pid as i32,
-                            xid,
-                            crate::atspi::snapshot::AtspiSnapshot::from_nodes(&[]),
-                            session_id.as_deref(),
-                            screenshot_scale,
+                update.append(&mut content, &mut structured);
+                let has_screenshot = shot_opt.is_some();
+                if let Some((mut image, capture_id)) = shot_opt {
+                    image.append(&mut content, pid, xid);
+                    image.publish(&mut structured, &view, true, capture_id);
+                    if let Some(report) = &overlay_capture {
+                        if let Some(note) = crate::overlay_capture::publish_window_overlay_report(
+                            &mut structured,
+                            report,
                         ) {
-                            invalidated.extend(replaced);
+                            content.push(cua_driver_core::protocol::Content::text(note));
                         }
                     }
                 }
-                if let Some(id) = refreshed {
-                    let sid = cua_driver_core::element_token::format_snapshot_id(id);
-                    content.push(cua_driver_core::protocol::Content::text(format!(
-                        "Screenshot only: snapshot {sid} keeps its rows, and its element_tokens \
-                         ({sid}:N) stay valid."
-                    )));
-                    structured["snapshot_id"] = json!(sid);
-                    structured["screenshot_refreshed_snapshot"] = json!(true);
-                }
-                if !invalidated.is_empty() {
-                    let ids: Vec<String> = invalidated
-                        .into_iter()
-                        .map(cua_driver_core::element_token::format_snapshot_id)
-                        .collect();
-                    content.push(cua_driver_core::protocol::Content::text(format!(
-                        "Invalidated snapshots {}: their element_tokens are stale.",
-                        ids.join(", ")
-                    )));
-                    structured["invalidated_snapshot_ids"] = json!(ids);
-                }
-
-                if let Some((b64_opt, file_path, w, h, orig_w, capture_id)) = shot_opt {
-                    // ax mode + screenshot_out_file writes the PNG to disk and
-                    // returns b64=None — never embed the image bytes in that case.
-                    // Keep a text content part when the image went to disk so the
-                    // response is never empty on the capture-only path (which has
-                    // no tree markdown either).
-                    if let Some(b64) = b64_opt {
-                        content.push(cua_driver_core::protocol::Content::image_png(b64));
-                    } else if let Some(fp) = &file_path {
-                        content.push(cua_driver_core::protocol::Content::text(format!(
-                            "window_id={xid} pid={pid} size={w}x{h} screenshot written to {fp}"
-                        )));
-                    }
-                    structured["screenshot_width"] = json!(w);
-                    structured["screenshot_height"] = json!(h);
-                    structured["screenshot_frame_valid"] = json!(true);
-                    if let Some(ow) = orig_w {
-                        cua_driver_core::element_frame::publish_frame_scale(&mut structured, w, ow);
-                    }
-                    // Surface 7: mirror the MCP image part's `mimeType` onto
-                    // the structured payload so consumers don't have to sniff
-                    // magic bytes off the base64 to know the format.
-                    structured["screenshot_mime_type"] = json!("image/png");
-                    if let Some(capture_id) = capture_id {
-                        structured["capture_id"] = json!(capture_id);
-                    }
-                    if let Some(fp) = file_path {
-                        structured["screenshot_file_path"] = json!(fp);
-                    }
-                }
-                if let Some(reason) = &screenshot_error {
+                if let Some(payload) = screenshot_error_payload {
                     structured["screenshot_frame_valid"] = json!(false);
-                    structured["screenshot_error"] =
-                        surface_identity_unproven_error(xid, reason.clone());
+                    structured["screenshot_error"] = payload;
                 }
                 // Window identity metadata (additive): app + title + on-screen
                 // rectangle for the requested window_id, useful on the
@@ -1476,59 +1304,19 @@ impl Tool for GetWindowStateTool {
                 if !overlays.popups.is_empty() {
                     structured["popups"] = json!(overlays.popups);
                 }
-                if overlays.covers_window {
+                if overlays.covers_window && has_screenshot {
                     structured["screenshot_composited"] = json!(true);
                 }
                 if let Some(note) = overlays.follow_up(pid) {
                     structured["follow_up"] = json!(note);
                     content.push(cua_driver_core::protocol::Content::text(note));
                 }
-                cua_driver_core::element_frame::publish_window_coordinate_frame(&mut structured);
-                if display_only {
-                    cua_driver_core::window_state_view::mark_display_only(&mut structured);
-                }
-
-                // The capture-only path (include_accessibility_tree:false) leaves
-                // `content` empty when the screenshot was also unavailable — most
-                // often on Wayland, where per-window capture cannot prove surface
-                // identity. Return a structured error rather than a "successful"
-                // response with no content parts.
-                if content.is_empty() {
-                    let reason_note = match &screenshot_error {
-                        Some(reason) => format!(" and no screenshot could be captured ({reason})"),
-                        None => " and no screenshot was returned".to_string(),
-                    };
-                    return ToolResult::error(format!(
-                        "No content produced for window_id {xid}: the accessibility tree was \
-                         skipped (include_accessibility_tree:false){reason_note}."
-                    ))
-                    .with_structured(structured);
-                }
-
-                if !observation_only {
-                    cua_driver_core::window_state_view::apply(
-                        &view,
-                        &cua_driver_core::window_state_view::ViewContext {
-                            pid: i64::from(pid),
-                            window_id: xid,
-                            key: cua_driver_core::window_state_view::ViewKey {
-                                query: query.clone(),
-                                max_elements,
-                                max_depth,
-                            },
-                            focus_probe: None,
-                        },
-                        &mut content,
-                        &mut structured,
-                    );
-                }
-
-                ToolResult {
-                    content,
-                    is_error: None,
-                    structured_content: Some(structured),
-                    action_record: None,
-                }
+                let missing = (content.is_empty() || (!want_tree && !has_screenshot)).then(|| {
+                  let reason = screenshot_error.map_or_else(||" and no screenshot was returned".into(),
+                  |error|format!(" and no screenshot could be captured ({error})"));
+                  format!("No content produced for window_id {xid}: the accessibility tree was skipped (include_accessibility_tree:false){reason}.")
+                });
+                view.finish(i64::from(pid), xid, content, structured, None, missing)
             }
             Ok(Err(e)) => ToolResult::error(format!("Capture error: {e}")),
             Err(e) => ToolResult::error(format!("Task error: {e}")),
@@ -1536,13 +1324,70 @@ impl Tool for GetWindowStateTool {
     }
 }
 
+fn describe_tree_source(
+    tr: &crate::atspi::AtspiTreeResult,
+    target_scoped: bool,
+    timeout_ms: u64,
+    header: &mut String,
+) -> Option<String> {
+    // A withheld tree has no application-wide rows to warn about.
+    if let Some(reason) = tr.withheld() {
+        header.push_str(&format!("⚠️ {reason}\n"));
+        return Some(reason.to_owned());
+    }
+    if tr.truncated {
+        header.push_str(&cua_driver_core::walk_budget::truncation_note(
+            tr.truncation_reason.as_deref(),
+            timeout_ms,
+            tr.nodes_visited,
+            tr.nodes_pending,
+        ));
+        header.push('\n');
+    } else if let Some(reason) = &tr.frame_suppressed {
+        header.push_str(&format!("⚠️ element frames omitted: {reason}\n"));
+    } else if !tr.bounds_complete {
+        header.push_str(
+            "⚠️ bounds phase ran out of time: some elements have no frame \
+             (element_token clicks still work; pixel targeting may not). \
+             Retry with a larger timeout_ms if you need frames.\n",
+        );
+    }
+
+    if tr.nodes.is_empty() && !tr.trusted && tr.degraded_reason.is_some() {
+        // Nothing was read, so there is no application-wide tree to warn about.
+        return tr.degraded_reason.clone();
+    }
+    if !target_scoped {
+        return Some("accessibility_window_identity_unproven: tree is application-scoped; exact-window element tokens and bounds are unavailable".into());
+    }
+    (!tr.trusted).then(|| {
+        tr.degraded_reason.clone().unwrap_or_else(|| {
+            "x11_property_fallback_partial: AT-SPI was unavailable and \
+             Cua Driver only recovered window metadata. Treat it as \
+             discovery evidence; it cannot prove checked state."
+                .to_owned()
+        })
+    })
+}
+
 /// One-line, model-facing explanation of a partial tree and what to do about
 /// it. Shared by the text header and the structured `degraded_reason`.
-fn surface_identity_unproven_error(xid: u64, reason: String) -> Value {
+fn window_capture_error(xid: u64, error: &anyhow::Error) -> Value {
+    if cua_driver_core::screen_lock::is_screen_locked_error(error) {
+        return cua_driver_core::screen_lock::window_screenshot_error_payload(xid, error);
+    }
+    if error.is::<crate::wayland::WindowMinimized>() {
+        return json!({
+            "code": "window_minimized",
+            "window_id": xid,
+            "reason": error.to_string(),
+            "suggestion": "Read the accessibility tree with include_screenshot:false or restore the window before taking a screenshot."
+        });
+    }
     json!({
         "code": "surface_identity_unproven",
         "window_id": xid,
-        "reason": reason,
+        "reason": error.to_string(),
         "suggestion": "capture the full output explicitly, or retry on a compositor backend that supports identified per-window capture"
     })
 }
@@ -1552,6 +1397,36 @@ mod get_window_state_actions_tests {
     use super::*;
     use crate::atspi::AtspiNode;
 
+    #[test]
+    fn withheld_kwin_tree_preserves_reason_without_bounds_retry() {
+        let tree = crate::atspi::AtspiTreeResult::kwin_unavailable(std::time::Duration::ZERO);
+        let mut header = String::new();
+        let reason = describe_tree_source(&tree, false, 500, &mut header).unwrap();
+        assert!(tree.bounds_complete);
+        assert!(reason.starts_with("atspi_window_unscoped:"));
+        assert_eq!(Some(&reason), tree.degraded_reason.as_ref());
+        assert_eq!(header, format!("⚠️ {reason}\n"));
+        assert!(!header.contains("application-scoped"));
+        assert!(!header.contains("bounds phase ran out of time"));
+        assert!(!header.contains("Retry"));
+    }
+
+    #[test]
+    fn an_unanswered_walk_keeps_its_reason_without_a_matched_window() {
+        let mut tree = crate::atspi::AtspiTreeResult {
+            degraded_reason: Some("atspi_app_unresponsive: retry".into()),
+            truncated: true,
+            truncation_reason: Some("app_unresponsive".into()),
+            ..Default::default()
+        };
+        let reason = |tree: &_| describe_tree_source(tree, false, 500, &mut String::new());
+        assert_eq!(reason(&tree).unwrap(), "atspi_app_unresponsive: retry");
+        tree.nodes.push(node(Vec::new()));
+        assert!(reason(&tree)
+            .unwrap()
+            .starts_with("accessibility_window_identity_unproven:"));
+    }
+
     fn node(actions: Vec<String>) -> AtspiNode {
         AtspiNode {
             element_index: Some(1),
@@ -1559,6 +1434,7 @@ mod get_window_state_actions_tests {
             name: Some("ok".to_owned()),
             value: None,
             checked: None,
+            expanded: None,
             enabled: Some(true),
             selected: None,
             focused: None,
@@ -1577,8 +1453,44 @@ mod get_window_state_actions_tests {
     #[test]
     fn element_entry_omits_actions_when_empty() {
         let n = node(Vec::new());
-        let entry = build_element_entry(&n, None, None).unwrap();
+        let entry = n.row(None).element(None).unwrap();
         assert!(entry.get("actions").is_none());
+        assert!(entry.get("checked").is_none());
+        assert!(entry.get("expanded").is_none());
+        assert!(entry.get("selected").is_none());
+    }
+
+    #[test]
+    fn element_entry_exports_checked_and_expanded_states_without_conflating_selected() {
+        use cua_driver_contract::CheckedState;
+
+        for (checked, expected) in [
+            (Some(CheckedState::Checked), Some(json!(true))),
+            (Some(CheckedState::Unchecked), Some(json!(false))),
+            (Some(CheckedState::Mixed), Some(json!("mixed"))),
+            (None, None),
+        ] {
+            let mut n = node(vec!["click".to_owned()]);
+            n.role = "check box".to_owned();
+            n.checked = checked;
+            let entry = n.row(None).element(None).unwrap();
+            assert_eq!(entry.get("checked").cloned(), expected);
+            assert!(entry.get("selected").is_none());
+            assert!(entry.get("expanded").is_none());
+        }
+
+        for (expanded, expected) in [
+            (Some(true), Some(json!(true))),
+            (Some(false), Some(json!(false))),
+            (None, None),
+        ] {
+            let mut n = node(vec!["expand or contract".to_owned()]);
+            n.role = "tree item".to_owned();
+            n.expanded = expanded;
+            let entry = n.row(None).element(None).unwrap();
+            assert_eq!(entry.get("expanded").cloned(), expected);
+            assert!(entry.get("checked").is_none());
+        }
     }
 
     #[test]
@@ -1589,22 +1501,86 @@ mod get_window_state_actions_tests {
             "   ".to_owned(),
             "Open".to_owned(),
         ]);
-        let entry = build_element_entry(&n, None, None).unwrap();
+        let entry = n.row(None).element(None).unwrap();
         assert_eq!(entry["actions"], json!(["Press", "Open"]));
+    }
+
+    #[test]
+    fn element_entry_mints_token_only_for_snapshot_members() {
+        use cua_driver_core::snapshot_store::SnapshotPayload;
+
+        let unproven = node(vec!["click".to_owned()]);
+        let entry = unproven.row(None).element(Some(7)).unwrap();
+        assert_eq!(entry["element_index"], 1);
+        assert!(entry.get("element_token").is_none());
+        assert!(
+            crate::atspi::snapshot::AtspiSnapshot::from_nodes(std::slice::from_ref(&unproven))
+                .is_empty()
+        );
+
+        let mut proven = unproven;
+        proven.identity = Some(crate::atspi::AtspiIdentity {
+            bus_name: ":1.1".to_owned(),
+            path: "/node/1".to_owned(),
+            frame_bus_name: ":1.1".to_owned(),
+            frame_path: "/frame".to_owned(),
+        });
+        let entry = proven.row(None).element(Some(7)).unwrap();
+        assert_eq!(entry["element_token"], "s00000007:1");
+        assert!(crate::atspi::snapshot::AtspiSnapshot::from_nodes(&[proven])
+            .retain(1)
+            .is_some());
+    }
+
+    #[test]
+    fn x11_fallback_tree_emits_no_elements_and_keeps_degraded_reason() {
+        let mut fallback = crate::atspi::x11_property_tree(
+            42,
+            "Fallback window".to_owned(),
+            "fixture".to_owned(),
+            None,
+        );
+        let entries: Vec<_> = fallback
+            .nodes
+            .iter()
+            .filter_map(|n| n.row(None).element(Some(7)))
+            .collect();
+        assert!(entries.is_empty());
+        assert_eq!(
+            fallback
+                .nodes
+                .iter()
+                .filter(|n| n.element_index.is_some())
+                .count(),
+            0
+        );
+        assert_eq!(
+            annotate_markdown_with_frames(&fallback.tree_markdown, &entries, &[]),
+            None
+        );
+
+        let mut header = String::new();
+        let reason = describe_tree_source(&fallback, true, 500, &mut header).unwrap();
+        assert!(reason.starts_with("x11_property_fallback_partial:"));
+        assert!(header.is_empty());
+
+        fallback.degraded_reason = Some("atspi_bridge_disabled: off".to_owned());
+        assert_eq!(
+            describe_tree_source(&fallback, true, 500, &mut String::new()).as_deref(),
+            Some("atspi_bridge_disabled: off")
+        );
     }
 }
 
 #[cfg(test)]
 mod display_only_tests {
-    use super::{GetWindowStateTool, ToolState};
+    use super::ToolState;
     use cua_driver_core::tool::Tool;
 
     // T3 Code feature-detects the preview mode from this schema property.
     #[test]
     fn display_only_is_advertised() {
-        let tool = GetWindowStateTool {
-            state: ToolState::new(),
-        };
+        let tool = ToolState::new().tool(cua_driver_core::os_backend::Operation::Window);
         assert_eq!(
             tool.def().input_schema["properties"]["display_only"]["type"],
             "boolean"
@@ -1613,9 +1589,7 @@ mod display_only_tests {
 
     #[tokio::test]
     async fn display_only_refuses_accessibility_snapshot_requests() {
-        let tool = GetWindowStateTool {
-            state: ToolState::new(),
-        };
+        let tool = ToolState::new().tool(cua_driver_core::os_backend::Operation::Window);
         for tree in [None, Some(true)] {
             let mut args = serde_json::json!({"pid": 42, "window_id": 7, "display_only": true});
             if let Some(tree) = tree {
@@ -1634,17 +1608,42 @@ mod display_only_tests {
 }
 #[cfg(test)]
 mod window_capture_dimension_tests {
-    use super::{GetWindowStateTool, ToolState};
+    use super::ToolState;
     use cua_driver_core::tool::Tool;
 
     #[test]
     fn schema_exposes_zero_as_native_resolution() {
-        let tool = GetWindowStateTool {
-            state: ToolState::new(),
-        };
+        let tool = ToolState::new().tool(cua_driver_core::os_backend::Operation::Window);
         assert_eq!(
             tool.def().input_schema["properties"]["max_image_dimension"]["minimum"],
             0
+        );
+    }
+
+    #[test]
+    fn window_capture_error_reports_screen_locked_separately_from_minimized_and_wayland() {
+        let locked = cua_driver_core::screen_lock::admit(
+            cua_driver_core::screen_lock::LockScope::Capture,
+            &cua_driver_core::screen_lock::LockState::Locked("org.gnome.ScreenSaver active".into()),
+            None,
+        )
+        .unwrap_err();
+        let locked_payload = super::window_capture_error(99, &locked);
+        assert_eq!(locked_payload["code"], "screen_locked");
+        assert_eq!(locked_payload["window_id"], 99);
+        assert!(locked_payload["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("org.gnome.ScreenSaver")));
+
+        let minimized = anyhow::Error::new(crate::wayland::WindowMinimized);
+        assert_eq!(
+            super::window_capture_error(99, &minimized)["code"],
+            "window_minimized"
+        );
+        let unproven = anyhow::anyhow!("surface identity unproven");
+        assert_eq!(
+            super::window_capture_error(99, &unproven)["code"],
+            "surface_identity_unproven"
         );
     }
 }

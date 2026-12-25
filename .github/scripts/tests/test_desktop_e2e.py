@@ -1,10 +1,12 @@
 """The transfer optimization must keep the exact test surface and checkout."""
 
 import json
+import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 
 import pytest
 import yaml
@@ -27,10 +29,18 @@ def desktop(monkeypatch, tmp_path):
     return desktop_e2e
 
 
-@pytest.mark.parametrize("windows", [True, False])
-def test_batched_targets_match_the_runner(desktop, monkeypatch, windows):
-    monkeypatch.setattr(desktop, "WINDOWS", windows)
-    if windows:
+@pytest.mark.parametrize("host", ["win32", "darwin", "linux"])
+def test_batched_targets_match_the_runner(desktop, monkeypatch, host):
+    monkeypatch.setattr(desktop, "HOST", host)
+    if host == "linux":
+        script = (ROOT / "scripts/ci/linux/run-rust-e2e.sh").read_text()
+        required = {"cua-driver-sdk"}
+        # The X11 bundles exclude the Wayland-only and model-backed cases.
+        for target in ("wayland_overlay_idle_test", "wayland_presentation_latency_test",
+                       "perception_s1_decision_loop_test"):
+            assert target in script
+            script = script.replace("--test " + target, "")
+    elif host == "win32":
         script = (ROOT / "scripts/ci/windows/run-rust-e2e.ps1").read_text()
         script = script.replace('", "', " ")
         required = {"cua-driver-sdk"}
@@ -45,7 +55,16 @@ def test_batched_targets_match_the_runner(desktop, monkeypatch, windows):
     tests, libs = desktop.targets("all")
     assert set(tests) == set(re.findall(r"--test (\w+)", script))
     assert set(libs) == required
-    if windows:
+    if host == "linux":
+        shared, native, capture, verify = (set(desktop.targets(lane)[0])
+                                          for lane in ("shared", "native", "capture", "verify"))
+        assert shared | native | capture == set(tests)
+        assert verify == {"cross_platform_behavior_test", "e2e_environment_preflight_test"}
+        assert verify <= shared
+        assert "cua-driver" in desktop.test_paths("all")
+        for lane in ("verify", "native", "capture"):
+            assert "cua-driver" not in desktop.test_paths(lane)
+    elif host == "win32":
         shared, queue = (set(desktop.targets(lane)[0]) for lane in ("shared", "queue"))
         assert shared | queue == set(tests)
         assert shared & queue == {"e2e_environment_preflight_test"}
@@ -58,6 +77,7 @@ def test_batched_targets_match_the_runner(desktop, monkeypatch, windows):
 
 @pytest.mark.parametrize("platform,producer,consumers", [
     ("macos", "build", ["matrix"]),
+    ("linux", "desktop-build", ["shared", "native", "capture", "verify-skill"]),
     ("windows", "desktop-build", ["shared", "native", "capture"]),
 ])
 def test_same_run_producers_required(desktop, platform, producer, consumers):
@@ -103,7 +123,7 @@ def test_windows_producer_scope(tmp_path, host, lanes, same, expected):
 
 @pytest.mark.parametrize("bad", ["missing", "duplicate", "wrong-profile", None])
 def test_cargo_build_uses_only_selected_executables(desktop, monkeypatch, bad):
-    monkeypatch.setattr(desktop, "WINDOWS", True)
+    monkeypatch.setattr(desktop, "HOST", "win32")
     paths = desktop.test_paths("shared")
     events = []
     for name, path in paths.items():
@@ -126,9 +146,13 @@ def test_cargo_build_uses_only_selected_executables(desktop, monkeypatch, bad):
         assert cwd == desktop.RUST and "--locked" in args and "--release" not in args
         assert args.count("--test") == len(desktop.targets("shared")[0])
         assert "cua-driver-sdk" in args and "--lib" in args
-        assert env["CARGO_PROFILE_TEST_DEBUG"] == "0"
+        assert args[-4:] == ["--config", "profile.test.debug=0", "--config", "profile.dev.debug=0"]
+        assert env["CARGO_INCREMENTAL"] == "0"
+        assert "CARGO_PROFILE_TEST_DEBUG" not in env and "CARGO_PROFILE_DEV_DEBUG" not in env
         return "\n".join(map(json.dumps, events)).encode()
 
+    monkeypatch.delenv("CARGO_PROFILE_TEST_DEBUG", raising=False)
+    monkeypatch.delenv("CARGO_PROFILE_DEV_DEBUG", raising=False)
     monkeypatch.setattr(subprocess, "check_output", cargo)
     monkeypatch.setattr(subprocess, "run", lambda *a, **kw: None)
     if bad:
@@ -158,7 +182,7 @@ def test_libtest_arguments_exit_and_empty_selections(desktop, monkeypatch):
 @pytest.mark.parametrize("windows", [False, True])
 def test_roundtrip_and_rejection_of_stale_or_corrupt_binaries(desktop, monkeypatch, windows):
     real_run = subprocess.run
-    monkeypatch.setattr(desktop, "WINDOWS", windows)
+    monkeypatch.setattr(desktop, "HOST", "win32" if windows else "darwin")
     monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: "a" * 40)
     release = desktop.TARGET / "release"
     release.mkdir(parents=True)
@@ -171,6 +195,7 @@ def test_roundtrip_and_rejection_of_stale_or_corrupt_binaries(desktop, monkeypat
         if not windows:
             expected.extend(["-p", "cursor-theme-cli"])
             (release / ("cua-cursor-theme" + desktop.EXE)).write_bytes(b"cursor")
+            (release / ("cua-launch-helper" + desktop.EXE)).write_bytes(b"helper")
         assert args == expected
         (release / ("cua-driver" + desktop.EXE)).write_bytes(b"binary")
 
@@ -187,6 +212,7 @@ def test_roundtrip_and_rejection_of_stale_or_corrupt_binaries(desktop, monkeypat
     assert (release / ("cua-driver" + desktop.EXE)).read_bytes() == b"binary"
     if not windows:
         assert (release / ("cua-cursor-theme" + desktop.EXE)).read_bytes() == b"cursor"
+        assert (release / ("cua-launch-helper" + desktop.EXE)).read_bytes() == b"helper"
     shutil.rmtree(release)
     monkeypatch.setattr(shutil, "copyfileobj", lambda src, dest: dest.write(b"corrupt"))
     with pytest.raises(ValueError, match="corrupt"):
@@ -225,6 +251,53 @@ def test_hosted_recording_and_retry_policy(tmp_path):
         test "$(cat results.jsonl)" = always
         test -d recordings/always
     """, "_", ROOT / "scripts/ci/lib/e2e-retry-once.sh", tmp_path], check=True)
+
+
+@pytest.mark.skipif(not shutil.which("jq"), reason="retry bookkeeping needs jq")
+@pytest.mark.parametrize("retry_exit", [0, 101])
+def test_hosted_browser_does_not_wait_for_inherited_stderr(tmp_path, retry_exit):
+    hosted = (ROOT / "scripts/ci/macos/run-hosted-rust-e2e.sh").read_text()
+    assert "CUA_E2E_BROWSER_STDERR=1" in hosted and "CUA_E2E_LOG_TO_FILE=1" in hosted
+    # Model the updater holding the test's stderr open until *after* both
+    # attempts finish. With a tee pipeline the first attempt cannot return.
+    result = subprocess.run(["bash", "-euc", r"""
+        source "$1"
+        cd "$2"
+        export CUA_E2E_RESULTS_FILE="$PWD/results.jsonl" CUA_E2E_LOG_TO_FILE=1
+        export CUA_E2E_VIDEO=retry CUA_E2E_RETRY_ONCE=1
+        touch results.jsonl
+        attempt() {
+            echo "test $CUA_E2E_VIDEO"
+            (
+                for _ in {1..200}; do
+                    if [[ -e finished ]]; then
+                        echo "late $CUA_E2E_VIDEO" >&2
+                        touch "done-$CUA_E2E_VIDEO"
+                        exit
+                    fi
+                    sleep 0.02
+                done
+            ) &
+            echo "$CUA_E2E_VIDEO" >> results.jsonl
+            [[ $CUA_E2E_VIDEO == always ]] || return 42
+            return "$1"
+        }
+        status=0
+        cua_e2e_run_case example example.log "$PWD" attempt "$3" || status=$?
+        touch finished
+        for _ in {1..200}; do
+            [[ -e done-retry && -e done-always ]] && break
+            sleep 0.02
+        done
+        exit "$status"
+    """, "_", ROOT / "scripts/ci/lib/e2e-retry-once.sh", tmp_path, str(retry_exit)],
+        capture_output=True, text=True, timeout=15)
+    assert result.returncode == retry_exit, result.stderr
+    assert "test retry" in result.stdout and "test always" in result.stdout
+    assert (tmp_path / "retried-attempts/example/attempt1.log").read_text() == "test retry\nlate retry\n"
+    assert (tmp_path / "example.log").read_text() == "test always\nlate always\n"
+    assert (tmp_path / "results.jsonl").read_text() == "always\n"
+    assert (tmp_path / "flaky-cases.jsonl").exists() == (retry_exit == 0)
 
 
 def test_browser_shards_keep_each_product_and_case_once(tmp_path):
@@ -268,14 +341,155 @@ def test_browser_shards_keep_each_product_and_case_once(tmp_path):
         return subprocess.run(["bash", "-euc", script, "_", product, skip],
                               cwd=tmp_path, capture_output=True, text=True, check=check)
 
+    rust = (ROOT / "libs/cua-driver/rust/crates/cua-driver-e2e/tests/standalone_browser_behavior_test.rs").read_text()
+    # Check every common and macOS case against its Rust declaration. The
+    # other cases require Linux features or exercise non-macOS policy.
+    expected = set(re.findall(r"standalone_browser_test!\(\s*(\w+),", rust)) - {
+        "standalone_browser_capture_bound_pixel_click_background_refusal",
+        "standalone_browser_capture_bound_pixel_click_background_control",
+        "standalone_browser_generic_wayland_existing_profile_refusal",
+        "standalone_browser_existing_profile_standard_refusal",
+    }
+    assert "standalone_browser_cdp_modal" in expected
     rows = []
     for product in ("chrome", "edge"):
         invoke(product)
         group = [line.split() for line in (tmp_path / "results").read_text().splitlines()]
-        assert len(group) >= 27 and group[0][1] == product
+        assert group[0][1] == product
+        assert {name for name, _ in group} == expected
         assert {p for _, p in group} == {"chrome", "edge"}
         rows.extend((name, p) for name, p in group)
     assert len(rows) == len(set(rows))
     assert set(rows) == {(name, p) for name, _ in rows for p in ("chrome", "edge")}
     assert invoke("safari", check=False).returncode != 0
-    assert invoke("chrome", "standalone_browser_dialogs", check=False).returncode != 0
+    assert invoke("chrome", "standalone_browser_cdp_modal", check=False).returncode != 0
+
+
+@pytest.mark.skipif(sys.platform != "linux" or not shutil.which("zstd"), reason="hosted Linux bundle")
+def test_linux_lanes_execute_the_transferred_tests_without_rebuilding(desktop, tmp_path, monkeypatch):
+    """Run the real packager, restore, libtest adapter, retry wrapper and launcher."""
+    rust = tmp_path / "libs/cua-driver/rust"
+    for package in ("cua-driver", "cua-driver-e2e", "cua-driver-sdk", "cua-driver-testkit"):
+        (rust / "crates" / package).mkdir(parents=True)
+    monkeypatch.setattr(desktop, "RUST", rust)
+    monkeypatch.setattr(desktop, "TARGET", rust / "target")
+    monkeypatch.delenv("CARGO_TARGET_DIR", raising=False)
+    for name in ("lib/desktop_e2e.py", "lib/e2e-retry-once.sh", "linux/run-rust-e2e.sh"):
+        path = Path("scripts/ci") / name
+        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(ROOT / path, tmp_path / path)
+
+    def executable(path, script):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("#!/bin/bash\nset -eu\n" + script + "\n")
+        path.chmod(0o755)
+
+    monkeypatch.setenv("PATH", f"{tmp_path}/bin:{os.environ['PATH']}")
+    executable(tmp_path / "bin/git", 'echo "$CUA_E2E_SOURCE_SHA"')
+    executable(tmp_path / "bin/cargo", "exit 99")
+    for tool in ("ffprobe", "ffmpeg"):
+        executable(tmp_path / f"bin/{tool}", "exit 0")
+    executable(rust.parent / "tests/fixtures/build/linux.sh", """
+        for name in Electron Tauri Gtk3 Gtk4; do
+            dir="$CUA_TEST_APPS_ROOT/harness-${name,,}"
+            mkdir -p "$dir"
+            touch "$dir/CuaTestHarness.$name"
+            chmod +x "$dir/CuaTestHarness.$name"
+        done
+    """)
+    executable(rust / "target/release/cua-driver", "exit 0")
+    executable(rust / "target/release/cua-cursor-theme", "exit 0")
+    for name, path in desktop.test_paths("all").items():
+        executable(path, """
+            test "$PWD" = "$CARGO_MANIFEST_DIR"
+            test -x "$CUA_TEST_DRIVER_BIN"
+            if [[ "$*" == *--list ]]; then echo 'example: test'; exit 0; fi
+            echo "${0##*/} $*" >> "$TRACE"
+            if [[ "${0##*/}" == e2e_environment_preflight_test ]]; then
+                mkdir -p "$CUA_E2E_RECORDINGS_ROOT/environment-preflight-test"
+                touch "$CUA_E2E_RECORDINGS_ROOT/environment-preflight-test/recording.mp4"
+            fi
+        """)
+    real_run = subprocess.run
+    with monkeypatch.context() as patch:
+        patch.setattr(desktop, "compile_tests", lambda _: None)
+        patch.setattr(subprocess, "run", lambda cmd, **kw: None if cmd[0] == "cargo" else real_run(cmd, **kw))
+        for part in ("driver", "tests"):
+            desktop.transfer("build", part, "all")
+
+    def launch(lane, shard=""):
+        shutil.rmtree(desktop.TARGET)
+        trace = tmp_path / (shard or lane)
+        env = dict(os.environ, TRACE=str(trace), WAYLAND_DISPLAY="", CUA_E2E_INTERNAL_LANE=lane,
+                   CUA_E2E_HARNESS_FILTER=shard, CUA_E2E_SHARED_SHARD=shard)
+        subprocess.run([tmp_path / "scripts/ci/linux/run-rust-e2e.sh"], cwd=tmp_path, env=env, check=True)
+        calls = trace.read_text().splitlines()
+        assert calls[0].startswith("e2e_environment_preflight_test --ignored --exact canonical_e2e_environment_is_ready")
+        assert calls[-1].startswith("cua-e2e-report --declarations ")
+        return [call.split()[0] for call in calls[1:-1]]
+
+    electron, tauri = launch("shared", "electron"), launch("shared", "tauri")
+    native, capture, verify = launch("native"), launch("capture"), launch("verify")
+    assert verify == ["cross_platform_behavior_test"]
+    assert electron.count("cross_platform_behavior_test") == tauri.count("cross_platform_behavior_test") == 2
+    assert "chromium_tree_wake_linux_test" in electron
+    for name in ("cua_driver_sdk", "runtime_configuration"):
+        assert native.count(name) == 1 and name not in electron + tauri + capture
+    all_calls = electron + tauri + native + capture
+    assert set(all_calls) == set(desktop.test_paths("all")) - {
+        "cua-driver", "cua-e2e-report", "e2e_environment_preflight_test",
+    }
+    assert all(all_calls.count(name) == 1 for name in set(all_calls) - {"cross_platform_behavior_test"})
+
+
+@pytest.mark.parametrize("host,signing,override,allowed", [
+    ("Linux", "0", {}, True),
+    ("Linux", "0", {"CUA_DRIVER_SOURCE_SHA": "b" * 40}, False),
+    ("Linux", "0", {"GITHUB_ACTIONS": "false"}, False),
+    ("Linux", "0", {"RUNNER_ENVIRONMENT": "self-hosted"}, False),
+    ("Linux", "0", {"BUILD_CONFIG": "debug"}, False),
+    ("Darwin", "0", {}, False),
+    ("Darwin", "1", {}, True),
+])
+def test_desktop_installer_accepts_only_exact_hosted_release_builds(host, signing, override, allowed):
+    installer = (ROOT / "libs/cua-driver/scripts/_install-local-rust.sh").read_text()
+    guard = installer[installer.index('if [ -n "${CUA_E2E_DESKTOP:-}" ]'):installer.index('BUILT_BINARY=')]
+    env = dict(OS=host, GITHUB_ACTIONS="true", RUNNER_ENVIRONMENT="github-hosted", BUILD_CONFIG="release",
+               CUA_DRIVER_REQUIRE_STABLE_SIGNING=signing, REPO_ROOT="/rust", CUA_E2E_DESKTOP="all",
+               CUA_DRIVER_SOURCE_SHA="a" * 40, CUA_E2E_SOURCE_SHA="a" * 40)
+    # Exercise the real installer guard without modifying the host installation.
+    script = 'cargo() { exit 99; }; python3() { echo "$@"; }\n' + guard
+    res = subprocess.run(["bash", "-euc", script], env={**env, **override}, capture_output=True, text=True)
+    if allowed:
+        assert res.returncode == 0 and res.stdout.endswith("/desktop_e2e.py restore driver\n")
+    else:
+        assert res.returncode == 1 and "Desktop build transfer requires" in res.stderr
+
+
+@pytest.mark.skipif(not shutil.which("zstd"), reason="requires hosted image compression tool")
+def test_windows_fast_driver_only_rewraps_the_selected_pr_binary(desktop, monkeypatch):
+    monkeypatch.setattr(desktop, "HOST", "win32")
+    monkeypatch.setattr(desktop, "EXE", ".exe")
+    monkeypatch.setattr(subprocess, "check_output", lambda *a, **kw: "a" * 40)
+    binary = desktop.TARGET / "release/cua-driver.exe"
+    binary.parent.mkdir(parents=True)
+    binary.write_bytes(b"verified")
+    for event, sha, path in [("push", "a", binary), ("merge_group", "a", binary),
+                             ("pull_request", "b", binary), ("pull_request", "a", binary.with_suffix(".other"))]:
+        monkeypatch.setenv("GITHUB_EVENT_NAME", event)
+        monkeypatch.setenv("GITHUB_SHA", sha * 40)
+        monkeypatch.setenv("CUA_E2E_PR_DRIVER", str(path))
+        with pytest.raises(ValueError, match="prebuilt PR driver"):
+            desktop.transfer("build", "driver", "queue")
+    monkeypatch.setenv("CUA_E2E_PR_DRIVER", str(binary))
+    real_run = subprocess.run
+
+    def compress(args, **kwargs):
+        assert args[0] == "zstd"
+        return real_run(args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", compress)
+    desktop.transfer("build", "driver", "queue")
+    binary.unlink()
+    desktop.transfer("restore", "driver", "queue")
+    assert binary.read_bytes() == b"verified"

@@ -50,7 +50,7 @@ These run without the repo-local GUI applications:
 | Configuration transport | `transport_config_persistence_test.rs` | CLI configuration persistence across daemon-backed processes |
 | Token and protocol surfaces | `protocol_element_token_test.rs`, related tests | JSON-RPC-visible contract behavior |
 | Permission modes and policy startup | `permission_policy_startup_test.rs`, `daemon_required_test.rs`, core `authorization`, `policy`, and `session_manifest` tests | Fail-before-bind policy loading, managed/user intersection, immutable standard/bounded/unrestricted startup, danger acknowledgement, admin disable, deny-by-default manifests, and canonical daemon dispatch |
-| Protected browser grants | Core `consent`, `browser::grant`, `browser::engine`, and `browser::v2_tests` | Exact request digests, provider authentication seam and deadline, persistent-indicator activation, Stop/session teardown, forged legacy artifact refusal, exact PID/window manifest scope, and the live-origin decision path used before mutation |
+| Browser attachment and launch | Core `consent` and `browser` | Exact request digests, provider deadline, loopback-only endpoints owned by the process, declined and unanswered prompts, exact PID/window manifest scope, window matching, session teardown of launched browsers, method policy, and the live-origin check before a command |
 
 Some protocol tests spawn the driver process. They remain deterministic because
 they do not launch a real target application or require a desktop. They should
@@ -170,6 +170,7 @@ Windows native harnesses are repo-local applications built from source:
 | --- | --- | --- |
 | WPF | `harness_wpf_test.rs` | UIA controls, text, keys, pointer actions, scroll, drag, popups, menus, modal windows; foreground single-line and multiline text integrity |
 | WinForms | `harness_wpf_test.rs` (WPF binary's `--winforms-keyboard` mode) | Exact native-control background keys and posted text without activation; windowless-link pre-effect refusal; explicit foreground keys to the exact control |
+| Win32 | `menu_hotkey_windows_test.rs` | Background shortcut delivery to a classic menu, checked against the window's command, key, activation and z-order messages and the desktop cursor |
 | WinUI3 | `harness_winui3_test.rs` | XAML controls, text, checkbox/radio, slider, combo, popup; foreground single-line and multiline text integrity |
 | WebView2 | `harness_web_test.rs` | Window discovery, CDP page access, JavaScript, DOM click path |
 | Desktop target | `desktop_scope_windows_test.rs` | Per-call window/desktop modality, full-display capture, screen-absolute click/scroll, and strict rejection |

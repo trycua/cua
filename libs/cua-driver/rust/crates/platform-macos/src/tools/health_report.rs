@@ -14,13 +14,17 @@
 
 use async_trait::async_trait;
 use cua_driver_core::health_report::{
-    CheckData, CheckEntry, HealthCheckProvider, NAME_AX_CAPABILITY, NAME_BINARY_VERSION,
-    NAME_BUNDLE_IDENTITY, NAME_PLATFORM_SUPPORTED, NAME_SCREEN_CAPTURE_CAPABILITY,
-    NAME_SESSION_ACTIVE, NAME_TCC_ACCESSIBILITY, NAME_TCC_SCREEN_RECORDING,
+    CaptureReadiness, CheckData, CheckEntry, HealthCheckProvider, NAME_AX_CAPABILITY,
+    NAME_BINARY_VERSION, NAME_BUNDLE_IDENTITY, NAME_PLATFORM_SUPPORTED,
+    NAME_SCREEN_CAPTURE_CAPABILITY, NAME_SECURE_EVENT_INPUT, NAME_SESSION_ACTIVE,
+    NAME_TCC_ACCESSIBILITY, NAME_TCC_INPUT_MONITORING, NAME_TCC_SCREEN_RECORDING,
     NAME_WINDOWSERVER_CONNECTION,
 };
 
-use crate::permissions::status::{accessibility_granted, current_status, screen_recording_granted};
+use crate::input::diagnostics::secure_event_input_enabled;
+use crate::permissions::status::{
+    accessibility_granted, current_status, input_monitoring_granted, screen_recording_granted,
+};
 
 /// macOS run order, in the order consumers see them reflected back in
 /// `report.checks[]`. Matches the Swift PR #1905 contract.
@@ -34,6 +38,8 @@ pub const MACOS_CHECK_NAMES: &[&str] = &[
     NAME_AX_CAPABILITY,
     NAME_SCREEN_CAPTURE_CAPABILITY,
     NAME_WINDOWSERVER_CONNECTION,
+    NAME_TCC_INPUT_MONITORING,
+    NAME_SECURE_EVENT_INPUT,
 ];
 
 /// The canonical bundle identifier whose TCC grants matter for the
@@ -64,6 +70,8 @@ impl HealthCheckProvider for MacosHealthProvider {
             NAME_AX_CAPABILITY => check_ax_capability(),
             NAME_SCREEN_CAPTURE_CAPABILITY => check_screen_capture_capability(),
             NAME_WINDOWSERVER_CONNECTION => check_windowserver_connection(),
+            NAME_TCC_INPUT_MONITORING => input_monitoring_check(input_monitoring_granted()),
+            NAME_SECURE_EVENT_INPUT => secure_event_input_check(secure_event_input_enabled()),
             // Defensive: the dispatcher only forwards names in
             // `check_names()`, so this branch should be unreachable.
             other => CheckEntry::skip(
@@ -71,6 +79,10 @@ impl HealthCheckProvider for MacosHealthProvider {
                 "Unknown check name (not implemented on this platform).",
             ),
         }
+    }
+
+    fn capture_readiness(&self) -> Option<CaptureReadiness> {
+        Some(crate::capture::capture_readiness())
     }
 }
 
@@ -288,6 +300,42 @@ fn screen_recording_check(granted: bool, bundle_identifier: Option<String>) -> C
     .with_data(data)
 }
 
+fn input_monitoring_check(granted: bool) -> CheckEntry {
+    // A missing optional grant must not degrade an otherwise healthy driver.
+    CheckEntry::pass(
+        NAME_TCC_INPUT_MONITORING,
+        if granted {
+            "Input Monitoring is granted."
+        } else {
+            "Input Monitoring is not granted. It is optional and not used for sending input."
+        },
+    )
+    .with_data(CheckData {
+        input_monitoring: Some(granted),
+        ..Default::default()
+    })
+}
+
+fn secure_event_input_check(enabled: Option<bool>) -> CheckEntry {
+    // Any focused password field turns this on, so it never fails the report.
+    match enabled {
+        Some(false) => CheckEntry::pass(NAME_SECURE_EVENT_INPUT, "Secure Event Input is inactive."),
+        Some(true) => CheckEntry::pass(
+            NAME_SECURE_EVENT_INPUT,
+            "Secure Event Input is active. macOS hides key presses from event listeners; \
+             the driver still sends keys.",
+        ),
+        None => CheckEntry::skip(
+            NAME_SECURE_EVENT_INPUT,
+            "Could not read the Secure Event Input state: the main thread did not respond.",
+        ),
+    }
+    .with_data(CheckData {
+        secure_event_input_enabled: enabled,
+        ..Default::default()
+    })
+}
+
 fn check_ax_capability() -> CheckEntry {
     // The AX trust gate is the same kAXIsProcessTrusted probe
     // `tcc_accessibility` runs, but ax_capability is the consumer-
@@ -307,14 +355,32 @@ fn check_ax_capability() -> CheckEntry {
 
 fn check_screen_capture_capability() -> CheckEntry {
     // SCShareableContent::get() is not a read-only probe on recent macOS:
-    // Tahoe may display the separate private-window-picker bypass consent.
-    // `health_report` is declared read-only, so fail closed to an explicit
-    // unknown/skip state. Explicit verification must use the permission
-    // flow for the app or executable macOS attributes the request to.
+    // it may trigger the separate private-window-picker bypass consent when
+    // consent has not been recorded. `health_report` stays read-only by
+    // reporting only the cached result of any real warm-up capture already
+    // completed in this process, never starting a new probe here.
+    screen_capture_capability_entry(crate::capture::capture_readiness())
+}
+
+fn screen_capture_capability_entry(readiness: CaptureReadiness) -> CheckEntry {
+    let data = CheckData {
+        capture_ready: Some(readiness.ready),
+        capture_ready_reason: readiness.reason,
+        capture_warmup_ms: readiness.warmup_ms,
+        ..Default::default()
+    };
+    if readiness.ready {
+        let message = match readiness.warmup_ms {
+            Some(ms) => format!("ScreenCaptureKit warm-up probe succeeded in {ms} ms."),
+            None => "ScreenCaptureKit warm-up probe succeeded.".to_owned(),
+        };
+        return CheckEntry::pass(NAME_SCREEN_CAPTURE_CAPABILITY, message).with_data(data);
+    }
     CheckEntry::skip(
         NAME_SCREEN_CAPTURE_CAPABILITY,
         "Direct ScreenCaptureKit readiness was not probed because health_report is read-only. For standalone CuaDriver, use `cua-driver permissions grant` to request and verify it explicitly. For an embedded or linked driver, use the host's permission flow for the app or executable macOS attributes this process's permission request to; the standalone command does not verify the host's capture readiness.",
     )
+    .with_data(data)
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
@@ -418,6 +484,29 @@ fn arch_label() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_diagnostics_report_state_without_degrading_the_driver() {
+        for granted in [false, true] {
+            let check = input_monitoring_check(granted);
+            assert_eq!(check.status, CheckStatus::Pass);
+            assert_eq!(
+                serde_json::json!(check)["data"]["input_monitoring"],
+                granted
+            );
+        }
+        for enabled in [false, true] {
+            let check = secure_event_input_check(Some(enabled));
+            assert_eq!(check.status, CheckStatus::Pass);
+            assert_eq!(
+                serde_json::json!(check)["data"]["secure_event_input_enabled"],
+                enabled
+            );
+        }
+        let unknown = secure_event_input_check(None);
+        assert_eq!(unknown.status, CheckStatus::Skip);
+        assert!(serde_json::json!(unknown).get("data").is_none());
+    }
 
     #[test]
     fn unbundled_detection_follows_embedding_and_bundle_path() {
@@ -561,6 +650,37 @@ mod tests {
         let entry = check_screen_capture_capability();
         assert_eq!(entry.status, CheckStatus::Skip);
         assert!(entry.message.contains("permissions grant"));
+        let data = entry.data.expect("readiness data attached");
+        assert_eq!(data.capture_ready, Some(false));
+    }
+
+    #[test]
+    fn screen_capture_capability_reports_completed_warmup_readiness() {
+        let pending = screen_capture_capability_entry(CaptureReadiness {
+            ready: false,
+            reason: Some("warming".into()),
+            warmup_ms: None,
+        });
+        assert_eq!(pending.status, CheckStatus::Skip);
+        let pending_data = pending.data.expect("pending readiness data");
+        assert_eq!(pending_data.capture_ready, Some(false));
+        assert_eq!(
+            pending_data.capture_ready_reason.as_deref(),
+            Some("warming")
+        );
+        assert_eq!(pending_data.capture_warmup_ms, None);
+
+        let ready = screen_capture_capability_entry(CaptureReadiness {
+            ready: true,
+            reason: None,
+            warmup_ms: Some(142),
+        });
+        assert_eq!(ready.status, CheckStatus::Pass);
+        assert!(ready.message.contains("142 ms"), "{}", ready.message);
+        let ready_data = ready.data.expect("ready data");
+        assert_eq!(ready_data.capture_ready, Some(true));
+        assert_eq!(ready_data.capture_ready_reason, None);
+        assert_eq!(ready_data.capture_warmup_ms, Some(142));
     }
 
     #[test]

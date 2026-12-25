@@ -21,6 +21,7 @@ pub use ring::{Frame, FrameReader, FrameWriter, PixelFormat, TargetEpoch, CAPACI
 use super::{ConnectPolicy, LocalIpcStream};
 use crate::{
     daemon::DaemonResponse,
+    image_defaults::ImageDefaults,
     mcp_wire::{validate_request_envelope, ProtocolEra, ProtocolSession},
     protocol::{Request, Response},
 };
@@ -43,10 +44,22 @@ pub enum Surface {
     Tools {
         text_only: bool,
     },
-    Live {
-        pid: Option<u32>,
-        foreground: bool,
-    },
+    Live(LiveGrant),
+}
+
+/// Host-selected live session options. An absent PID lets the packed tools
+/// choose the process. Omit new options on the wire for older daemons.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LiveGrant {
+    pub pid: Option<u32>,
+    /// Foreground input, pointer movement and potentially overlapping crops.
+    pub foreground: bool,
+    /// Permit window activation independently of foreground input.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub allow_foreground: bool,
+    #[serde(skip_serializing_if = "ImageDefaults::is_empty")]
+    pub image: ImageDefaults,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -247,7 +260,7 @@ pub async fn acknowledge(
     #[cfg(unix)]
     let mapping = "scm_rights";
     #[cfg(windows)]
-    let mapping = frames.handle.to_string();
+    let mapping = frames.handle.wire_id().to_string();
     let ack = DaemonResponse::ok(json!({
         "session_begin":true, "version":VERSION, "session":session, "mapping":mapping
     }));
@@ -305,7 +318,35 @@ impl Client {
         .context("daemon session acknowledgement timed out")?
     }
 
-    async fn open(mut stream: LocalIpcStream, surface: Surface) -> Result<Option<Self>> {
+    async fn open(stream: LocalIpcStream, surface: Surface) -> Result<Option<Self>> {
+        #[cfg(windows)]
+        {
+            // Query the pipe server's kernel session before splitting the stream,
+            // but defer raising any query error until after the legacy unversioned
+            // ack check so pre-v1 daemons still downgrade cleanly.
+            let server_session = os::pipe_server_session_id(&stream.0);
+            Self::open_with_session(stream, surface, server_session).await
+        }
+        #[cfg(unix)]
+        {
+            Self::open_inner(stream, surface).await
+        }
+    }
+
+    #[cfg(windows)]
+    async fn open_with_session(
+        stream: LocalIpcStream,
+        surface: Surface,
+        server_session: Result<u32>,
+    ) -> Result<Option<Self>> {
+        Self::open_inner(stream, surface, server_session).await
+    }
+
+    async fn open_inner(
+        mut stream: LocalIpcStream,
+        surface: Surface,
+        #[cfg(windows)] server_session: Result<u32>,
+    ) -> Result<Option<Self>> {
         let begin = json!({"method":"session_begin","args":Hello{version:VERSION, surface}});
         send(&mut stream, &begin).await?;
         #[cfg(unix)]
@@ -340,11 +381,15 @@ impl Client {
         #[cfg(unix)]
         ensure!(result["mapping"] == "scm_rights", "invalid frame handoff");
         #[cfg(windows)]
-        let handle = Some(uuid::Uuid::parse_str(
-            result["mapping"]
-                .as_str()
-                .context("missing frame mapping")?,
-        )?);
+        let handle = {
+            let id = uuid::Uuid::parse_str(
+                result["mapping"]
+                    .as_str()
+                    .context("missing frame mapping")?,
+            )?;
+            let server_session = server_session.context("could not resolve daemon session id")?;
+            Some(os::ReadHandle::for_session(id, server_session))
+        };
         let frames = handle.as_ref().map(FrameReader::open).transpose()?;
         Ok(Some(Self {
             session,

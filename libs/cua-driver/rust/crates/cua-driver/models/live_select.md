@@ -45,7 +45,7 @@ plan composed on any view it has seen.
 
 ## Rules
 
-EveryState and TLC check these on `live_select.cfg` (the desktop surface) and
+EveryState checks these on `live_select.cfg` (the desktop surface) and
 `live_select_scoped.cfg` (`--pid`) with deadlock checking on, and all hold.
 
 | Rule | Meaning |

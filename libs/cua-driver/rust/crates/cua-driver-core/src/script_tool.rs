@@ -25,11 +25,10 @@
 
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, OnceLock,
+    Arc,
 };
 use std::time::{Duration, Instant};
 
-use async_trait::async_trait;
 use serde_json::{json, Map, Value};
 
 use crate::{
@@ -38,7 +37,7 @@ use crate::{
         BATCHABLE_TOOLS,
     },
     protocol::{Content, ToolResult},
-    tool::{RegistrySlot, Tool, ToolDef, ToolRegistry, DISABLE_CONFIG_KEY, LEGACY_CONFIG_KEY},
+    tool::{RegistrySlot, ToolDef, ToolRegistry, DISABLE_CONFIG_KEY, LEGACY_CONFIG_KEY},
 };
 
 mod engine;
@@ -73,7 +72,6 @@ const READ_TOOLS: &[&str] = &[
     "list_windows",
     "get_window_state",
     "verify_state",
-    "zoom",
 ];
 
 /// Whether the tool is offered: yes, unless the person running the driver
@@ -127,18 +125,6 @@ fn disabled_from(
     None
 }
 
-pub struct RunScriptTool {
-    registry: RegistrySlot,
-}
-
-impl RunScriptTool {
-    pub fn new(registry: RegistrySlot) -> Self {
-        Self { registry }
-    }
-}
-
-static DEF: OnceLock<ToolDef> = OnceLock::new();
-
 fn platform() -> &'static str {
     if cfg!(target_os = "macos") {
         "mac"
@@ -149,88 +135,86 @@ fn platform() -> &'static str {
     }
 }
 
-#[async_trait]
-impl Tool for RunScriptTool {
-    fn def(&self) -> &ToolDef {
-        DEF.get_or_init(|| ToolDef {
-            name: RUN_SCRIPT_TOOL.into(),
-            description: "Run an async JavaScript function body for loops, branches or checks between actions. For a \
-                fixed sequence use run_steps. Await calls and return a JSON value. The sandbox provides \
-                `cua` only (no filesystem, network, process, timers or environment). Normal session, \
-                permission and approval checks apply. Failed calls throw CuaError.\n\
-                \n\
-                `cua.getApp(nameOrBundleId | {pid,windowId})` follows the frontmost window unless pinned. \
-                Also available are launch(nameOrBundleId), listApps(), listWindows({pid?}), sleep(ms) and \
-                computer.target.\n\
-                `app.getState(opts?)` accepts get_window_state options. `app.query({role?,name?,text?})` \
-                returns matching elements across windows then display-only text rows. Use \
-                waitFor({role?,name?,text?,gone?,value?,timeout_ms?}) or verify(predicate | predicates) \
-                for checks.\n\
-                Use app.click(t), doubleClick(t), rightClick(t), typeText(text,t?), pressKey(key,t?), \
-                hotkey(keys), scroll(t,direction,amount?), setValue(t,value), drag([x,y],[x,y]) or \
-                zoom([x1,y1,x2,y2]). Target `t` can be {role,name,nth?} (fresh lookup, 3 s), an element \
-                token, a row from app.getState() or window pixels [x,y]. `cua.call(tool,args)` runs \
-                allowed driver tools.\n\
-                \n\
-                Returns the value, console output and call log. Errors include the line, call and reason. \
-                Heap limit 32 MiB.\n\
-                const app = await cua.getApp({pid:42,windowId:7});\n\
-                for (const key of [\"7\",\"multiply\",\"6\",\"equals\"]) await \
-                app.click({role:\"button\",name:key});\n\
-                return (await app.query({role:\"statictext\"}))[0].value;"
-                .into(),
-            input_schema: json!({
-                "type": "object",
-                "required": ["script"],
-                "properties": {
-                    "script": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": MAX_SCRIPT_BYTES,
-                        "description": "JavaScript: the body of an async function. `return` the result."
-                    },
-                    "timeout_ms": {
-                        "type": "integer",
-                        "minimum": 100,
-                        "maximum": MAX_TIMEOUT_MS,
-                        "description": "Wall-time limit. Default 30000."
-                    },
-                    "max_calls": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": MAX_MAX_CALLS,
-                        "description": "Most driver calls the script may make. Default 100."
-                    }
+fn def() -> ToolDef {
+    ToolDef {
+        name: RUN_SCRIPT_TOOL.into(),
+        description: "Run an async JavaScript function body for loops, branches or checks between actions. For a \
+            fixed sequence use run_steps. Await calls and return a JSON value. The sandbox provides \
+            `cua` only (no filesystem, network, process, timers or environment). Normal session, \
+            permission and approval checks apply. Failed calls throw CuaError.\n\
+            \n\
+            `cua.getApp(nameOrBundleId | {pid,windowId})` follows the frontmost window unless pinned. \
+            Also available are launch(nameOrBundleId), listApps(), listWindows({pid?}), sleep(ms) and \
+            computer.target.\n\
+            `app.getState(opts?)` accepts get_window_state options. `app.query({role?,name?,text?})` \
+            returns matching elements across windows then display-only text rows. Use \
+            waitFor({role?,name?,text?,gone?,value?,timeout_ms?}) or verify(predicate | predicates) \
+            for checks.\n\
+            Use app.click(t), doubleClick(t), rightClick(t), typeText(text,t?), pressKey(key,t?), \
+            hotkey(keys), scroll(t,direction,amount?), setValue(t,value), drag([x,y],[x,y]). \
+            Target `t` can be {role,name,nth?} (fresh lookup, 3 s), an element \
+            token, a row from app.getState() or window pixels [x,y]. `cua.call(tool,args)` runs \
+            allowed driver tools.\n\
+            \n\
+            Returns the value, console output and call log. Errors include the line, call and reason. \
+            Heap limit 32 MiB.\n\
+            const app = await cua.getApp({pid:42,windowId:7});\n\
+            for (const key of [\"7\",\"multiply\",\"6\",\"equals\"]) await \
+            app.click({role:\"button\",name:key});\n\
+            return (await app.query({role:\"statictext\"}))[0].value;"
+            .into(),
+        input_schema: json!({
+            "type": "object",
+            "required": ["script"],
+            "properties": {
+                "script": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": MAX_SCRIPT_BYTES,
+                    "description": "JavaScript: the body of an async function. `return` the result."
                 },
-                "additionalProperties": false
-            }),
-            read_only: false,
-            destructive: true,
-            idempotent: false,
-            open_world: true,
-        })
+                "timeout_ms": {
+                    "type": "integer",
+                    "minimum": 100,
+                    "maximum": MAX_TIMEOUT_MS,
+                    "description": "Wall-time limit. Default 30000."
+                },
+                "max_calls": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": MAX_MAX_CALLS,
+                    "description": "Most driver calls the script may make. Default 100."
+                }
+            },
+            "additionalProperties": false
+        }),
+        read_only: false,
+        destructive: true,
+        idempotent: false,
+        open_world: true,
     }
+}
 
-    async fn invoke(&self, args: Value) -> ToolResult {
-        let registry = match self.registry.lock().unwrap().upgrade() {
-            Some(registry) => registry,
-            None => {
-                return ToolResult::error(
-                    "run_script is not available: registry not initialised yet.",
-                )
-            }
-        };
-        let request = match Request::parse(&args) {
-            Ok(request) => request,
-            Err(message) => {
-                return ToolResult::error(format!("run_script rejected: {message}"))
-                    .with_structured(
-                        json!({"ok": false, "code": "invalid_script", "detail": message}),
-                    )
-            }
-        };
-        run(&registry, request).await
-    }
+async fn run_script(registry: RegistrySlot, args: Value) -> ToolResult {
+    let registry = match registry.lock().unwrap().upgrade() {
+        Some(registry) => registry,
+        None => {
+            return ToolResult::error("run_script is not available: registry not initialised yet.")
+        }
+    };
+    let request = match Request::parse(&args) {
+        Ok(request) => request,
+        Err(message) => {
+            return ToolResult::error(format!("run_script rejected: {message}"))
+                .with_structured(json!({"ok": false, "code": "invalid_script", "detail": message}))
+        }
+    };
+    run(&registry, request).await
+}
+
+pub(crate) fn register(registry: &mut ToolRegistry) {
+    let slot = registry.registry_slot.clone();
+    registry.register_handler(def(), move |args| run_script(slot.clone(), args));
 }
 
 struct Request {
@@ -391,7 +375,7 @@ impl<'a> Api<'a> {
     fn new(registry: &'a ToolRegistry, session: Option<String>, deadline: Instant) -> Self {
         Self {
             registry,
-            locator: Locator::new(registry, session.clone(), deadline),
+            locator: Locator::new(registry, session.clone(), deadline.into()),
             session,
             deadline,
             images: Vec::new(),
@@ -466,13 +450,12 @@ impl<'a> Api<'a> {
         // The script decides what follows after it receives the result.
         // Its own reads (`getState`, `waitFor`) see what an action opened.
         let pacing = if BATCHABLE_TOOLS.contains(&tool) {
-            crate::step_pacing::StepPacing::Batched
+            crate::pacing::StepPacing::Batched
         } else {
-            crate::step_pacing::StepPacing::Single
+            crate::pacing::StepPacing::Single
         };
         let result =
-            crate::step_pacing::scope(pacing, self.registry.invoke(tool, Value::Object(args)))
-                .await;
+            crate::pacing::scope(pacing, self.registry.invoke(tool, Value::Object(args))).await;
         let mut text = String::new();
         for content in &result.content {
             match content {

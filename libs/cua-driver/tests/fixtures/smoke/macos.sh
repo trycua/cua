@@ -107,19 +107,19 @@ run_tool start_session "{\"session\":\"$SMOKE_SESSION\"}"
 # ── group 1: no-arg tools (informational, always-safe) ──────────────────────
 echo ""
 echo "=== group 1: no-arg / config tools ==="
-for t in check_permissions get_screen_size get_cursor_position get_config \
+for t in check_permissions get_config \
          get_recording_state list_apps list_windows; do
     run_tool "$t"
 done
+run_tool get_desktop_state '{"metadata_only":"display"}'
+run_tool get_desktop_state '{"metadata_only":"pointer"}'
 run_tool get_agent_cursor_state "{\"session\":\"$SMOKE_SESSION\"}"
 
 # ── group 2: setters ─────────────────────────────────────────────────────────
 echo ""
 echo "=== group 2: setters ==="
 run_tool set_config '{"max_image_dimension":1024}'
-run_tool set_agent_cursor_enabled "{\"session\":\"$SMOKE_SESSION\",\"enabled\":true}"
-run_tool set_agent_cursor_theme "{\"session\":\"$SMOKE_SESSION\",\"theme_id\":\"cua.default\"}"
-run_tool set_agent_cursor_motion "{\"session\":\"$SMOKE_SESSION\"}"
+run_tool set_agent_cursor "{\"session\":\"$SMOKE_SESSION\",\"enabled\":true,\"theme\":{\"theme_id\":\"cua.default\"},\"motion\":{\"style\":\"classic\"}}"
 run_tool stop_recording '{}'
 
 # ── group 3: app lifecycle ──────────────────────────────────────────────────
@@ -140,31 +140,29 @@ echo ""
 echo "=== group 4: per-window state (harness pid=$HARNESS_PID wid=$WIN_ID) ==="
 if [[ -z "$WIN_ID" ]]; then
     record get_window_state SKIP "no window_id resolved"
-    record zoom SKIP "no window_id resolved"
 else
     run_tool get_window_state "{\"pid\":$HARNESS_PID,\"window_id\":$WIN_ID}"
-    run_tool zoom "{\"pid\":$HARNESS_PID,\"window_id\":$WIN_ID,\"x1\":0,\"y1\":0,\"x2\":200,\"y2\":200}"
 fi
 
 # ── group 5: input synthesis ────────────────────────────────────────────────
 echo ""
 echo "=== group 5: input synthesis (against harness) ==="
-run_tool move_cursor '{"x":400,"y":400}'
+run_tool click "{\"session\":\"$SMOKE_SESSION\",\"button\":\"none\",\"x\":400,\"y\":400}"
 if [[ -z "$WIN_ID" ]]; then
-    for t in click double_click right_click drag scroll type_text press_key hotkey set_value bring_to_front; do
+    for t in click drag scroll type_text press_key set_value bring_to_front; do
         record "$t" SKIP "no window_id"
     done
 else
     # Coordinate-based clicks against the harness window's known scenarios.
     # These exercise the CGEvent path even when AX target isn't precise.
     run_tool click            "{\"pid\":$HARNESS_PID,\"window_id\":$WIN_ID,\"x\":120,\"y\":80}"
-    run_tool double_click     "{\"pid\":$HARNESS_PID,\"window_id\":$WIN_ID,\"x\":120,\"y\":80}"
-    run_tool right_click      "{\"pid\":$HARNESS_PID,\"window_id\":$WIN_ID,\"x\":120,\"y\":80}"
+    run_tool click            "{\"pid\":$HARNESS_PID,\"window_id\":$WIN_ID,\"x\":120,\"y\":80,\"count\":2}"
+    run_tool click            "{\"pid\":$HARNESS_PID,\"window_id\":$WIN_ID,\"x\":120,\"y\":80,\"button\":\"right\"}"
     run_tool drag             "{\"pid\":$HARNESS_PID,\"window_id\":$WIN_ID,\"from_x\":120,\"from_y\":80,\"to_x\":180,\"to_y\":120,\"delivery_mode\":\"foreground\"}"
     run_tool scroll           "{\"pid\":$HARNESS_PID,\"window_id\":$WIN_ID,\"x\":200,\"y\":400,\"direction\":\"down\"}"
     run_tool type_text        "{\"pid\":$HARNESS_PID,\"window_id\":$WIN_ID,\"text\":\"hi\"}"
     run_tool press_key        "{\"pid\":$HARNESS_PID,\"window_id\":$WIN_ID,\"key\":\"a\"}"
-    run_tool hotkey           "{\"pid\":$HARNESS_PID,\"window_id\":$WIN_ID,\"keys\":[\"cmd\",\"a\"]}"
+    run_tool press_key        "{\"pid\":$HARNESS_PID,\"window_id\":$WIN_ID,\"key\":\"a\",\"modifiers\":[\"cmd\"]}"
     run_tool bring_to_front   "{\"pid\":$HARNESS_PID,\"window_id\":$WIN_ID}"
     # set_value needs element_token — we don't have one without a snapshot.
     record set_value SKIP "exercised by harness_appkit_text_input integration test instead"
@@ -173,7 +171,7 @@ fi
 # ── group 6: browser ───────────────────────────────────────────────────────
 echo ""
 echo "=== group 6: browser ==="
-record page            SKIP "needs Chromium with --remote-debugging-port"
+record browser_cdp     SKIP "needs Chromium with --remote-debugging-port"
 
 # ── summary ─────────────────────────────────────────────────────────────────
 echo ""

@@ -148,6 +148,9 @@ pub(crate) struct SpaceInner {
     /// Why no cua-spacesd answered when this connected (`endpoint`,
     /// `reason`), for a Space connected without one.
     pub(crate) spacesd_unavailable: std::sync::OnceLock<(String, String)>,
+    /// Set when this connection's host cannot carry the presence datagram
+    /// channel ([`Space::without_presence_datagrams`]).
+    pub(crate) no_presence_datagrams: std::sync::OnceLock<()>,
     /// When that was noted ([`Space::spacesd_retry_due`]).
     pub(crate) spacesd_unavailable_at: std::sync::OnceLock<std::time::Instant>,
 }
@@ -207,6 +210,7 @@ impl Space {
                 image_config: Default::default(),
                 spacesd_unavailable: Default::default(),
                 spacesd_unavailable_at: Default::default(),
+                no_presence_datagrams: Default::default(),
             }),
         }
     }
@@ -283,6 +287,9 @@ impl Space {
                 if let Some(reason) = shared.fallback.get() {
                     space.set_fallback_reason(reason.clone());
                 }
+                if shared.no_presence_datagrams.get().is_some() {
+                    let _ = space.inner.no_presence_datagrams.set(());
+                }
                 space
             }
         }
@@ -318,6 +325,28 @@ impl Space {
     pub fn with_route(self, route: crate::ChannelRoute) -> Self {
         self.set_route(route);
         self
+    }
+
+    /// Keeps presence cursors on the `Join` stream and `UpdateCursor`: this
+    /// handle never asks for the QUIC datagram channel. For a connection
+    /// someone else established whose host is not the Space's own (a
+    /// `cua daemon` passthrough on loopback), where the channel would be
+    /// dialled at the passthrough's host with the Space's UDP port and could
+    /// never answer.
+    pub fn without_presence_datagrams(self) -> Self {
+        let _ = self.inner.no_presence_datagrams.set(());
+        self
+    }
+
+    /// Whether presence may ask for the QUIC datagram channel: not through
+    /// a gateway or the relay (they carry streams, not UDP), nor on a handle
+    /// built [`Space::without_presence_datagrams`].
+    pub(crate) fn presence_datagrams_reachable(&self) -> bool {
+        self.inner.no_presence_datagrams.get().is_none()
+            && !matches!(
+                self.provider(),
+                crate::Provider::Cloud | crate::Provider::Relay
+            )
     }
 
     /// What carries this Space's connection (see [`crate::Transport`]):

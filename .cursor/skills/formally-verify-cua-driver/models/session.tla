@@ -14,8 +14,8 @@
 \*                removes the record, and defers behind a call it finds
 \*                (main today: FALSE)
 \*
-\* Check with TLC (tla2tools.jar):
-\*   java -cp tla2tools.jar tlc2.TLC -config session.cfg session.tla
+\* Check with EveryState:
+\*   everystate -config session.cfg session.tla
 \*     main today: SE5 fails, an explicit end races a call admitted after it
 \*   ... -config session_fixed.cfg     both re-checks: every invariant holds
 \*   ... -config session_pre6773.cfg   SE2 fails, the sweep ends a used session

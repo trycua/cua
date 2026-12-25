@@ -934,15 +934,7 @@ pub(crate) mod tests {
     /// A temp CUA_HOME for this test binary (a cancelled pull forgets its
     /// owned-VM record there, never under the real `~/.cua`).
     pub(crate) fn temp_home() {
-        static HOME: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
-        HOME.get_or_init(|| {
-            let d = tempfile::tempdir().unwrap();
-            // SAFETY: set once, before any test here reads CUA_HOME.
-            unsafe {
-                std::env::set_var("CUA_HOME", d.path().join(".cua"));
-            }
-            d
-        });
+        crate::host::temp_home();
     }
 
     /// A scripted `lume serve`: each `GET /lume/vms/<vm>` answers the next

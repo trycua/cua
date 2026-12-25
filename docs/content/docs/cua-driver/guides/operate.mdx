@@ -93,7 +93,8 @@ cua-driver autostart status
 ```
 
 `enable` registers the `cua-driver-serve` Scheduled Task with
-`LogonType: Interactive`, so the daemon lives in your desktop session. It is
+`LogonType: Interactive` and `RunLevel: Highest`, so the daemon lives in your
+desktop session and runs elevated on administrator accounts. It is
 idempotent and survives RDP disconnects. Only `not-registered` from `status`
 means the task is absent. Remove it with `cua-driver autostart disable`.
 
@@ -210,7 +211,9 @@ cua-driver update --apply
 ```
 
 `check-update` only checks (`--json` for scripts, `--no-cache` to skip the
-1-hour cache). The `check_for_update` MCP tool runs the same check.
+1-hour cache). The `check_for_update` MCP tool runs the same check. If the
+lookup fails, `error` gives the reason, and `latest_version` keeps the last
+cached answer when there is one.
 `update --apply` runs the canonical installer. On macOS it reloads the active
 LaunchAgent above with its saved arguments and environment. An unloaded job
 stays unloaded. For other setups, restart the daemon with your usual start
@@ -307,15 +310,11 @@ wrappers that act on elements before you update:
 2. Remove arguments that a tool does not advertise. Tools with closed input
    schemas now refuse unknown argument names with `invalid_arguments`
    (`<tool>: unknown argument <name>`) instead of ignoring them. This includes
-   `element_index` and `snapshot_id` on action tools, and `from_zoom` on the
-   Windows `type_text`, `press_key`, and `hotkey` tools, which Windows read
-   without advertising. Pass window coordinates or an `element_token` there.
-3. Read a window before you use window-relative pixels. Pixel actions and
-   `zoom` against a window target return `screenshot_context_missing` until
-   the same session has read that window with a screenshot; Driver no longer
-   assumes native pixels. `from_zoom` coordinates return `zoom_context_missing`
-   once a newer read replaces the zoomed snapshot. Coordinates for a desktop
-   target are unaffected.
+   `element_index` and `snapshot_id` on action tools. Pass window coordinates
+   or an `element_token` instead.
+3. Read a window before you use window-relative pixels. Pixel actions return
+   `screenshot_context_missing` until the same session has read that window
+   with a screenshot. Coordinates for a desktop target are unaffected.
 4. Re-read after a stale token. Each `get_window_state` call replaces the
    previous snapshot of that window and lists the ids it replaced in
    `invalidated_snapshot_ids`. An older token, or a token from another Driver
@@ -433,13 +432,19 @@ combos such as ⌘C), or `off`. For example,
 
 ```bash test="cli-shape" id="cua-driver"
 cua-driver start_session '{"session":"research"}'
-cua-driver set_agent_cursor_theme \
-  '{"session":"research","theme_id":"cua.default","reduced_motion":"auto"}'
+cua-driver set_agent_cursor \
+  '{"session":"research","enabled":true,"theme":{"theme_id":"cua.default","reduced_motion":"auto"}}'
 cua-driver get_agent_cursor_state '{"session":"research"}'
 ```
 
-`set_agent_cursor_enabled` hides or shows it; `set_agent_cursor_motion` tunes
-movement: `style` picks the trajectory (`signature_arc` by default, or
+Live cursor controls require a running overlay. If the renderer is unavailable
+or the session carries human input, the tools return `facility_unavailable`.
+Check `refusal.reason` for the cause. You can still save motion defaults for
+future sessions with `cua-driver config set`.
+
+In `set_agent_cursor`, `enabled` controls visibility and `badge.show_session_label`
+controls the session name. The `motion` object controls movement. Its
+`style` picks the trajectory (`signature_arc` by default, or
 `spring_settle`, `magnetic`, `comet_swoop`, `adaptive`, `classic`), `timing`
 picks `steady` (default), `relaxed`, `calm`, `native`, `fitts`, `deliberate`, or
 `fixed`, and `effects` turns the trail, glow, magnet, ripple, and squish on or
@@ -496,10 +501,10 @@ Or choose per run, before the cursor first appears, in `start_session`:
 cua-driver start_session '{"session":"research","cursor_motion":{"style":"spring_settle","timing":"fitts"}}'
 ```
 
-`cursor_motion` takes the same fields as `set_agent_cursor_motion`, and
+`cursor_motion` takes the same fields as `set_agent_cursor.motion`, and
 `start_session` echoes it back. When several apply, the most specific wins:
 
-1. `set_agent_cursor_motion` on the session
+1. `set_agent_cursor.motion` on the session
 2. `cursor_motion` in `start_session`
 3. the saved default (`cursor.motion.*`)
 4. the built-in `signature_arc`
@@ -526,7 +531,7 @@ ScreenCaptureKit).
   The agent clicks cells in a numbered grid, then Cua Driver renders the recorded actions.
 </VideoDemo>
 
-Have your agent call `start_recording` before the task:
+In a full registry session (`--legacy-mcp`), call `start_recording` before the task.
 
 ```json test="config" id="json-config"
 {

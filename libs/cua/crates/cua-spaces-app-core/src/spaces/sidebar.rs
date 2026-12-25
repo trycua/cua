@@ -308,23 +308,35 @@ fn row(space: &Space, selected: Option<&str>) -> SidebarRow {
 /// that machine, nested; one whose machine is not listed stays a plain row
 /// (its detail names the machine).
 fn nest_under_hosts(spaces: Vec<&Space>, selected: Option<&str>) -> Vec<SidebarRow> {
-    let host_of = |s: &Space| s.host.clone().filter(|h| !h.is_empty());
-    let listed = |h: &str| {
+    fn host_of(s: &Space) -> Option<&str> {
+        s.host.as_deref().filter(|h| !h.is_empty())
+    }
+    // Resolve each hosted child to a single listed host so duplicates never
+    // appear if two direct hosts share a display name. Prefer exact `space.id`
+    // (or `relay:<id>`) matches before falling back to `direct_host_id`.
+    let owner_of = |c: &Space| -> Option<&str> {
+        let host = host_of(c)?;
         spaces
             .iter()
-            .any(|m| m.id.strip_prefix("relay:") == Some(h) && host_of(m).is_none())
+            .find(|m| {
+                host_of(m).is_none()
+                    && (m.id.strip_prefix("relay:") == Some(host)
+                        || (crate::machines::is_direct_host(m) && m.id == host))
+            })
+            .or_else(|| {
+                spaces
+                    .iter()
+                    .find(|m| crate::machines::direct_host_id(m) == Some(host))
+            })
+            .map(|m| m.id.as_str())
     };
     let mut out = Vec::with_capacity(spaces.len());
-    for s in spaces
-        .iter()
-        .filter(|s| host_of(s).is_none_or(|h| !listed(&h)))
-    {
+    for s in spaces.iter().filter(|s| owner_of(s).is_none()) {
         out.push(row(s, selected));
-        if let Some(machine) = s.id.strip_prefix("relay:").filter(|_| host_of(s).is_none()) {
-            for child in spaces
-                .iter()
-                .filter(|c| host_of(c).as_deref() == Some(machine))
-            {
+        if host_of(s).is_none()
+            && (s.id.starts_with("relay:") || crate::machines::is_direct_host(s))
+        {
+            for child in spaces.iter().filter(|c| owner_of(c) == Some(s.id.as_str())) {
                 let mut r = row(child, selected);
                 r.nested = true;
                 out.push(r);
@@ -530,12 +542,14 @@ pub struct NewSpaceOn {
 /// spacesd's feature for a machine that provides Spaces.
 pub const HOST_SPACES_FEATURE: &str = "host_spaces";
 
-/// One of your machines itself, reached through the relay: not a Space it
-/// provides and not a Space in your cloud.
+/// One of your machines itself, reached through the relay or as a direct
+/// host advertising `host_spaces`: not a Space it provides and not a Space
+/// in your cloud.
 pub fn is_your_machine(space: &Space) -> bool {
-    space.id.starts_with("relay:")
+    (space.id.starts_with("relay:")
         && space.host.as_deref().is_none_or(str::is_empty)
-        && !in_your_cloud(space)
+        && !in_your_cloud(space))
+        || crate::machines::is_direct_host(space)
 }
 
 /// Whether one of your machines shares its own desktop, when it said so:
@@ -596,12 +610,35 @@ pub fn without_this_relay_machine(spaces: &[Space], this_machine_id: Option<&str
 /// The Spaces one of your machines provides, as sidebar rows (its detail
 /// lists them under New Space).
 pub fn hosted_rows(spaces: &[Space], machine_space_id: &str, selected_id: &str) -> Vec<SidebarRow> {
-    let Some(machine) = machine_space_id.strip_prefix("relay:") else {
-        return vec![];
+    let is_direct = machine_space_id.starts_with("direct:");
+    let (primary, alias) = match machine_space_id.strip_prefix("relay:") {
+        Some(id) => (id, None),
+        None if is_direct => {
+            let alias = spaces
+                .iter()
+                .find(|s| s.id == machine_space_id)
+                .and_then(crate::machines::direct_host_id);
+            (machine_space_id, alias)
+        }
+        None => return vec![],
     };
     spaces
         .iter()
-        .filter(|s| s.host.as_deref() == Some(machine))
+        .filter(|s| {
+            let host = s.host.as_deref();
+            if host != Some(primary) && !alias.is_some_and(|a| host == Some(a)) {
+                return false;
+            }
+            if is_direct {
+                host == Some(primary)
+                    || !matches!(
+                        s.provider,
+                        Some(SpaceProvider::Relay | SpaceProvider::Local)
+                    )
+            } else {
+                s.provider != Some(SpaceProvider::Direct)
+            }
+        })
         .map(|s| row(s, Some(selected_id)))
         .collect()
 }
@@ -1193,9 +1230,11 @@ pub fn detail_for(
                 DetailActionId::Teleport | DetailActionId::Pip | DetailActionId::Open
             )
         });
+        let host_id = crate::machines::direct_host_id(space)
+            .unwrap_or_else(|| space.id.trim_start_matches("relay:"));
         d.new_space = super::has_feature(space, HOST_SPACES_FEATURE).then(|| NewSpaceOn {
             label: format!("New Space on {}\u{2026}", space.name),
-            on: format!("host:{}", space.id.trim_start_matches("relay:")),
+            on: format!("host:{host_id}"),
         });
         d.desktop_note = Some(note);
     }
@@ -1679,6 +1718,76 @@ mod tests {
             ["relay:s1"]
         );
         assert!(hosted_rows(&spaces, "local:a", "").is_empty());
+    }
+
+    #[test]
+    fn direct_host_matches_both_space_id_and_name_keyed_children_in_sidebar_and_hosted_rows() {
+        let direct_host = Space {
+            id: "direct:10.0.0.5:3211".into(),
+            name: "lab-box".into(),
+            provider: Some(SpaceProvider::Direct),
+            host: None,
+            sdk: Some(crate::model::SpaceSdkRef {
+                features: vec![HOST_SPACES_FEATURE.into()],
+                spacesd_version: "0.17.2".into(),
+                reachable: true,
+                error: None,
+            }),
+            ..machine(SHARED, true)
+        };
+        let by_id_child = Space {
+            id: "direct:10.0.0.5:41000".into(),
+            name: "id-kid".into(),
+            provider: Some(SpaceProvider::Direct),
+            host: Some("direct:10.0.0.5:3211".into()),
+            ..machine(SHARED, true)
+        };
+        let by_name_child = Space {
+            id: "pending:1".into(),
+            name: "name-kid".into(),
+            provider: Some(SpaceProvider::Direct),
+            host: Some("lab-box".into()),
+            ..machine(SHARED, true)
+        };
+        let colliding_relay_child = Space {
+            id: "relay:lab-box/space-1".into(),
+            name: "relay-kid".into(),
+            provider: Some(SpaceProvider::Relay),
+            host: Some("lab-box".into()),
+            ..machine(SHARED, true)
+        };
+        let spaces = vec![
+            direct_host,
+            by_id_child,
+            by_name_child,
+            colliding_relay_child,
+        ];
+
+        let hosted: Vec<String> = hosted_rows(&spaces, "direct:10.0.0.5:3211", "")
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(hosted, ["direct:10.0.0.5:41000", "pending:1"]);
+
+        let view = sidebar(&spaces, "", "");
+        let connected = view
+            .sections
+            .iter()
+            .find(|s| s.title.code == SECTION_ORDER[1])
+            .expect("Connected section");
+        let rows: Vec<(&str, bool)> = connected
+            .rows
+            .iter()
+            .map(|r| (r.id.as_str(), r.nested))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("direct:10.0.0.5:3211", false),
+                ("direct:10.0.0.5:41000", true),
+                ("pending:1", true),
+            ]
+        );
     }
 
     #[test]

@@ -282,12 +282,12 @@ async fn stdio_tools_drive_a_real_space() {
     let tools = body(&c.call("list_tools", json!({"space": id})).await);
     assert_eq!(tools["tools"][0]["description"], "Fake screen size.");
     let full = body(
-        &c.call("list_tools", json!({"space": id, "name": "screen"}))
+        &c.call("list_tools", json!({"space": id, "name": "desktop"}))
             .await,
     );
     assert!(full["tools"][0]["inputSchema"].is_object());
     let called = c
-        .call("call_tool", json!({"space": id, "tool": "get_screen_size"}))
+        .call("call_tool", json!({"space": id, "tool": "get_desktop_state", "arguments": {"metadata_only":"display"}}))
         .await;
     assert_eq!(called["isError"], false);
     assert_eq!(called["structuredContent"]["width"], 1280);

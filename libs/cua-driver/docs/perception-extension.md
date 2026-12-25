@@ -8,7 +8,7 @@ send input.
 The extension is absent from the default MIT-licensed Driver installation.
 Driver startup, capture, parsing, and update checks never install it or
 download model weights. A missing extension returns `not_installed`, allowing
-the caller to continue with accessibility, typed browser state, or its own
+the caller to continue with accessibility, the browser view, or its own
 visual reasoning.
 
 ## Local image CLI
@@ -151,7 +151,7 @@ registry, so a later process cannot resolve its `capture_id`.
    identity.
 3. Call `parse_visual_regions` with that capture ID and bounded `kinds`,
    `min_confidence`, and `max_regions` options.
-4. Prefer a current accessibility element or typed browser ref. If pixels are
+4. Prefer a current accessibility element or page selector. If pixels are
    required, choose a point inside one current region and send one `click` with
    `x`, `y`, the exact target, `delivery_mode`, and the same `capture_id`.
 5. Reobserve after every action attempt. Never remove `capture_id` and retry an

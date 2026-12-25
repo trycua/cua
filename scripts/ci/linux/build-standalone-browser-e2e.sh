@@ -10,10 +10,17 @@ stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
 
 cd "$repo_root/libs/cua-driver/rust"
-cargo build --release -p cua-driver --features portal-input
-cargo build --release -p cua-driver-testkit --bin cua-e2e-report
+release="${CARGO_TARGET_DIR:-target}/release"
+mkdir "$stage/driver"
+# CD supplies the release build with portal-input directly to each shard.
+# Never pick up a binary from the build cache in that mode.
+if [[ "${CUA_E2E_BROWSER_DRIVER_FROM_CD:-0}" != 1 ]]; then
+  cargo build --locked --release -p cua-driver --features portal-input
+  install -m755 "$release/cua-driver" "$stage/driver/cua-driver"
+fi
+cargo build --locked --release -p cua-driver-testkit --bin cua-e2e-report
 # Use Cargo's exact hashed executable, even with old builds in target/release/deps.
-test_exe="$(cargo test --release -p cua-driver-e2e --features portal-input \
+test_exe="$(cargo test --locked --release -p cua-driver-e2e --features portal-input \
   --test standalone_browser_behavior_test --no-run --message-format=json,json-render-diagnostics |
   jq -er 'select(.reason == "compiler-artifact" and .target.name == "standalone_browser_behavior_test" and .executable) | .executable')"
 
@@ -24,8 +31,6 @@ if [[ ! -x "$sentinel" || ! -x "$sentinel.bin" ]]; then
   exit 1
 fi
 
-release="${CARGO_TARGET_DIR:-target}/release"
-install -Dm755 "$release/cua-driver" "$stage/driver/cua-driver"
 install -Dm755 "$test_exe" "$stage/tests/standalone_browser_behavior_test"
 install -Dm755 "$release/cua-e2e-report" "$stage/report/cua-e2e-report"
 tar -cf "$archive" -C "$stage" driver tests report -C "$PWD" test-apps/harness-electron

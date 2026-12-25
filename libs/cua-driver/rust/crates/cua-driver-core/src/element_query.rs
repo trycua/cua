@@ -6,7 +6,7 @@
 //! A query is a case-insensitive substring of a rendered tree row; `a|b`
 //! matches rows containing either alternative. [`filter_tree`] keeps matching
 //! rows plus their ancestor chain. Platform walkers keep their complete native
-//! cache so original handles stay resolvable; [`project_elements_for_query`]
+//! cache so original handles stay resolvable; [`crate::accessibility::Projection`]
 //! only projects the protocol response to the indexed rows the filtered tree
 //! renders.
 
@@ -43,6 +43,7 @@ pub fn publish_observations(
                 .any(|text| query.matches(text))
             })
         })
+        .take(MAX_OBSERVATIONS + 1)
         .collect();
     if kept.len() > MAX_OBSERVATIONS {
         kept.truncate(MAX_OBSERVATIONS);
@@ -138,7 +139,7 @@ pub fn filter_tree(markdown: &str, query: &str) -> String {
 /// later one was cut.
 ///
 /// Every kept row shows its first line, which carries its index, so
-/// [`project_elements_for_query`] keeps its element; a matching row adds the
+/// [`crate::accessibility::Projection`] keeps its element; a matching row adds the
 /// continuation lines that match, as [`filter_tree`] shows them, and never a
 /// blank one. An ancestor is the nearest shallower row, as the indent shows
 /// it.
@@ -206,36 +207,35 @@ pub fn matching_rows(markdown: &str, query: &str) -> usize {
     count
 }
 
-pub fn project_elements_for_query(
-    mut elements: Vec<Value>,
-    query: Option<&str>,
-    filtered_markdown: &str,
-) -> Vec<Value> {
-    if query.is_none() {
-        return elements;
-    }
-
-    let visible_indices: HashSet<u64> = filtered_markdown
+pub(crate) fn visible_indices(filtered_markdown: &str) -> HashSet<usize> {
+    filtered_markdown
         .lines()
         .filter_map(|line| {
             let rendered = line.trim_start().strip_prefix("- [")?;
             let (index, _) = rendered.split_once(']')?;
             index.parse().ok()
         })
-        .collect();
-    elements.retain(|entry| {
-        entry
-            .get("element_index")
-            .and_then(Value::as_u64)
-            .is_some_and(|index| visible_indices.contains(&index))
-    });
-    elements
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::accessibility::{Node, Projection};
     use serde_json::json;
+
+    fn project(
+        indices: impl Iterator<Item = usize>,
+        query: Option<&str>,
+        markdown: &str,
+    ) -> Vec<Value> {
+        let nodes = indices.map(|index| Node {
+            index: Some(index),
+            role: "button",
+            ..Default::default()
+        });
+        Projection::new(nodes, Some(7), query, markdown).elements
+    }
 
     const TREE: &str = "- [0] AXWindow \"Xcode\"\n  - [1] AXGroup \"Toolbar\"\n    - [2] AXButton \"Build\"\n    - [3] AXButton \"Run\"\n  - [4] AXGroup \"Editor\"\n    - [5] AXButton \"Reload plugin\"\n";
 
@@ -309,8 +309,7 @@ mod tests {
             tree,
             "- [0] Window \"W\"\n  - [1] Edit value=\"Notes\n    Apply\"\n"
         );
-        let elements = (0..2).map(|i| json!({ "element_index": i })).collect();
-        let kept = project_elements_for_query(elements, Some("apply"), &tree);
+        let kept = project(0..2, Some("apply"), &tree);
         assert_eq!(kept.len(), 2, "{kept:?}");
 
         // A match never spans lines.
@@ -352,11 +351,9 @@ mod tests {
 
     #[test]
     fn projection_preserves_original_indices_for_matches_and_ancestors() {
-        let elements = (0..5)
-            .map(|element_index| json!({ "element_index": element_index }))
-            .collect();
         let markdown = "- [0] Window\n  - [1] Window\n    - [3] Left\n";
-        let projected = project_elements_for_query(elements, Some("Left"), markdown);
+        let projected = project(0..5, Some("Left"), markdown);
+        assert_eq!(projected[2]["element_token"], "s00000007:3");
         let indices: Vec<_> = projected
             .iter()
             .map(|entry| entry["element_index"].as_u64().unwrap())
@@ -451,10 +448,8 @@ mod tests {
 
     #[test]
     fn absent_query_returns_every_element() {
-        let elements = vec![json!({ "element_index": 7 })];
-        assert_eq!(
-            project_elements_for_query(elements.clone(), None, ""),
-            elements
-        );
+        let elements = project(7..8, None, "");
+        assert_eq!(elements.len(), 1);
+        assert_eq!(elements[0]["element_index"], 7);
     }
 }

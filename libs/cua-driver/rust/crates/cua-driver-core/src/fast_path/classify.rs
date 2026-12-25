@@ -24,9 +24,6 @@ impl TargetClass {
             Self::Remote => "remote",
         }
     }
-    pub fn needs_pixel_check(self) -> bool {
-        self != Self::Rich
-    }
 }
 
 /// The element a hit-test returned at the point.
@@ -198,6 +195,5 @@ mod tests {
             ),
             TargetClass::Remote
         );
-        assert!(TargetClass::Remote.needs_pixel_check());
     }
 }

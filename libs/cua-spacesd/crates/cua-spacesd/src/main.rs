@@ -768,7 +768,7 @@ pub(crate) const GIT_SHA: &str = env!("CUA_SPACESD_GIT_SHA");
 /// `cua-spacesd build-info`.
 fn build_info() -> serde_json::Value {
     let tools = platform_tools()
-        .map(|t| cua_spacesd_server::services::driver::tool_infos(&t.tools_list()))
+        .map(|t| cua_spacesd_server::services::driver::tool_infos(&t.admission_inventory()))
         .unwrap_or_default();
     let driver_version = cua_driver_core::protocol::initialize_result()["serverInfo"]["version"]
         .as_str()

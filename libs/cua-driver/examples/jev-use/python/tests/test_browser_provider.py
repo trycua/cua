@@ -20,9 +20,9 @@ def fixture():
         "target_id": "target",
         "tab_id": "tab",
         "capture_id": "browser-capture-1",
-        "refs": [
-            {"role": "textbox", "name": "verification value", "ref": "p1:0", "value": ""},
-            {"role": "button", "name": "Submit", "ref": "p1:1"},
+        "controls": [
+            {"role": "textbox", "name": "verification value", "objectId": "p1:0", "value": ""},
+            {"role": "button", "name": "Submit", "objectId": "p1:1"},
         ],
     }
     task = FixtureFormTask(TOKEN)
@@ -45,7 +45,7 @@ class BrowserDecisionRequestTest(unittest.TestCase):
         wire = json.dumps(request)
         self.assertNotIn(TOKEN, wire)
         self.assertNotIn("arguments", wire)
-        self.assertNotIn("browser_type", wire)
+        self.assertNotIn("browser_cdp", wire)
         self.assertNotIn("p1:0", wire)
 
     def test_capture_id_falls_back_to_the_browser_tab(self):

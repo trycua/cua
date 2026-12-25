@@ -37,15 +37,12 @@ image = { workspace = true }
 # resolve the incompatible zune-core 0.5.2 release.
 zune-core = { workspace = true }
 # Used by the `browser` module's pooled CDP browser-endpoint WebSocket.
-# Same versions platform-macos already depends on, to avoid duplicate
-# crate versions in the workspace graph. No TLS features: the endpoint
-# contract is loopback ws:// only.
+# The endpoint contract is loopback ws:// only.
 tokio-tungstenite = "0.24"
 futures-util = "0.3"
 uuid = { workspace = true }
 base64 = { workspace = true }
 sha2 = "0.10"
-indexmap = "2"
 url = "2.5"
 # Canonical (NFD) comparison of app names (`app_names`), as macOS stores
 # file names decomposed; already in the graph through `url`'s IDNA support.
@@ -70,6 +67,7 @@ rustix = { version = "1.1", features = ["fs", "net", "shm"] }
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_System_Memory",

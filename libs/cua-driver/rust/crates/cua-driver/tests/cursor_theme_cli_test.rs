@@ -61,6 +61,24 @@ fn cursor_theme_uses_the_real_executables_sibling_through_symlinks() {
         );
     }
 
+    // Even a nonzero exit from an external command must be observed in
+    // the original CLI process. A foreground telemetry wrapper would make
+    // the shell report a different parent.
+    fs::write(&sidecar, "#!/bin/sh\nprintf '%s' \"$PPID\"\nexit 17\n").unwrap();
+    let child = Command::new(&driver)
+        .args(["cursor-theme", "list"])
+        .envs(home.env())
+        .env_remove("CUA_DRIVER_CLI_TELEMETRY_CHILD")
+        .env("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0")
+        .env("DO_NOT_TRACK", "1")
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(17));
+    assert_eq!(output.stdout, pid.to_string().as_bytes());
+
     fs::remove_file(&sidecar).unwrap();
     let output = cursor_theme(&chain, &home, &["list", "--json"]);
     assert_eq!(output.status.code(), Some(1));

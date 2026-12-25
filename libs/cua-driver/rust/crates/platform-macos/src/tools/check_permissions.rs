@@ -12,7 +12,8 @@ use std::{future::Future, path::Path, sync::Arc, time::Duration};
 use super::ToolState;
 use crate::permission_observation::{DirectCaptureEvidenceStore, DirectCaptureVerification};
 use crate::permissions::status::{
-    accessibility_granted, current_status, request_next_missing, screen_recording_granted,
+    accessibility_granted, current_status, input_monitoring_granted, request_next_missing,
+    screen_recording_granted,
 };
 
 /// Private argv sentinel shared by the trusted CLI launcher and the public
@@ -20,12 +21,13 @@ use crate::permissions::status::{
 pub const PERMISSIONS_HOST_REQUEST_ARG: &str = "__permissions-host-request";
 
 pub struct CheckPermissionsTool {
+    def: ToolDef,
     state: Arc<ToolState>,
 }
 
 impl CheckPermissionsTool {
     pub fn new(state: Arc<ToolState>) -> Self {
-        Self { state }
+        Self { def: def(), state }
     }
 }
 
@@ -278,6 +280,11 @@ fn responsible_pid() -> Option<libc::pid_t> {
     (pid > 0).then_some(pid)
 }
 
+pub(crate) fn embedded_host_is_responsible() -> bool {
+    cua_driver_core::embedded_mode()
+        && responsible_pid().is_some_and(|pid| pid > 1 && pid == unsafe { libc::getppid() })
+}
+
 /// Whose TCC grants this process uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TccIdentity {
@@ -417,19 +424,16 @@ fn permission_source(
     })
 }
 
-static DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
-
-fn def() -> &'static ToolDef {
-    DEF.get_or_init(|| ToolDef {
-        // Matches Swift `CheckPermissionsTool.swift` description verbatim.
+fn def() -> ToolDef {
+    ToolDef {
         name: "check_permissions".into(),
-        description: "Report TCC permission status for Accessibility and Screen Recording. \
-            By default also raises the system permission dialogs for any missing grants — \
-            Apple's request APIs are no-ops when the grant is already active, so this is \
-            safe to call repeatedly. Pass {\"prompt\": false} for a purely read-only \
-            status check.\n\n\
-            Returns: `accessibility` + `screen_recording` (booleans from the TCC \
-            preflight APIs), `screen_recording_capturable` (a live ScreenCaptureKit \
+        description: "Report TCC permission status and Secure Event Input state. Read-only by default. \
+            Only a trusted setup route can request Accessibility and Screen Recording.\n\n\
+            Returns: `accessibility`, `screen_recording` and optional `input_monitoring` \
+            (TCC preflights; Input Monitoring is not used for sending input and is never requested), \
+            `secure_event_input_enabled` (session-wide; null if unknown; true means macOS hides \
+            key presses from event listeners, and the driver still sends keys), \
+            `screen_recording_capturable` (a live ScreenCaptureKit \
             probe when `prompt` is true; null on read-only calls), \
             `direct_capture_status` (`ready`, `unavailable`, `timed_out`, `probe_failed`, \
             `blocked_by_screen_recording`, or `not_checked`), `direct_capture_error` (a structured \
@@ -465,13 +469,13 @@ fn def() -> &'static ToolDef {
         destructive: false,
         idempotent: true,
         open_world: false,
-    })
+    }
 }
 
 #[async_trait]
 impl Tool for CheckPermissionsTool {
     fn def(&self) -> &ToolDef {
-        def()
+        &self.def
     }
 
     async fn protected_resource_ownership(
@@ -548,8 +552,8 @@ impl Tool for CheckPermissionsTool {
             };
         let is_caller = source.get("attribution").and_then(|v| v.as_str()) == Some("caller");
 
-        // Text format mirrors Swift 1:1:
-        //   "✅ Accessibility: granted.\n✅ Screen Recording: granted."
+        let input_monitoring = input_monitoring_granted();
+        let secure_event_input_enabled = crate::input::diagnostics::secure_event_input_enabled();
         let ax_prefix = if accessibility { "✅" } else { "❌" };
         let sr_prefix = if screen_recording { "✅" } else { "❌" };
         let ax_state = if accessibility {
@@ -565,6 +569,19 @@ impl Tool for CheckPermissionsTool {
         let mut summary = format!(
             "{ax_prefix} Accessibility: {ax_state}.\n{sr_prefix} Screen Recording: {sr_state}."
         );
+        summary.push_str(if input_monitoring {
+            "\n✅ Input Monitoring: granted."
+        } else {
+            "\nℹ️  Input Monitoring: not granted (optional, not used for sending input)."
+        });
+        summary.push_str(match secure_event_input_enabled {
+            Some(false) => "\nSecure Event Input: inactive.",
+            Some(true) => {
+                "\nℹ️  Secure Event Input: active. macOS hides key presses from event listeners; \
+                 the driver still sends keys."
+            }
+            None => "\nℹ️  Secure Event Input: unknown.",
+        });
         // Flag a preflight/probe disagreement (the false-positive tell).
         if direct_capture_verification_error.is_some() {
             summary.push_str("\n⚠️  Direct-capture verification evidence could not be updated.");
@@ -610,6 +627,8 @@ impl Tool for CheckPermissionsTool {
         let mut structured = serde_json::json!({
             "accessibility":               accessibility,
             "screen_recording":            screen_recording,
+            "input_monitoring":            input_monitoring,
+            "secure_event_input_enabled":  secure_event_input_enabled,
             "screen_recording_capturable": screen_recording_capturable,
             "direct_capture_status":        direct_capture_status,
             "direct_capture_error":         direct_capture_error,

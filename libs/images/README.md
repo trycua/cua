@@ -4,7 +4,7 @@ Reference guest images for the cua SDK, built for amd64 and arm64:
 
 | Image | Contents | Used for |
 |---|---|---|
-| `linux` | Ubuntu 24.04, XFCE on Xvfb `:1`, AT-SPI, headless PipeWire audio, Firefox, **cua-spacesd** on `:3211` (with the HTML5 viewer at `/viewer`), the **cua** CLI, conformance fixtures | The default recommended "Spaces image": `ghcr.io/trycua/linux` |
+| `linux` | Ubuntu 24.04, XFCE on Xvfb `:1`, AT-SPI, headless PipeWire audio, Firefox, **cua-spacesd** on `:3211` (with the HTML5 viewer at `/viewer`), the **cua** CLI, standalone **cua-driver**, conformance fixtures | The default recommended "Spaces image": `ghcr.io/trycua/linux` |
 | `plain/ubuntu-xfce-vnc` | Ubuntu 24.04, XFCE on Xvnc `:1` (RFB `:5901`) and nothing else | Proving that sandboxes don't need cua daemons (VNC only) |
 | `plain/ubuntu-server` | Ubuntu 24.04 and OpenSSH | Proving that sandboxes don't need cua daemons (SSH only) |
 | `macos` | The Lume macOS base plus **cua-spacesd** at login, TCC grants seeded (see [macOS](#macos-lume)) | `ghcr.io/trycua/macos`, local Lume on Apple silicon |
@@ -58,7 +58,7 @@ Pass the same `--stamp` (and `--work`, when set) to every run of one release. `t
 - **Token:** first of `$CUA_ENV_TOKEN`, the Lume setup share the SDK writes (`/Volumes/My Shared Files/setup/env-token`), `/etc/cua/env-token`, then the token an earlier boot kept. It is copied to `~/.cua/spacesd/token` (owner `lume`, 0600, directory 0700), which the driver reads. With none, the driver starts in bootstrap mode and the SDK installs one with `Init`. No token ships in the image.
 - **TCC:** `files/seed-tcc.sh` writes Accessibility, Screen Recording and PostEvent rows to the system TCC database with a csreq derived from the installed bundle (`codesign -d -r-`; for an ad-hoc signature that is its cdhash, so the rows hold for exactly the binary shipped), and seeds the ReplayKit approval ledger so no capture alert appears.
 - **Identity:** `/etc/cua-image/manifest.json` (from `image.json` claims and `cua-spacesd build-info`), `/etc/cua-image/spacesd-source`, `/etc/cua-image/variant` (`lume`).
-- **Gate:** `doctor-gate.sh` runs `cua-spacesd doctor --strict` in the guest over `lume ssh` after a reboot, then `tools/ax_probe.py` (the official MCP SDK against the image's `/mcp`: permissions, an AX tree read, CGEvent clicks in Calculator and a session-keyed `move_cursor` that must return). The build fails unless both pass. The release's `input/arm64/lume` gate (`live-input-gate.sh`) then boots a clone of the built VM and runs `libs/cua/crates/cua-spaces-ext/tests/e2e_macos_input.rs`: a Dock click on a whole-display stream must be delivered and change the screen. The pushed VM itself never boots again after its sanitize.
+- **Gate:** `doctor-gate.sh` runs `cua-spacesd doctor --strict` in the guest over `lume ssh` after a reboot, then `tools/ax_probe.py` (the official MCP SDK against the image's `/mcp`: permissions, an AX tree read, CGEvent clicks in Calculator and a session hover with `click` and `button="none"` that must return). The build fails unless both pass. The release's `input/arm64/lume` gate (`live-input-gate.sh`) then boots a clone of the built VM and runs `libs/cua/crates/cua-spaces-ext/tests/e2e_macos_input.rs`: a Dock click on a whole-display stream must be delivered and change the screen. The pushed VM itself never boots again after its sanitize.
 
 ## Built-in Linux runtime (`runtime-gvisor`)
 
@@ -294,7 +294,7 @@ Requirements for the pod spec (trycua/cloud#7885):
 
 ### The cua CLI (slim tier, so every tier)
 
-`ghcr.io/trycua/linux:24.04-slim[-disk]` also carries `/usr/local/bin/cua`, so an agent in a Space (the Home Space of the ask-first flow runs on it) can run `cua spaces create`, `ls` and `delete`. In a Space whose host turned child Spaces on, the CLI finds the Space's own spawn channel (`CUA_SPAWN`, or the files the spawn-capable cua-spacesd keeps) with nothing to configure, and the image holds no token. `full` and `docker` are `FROM slim`, so they have it too. The CLI is not small: the released archive is about 85 MB compressed on x64 (78 MB on arm64), so slim grows from about 0.49 GB to about 0.58 GB compressed and from 1.23 GB to 1.43 GB unpacked on amd64. Child Spaces from a Home Space need it, so the slim gate (`size/{arch}` in `release.json`) allows 1.55 GB unpacked per arch; a thinner in-Space CLI would cut it. The slim tier claims `cua --version` and the `spawn` feature, so `cua-spacesd doctor --strict` fails an image without them.
+`ghcr.io/trycua/linux:24.04-slim[-disk]` also carries `/usr/local/bin/cua`, so an agent in a Space (the Home Space of the ask-first flow runs on it) can run `cua spaces create`, `ls` and `delete`. In a Space whose host turned child Spaces on, the CLI finds the Space's own spawn channel (`CUA_SPAWN`, or the files the spawn-capable cua-spacesd keeps) with nothing to configure, and the image holds no token. `full` and `docker` are `FROM slim`, so they have it too. The CLI is not small: the released archive is about 85 MB compressed on x64 (78 MB on arm64), so slim grows from about 0.49 GB to about 0.58 GB compressed and from 1.23 GB to 1.43 GB unpacked on amd64. Child Spaces from a Home Space need it, so the slim gate (`size/{arch}` in `release.json`) allows 1.60 GB unpacked per arch (1.55 GB before standalone `cua-driver` joined); a thinner in-Space CLI would cut it. The slim tier claims `cua --version` and the `spawn` feature, so `cua-spacesd doctor --strict` fails an image without them.
 
 `CUA_CLI_SOURCE` selects where the CLI comes from, the way `CUA_SPACESD_SOURCE` does for the driver:
 
@@ -310,6 +310,23 @@ libs/images/build.sh linux --build-arg CUA_CLI_SOURCE=release --build-arg CUA_CL
 ```
 
 `libs/cua/scripts/conformance/run.py` makes its home Spaces from the slim image when the Space under test has no `cua` CLI: `--home-image` names it (default `ghcr.io/trycua/linux:24.04-slim`; a VM runtime adds `-disk`), and `--entry-home-image ID=IMAGE` points one runtime at a local build.
+
+### Standalone cua-driver (slim tier, so every tier)
+
+`ghcr.io/trycua/linux:24.04-slim[-disk]` also carries `/usr/local/bin/cua-driver` (root-owned, mode `0755`), so callers and agents inside a Space can run `cua-driver` directly on `PATH`. `cua-spacesd` still links the driver tool registry in-process and serves it on `:3211` (`/mcp` and the `Driver` gRPC service), so no second `cua-driver serve` daemon is auto-started under supervisord or systemd. `cua sb create --overlay cua-driver=PATH` (and the `cua-sandbox` action's `overlay` input) still replace `/usr/local/bin/cua-driver` atomically when testing another build. The slim binary adds about 39 MB (amd64) and 34 MB (arm64) unpacked; `full` and `docker` inherit the layer from `slim`, and the slim tier claims `cua-driver --version`.
+
+`CUA_DRIVER_SOURCE` selects where the binary comes from, the same way `CUA_CLI_SOURCE` does for the CLI:
+
+| Value | Behaviour |
+|---|---|
+| `local` | What the publish workflow uses (`release.json` sets it). Copies `linux/dist/<arch>/cua-driver`. `linux/build-cua-driver-linux.sh [arm64] [amd64]` builds `libs/cua-driver/rust` in `rust:1-bookworm`; `CUA_DRIVER_BIN=<path>` stages a binary you already built (CI hands over the one it built from the same commit). |
+| `release` (default) | Pinned to `cua-driver-rs` 0.84.1 with its sha256 in the Dockerfile unless `CUA_DRIVER_VERSION` says otherwise, so ad-hoc, e2e and nightly builds need no driver built first. Downloads `cua-driver-rs-<version>-linux-<x86_64\|arm64>-cli.tar.gz` of the `cua-driver-rs-v<version>` release. `CUA_DRIVER_VERSION` must be pinned (never `latest`); the archive is checked against `CUA_DRIVER_SHA256` or the release's `SHA256SUMS`. |
+| `none` | No standalone `cua-driver` binary (`cua-spacesd` still links its registry in-process). |
+
+```bash
+libs/images/linux/build-cua-driver-linux.sh                       # host arch binary into dist/<arch>/
+libs/images/build.sh linux --build-arg CUA_DRIVER_SOURCE=release --build-arg CUA_DRIVER_VERSION=0.84.1
+```
 
 ## Test
 

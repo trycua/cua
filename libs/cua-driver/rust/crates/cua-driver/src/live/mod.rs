@@ -2,13 +2,14 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 //! Live MCP surface: the `computer` tool for one authorized process, either
-//! locked by the host with `cua-driver mcp --pid` or selected with `apps` on
-//! the desktop surface of `cua-driver mcp`. All desktop operations go through
+//! locked by the host with `cua-driver mcp --pid` or selected with `apps` or
+//! `browser` on the desktop surface. All desktop operations go through
 //! the native Rust SDK and its tool checks. `models/live_session.tla` checks
 //! the session states and the checks before each input, and
 //! `models/live_select.tla` the app switch, stop and cancellation.
 
 mod apps;
+mod browser;
 mod camera;
 mod context;
 mod journal;
@@ -33,42 +34,78 @@ use serde_json::{json, Value};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::time::Instant;
 
-/// What the host granted at startup. `--pid` locks `computer` to one
-/// process. Without it the desktop surface lets `apps` choose the process.
-/// Only the host chooses delivery.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Grant {
-    #[serde(default)]
-    pub pid: Option<u32>,
-    #[serde(default)]
-    pub foreground: bool,
-}
+pub use lanes::LiveGrant as Grant;
 
 #[derive(Clone)]
 struct Driver {
     sdk: Arc<CuaDriver>,
     target: Arc<target::Target>,
     foreground: bool,
+    allow_focus: bool,
+    image: cua_driver_core::image_defaults::ImageDefaults,
     /// The desktop connection's transport session. Its calls carry it, as
     /// legacy calls on the connection do, so a recording started there
     /// records them. A host-locked session has no other caller.
     transport: Option<Arc<str>>,
+    /// Suffix of this connection's `live-*` session labels. The cursor badge
+    /// shows the label, so it is short and is not the transport session.
+    scope: Arc<str>,
 }
+
+fn new_scope() -> Arc<str> {
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    id[..8].into()
+}
+
+impl Driver {
+    fn new(sdk: Arc<CuaDriver>, target: target::Target, grant: Grant) -> Self {
+        Self {
+            sdk,
+            target: Arc::new(target),
+            foreground: grant.foreground,
+            allow_focus: grant.foreground || grant.allow_foreground,
+            image: grant.image.with_saved(),
+            transport: None,
+            scope: new_scope(),
+        }
+    }
+}
+
 type Windows = BTreeMap<u64, Value>;
+
+/// Labels are shared by every connection on the daemon, and a label belongs
+/// to the connection that used it first. Give each connection its own.
+/// Browser calls name the transport session, which is already unique.
+fn scope_label(args: &mut Value, scope: &str, transport: &str) {
+    if let Some(Value::String(label)) = args.get_mut("session") {
+        if label != transport {
+            *label = format!("{label}-{scope}");
+        }
+    }
+}
 
 /// An SDK call outside any target, such as listing apps.
 async fn invoke(driver: &Driver, name: &str, mut args: Value) -> Result<ToolResult> {
     // SDK futures contain the platform dispatch tree. Keep it out of the
     // enclosing turn, watch and select futures on the daemon worker stack.
     // The actor still owns the call and drops it synchronously on Stop.
-    Ok(match &driver.transport {
-        Some(transport) => {
-            crate::proxy::stamp_direct_session_identity(&mut args, transport);
-            Box::pin(driver.sdk.call_tool_from_trusted_adapter(name, args)).await?
-        }
-        None => Box::pin(driver.sdk.call_tool(name.into(), args.to_string())).await?,
+    use cua_driver_core::desktop_state::DesktopMode;
+    let mode = if driver.foreground {
+        DesktopMode::Foreground
+    } else {
+        DesktopMode::Background
+    };
+    mode.scope(async {
+        Ok(match &driver.transport {
+            Some(transport) => {
+                scope_label(&mut args, &driver.scope, transport);
+                crate::proxy::stamp_direct_session_identity(&mut args, transport);
+                Box::pin(driver.sdk.call_tool_from_trusted_adapter(name, args)).await?
+            }
+            None => Box::pin(driver.sdk.call_tool(name.into(), args.to_string())).await?,
+        })
     })
+    .await
 }
 
 async fn call(driver: &Driver, name: &str, args: Value) -> Result<ToolResult> {
@@ -186,30 +223,28 @@ struct Live {
     // Never reset, so no view outlives a switch of app.
     views: u64,
     state: State,
+    browser: browser::Session,
     // The host locked the target with --pid. Otherwise apps selects it.
     scoped: bool,
     #[cfg(feature = "experimental-realtime")]
     push: bool,
 }
 
-// macOS can attribute the system sharing indicator to the captured app.
-// It is not an app window and must never become a dialog or input target.
+// macOS can attribute the capture indicator and passive autocomplete
+// popups to the app. Only skip positively classified auxiliary surfaces.
+fn auxiliary_window(w: &Value) -> bool {
+    !cua_driver_contract::WindowKind::from_tag(w["kind"].as_str()).is_target()
+}
+
 fn authorized_windows(data: &Value, pid: u32) -> Result<(Windows, Option<u64>)> {
     let mut windows = Windows::new();
     let mut stack = BTreeMap::new();
-    for w in data["windows"].as_array().context("invalid window list")? {
-        if w["pid"] != pid
-            || w["is_on_screen"] == false
-            || w["kind"] == cua_driver_contract::WINDOW_KIND_SHARING_INDICATOR
-        {
-            continue;
-        }
-        if let Some(id) = w["window_id"].as_u64().filter(|id| *id != 0) {
-            let title = w["title"].as_str().unwrap_or_default();
-            windows.insert(id, json!({"title":title,"bounds":w["bounds"]}));
-            if let Some(rank) = w["z_index"].as_i64() {
-                stack.insert(rank, id);
-            }
+    for w in apps::usable(data)?.remove(&pid).unwrap_or_default() {
+        let id = w["window_id"].as_u64().unwrap_or(0);
+        let title = w["title"].as_str().unwrap_or_default();
+        windows.insert(id, json!({"title":title,"bounds":w["bounds"]}));
+        if let Some(rank) = w["z_index"].as_i64() {
+            stack.insert(rank, id);
         }
     }
     ensure!(!windows.is_empty(), "authorized app has no visible windows");
@@ -315,11 +350,17 @@ fn dispatched(direct: bool, data: &Value) -> bool {
 // Translate only typed failures, never provider text or app content.
 fn failure_hint(code: Option<&str>, step: &Value) -> Option<&'static str> {
     if code == Some("background_unavailable") || step["code"] == "background_unavailable" {
-        Some("background_unavailable. Only the host can grant foreground input.")
+        if step["tool"] == "click" {
+            Some("background_unavailable. Use set directly on a field or combo box. Only the host can grant foreground input.")
+        } else {
+            Some("background_unavailable. Only the host can grant foreground input.")
+        }
     } else if step["tool"] == "drag"
         && (code == Some("target_occluded") || step["code"] == "target_occluded")
     {
         Some("target_occluded. Choose an exposed path between the same controls. For a vertical drag, try another x within both rows.")
+    } else if code == Some("set_value_unavailable") || step["code"] == "set_value_unavailable" {
+        Some("No accessibility write route. Inspect the field first. For Chromium/Electron, type into the field or use an approved browser attachment.")
     } else if step["phase"] == "find" && step["code"] == "ambiguous" {
         Some("Ambiguous name. No input sent for this action. Choose a numbered row from the new view or use a more exact name.")
     } else {
@@ -349,14 +390,15 @@ fn failure_receipt(code: Option<&str>, step: &Value, fallback: &str) -> String {
     error.chars().take(1100).collect()
 }
 
-fn needs_edit_review(data: &Value) -> bool {
+fn needs_edit_review(data: &Value, effect: Option<ActionEffect>) -> bool {
     use cua_driver_contract::ActionCommit;
     let step = &data["steps"][0];
     step["tool"] == "set_value"
-        && matches!(
-            step["committed"].as_str().and_then(ActionCommit::from_wire),
-            Some(ActionCommit::Unproven | ActionCommit::NotCommitted)
-        )
+        && (effect == Some(ActionEffect::SuspectedNoop)
+            || matches!(
+                step["committed"].as_str().and_then(ActionCommit::from_wire),
+                Some(ActionCommit::Unproven | ActionCommit::NotCommitted)
+            ))
 }
 
 fn click_after_edit(action: &program::Action, next: Option<&program::Action>) -> bool {
@@ -376,7 +418,13 @@ fn frame_check(actions: &[program::Action], i: usize) -> Option<FrameCheck> {
         && actions[..i].iter().all(|a| matches!(a, Action::Expect(_)))
         && actions.iter().any(Action::uses_pixels)
     {
-        Some(FrameCheck::Anchor)
+        // Check every planned point, even if the plan starts with a scroll.
+        // A plan that also types or uses rows needs the full frame.
+        let points = actions
+            .iter()
+            .map(Action::check_points)
+            .collect::<Option<Vec<_>>>();
+        Some(points.map_or(FrameCheck::Anchor, |p| FrameCheck::Points(p.concat())))
     } else if action.uses_pixels() || action.is_text_block() {
         Some(FrameCheck::Surface)
     } else {
@@ -398,14 +446,6 @@ impl Live {
     // session, even if the model constructs the action by hand.
     fn menus(&self) -> bool {
         os::menus(self.driver.foreground)
-    }
-
-    fn delivery_notice(&self) -> &'static str {
-        if self.driver.foreground {
-            "Foreground delivery can change focus, move the pointer and show overlapping screen content."
-        } else {
-            "Background delivery cannot switch to foreground input."
-        }
     }
 
     fn ready(&self) -> Option<(&View, &Camera)> {
@@ -438,7 +478,12 @@ impl Live {
                 .iter()
                 .any(|a| matches!(a, program::Action::Hover(_)))
         {
-            let screen = call(&self.driver, "get_screen_size", json!({})).await?;
+            let screen = call(
+                &self.driver,
+                "get_desktop_state",
+                json!({"metadata_only":"display"}),
+            )
+            .await?;
             ensure!(!screen.is_error, "desktop geometry unavailable");
             Some(
                 serde_json::from_value(structured(&screen)?)
@@ -451,15 +496,11 @@ impl Live {
     }
 
     async fn discover(&self, log: &mut Journal) -> Result<(Windows, Option<u64>)> {
-        let r = call(
-            &self.driver,
-            "list_windows",
-            json!({"pid":self.driver.target.pid,"on_screen_only":true}),
-        )
-        .await?;
-        ensure!(!r.is_error, "window discovery failed: {}", r.text);
-        let data = structured(&r)?;
-        let (windows, front) = authorized_windows(&data, self.driver.target.pid)?;
+        let pid = self.driver.target.pid;
+        self.driver.target.verify()?;
+        let data = self.driver.windows_of(pid).await?;
+        self.driver.target.verify()?;
+        let (windows, front) = authorized_windows(&data, pid)?;
         if !self.windows.is_empty() && self.windows != windows {
             log.windows_changed();
         }
@@ -558,6 +599,11 @@ impl Live {
     }
 
     async fn stop(&mut self) {
+        self.browser = browser::Session::default();
+        self.clear_native().await;
+    }
+
+    async fn clear_native(&mut self) {
         if let State::Ready(ready) = std::mem::replace(&mut self.state, State::Stopped) {
             ready.1.close().await;
         }
@@ -572,8 +618,9 @@ impl Live {
     async fn bind(&mut self, pid: u32) -> Result<()> {
         ensure!(!self.scoped, "this session is locked to its --pid process");
         let target = Arc::new(target::Target::select(pid)?);
-        self.stop().await;
+        self.clear_native().await;
         self.driver.target = target;
+        self.browser.app_selected(pid);
         self.state = State::Idle;
         Ok(())
     }
@@ -631,6 +678,7 @@ impl Live {
         log: &mut Journal,
     ) -> Result<Option<(View, Camera)>> {
         turn.validate_observation()?;
+        let capture = turn.capture(self.driver.image)?;
         let (mut now, front) = match self.discover(log).await {
             Ok(windows) => windows,
             Err(err) => {
@@ -723,12 +771,12 @@ impl Live {
         if let (Some(role), Some(parent), Some(popup)) = (tooltip_role, current, next) {
             if let Some(image) = self.hover_preview(role, parent, popup, &now).await? {
                 log.push("Native tooltip (read only). Use the following window view for input.");
-                log.content.push(image);
+                log.content.push(capture.encode(image).await?);
                 next = current;
             }
         }
         if let Some(camera) = camera {
-            camera.report(log, turn.replay);
+            camera.report(log, turn.replay.then_some(capture)).await?;
         }
         if recovery {
             // No actor snapshot, lease renewal or new input authority after
@@ -746,7 +794,7 @@ impl Live {
                 log.push(format!(
                     "Window {id} (read only). Use {{}} if further input is needed."
                 ));
-                log.content.push(image);
+                log.content.push(capture.encode(image).await?);
             } else {
                 log.push("Choose a listed window with {\"window\":ID} before acting.");
             }
@@ -759,9 +807,9 @@ impl Live {
             .as_ref()
             .filter(|c| c.media.retry_ready())
             .map(|c| c.window);
-        if let Some(old) =
-            camera.take_if(|c| Some(c.window) != next || c.ended() || retry.is_some())
-        {
+        if let Some(old) = camera.take_if(|c| {
+            Some(c.window) != next || c.ended() || retry.is_some() || c.settings != capture
+        }) {
             old.close().await;
         }
         // AX and capture can straddle a dialog appearing. Reconcile once
@@ -774,8 +822,14 @@ impl Live {
         for attempt in 0..2 {
             let Some(id) = next else { break };
             if camera.is_none() {
-                let opened =
-                    Camera::open(&self.driver, id, self.preview.clone(), retry == Some(id)).await?;
+                let opened = Camera::open(
+                    &self.driver,
+                    id,
+                    self.preview.clone(),
+                    retry == Some(id),
+                    capture,
+                )
+                .await?;
                 started = opened.media == source::Media::Running;
                 *camera = Some(opened);
                 if started {
@@ -792,6 +846,7 @@ impl Live {
                 }
             }
             let mut args = turn.observation(self.driver.target.pid, id);
+            capture.apply(&mut args);
             if let Some(ms) = walk_timeout {
                 args["timeout_ms"] = json!(ms);
             }
@@ -813,6 +868,11 @@ impl Live {
                     // Only repeat the read. The next attempt still verifies the
                     // process, window set, target bounds and stream lifetime.
                     check_surface(id, &data, self.driver.foreground)?;
+                    if result.images.is_empty() {
+                        if let Some(camera) = camera.as_mut() {
+                            camera.first_frame().await;
+                        }
+                    }
                     walk_timeout = retry_walk_timeout(
                         &data,
                         cua_driver_core::walk_defaults::active().timeout_ms,
@@ -844,7 +904,10 @@ impl Live {
             return Ok(None);
         };
         let mut camera = camera.take().context("window watch closed")?;
-        match self.observe(id, result, data, &mut camera, turn.image_only, log) {
+        match self
+            .observe(id, result, data, &mut camera, turn.image_only, log)
+            .await
+        {
             Ok(view) => Ok(Some((view, camera))),
             Err(error) => {
                 camera.close().await;
@@ -911,7 +974,10 @@ impl Live {
             #[cfg(feature = "experimental-realtime")]
             let check = if self.push {
                 Some(match check {
-                    Some(FrameCheck::Anchor) => FrameCheck::WaitForAnchor,
+                    Some(FrameCheck::Points(points)) if points.is_empty() => {
+                        FrameCheck::Points(points)
+                    }
+                    Some(FrameCheck::Anchor | FrameCheck::Points(_)) => FrameCheck::WaitForAnchor,
                     _ => FrameCheck::Surface,
                 })
             } else {
@@ -924,7 +990,7 @@ impl Live {
                         break 'checks Some(reason.to_string());
                     }
                 }
-                if let Some(check) = check {
+                if let Some(check) = &check {
                     if let Err(reason) = camera.verify_pixels(check).await {
                         break 'checks Some(reason.to_string());
                     }
@@ -1005,8 +1071,8 @@ impl Live {
                     tokio::time::sleep_until((Instant::now() + dwell).min(deadline)).await;
                 }
             }
-            if n < actions.len() && needs_edit_review(&data) {
-                log.fail(format!("Stopped after action {n}. Check the edited value."));
+            if n < actions.len() && needs_edit_review(&data, effect) {
+                log.fail(format!("Stopped after action {n}. Check the edited value. For Chromium/Electron, use type or an approved browser attachment."));
                 break;
             }
             if action.is_text_block() {
@@ -1080,7 +1146,7 @@ impl Live {
             "Action {n}: activated window {} for hover.",
             view.window
         ));
-        camera.verify_pixels(FrameCheck::Surface).await?;
+        camera.verify_pixels(&FrameCheck::Surface).await?;
         ensure!(
             stable(&self.windows, &self.windows(log).await?, view.window)
                 && Instant::now() < deadline
@@ -1091,7 +1157,7 @@ impl Live {
         Ok(true)
     }
 
-    fn observe(
+    async fn observe(
         &mut self,
         id: u64,
         r: ToolResult,
@@ -1150,7 +1216,7 @@ impl Live {
             log.push("Image for observation only. Coordinate input unavailable.");
         }
         camera.renew(&frame);
-        log.content.push(frame);
+        log.content.push(camera.settings.encode(frame).await?);
         Ok(view)
     }
 }
@@ -1172,42 +1238,41 @@ pub(crate) fn main(grant: Grant, grants: Vec<String>) -> i32 {
             1
         }
     };
-    // A headless stdio host has no AppKit overlay to service the main
-    // dispatch queue. Keep it available to ScreenCaptureKit and the window
-    // observer while the worker owns the session.
+    // A headless stdio host has no AppKit overlay to service the main run loop
+    // or dispatch queue. `run_with_main_runloop` enters
+    // `platform_macos::run_main_runloop()` (holding `enter_main_loop()`) so
+    // `CFRunLoopGetMain()` sources and `_dispatch_main_q` stay pumped, then
+    // stops it when the worker finishes and returns its exit code so `main()`
+    // runs `cli::complete` and `telemetry::flush_pending`.
     #[cfg(target_os = "macos")]
     {
-        use crate::platform_main::PlatformMainHooks;
-        crate::Platform::run_long_lived(run, || {
-            core_foundation::runloop::CFRunLoop::run_current();
-            dispatch2::dispatch_main()
-        })
+        crate::Platform::run_with_main_runloop(run)
     }
     #[cfg(not(target_os = "macos"))]
     run()
 }
 
-fn run(Grant { pid, foreground }: Grant, grants: &[String]) -> Result<()> {
-    // Typed envelopes would bypass this transport's turn and preview rules.
+// Typed envelopes would bypass this transport's turn and preview rules.
+fn check_transport() -> Result<()> {
     ensure!(
         !crate::mcp_envelope::configured()?,
         "the live computer tool cannot be combined with CUA_DRIVER_MCP_ENVELOPES=1"
     );
-    let target = match pid {
+    Ok(())
+}
+
+fn run(grant: Grant, grants: &[String]) -> Result<()> {
+    check_transport()?;
+    let target = match grant.pid {
         Some(pid) => target::Target::bind(pid)?,
         None => target::Target::unbound(),
     };
     crate::configure_startup_permission_mode(None, false, None, false, grants)?;
-    let driver = Driver {
-        sdk: crate::direct_driver()?,
-        target: Arc::new(target),
-        foreground,
-        transport: None,
-    };
+    let driver = Driver::new(crate::direct_driver()?, target, grant);
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    rt.block_on(session(driver, pid.is_some()))
+    rt.block_on(session(driver, grant.pid.is_some()))
 }
 
 fn new_session(driver: Driver, scoped: bool) -> (Live, preview::Viewer) {
@@ -1217,6 +1282,7 @@ fn new_session(driver: Driver, scoped: bool) -> (Live, preview::Viewer) {
         driver,
         windows: Windows::new(),
         views: 0,
+        browser: browser::Session::default(),
         state: if scoped { State::Idle } else { State::Stopped },
         scoped,
         #[cfg(feature = "experimental-realtime")]
@@ -1226,8 +1292,8 @@ fn new_session(driver: Driver, scoped: bool) -> (Live, preview::Viewer) {
 }
 
 async fn session(mut driver: Driver, scoped: bool) -> Result<()> {
-    // The desktop surface also routes browser, recording and the unlisted
-    // legacy tools through the canonical registry of this runtime.
+    // The desktop surface routes browser and unlisted registry calls
+    // through the same transport session.
     let desktop = if scoped {
         None
     } else {
@@ -1254,11 +1320,11 @@ where
     R: tokio::io::AsyncBufRead + Unpin + Send + 'static,
 {
     use crate::serve::DaemonResponse;
-    let (pid, foreground) = match surface {
-        Surface::Live { pid, foreground } => (pid, foreground),
-        Surface::Tools { .. } | Surface::Cli => (None, false),
+    let grant = match surface {
+        Surface::Live(grant) => grant,
+        Surface::Tools { .. } | Surface::Cli => Grant::default(),
     };
-    let target = match pid {
+    let target = match grant.pid {
         Some(pid) => match target::Target::bind(pid) {
             Ok(target) => target,
             Err(error) => {
@@ -1268,7 +1334,7 @@ where
         },
         None => target::Target::unbound(),
     };
-    let scoped = pid.is_some();
+    let scoped = grant.pid.is_some();
     let driver = sdk.driver();
     let desktop = match surface {
         Surface::Tools { text_only } => Some(transport::Desktop::registry(
@@ -1279,8 +1345,8 @@ where
             sdk,
             crate::proxy::Registry::Cli,
         )),
-        Surface::Live { .. } if scoped => None,
-        Surface::Live { .. } => Some(transport::Desktop::from_adapter(sdk)),
+        Surface::Live(_) if scoped => None,
+        Surface::Live(_) => Some(transport::Desktop::from_adapter(sdk)),
     };
     let transport = desktop.as_ref().map(|d| d.transport().to_owned());
     let session = lanes::WindowSessionId(
@@ -1288,8 +1354,6 @@ where
             .clone()
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
     );
-    let _lease =
-        matches!(surface, Surface::Tools { .. }).then(|| crate::serve::bind_proxy(&session.0));
     let frames = if versioned {
         let frames = lanes::FrameWriter::new()?;
         lanes::acknowledge(&mut writer, &session, &frames).await?;
@@ -1302,12 +1366,8 @@ where
         .await?;
         None
     };
-    let driver = Driver {
-        sdk: driver,
-        target: Arc::new(target),
-        foreground,
-        transport: transport.map(Into::into),
-    };
+    let mut driver = Driver::new(driver, target, grant);
+    driver.transport = transport.map(Into::into);
     let (mut live, viewer) = new_session(driver, scoped);
     transport::serve_io(&mut live, viewer, desktop.as_ref(), reader, writer, frames).await
 }
@@ -1321,10 +1381,8 @@ pub(crate) enum ProxyOutcome {
 /// Both MCP surfaces use the same v1 stdio adapter. Only a confirmed
 /// unversioned daemon can enter the released packed handshake below.
 pub(crate) async fn proxy(socket_path: &str, grant: Grant) -> Result<ProxyOutcome> {
-    let surface = Surface::Live {
-        pid: grant.pid,
-        foreground: grant.foreground,
-    };
+    check_transport()?;
+    let surface = Surface::Live(grant);
     if let Some(client) = lanes::Client::connect(socket_path, surface).await? {
         crate::proxy::stream::relay(socket_path, surface, client, &[]).await?;
         return Ok(ProxyOutcome::Completed);
@@ -1455,15 +1513,19 @@ mod tests {
     #[test]
     fn only_uncertain_replacements_interrupt_a_live_plan() {
         let review = |tool: &str, commit: &str| {
-            needs_edit_review(&json!({"ok":true,"steps":[{"tool":tool,"committed":commit}]}))
+            needs_edit_review(
+                &json!({"ok":true,"steps":[{"tool":tool,"committed":commit}]}),
+                None,
+            )
         };
         assert!(review("set_value", "unproven"));
         assert!(review("set_value", "not_committed"));
         assert!(!review("set_value", "committed"));
         assert!(!review("type_text", "unproven"));
-        assert!(!needs_edit_review(
-            &json!({"ok":true,"steps":[{"tool":"set_value"}]})
-        ));
+        let set = json!({"ok":true,"steps":[{"tool":"set_value"}]});
+        assert!(!needs_edit_review(&set, None));
+        assert!(!needs_edit_review(&set, Some(ActionEffect::Unverifiable)));
+        assert!(needs_edit_review(&set, Some(ActionEffect::SuspectedNoop)));
     }
 
     #[test]
@@ -1510,8 +1572,46 @@ mod tests {
                 Some(Surface)
             ]
         );
-        assert_eq!(checks(&turn.actions[2..4]), [Some(Anchor), Some(Surface)]);
+        assert_eq!(
+            checks(&turn.actions[2..4]),
+            [
+                Some(FrameCheck::Points(vec![[8, 9], [10, 20]])),
+                Some(Surface)
+            ]
+        );
         assert_eq!(checks(&turn.actions[..2]), [None, None]);
+    }
+
+    #[test]
+    fn only_point_inputs_can_ignore_unrelated_repaints() {
+        let turn: Turn = serde_json::from_value(json!({"actions":[
+            {"expect":"Ready"}, {"right_click":[1,2]}, {"double_click":{"point":[3,4]}},
+            {"scroll":{"x":5,"y":6,"direction":"up","amount":1}}, {"hover":[7,8]},
+            {"drag":[1,2,3,4]}, {"key":"tab"}
+        ]}))
+        .unwrap();
+        assert_eq!(
+            frame_check(&turn.actions[..5], 1),
+            Some(FrameCheck::Points(vec![[1, 2], [3, 4], [7, 8]]))
+        );
+        assert_eq!(
+            frame_check(&turn.actions[3..4], 0),
+            Some(FrameCheck::Points(vec![]))
+        );
+        assert_eq!(
+            frame_check(&turn.actions[3..5], 0),
+            Some(FrameCheck::Points(vec![[7, 8]]))
+        );
+        // A drag is checked at both ends, alone or among other points.
+        assert_eq!(
+            frame_check(&turn.actions[5..6], 0),
+            Some(FrameCheck::Points(vec![[1, 2], [3, 4]]))
+        );
+        assert_eq!(
+            frame_check(&turn.actions[4..6], 0),
+            Some(FrameCheck::Points(vec![[7, 8], [1, 2], [3, 4]]))
+        );
+        assert_eq!(frame_check(&turn.actions[5..], 0), Some(FrameCheck::Anchor));
     }
 
     #[test]
@@ -1595,6 +1695,11 @@ mod tests {
 
     #[test]
     fn only_a_refused_lookup_can_suggest_a_new_row() {
+        let set = json!({"tool":"set_value","code":"set_value_unavailable"});
+        assert!(failure_hint(None, &set).unwrap().contains("Chromium"));
+        assert!(failure_hint(Some("background_unavailable"), &set)
+            .unwrap()
+            .contains("host"));
         let mut step = json!({"phase":"find","code":"ambiguous"});
         assert_eq!(
             failure_hint(None, &step),
@@ -1603,6 +1708,16 @@ mod tests {
         assert_eq!(
             failure_hint(Some("background_unavailable"), &step),
             Some("background_unavailable. Only the host can grant foreground input.")
+        );
+        assert!(failure_hint(
+            None,
+            &json!({"tool":"click","code":"background_unavailable"})
+        )
+        .unwrap()
+        .contains("set directly"));
+        assert_eq!(
+            failure_hint(Some("set_value_unavailable"), &Value::Null),
+            failure_hint(None, &set)
         );
         step["phase"] = json!("action");
         assert_eq!(failure_hint(None, &step), None);
@@ -1720,6 +1835,29 @@ mod tests {
     }
 
     #[test]
+    fn passive_autocomplete_keeps_enter_on_the_original_window() {
+        let mut data = json!({"windows":[
+            {"pid":5,"window_id":1,"title":"Home","z_index":1}
+        ]});
+        let (before, _) = authorized_windows(&data, 5).unwrap();
+        data["windows"].as_array_mut().unwrap().push(json!({
+            "pid":5, "window_id":57919, "title":"", "layer":0, "z_index":2,
+            "kind":"passive_popup"
+        }));
+        let (typing, front) = authorized_windows(&data, 5).unwrap();
+        assert!(stable(&before, &typing, 1));
+        assert_eq!(front, Some(1));
+        assert_eq!(select(&before, &typing, Some(1)), Some(1));
+        assert!(stable(&typing, &before, 1));
+        // Identical geometry and title without a fresh AX proof could be
+        // a real dialog. Stop the plan and show that new window.
+        data["windows"][1]["kind"] = Value::Null;
+        let (dialog, _) = authorized_windows(&data, 5).unwrap();
+        assert!(!stable(&before, &dialog, 1));
+        assert_eq!(select(&before, &dialog, Some(1)), Some(57919));
+    }
+
+    #[test]
     fn only_a_complete_stack_can_choose_a_starting_window() {
         let mut data = json!({"windows":[
             {"pid":5,"window_id":2,"z_index":7},
@@ -1746,7 +1884,7 @@ mod tests {
             "pid":5,"window_id":3,"layer":0,"bounds":{"width":52,"height":20}
         }));
         let pending = authorized_windows(&data, 5).unwrap().0;
-        data["windows"][2]["kind"] = cua_driver_contract::WINDOW_KIND_SHARING_INDICATOR.into();
+        data["windows"][2]["kind"] = "window_sharing_indicator".into();
         let classified = authorized_windows(&data, 5).unwrap().0;
         let mut snapshots = [pending.clone(), pending, classified].into_iter();
         let active = startup_windows(&original, async || Ok(snapshots.next().unwrap()))

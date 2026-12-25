@@ -15,8 +15,7 @@
 //! - `require_*` — bails with a `ToolResult::error` if the field is
 //!   missing or the wrong type. Narrowing casts (i64 → i32, u64 → u32)
 //!   go through `try_from` and surface an actionable range error
-//!   instead of silently truncating — the same CodeRabbit fix landed
-//!   on PR #1666's page tool now applies uniformly.
+//!   instead of silently truncating.
 //! - `opt_*` — returns `Option<T>` / `Result<Option<T>>` for callers
 //!   that already have a sensible default. Range-checked variants
 //!   return `Result<Option<T>>` because "the user passed a value but
@@ -55,6 +54,15 @@ pub fn parse_typed_input<T: DeserializeOwned>(
             }),
         )
     })
+}
+
+pub fn desktop_state_input(
+    args: Value,
+) -> Result<cua_driver_contract::GetDesktopStateInput, ToolResult> {
+    use cua_driver_contract::{GetDesktopStateInput, ToolInput};
+    let input: GetDesktopStateInput = parse_typed_input(GetDesktopStateInput::TOOL_NAME, args)?;
+    input.validate().map_err(ToolResult::error)?;
+    Ok(input)
 }
 
 /// Deserialize the portable portion of a richer live tool input.
@@ -96,6 +104,33 @@ pub fn parse_legacy_click_input(
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
     parse_typed_input("click", Value::Object(projected))
+}
+
+/// A hover must never fall through to button dispatch or silently ignore a
+/// capture binding. Only an explicit desktop target can move the real pointer.
+pub fn hover_point(args: &Value) -> Result<(f64, f64), ToolResult> {
+    let x = args.require_f64("x")?;
+    let y = args.require_f64("y")?;
+    if [
+        "count",
+        "modifier",
+        "modifiers",
+        "element_token",
+        "element_index",
+        "capture_id",
+        "action",
+        "debug_image_out",
+        "coordinate_frame",
+    ]
+    .iter()
+    .any(|key| args.get(key).is_some_and(|v| !v.is_null()))
+        || args.get("pid").is_some() != args.get("window_id").is_some()
+    {
+        return Err(ToolResult::error(
+            "Hover requires x and y, without a click count, modifiers, element action or capture binding."
+        ).with_structured(serde_json::json!({"code":"invalid_arguments"})));
+    }
+    Ok((x, y))
 }
 
 /// Remove transport-reserved arguments supplied by a public caller. Trusted
@@ -209,67 +244,10 @@ mod session_identity_tests {
     }
 }
 
-/// The session key an isolation-scoped state store should key on for this
-/// call: the public `session` label, else the proxy-minted `_session_id`,
-/// else the legacy `cursor_id`, else a shared `"default"` bucket for
-/// anonymous calls. Mirrors the cursor/mouse-hold isolation convention so new
-/// per-call state (e.g. desktop screenshot scale) doesn't invent its own.
-pub fn resolve_session_key(args: &Value) -> String {
-    session_key(args).unwrap_or_else(|| "default".to_owned())
-}
-
-/// The first non-empty of `session`, the proxy-minted `_session_id`, and the
-/// legacy `cursor_id`, or `None` for an anonymous call. Callers pick their own
-/// anonymous fallback: [`resolve_session_key`] uses a shared `"default"`
-/// bucket, and the Windows cursor key stays cursor-less.
-pub fn session_key(args: &Value) -> Option<String> {
-    ["session", "_session_id", "cursor_id"]
-        .into_iter()
-        .filter_map(|key| args.get(key).and_then(Value::as_str))
-        .find(|value| !value.is_empty())
-        .map(str::to_owned)
-}
-
-#[cfg(test)]
-mod session_key_tests {
-    use super::{resolve_session_key, session_key};
-    use serde_json::json;
-
-    #[test]
-    fn session_then_implicit_session_then_legacy_cursor_id() {
-        for (args, expected) in [
-            (json!({}), None),
-            (json!({ "pid": 1 }), None),
-            (json!({ "session": "research-run" }), Some("research-run")),
-            (json!({ "_session_id": "mcp-1-2" }), Some("mcp-1-2")),
-            (json!({ "cursor_id": "user-handle" }), Some("user-handle")),
-            (
-                json!({ "session": "s1", "_session_id": "implicit", "cursor_id": "c1" }),
-                Some("s1"),
-            ),
-            (
-                json!({ "_session_id": "implicit", "cursor_id": "c1" }),
-                Some("implicit"),
-            ),
-            // Empty and non-string values fall through to the next source.
-            (json!({ "session": "", "cursor_id": "c1" }), Some("c1")),
-            (json!({ "session": 7, "_session_id": "mcp" }), Some("mcp")),
-            (json!({ "session": "", "cursor_id": "" }), None),
-        ] {
-            assert_eq!(session_key(&args).as_deref(), expected, "{args}");
-            assert_eq!(
-                resolve_session_key(&args),
-                expected.unwrap_or("default"),
-                "{args}"
-            );
-        }
-    }
-}
-
 #[cfg(test)]
 mod reserved_args_tests {
     use super::{parse_legacy_click_input, parse_typed_input, sanitize_reserved_args};
-    use cua_driver_contract::{ClickButton, GetScreenSizeInput, SetWindowFrameInput};
+    use cua_driver_contract::{ClickButton, GetDesktopStateInput, SetWindowFrameInput};
     use serde_json::json;
 
     #[test]
@@ -293,15 +271,15 @@ mod reserved_args_tests {
 
     #[test]
     fn typed_input_ignores_trusted_transport_metadata_but_rejects_public_unknown_fields() {
-        let input = parse_typed_input::<GetScreenSizeInput>(
-            "get_screen_size",
+        let input = parse_typed_input::<GetDesktopStateInput>(
+            "get_desktop_state",
             json!({"session": "public", "_session_id": "trusted"}),
         )
         .expect("trusted transport metadata is not part of the public contract");
         assert_eq!(input.session.as_deref(), Some("public"));
 
-        let error = parse_typed_input::<GetScreenSizeInput>(
-            "get_screen_size",
+        let error = parse_typed_input::<GetDesktopStateInput>(
+            "get_desktop_state",
             json!({"pid": 42, "_session_id": "trusted"}),
         )
         .expect_err("ordinary unknown fields remain invalid");
@@ -372,13 +350,6 @@ fn missing(kind: &str, name: &str) -> ToolResult {
     ToolResult::error(format!("Missing required {kind} field: {name}"))
 }
 
-/// Format the canonical "wrong type" error. Used when the field IS
-/// present but a different JSON type than the caller asked for.
-#[inline]
-fn wrong_type(kind: &str, name: &str) -> ToolResult {
-    ToolResult::error(format!("Field {name} has wrong type — expected {kind}"))
-}
-
 /// Format the canonical out-of-range error for narrowing casts.
 #[inline]
 fn out_of_range(kind: &str, name: &str, raw: i128) -> ToolResult {
@@ -396,14 +367,8 @@ pub trait ArgsExt {
     fn require_u64(&self, name: &str) -> Result<u64, ToolResult>;
     fn require_f64(&self, name: &str) -> Result<f64, ToolResult>;
     fn require_str(&self, name: &str) -> Result<String, ToolResult>;
-    fn require_bool(&self, name: &str) -> Result<bool, ToolResult>;
 
     // ── Optional scalars ──────────────────────────────────────────────────
-    /// Returns `None` if the field is absent. Returns `Err` if the
-    /// field is present but doesn't fit in i32 — silent truncation
-    /// is the bug class this trait exists to prevent.
-    fn opt_i32(&self, name: &str) -> Result<Option<i32>, ToolResult>;
-    fn opt_u32(&self, name: &str) -> Result<Option<u32>, ToolResult>;
     fn opt_u64(&self, name: &str) -> Option<u64>;
     fn opt_i64(&self, name: &str) -> Option<i64>;
     fn opt_f64(&self, name: &str) -> Option<f64>;
@@ -412,8 +377,6 @@ pub trait ArgsExt {
 
     // ── Default-fallback scalars (the most common pattern) ────────────────
     fn u64_or(&self, name: &str, default: u64) -> u64;
-    fn i64_or(&self, name: &str, default: i64) -> i64;
-    fn f64_or(&self, name: &str, default: f64) -> f64;
     fn str_or<'a>(&'a self, name: &str, default: &'a str) -> String;
     fn bool_or(&self, name: &str, default: bool) -> bool;
 
@@ -466,36 +429,6 @@ impl ArgsExt for Value {
             .ok_or_else(|| missing("string", name))
     }
 
-    fn require_bool(&self, name: &str) -> Result<bool, ToolResult> {
-        self.get(name)
-            .and_then(|v| v.as_bool())
-            .ok_or_else(|| missing("boolean", name))
-    }
-
-    fn opt_i32(&self, name: &str) -> Result<Option<i32>, ToolResult> {
-        match self.get(name) {
-            None | Some(Value::Null) => Ok(None),
-            Some(v) => {
-                let raw = v.as_i64().ok_or_else(|| wrong_type("integer", name))?;
-                i32::try_from(raw)
-                    .map(Some)
-                    .map_err(|_| out_of_range("i32", name, raw as i128))
-            }
-        }
-    }
-
-    fn opt_u32(&self, name: &str) -> Result<Option<u32>, ToolResult> {
-        match self.get(name) {
-            None | Some(Value::Null) => Ok(None),
-            Some(v) => {
-                let raw = v.as_u64().ok_or_else(|| wrong_type("integer", name))?;
-                u32::try_from(raw)
-                    .map(Some)
-                    .map_err(|_| out_of_range("u32", name, raw as i128))
-            }
-        }
-    }
-
     fn opt_u64(&self, name: &str) -> Option<u64> {
         self.get(name).and_then(|v| v.as_u64())
     }
@@ -518,14 +451,6 @@ impl ArgsExt for Value {
 
     fn u64_or(&self, name: &str, default: u64) -> u64 {
         self.opt_u64(name).unwrap_or(default)
-    }
-
-    fn i64_or(&self, name: &str, default: i64) -> i64 {
-        self.opt_i64(name).unwrap_or(default)
-    }
-
-    fn f64_or(&self, name: &str, default: f64) -> f64 {
-        self.opt_f64(name).unwrap_or(default)
     }
 
     fn str_or<'a>(&'a self, name: &str, default: &'a str) -> String {
@@ -586,26 +511,6 @@ mod tests {
         let err = args.require_str("text").unwrap_err();
         let body = format!("{:?}", err.content[0]);
         assert!(body.contains("Missing required string field: text"));
-    }
-
-    #[test]
-    fn opt_u32_returns_none_when_null() {
-        let args = json!({ "window_id": null });
-        assert_eq!(args.opt_u32("window_id").unwrap(), None);
-    }
-
-    #[test]
-    fn opt_u32_present_but_wrong_type_errors() {
-        let args = json!({ "window_id": "not a number" });
-        assert!(args.opt_u32("window_id").is_err());
-    }
-
-    #[test]
-    fn opt_u32_present_but_out_of_range_errors() {
-        let args = json!({ "window_id": (u32::MAX as u64) + 1 });
-        let err = args.opt_u32("window_id").unwrap_err();
-        let body = format!("{:?}", err.content[0]);
-        assert!(body.contains("out of range for u32"));
     }
 
     #[test]

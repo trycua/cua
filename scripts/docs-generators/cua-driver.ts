@@ -176,26 +176,20 @@ export const MCP_CATEGORIES: Array<McpCategory & { tools: string[] }> = [
   {
     slug: 'screen',
     title: 'Screen tools',
-    summary: 'The desktop, screen size, cursor position, zoomed crops and agent displays',
-    tools: ['get_desktop_state', 'get_screen_size', 'get_cursor_position', 'zoom', 'agent_display'],
+    summary: 'Desktop screenshots, display geometry, pointer position and agent displays',
+    tools: ['get_desktop_state', 'agent_display'],
   },
   {
     slug: 'click',
     title: 'Click tool',
-    summary: 'Click by element or pixel',
+    summary: 'Click by element or pixel, choose a button and count, or hover',
     tools: ['click'],
-  },
-  {
-    slug: 'double-and-right-click',
-    title: 'Double-click and right-click tools',
-    summary: 'Double-click and right-click by element or pixel',
-    tools: ['double_click', 'right_click'],
   },
   {
     slug: 'pointer',
     title: 'Pointer tools',
-    summary: 'Drag, scroll, move the pointer, and press or release buttons',
-    tools: ['drag', 'scroll', 'move_cursor', 'mouse_button_down', 'mouse_button_up', 'mouse_drag', 'parallel_mouse_drag'],
+    summary: 'Drag and scroll',
+    tools: ['drag', 'scroll', 'parallel_mouse_drag'],
   },
   {
     slug: 'keyboard',
@@ -207,7 +201,7 @@ export const MCP_CATEGORIES: Array<McpCategory & { tools: string[] }> = [
     slug: 'keys-and-shortcuts',
     title: 'Key and shortcut tools',
     summary: 'Press keys and keyboard shortcuts',
-    tools: ['press_key', 'hotkey'],
+    tools: ['press_key'],
   },
   {
     slug: 'values-and-clipboard',
@@ -235,16 +229,10 @@ export const MCP_CATEGORIES: Array<McpCategory & { tools: string[] }> = [
     tools: ['run_steps', 'run_script'],
   },
   {
-    slug: 'page',
-    title: 'Page tools',
-    summary: 'Read and act on web pages, and prepare and navigate browsers',
-    tools: ['page', 'get_browser_state', 'browser_prepare', 'browser_navigate', 'browser_motion_policy'],
-  },
-  {
-    slug: 'browser-input',
-    title: 'Browser input tools',
-    summary: 'Exact browser input over CDP: clicks, typing, pointer, dialogs, files and downloads',
-    tools: ['browser_click', 'browser_type', 'browser_select', 'browser_pointer', 'browser_dialog', 'browser_set_input_files', 'browser_download'],
+    slug: 'browser',
+    title: 'Browser tools',
+    summary: 'Prepare a browser, bind a window and send CDP commands to a tab',
+    tools: ['get_browser_state', 'browser_prepare', 'browser_cdp'],
   },
   {
     slug: 'sessions',
@@ -256,7 +244,7 @@ export const MCP_CATEGORIES: Array<McpCategory & { tools: string[] }> = [
     slug: 'agent-cursor',
     title: 'Agent cursor tools',
     summary: 'Show, animate and style the agent cursor',
-    tools: ['set_agent_cursor_enabled', 'set_agent_cursor_motion', 'set_agent_cursor_theme', 'set_agent_cursor_badge', 'get_agent_cursor_state'],
+    tools: ['set_agent_cursor', 'get_agent_cursor_state'],
   },
   {
     slug: 'recording',
@@ -284,13 +272,13 @@ export const MCP_PAGES: McpPage[] = [
     slug: 'click-and-type',
     title: 'Click and type',
     summary: 'Clicks, typing, keys and shortcuts, element values and the clipboard',
-    categories: ['click', 'double-and-right-click', 'keyboard', 'keys-and-shortcuts', 'values-and-clipboard'],
+    categories: ['click', 'keyboard', 'keys-and-shortcuts', 'values-and-clipboard'],
   },
   {
     slug: 'pointer-cursor-and-browser',
     title: 'Pointer, cursor and browser',
-    summary: 'Drag, scroll and move the pointer; the agent cursor; web pages and browser input',
-    categories: ['pointer', 'agent-cursor', 'page', 'browser-input'],
+    summary: 'Pointer gestures, the agent cursor and browser commands',
+    categories: ['pointer', 'agent-cursor', 'browser'],
   },
   {
     slug: 'batch-recording-and-settings',

@@ -617,7 +617,7 @@ public final class PendingSpacesBackend: SpacesBackend, AgentsToolRunning, Cloud
     }
     public func cancelCreate(createId: String) async throws { try await b().cancelCreate(createId: createId) }
     public func gpuChoices() async -> [AppGpuChoice]? { await b().gpuChoices() }
-    public func hosts() async -> [AppSpaceHost] { await b().hosts() }
+    public func hosts() async throws -> [AppSpaceHost] { try await b().hosts() }
     public func reportedHostname(id: String) -> String? { current?.reportedHostname(id: id) }
     public func add(url: String, token: String?, name: String?) async throws {
         try await b().add(url: url, token: token, name: name)

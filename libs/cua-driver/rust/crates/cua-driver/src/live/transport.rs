@@ -6,17 +6,17 @@
 //! queue behind it. Only the compatibility edges emit raw MCP.
 //!
 //! With `--pid` it serves only `computer`, and a Stop, cancellation or
-//! disconnect ends the session. The desktop surface adds `apps`, and routes
-//! `browser`, `recording` and the unlisted legacy tool names to the
-//! canonical registry of the same runtime. There a Stop or cancellation
-//! interrupts `computer` or `apps` and clears the selection, and the session
-//! continues. A v1 connection also supports a tools-only surface. It uses
+//! disconnect ends the session. The desktop surface adds `apps` and `browser`.
+//! All three share the runtime's registry. A Stop or
+//! cancellation interrupts the live turn and clears the selection while
+//! keeping the desktop session open. A v1 tools-only connection uses
 //! the daemon's ordinary call boundary, with no live selection or routers.
 
-use super::{apps, preview, program, text, Journal, Live};
+use super::{apps, browser, preview, program, text, Journal, Live};
 use crate::proxy::Registry;
 use anyhow::Result;
 use cua_driver_core::{
+    image_defaults::ImageDefaults,
     ipc::lanes::{
         Admitted, Commands, Dispatch, FrameWriter, Lines, Message as Event, TargetEpoch,
         MAX_COMMAND,
@@ -24,7 +24,6 @@ use cua_driver_core::{
     mcp_skills, mcp_wire,
     protocol::{initialize_result, Request, Response},
 };
-use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Read};
 use std::sync::Arc;
@@ -40,50 +39,19 @@ use output::Output;
 
 type Message = serde_json::Result<Request>;
 
-/// A packed tool that forwards to one listed registry tool per call.
-struct Route {
-    name: &'static str,
-    tool: Value,
-    actions: Vec<String>,
-}
-
-// Name, capability families and summary. Every call on the connection,
-// `computer` included, carries its transport, so a recording started here
-// records `computer` too.
-const ROUTES: &[(&str, &[&str], &str)] = &[
-    (
-        "browser",
-        &["browser.", "page."],
-        "Inspect and act on web pages through the browser's own protocol.",
-    ),
-    (
-        "recording",
-        &["recording."],
-        "Record this session's actions and screenshots.",
-    ),
-];
-
 /// The registry side of the desktop surface.
 pub struct Desktop {
     direct: Arc<crate::proxy::DirectTransport>,
-    routes: Vec<Route>,
-    launch: bool,
+    pub(super) browser: Option<browser::Access>,
     // Some for the full registry. Packed sessions are the only ones
     // that expose the live actor, preview and selection tools.
     registry: Option<Registry>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Routed {
-    action: String,
-    #[serde(default)]
-    arguments: serde_json::Map<String, Value>,
-}
-
 enum Call {
     Turn(program::Turn),
     Apps(apps::Request),
+    Browser(browser::Request),
     Forward(Request),
 }
 
@@ -101,8 +69,7 @@ impl Desktop {
         Self {
             direct: Arc::new(crate::proxy::DirectTransport::from_adapter(sdk)),
             registry: Some(registry),
-            routes: vec![],
-            launch: false,
+            browser: None,
         }
     }
 
@@ -110,70 +77,44 @@ impl Desktop {
         // The policy-filtered legacy inventory gates every packed tool.
         let listed = direct.sdk.inventory();
         let tools = listed["tools"].as_array().map_or(&[][..], Vec::as_slice);
-        let routes = ROUTES
-            .iter()
-            .map(|(name, families, summary)| {
-                let members: Vec<&Value> = tools
-                    .iter()
-                    .filter(|tool| {
-                        tool["capabilities"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(Value::as_str)
-                            .any(|cap| families.iter().any(|family| cap.starts_with(family)))
-                    })
-                    .collect();
-                Route {
-                    name,
-                    tool: router(name, summary, &members),
-                    actions: members
-                        .iter()
-                        .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
-                        .collect(),
-                }
-            })
-            .collect();
-        let launch = tools.iter().any(|tool| tool["name"] == "launch_app");
+        let lists = |name: &str| tools.iter().any(|t| t["name"] == name);
+        let browser = if lists("get_browser_state") && lists("browser_cdp") {
+            browser::Access::configured(lists("browser_prepare"))
+        } else {
+            None
+        };
         Self {
             direct: Arc::new(direct),
-            routes,
-            launch,
+            browser,
             registry: None,
         }
     }
 
+    pub(super) fn lists(&self, name: &str) -> bool {
+        self.direct.sdk.inventory()["tools"]
+            .as_array()
+            .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == name))
+    }
+
     fn route(&self, req: &Request, name: &str, args: Value) -> Result<Call, String> {
-        // The forwarded call keeps the caller's metadata, so the registry
-        // admits it in the same protocol era as a legacy call.
-        let meta = req.params.as_ref().and_then(|p| p.get("_meta"));
-        let forward = |tool: &str, arguments: Value| {
-            let mut params = json!({"name":tool,"arguments":arguments});
-            if let Some(meta) = meta {
-                params["_meta"] = meta.clone();
-            }
-            let request = Request {
-                jsonrpc: "2.0".into(),
-                id: req.id.clone(),
-                method: "tools/call".into(),
-                params: Some(params),
-            };
-            Call::Forward(request)
-        };
-        let listed = |route: &&Route| route.name == name && !route.actions.is_empty();
-        if let Some(route) = self.routes.iter().find(listed) {
-            let routed: Routed = serde_json::from_value(args)
-                .map_err(|e| format!("Invalid {name} request, nothing sent: {e}"))?;
-            if !route.actions.contains(&routed.action) {
-                return Err(format!("unknown {name} action"));
-            }
-            return Ok(forward(&routed.action, Value::Object(routed.arguments)));
+        // Packed clients must use live tab selection and policy checks.
+        if name.starts_with("browser_")
+            || name == "get_browser_state"
+            || !self.direct.sdk.is_known_tool(name)
+        {
+            return Err("unknown tool".into());
         }
-        // Unlisted legacy names stay callable with their usual semantics.
-        if self.direct.sdk.is_known_tool(name) {
-            return Ok(forward(name, args));
+        // Preserve the protocol era when forwarding unlisted registry calls.
+        let mut params = json!({"name":name,"arguments":args});
+        if let Some(meta) = req.params.as_ref().and_then(|p| p.get("_meta")) {
+            params["_meta"] = meta.clone();
         }
-        Err("unknown tool".into())
+        Ok(Call::Forward(Request {
+            jsonrpc: "2.0".into(),
+            id: req.id.clone(),
+            method: "tools/call".into(),
+            params: Some(params),
+        }))
     }
 
     async fn forward(&self, request: Request) -> Response {
@@ -213,63 +154,31 @@ impl Desktop {
     }
 }
 
-fn router(name: &str, summary: &str, members: &[&Value]) -> Value {
-    let actions: Vec<_> = members.iter().map(|tool| &tool["name"]).collect();
-    let signatures: Vec<String> = members
-        .iter()
-        .map(|tool| {
-            let required: Vec<_> = tool["inputSchema"]["required"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .collect();
-            format!(
-                "{}({})",
-                tool["name"].as_str().unwrap_or_default(),
-                required.join(", ")
-            )
-        })
-        .collect();
-    json!({
-        "name":name,
-        "description":format!(
-            "{summary} action names one tool and arguments holds its input, e.g. {{\"action\":\"{}\",\"arguments\":{{}}}}. Tools and required arguments: {}. The cua-driver skill documents each tool.",
-            actions.first().and_then(|a| a.as_str()).unwrap_or_default(),
-            signatures.join(", ")
-        ),
-        "inputSchema":{"type":"object","additionalProperties":false,"required":["action"],"properties":{
-            "action":{"type":"string","enum":actions},
-            "arguments":{"type":"object","additionalProperties":true,"description":"Input of the selected tool."}
-        }}
-    })
-}
-
-fn tools(live: &Live, desktop: Option<&Desktop>) -> Value {
+fn tools(desktop: Option<&Desktop>) -> Value {
     if desktop.is_some_and(|d| d.registry.is_some()) {
         return Value::Null; // Borrow the SDK inventory on demand.
     }
-    let mut tools = program::inventory(
-        live.delivery_notice(),
-        live.menus(),
-        live.driver.foreground,
-        desktop.is_some(),
-    );
+    // Advertise the platform surface independently of the connection's
+    // foreground grant. Check that grant again at dispatch.
+    let mut tools = program::inventory(super::os::menus(true), desktop.is_some());
     if let Some(desktop) = desktop {
         let list = tools["tools"].as_array_mut().expect("tool list");
-        list.insert(0, apps::tool(desktop.launch));
-        list.extend(
-            desktop
-                .routes
-                .iter()
-                .filter(|route| !route.actions.is_empty())
-                .map(|route| route.tool.clone()),
+        list.insert(
+            0,
+            apps::tool(desktop.lists("launch_app"), desktop.browser.is_some()),
         );
+        if desktop.browser.is_some() {
+            list.push(browser::tool());
+        }
     }
     tools
 }
 
-fn parse_call(req: &Request, desktop: Option<&Desktop>) -> Result<Call, String> {
+fn parse_call(
+    req: &Request,
+    desktop: Option<&Desktop>,
+    image: ImageDefaults,
+) -> Result<Call, String> {
     let call = req.tool_call().map_err(|_| "missing tool")?;
     match (call.name.as_str(), desktop) {
         ("computer", _) => serde_json::from_value(call.args)
@@ -278,6 +187,9 @@ fn parse_call(req: &Request, desktop: Option<&Desktop>) -> Result<Call, String> 
         ("apps", Some(_)) => serde_json::from_value(call.args)
             .map(Call::Apps)
             .map_err(|e| format!("Invalid apps request, nothing sent: {e}")),
+        ("browser", Some(d)) if d.browser.is_some() => browser::Request::parse(&call.args, image)
+            .map(Call::Browser)
+            .map_err(|e| format!("Invalid browser request, nothing sent: {e}")),
         (name, Some(desktop)) => desktop.route(req, name, call.args),
         (_, None) => Err("unknown tool".into()),
     }
@@ -326,7 +238,7 @@ fn skill_request(req: &Request) -> bool {
 /// Every request except a tool call. Resource reads see the last published
 /// preview or the compiled-in skill pack and have no access to the actor or
 /// its SDK, so they are served even while a call runs.
-fn answer(
+async fn answer(
     req: &Request,
     id: Value,
     viewer: &mut preview::Viewer,
@@ -336,22 +248,24 @@ fn answer(
     era: mcp_wire::ProtocolEra,
 ) -> Response {
     if let Some(d) = desktop.filter(|d| d.registry.is_some()) {
-        return mcp_wire::handle_metadata_request(req, id.clone()).unwrap_or_else(|| {
-            match req.method.as_str() {
-                "tools/list" => Response::ok(id, d.direct.sdk.tools_list()),
-                "initialize" if era == mcp_wire::ProtocolEra::Legacy => {
-                    Response::ok(id, initialize_result())
-                }
-                "tools/call" if busy => {
-                    Response::error(id, -32000, "A call is in progress. No actions queued.")
-                }
-                method => Response::method_not_found(id, method),
+        if let Some(reply) = mcp_wire::handle_metadata_request(req, id.clone()) {
+            return reply;
+        }
+        return match req.method.as_str() {
+            "tools/list" => Response::ok(id, d.direct.sdk.tools_list().await),
+            "initialize" if era == mcp_wire::ProtocolEra::Legacy => {
+                Response::ok(id, initialize_result())
             }
-        });
+            "tools/call" if busy => {
+                Response::error(id, -32000, "A call is in progress. No actions queued.")
+            }
+            method => Response::method_not_found(id, method),
+        };
     }
+    let browser = desktop.and_then(|d| d.browser.as_ref());
     let desktop = desktop.is_some();
     if desktop && skill_request(req) {
-        if let Some(reply) = mcp_skills::handle(req, id.clone()) {
+        if let Some(reply) = mcp_skills::handle_packed(req, id.clone()) {
             return reply;
         }
     }
@@ -360,7 +274,7 @@ fn answer(
         "resources/list" if desktop => {
             let mut resources = vec![preview::resource()];
             resources.extend(
-                mcp_skills::resources()
+                mcp_skills::packed_resources()
                     .as_array()
                     .into_iter()
                     .flatten()
@@ -380,19 +294,38 @@ fn answer(
             if desktop {
                 info["capabilities"] = mcp_wire::server_capabilities();
                 info["capabilities"]["resources"]["subscribe"] = json!(true);
-                info["instructions"] = json!(
-                    "Use apps({}) to list apps and apps({\"select\":PID}) to choose one, then computer({}) to see it. Batch known actions and stop at decisions. Views are single-use."
-                );
+                info["instructions"] = json!(if let Some(access) = browser {
+                    access.instructions()
+                } else {
+                    "Select a PID with apps, then use computer."
+                });
             } else {
                 info["capabilities"] = json!({"tools":{},"resources":{"subscribe":true}});
-                info["instructions"] = json!(
-                    "Use computer({}) to see the authorized app. Batch known actions and stop at decisions. Views are single-use."
-                );
+                info["instructions"] = json!("Use computer for the authorized app.");
             }
             Response::ok(id, info)
         }
         method => Response::method_not_found(id, method),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_metadata(
+    out: &Output,
+    req: &Request,
+    id: Value,
+    viewer: &mut preview::Viewer,
+    tools: &Value,
+    desktop: Option<&Desktop>,
+    busy: bool,
+    era: mcp_wire::ProtocolEra,
+) -> Result<()> {
+    let streaming = viewer.streaming();
+    let reply = answer(req, id, viewer, tools, desktop, busy, era).await;
+    if streaming && !viewer.streaming() {
+        out.clear_preview();
+    }
+    out.send(mcp_wire::finish_response(era, &req.method, reply))
 }
 
 fn read_stdin() -> mpsc::Receiver<Message> {
@@ -497,7 +430,14 @@ async fn run(
 ) -> Option<Response> {
     match call {
         Call::Turn(turn) => live.turn(turn, log).await,
-        Call::Apps(request) => match live.apps(request).await {
+        Call::Browser(request) => {
+            let desktop = desktop.expect("browser requires desktop surface");
+            Box::pin(browser::run(live, desktop, request, log)).await;
+        }
+        Call::Apps(request) => match live
+            .apps(request, desktop.expect("apps requires desktop surface"))
+            .await
+        {
             Ok(message) => log.push(message),
             Err(error) => log.fail(error.to_string()),
         },
@@ -520,20 +460,12 @@ async fn requests(
     desktop: Option<&Desktop>,
     mut rx: mpsc::Receiver<Message>,
 ) -> Result<()> {
-    let tools = tools(live, desktop);
+    let tools = tools(desktop);
     let mut protocol = Commands::default();
     let registry = desktop.filter(|d| d.registry.is_some());
     let mut observed =
         desktop.is_none() || registry.is_some_and(|d| matches!(d.registry, Some(Registry::Cli)));
     let mut guard = cua_driver_core::desktop_state::desktop().subscribe();
-    let metadata = |req: &Request, id, viewer: &mut preview::Viewer, busy, era| {
-        let streaming = viewer.streaming();
-        let reply = answer(req, id, viewer, &tools, desktop, busy, era);
-        if streaming && !viewer.streaming() {
-            out.clear_preview();
-        }
-        out.send(mcp_wire::finish_response(era, &req.method, reply))
-    };
     let mut warned = None;
     loop {
         let check = viewer.streaming() && live.ready().is_some_and(|(v, _)| Some(v.id) != warned);
@@ -602,7 +534,7 @@ async fn requests(
                     observed = true;
                 }
             }
-            metadata(&req, id, &mut viewer, false, era)?;
+            send_metadata(out, &req, id, &mut viewer, &tools, desktop, false, era).await?;
             continue;
         }
         // An interrupted worker can still be unwinding a native call.
@@ -630,7 +562,7 @@ async fn requests(
             }
             Call::Forward(req)
         } else {
-            match parse_call(&req, desktop) {
+            match parse_call(&req, desktop, live.driver.image) {
                 Ok(call) => call,
                 Err(message) => {
                     let reply = Response::error(id, -32602, message);
@@ -641,9 +573,10 @@ async fn requests(
         };
         let total = match &call {
             Call::Turn(turn) => turn.actions.len(),
+            Call::Browser(request) => request.len(),
             _ => 0,
         };
-        if matches!(call, Call::Turn(_)) && streaming {
+        if matches!(call, Call::Turn(_) | Call::Browser(_)) && streaming {
             let reply = Response::error(
                 id,
                 -32602,
@@ -662,7 +595,7 @@ async fn requests(
         // At most one receipt per admitted action. A viewer cannot
         // back up native dispatch by requesting per-step progress.
         let (tx, mut steps) = mpsc::channel(12);
-        if token.is_string() || token.is_i64() || token.is_u64() {
+        if total > 0 && (token.is_string() || token.is_i64() || token.is_u64()) {
             log.progress = Some(tx);
         }
         // Keep the journal outside the future. On stop, drop the
@@ -676,20 +609,16 @@ async fn requests(
                     for session in ["live-actor", "live-lookup"] {
                         // Native input can reveal a hidden cursor again. Keep that
                         // move within one render tick too. Zero restores automatic timing.
-                        for (tool, args) in [
-                            (
-                                "set_agent_cursor_enabled",
-                                json!({"session":session,"enabled":!push}),
-                            ),
-                            (
-                                "set_agent_cursor_motion",
-                                json!({"session":session,"glide_duration_ms":if push {1} else {0}}),
-                            ),
-                        ] {
-                            // Cursor settings belong to the session, not the app.
-                            let result = super::invoke(&live.driver, tool, args).await?;
-                            anyhow::ensure!(!result.is_error, "cannot configure cursor overlay");
-                        }
+                        let result = super::invoke(
+                            &live.driver,
+                            "set_agent_cursor",
+                            json!({
+                                "session":session, "enabled":!push,
+                                "motion":{"glide_duration_ms":if push {1} else {0}}
+                            }),
+                        )
+                        .await?;
+                        anyhow::ensure!(!result.is_error, "cannot configure cursor overlay");
                     }
                     live.push = push;
                 }
@@ -708,7 +637,17 @@ async fn requests(
                             Dispatch::Cancel => break Err(None),
                             Dispatch::Stop(stop) => break Err(Some(stop)),
                             Dispatch::Request(other) => {
-                                metadata(&other.request, other.id, &mut viewer, true, other.era)?;
+                                send_metadata(
+                                    out,
+                                    &other.request,
+                                    other.id,
+                                    &mut viewer,
+                                    &tools,
+                                    desktop,
+                                    true,
+                                    other.era,
+                                )
+                                .await?;
                             }
                             Dispatch::Ignore => {}
                         }

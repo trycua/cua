@@ -90,10 +90,18 @@ struct RunOwnerTests {
         let reader = try FileHandle(forReadingFrom: url)
         defer { try? reader.close() }
         #expect(RunOwner.lockHeld(url) == false)
+        #expect(flock(reader.fileDescriptor, LOCK_SH | LOCK_NB) == 0)
+        #expect(RunOwner.lockHeld(url) == false)
         #expect(flock(reader.fileDescriptor, LOCK_EX | LOCK_NB) == 0)
         #expect(RunOwner.lockHeld(url) == true)
+        // Probing must not acquire or disturb the caller's exclusive lock.
+        let second = try FileHandle(forReadingFrom: url)
+        defer { try? second.close() }
+        #expect(flock(second.fileDescriptor, LOCK_EX | LOCK_NB) != 0)
         flock(reader.fileDescriptor, LOCK_UN)
         #expect(RunOwner.lockHeld(url) == false)
+        let missing = url.appendingPathExtension("missing")
+        #expect(RunOwner.lockHeld(missing) == nil)
         let owner = try #require(RunOwner.current())
         let record = url.appendingPathExtension("owner")
         defer { try? FileManager.default.removeItem(at: record) }

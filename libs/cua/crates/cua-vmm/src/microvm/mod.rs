@@ -529,6 +529,35 @@ impl Drop for VcpuReservation<'_> {
     }
 }
 
+/// Tears down a `pasta` helper (and any verified child) when a Firecracker
+/// launch fails or is cancelled before its state is persisted.
+#[cfg(unix)]
+struct PastaGuard {
+    pasta: Option<(u32, Option<u64>)>,
+    dir: PathBuf,
+    tree_key: String,
+}
+
+#[cfg(unix)]
+impl PastaGuard {
+    fn disarm(&mut self) {
+        self.pasta = None;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PastaGuard {
+    fn drop(&mut self) {
+        if let Some((pid, starttime)) = self.pasta.take() {
+            let dir = self.dir.clone();
+            let tree_key = self.tree_key.clone();
+            crate::cleanup::spawn(async move {
+                crate::pasta::stop_launched_microvm(pid, starttime, &dir, &tree_key).await;
+            });
+        }
+    }
+}
+
 fn now_nanos() -> u128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1770,12 +1799,22 @@ impl MicroVmRuntime {
                 args.extend(["-t".into(), format!("127.0.0.1/{h}:{g}")]);
             }
         }
-        args.extend(["--".into(), "/bin/sh".into(), "net.sh".into()]);
+        let script_dir = if dir.is_absolute() {
+            dir.clone()
+        } else {
+            std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone())
+        };
+        args.extend([
+            "--".into(),
+            "/bin/sh".into(),
+            script_dir.join("net.sh").display().to_string(),
+        ]);
         let log = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(dir.join("console.log"))?;
         let mut cmd = tokio::process::Command::new(&pasta);
+        crate::pasta::configure_command(&mut cmd);
         cmd.args(&args)
             .current_dir(&dir)
             .env("CUA_FIRECRACKER_BIN", &fc)
@@ -1792,6 +1831,12 @@ impl MicroVmRuntime {
             .spawn()
             .map_err(|e| VmmError::other(format!("pasta: {e}")))?;
         st.pasta_pid = child.id();
+        let pasta_start = st.pasta_pid.and_then(|p| crate::pasta::record_pid(&dir, p));
+        let mut pasta_guard = PastaGuard {
+            pasta: st.pasta_pid.map(|p| (p, pasta_start)),
+            dir: dir.clone(),
+            tree_key: tree_key(&st.name),
+        };
         // Reap it whenever it exits (the VM outlives this handle).
         tokio::spawn(async move {
             let _ = child.wait().await;
@@ -1833,9 +1878,6 @@ impl MicroVmRuntime {
         {
             // The forwarder is off now: launch again with pasta's forwards.
             tracing::warn!(sandbox = %st.name, error = %e, "port forwarder failed; launching again with pasta's forwards");
-            if let Some(p) = st.pasta_pid.take() {
-                host::signal(p, "KILL");
-            }
             if let Some(p) = st.fc_pid.take() {
                 host::signal(p, "KILL");
                 for _ in 0..250 {
@@ -1845,10 +1887,26 @@ impl MicroVmRuntime {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             }
+            if let Some(p) = st.pasta_pid {
+                if crate::pasta::stop_process(
+                    p,
+                    pasta_start,
+                    crate::pasta::Target::MicroVm { dir: &dir },
+                )
+                .await
+                {
+                    st.pasta_pid = None;
+                    crate::pasta::clear_pid_if_matches(&dir, p, pasta_start);
+                } else {
+                    tracing::warn!(sandbox = %st.name, "pasta helper did not exit or could not be verified");
+                }
+            }
+            pasta_guard.disarm();
             return Box::pin(self.launch(st, config)).await;
         }
         st.paused = false;
         self.save(st)?;
+        pasta_guard.disarm();
         Ok(())
     }
 
@@ -2097,20 +2155,44 @@ impl MicroVmRuntime {
     }
 
     /// Kills the VM's processes (no clean shutdown).
-    fn kill(&self, st: &mut VmState) {
+    async fn kill(&self, st: &mut VmState) {
+        let dir = self.dir(&st.name);
         if self.owns(&st.name, st.fc_pid)
             && let Some(p) = st.fc_pid
         {
             host::signal(p, "KILL");
         }
-        if let Some(p) = st.pasta_pid.filter(|p| host::pid_alive(*p)) {
+        if self.cfg.vmm == Vmm::Firecracker {
+            let recorded = crate::pasta::read_pid(&dir);
+            let mut all_gone = true;
+            if let Some((p, starttime)) = recorded
+                && !crate::pasta::stop_process(
+                    p,
+                    starttime,
+                    crate::pasta::Target::MicroVm { dir: &dir },
+                )
+                .await
+            {
+                all_gone = false;
+            }
+            if let Some(p) = st.pasta_pid
+                && recorded.is_none_or(|(rp, _)| rp != p)
+                && !crate::pasta::stop_process(p, None, crate::pasta::Target::MicroVm { dir: &dir })
+                    .await
+            {
+                all_gone = false;
+            }
+            if all_gone {
+                crate::pasta::clear_pid(&dir);
+            } else {
+                tracing::warn!(sandbox = %st.name, "pasta helper did not exit or could not be verified");
+            }
+        } else if let Some(p) = st.pasta_pid.filter(|p| host::pid_alive(*p)) {
             // gvproxy outlives a killed cua-vz: only ever signal it if the
             // pid is still a gvproxy.
-            let ours = self.cfg.vmm == Vmm::Firecracker
-                || vz::pid_path(p).is_some_and(|e| {
-                    e.to_string_lossy().contains("gvproxy") || crate::netgw::is_gateway(&e)
-                });
-            if ours {
+            if vz::pid_path(p).is_some_and(|e| {
+                e.to_string_lossy().contains("gvproxy") || crate::netgw::is_gateway(&e)
+            }) {
                 host::signal(p, "TERM");
             }
         }
@@ -2118,13 +2200,13 @@ impl MicroVmRuntime {
             let _ = std::fs::remove_dir_all(self.run_dir(&id));
         }
         #[cfg(unix)]
-        crate::nsfwd::stop(&self.dir(&st.name));
+        crate::nsfwd::stop(&dir);
         st.fc_pid = None;
         st.pasta_pid = None;
         st.paused = false;
         st.host_ports.clear();
         st.mem_base = None;
-        drop_bases(&self.dir(&st.name), None);
+        drop_bases(&dir, None);
         // Its tree stops sending it connections.
         let _ = crate::tree::leave(&tree_key(&st.name));
     }
@@ -2229,7 +2311,7 @@ impl MicroVmRuntime {
                         // A snapshot this host cannot load (a new kernel,
                         // a changed CPU): drop it and boot cold.
                         tracing::warn!(golden = %g.display(), error = %e, "golden snapshot did not restore; booting cold");
-                        self.kill(st);
+                        self.kill(st).await;
                         let _ = std::fs::remove_dir_all(&g);
                         let _ = std::fs::remove_file(self.dir(&st.name).join("scratch.ext4"));
                     }
@@ -2349,7 +2431,7 @@ impl MicroVmRuntime {
                 t_launch = started.elapsed();
                 let api = self.api(&st.name);
                 if let Err(e) = api.load(&snap.join("vmstate"), &snap.join("mem")).await {
-                    self.kill(st);
+                    self.kill(st).await;
                     self.save(st)?;
                     return Err(e);
                 }
@@ -2366,7 +2448,7 @@ impl MicroVmRuntime {
                     .launch_vz(st, &kernel, &initrd, Some(&snap.join("vzstate")), timeout)
                     .await
                 {
-                    self.kill(st);
+                    self.kill(st).await;
                     self.save(st)?;
                     return Err(e);
                 }
@@ -2961,7 +3043,7 @@ impl MicroVmRuntime {
         }
         .await;
         if let Err(e) = built {
-            self.kill(&mut st);
+            self.kill(&mut st).await;
             let _ = Runtime::delete(self, &name).await;
             return Err(e);
         }
@@ -3111,6 +3193,35 @@ impl MicroVmRuntime {
             token,
         ))
     }
+
+    /// Shared deletion body once the per-name lock is held and `st` is loaded.
+    async fn delete_locked(&self, name: &str, mut st: VmState) -> Result<()> {
+        // The pid is gone from `st` once killed: wait for the process itself, then
+        // remove the directory (Windows refuses while the VMM holds its files open).
+        let pid = st.fc_pid;
+        self.kill(&mut st).await;
+        if let Some(p) = pid {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while host::pid_alive(p) && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        let dir = self.dir(name);
+        let mut tries = 0;
+        loop {
+            match std::fs::remove_dir_all(&dir) {
+                Ok(()) => break,
+                Err(e) if cfg!(windows) && tries < 40 && dir.exists() => {
+                    tries += 1;
+                    let _ = e;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -3189,15 +3300,20 @@ impl Runtime for MicroVmRuntime {
         }
         let lock = self.lock_for(&spec.name);
         let _g = lock.lock().await;
-        // Its tree (the start spec's), for its tree address and members.
-        crate::tree::assign(&tree_key(&spec.name), spec.tree.as_deref())?;
         if let Ok(mut st) = self.load(&spec.name) {
+            if let Some(want) = spec.labels.get(LABEL_CREATE).filter(|v| !v.is_empty())
+                && st.labels.get(LABEL_CREATE) != Some(want)
+            {
+                return Err(VmmError::AlreadyExists(spec.name.clone()));
+            }
             if st.kind == EntryKind::Base {
                 return Err(VmmError::invalid(format!(
                     "{} is a base, not a VM",
                     spec.name
                 )));
             }
+            // Its tree (the start spec's), recorded only after ownership is confirmed.
+            crate::tree::assign(&tree_key(&spec.name), spec.tree.as_deref())?;
             if self.running(&st) {
                 if st.paused {
                     self.ctl(&st.name).resume().await?;
@@ -3238,10 +3354,10 @@ impl Runtime for MicroVmRuntime {
             if st.network.is_none() {
                 st.network = spec.network.clone();
             }
-            self.kill(&mut st);
+            self.kill(&mut st).await;
             let _vcpus = self.reserve_vcpus(st.cpus)?;
             if let Err(e) = self.boot(&mut st, false, spec.ready_timeout).await {
-                self.kill(&mut st);
+                self.kill(&mut st).await;
                 let _ = self.save(&st);
                 return Err(e);
             }
@@ -3301,9 +3417,20 @@ impl Runtime for MicroVmRuntime {
         };
         let _vcpus = self.reserve_vcpus(st.cpus)?;
         let dir = self.dir(&st.name);
-        std::fs::create_dir_all(&dir)?;
+        if let Some(parent) = dir.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        match std::fs::create_dir(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(VmmError::AlreadyExists(spec.name.clone()));
+            }
+            Err(e) => return Err(e.into()),
+        }
         st.pool_member = spec.pool_member;
         let result = async {
+            // Its tree (the start spec's), recorded only after atomic `create_dir`.
+            crate::tree::assign(&tree_key(&spec.name), spec.tree.as_deref())?;
             self.save(&st)?;
             self.boot(&mut st, true, spec.ready_timeout).await?;
             if st.pool_member {
@@ -3318,7 +3445,7 @@ impl Runtime for MicroVmRuntime {
         }
         .await;
         if let Err(e) = result {
-            self.kill(&mut st);
+            self.kill(&mut st).await;
             // Keep the console for `why did it fail`.
             let logs = self.cfg.root.join("logs");
             let kept = logs.join(format!("{}.log", st.name));
@@ -3357,7 +3484,7 @@ impl Runtime for MicroVmRuntime {
                 tracing::warn!(name, "microVM did not power off; killing it");
             }
         }
-        self.kill(&mut st);
+        self.kill(&mut st).await;
         self.save(&st)
     }
 
@@ -3449,6 +3576,11 @@ impl Runtime for MicroVmRuntime {
             }
         }
         st.pool_member = false;
+        if let Some(cid) = identity.create_id.as_deref().filter(|v| !v.is_empty()) {
+            st.labels.insert(LABEL_CREATE.into(), cid.to_string());
+        } else {
+            st.labels.remove(LABEL_CREATE);
+        }
         if identity.token.is_some() {
             st.token = identity.token.clone();
         }
@@ -3474,7 +3606,7 @@ impl Runtime for MicroVmRuntime {
         .await;
         if let Err(e) = bound {
             // Never hand out a member that may still hold another identity.
-            self.kill(&mut st);
+            self.kill(&mut st).await;
             let _ = self.save(&st);
             return Err(e);
         }
@@ -3781,32 +3913,26 @@ impl Runtime for MicroVmRuntime {
     async fn delete(&self, name: &str) -> Result<()> {
         let lock = self.lock_for(name);
         let _g = lock.lock().await;
-        let mut st = self.load(name)?;
-        // The pid is gone from `st` once killed: wait for the process itself, then
-        // remove the directory (Windows refuses while the VMM holds its files open).
-        let pid = st.fc_pid;
-        self.kill(&mut st);
-        if let Some(p) = pid {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-            while host::pid_alive(p) && tokio::time::Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
+        let st = self.load(name)?;
+        self.delete_locked(name, st).await
+    }
+
+    async fn delete_if_owned(&self, name: &str, create_id: &str) -> Result<DeleteOwned> {
+        if create_id.is_empty() {
+            return Ok(DeleteOwned::NotOwned);
         }
-        let dir = self.dir(name);
-        let mut tries = 0;
-        loop {
-            match std::fs::remove_dir_all(&dir) {
-                Ok(()) => break,
-                Err(e) if cfg!(windows) && tries < 40 && dir.exists() => {
-                    tries += 1;
-                    let _ = e;
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-                Err(e) => return Err(e.into()),
-            }
+        let lock = self.lock_for(name);
+        let _g = lock.lock().await;
+        let st = match self.load(name) {
+            Ok(st) => st,
+            Err(VmmError::NotFound(_)) => return Ok(DeleteOwned::NotFound),
+            Err(e) => return Err(e),
+        };
+        if st.labels.get(LABEL_CREATE).map(String::as_str) != Some(create_id) {
+            return Ok(DeleteOwned::NotOwned);
         }
-        Ok(())
+        self.delete_locked(name, st).await?;
+        Ok(DeleteOwned::Deleted)
     }
 
     async fn endpoints(&self, name: &str) -> Result<Endpoints> {
@@ -4415,6 +4541,7 @@ mod tests {
         let id = ClaimIdentity {
             token: Some("t".repeat(32)),
             hostname: None,
+            create_id: None,
         };
         assert!(matches!(
             rt.claim("missing", "space", &id).await,

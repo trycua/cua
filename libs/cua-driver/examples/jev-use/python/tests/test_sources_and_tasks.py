@@ -8,7 +8,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from core import REDACTED_TOKEN, parse_visual_regions
-from sources import BrowserSemanticSource, VisualRegionSource
+from sources import FIXTURE_ACTION, FixturePageSource, VisualRegionSource
 from tasks import (
     FixtureFormTask,
     Task,
@@ -35,19 +35,23 @@ def observation():
 class CandidateSourceTest(unittest.TestCase):
     def test_page_source_addresses_refs_with_exact_browser_arguments(self) -> None:
         snapshot = PAGE["snapshots"]["after_typing"]
-        page = BrowserSemanticSource(snapshot)
+        page = FixturePageSource(snapshot)
         button = page.find("button", "Submit")
         self.assertIsNotNone(button)
-        self.assertEqual((button.source, button.handle["ref"]), ("page", "p4:2"))
+        self.assertEqual((button.source, button.handle), ("page", "p4:2"))
         candidate = page.click(button, candidate_id="c", description="d")
-        self.assertEqual(candidate.tool, "browser_click")
+        self.assertEqual(candidate.tool, "browser_cdp")
         self.assertEqual(
-            dict(candidate.arguments),
+            candidate.wire_arguments(),
             {
                 "target_id": snapshot["target_id"],
                 "tab_id": snapshot["tab_id"],
-                "ref": "p4:2",
-                "input_route": "dom_event",
+                "method": "Runtime.callFunctionOn",
+                "params": {
+                    "objectId": "p4:2",
+                    "functionDeclaration": FIXTURE_ACTION,
+                    "arguments": [],
+                },
             },
         )
         self.assertIsNone(page.find("button", "Cancel"))
@@ -86,20 +90,22 @@ class FixtureTaskSpecTest(unittest.TestCase):
 
     def test_candidates_outside_the_allowed_action_kinds_are_refused(self) -> None:
         task = FixtureFormTask(PAGE["token"])
-        object.__setattr__(task, "allowed_action_kinds", frozenset({"browser_type"}))
+        object.__setattr__(task, "allowed_action_kinds", frozenset({"click"}))
         sources = fixture_sources(PAGE["snapshots"]["after_typing"])
-        with self.assertRaisesRegex(ValueError, "browser_click"):
+        with self.assertRaisesRegex(ValueError, "browser_cdp"):
             task.candidates(sources)
-        before = task.candidates(fixture_sources(PAGE["snapshots"]["before_typing"]))
-        self.assertEqual(before[0].tool, "browser_type")
+        before = FixtureFormTask(PAGE["token"]).candidates(
+            fixture_sources(PAGE["snapshots"]["before_typing"])
+        )
+        self.assertEqual(before[0].tool, "browser_cdp")
 
     def test_state_summary_reads_the_step_sources(self) -> None:
         task = FixtureFormTask(VISUAL["token"])
         after = VISUAL["snapshots"]["after_typing"]
-        pending = TaskSources(BrowserSemanticSource(after), None, visual_path=True)
+        pending = TaskSources(FixturePageSource(after), None, visual_path=True)
         self.assertEqual(task.state_summary(pending)["submit_button"], "visual_check_pending")
         parsed = TaskSources(
-            BrowserSemanticSource(after), VisualRegionSource(observation()), visual_path=True
+            FixturePageSource(after), VisualRegionSource(observation()), visual_path=True
         )
         self.assertEqual(
             task.state_summary(parsed),

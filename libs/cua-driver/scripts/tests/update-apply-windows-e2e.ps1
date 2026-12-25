@@ -159,7 +159,7 @@ public static class PowerShellStandIn {
     #    GitHub API call, so retry only that failure, before anything installs.
     for ($attempt = 1; $attempt -le 3; $attempt++) {
         $update = Invoke-Native $bin @('update', '--apply')
-        if ($update.ExitCode -eq 0 -or $update.Output -notmatch 'Could not reach GitHub') { break }
+        if ($update.ExitCode -eq 0 -or $update.Output -notmatch 'Could not check for updates') { break }
         Start-Sleep -Seconds 30
     }
     $update.Output | Set-Content -LiteralPath (Join-Path $EvidenceDir 'cua-driver-update-apply.txt')

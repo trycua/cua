@@ -30,6 +30,8 @@ windows = { version = "0.61", features = [
     "Win32_UI_Accessibility",
     "Win32_UI_WindowsAndMessaging",
     "Win32_System_Threading",
+    # NtQueryInformationProcess: read a Chromium window's launch flags.
+    "Wdk_System_Threading",
     # CreatePipe: the result pipe of the standard-user shell launch helper.
     "Win32_System_Pipes",
     "Win32_System_SystemInformation",
@@ -97,6 +99,10 @@ windows = { version = "0.61", features = [
     "Win32_System_WinRT_Graphics_Capture",
 ] }
 base64 = { workspace = true }
+
+# The synthetic UIA provider: `#[implement]` expands to `::windows_core` paths.
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+windows-core = "0.61"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

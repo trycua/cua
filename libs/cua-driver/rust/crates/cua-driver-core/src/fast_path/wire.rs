@@ -28,14 +28,6 @@ pub fn config_schema() -> Value {
     })
 }
 
-/// Add the `fast_path` property to a `set_config` schema.
-pub fn with_config_property(mut schema: Value) -> Value {
-    if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) {
-        props.insert(CONFIG_KEY.into(), config_schema());
-    }
-    schema
-}
-
 /// Apply `fast_path` from `set_config` args. `Ok(None)` when absent.
 pub fn apply_config_args(args: &Value) -> Result<Option<FastPathMode>, String> {
     let Some(raw) = args.get(CONFIG_KEY) else {
@@ -161,22 +153,17 @@ pub fn gray_from_captured(img: &crate::image_utils::CapturedImage) -> Option<Gra
     }
 }
 
-/// Design (e): with the mode `on`, a re-read (`since` given) that did not
-/// ask for a screenshot is tree-only, unless the window's tree is sparse
+/// Design (e): with the mode `on`, a re-read that did not ask for a
+/// screenshot ([`crate::os_backend::WindowRead::optional_capture`]) is tree-only, unless the window's tree is sparse
 /// (under 10 elements or mostly 1-pt frames), where the picture is the
 /// only reliable state.
 pub fn skip_reread_screenshot(
     store: &GuardStore,
-    args: &Value,
     session: Option<&str>,
     pid: i32,
     window_id: u64,
 ) -> bool {
-    if !mode().deltas()
-        || args.get("include_screenshot").is_some()
-        || args.get("screenshot_out_file").is_some()
-        || args.get("since").is_none_or(Value::is_null)
-    {
+    if !mode().deltas() {
         return false;
     }
     match store.latest_stats(session, pid, window_id) {
@@ -189,15 +176,7 @@ pub fn skip_reread_screenshot(
 pub fn returns_delta(tool: &str) -> bool {
     matches!(
         tool,
-        "click"
-            | "double_click"
-            | "right_click"
-            | "type_text"
-            | "press_key"
-            | "hotkey"
-            | "set_value"
-            | "scroll"
-            | "drag"
+        "click" | "type_text" | "press_key" | "set_value" | "scroll" | "drag"
     )
 }
 

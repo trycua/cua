@@ -35,10 +35,31 @@ def test_gate_wiring():
         'opened', 'synchronize', 'reopened', 'ready_for_review',
         'edited', 'labeled', 'unlabeled',
     ]
-    assert 'concurrency' not in GATE
+    assert GATE['jobs']['ci-gate']['name'] == 'ci-gate'
+    assert 'if' not in GATE['jobs']['ci-gate']
     # A wedged gate must not hold a required check for six hours. Three hours
     # still leaves headroom over the longest gate run observed on main.
     assert GATE['jobs']['ci-gate']['timeout-minutes'] == 180
+
+
+def test_only_new_pushes_supersede_the_gate_for_the_previous_pr_head():
+    concurrency = GATE['concurrency']
+    assert concurrency['group'] == (
+        "ci-gate-${{ github.event_name == 'pull_request' && github.run_attempt == 1 && "
+        "(github.event.action == 'opened' || github.event.action == 'synchronize') && github.ref || github.run_id }}"
+    )
+    assert concurrency['cancel-in-progress'] == (
+        "${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' }}"
+    )
+
+
+def test_spacesd_pushes_share_a_group_without_cancelling_the_running_build():
+    workflow = yaml.safe_load((WORKFLOWS / 'ci-cua-spacesd.yml').read_text())
+    assert workflow[True]['push']['branches'] == ['main']
+    assert workflow['concurrency'] == {
+        'group': 'ci-cua-spacesd-${{ github.workflow }}-${{ github.ref }}',
+        'cancel-in-progress': "${{ github.event_name != 'push' }}",
+    }
 
 
 def filtered_runs(ignore_re):
@@ -263,7 +284,7 @@ def test_gate_poll_schedule_backs_off_and_stays_within_the_api_budget():
 
 def test_gate_reads_the_pull_request_number_from_a_merge_queue_ref():
     ref = 'refs/heads/gh-readonly-queue/main/pr-5811-0123abcd'
-    completed = run_gate(DONE, queue_ref=ref)
+    completed = run_queue_gate(DONE, QUEUE_DONE, queue_ref=ref)
     assert completed.returncode == 0, completed.stderr
     assert 'build: pass' in completed.stdout
 
@@ -347,19 +368,20 @@ def test_quick_stage_is_wired_into_heavy_workflows():
         # The stage starts on pull requests and merge queue entries (CUA-3856).
         assert 'merge_group' in workflow[True], path.name
         events = "(github.event_name == 'pull_request' || github.event_name == 'merge_group')"
-        if path.name == 'e2e-rust-linux.yml':
-            # Direct PR and queue events have no ref input. The gate supplies the
-            # checked SHA after its own preflight, avoiding a second invocation.
-            assert workflow[True]['workflow_call']['inputs']['ref']['required'] is True
-            assert jobs['quick']['if'] == f"inputs.ref == '' && {events}"
-            gate = yaml.safe_load((WORKFLOWS / 'e2e-cua-driver-release-gate.yml').read_text())['jobs']
-            assert gate['quick']['if'] == events
-            assert gate['linux']['uses'] == f'./.github/workflows/{path.name}'
-            assert gate['linux']['with']['ref'] == '${{ github.sha }}'
-            assert 'quick' in gate['linux']['needs']
-            assert '!failure()' in gate['linux']['if']
-        else:
-            assert jobs['quick']['if'] == events
+        if path.name == 'e2e-cua-driver-release-gate.yml':
+            # The gate always reports a result. Its extra preflight only runs
+            # when the event can select desktop work.
+            labels = ("((github.event.action != 'labeled' && github.event.action != 'unlabeled') "
+                      "|| github.event.label.name == 'e2e-gate')")
+            events = ("github.event_name == 'merge_group' || (github.event_name == 'pull_request' && "
+                      "(github.event.pull_request.draft == false || "
+                      "contains(github.event.pull_request.labels.*.name, 'e2e-gate')) && " + labels + ")")
+            for job in ('quick', 'decide', 'result'):
+                assert labels in jobs[job]['if']
+            assert 'labeled' in workflow[True]['pull_request']['types']
+            assert 'unlabeled' in workflow[True]['pull_request']['types']
+            assert 'always()' in jobs['result']['if']
+        assert jobs['quick']['if'] == events, path.name
         for name, job in jobs.items():
             if name == 'quick':
                 continue
@@ -395,16 +417,20 @@ def test_quick_stage_decides_the_scope_from_the_base_commit_and_fails_closed():
 
 LOCAL_CI_FAST = STEPS['Check the sign-off on the pull request (fail fast)']['run']
 LOCAL_CI_WAIT = STEPS['Require the sign-off on the pull request']['run']
-# The stub answers every sign-off lookup with STATE: a commit status for a branch of this repository,
-# the newest CI: Quick run for a fork or the driver-bound pull request. SOURCE records which one the
+# The stub answers head, parent and CI: Quick lookups separately. SOURCE records which one the
 # gate asked. The pull request is PR_JSON; the driver-bound helper (base/.github/scripts, a real
 # Python process) reads its file listing through the `gh` executable on PATH, which serves FILES_JSON.
 GH_STUB = """
-sleep() { :; }
+sleep() { echo sleep >> "$SOURCE"; }
 gh() {
   case "$*" in
-    *'/statuses'*) echo statuses >> "$SOURCE"; printf '%s\\n' "$STATE" ;;
-    *'/workflows/ci-quick.yml/runs'*) echo quick-run >> "$SOURCE"; printf '%s\\n' "$STATE" ;;
+    *'/git/commits/'*) echo parents >> "$SOURCE"; echo "$PARENTS" ;;
+    *"/$PARENT_SHA/statuses"*) echo parent >> "$SOURCE"; printf '%s\\n' "$PARENT_STATE" ;;
+    *'/statuses'*)
+      echo statuses >> "$SOURCE"
+      if [[ $(grep -c '^statuses$' "$SOURCE") -ge 3 ]]; then printf '%s\\n' "$LATE_STATE"
+      else printf '%s\\n' "$STATE"; fi ;;
+    *'/workflows/ci-quick.yml/runs'*) echo quick-run >> "$SOURCE"; printf '%s\\n' "$QUICK_STATE" ;;
     *'/pulls/'*) printf '%s\\n' "$PR_JSON" ;;
     *) return 1 ;;
   esac
@@ -418,6 +444,7 @@ case "$*" in
 esac
 """
 HEAD_SHA = 'deadbeefcafe' + '0' * 28
+PARENT_SHA = 'a' * 40
 DRIVER_BOUND_REF = 'automation/cua-sandbox-driver-bound'
 POST_PUBLISH_INSTALLER_REF = 'post-publish-installer-50370010127-1'
 
@@ -450,6 +477,7 @@ def pr_payload(head_repo='test/repo', head_ref='feat/x', pr_labels='', login='so
 
 def driver_bound_pr(**changes):
     return pr_payload(**{'head_ref': DRIVER_BOUND_REF, 'login': 'cua-release-bot[bot]', 'user_type': 'Bot',
+                         'changed_files': len(driver_bound_files()),
                          'title': 'fix(cua-sandbox): accept cua-driver 0.77', **changes})
 
 
@@ -460,9 +488,10 @@ def post_publish_installer_pr(**changes):
 
 
 def run_local_ci(head_repo='test/repo', state='', require='true', head_ref='feat/x', pr_labels='', pr=None,
-                 files=None, files_fail=False, pr_head_sha=HEAD_SHA, queue_ref='', base=None):
-    """Run the two sign-off steps in order, as the job does: the fast check, then the wait that is
-    the last step. Returns the first failure, or the last result; `.source` is what was asked.
+                 files=None, files_fail=False, pr_head_sha=HEAD_SHA, queue_ref='', base=None,
+                 parents=1, parent_state='', quick_state=None, late_state=''):
+    """Run the initial and final sign-off checks in order, as the job does.
+    Returns the first failure, or the last result; `.source` is what was asked.
     `base` is the directory checked out as base/ (this checkout unless given)."""
     import sys
     import tempfile
@@ -484,6 +513,9 @@ def run_local_ci(head_repo='test/repo', state='', require='true', head_ref='feat
                'PR_JSON': json.dumps(pr), 'FILES_JSON': json.dumps(driver_bound_files() if files is None else files),
                'FILES_FAIL': '1' if files_fail else '',
                'STATE': state, 'SOURCE': source.name,
+               'PARENTS': str(parents), 'PARENT_SHA': PARENT_SHA,
+               'PARENT_STATE': parent_state, 'LATE_STATE': late_state,
+               'QUICK_STATE': state if quick_state is None else quick_state,
                'REQUIRE_LOCAL_CI': require, 'GITHUB_OUTPUT': out.name}
         fast = subprocess.run(['bash', '-e', '-c', GH_STUB + LOCAL_CI_FAST], env=env, cwd=work,
                               capture_output=True, text=True, timeout=30)
@@ -523,6 +555,7 @@ def test_every_pull_request_needs_a_sign_off_whoever_opens_it():
     sparse = STEPS['Check out the selector from the base commit']['with']['sparse-checkout'].split()
     assert {
         '/.github/scripts/ci_gate_driver_bound.py',
+        '/.github/scripts/ci_gate_main_merge.py',
         '/.github/scripts/ci_gate_post_publish_installer.py',
         '/.github/scripts/release_attribution.py',
         '/.github/scripts/sync_cua_sandbox_driver_bound.py',
@@ -551,10 +584,36 @@ def test_release_please_pull_request_is_exempt_from_the_sign_off():
 def test_branch_of_this_repo_needs_a_local_ci_status():
     missing = run_local_ci()
     assert missing.returncode == 1
-    assert 'Run bin/ci --quick and bin/ci --signoff on this head commit.' in missing.stdout
-    assert set(missing.source) == {'statuses'}
+    assert 'Run bin/ci --quick --signoff on this head commit.' in missing.stdout
+    assert 'bin/ci --signoff' not in missing.stdout
+    assert missing.source == ['statuses', 'statuses', 'parents']  # no polling or history fetch
     assert run_local_ci(state='failure').returncode == 1
     assert run_local_ci(state='success').returncode == 0
+    assert run_local_ci(state='failure\nsuccess').returncode == 1
+    assert run_local_ci(state='success\nfailure').returncode == 0
+
+
+def test_only_an_unsigned_pure_merge_with_both_green_results_inherits(tmp_path):
+    helper = tmp_path / '.github/scripts/ci_gate_main_merge.py'
+    helper.parent.mkdir(parents=True)
+    helper.write_text(f'print("{PARENT_SHA}")\n')
+    green = {'base': tmp_path, 'parents': 2, 'quick_state': 'success', 'parent_state': 'success'}
+    ok = run_local_ci(**green)
+    assert ok.returncode == 0 and 'pure main merge' in ok.stdout, ok.stderr
+    assert ok.source == ['statuses', 'statuses', 'parents', 'parent', 'quick-run', 'statuses']
+    for count in (1, 3, ''):
+        assert run_local_ci(**{**green, 'parents': count}).returncode == 1
+    for state in ('pending', 'failure', 'error'):
+        explicit = run_local_ci(state=state, **green)
+        assert explicit.returncode == 1 and set(explicit.source) == {'statuses'}
+        assert run_local_ci(late_state=state, **green).returncode == 1
+    for state in ('', 'failure', 'pending'):
+        for field in ('parent_state', 'quick_state'):
+            assert run_local_ci(**{**green, field: state}).returncode == 1
+    for src in ('raise SystemExit(1)', 'print("not-a-commit")', ''):
+        helper.write_text(src)
+        assert run_local_ci(**green).returncode == 1
+    assert run_local_ci(late_state='success', **green).returncode == 0
 
 
 def test_automated_driver_bound_branch_uses_quick_run_sign_off():
@@ -576,8 +635,8 @@ def needs_local_ci(**kwargs):
     # STATE answers whichever sign-off the gate asks for; empty, so a missing one fails.
     done = run_local_ci(**kwargs)
     assert done.returncode == 1 and done.kind == 'local', (done.stdout, done.stderr)
-    assert set(done.source) == {'statuses'}
-    assert 'Run bin/ci --quick and bin/ci --signoff on this head commit.' in done.stdout
+    assert done.source in (['statuses', 'statuses'], ['statuses', 'statuses', 'parents'])
+    assert 'Run bin/ci --quick --signoff on this head commit.' in done.stdout
     return done
 
 
@@ -592,6 +651,12 @@ def test_a_driver_bound_title_on_a_normal_branch_needs_the_local_ci_status():
     needs_local_ci(pr=driver_bound_pr(head_ref='feat/x'))
 
 
+def test_spaces_driver_bundle_still_needs_local_ci():
+    pr = pr_payload(head_ref='chore/spaces-bundle-cua-driver', login='cua-release-bot[bot]',
+                    user_type='Bot', changed_files=1, title='fix(spaces-macos): bundle Cua Driver 1.2.3 in Cua Spaces')
+    needs_local_ci(pr=pr, files=[{'filename': 'apps/cua-spaces-macos/cua-driver.release.json', 'status': 'modified'}])
+
+
 @pytest.mark.parametrize('login, user_type', [('someone', 'User'), ('cua-agents[bot]', 'Bot'), ('', 'Bot')])
 def test_a_driver_bound_branch_opened_by_anyone_else_needs_the_local_ci_status(login, user_type):
     needs_local_ci(pr=driver_bound_pr(login=login, user_type=user_type))
@@ -603,20 +668,27 @@ def test_a_driver_bound_pull_request_off_main_draft_closed_or_moved_needs_the_lo
     needs_local_ci(pr=driver_bound_pr(**changes))
 
 
-@pytest.mark.parametrize('files, changed', [
-    ([{'filename': 'bin/ci', 'status': 'modified'}], 9),
-    ([{'filename': '.github/workflows/ci-quick.yml', 'status': 'modified'}], 9),
-    ([{'filename': 'libs/python/cua-sandbox/cua_sandbox/x.py', 'status': 'modified'}], 9),
-    ([{'filename': 'uv.lock', 'status': 'renamed', 'previous_filename': 'bin/ci'}], 9),
+@pytest.mark.parametrize('extra, replace_last', [
+    ({'filename': 'bin/ci', 'status': 'modified'}, False),
+    ({'filename': '.github/workflows/ci-quick.yml', 'status': 'modified'}, False),
+    ({'filename': 'libs/python/cua-sandbox/cua_sandbox/x.py', 'status': 'modified'}, False),
+    ({'filename': 'uv.lock', 'status': 'modified'}, False),
+    ({'status': 'renamed', 'previous_filename': 'bin/ci'}, True),
 ])
-def test_a_driver_bound_pull_request_with_other_files_needs_the_local_ci_status(files, changed):
-    needs_local_ci(pr=driver_bound_pr(changed_files=changed), files=driver_bound_files() + files)
+def test_a_driver_bound_pull_request_with_other_files_needs_the_local_ci_status(extra, replace_last):
+    base = driver_bound_files()
+    if replace_last:
+        files = base[:-1] + [{'filename': base[-1]['filename'], **extra}]
+    else:
+        files = base + [extra]
+    needs_local_ci(pr=driver_bound_pr(changed_files=len(files)), files=files)
 
 
 def test_a_driver_bound_file_list_that_is_empty_short_or_miscounted_needs_the_local_ci_status():
+    base = driver_bound_files()
     needs_local_ci(pr=driver_bound_pr(changed_files=0), files=[])
-    needs_local_ci(pr=driver_bound_pr(changed_files=7), files=driver_bound_files()[1:])  # no pyproject
-    needs_local_ci(pr=driver_bound_pr(changed_files=9))
+    needs_local_ci(pr=driver_bound_pr(changed_files=len(base) - 1), files=base[1:])  # no pyproject
+    needs_local_ci(pr=driver_bound_pr(changed_files=len(base) + 1))
     full_page = [{'filename': f'f{i}', 'status': 'modified'} for i in range(100)]
     needs_local_ci(pr=driver_bound_pr(changed_files=100), files=full_page)
 
@@ -729,39 +801,149 @@ def test_the_quick_workflow_a_fork_relies_on_is_safe_to_run_on_its_code():
 
 
 def test_quick_stage_runs_once_per_commit():
-    steps = yaml.safe_load((WORKFLOWS / 'ci-quick.yml').read_text())['jobs']['quick']['steps']
-    restore, *middle, save = [s for s in steps if s.get('id') == 'marker' or 'if' in s or 'cache' in str(s.get('uses', ''))]
-    key = 'ci-quick-pass-${{ github.sha }}'
-    assert restore['uses'].startswith('actions/cache/restore@') and restore['with']['key'] == key
-    assert save['uses'].startswith('actions/cache/save@') and save['with']['key'] == key
-    assert steps[0] is restore
-    # Every step after the restore is skipped on a hit; the save runs last, after the checks passed
-    # (a failing step stops the job before it, so a failure is never cached).
-    for step in steps[1:]:
-        assert step['if'] == "steps.marker.outputs.cache-hit != 'true'", step.get('name', step.get('uses'))
-    assert steps[-1] is save
-    assert any('bin/ci --quick' in str(s.get('run', '')) for s in middle)
+    jobs = yaml.safe_load((WORKFLOWS / 'ci-quick.yml').read_text())['jobs']
+    standalone = "contains(github.workflow_ref, '/.github/workflows/ci-quick.yml@')"
+    assert '!' + standalone in jobs['scope']['if']
+    assert jobs['quick']['if'] == (
+        standalone + " && (github.event_name == 'pull_request' || "
+        "(github.event_name == 'merge_group' && vars.CI_QUEUE_RUNS == 'true'))")
+    assert 'ci-quick-pass' not in str(jobs)
+    check, = [s for s in jobs['quick']['steps'] if s.get('name') == 'bin/ci --quick']
+    assert 'if' not in check and check['env']['CUA_CI_REQUIRE_TOOLS'] == '1'
+    assert check['run'] == 'python3 bin/ci --quick --no-install'
+    assert 'scripts/images/install-crane.sh' in str(jobs['quick']['steps'])
+
+
+@pytest.mark.parametrize('change', [
+    'ok', 'missing', 'failure', 'skipped', 'neutral', 'cancelled', 'queued', 'other-event',
+    'other-sha', 'no-job', 'skipped-job', 'api', 'queue-skipped', 'queue-ok', 'queue-failure',
+])
+def test_quick_is_required_even_with_a_local_signoff(change):
+    gate = STEPS['Require standalone Quick']
+    assert gate['env']['PR_SHA'] == '${{ steps.signoff.outputs.sha }}'
+    assert gate['env']['QUEUE_RUNS'] == '${{ vars.CI_QUEUE_RUNS }}'
+    run = dict(id=21, run_attempt=3, created_at=T1, status='completed', event='pull_request',
+               head_sha=HEAD_SHA, conclusion='success')
+    if change in {'failure', 'skipped', 'neutral', 'cancelled'}:
+        run['conclusion'] = change
+    if change == 'queued':
+        run.update(status='queued', conclusion=None)
+    if change == 'other-event':
+        run['event'] = 'push'
+    if change == 'other-sha':
+        run['head_sha'] = 'b' * 40
+    older = dict(run, id=20, created_at=T0, status='completed', conclusion='success')
+    queue = dict(run, event='merge_group', head_sha='queue', id=30,
+                 conclusion='failure' if change == 'queue-failure' else 'success')
+    stub = """
+gh() {
+  echo "$2" >&2
+  case "$2" in
+    *head_sha=queue*event=merge_group*) echo "$QUEUE" ;;
+    *head_sha="$PR_SHA"*event=pull_request*) echo "$RUNS" ;;
+    */21/attempts/3/jobs*|*/30/attempts/3/jobs*) echo "$JOBS" ;;
+    *) return 1 ;;
+  esac
+}
+"""
+    jobs = [{'name': 'scope', 'conclusion': 'success'}]
+    if change != 'no-job':
+        jobs.append({'name': 'quick', 'conclusion': 'skipped' if change == 'skipped-job' else 'success'})
+    env = dict(os.environ, GITHUB_REPOSITORY='test/repo', PR_SHA=HEAD_SHA, QUEUE_SHA='queue',
+               QUEUE_RUNS='true' if change in {'queue-ok', 'queue-failure'} else '',
+               RUNS='bad' if change == 'api' else json.dumps({'workflow_runs': [] if change == 'missing' else [run, older]}),
+               QUEUE=json.dumps({'workflow_runs': [queue]}), JOBS=json.dumps({'jobs': jobs}))
+    done = subprocess.run(['bash', '-e', '-c', stub + gate['run']], capture_output=True, text=True, env=env)
+    assert (done.returncode == 0) == (change in {'ok', 'queue-skipped', 'queue-ok'}), done.stderr
+    assert ('event=merge_group' in done.stderr) == (change in {'queue-ok', 'queue-failure'})
 
 
 # Merge queue runs (CUA-3856): the listing for the queue commit answers QROWS, the pull request head ROWS.
-QUEUE_MOCK = MOCK.replace("""    *'head_sha='*)""", """    *'head_sha=queue'*) printf '%s' "$QROWS" ;;
-    *'head_sha='*)""")
+QUEUE_DONE = '1\t12\tbuild\tsuccess\tcompleted\t\tbuild.yml'
+QUEUE_MOCK = MOCK.replace("""    *'head_sha='*)""", """    *'head_sha=queue'*)
+      if [[ -n "$LATE_QROWS" && $SECONDS -ge 45 ]]; then printf '%s' "$LATE_QROWS"
+      else printf '%s' "$QROWS"; fi ;;
+    *'head_sha='*)""") + """
+git() {
+  [[ "$*" == "-C head grep -l "* ]] || exit 1
+  printf '%s\\n' "$WORKFLOWS"
+}
+"""
 
 
-def run_queue_gate(rows, qrows, jobs='test\tsuccess', check_runs=''):
+def run_queue_gate(rows, qrows, jobs='test\tsuccess', check_runs='', late_qrows='',
+                   workflows='build.yml', ignore_re='', queue_ref='refs/heads/gh-readonly-queue/main/pr-7-abc'):
     return subprocess.run(
         ['bash', '-e', '-c', QUEUE_MOCK + SCRIPT[SCRIPT.index('sha=$PR_SHA'):]],
-        env={**os.environ, 'PR_SHA': '', 'QUEUE_REF': 'refs/heads/gh-readonly-queue/main/pr-7-abc',
+        env={**os.environ, 'PR_SHA': '', 'QUEUE_REF': queue_ref, 'IGNORE_RE': ignore_re,
              'QUEUE_SHA': 'queue', 'GITHUB_REPOSITORY': 'test/repo',
              'GITHUB_RUN_ID': '99', 'ROWS': rows, 'QROWS': qrows, 'JOBS': jobs, 'OLDER_JOBS': jobs,
+             'WORKFLOWS': workflows, 'LATE_QROWS': late_qrows,
              'ROWS_DIR': '', 'MAX_SLEEPS': '6', 'MAX_SECONDS': str(10**9), 'CHECK_RUNS': check_runs},
         capture_output=True, text=True, timeout=10,
     )
 
 
+def test_merge_queue_inventory_matches_every_unconditional_trigger():
+    # The shell reads the checked-out tree as data. Keep its small inventory
+    # extractor equivalent to the YAML parser, including newly added workflows.
+    pattern = re.search(r"git -C head grep -l '([^']+)'", SCRIPT)[1]
+    inventory = set()
+    expected = set()
+    for path in WORKFLOWS.glob('*.y*ml'):
+        body = path.read_text()
+        if re.search(pattern, body, re.M):
+            inventory.add(path.name)
+        events = yaml.safe_load(body)[True]
+        if events == 'merge_group' or (isinstance(events, (dict, list)) and 'merge_group' in events):
+            if isinstance(events, dict):
+                assert events['merge_group'] is None, path.name
+            expected.add(path.name)
+    assert inventory == expected
+    assert {'ci-gate.yml', 'ci-quick.yml', 'e2e-cua-driver-release-gate.yml',
+            'ci-release-metadata.yml', 'ci-contributor-attribution.yml'} <= inventory
+    head = STEPS["Check out the pull request's manifests"]['with']
+    assert '/.github/workflows/' in head['sparse-checkout']
+    assert 'github.event_name == \'merge_group\'' in head['sparse-checkout']
+
+
+def test_merge_queue_requires_floor_and_two_identical_polls():
+    result = run_queue_gate(DONE, QUEUE_DONE)
+    assert result.returncode == 0, result.stderr
+    assert sleeps_of(result) == [30, 10]
+
+
+def test_merge_queue_waits_for_a_late_failure_even_after_stable_polls():
+    late = QUEUE_DONE + '\n2\t22\tLint\tfailure\tcompleted\t\tlint.yml'
+    result = run_queue_gate(DONE, QUEUE_DONE, late_qrows=late, workflows='build.yml\nlint.yml')
+    assert result.returncode == 1, result.stderr
+    assert sleeps_of(result) == [30, 10, 10, 10]
+    assert 'Lint (merge queue): fail' in result.stdout
+
+
+def test_merge_queue_counts_skipped_arrivals_but_never_ignores_a_missing_run():
+    workflows = 'ci-gate.yml\ncla.yml\nbuild.yml\nci-quick.yml\nignored.yml'
+    skipped = QUEUE_DONE + '\n2\t21\tQuick\tskipped\tcompleted\t\tci-quick.yml'
+    result = run_queue_gate(DONE, skipped, workflows=workflows, ignore_re='^ignored[.]yml$')
+    assert result.returncode == 0, result.stderr
+    assert sleeps_of(result) == [30, 10]
+    assert 'Quick (merge queue): skipped' in result.stdout
+    waiting = run_queue_gate(DONE, skipped, workflows=workflows)
+    assert waiting.returncode == 124
+    assert 'Waiting for queue runs: ignored.yml' in waiting.stderr
+
+
+def test_skipped_arrival_does_not_replace_a_cancelled_queue_run():
+    queue = ('1\t12\tbuild\tcancelled\tcompleted\t2026-12-01T15:25:49Z\tbuild.yml\n'
+             '1\t13\tbuild\tskipped\tcompleted\t2026-12-01T15:25:50Z\tbuild.yml')
+    result = run_queue_gate(DONE, queue)
+    assert result.returncode == 1
+    assert 'build (merge queue): fail' in result.stdout
+
+
 def test_merge_queue_judges_the_queue_run_in_addition_to_the_pull_request_run():
     pr = '1\t11\tbuild\tsuccess\tcompleted\n2\t21\tlint\tsuccess\tcompleted'
-    queue = '1\t12\tbuild\tfailure\tcompleted'
+    queue = QUEUE_DONE.replace('success', 'failure')
     failing = run_queue_gate(pr, queue, jobs='test\tfailure')
     assert failing.returncode == 1 and 'build (merge queue): fail' in failing.stdout
     # `lint` has no queue run, so its pull request result still counts.
@@ -771,24 +953,24 @@ def test_merge_queue_judges_the_queue_run_in_addition_to_the_pull_request_run():
 def test_a_green_queue_run_never_hides_a_failing_pull_request_run():
     # The queue run of `build` passed, but the pull request run of the same workflow failed: both count.
     pr = '1\t11\tbuild\tfailure\tcompleted'
-    queue = '1\t12\tbuild\tsuccess\tcompleted'
+    queue = QUEUE_DONE
     completed = run_queue_gate(pr, queue, jobs='test\tfailure')
     assert completed.returncode == 1, completed.stdout
     assert 'build: fail' in completed.stdout
 
 
 def test_merge_queue_passes_on_green_queue_runs():
-    completed = run_queue_gate('1\t11\tbuild\tsuccess\tcompleted', '1\t12\tbuild\tsuccess\tcompleted')
+    completed = run_queue_gate(DONE, QUEUE_DONE)
     assert completed.returncode == 0, completed.stderr
     assert 'build: pass' in completed.stdout
     assert 'build (merge queue): pass' in completed.stdout
 
 
-def test_merge_queue_without_queue_runs_reads_the_pull_request_runs():
-    # Every merge_group run skipped (listed with conclusion skipped, so filtered out): the pull request's result decides.
-    completed = run_queue_gate('1\t11\tbuild\tsuccess\tcompleted', '')
-    assert completed.returncode == 0, completed.stderr
-    assert 'build: pass' in completed.stdout and 'merge queue' not in completed.stdout
+def test_pr_rows_cannot_stand_in_for_an_absent_queue_run():
+    completed = run_queue_gate(QUEUE_DONE, '')
+    assert completed.returncode == 124
+    assert 'build: pass' not in completed.stdout
+    assert 'Waiting for queue runs: build.yml' in completed.stderr
 
 
 # Fail fast (10 Nov 2026): a job that already failed in a run that is still going fails the gate at once.

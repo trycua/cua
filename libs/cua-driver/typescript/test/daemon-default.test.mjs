@@ -60,3 +60,31 @@ test("embedded is forced by option, env, compat flag or non-macOS", () => {
   delete process.env.CUA_DRIVER_EMBEDDED
   assert.equal(daemon.calls(), 0)
 })
+
+test("daemon becoming available during final sleep before deadline is used", () => {
+  delete process.env.CUA_DRIVER_EMBEDDED
+  resetDaemonWarning()
+  const realNow = Date.now
+  try {
+    for (const readyAt of [14_750, 14_751, 15_000]) {
+      let now = 0
+      Date.now = () => now
+      const daemon = { name: "daemon", isAvailable: () => now >= readyAt }
+      const embedded = fake("embedded")
+      const warnings = []
+      const result = createDriver(() => daemon, () => embedded, false, false, {
+        platform: "darwin",
+        appInstalled: () => true,
+        launch: () => true,
+        sleep: (ms) => {
+          now += ms
+        },
+        warn: (m) => warnings.push(m),
+      })
+      assert.equal(result, daemon, `expected daemon for readyAt=${readyAt}`)
+      assert.equal(warnings.length, 0)
+    }
+  } finally {
+    Date.now = realNow
+  }
+})

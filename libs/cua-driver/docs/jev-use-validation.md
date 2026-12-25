@@ -346,7 +346,7 @@ advertised all six required MCP tools and did not advertise the optional visual
 tool, exercising the documented semantic fallback rather than a live parse.
 
 Independent review found that the first visual candidate used unbound
-`browser_click` coordinates and that TypeScript treated JSON `null` differently
+browser coordinates and that TypeScript treated JSON `null` differently
 from Python while using locale-sensitive case conversion. The follow-up removes
 that path. Visual candidates now exist only when MCP advertises both
 `parse_visual_regions` and `click.properties.capture_id`; the complete `click`
@@ -370,7 +370,7 @@ call was made.
 ### External Jev adapter follow-up
 
 The TypeSafe request code is now isolated in equivalent Python and TypeScript
-Jev adapter modules. The runners supply the current semantic snapshot, optional
+Jev adapter modules. The runners supply the current fixture observation, optional
 validated `cua.visual_regions_v1` observation, immutable candidate table, and
 recent history. The adapters send only candidate IDs with descriptions and a
 compact observation; visual state includes typed region bounds and the exact

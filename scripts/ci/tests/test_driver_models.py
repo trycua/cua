@@ -1,4 +1,4 @@
-"""Exercise the Driver model runner offline with controlled TLC processes."""
+"""Exercise the Driver model runner offline with controlled EveryState processes."""
 
 import os
 import shutil
@@ -9,10 +9,9 @@ from pathlib import Path
 
 SKILL = Path(".cursor/skills/formally-verify-cua-driver")
 SOURCE = Path(__file__).resolve().parents[3] / SKILL
-SUCCESS = "Model checking completed. No error has been found."
-INVARIANT = "Error: Invariant R1 is violated."
-TEMPORAL = "Error: Temporal properties were violated."
-DONE = "Finished in 00s at (2026-01-01 00:00:00)"
+SUCCESS = '{"status":"ok","queue":0,"distinct":5}'
+INVARIANT = '{"status":"invariant","name":"R1","distinct":3,"trace":[{"state":{}}]}'
+TEMPORAL = '{"status":"liveness","distinct":2,"trace":[{"state":{}}]}'
 
 
 class ModelRunner(unittest.TestCase):
@@ -23,13 +22,10 @@ class ModelRunner(unittest.TestCase):
         self.skill = self.root / SKILL
         shutil.copytree(SOURCE / "scripts", self.skill / "scripts")
         self.rows = []
-        # Test the public wrapper without a network, a JRE or the pinned jar.
-        (self.root / "stub.jar").touch()
-        self.executable("sha256sum", "echo 936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88")
-        self.java = self.executable(
-            "java",
+        self.binary = self.executable(
+            "everystate",
             """
-            if [ "$1" = -version ]; then exit 0; fi
+            test "$1" = -json
             while [ "$1" != -config ]; do shift; done
             cat "$2.output"
             if [ -f "$2.hang" ]; then
@@ -46,18 +42,18 @@ class ModelRunner(unittest.TestCase):
         path.chmod(0o755)
         return path
 
-    def row(self, output, code, expected, config="", *, crate="", cfg="one.cfg", finished=True):
+    def row(self, output, code, expected, config="", *, crate="", cfg="one.cfg"):
         directory = self.root / "libs/cua-driver/rust/crates" / crate if crate else self.skill
         models = directory / "models"
         models.mkdir(parents=True, exist_ok=True)
         (models / "machine.tla").touch()
         (models / cfg).write_text(config)
-        (models / f"{cfg}.output").write_text(output + "\n" + (DONE if finished else "") + "\n")
+        (models / f"{cfg}.output").write_text(output + "\n")
         (models / f"{cfg}.status").write_text(str(code))
         self.rows.append(f"{crate + '/' if crate else ''}machine.tla\t{cfg}\t{expected}")
         return models
 
-    def check(self, code, *args, seconds="3"):
+    def check(self, code, *args, seconds="3", **env):
         # No trailing LF, so a line-oriented reader must process the last row.
         (self.skill / "models.tsv").write_text("\n".join(self.rows))
         result = subprocess.run(
@@ -66,11 +62,12 @@ class ModelRunner(unittest.TestCase):
             env=dict(
                 os.environ,
                 TMPDIR=str(self.root),
-                JAVA=str(self.java),
+                EVERYSTATE=str(self.binary),
+                HOME=str(self.root),
                 PATH=f"{self.root}:{os.environ['PATH']}",
-                TLA2TOOLS=str(self.root / "stub.jar"),
-                TLC_SECONDS=seconds,
-            ),
+                EVERYSTATE_SECONDS=seconds,
+            )
+            | env,
             capture_output=True,
             text=True,
             timeout=8,
@@ -84,7 +81,7 @@ class ModelRunner(unittest.TestCase):
         report = self.check(1)
         self.assertEqual(report.count("FAIL "), 1)
         self.assertIn("ok ", report)
-        output = Path(report.split("TLC output: ")[1].strip())
+        output = Path(report.split("EveryState output: ")[1].strip())
         self.assertCountEqual(
             [p.read_text().splitlines()[0] for p in output.glob("*.out")],
             [SUCCESS, INVARIANT],
@@ -97,27 +94,45 @@ class ModelRunner(unittest.TestCase):
         self.assertIn("no row", self.check(2, "absent"))
 
     def test_status_and_config_must_match_one_complete_verdict(self):
-        for output, code, expected, finished in (
-            (SUCCESS, 2, "pass", True),
-            (SUCCESS, 0, "pass", False),
-            (SUCCESS + "\nFinished in 00", 0, "pass", False),
-            (INVARIANT, 12, "R1", False),
-            (INVARIANT, 0, "R1", True),
-            (INVARIANT, 255, "R1", True),
-            (INVARIANT, 12, "R2", True),
-            (INVARIANT.replace("R1", "R3"), 12, "R3", True),
-            (INVARIANT.replace("R1", "pass"), 12, "pass", True),
-            (TEMPORAL, 12, "P", True),
-            (TEMPORAL + "\n" + INVARIANT, 13, "P", True),
-            (SUCCESS + "\n" + INVARIANT, 0, "pass", True),
-            (SUCCESS + "\nError: evaluation failed", 0, "pass", True),
-            ("", 0, "pass", True),
-            ("Error: failure", 1, "error", True),
+        for output, code, expected in (
+            (SUCCESS, 2, "pass"),
+            (SUCCESS[:-1], 0, "pass"),
+            (SUCCESS.replace('"queue":0', '"queue":1'), 0, "pass"),
+            (INVARIANT[:-1], 12, "R1"),
+            (INVARIANT.replace('[{"state":{}}]', "true"), 12, "R1"),
+            (INVARIANT.replace('[{"state":{}}]', "[{}]"), 12, "R1"),
+            (INVARIANT, 0, "R1"),
+            (INVARIANT, 255, "R1"),
+            (INVARIANT, 12, "R2"),
+            (INVARIANT.replace("R1", "R3"), 12, "R3"),
+            (INVARIANT.replace("R1", "pass"), 12, "pass"),
+            (TEMPORAL, 12, "P"),
+            (TEMPORAL + "\n" + INVARIANT, 13, "P"),
+            (SUCCESS + "\n" + INVARIANT, 0, "pass"),
+            (SUCCESS + "\nError: evaluation failed", 0, "pass"),
+            ("", 0, "pass"),
+            ('{"status":"setup-error"}', 1, "error"),
         ):
-            with self.subTest(output=output, code=code, expected=expected, finished=finished):
+            with self.subTest(output=output, code=code, expected=expected):
                 self.rows.clear()
-                self.row(output, code, expected, "INVARIANTS R1 R2 pass\nPROPERTY P", finished=finished)
+                self.row(output, code, expected, "INVARIANTS R1 R2 pass\nPROPERTY P")
                 self.assertIn("FAIL ", self.check(1))
+
+    def test_binary_lookup(self):
+        self.row(SUCCESS, 0, "pass")
+        self.check(0, EVERYSTATE="")
+        cache = self.root / ".cache/zstack/everystate-test/bin"
+        cache.mkdir(parents=True)
+        self.binary.rename(cache / "everystate")
+        self.check(0, EVERYSTATE="", PATH="/usr/bin:/bin")
+        self.assertIn("EVERYSTATE", self.check(2))
+
+    def test_named_temporal_result_must_match(self):
+        self.row(TEMPORAL.replace("{", '{"name":"P",', 1), 13, "P", "PROPERTIES Q P")
+        self.check(0)
+        self.rows.clear()
+        self.row(TEMPORAL.replace("{", '{"name":"Q",', 1), 13, "P", "PROPERTY P")
+        self.check(1)
 
     def test_temporal_result_requires_one_property(self):
         for config, code in (
@@ -141,7 +156,7 @@ class ModelRunner(unittest.TestCase):
 
     def test_invalid_setup(self):
         self.row(SUCCESS, 0, "pass")
-        self.assertIn("TLC_SECONDS", self.check(2, seconds="0"))
+        self.assertIn("EVERYSTATE_SECONDS", self.check(2, seconds="0"))
         for bad in ("\tone.cfg\tpass", "machine.tla\t../models/one.cfg\tpass"):
             self.rows = [bad]
             self.assertIn("invalid models.tsv", self.check(2))

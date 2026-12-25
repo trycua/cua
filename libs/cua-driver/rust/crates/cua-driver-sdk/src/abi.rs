@@ -807,12 +807,16 @@ pub unsafe extern "C" fn cua_driver_list_tools_json_v1(
 ) -> CuaDriverStatus {
     with_ffi_guard(out_error, || {
         let driver = required_handle(handle)?;
-        let tools = driver.runtime.tools_list().ok_or_else(|| {
-            AbiFailure::new(
-                CuaDriverStatus::Shutdown,
-                "the Cua Driver SDK has been shut down",
-            )
-        })?;
+        let tools = driver
+            .runtime
+            .tools_list()
+            .map_err(|error| AbiFailure::new(CuaDriverStatus::RuntimeUnavailable, error))?
+            .ok_or_else(|| {
+                AbiFailure::new(
+                    CuaDriverStatus::Shutdown,
+                    "the Cua Driver SDK has been shut down",
+                )
+            })?;
         let out_json = out_json.as_mut().ok_or_else(|| {
             AbiFailure::new(CuaDriverStatus::NullPointer, "out_json must not be null")
         })?;
@@ -1977,15 +1981,15 @@ mod tests {
 
     #[tokio::test]
     async fn observation_is_carried_to_only_the_watched_native_operation() {
-        use cua_driver_core::step_pacing::{self, StepPacing};
+        use cua_driver_core::pacing::{self, StepPacing};
         use cua_driver_core::window_observation::with_observer;
         let dispatch = |expected| async move {
             let (sender, receiver) = oneshot::channel();
             let context = Box::into_raw(Box::new(CallbackContext { sender })).cast::<c_void>();
             let mut operation = spawn_completion(
                 abi_executor().unwrap().handle().clone(),
-                step_pacing::scope(StepPacing::Single, async move {
-                    Ok((step_pacing::current() == expected).to_string())
+                pacing::scope(StepPacing::Single, async move {
+                    Ok((pacing::current() == expected).to_string())
                 }),
                 rust_completion,
                 context,

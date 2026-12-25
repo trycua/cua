@@ -36,10 +36,16 @@ mkdir -p "$junit_dir"
 if ! docker image inspect "$image" >/dev/null 2>&1; then
   docker build -t "$image" -f "$here/linux-test.Dockerfile" "$here"
 fi
+# shellcheck source=/dev/null
+. "$repo/scripts/ci/lib/docker-sccache.sh"
+docker_sccache_args
+trap docker_sccache_restore_owner EXIT
+
 # Big debug test binaries OOM GNU ld at 4 GiB: line-tables-only debug info,
 # and rust-lld on aarch64 (scripts/ci/linux/cc-rust-lld.sh; x86_64 already
 # links with rust-lld).
-exec docker run --rm --memory=4g --memory-swap=4g --tmpfs /tiny:size=1m \
+docker run --rm --memory=4g --memory-swap=4g --tmpfs /tiny:size=1m \
+  ${DOCKER_SCCACHE[@]+"${DOCKER_SCCACHE[@]}"} \
   -v "$repo:/repo" \
   -v "$junit_dir:/junit" \
   -v "${CUA_ENV_TARGET_VOLUME:-cua-envcore-target}:/target" \
@@ -49,8 +55,9 @@ exec docker run --rm --memory=4g --memory-swap=4g --tmpfs /tiny:size=1m \
   -e CUA_ENV_TEST_BIG_BYTES="${CUA_ENV_TEST_BIG_BYTES:-1073741824}" \
   -e CUA_ENV_TEST_LONG_SECS="${CUA_ENV_TEST_LONG_SECS:-60}" \
   -e SHARD="$shard" \
-  -w /repo/libs/cua-spacesd "$image" bash -c '
+  -w /repo/libs/cua-spacesd "$image" bash -c "$(declare -f docker_sccache_stop)"'
     set -euo pipefail
+    trap docker_sccache_stop EXIT
     # nextest: one retry, JUnit copied out after every run (also when it fails).
     nx() {
       local name=$1 rc=0; shift

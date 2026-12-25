@@ -81,12 +81,9 @@ fn parse(key: &str, value: &Value, limits: WalkLimits) -> Result<Option<usize>, 
 
 impl WalkDefaults {
     /// A saved budget replaces both the normal and first-snapshot defaults.
-    pub fn resolve_timeout(self, value: Option<&Value>, first_read: Option<u64>) -> u64 {
-        if value.is_some() {
-            return crate::tool_schema::resolve_timeout_ms(value);
-        }
-        self.timeout_ms
-            .map(|ms| ms as u64)
+    pub fn resolve_timeout(self, requested: Option<u64>, first_read: Option<u64>) -> u64 {
+        requested
+            .or(self.timeout_ms.map(|ms| ms as u64))
             .or(first_read)
             .unwrap_or(TIMEOUT_MS_DEFAULT)
             .clamp(TIMEOUT_MS_MIN, TIMEOUT_MS_MAX)
@@ -435,15 +432,17 @@ mod tests {
         for ms in [100, 120_000] {
             set_at(&path, &json!({TIMEOUT_KEY: ms}), LINUX).unwrap();
             let saved = load_from(&path, LINUX);
-            for first_read in [None, Some(2_000)] {
+            for first_read in [None, Some(2_000), Some(4_000)] {
                 assert_eq!(saved.resolve_timeout(None, first_read), ms);
-                assert_eq!(saved.resolve_timeout(Some(&json!(750)), first_read), 750);
+                assert_eq!(saved.resolve_timeout(Some(750), first_read), 750);
             }
         }
         let (cleared, _) = set_at(&path, &json!({TIMEOUT_KEY: 0}), LINUX).unwrap();
         assert_eq!(cleared.resolve_timeout(None, None), TIMEOUT_MS_DEFAULT);
         assert_eq!(cleared.resolve_timeout(None, Some(2_000)), 2_000);
-        assert_eq!(cleared.resolve_timeout(Some(&json!(750)), Some(2_000)), 750);
+        assert_eq!(cleared.resolve_timeout(None, Some(4_000)), 4_000);
+        assert_eq!(cleared.resolve_timeout(Some(750), Some(2_000)), 750);
+        assert_eq!(cleared.resolve_timeout(Some(750), Some(4_000)), 750);
     }
 
     #[test]

@@ -609,12 +609,12 @@ fn harness_gtk3_disabled_control_is_published_and_its_writers_refused() {
             // input are refused before the target is read, so these ask for
             // the delivery that would otherwise reach it.
             (
-                "right_click",
-                serde_json::json!({ "delivery_mode": "foreground" }),
+                "click",
+                serde_json::json!({"button":"right",  "delivery_mode": "foreground" }),
             ),
             (
-                "double_click",
-                serde_json::json!({ "delivery_mode": "foreground" }),
+                "click",
+                serde_json::json!({"count":2,  "delivery_mode": "foreground" }),
             ),
         ];
         for (tool, mut args) in writers {
@@ -1036,14 +1036,6 @@ fn invoke_operation(
                 .as_u64()
                 .expect("small screenshot width");
             let (x, y, width, height) = element_rect(driver, pid, window_id, &pre, target);
-            let zoom = driver.call(
-                "zoom",
-                serde_json::json!({
-                    "pid": pid as i64, "window_id": window_id,
-                    "x1": x, "y1": y, "x2": x + width, "y2": y + height
-                }),
-            );
-            assert!(!zoom.is_error(), "create owned zoom context: {}", zoom.text());
             let mut observer = driver
                 .spawn_peer_unrecorded()
                 .expect("start independent capture client on the same daemon");
@@ -1061,19 +1053,19 @@ fn invoke_operation(
                     > small_width
             );
             // Snapshots belong to the session that read them, so the driver's own
-            // frame and zoom stay valid after another client reads the window. A
+            // frame stays valid after another client reads the window. A
             // third client that never read it holds no frame and must be refused.
             let mut stranger = driver
                 .spawn_peer_unrecorded()
                 .expect("start a client that has not read the window");
             for (tool, args) in [
                 (
-                    "double_click",
-                    serde_json::json!({"pid":pid as i64,"window_id":window_id,"x":x,"y":y,"delivery_mode":"foreground"}),
+                    "click",
+                    serde_json::json!({"count":2, "pid":pid as i64,"window_id":window_id,"x":x,"y":y,"delivery_mode":"foreground"}),
                 ),
                 (
-                    "right_click",
-                    serde_json::json!({"pid":pid as i64,"window_id":window_id,"x":x,"y":y,"delivery_mode":"foreground"}),
+                    "click",
+                    serde_json::json!({"button":"right", "pid":pid as i64,"window_id":window_id,"x":x,"y":y,"delivery_mode":"foreground"}),
                 ),
                 (
                     "scroll",
@@ -1083,37 +1075,12 @@ fn invoke_operation(
                     "drag",
                     serde_json::json!({"pid":pid as i64,"window_id":window_id,"from_x":x,"from_y":y,"to_x":x+1.0,"to_y":y+1.0,"duration_ms":0,"steps":1,"delivery_mode":"foreground"}),
                 ),
-                (
-                    "mouse_button_down",
-                    serde_json::json!({"pid":pid as i64,"window_id":window_id,"x":x,"y":y}),
-                ),
             ] {
                 let stale = stranger.call(tool, args);
                 assert_eq!(
                     stale.structured()["code"],
                     "screenshot_context_missing",
                     "{tool} must refuse another client's screenshot transform"
-                );
-            }
-            for (tool, args) in [
-                (
-                    "click",
-                    serde_json::json!({"pid":pid as i64,"window_id":window_id,"x":1.0,"y":1.0,"from_zoom":true,"delivery_mode":"foreground"}),
-                ),
-                (
-                    "drag",
-                    serde_json::json!({"pid":pid as i64,"window_id":window_id,"from_x":1.0,"from_y":1.0,"to_x":2.0,"to_y":2.0,"from_zoom":true,"duration_ms":0,"steps":1,"delivery_mode":"foreground"}),
-                ),
-                (
-                    "mouse_button_down",
-                    serde_json::json!({"pid":pid as i64,"window_id":window_id,"x":1.0,"y":1.0,"from_zoom":true}),
-                ),
-            ] {
-                let stale = stranger.call(tool, args);
-                assert_eq!(
-                    stale.structured()["code"],
-                    "zoom_context_missing",
-                    "{tool} must refuse a zoom bound to the replaced snapshot"
                 );
             }
             let stale = stranger.call(
@@ -1209,23 +1176,12 @@ fn invoke_operation(
             } else {
                 element_rect(driver, pid, window_id, &pre, target)
             };
-            let tool = if count == 2 {
-                "double_click"
-            } else if button == "right" {
-                "right_click"
-            } else {
-                "click"
-            };
-            let mut args = serde_json::json!({
+            let args = serde_json::json!({
                 "pid": pid as i64, "window_id": window_id,
                 "x": x + width / 2.0, "y": y + height / 2.0,
-                "delivery_mode": mode
+                "button": button, "count": count, "delivery_mode": mode
             });
-            if tool == "click" {
-                args["button"] = serde_json::json!(button);
-                args["count"] = serde_json::json!(count);
-            }
-            (driver.call(tool, args), expected)
+            (driver.call("click", args), expected)
         }
         Operation::PxTypeText {
             target,
@@ -1261,10 +1217,10 @@ fn invoke_operation(
         ),
         Operation::Hotkey { expected } => (
             driver.call(
-                "hotkey",
+                "press_key",
                 serde_json::json!({
                     "pid": pid as i64, "window_id": window_id,
-                    "keys": ["ctrl", "shift", "k"], "delivery_mode": mode
+                    "key": "k", "modifiers": ["ctrl", "shift"], "delivery_mode": mode
                 }),
             ),
             expected,
@@ -1706,6 +1662,10 @@ fn harness_gtk3_verify_state() {
                         }},
                         {"element": {
                             "selector": {"label_contains": "chk-agree"},
+                            "exists": true
+                        }},
+                        {"element": {
+                            "selector": {"label_contains": "selection-alpha"},
                             "exists": true,
                             "selected": false
                         }}

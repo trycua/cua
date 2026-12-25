@@ -4,20 +4,20 @@
 //! Window scroll pixels use the same screenshot context as pixel clicks.
 
 use cua_driver_core::{
+    call::Call,
     protocol::ToolResult,
     snapshot_store::{SnapshotPayload, SnapshotStore},
 };
-use serde_json::Value;
 
 pub(super) fn window_bitmap_point<S: SnapshotPayload>(
     snapshots: &SnapshotStore<S>,
-    args: &Value,
+    call: &Call,
     pid: u32,
     window_id: u64,
     x: f64,
     y: f64,
 ) -> Result<(i32, i32), ToolResult> {
-    let ratio = snapshots.screenshot_scale(pid as i32, Some(window_id), args)?;
+    let ratio = snapshots.screenshot_scale(pid as i32, Some(window_id), call)?;
     Ok(((x * ratio) as i32, (y * ratio) as i32))
 }
 
@@ -37,8 +37,8 @@ mod tests {
         }
     }
 
-    fn args(session: &str) -> Value {
-        json!({"_session_id": session})
+    fn args(session: &str) -> Call {
+        Call::parse(&json!({"_session_id": session}))
     }
 
     #[test]
@@ -82,7 +82,7 @@ mod tests {
     fn trusted_native_pixels_are_not_scaled_twice() {
         let snapshots = SnapshotStore::new();
         snapshots.publish_for_session(42, 7, Empty, Some("a"), Some(2.0));
-        let native = json!({"_session_id":"a", "_native_window_pixels":true});
+        let native = Call::parse(&json!({"_session_id":"a", "_native_window_pixels":true}));
         assert_eq!(
             window_bitmap_point(&snapshots, &native, 42, 7, 10.0, 20.0).unwrap(),
             (10, 20)

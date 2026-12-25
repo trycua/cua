@@ -9,6 +9,7 @@ as passed.
 import glob
 import importlib.util
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -31,8 +32,13 @@ TAGGED = "```python test=\"docs\" id=\"demo\"\nprint(1)\n```"
 TAGGED_EDITED = "```python test=\"docs\" id=\"demo\"\nprint(2)\n```"
 PLAIN = "```bash\nnpm install\n```"
 PLAIN_EDITED = "```bash\nnpm install --save\n```"
+CLI = '```bash test="cli-shape" id="cua-driver-mcp-pid"\ncua-driver mcp --direct --pid 12345\n```'
+SKIP = '```typescript skip="no-runner"\nawait example()\n```'
+PSEUDO = '```jsonc skip="pseudo"\n{ ... }\n```'
+OUTPUT = '```text output output-of="demo"\n1\n```'
 GUIDE = "docs/content/docs/cua-sdk/guides/images.mdx"
 OTHER = "docs/content/docs/spaces/guides/plans.mdx"
+REALTIME = "docs/content/docs/cua-driver/guides/realtime-agent.mdx"
 
 
 def page(fence: str, prose: str = "Intro.") -> str:
@@ -82,11 +88,98 @@ def test_losing_every_tag_runs():
     assert modified(GUIDE, page(TAGGED), page(PLAIN))[0]
 
 
-def test_untagged_block_edit_beside_tagged_blocks_runs():
-    # Conservative: it can shift the index of a tagged block that has no id.
-    both = TAGGED + "\n\n" + PLAIN
-    edited = TAGGED + "\n\n" + PLAIN_EDITED
-    assert modified(GUIDE, page(both), page(edited))[0]
+def test_realtime_guide_skipped_examples_do_not_start_container_builds():
+    # #10258 moved the unchanged CLI example below new, skipped examples.
+    before = "\n\n".join(["```text output\nDiagram\n```", CLI, SKIP])
+    after = "\n\n".join([PSEUDO, SKIP, CLI, SKIP, PSEUDO])
+    assert not modified(REALTIME, page(before), page(after))[0]
+
+
+@pytest.mark.parametrize("example", [SKIP, PSEUDO, PLAIN, '```text output\nIllustration\n```'])
+def test_examples_beside_sdk_blocks_can_change_without_retesting(example):
+    blocks = TAGGED + "\n" + OUTPUT
+    extra = example + "\n" + blocks + "\n" + example
+    assert not modified(GUIDE, page(blocks), page(extra))[0]
+    assert not modified(GUIDE, page(extra), page(blocks))[0]
+    assert not modified(GUIDE, page(extra), page(extra.replace(example, PLAIN_EDITED)))[0]
+
+
+def test_unnamed_test_uses_its_absolute_fence_index():
+    unnamed = TAGGED.replace(' id="demo"', "")
+    assert modified(GUIDE, page(unnamed), page(SKIP + "\n" + unnamed))[0]
+    assert not modified(GUIDE, page(unnamed), page(unnamed + "\n" + SKIP))[0]
+
+
+@pytest.mark.parametrize("attr", [
+    'session="setup"', 'prelude="spacesd"', 'env="custom"', 'title="demo"',
+    'test="container"', 'unknown="value"',
+])
+def test_runnable_block_metadata_is_part_of_the_signature(attr):
+    changed = TAGGED.replace('test="docs"', attr if attr.startswith("test=") else f'test="docs" {attr}')
+    assert modified(GUIDE, page(TAGGED), page(changed))[0]
+
+
+def test_runnable_order_and_multiplicity_matter_even_in_one_session():
+    first = TAGGED.replace("python", 'python session="setup"')
+    second = first.replace('id="demo"', 'id="second"')
+    both = first + "\n" + second
+    for different in [second + "\n" + first, first, both + "\n" + first]:
+        assert modified(GUIDE, page(both), page(different))[0]
+        assert modified(GUIDE, page(different), page(both))[0]
+    assert not modified(GUIDE, page(both), page(first + "\n" + SKIP + "\n" + second))[0]
+
+
+@pytest.mark.parametrize("after", [
+    "", OUTPUT.replace("\n1", "\n2"), OUTPUT.replace("demo", "other"), OUTPUT.replace("text", "json"),
+])
+def test_linked_output_is_compared_even_across_skipped_examples(after):
+    prefix = TAGGED + "\n" + SKIP + "\n"
+    assert modified(GUIDE, page(prefix + OUTPUT), page(prefix + after))[0]
+    assert modified(GUIDE, page(prefix + after), page(prefix + OUTPUT))[0]
+
+
+def test_generated_region_and_runnable_content_are_compared():
+    generated = "{/* GENERATED:sample:start */}\n" + TAGGED + "\n{/* GENERATED:sample:end */}"
+    assert modified(GUIDE, page(TAGGED), page(generated))[0]
+    assert modified(GUIDE, page(generated), page(generated.replace("print(1)", "print(2)")))[0]
+
+
+def test_standalone_cli_edits_are_covered_by_the_docs_workflow():
+    workflow = yaml.safe_load((ROOT / ".github/workflows/ci-check-docs-links.yml").read_text())
+    assert "docs/content/**" in workflow[True]["pull_request"]["paths"]
+    job = workflow["jobs"]["check-code-blocks"]
+    assert "if" not in job
+    assert any("if" not in s and s.get("run") == "python3 tests/e2e/cua-sdk/docs/cli_shape.py"
+               for s in job["steps"])
+    for after in [CLI.replace("12345", "4321"), SKIP, CLI + "\n" + CLI.replace("mcp-pid", "other")]:
+        assert not modified(REALTIME, page(CLI), page(after))[0]
+    assert not decide([scope.Change("A", REALTIME)], head={REALTIME: page(CLI)})[0]
+    assert not decide([scope.Change("D", REALTIME)], base={REALTIME: page(CLI)})[0]
+    assert not modified(GUIDE, page(TAGGED), page(CLI + "\n" + TAGGED))[0]
+    assert modified(GUIDE, page(CLI), page(SKIP))[0]  # required guide lost its last tag
+
+
+@pytest.mark.parametrize("block", [
+    CLI.replace("cli-shape", "cli-shape,container"), CLI.replace("cli-shape", "unknown"),
+    CLI.replace("bash", 'bash session="shared"'), CLI.replace("bash", 'bash prelude="setup"'),
+    CLI.replace("bash", 'bash skip="pseudo"'), "{/* AUTO-GENERATED */}\n" + CLI,
+])
+def test_cli_shortcut_is_limited_to_standalone_shape_checks(block):
+    assert modified(REALTIME, page(block), page(block.replace("12345", "4321")))[0]
+
+
+def test_cli_edits_do_not_hide_other_inputs_or_renames():
+    assert modified(REALTIME.removesuffix("x"), page(CLI), page(CLI.replace("12345", "4321")))[0]
+    assert modified(REALTIME, page(CLI), page(TAGGED))[0]
+    assert modified(REALTIME, page(TAGGED), page(CLI))[0]
+    for status in ["R", "C", "T"]:
+        assert decide([scope.Change(status, OTHER, REALTIME)], {REALTIME: page(CLI)}, {OTHER: page(CLI)})[0]
+    changes = [scope.Change("M", REALTIME), scope.Change("M", GUIDE)]
+    base = {REALTIME: page(CLI), GUIDE: page(TAGGED)}
+    head = {REALTIME: page(CLI.replace("12345", "4321")), GUIDE: page(TAGGED_EDITED)}
+    assert decide(changes, base, head)[0]
+    del head[GUIDE]
+    assert decide(changes, base, head)[0]
 
 
 def test_generated_banner_on_a_tagged_page_runs():
@@ -175,6 +268,7 @@ def test_docs_files_that_are_not_pages_skip(path):
         "tests/e2e/browse/server.py",
         "docs/code-block-policy.json",
         "scripts/images/install-gvisor.sh",
+        "scripts/ci/lib/docker-sccache.sh",
         ".github/actions/linux-rust-prep/action.yml",
         ".github/actions/setup-protoc/action.yml",
         ".github/actions/rust-cache/action.yml",
@@ -375,6 +469,48 @@ def test_workflow_wiring():
     assert set(WORKFLOW[True]) == {"pull_request", "merge_group", "schedule", "workflow_dispatch"}
 
 
+def test_static_spacesd_is_built_and_shipped_with_the_rust_tests(tmp_path):
+    jobs = WORKFLOW["jobs"]
+    rust = jobs["build-rust-tests"]["steps"]
+    fixtures = jobs["build-fixtures"]["steps"]
+    target = "x86_64-unknown-linux-musl"
+    binary = f"target/{target}/static/cua-spacesd"
+    static = f"libs/cua-spacesd/{binary}"
+    assert target not in str(fixtures) and "--profile static" not in str(fixtures)
+    assert any(step.get("with", {}).get("targets") == target for step in rust)
+    assert any(step.get("with", {}).get("packages") == "musl-tools" for step in rust)
+    build = next(step for step in rust if "--profile static" in step.get("run", ""))
+    assert build["working-directory"] == "libs/cua-spacesd"
+    assert f"--target {target} -p cua-spacesd --bin cua-spacesd" in build["run"]
+    assert f"check-static-binary.sh {binary}" in build["run"]
+    shard = next(step for step in jobs["shard"]["steps"] if "CUA_SPACESD_STATIC" in step.get("env", {}))
+    assert shard["env"]["CUA_SPACESD_STATIC"] == "${{ github.workspace }}/" + static
+
+    # Run the packer in a minimal tree: fixtures must pack without a daemon,
+    # and unpacking the Rust job's archive must supply it at the shard path.
+    script = Path("tests/e2e/cua-sdk/ci-artifacts.sh")
+    (tmp_path / script).parent.mkdir(parents=True)
+    shutil.copy(ROOT / script, tmp_path / script)
+    out = tmp_path / "archives"
+    unpacked = tmp_path / "unpacked"
+    unpacked.mkdir()
+    for name, steps, paths in (
+        ("fixtures", fixtures, ["libs/cua/target/debug/cua-test-fixtures"]),
+        ("rust-tests", rust, ["tests/e2e/cua-sdk/rust/prebuilt/manifest.json", static]),
+    ):
+        assert any(f"ci-artifacts.sh pack {name} " in step.get("run", "") for step in steps)
+        for path in paths:
+            file = tmp_path / path
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(path)
+            file.chmod(0o755)
+        subprocess.run(["bash", script, "pack", name, out], cwd=tmp_path, check=True)
+        subprocess.run(["tar", "--zstd", "-xf", out / f"cua-e2e-build-{name}.tar.zst", "-C", unpacked], check=True)
+        for path in paths:
+            assert (unpacked / path).read_text() == path
+    assert os.access(unpacked / static, os.X_OK)
+
+
 # --- git: the real change list --------------------------------------------------
 
 
@@ -552,7 +688,7 @@ def graph_decide(*paths):
         "libs/cua/swift/Package.swift",
         "libs/cua-spacesd/CHANGELOG.md",
         "libs/cua/CHANGELOG.md",
-        "libs/cua-spacesd/crates/cua-oidc/src/lib.rs",
+        "libs/cua-spacesd/crates/cua-spacesd-test-apps/src/lib.rs",
     ],
 )
 def test_out_of_closure_files_skip_with_the_graph(path):

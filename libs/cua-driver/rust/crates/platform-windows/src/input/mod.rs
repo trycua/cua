@@ -15,19 +15,19 @@
 pub mod delivery;
 pub mod inject;
 pub mod keyboard;
+pub(crate) mod menu_shortcut;
 pub mod mouse;
 
-pub(crate) use inject::{force_foreground_assisted, force_foreground_attached};
+pub(crate) use inject::{force_foreground_assisted, force_foreground_attached, hold_foreground};
 pub use inject::{
     inject_click_screen, point_in_window_bounds, point_on_virtual_desktop, window_is_iconic,
-    ForegroundLockGuard, NoActivateGuard,
+    NoActivateGuard,
 };
 pub use keyboard::{
     exe_path_routes_as_xaml, has_xaml_descendant_window, is_packaged_exe_path, is_xaml_host_class,
-    is_xaml_host_hwnd, post_char, post_key, post_type_text, post_type_text_with_delay,
-    send_key_synthesized, send_key_synthesized_after_focus, send_text_synthesized,
-    send_text_synthesized_after_focus, send_text_synthesized_paced_after_focus,
-    wait_for_focused_descendant,
+    is_xaml_host_hwnd, post_key, post_type_text, post_type_text_with_delay, send_key_synthesized,
+    send_key_synthesized_after_focus, send_text_synthesized, send_text_synthesized_after_focus,
+    send_text_synthesized_paced_after_focus, wait_for_focused_descendant,
 };
 pub use mouse::{
     has_chromium_descendant, is_chromium_target_window, post_click, post_click_screen,
@@ -125,7 +125,7 @@ unsafe fn process_integrity_rid(process: HANDLE) -> Option<u32> {
 /// `PostMessage` call still returns `TRUE` — the message is queued but the
 /// elevated target's message pump filters it out before delivery. The lower-
 /// integrity sender has no way to detect this from the return value, so
-/// without an explicit check upstream, `type_text` / `hotkey` / `click`
+/// without an explicit check upstream, `type_text` / `press_key` / `click`
 /// silently no-op against elevated apps.
 ///
 /// Returning a diagnostic string before the `PostMessage` call is the

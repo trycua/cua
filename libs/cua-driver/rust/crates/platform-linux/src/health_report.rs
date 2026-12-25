@@ -331,6 +331,8 @@ fn probe_x11_root_read() -> X11RootRead {
     X11RootRead::Unreachable
 }
 
+use crate::kwin_registration::{registration_problem, KwinEntry};
+
 /// The KWin adapter's switch, as the capture dispatch reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum KwinSwitch {
@@ -338,15 +340,6 @@ enum KwinSwitch {
     /// tiers decide.
     Off,
     On(KwinEntry),
-}
-
-/// What the desktop entry KWin 6.7 and older grant from says about this executable.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum KwinEntry {
-    Current,
-    Missing,
-    Other(String),
-    Ungranted(String),
 }
 
 #[cfg(target_os = "linux")]
@@ -364,13 +357,7 @@ fn kwin_switch() -> KwinSwitch {
 
 #[cfg(target_os = "linux")]
 fn kwin_entry(entry: crate::wayland::kwin_access::Entry) -> KwinEntry {
-    use crate::wayland::kwin_access::Entry;
-    match entry {
-        Entry::Current(_) => KwinEntry::Current,
-        Entry::None => KwinEntry::Missing,
-        Entry::Other(path) => KwinEntry::Other(path.display().to_string()),
-        Entry::Ungranted(path) => KwinEntry::Ungranted(path.display().to_string()),
-    }
+    entry.to_registration()
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -387,17 +374,7 @@ fn kwin_capture_first(kwin: &KwinSwitch) -> Option<CheckEntry> {
          through KWin ScreenShot2 first, with no portal request; the native tiers \
          and the Screenshot portal are the fallback."
         .to_owned();
-    let problem = match entry {
-        KwinEntry::Current => None,
-        KwinEntry::Missing => Some("There is no desktop entry for it".to_owned()),
-        KwinEntry::Other(path) => {
-            Some(format!("The desktop entry {path} names another executable"))
-        }
-        KwinEntry::Ungranted(path) => Some(format!(
-            "The desktop entry {path} doesn't grant window management and ScreenShot2"
-        )),
-    };
-    if let Some(problem) = problem {
+    if let Some(problem) = registration_problem(entry) {
         message.push_str(&format!(
             " {problem}, so KWin 6.7 and older refuse this executable and capture \
              falls back; run `cua-driver kwin-capture on` again."
@@ -597,32 +574,11 @@ pub(crate) const START_ATSPI_BUS_HINT: &str = "Start the AT-SPI bus \
 /// timeout, etc.) so the doctor message stays simple.
 #[cfg(target_os = "linux")]
 pub(crate) fn probe_a11y_bus() -> bool {
-    use atspi::zbus;
-    let rt = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(_) => return false,
-    };
-    rt.block_on(async {
-        let bus = match zbus::Connection::session().await {
-            Ok(b) => b,
-            Err(_) => return false,
-        };
-        let proxy = match zbus::fdo::DBusProxy::new(&bus).await {
-            Ok(p) => p,
-            Err(_) => return false,
-        };
-        // `name_has_owner` is the cheap direct existence check — avoids
-        // pulling the entire session-bus name registry just to look up one
-        // entry. Matches the pattern in `wayland::portal_screenshot::probe_portal`.
-        let bus_name = match "org.a11y.Bus".try_into() {
-            Ok(n) => n,
-            Err(_) => return false,
-        };
-        proxy.name_has_owner(bus_name).await.unwrap_or(false)
-    })
+    crate::session_bus::has_owner(
+        crate::a11y::ACCESSIBILITY_BUS_SERVICE,
+        std::time::Duration::from_secs(2),
+    )
+    .unwrap_or(false)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -675,8 +631,7 @@ fn portal_input_enabled() -> bool {
 
 #[cfg(target_os = "linux")]
 fn target_activation_available() -> bool {
-    crate::wayland::kwin_helper::available()
-        || crate::wayland::shell_helper::list_windows(None).is_some()
+    crate::wayland::compositor::activates_by_helper()
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -686,7 +641,7 @@ fn target_activation_available() -> bool {
 
 #[cfg(target_os = "linux")]
 fn compositor_note() -> Option<String> {
-    crate::wayland::niri::health_note()
+    crate::wayland::compositor::health_note()
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -720,52 +675,37 @@ fn probe_portal_screenshot() -> anyhow::Result<bool> {
     Ok(false)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "portal-input"))]
 fn probe_portal_remote_desktop() -> anyhow::Result<bool> {
-    #[cfg(feature = "portal-input")]
-    {
-        use ashpd::desktop::remote_desktop::RemoteDesktop;
+    use ashpd::desktop::remote_desktop::RemoteDesktop;
+    crate::session_bus::run(async {
+        let probe = tokio::time::timeout(crate::wayland::portal::PROBE_TIMEOUT, async {
+            let connection = crate::wayland::portal::fresh_session_connection().await?;
+            RemoteDesktop::with_connection(connection)
+                .await
+                .map_err(anyhow::Error::from)
+        })
+        .await;
 
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| {
-                anyhow::anyhow!("failed to build tokio runtime for RemoteDesktop probe: {e}")
-            })?;
-
-        rt.block_on(async {
-            let probe = tokio::time::timeout(crate::wayland::portal::PROBE_TIMEOUT, async {
-                let connection = crate::wayland::portal::fresh_session_connection().await?;
-                RemoteDesktop::with_connection(connection)
-                    .await
-                    .map_err(anyhow::Error::from)
-            })
-            .await;
-
-            match probe {
-                Err(_) => Err(anyhow::anyhow!("portal RemoteDesktop probe timed out")),
-                Ok(Ok(_)) => Ok(true),
-                Ok(Err(e)) => {
-                    let msg = format!("{e}");
-                    if msg.contains("ServiceUnknown")
-                        || msg.contains("NameHasNoOwner")
-                        || msg.contains("NotFound")
-                    {
-                        Ok(false)
-                    } else {
-                        Err(anyhow::anyhow!("portal RemoteDesktop probe failed: {e}"))
-                    }
+        match probe {
+            Err(_) => Err(anyhow::anyhow!("portal RemoteDesktop probe timed out")),
+            Ok(Ok(_)) => Ok(true),
+            Ok(Err(e)) => {
+                let msg = format!("{e}");
+                if msg.contains("ServiceUnknown")
+                    || msg.contains("NameHasNoOwner")
+                    || msg.contains("NotFound")
+                {
+                    Ok(false)
+                } else {
+                    Err(anyhow::anyhow!("portal RemoteDesktop probe failed: {e}"))
                 }
             }
-        })
-    }
-    #[cfg(not(feature = "portal-input"))]
-    {
-        Ok(false)
-    }
+        }
+    })
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(all(target_os = "linux", feature = "portal-input")))]
 fn probe_portal_remote_desktop() -> anyhow::Result<bool> {
     Ok(false)
 }

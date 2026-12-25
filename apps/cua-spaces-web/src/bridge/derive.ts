@@ -30,6 +30,7 @@ import type { RelayAllowanceNotice, RelayUsage, RelayUsageView } from "./ops/rel
 import type { SessionSnapshot, SettingsSnapshot } from "./protocol";
 import { notSharingOf, realLimits } from "./sharing";
 import { hostOs, type HostOs } from "./host-os";
+import { isMachineDesktop } from "../lib/spaces";
 
 /* ---- Spaces --------------------------------------------------------------- */
 
@@ -327,6 +328,9 @@ export interface Machine {
   /** The core's status word for the row (`machines::status_word`), when
    * the host listed the rows with the core. */
   status?: string;
+  /** This machine only: set up and configured to share, but its installed
+   * host service is not running (`machines_view::service_down`). */
+  serviceStopped?: boolean;
   /** The core's Spaces count for the row (`machines::spaces_label`; empty
    * for a device of its own), when the host listed the rows with the core. */
   spacesLabel?: string;
@@ -368,12 +372,37 @@ export function machineSpacesLabel(desktop: boolean, n: number): string {
   return n === 0 ? "Desktop shared" : `Desktop and ${count}`;
 }
 
+function directHostPreferredId(space: Pick<Space, "id"> & { name?: string }): string {
+  const trimmed = (space.name ?? "").trim();
+  return trimmed || space.id.slice("direct:".length);
+}
+
+function isDirectHostSpace(space: Pick<Space, "id" | "provider" | "host"> & { status?: Space["status"]; sdk?: Space["sdk"] | null }): boolean {
+  return space.provider === "direct" && isMachineDesktop({ ...space, status: space.status ?? "running" });
+}
+
+function directHostSpaceOf<T extends Pick<Space, "id" | "name" | "provider" | "host" | "status"> & { sdk?: Space["sdk"] | null }>(
+  machineId: string,
+  spaces: readonly T[],
+): T | undefined {
+  return (
+    spaces.find((s) => isDirectHostSpace(s) && (s.id === machineId || s.id === `direct:${machineId}`)) ??
+    spaces.find((s) => isDirectHostSpace(s) && directHostPreferredId(s) === machineId)
+  );
+}
+
 /** One Machines row as the core lists it, from the page's own machine
  * (an older host's rows, merged here): the core draws the page from it. */
 function pageRowOf(m: Machine, spaces: readonly Space[], core?: CoreClient): MachinePageRow {
-  const own = m.current ? spaces.find((s) => s.id === "this-mac") : spaces.find((s) => s.id === `relay:${m.id}`);
+  const direct = m.via === "direct";
+  const own = m.current ? spaces.find((s) => s.id === "this-mac") : direct ? directHostSpaceOf(m.id, spaces) : spaces.find((s) => s.id === `relay:${m.id}`);
   // The Spaces on it, never its own desktop (`machines::page_rows`).
-  const n = spaces.filter((s) => (m.current ? s.provider === "local" && s.id !== "this-mac" : s.host === m.id)).length;
+  const n = spaces.filter((s) => {
+    if (m.current) return s.provider === "local" && s.id !== "this-mac";
+    const isDirectChild = s.provider === "direct" || Boolean(s.host?.startsWith("direct:"));
+    if (direct !== isDirectChild) return false;
+    return s.host === m.id || (own !== undefined && s.host === own.id);
+  }).length;
   // Its own desktop is shared (`machines::page_rows`).
   const desktop = Boolean(own && m.online && !m.notSharing && (m.current ? own.status === "local" : sharesDesktop(core, own) !== false));
   return {
@@ -381,7 +410,7 @@ function pageRowOf(m: Machine, spaces: readonly Space[], core?: CoreClient): Mac
     name: m.name,
     online: m.online,
     os: m.os,
-    via: m.current ? "local" : "relay",
+    via: m.current ? "local" : direct ? "direct" : "relay",
     current: m.current,
     device: m.device ? m.id : null,
     deviceOnly: Boolean(m.device),
@@ -426,18 +455,50 @@ export function machinesView(
   );
 }
 
-/** Which machine a Space runs on: its relay host, the machine itself for
- * its own desktop (`relay:<machine>`), or this machine for a local Space;
- * undefined for cloud Spaces. */
-export function machineIdOf(space: Pick<Space, "id" | "host" | "provider">, machines: Pick<MachineRow, "id" | "current" | "host">[]): string | undefined {
+/** Which machine a Space runs on: its relay or direct host, the machine itself
+ * for its own desktop (`relay:<machine>` or a direct host advertising
+ * `host_spaces`), or this machine for a local Space; undefined for cloud or
+ * standalone direct Spaces. */
+export function machineIdOf(
+  space: Pick<Space, "id" | "host" | "provider"> & { name?: string; status?: Space["status"]; sdk?: Space["sdk"] | null },
+  machines: (Pick<MachineRow, "id" | "current" | "host"> & { via?: string; name?: string })[],
+  spaces?: readonly (Pick<Space, "id" | "host" | "provider"> & { name?: string; status?: Space["status"]; sdk?: Space["sdk"] | null })[],
+): string | undefined {
   const current = machines.find((m) => m.current);
   // This computer's own relay machine id is this computer's row.
   const here = (id: string) => (current?.host?.machineId && id === current.host.machineId ? current.id : id);
-  if (space.host) return here(space.host);
+  const directMachines = machines.filter((m) => m.via === "direct" && !m.current);
+  const directMachineForSpace = (s: Pick<Space, "id" | "host" | "provider"> & { name?: string }): string | undefined => {
+    const preferred = directHostPreferredId(s);
+    return directMachines.find((m) => m.id === s.id || m.id === `direct:${s.id}`)?.id ?? directMachines.find((m) => m.id === preferred)?.id;
+  };
+  if (space.host) {
+    const isDirect = space.provider === "direct" || space.host.startsWith("direct:");
+    if (isDirect) {
+      const exact = directMachines.find((m) => m.id === space.host);
+      if (exact) return exact.id;
+      if (spaces) {
+        const hostSpace =
+          spaces.find((s) => isDirectHostSpace(s) && s.id === space.host) ??
+          spaces.find((s) => isDirectHostSpace(s) && directHostPreferredId(s) === space.host);
+        if (hostSpace) {
+          const matched = directMachineForSpace(hostSpace);
+          if (matched) return matched;
+        }
+      }
+      const byName = directMachines.find((m) => m.name?.trim() === space.host);
+      if (byName) return byName.id;
+      // Never attribute a direct child to a colliding relay or local row.
+      if (machines.some((m) => m.id === space.host && m.via !== "direct")) return undefined;
+      return space.host;
+    }
+    return here(space.host);
+  }
   if (space.provider === "local") return current?.id;
+  if (isDirectHostSpace(space)) return directMachineForSpace(space);
   if (space.provider === "relay" && space.id.startsWith("relay:")) {
     const own = here(space.id.slice("relay:".length));
-    if (machines.some((m) => m.id === own)) return own;
+    if (machines.some((m) => m.id === own && m.via !== "direct")) return own;
   }
   return undefined;
 }
@@ -532,10 +593,23 @@ export function mergeMachineRows(rows: MachineRow[], core?: CoreClient, nowSecs 
   });
 }
 
+/** Matches `machines_view::SERVICE_STOPPED` in the app core. */
+const SERVICE_STOPPED = "Service stopped";
+
+/** Whether this computer's host service should be running to share it, but is
+ * stopped (mirrors `machines_view::service_down`). */
+export function isHostServiceStopped(host: HostStatus | null | undefined): boolean {
+  if (!host?.configured || host.pausedSignedOut || !host.sharing) return false;
+  const sharesAnything = host.shareDesktop !== false || Boolean(host.provideSpaces);
+  return sharesAnything && host.service.installed && !host.service.running;
+}
+
 export function toMachines(rows: MachineRow[], spaces: Space[], core?: CoreClient, nowSecs?: number): Machine[] {
   rows = mergeMachineRows(rows, core, nowSecs);
   return rows.map((m) => {
     const notSharing = notSharingOf(m.limits, m.online);
+    const serviceStopped = Boolean(m.current && isHostServiceStopped(m.host));
+    const status = serviceStopped ? SERVICE_STOPPED : m.status;
     return {
       id: m.id,
       name: m.name,
@@ -551,11 +625,12 @@ export function toMachines(rows: MachineRow[], spaces: Space[], core?: CoreClien
       lastSeen: m.lastSeen ?? undefined,
       arch: m.arch,
       limits: realLimits(m.limits),
-      spaceIds: spaces.filter((s) => machineIdOf(s, rows) === m.id).map((s) => s.id),
+      spaceIds: spaces.filter((s) => machineIdOf(s, rows, spaces) === m.id).map((s) => s.id),
       panel: m.current && m.host && core ? hostPanel(core, m.host) : undefined,
       ...(m.current && m.host?.progress ? { hostProgress: m.host.progress } : {}),
       ...(notSharing ? { notSharing } : {}),
-      ...(m.status ? { status: m.status } : {}),
+      ...(serviceStopped ? { serviceStopped: true } : {}),
+      ...(status ? { status } : {}),
       ...(m.spacesLabel != null ? { spacesLabel: m.spacesLabel } : {}),
       ...(m.device ? { device: true } : {}),
       ...(m.current && m.accessNotice ? { accessNotice: m.accessNotice } : {}),

@@ -37,6 +37,12 @@ use uuid::Uuid;
 
 pub(crate) const DEFAULT_MAX_CAPTURE_BYTES: usize = 64 * 1024 * 1024;
 
+/// How many recently expired or evicted ids the registry remembers, so a late
+/// lookup says "expired, take a fresh capture" instead of "unknown". An id is
+/// 24 bytes, and a session that mints captures in a burst can turn over far
+/// more than `max_captures` ids between two calls of an agent.
+const EXPIRED_ID_MEMORY: usize = 1024;
+
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 pub struct CaptureId {
     namespace: [u8; 16],
@@ -643,6 +649,12 @@ impl PerceptionCapture {
     }
 }
 
+#[derive(Clone, Copy)]
+enum EvictionMetric {
+    CaptureCount,
+    TotalBytes,
+}
+
 struct RegistryInner {
     captures: HashMap<CaptureId, StoredCapture>,
     insertion_order: VecDeque<CaptureId>,
@@ -726,10 +738,23 @@ impl CaptureRegistry {
         if inner.next_sequence == u64::MAX {
             return Err(CaptureStoreError::IdExhausted);
         }
-        while inner.captures.len() >= self.config.max_captures
-            || inner.total_bytes.saturating_add(byte_len) > self.config.max_total_bytes
-        {
-            self.evict_oldest(&mut inner);
+        while !inner.captures.is_empty() {
+            let over_bytes =
+                inner.total_bytes.saturating_add(byte_len) > self.config.max_total_bytes;
+            let over_count = inner.captures.len() >= self.config.max_captures;
+            if !over_bytes && !over_count {
+                break;
+            }
+            let metric = if over_bytes {
+                EvictionMetric::TotalBytes
+            } else {
+                EvictionMetric::CaptureCount
+            };
+            self.evict_oldest(&mut inner, metric);
+        }
+        if inner.captures.is_empty() {
+            inner.total_bytes = 0;
+            inner.insertion_order.clear();
         }
         let sequence = inner.next_sequence;
         inner.next_sequence += 1;
@@ -932,9 +957,54 @@ impl CaptureRegistry {
         outcome
     }
 
-    fn evict_oldest(&self, inner: &mut RegistryInner) {
-        if let Some(id) = inner.insertion_order.front().copied() {
+    /// Make room for one capture. The runtime is shared by every session, so
+    /// eviction targets the oldest capture of the heaviest session under the
+    /// active limit: highest total bytes held when `max_total_bytes` is the
+    /// bottleneck, and highest capture count when only `max_captures` is. That
+    /// way a session holding a huge capture or minting captures in a burst
+    /// evicts its own instead of a quieter session's captures. Ties break by
+    /// oldest capture in deterministic insertion order. With one session this
+    /// is plain oldest-first. An evicted id is remembered, so a later lookup
+    /// reports `Expired` ("take a fresh capture") rather than the misleading
+    /// `Unknown`.
+    fn evict_oldest(&self, inner: &mut RegistryInner, metric: EvictionMetric) {
+        let mut per_session: HashMap<&Arc<str>, usize> = HashMap::new();
+        for capture in inner.captures.values() {
+            let weight = match metric {
+                EvictionMetric::CaptureCount => 1,
+                EvictionMetric::TotalBytes => capture.png_bytes.len(),
+            };
+            let entry = per_session.entry(&capture.binding.session_id).or_default();
+            *entry = entry.saturating_add(weight);
+        }
+        let heaviest = per_session.values().copied().max().unwrap_or(0);
+        let victim = inner
+            .insertion_order
+            .iter()
+            .copied()
+            .find(|id| {
+                inner
+                    .captures
+                    .get(id)
+                    .is_some_and(|capture| per_session[&capture.binding.session_id] == heaviest)
+            })
+            .or_else(|| {
+                inner
+                    .captures
+                    .values()
+                    .min_by_key(|capture| {
+                        (
+                            std::cmp::Reverse(per_session[&capture.binding.session_id]),
+                            capture.created_at,
+                            capture.id.sequence,
+                            capture.id.namespace,
+                        )
+                    })
+                    .map(|capture| capture.id)
+            });
+        if let Some(id) = victim {
             self.remove_capture(inner, id);
+            self.remember_expired(inner, id);
         }
     }
 
@@ -958,7 +1028,7 @@ impl CaptureRegistry {
         if inner.expired_ids.insert(id) {
             inner.expired_order.push_back(id);
         }
-        while inner.expired_order.len() > self.config.max_captures {
+        while inner.expired_order.len() > self.config.max_captures.max(EXPIRED_ID_MEMORY) {
             if let Some(oldest) = inner.expired_order.pop_front() {
                 inner.expired_ids.remove(&oldest);
             }
@@ -1027,18 +1097,13 @@ impl CaptureService {
         self.binding(session_id, generation)
     }
 
-    /// Resolve trusted runtime arguments after the dispatch boundary has
-    /// replaced the public session label with `_session_id`.
-    pub fn binding_from_args(
+    /// The current binding of the runtime session (`_session_id`) that the
+    /// dispatch boundary put on a call. A public label is not a binding.
+    pub fn session_binding(
         &self,
-        args: &serde_json::Value,
+        session: Option<&str>,
     ) -> Result<CaptureBinding, CaptureStoreError> {
-        let session_id = args
-            .get("_session_id")
-            .and_then(serde_json::Value::as_str)
-            .filter(|value| !value.trim().is_empty())
-            .ok_or(CaptureStoreError::InvalidBinding)?;
-        self.current_binding(Arc::<str>::from(session_id))
+        self.current_binding(session.ok_or(CaptureStoreError::InvalidBinding)?)
     }
 
     pub fn publish(&self, publication: CapturePublication) -> Result<CaptureId, CaptureStoreError> {
@@ -1101,7 +1166,7 @@ impl CaptureService {
             Ok(id) => id,
             Err(error) => return Some(error.wire_code()),
         };
-        let Ok(binding) = self.binding_from_args(args) else {
+        let Ok(binding) = self.session_binding(args["_session_id"].as_str()) else {
             return Some("capture_binding_failed");
         };
         self.registry
@@ -1285,6 +1350,183 @@ mod tests {
             namespace: [0; 16],
             sequence: 99,
         }
+    }
+
+    #[test]
+    fn a_burst_from_one_session_never_evicts_another_sessions_capture() {
+        let service = CaptureService::new(config(4, 100_000)).unwrap();
+        let quiet = service.binding("quiet", 1).unwrap();
+        let noisy = service.binding("noisy", 1).unwrap();
+        let target = CaptureTarget::Window {
+            pid: 7,
+            window_id: 9,
+        };
+        let kept = service
+            .publish(publication(png(2, 2, 1), target.clone(), "quiet", 1))
+            .unwrap();
+        let mut noisy_ids = Vec::new();
+        for value in 0..20_u8 {
+            noisy_ids.push(
+                service
+                    .publish(publication(
+                        png(2, 2, 10 + value),
+                        target.clone(),
+                        "noisy",
+                        1,
+                    ))
+                    .unwrap(),
+            );
+        }
+        // The quiet session's only capture survives 20 captures from another
+        // session; the noisy session lost its own oldest ones instead.
+        assert!(service.read_for_perception(kept, &quiet).is_ok());
+        assert!(service
+            .read_for_perception(*noisy_ids.last().unwrap(), &noisy)
+            .is_ok());
+        assert_eq!(
+            service.read_for_perception(noisy_ids[0], &noisy).err(),
+            Some(CaptureLookupError::Expired),
+            "an evicted capture reports Expired (take a fresh capture), not Unknown"
+        );
+    }
+
+    #[test]
+    fn a_single_session_still_evicts_oldest_first() {
+        let service = CaptureService::new(config(2, 100_000)).unwrap();
+        let owner = service.binding("only", 1).unwrap();
+        let target = CaptureTarget::Window {
+            pid: 7,
+            window_id: 9,
+        };
+        let first = service
+            .publish(publication(png(2, 2, 1), target.clone(), "only", 1))
+            .unwrap();
+        let second = service
+            .publish(publication(png(2, 2, 2), target.clone(), "only", 1))
+            .unwrap();
+        let third = service
+            .publish(publication(png(2, 2, 3), target, "only", 1))
+            .unwrap();
+        assert_eq!(
+            service.read_for_perception(first, &owner).err(),
+            Some(CaptureLookupError::Expired)
+        );
+        assert!(service.read_for_perception(second, &owner).is_ok());
+        assert!(service.read_for_perception(third, &owner).is_ok());
+    }
+
+    #[test]
+    fn byte_pressure_evicts_heaviest_session_by_bytes_while_count_pressure_uses_count() {
+        let tiny_1 = png(2, 2, 1);
+        let tiny_2 = png(2, 2, 2);
+        let tiny_new = png(2, 2, 3);
+        let mut noisy_rgba = vec![0_u8; 64 * 64 * 4];
+        for (index, byte) in noisy_rgba.iter_mut().enumerate() {
+            *byte = ((index.wrapping_mul(73)) ^ (index >> 3)) as u8;
+        }
+        let huge = encode_rgba_to_png(&noisy_rgba, 64, 64).unwrap();
+        assert!(
+            huge.len() > (tiny_1.len() + tiny_2.len()) * 4,
+            "expected huge PNG ({}) to dwarf two tiny PNGs ({}, {})",
+            huge.len(),
+            tiny_1.len(),
+            tiny_2.len()
+        );
+        let target = CaptureTarget::PrimaryDesktop;
+        let publish_huge = |service: &CaptureService, session: &str| {
+            service
+                .publish(CapturePublication {
+                    png_bytes: huge.clone(),
+                    target: target.clone(),
+                    encoded_dimensions: EncodedScreenshotDimensions::new(64, 64).unwrap(),
+                    native_action_dimensions: NativeActionDimensions::new(64, 64).unwrap(),
+                    screenshot_to_action: ScreenshotToActionTransform::identity(),
+                    session_id: Arc::from(session),
+                    session_generation: 1,
+                })
+                .unwrap()
+        };
+
+        // Under byte pressure (both alone and when count limit is reached on
+        // the same insert), the session holding the most bytes loses its huge
+        // capture rather than evicting the quiet session's two tiny captures.
+        let exact_fit = tiny_1.len() + tiny_2.len() + huge.len();
+        for max_captures in [10, 3] {
+            let service = CaptureService::new(config(max_captures, exact_fit)).unwrap();
+            let quiet = service.binding("quiet", 1).unwrap();
+            let heavy = service.binding("heavy", 1).unwrap();
+            let quiet_1 = service
+                .publish(publication(tiny_1.clone(), target.clone(), "quiet", 1))
+                .unwrap();
+            let quiet_2 = service
+                .publish(publication(tiny_2.clone(), target.clone(), "quiet", 1))
+                .unwrap();
+            let heavy_huge = publish_huge(&service, "heavy");
+            let heavy_new = service
+                .publish(publication(tiny_new.clone(), target.clone(), "heavy", 1))
+                .unwrap();
+
+            assert_eq!(
+                service.read_for_perception(heavy_huge, &heavy).err(),
+                Some(CaptureLookupError::Expired),
+                "max_captures={max_captures}: byte pressure must evict heavy session's huge capture"
+            );
+            assert!(service.read_for_perception(quiet_1, &quiet).is_ok());
+            assert!(service.read_for_perception(quiet_2, &quiet).is_ok());
+            assert!(service.read_for_perception(heavy_new, &heavy).is_ok());
+        }
+
+        // Without byte pressure, max_captures still targets the session with
+        // the highest capture count (quiet has 2 vs heavy's 1).
+        let service = CaptureService::new(config(3, 1_000_000)).unwrap();
+        let quiet = service.binding("quiet", 1).unwrap();
+        let heavy = service.binding("heavy", 1).unwrap();
+        let quiet_1 = service
+            .publish(publication(tiny_1, target.clone(), "quiet", 1))
+            .unwrap();
+        let quiet_2 = service
+            .publish(publication(tiny_2, target.clone(), "quiet", 1))
+            .unwrap();
+        let heavy_huge = publish_huge(&service, "heavy");
+        let heavy_new = service
+            .publish(publication(tiny_new, target, "heavy", 1))
+            .unwrap();
+
+        assert_eq!(
+            service.read_for_perception(quiet_1, &quiet).err(),
+            Some(CaptureLookupError::Expired),
+            "count pressure without byte pressure must still evict the highest-count session"
+        );
+        assert!(service.read_for_perception(quiet_2, &quiet).is_ok());
+        assert!(service.read_for_perception(heavy_huge, &heavy).is_ok());
+        assert!(service.read_for_perception(heavy_new, &heavy).is_ok());
+    }
+
+    #[test]
+    fn store_recovers_from_poisoned_mutex_with_stale_total_bytes_and_empty_captures() {
+        let registry =
+            CaptureRegistry::with_clock(config(4, 1_024), Arc::new(ManualClock::default()))
+                .unwrap();
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut inner = registry.inner.lock().unwrap();
+            inner.total_bytes = 10_000;
+            assert!(inner.captures.is_empty());
+            panic!("simulated panic leaving stale total_bytes");
+        }));
+        assert!(poisoned.is_err());
+
+        let owner = binding(1, "session-a", 1);
+        let sample = png(2, 2, 1);
+        let sample_len = sample.len();
+        let id = registry
+            .store(registration(
+                sample,
+                CaptureTarget::PrimaryDesktop,
+                owner.clone(),
+            ))
+            .expect("store must reset stale total_bytes instead of spinning forever");
+        assert!(registry.read_for_perception(id, &owner).is_ok());
+        assert_eq!(registry.lock_inner().total_bytes, sample_len);
     }
 
     #[test]
@@ -1588,7 +1830,7 @@ mod tests {
                 action_request(evicted, evicting_owner, target.clone(), (2, 2))
             )
             .unwrap_err(),
-            CaptureActionError::Lookup(CaptureLookupError::Unknown)
+            CaptureActionError::Lookup(CaptureLookupError::Expired)
         );
 
         let (expiring, clock) = clocked(config(2, 100_000));
@@ -1844,7 +2086,7 @@ mod tests {
             let (first, second, third) = (store(), store(), store());
             assert_eq!(
                 service.read_for_perception(first, &owner).unwrap_err(),
-                CaptureLookupError::Unknown,
+                CaptureLookupError::Expired,
                 "{name} limit evicts the oldest"
             );
             assert!(
@@ -2023,20 +2265,18 @@ mod tests {
     #[test]
     fn service_owns_session_generation_and_advances_it_on_retirement() {
         let service = CaptureService::new(config(4, 10_000)).unwrap();
-        let first = service
-            .binding_from_args(&serde_json::json!({"_session_id": "runtime/session-a"}))
-            .unwrap();
+        let first = service.session_binding(Some("runtime/session-a")).unwrap();
         assert_eq!(first.session_generation(), 1);
         assert_eq!(service.retire_session_id("runtime/session-a"), 0);
         let second = service.current_binding("runtime/session-a").unwrap();
         assert_eq!(second.session_generation(), 2);
         assert_eq!(first.runtime_generation(), second.runtime_generation());
-        assert_eq!(
-            service
-                .binding_from_args(&serde_json::json!({"session": "public-forgery"}))
-                .unwrap_err(),
-            CaptureStoreError::InvalidBinding
-        );
+        for missing in [None, Some(" ")] {
+            assert_eq!(
+                service.session_binding(missing).unwrap_err(),
+                CaptureStoreError::InvalidBinding
+            );
+        }
     }
 
     #[test]
@@ -2156,7 +2396,9 @@ mod tests {
         let clock = Arc::new(ManualClock::default());
         let service = CaptureService::with_clock(config(4, 10_000), clock.clone()).unwrap();
         let args = serde_json::json!({"_session_id": "predict"});
-        let binding = service.binding_from_args(&args).unwrap();
+        let binding = service
+            .session_binding(args["_session_id"].as_str())
+            .unwrap();
         let publish = || {
             service
                 .publish(CapturePublication {

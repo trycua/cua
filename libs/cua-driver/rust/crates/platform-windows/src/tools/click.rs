@@ -1,28 +1,23 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use async_trait::async_trait;
-use cua_driver_contract::ClickButton;
+use crate::foreground_error::foreground_input_error;
 use cua_driver_core::desktop_state::spawn_blocking;
-use cua_driver_core::{
-    action_record::ActionTransport,
-    protocol::ToolResult,
-    tool::{Tool, ToolDef},
-    tool_args::parse_legacy_click_input,
-};
-use serde_json::{json, Value};
-use std::sync::Arc;
+use cua_driver_core::{action_record::ActionTransport, protocol::ToolResult};
+use serde_json::json;
+
 use windows::Win32::UI::Accessibility::{
     UIA_ButtonControlTypeId, UIA_PaneControlTypeId, UIA_CONTROLTYPE_ID,
 };
 
 use crate::uia::snapshot::RetainedElement;
 
+#[cfg(test)]
+use super::impl_::ToolState;
 use super::impl_::{
-    bitmap_to_screen, element_target_rect, is_windowless_desktop_action, minimized_element_refusal,
-    overlay_glide_to, overlay_glide_to_target, pin_overlay_above, prepare_pixel_click,
-    resolve_cursor_key, resolve_onscreen_point_with_scroll, screenshot_scale,
-    winui3_background_gesture, ToolState,
+    bitmap_to_screen, element_target_rect, minimized_element_refusal, overlay_glide_to,
+    pin_overlay_above, prepare_pixel_click, resolve_cursor_key, resolve_onscreen_point_with_scroll,
+    screenshot_scale, winui3_background_gesture,
 };
 
 fn tool_result_text(result: ToolResult) -> String {
@@ -520,102 +515,66 @@ fn background_element_click_result(
         .with_action_record(record)
 }
 
-pub struct ClickTool {
-    pub(crate) state: Arc<ToolState>,
+impl super::backend::Native {
+    /// Button presses and overlay-only hovers share the capture bitmap frame.
+    pub(super) fn window_point(
+        &self,
+        call: &cua_driver_core::call::Call,
+        pid: u32,
+        hwnd: u64,
+        (x, y): (f64, f64),
+        capture_point: Option<(f64, f64)>,
+    ) -> Result<(i32, i32), ToolResult> {
+        let (px, py) = if let Some((mapped_x, mapped_y)) = capture_point {
+            crate::capture_admission::round_action_point(mapped_x, mapped_y)
+                .map_err(capture_admission_refusal)?
+        } else {
+            let ratio = screenshot_scale(&self.state, call, pid, Some(hwnd))?;
+            ((x * ratio) as i32, (y * ratio) as i32)
+        };
+        Ok(bitmap_to_screen(hwnd, px, py))
+    }
 }
 
-static CLICK_DEF: std::sync::OnceLock<ToolDef> = std::sync::OnceLock::new();
-
-#[async_trait]
-impl Tool for ClickTool {
-    fn def(&self) -> &ToolDef {
-        CLICK_DEF.get_or_init(|| ToolDef {
-            name: "click".into(),
-            // Description matches Swift `ClickTool.swift` semantics (left-click
-            // primitive with two addressing modes — element_token via UIA, or
-            // window-local pixel coords via PostMessage).  Windows-only schema
-            // extras (`button`; `action` limited to "expand"; no
-            // `debug_image_out`) apply here.
-            description: "Use an element_token from this turn's latest get_window_state for UIA actions, including \
-                on minimized or hidden windows. Use action:\"expand\" for a dropdown. For custom surfaces \
-                use x/y in the visible window's screenshot (from_zoom:true for zoom pixels). Choose \
-                exactly one addressing mode. Window scope requires pid. Desktop scope omits it.\n\
-                \n\
-                Try background first. Pixel clicks try UIA Invoke before PostMessage. If neither can \
-                deliver, background_unavailable signals that foreground input may be needed. Foreground \
-                clicks can take focus. debug_image_out is unsupported.".into(),
-            input_schema: json!({
-                "type":"object","properties":{
-                    "session": cua_driver_core::tool_schema::session_schema(),
-                    "pid":{"type":"integer","description":"Target process ID for window scope. Optional with element_token (the token carries the pid). Omit with scope=desktop for screen-absolute coordinates from get_desktop_state."},
-                    "window_id":{"type":"integer","description":"HWND of the target window. Omit when element_token is supplied (the token carries it)."},
-                    "element_token": cua_driver_core::tool_schema::element_token_schema(),
-                    "action":{"type":"string","description":"Accessibility action for an element_token target. \"expand\" opens the element through UIA ExpandCollapsePattern, or clicks the dropdown half of an MSAA split button. Omit for the default invoke."},
-                    "capture_id":{"type":"string","minLength":1,"description":"Optional ID from get_window_state or get_desktop_state. When present, x and y are admitted against that exact capture and the ID is consumed before native dispatch."},
-                    "x":{"type":"number","description":"X in window-local screenshot pixels — same space as the PNG get_window_state returns. Must be provided together with y."},
-                    "y":{"type":"number","description":"Y in window-local screenshot pixels. Must be provided together with x."},
-                    "button": cua_driver_core::tool_schema::button_schema(),
-                    "count":{"type":"integer","minimum":1,"maximum":3,"description":"Click count — 1 (single), 2 (double), 3 (triple). Default 1."},
-                    "modifier": cua_driver_core::tool_schema::modifier_schema(),
-                    "from_zoom":{"type":"boolean","description":"When true, x and y are pixel coordinates in the last `zoom` image for this pid. The driver maps them back to window coords."},
-                    "scope":{"type":"string","enum":["window","desktop"],"default":"window","description":"Coordinate frame (default \"window\"). Pass \"desktop\" with x,y and no pid/window_id for a screen-absolute click in get_desktop_state coordinates."},
-                    "delivery_mode": crate::input::delivery::delivery_mode_schema()
-                },"additionalProperties":false
-            }),
-            read_only: false, destructive: true, idempotent: false, open_world: true,
-        })
-    }
-
-    async fn invoke(&self, args: Value) -> ToolResult {
+impl super::backend::Native {
+    pub(super) async fn deliver_click(
+        &self,
+        input: cua_driver_core::os_backend::Input<Self, cua_driver_core::os_backend::Click>,
+    ) -> ToolResult {
         use crate::input::delivery::{DeliveryMode, EventKind};
         use crate::uia::snapshot::SnapshotKind;
-        use cua_driver_core::tool_args::ArgsExt;
-        let cursor_key = resolve_cursor_key(&args);
-
-        // ── Window-less screen-absolute branch (desktop target) ───────────────
-        // When the caller gives x,y with NO pid/window_id, treat x,y as TRUE
-        // SCREEN pixels only for an explicit desktop target.
-        let has_pid = args.get("pid").map(|v| !v.is_null()).unwrap_or(false);
-        let has_window_id = args.get("window_id").map(|v| !v.is_null()).unwrap_or(false);
-        let has_xy = args.get("x").map(|v| v.is_number()).unwrap_or(false)
-            && args.get("y").map(|v| v.is_number()).unwrap_or(false);
-        if !has_pid && !has_window_id && has_xy {
-            if !is_windowless_desktop_action(&args) {
-                return ToolResult::error(
-                    "click: x,y given with no pid/window_id requires scope=\"desktop\"; \
-                     use get_desktop_state to pick coordinates, or pass a pid/window_id.",
-                )
-                .with_structured(json!({
-                    "code": "desktop_coordinate_scope_required",
-                    "suggestion": "pass scope=desktop",
-                }));
-            }
-            let input = match parse_legacy_click_input(&args) {
-                Ok(input) => input,
-                Err(result) => return result,
-            };
-            let button = input
-                .button
-                .unwrap_or(ClickButton::Left)
-                .as_str()
-                .to_owned();
-            let count = input.count.unwrap_or(1) as usize;
-            if count == 0 {
-                return ToolResult::error("click.count must be at least 1.")
-                    .with_structured(json!({ "code": "invalid_arguments" }));
-            }
-            let modifiers: Vec<String> = args.str_array("modifier");
+        use cua_driver_core::os_backend::{Click, Input};
+        let Input {
+            call,
+            desktop,
+            pid,
+            window_id,
+            element: resolved,
+            point,
+            action:
+                Click {
+                    button,
+                    count,
+                    modifiers,
+                    action,
+                    ..
+                },
+        } = input;
+        let delivery = call.delivery;
+        let cursor_key = resolve_cursor_key(&call);
+        if desktop {
+            let (x, y) = point.expect("desktop click requires a point");
             let capture_point = match self.state.capture_bridge.as_ref() {
                 Some(bridge) => match bridge.admit_click(
-                    &args,
+                    &call,
                     crate::capture_admission::WindowsCaptureTarget::PrimaryDesktop,
-                    input.x,
-                    input.y,
+                    x,
+                    y,
                 ) {
                     Ok(point) => point,
                     Err(error) => return capture_admission_refusal(error),
                 },
-                None if args.get("capture_id").is_some() => {
+                None if call.capture_id.is_some() => {
                     return capture_admission_refusal(anyhow::anyhow!(
                         "capture service is unavailable"
                     ))
@@ -629,7 +588,7 @@ impl Tool for ClickTool {
                         Err(error) => return capture_admission_refusal(error),
                     }
                 }
-                None => (input.x as i32, input.y as i32),
+                None => (x as i32, y as i32),
             };
 
             // Resolve the application window before moving the agent cursor.
@@ -654,7 +613,7 @@ impl Tool for ClickTool {
             let hwnd_u = root.0 as u64;
 
             // Animate the agent cursor to the screen point, then click.
-            overlay_glide_to(&cursor_key, sx as f64, sy as f64).await;
+            overlay_glide_to(&cursor_key, sx as f64, sy as f64, None);
             crate::overlay::send_command(
                 cursor_key.clone(),
                 cursor_overlay::OverlayCommand::ClickPulse {
@@ -664,8 +623,9 @@ impl Tool for ClickTool {
             );
 
             // Click the HWND that owned the pixel before the driver overlay
-            // moved there. The active SendInput path performs the foreground
-            // swap and UIPI checks needed for Chromium and retained-mode apps.
+            // moved there. The desktop SendInput path keeps the UIPI check but
+            // does not activate or restack the window: Windows routes the point
+            // and owns any focus change, as it does for a physical click.
             let send_result = spawn_blocking(move || -> anyhow::Result<u64> {
                 let mod_refs: Vec<&str> = modifiers.iter().map(String::as_str).collect();
                 crate::input::send_click_synthesized_desktop_mods(
@@ -692,47 +652,16 @@ impl Tool for ClickTool {
                     // SendInput dispatched but is not driver-verifiable (no read-back).
                     .with_structured(json!({ "path": "pixel", "verified": false, "effect": "unverifiable" }))
                 }
-                Ok(Err(e)) => ToolResult::error(e.to_string()),
+                Ok(Err(e)) => foreground_input_error(e, hwnd_u),
                 Err(e) => ToolResult::error(format!("Task error: {e}")),
             };
         }
 
-        let pid = match args.require_u32("pid") {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
-        let resolved = match self.state.snapshots.resolve(pid as i32, &args) {
-            Ok(r) => r,
-            Err(e) => return e,
-        };
-        let (elem_idx, hwnd_opt, admitted) = resolved.into_parts(args.opt_u64("window_id"));
+        let (elem_idx, hwnd_opt, admitted) = resolved.into_parts(window_id);
         if let Some(refusal) = super::impl_::refuse_if_disabled(pid, &admitted, "click").await {
             return refusal;
         }
-        let x = args.opt_f64("x");
-        let y = args.opt_f64("y");
-        // Surface 5: explicit rejection of unknown buttons so a typo doesn't fall
-        // through to the SendInput `_ => MOUSEEVENTF_LEFTDOWN/UP` default and
-        // silently emit a left-click. Empty / missing keeps back-compat.
-        let button_raw = args.str_or("button", "left").to_lowercase();
-        if !matches!(button_raw.as_str(), "" | "left" | "right" | "middle") {
-            return ToolResult::error(format!(
-                "click: unknown button \"{button_raw}\" — expected one of left, right, middle."
-            ));
-        }
-        let button = if button_raw.is_empty() {
-            "left".to_string()
-        } else {
-            button_raw
-        };
-        let count = args.u64_or("count", 1) as usize;
-        // macOS click `modifier` surface: held keys (cmd/shift/option/ctrl). Only
-        // the SendInput rung (delivery_mode:"foreground" pixel tap, and the
-        // window-less desktop-scope click above) can hold them; the background
-        // UIA-Invoke / PostMessage rungs have no keyboard state to carry them, so
-        // a modifier passed to a background click is necessarily ignored there.
-        let modifiers: Vec<String> = args.str_array("modifier");
-        let delivery = DeliveryMode::from_args(&args);
+        let (x, y) = point.unzip();
         if !modifiers.is_empty() && delivery != DeliveryMode::Foreground {
             return ToolResult::error(
                 "click modifiers require delivery_mode:\"foreground\" on Windows; UIA and \
@@ -753,10 +682,7 @@ impl Tool for ClickTool {
         // half) instead of the center (press half). Defaults to first
         // action in the element's `actions=[...]` list, which preserves
         // existing semantics for UIA elements.
-        let action_req = args
-            .get("action")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
+        let expand = action == "expand";
 
         // Resolve HWND: explicit, or auto from pid.
         let hwnd = match hwnd_opt {
@@ -781,15 +707,10 @@ impl Tool for ClickTool {
                 }
             }
         };
-        let capture_point = if args.get("capture_id").is_some() {
-            if elem_idx.is_some()
-                || x.is_none()
-                || y.is_none()
-                || hwnd_opt.is_none()
-                || args.get("from_zoom").and_then(Value::as_bool) == Some(true)
-            {
+        let capture_point = if call.capture_id.is_some() {
+            if elem_idx.is_some() || x.is_none() || y.is_none() || hwnd_opt.is_none() {
                 return capture_admission_refusal(anyhow::anyhow!(
-                    "capture_id requires x, y, and an exact window_id; element and zoom coordinates are not capture-bound"
+                    "capture_id requires x, y, and an exact window_id; element actions are not capture-bound"
                 ));
             }
             let Some(bridge) = &self.state.capture_bridge else {
@@ -798,7 +719,7 @@ impl Tool for ClickTool {
                 ));
             };
             match bridge.admit_click(
-                &args,
+                &call,
                 crate::capture_admission::WindowsCaptureTarget::Window {
                     pid,
                     window_id: hwnd,
@@ -844,7 +765,7 @@ impl Tool for ClickTool {
                 const ROLE_BUTTONMENU: i32 = 0x39;
                 const ROLE_BUTTONDROPDOWNGRID: i32 = 0x3A;
                 const ROLE_SPLITBUTTON: i32 = 0x3E;
-                let want_expand = action_req.as_deref() == Some("expand");
+                let want_expand = expand;
                 let is_dropdown_role = matches!(
                     role,
                     Some(
@@ -899,13 +820,12 @@ impl Tool for ClickTool {
                     }
                 }
                 pin_overlay_above(&cursor_key, hwnd);
-                overlay_glide_to_target(
+                overlay_glide_to(
                     &cursor_key,
                     tx as f64,
                     ty as f64,
                     element_target_rect(admitted.as_ref(), (0, 0)),
-                )
-                .await;
+                );
                 if let Some(refusal) =
                     super::impl_::refuse_blocked_window(pid, hwnd, admitted.as_ref(), "click")
                 {
@@ -946,7 +866,7 @@ impl Tool for ClickTool {
                     .with_structured(
                         json!({ "path": "msaa", "verified": false, "effect": "unverifiable" }),
                     ),
-                    Ok(Err(e)) => ToolResult::error(e.to_string()),
+                    Ok(Err(e)) => foreground_input_error(e, hwnd),
                     Err(e) => ToolResult::error(format!("Task error: {e}")),
                 };
             }
@@ -968,13 +888,12 @@ impl Tool for ClickTool {
             // from an off-screen button.
             // Step 2: pin overlay to target window, then animate to screen coords.
             pin_overlay_above(&cursor_key, hwnd);
-            overlay_glide_to_target(
+            overlay_glide_to(
                 &cursor_key,
                 cx as f64,
                 cy as f64,
                 element_target_rect(admitted.as_ref(), (0, 0)),
-            )
-            .await;
+            );
             if let Some(refusal) =
                 super::impl_::refuse_blocked_window(pid, hwnd, admitted.as_ref(), "click")
             {
@@ -995,7 +914,7 @@ impl Tool for ClickTool {
             // even when foreground delivery was allowed; this reliably opens
             // WPF/WinUI menus and tree nodes whose visual click target is
             // transient or scroll-adjusted.
-            if action_req.as_deref() == Some("expand") {
+            if expand {
                 let expand = spawn_blocking({
                     let admitted = admitted.clone();
                     move || -> anyhow::Result<()> {
@@ -1112,7 +1031,7 @@ impl Tool for ClickTool {
                         "✅ Performed SendInput click on [{idx}] at screen ({cx},{cy}) (delivery_mode:foreground)."
                     ))
                     .with_structured(json!({ "path": "pixel", "verified": false, "effect": "unverifiable" })),
-                    Ok(Err(e)) => ToolResult::error(e.to_string()),
+                    Ok(Err(e)) => foreground_input_error(e, hwnd),
                     Err(e) => ToolResult::error(format!("Task error: {e}")),
                 };
             }
@@ -1335,39 +1254,12 @@ impl Tool for ClickTool {
                 Ok(Err(error)) => ToolResult::error(error.to_string()),
                 Err(error) => ToolResult::error(format!("Task error: {error}")),
             }
-        } else if let (Some(mut px), Some(mut py)) = (x, y) {
-            let from_zoom = args
-                .get("from_zoom")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            if let Some((mapped_x, mapped_y)) = capture_point {
-                let (mapped_x, mapped_y) =
-                    match crate::capture_admission::round_action_point(mapped_x, mapped_y) {
-                        Ok(point) => point,
-                        Err(error) => return capture_admission_refusal(error),
-                    };
-                px = f64::from(mapped_x);
-                py = f64::from(mapped_y);
-            } else if from_zoom {
-                match self.state.zoom_context(&args, pid, Some(hwnd)) {
-                    Ok(ctx) => {
-                        let (wx, wy) = ctx.zoom_to_window(px, py);
-                        px = wx;
-                        py = wy;
-                    }
-                    Err(refusal) => return refusal,
-                }
-            } else if !args.bool_or("_native_coordinates", false) {
-                let ratio = match screenshot_scale(&self.state, &args, pid, Some(hwnd)) {
-                    Ok(ratio) => ratio,
-                    Err(refusal) => return refusal,
-                };
-                px *= ratio;
-                py *= ratio;
-            }
-            // px/py are bitmap pixels — see `bitmap_to_screen` for the
-            // mapping (DWM-frame top-left + 1-px inset, NOT ClientToScreen).
-            let (sx_i, sy_i) = bitmap_to_screen(hwnd, px as i32, py as i32);
+        } else {
+            let (x, y) = point.expect("a click has an element or a point");
+            let (sx_i, sy_i) = match self.window_point(&call, pid, hwnd, (x, y), capture_point) {
+                Ok(point) => point,
+                Err(refusal) => return refusal,
+            };
             let (sx, sy) = (sx_i as f64, sy_i as f64);
             if let Some(refusal) =
                 prepare_pixel_click(pid, hwnd, &cursor_key, (sx_i, sy_i), "click").await
@@ -1436,7 +1328,7 @@ impl Tool for ClickTool {
                         ))
                         .with_structured(json!({ "path": "pixel", "verified": false, "effect": "unverifiable" }))
                     }
-                    Ok(Err(e)) => ToolResult::error(e.to_string()),
+                    Ok(Err(e)) => foreground_input_error(e, hwnd),
                     Err(e) => ToolResult::error(format!("Task error: {e}")),
                 };
             }
@@ -1587,9 +1479,6 @@ impl Tool for ClickTool {
                 Ok(Err(e)) => ToolResult::error(e.to_string()),
                 Err(e) => ToolResult::error(format!("Task error: {e}")),
             }
-        } else {
-            // Match Swift's error wording for the missing-target case.
-            ToolResult::error("Provide element_token or (x, y) to address the click target.")
         }
     }
 }
@@ -1822,7 +1711,6 @@ mod background_element_click_record_tests {
 
 #[cfg(test)]
 mod click_capture_id_schema_tests {
-    use super::ClickTool;
     use cua_driver_core::tool::Tool;
 
     /// The portable click contract pins `button` and the other accepted
@@ -1830,9 +1718,7 @@ mod click_capture_id_schema_tests {
     /// allows, so the non-empty bound is pinned here.
     #[test]
     fn schema_requires_non_empty_capture_id() {
-        let tool = ClickTool {
-            state: super::ToolState::new(None),
-        };
+        let tool = super::ToolState::new(None).tool(cua_driver_core::os_backend::Operation::Click);
         let d = tool.def();
         let props = d.input_schema.get("properties").expect("properties");
         let capture_id = props.get("capture_id").expect("capture_id field present");

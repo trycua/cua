@@ -36,16 +36,6 @@ pub fn session_schema() -> Value {
     })
 }
 
-/// Canonical lifecycle guidance plus a tool-specific ownership or precedence note.
-pub fn session_schema_with(note: &str) -> Value {
-    let mut schema = session_schema();
-    schema["description"] = Value::String(format!(
-        "{} {note}",
-        cua_driver_contract::MULTI_CALL_SESSION_DESCRIPTION
-    ));
-    schema
-}
-
 /// `delivery_mode` — the best-effort-background ladder rung. The prose varies by
 /// tool (the surface it injects through differs), so callers may pass their own
 /// `description`; the shape is fixed here.
@@ -77,6 +67,15 @@ pub fn button_schema() -> Value {
         "type": "string",
         "enum": ["left", "right", "middle"],
         "description": "Mouse button. Default \"left\"."
+    })
+}
+
+/// A buttonless click moves the cursor without pressing or releasing.
+pub fn click_button_schema() -> Value {
+    json!({
+        "type": "string",
+        "enum": ["left", "right", "middle", "none"],
+        "description": "Default left. Use right for a context menu or none to hover at x/y without pressing. A window target uses screenshot pixels. With no target only the agent cursor moves. Explicit desktop scope moves the real pointer."
     })
 }
 
@@ -123,7 +122,7 @@ fn window_timeout_schema(default: u64) -> Value {
         "default": default,
         "description": format!(
             "Tree walk budget in ms (default {default}, configurable via get_window_state.timeout_ms). \
-             Linux allows 2000 ms on the first read if unset. On timeout the tree is partial \
+             Linux allows 2000 ms on the first read (4000 ms for Chromium/Electron) if unset. On timeout the tree is partial \
              (truncated:true, elements_complete:false). Raise the budget or narrow the read."
         )
     })
@@ -138,18 +137,27 @@ pub fn refresh_window_timeout(schema: &mut Value) {
     }
 }
 
-/// Shared `get_desktop_state.max_image_dimension`: an opt-in long-edge cap
-/// whose downsizing is mapped back for later desktop-scope actions
+pub fn desktop_metadata_schema() -> Value {
+    json!({
+        "type":"string", "enum":["display","pointer"],
+        "description":"Read only display dimensions and scale, or OS pointer position. No screenshot is taken. Omit screenshot options."
+    })
+}
+
+/// Shared `get_desktop_state.max_image_dimension`: a long-edge cap whose
+/// downsizing is mapped back for later desktop-scope actions
 /// (`crate::desktop_capture_scale`) and by the capture's `capture_id`.
 pub fn desktop_max_image_dimension_schema() -> Value {
     json!({
         "type": "integer",
         "minimum": 0,
         "description": "Optional long-edge cap for the returned PNG, in pixels (aspect ratio \
-            preserved). Omitted or 0 returns the full-size capture. When the cap downsizes \
-            the image, the response reports `screenshot_original_width/height`, and x/y read \
-            off it for this session's later scope:\"desktop\" actions (or passed with its \
-            `capture_id`) are mapped back to the full-size frame automatically."
+            preserved). Pass 0 for full-size native capture. When omitted, macOS uses the \
+            configured default (1366 unless changed via config), while Linux and Windows \
+            return the full-size capture. When the cap downsizes the image, the response \
+            reports `screenshot_original_width/height`, and x/y read off it for this \
+            session's later scope:\"desktop\" actions (or passed with its `capture_id`) \
+            are mapped back to the full-size frame automatically."
     })
 }
 
@@ -162,17 +170,62 @@ pub fn resolve_timeout_ms(value: Option<&Value>) -> u64 {
         .unwrap_or(TIMEOUT_MS_DEFAULT)
 }
 
+/// Default and bounds for the per-call macOS window-capture deadline
+/// (`capture_timeout_ms`) on `get_window_state`.
+pub const CAPTURE_TIMEOUT_MS_DEFAULT: u64 = 5_000;
+pub const CAPTURE_TIMEOUT_MS_MIN: u64 = 500;
+pub const CAPTURE_TIMEOUT_MS_MAX: u64 = 30_000;
+
+/// Schema for `get_window_state.capture_timeout_ms` on macOS: one monotonic
+/// wall-clock deadline covering the entire screenshot attempt across all
+/// capture backends.
+pub fn capture_timeout_ms_schema() -> Value {
+    json!({
+        "type": "integer",
+        "minimum": CAPTURE_TIMEOUT_MS_MIN,
+        "maximum": CAPTURE_TIMEOUT_MS_MAX,
+        "default": CAPTURE_TIMEOUT_MS_DEFAULT,
+        "description": format!(
+            "Unified screenshot capture deadline in ms covering every capture backend \
+             (default {CAPTURE_TIMEOUT_MS_DEFAULT}, allowed {CAPTURE_TIMEOUT_MS_MIN}-{CAPTURE_TIMEOUT_MS_MAX}). \
+             On expiry the accessibility tree is returned without an image \
+             (screenshot_error.code \"px_capture_unavailable\", capture_timed_out: true)."
+        )
+    })
+}
+
+/// Parse a caller-supplied `capture_timeout_ms`, returning the default when
+/// absent or null and rejecting non-integers or values outside the allowed
+/// range.
+pub fn parse_capture_timeout_ms(value: Option<&Value>) -> Result<u64, String> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(CAPTURE_TIMEOUT_MS_DEFAULT);
+    };
+    let invalid = || {
+        format!(
+            "get_window_state.capture_timeout_ms must be an integer from \
+             {CAPTURE_TIMEOUT_MS_MIN} through {CAPTURE_TIMEOUT_MS_MAX}."
+        )
+    };
+    let ms = value.as_u64().ok_or_else(invalid)?;
+    if !(CAPTURE_TIMEOUT_MS_MIN..=CAPTURE_TIMEOUT_MS_MAX).contains(&ms) {
+        return Err(invalid());
+    }
+    Ok(ms)
+}
+
 // ── The gate ─────────────────────────────────────────────────────────────────
 
 /// The canonical *shape* of each shared param (description stripped). `None` for
 /// any param name that is not part of the shared, cross-platform contract —
 /// genuinely platform-specific params (`bundle_id`, `aumid`, …) are simply not
 /// listed and the gate ignores them.
-fn shared_param_canonical(name: &str) -> Option<Value> {
+fn shared_param_canonical(tool: &str, name: &str) -> Option<Value> {
     let v = match name {
         "session" => session_schema(),
         "delivery_mode" => delivery_mode_schema(),
         "modifier" => modifier_schema(),
+        "button" if tool == "click" => click_button_schema(),
         "button" => button_schema(),
         "scope" => scope_schema(),
         "element_token" => element_token_schema(),
@@ -192,12 +245,8 @@ fn required_canonical(tool: &str) -> Option<&'static [&'static str]> {
         // `pid` is conditionally required (validated in code: needed unless a
         // windowless desktop-scope call), so it is intentionally NOT pinned here.
         "click" => &[],
-        // An element_token carries its own pid, so element-addressed tools
-        // never require `pid` in the schema (validated in code for x/y).
-        "double_click" | "right_click" => &[],
         "set_value" => &["value"],
         "scroll" => &["direction"],
-        "zoom" => &["window_id", "x1", "y1", "x2", "y2"],
         _ => return None,
     })
 }
@@ -229,10 +278,7 @@ fn session_guidance_is_exempt(tool_name: &str) -> bool {
             | "end_session"
             | "get_session"
             | "list_sessions"
-            | "set_agent_cursor_enabled"
-            | "set_agent_cursor_motion"
-            | "set_agent_cursor_theme"
-            | "set_agent_cursor_badge"
+            | "set_agent_cursor"
             | "get_agent_cursor_state"
     )
 }
@@ -257,7 +303,7 @@ pub fn shared_schema_violations(tool_name: &str, input_schema: &Value) -> Vec<St
     // 1. Every declared param that IS a shared param must match the canon shape.
     if let Some(props) = input_schema.get("properties").and_then(|p| p.as_object()) {
         for (pname, pschema) in props {
-            if let Some(canon) = shared_param_canonical(pname) {
+            if let Some(canon) = shared_param_canonical(tool_name, pname) {
                 let got = structural(pschema);
                 if got != canon {
                     violations.push(format!(
@@ -315,6 +361,9 @@ mod tests {
         assert_eq!(resolve_timeout_ms(Some(&json!(10_000_000))), TIMEOUT_MS_MAX);
         let schema = timeout_ms_schema();
         assert_eq!(schema["default"], TIMEOUT_MS_DEFAULT);
+        assert!(schema["description"].as_str().is_some_and(
+            |d| d.contains("2000 ms on the first read (4000 ms for Chromium/Electron)")
+        ));
         assert!(shared_schema_violations(
             "get_window_state",
             &json!({"type":"object","properties":{"timeout_ms": schema}})
@@ -399,18 +448,12 @@ mod tests {
 
     #[test]
     fn element_token_tools_must_not_require_pid() {
-        for (tool_name, required) in [
-            ("double_click", json!(["pid"])),
-            ("right_click", json!(["pid"])),
-            ("set_value", json!(["pid", "value"])),
-        ] {
-            let tool = json!({ "type": "object", "required": required, "properties": {} });
-            let v = shared_schema_violations(tool_name, &tool);
-            assert!(
-                v.iter().any(|s| s.contains("required")),
-                "{tool_name}: {v:?}"
-            );
-        }
+        let invalid = json!({ "type": "object", "required": ["pid", "value"], "properties": {} });
+        let violations = shared_schema_violations("set_value", &invalid);
+        assert!(
+            violations.iter().any(|s| s.contains("required")),
+            "{violations:?}"
+        );
         let set_value = json!({ "type": "object", "required": ["value"], "properties": {} });
         assert!(shared_schema_violations("set_value", &set_value).is_empty());
     }
@@ -457,5 +500,38 @@ mod tests {
             violations.iter().any(|item| item.contains("element_token")),
             "element_token pattern drift must be flagged: {violations:?}"
         );
+    }
+
+    #[test]
+    fn parse_capture_timeout_ms_enforces_default_and_bounds() {
+        assert_eq!(
+            parse_capture_timeout_ms(None).unwrap(),
+            CAPTURE_TIMEOUT_MS_DEFAULT
+        );
+        assert_eq!(
+            parse_capture_timeout_ms(Some(&Value::Null)).unwrap(),
+            CAPTURE_TIMEOUT_MS_DEFAULT
+        );
+        assert_eq!(
+            parse_capture_timeout_ms(Some(&json!(CAPTURE_TIMEOUT_MS_MIN))).unwrap(),
+            CAPTURE_TIMEOUT_MS_MIN
+        );
+        assert_eq!(
+            parse_capture_timeout_ms(Some(&json!(CAPTURE_TIMEOUT_MS_MAX))).unwrap(),
+            CAPTURE_TIMEOUT_MS_MAX
+        );
+        assert_eq!(parse_capture_timeout_ms(Some(&json!(2500))).unwrap(), 2500);
+        for bad in [
+            json!(0),
+            json!(499),
+            json!(30_001),
+            json!(-100),
+            json!(1500.5),
+            json!("5000"),
+            json!(true),
+        ] {
+            let err = parse_capture_timeout_ms(Some(&bad)).unwrap_err();
+            assert!(err.contains("capture_timeout_ms"), "{bad}: {err}");
+        }
     }
 }

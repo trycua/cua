@@ -83,7 +83,7 @@ or `fixed` (`glideDurationMs`, 1430 ms when 0). `relaxed`, `steady` and `calm`
 keep the style's timing with a 450, 600 or 750 ms floor and a sine ease;
 `deliberate` is `400 + 120 log2(D / W + 1)` ms, 450 to 1300 ms. The other knobs (`arcSize`,
 `arcFlow`, `startHandle`, `endHandle`, `spring`, `turnRadius`) match Cua
-Driver's `set_agent_cursor_motion`.
+Driver's `set_agent_cursor`.
 
 ## Design your own motion
 
@@ -121,7 +121,7 @@ const trajectory = planSpec(spec, { from: { x: 100, y: 500 }, to: { x: 900, y: 2
 
 Custom specs play in your renderer. Cua Driver takes one of the six styles;
 `driverSnippets(params)` returns the matching `cua-driver config set` and
-`cua-driver cursor motion` commands and the `set_agent_cursor_motion`
+`cua-driver cursor motion` commands and the `set_agent_cursor`
 arguments.
 
 ## Playground

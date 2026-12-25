@@ -98,7 +98,8 @@ and rotates the token.
 | `--remote` | When sign-in is needed, print a sign-in code to approve in a browser on another computer (for example over SSH). The account session is not saved. Cannot be combined with `--direct`. |
 | `--direct ip:port` | Serve on your LAN (or a forwarded port) with a local env token instead of the relay. No account needed. |
 | `--relay URL` | Use a different relay (`CUA_RELAY_URL`). The default is `https://relay.cua.ai`. |
-| `--name NAME` | Display name (default: host name). |
+| `--name NAME` | Display name for this computer in Cua Spaces (default: this computer's name, or its current name when already set up). Sets this machine's own identity on the relay, not a remote computer or Space. |
+| `--rename` | Allow `--name` to rename this computer when it is already set up with a different display name. Without it, setup refuses to change an existing host's name. |
 | `--allow ACCOUNT` | Also allow this account (id or email). Repeatable. |
 | `--runner KIND` | `auto`, `systemd`, `launchd`, `windows-task` or `process`. On Linux, `auto` uses systemd when it is running, otherwise `process`. |
 | `--share desktop\|spaces\|both\|none` | What this computer shares: `desktop` (this desktop only), `spaces` (create Spaces for your computers and keep its own desktop private; see [Use a spare Mac to host Spaces](#use-a-spare-mac-to-host-spaces)), `both`, or `none` (refused: there is nothing to share). Without it the desktop is shared, and a computer set up for the first time also provides Spaces; a computer set up before keeps its setting. `cua host config` changes it later. |
@@ -260,7 +261,10 @@ On the spare Mac:
 cua host setup --share spaces --name "Mac mini (spare)"
 ```
 
-`--share spaces` shares no desktop and provides Spaces. Setup joins
+`--share spaces` shares no desktop and provides Spaces. Run this command on the
+spare Mac itself, not on your controller laptop: `--name` names the computer
+where the command runs, and if that computer is already set up under another
+name, `cua host setup` refuses to rename it unless you pass `--rename`. Setup joins
 the relay the way the steps above do. It signs you in for that one command and
 keeps no account session, only the computer's own token.
 

@@ -22,10 +22,7 @@
 //! reverse coupling from core into the platform crates.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Arc, Mutex, MutexGuard, OnceLock, PoisonError,
-};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_SESSION_IDLE_TTL: Duration = Duration::from_secs(5 * 60);
@@ -223,12 +220,55 @@ pub trait SessionObserver: Send + Sync + 'static {
 
 static SESSION_OBSERVER: OnceLock<Arc<dyn SessionObserver>> = OnceLock::new();
 type CursorOutcomeReader = Arc<dyn Fn(&str) -> CursorOutcomeObservation + Send + Sync>;
-static CURSOR_OUTCOME_READERS: OnceLock<Mutex<HashMap<u64, CursorOutcomeReader>>> = OnceLock::new();
-static NEXT_CURSOR_OUTCOME_READER_ID: AtomicU64 = AtomicU64::new(1);
 type RecordingStateReader = Arc<dyn Fn(&str) -> bool + Send + Sync>;
-static RECORDING_STATE_READERS: OnceLock<Mutex<HashMap<u64, RecordingStateReader>>> =
-    OnceLock::new();
-static NEXT_RECORDING_STATE_READER_ID: AtomicU64 = AtomicU64::new(1);
+static CURSOR_OUTCOME_READERS: Hooks<CursorOutcomeReader> = Hooks::new();
+static RECORDING_STATE_READERS: Hooks<RecordingStateReader> = Hooks::new();
+static SESSION_END_HOOKS: Hooks<RegisteredSessionEndHook> = Hooks::new();
+static SESSION_REVIVE_HOOKS: Hooks<SessionReviveHook> = Hooks::new();
+
+/// Process-wide callbacks in the order they were registered, and the id of
+/// the last one.
+struct Hooks<T>(Mutex<(u64, Vec<(u64, T)>)>);
+
+impl<T: Clone> Hooks<T> {
+    const fn new() -> Self {
+        Self(Mutex::new((0, Vec::new())))
+    }
+
+    fn add(&self, hook: T, remove: fn(u64)) -> HookRegistration {
+        let mut hooks = self.0.lock().unwrap();
+        hooks.0 += 1;
+        let id = hooks.0;
+        hooks.1.push((id, hook));
+        HookRegistration { id, remove }
+    }
+
+    fn remove(&self, id: u64) {
+        self.0.lock().unwrap().1.retain(|(hook, _)| *hook != id);
+    }
+
+    fn all(&self) -> Vec<(u64, T)> {
+        self.0.lock().unwrap().1.clone()
+    }
+
+    fn clear(&self) {
+        self.0.lock().unwrap().1 = Vec::new();
+    }
+}
+
+/// Keeps one process-wide callback registered; dropping it removes the
+/// callback, so create/shutdown cycles never accumulate stale ones.
+#[must_use]
+pub struct HookRegistration {
+    id: u64,
+    remove: fn(u64),
+}
+
+impl Drop for HookRegistration {
+    fn drop(&mut self) {
+        (self.remove)(self.id);
+    }
+}
 
 pub fn set_session_observer(observer: Arc<dyn SessionObserver>) -> bool {
     SESSION_OBSERVER.set(observer).is_ok()
@@ -237,86 +277,22 @@ pub fn set_session_observer(observer: Arc<dyn SessionObserver>) -> bool {
 /// Register the platform's bounded cursor-state reader. The raw session key is
 /// used only for the synchronous process-local lookup; the callback returns a
 /// struct that cannot contain raw cursor values.
-pub fn set_cursor_outcome_reader(reader: CursorOutcomeReader) -> bool {
-    CURSOR_OUTCOME_READERS
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap()
-        .insert(0, reader);
-    true
+pub fn register_scoped_cursor_outcome_reader(reader: CursorOutcomeReader) -> HookRegistration {
+    CURSOR_OUTCOME_READERS.add(reader, |id| CURSOR_OUTCOME_READERS.remove(id))
 }
 
-pub fn register_scoped_cursor_outcome_reader(
-    reader: CursorOutcomeReader,
-) -> CursorOutcomeReaderRegistration {
-    let id = NEXT_CURSOR_OUTCOME_READER_ID.fetch_add(1, Ordering::Relaxed);
-    CURSOR_OUTCOME_READERS
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap()
-        .insert(id, reader);
-    CursorOutcomeReaderRegistration { id }
-}
-
-pub struct CursorOutcomeReaderRegistration {
-    id: u64,
-}
-
-impl Drop for CursorOutcomeReaderRegistration {
-    fn drop(&mut self) {
-        if let Some(readers) = CURSOR_OUTCOME_READERS.get() {
-            readers.lock().unwrap().remove(&self.id);
-        }
-    }
-}
-
-pub fn register_scoped_recording_state_reader(
-    reader: RecordingStateReader,
-) -> RecordingStateReaderRegistration {
-    let id = NEXT_RECORDING_STATE_READER_ID.fetch_add(1, Ordering::Relaxed);
-    RECORDING_STATE_READERS
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap()
-        .insert(id, reader);
-    RecordingStateReaderRegistration { id }
-}
-
-pub struct RecordingStateReaderRegistration {
-    id: u64,
-}
-
-impl Drop for RecordingStateReaderRegistration {
-    fn drop(&mut self) {
-        if let Some(readers) = RECORDING_STATE_READERS.get() {
-            readers.lock().unwrap().remove(&self.id);
-        }
-    }
+pub fn register_scoped_recording_state_reader(reader: RecordingStateReader) -> HookRegistration {
+    RECORDING_STATE_READERS.add(reader, |id| RECORDING_STATE_READERS.remove(id))
 }
 
 pub fn cursor_visible(session_id: &str) -> bool {
-    CURSOR_OUTCOME_READERS
-        .get()
-        .map(|readers| {
-            readers.lock().unwrap().values().any(|reader| {
-                let outcome = reader(session_id);
-                outcome.visible
-            })
-        })
-        .unwrap_or(false)
+    let readers = CURSOR_OUTCOME_READERS.all();
+    readers.iter().any(|(_, read)| read(session_id).visible)
 }
 
 pub fn recording_active(session_id: &str) -> bool {
-    RECORDING_STATE_READERS
-        .get()
-        .map(|readers| {
-            readers
-                .lock()
-                .unwrap()
-                .values()
-                .any(|reader| reader(session_id))
-        })
-        .unwrap_or(false)
+    let readers = RECORDING_STATE_READERS.all();
+    readers.iter().any(|(_, read)| read(session_id))
 }
 
 /// Private per-call context. The raw caller session id never crosses into a
@@ -342,11 +318,6 @@ impl SessionToolContext {
         }
     }
 }
-
-static SESSION_END_HOOKS: OnceLock<Mutex<HashMap<u64, RegisteredSessionEndHook>>> = OnceLock::new();
-static NEXT_SESSION_END_HOOK_ID: AtomicU64 = AtomicU64::new(1);
-static SESSION_REVIVE_HOOKS: OnceLock<Mutex<HashMap<u64, SessionReviveHook>>> = OnceLock::new();
-static NEXT_SESSION_REVIVE_HOOK_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Identity of one lifecycle episode. Every new episode of a session id,
 /// including a revival or a recreation by the owner's next call, gets a
@@ -1282,16 +1253,11 @@ pub fn end_sessions_for_owner(owner_transport: &str, reason: SessionEndReason) -
 /// change an ended episode in between; a claim that replaces one in the
 /// meantime leaves it live, and it is not forgotten.
 pub(crate) fn forget_released_tombstones() -> usize {
-    let registered = revive_hooks()
-        .lock()
-        .unwrap()
-        .values()
-        .cloned()
-        .collect::<Vec<_>>();
+    let registered = SESSION_REVIVE_HOOKS.all();
     let _ends = end_order();
     let candidates = lifecycle().released_tombstones(Instant::now());
     for id in &candidates {
-        for hook in &registered {
+        for (_, hook) in &registered {
             hook(id.as_str());
         }
     }
@@ -1394,10 +1360,7 @@ pub fn begin_tool_call_with_state(
     SESSION_OBSERVER.get().map(|_| SessionToolContext {
         session_id: session_id.to_owned(),
         transport,
-        computer_action: crate::server::is_computer_action(
-            tool_name,
-            crate::server::tool_operation(tool_name, Some(args)),
-        ),
+        computer_action: crate::server::is_computer_action(tool_name),
         capture_modality,
     })
 }
@@ -1431,9 +1394,7 @@ fn capture_modality_for(tool_name: &str, args: &serde_json::Value) -> Option<Cap
     }
     match tool_name {
         "get_window_state" => Some(CaptureModality::Window),
-        "get_desktop_state" | "get_screen_size" | "get_cursor_position" => {
-            Some(CaptureModality::Desktop)
-        }
+        "get_desktop_state" => Some(CaptureModality::Desktop),
         _ => None,
     }
 }
@@ -1445,14 +1406,6 @@ static END_ORDER: Mutex<()> = Mutex::new(());
 
 fn end_order() -> MutexGuard<'static, ()> {
     END_ORDER.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-fn hooks() -> &'static Mutex<HashMap<u64, RegisteredSessionEndHook>> {
-    SESSION_END_HOOKS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn revive_hooks() -> &'static Mutex<HashMap<u64, SessionReviveHook>> {
-    SESSION_REVIVE_HOOKS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// Terminally suspend authorization for one private runtime generation.
@@ -1503,7 +1456,7 @@ pub fn register_session_end_hook(hook: impl Fn(&str) + Send + Sync + 'static) {
 /// platform and browser hooks.
 pub fn register_scoped_session_end_hook(
     hook: impl Fn(&str) + Send + Sync + 'static,
-) -> SessionEndHookRegistration {
+) -> HookRegistration {
     register_scoped_fallible_session_end_hook("session_state", move |session_id| {
         hook(session_id);
         Ok(())
@@ -1515,26 +1468,12 @@ pub fn register_scoped_session_end_hook(
 pub fn register_scoped_fallible_session_end_hook(
     name: impl Into<String>,
     hook: impl Fn(&str) -> Result<(), String> + Send + Sync + 'static,
-) -> SessionEndHookRegistration {
-    let id = NEXT_SESSION_END_HOOK_ID.fetch_add(1, Ordering::Relaxed);
-    hooks().lock().unwrap().insert(
-        id,
-        RegisteredSessionEndHook {
-            name: name.into(),
-            callback: Arc::new(hook),
-        },
-    );
-    SessionEndHookRegistration { id }
-}
-
-pub struct SessionEndHookRegistration {
-    id: u64,
-}
-
-impl Drop for SessionEndHookRegistration {
-    fn drop(&mut self) {
-        hooks().lock().unwrap().remove(&self.id);
-    }
+) -> HookRegistration {
+    let hook = RegisteredSessionEndHook {
+        name: name.into(),
+        callback: Arc::new(hook),
+    };
+    SESSION_END_HOOKS.add(hook, |id| SESSION_END_HOOKS.remove(id))
 }
 
 /// Register a runtime-owned callback for a successful revival, and for an
@@ -1543,20 +1482,8 @@ impl Drop for SessionEndHookRegistration {
 /// the callback.
 pub fn register_scoped_session_revive_hook(
     hook: impl Fn(&str) + Send + Sync + 'static,
-) -> SessionReviveHookRegistration {
-    let id = NEXT_SESSION_REVIVE_HOOK_ID.fetch_add(1, Ordering::Relaxed);
-    revive_hooks().lock().unwrap().insert(id, Arc::new(hook));
-    SessionReviveHookRegistration { id }
-}
-
-pub struct SessionReviveHookRegistration {
-    id: u64,
-}
-
-impl Drop for SessionReviveHookRegistration {
-    fn drop(&mut self) {
-        revive_hooks().lock().unwrap().remove(&self.id);
-    }
+) -> HookRegistration {
+    SESSION_REVIVE_HOOKS.add(Arc::new(hook), |id| SESSION_REVIVE_HOOKS.remove(id))
 }
 
 /// owned by the same transport. Holding the end-order lock across callbacks
@@ -1564,19 +1491,14 @@ impl Drop for SessionReviveHookRegistration {
 /// late overlay resurrection. The lifecycle lock itself is released first,
 /// so a callback may still read session state.
 pub fn fire_session_revive_for_owner(session_id: &str, owner_transport: &str) -> bool {
-    let registered = revive_hooks()
-        .lock()
-        .unwrap()
-        .values()
-        .cloned()
-        .collect::<Vec<_>>();
+    let registered = SESSION_REVIVE_HOOKS.all();
     let _ends = end_order();
     if !lifecycle().episodes.get(session_id).is_some_and(|episode| {
         matches!(&episode.phase, EpisodePhase::Live(live) if live.owner_transport == owner_transport)
     }) {
         return false;
     }
-    for hook in registered {
+    for (_, hook) in registered {
         hook(session_id);
     }
     true
@@ -1584,33 +1506,17 @@ pub fn fire_session_revive_for_owner(session_id: &str, owner_transport: &str) ->
 
 #[doc(hidden)]
 pub fn session_end_hook_count() -> usize {
-    hooks().lock().unwrap().len()
+    SESSION_END_HOOKS.all().len()
 }
 
 /// Release process-global session storage after the standalone daemon has
 /// stopped all connection tasks and destroyed its only SDK runtime.
 #[doc(hidden)]
 pub fn release_process_state_for_shutdown() {
-    if let Some(readers) = CURSOR_OUTCOME_READERS.get() {
-        let mut readers = readers.lock().unwrap();
-        readers.clear();
-        readers.shrink_to_fit();
-    }
-    if let Some(readers) = RECORDING_STATE_READERS.get() {
-        let mut readers = readers.lock().unwrap();
-        readers.clear();
-        readers.shrink_to_fit();
-    }
-    if let Some(registered) = SESSION_END_HOOKS.get() {
-        let mut registered = registered.lock().unwrap();
-        registered.clear();
-        registered.shrink_to_fit();
-    }
-    if let Some(registered) = SESSION_REVIVE_HOOKS.get() {
-        let mut registered = registered.lock().unwrap();
-        registered.clear();
-        registered.shrink_to_fit();
-    }
+    CURSOR_OUTCOME_READERS.clear();
+    RECORDING_STATE_READERS.clear();
+    SESSION_END_HOOKS.clear();
+    SESSION_REVIVE_HOOKS.clear();
     if let Some(lifecycle) = LIFECYCLE.get() {
         let mut lifecycle = lifecycle.lock().unwrap_or_else(PoisonError::into_inner);
         // Episode ids stay monotonic for the life of the process.
@@ -1700,16 +1606,6 @@ fn mark_session_ended(
     if idle.is_some_and(|idle| !live.is_some_and(|live| idle.expired(live))) {
         return EndTransition::StillLive;
     }
-    let registered_hooks = || {
-        let mut registered = hooks()
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(id, hook)| (*id, hook.clone()))
-            .collect::<Vec<_>>();
-        registered.sort_by_key(|(id, _)| *id);
-        registered
-    };
     match episode {
         // A call admitted after the end released this lock owns the session
         // now; its guard drop finishes the end.
@@ -1737,7 +1633,7 @@ fn mark_session_ended(
                 EndTransition::Repeat
             };
             if transition == EndTransition::TerminalAfterIdle {
-                restart_cleanup(cleanup, reason, registered_hooks());
+                restart_cleanup(cleanup, reason, SESSION_END_HOOKS.all());
             }
             transition
         }
@@ -1759,7 +1655,7 @@ fn mark_session_ended(
                 EndedBy::TransportClosed
             };
             let mut cleanup = Cleanup::Done;
-            restart_cleanup(&mut cleanup, reason, registered_hooks());
+            restart_cleanup(&mut cleanup, reason, SESSION_END_HOOKS.all());
             lifecycle.episodes.insert(
                 session_id.to_owned(),
                 Episode {
@@ -2173,20 +2069,8 @@ fn finish_session_end(
         return transition;
     }
     let first_fire = transition == EndTransition::First;
-    let mut cursor_readers = CURSOR_OUTCOME_READERS
-        .get()
-        .map(|readers| {
-            readers
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|(id, reader)| (*id, reader.clone()))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    cursor_readers.sort_by_key(|(id, _)| *id);
     let mut fallback = None;
-    let cursor = cursor_readers.into_iter().find_map(|(_, reader)| {
+    let cursor = CURSOR_OUTCOME_READERS.all().iter().find_map(|(_, reader)| {
         let outcome = reader(session_id);
         if outcome.observed {
             Some(outcome)
@@ -2424,44 +2308,10 @@ mod tests {
     }
 
     #[test]
-    fn browser_mutations_are_computer_actions_but_reads_and_prepare_are_not() {
-        let args = serde_json::json!({"session": "test-session"});
-        for tool_name in [
-            "browser_navigate",
-            "browser_motion_policy",
-            "browser_click",
-            "browser_type",
-            "browser_set_input_files",
-            "browser_download",
-            "browser_pointer",
-        ] {
-            let operation = crate::server::tool_operation(tool_name, Some(&args));
-            assert!(
-                crate::server::is_computer_action(tool_name, operation),
-                "tool={tool_name}"
-            );
-        }
-        for tool_name in ["get_browser_state", "browser_prepare"] {
-            let operation = crate::server::tool_operation(tool_name, Some(&args));
-            assert!(
-                !crate::server::is_computer_action(tool_name, operation),
-                "tool={tool_name}"
-            );
-        }
-        for action in ["accept", "dismiss"] {
-            let args = serde_json::json!({"action": action});
-            let operation = crate::server::tool_operation("browser_dialog", Some(&args));
-            assert!(crate::server::is_computer_action(
-                "browser_dialog",
-                operation
-            ));
-        }
-        let inspect = serde_json::json!({"action": "inspect"});
-        let operation = crate::server::tool_operation("browser_dialog", Some(&inspect));
-        assert!(!crate::server::is_computer_action(
-            "browser_dialog",
-            operation
-        ));
+    fn cdp_counts_as_a_computer_action_but_binding_and_preparing_do_not() {
+        assert!(crate::server::is_computer_action("browser_cdp"));
+        assert!(!crate::server::is_computer_action("get_browser_state"));
+        assert!(!crate::server::is_computer_action("browser_prepare"));
     }
 
     #[test]
@@ -3921,11 +3771,11 @@ mod tests {
         assert!(pointer.computer_action);
 
         let page_write = begin_tool_call(
-            "browser_type",
+            "browser_cdp",
             &serde_json::json!({
                 "session": "test-action-page-write-CD34",
-                "mode": "insert_text",
-                "text": "not retained"
+                "method": "Input.insertText",
+                "params": {"text": "not retained"}
             }),
             true,
             SessionTransport::McpHttp,
@@ -3934,20 +3784,6 @@ mod tests {
         .unwrap();
         assert!(page_write.computer_action);
         assert!(!format!("{}", page_write.computer_action).contains("not retained"));
-
-        let page_read = begin_tool_call(
-            "page",
-            &serde_json::json!({
-                "session": "test-action-page-read-EF56",
-                "action": "query_dom",
-                "selector": "private selector"
-            }),
-            true,
-            SessionTransport::McpHttp,
-            SessionClientKind::Mcp,
-        )
-        .unwrap();
-        assert!(!page_read.computer_action);
 
         let state_read = begin_tool_call(
             "get_window_state",
@@ -3982,7 +3818,7 @@ mod tests {
     #[test]
     fn observer_distinguishes_explicit_idle_revival_and_control_cleanup() {
         let probe = probe_observer();
-        let _ = set_cursor_outcome_reader(Arc::new(|_| {
+        let _reader = register_scoped_cursor_outcome_reader(Arc::new(|_| {
             bounded_cursor_outcome(true, true, true, Some("cua.default"), false, 2)
         }));
         let explicit = "test-observer-explicit-IJ90";

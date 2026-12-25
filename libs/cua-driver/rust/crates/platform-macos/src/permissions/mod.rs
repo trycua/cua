@@ -33,9 +33,7 @@ pub mod panel;
 #[cfg(target_os = "macos")]
 pub(crate) mod settings_window;
 
-pub use gate::{
-    run_if_needed, run_if_needed_with_observer, GateOpts, GateProgress, MissingPermission,
-};
+pub use gate::{run_if_needed_with_observer, GateOpts, GateProgress, MissingPermission};
 pub use status::{current_status, PermissionsStatus};
 
 /// Crate-wide lock serializing tests that mutate process-global env vars.

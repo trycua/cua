@@ -80,7 +80,13 @@ fn is_a_client(active: &[Window], clients: &[Window]) -> Option<bool> {
 
 /// List top-level windows, optionally filtered by pid.
 pub fn list_windows(filter_pid: Option<u32>) -> Vec<WindowInfo> {
-    list_windows_inner(filter_pid).unwrap_or_default()
+    list_windows_checked(filter_pid).unwrap_or_default()
+}
+
+/// Fallible top-level window enumeration over X11, returning an error when
+/// connecting to the X server or querying its window list fails.
+pub fn list_windows_checked(filter_pid: Option<u32>) -> Result<Vec<WindowInfo>> {
+    list_windows_inner(filter_pid)
 }
 
 /// Launchers share the same native subscription as input. Only window
@@ -89,7 +95,11 @@ pub struct ClientListWatch(std::sync::atomic::AtomicU64);
 
 impl ClientListWatch {
     pub fn open() -> Option<Self> {
-        crate::input::focus_guard::events::start().ok()?;
+        if cua_driver_core::desktop_state::DesktopMode::foreground()
+            || !crate::input::focus_guard::events::start()
+        {
+            return None;
+        }
         Some(Self(
             cua_driver_core::desktop_state::desktop()
                 .snapshot()
@@ -451,7 +461,9 @@ pub fn set_window_frame(
 
     let requested = (x, y, width, height);
     let mut observed = None;
-    let deadline = crate::interaction::operation_deadline(std::time::Duration::from_millis(320));
+    let deadline = cua_driver_core::desktop_state::foreground::operation_deadline(
+        std::time::Duration::from_millis(320),
+    );
     for _ in 0..8 {
         observed = list_windows(Some(pid))
             .into_iter()

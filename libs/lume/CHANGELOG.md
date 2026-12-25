@@ -1,5 +1,41 @@
 # Changelog
 
+## [0.11.5](https://github.com/trycua/cua/compare/lume-v0.11.4...lume-v0.11.5) (2026-12-24)
+
+
+### Bug Fixes
+
+* **lume:** drop polling telemetry, deduplicate HTTP events, and persist daily cap ([#10329](https://github.com/trycua/cua/issues/10329)) ([0d9879d](https://github.com/trycua/cua/commit/0d9879dacc92584c9ae876e05c0543d934eba1c5))
+
+## [0.11.4](https://github.com/trycua/cua/compare/lume-v0.11.3...lume-v0.11.4) (2026-12-23)
+
+
+### Bug Fixes
+
+* **sandbox:** report Lume checkpoint creation time instead of call time ([#10209](https://github.com/trycua/cua/issues/10209)) ([14bf8a0](https://github.com/trycua/cua/commit/14bf8a0d0dafcde304d7d08ccedc9b13eeade3d3)), closes [#4954](https://github.com/trycua/cua/issues/4954)
+
+## [0.11.3](https://github.com/trycua/cua/compare/lume-v0.11.2...lume-v0.11.3) (2026-12-22)
+
+
+### Bug Fixes
+
+* **lume:** locate Recovery menus via OCR and pin English prev-lang:kbd ([#10155](https://github.com/trycua/cua/issues/10155)) ([7ff5ab2](https://github.com/trycua/cua/commit/7ff5ab2d36f8ff96c5dcecb26731760a5c91e950)), closes [#7525](https://github.com/trycua/cua/issues/7525)
+* **lume:** skip Setup Assistant across macOS builds and add SSH fallback ([#10156](https://github.com/trycua/cua/issues/10156)) ([b3da926](https://github.com/trycua/cua/commit/b3da926a09eba8d5ae4dbe4cb97c9ba9c1529803))
+
+## [0.11.2](https://github.com/trycua/cua/compare/lume-v0.11.1...lume-v0.11.2) (2026-12-22)
+
+
+### Bug Fixes
+
+* **lume:** report running when run lock is held without session marker ([#10091](https://github.com/trycua/cua/issues/10091)) ([5a11e3a](https://github.com/trycua/cua/commit/5a11e3add70d4b85a3dd5db0f4c3b3a992aefd4e)), closes [#9092](https://github.com/trycua/cua/issues/9092)
+
+## [0.11.1](https://github.com/trycua/cua/compare/lume-v0.11.0...lume-v0.11.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **lume:** drain SSH output before waiting for exit ([#10085](https://github.com/trycua/cua/issues/10085)) ([debd4a3](https://github.com/trycua/cua/commit/debd4a3d413849862ce588ae482a13bf866441de))
+
 ## [0.11.0](https://github.com/trycua/cua/compare/lume-v0.10.0...lume-v0.11.0) (2026-12-12)
 
 

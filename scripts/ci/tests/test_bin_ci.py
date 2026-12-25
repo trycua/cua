@@ -85,6 +85,16 @@ class Routing(unittest.TestCase):
         self.assertIn("sdk-bindings", got)
         self.assertIn("spaces-app-bindings", got)
 
+    def test_sdk_node_runtime_inputs_run_lockfile_check(self):
+        for path in (
+            "libs/cua/scripts/build-node-runtime.mjs",
+            "libs/cua/scripts/node-runtime-Cargo.lock",
+            "libs/cua/typescript/package.json",
+            "libs/cua/typescript/package-lock.json",
+        ):
+            self.assertIn("sdk-node-runtime-lock", ids([path]), path)
+        self.assertNotIn("sdk-node-runtime-lock", ids(["libs/cua/scripts/README.md"]))
+
     def test_spaces_crate_runs_the_contract_check(self):
         self.assertIn("spaces-contract", ids(["libs/cua/crates/cua-spaces/src/spaces.rs"], crate_hits={"cua-spaces"}))
         self.assertNotIn("spaces-contract", ids(["libs/cua/crates/cua-image/src/manifest.rs"]))
@@ -94,6 +104,16 @@ class Routing(unittest.TestCase):
                   crate_hits={"cua-driver-contract", "cua-driver-sdk"})
         self.assertIn("driver-contract", got)
         self.assertIn("driver-bindings", got)
+
+    def test_driver_node_runtime_inputs_run_lockfile_check(self):
+        for path in (
+            "libs/cua-driver/scripts/build-node-runtime.mjs",
+            "libs/cua-driver/scripts/node-runtime-Cargo.lock",
+            "libs/cua-driver/typescript/package.json",
+            "libs/cua-driver/typescript/package-lock.json",
+        ):
+            self.assertIn("driver-node-runtime-lock", ids([path]), path)
+        self.assertNotIn("driver-node-runtime-lock", ids(["libs/cua-driver/scripts/README.md"]))
 
     def test_docs_page_runs_code_block_and_image_ref_checks(self):
         got = ids(["docs/content/docs/spaces/guides/connect-your-agent.mdx"])

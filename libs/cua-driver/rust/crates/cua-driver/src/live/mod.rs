@@ -239,16 +239,12 @@ fn auxiliary_window(w: &Value) -> bool {
 fn authorized_windows(data: &Value, pid: u32) -> Result<(Windows, Option<u64>)> {
     let mut windows = Windows::new();
     let mut stack = BTreeMap::new();
-    for w in data["windows"].as_array().context("invalid window list")? {
-        if w["pid"] != pid || w["is_on_screen"] == false || auxiliary_window(w) {
-            continue;
-        }
-        if let Some(id) = w["window_id"].as_u64().filter(|id| *id != 0) {
-            let title = w["title"].as_str().unwrap_or_default();
-            windows.insert(id, json!({"title":title,"bounds":w["bounds"]}));
-            if let Some(rank) = w["z_index"].as_i64() {
-                stack.insert(rank, id);
-            }
+    for w in apps::usable(data)?.remove(&pid).unwrap_or_default() {
+        let id = w["window_id"].as_u64().unwrap_or(0);
+        let title = w["title"].as_str().unwrap_or_default();
+        windows.insert(id, json!({"title":title,"bounds":w["bounds"]}));
+        if let Some(rank) = w["z_index"].as_i64() {
+            stack.insert(rank, id);
         }
     }
     ensure!(!windows.is_empty(), "authorized app has no visible windows");
@@ -500,15 +496,11 @@ impl Live {
     }
 
     async fn discover(&self, log: &mut Journal) -> Result<(Windows, Option<u64>)> {
-        let r = call(
-            &self.driver,
-            "list_windows",
-            json!({"pid":self.driver.target.pid,"on_screen_only":true}),
-        )
-        .await?;
-        ensure!(!r.is_error, "window discovery failed: {}", r.text);
-        let data = structured(&r)?;
-        let (windows, front) = authorized_windows(&data, self.driver.target.pid)?;
+        let pid = self.driver.target.pid;
+        self.driver.target.verify()?;
+        let data = self.driver.windows_of(pid).await?;
+        self.driver.target.verify()?;
+        let (windows, front) = authorized_windows(&data, pid)?;
         if !self.windows.is_empty() && self.windows != windows {
             log.windows_changed();
         }

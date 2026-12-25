@@ -109,6 +109,10 @@ pub fn edit_window_wait() -> Duration {
     Duration::ZERO
 }
 
+/// Whether an app's windows can be open but out of reach of the on-screen
+/// window list, on another macOS Space.
+pub const SPACES: bool = cfg!(target_os = "macos");
+
 /// The budget of the single read-only retry after a cold accessibility
 /// provider returned no control within the default walk. The first Windows
 /// UIA call can still be loading COM or connecting to the provider.

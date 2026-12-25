@@ -40,23 +40,13 @@ fn map_delivery_outcome(result: anyhow::Result<bool>) -> PressKeyDeliveryOutcome
 }
 
 fn validate_post_target(pid: i32) -> anyhow::Result<()> {
-    if pid <= 0 {
-        anyhow::bail!("target pid {pid} is invalid");
-    }
     // Both SLEventPostToPid and CGEventPostToPid are void APIs. A successful
     // call proves only that the request was accepted for posting, not that the
     // target consumed it. Reject the one positive pre-post failure oracle macOS
-    // exposes: a process that no longer exists. EPERM still proves liveness.
-    let status = unsafe { libc::kill(pid, 0) };
-    if status == 0 {
-        return Ok(());
-    }
-    let error = std::io::Error::last_os_error();
-    if error.raw_os_error() == Some(libc::EPERM) {
-        Ok(())
-    } else {
-        anyhow::bail!("target pid {pid} is not available for event posting: {error}")
-    }
+    // exposes: a process that no longer exists.
+    crate::apps::process_exists(pid).map_err(|error| {
+        anyhow::anyhow!("target pid {pid} is not available for event posting: {error}")
+    })
 }
 
 fn read_ax_key_state(pid: i32, window_id: Option<u32>, element_ptr: usize) -> Option<AxKeyState> {

@@ -1148,8 +1148,19 @@ pub(super) async fn launch(launch: cua_driver_core::os_backend::Launch) -> ToolR
         .await;
     }
 
+    // A window or an app process of its own proves the launch is running even
+    // when the launched stub has exited; pid 0 is a launch that named none.
+    let running = !windows_json.is_empty()
+        || [Some(pid), app_pid]
+            .into_iter()
+            .flatten()
+            .any(crate::win32::process_exists);
     // Match Swift text format 1:1.
-    let mut summary = format!("✅ Launched {display} (pid {pid}) in background.");
+    let mut summary = if running {
+        format!("✅ Launched {display} (pid {pid}) in background.")
+    } else {
+        format!("Launched {display}, but its process (pid {pid}) has already exited.")
+    };
     if !windows_json.is_empty() {
         summary.push_str("\n\nWindows:");
         for w in &windows_json {
@@ -1178,7 +1189,7 @@ pub(super) async fn launch(launch: cua_driver_core::os_backend::Launch) -> ToolR
         "pid":       pid,
         "bundle_id": bundle_id_response,
         "name":      display,
-        "running":   true,
+        "running":   running,
         "active":    false,  // SW_SHOWNOACTIVATE — Swift's background-launch invariant
         "windows":   windows_json,
     });

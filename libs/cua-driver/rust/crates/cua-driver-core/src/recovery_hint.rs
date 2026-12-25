@@ -267,6 +267,20 @@ static RULES: &[Rule] = &[
         },
     },
     Rule {
+        codes: &[
+            "foreground_changed",
+            "input_delivery_stalled",
+            "text_delivery_stalled",
+        ],
+        build: |c| {
+            RecoveryHint::new(
+                "The input was sent, so do not send it again yet. List the app's windows and read the \
+                 one in front to see what it did.",
+            )
+            .call(c.list_windows())
+        },
+    },
+    Rule {
         codes: &["target_occluded"],
         build: |c| {
             RecoveryHint::new(format!(
@@ -1079,16 +1093,17 @@ pub fn recovery_for(
     // process rather than retrying launch_app and creating another instance.
     if tool == "launch_app" {
         let launch = structured.get("launch_state");
-        let running = launch
-            .and_then(|state| state.get("process_running"))
-            .or_else(|| structured.get("running"))
-            .and_then(Value::as_bool)
-            == Some(true);
+        let running = launched_process_running(structured);
+        if running == Some(false) {
+            return Some(RecoveryHint::new(
+                "The app exited right after launch, so its pid has no windows. It may have failed to start, or handed over to a process that was already running: check list_apps before launching it again.",
+            ).call(Some(NextCall { tool: "list_apps", arguments: Map::new() })));
+        }
         let pending = launch
             .and_then(|state| state.get("window_ready"))
             .and_then(Value::as_bool)
             != Some(true);
-        if running
+        if running == Some(true)
             && pending
             && structured
                 .get("windows")
@@ -1115,6 +1130,16 @@ pub fn recovery_for(
         Some(effect @ ("unverifiable" | "suspected_noop")) => effect_hint(&ctx, effect),
         _ => None,
     }
+}
+
+/// Whether a `launch_app` result says the launched process is running. `None`
+/// when the launch could not tell.
+pub fn launched_process_running(structured: &Map<String, Value>) -> Option<bool> {
+    structured
+        .get("launch_state")
+        .and_then(|state| state.get("process_running"))
+        .or_else(|| structured.get("running"))
+        .and_then(Value::as_bool)
 }
 
 /// The hint for an error with no structured payload, recognised from its

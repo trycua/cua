@@ -172,49 +172,85 @@ pub(super) async fn launch(launch: cua_driver_core::os_backend::Launch) -> ToolR
                 response_requested_name.as_deref(),
             );
 
-            let mut summary =
-                format!("Launched {app_name} (pid {pid}) in background.{port_summary}");
-
-            if !windows.is_empty() {
-                summary.push_str("\n\nWindows:");
-                for w in &windows {
-                    let title = if w.title.is_empty() {
-                        "(no title)".to_owned()
-                    } else {
-                        format!("\"{}\"", w.title)
-                    };
-                    summary.push_str(&format!("\n- {title} [window_id: {}]", w.window_id));
-                }
-                summary.push_str(&format!(
-                    "\n→ Call get_window_state(pid: {pid}, window_id) to inspect."
-                ));
-            }
-
-            let windows_json: Vec<Value> = windows
-                .iter()
-                .map(super::list_windows::window_record_json)
-                .collect();
-
-            let mut structured = serde_json::json!({
-                "pid": pid,
-                "bundle_id": bid,
-                "name": app_name,
-                "windows": windows_json,
-                "launch_state": launch_state(true, true, !windows.is_empty()),
-            });
-            // Only emit `self_activation_suppressed` when the
-            // belt-and-braces demotion check actually ran. `None`
-            // means the launch didn't enter the focus-steal path
-            // (no prior frontmost, or pid == prior) — surfacing
-            // a stale `false` would be misleading.
-            if let Some(suppressed) = self_activation_suppressed {
-                structured["self_activation_suppressed"] = serde_json::Value::Bool(suppressed);
-            }
-            ToolResult::text(summary).with_structured(structured)
+            // The app can exit during the window poll or the focus guard.
+            launched(Launched {
+                pid,
+                running: crate::apps::process_exists(pid).is_ok(),
+                app_name,
+                bundle_id: bid,
+                port_summary,
+                windows,
+                self_activation_suppressed,
+            })
         }
         Ok(Err(e)) => structured_launch_failure(&e),
         Err(e) => ToolResult::error(format!("Task error: {e}")),
     }
+}
+
+/// What a launch LaunchServices accepted came to.
+struct Launched {
+    pid: i32,
+    running: bool,
+    app_name: String,
+    bundle_id: String,
+    port_summary: String,
+    windows: Vec<crate::windows::WindowInfo>,
+    self_activation_suppressed: Option<bool>,
+}
+
+fn launched(launched: Launched) -> ToolResult {
+    let Launched {
+        pid,
+        running,
+        app_name,
+        bundle_id: bid,
+        port_summary,
+        mut windows,
+        self_activation_suppressed,
+    } = launched;
+    let mut summary = format!("Launched {app_name} (pid {pid}) in background.{port_summary}");
+    if !running {
+        windows.clear();
+        summary = format!("Launched {app_name}, but its process has already exited.");
+    }
+
+    if !windows.is_empty() {
+        summary.push_str("\n\nWindows:");
+        for w in &windows {
+            let title = if w.title.is_empty() {
+                "(no title)".to_owned()
+            } else {
+                format!("\"{}\"", w.title)
+            };
+            summary.push_str(&format!("\n- {title} [window_id: {}]", w.window_id));
+        }
+        summary.push_str(&format!(
+            "\n→ Call get_window_state(pid: {pid}, window_id) to inspect."
+        ));
+    }
+
+    let windows_json: Vec<Value> = windows
+        .iter()
+        .map(super::list_windows::window_record_json)
+        .collect();
+
+    let mut structured = serde_json::json!({
+        "pid": pid,
+        "bundle_id": bid,
+        "name": app_name,
+        "windows": windows_json,
+        "launch_state": launch_state(true, running, !windows.is_empty()),
+    });
+    // Only emit `self_activation_suppressed` when the
+    // belt-and-braces demotion check actually ran. `None`
+    // means the launch didn't enter the focus-steal path
+    // (no prior frontmost, or pid == prior) — surfacing
+    // a stale `false` would be misleading.
+    if let Some(suppressed) = self_activation_suppressed {
+        structured["self_activation_suppressed"] = serde_json::Value::Bool(suppressed);
+    }
+    ToolResult::text(summary).with_structured(structured)
 }
 
 fn is_cua_driver_bundle_id(bundle_id: &str) -> bool {
@@ -512,8 +548,9 @@ fn hex_value(byte: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::{
-        is_cua_driver_bundle_id, local_file_target, name_miss_refusal, normalize_launch_url,
-        preflight_file_urls, rank_launch_windows, response_identity, structured_launch_failure,
+        is_cua_driver_bundle_id, launched, local_file_target, name_miss_refusal,
+        normalize_launch_url, preflight_file_urls, rank_launch_windows, response_identity,
+        structured_launch_failure, Launched,
     };
     use cua_driver_core::app_names::NameMiss;
     use cua_driver_core::tool::Tool;
@@ -547,6 +584,41 @@ mod tests {
         let structured = result.structured_content.expect("structured error");
         assert_eq!(structured["error"], "APP_NOT_INSTALLED");
         assert_eq!(structured["suggestions"], json!(["Keynote"]));
+    }
+
+    /// #10334: `process_running` comes from the process, not from the launch
+    /// request having been accepted.
+    #[test]
+    fn an_app_that_has_exited_is_not_reported_running() {
+        let report = |pid, windows| {
+            launched(Launched {
+                pid,
+                running: crate::apps::process_exists(pid).is_ok(),
+                app_name: "ExitNow".into(),
+                bundle_id: "com.example.ExitNow".into(),
+                port_summary: String::new(),
+                windows,
+                self_activation_suppressed: None,
+            })
+        };
+        // Gone before the call returned: LaunchServices still gives its pid.
+        let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let exited = child.id() as i32;
+        child.wait().unwrap();
+        // Gone before LaunchServices answered: it reports -1.
+        for pid in [-1, exited] {
+            let result = report(pid, vec![window(7, "Gone", 300., 200.)]);
+            let text = format!("{:?}", result.content);
+            assert!(text.contains("already exited"), "{text}");
+            let data = result.structured_content.unwrap();
+            assert_eq!(data["launch_state"]["process_running"], false, "{pid}");
+            assert_eq!(data["launch_state"]["window_ready"], false, "{pid}");
+            assert_eq!(data["windows"], json!([]), "{pid}");
+        }
+        let alive = report(std::process::id() as i32, vec![]);
+        let data = alive.structured_content.unwrap();
+        assert_eq!(data["launch_state"]["process_running"], true);
+        assert_eq!(data["launch_state"]["window_ready"], false);
     }
 
     fn window(window_id: u32, title: &str, width: f64, height: f64) -> crate::windows::WindowInfo {

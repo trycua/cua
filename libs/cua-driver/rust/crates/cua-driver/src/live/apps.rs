@@ -8,6 +8,7 @@
 
 use super::{browser, call, invoke, os, structured, transport::Desktop, Driver, Live};
 use anyhow::{ensure, Context, Result};
+use cua_driver_core::recovery_hint::launched_process_running;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -46,6 +47,8 @@ pub(super) type Entry = (Option<i64>, u64, String);
 
 pub(super) struct App {
     pub name: String,
+    // Every window is on another macOS Space.
+    other_space: bool,
     pub windows: Vec<Entry>,
     // The frontmost window's stacking rank and title.
     pub front: (i64, String),
@@ -68,38 +71,64 @@ impl App {
     }
 }
 
-/// Apps with at least one visible ordinary window, by process.
-fn visible(data: &Value) -> Result<BTreeMap<u32, App>> {
-    let mut apps = BTreeMap::<u32, App>::new();
+/// The ordinary windows a session can use, by process: those on screen or,
+/// for an app with none there, those open on another macOS Space. `apps` and
+/// `computer` both use this, so an app that can be selected can be observed
+/// (#10314). A minimized or hidden window is not usable.
+pub(super) fn usable(data: &Value) -> Result<BTreeMap<u32, Vec<&Value>>> {
+    let mut apps = BTreeMap::<u32, Vec<&Value>>::new();
     for w in data["windows"].as_array().context("invalid window list")? {
         let Some(pid) = w["pid"].as_u64().and_then(|pid| u32::try_from(pid).ok()) else {
             continue;
         };
-        if pid == 0
-            || pid == std::process::id()
-            || w["is_on_screen"] == false
-            || w["window_id"].as_u64().unwrap_or(0) == 0
-            || super::auxiliary_window(w)
+        if pid != 0
+            && pid != std::process::id()
+            && (on_screen(w) || on_other_space(w))
+            && w["window_id"].as_u64().unwrap_or(0) != 0
+            && !super::auxiliary_window(w)
         {
-            continue;
+            apps.entry(pid).or_default().push(w);
         }
-        let rank = w["z_index"].as_i64().unwrap_or(i64::MIN);
-        let title = w["title"].as_str().unwrap_or_default();
-        let app = apps.entry(pid).or_insert_with(|| App {
-            name: w["app_name"].as_str().unwrap_or_default().to_owned(),
-            windows: Vec::new(),
-            front: (i64::MIN, String::new()),
-        });
-        app.windows.push((
-            w["z_index"].as_i64(),
-            w["window_id"].as_u64().unwrap(),
-            title.to_owned(),
-        ));
-        if app.windows.len() == 1 || rank > app.front.0 {
-            app.front = (rank, title.chars().take(80).collect());
+    }
+    for windows in apps.values_mut() {
+        if windows.iter().any(|w| on_screen(w)) {
+            windows.retain(|w| on_screen(w));
         }
     }
     Ok(apps)
+}
+
+fn on_screen(w: &Value) -> bool {
+    w["is_on_screen"] != false
+}
+
+// A window that is ordered out is on no Space at all.
+fn on_other_space(w: &Value) -> bool {
+    w["on_current_space"] == false && w["space_ids"].as_array().is_some_and(|ids| !ids.is_empty())
+}
+
+/// Apps with at least one usable window, by process.
+fn visible(data: &Value) -> Result<BTreeMap<u32, App>> {
+    let apps = usable(data)?.into_iter().map(|(pid, windows)| {
+        let mut app = App {
+            name: windows[0]["app_name"].as_str().unwrap_or_default().into(),
+            other_space: !on_screen(windows[0]),
+            windows: Vec::new(),
+            front: (i64::MIN, String::new()),
+        };
+        for w in windows {
+            let rank = w["z_index"].as_i64();
+            let title = w["title"].as_str().unwrap_or_default();
+            app.windows
+                .push((rank, w["window_id"].as_u64().unwrap_or(0), title.to_owned()));
+            let rank = rank.unwrap_or(i64::MIN);
+            if app.windows.len() == 1 || rank > app.front.0 {
+                app.front = (rank, title.chars().take(80).collect());
+            }
+        }
+        (pid, app)
+    });
+    Ok(apps.collect())
 }
 
 const FOCUS_DISABLED: &str = "Window focus is disabled. The host can start cua-driver mcp with --allow-foreground for focus only or --foreground for foreground input.";
@@ -113,6 +142,22 @@ impl Driver {
             return Err("Focus is not enabled by host policy. The host must allow bring_to_front.");
         }
         Ok(())
+    }
+
+    /// The window list for `pid`. Windows on another Space need a slower
+    /// read, so only an app with nothing on screen gets one.
+    pub(super) async fn windows_of(&self, pid: u32) -> Result<Value> {
+        let mut on_screen_only = true;
+        loop {
+            let args = json!({"pid":pid,"on_screen_only":on_screen_only});
+            let reply = invoke(self, "list_windows", args).await?;
+            ensure!(!reply.is_error, "window discovery failed: {}", reply.text);
+            let data = structured(&reply)?;
+            if !on_screen_only || !os::SPACES || usable(&data)?.contains_key(&pid) {
+                return Ok(data);
+            }
+            on_screen_only = false;
+        }
     }
 
     // Ask the registry to activate this exact window. A focus request
@@ -143,11 +188,19 @@ impl Live {
     }
 
     async fn list(&self, browser: Option<&browser::Access>) -> Result<String> {
-        let apps = self.visible().await?;
+        let mut apps = self.visible().await?;
+        if os::SPACES {
+            let reply = invoke(&self.driver, "list_windows", json!({})).await?;
+            ensure!(!reply.is_error, "window discovery failed: {}", reply.text);
+            for (pid, app) in visible(&structured(&reply)?)? {
+                apps.entry(pid).or_insert(app);
+            }
+        }
         let mut rows: Vec<_> = apps.iter().collect();
         rows.sort_by(|a, b| b.1.front.0.cmp(&a.1.front.0).then(a.0.cmp(b.0)));
         let mut visible = Vec::new();
         let mut hint = "";
+        let mut spaces = "";
         for (&pid, app) in rows.into_iter().take(50) {
             let front = app.front_window().map(|w| w.1);
             let windows: Vec<_> = app
@@ -162,6 +215,10 @@ impl Live {
                 .collect();
             let mut row = json!({"pid":pid,"app":app.name,"windows":windows,
                 "window_id":front,"title":app.front.1});
+            if app.other_space {
+                row["other_space"] = json!(true);
+                spaces = " other_space apps have windows only on another Space. Select one to use it there; its picture can be out of date.";
+            }
             if let Some(access) = browser {
                 if let Some(class) = os::browser(pid).await {
                     row["browser"] = self.browser_hint(access, &class, pid, front, &app.front.1);
@@ -171,7 +228,7 @@ impl Live {
             visible.push(row);
         }
         Ok(format!(
-            "Apps with visible windows, frontmost first: {}. Selected: {}. Select one with {{\"select\":PID}}.{hint}",
+            "Apps with visible windows, frontmost first: {}. Selected: {}. Select one with {{\"select\":PID}}.{hint}{spaces}",
             json!(visible),
             self.selected().map_or("none".to_owned(), |pid| pid.to_string())
         ))
@@ -179,7 +236,7 @@ impl Live {
 
     async fn select(&mut self, pid: u32, focus: bool) -> Result<String> {
         ensure!(pid != std::process::id(), "cannot select the driver itself");
-        let apps = self.visible().await?;
+        let apps = visible(&self.driver.windows_of(pid).await?)?;
         let app = apps
             .get(&pid)
             .context("no visible window for that process. Call apps to list apps")?;
@@ -207,9 +264,13 @@ impl Live {
         let reply = invoke(&self.driver, "launch_app", json!({"name":name})).await?;
         let receipt: String = reply.text.chars().take(300).collect();
         ensure!(!reply.is_error, "launch failed: {receipt}");
-        let pid = structured(&reply)
-            .ok()
-            .and_then(|data| data["pid"].as_u64())
+        let data = structured(&reply).unwrap_or_default();
+        let exited = data
+            .as_object()
+            .is_some_and(|data| launched_process_running(data) == Some(false));
+        let pid = data["pid"]
+            .as_u64()
+            .filter(|_| !exited)
             .and_then(|pid| u32::try_from(pid).ok());
         let Some(pid) = pid else {
             return Ok(format!(
@@ -219,7 +280,7 @@ impl Live {
         // A new app can map its first window after launch_app returns.
         for delay in [0, 250, 500, 1000, 2000] {
             tokio::time::sleep(Duration::from_millis(delay)).await;
-            if self.visible().await?.contains_key(&pid) {
+            if usable(&self.driver.windows_of(pid).await?)?.contains_key(&pid) {
                 break;
             }
         }
@@ -267,6 +328,36 @@ mod tests {
         assert_eq!(apps[&7].windows.len(), 2);
         assert_eq!(apps[&7].front, (5, "Front".to_owned()));
         assert_eq!(apps[&7].front_window().unwrap().1, 2);
+    }
+
+    /// #10314: `computer` refused an app that `apps` had just selected.
+    #[test]
+    fn an_app_open_only_on_another_space_can_be_selected_and_observed() {
+        let mut data = json!({"windows":[
+            {"pid":7,"window_id":1,"app_name":"Hermes","title":"Chat","is_on_screen":false,
+             "z_index":null,"on_current_space":false,"space_ids":[4]},
+            {"pid":8,"window_id":2,"app_name":"Minimized","is_on_screen":false,
+             "on_current_space":true,"space_ids":[1]},
+            {"pid":9,"window_id":3,"app_name":"Ordered out","is_on_screen":false,
+             "on_current_space":false,"space_ids":[]}
+        ]});
+        let apps = visible(&data).unwrap();
+        assert_eq!(apps.keys().copied().collect::<Vec<_>>(), [7]);
+        assert!(apps[&7].other_space);
+        assert_eq!(apps[&7].front_window().unwrap().1, 1);
+        let (windows, _) = super::super::authorized_windows(&data, 7).unwrap();
+        assert_eq!(windows.keys().copied().collect::<Vec<_>>(), [1]);
+        // A window on screen is the one to use, whatever is elsewhere.
+        data["windows"].as_array_mut().unwrap().push(json!(
+            {"pid":7,"window_id":5,"title":"Settings","is_on_screen":true,"z_index":0,
+             "on_current_space":true,"space_ids":[1]}
+        ));
+        let apps = visible(&data).unwrap();
+        assert!(!apps[&7].other_space);
+        assert_eq!(apps[&7].front_window().unwrap().1, 5);
+        let (windows, front) = super::super::authorized_windows(&data, 7).unwrap();
+        assert_eq!(windows.keys().copied().collect::<Vec<_>>(), [5]);
+        assert_eq!(front, Some(5));
     }
 
     #[test]

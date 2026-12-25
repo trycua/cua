@@ -258,6 +258,12 @@ pub(crate) fn shown_placeholder(node: &AXNode) -> Option<&str> {
 }
 
 impl AXNode {
+    /// Whether this node is part of a web page. A web area by itself can be a
+    /// stub whose page tree is not built yet.
+    pub(crate) fn is_page_content(&self) -> bool {
+        self.in_web_content && !is_web_content_role(&self.role)
+    }
+
     fn text_row(&self) -> Node<'_> {
         Node {
             index: self.element_index,

@@ -369,10 +369,13 @@ fn off_space_staleness_note(
 /// A Chromium or Electron app that accepted the accessibility opt-in but has
 /// not built its page tree yet shows browser chrome only. A freshly launched
 /// Chrome can take over a minute (#7698); say so instead of returning a
-/// chrome-only tree with no explanation. Only a read that walked the tree
-/// gets the note.
-fn web_content_pending_note(tree_read: bool, pending: bool) -> Option<&'static str> {
-    (tree_read && pending).then_some(
+/// chrome-only tree with no explanation. Only a read that walked the tree and
+/// found no page content gets the note.
+fn web_content_pending_note(
+    tree: Option<&[crate::ax::tree::AXNode]>,
+    pending: bool,
+) -> Option<&'static str> {
+    (pending && !tree?.iter().any(crate::ax::tree::AXNode::is_page_content)).then_some(
         "This app has not exposed its page content to accessibility yet, so the tree \
          holds browser chrome only (toolbar, address bar, menus). The driver asked it \
          to build the page tree and checks again on every read; a freshly launched \
@@ -1127,8 +1130,11 @@ impl super::backend::Native {
             structured["off_space_staleness"] = serde_json::json!(note);
             content.push(Content::text(note));
         }
+        if nodes.iter().any(crate::ax::tree::AXNode::is_page_content) {
+            crate::ax::enablement::web_content_seen(pid);
+        }
         if let Some(note) = web_content_pending_note(
-            tree_result.is_some(),
+            tree_result.as_ref().map(|tree| tree.nodes.as_slice()),
             crate::ax::enablement::web_content_pending(pid),
         ) {
             structured["web_content_pending"] = serde_json::json!(note);
@@ -2569,12 +2575,20 @@ mod tests {
     }
 
     #[test]
-    fn only_a_tree_read_of_a_pending_web_app_gets_the_page_tree_note() {
-        let note = web_content_pending_note(true, true).unwrap();
+    fn only_a_pending_web_app_whose_tree_holds_no_page_gets_the_page_tree_note() {
+        let row = |role: &str, in_web_content| crate::ax::tree::AXNode {
+            in_web_content,
+            ..node(None, role, None, 0, None, None, vec![])
+        };
+        let chrome = [row("AXToolbar", false), row("AXWebArea", true)];
+        let note = web_content_pending_note(Some(&chrome), true).unwrap();
         assert!(note.contains("--force-renderer-accessibility"));
         assert!(note.contains("checks again on every read"));
-        assert!(web_content_pending_note(false, true).is_none());
-        assert!(web_content_pending_note(true, false).is_none());
+        assert!(web_content_pending_note(None, true).is_none());
+        assert!(web_content_pending_note(Some(&chrome), false).is_none());
+        // #10314: the note claimed a page was missing above its own headings.
+        let page = [row("AXWebArea", true), row("AXHeading", true)];
+        assert!(web_content_pending_note(Some(&page), true).is_none());
     }
 
     #[test]

@@ -27,6 +27,24 @@ use std::{
     time::Duration,
 };
 
+/// `Ok` while `pid` names a process. An app LaunchServices reports as already
+/// exited has pid -1, which names none.
+pub(crate) fn process_exists(pid: i32) -> std::io::Result<()> {
+    if pid <= 0 {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    // SAFETY: signal 0 only checks that the process exists.
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return Ok(());
+    }
+    let error = std::io::Error::last_os_error();
+    // A process this one may not signal still exists.
+    match error.raw_os_error() {
+        Some(libc::EPERM) => Ok(()),
+        _ => Err(error),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppInfo {
     pub name: String,

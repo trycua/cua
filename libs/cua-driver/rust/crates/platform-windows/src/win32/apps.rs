@@ -184,6 +184,28 @@ pub fn list_descendants(root_pid: u32) -> Vec<u32> {
     descendants_from_processes(root_pid, &all)
 }
 
+/// Whether `pid` names a process that has not exited. A process this one may
+/// not open still counts.
+pub fn process_exists(pid: u32) -> bool {
+    use windows::Win32::Foundation::{ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+    };
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: the handle is owned below and only waited on, without blocking.
+    unsafe {
+        match OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            Ok(process) => {
+                let process = windows::core::Owned::new(process);
+                WaitForSingleObject(*process, 0) != WAIT_OBJECT_0
+            }
+            Err(error) => error.code() != ERROR_INVALID_PARAMETER.to_hresult(),
+        }
+    }
+}
+
 /// Return the launch receipt root and its transitive descendants, root first.
 /// Executable-name similarity does not establish launch ancestry.
 pub fn related_processes(root_pid: u32, _exe_basename: &str) -> Vec<u32> {
@@ -204,6 +226,20 @@ mod tests {
             std::fs::canonicalize(path.unwrap()).unwrap(),
             std::env::current_exe().unwrap().canonicalize().unwrap()
         );
+    }
+
+    /// #10334: `launch_app` reports an app that has exited as not running.
+    #[test]
+    fn only_a_process_that_has_not_exited_exists() {
+        assert!(process_exists(std::process::id()));
+        assert!(!process_exists(0));
+        let mut child = std::process::Command::new("cmd.exe")
+            .args(["/c", "exit 3"])
+            .spawn()
+            .unwrap();
+        child.wait().unwrap();
+        // `child` still holds the process object, so its pid is not reused.
+        assert!(!process_exists(child.id()));
     }
 
     #[test]

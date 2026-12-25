@@ -67,6 +67,38 @@ mod snapshot_window_id_tests {
         );
         assert!(super::native_window_id(Some((1_u64 << 32) | 7)).is_err());
     }
+
+    #[test]
+    fn default_window_for_pid_in_picks_frontmost_visible_layer0_window_at_least_2x2() {
+        let desc = |window_id, pid, layer, is_on_screen, width, height| {
+            crate::windows::WindowDescription {
+                window_id,
+                pid,
+                app_name: "App".into(),
+                title: String::new(),
+                bounds: crate::windows::WindowBounds {
+                    x: 0.0,
+                    y: 0.0,
+                    width,
+                    height,
+                },
+                layer,
+                is_on_screen,
+                alpha: 1.0,
+            }
+        };
+        let windows = [
+            desc(1, 99, 0, true, 500.0, 400.0),
+            desc(2, 42, 8, true, 500.0, 400.0),
+            desc(3, 42, 0, false, 500.0, 400.0),
+            desc(4, 42, 0, true, 1.0, 400.0),
+            desc(5, 42, 0, true, 500.0, 1.0),
+            desc(6, 42, 0, true, 2.0, 2.0),
+            desc(7, 42, 0, true, 800.0, 600.0),
+        ];
+        assert_eq!(super::default_window_for_pid_in(&windows, 42), Some(6));
+        assert_eq!(super::default_window_for_pid_in(&windows, 7), None);
+    }
 }
 
 fn pid_window_target_candidates(pid: i64) -> Vec<WindowTargetCandidate> {
@@ -75,7 +107,11 @@ fn pid_window_target_candidates(pid: i64) -> Vec<WindowTargetCandidate> {
     };
     let enumeration = crate::windows::pid_layer0_windows_with_space_snapshot(pid);
     let mut windows = enumeration.windows;
-    crate::window_kind::classify(&mut windows, enumeration.current_space_id.is_some());
+    crate::window_kind::classify(
+        &mut windows,
+        enumeration.current_space_id.is_some(),
+        enumeration.all_descriptions.as_deref(),
+    );
     window_target_candidates_for_pid(windows, pid)
 }
 
@@ -488,14 +524,23 @@ pub(crate) fn windowserver_connection_refusal(
 /// frontmost on-screen window.
 pub(crate) fn default_window_for_pid(pid: i32) -> Option<u32> {
     let focused = crate::ax::bindings::focused_window_id_of_pid(pid).map(|window| window.root);
-    focused.or_else(|| {
-        crate::windows::all_windows()
-            .into_iter()
-            .filter(|window| window.pid == pid && window.is_on_screen && window.layer == 0)
-            .filter(|window| window.bounds.width >= 2.0 && window.bounds.height >= 2.0)
-            .max_by_key(|window| window.z_index)
-            .map(|window| window.window_id)
-    })
+    focused.or_else(|| default_window_for_pid_in(&crate::windows::on_screen_descriptions(), pid))
+}
+
+fn default_window_for_pid_in(
+    windows: &[crate::windows::WindowDescription],
+    pid: i32,
+) -> Option<u32> {
+    windows
+        .iter()
+        .find(|window| {
+            window.pid == pid
+                && window.is_on_screen
+                && window.layer == 0
+                && window.bounds.width >= 2.0
+                && window.bounds.height >= 2.0
+        })
+        .map(|window| window.window_id)
 }
 
 /// The caller holds the desktop lane and retains any addressed element.

@@ -24,7 +24,9 @@ use serde_json::{json, Value};
 
 use super::process_exists;
 use crate::ax::bindings::raise_exact_window_of_pid;
-use crate::windows::{overlap_area, WindowBounds, WindowInfo};
+use crate::windows::{
+    is_description_indicator_shaped, overlap_area, WindowBounds, WindowDescription,
+};
 
 const VERIFY_TIMEOUT: Duration = Duration::from_millis(900);
 const VERIFY_POLL: Duration = Duration::from_millis(20);
@@ -231,8 +233,9 @@ fn display_holding(bounds: &WindowBounds, displays: &[WindowBounds]) -> Option<u
         .map(|(index, _)| index)
 }
 
+/// `windows` is in WindowServer front-to-back order.
 fn front_window_of_process_on_target_display(
-    windows: &[WindowInfo],
+    windows: &[WindowDescription],
     displays: &[WindowBounds],
     pid: i32,
     window_id: u32,
@@ -241,27 +244,22 @@ fn front_window_of_process_on_target_display(
     let target_display = display_holding(&target.bounds, displays);
     windows
         .iter()
-        .filter(|window| {
+        .find(|window| {
             window.pid == pid && display_holding(&window.bounds, displays) == target_display
         })
-        .max_by_key(|window| window.z_index)
         .map(|window| window.window_id)
 }
 
-/// The frontmost layer-0 window above `window_id` that overlaps it, from the
-/// same window list the desktop pointer guard reads. Bounds alone cannot tell
+/// The frontmost layer-0 window above `window_id` that overlaps it, from a
+/// front-to-back on-screen layer-0 window list. Bounds alone cannot tell
 /// whether it takes pointer events, so it is reported as a possible
 /// obstruction.
-fn occluding_window(windows: &[WindowInfo], window_id: u32) -> Option<Occluder> {
-    let target = windows.iter().find(|w| w.window_id == window_id)?;
-    windows
+fn occluding_window(windows: &[WindowDescription], window_id: u32) -> Option<Occluder> {
+    let target_index = windows.iter().position(|w| w.window_id == window_id)?;
+    let target = &windows[target_index];
+    windows[..target_index]
         .iter()
-        .filter(|w| {
-            w.window_id != window_id
-                && w.z_index > target.z_index
-                && overlap_area(&w.bounds, &target.bounds) > 0.0
-        })
-        .max_by_key(|w| w.z_index)
+        .find(|w| overlap_area(&w.bounds, &target.bounds) > 0.0)
         .map(|w| Occluder {
             pid: w.pid,
             window_id: w.window_id,
@@ -269,23 +267,26 @@ fn occluding_window(windows: &[WindowInfo], window_id: u32) -> Option<Occluder> 
 }
 
 fn exclude_sharing_indicators(
-    windows: &mut Vec<WindowInfo>,
+    windows: &mut Vec<WindowDescription>,
     pid: i32,
     window_id: u32,
     identify: impl FnOnce() -> std::collections::HashSet<u32>,
 ) {
-    if windows
-        .iter()
-        .any(|window| window.pid == pid && window.window_id != window_id)
-    {
+    if windows.iter().any(|window| {
+        window.pid == pid
+            && window.window_id != window_id
+            && is_description_indicator_shaped(window)
+    }) {
         let indicators = identify();
         windows.retain(|window| window.pid != pid || !indicators.contains(&window.window_id));
     }
 }
 
 fn observe_exact_window(pid: i32, window_id: u32) -> ExactWindowObservation {
-    let mut windows = crate::windows::visible_windows();
-    windows.retain(|window| !crate::cursor::overlay::is_overlay_window(window.window_id));
+    let mut windows = crate::windows::on_screen_descriptions();
+    windows.retain(|window| {
+        window.layer == 0 && !crate::cursor::overlay::is_overlay_window(window.window_id)
+    });
     let occluder = occluding_window(&windows, window_id);
     exclude_sharing_indicators(
         &mut windows,
@@ -296,10 +297,7 @@ fn observe_exact_window(pid: i32, window_id: u32) -> ExactWindowObservation {
     let target_visible_ordinary = windows
         .iter()
         .any(|window| window.pid == pid && window.window_id == window_id && window.layer == 0);
-    let frontmost_ordinary_window_id = windows
-        .iter()
-        .max_by_key(|window| window.z_index)
-        .map(|window| window.window_id);
+    let frontmost_ordinary_window_id = windows.first().map(|window| window.window_id);
     let displays = if windows.iter().filter(|w| w.pid == pid).nth(1).is_some() {
         active_display_bounds()
     } else {
@@ -927,8 +925,19 @@ mod tests {
         ]
     }
 
-    fn window(window_id: u32, pid: i32, z_index: usize, x: f64) -> WindowInfo {
-        WindowInfo {
+    fn window(window_id: u32, pid: i32, x: f64) -> WindowDescription {
+        window_sized(window_id, pid, 0, x, 800.0, 600.0)
+    }
+
+    fn window_sized(
+        window_id: u32,
+        pid: i32,
+        layer: i32,
+        x: f64,
+        width: f64,
+        height: f64,
+    ) -> WindowDescription {
+        WindowDescription {
             window_id,
             pid,
             app_name: "Target".into(),
@@ -936,16 +945,12 @@ mod tests {
             bounds: WindowBounds {
                 x,
                 y: 100.0,
-                width: 800.0,
-                height: 600.0,
+                width,
+                height,
             },
-            layer: 0,
-            z_index: Some(z_index),
+            layer,
             is_on_screen: true,
-            current_space_id: None,
-            on_current_space: Some(true),
-            space_ids: None,
-            kind: Default::default(),
+            alpha: 1.0,
         }
     }
 
@@ -1305,35 +1310,35 @@ mod tests {
 
     #[test]
     fn only_an_overlapping_window_above_the_target_occludes_it() {
-        let target = window(7, 42, 10, 100.0);
-        let covering = |z_index| window(400, 200, z_index, 300.0);
+        let target = window(7, 42, 100.0);
+        let covering = window(400, 200, 300.0);
         assert_eq!(
-            occluding_window(&[target.clone(), covering(20)], 7),
+            occluding_window(&[covering.clone(), target.clone()], 7),
             Some(Occluder {
                 pid: 200,
                 window_id: 400
             })
         );
         // Below the target.
-        assert_eq!(occluding_window(&[target.clone(), covering(5)], 7), None);
-        // Front, but on the other display.
         assert_eq!(
-            occluding_window(&[target.clone(), window(400, 200, 20, 2000.0)], 7),
+            occluding_window(&[target.clone(), covering.clone()], 7),
             None
         );
-        // The frontmost of several wins.
+        // Front, but on the other display.
         assert_eq!(
-            occluding_window(
-                &[target.clone(), covering(20), window(500, 300, 30, 500.0)],
-                7
-            ),
+            occluding_window(&[window(400, 200, 2000.0), target.clone()], 7),
+            None
+        );
+        // The frontmost of several wins (slice is front to back).
+        assert_eq!(
+            occluding_window(&[window(500, 300, 500.0), covering.clone(), target], 7),
             Some(Occluder {
                 pid: 300,
                 window_id: 500
             })
         );
         // A target that is not on screen has no occluder to report.
-        assert_eq!(occluding_window(&[covering(20)], 7), None);
+        assert_eq!(occluding_window(&[covering], 7), None);
     }
 
     #[test]
@@ -1351,20 +1356,29 @@ mod tests {
 
     #[test]
     fn an_appkit_sharing_indicator_is_not_a_sibling_but_can_still_obscure_the_target() {
+        // Front to back: indicator 8 (66x20) in front of target 7, foreign indicator 9 behind.
         let mut windows = vec![
-            window(7, 42, 10, 100.0),
-            window(8, 42, 30, 100.0),
-            window(9, 99, 5, 200.0),
+            window_sized(8, 42, 0, 100.0, 66.0, 20.0),
+            window(7, 42, 100.0),
+            window_sized(9, 99, 0, 200.0, 66.0, 20.0),
         ];
         assert_eq!(occluding_window(&windows, 7).unwrap().window_id, 8);
-        exclude_sharing_indicators(&mut windows, 42, 7, || [8, 9].into());
+        let mut calls = 0usize;
+        exclude_sharing_indicators(&mut windows, 42, 7, || {
+            calls += 1;
+            [8, 9].into()
+        });
+        assert_eq!(calls, 1);
         assert_eq!(
             front_window_of_process_on_target_display(&windows, &[], 42, 7),
             Some(7)
         );
         assert!(windows.iter().any(|window| window.window_id == 9));
-        windows.push(window(10, 42, 20, 100.0));
-        exclude_sharing_indicators(&mut windows, 42, 7, || [8].into());
+        // A full-size sibling in front of the target does not trigger the indicator lookup.
+        windows.insert(0, window(10, 42, 100.0));
+        exclude_sharing_indicators(&mut windows, 42, 7, || {
+            panic!("non-indicator sibling must skip sharing-indicator lookup")
+        });
         assert_eq!(
             front_window_of_process_on_target_display(&windows, &[], 42, 7),
             Some(10)
@@ -1372,8 +1386,44 @@ mod tests {
     }
 
     #[test]
+    fn exclude_sharing_indicators_gates_lookup_on_indicator_shaped_siblings() {
+        let target = window(7, 42, 100.0);
+        let skipped_cases = [
+            // No sibling at all, even if the target itself is indicator-sized.
+            vec![window_sized(7, 42, 0, 100.0, 66.0, 20.0)],
+            // Indicator-sized window owned by another pid.
+            vec![window_sized(9, 99, 0, 100.0, 66.0, 20.0), target.clone()],
+            // Indicator-sized sibling on a non-zero layer.
+            vec![window_sized(8, 42, 3, 100.0, 66.0, 20.0), target.clone()],
+            // Just outside the 32..=200 x 12..=40 indicator bounds.
+            vec![window_sized(8, 42, 0, 100.0, 31.0, 12.0), target.clone()],
+            vec![window_sized(8, 42, 0, 100.0, 201.0, 40.0), target.clone()],
+            vec![window_sized(8, 42, 0, 100.0, 32.0, 11.0), target.clone()],
+            vec![window_sized(8, 42, 0, 100.0, 200.0, 41.0), target.clone()],
+        ];
+        for mut windows in skipped_cases {
+            let before = windows.clone();
+            exclude_sharing_indicators(&mut windows, 42, 7, || {
+                panic!("lookup must not run without an indicator-shaped sibling of pid 42")
+            });
+            assert_eq!(windows, before);
+        }
+
+        for (width, height) in [(32.0, 12.0), (66.0, 20.0), (200.0, 40.0)] {
+            let mut windows = vec![window_sized(8, 42, 0, 100.0, width, height), target.clone()];
+            let mut called = false;
+            exclude_sharing_indicators(&mut windows, 42, 7, || {
+                called = true;
+                [8].into()
+            });
+            assert!(called, "expected lookup for {width}x{height} sibling");
+            assert_eq!(windows, vec![target.clone()]);
+        }
+    }
+
+    #[test]
     fn a_sibling_in_front_on_another_display_leaves_the_target_front_where_it_sits() {
-        let windows = vec![window(7, 42, 10, 100.0), window(8, 42, 30, 2000.0)];
+        let windows = vec![window(8, 42, 2000.0), window(7, 42, 100.0)];
         let displays = side_by_side_displays();
         assert_eq!(
             front_window_of_process_on_target_display(&windows, &displays, 42, 7),
@@ -1388,9 +1438,9 @@ mod tests {
     #[test]
     fn a_sibling_in_front_on_the_same_display_takes_the_front_position() {
         let windows = vec![
-            window(7, 42, 10, 100.0),
-            window(8, 42, 30, 500.0),
-            window(9, 99, 40, 200.0),
+            window(9, 99, 200.0),
+            window(8, 42, 500.0),
+            window(7, 42, 100.0),
         ];
         assert_eq!(
             front_window_of_process_on_target_display(&windows, &side_by_side_displays(), 42, 7),
@@ -1400,7 +1450,7 @@ mod tests {
 
     #[test]
     fn without_display_bounds_every_window_of_the_process_competes() {
-        let windows = vec![window(7, 42, 10, 100.0), window(8, 42, 30, 2000.0)];
+        let windows = vec![window(8, 42, 2000.0), window(7, 42, 100.0)];
         assert_eq!(
             front_window_of_process_on_target_display(&windows, &[], 42, 7),
             Some(8)

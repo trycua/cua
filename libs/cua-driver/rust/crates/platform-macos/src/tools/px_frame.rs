@@ -140,12 +140,18 @@ fn resolve(pid: Option<i32>, window_id: u32) -> Result<WindowPxFrame, PxFrameErr
     // dimensions used to dominate this branch.
     let native_size = match cached {
         Some(size) => size,
-        None => crate::capture::screenshot_window_image(window_id)
-            .and_then(|raw| raw.dimensions())
-            .map_err(|e| PxFrameError::CaptureUnavailable {
-                window_id,
-                reason: e.to_string(),
-            })?,
+        None => {
+            let off_space = crate::windows::on_current_space_for_description(&info) == Some(false);
+            let deadline =
+                std::time::Instant::now() + crate::capture::DEFAULT_WINDOW_CAPTURE_TIMEOUT;
+            crate::capture::screenshot_window_image_within(window_id, deadline, off_space)
+                .result
+                .and_then(|raw| raw.dimensions())
+                .map_err(|e| PxFrameError::CaptureUnavailable {
+                    window_id,
+                    reason: e.to_string(),
+                })?
+        }
     };
     let bounds = info.bounds;
     let scale = validate_capture_frame(window_id, &bounds, native_size.0, native_size.1)?;

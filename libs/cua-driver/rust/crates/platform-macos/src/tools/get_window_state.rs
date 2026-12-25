@@ -480,12 +480,12 @@ impl super::backend::Native {
         // `com.apple.appkit.xpc.openAndSavePanelService`, so the owner-mismatch
         // shape is routine, and the caller must be told the real owner pid.
         let preflight_started = std::time::Instant::now();
-        let owner = match tokio::task::spawn_blocking(move || {
-            crate::windows::resolve_window_owner(pid, window_id)
+        let (owner, on_current_space) = match tokio::task::spawn_blocking(move || {
+            crate::windows::preflight_window_owner(pid, window_id)
         })
         .await
         {
-            Ok(owner) => owner,
+            Ok(preflight) => preflight,
             Err(e) => {
                 return ToolResult::error(format!(
                     "window ownership lookup for window_id {window_id} failed: {e}"
@@ -497,6 +497,7 @@ impl super::backend::Native {
                 return refusal;
             }
         }
+        let off_space = on_current_space == Some(false);
         let preflight_ms = elapsed_ms(preflight_started);
 
         let effective_max_dim = {
@@ -524,7 +525,7 @@ impl super::backend::Native {
             (should_capture && want_tree).then(|| std::time::Instant::now() + capture_budget);
         let prefetched_capture = capture_deadline.and_then(|deadline| {
             prefetch_capture(true, true, move || {
-                crate::capture::screenshot_window_image_within(window_id, deadline)
+                crate::capture::screenshot_window_image_within(window_id, deadline, off_space)
             })
         });
         let ax_started = std::time::Instant::now();
@@ -656,7 +657,9 @@ impl super::backend::Native {
                     };
                     let (verified, trace) =
                         verified_capture(window_id, prefetched_raw, &bounds, deadline, |deadline| {
-                            crate::capture::screenshot_window_image_within(window_id, deadline)
+                            crate::capture::screenshot_window_image_within(
+                                window_id, deadline, off_space,
+                            )
                         });
                     let (raw, orig_w, orig_h, scale) = match verified {
                         Ok(frame) => frame,
@@ -831,8 +834,8 @@ impl super::backend::Native {
         );
 
         // WindowServer's word on the window now that the walk and the capture
-        // are over: its size, owner, title and Space all come from this one
-        // lookup.
+        // are over: its size, owner and title all come from this one lookup
+        // (`on_current_space` was already resolved during preflight).
         let live = crate::windows::describe_window(window_id);
         // The size the image was validated against, or the live one when this
         // read took no image. Both use the live display's scale.
@@ -1105,10 +1108,6 @@ impl super::backend::Native {
                 structured["window_title"] = serde_json::json!(info.title);
             }
         }
-        let on_current_space = live
-            .as_ref()
-            .and_then(crate::windows::window_space_view)
-            .and_then(|view| view.on_current_space);
         if on_current_space == Some(false) {
             structured["on_current_space"] = serde_json::json!(false);
         }

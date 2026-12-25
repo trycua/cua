@@ -1704,15 +1704,71 @@ pub fn screenshot_window_bytes(window_id: u32) -> anyhow::Result<Vec<u8>> {
 /// when the backend has them so the caller resizes and encodes only once
 /// ([`CapturedImage::encode`]). Bounded by [`DEFAULT_WINDOW_CAPTURE_TIMEOUT`].
 pub fn screenshot_window_image(window_id: u32) -> anyhow::Result<CapturedImage> {
-    screenshot_window_image_within(window_id, Instant::now() + DEFAULT_WINDOW_CAPTURE_TIMEOUT)
-        .result
+    // Resolve Space routing before starting the capture deadline so slow
+    // WindowServer Space IPC does not steal budget before capture starts.
+    let off_space = crate::windows::window_on_current_space_by_id(window_id) == Some(false);
+    screenshot_window_image_within(
+        window_id,
+        Instant::now() + DEFAULT_WINDOW_CAPTURE_TIMEOUT,
+        off_space,
+    )
+    .result
+}
+
+/// Share of remaining capture budget given to the primary backend
+/// (ScreenCaptureKit on the current Space; SkyLight off-Space) when at least
+/// one fallback backend still follows it (70%, reserving 1.5 s of the default
+/// 5 s deadline for fallbacks).
+const PRIMARY_BACKEND_BUDGET_NUM: u32 = 7;
+const PRIMARY_BACKEND_BUDGET_DEN: u32 = 10;
+
+/// Target budget kept in reserve for the final in-process SkyLight fallback
+/// when invoking the `screencapture` subprocess ahead of it (capped at
+/// two-thirds of the remaining budget so smaller deadlines split cleanly).
+const SKYLIGHT_FALLBACK_RESERVE: Duration = Duration::from_millis(1_000);
+const SKYLIGHT_FALLBACK_RESERVE_NUM: u32 = 2;
+const SKYLIGHT_FALLBACK_RESERVE_DEN: u32 = 3;
+
+/// Compute the per-backend sub-deadline so a stalled primary or subprocess
+/// backend cannot consume 100% of the remaining budget and starve subsequent
+/// fallbacks. The final enabled backend receives the entire remaining budget.
+fn backend_deadline(
+    backend: CaptureBackend,
+    now: Instant,
+    remaining: Duration,
+    remaining_fallbacks: &[CaptureBackend],
+    shell_disabled: bool,
+) -> Instant {
+    let has_fallback = remaining_fallbacks
+        .iter()
+        .any(|next| *next != CaptureBackend::Screencapture || !shell_disabled);
+    if !has_fallback {
+        return now + remaining;
+    }
+    let share = match backend {
+        CaptureBackend::Screencapturekit | CaptureBackend::Skylight => {
+            remaining.saturating_mul(PRIMARY_BACKEND_BUDGET_NUM) / PRIMARY_BACKEND_BUDGET_DEN
+        }
+        CaptureBackend::Screencapture => {
+            let max_reserve = remaining.saturating_mul(SKYLIGHT_FALLBACK_RESERVE_NUM)
+                / SKYLIGHT_FALLBACK_RESERVE_DEN;
+            remaining.saturating_sub(SKYLIGHT_FALLBACK_RESERVE.min(max_reserve))
+        }
+        CaptureBackend::Consent => remaining,
+    };
+    now + share.max(Duration::from_millis(1)).min(remaining)
 }
 
 /// Capture a window within a single monotonic `deadline` covering direct-
 /// capture consent, ScreenCaptureKit, `screencapture`, and SkyLight.
+///
+/// Callers pass `off_space` from their preflight window lookup so Space-
+/// membership WindowServer IPC runs outside `deadline` instead of consuming
+/// budget before ScreenCaptureKit starts.
 pub(crate) fn screenshot_window_image_within(
     window_id: u32,
     deadline: Instant,
+    off_space: bool,
 ) -> WindowCaptureOutcome {
     let started = Instant::now();
     let consent_timeout = remaining_budget(deadline).unwrap_or(Duration::ZERO);
@@ -1737,10 +1793,10 @@ pub(crate) fn screenshot_window_image_within(
             }],
         };
     }
-    let off_space = crate::windows::window_on_current_space_by_id(window_id) == Some(false);
-    let mut outcome = capture_window_with_budget(
+    let mut outcome = capture_window_with_budget_for_shell(
         window_id,
         off_space,
+        screencapture_disabled(),
         deadline,
         screenshot_window_bytes_sck_within,
         screenshot_window_bytes_shell_within,
@@ -1754,12 +1810,34 @@ pub(crate) fn screenshot_window_image_within(
 ///
 /// Off the current Space, SkyLight goes first and the public chain follows. On
 /// the current Space, ScreenCaptureKit and `screencapture` go first and
-/// SkyLight is the last resort. Every backend receives only the remaining
-/// budget; once `deadline` expires, remaining backends are skipped without
-/// starting. When every backend fails, the error preserves every context.
+/// SkyLight is the last resort. When another enabled fallback remains, each
+/// backend gets a capped share of the remaining budget via [`backend_deadline`]
+/// so a slow backend cannot starve later fallbacks; once `deadline` expires,
+/// remaining backends are skipped without starting. When every backend fails,
+/// the error preserves every context.
+#[cfg(test)]
 fn capture_window_with_budget<N, F, S>(
     window_id: u32,
     off_space: bool,
+    deadline: Instant,
+    sck: N,
+    shell: F,
+    skylight: S,
+) -> WindowCaptureOutcome
+where
+    N: FnMut(u32, Instant) -> Result<CapturedImage, BackendAttemptError>,
+    F: FnMut(u32, Instant) -> Result<CapturedImage, BackendAttemptError>,
+    S: FnMut(u32, Instant) -> Result<CapturedImage, BackendAttemptError>,
+{
+    capture_window_with_budget_for_shell(
+        window_id, off_space, false, deadline, sck, shell, skylight,
+    )
+}
+
+fn capture_window_with_budget_for_shell<N, F, S>(
+    window_id: u32,
+    off_space: bool,
+    shell_disabled: bool,
     deadline: Instant,
     mut sck: N,
     mut shell: F,
@@ -1787,8 +1865,12 @@ where
 
     let mut attempts = Vec::with_capacity(order.len());
     let mut errors = Vec::with_capacity(order.len());
-    for backend in order {
-        if remaining_budget(deadline).is_none() {
+    for (index, backend) in order.into_iter().enumerate() {
+        let now = Instant::now();
+        let Some(remaining) = deadline
+            .checked_duration_since(now)
+            .filter(|remaining| !remaining.is_zero())
+        else {
             attempts.push(CaptureAttempt {
                 backend,
                 ms: 0,
@@ -1797,12 +1879,14 @@ where
                 detail: Some("capture deadline expired".into()),
             });
             continue;
-        }
-        let attempt_started = Instant::now();
+        };
+        let attempt_deadline =
+            backend_deadline(backend, now, remaining, &order[index + 1..], shell_disabled);
+        let attempt_started = now;
         let response = match backend {
-            CaptureBackend::Screencapturekit => sck(window_id, deadline),
-            CaptureBackend::Screencapture => shell(window_id, deadline),
-            CaptureBackend::Skylight => skylight(window_id, deadline),
+            CaptureBackend::Screencapturekit => sck(window_id, attempt_deadline),
+            CaptureBackend::Screencapture => shell(window_id, attempt_deadline),
+            CaptureBackend::Skylight => skylight(window_id, attempt_deadline),
             CaptureBackend::Consent => unreachable!("consent runs before backend routing"),
         };
         let ms = elapsed_ms(attempt_started);
@@ -3525,14 +3609,14 @@ mod tests {
     fn unified_deadline_stops_fallback_chain_and_marks_timed_out() {
         let shell_calls = Cell::new(0u32);
         let sky_calls = Cell::new(0u32);
-        let deadline = Instant::now() + Duration::from_millis(60);
+        let outer_deadline = Instant::now() + Duration::from_millis(60);
 
         let outcome = capture_window_with_budget(
             9,
             false,
-            deadline,
-            |_, deadline| {
-                if let Some(remaining) = remaining_budget(deadline) {
+            outer_deadline,
+            |_, _| {
+                if let Some(remaining) = remaining_budget(outer_deadline) {
                     std::thread::sleep(remaining + Duration::from_millis(15));
                 }
                 Err(BackendAttemptError {
@@ -3564,6 +3648,153 @@ mod tests {
         assert_eq!(
             outcome.attempts[2].outcome,
             CaptureAttemptOutcome::SkippedBudget
+        );
+    }
+
+    #[test]
+    fn backend_deadline_reserves_fallback_budget_and_grants_full_slice_to_last_backend() {
+        let now = Instant::now();
+        let ms = |n| Duration::from_millis(n);
+
+        // On-space with default 5 s budget and shell enabled:
+        // SCK gets 70% (3.5 s), shell keeps 1 s for SkyLight (500 ms), SkyLight gets all 1 s.
+        let sck_on = backend_deadline(
+            CaptureBackend::Screencapturekit,
+            now,
+            ms(5_000),
+            &[CaptureBackend::Screencapture, CaptureBackend::Skylight],
+            false,
+        );
+        assert_eq!(sck_on.duration_since(now), ms(3_500));
+
+        let shell_on = backend_deadline(
+            CaptureBackend::Screencapture,
+            now,
+            ms(1_500),
+            &[CaptureBackend::Skylight],
+            false,
+        );
+        assert_eq!(shell_on.duration_since(now), ms(500));
+
+        // If SCK failed immediately with full 5 s left, shell gets 4 s while reserving 1 s for SkyLight.
+        let shell_full = backend_deadline(
+            CaptureBackend::Screencapture,
+            now,
+            ms(5_000),
+            &[CaptureBackend::Skylight],
+            false,
+        );
+        assert_eq!(shell_full.duration_since(now), ms(4_000));
+
+        // With shell disabled on-space, SCK still caps at 70% because SkyLight follows,
+        // so SkyLight receives the remaining 30% (1.5 s of a 5 s budget).
+        let sck_on_no_shell = backend_deadline(
+            CaptureBackend::Screencapturekit,
+            now,
+            ms(5_000),
+            &[CaptureBackend::Screencapture, CaptureBackend::Skylight],
+            true,
+        );
+        assert_eq!(sck_on_no_shell.duration_since(now), ms(3_500));
+
+        // Final backend receives 100% of remaining budget.
+        let sky_last = backend_deadline(CaptureBackend::Skylight, now, ms(1_000), &[], false);
+        assert_eq!(sky_last.duration_since(now), ms(1_000));
+
+        // Smaller deadlines still split proportionally without starving fallbacks.
+        let sck_small = backend_deadline(
+            CaptureBackend::Screencapturekit,
+            now,
+            ms(500),
+            &[CaptureBackend::Screencapture, CaptureBackend::Skylight],
+            false,
+        );
+        assert_eq!(sck_small.duration_since(now), ms(350));
+
+        let shell_small = backend_deadline(
+            CaptureBackend::Screencapture,
+            now,
+            ms(270),
+            &[CaptureBackend::Skylight],
+            false,
+        );
+        assert_eq!(shell_small.duration_since(now), ms(90));
+
+        // Off-space order: [Skylight, SCK, Screencapture].
+        // When shell is enabled, SCK reserves 30% for it; when shell is disabled, SCK is last and gets 100%.
+        let sck_off_with_shell = backend_deadline(
+            CaptureBackend::Screencapturekit,
+            now,
+            ms(1_500),
+            &[CaptureBackend::Screencapture],
+            false,
+        );
+        assert_eq!(sck_off_with_shell.duration_since(now), ms(1_050));
+
+        let sck_off_no_shell = backend_deadline(
+            CaptureBackend::Screencapturekit,
+            now,
+            ms(1_500),
+            &[CaptureBackend::Screencapture],
+            true,
+        );
+        assert_eq!(sck_off_no_shell.duration_since(now), ms(1_500));
+    }
+
+    #[test]
+    fn sck_and_shell_timeouts_still_leave_budget_for_skylight_fallback() {
+        let sky_remaining_ms = Cell::new(0u128);
+        let started = Instant::now();
+        let outer_deadline = started + Duration::from_millis(600);
+
+        let outcome = capture_window_with_budget_for_shell(
+            11,
+            false,
+            false,
+            outer_deadline,
+            |_, attempt_deadline| {
+                if let Some(remaining) = remaining_budget(attempt_deadline) {
+                    std::thread::sleep(remaining);
+                }
+                Err(BackendAttemptError {
+                    outcome: CaptureAttemptOutcome::Timeout,
+                    error: anyhow::anyhow!("ScreenCaptureKit timed out at share"),
+                })
+            },
+            |_, attempt_deadline| {
+                if let Some(remaining) = remaining_budget(attempt_deadline) {
+                    std::thread::sleep(remaining);
+                }
+                Err(BackendAttemptError {
+                    outcome: CaptureAttemptOutcome::Timeout,
+                    error: anyhow::anyhow!("screencapture timed out at share"),
+                })
+            },
+            |window_id, attempt_deadline| {
+                sky_remaining_ms.set(
+                    remaining_budget(attempt_deadline)
+                        .unwrap_or(Duration::ZERO)
+                        .as_millis(),
+                );
+                Ok(png(format!("sky-{window_id}").into_bytes()))
+            },
+        );
+
+        assert_eq!(outcome.result.unwrap(), png(b"sky-11".to_vec()));
+        assert_eq!(outcome.backend, Some(CaptureBackend::Skylight));
+        assert!(!outcome.timed_out);
+        assert!(
+            sky_remaining_ms.get() > 0,
+            "SkyLight must receive positive remaining budget after SCK and shell time out"
+        );
+        assert_eq!(outcome.attempts.len(), 3);
+        assert_eq!(outcome.attempts[0].outcome, CaptureAttemptOutcome::Timeout);
+        assert_eq!(outcome.attempts[1].outcome, CaptureAttemptOutcome::Timeout);
+        assert_eq!(outcome.attempts[2].outcome, CaptureAttemptOutcome::Ok);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "bounded fallback chain overran: {:?}",
+            started.elapsed()
         );
     }
 

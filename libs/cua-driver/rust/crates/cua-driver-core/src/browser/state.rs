@@ -98,6 +98,10 @@ impl Pages {
         self.with(target, |page| page.session.clone())
     }
 
+    pub fn epoch(&self, target: &str) -> Option<u64> {
+        self.with(target, |page| page.nav_epoch)
+    }
+
     /// Serializes commands to one page, whichever caller sent them.
     pub fn commands(&self, target: &str) -> Arc<AsyncMutex<()>> {
         self.with(target, |page| page.commands.clone())
@@ -167,7 +171,7 @@ impl Pages {
                 None => return Some(epoch),
             };
             if timeout_at(until, changed).await.is_err() {
-                return self.with(target, |page| page.nav_epoch);
+                return self.epoch(target);
             }
         }
     }

@@ -78,6 +78,13 @@ fn answer(browser: &Mutex<Browser>, method: &str, session: Option<&str>, p: &Val
             json!({"type":"confirm", "message":"private"}),
         )]),
         "Page.getFrameTree" if b.dialog => MockReply::hang(),
+        "Page.getFrameTree" if b.url.is_empty() => {
+            b.url = "https://a.test/first".into();
+            MockReply::ok(json!({"frameTree":{"frame":{"url":""}}})).with_events(vec![
+                event("Page.frameNavigated", json!({"frame":{"id":"a"}})),
+                event("Page.domContentEventFired", json!({})),
+            ])
+        }
         "Page.getFrameTree" => {
             let mime = if b.pdf {
                 "application/pdf"
@@ -856,6 +863,26 @@ async fn a_command_its_navigation_interrupted_reports_the_new_document() {
     assert_eq!(reply["interrupted_by_navigation"], true);
     assert_eq!(reply["nav_epoch"], 1);
     assert_eq!(f.calls("Runtime.evaluate"), 1, "never sent twice");
+}
+
+#[tokio::test]
+async fn a_tab_that_just_opened_is_read_once_its_first_document_commits() {
+    let f = fixture(CHROME, |_, _| {}).await;
+    let session = session("first-document");
+    let ids = f.tab(&session).await;
+    f.browser.lock().unwrap().url.clear();
+    let id = |name: &str| ids[name].as_str().unwrap();
+    let (target, tab) = f
+        .engine
+        .tab(&session, id("target_id"), id("tab_id"))
+        .unwrap();
+    let started = std::time::Instant::now();
+    let url = f.engine.live_url(&target, &tab).await.unwrap();
+    assert_eq!(url, "https://a.test/first");
+    assert!(
+        started.elapsed().as_secs() < 3,
+        "the commit was already seen"
+    );
 }
 
 #[tokio::test]

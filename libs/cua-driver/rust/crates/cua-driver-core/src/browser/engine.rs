@@ -601,17 +601,24 @@ impl BrowserEngine {
     ) -> Result<String, BrowserRefusal> {
         // The renderer knows the committed document, but a dialog blocks it.
         // The document cannot change then, so the browser's record will do.
+        let (conn, page) = (&target.conn, tab.page.as_str());
         let reply = async {
-            let session = target.conn.page_session(&tab.page).await?;
-            if target.conn.pages().dialog(&tab.page).is_none() {
-                let tree = target
-                    .conn
-                    .call(Some(&session), "Page.getFrameTree", json!({}));
-                return anyhow::Ok(tree.await?["frameTree"]["frame"]["url"].take());
+            let session = conn.page_session(page).await?;
+            if conn.pages().dialog(page).is_some() {
+                let info = json!({"targetId":page});
+                let mut info = conn.call(None, "Target.getTargetInfo", info).await?;
+                return anyhow::Ok(info["targetInfo"]["url"].take());
             }
-            let info = json!({"targetId":tab.page});
-            let info = target.conn.call(None, "Target.getTargetInfo", info).await?;
-            Ok(info["targetInfo"]["url"].clone())
+            let epoch = conn.pages().epoch(page);
+            let read = || conn.call(Some(&session), "Page.getFrameTree", json!({}));
+            let mut tree = read().await?;
+            // A tab that just opened has no address until its first document
+            // commits.
+            if tree["frameTree"]["frame"]["url"] == "" {
+                conn.pages().settled(page, epoch).await;
+                tree = read().await?;
+            }
+            Ok(tree["frameTree"]["frame"]["url"].take())
         };
         match reply.await {
             Ok(Value::String(url)) if !url.is_empty() => Ok(url),

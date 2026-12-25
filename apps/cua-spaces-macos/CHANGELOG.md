@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.45.7](https://github.com/trycua/cua/compare/cua-spaces-v0.45.6...cua-spaces-v0.45.7) (2026-12-25)
+
+
+### Bug Fixes
+
+* **cua:** secure container starts probe the engine host once, and the RL-rollout guard times cold creates ([#9149](https://github.com/trycua/cua/issues/9149)) ([7f42da4](https://github.com/trycua/cua/commit/7f42da4161e167e36430207ccea0d4be9284438c)), closes [#7624](https://github.com/trycua/cua/issues/7624)
+
 ## [0.45.6](https://github.com/trycua/cua/compare/cua-spaces-v0.45.5...cua-spaces-v0.45.6) (2026-12-25)
 
 

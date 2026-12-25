@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.35.1](https://github.com/trycua/cua/compare/cua-sdk-v0.35.0...cua-sdk-v0.35.1) (2026-12-25)
+
+
+### Bug Fixes
+
+* **cua-vmm:** correct Windows host wording in runtime diagnostics ([#10243](https://github.com/trycua/cua/issues/10243)) ([0ec86d2](https://github.com/trycua/cua/commit/0ec86d245877a4c4b9a640d39db73b7d2bbcf18b))
+
 ## [0.35.0](https://github.com/trycua/cua/compare/cua-sdk-v0.34.10...cua-sdk-v0.35.0) (2026-12-24)
 
 

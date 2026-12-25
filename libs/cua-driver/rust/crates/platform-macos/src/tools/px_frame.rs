@@ -136,6 +136,20 @@ fn resolve(pid: Option<i32>, window_id: u32) -> Result<WindowPxFrame, PxFrameErr
     let cached = cua_driver_core::desktop_state::DesktopMode::foreground()
         .then(|| crate::capture::cached_window_dimensions(&info))
         .flatten();
+    // The computed scale comes from the display, not from pixels, so there is
+    // no capture of another surface to pair with these bounds and nothing for
+    // `validate_capture_frame` to check. Sheets, panels and every other window
+    // where a capture can disagree with the bounds (#2237, #9254) are measured
+    // below instead.
+    if cached.is_none() {
+        if let Some((native_size, scale)) = crate::capture::computed_window_size(&info) {
+            return Ok(WindowPxFrame {
+                bounds: info.bounds,
+                scale,
+                native_size,
+            });
+        }
+    }
     // Keep raw pixels on a miss. Encoding a PNG to immediately decode its
     // dimensions used to dominate this branch.
     let native_size = match cached {
@@ -323,6 +337,21 @@ mod tests {
             validate_capture_frame(55, &bounds, 1920, 960),
             Err(PxFrameError::FrameMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn a_window_that_is_gone_or_owned_by_another_app_is_refused_before_any_capture() {
+        let refused = |pid, window_id| {
+            assert_eq!(
+                resolve(pid, window_id).unwrap_err(),
+                PxFrameError::WindowNotFound { window_id }
+            );
+        };
+        refused(None, u32::MAX);
+        // This test process owns no window, so any listed one is foreign.
+        if let Some(window) = crate::windows::all_windows_any_layer().first() {
+            refused(Some(std::process::id() as i32), window.window_id);
+        }
     }
 
     /// Locks the exact regression: a stale window_id used to fall through to

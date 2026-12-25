@@ -4,13 +4,13 @@
 //! The three browser tools against a scripted Chromium and a scripted
 //! operating system.
 
-use super::engine::BrowserEngine;
 use super::mock_cdp::{MockCdpServer, MockEvent, MockReply};
-use super::platform::{BrowserChild, BrowserPlatform};
-use super::refusal::BrowserRefusal;
-use super::tools::{BrowserCdpTool, BrowserPrepareTool, GetBrowserStateTool};
-use super::types::*;
-use crate::consent::{ConsentAction, ConsentRequest, ProtectedConsentProvider, ProviderDecision};
+use super::platform::*;
+use super::session::BrowserEngine;
+use super::tools::{BrowserTool, Kind};
+use crate::consent::{
+    ApprovalBroker, ConsentAction, ConsentRequest, ProtectedConsentProvider, ProviderDecision,
+};
 use crate::protocol::ToolResult;
 use crate::tool::{ProtectedResourceOwnership, Tool};
 use async_trait::async_trait;
@@ -194,23 +194,23 @@ impl BrowserPlatform for Os {
         Some(self.profile.path().into())
     }
 
-    async fn process(&self, _: i64) -> Result<BrowserProcess, BrowserRefusal> {
-        Ok(BrowserProcess {
+    async fn process(&self, _: i64) -> Option<BrowserProcess> {
+        Some(BrowserProcess {
             classification: BrowserClassification::of(self.identity, false, &self.args),
             args: self.args.clone(),
         })
     }
 
-    async fn process_fingerprint(&self, pid: i64) -> Result<ProcessFingerprint, BrowserRefusal> {
-        Ok(ProcessFingerprint {
+    async fn process_fingerprint(&self, pid: i64) -> Option<ProcessFingerprint> {
+        Some(ProcessFingerprint {
             pid,
             start_time: Some(1),
             executable: Some("/opt/browser".into()),
         })
     }
 
-    async fn windows(&self, _: i64) -> Result<Vec<NativeWindow>, BrowserRefusal> {
-        Ok(self.windows.lock().unwrap().clone())
+    async fn windows(&self, _: i64) -> Option<Vec<NativeWindow>> {
+        Some(self.windows.lock().unwrap().clone())
     }
 
     async fn listening_ports(&self, _: i64) -> Vec<u16> {
@@ -281,6 +281,12 @@ struct Fixture {
     server: MockCdpServer,
 }
 
+fn engine(os: Arc<Os>, host: Option<Arc<Host>>) -> Arc<BrowserEngine> {
+    let host = host.map(|host| host as Arc<dyn ProtectedConsentProvider>);
+    let broker = Arc::new(ApprovalBroker::new(host));
+    BrowserEngine::new_with_runtime_services(os, broker, Arc::default())
+}
+
 async fn fixture(identity: &'static str, set: impl FnOnce(&mut Os, &mut Host)) -> Fixture {
     static ROOT: std::sync::Once = std::sync::Once::new();
     ROOT.call_once(|| {
@@ -328,7 +334,7 @@ async fn fixture(identity: &'static str, set: impl FnOnce(&mut Os, &mut Host)) -
     set(&mut os, &mut host);
     let (os, host) = (Arc::new(os), Arc::new(host));
     Fixture {
-        engine: BrowserEngine::new_with_protected_consent_provider(os.clone(), Some(host.clone())),
+        engine: engine(os.clone(), Some(host.clone())),
         browser,
         os,
         host,
@@ -351,7 +357,7 @@ impl Fixture {
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
         data(
-            &BrowserPrepareTool::new(self.engine.clone())
+            &BrowserTool::new(Kind::Prepare, self.engine.clone())
                 .invoke(args)
                 .await,
         )
@@ -369,7 +375,7 @@ impl Fixture {
     async fn state(&self, session: &str) -> Value {
         let args = json!({"pid":PID, "window_id":7, "session":session});
         data(
-            &GetBrowserStateTool::new(self.engine.clone())
+            &BrowserTool::new(Kind::State, self.engine.clone())
                 .invoke(args)
                 .await,
         )
@@ -388,7 +394,9 @@ impl Fixture {
         let mut args = tab.clone();
         args["method"] = json!(method);
         args["params"] = params;
-        let result = BrowserCdpTool::new(self.engine.clone()).invoke(args).await;
+        let result = BrowserTool::new(Kind::Cdp, self.engine.clone())
+            .invoke(args)
+            .await;
         (result.is_error != Some(true), data(&result))
     }
 
@@ -498,8 +506,8 @@ async fn a_host_that_declines_keeps_the_browser_untouched() {
 #[tokio::test]
 async fn a_standard_runtime_without_a_grant_or_host_refuses_first() {
     let f = fixture(CHROME, |_, _| {}).await;
-    let engine = BrowserEngine::new(f.os.clone());
-    let result = BrowserPrepareTool::new(engine)
+    let engine = engine(f.os.clone(), None);
+    let result = BrowserTool::new(Kind::Prepare, engine)
         .invoke(json!({"pid":PID, "window_id":7, "session":session("grant"),
             "strategy":{"kind":"existing_profile"}}))
         .await;
@@ -694,7 +702,7 @@ async fn an_isolated_browser_and_its_profile_end_with_the_session() {
 
     let owned = |session: &str| {
         let args = json!({"session":session, "pid":pid, "window_id":7});
-        let tool = GetBrowserStateTool::new(f.engine.clone());
+        let tool = BrowserTool::new(Kind::State, f.engine.clone());
         async move {
             tool.protected_resource_ownership("private_observation", &args)
                 .await
@@ -762,7 +770,7 @@ async fn binding_again_keeps_ids_and_drops_closed_tabs() {
     ];
     let refresh = json!({"pid":PID, "window_id":7, "session":run,
         "refresh_target_id":before["target_id"]});
-    let state = GetBrowserStateTool::new(f.engine.clone());
+    let state = BrowserTool::new(Kind::State, f.engine.clone());
     let after = data(&state.invoke(refresh.clone()).await);
     assert_eq!(after["target_id"], before["target_id"]);
     let tabs = after["tabs"].as_array().unwrap();
@@ -792,7 +800,7 @@ async fn a_window_the_process_does_not_own_is_refused() {
 #[tokio::test]
 async fn binding_needs_a_session_and_a_whole_window_anchor() {
     let f = fixture(CHROME, |_, _| {}).await;
-    let tool = GetBrowserStateTool::new(f.engine.clone());
+    let tool = BrowserTool::new(Kind::State, f.engine.clone());
     for args in [
         json!({"pid":PID, "session":"s"}),
         json!({"window_id":7, "session":"s"}),
@@ -889,7 +897,7 @@ async fn a_tab_that_just_opened_is_read_once_its_first_document_commits() {
         .tab(&session, id("target_id"), id("tab_id"))
         .unwrap();
     let started = std::time::Instant::now();
-    let url = f.engine.live_url(&target, &tab).await.unwrap();
+    let url = f.engine.live_url(&target.cdp, &tab).await.unwrap();
     assert_eq!(url, "https://a.test/first");
     assert!(
         started.elapsed().as_secs() < 3,
@@ -963,7 +971,7 @@ async fn a_closed_browser_makes_its_targets_stale() {
     let mut args = tab.clone();
     args["method"] = json!("Runtime.evaluate");
     args["params"] = json!({"expression":"1"});
-    let tool = BrowserCdpTool::new(engine);
+    let tool = BrowserTool::new(Kind::Cdp, engine);
     let mut reply = data(&tool.invoke(args.clone()).await);
     if reply["refusal"].is_null() {
         reply = data(&tool.invoke(args).await);
@@ -977,7 +985,7 @@ async fn a_closed_browser_makes_its_targets_stale() {
 async fn an_approval_covers_one_tab_and_origin_without_its_address() {
     let f = fixture(CHROME, |_, _| {}).await;
     let mut args = f.tab(&session("scope")).await;
-    let tool = BrowserCdpTool::new(f.engine.clone());
+    let tool = BrowserTool::new(Kind::Cdp, f.engine.clone());
     args["method"] = json!("Page.navigate");
     args["params"] = json!({"url":"https://b.test/next?token=secret"});
     let adapter = "browser_bound_input";
@@ -1103,13 +1111,15 @@ async fn a_tab_that_left_its_origins_while_a_command_waited_is_refused() {
     let id = |name: &str| read[name].as_str().unwrap().to_owned();
     let run = bounded.context.runtime_session_key(&bounded.session);
     let (target, tab) = f.engine.tab(&run, &id("target_id"), &id("tab_id")).unwrap();
-    target.conn.page_session(&tab.page).await.unwrap();
-    let turns = target.conn.pages().commands(&tab.page);
-    let turn = turns.lock().await;
-    let holders = Arc::strong_count(&turns);
+    let page = target.cdp.page(&tab.target).await.unwrap();
+    let turn = page.turn.lock().await;
     let navigate = async {
-        while Arc::strong_count(&turns) == holders {
-            tokio::task::yield_now().await;
+        // The approval reads the address first, then the command waits.
+        let reads = || f.calls("Page.getFrameTree");
+        let (approved, mut last) = (reads(), 0);
+        while last == approved || last != reads() {
+            last = reads();
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
         f.browser.lock().unwrap().url = "https://bank.test/".into();
         drop(turn);
@@ -1136,7 +1146,9 @@ async fn malformed_existing_profile_arguments_return_invalid_arguments() {
         args.as_object_mut()
             .unwrap()
             .extend(request.as_object().unwrap().clone());
-        let raw = BrowserPrepareTool::new(f.engine.clone()).invoke(args).await;
+        let raw = BrowserTool::new(Kind::Prepare, f.engine.clone())
+            .invoke(args)
+            .await;
         assert_eq!(raw.is_error, Some(true), "{request}");
         let reply = data(&raw);
         assert_eq!(reply["code"], "invalid_arguments", "{request}: {reply}");
@@ -1148,10 +1160,10 @@ async fn malformed_existing_profile_arguments_return_invalid_arguments() {
 #[tokio::test]
 async fn not_attached_without_grant_is_gate_aware_and_omits_existing_profile_next_call() {
     let f = fixture("Microsoft Edge com.microsoft.edgemac", |_, _| {}).await;
-    let engine = BrowserEngine::new(f.os.clone());
+    let engine = engine(f.os.clone(), None);
     let run = session("no-grant");
     let refused = data(
-        &GetBrowserStateTool::new(engine)
+        &BrowserTool::new(Kind::State, engine)
             .invoke(json!({"pid":PID, "window_id":7, "session":run}))
             .await,
     );
@@ -1339,7 +1351,7 @@ async fn browser_prepare_returns_additive_target_and_tabs_when_ready() {
     let f = fixture(CHROME, |_, _| {}).await;
     // 1. Without a consent broker (unrestricted, no manifest), attaching an
     //    existing browser emits additive target_id and tabs.
-    let engine = BrowserEngine::new(f.os.clone());
+    let engine = engine(f.os.clone(), None);
     let mut registry = crate::tool::ToolRegistry::new();
     super::tools::register_browser_tools(&engine, &mut registry);
     let ceiling = SessionModeCeiling::for_trusted_sessions(

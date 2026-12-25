@@ -7,8 +7,8 @@ use crate::key_focus_guard::KEY_FOCUS;
 use async_trait::async_trait;
 use cua_driver_core::browser::platform::BrowserChild;
 use cua_driver_core::browser::{
-    BrowserClassification, BrowserPlatform, BrowserProcess, BrowserProduct, BrowserRefusal,
-    NativeWindow, ProcessFingerprint, Rect,
+    BrowserClassification, BrowserPlatform, BrowserProcess, BrowserProduct, NativeWindow,
+    ProcessFingerprint, Rect,
 };
 use cua_driver_core::process::ManagedChild;
 use std::path::PathBuf;
@@ -20,10 +20,6 @@ const LAUNCH_GUARD: Duration = Duration::from_millis(2800);
 
 #[derive(Clone, Default)]
 pub struct MacOsBrowserPlatform;
-
-fn gone(pid: i64) -> BrowserRefusal {
-    BrowserRefusal::binding_stale(format!("process {pid} is no longer available"))
-}
 
 /// Whether an app is a Chromium browser or Electron, by its name and bundle id.
 pub(crate) fn is_chromium(name: &str, bundle_id: &str) -> bool {
@@ -92,8 +88,8 @@ impl BrowserPlatform for MacOsBrowserPlatform {
         Some(home.join("Library/Application Support").join(name))
     }
 
-    async fn process(&self, pid: i64) -> Result<BrowserProcess, BrowserRefusal> {
-        let target = i32::try_from(pid).map_err(|_| gone(pid))?;
+    async fn process(&self, pid: i64) -> Option<BrowserProcess> {
+        let target = i32::try_from(pid).ok()?;
         tokio::task::spawn_blocking(move || {
             let args = arguments(target)?;
             // Electron apps ship under their own name and bundle id.
@@ -108,27 +104,24 @@ impl BrowserPlatform for MacOsBrowserPlatform {
             })
         })
         .await
-        .ok()
-        .flatten()
-        .ok_or_else(|| gone(pid))
+        .ok()?
     }
 
-    async fn process_fingerprint(&self, pid: i64) -> Result<ProcessFingerprint, BrowserRefusal> {
-        let target = i32::try_from(pid).map_err(|_| gone(pid))?;
-        let (seconds, micros) =
-            crate::ax::enablement::process_start_stamp(target).ok_or_else(|| gone(pid))?;
-        Ok(ProcessFingerprint {
+    async fn process_fingerprint(&self, pid: i64) -> Option<ProcessFingerprint> {
+        let target = i32::try_from(pid).ok()?;
+        let (seconds, micros) = crate::ax::enablement::process_start_stamp(target)?;
+        Some(ProcessFingerprint {
             pid,
             start_time: Some(seconds * 1_000_000 + micros),
             executable: crate::apps::process_command(target),
         })
     }
 
-    async fn windows(&self, pid: i64) -> Result<Vec<NativeWindow>, BrowserRefusal> {
+    async fn windows(&self, pid: i64) -> Option<Vec<NativeWindow>> {
         let windows = tokio::task::spawn_blocking(crate::windows::all_windows_without_spaces)
             .await
             .unwrap_or_default();
-        Ok(windows
+        let windows = windows
             .into_iter()
             // Untitled surfaces are popovers and shadows, not browser windows.
             .filter(|window| i64::from(window.pid) == pid && !window.title.trim().is_empty())
@@ -141,8 +134,8 @@ impl BrowserPlatform for MacOsBrowserPlatform {
                     width: window.bounds.width,
                     height: window.bounds.height,
                 },
-            })
-            .collect())
+            });
+        Some(windows.collect())
     }
 
     async fn listening_ports(&self, pid: i64) -> Vec<u16> {

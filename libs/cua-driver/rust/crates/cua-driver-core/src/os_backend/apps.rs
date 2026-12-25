@@ -86,7 +86,7 @@ pub(super) async fn process_scope(
         .processes()
         .process_fingerprint(pid)
         .await
-        .map_err(|error| error.message)?;
+        .ok_or_else(|| format!("process {pid} is no longer available"))?;
     Ok(json!({ "kind": "process_instance", "fingerprint": fingerprint }))
 }
 

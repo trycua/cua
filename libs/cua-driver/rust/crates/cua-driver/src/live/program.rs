@@ -7,7 +7,7 @@
 use super::{camera::Capture, os};
 use anyhow::{ensure, Context, Result};
 use cua_driver_contract::{ScreenSizeOutput, WindowBounds};
-use cua_driver_core::image_defaults::ImageDefaults;
+use cua_driver_core::{browser::MAX_VIEW_QUERY_CHARS, image_defaults::ImageDefaults};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -55,6 +55,15 @@ pub struct Turn {
     pub wait_for: Option<WaitFor>,
 }
 
+pub fn check_query(query: &str) -> Result<()> {
+    ensure!(
+        query.chars().count() <= MAX_VIEW_QUERY_CHARS
+            && query.split('|').any(|s| !s.trim().is_empty()),
+        "query needs a search term and at most {MAX_VIEW_QUERY_CHARS} characters"
+    );
+    Ok(())
+}
+
 impl Turn {
     pub fn capture(&self, defaults: ImageDefaults) -> Result<Capture> {
         Capture::parse(
@@ -69,10 +78,7 @@ impl Turn {
         ensure!(self.wait_ms <= 3000, "wait exceeds 3000 ms");
         if let Some(query) = &self.query {
             ensure!(!self.image_only, "query needs accessibility context");
-            ensure!(
-                query.chars().count() <= 256 && query.split('|').any(|s| !s.trim().is_empty()),
-                "query needs a search term and at most 256 characters"
-            );
+            check_query(query)?;
         }
         Ok(())
     }

@@ -313,27 +313,6 @@ impl ToolRefusalCode {
     }
 }
 
-impl From<crate::browser::refusal::BrowserRefusalCode> for ToolRefusalCode {
-    fn from(code: crate::browser::refusal::BrowserRefusalCode) -> Self {
-        use crate::browser::refusal::BrowserRefusalCode;
-        match code {
-            BrowserRefusalCode::BrowserRouteUnavailable => Self::BrowserRouteUnavailable,
-            BrowserRefusalCode::BrowserRequiresSetup => Self::BrowserRequiresSetup,
-            BrowserRefusalCode::BrowserBindingAmbiguous => Self::BrowserBindingAmbiguous,
-            BrowserRefusalCode::BrowserBindingStale => Self::BrowserBindingStale,
-            BrowserRefusalCode::BrowserWrongTargetRefused => Self::BrowserWrongTargetRefused,
-            BrowserRefusalCode::BrowserTabNotFound => Self::BrowserTabNotFound,
-            BrowserRefusalCode::BrowserConsentRequired => Self::BrowserConsentRequired,
-            BrowserRefusalCode::BrowserConsentRevoked => Self::BrowserConsentRevoked,
-            BrowserRefusalCode::BrowserActionUnavailable => Self::BrowserActionUnavailable,
-            BrowserRefusalCode::BrowserOriginOutsideScope => Self::BrowserOriginOutsideScope,
-            // Not a browser-specific code: the shared background refusal is
-            // classified through `ToolErrorClass::BackgroundUnavailable`.
-            BrowserRefusalCode::BackgroundUnavailable => Self::Other,
-        }
-    }
-}
-
 /// Privacy-bounded completion record for a known tool call on any transport.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolCompletionObservation {
@@ -1368,7 +1347,7 @@ mod observation_tests {
 
     #[test]
     fn browser_refusal_allowlist_matches_the_public_contract() {
-        use crate::browser::refusal::BrowserRefusalCode;
+        use crate::browser::BrowserRefusalCode;
         for code in [
             BrowserRefusalCode::BrowserRouteUnavailable,
             BrowserRefusalCode::BrowserRequiresSetup,
@@ -1380,7 +1359,8 @@ mod observation_tests {
             BrowserRefusalCode::BrowserConsentRevoked,
             BrowserRefusalCode::BrowserActionUnavailable,
         ] {
-            assert_eq!(ToolRefusalCode::from(code).as_str(), code.as_str());
+            let observed = ToolRefusalCode::from_wire_code(Some(code.as_str()));
+            assert_eq!(observed.as_str(), code.as_str());
         }
         let unknown = Response::ok(
             serde_json::json!(1),

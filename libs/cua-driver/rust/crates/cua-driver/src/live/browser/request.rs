@@ -1,22 +1,24 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Validate the entire batch before discovering a window or dispatching input.
+//! The `browser` tool's arguments, all checked before a window is chosen or
+//! any step runs.
 
-use super::*;
-use cua_driver_core::{
-    browser::{is_valid_isolated_profile_name, is_valid_navigation_url, MAX_VIEW_QUERY_CHARS},
-    image_defaults::ImageDefaults,
+use crate::live::{camera::Capture, program::check_query};
+use anyhow::{bail, ensure, Context, Result};
+use cua_driver_core::browser::{
+    is_valid_isolated_profile_name, is_valid_navigation_url, MAX_VIEW_QUERY_CHARS,
 };
+use cua_driver_core::image_defaults::ImageDefaults;
 use serde::Deserialize;
-use serde_json::Map;
+use serde_json::{json, Map, Value};
 
 const MAX_STEPS: usize = 20;
 const MAX_CODE: usize = 65_536;
+const MAX_WIDTH: u32 = 1920;
 const MAX_SELECTOR: usize = 1_024;
 const MAX_SCROLL_AMOUNT: f64 = 50_000.0;
 const MAX_PROFILE_LEN: usize = "isolated:".len() + 64;
-const MAX_WIDTH: u32 = 1920;
 
 #[derive(Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
@@ -95,18 +97,18 @@ impl Step {
     }
 
     fn parse(value: &Value) -> Result<Self> {
-        if let Some(obj) = value.as_object() {
-            for nested_key in ["type", "scroll", "click"] {
-                if let Some(nested) = obj.get(nested_key).and_then(Value::as_object) {
-                    if let Some((field, _)) = nested.iter().find(|(_, v)| v.is_null()) {
-                        bail!("{nested_key}.{field} cannot be null");
-                    }
-                }
+        for key in ["type", "scroll", "click"] {
+            let mut fields = value[key].as_object().into_iter().flatten();
+            if let Some((field, _)) = fields.find(|(_, value)| value.is_null()) {
+                bail!("{key}.{field} cannot be null");
             }
         }
-        let step: Self = serde_json::from_value(value.clone()).context(
+        let step = Self::deserialize(value).context(
             "expected one of {cdp, params?}, {eval}, {tab}, {navigate}, {click}, {type}, {scroll}",
         )?;
+        let names_element =
+            |selector: &str| !selector.trim().is_empty() && selector.len() <= MAX_SELECTOR;
+        let on_page = |x: f64, y: f64| x >= 0.0 && y >= 0.0;
         match &step {
             Self::Cdp { cdp, .. } => ensure!(
                 cdp.split_once('.')
@@ -122,16 +124,18 @@ impl Step {
                 navigate.len() <= MAX_CODE && is_valid_navigation_url(navigate),
                 "navigate requires an absolute http:// or https:// URL or about:blank"
             ),
-            Self::Click { click } => match click {
-                ClickTarget::Selector { selector } => ensure!(
-                    !selector.trim().is_empty() && selector.len() <= MAX_SELECTOR,
-                    "click.selector must be 1 to {MAX_SELECTOR} bytes"
-                ),
-                ClickTarget::Point { x, y } => ensure!(
-                    x.is_finite() && y.is_finite() && *x >= 0.0 && *y >= 0.0,
-                    "click.x and click.y must be finite non-negative numbers"
-                ),
-            },
+            Self::Click {
+                click: ClickTarget::Selector { selector },
+            } => ensure!(
+                names_element(selector),
+                "click.selector must be 1 to {MAX_SELECTOR} bytes"
+            ),
+            Self::Click {
+                click: ClickTarget::Point { x, y },
+            } => ensure!(
+                on_page(*x, *y),
+                "click.x and click.y must be finite non-negative numbers"
+            ),
             Self::Type { input } => {
                 ensure!(
                     input.text.len() <= MAX_CODE,
@@ -141,29 +145,25 @@ impl Step {
                     input.replace || !input.text.is_empty(),
                     "type.text must be non-empty unless replace is true"
                 );
-                if let Some(selector) = &input.selector {
-                    ensure!(
-                        !selector.trim().is_empty() && selector.len() <= MAX_SELECTOR,
-                        "type.selector must be 1 to {MAX_SELECTOR} bytes"
-                    );
-                }
+                ensure!(
+                    input.selector.as_deref().is_none_or(names_element),
+                    "type.selector must be 1 to {MAX_SELECTOR} bytes"
+                );
             }
             Self::Scroll { scroll } => {
-                if let Some(amount) = scroll.amount {
-                    ensure!(
-                        amount.is_finite() && amount > 0.0 && amount <= MAX_SCROLL_AMOUNT,
-                        "scroll.amount must be greater than 0 and at most {MAX_SCROLL_AMOUNT}"
-                    );
-                }
                 ensure!(
-                    scroll.x.is_some() == scroll.y.is_some(),
-                    "scroll.x and scroll.y must be passed together"
+                    scroll
+                        .amount
+                        .is_none_or(|by| by > 0.0 && by <= MAX_SCROLL_AMOUNT),
+                    "scroll.amount must be greater than 0 and at most {MAX_SCROLL_AMOUNT}"
                 );
-                if let (Some(x), Some(y)) = (scroll.x, scroll.y) {
-                    ensure!(
-                        x.is_finite() && y.is_finite() && x >= 0.0 && y >= 0.0,
+                match (scroll.x, scroll.y) {
+                    (None, None) => {}
+                    (Some(x), Some(y)) => ensure!(
+                        on_page(x, y),
                         "scroll.x and scroll.y must be finite non-negative numbers"
-                    );
+                    ),
+                    _ => bail!("scroll.x and scroll.y must be passed together"),
                 }
             }
         }
@@ -171,77 +171,36 @@ impl Step {
     }
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Which browser profile the caller asked for.
+#[derive(Debug, PartialEq)]
 pub(super) enum Profile {
-    #[default]
     Existing,
-    IsolatedNew,
-    IsolatedNamed(String),
+    /// One the driver owns. Without a name it is deleted with its browser.
+    Isolated(Option<String>),
 }
 
 impl Profile {
-    fn parse(value: &Value) -> Result<Self> {
-        let raw = value
-            .as_str()
-            .context("profile must be \"existing\", \"isolated\", or \"isolated:<name>\"")?;
-        match raw {
-            "existing" => Ok(Self::Existing),
-            "isolated" => Ok(Self::IsolatedNew),
-            other => {
-                let name = other.strip_prefix("isolated:").context(
-                    "profile must be \"existing\", \"isolated\", or \"isolated:<name>\"",
-                )?;
+    fn parse(given: &str) -> Result<Self> {
+        match given.split_once(':') {
+            None if given == "existing" => Ok(Self::Existing),
+            None if given == "isolated" => Ok(Self::Isolated(None)),
+            Some(("isolated", name)) => {
                 ensure!(
                     is_valid_isolated_profile_name(name),
                     "isolated profile name must be 1-64 ASCII letters, digits, '-' or '_'"
                 );
-                Ok(Self::IsolatedNamed(name.to_owned()))
+                Ok(Self::Isolated(Some(name.to_owned())))
             }
-        }
-    }
-
-    pub(super) fn is_isolated(&self) -> bool {
-        !matches!(self, Self::Existing)
-    }
-}
-
-pub(super) enum Selector {
-    Pid(u32),
-    App(String),
-}
-
-impl Selector {
-    fn parse(args: &Value) -> Result<Option<Self>> {
-        Ok(match (args.get("pid"), args.get("app")) {
-            (None, None) => None,
-            (Some(_), Some(_)) => bail!("use either pid or app, not both"),
-            (Some(pid), None) => Some(Self::Pid(
-                pid.as_u64()
-                    .and_then(|pid| u32::try_from(pid).ok())
-                    .filter(|pid| *pid > 0)
-                    .context("pid must be a positive process ID")?,
-            )),
-            (None, Some(app)) => {
-                let name = app.as_str().context("app must be a browser name")?.trim();
-                ensure!(!name.is_empty(), "app must be a non-empty browser name");
-                Some(Self::App(name.to_owned()))
-            }
-        })
-    }
-
-    pub(super) fn matches(&self, pid: u32, name: &str) -> bool {
-        match self {
-            Self::Pid(target) => pid == *target,
-            Self::App(app) => name.eq_ignore_ascii_case(app),
+            _ => bail!("profile must be \"existing\", \"isolated\", or \"isolated:<name>\""),
         }
     }
 }
 
 pub(in crate::live) struct Request {
-    pub(super) selector: Option<Selector>,
+    pid: Option<u32>,
+    app: Option<String>,
     pub(super) window_id: Option<u64>,
-    pub(super) profile: Profile,
-    pub(super) explicit_profile: bool,
+    pub(super) profile: Option<Profile>,
     pub(super) steps: Vec<Step>,
     pub(super) tab: Option<String>,
     pub(super) query: Option<String>,
@@ -253,49 +212,60 @@ impl Request {
         self.steps.len()
     }
 
+    /// Whether the caller named the browser to use.
+    pub(super) fn names_browser(&self) -> bool {
+        self.pid.is_some() || self.app.is_some()
+    }
+
+    pub(super) fn matches(&self, pid: u32, name: &str) -> bool {
+        let app = self.app.as_ref();
+        self.pid.is_none_or(|own| own == pid)
+            && app.is_none_or(|app| name.eq_ignore_ascii_case(app))
+    }
+
     pub(in crate::live) fn parse(args: &Value, defaults: ImageDefaults) -> Result<Self> {
         for (key, value) in args.as_object().context("expected an options object")? {
+            let options =
+                "pid app window_id profile steps tab query image format quality max_width";
             ensure!(
-                matches!(
-                    key.as_str(),
-                    "pid"
-                        | "app"
-                        | "window_id"
-                        | "profile"
-                        | "steps"
-                        | "tab"
-                        | "query"
-                        | "image"
-                        | "format"
-                        | "quality"
-                        | "max_width"
-                ),
+                options.split(' ').any(|known| known == key),
                 "unknown option {key}"
             );
             ensure!(!value.is_null(), "{key} cannot be null");
         }
-        let selector = Selector::parse(args)?;
-        let window_id = args
-            .get("window_id")
-            .map(|value| {
-                value
-                    .as_u64()
-                    .filter(|id| *id > 0)
-                    .context("window_id must be a positive integer")
-            })
-            .transpose()?;
-        let (profile, explicit_profile) = match args.get("profile") {
-            None => (Profile::Existing, false),
-            Some(value) => (Profile::parse(value)?, true),
+        let text = |key: &str| match args.get(key).map(Value::as_str) {
+            Some(None) => bail!("{key} must be a string"),
+            Some(Some(text)) => Ok(Some(text.to_owned())),
+            None => Ok(None),
         };
-        if profile.is_isolated() {
-            ensure!(
-                selector.is_none() && window_id.is_none(),
-                "isolated profile cannot be combined with pid, app, or window_id"
-            );
-        }
+        let positive = |pid: &Value| u32::try_from(pid.as_u64()?).ok().filter(|pid| *pid > 0);
+        let pid = args.get("pid").map(positive);
+        ensure!(pid != Some(None), "pid must be a positive process ID");
+        let app = text("app")?.map(|app| app.trim().to_owned());
         ensure!(
-            window_id.is_none() || selector.is_some(),
+            app.as_deref() != Some(""),
+            "app must be a non-empty browser name"
+        );
+        ensure!(
+            pid.is_none() || app.is_none(),
+            "use either pid or app, not both"
+        );
+        let window_id = args.get("window_id").map(Value::as_u64);
+        ensure!(
+            !matches!(window_id, Some(None | Some(0))),
+            "window_id must be a positive integer"
+        );
+        let names_browser = pid.is_some() || app.is_some();
+        let profile = args.get("profile");
+        let profile = profile.map(|given| Profile::parse(given.as_str().unwrap_or_default()));
+        let profile = profile.transpose()?;
+        ensure!(
+            !matches!(profile, Some(Profile::Isolated(_)))
+                || !(names_browser || window_id.is_some()),
+            "isolated profile cannot be combined with pid, app, or window_id"
+        );
+        ensure!(
+            window_id.is_none() || names_browser,
             "window_id requires pid or app"
         );
         let mut steps = Vec::new();
@@ -309,46 +279,37 @@ impl Request {
                 steps.push(Step::parse(value).map_err(|e| anyhow::anyhow!("step {}: {e}", i + 1))?);
             }
         }
-        let tab = args.get("tab").map(string).transpose()?;
-        if let Some(id) = tab {
-            ensure!(!id.trim().is_empty(), "expected a tab id from the tab list");
-        }
-        let query = args.get("query").map(string).transpose()?;
-        if let Some(q) = query {
-            ensure!(
-                q.chars().count() <= MAX_VIEW_QUERY_CHARS
-                    && q.split('|').any(|s| !s.trim().is_empty()),
-                "query needs a search term and at most {MAX_VIEW_QUERY_CHARS} characters"
-            );
-        }
-        let capture = match args.get("image") {
-            Some(Value::Bool(true)) => {
-                let options = Capture::parse(args, defaults)?;
+        let tab = text("tab")?;
+        ensure!(
+            tab.as_ref().is_none_or(|tab| !tab.trim().is_empty()),
+            "expected a tab id from the tab list"
+        );
+        let query = text("query")?;
+        query.as_deref().map_or(Ok(()), check_query)?;
+        let capture = match args.get("image").map(Value::as_bool) {
+            Some(None) => bail!("image must be boolean"),
+            Some(Some(true)) => Some(Capture::parse(args, defaults)?),
+            _ => {
+                let unused = |key: &&str| args.get(key).is_none();
                 ensure!(
-                    options.max_dim <= MAX_WIDTH,
-                    "max_width must be at most {MAX_WIDTH}"
-                );
-                Some(options)
-            }
-            Some(Value::Bool(false)) | None => {
-                ensure!(
-                    ["format", "quality", "max_width"]
-                        .iter()
-                        .all(|k| args.get(k).is_none()),
+                    ["format", "quality", "max_width"].iter().all(unused),
                     "image options require image:true"
                 );
                 None
             }
-            _ => bail!("image must be boolean"),
         };
+        ensure!(
+            capture.is_none_or(|capture| capture.max_dim <= MAX_WIDTH),
+            "max_width must be at most {MAX_WIDTH}"
+        );
         Ok(Self {
-            selector,
-            window_id,
+            pid: pid.flatten(),
+            app,
+            window_id: window_id.flatten(),
             profile,
-            explicit_profile,
             steps,
-            tab: tab.map(str::to_owned),
-            query: query.map(str::to_owned),
+            tab,
+            query,
             capture,
         })
     }
@@ -396,12 +357,12 @@ mod tests {
 
     #[test]
     fn explicit_process_selectors_are_exact_and_exclusive() {
-        let pid = Selector::parse(&json!({"pid":12})).unwrap().unwrap();
-        assert!(pid.matches(12, "Chrome"));
+        let parse = |args: &Value| Request::parse(args, ImageDefaults::default());
+        assert!(parse(&json!({})).unwrap().matches(12, "Chrome"));
+        let pid = parse(&json!({"pid":12})).unwrap();
+        assert!(pid.names_browser() && pid.matches(12, "Chrome"));
         assert!(!pid.matches(13, "Chrome"));
-        let app = Selector::parse(&json!({"app":"  google CHROME "}))
-            .unwrap()
-            .unwrap();
+        let app = parse(&json!({"app":"  google CHROME "})).unwrap();
         assert!(app.matches(12, "Google Chrome"));
         assert!(!app.matches(12, "Google Chrome Canary"));
         for args in [
@@ -411,7 +372,7 @@ mod tests {
             json!({"app":" "}),
             json!({"app":null}),
         ] {
-            assert!(Selector::parse(&args).is_err(), "{args}");
+            assert!(parse(&args).is_err(), "{args}");
         }
     }
 
@@ -494,30 +455,28 @@ mod tests {
             assert!(error.to_string().contains("step 2"), "{error}");
         }
     }
-
     #[test]
     fn profile_and_window_id_validation() {
         let d = ImageDefaults::default();
         let ok = Request::parse(&json!({}), d).unwrap();
-        assert_eq!(ok.profile, Profile::Existing);
-        assert!(!ok.explicit_profile);
+        assert_eq!(ok.profile, None);
         assert_eq!(ok.window_id, None);
 
         let existing =
             Request::parse(&json!({"profile":"existing","pid":7,"window_id":42}), d).unwrap();
-        assert_eq!(existing.profile, Profile::Existing);
-        assert!(existing.explicit_profile);
+        assert_eq!(existing.profile, Some(Profile::Existing));
         assert_eq!(existing.window_id, Some(42));
 
         let iso = Request::parse(&json!({"profile":"isolated"}), d).unwrap();
-        assert_eq!(iso.profile, Profile::IsolatedNew);
+        assert_eq!(iso.profile, Some(Profile::Isolated(None)));
 
         let named = Request::parse(
             &json!({"profile": format!("isolated:{}", "aB1_-".repeat(12))}),
             d,
         )
         .unwrap();
-        assert_eq!(named.profile, Profile::IsolatedNamed("aB1_-".repeat(12)));
+        let name = Some("aB1_-".repeat(12));
+        assert_eq!(named.profile, Some(Profile::Isolated(name)));
 
         for bad in [
             json!({"profile":""}),

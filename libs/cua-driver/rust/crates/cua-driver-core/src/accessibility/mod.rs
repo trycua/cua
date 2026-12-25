@@ -5,7 +5,10 @@
 //! changes the index space, or needs a second walk for a filtered response.
 
 mod markdown;
+mod text;
 pub mod walk;
+
+pub use text::TextColumns;
 
 use crate::{element_query, element_token};
 use cua_driver_contract::{

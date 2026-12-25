@@ -136,6 +136,39 @@ fn standalone_web_popup_html() -> String {
     )
 }
 
+/// A `<select>` and a menu button (`aria-haspopup="menu"`) that draws its menu
+/// in the page, opened on pointerdown or Down as Radix UI does. macOS Chromium
+/// exposes both as `AXPopUpButton`. The page counts the menu's openings.
+#[cfg(target_os = "macos")]
+fn standalone_web_menu_button_html() -> String {
+    standalone_fixture_html().replace(
+        "</body>",
+        r#"<select aria-label="Real select"><option>One</option><option>Two</option></select>
+<button type="button" id="menu-button" aria-haspopup="menu" aria-expanded="false">Page actions</button>
+<div id="page-menu" role="menu" hidden><div role="menuitem" tabindex="-1">First command</div></div>
+<span id="menu-opened" data-cua-id="menu-opened">opened=0</span>
+<script>
+  const menuButton = document.getElementById('menu-button');
+  const pageMenu = document.getElementById('page-menu');
+  let menuOpened = 0;
+  const toggleMenu = () => {
+    pageMenu.hidden = !pageMenu.hidden;
+    menuButton.setAttribute('aria-expanded', String(!pageMenu.hidden));
+    if (!pageMenu.hidden) menuOpened += 1;
+    document.getElementById('menu-opened').textContent =
+      `opened=${menuOpened}` + (pageMenu.hidden ? ' closed' : '');
+  };
+  menuButton.addEventListener('pointerdown', event => {
+    if (event.button === 0 && !event.ctrlKey) toggleMenu();
+  });
+  menuButton.addEventListener('keydown', event => {
+    if (event.key === 'ArrowDown') { event.preventDefault(); toggleMenu(); }
+  });
+</script>
+</body>"#,
+    )
+}
+
 #[cfg(target_os = "macos")]
 fn standalone_generic_type_text_html() -> String {
     standalone_fixture_html().replace(
@@ -2379,6 +2412,73 @@ fn run_background_web_popup_pixel_click(spec: &BrowserSpec) {
     });
 }
 
+/// #7664: a web menu button draws its menu in the page, so a background click
+/// and a background Down both open it in a covered window and raise nothing.
+/// Down on a `<select>` there would raise the window and stays refused.
+#[cfg(target_os = "macos")]
+fn run_background_web_menu_button(spec: &BrowserSpec) {
+    let scenario = format!("macos-{}-standalone-background-web-menu-button", spec.name);
+    let case = CaseSpec::delivered(
+        scenario.clone(),
+        spec.name.clone(),
+        "standalone-chromium",
+        "background_web_menu_button",
+        Targeting::Ax,
+        Delivery::Background,
+        Scope::Window,
+        DriverRoute::MacosCgEventPid,
+        vec![
+            OracleKind::FixtureState,
+            OracleKind::Focus,
+            OracleKind::ZOrder,
+            OracleKind::NoLeakedInput,
+        ],
+    );
+    execute_case(case, |evidence| {
+        let mut fixture =
+            launch_browser_with_html(spec, &scenario, standalone_web_menu_button_html());
+        *evidence = recording_evidence(fixture.driver.recording_dir());
+        wait_for_text(&fixture.server, "menu-opened", "opened=0");
+        // Chrome builds the page's accessibility tree on the first reads.
+        web_element_token(&mut fixture, "Page actions");
+        run_with_background_oracles(&mut fixture, |fixture| {
+            let act = |fixture: &mut BrowserFixture, tool: &str, label: &str| {
+                let mut args = serde_json::json!({
+                    "pid": fixture.pid as i64,
+                    "window_id": fixture.window_id,
+                    "element_token": web_element_token(fixture, label),
+                    "delivery_mode": "background",
+                });
+                if tool == "press_key" {
+                    args["key"] = serde_json::json!("down");
+                }
+                fixture.driver.call(tool, args)
+            };
+
+            let select = act(fixture, "press_key", "Real select");
+            assert!(select.is_error(), "Down on a <select>: {}", select.raw);
+            assert_eq!(
+                select.structured()["reason"],
+                "popup_menu_would_raise_window",
+                "{}",
+                select.raw
+            );
+
+            for (tool, state) in [
+                ("click", "opened=1"),
+                ("click", "opened=1 closed"),
+                ("press_key", "opened=2"),
+            ] {
+                let sent = act(fixture, tool, "Page actions");
+                assert!(!sent.is_error(), "{tool} on a menu button: {}", sent.raw);
+                wait_for_text(&fixture.server, "menu-opened", state);
+            }
+
+            Observation::delivered(vec![OracleKind::FixtureState], Evidence::default())
+        })
+    });
+}
+
 fn start_prepare_recording(driver: &mut McpDriver, spec: &BrowserSpec) {
     // These cases record a newly launched Helium window before the background
     // sentinel takes focus. Allow its first macOS AX walk to finish so the
@@ -4206,6 +4306,11 @@ standalone_browser_test!(
 standalone_browser_test!(
     standalone_browser_background_web_popup_pixel_click,
     run_background_web_popup_pixel_click
+);
+#[cfg(target_os = "macos")]
+standalone_browser_test!(
+    standalone_browser_background_web_menu_button,
+    run_background_web_menu_button
 );
 standalone_browser_test!(
     standalone_browser_prepare_isolated,

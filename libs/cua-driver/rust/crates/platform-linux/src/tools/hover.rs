@@ -11,9 +11,11 @@ use cua_driver_core::{
 use serde_json::{json, Value};
 
 use super::impl_::{
-    foreground_budget, input_error_result, isolated_hyprland_background, resolve_cursor_key,
-    reveal_pointer_action_for, screenshot_scale, spawn_blocking_bounded, spawn_isolated_hyprland,
+    foreground_budget, input_error_result, resolve_cursor_key, reveal_pointer_action_for,
+    screenshot_scale, spawn_blocking_bounded,
 };
+use super::seat_input;
+use crate::wayland::agent_seat::{self, Action, DeliveryRoute::Background};
 
 impl Native {
     pub(super) async fn move_pointer(
@@ -140,13 +142,13 @@ impl Native {
                     .await;
             }
         }
-        if !isolated_hyprland_background(delivery) {
+        if seat_input::route(delivery) != Some(Background) {
             return window_hover_result(&moved, call, HoverOutcome::Unavailable);
         }
         let owner = call.named_cursor().map(str::to_owned);
-        let action = crate::wayland::hyprland_input::Action::Hover { x, y };
-        let (_cancellation, dispatch) = match spawn_isolated_hyprland(call, move |cancellation| {
-            crate::wayland::hyprland_input::execute(owner, pid, xid, action, cancellation)
+        let hover = Action::Hover { x, y };
+        let (_cancellation, dispatch) = match seat_input::spawn(call, Background, move |cancel| {
+            agent_seat::execute(owner, (pid, xid), hover.into(), Background, None, cancel)
         }) {
             Ok(dispatch) => dispatch,
             Err(_) => return window_hover_result(&moved, call, HoverOutcome::Unavailable),

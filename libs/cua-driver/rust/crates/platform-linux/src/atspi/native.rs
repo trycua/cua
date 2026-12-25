@@ -115,6 +115,16 @@ async fn accessible_role_name(acc: &AccessibleProxy<'_>) -> Option<Result<String
     }
 }
 
+/// [`accessible_role_name`] for a node of WebKitGTK's web process, whose
+/// `GetRoleName` is blank for almost every node. The role it does name differs
+/// from `GetRole` only for text, which `GetRole` calls `static`.
+async fn web_process_role_name(acc: &AccessibleProxy<'_>) -> Option<Result<String, zbus::Error>> {
+    match call(acc.get_role()).await? {
+        Ok(role) if role != atspi::Role::Static => Some(Ok(role.name().to_owned())),
+        _ => accessible_role_name(acc).await,
+    }
+}
+
 /// [`call`] capped at half the remaining budget, for a step that another walk
 /// may own: waiting on it must leave this walk time to walk.
 async fn within_half_budget<T>(fut: impl std::future::Future<Output = T>) -> Option<T> {
@@ -783,10 +793,11 @@ struct Visited<'a> {
     /// True when an ancestor is a web document (e.g. role "document web"),
     /// i.e. this node is page content rather than browser chrome.
     in_web_doc: bool,
-    /// True when this node is exported by a separate WebKit WebProcess bus.
+    /// The WebKit web view this node belongs to, named by the walk's key for
+    /// the view's topmost node. `Some` only in a separate WebProcess:
     /// Chromium keeps its document on the application's ordinary AT-SPI bus,
     /// where descendant Window extents already include the document origin.
-    on_web_process_bus: bool,
+    web_view: Option<u64>,
     /// Position of the application top-level (frame/window) this node descends
     /// from, in `app.get_children()` order. AT-SPI exposes one application per
     /// process, so a multi-window app publishes every window's controls in one
@@ -946,6 +957,57 @@ async fn raw_child_count(conn: &atspi::zbus::Connection, oref: &RawObjectRef) ->
         .get_property::<i32>("ChildCount")
         .await
         .map_err(|e| anyhow!("Accessible.ChildCount failed: {e}"))
+}
+
+/// Whether an application built on `toolkit` may be asked for all of an
+/// accessible's properties at once.
+///
+/// Only toolkits known to answer it correctly and at the price of a single
+/// property are listed. Qt5 must never be: `Properties.GetAll` crashes it (see
+/// [`accessible_via_bus`]), and Qt6 reports the same name. Chromium answers it
+/// more slowly than it does the properties one by one.
+fn batches_properties(toolkit: &str) -> bool {
+    // GTK3 says "gtk", GTK4 "GTK". GTK2's bridge says "GAIL".
+    toolkit.eq_ignore_ascii_case("gtk")
+}
+
+/// The properties of one accessible a walk needs, as far as they are known.
+#[derive(Default)]
+struct NodeProperties {
+    name: Option<String>,
+    child_count: Option<Result<i32>>,
+    description: Option<String>,
+}
+
+/// Name, ChildCount and Description in one round trip. Only for a peer that
+/// [`batches_properties`], or WebKitGTK's web process.
+async fn node_properties(acc: &AccessibleProxy<'_>) -> Result<NodeProperties> {
+    let proxy = acc.inner();
+    let reply = proxy
+        .connection()
+        .call_method(
+            Some(proxy.destination()),
+            proxy.path(),
+            Some("org.freedesktop.DBus.Properties"),
+            "GetAll",
+            &("org.a11y.atspi.Accessible",),
+        )
+        .await?;
+    let body = reply.body();
+    let mut all: HashMap<&str, zbus::zvariant::Value<'_>> = body.deserialize()?;
+    let mut text = |key| {
+        all.remove(key)
+            .and_then(|value| String::try_from(value).ok())
+    };
+    let (name, description) = (text("Name"), text("Description"));
+    let child_count = all
+        .remove("ChildCount")
+        .and_then(|value| i32::try_from(value).ok());
+    Ok(NodeProperties {
+        name,
+        child_count: Some(child_count.ok_or_else(|| anyhow!("no ChildCount"))),
+        description,
+    })
 }
 
 /// [`identity_ref`] when it needs no round-trip; `None` when the owner of a
@@ -1250,10 +1312,14 @@ async fn resolve_app_for_pid<'a>(
     // registering with the a11y bus) is otherwise invisible even though its
     // process name matches exactly.
     let mut other_apps: Vec<(atspi::ObjectRefOwned, u32)> = Vec::new();
-    for child in apps {
-        // A modal-grabbed app can't answer the pid query; skip it after
-        // CALL_TIMEOUT rather than blocking the whole walk on it.
-        let cpid = match call(pid_of(&dbus, &child)).await {
+    let dbus = &dbus;
+    let apps = futures_util::stream::iter(apps)
+        .map(|child| async move { (call(pid_of(dbus, &child)).await, child) })
+        .buffered(crate::snapshot_queries::SNAPSHOT_QUERY_CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await;
+    for (cpid, child) in apps {
+        let cpid = match cpid {
             Some(p) => p,
             None => {
                 dlog!(
@@ -3289,6 +3355,8 @@ struct Unvisited {
     /// Inherited from ancestors, so editables in page content can be told
     /// from browser chrome.
     in_web_doc: bool,
+    /// See [`Visited::web_view`].
+    web_view: Option<u64>,
     /// A direct child of a `menu bar`: a top-level menu whose popup is not
     /// open keeps its child count but is not descended into.
     under_menubar: bool,
@@ -3296,6 +3364,42 @@ struct Unvisited {
     /// application's `get_children()` order.
     frame_ordinal: usize,
 }
+
+/// The web view of the node `key` on `bus`, given its parent's view and unique
+/// bus name. WebKitGTK embeds a view by its process's well-known name, and
+/// then names the nodes below by the unique one.
+fn web_view_of(bus: &str, parent: Option<(u64, Option<&str>)>, key: u64) -> Option<u64> {
+    let well_known = is_web_process_bus(bus);
+    match parent {
+        Some((view, owner)) if well_known || owner == Some(bus) => Some(view),
+        _ => well_known.then_some(key),
+    }
+}
+
+/// How to read one node in the fewest calls its provider answers correctly.
+#[derive(Clone, Copy)]
+struct ReadPlan {
+    /// See [`node_properties`].
+    batch_properties: bool,
+    /// WebKitGTK's web process answers for this node.
+    web_process: bool,
+    child_cap: usize,
+}
+
+impl ReadPlan {
+    /// `batched_bus` is the bus of an application that [`batches_properties`].
+    /// What another process plugged into it may come from any toolkit.
+    fn new(bus: &str, web_process: bool, batched_bus: Option<&str>, child_cap: usize) -> Self {
+        Self {
+            batch_properties: web_process || batched_bus == Some(bus),
+            web_process,
+            child_cap,
+        }
+    }
+}
+
+/// How long a walk waits to learn the toolkit it is about to read.
+const TOOLKIT_WAIT: Duration = Duration::from_millis(250);
 
 /// What the application answered about one node.
 struct NodeFacts<'a> {
@@ -3335,7 +3439,7 @@ async fn read_node<'a>(
     oref: RawObjectRef,
     identity: Option<RawObjectRef>,
     depth: usize,
-    child_cap: usize,
+    plan: ReadPlan,
 ) -> NodeRead<'a> {
     let zconn = conn.connection();
     // The first use of this proxy round-trips to the target app. On a
@@ -3349,10 +3453,31 @@ async fn read_node<'a>(
         }
         None => return NodeRead::TimedOut,
     };
-    let name = || async { call(acc.name()).await.and_then(Result::ok) };
     let state = || async { call(acc.get_state()).await.and_then(Result::ok) };
-    let count = || call(raw_child_count(zconn, &oref));
-    let role = || async { accessible_role_name(&acc).await.and_then(Result::ok) };
+    let properties = || async {
+        if plan.batch_properties {
+            match call(node_properties(&acc)).await {
+                Some(Ok(properties)) => return properties,
+                Some(Err(error)) => dlog!("  GetAll failed: {error:#}"),
+                None => return NodeProperties::default(),
+            }
+        }
+        let (name, child_count) =
+            tokio::join!(call(acc.name()), call(raw_child_count(zconn, &oref)));
+        NodeProperties {
+            name: name.and_then(Result::ok),
+            child_count,
+            description: None,
+        }
+    };
+    let role = || async {
+        let role = if plan.web_process {
+            web_process_role_name(&acc).await
+        } else {
+            accessible_role_name(&acc).await
+        };
+        role.and_then(Result::ok)
+    };
     // A toplevel transient of role `tool tip` is never read or entered: gail
     // (GTK2, e.g. GIMP 2.10) answers `name` on a tooltip-role popup whose
     // child is not a plain label with a `g_message` ("ATK_ROLE_TOOLTIP object
@@ -3361,15 +3486,15 @@ async fn read_node<'a>(
     // a widget (foreground delivery); it carries no actionable element, so
     // skipping it changes nothing else. One extra round-trip per toplevel, not
     // per node.
-    let (ifaces, role, name, state, count) = if depth == 0 {
+    let (ifaces, role, state, properties) = if depth == 0 {
         let (ifaces, role) = tokio::join!(call(acc.get_interfaces()), role());
         if matches!(ifaces, Some(Ok(_))) && role.as_deref().is_some_and(is_tooltip_role) {
             return NodeRead::Tooltip;
         }
-        let (name, state, count) = tokio::join!(name(), state(), count());
-        (ifaces, role, name, state, count)
+        let (state, properties) = tokio::join!(state(), properties());
+        (ifaces, role, state, properties)
     } else {
-        tokio::join!(call(acc.get_interfaces()), role(), name(), state(), count())
+        tokio::join!(call(acc.get_interfaces()), role(), state(), properties())
     };
     // Interfaces gate every other query; a node that cannot even answer that
     // is unreachable.
@@ -3381,6 +3506,11 @@ async fn read_node<'a>(
         }
         None => return NodeRead::TimedOut,
     };
+    let NodeProperties {
+        name,
+        child_count: count,
+        description: known_description,
+    } = properties;
     let (role, name) = (role.unwrap_or_default(), name.unwrap_or_default());
     let role_lower = role.to_ascii_lowercase();
     let has_editable = ifaces.contains(Interface::EditableText);
@@ -3395,7 +3525,7 @@ async fn read_node<'a>(
     // never enumerated (see CHILD_ENUMERATION_CAP).
     let children = async {
         match count {
-            Some(Ok(_)) if child_count == 0 || child_count > child_cap => Some(Ok(Vec::new())),
+            Some(Ok(_)) if child_count == 0 || child_count > plan.child_cap => Some(Ok(Vec::new())),
             // Count unavailable (older bridges, error): fall back to the
             // historical unconditional fetch.
             Some(_) => call(raw_children(zconn, &oref)).await,
@@ -3409,10 +3539,15 @@ async fn read_node<'a>(
         let Some(action) = interface_of::<ActionProxy<'_>>(&acc).await else {
             return Vec::new();
         };
-        let count = call(action.n_actions())
-            .await
-            .and_then(Result::ok)
-            .unwrap_or(0);
+        // WebKit has exactly one action on every node, named or not.
+        let count = if plan.web_process {
+            1
+        } else {
+            call(action.n_actions())
+                .await
+                .and_then(Result::ok)
+                .unwrap_or(0)
+        };
         let action = &action;
         // Preserve the AT-SPI action index even when an individual name
         // lookup fails. `do_action` takes this original index, so compacting
@@ -3485,8 +3620,8 @@ async fn read_node<'a>(
         || has_editable
         || (ifaces.contains(Interface::Component) && is_control_role(&role_lower));
     let description = async {
-        if !is_control {
-            return None;
+        if !is_control || known_description.is_some() {
+            return known_description.filter(|_| is_control);
         }
         call(acc.description()).await?.ok()
     };
@@ -3531,6 +3666,312 @@ async fn read_node<'a>(
         document_uri,
         description,
     }))
+}
+
+#[cfg(test)]
+mod node_read_tests {
+    use super::input_dispatch_tests::{private_bus, PrivateBus};
+    use super::*;
+    use std::sync::Arc;
+
+    const WEB_PROCESS: &str = "org.cua.Fake.Sandboxed.WebProcess-1";
+
+    /// An application that answers from a script and logs what it was asked.
+    struct App {
+        _bus: PrivateBus,
+        conn: AccessibilityConnection,
+        name: String,
+        log: Arc<Mutex<Vec<String>>>,
+    }
+
+    type Reply = zbus::Result<()>;
+
+    /// Paths name what is special about a node; everything else about it is
+    /// the same: a showing, enabled button with one child and two actions.
+    async fn answer(
+        conn: &zbus::Connection,
+        call: &zbus::Message,
+        log: &Mutex<Vec<String>>,
+    ) -> Reply {
+        let header = call.header();
+        let path = header.path().unwrap().as_str().to_owned();
+        let is = |what: &str| path.contains(what);
+        let member = header.member().unwrap().as_str().to_owned();
+        let body = call.body();
+        let asked = match member.as_str() {
+            "Get" => format!("Get:{}", body.deserialize::<(String, String)>().unwrap().1),
+            "GetName" => format!("GetName:{}", body.deserialize::<i32>().unwrap()),
+            _ => member,
+        };
+        log.lock().unwrap().push(asked.clone());
+        let value = |value: zbus::zvariant::Value<'static>| (value,);
+        match asked.as_str() {
+            "GetInterfaces" => {
+                let interfaces = ["Accessible", "Component", "Action"]
+                    .map(|interface| format!("org.a11y.atspi.{interface}"));
+                conn.reply(&header, &interfaces.to_vec()).await
+            }
+            // WebKit's bridge names only its text nodes.
+            "GetRoleName" if is("web") => {
+                conn.reply(&header, &if is("static") { "text" } else { "" })
+                    .await
+            }
+            "GetRoleName" => conn.reply(&header, &"push button").await,
+            "GetRole" => {
+                let role = if is("static") {
+                    atspi::Role::Static
+                } else {
+                    atspi::Role::Button
+                };
+                conn.reply(&header, &(role as u32)).await
+            }
+            "GetState" => {
+                let mut state = StateSet::new(State::Enabled);
+                state.insert(State::Showing);
+                let bits = state.bits();
+                conn.reply(&header, &vec![bits as u32, (bits >> 32) as u32])
+                    .await
+            }
+            "GetAll" if is("refuses") => {
+                conn.reply_error(&header, "org.freedesktop.DBus.Error.Failed", &"no")
+                    .await
+            }
+            "GetAll" => {
+                let all: HashMap<&str, zbus::zvariant::Value<'_>> = HashMap::from([
+                    ("Name", "Save".into()),
+                    ("Description", " Writes the file ".into()),
+                    ("ChildCount", 1i32.into()),
+                    ("Locale", "C".into()),
+                ]);
+                conn.reply(&header, &all).await
+            }
+            "Get:Name" => conn.reply(&header, &value("Save".into())).await,
+            "Get:Description" => {
+                conn.reply(&header, &value(" Writes the file ".into()))
+                    .await
+            }
+            "Get:ChildCount" => conn.reply(&header, &value(1i32.into())).await,
+            "Get:NActions" => conn.reply(&header, &value(2i32.into())).await,
+            "GetName:0" => conn.reply(&header, &"click").await,
+            "GetName:1" => conn.reply(&header, &"").await,
+            "GetChildren" => {
+                let child = zbus::zvariant::ObjectPath::try_from("/child").unwrap();
+                conn.reply(&header, &vec![(":1.99", child)]).await
+            }
+            other => {
+                let error = format!("unexpected {other}");
+                conn.reply_error(&header, "org.freedesktop.DBus.Error.UnknownMethod", &error)
+                    .await
+            }
+        }
+    }
+
+    fn app() -> Option<App> {
+        let (bus, address) = private_bus()?;
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let (conn, name) = runtime().block_on(async {
+            let service = zbus::connection::Builder::address(address.as_str())
+                .unwrap()
+                .name(WEB_PROCESS)
+                .unwrap()
+                .build()
+                .await
+                .unwrap();
+            let name = service.unique_name().unwrap().to_string();
+            let mut calls = zbus::MessageStream::from(&service);
+            let log = log.clone();
+            tokio::spawn(async move {
+                while let Some(Ok(call)) = calls.next().await {
+                    if call.message_type() == zbus::message::Type::MethodCall {
+                        answer(&service, &call, &log).await.unwrap();
+                    }
+                }
+            });
+            let conn = AccessibilityConnection::from_address(address.parse().unwrap())
+                .await
+                .unwrap();
+            (conn, name)
+        });
+        Some(App {
+            _bus: bus,
+            conn,
+            name,
+            log,
+        })
+    }
+
+    const ONE_BY_ONE: ReadPlan = ReadPlan {
+        batch_properties: false,
+        web_process: false,
+        child_cap: CHILD_ENUMERATION_CAP,
+    };
+    const GTK: ReadPlan = ReadPlan {
+        batch_properties: true,
+        ..ONE_BY_ONE
+    };
+    const WEBKIT: ReadPlan = ReadPlan {
+        batch_properties: true,
+        web_process: true,
+        ..ONE_BY_ONE
+    };
+
+    impl App {
+        /// One node's facts, and the calls they took, sorted.
+        fn read(&self, bus: &str, path: &str, plan: ReadPlan) -> (NodeFacts<'_>, Vec<String>) {
+            self.log.lock().unwrap().clear();
+            let oref = RawObjectRef {
+                name: bus.into(),
+                path: path.into(),
+            };
+            let read = runtime().block_on(read_node(&self.conn, oref, None, 1, plan));
+            let NodeRead::Facts(facts) = read else {
+                panic!("{path} was not read");
+            };
+            let mut calls = std::mem::take(&mut *self.log.lock().unwrap());
+            calls.sort();
+            (*facts, calls)
+        }
+    }
+
+    /// What a snapshot shows of a node, and so what no plan may change.
+    fn shown(facts: &NodeFacts<'_>) -> impl PartialEq + std::fmt::Debug {
+        let children = facts.children.as_ref().unwrap().as_ref().unwrap();
+        (
+            facts.role.clone(),
+            facts.name.clone(),
+            facts.description.clone(),
+            facts.child_count,
+            children.iter().map(|c| c.path.clone()).collect::<Vec<_>>(),
+            facts.state,
+        )
+    }
+
+    #[test]
+    fn only_a_known_gtk_bridge_is_asked_for_all_properties_at_once() {
+        for toolkit in ["gtk", "GTK"] {
+            assert!(batches_properties(toolkit), "{toolkit}");
+        }
+        // `GetAll` crashes Qt5, which reports the same name as Qt6.
+        for toolkit in ["Qt", "GAIL", "Chromium", "Gecko", "AccessKit", "VCL", ""] {
+            assert!(!batches_properties(toolkit), "{toolkit}");
+        }
+        let batches = |bus, web, app| ReadPlan::new(bus, web, app, 1).batch_properties;
+        assert!(batches(":1.4", false, Some(":1.4")));
+        assert!(!batches(":1.5", false, Some(":1.4")));
+        assert!(!batches(":1.4", false, None));
+        assert!(batches(WEB_PROCESS, true, None));
+    }
+
+    #[test]
+    fn a_batched_read_finds_the_same_facts_in_fewer_calls() {
+        let Some(app) = app() else { return };
+        let (slow, asked) = app.read(&app.name, "/button", ONE_BY_ONE);
+        assert_eq!(
+            asked,
+            [
+                "Get:ChildCount",
+                "Get:Description",
+                "Get:NActions",
+                "Get:Name",
+                "GetChildren",
+                "GetInterfaces",
+                "GetName:0",
+                "GetName:1",
+                "GetRoleName",
+                "GetState",
+            ]
+        );
+        assert_eq!(
+            (slow.name.as_str(), slow.description.as_str()),
+            ("Save", "Writes the file")
+        );
+        assert_eq!(
+            slow.actions,
+            ["click", ""],
+            "a blank action keeps its index"
+        );
+
+        let (fast, asked) = app.read(&app.name, "/button", GTK);
+        assert_eq!(
+            asked,
+            [
+                "Get:NActions",
+                "GetAll",
+                "GetChildren",
+                "GetInterfaces",
+                "GetName:0",
+                "GetName:1",
+                "GetRoleName",
+                "GetState",
+            ]
+        );
+        assert_eq!(shown(&fast), shown(&slow));
+        assert_eq!(fast.actions, slow.actions);
+    }
+
+    #[test]
+    fn a_bridge_that_refuses_the_batch_is_read_one_property_at_a_time() {
+        let Some(app) = app() else { return };
+        let (expected, _) = app.read(&app.name, "/button", ONE_BY_ONE);
+        let (facts, asked) = app.read(&app.name, "/refuses", GTK);
+        assert_eq!(shown(&facts), shown(&expected));
+        for property in ["Get:Name", "Get:ChildCount", "Get:Description"] {
+            assert!(asked.iter().any(|call| call == property), "{asked:?}");
+        }
+    }
+
+    #[test]
+    fn a_web_process_node_is_named_by_its_role() {
+        let Some(app) = app() else { return };
+        let (facts, asked) = app.read(WEB_PROCESS, "/web/button", WEBKIT);
+        assert_eq!(facts.role, "button");
+        assert_eq!(facts.actions, ["click"]);
+        assert_eq!(
+            asked,
+            [
+                "GetAll",
+                "GetChildren",
+                "GetInterfaces",
+                "GetName:0",
+                "GetRole",
+                "GetState",
+            ]
+        );
+        // The one role whose own name is not the one `GetRole` maps to.
+        let (facts, asked) = app.read(WEB_PROCESS, "/web/static", WEBKIT);
+        assert_eq!(facts.role, "text");
+        assert!(asked.contains(&"GetRoleName".to_owned()));
+    }
+
+    #[test]
+    fn a_web_view_keeps_one_identity_and_its_extents_only_move() {
+        assert_eq!(web_view_of(":1.7", None, 3), None);
+        assert_eq!(web_view_of(WEB_PROCESS, None, 3), Some(3));
+        let parent = Some((3, Some(":1.7")));
+        assert_eq!(web_view_of(WEB_PROCESS, parent, 9), Some(3));
+        assert_eq!(web_view_of(":1.7", parent, 9), Some(3));
+        // Whatever a page embeds from elsewhere is not WebKit's.
+        assert_eq!(web_view_of(":1.8", parent, 9), None);
+        assert_eq!(web_view_of(":1.7", Some((3, None)), 9), None);
+
+        assert_eq!(
+            translation((5, 45, 80, 60), (105, 145, 80, 60)),
+            Some((100, 100))
+        );
+        // A scaled or empty answer proves nothing about the rest of the view.
+        assert_eq!(translation((5, 45, 80, 60), (105, 145, 160, 120)), None);
+        assert_eq!(translation((0, 0, 0, 0), (0, 0, 0, 0)), None);
+        assert_eq!(translation((-1, 0, 1, 1), (i32::MAX, 0, 1, 1)), None);
+
+        let shifts = HashMap::from([(3, (100, 100))]);
+        let shift = |role, view, wanted| window_shift(role, view, wanted, &shifts);
+        let (screen, window) = (CoordType::Screen, CoordType::Window);
+        assert_eq!(shift("button", Some(3), screen), Some((100, 100)));
+        assert_eq!(shift("button", Some(3), window), None);
+        assert_eq!(shift("scroll bar", Some(3), screen), None);
+        assert_eq!(shift("button", Some(4), screen), None);
+        assert_eq!(shift("button", None, screen), None);
+    }
 }
 
 /// Whether the entries of a menubar menu that is not marked open are on
@@ -3728,24 +4169,35 @@ async fn collect_visited_bounded_opts<'a>(
     let settled = once_per(pid, root);
     // A walk that gave up waiting on the wake skips the settle: it would
     // poll a tree that is not on yet.
-    let web_content_pending = if within_half_budget(woken.wait_for(|done| *done))
-        .await
-        .is_some()
-    {
-        match within_half_budget(
-            settled.get_or_try_init(|| settle_woken_chromium_tree(conn, &app, root)),
-        )
-        .await
+    let settle = async {
+        if within_half_budget(woken.wait_for(|done| *done))
+            .await
+            .is_some()
         {
-            Some(Ok(_)) => false,
-            Some(Err(SettlePending::Chromium)) => true,
-            Some(Err(SettlePending::ToolkitUnknown)) | None => {
-                crate::chromium::is_chromium_process(pid, None)
+            match within_half_budget(
+                settled.get_or_try_init(|| settle_woken_chromium_tree(conn, &app, root)),
+            )
+            .await
+            {
+                Some(Ok(_)) => false,
+                Some(Err(SettlePending::Chromium)) => true,
+                Some(Err(SettlePending::ToolkitUnknown)) | None => {
+                    crate::chromium::is_chromium_process(pid, None)
+                }
             }
+        } else {
+            crate::chromium::is_chromium_process(pid, None)
         }
-    } else {
-        crate::chromium::is_chromium_process(pid, None)
     };
+    // An application too busy to name its toolkit is read one property at a
+    // time, which is right for every toolkit.
+    let (web_content_pending, toolkit) =
+        tokio::join!(settle, tokio::time::timeout(TOOLKIT_WAIT, toolkit_of(&app)));
+    let batched_bus = toolkit
+        .ok()
+        .flatten()
+        .filter(|toolkit| batches_properties(toolkit))
+        .map(|_| app_ref.name.as_str());
 
     // Walk the caller's window FIRST when it was resolved: under a short
     // budget an application-wide pre-order (main window, then dialogs) could
@@ -3761,6 +4213,7 @@ async fn collect_visited_bounded_opts<'a>(
         .enumerate()
         .map(|(ordinal, (oref, key))| Unvisited {
             key,
+            web_view: web_view_of(&oref.name, None, key),
             oref,
             depth: 0,
             logical_depth: 0,
@@ -3814,6 +4267,14 @@ async fn collect_visited_bounded_opts<'a>(
     let child_cap = max_elements
         .map(|cap| cap.max(CHILD_ENUMERATION_CAP))
         .unwrap_or(CHILD_ENUMERATION_CAP);
+    let plan = |node: &Unvisited| {
+        ReadPlan::new(
+            &node.oref.name,
+            node.web_view.is_some(),
+            batched_bus,
+            child_cap,
+        )
+    };
 
     // The nodes at the top of the stack are the ones the walk visits next, so
     // their reads overlap with the current one's. Only the reads do: nodes are
@@ -3851,7 +4312,7 @@ async fn collect_visited_bounded_opts<'a>(
                 next.oref.clone(),
                 object_identity.clone(),
                 next.depth,
-                child_cap,
+                plan(&next),
             ),
         );
         for upcoming in stack.iter().rev().take(ahead.lookahead()) {
@@ -3867,7 +4328,7 @@ async fn collect_visited_bounded_opts<'a>(
                         upcoming.oref.clone(),
                         identity,
                         upcoming.depth,
-                        child_cap,
+                        plan(upcoming),
                     ),
                 );
             }
@@ -3922,6 +4383,7 @@ async fn collect_visited_bounded_opts<'a>(
             depth,
             logical_depth,
             in_web_doc: inherited_web_doc,
+            web_view,
             under_menubar,
             frame_ordinal,
             ..
@@ -3933,7 +4395,7 @@ async fn collect_visited_bounded_opts<'a>(
         // D-Bus peer and can expose blank role names for the entire subtree.
         // The peer identity is therefore the reliable document boundary when
         // role-based AT-SPI discovery cannot identify one.
-        let in_web_doc = inherited_web_doc || is_web_process_bus(&oref.name);
+        let in_web_doc = inherited_web_doc || web_view.is_some();
         let has_editable = ifaces.contains(Interface::EditableText);
         let has_value = ifaces.contains(Interface::Value);
         let has_component = ifaces.contains(Interface::Component);
@@ -4025,6 +4487,13 @@ async fn collect_visited_bounded_opts<'a>(
                     for (child, key) in children.into_iter().rev().zip(&mut keys) {
                         stack.push(Unvisited {
                             key,
+                            web_view: web_view_of(
+                                &child.name,
+                                web_view.map(|view| {
+                                    (view, object_identity.as_ref().map(|id| id.name.as_str()))
+                                }),
+                                key,
+                            ),
                             oref: child,
                             depth: depth + 1,
                             logical_depth: child_logical_depth,
@@ -4066,7 +4535,7 @@ async fn collect_visited_bounded_opts<'a>(
             has_component,
             focused,
             in_web_doc,
-            on_web_process_bus: is_web_process_bus(&oref.name),
+            web_view,
             frame_ordinal,
             object_ref: ObjectRef {
                 bus: oref.name.clone(),
@@ -7215,11 +7684,14 @@ mod input_dispatch_tests {
     const SERVICE: &str = "org.cua.FakeAccessible";
     const PATH: &str = "/org/a11y/atspi/accessible/1";
 
-    struct PrivateBus(Child);
+    pub(super) struct PrivateBus {
+        daemon: Child,
+        _socket_dir: tempfile::TempDir,
+    }
     impl Drop for PrivateBus {
         fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+            let _ = self.daemon.kill();
+            let _ = self.daemon.wait();
         }
     }
 
@@ -7332,12 +7804,9 @@ mod input_dispatch_tests {
         }
     }
 
-    /// A private session bus with a fake accessible serving `Field` and
-    /// `Button`, and the [`LABELS`], plus a client connection. `None` when
-    /// dbus-daemon is missing.
-    fn fake_accessible(
-        log: Arc<Mutex<Vec<String>>>,
-    ) -> Option<(PrivateBus, zbus::Connection, zbus::Connection)> {
+    /// A private session bus and its address. `None` when dbus-daemon is
+    /// missing.
+    pub(super) fn private_bus() -> Option<(PrivateBus, String)> {
         // An explicit config: a sandbox (Nix) has no session.conf.
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("bus.conf");
@@ -7358,7 +7827,10 @@ mod input_dispatch_tests {
             .stdout(Stdio::piped())
             .spawn();
         let mut bus = match spawned {
-            Ok(child) => PrivateBus(child),
+            Ok(daemon) => PrivateBus {
+                daemon,
+                _socket_dir: dir,
+            },
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 eprintln!("skipping: dbus-daemon is not installed");
                 return None;
@@ -7366,11 +7838,21 @@ mod input_dispatch_tests {
             Err(error) => panic!("private test bus: {error}"),
         };
         let mut address = String::new();
-        std::io::BufReader::new(bus.0.stdout.take().unwrap())
+        std::io::BufReader::new(bus.daemon.stdout.take().unwrap())
             .read_line(&mut address)
             .unwrap();
         let address = address.trim().to_owned();
         assert!(!address.is_empty(), "dbus-daemon printed no address");
+        Some((bus, address))
+    }
+
+    /// A private session bus with a fake accessible serving `Field` and
+    /// `Button`, and the [`LABELS`], plus a client connection. `None` when
+    /// dbus-daemon is missing.
+    fn fake_accessible(
+        log: Arc<Mutex<Vec<String>>>,
+    ) -> Option<(PrivateBus, zbus::Connection, zbus::Connection)> {
+        let (bus, address) = private_bus()?;
         // Built on the AT-SPI runtime, so its worker serves the fake while a
         // test thread blocks on that runtime.
         let (service, client) = runtime().block_on(async {
@@ -11376,7 +11858,7 @@ async fn web_document_origin_for_visited(
         _ => None,
     });
     let document_is_separate = visited.iter().any(|node| {
-        scoped_frame.is_none_or(|scope| node.frame_ordinal == scope) && node.on_web_process_bus
+        scoped_frame.is_none_or(|scope| node.frame_ordinal == scope) && node.web_view.is_some()
     });
     // Only a correlated AX frame proves these document dimensions belong to
     // the named client; an application-wide walk could select a sibling.
@@ -11398,7 +11880,7 @@ async fn web_document_origin_for_visited(
             .filter(|node| scoped_frame.is_none_or(|scope| node.frame_ordinal == scope))
             .filter(|node| node.has_component)
             .filter(|node| is_document_role(&node.role) || node.in_web_doc)
-            .map(|node| (node, node.depth, node.on_web_process_bus)),
+            .map(|node| (node, node.depth, node.web_view.is_some())),
         hyprland_window.is_some(),
     );
     let document = if let Some(document) = document {
@@ -12141,6 +12623,60 @@ async fn kwin_origin(
     .flatten()
 }
 
+/// What turns the Window extents of each web view into Screen ones.
+///
+/// WebKit answers both from the same rectangle, translated once for the whole
+/// view, but its Screen answer costs a synchronous call to the UI process. So
+/// the view's topmost node is asked for both and the others only for Window.
+/// A view whose two answers are not a plain translation has no entry.
+async fn web_view_shifts(
+    visited: &[Visited<'_>],
+    scoped_frame: Option<usize>,
+) -> HashMap<u64, (i32, i32)> {
+    let mut shifts = HashMap::new();
+    let mut asked = HashSet::new();
+    for node in visited {
+        let in_scope = scoped_frame.is_none_or(|scope| scope == node.frame_ordinal);
+        let Some(view) = node.web_view.filter(|_| in_scope && node.has_component) else {
+            continue;
+        };
+        if !asked.insert(view) {
+            continue;
+        }
+        let (screen, window) = tokio::join!(
+            extents_in(&node.acc, CoordType::Screen),
+            extents_in(&node.acc, CoordType::Window)
+        );
+        if let Some(shift) = screen.zip(window).and_then(|(s, w)| translation(w, s)) {
+            shifts.insert(view, shift);
+        }
+    }
+    shifts
+}
+
+/// The offset from one rectangle to the other, if they are the same size.
+fn translation(from: (i32, i32, i32, i32), to: (i32, i32, i32, i32)) -> Option<(i32, i32)> {
+    if (from.2, from.3) != (to.2, to.3) || from.2 <= 0 || from.3 <= 0 {
+        return None;
+    }
+    Some((to.0.checked_sub(from.0)?, to.1.checked_sub(from.1)?))
+}
+
+/// What to add to a node's Window extents for its `wanted` ones, or `None` to
+/// ask for `wanted` itself. A view's own scroll bars are outside its page and
+/// answer Window like Screen, so the page's offset is not theirs.
+fn window_shift(
+    role: &str,
+    web_view: Option<u64>,
+    wanted: CoordType,
+    shifts: &HashMap<u64, (i32, i32)>,
+) -> Option<(i32, i32)> {
+    if wanted != CoordType::Screen || role.eq_ignore_ascii_case("scroll bar") {
+        return None;
+    }
+    shifts.get(&web_view?).copied()
+}
+
 async fn element_and_display_bounds(
     visited: &[Visited<'_>],
     pid: u32,
@@ -12391,6 +12927,12 @@ async fn element_and_display_bounds(
     } else {
         None
     };
+    let shifts = if coord == CoordType::Screen || screen_client {
+        web_view_shifts(visited, scoped_frame).await
+    } else {
+        HashMap::new()
+    };
+    let shifts = &shifts;
     let queries = scoped_component_nodes(&action_nodes, scoped_frame, |node| {
         (node.frame_ordinal, node.has_component)
     })
@@ -12399,11 +12941,19 @@ async fn element_and_display_bounds(
         let scale = client_scale.or(web_scale.filter(|_| in_web_content));
         let on_screen = screen_client && (in_web_content || client_scale.is_some());
         let comp = interface_of::<ComponentProxy<'_>>(&node.acc).await?;
+        let comp = &comp;
+        let extents = |wanted| async move {
+            let Some((dx, dy)) = window_shift(&node.role, node.web_view, wanted, shifts) else {
+                return call(comp.get_extents(wanted)).await?.ok();
+            };
+            let (x, y, w, h) = call(comp.get_extents(CoordType::Window)).await?.ok()?;
+            Some((x.checked_add(dx)?, y.checked_add(dy)?, w, h))
+        };
         // A trustworthy Screen answer wins over the Window reconstruction
         // (see `screen_extents_trusted`); web content keeps its document
         // origin path.
         if coord == CoordType::Window && !node.in_web_doc && scale.is_none() && !on_screen {
-            if let Some(Ok(raw)) = call(comp.get_extents(CoordType::Screen)).await {
+            if let Some(raw) = extents(CoordType::Screen).await {
                 if screen_answer_overrides_window(raw, display, origin_attested) {
                     return project_screen_extents(raw, (0, 0), None).map(|bounds| (idx, bounds));
                 }
@@ -12414,10 +12964,10 @@ async fn element_and_display_bounds(
         } else {
             (coord, (offset_x, offset_y))
         };
-        if let Some(Ok(raw)) = call(comp.get_extents(coord)).await {
+        if let Some(raw) = extents(coord).await {
             if coord == CoordType::Screen && !node.in_web_doc && scale.is_none() {
                 if let Some(bounds) =
-                    recover_collapsed_x11_screen_extents(&comp, raw, collapsed_x11_fallback).await
+                    recover_collapsed_x11_screen_extents(comp, raw, collapsed_x11_fallback).await
                 {
                     return Some((idx, bounds));
                 }

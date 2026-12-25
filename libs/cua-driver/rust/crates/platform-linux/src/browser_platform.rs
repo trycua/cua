@@ -109,12 +109,10 @@ impl BrowserPlatform for LinuxBrowserPlatform {
     async fn windows(&self, pid: i64) -> Result<Vec<NativeWindow>, BrowserRefusal> {
         let owner = u32::try_from(pid).map_err(|_| gone(pid))?;
         let list = move || {
-            let hyprland = crate::wayland::hyprland::is_session();
             let windows = crate::wayland::list_windows_dispatch(Some(owner)).into_iter();
             let windows = windows.map(|window| {
-                let [x, y, width, height] = if hyprland {
-                    crate::wayland::hyprland::browser_bounds(window.xid).unwrap_or_default()
-                } else {
+                let bounds = crate::wayland::compositor::browser_bounds(window.xid);
+                let [x, y, width, height] = bounds.unwrap_or_else(|| {
                     [
                         window.x,
                         window.y,
@@ -122,7 +120,7 @@ impl BrowserPlatform for LinuxBrowserPlatform {
                         window.height as i32,
                     ]
                     .map(f64::from)
-                };
+                });
                 NativeWindow {
                     id: window.xid,
                     title: window.title,

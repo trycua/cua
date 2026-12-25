@@ -3,7 +3,7 @@
 
 //! Output capture via `ext-image-copy-capture-v1` (staging protocol).
 //!
-//! The wlroots `zwlr_screencopy_manager_v1` capture path in `mod.rs` works
+//! The wlroots `zwlr_screencopy_manager_v1` capture path in [`super::capture`] works
 //! on wlroots compositors (sway, labwc) but is missing from compositors
 //! that don't speak wlroots protocols (GNOME mutter, KDE Plasma <6.2).
 //! The staging `ext-image-copy-capture-v1` protocol replaces wlr-screencopy
@@ -26,6 +26,7 @@
 //! the `ext_foreign_toplevel_handle_v1` whose stable identifier
 //! [`super::ext_toplevel`] issued the window_id for.
 
+use cua_driver_core::image_utils::RgbaFrame;
 use std::time::Duration;
 
 use wayland_client::{
@@ -115,7 +116,7 @@ impl FrameOutcome {
 
 /// Capture the first `wl_output`. The dispatcher can try the portal when
 /// the compositor does not expose this protocol.
-pub(super) fn capture_output() -> anyhow::Result<super::RgbaFrame> {
+pub(super) fn capture_output() -> anyhow::Result<RgbaFrame> {
     let conn = Connection::connect_to_env()?;
     let mut queue = conn.new_event_queue::<CapState>();
     let qh = queue.handle();
@@ -141,26 +142,18 @@ pub(super) fn capture_output() -> anyhow::Result<super::RgbaFrame> {
 /// Capture the toplevel whose `ext_foreign_toplevel_handle_v1` carries
 /// `identifier` and return its RGBA pixels. The compositor copies that window's
 /// own content, so covering windows and other workspaces never show.
-pub(super) fn screenshot_toplevel(identifier: &str) -> anyhow::Result<super::RgbaFrame> {
-    toplevel_copy(Connection::connect_to_env()?, identifier, None)
+pub(super) fn screenshot_toplevel(identifier: &str) -> anyhow::Result<RgbaFrame> {
+    screenshot_toplevel_on(Connection::connect_to_env()?, identifier, None)
 }
 
-/// [`screenshot_toplevel`] on the attested niri socket, with every round
-/// trip bounded by `deadline`, so a stalled niri ends the copy instead of
-/// hanging it.
-pub(super) fn screenshot_niri_toplevel(
-    identifier: &str,
-    deadline: std::time::Instant,
-) -> anyhow::Result<super::RgbaFrame> {
-    let conn = Connection::from_socket(super::niri::attested_wayland_socket()?)?;
-    toplevel_copy(conn, identifier, Some(deadline))
-}
-
-fn toplevel_copy(
+/// [`screenshot_toplevel`] on `conn`, with every round trip bounded by
+/// `deadline` when there is one, so a stalled compositor ends the copy instead
+/// of hanging it.
+pub(super) fn screenshot_toplevel_on(
     conn: Connection,
     identifier: &str,
     deadline: Option<std::time::Instant>,
-) -> anyhow::Result<super::RgbaFrame> {
+) -> anyhow::Result<RgbaFrame> {
     let mut queue = conn.new_event_queue::<CapState>();
     let qh = queue.handle();
     conn.display().get_registry(&qh, ());
@@ -169,7 +162,7 @@ fn toplevel_copy(
         toplevel_capture: true,
         ..CapState::default()
     };
-    super::sync_by(&conn, &mut queue, &mut state, deadline)?;
+    super::connection::sync_by(&conn, &mut queue, &mut state, deadline)?;
     if state.toplevel_list.is_none() {
         anyhow::bail!("compositor does not expose ext_foreign_toplevel_list_v1");
     }
@@ -179,7 +172,7 @@ fn toplevel_copy(
         )
     })?;
     for _ in 0..3 {
-        super::sync_by(&conn, &mut queue, &mut state, deadline)?;
+        super::connection::sync_by(&conn, &mut queue, &mut state, deadline)?;
     }
 
     let handle = state
@@ -222,7 +215,7 @@ fn copy_source(
     };
     let specs_by = within(Duration::from_secs(3));
     while !state.done && !state.stopped && std::time::Instant::now() < specs_by {
-        super::sync_by(conn, queue, state, deadline)?;
+        super::connection::sync_by(conn, queue, state, deadline)?;
         if state.width > 0 && state.height > 0 && state.fmt.is_some() {
             // Some compositors don't emit `done` explicitly — proceed once
             // we have geometry + format.
@@ -256,7 +249,7 @@ fn copy_source(
     frame.attach_buffer(&buffer.object);
     frame.capture();
     let frame_by = within(Duration::from_secs(5));
-    super::dispatch_until(
+    super::connection::dispatch_until(
         queue,
         state,
         frame_by,
@@ -270,7 +263,7 @@ fn copy_source(
     buffer.read(false)
 }
 
-wayland_client::delegate_dispatch!(CapState: [WlCallback: super::Answered] => super::Answered);
+wayland_client::delegate_dispatch!(CapState: [WlCallback: super::connection::Answered] => super::connection::Answered);
 
 impl Dispatch<wl_registry::WlRegistry, ()> for CapState {
     fn event(

@@ -631,8 +631,7 @@ fn portal_input_enabled() -> bool {
 
 #[cfg(target_os = "linux")]
 fn target_activation_available() -> bool {
-    crate::wayland::kwin_helper::available()
-        || crate::wayland::shell_helper::list_windows(None).is_some()
+    crate::wayland::compositor::activates_by_helper()
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -642,7 +641,7 @@ fn target_activation_available() -> bool {
 
 #[cfg(target_os = "linux")]
 fn compositor_note() -> Option<String> {
-    crate::wayland::niri::health_note().or_else(crate::wayland::kwin_access::health_note)
+    crate::wayland::compositor::health_note()
 }
 
 #[cfg(not(target_os = "linux"))]

@@ -6,26 +6,22 @@ use serde_json::json;
 
 use super::impl_::{
     desktop_frame_unmapped, desktop_input_space, desktop_to_window_local,
-    explicit_keyboard_cursor_target, foreground_budget, foreground_hyprland_refusal,
-    hyprland_foreground, hyprland_input_result, input_error_result, is_webkitgtk_embedder,
-    isolated_hyprland_background, isolated_hyprland_refusal, isolated_hyprland_result,
-    isolated_hyprland_task_error, keyboard_window_center, prove_token_element, resolve_cursor_key,
-    resolve_element_local_coords, reveal_pointer_action_for, screenshot_scale,
-    spawn_blocking_bounded, spawn_isolated_hyprland, stale_observed_element,
+    explicit_keyboard_cursor_target, foreground_budget, input_error_result, is_webkitgtk_embedder,
+    keyboard_window_center, prove_token_element, resolve_cursor_key, resolve_element_local_coords,
+    reveal_pointer_action_for, screenshot_scale, spawn_blocking_bounded, stale_observed_element,
     synthetic_pointer_is_dropped, unavailable_chromium_background,
     unavailable_synthetic_pointer_background, unavailable_wayland_focused_input_background,
     unavailable_webkit_background, window_local_to_screen, window_screen_center,
 };
+use super::seat_input;
+use crate::wayland::agent_seat::{self, DeliveryRoute::Background};
 
-/// Wheel detents for a compositor scroll: one per line. On niri a page is
-/// the detent approximation the Hyprland route documents; other compositors
-/// keep one detent per page, which no run has measured against.
-fn wheel_ticks(amount: usize, by: cua_driver_contract::ScrollBy, niri: bool) -> u32 {
+/// Wheel detents for a compositor scroll: one per line, and per page as many
+/// as the compositor takes for one.
+fn wheel_ticks(amount: usize, by: cua_driver_contract::ScrollBy, page_detents: usize) -> u32 {
     let detents = match by {
-        cua_driver_contract::ScrollBy::Page if niri => {
-            amount * crate::wayland::hyprland_input::PAGE_WHEEL_DETENTS
-        }
-        _ => amount,
+        cua_driver_contract::ScrollBy::Page => amount * page_detents,
+        cua_driver_contract::ScrollBy::Line => amount,
     };
     detents as u32
 }
@@ -37,13 +33,11 @@ fn a_niri_page_scroll_sends_more_than_one_detent_per_page() {
     // pages moved a WebKitGTK scroller 80 px under niri, less than its
     // 128 px viewport.
     use cua_driver_contract::ScrollBy;
-    assert_eq!(wheel_ticks(2, ScrollBy::Line, true), 2);
-    assert_eq!(
-        wheel_ticks(2, ScrollBy::Page, true),
-        2 * crate::wayland::hyprland_input::PAGE_WHEEL_DETENTS as u32
-    );
+    let niri = crate::wayland::agent_seat::PAGE_WHEEL_DETENTS;
+    assert_eq!(wheel_ticks(2, ScrollBy::Line, niri), 2);
+    assert_eq!(wheel_ticks(2, ScrollBy::Page, niri), 2 * niri as u32);
     // Sway, KWin and GNOME keep their earlier page scroll.
-    assert_eq!(wheel_ticks(2, ScrollBy::Page, false), 2);
+    assert_eq!(wheel_ticks(2, ScrollBy::Page, 1), 2);
 }
 
 /// Pixel scroll shares click and drag's refusal order: an unsupported native
@@ -58,40 +52,6 @@ fn coordinate_scroll_scale(
         return Err(refusal);
     }
     resolve_scale()
-}
-
-async fn foreground_hyprland_scroll(
-    call: &cua_driver_core::call::Call,
-    pid: u32,
-    xid: u64,
-    actions: Vec<crate::wayland::hyprland_input::Action>,
-) -> ToolResult {
-    if !crate::wayland::hyprland_input::enabled() {
-        return foreground_hyprland_refusal("production Hyprland input plugin is unavailable");
-    }
-    let owner = call.named_cursor().map(str::to_owned);
-    let (_cancellation, dispatch) = match spawn_isolated_hyprland(call, move |cancellation| {
-        crate::wayland::hyprland_input::execute_foreground_scroll(
-            owner,
-            pid,
-            xid,
-            actions,
-            cancellation,
-        )
-    }) {
-        Ok(dispatch) => dispatch,
-        Err(_) => return foreground_hyprland_refusal("authenticated admitted lifecycle required"),
-    };
-    hyprland_input_result(
-        match dispatch.await {
-            Ok(result) => result,
-            Err(error) => Err(crate::wayland::hyprland_input::unknown_dispatch(
-                error.into(),
-                0,
-            )),
-        },
-        true,
-    )
 }
 
 #[cfg(test)]
@@ -257,7 +217,7 @@ impl super::backend::Native {
             let x = x.round() as i32;
             let y = y.round() as i32;
 
-            let ticks = wheel_ticks(amount, by, crate::wayland::niri::is_session());
+            let ticks = wheel_ticks(amount, by, crate::wayland::compositor::page_detents());
             let wayland = crate::wayland::is_wayland();
             let path = if wayland { "wayland_desktop" } else { "xtest" };
             let space = match desktop_input_space().await {
@@ -311,7 +271,7 @@ impl super::backend::Native {
             Ok(target) => target,
             Err(error) => return error,
         };
-        let isolated_background = isolated_hyprland_background(delivery);
+        let seat = seat_input::route(delivery);
         let pixel_target = match point {
             Some((x, y)) if call.desktop_frame => {
                 // Desktop-frame pixels (from get_desktop_state) against a named
@@ -331,7 +291,7 @@ impl super::backend::Native {
                 // Apply the same buffer-to-window ratio as click/drag before
                 // positioning either the agent cursor or the input device.
                 // An unsupported native background delivery refuses first.
-                let native_refusal = (!isolated_background)
+                let native_refusal = (seat != Some(Background))
                     .then(|| unavailable_wayland_focused_input_background(delivery, true))
                     .flatten();
                 let ratio = match coordinate_scroll_scale(native_refusal, || {
@@ -400,76 +360,42 @@ impl super::backend::Native {
         }
         // The AT-SPI element route above is focus-free, as click's is; the
         // Chromium refusal guards only the raw pointer and wheel input below.
-        if !isolated_background {
+        if seat != Some(Background) {
             if let Some(refusal) = unavailable_chromium_background(pid, delivery) {
                 return refusal;
             }
         }
-        if hyprland_foreground(delivery) {
+        // `by: "page"` is the documented 3-detent approximation, not an exact
+        // viewport; large requests become several wheel packets.
+        if let Some(route) = seat {
             if xid_opt.is_none() {
-                return foreground_hyprland_refusal(
+                return seat_input::refusal(
+                    route,
                     "an exact window_id or window-bound element token is required",
                 );
             }
-            let point = if let Some(element) = token.clone() {
-                match cua_driver_core::desktop_state::spawn_blocking(move || {
-                    resolve_element_local_coords(pid, &element, Some(xid))
-                })
-                .await
-                {
-                    Ok(Ok((_, x, y))) => Some((x, y)),
-                    _ => {
-                        return foreground_hyprland_refusal(
-                            "could not resolve exact element coordinates",
-                        )
-                    }
-                }
-            } else {
-                pixel_target
-            };
-            // `by: "page"` is the documented 3-detent approximation, not an
-            // exact viewport; large requests become several wheel packets.
-            let actions = match crate::wayland::hyprland_input::scroll_actions(
-                point, direction, amount, by,
-            ) {
-                Ok(actions) => actions,
-                Err(error) => return foreground_hyprland_refusal(error.to_string()),
-            };
-            return foreground_hyprland_scroll(&call, pid, xid, actions).await;
-        }
-        if isolated_background {
-            if xid_opt.is_none() {
-                return isolated_hyprland_refusal(
-                    "an exact window_id or window-bound element token is required",
-                );
-            }
-            let owner = call.named_cursor().map(str::to_owned);
             let element = token.clone();
-            let (_cancellation, dispatch) =
-                match spawn_isolated_hyprland(&call, move |cancellation| {
-                    let point = if let Some(element) = &element {
-                        let (_, x, y) = resolve_element_local_coords(pid, element, Some(xid))?;
-                        Some((x, y))
-                    } else {
-                        pixel_target
-                    };
-                    let actions = crate::wayland::hyprland_input::scroll_actions(
-                        point, direction, amount, by,
-                    )?;
-                    crate::wayland::hyprland_input::execute_scroll(
-                        owner,
-                        pid,
-                        xid,
-                        actions,
-                        cancellation,
+            let locate = move || match element {
+                Some(element) => resolve_element_local_coords(pid, &element, Some(xid))
+                    .map(|(_, x, y)| Some((x, y))),
+                None => Ok(pixel_target),
+            };
+            if route == Background {
+                let scroll = move || agent_seat::Input::scroll(locate()?, direction, amount, by);
+                return seat_input::send(&call, pid, xid, route, scroll).await;
+            }
+            let point = match cua_driver_core::desktop_state::spawn_blocking(locate).await {
+                Ok(Ok(point)) => point,
+                _ => {
+                    return seat_input::refusal(
+                        route,
+                        "could not resolve exact element coordinates",
                     )
-                }) {
-                    Ok(dispatch) => dispatch,
-                    Err(refusal) => return refusal,
-                };
-            return match dispatch.await {
-                Ok(result) => isolated_hyprland_result(result),
-                Err(error) => isolated_hyprland_task_error(error, false),
+                }
+            };
+            return match agent_seat::Input::scroll(point, direction, amount, by) {
+                Ok(input) => seat_input::send(&call, pid, xid, route, move || Ok(input)).await,
+                Err(error) => seat_input::refusal(route, error.to_string()),
             };
         }
 
@@ -541,7 +467,7 @@ impl super::backend::Native {
                 Ok(point) => point,
                 Err(error) => return input_error_result(error),
             };
-            let ticks = wheel_ticks(amount, by, crate::wayland::niri::is_session());
+            let ticks = wheel_ticks(amount, by, crate::wayland::compositor::page_detents());
             let result =
                 spawn_blocking_bounded("scroll", foreground_budget(ticks as usize), move |req| {
                     crate::interaction::with_target_foreground(

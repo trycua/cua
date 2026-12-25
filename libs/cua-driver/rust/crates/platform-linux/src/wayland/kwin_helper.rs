@@ -99,12 +99,12 @@ fn window_infos_from_kwin(windows: Vec<KwinWindow>) -> Vec<WindowInfo> {
 /// when a previously verified helper becomes unreachable.
 pub fn list_window_infos_checked() -> anyhow::Result<Option<Vec<WindowInfo>>> {
     let Some(owner) = helper_owner() else {
-        if super::session().kwin_helper {
+        if super::compositor_peer::session().kwin_helper {
             anyhow::bail!("KWin helper became unavailable");
         }
         return Ok(None);
     };
-    super::session().kwin_helper = true;
+    super::compositor_peer::session().kwin_helper = true;
     let windows = snapshot_for_owner(&owner)
         .ok_or_else(|| anyhow::anyhow!("KWin helper GetWindows call failed"))?;
     Ok(Some(window_infos_from_kwin(windows)))

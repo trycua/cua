@@ -6,10 +6,12 @@
 //! Native numeric IDs pass through unchanged. No compositor or process I/O
 //! runs under this lock.
 
-use super::{ToplevelIdentity, WindowInfo};
+use super::connection::Toplevel;
+use super::window_tree;
 use crate::proc_fs::process_instance_id;
 use crate::routes::Backend;
 use crate::wlr_foreign_toplevel::{classify_pid_ownership, PidOwnership};
+use crate::x11::WindowInfo;
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::Instant;
@@ -244,6 +246,14 @@ pub fn window_was_listed_for_pid(pid: u32, id: u64) -> bool {
     listed_pid_ownership(pid, id) == PidOwnership::Verified
 }
 
+/// `windows` without the popups a compositor listed: a menu or tooltip belongs to a window and is
+/// never the one a caller means by naming only its application.
+pub(crate) fn without_popups(mut windows: Vec<WindowInfo>) -> Vec<WindowInfo> {
+    let ids = self::windows();
+    windows.retain(|w| !matches!(ids.kwin(w.xid), Some((_, Source::KwinPopup(_)))));
+    windows
+}
+
 /// A popup or unknown position must not displace its application's last
 /// observed frame. Compositor geometry always takes precedence at lookup.
 pub fn remember_observed_window_origins(list: &[WindowInfo]) {
@@ -255,8 +265,40 @@ pub fn observed_window_origin(pid: u32) -> Option<(i32, i32)> {
     windows().origin((pid, start))
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct ToplevelIdentity {
+    pub(super) title: String,
+    pub(super) app_id: String,
+}
+
+pub(super) fn remember_identity(id: u64, toplevel: &Toplevel) {
+    windows().name(id, &toplevel.title, &toplevel.app_id);
+}
+
+pub(super) fn identity_for(id: u64) -> Option<ToplevelIdentity> {
+    windows()
+        .label(id)
+        .or_else(|| {
+            window_tree::by_id(id).map(|window| ToplevelIdentity {
+                title: window.title,
+                app_id: window.app_id,
+            })
+        })
+        .or_else(|| {
+            crate::atspi::list_windows(None)
+                .into_iter()
+                .find(|window| window.xid == id || u64::from(window.xid as u32) == id)
+                .map(|window| ToplevelIdentity {
+                    title: window.title,
+                    app_id: window.app_name,
+                })
+        })
+}
+
 #[cfg(test)]
 mod tests {
+    use super::super::kwin_capture;
+    use super::super::windows::tests::window;
     use super::*;
 
     #[test]
@@ -323,5 +365,114 @@ mod tests {
         ids.list(EXT, None);
         assert_eq!(ids.owner(EXT), None);
         assert_eq!(ids.owner(123), Some((10, 1000)));
+    }
+
+    #[test]
+    fn zero_geometry_does_not_replace_a_real_observed_origin() {
+        let pid = u32::MAX - 17;
+        let mut observed = window(0x100_0001, Some(pid), "Observed");
+        observed.x = 120;
+        observed.y = 80;
+        let mut ids = Windows::default();
+        ids.list(observed.xid, Some((pid, 1)));
+        ids.remember_origins(&[observed]);
+        assert_eq!(ids.origin((pid, 1)), Some((120, 80)));
+
+        ids.remember_origins(&[window(0x100_0001, Some(pid), "Unknown")]);
+        assert_eq!(ids.origin((pid, 2)), None);
+        assert_eq!(ids.origin((pid, 1)), Some((120, 80)));
+    }
+
+    #[test]
+    fn a_kwin_popup_does_not_replace_its_window_s_observed_origin() {
+        let pid = u32::MAX - 18;
+        let mut parent = window(0x100_0002, Some(pid), "Parent");
+        (parent.x, parent.y) = (120, 80);
+        let popup = kwin_capture::register_popup("origin-popup", "main");
+        let mut popup = window(popup, Some(pid), "Popup of Parent");
+        (popup.x, popup.y) = (300, 200);
+        let mut ids = windows();
+        ids.list(parent.xid, Some((pid, 1)));
+        ids.list(popup.xid, Some((pid, 1)));
+        ids.remember_origins(&[parent, popup]);
+        assert_eq!(ids.origin((pid, 1)), Some((120, 80)));
+    }
+
+    #[test]
+    fn listed_wayland_identity_remains_valid_when_current_enumeration_hides_it() {
+        let pid = std::process::id();
+        let window_id = 0x000f_2962_0001;
+        assert!(!window_was_listed_for_pid(pid, window_id));
+
+        remember_listed_windows(
+            &[WindowInfo {
+                xid: window_id,
+                pid: Some(pid),
+                app_name: String::new(),
+                title: String::new(),
+                is_on_screen: false,
+                z_index: None,
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+            }],
+            None,
+        );
+
+        assert!(window_was_listed_for_pid(pid, window_id));
+        assert!(!window_was_listed_for_pid(pid + 1, window_id));
+        assert!(!window_was_listed_for_pid(pid, window_id + 1));
+    }
+
+    #[test]
+    fn remember_listed_windows_replaces_stale_owner_and_verifies_live_pid() {
+        let pid = std::process::id();
+        let window_id = 0x000f_6711_0001_u64;
+        let prior_pid = u32::MAX - 1;
+        windows().list(window_id, Some((prior_pid, 42)));
+        remember_listed_windows(
+            &[WindowInfo {
+                xid: window_id,
+                pid: Some(pid),
+                app_name: "chromium".into(),
+                title: "New Tab [chromium]".into(),
+                is_on_screen: true,
+                z_index: None,
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+            }],
+            None,
+        );
+        assert!(window_was_listed_for_pid(pid, window_id));
+        assert_eq!(windows().owner(window_id).unwrap().0, pid);
+        assert_eq!(listed_pid_ownership(pid, window_id), PidOwnership::Verified);
+        assert_eq!(
+            listed_pid_ownership(u32::MAX, window_id),
+            PidOwnership::Mismatch {
+                owner_pid: Some(pid),
+            }
+        );
+
+        // When a later listing reports pid=None for the same window, evict it.
+        remember_listed_windows(
+            &[WindowInfo {
+                xid: window_id,
+                pid: None,
+                app_name: "chromium".into(),
+                title: "New Tab [chromium]".into(),
+                is_on_screen: true,
+                z_index: None,
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+            }],
+            None,
+        );
+        assert!(!window_was_listed_for_pid(pid, window_id));
+        assert_eq!(listed_pid_ownership(pid, window_id), PidOwnership::Unknown);
     }
 }

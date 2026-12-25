@@ -953,7 +953,7 @@ pub(crate) fn verify_typed(
     native::verify_typed_ref(&written.object_ref, text, &written.before)
 }
 
-pub(crate) fn kwin_window_frame(
+pub(crate) fn window_frame(
     pid: u32,
     xid: u64,
     budget: std::time::Duration,
@@ -961,14 +961,14 @@ pub(crate) fn kwin_window_frame(
     native::resolve_kwin_frame_ref(pid, xid, budget)
 }
 
-pub(crate) fn probe_kwin_frame_focus(
+pub(crate) fn probe_frame_focus(
     frame: &native::ObjectRef,
     budget: std::time::Duration,
 ) -> crate::kwin_input_ready::ClientFocus {
     native::probe_kwin_frame_focus(frame, budget)
 }
 
-pub(crate) fn sync_kwin_frame(frame: &native::ObjectRef, budget: std::time::Duration) {
+pub(crate) fn sync_frame(frame: &native::ObjectRef, budget: std::time::Duration) {
     native::sync_kwin_frame(frame, budget);
 }
 

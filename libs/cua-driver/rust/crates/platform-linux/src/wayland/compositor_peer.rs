@@ -13,7 +13,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 pub(super) use crate::proc_fs::peer_pid;
-use crate::wayland_display::{resolve_socket_path, IpcSocketState, WaylandCompositor};
+use crate::wayland_display::{resolve_socket_path, IpcCompositor, IpcSocketState};
 
 pub(super) fn connect_unix(path: &Path, timeout: Duration) -> std::io::Result<UnixStream> {
     if timeout.is_zero() {
@@ -86,7 +86,7 @@ pub(super) fn probe_ipc_socket(path: &Path) -> IpcSocketState {
 /// retryable, and losing a known adapter never enables a less specific route.
 #[derive(Default)]
 pub(super) struct Session {
-    peers: std::collections::HashMap<WaylandCompositor, Option<libc::pid_t>>,
+    peers: std::collections::HashMap<IpcCompositor, Option<libc::pid_t>>,
     pub kwin: bool,
     pub shell: bool,
     pub kwin_helper: bool,
@@ -107,12 +107,12 @@ pub(super) fn session() -> std::sync::MutexGuard<'static, Session> {
 impl Session {
     fn verified(
         &mut self,
-        compositor: WaylandCompositor,
+        compositor: IpcCompositor,
         ipc: libc::pid_t,
         display: libc::pid_t,
         declared: bool,
     ) -> Result<()> {
-        use WaylandCompositor::*;
+        use IpcCompositor::*;
         if ipc != display {
             // A declared Sway desktop treats even a foreign socket as an
             // error. A nested compositor can inherit a Hyprland signature.
@@ -138,7 +138,7 @@ impl Session {
         Ok(())
     }
 
-    fn failed(&mut self, compositor: WaylandCompositor, declared: bool, error: &anyhow::Error) {
+    fn failed(&mut self, compositor: IpcCompositor, declared: bool, error: &anyhow::Error) {
         use std::io::{Error, ErrorKind};
         if !declared
             && error.downcast_ref::<Error>().is_some_and(|e| {
@@ -150,7 +150,7 @@ impl Session {
     }
 }
 
-impl WaylandCompositor {
+impl IpcCompositor {
     pub(super) fn known(self) -> Option<bool> {
         session().peers.get(&self).map(Option::is_some)
     }
@@ -214,7 +214,7 @@ impl WaylandCompositor {
 mod tests {
     use super::*;
     use std::io::{Error, ErrorKind};
-    use WaylandCompositor::*;
+    use IpcCompositor::*;
 
     #[test]
     fn same_peer_is_required_and_losing_a_known_session_does_not_enable_fallback() {

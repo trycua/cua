@@ -11,7 +11,7 @@
 //! belong to the same compositor process as `WAYLAND_DISPLAY`, the one the
 //! window was listed on.
 
-use super::RgbaFrame;
+use cua_driver_core::image_utils::RgbaFrame;
 use std::io::{IoSliceMut, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::FileExt;
@@ -126,8 +126,8 @@ fn request(stream: UnixStream, compositor: libc::pid_t, pid: u32) -> Result<(Ima
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
     let mut writer = &stream;
-    writeln!(writer, "{}", super::INJECT_PROTO_HELLO)?;
-    super::parse_inject_hello(&recv_line(&stream)?.0)?;
+    writeln!(writer, "{}", super::cua_compositor::INJECT_PROTO_HELLO)?;
+    super::cua_compositor::parse_inject_hello(&recv_line(&stream)?.0)?;
     writeln!(writer, "s {pid}")?;
     let (line, fd) = recv_line(&stream)?;
     let image = Image::parse(&line)?;
@@ -166,13 +166,14 @@ fn unique_listed_pid(xid: u64, windows: &[crate::x11::WindowInfo]) -> Result<u32
 pub(super) fn capture(xid: u64, pid: Option<u32>) -> Result<RgbaFrame> {
     let pid = match pid {
         Some(pid) => pid,
-        None => unique_listed_pid(xid, &super::list_windows_dispatch(None))?,
+        None => unique_listed_pid(xid, &super::windows::list_windows_dispatch(None))?,
     };
-    if !super::window_was_listed_for_pid(pid, xid) {
+    if !super::identity::window_was_listed_for_pid(pid, xid) {
         bail!("window {xid} was not listed for process {pid}");
     }
     let compositor = peer_pid(wayland_socket_with_timeout(TIMEOUT)?.as_raw_fd())?;
-    let socket = super::inject_socket_path().context("CUA_INJECT_SOCKET is not set")?;
+    let socket =
+        super::cua_compositor::inject_socket_path().context("CUA_INJECT_SOCKET is not set")?;
     let (image, fd) = request(connect_unix(socket.as_ref(), TIMEOUT)?, compositor, pid)?;
     read_frame(image, fd)
 }

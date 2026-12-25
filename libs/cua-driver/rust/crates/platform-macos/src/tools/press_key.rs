@@ -180,7 +180,8 @@ fn key_may_open_background_popup(
 
 /// Refusal for a key that would open the menu of a closed popup button in a
 /// window another app covers. The popup is the addressed element, or without
-/// an `element_token` the window's focused element.
+/// an `element_token` the window's focused element. A web menu button draws its
+/// menu in the page, which raises nothing, so its keys are sent.
 fn popup_key_refusal(
     pid: i32,
     window_id: u32,
@@ -193,7 +194,8 @@ fn popup_key_refusal(
     let element = *owned;
     (unsafe { copy_string_attr(element, "AXRole") }.as_deref() == Some("AXPopUpButton")
         && !super::set_value::popup_menu_is_open(element)
-        && menu_would_raise(pid, window_id, windows))
+        && menu_would_raise(pid, window_id, windows)
+        && !super::set_value::is_page_drawn_dropdown(pid, window_id, element))
     .then(|| {
         let current = unsafe { copy_string_attr(element, "AXValue") }.unwrap_or_default();
         let label = super::menu_raise::label(element);

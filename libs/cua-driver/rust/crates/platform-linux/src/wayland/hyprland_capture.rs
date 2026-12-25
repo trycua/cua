@@ -23,7 +23,7 @@
 //! "permission denied" frame — there is no failed event to detect.
 
 pub use super::shm::{frame_to_rgba8, RawFrame};
-use super::{dispatch_until, shm::Buffer};
+use super::{connection::dispatch_until, shm::Buffer};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};

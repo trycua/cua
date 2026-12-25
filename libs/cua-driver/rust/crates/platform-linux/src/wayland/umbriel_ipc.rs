@@ -10,8 +10,17 @@
 //! Each request opens a connection to `UMBRIEL_SOCKET`, attests that its peer
 //! PID matches `WAYLAND_DISPLAY`, and finishes by its deadline.
 
+use super::capture::{exact_toplevel, screencopy_output};
+use super::compositor::{
+    tree_transaction, Body, Focused, Listing, WaylandCompositor, FOCUSED_PID_CAP,
+};
 use super::frame::{DesktopFrame, DesktopSnapshot, FrameOutput};
-use crate::routes::Backend;
+use super::identity::windows as ids;
+use super::windows::{apply_pid_filter, window_info};
+use crate::input::Request;
+use crate::routes::{Backend, Outcome};
+use cua_driver_core::desktop_state::foreground::operation_deadline;
+use cua_driver_core::image_utils::CapturedImage;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -22,7 +31,7 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::wayland_display::WaylandCompositor::Umbriel;
+use crate::wayland_display::IpcCompositor::Umbriel;
 
 const QUERY_CAP: Duration = Duration::from_secs(1);
 const FOCUS_CAP: Duration = Duration::from_secs(2);
@@ -287,23 +296,16 @@ fn desktop_frame_from_outputs(raw_outputs: &[RawOutput]) -> Result<DesktopFrame>
 }
 
 pub fn desktop_snapshot() -> Result<DesktopSnapshot> {
-    let deadline = cua_driver_core::desktop_state::foreground::operation_deadline(QUERY_CAP);
+    let deadline = operation_deadline(QUERY_CAP);
     let raw_outputs = query_outputs(deadline)?;
     let frame = desktop_frame_from_outputs(&raw_outputs)?;
     let pointer = Some(frame.bounds());
     Ok(DesktopSnapshot { frame, pointer })
 }
 
-/// Pointer space for `zwlr_virtual_pointer_v1::motion_absolute`:
-/// `(origin_x, origin_y, width, height)` spanning every enabled powered output.
-pub fn pointer_space() -> Result<(i32, i32, u32, u32)> {
-    let frame = desktop_snapshot()?.frame;
-    Ok(frame.bounds())
-}
-
 /// The desktop frame plus the monitor list `get_desktop_state` reports.
 pub fn screen_report() -> Result<(DesktopFrame, Value)> {
-    let deadline = cua_driver_core::desktop_state::foreground::operation_deadline(QUERY_CAP);
+    let deadline = operation_deadline(QUERY_CAP);
     let raw_outputs = query_outputs(deadline)?;
     let frame = desktop_frame_from_outputs(&raw_outputs)?;
     let monitors: Vec<Value> = raw_outputs
@@ -351,13 +353,13 @@ pub fn is_session() -> bool {
     if std::env::var_os("UMBRIEL_SOCKET").is_none_or(|s| s.is_empty()) {
         return false;
     }
-    let deadline = cua_driver_core::desktop_state::foreground::operation_deadline(QUERY_CAP);
+    let deadline = operation_deadline(QUERY_CAP);
     Umbriel.detect(connect(deadline), false, deadline)
 }
 
 /// Query attested Umbriel windows using the default query deadline.
 pub fn list_windows_result() -> Result<Vec<Window>> {
-    query_windows(cua_driver_core::desktop_state::foreground::operation_deadline(QUERY_CAP))
+    query_windows(operation_deadline(QUERY_CAP))
 }
 
 pub fn list_windows() -> Option<Vec<Window>> {
@@ -382,11 +384,7 @@ pub fn focus(pid: u32, id: u64, deadline: Instant) -> Result<()> {
 
 /// Activate an Umbriel window by exact `window_id` (optionally verifying `target_pid`).
 pub fn activate(window_id: u64, target_pid: Option<u32>) -> Result<()> {
-    activate_by(
-        window_id,
-        target_pid,
-        cua_driver_core::desktop_state::foreground::operation_deadline(FOCUS_CAP),
-    )
+    activate_by(window_id, target_pid, operation_deadline(FOCUS_CAP))
 }
 
 fn activate_by(id: u64, pid: Option<u32>, deadline: Instant) -> Result<()> {
@@ -416,6 +414,135 @@ fn activate_by(id: u64, pid: Option<u32>, deadline: Instant) -> Result<()> {
         bail!("Umbriel did not confirm focus on exact window {id}");
     }
     Ok(())
+}
+
+/// Umbriel as a [`WaylandCompositor`]: exact ids, layout and focus over IPC,
+/// with pixels and pointer events through the wlroots protocols.
+pub(super) struct Adapter;
+
+impl WaylandCompositor for Adapter {
+    fn detect(&self) -> bool {
+        is_session()
+    }
+
+    fn list_windows(&self, pid: Option<u32>) -> Outcome<Listing> {
+        if !is_session() {
+            return Outcome::NotApplicable;
+        }
+        list_windows_result()
+            .context("Umbriel window enumeration unavailable")
+            .map(|windows| {
+                let windows = windows
+                    .into_iter()
+                    .map(|w| {
+                        let bounds = (w.x, w.y, w.width, w.height);
+                        window_info(w.id, Some(w.pid), w.app_id, w.title, w.visible, bounds)
+                    })
+                    .collect();
+                (apply_pid_filter(windows, pid), None)
+            })
+            .into()
+    }
+
+    fn window_pid(&self, id: u64) -> Outcome<Option<u32>> {
+        if !is_session() {
+            return Outcome::NotApplicable;
+        }
+        Outcome::Done(super::window_tree::by_id(id).map(|window| window.pid))
+    }
+
+    fn focused_pid(&self) -> Outcome<Option<u32>> {
+        if !is_session() {
+            return Outcome::NotApplicable;
+        }
+        let focused = focused(operation_deadline(FOCUSED_PID_CAP));
+        Outcome::Done(focused.ok().flatten().map(|(pid, _)| pid))
+    }
+
+    fn window_in_use(&self, pid: u32) -> Outcome<Option<u64>> {
+        let windows = list_windows().unwrap_or_default();
+        Outcome::Done(super::window_tree::by_pid(&windows, pid).map(|window| window.id))
+    }
+
+    fn activate(&self, _req: Request<'_>, id: u64, pid: Option<u32>) -> Outcome<()> {
+        if !is_session() {
+            return Outcome::NotApplicable;
+        }
+        activate(id, pid).into()
+    }
+
+    fn with_focus(
+        &self,
+        req: Request<'_>,
+        target: cua_driver_core::desktop_state::Window,
+        body: &mut Body<'_>,
+    ) -> Outcome<Focused> {
+        if !is_session() {
+            return Outcome::NotApplicable;
+        }
+        let windows = list_windows().unwrap_or_default();
+        tree_transaction(req, target, &windows, focused, focus, body)
+    }
+
+    /// Copy the toplevel through its ext-foreign-toplevel-list identifier,
+    /// for the live, verified owner of the window only.
+    fn capture_window(&self, id: u64, pid: Option<u32>) -> Outcome<CapturedImage> {
+        if !is_session() {
+            return Outcome::NotApplicable;
+        }
+        let window = list_windows().and_then(|ws| ws.into_iter().find(|w| w.id == id));
+        if let Some(pid) = pid {
+            let recorded_instance = ids()
+                .owner(id)
+                .filter(|&(p, _)| p == pid)
+                .map(|(_, start)| start);
+            let ownership = crate::foreign_toplevel_pid::umbriel_window_pid_ownership(
+                pid,
+                window.as_ref().map(|w| w.pid),
+                recorded_instance,
+                crate::proc_fs::process_instance_id,
+                crate::proc_fs::is_process_live,
+            );
+            if let Err(error) =
+                crate::foreign_toplevel_pid::verify_capture_ownership(pid, id, ownership)
+            {
+                return exact_toplevel(id, Err(error));
+            }
+        }
+        match window.map(|window| window.surface) {
+            Some(Surface::Umbriel { identifier }) => {
+                exact_toplevel(id, super::ext_screencopy::screenshot_toplevel(&identifier))
+            }
+            _ => Outcome::NotApplicable,
+        }
+    }
+
+    fn capture_output(&self, name: &str) -> Outcome<image::RgbaImage> {
+        screencopy_output(Some(name))
+            .and_then(|(frame, _)| crate::capture::pixels(CapturedImage::Rgba(frame)))
+            .into()
+    }
+
+    fn desktop_snapshot(&self) -> Result<DesktopSnapshot> {
+        desktop_snapshot()
+    }
+
+    /// Composed even for one output: the generic copy picks its own output.
+    fn capture_layout(&self) -> Result<(DesktopFrame, bool)> {
+        Ok((desktop_snapshot()?.frame, true))
+    }
+
+    fn screen_report(&self) -> Result<(DesktopFrame, Value)> {
+        screen_report()
+    }
+
+    fn raises_for_pointer(&self) -> bool {
+        true
+    }
+
+    fn raise_for_pointer(&self, id: u64) -> Result<()> {
+        activate(id, None)
+    }
 }
 
 #[cfg(test)]

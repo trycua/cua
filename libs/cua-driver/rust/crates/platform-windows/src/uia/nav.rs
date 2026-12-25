@@ -6,9 +6,13 @@
 //! A provider answers a `Children` or `Subtree` scope on its UI thread and
 //! cannot be told to stop, so one whose children never end (the colour list in
 //! Paint's "Edit colours" dialog) hangs its app on such a call. A walk
-//! therefore reads one element per call, and the walk budget stops it. The one
-//! exception is the Windows ribbon: its commands are a fixed set that the app
-//! compiled in, and reading them one by one cost most of a Paint read.
+//! therefore reads one element per call, and the walk budget stops it. A
+//! control type says nothing about how many children an element has, so the only
+//! exceptions are two parts of Windows itself whose content is a fixed set:
+//! - the ribbon, whose commands the app compiled in, and whose reading one by
+//!   one cost most of a Paint read;
+//! - a row of a DirectUI list, such as a file in Explorer, which holds one cell
+//!   per column. The list itself is still read row by row.
 
 use std::sync::OnceLock;
 
@@ -34,6 +38,9 @@ const LEAVES: &[UIA_CONTROLTYPE_ID] = &[
 
 /// The window class of the Windows ribbon framework's outermost pane.
 const RIBBON: &str = "UIRibbonCommandBarDock";
+
+/// The UIA framework id of the shell's private UI toolkit.
+const DIRECT_UI: &str = "DirectUI";
 
 /// UIA client objects with nothing about any window in them.
 pub(crate) struct Client {
@@ -66,6 +73,8 @@ impl Client {
         {
             complete &= one.AddProperty(property).is_ok();
         }
+        // Without it rows are read cell by cell, which changes no output.
+        let _ = one.AddProperty(UIA_FrameworkIdPropertyId);
         let subtree = one.Clone()?;
         subtree.SetTreeScope(TreeScope_Subtree)?;
         Ok(Self {
@@ -93,11 +102,14 @@ impl Client {
         }
         let children = if loaded {
             Some(elements(element.GetCachedChildren())?)
-        } else if class_name(window.0 as isize) == RIBBON {
+        } else if class_name(window.0 as isize) == RIBBON
+            || (control_type == UIA_ListItemControlTypeId
+                && element.CachedFrameworkId().is_ok_and(|id| id == DIRECT_UI))
+        {
             // A failure here is not the walk's: the walker may still answer.
             element
                 .BuildUpdatedCache(&self.subtree)
-                .and_then(|ribbon| elements(ribbon.GetCachedChildren()))
+                .and_then(|whole| elements(whole.GetCachedChildren()))
                 .ok()
         } else {
             None

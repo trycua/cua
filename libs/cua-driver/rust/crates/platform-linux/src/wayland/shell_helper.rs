@@ -31,7 +31,9 @@
 //! dedicated runtime; preview frames do not spawn subprocesses or poll for exit.
 
 use std::os::unix::fs::MetadataExt;
+mod adapter;
 mod transport;
+pub(super) use adapter::Adapter;
 use std::time::{Duration, Instant};
 
 use crate::x11::WindowInfo;
@@ -567,12 +569,12 @@ fn select_window(windows: Vec<WindowInfo>, window_id: Option<u64>) -> Option<Win
 pub fn list_windows_checked(filter_pid: Option<u32>) -> anyhow::Result<Option<Vec<WindowInfo>>> {
     let deadline = operation_deadline(CALL_CAP);
     let Some(owner) = shell_owner(false, deadline) else {
-        if super::session().shell {
+        if super::compositor_peer::session().shell {
             anyhow::bail!("GNOME Shell helper became unavailable");
         }
         return Ok(None);
     };
-    super::session().shell = true;
+    super::compositor_peer::session().shell = true;
     let raw = transport::call(&owner, PATH, &format!("{IFACE}.GetRects"), &[], deadline)
         .ok_or_else(|| anyhow::anyhow!("GNOME Shell helper GetRects call failed"))?;
     let windows = parse_windows(&raw, filter_pid)

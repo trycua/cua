@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.23.4](https://github.com/trycua/cua/compare/cua-spacesd-v0.23.3...cua-spacesd-v0.23.4) (2026-12-25)
+
+
+### Performance Improvements
+
+* **cua-driver:** replace heavy browser attach stack with lean CDP codemode wrapper ([#10380](https://github.com/trycua/cua/issues/10380)) ([25cbc01](https://github.com/trycua/cua/commit/25cbc01ce530c2db116b43c0e73c93691599c1cf))
+
 ## [0.23.3](https://github.com/trycua/cua/compare/cua-spacesd-v0.23.2...cua-spacesd-v0.23.3) (2026-12-25)
 
 

@@ -5,7 +5,7 @@
 //! works when a one-shot CLI invocation has no main run loop.
 
 use cua_driver_core::desktop_state::{
-    desktop, DesktopMode, Event, SuppressionFlags, SuppressionLease, UndoWatch, Window,
+    desktop, DesktopMode, Event, SuppressionLease, UndoWatch, Window,
 };
 use objc2::rc::Retained;
 use objc2_app_kit::{
@@ -13,8 +13,7 @@ use objc2_app_kit::{
     NSWorkspaceDidActivateApplicationNotification,
 };
 use objc2_foundation::{NSObject, NSOperationQueue};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Once};
+use std::sync::Once;
 
 pub(crate) fn observe() {
     static INSTALL: Once = Once::new();
@@ -28,13 +27,12 @@ pub(crate) fn suppress(
     prior: i32,
     origin: &'static str,
     watch: UndoWatch,
-    observed: Option<SuppressionFlags>,
 ) -> Option<SuppressionLease> {
     if DesktopMode::foreground() {
         return None;
     }
     observe();
-    desktop().suppress(target, allowed, prior, origin, watch, observed)
+    desktop().suppress(target, allowed, prior, origin, watch)
 }
 
 /// Calls its handler with the pid of each app AppKit reports as activated,
@@ -115,70 +113,5 @@ fn restore_focus(pid: i32) -> bool {
     unsafe {
         NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
             .is_some_and(|app| app.activateWithOptions(NSApplicationActivationOptions(0)))
-    }
-}
-
-/// While alive, records whether `pid` was activated, from the activation
-/// notification itself, so an activation that is undone or switched away from
-/// within milliseconds is still seen.
-pub struct ActivationRecord {
-    seen: Arc<AtomicBool>,
-    _observer: Observer,
-}
-
-impl ActivationRecord {
-    pub fn start(pid: i32) -> Self {
-        let seen = Arc::new(AtomicBool::new(false));
-        let record = seen.clone();
-        Self {
-            seen,
-            _observer: Observer::new(move |activated| {
-                record.fetch_or(activated == pid, Ordering::SeqCst);
-            }),
-        }
-    }
-
-    pub fn seen(&self) -> bool {
-        self.seen.load(Ordering::SeqCst)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use objc2::{class, msg_send, runtime::AnyObject};
-    use std::time::{Duration, Instant};
-
-    #[test]
-    fn activation_record_keeps_a_brief_activation_of_its_pid() {
-        // AppKit's own notification, for this process, which has no windows.
-        // `NSProcessInfo` stands in for the application: NSRunningApplication
-        // gives this process pid -1 until it connects to the window server.
-        let own = std::process::id() as i32;
-        let activate = || unsafe {
-            let app: *mut AnyObject = msg_send![class!(NSProcessInfo), processInfo];
-            let info = objc2_foundation::NSMutableDictionary::<AnyObject, AnyObject>::new();
-            let _: () = msg_send![&*info, setObject: app, forKey: NSWorkspaceApplicationKey];
-            NSWorkspace::sharedWorkspace()
-                .notificationCenter()
-                .postNotificationName_object_userInfo(
-                    NSWorkspaceDidActivateApplicationNotification,
-                    None,
-                    Some(&info),
-                );
-        };
-        let settled = |record: &ActivationRecord| {
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while !record.seen() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            record.seen()
-        };
-        let record = ActivationRecord::start(own);
-        let other = ActivationRecord::start(-4810);
-        activate();
-        assert!(settled(&record));
-        assert!(!other.seen(), "another app's record");
-        assert!(!ActivationRecord::start(own).seen(), "a later record");
     }
 }

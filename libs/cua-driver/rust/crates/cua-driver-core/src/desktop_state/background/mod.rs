@@ -13,7 +13,7 @@ mod focus;
 mod order;
 pub use order::{FocusOps, OrderWatch};
 mod suppression;
-pub use suppression::{ForegroundHold, SuppressionFlags, SuppressionLease};
+pub use suppression::{ForegroundHold, SuppressionLease};
 mod watch;
 use super::{DesktopMode, Dispatch};
 use focus::Loan;

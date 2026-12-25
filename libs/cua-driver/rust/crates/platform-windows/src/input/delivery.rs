@@ -420,61 +420,13 @@ pub fn chromium_window_is_occluded(hwnd: u64) -> bool {
 }
 
 fn window_process_disables_native_occlusion(root: windows::Win32::Foundation::HWND) -> bool {
-    use windows::Wdk::System::Threading::{NtQueryInformationProcess, PROCESSINFOCLASS};
-    use windows::Win32::Foundation::{CloseHandle, UNICODE_STRING};
-    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
-
-    const PROCESS_COMMAND_LINE_INFORMATION: PROCESSINFOCLASS = PROCESSINFOCLASS(60);
 
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(root, Some(&mut pid)) };
-    if pid == 0 {
-        return false;
-    }
-    let Ok(process) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
-    else {
-        return false;
-    };
-    let command_line = (|| {
-        let mut needed = 0u32;
-        let _ = unsafe {
-            NtQueryInformationProcess(
-                process,
-                PROCESS_COMMAND_LINE_INFORMATION,
-                std::ptr::null_mut(),
-                0,
-                &mut needed,
-            )
-        };
-        if (needed as usize) < std::mem::size_of::<UNICODE_STRING>() {
-            return None;
-        }
-        let mut buffer = vec![0u64; (needed as usize).div_ceil(8)];
-        let status = unsafe {
-            NtQueryInformationProcess(
-                process,
-                PROCESS_COMMAND_LINE_INFORMATION,
-                buffer.as_mut_ptr().cast(),
-                needed,
-                &mut needed,
-            )
-        };
-        if status.is_err() {
-            return None;
-        }
-        let text = unsafe { &*buffer.as_ptr().cast::<UNICODE_STRING>() };
-        if text.Buffer.is_null() {
-            return None;
-        }
-        let units =
-            unsafe { std::slice::from_raw_parts(text.Buffer.0, usize::from(text.Length) / 2) };
-        Some(String::from_utf16_lossy(units))
-    })();
-    let _ = unsafe { CloseHandle(process) };
-    command_line.is_some_and(|line| {
-        args_disable_native_occlusion(&crate::browser_platform::parse_windows_command_line(&line))
-    })
+    pid != 0
+        && crate::win32::apps::process_arguments(pid)
+            .is_some_and(|args| args_disable_native_occlusion(&args))
 }
 
 fn args_disable_native_occlusion(args: &[String]) -> bool {
@@ -516,30 +468,22 @@ pub fn background_occluded_chromium_error(
 mod tests {
     use super::*;
 
-    fn occlusion_disabled(command_line: &str) -> bool {
-        args_disable_native_occlusion(&crate::browser_platform::parse_windows_command_line(
-            command_line,
-        ))
-    }
-
     #[test]
     fn native_occlusion_exemption_requires_the_exact_disabled_feature() {
-        assert!(occlusion_disabled(
-            "chrome.exe --disable-features=CalculateNativeWinOcclusion"
+        let disabled =
+            |arg: &str| args_disable_native_occlusion(&["chrome.exe".into(), arg.into()]);
+        assert!(disabled("--disable-features=CalculateNativeWinOcclusion"));
+        assert!(disabled(
+            "--disable-features=Foo,CalculateNativeWinOcclusion"
         ));
-        assert!(occlusion_disabled(
-            "chrome.exe --disable-features=Foo,CalculateNativeWinOcclusion"
+        assert!(disabled(
+            "--disable-features=Foo, CalculateNativeWinOcclusion"
         ));
-        assert!(occlusion_disabled(
-            r#"chrome.exe "--disable-features=Foo, CalculateNativeWinOcclusion""#
+        assert!(!disabled("--no-first-run"));
+        assert!(!disabled(
+            "--disable-features=CalculateNativeWinOcclusionV2"
         ));
-        assert!(!occlusion_disabled("chrome.exe --no-first-run"));
-        assert!(!occlusion_disabled(
-            "chrome.exe --disable-features=CalculateNativeWinOcclusionV2"
-        ));
-        assert!(!occlusion_disabled(
-            "chrome.exe --enable-features=CalculateNativeWinOcclusion"
-        ));
+        assert!(!disabled("--enable-features=CalculateNativeWinOcclusion"));
     }
 
     #[test]

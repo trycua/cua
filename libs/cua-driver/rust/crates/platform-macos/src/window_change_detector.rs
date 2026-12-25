@@ -354,7 +354,6 @@ impl WindowChangeDetector {
                 prior,
                 "window observation",
                 cua_driver_core::desktop_state::UndoWatch::arm(),
-                None,
             )
         });
 

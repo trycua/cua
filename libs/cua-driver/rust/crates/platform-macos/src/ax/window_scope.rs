@@ -148,9 +148,8 @@ where
     // two-snapshot menu flow whose first step reads `AXMenuBarItem` rows
     // straight out of this window-scoped tree, and `get_window_state` is the
     // only tool that returns a subtree — dropping AXMenuBar here would remove
-    // menu navigation with no replacement path. Keeping other non-window
-    // children is also what `browser/consent_ui.rs` relies on to reach a
-    // top-level `AXSheet` consent prompt.
+    // menu navigation with no replacement path. Other non-window children stay
+    // too: a browser prompt can be a top-level `AXSheet`.
     // A sheet's own id walks the sheet alone: it hangs off its parent window,
     // and nothing else at the top level belongs to it.
     if matched.iter().any(|&i| candidates[i].role == "AXSheet") {
@@ -338,9 +337,8 @@ mod tests {
         assert!(d.walk.is_empty());
     }
 
-    /// A resolved window still carries its sibling sheets — `consent_ui.rs`
-    /// walks Chrome's other window ids expecting the consent `AXSheet` as a
-    /// top-level non-window child.
+    /// A resolved window still carries its sibling sheets: a browser prompt
+    /// can be a top-level `AXSheet`.
     #[test]
     fn matched_window_keeps_sibling_sheets() {
         let candidates = [

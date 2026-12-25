@@ -993,16 +993,11 @@ that mutation.
 
 ## Browsers on macOS
 
-Use [the browser workflow](BROWSER.md) to bind a Chrome or Edge window,
-choose a tab and issue CDP commands. Existing-profile preparation is separately
-approved and may automate the exact product-specific remote-debugging control;
-it does not depend on System Events or direct profile-file edits. When Chrome
-withholds the setup page's web AX subtree, the adapter uses only a temporary
-tab it created and navigated, proves the committed native URL and expected
-selected internal-tab title with no omnibox edit in progress, revalidates the
-window, and PID-routes its bounded checkbox-pixel fallback. The same control's
-state must verify after mutation; unsupported appearance, scale, zoom,
-window-size, or toolbar geometry refuses without a click.
+Use [the browser workflow](BROWSER.md) to bind a Chromium browser window,
+choose a tab and issue CDP commands. Only the user can turn remote debugging
+on. Chrome shows its "Allow remote debugging?" prompt in front of other apps,
+so a background attach refuses with `background_unavailable` unless the browser
+is already in front. Pass `delivery_mode:"foreground"` when the user agreed.
 
 Chrome can deliver trusted `Input.dispatchMouseEvent` events to the bound
 tab, including an inactive one, without raising the browser window or moving

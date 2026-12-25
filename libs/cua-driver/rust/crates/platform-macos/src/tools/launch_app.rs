@@ -95,7 +95,7 @@ pub(super) async fn launch(launch: cua_driver_core::os_backend::Launch) -> ToolR
     let wildcard_lease = prior_frontmost
         .filter(|_| !finder_folder_handoff)
         .and_then(|prior| {
-            crate::focus_steal::suppress(None, None, prior, "launch_app.pre", watch.clone(), None)
+            crate::focus_steal::suppress(None, None, prior, "launch_app.pre", watch.clone())
         });
 
     // Opening files can trigger a second activation after startup.
@@ -277,14 +277,8 @@ async fn protect_launch(
     use cua_driver_core::desktop_state::Decision;
     use std::time::Duration;
     // Overlap the leases so no notification slips between them.
-    let lease = crate::focus_steal::suppress(
-        Some(pid),
-        None,
-        prior,
-        "launch_app.post",
-        watch.clone(),
-        None,
-    );
+    let lease =
+        crate::focus_steal::suppress(Some(pid), None, prior, "launch_app.post", watch.clone());
     drop(wildcard);
     // Electron may raise again 700–2000 ms after an open-file event.
     tokio::time::sleep(Duration::from_millis(if slow { 2500 } else { 500 })).await;
@@ -308,7 +302,6 @@ async fn protect_launch(
                 prior,
                 "launch_app.watchdog",
                 watch.clone(),
-                None,
             );
             let period = Duration::from_millis(250);
             watch

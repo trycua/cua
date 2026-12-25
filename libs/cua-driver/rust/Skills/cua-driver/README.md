@@ -66,7 +66,7 @@ Use `--all-platforms` when the agent assists users across operating systems.
   and cleanup.
 - `MACOS.md`, `WINDOWS.md`, or `LINUX.md`: host-specific launch, capture,
   accessibility, input delivery, permissions, and refusal boundaries.
-- `BROWSER.md`: exact browser-window binding, explicit profile preparation,
+- `BROWSER.md`: attaching to or launching a browser, window binding,
   tab commands, trusted input and native fallbacks.
 - `VISUAL.md`: frozen (no new work). Load it only when the user explicitly asks for
   visual-region parsing or `jev-use`.

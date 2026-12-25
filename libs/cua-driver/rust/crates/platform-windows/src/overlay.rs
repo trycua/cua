@@ -1355,7 +1355,6 @@ fn window_dpi_scale(hwnd: Option<windows::Win32::Foundation::HWND>) -> f32 {
 }
 
 /// Enumerate every display monitor's physical bounds and effective DPI scale.
-/// Mirrors `browser_platform::physical_displays` under Per-Monitor V2.
 #[cfg(target_os = "windows")]
 fn enumerate_monitor_dpis(fallback_scale: f32) -> Vec<MonitorDpi> {
     use windows::core::BOOL;

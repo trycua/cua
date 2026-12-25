@@ -40,15 +40,10 @@ pub(crate) const COLD_START_CHROMIUM_WALK_TIMEOUT_MS: u64 = CHROMIUM_COLD_START_
 /// long-lived daemon never grows the map without bound.
 const MAX_TRACKED_WINDOWS: usize = 1_024;
 
-pub(crate) fn is_helium(name: &str) -> bool {
-    Path::new(name)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.eq_ignore_ascii_case("helium"))
-}
-
 pub(crate) fn is_chromium_identity(name: &str) -> bool {
-    if is_helium(name) {
+    // "helium" is also an ordinary word, so match only the executable itself.
+    let file = Path::new(name).file_name();
+    if file.is_some_and(|file| file.eq_ignore_ascii_case("helium")) {
         return true;
     }
     let name = name.to_ascii_lowercase();

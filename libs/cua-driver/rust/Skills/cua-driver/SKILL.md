@@ -41,7 +41,7 @@ Default MCP exposes `apps`, `computer` and, when allowed, `browser`.
 | --- | --- |
 | `apps` | `{}` lists visible apps and window IDs. Choose with `{"select":PID}` or launch with `{"launch":"Name"}`. Add `"focus":true` when activation is needed and the host allows it. Selection ends the current view. |
 | `computer` | `{}` returns a screenshot, numbered controls and a single-use `view`. Batch up to 12 actions with `{"view":N,"actions":[...]}`. Use `{"format":"jpeg","quality":80,"max_width":800}` for a smaller image. `{"stop":true}` clears the selection and browser attachment. |
-| `browser` | Check `browser.cdp` in `apps` first. For `grant_required` or `unavailable`, use `computer`. For `endpoint_required`, remote debugging must already be enabled. With access, `{}` shows tabs and page changes. Pass `pid` or the exact `app` name to select and act in one call. Use `query` for full-page search, `image` for a screenshot, or `steps` for page `eval`, `cdp` and `tab`. See [Browser](BROWSER.md). |
+| `browser` | Check `browser.cdp` in `apps` first. For `grant_required` or `unavailable`, use `computer`. For `endpoint_required`, only the user can turn on remote debugging if it is off. With access, `{}` shows tabs and page changes. Pass `pid` or the exact `app` name to select and act in one call. Use `query` for full-page search, `image` for a screenshot, or `steps` for page `eval`, `cdp` and `tab`. See [Browser](BROWSER.md). |
 
 `cua-driver mcp --pid PID` serves only `computer`, locked by the host to that process. `--legacy-mcp`, `--socket`, `--text-only`, and embedded hosts serve the full tool list that the rest of this file uses. For [recording](RECORDING.md), use `cua-driver recording` or the individual tools on one full-registry connection.
 

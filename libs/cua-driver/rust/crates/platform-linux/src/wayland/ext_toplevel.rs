@@ -174,33 +174,6 @@ struct RawRecords {
     complete: bool,
 }
 
-/// Enumerate raw ext toplevels without merging AT-SPI metadata, preserving
-/// whether the snapshot completed cleanly with no skipped or pending entries.
-pub(crate) fn list_raw_toplevels(
-    require_capture: bool,
-) -> anyhow::Result<Option<crate::wayland_browser_cardinality::RawToplevelListing>> {
-    let Some(records) = enumerate_records(require_capture)? else {
-        return Ok(None);
-    };
-    let toplevels = records
-        .native
-        .into_iter()
-        .map(
-            |(xid, record)| crate::wayland_browser_cardinality::ForeignToplevel {
-                xid,
-                app_id: record.app_id,
-                title: record.title,
-            },
-        )
-        .collect();
-    Ok(Some(
-        crate::wayland_browser_cardinality::RawToplevelListing {
-            toplevels,
-            complete: records.complete,
-        },
-    ))
-}
-
 fn enumerate(require_capture: bool) -> anyhow::Result<Option<Vec<WindowInfo>>> {
     let Some(records) = enumerate_records(require_capture)? else {
         return Ok(None);

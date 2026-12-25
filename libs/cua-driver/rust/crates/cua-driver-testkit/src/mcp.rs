@@ -56,13 +56,8 @@ const MIN_BEHAVIOR_RECORDING_DURATION: Duration = Duration::from_millis(750);
 // the recording controls themselves.
 const MACOS_RECORDED_CALL_TIMEOUT: Duration = Duration::from_secs(CALL_TIMEOUT.as_secs() * 3);
 
-// `browser_prepare` runs the driver's own bounded setup phases back to back:
-// native tab-topology stabilisation (3 s), new-tab creation (3 s), the setup
-// page becoming ready (12 s, longer on a loaded runner while a behavioural
-// recording captures the screen), the isolated-launch endpoint wait (20 s)
-// and the rollback that closes the setup tab. Their sum can pass the base
-// ceiling, so a slow but correct prepare was reported as a harness timeout
-// with no evidence instead of the driver's own bounded result.
+// `browser_prepare` waits up to 30 s for a browser it launches and then
+// connects to it, which can pass the base ceiling on a loaded runner.
 const BROWSER_PREPARE_CALL_TIMEOUT: Duration = Duration::from_secs(CALL_TIMEOUT.as_secs() * 3);
 
 fn call_timeout(recording_started: bool, tool: &str, is_macos: bool) -> Duration {
@@ -890,7 +885,7 @@ mod tests {
     }
 
     #[test]
-    fn browser_prepare_covers_the_drivers_sequential_setup_bounds() {
+    fn browser_prepare_outlasts_the_drivers_own_launch_wait() {
         for is_macos in [false, true] {
             for recording in [false, true] {
                 assert_eq!(
@@ -899,7 +894,7 @@ mod tests {
                 );
             }
         }
-        assert!(BROWSER_PREPARE_CALL_TIMEOUT >= Duration::from_secs(3 + 3 + 12 + 20 + 4));
+        assert!(BROWSER_PREPARE_CALL_TIMEOUT > Duration::from_secs(30 + 10));
     }
 
     #[test]

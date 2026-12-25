@@ -145,7 +145,7 @@ else
   fi
   tests+=(
     standalone_browser_existing_profile
-    standalone_browser_existing_profile_setup
+    standalone_browser_remote_debugging_off
     standalone_browser_multi_tab
     standalone_browser_prepare_isolated
     standalone_browser_roundtrip

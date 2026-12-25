@@ -1,26 +1,17 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Pure decision logic for the token that runs a Windows isolated browser.
+//! Pure rules for the token an elevated Driver launches apps with.
 //!
-//! Cua Driver launches an isolated Chrome or Edge only from a vendor-signed
-//! installation that the token running the browser cannot modify. An
-//! elevated token (an elevated administrator, the built-in Administrator, or
-//! any administrator when UAC is off) can modify `Program Files`, so such a
-//! Driver never runs the browser with its own token. It derives a standard
-//! user token from its own token instead: the same user, logon session, and
-//! desktop, with `BUILTIN\Administrators` and the other groups that
-//! `runas /trustlevel:0x20000` disables set to deny-only, administrative
-//! privileges removed, and Medium integrity. Every protection check is then
-//! made for that derived token, and the browser runs with it.
+//! An elevated Driver derives a standard-user token from its own: the same
+//! user, logon session and desktop, with `BUILTIN\Administrators` and the other
+//! groups that `runas /trustlevel:0x20000` disables set to deny-only,
+//! administrative privileges removed, and Medium integrity.
 //!
 //! Verification checks the properties Windows uses for access decisions:
 //! group membership, privileges, and integrity level. It does not require
 //! `TokenElevation` to be false. Windows keeps reporting that flag from the
 //! elevated source token, and the flag grants no access by itself.
-//!
-//! The Win32 adapter gathers token facts and this module decides. It has no
-//! Win32 dependencies so its unit tests run on any host.
 
 /// Mandatory integrity level RIDs (`SECURITY_MANDATORY_*_RID`).
 pub(crate) const MEDIUM_INTEGRITY_RID: u32 = 0x2000;
@@ -50,16 +41,6 @@ pub(crate) struct TokenFacts {
     pub privileges: Vec<String>,
 }
 
-/// The token that runs a driver-owned isolated browser.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum BrowserLaunchToken {
-    /// The Driver's own token. Used whenever the Driver is not elevated, so
-    /// that configuration behaves exactly as before.
-    Driver,
-    /// A standard-user token derived from the elevated Driver's token.
-    StandardUser,
-}
-
 /// Privileges an ordinary standard-user token holds. A derived token that
 /// keeps any other privilege is refused.
 pub(crate) const STANDARD_USER_PRIVILEGES: &[&str] = &[
@@ -70,16 +51,11 @@ pub(crate) const STANDARD_USER_PRIVILEGES: &[&str] = &[
     "SeTimeZonePrivilege",
 ];
 
-/// Choose the browser token for a Driver with these token facts.
-pub(crate) fn browser_launch_token(driver: &TokenFacts) -> BrowserLaunchToken {
-    if driver.elevated
+/// Whether apps must not inherit a Driver token with these facts.
+pub(crate) fn is_elevated(driver: &TokenFacts) -> bool {
+    driver.elevated
         || driver.administrators == AdministratorsMembership::Enabled
         || driver.integrity_rid >= HIGH_INTEGRITY_RID
-    {
-        BrowserLaunchToken::StandardUser
-    } else {
-        BrowserLaunchToken::Driver
-    }
 }
 
 /// Privileges present in a derived token that a standard user does not hold.
@@ -91,10 +67,10 @@ pub(crate) fn privileges_beyond_standard_user(privileges: &[String]) -> Vec<&str
         .collect()
 }
 
-/// Require the derived browser token to be a standard-user token that sits
-/// below the Driver. Integrity ordering matters: Windows forbids a lower
-/// integrity process from writing to a higher integrity process, so the
-/// browser cannot tamper with the elevated Driver process. `derived.elevated`
+/// Require the derived token to be a standard-user token that sits below the
+/// Driver. Integrity ordering matters: Windows forbids a lower integrity
+/// process from writing to a higher integrity process, so the app cannot
+/// tamper with the elevated Driver process. `derived.elevated`
 /// is deliberately ignored (see the module documentation).
 pub(crate) fn validate_standard_user_token(
     driver: &TokenFacts,
@@ -112,7 +88,7 @@ pub(crate) fn validate_standard_user_token(
     if derived.integrity_rid >= driver.integrity_rid {
         return Err(format!(
             "the derived token integrity level 0x{:04x} is not below the Driver's 0x{:04x}, so \
-             Windows would not stop the browser from writing to the Driver process",
+             Windows would not stop the app from writing to the Driver process",
             derived.integrity_rid, driver.integrity_rid
         ));
     }
@@ -126,16 +102,6 @@ pub(crate) fn validate_standard_user_token(
     Ok(())
 }
 
-/// Refusal for an elevated Driver that cannot produce a verified
-/// standard-user token. The Driver never falls back to its elevated token.
-pub(crate) fn standard_user_token_unavailable_message(reason: &str) -> String {
-    format!(
-        "Cua Driver is running elevated and could not prepare a verified standard-user token \
-         for the isolated browser ({reason}); it refuses to run the browser with its elevated \
-         token. Run Cua Driver from a non-elevated session to use isolated browsers"
-    )
-}
-
 const QUOTE: u16 = b'"' as u16;
 
 /// Build a `CreateProcess` command line whose `CommandLineToArgvW` parse is
@@ -143,7 +109,7 @@ const QUOTE: u16 = b'"' as u16;
 /// converted. The program is always quoted and must not contain a quote.
 pub(crate) fn windows_command_line(program: &[u16], args: &[Vec<u16>]) -> Result<Vec<u16>, String> {
     if program.is_empty() || program.contains(&QUOTE) {
-        return Err("the browser executable path cannot be quoted safely".to_owned());
+        return Err("the executable path cannot be quoted safely".to_owned());
     }
     let mut line = Vec::with_capacity(program.len() + 2);
     line.push(QUOTE);
@@ -151,7 +117,7 @@ pub(crate) fn windows_command_line(program: &[u16], args: &[Vec<u16>]) -> Result
     line.push(QUOTE);
     for arg in args {
         if arg.contains(&0) {
-            return Err("a browser argument contains a NUL character".to_owned());
+            return Err("an argument contains a NUL character".to_owned());
         }
         line.push(b' ' as u16);
         crate::cmdline_quote::append_quoted_argument(&mut line, arg);
@@ -212,17 +178,14 @@ mod tests {
             ),
             standard_user(),
         ] {
-            assert_eq!(browser_launch_token(&driver), BrowserLaunchToken::Driver);
+            assert!(!is_elevated(&driver));
         }
     }
 
     #[test]
     fn elevated_driver_uses_a_standard_user_token() {
         // Elevated administrator with UAC on.
-        assert_eq!(
-            browser_launch_token(&elevated_admin()),
-            BrowserLaunchToken::StandardUser
-        );
+        assert!(is_elevated(&elevated_admin()));
         // Built-in Administrator or UAC off: Administrators enabled even if
         // TokenElevation were to report false.
         let uac_off = facts(
@@ -231,10 +194,7 @@ mod tests {
             AdministratorsMembership::Enabled,
             &[],
         );
-        assert_eq!(
-            browser_launch_token(&uac_off),
-            BrowserLaunchToken::StandardUser
-        );
+        assert!(is_elevated(&uac_off));
         // Each signal alone is enough.
         let admins_only = facts(
             false,
@@ -242,35 +202,23 @@ mod tests {
             AdministratorsMembership::Enabled,
             &[],
         );
-        assert_eq!(
-            browser_launch_token(&admins_only),
-            BrowserLaunchToken::StandardUser
-        );
+        assert!(is_elevated(&admins_only));
         let high_only = facts(
             false,
             HIGH_INTEGRITY_RID,
             AdministratorsMembership::DenyOnly,
             &[],
         );
-        assert_eq!(
-            browser_launch_token(&high_only),
-            BrowserLaunchToken::StandardUser
-        );
+        assert!(is_elevated(&high_only));
         let system = facts(false, 0x4000, AdministratorsMembership::DenyOnly, &[]);
-        assert_eq!(
-            browser_launch_token(&system),
-            BrowserLaunchToken::StandardUser
-        );
+        assert!(is_elevated(&system));
         let elevated_only = facts(
             true,
             MEDIUM_INTEGRITY_RID,
             AdministratorsMembership::DenyOnly,
             &[],
         );
-        assert_eq!(
-            browser_launch_token(&elevated_only),
-            BrowserLaunchToken::StandardUser
-        );
+        assert!(is_elevated(&elevated_only));
     }
 
     #[test]

@@ -222,7 +222,7 @@ impl Live {
             if let Some(access) = browser {
                 if let Some(class) = os::browser(pid).await {
                     row["browser"] = self.browser_hint(access, &class, pid, front, &app.front.1);
-                    hint = " Use browser for cdp=available or attached. For endpoint_required the app must already expose CDP. Otherwise use computer.";
+                    hint = " Use browser for cdp=attached. For endpoint_required the app must already expose CDP. Otherwise use computer.";
                 }
             }
             visible.push(row);

@@ -43,7 +43,6 @@ futures-util = "0.3"
 uuid = { workspace = true }
 base64 = { workspace = true }
 sha2 = "0.10"
-indexmap = "2"
 url = "2.5"
 # Canonical (NFD) comparison of app names (`app_names`), as macOS stores
 # file names decomposed; already in the graph through `url`'s IDNA support.

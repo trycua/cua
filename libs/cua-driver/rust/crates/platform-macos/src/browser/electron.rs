@@ -3,8 +3,8 @@
 
 //! Electron identity and main-process input for background drag and hover.
 
-use super::platform::loopback_ports_for_pid;
-use cua_driver_core::browser::{cdp_ws::CdpConnection, node_inspector_ws_url};
+use super::MacOsBrowserPlatform;
+use cua_driver_core::browser::{cdp_ws::CdpConnection, node_inspector_ws_url, BrowserPlatform};
 use std::time::Duration;
 
 /// Returns true if the process at `pid` is an Electron app.
@@ -70,12 +70,8 @@ pub(crate) async fn execute_main(javascript: &str, pid: i32) -> anyhow::Result<S
 }
 
 async fn inspector(pid: i32) -> anyhow::Result<String> {
-    let ports = || async {
-        loopback_ports_for_pid(i64::from(pid))
-            .await
-            .map_err(|_| anyhow::anyhow!("cannot read Electron listeners"))
-    };
-    let before = ports().await?;
+    let ports = || MacOsBrowserPlatform.listening_ports(i64::from(pid));
+    let before = ports().await;
     for &port in &before {
         if let Some(url) = node_inspector_ws_url(port).await {
             return Ok(url);
@@ -84,7 +80,7 @@ async fn inspector(pid: i32) -> anyhow::Result<String> {
     request_inspector(pid)?;
     for _ in 0..10 {
         tokio::time::sleep(Duration::from_millis(200)).await;
-        for port in ports().await? {
+        for port in ports().await {
             if !before.contains(&port) {
                 if let Some(url) = node_inspector_ws_url(port).await {
                     return Ok(url);

@@ -305,9 +305,6 @@ struct BrowserFixture {
     cdp_port: u16,
     pid: u32,
     window_id: u64,
-    /// Sessions attached by `prepare_same_space_attachment` before the
-    /// background oracles started (macOS only).
-    attached_before_observation: Vec<String>,
 }
 
 fn browser_specs() -> Vec<BrowserSpec> {
@@ -938,13 +935,7 @@ fn command_for_unprepared_browser(
     #[cfg(target_os = "macos")]
     configure_macos_test_browser_command(&mut command);
     #[cfg(target_os = "linux")]
-    {
-        configure_linux_browser_command(&mut command);
-        // Linux existing-profile setup is authorized through the exact
-        // Chromium checkbox in AT-SPI. Chromium otherwise commonly exposes
-        // only its top-level frame when no screen reader is active.
-        command.arg("--force-renderer-accessibility");
-    }
+    configure_linux_browser_command(&mut command);
     command
         .arg(url)
         .stdin(Stdio::null())
@@ -955,11 +946,8 @@ fn command_for_unprepared_browser(
 
 #[cfg(target_os = "macos")]
 fn configure_macos_test_browser_command(command: &mut Command) {
-    // Chromium's own macOS build guidance disables MediaRouter for tests to
-    // prevent its unrelated local-network system prompt from covering the
-    // browser UI under test. Cua Driver must still fail closed around an
-    // unexpected native prompt; this keeps the setup-success row focused on
-    // the exact remote-debugging page instead of pre-answering OS consent.
+    // MediaRouter shows an unrelated local-network system prompt that would
+    // cover the browser under test.
     command.arg("--disable-features=MediaRouter");
     // Throwaway test profiles must not read the login keychain: each launch
     // of a binary missing from the "Safe Storage" item's access list shows a
@@ -1143,38 +1131,6 @@ fn wait_for_pid_windows_to_close(driver: &mut McpDriver, pid: u32) {
     }
 }
 
-fn devtools_active_port(profile: &Path) -> Option<u16> {
-    std::fs::read_to_string(profile.join("DevToolsActivePort"))
-        .ok()?
-        .lines()
-        .next()?
-        .trim()
-        .parse()
-        .ok()
-}
-
-fn wait_for_devtools_listener_to_close(profile: &Path, port: u16) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let listener_closed = TcpStream::connect_timeout(
-            &format!("127.0.0.1:{port}")
-                .parse()
-                .expect("loopback socket"),
-            Duration::from_millis(100),
-        )
-        .is_err();
-        if listener_closed {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "existing-profile DevTools listener {port} remained reachable after end_session; active-port-file={:?}",
-            devtools_active_port(profile)
-        );
-        thread::sleep(Duration::from_millis(100));
-    }
-}
-
 /// Per-row browser launch switches.
 struct BrowserLaunchFlags {
     force_high_device_scale: bool,
@@ -1259,18 +1215,13 @@ fn launch_browser_with_driver(
 ) -> BrowserFixture {
     let server = BrowserFixtureServer::start(&html);
     let profile = browser_profile("cua-e2e browser-");
-    // Helium attachment requires the browser-written exact endpoint file.
-    let launch_port = if spec.name == "helium" {
-        0
-    } else {
-        allocate_loopback_port()
-    };
+    let cdp_port = allocate_loopback_port();
     let before = window_ids(&mut driver);
     spawn_browser_command(
         &mut driver,
         spec,
         profile.path(),
-        launch_port,
+        cdp_port,
         "about:blank",
         TEST_BROWSER_INITIAL_POSITION,
         BrowserLaunchFlags {
@@ -1279,21 +1230,6 @@ fn launch_browser_with_driver(
             force_renderer_accessibility: label.contains("background-web-click-noop"),
         },
     );
-    let cdp_port = if launch_port == 0 {
-        let deadline = Instant::now() + Duration::from_secs(15);
-        loop {
-            if let Some(port) = devtools_active_port(profile.path()) {
-                break port;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "Helium did not publish DevToolsActivePort"
-            );
-            thread::sleep(Duration::from_millis(50));
-        }
-    } else {
-        launch_port
-    };
     navigate_initial_page(cdp_port, &server);
     record_browser_provenance(spec, cdp_port);
     let window = wait_for_fixture_window(&mut driver, &before, &server);
@@ -1311,7 +1247,6 @@ fn launch_browser_with_driver(
         cdp_port,
         pid,
         window_id,
-        attached_before_observation: Vec::new(),
     }
 }
 
@@ -1345,7 +1280,6 @@ fn launch_unprepared_browser(spec: &BrowserSpec, label: &str) -> BrowserFixture 
         cdp_port: 0,
         pid,
         window_id,
-        attached_before_observation: Vec::new(),
     }
 }
 
@@ -1407,30 +1341,11 @@ fn wait_for_observed(server: &BrowserFixtureServer, marker: &str) {
     );
 }
 
-/// On macOS, attaching to an existing Chrome or Edge profile shows Chrome's
-/// "Allow remote debugging?" prompt, which brings the browser forward. When
-/// the browser shares the user's Space, the driver therefore attaches only
-/// while the browser is already in front (or with
-/// `delivery_mode:"foreground"`), and refuses a background attachment with
-/// `background_unavailable`. Attach here, before the background oracles
-/// start, while the test-owned browser is in front. `bind` then checks the
-/// refusal under the oracles and reuses this attachment.
-fn prepare_same_space_attachment(
-    fixture: &mut BrowserFixture,
-    session: &str,
-) -> Option<ToolResponse> {
-    if !cfg!(target_os = "macos") {
-        return None;
-    }
+fn bind(fixture: &mut BrowserFixture, session: &str) -> (String, String) {
     let started = fixture
         .driver
         .call("start_session", serde_json::json!({ "session": session }));
     assert!(!started.is_error(), "start_session failed: {}", started.raw);
-    let raised = fixture.driver.call(
-        "bring_to_front",
-        serde_json::json!({ "pid": fixture.pid, "window_id": fixture.window_id }),
-    );
-    assert!(!raised.is_error(), "bring_to_front failed: {}", raised.raw);
     let prepared = fixture.driver.call(
         "browser_prepare",
         serde_json::json!({
@@ -1447,64 +1362,6 @@ fn prepare_same_space_attachment(
         "{}",
         prepared.raw
     );
-    fixture.attached_before_observation.push(session.to_owned());
-    Some(prepared)
-}
-
-/// A background existing-profile attachment while another app is in front
-/// on the same Space must refuse without visible effects (macOS).
-fn assert_same_space_background_refusal(prepared: &ToolResponse) {
-    assert_eq!(
-        prepared.structured()["refusal"]["code"],
-        "background_unavailable",
-        "{}",
-        prepared.raw
-    );
-    assert_eq!(
-        prepared.structured()["refusal"]["detail"]["visible_effects"],
-        false,
-        "{}",
-        prepared.raw
-    );
-    assert_eq!(
-        prepared.structured()["refusal"]["detail"]["alternative_delivery_mode"],
-        "foreground",
-        "{}",
-        prepared.raw
-    );
-}
-
-fn bind(fixture: &mut BrowserFixture, session: &str) -> (String, String) {
-    let attached_before = fixture
-        .attached_before_observation
-        .iter()
-        .any(|attached| attached == session);
-    if !attached_before {
-        let started = fixture
-            .driver
-            .call("start_session", serde_json::json!({ "session": session }));
-        assert!(!started.is_error(), "start_session failed: {}", started.raw);
-    }
-    let prepared = fixture.driver.call(
-        "browser_prepare",
-        serde_json::json!({
-            "pid": fixture.pid as i64,
-            "window_id": fixture.window_id,
-            "session": session,
-            "strategy": {"kind": "existing_profile"},
-        }),
-    );
-    if attached_before {
-        assert_same_space_background_refusal(&prepared);
-    } else {
-        assert_eq!(prepared.structured()["status"], "ok", "{}", prepared.raw);
-        assert_eq!(
-            prepared.structured()["action"],
-            "attached_existing_profile",
-            "{}",
-            prepared.raw
-        );
-    }
     // A newly mapped Wayland toplevel can briefly appear with a protocol-local
     // id before the compositor publishes its stable pid/geometry identity.
     // Model the real client preamble: re-list windows and bind only the id the
@@ -1853,7 +1710,6 @@ fn run_roundtrip(spec: &BrowserSpec) {
         let mut fixture = launch_browser(spec, &scenario);
         *evidence = recording_evidence(fixture.driver.recording_dir());
         let session = format!("standalone-roundtrip-{}", fixture.pid);
-        prepare_same_space_attachment(&mut fixture, &session);
         run_with_background_oracles(&mut fixture, |fixture| {
             let (target, tab) = bind(fixture, &session);
             evaluate(&mut fixture.driver, &session, &target, &tab, INCREMENT);
@@ -2730,14 +2586,11 @@ fn run_existing_profile_attach(spec: &BrowserSpec) {
             let mut fixture = launch_browser(spec, &scenario);
             *evidence = recording_evidence(fixture.driver.recording_dir());
             let session = format!("standalone-existing-profile-{}", fixture.pid);
-            let attached_before = prepare_same_space_attachment(&mut fixture, &session);
             run_with_background_oracles(&mut fixture, |fixture| {
-                if attached_before.is_none() {
-                    let started = fixture
-                        .driver
-                        .call("start_session", serde_json::json!({ "session": session }));
-                    assert!(!started.is_error(), "start_session failed: {}", started.raw);
-                }
+                let started = fixture
+                    .driver
+                    .call("start_session", serde_json::json!({ "session": session }));
+                assert!(!started.is_error(), "start_session failed: {}", started.raw);
 
                 fixture.driver.start_behavior_recording();
                 let prepared = fixture.driver.call(
@@ -2749,62 +2602,26 @@ fn run_existing_profile_attach(spec: &BrowserSpec) {
                         "strategy": {"kind": "existing_profile"},
                     }),
                 );
-                // On macOS the attachment was made before observation, while
-                // the browser was in front; check its result, and that a
-                // background attachment now refuses without visible effects.
-                let prepared = match &attached_before {
-                    Some(attached) => {
-                        assert_same_space_background_refusal(&prepared);
-                        attached
-                    }
-                    None => &prepared,
-                };
-                {
-                    assert_eq!(prepared.structured()["status"], "ok", "{}", prepared.raw);
-                    assert_eq!(
-                        prepared.structured()["action"],
-                        "attached_existing_profile",
-                        "{}",
-                        prepared.raw
-                    );
-                    assert_eq!(
-                        prepared.structured()["attachment"]["kind"],
-                        "existing_profile"
-                    );
-                    assert_eq!(
-                        prepared.structured()["attachment"]["capabilities_invalidated"],
-                        true
-                    );
-                    assert_eq!(
-                        prepared.structured()["attachment"]["next_action"],
-                        "get_browser_state"
-                    );
-                    assert_eq!(
-                        prepared.structured()["side_effects"]["launched_browser"],
-                        false
-                    );
-                    assert_eq!(
-                        prepared.structured()["side_effects"]["created_profile"],
-                        false
-                    );
-                    assert_eq!(
-                        prepared.structured()["side_effects"]["copied_profile_data"],
-                        false
-                    );
-
-                    let public_result = prepared.raw.to_string();
-                    assert!(!public_result.contains("ws://"), "{}", prepared.raw);
-                    assert!(
-                        !public_result.contains("webSocketDebuggerUrl"),
-                        "{}",
-                        prepared.raw
-                    );
-                    assert!(
-                        !public_result.contains(&fixture._profile.path().display().to_string()),
-                        "{}",
-                        prepared.raw
-                    );
-                }
+                assert_eq!(prepared.structured()["status"], "ok", "{}", prepared.raw);
+                assert_eq!(
+                    prepared.structured()["action"],
+                    "attached_existing_profile",
+                    "{}",
+                    prepared.raw
+                );
+                assert_eq!(
+                    prepared.structured()["side_effects"],
+                    serde_json::json!({"launched_browser": false, "created_profile": false}),
+                    "{}",
+                    prepared.raw
+                );
+                let public_result = prepared.raw.to_string();
+                assert!(!public_result.contains("ws://"), "{}", prepared.raw);
+                assert!(
+                    !public_result.contains(&fixture._profile.path().display().to_string()),
+                    "{}",
+                    prepared.raw
+                );
 
                 let state = fixture.driver.call(
                     "get_browser_state",
@@ -2846,7 +2663,7 @@ fn run_existing_profile_attach(spec: &BrowserSpec) {
                         .is_some_and(|windows| windows.iter().any(|window| {
                             window["window_id"].as_u64() == Some(fixture.window_id)
                         })),
-                    "ending an attachment grant must not close the user-owned browser: {}",
+                    "ending the session must not close the user-owned browser: {}",
                     windows.raw
                 );
 
@@ -2856,330 +2673,74 @@ fn run_existing_profile_attach(spec: &BrowserSpec) {
     );
 }
 
-/// Helium has no setup descriptor, so an existing-profile attach without an
-/// endpoint requires manual setup and has no setup side effects.
-fn assert_helium_route_refusal(refused: &ToolResponse) {
-    assert_eq!(
-        refused.structured()["refusal"]["code"],
-        "browser_requires_setup",
-        "{}",
-        refused.raw
-    );
-    assert!(
-        refused.structured()["refusal"]["message"]
-            .as_str()
-            .is_some_and(|message| message.contains("helium://inspect/#remote-debugging")),
-        "{}",
-        refused.raw
-    );
-    assert!(
-        refused.structured()["refusal"]["detail"]["setup_side_effects"].is_null(),
-        "{}",
-        refused.raw
-    );
-}
-
-/// On macOS also verify the setup guidance with Helium in front before
-/// the background oracles start.
-fn helium_refusal_in_front(
-    fixture: &mut BrowserFixture,
-    request: &serde_json::Value,
-) -> Option<ToolResponse> {
-    if !cfg!(target_os = "macos") {
-        return None;
-    }
-    let raised = fixture.driver.call(
-        "bring_to_front",
-        serde_json::json!({ "pid": fixture.pid, "window_id": fixture.window_id }),
-    );
-    assert!(!raised.is_error(), "bring_to_front failed: {}", raised.raw);
-    let refused = fixture.driver.call("browser_prepare", request.clone());
-    assert_helium_route_refusal(&refused);
-    Some(refused)
-}
-
-/// A missing endpoint takes precedence over the macOS same-Space guard.
-/// Preserve the in-front observation when the test collected one.
-fn helium_background_refusal(
-    fixture: &mut BrowserFixture,
-    request: &serde_json::Value,
-    foreground_refusal: Option<ToolResponse>,
-) -> ToolResponse {
-    let refused = fixture.driver.call("browser_prepare", request.clone());
-    assert_helium_route_refusal(&refused);
-    foreground_refusal.unwrap_or(refused)
-}
-
-fn run_helium_missing_active_port_refusal(spec: &BrowserSpec) {
+/// Only the user can turn remote debugging on. The refusal names their step
+/// and leaves the browser as it was.
+fn run_remote_debugging_off(spec: &BrowserSpec) {
     let scenario = format!(
-        "{}-helium-standalone-missing-active-port",
-        std::env::consts::OS
-    );
-    execute_case(
-        refusal_case(
-            &spec.name,
-            "browser_prepare_missing_active_port",
-            RefusalCode::BrowserRequiresSetup,
-        ),
-        |evidence| {
-            let mut fixture = launch_browser(spec, &scenario);
-            // Keep the real browser-owned listener alive. Only remove the
-            // exact endpoint file from this disposable test profile.
-            std::fs::rename(
-                fixture._profile.path().join("DevToolsActivePort"),
-                fixture._profile.path().join("DevToolsActivePort.hidden"),
-            )
-            .expect("hide fixture endpoint file");
-            *evidence = recording_evidence(fixture.driver.recording_dir());
-            start_prepare_recording(&mut fixture.driver, spec);
-            let session = format!("helium-missing-active-port-{}", fixture.pid);
-            let started = fixture
-                .driver
-                .call("start_session", serde_json::json!({"session": session}));
-            assert!(!started.is_error(), "{}", started.raw);
-            let request = serde_json::json!({
-                "pid": fixture.pid as i64, "window_id": fixture.window_id,
-                "session": session, "strategy": {"kind": "existing_profile"}
-            });
-            let foreground_refusal = helium_refusal_in_front(&mut fixture, &request);
-            run_with_background_oracles(&mut fixture, |fixture| {
-                let refused = helium_background_refusal(fixture, &request, foreground_refusal);
-                wait_for_text(&fixture.server, "lbl-counter", "counter=0");
-                Observation::refused(
-                    RefusalCode::BrowserRequiresSetup,
-                    vec![OracleKind::FixtureState],
-                    refused.text(),
-                    Evidence::default(),
-                )
-            })
-        },
-    );
-}
-
-fn run_helium_setup_refusal(spec: &BrowserSpec) {
-    let scenario = format!("{}-helium-standalone-setup-refusal", std::env::consts::OS);
-    execute_case(
-        refusal_case(
-            &spec.name,
-            "browser_prepare_existing_profile_setup",
-            RefusalCode::BrowserRequiresSetup,
-        ),
-        |evidence| {
-            let mut fixture = launch_unprepared_browser(spec, &scenario);
-            *evidence = recording_evidence(fixture.driver.recording_dir());
-            start_prepare_recording(&mut fixture.driver, spec);
-            let session = format!("helium-setup-refusal-{}", fixture.pid);
-            let started = fixture
-                .driver
-                .call("start_session", serde_json::json!({"session": session}));
-            assert!(!started.is_error(), "{}", started.raw);
-            let request = serde_json::json!({
-                "pid": fixture.pid as i64, "window_id": fixture.window_id,
-                "session": session, "strategy": {"kind": "existing_profile"}
-            });
-            let foreground_refusal = helium_refusal_in_front(&mut fixture, &request);
-            run_with_background_oracles(&mut fixture, |fixture| {
-                let refused = helium_background_refusal(fixture, &request, foreground_refusal);
-                assert!(devtools_active_port(fixture._profile.path()).is_none());
-                let windows = fixture
-                    .driver
-                    .call("list_windows", serde_json::json!({"pid": fixture.pid}));
-                assert!(
-                    windows.structured()["windows"]
-                        .as_array()
-                        .is_some_and(|windows| windows
-                            .iter()
-                            .any(|window| window["window_id"].as_u64() == Some(fixture.window_id))),
-                    "{}",
-                    windows.raw
-                );
-                Observation::refused(
-                    RefusalCode::BrowserRequiresSetup,
-                    vec![OracleKind::FixtureState],
-                    refused.text(),
-                    Evidence::default(),
-                )
-            })
-        },
-    );
-}
-
-fn run_existing_profile_setup(spec: &BrowserSpec) {
-    if spec.name == "helium" {
-        run_helium_missing_active_port_refusal(spec);
-        return run_helium_setup_refusal(spec);
-    }
-    let scenario = format!(
-        "{}-{}-standalone-existing-profile-setup",
+        "{}-{}-standalone-remote-debugging-off",
         std::env::consts::OS,
         spec.name
     );
     execute_case(
-        case(&spec.name, "browser_prepare_existing_profile_setup"),
+        refusal_case(
+            &spec.name,
+            "browser_prepare_remote_debugging_off",
+            RefusalCode::BrowserRequiresSetup,
+        ),
         |evidence| {
             let mut fixture = launch_unprepared_browser(spec, &scenario);
             *evidence = recording_evidence(fixture.driver.recording_dir());
-            let session = format!("standalone-existing-profile-setup-{}", fixture.pid);
+            start_prepare_recording(&mut fixture.driver, spec);
+            let session = format!("standalone-remote-debugging-off-{}", fixture.pid);
             let started = fixture
                 .driver
                 .call("start_session", serde_json::json!({ "session": session }));
             assert!(!started.is_error(), "start_session failed: {}", started.raw);
-
-            fixture.driver.start_behavior_recording();
-            let prepared = fixture.driver.call(
-                "browser_prepare",
-                serde_json::json!({
-                    "pid": fixture.pid as i64,
-                    "window_id": fixture.window_id,
-                    "session": session,
-                    "strategy": {"kind": "existing_profile"},
-                }),
-            );
-            assert_eq!(prepared.structured()["status"], "ok", "{}", prepared.raw);
-            assert_eq!(
-                prepared.structured()["action"],
-                "attached_existing_profile",
-                "{}",
-                prepared.raw
-            );
-            assert_eq!(
-                prepared.structured()["side_effects"]["opened_setup_page"],
-                true,
-                "{}",
-                prepared.raw
-            );
-            assert_eq!(
-                prepared.structured()["side_effects"]["closed_setup_page"],
-                true,
-                "{}",
-                prepared.raw
-            );
-            assert_eq!(
-                prepared.structured()["side_effects"]["enabled_remote_debugging"],
-                true,
-                "{}",
-                prepared.raw
-            );
-            assert!(
-                prepared.structured()["side_effects"]["used_bounded_pixel_fallback"].is_boolean(),
-                "{}",
-                prepared.raw
-            );
-            assert_eq!(
-                prepared.structured()["side_effects"]["launched_browser"],
-                false
-            );
-            assert_eq!(
-                prepared.structured()["side_effects"]["created_profile"],
-                false
-            );
-            // The browser writes DevToolsActivePort when its listener comes up,
-            // which can trail the setup call's return (slow on Windows runners):
-            // poll for it instead of reading the file once.
-            let port_deadline = Instant::now() + Duration::from_secs(15);
-            let setup_port = loop {
-                if let Some(port) = devtools_active_port(fixture._profile.path()) {
-                    break port;
-                }
-                assert!(
-                    Instant::now() < port_deadline,
-                    "existing-profile setup exposed no DevToolsActivePort in {} within 15 s",
-                    fixture._profile.path().display()
-                );
-                std::thread::sleep(Duration::from_millis(100));
-            };
-
-            let public_result = prepared.raw.to_string();
-            assert!(!public_result.contains("ws://"), "{}", prepared.raw);
-            assert!(
-                !public_result.contains(&fixture._profile.path().display().to_string()),
-                "{}",
-                prepared.raw
-            );
-
-            let observation = run_with_background_oracles(&mut fixture, |fixture| {
-                let state = fixture.driver.call(
-                    "get_browser_state",
+            run_with_background_oracles(&mut fixture, |fixture| {
+                let refused = fixture.driver.call(
+                    "browser_prepare",
                     serde_json::json!({
                         "pid": fixture.pid as i64,
                         "window_id": fixture.window_id,
                         "session": session,
+                        "strategy": {"kind": "existing_profile"},
                     }),
                 );
+                assert_remote_debugging_off(&refused);
+                assert!(!fixture._profile.path().join("DevToolsActivePort").exists());
+                let windows = fixture
+                    .driver
+                    .call("list_windows", serde_json::json!({"pid": fixture.pid}));
                 assert_eq!(
-                    state.structured()["binding_quality"],
-                    "exact",
+                    windows.structured()["windows"].as_array().map(Vec::len),
+                    Some(1),
                     "{}",
-                    state.raw
+                    windows.raw
                 );
-                let target = state.structured()["target_id"]
-                    .as_str()
-                    .expect("existing-profile setup target")
-                    .to_owned();
-                let tab = state.structured()["tabs"]
-                    .as_array()
-                    .and_then(|tabs| tabs.iter().find(|tab| tab["active"] == true))
-                    .and_then(|tab| tab["tab_id"].as_str())
-                    .expect("existing-profile setup active tab")
-                    .to_owned();
-                cdp(
-                    &mut fixture.driver,
-                    &session,
-                    &target,
-                    &tab,
-                    "Page.navigate",
-                    serde_json::json!({"url":fixture.server.page_url()}),
-                );
-                wait_for_observed(&fixture.server, "WEB_HARNESS_MARKER_v1");
-                evaluate(&mut fixture.driver, &session, &target, &tab, INCREMENT);
-                wait_for_text(&fixture.server, "lbl-counter", "counter=1");
-                Observation::delivered(vec![OracleKind::FixtureState], Evidence::default())
-            });
-
-            // Linux must foreground Chromium briefly to navigate its browser-owned
-            // setup surface: Chromium rejects background XSendEvent keystrokes and
-            // does not expose an AT-SPI editable-text setter for the omnibox. Keep
-            // that bounded native cleanup outside the CDP background-input oracle,
-            // then prove its externally visible result exactly on every platform.
-            let ended = fixture
-                .driver
-                .call("end_session", serde_json::json!({ "session": session }));
-            assert!(!ended.is_error(), "end_session failed: {}", ended.raw);
-            wait_for_devtools_listener_to_close(fixture._profile.path(), setup_port);
-            let native = fixture.driver.call(
-                "get_window_state",
-                serde_json::json!({
-                    "pid": fixture.pid as i64,
-                    "window_id": fixture.window_id,
-                }),
-            );
-            assert!(
-                !native.is_error(),
-                "post-cleanup native state failed: {}",
-                native.raw
-            );
-            assert!(
-                !native
-                    .tree_text()
-                    .to_ascii_lowercase()
-                    .contains("allow remote debugging"),
-                "ending the setup grant left browser-owned consent UI visible: {}",
-                native.raw
-            );
-            let windows = fixture
-                .driver
-                .call("list_windows", serde_json::json!({"pid": fixture.pid}));
-            assert!(
-                windows.structured()["windows"]
-                    .as_array()
-                    .is_some_and(|windows| windows
-                        .iter()
-                        .any(|window| { window["window_id"].as_u64() == Some(fixture.window_id) })),
-                "ending the setup grant must not close the user-owned browser: {}",
-                windows.raw
-            );
-            observation
+                Observation::refused(
+                    RefusalCode::BrowserRequiresSetup,
+                    vec![OracleKind::FixtureState],
+                    refused.text(),
+                    Evidence::default(),
+                )
+            })
         },
+    );
+}
+
+fn assert_remote_debugging_off(refused: &ToolResponse) {
+    let refusal = &refused.structured()["refusal"];
+    assert_eq!(refusal["code"], "browser_requires_setup", "{}", refused.raw);
+    assert_eq!(
+        refusal["detail"]["reason"], "remote_debugging_off",
+        "{}",
+        refused.raw
+    );
+    let message = refusal["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("://inspect/#remote-debugging"),
+        "{}",
+        refused.raw
     );
 }
 
@@ -3204,7 +2765,7 @@ fn run_generic_wayland_existing_profile_refusal(spec: &BrowserSpec) {
         refusal_case(
             &spec.name,
             "browser_prepare_existing_profile_generic_wayland",
-            RefusalCode::BrowserRouteUnavailable,
+            RefusalCode::BrowserRequiresSetup,
         ),
         |evidence| {
             let mut driver = spawn_driver(&scenario);
@@ -3259,20 +2820,10 @@ fn run_generic_wayland_existing_profile_refusal(spec: &BrowserSpec) {
                             "strategy": {"kind": "existing_profile"},
                         }),
                     );
-                    assert_eq!(
-                        refused.structured()["refusal"]["code"],
-                        "browser_route_unavailable",
-                        "{}",
-                        refused.raw
-                    );
-                    assert!(
-                        refused.structured()["refusal"]["detail"]["setup_side_effects"].is_null(),
-                        "generic Wayland must refuse before setup mutation: {}",
-                        refused.raw
-                    );
+                    assert_remote_debugging_off(&refused);
                     wait_for_text(&server, "lbl-counter", "counter=0");
                     Observation::refused(
-                        RefusalCode::BrowserRouteUnavailable,
+                        RefusalCode::BrowserRequiresSetup,
                         vec![OracleKind::FixtureState],
                         refused.text(),
                         Evidence::default(),
@@ -4535,14 +4086,11 @@ fn run_two_window_collision(spec: &BrowserSpec) {
             assert_eq!(second_pid, fixture.pid);
             assert_ne!(second_window_id, fixture.window_id);
             let session = format!("standalone-two-window-{}", fixture.pid);
-            let attached_before = prepare_same_space_attachment(&mut fixture, &session).is_some();
             run_with_background_oracles(&mut fixture, |fixture| {
-                if !attached_before {
-                    let started = fixture
-                        .driver
-                        .call("start_session", serde_json::json!({ "session": session }));
-                    assert!(!started.is_error(), "start_session failed: {}", started.raw);
-                }
+                let started = fixture
+                    .driver
+                    .call("start_session", serde_json::json!({ "session": session }));
+                assert!(!started.is_error(), "start_session failed: {}", started.raw);
                 let prepared = fixture.driver.call(
                     "browser_prepare",
                     serde_json::json!({
@@ -4552,17 +4100,7 @@ fn run_two_window_collision(spec: &BrowserSpec) {
                         "strategy": {"kind": "existing_profile"},
                     }),
                 );
-                if attached_before {
-                    assert_same_space_background_refusal(&prepared);
-                } else {
-                    assert_eq!(prepared.structured()["status"], "ok", "{}", prepared.raw);
-                    assert_eq!(
-                        prepared.structured()["action"],
-                        "attached_existing_profile",
-                        "{}",
-                        prepared.raw
-                    );
-                }
+                assert_eq!(prepared.structured()["status"], "ok", "{}", prepared.raw);
                 let refused = fixture.driver.call(
                     "get_browser_state",
                     serde_json::json!({
@@ -4683,8 +4221,8 @@ standalone_browser_test!(
     run_existing_profile_attach
 );
 standalone_browser_test!(
-    standalone_browser_existing_profile_setup,
-    run_existing_profile_setup
+    standalone_browser_remote_debugging_off,
+    run_remote_debugging_off
 );
 #[cfg(target_os = "linux")]
 standalone_browser_test!(

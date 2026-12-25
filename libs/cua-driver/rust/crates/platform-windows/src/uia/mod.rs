@@ -433,10 +433,7 @@ unsafe fn walk_client(
         state.budget.count_matches(q);
     }
     state.complete = client.complete;
-    let whole_window = Walker {
-        client,
-        native_only: false,
-    };
+    let whole_window = Walker { client };
     whole_window.walk_root(&root_elem, &mut state);
 
     // A hosted CoreWindow can expose its XAML controls under a separate
@@ -497,7 +494,6 @@ struct Place {
 
 struct Walker<'a> {
     client: &'a nav::Client,
-    native_only: bool,
 }
 
 impl Walker<'_> {
@@ -569,15 +565,9 @@ impl Walker<'_> {
             place.parent_index,
             place.in_web_content,
             state,
-            !self.native_only,
         );
         if !state.can_fetch() {
             return false;
-        }
-        // Native browser evidence stops at Document itself. Never ask a page
-        // for even its first child or treat page-controlled nodes as chrome.
-        if self.native_only && (emitted.document || place.depth == DEFAULT_MAX_DEPTH) {
-            return true;
         }
         let (depth, logical_depth) =
             child_depths(place.depth, place.logical_depth, emitted.anonymous_wrapper);
@@ -616,42 +606,6 @@ const NODE_PROPERTIES: &[UIA_PROPERTY_ID] = &[
     UIA_SelectionItemIsSelectedPropertyId,
 ];
 
-/// Walk only a window's native (non-renderer) accessibility tree.
-///
-/// [`walk_tree`] descends into the active tab's web document. When a Chromium
-/// renderer stops answering UIA, a call into that document blocks until it
-/// times out, even though the browser's own tab strip, toolbar and omnibox
-/// are still live (#4121: Edge 153 after a CDP session, about 10 s per
-/// walk). The bounded walker stops at each `Document` so browser chrome
-/// stays observable. The `Document`
-/// node itself is still reported, so callers can prove which page is
-/// committed without trusting any renderer-owned descendant.
-///
-/// Returns `Err` when any native level cannot be read. A partial native tree
-/// would misstate tab topology, so callers must treat it as unavailable.
-pub fn walk_native_tree(hwnd: u64) -> Result<Vec<UiaNode>, String> {
-    nav::with_client(|client| unsafe {
-        let root = client
-            .automation
-            .ElementFromHandleBuildCache(HWND(hwnd as *mut _), &client.one)
-            .map_err(|e| format!("native UIA root could not be read: {e}"))?;
-        let mut budget = WalkBudget::nodes_only(DEFAULT_MAX_TOTAL_ELEMENTS);
-        let mut state = WalkState::new(&mut budget, DEFAULT_MAX_DEPTH);
-        state.complete = client.complete;
-        let native = Walker {
-            client,
-            native_only: true,
-        };
-        native.walk_root(&root, &mut state);
-        if state.complete {
-            Ok(state.nodes)
-        } else {
-            release_walk_nodes(state.nodes);
-            Err("the native UIA tree was incomplete".to_owned())
-        }
-    })?
-}
-
 /// What [`emit_cached_node`] tells the walker about one element.
 struct Emitted {
     document: bool,
@@ -668,7 +622,6 @@ fn emit_cached_node(
     parent_index: Option<usize>,
     in_web_content: bool,
     state: &mut WalkState<'_>,
-    render: bool,
 ) -> Emitted {
     let raw_control_type = read_cached_control_type(element);
     let projected_hwnd = (!in_web_content
@@ -768,7 +721,7 @@ fn emit_cached_node(
             parent_element_index: parent_index,
             in_web_content,
         };
-        let line = render.then(|| format_node_line(&node));
+        let line = Some(format_node_line(&node));
         state.push(node, depth, element_index, line);
     }
     Emitted {

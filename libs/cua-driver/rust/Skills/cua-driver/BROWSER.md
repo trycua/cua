@@ -19,12 +19,11 @@ PID with `apps` using `{"select":PID}`.
 - For `grant_required` or `unavailable`, use `computer` for the window.
   Standard mode needs a host startup grant (`--grant existing-profile`) for
   an existing profile. Bounded mode needs a matching approved manifest.
-- For `endpoint_required`, the driver cannot enable remote debugging. Use
-  `browser` only if the app already exposes a DevTools endpoint. Helium users
-  can enable it at `helium://inspect/#remote-debugging`. Otherwise use `computer`.
-- For `available` or `attached`, call `browser` with `{}` for page content.
-  It verifies the selected or frontmost supported browser at connection
-  time. It cannot launch an isolated browser. Use `computer` for native controls.
+- For `endpoint_required` or `attached`, call `browser` with `{}` for page
+  content. It verifies the selected or frontmost supported browser and
+  attaches to it. If remote debugging is off it says so. Only the user can
+  turn it on, at `chrome://inspect/#remote-debugging`. Until then use
+  `computer`. `browser` cannot launch an isolated browser.
 
 To select and act in one `browser` call, use
 `{"pid":844,"steps":[{"eval":"document.title"}]}` or pass the exact
@@ -102,35 +101,24 @@ get_browser_state
   '{"pid":4242,"window_id":991,"session":"browser-run-1"}'
 ```
 
-Continue to mutation only when the bind result reports:
+Continue only when the bind result reports `status: "ok"`. The binding is
+then exact: the driver matched the native window to one browser window by its
+bounds and title. Windows it cannot tell apart are refused. Do not pick
+another window because its title looks close.
 
-- `status: "ok"`;
-- `binding_quality: "exact"`; and
-- `mutation_allowed: true`.
+## 2. Attach or launch
 
-A heuristic title match is read-only. Same-bounds windows, stale native
-geometry, a moved tab, process restart, endpoint-owner mismatch, or any other
-ambiguity must be re-bound or refused. Do not pick another window because its
-title looks close.
+`get_browser_state` never launches a browser, attaches to a user's profile or
+changes a setting. If it returns `browser_consent_required` or
+`browser_requires_setup`, use `browser_prepare`. When the refusal has
+`detail.next_call`, that is the exact call to make next. It attaches, or
+refuses with nothing changed and says why. Do not fall back to desktop-target
+pointer tools for the page. They move the user's real pointer.
 
-## 2. Prepare only when the bind requests approval or setup
+### Isolated browser
 
-`get_browser_state` is strictly read-only. It never launches a browser,
-changes a profile, enables remote debugging, or accepts a consent prompt. If
-it returns `browser_requires_setup` or `browser_consent_required`, choose one
-explicit preparation flow. For the user's running Chrome, Edge, Brave or Dia the
-refusal's `detail.next_call` is the exact `browser_prepare` call to make next
-(`pid`, `window_id`, `session`, `strategy:{"kind":"existing_profile"}`). It is
-the driver's own setup step, not a question for the user: make the call, and it
-attaches or refuses with nothing changed and says why. Do not fall back to
-desktop-target pointer tools for the page; they move the user's real pointer,
-and over a background window they refuse. A standalone consumer browser cannot bind through
-a DevTools listener merely because the listener belongs to that process.
-
-### Driver-owned isolated profile
-
-Prefer an isolated profile when the task does not need the user's existing
-cookies or login state:
+Prefer an isolated browser when the task does not need the user's cookies or
+login state:
 
 ```text
 browser_prepare
@@ -138,187 +126,62 @@ browser_prepare
     "profile":{"mode":"isolated_new"}}'
 ```
 
-Isolated preparation follows the runtime permission mode and optional
-capability manifest. Standard mode treats it as routine, bounded mode requires
-a matching manifest, and unrestricted mode requires the launcher's dangerous
-acknowledgement. `allow_launch: true` states that this call may create the
-separate process; it does not widen runtime authorization.
+The driver starts a separate process on a fresh profile of its own and never
+copies, changes or closes the user's browser. Without `pid` it uses the first
+installed Google Chrome, Microsoft Edge, Brave or Chromium. With `pid` it uses
+that process's executable. An elevated driver on Windows starts the browser as
+a standard user. The result returns `prepared_pid`. List that process's
+windows and bind one.
 
-When `pid` is omitted, the driver uses only a platform-attested installation.
-On macOS and Windows it accepts vendor-signed system installations in this
-order: Google Chrome, then Microsoft Edge. On Linux it accepts exact
-root-owned, non-group/world-writable package payloads in this order: Google
-Chrome, Chromium, then Microsoft Edge. User application directories, `PATH`
-entries, redirected paths, and unsigned or mismatched products fail closed.
-On Windows, the installation must also be unmodifiable by the token that runs
-the browser. A non-elevated Driver runs the browser with its own token. An
-elevated Driver, including the built-in Administrator and administrators with
-UAC off, runs it with a derived standard-user token (administrator rights
-removed, Medium integrity) and proves the installation protected from that
-token. If that token cannot be derived and verified, or can still modify the
-installation, the refusal says so; the browser is not missing or unsigned, and
-Driver never falls back to an elevated browser.
-Supply a Chromium-family browser pid when the isolated launch must use that
-process's exact executable, including Chromium on macOS or Windows. The pid
-remains required for existing-profile attachment.
+The browser and its `isolated_new` profile end with the session, which
+`end_session`, a disconnect or the idle limit can do. The result's `lifecycle`
+gives `idle_expires_in_seconds`. An `isolated_named` profile with a path-safe
+`name` keeps its files for a later launch, not its process or open pages.
 
-Use `isolated_named` with a path-safe `name` for a reusable driver-managed
-profile. Preparation launches a separate browser and never copies, modifies,
-or terminates an existing personal profile. The result returns a
-`prepared_pid`; list that process's windows and bind the new `(pid,
-window_id)`.
+### The user's running browser
 
-The result's optional `lifecycle` object describes how long the browser
-process lives: `owner` is `session`, `idle_expires_in_seconds` is how long the
-session may stay idle after this call before it and the browser end,
-`process_ends_with_session` is `true`, and
-`profile_persists_after_session` is `true` only for `isolated_named`. The
-value is advisory, not a lease. `get_session` reports the remaining time later
-but does not keep the browser alive, and explicit `end_session`, disconnect,
-revocation, or shutdown ends the browser earlier. A named profile keeps its
-files, not the process or its open pages. Attachments to an existing profile
-or endpoint the driver did not launch, and sessions already ending, have no
-`lifecycle`.
+This route reaches the user's live pages, cookies and storage. Use it only on
+a trusted machine and when an isolated browser cannot do the task.
 
-### Existing profile
+1. The user turns remote debugging on in that browser, at
+   `chrome://inspect/#remote-debugging` (`edge://`, `brave://` or `helium://`
+   for those browsers). It needs Chromium 144 or later. A browser started with
+   `--remote-debugging-port` already offers an endpoint. The driver never
+   changes the setting and never edits browser preferences.
+2. The runtime must be allowed to use a user's profile. In standard mode start
+   it with the grant, or embed it with a `DriverAuthorizationHost`. Bounded
+   mode needs a manifest with `resources.browser.profiles:
+   [{kind: existing_profile}]`, or an `existing_profiles` entry for one window. A grant applies only to a
+   newly started driver, so run `cua-driver stop` first if one is running.
 
-Attaching to an authenticated profile requires explicit trusted launch or host
-authorization bound to the exact process, native window, and caller session.
-Ordinary MCP approval is not enough:
+   ```bash
+   cua-driver mcp --grant existing-profile
+   ```
 
-CDP exposes broad authority over the profile's live pages, cookies, storage,
-runtime, and network state. Loopback prevents remote-host access but is not
-authentication against other processes running as the same OS user. Use this
-route only on a trusted machine and only when an isolated profile cannot
-satisfy the task.
+3. Call `browser_prepare`, then bind the window again:
 
-```bash
-# Start the runtime with the trusted standard-mode launch grant.
-cua-driver mcp --grant existing-profile
-```
+   ```text
+   browser_prepare
+     '{"pid":4242,"window_id":991,"session":"browser-run-1",
+       "strategy":{"kind":"existing_profile"}}'
+   ```
 
-Then call on that connection:
+Chrome asks the user to allow each new connection. The driver waits up to two
+minutes for the answer and never answers for them. Sessions that use the same
+browser at the same time share one connection and one prompt. The connection
+closes when the last of them ends.
 
-```text
-browser_prepare
-  '{"pid":4242,"window_id":991,"session":"browser-run-1",
-    "strategy":{"kind":"existing_profile"}}'
-```
+| Refusal                                                            | Meaning                                                                                                                            |
+| ------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `browser_requires_setup`, `remote_debugging_off`                   | The browser offers no endpoint. Ask the user for step 1, or launch an isolated browser.                                            |
+| `browser_consent_required`, `launch_grant_required`                | The runtime was started without step 2.                                                                                            |
+| `browser_consent_required`, `browser_consent_unanswered`           | Nobody answered the browser's prompt. Ask the user, then retry.                                                                    |
+| `browser_consent_revoked`                                          | The user chose **Cancel**. Stop.                                                                                                   |
+| `background_unavailable`, `prompt_needs_foreground` (macOS)        | The prompt would come in front of the app the user works in. Read the window with `get_window_state`, or pass `delivery_mode:"foreground"` when the user agreed. |
 
-For long-running service use, place `--grant existing-profile` on
-`cua-driver serve`. A grant applies only to a newly started driver: if a
-driver is already running without it, stop it with `cua-driver stop` first.
-`cua-driver serve` started from a terminal uses Cua Driver's own macOS
-permissions, the same as when the app starts it. An embedding application may instead provide
-`DriverAuthorizationHost`. Bounded mode uses a reviewed manifest with
-`resources.browser.profiles: [{kind: existing_profile}]`. Unrestricted mode
-requires `--dangerously-bypass-approvals`.
-
-On supported Chrome, Chromium, and Edge combinations, the approved operation
-may open that product's fixed remote-debugging page in the exact approved
-window, toggle its uniquely labelled per-instance checkbox, prove that the
-loopback endpoint belongs to the approved process, and close the temporary
-tab. The result reports all visible `side_effects`. Missing, localized, or
-ambiguous controls are refused; never click a similar-looking prompt yourself.
-On macOS, Dia is also supported: setup drives its tab through AppleScript and
-clicks its checkbox with the window briefly in front, so pass
-`delivery_mode:"foreground"` while Dia's remote debugging is off. Arc is refused:
-Chromium rejects every connection to it.
-Helium resolves its default profile from `~/.config/net.imput.helium` on Linux
-and `~/Library/Application Support/net.imput.helium` on macOS
-and requires an existing PID-owned endpoint. The user can enable remote
-debugging at `helium://inspect/#remote-debugging`.
-On current macOS Chrome, the internal page may omit its web AX subtree. The
-driver's bounded fallback is limited to a temporary tab it created and
-navigated. It requires the committed fixed URL, expected selected-tab title,
-no active omnibox edit, one unique checkbox-shaped control in the setup-page
-region, an unchanged target window, PID-routed input, and a verified state
-transition on that same control. Unsupported appearance, scale, zoom,
-window-size, or toolbar geometry refuses without a click; the fallback does not
-authorize generic pixel interaction.
-
-On macOS this attachment cannot stay in the background. Chrome brings itself
-to the front to show its "Allow remote debugging?" prompt for every new
-DevTools connection, and turning remote debugging on needs Chrome in front.
-Chrome does not prompt again for tabs or targets reached over a connection it
-already allowed, so the driver keeps one approved connection per running
-Chrome and every session for that Chrome shares it: a second session, or a new
-session after the previous one ended, attaches without another prompt. Each
-session still needs its own `browser_prepare` approval from the driver, and
-only sees the targets it bound. The shared connection closes after 30 minutes
-without a session, 8 hours after the prompt that opened it, when the daemon
-restarts, on `cua-driver revoke --all`, or when the driver turns remote
-debugging back off; the next session after that prompts once again.
-
-Chrome approves one connection per prompt and holds that connection until the
-prompt is answered. The driver presses the exact **Allow** itself when it can
-read the prompt. When it cannot, an attach the user can see keeps that same
-connection open for up to two minutes, so a person's **Allow** attaches it.
-**Cancel** refuses with `browser_consent_revoked`. No answer refuses with
-`browser_consent_required` and `detail.reason: "browser_consent_unanswered"`.
-On either refusal the driver closes the prompt it raised: an answer given after
-the connection is gone would attach nothing.
-When the Chrome window is on another Space than the user's, the attach runs in
-the background: the driver turns remote debugging on without bringing Chrome
-forward, and reverts Chrome's own brief activations (its consent window opens
-on Chrome's Space, out of the user's sight) within milliseconds, giving the
-user's window front and key status back. On the user's Space, while another
-app is in front, `browser_prepare` with `strategy.kind:"existing_profile"`
-refuses with `background_unavailable` before it opens a tab or connects. Keep
-or put Chrome on another Space, or pass `delivery_mode:"foreground"` only when
-nobody is using the screen or the user agreed to Chrome coming forward; the
-driver then brings the previous app back and reports
-`side_effects.restored_frontmost_app`. When Chrome comes to the front during
-the call, including its own activation for the consent prompt,
-`side_effects.foregrounded_window` is `true`. A guarded attach counts every
-activation the driver reverted. Any other attach, including one that starts
-with Chrome already in front, counts what macOS reported before the call
-returned, so an activation the user switched away from in the last moments of
-the call can still be missed. If the user is working in
-another app, read the Chrome window with `get_window_state` instead.
-
-Chrome 144 and later can expose its agent auto-connect bridge from the running
-profile. After approval, Cua reads the exact port and browser WebSocket path
-from that process's `DevToolsActivePort` file, cross-checks the loopback socket
-owner, and connects without restarting Chrome. Cookies, extensions, tabs, and
-other browser state remain in the original profile. A custom user-data path is
-discovery evidence only and never grants profile access. See Chrome's
-[agent auto-connect guide](https://developer.chrome.com/docs/devtools/agents/use-cases/auto-connect).
-
-The bind result reports `endpoint_transport` and `endpoint_access_class`
-without exposing a port, WebSocket path, or profile path. Existing-profile
-sockets enforce a fixed CDP method policy. The policy permits the commands
-needed for binding and tab operations. It blocks caller-directed target access,
-`Runtime.enable`, persistent page scripts, request interception, and browser
-identity overrides.
-
-The grant lives only in the runtime, is scoped and expiring, and is discarded
-when the runtime shuts down. A bounded reconnect can reuse it only while the same
-process/profile proof remains valid. After preparation or reconnect, discard
-previous target IDs, tab IDs and page object handles, list windows again when the pid
-changed, and bind again.
-
-When Cua enabled a Chromium browser's remote-debugging setting, ending the last
-Cua session for that browser process restores the setting through the same
-exact, bounded setup-page route and dismisses any exact browser-owned
-remote-debugging consent prompt. A session that attached to a
-setting already enabled by the user does not claim ownership or turn it off. An
-abrupt daemon or browser crash can prevent cleanup; the user can disable the
-setting from the browser's fixed remote-debugging page.
-
-On the attached path tested during development, `navigator.webdriver` remained
-`false`. Treat that as an observation, since browser releases may change it.
-Websites also use network reputation, account history, session behavior,
-browser state, and interaction signals. Existing-profile attachment cannot
-promise fewer CAPTCHAs or bypass a site's checks.
-
-Never:
-
-- pass remote-debugging flags through `launch_app` for a personal profile;
-- edit Chromium `Preferences`, `Local State`, or profile files;
-- invent, log, persist, or reuse an authorization artifact;
-- copy a personal profile into a driver-owned directory;
-- terminate or restart the user's browser as a hidden setup step.
+Never pass remote-debugging flags through `launch_app` for a personal profile,
+edit profile files, copy a personal profile, or restart the user's browser as
+a hidden setup step. Attaching does not bypass a site's bot checks.
 
 ## 3. Work on the bound tab
 
@@ -383,7 +246,7 @@ An Electron app binds like a browser whatever its product name (Slack,
 Obsidian, VS Code): the driver recognizes the bundled Electron runtime, not the
 name. Its page is reachable only through a DevTools endpoint the app opened at
 launch, and an Electron app has no remote-debugging page to turn one on later,
-so `strategy: {"kind":"existing_profile"}` does not apply.
+so only a restart of the app can open one.
 
 - Started with `--remote-debugging-port=0` (for example through
   `launch_app` with `additional_arguments`): `get_browser_state` binds the

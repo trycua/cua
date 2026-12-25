@@ -1536,7 +1536,7 @@ fn is_chromium_web_app_id(app_id: &str) -> bool {
     let mut tokens = app_id.split('-');
     tokens
         .next()
-        .is_some_and(crate::browser_platform::is_chromium_identity)
+        .is_some_and(crate::walk_timeout::is_chromium_identity)
         && tokens
             .any(|token| token.len() == 32 && token.bytes().all(|b| (b'a'..=b'p').contains(&b)))
 }
@@ -3160,7 +3160,7 @@ async fn resolve_window_frame(
                 path.file_name()
                     .map(|name| name.to_string_lossy().into_owned())
             })
-            .is_some_and(|name| crate::browser_platform::is_chromium_identity(&name));
+            .is_some_and(|name| crate::walk_timeout::is_chromium_identity(&name));
         let mut frames = Vec::new();
         for (ordinal, oref) in seeds.iter().enumerate() {
             let acc = call(accessible_for(conn, oref)).await?.ok()?;

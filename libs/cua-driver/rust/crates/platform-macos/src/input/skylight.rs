@@ -1338,12 +1338,6 @@ impl Drop for ForegroundTurn {
     }
 }
 
-/// Whether some thread holds a foreground turn right now (the driver is
-/// deliberately fronting a target).
-pub fn foreground_turn_active() -> bool {
-    desktop().borrowed() || foreground_holder().is_some()
-}
-
 fn foreground_turn() -> ForegroundTurn {
     // Watchers armed before this, including the previous action's detached
     // window watch, no longer undo an activation.

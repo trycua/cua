@@ -572,13 +572,6 @@ fn mouse_hit_in(
     )
 }
 
-/// The front-most visible window of any layer containing screen point
-/// `(x, y)`, skipping the driver's own windows (the cursor overlay). A
-/// floating panel over the point is what a desktop click there would hit.
-pub(crate) fn topmost_window_at(x: f64, y: f64) -> Option<u32> {
-    topmost_in(&on_screen_descriptions(), x, y, std::process::id() as i32)
-}
-
 fn bounds_contain_point(bounds: &WindowBounds, x: f64, y: f64) -> bool {
     x.is_finite()
         && y.is_finite()
@@ -592,7 +585,8 @@ fn is_visible_other_window(window: &WindowDescription, own_pid: i32) -> bool {
     window.pid != own_pid && window.is_on_screen && window.alpha > 0.0
 }
 
-/// [`topmost_window_at`] over a front-to-back on-screen window list.
+/// The frontmost visible window of another process at a point, from a
+/// front-to-back list.
 fn topmost_in(windows: &[WindowDescription], x: f64, y: f64, own_pid: i32) -> Option<u32> {
     windows
         .iter()

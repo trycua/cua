@@ -1874,11 +1874,6 @@ impl ToolRegistry {
         self.tools.get(name).map(|t| t.def())
     }
 
-    #[cfg(test)]
-    pub(crate) fn registered_tool(&self, name: &str) -> Option<&dyn Tool> {
-        self.tools.get(name).map(|tool| tool.as_ref())
-    }
-
     /// List all tool names in registration order.
     pub fn tool_names(&self) -> impl Iterator<Item = &str> {
         self.order.iter().map(|s| s.as_str())

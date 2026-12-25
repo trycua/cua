@@ -523,7 +523,7 @@ pub(crate) fn try_invoke_in_window_at_point(hwnd: isize, sx: i32, sy: i32) -> Po
     // Skip before taking the UIA gate or starting COM: walking a higher-integrity
     // window's tree can crash uiautomationcore.dll (#3656). Return `Miss` (not
     // `Unavailable`) so `tools::click` does not claim the effect is unknown and
-    // falls through cleanly to `post_message_blocked_by_uipi`'s explicit refusal.
+    // falls through to PostMessage, which refuses a confirmed higher level.
     if let Some(refusal) = crate::input::uia_walk_blocked_by_uipi(hwnd as u64) {
         tracing::debug!(target: "click", "skipping UIA hit-test invoke: {refusal}");
         return PointInvokeOutcome::Miss;
@@ -543,17 +543,11 @@ fn try_invoke_in_window_at_point_unbounded(
     cancelled: &AtomicBool,
 ) -> PointInvokeOutcome {
     use PointInvokeOutcome::{Invoked, Miss, Timeout, Unavailable};
+    // Keep this first so COM interfaces drop before CoUninitialize.
+    let _com = ComInit::new();
     if hwnd == 0 {
         return Unavailable;
     }
-    // Guard again inside the worker before touching ElementFromHandle / FindAll
-    // (covers direct calls and avoids racing a stale pre-check).
-    if let Some(refusal) = crate::input::uia_walk_blocked_by_uipi(hwnd as u64) {
-        tracing::debug!(target: "click", "skipping UIA hit-test invoke: {refusal}");
-        return Miss;
-    }
-    // Keep this first so COM interfaces drop before CoUninitialize.
-    let _com = ComInit::new();
     let uia = match get_uia() {
         Some(u) => u,
         None => return Unavailable,
@@ -732,7 +726,7 @@ pub fn try_invoke_accelerator_in_window(hwnd: isize, combo: &str) -> anyhow::Res
     }
     // Refuse before taking the UIA gate or starting COM: walking a higher-integrity
     // window's tree can crash uiautomationcore.dll (#3656). Returning the
-    // `UIA_UIPI_BLOCKED` error avoids falsely reporting an empty scan or unknown effect.
+    // refusal as an error avoids falsely reporting an empty scan or unknown effect.
     if let Some(refusal) = crate::input::uia_walk_blocked_by_uipi(hwnd as u64) {
         bail!("{refusal}");
     }
@@ -756,17 +750,13 @@ fn try_invoke_accelerator_in_window_unbounded(
     combo: &str,
     cancelled: &AtomicBool,
 ) -> anyhow::Result<(bool, usize)> {
+    // Keep this first so COM interfaces drop before CoUninitialize.
+    let _com = ComInit::new();
     if hwnd == 0 {
         bail!("invalid target hwnd 0");
     }
-    // Guard again inside the worker before touching ElementFromHandle / FindAll.
-    if let Some(refusal) = crate::input::uia_walk_blocked_by_uipi(hwnd as u64) {
-        bail!("{refusal}");
-    }
     let target = canonical_accelerator(combo)
         .ok_or_else(|| anyhow::anyhow!("invalid accelerator combo `{combo}`"))?;
-    // Keep this first so COM interfaces drop before CoUninitialize.
-    let _com = ComInit::new();
     let uia = get_uia().ok_or_else(|| anyhow::anyhow!("UI Automation is unavailable"))?;
 
     unsafe {

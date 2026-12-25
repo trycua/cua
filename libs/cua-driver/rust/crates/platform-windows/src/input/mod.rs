@@ -184,7 +184,7 @@ unsafe fn target_process_integrity(pid: u32) -> TargetIntegrity {
     rid.map_or(TargetIntegrity::Unavailable, TargetIntegrity::Level)
 }
 
-/// Why UIPI separates the Driver from the process that owns a window.
+/// Why the Driver does not walk a window's UI Automation tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IntegrityGap {
     /// The target's integrity RID was read and is strictly above the Driver's.
@@ -195,14 +195,15 @@ pub(crate) enum IntegrityGap {
     },
     /// Windows returned `ERROR_ACCESS_DENIED` when querying the target's
     /// process or token while the Driver lacks UIAccess and runs below `System`
-    /// integrity, so the Driver fails closed.
+    /// integrity. The level is unknown: the target may be a cross-user elevated
+    /// process, or one at the Driver's own level with a restrictive DACL. Only
+    /// the UIA walk is refused, because it can crash the Driver; input is not.
     AccessDenied { pid: u32, own_rid: u32 },
 }
 
-/// Whether UIPI separates a Driver at `own_rid` from a target with `target`.
-/// A Driver token with UIAccess is exempt from UIPI. `AccessDenied` fails
-/// closed below `System` integrity; `Unavailable` (such as an exited PID) stays
-/// fail-open.
+/// The gap between a Driver at `own_rid` and a target with `target`. A Driver
+/// token with UIAccess is exempt from UIPI. `AccessDenied` is a gap below
+/// `System` integrity; `Unavailable` (such as an exited PID) is not.
 fn integrity_gap(
     pid: u32,
     own_rid: u32,
@@ -247,11 +248,15 @@ pub(crate) fn higher_integrity_owner(hwnd: u64) -> Option<IntegrityGap> {
 }
 
 /// Machine-readable code for a UI Automation read refused because the target
-/// runs above the Driver's integrity level or denies access below `System`.
+/// runs above the Driver's integrity level.
 pub const UIA_UIPI_BLOCKED: &str = "uia_uipi_blocked";
 
-/// If the window's process runs above the Driver's integrity level (or denies
-/// process/token access below `System` integrity), return the refusal a UI
+/// Machine-readable code for a UI Automation read refused because the target's
+/// integrity level could not be read (`ERROR_ACCESS_DENIED`). Input may work.
+pub const UIA_INTEGRITY_UNKNOWN: &str = "uia_integrity_unknown";
+
+/// If the window's process runs above the Driver's integrity level, or its level
+/// can't be read because access is denied, return the refusal a UI
 /// Automation tree read reports instead of walking it.
 ///
 /// UIPI denies a lower-integrity UIA client most of a higher-integrity
@@ -279,46 +284,11 @@ fn uia_walk_refusal(hwnd: u64, gap: IntegrityGap) -> String {
             il_name(own_rid),
         ),
         IntegrityGap::AccessDenied { pid, own_rid } => format!(
-            "{UIA_UIPI_BLOCKED}: window 0x{hwnd:x} (pid {pid}) denied process/token access \
-             (ERROR_ACCESS_DENIED) while Cua Driver runs at {} integrity, indicating an \
-             inaccessible or protected higher-privilege target (such as a cross-user \
-             elevated, System, or Protected Process). Failing closed: Cua Driver did not \
-             walk its UI Automation tree, and UIPI blocks input (including pixel clicks, \
-             PostMessage, and SendInput) against higher-integrity windows. Observe the \
-             returned screenshot, run Cua Driver elevated to interact with it, or use a \
-             non-elevated instance of the app.",
-            il_name(own_rid),
-        ),
-    }
-}
-
-fn post_message_refusal(hwnd: u64, gap: IntegrityGap) -> String {
-    match gap {
-        IntegrityGap::Higher {
-            pid,
-            target_rid,
-            own_rid,
-        } => format!(
-            "UIPI: target hwnd 0x{hwnd:x} (pid {pid}) is at {} integrity; \
-             cua-driver is at {} integrity. PostMessage to a higher-integrity \
-             window is silently dropped by the target's message pump — the \
-             call would return success but no input would land. Common cause: \
-             a Win32 app whose application manifest requests \
-             `requireAdministrator` (most Program-Files installs of Notepad++, \
-             VS Code system-scope, etc. land at High integrity). Run the \
-             daemon elevated to drive these, or use a non-elevated copy of \
-             the target. See https://learn.microsoft.com/en-us/windows/win32/winauto/uipi",
-            il_name(target_rid),
-            il_name(own_rid),
-        ),
-        IntegrityGap::AccessDenied { pid, own_rid } => format!(
-            "UIPI: target hwnd 0x{hwnd:x} (pid {pid}) denied process/token access \
-             (ERROR_ACCESS_DENIED); cua-driver is at {} integrity. Refusing input \
-             because the target is an inaccessible or protected higher-privilege \
-             process (such as cross-user elevated, System, or Protected Process), \
-             and UIPI drops input sent from a lower-integrity process. Run the \
-             daemon elevated to drive these, or use a non-elevated copy of the \
-             target. See https://learn.microsoft.com/en-us/windows/win32/winauto/uipi",
+            "{UIA_INTEGRITY_UNKNOWN}: window 0x{hwnd:x} (pid {pid}) denied process/token access \
+             (ERROR_ACCESS_DENIED) while Cua Driver runs at {} integrity, so its integrity \
+             level is unknown and may be higher. Cua Driver did not walk its UI Automation \
+             tree. Input is not refused, but Windows drops it if the target does run higher: \
+             act by pixel and check the effect in a new screenshot, or run Cua Driver elevated.",
             il_name(own_rid),
         ),
     }
@@ -339,12 +309,35 @@ fn post_message_refusal(hwnd: u64, gap: IntegrityGap) -> String {
 ///
 /// Returning a diagnostic string before the `PostMessage` call is the
 /// minimum honest behavior: the caller learns it can't drive this target
-/// and why. Also fails closed on `ERROR_ACCESS_DENIED` when the Driver lacks
-/// UIAccess and runs below `System` integrity. Long-term fix is to route
-/// through `SendInput` (system input queue, UIPI-permitted) from the
-/// UIAccess'd worker — out of scope here.
+/// and why. A target whose integrity can't be read is not refused, because
+/// input to it may land. Long-term fix is to route through `SendInput` (system
+/// input queue, UIPI-permitted) from the UIAccess'd worker — out of scope here.
 pub fn post_message_blocked_by_uipi(hwnd: u64) -> Option<String> {
-    higher_integrity_owner(hwnd).map(|gap| post_message_refusal(hwnd, gap))
+    higher_integrity_owner(hwnd).and_then(|gap| post_message_refusal(hwnd, gap))
+}
+
+fn post_message_refusal(hwnd: u64, gap: IntegrityGap) -> Option<String> {
+    let IntegrityGap::Higher {
+        pid,
+        target_rid,
+        own_rid,
+    } = gap
+    else {
+        return None;
+    };
+    Some(format!(
+        "UIPI: target hwnd 0x{hwnd:x} (pid {pid}) is at {} integrity; \
+         cua-driver is at {} integrity. PostMessage to a higher-integrity \
+         window is silently dropped by the target's message pump — the \
+         call would return success but no input would land. Common cause: \
+         a Win32 app whose application manifest requests \
+         `requireAdministrator` (most Program-Files installs of Notepad++, \
+         VS Code system-scope, etc. land at High integrity). Run the \
+         daemon elevated to drive these, or use a non-elevated copy of \
+         the target. See https://learn.microsoft.com/en-us/windows/win32/winauto/uipi",
+        il_name(target_rid),
+        il_name(own_rid),
+    ))
 }
 
 #[cfg(test)]
@@ -400,7 +393,7 @@ mod integrity_tests {
     }
 
     #[test]
-    fn access_denied_fails_closed_below_system_without_ui_access() {
+    fn access_denied_is_a_gap_below_system_without_ui_access() {
         assert_eq!(
             integrity_gap(42, il::MEDIUM, false, TargetIntegrity::AccessDenied),
             Some(IntegrityGap::AccessDenied {
@@ -465,28 +458,27 @@ mod integrity_tests {
     }
 
     #[test]
-    fn access_denied_refusals_mention_uipi_and_protected_target() {
-        let gap = IntegrityGap::AccessDenied {
+    fn a_denied_lookup_refuses_the_walk_but_not_input() {
+        let denied = IntegrityGap::AccessDenied {
             pid: 99,
             own_rid: il::MEDIUM,
         };
-        let uia = uia_walk_refusal(0x4321, gap);
+        let uia = uia_walk_refusal(0x4321, denied);
         assert!(
-            uia.starts_with(&format!("{UIA_UIPI_BLOCKED}: window 0x4321 (pid 99)")),
+            uia.starts_with(&format!("{UIA_INTEGRITY_UNKNOWN}: window 0x4321 (pid 99)")),
             "{uia}"
         );
-        assert!(uia.contains("ERROR_ACCESS_DENIED"), "{uia}");
-        assert!(uia.contains("protected higher-privilege target"), "{uia}");
-        assert!(!uia.contains("act by pixel"), "{uia}");
+        assert!(uia.contains("Input is not refused"), "{uia}");
+        assert_eq!(post_message_refusal(0x4321, denied), None);
 
-        let post = post_message_refusal(0x4321, gap);
+        let higher = IntegrityGap::Higher {
+            pid: 99,
+            target_rid: il::HIGH,
+            own_rid: il::MEDIUM,
+        };
+        let post = post_message_refusal(0x4321, higher).expect("input refusal");
         assert!(
-            post.starts_with("UIPI: target hwnd 0x4321 (pid 99)"),
-            "{post}"
-        );
-        assert!(post.contains("ERROR_ACCESS_DENIED"), "{post}");
-        assert!(
-            post.contains("protected higher-privilege process"),
+            post.starts_with("UIPI: target hwnd 0x4321 (pid 99) is at High integrity"),
             "{post}"
         );
     }

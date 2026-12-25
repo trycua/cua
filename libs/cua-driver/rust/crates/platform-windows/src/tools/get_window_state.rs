@@ -159,6 +159,16 @@ mod get_window_state_actions_tests {
         assert!(reason.contains("non-elevated"), "{reason}");
         assert!(!reason.contains("act by pixel"), "{reason}");
     }
+
+    #[test]
+    fn an_unknown_integrity_level_recommends_a_pixel_action() {
+        let mut structured = json!({});
+        let refusal = "uia_integrity_unknown: window 0x10 (pid 42) denied access";
+        apply_uipi_degradation(&mut structured, refusal);
+        assert_eq!(structured["degraded"], true);
+        assert_eq!(structured["degraded_reason"], refusal);
+        assert_eq!(structured["escalation"]["recommended"], "px");
+    }
 }
 
 /// The UIA walker's own caps, which bound the saved walk defaults.
@@ -205,13 +215,23 @@ async fn read_window<T, I>(
     Ok((tree?, image))
 }
 
-/// Mark a `get_window_state` response degraded when UIPI blocks its UIA walk.
-/// Unlike an empty non-AX tree, pixel clicks (`px`) will also be blocked by
-/// UIPI (`PostMessage` / `SendInput`), so direct callers to observe the
-/// screenshot and run Cua Driver elevated (or use a non-elevated instance).
+/// Mark a `get_window_state` response degraded when its UIA walk was refused.
+/// For a confirmed higher-integrity target, UIPI blocks pixel clicks too
+/// (`PostMessage` / `SendInput`), so direct callers to observe the screenshot
+/// and run Cua Driver elevated (or use a non-elevated instance). When the level
+/// is unknown, input may work, so the next step is a pixel action.
 fn apply_uipi_degradation(structured: &mut serde_json::Value, refusal: &str) {
     structured["degraded"] = json!(true);
     structured["degraded_reason"] = json!(refusal);
+    if !refusal.starts_with(crate::input::UIA_UIPI_BLOCKED) {
+        structured["escalation"] = json!({
+            "recommended": "px",
+            "reason": "the target's integrity level is unknown, so its UI Automation tree was \
+                       not read. Act by pixel (x,y) off the screenshot in this response and \
+                       check the effect in a new one."
+        });
+        return;
+    }
     structured["escalation"] = json!({
         "recommended": "elevate",
         "reason": "observation-only: UIPI blocks UI Automation and input \
@@ -302,8 +322,8 @@ impl super::backend::Native {
         // the budget
         // the response carries an empty tree flagged `truncated` instead of an
         // error, and the screenshot below still comes back.
-        // A window above the Driver's integrity level is never walked: UIPI
-        // blocks its tree, and the walk has crashed uiautomationcore.dll
+        // A window above the Driver's integrity level, or whose level is denied
+        // to it, is never walked: UIPI blocks its tree, and the walk has crashed uiautomationcore.dll
         // inside the Driver (#3656). The screenshot below still comes back.
         let uipi_refusal = if want_tree {
             crate::input::uia_walk_blocked_by_uipi(hwnd)

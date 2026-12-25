@@ -44,6 +44,8 @@ const CONTAINER: u32 = TREE.len() as u32 - 1;
 struct Shared {
     hwnd: isize,
     container: UIA_CONTROLTYPE_ID,
+    /// The framework id every element reports.
+    framework: &'static str,
     /// How many children the container has.
     children: u32,
     /// Container children the provider was asked to make.
@@ -94,6 +96,7 @@ impl IRawElementProviderSimple_Impl for Provider_Impl {
                 Some(row) => BSTR::from(row.2).into(),
                 None => BSTR::from(format!("item {}", self.id)).into(),
             },
+            UIA_FrameworkIdPropertyId => BSTR::from(self.shared.framework).into(),
             _ => VARIANT::default(),
         })
     }
@@ -191,6 +194,7 @@ unsafe extern "system" fn serve(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LP
 /// `container` of `children`, then check that its thread still answers.
 fn with_window(
     class: PCWSTR,
+    framework: &'static str,
     container: UIA_CONTROLTYPE_ID,
     children: u32,
     read: impl FnOnce(&Shared),
@@ -223,6 +227,7 @@ fn with_window(
         let shared = Arc::new(Shared {
             hwnd: hwnd.0 as isize,
             container,
+            framework,
             children,
             made: AtomicU32::new(0),
         });
@@ -279,7 +284,7 @@ fn rows(shared: &Shared, budget: &mut WalkBudget) -> Vec<(usize, String, String)
 #[test]
 fn chrome_reads_whole_and_in_order_with_links_under_captions() {
     for (class, children) in [(PLAIN, ENDLESS), (w!("UIRibbonCommandBarDock"), 0)] {
-        with_window(class, UIA_ListControlTypeId, children, |shared| {
+        with_window(class, "", UIA_ListControlTypeId, children, |shared| {
             // Room for the host window's own title bar, which comes first.
             let mut budget = WalkBudget::nodes_only(TREE.len() + 20);
             let names: Vec<_> = rows(shared, &mut budget)
@@ -314,11 +319,43 @@ fn chrome_reads_whole_and_in_order_with_links_under_captions() {
     }
 }
 
+/// A DirectUI row reads the same as any other toolkit's, but arrives whole: a
+/// walk that stops inside it was already given every cell.
+#[test]
+fn a_directui_row_arrives_in_one_call_and_reads_the_same() {
+    let read = |framework, cells, limit| {
+        let mut seen = (Vec::new(), 0);
+        with_window(
+            PLAIN,
+            framework,
+            UIA_ListItemControlTypeId,
+            cells,
+            |shared| {
+                seen.0 = rows(shared, &mut WalkBudget::nodes_only(limit));
+                seen.1 = shared.made.load(Ordering::Relaxed);
+            },
+        );
+        seen
+    };
+    let cells = |rows: &[(usize, String, String)]| {
+        rows.iter().filter(|row| row.2.starts_with("item ")).count()
+    };
+    let (expected, _) = read("", 6, 100);
+    assert_eq!(cells(&expected), 6);
+    assert_eq!(read(DIRECT_UI, 6, 100).0, expected);
+
+    let (one_by_one, made) = read("", 500, 60);
+    assert!(made < 500, "{made} cells made");
+    let (whole, made) = read(DIRECT_UI, 500, 60);
+    assert!(made >= 500, "{made} cells made");
+    assert_eq!(whole, one_by_one);
+}
+
 /// The rule from #10239: a target asked for more than the budget keeps
 /// building nodes after the driver stops waiting, and stays hung.
 #[test]
 fn a_container_of_100_000_children_stops_at_the_budget() {
-    for container in [
+    let containers = [
         UIA_ListControlTypeId,
         UIA_TreeControlTypeId,
         UIA_DataGridControlTypeId,
@@ -332,25 +369,48 @@ fn a_container_of_100_000_children_stops_at_the_budget() {
         UIA_TreeItemControlTypeId,
         UIA_ToolBarControlTypeId,
         UIA_MenuControlTypeId,
-    ] {
-        with_window(PLAIN, container, ENDLESS, |shared| {
+        UIA_TitleBarControlTypeId,
+        UIA_MenuBarControlTypeId,
+        UIA_StatusBarControlTypeId,
+        UIA_TabControlTypeId,
+        UIA_HeaderControlTypeId,
+    ];
+    // Only a DirectUI row is a fixed set: not another toolkit's row, and not
+    // the DirectUI list around it.
+    let cases = containers
+        .into_iter()
+        .map(|container| ("", container))
+        .chain(["", "WPF", "XAML", "Chrome"].map(|id| (id, UIA_ListItemControlTypeId)))
+        .chain([
+            (DIRECT_UI, UIA_ListControlTypeId),
+            (DIRECT_UI, UIA_GroupControlTypeId),
+            (DIRECT_UI, UIA_PaneControlTypeId),
+        ]);
+    for (framework, container) in cases {
+        with_window(PLAIN, framework, container, ENDLESS, |shared| {
             let started = Instant::now();
             let mut budget = WalkBudget::nodes_only(60);
             let read = rows(shared, &mut budget);
-            assert_eq!(read.len(), 60, "{container:?}");
+            assert_eq!(read.len(), 60, "{framework} {container:?}");
             assert_eq!(budget.outcome().reason(), Some("node_budget"));
             // Each child is made a few times: as a sibling, and as the parent
             // the client looks up. 100,000 children would be at least that.
             let made = shared.made.load(Ordering::Relaxed);
-            assert!(made < 2_000, "{container:?} made {made} children");
-            assert!(started.elapsed() < Duration::from_secs(20), "{container:?}");
+            assert!(
+                made < 2_000,
+                "{framework} {container:?} made {made} children"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "{framework} {container:?}"
+            );
         });
     }
 }
 
 #[test]
 fn an_unlimited_container_stops_at_the_deadline() {
-    with_window(PLAIN, UIA_GroupControlTypeId, ENDLESS, |shared| {
+    with_window(PLAIN, "", UIA_GroupControlTypeId, ENDLESS, |shared| {
         let mut budget = WalkBudget::new(200, usize::MAX);
         rows(shared, &mut budget);
         assert_eq!(budget.outcome().reason(), Some("timeout"));

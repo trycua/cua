@@ -456,13 +456,18 @@ jobs:
           done
           failed=0
           again=0
+          iso_utc='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'
+          run_id_re='^[0-9]{1,18}$'
           for workflow in $(cut -f1 <<<"$current" | sort -u); do
             verdict=skipped
             name=$(awk -F'\t' -v w="$workflow" '$1 == w {print $3; exit}' <<<"$current")
             newest=1
+            approved_ts=
+            approved_id=
             # Newest first by creation time (then id); a row without a time sorts by id.
             for run in $(awk -F'\t' -v w="$workflow" '$1 == w {print $6 "\t" $2}' <<<"$current" | sort -t$'\t' -k1,1r -k2,2nr | cut -f2); do
               conclusion=$(awk -F'\t' -v r="$run" '$2 == r {print $4}' <<<"$current")
+              created_at=$(awk -F'\t' -v w="$workflow" -v r="$run" '$1 == w && $2 == r {print $6; exit}' <<<"$current")
               if [[ "$workflow" == *:queue && "$conclusion" == skipped ]]; then continue; fi
               # A cancelled run that GitHub cancelled at creation through concurrency has a sibling run of the
               # same workflow on the same head created at the same moment or later (a labeled event right after
@@ -481,7 +486,27 @@ jobs:
               jobs=$(api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?filter=latest&per_page=100" \
                 --jq '.jobs[] | select(.conclusion != "skipped") | "\(.name)\t\(.conclusion)"') || exit 1
               if [[ -z "$jobs" ]]; then
-                [[ "$conclusion" =~ ^(success|skipped|neutral)$ ]] && continue
+                if [[ "$conclusion" =~ ^(success|skipped|neutral)$ ]]; then
+                  if [[ "$workflow" != *:queue && -z "$approved_ts" && "$created_at" =~ $iso_utc && "$run" =~ $run_id_re ]]; then
+                    approved_ts=${created_at//[-TZ:]/}
+                    approved_id=$run
+                  fi
+                  continue
+                fi
+                # When a fork PR fires multiple pull_request events on one head (for example opened then
+                # edited or labeled), approving the newest run leaves older duplicates completed with
+                # action_required and zero jobs. Ignore such an older duplicate once a newer PR run of
+                # the same workflow already completed success, skipped or neutral (with both UTC
+                # creation times known). Lone or newer action_required runs, missing or non-UTC
+                # timestamps, runs with any job, older failures, and merge_group runs still fail closed.
+                if [[ "$workflow" != *:queue && "$conclusion" == action_required && -n "$approved_ts" && "$created_at" =~ $iso_utc && "$run" =~ $run_id_re ]]; then
+                  created_ts=${created_at//[-TZ:]/}
+                  if (( 10#$created_ts < 10#$approved_ts || (10#$created_ts == 10#$approved_ts && 10#$run < 10#$approved_id) )); then
+                    zero_jobs=$(api "repos/$GITHUB_REPOSITORY/actions/runs/$run/jobs?filter=all&per_page=1" \
+                      --jq '.total_count == 0 and .jobs == []') || exit 1
+                    if [[ "$zero_jobs" == true ]]; then continue; fi
+                  fi
+                fi
                 jobs="run"$'\t'"$conclusion"
               fi
               verdict=pass

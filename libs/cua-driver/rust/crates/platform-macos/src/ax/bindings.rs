@@ -320,7 +320,7 @@ pub(crate) fn string_of(value: &CFType) -> Option<String> {
 }
 
 /// A CFBoolean, or a CFNumber read as non-zero.
-pub(super) fn bool_of(value: &CFType) -> Option<bool> {
+pub(crate) fn bool_of(value: &CFType) -> Option<bool> {
     if let Some(boolean) = value.downcast::<CFBoolean>() {
         return Some(boolean.into());
     }
@@ -1113,31 +1113,6 @@ pub fn ax_error_name(error: AXError) -> &'static str {
         _ => "unknown AXError",
     }
 }
-
-/// CGWindowIDs of `pid`'s `AXWindows`, or `None` when that list cannot be
-/// read: the process is not trusted for Accessibility, the app does not
-/// answer within a short timeout, or AX reports an error. `None` means
-/// "unknown", never "no windows", so callers must not treat it as proof that a
-/// window lacks an AX counterpart.
-pub fn ax_window_ids_of_pid(pid: i32) -> Option<std::collections::HashSet<u32>> {
-    unsafe {
-        if !AXIsProcessTrusted() {
-            return None;
-        }
-        let app = Ax::app_within(pid, AX_WINDOW_IDS_TIMEOUT_SECONDS)?;
-        let windows = elements_of(&copy_attr(*app, "AXWindows").ok()?)?;
-        Some(
-            windows
-                .iter()
-                .filter_map(|window| ax_get_window_id(**window))
-                .collect(),
-        )
-    }
-}
-
-/// AX messaging timeout for [`ax_window_ids_of_pid`], in seconds. Window
-/// enumeration calls it once per app, so a hung app must not stall it.
-const AX_WINDOW_IDS_TIMEOUT_SECONDS: f32 = 0.25;
 
 /// Highest AX element id probed when looking for an off-Space window.
 /// Window elements are allocated early in an app's lifetime (Calculator's

@@ -233,11 +233,7 @@ struct Live {
 // macOS can attribute the capture indicator and passive autocomplete
 // popups to the app. Only skip positively classified auxiliary surfaces.
 fn auxiliary_window(w: &Value) -> bool {
-    use cua_driver_contract::{WINDOW_KIND_PASSIVE_POPUP, WINDOW_KIND_SHARING_INDICATOR};
-    matches!(
-        w["kind"].as_str(),
-        Some(WINDOW_KIND_SHARING_INDICATOR | WINDOW_KIND_PASSIVE_POPUP)
-    )
+    !cua_driver_contract::WindowKind::from_tag(w["kind"].as_str()).is_target()
 }
 
 fn authorized_windows(data: &Value, pid: u32) -> Result<(Windows, Option<u64>)> {
@@ -1897,7 +1893,7 @@ mod tests {
             "pid":5,"window_id":3,"layer":0,"bounds":{"width":52,"height":20}
         }));
         let pending = authorized_windows(&data, 5).unwrap().0;
-        data["windows"][2]["kind"] = cua_driver_contract::WINDOW_KIND_SHARING_INDICATOR.into();
+        data["windows"][2]["kind"] = "window_sharing_indicator".into();
         let classified = authorized_windows(&data, 5).unwrap().0;
         let mut snapshots = [pending.clone(), pending, classified].into_iter();
         let active = startup_windows(&original, async || Ok(snapshots.next().unwrap()))

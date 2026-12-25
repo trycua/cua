@@ -257,7 +257,7 @@ mod tests {
             {"pid":7,"window_id":8,"title":"","is_on_screen":true,"z_index":6,"kind":"passive_popup"},
             {"pid":8,"window_id":3,"app_name":"Hidden","title":"","is_on_screen":false,"z_index":9},
             {"pid":9,"window_id":4,"app_name":"Shared","title":"","is_on_screen":true,"z_index":9,
-             "kind":cua_driver_contract::WINDOW_KIND_SHARING_INDICATOR},
+             "kind":"window_sharing_indicator"},
             {"pid":me,"window_id":5,"app_name":"cua-driver","title":"","is_on_screen":true,"z_index":9},
             {"pid":null,"window_id":6,"app_name":"","title":"","is_on_screen":true,"z_index":9},
             {"pid":10,"window_id":0,"app_name":"Ghost","title":"","is_on_screen":true,"z_index":9}

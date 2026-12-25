@@ -18,7 +18,7 @@
 //! * **Pixel path** (`x`, `y`): synthesises CGEvent mouse clicks and posts them to
 //!   the target pid.
 
-use crate::ax::exact_target::{sheet_target, SheetTarget};
+use crate::ax::exact_target::{sheet_target, Host, SheetTarget};
 use crate::ax::snapshot::{ClickTarget, RetainedElement};
 
 use cua_driver_core::background_input::BackgroundAction;
@@ -97,11 +97,10 @@ impl StaleTarget {
     }
 }
 
-/// Check modal coverage and keep the web window from the same AX walk.
-fn ensure_sheet_target(element: &RetainedElement) -> anyhow::Result<Option<Ax>> {
+/// Check modal coverage and keep what holds the element from the same AX walk.
+fn ensure_sheet_target(element: &RetainedElement) -> anyhow::Result<Host<Ax>> {
     match element.ax().and_then(sheet_target) {
-        Some(SheetTarget::Clear) => Ok(None),
-        Some(SheetTarget::Web(window)) => Ok(Some(window)),
+        Some(SheetTarget::Clear(host)) => Ok(host),
         Some(SheetTarget::Blocked) | None => anyhow::bail!(StaleTarget::SheetBlocked),
     }
 }
@@ -615,8 +614,9 @@ fn press_error_may_have_opened_sheet(err: crate::ax::bindings::AXError) -> bool 
 /// proves the press reached the app and changed modal state (#8432).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ErroringPressWindowOutcome {
-    /// The pressed window disappeared from WindowServer.
-    Closed,
+    /// This window, the pressed one or the element's own sheet, disappeared
+    /// from WindowServer.
+    Closed(u32),
     /// An attached modal sheet opened over the pressed element, which was
     /// proven clear of sheets immediately before the press.
     OpenedSheet,
@@ -632,24 +632,24 @@ fn window_closed(description: Option<&crate::windows::WindowDescription>) -> boo
     description.is_none()
 }
 
-/// Whether an erroring press closed its own window or, before `timeout`,
-/// opened an attached modal sheet over the target. A window that was already
-/// gone when the press ran (closed between the snapshot and the press) did not
-/// transition because of the press, so a dead element's error is not polled or
-/// reported as landed.
+/// Whether an erroring press closed one of the element's windows or, before
+/// `timeout`, opened an attached modal sheet over the target. A window that was
+/// already gone when the press ran (closed between the snapshot and the press)
+/// did not transition because of the press, so a dead element's error is not
+/// polled or reported as landed.
 fn press_window_outcome(
-    open_before_press: bool,
-    mut window_exists: impl FnMut() -> bool,
+    open_before_press: &[u32],
+    mut is_open: impl FnMut(&u32) -> bool,
     mut sheet_blocks_target: impl FnMut() -> bool,
     timeout: std::time::Duration,
     poll: std::time::Duration,
 ) -> Option<ErroringPressWindowOutcome> {
-    if !open_before_press {
+    if open_before_press.is_empty() {
         return None;
     }
     poll_until(timeout, poll, || {
-        if !window_exists() {
-            return Some(ErroringPressWindowOutcome::Closed);
+        if let Some(closed) = open_before_press.iter().find(|id| !is_open(id)) {
+            return Some(ErroringPressWindowOutcome::Closed(*closed));
         }
         sheet_blocks_target().then_some(ErroringPressWindowOutcome::OpenedSheet)
     })
@@ -1735,9 +1735,9 @@ fn dispatch_hit_test_target(
     match target {
         HitTestTarget::WebPopupItem { item, role } => {
             let page = match watch_page.then(|| sheet_target(&item)).flatten() {
-                Some(SheetTarget::Web(window)) => {
+                Some(SheetTarget::Clear(host)) => host.web_window.and_then(|window| {
                     crate::ax::web_effect::PageProbe::before_press(pid, &role, window)
-                }
+                }),
                 _ => None,
             };
             let pressed_at = std::time::Instant::now();
@@ -1920,6 +1920,7 @@ impl ElementClick {
         let in_web_content = if self.foreground || route_link_to_pixel {
             ensure_sheet_target(&self.element)
                 .map_err(|_| StaleTarget::SheetBlocked.refusal())?
+                .web_window
                 .is_some()
         } else {
             false
@@ -2629,9 +2630,15 @@ fn perform_ax_click(
         .then(|| unsafe { window_before_open(element) })
         .flatten();
     let primed = !foreground && prime_key_window_for_background_press(click, ax_action, prior)?;
-    let web_window = ensure_sheet_target(&click.element)?;
-    let probe = watch_page && !foreground && ax_action == "AXPress" && web_window.is_some();
-    let page = web_window
+    let host = ensure_sheet_target(&click.element)?;
+    // The windows this press can close: the addressed one and, when that is
+    // only the parent, the sheet the element is in (#10318). A cached owner
+    // cannot prove either was still open at the press, and only a transition
+    // turns an error into a verified close.
+    let own_sheet = host.sheet_window_id().filter(|own| *own != window_id);
+    let probe = watch_page && !foreground && ax_action == "AXPress" && host.web_window.is_some();
+    let page = host
+        .web_window
         .filter(|_| probe)
         .and_then(|window| crate::ax::web_effect::PageProbe::before_press(pid, role, window));
     // A control that already shows a menu gives the wait nothing to see.
@@ -2653,10 +2660,9 @@ fn perform_ax_click(
         ensure_observed_identity(&click.element)?;
         crate::input::ax_actions::ensure_ax_action_enabled(element_ptr, ax_action)?;
     }
-    // A cached owner cannot prove this window was still open at the
-    // press. Only a transition can turn an error into a verified close.
-    let window_open_before_press =
-        !window_closed(crate::windows::describe_window(window_id).as_ref());
+    let is_open = |id: &u32| !window_closed(crate::windows::describe_window(*id).as_ref());
+    let mut open_before_press: Vec<u32> = own_sheet.into_iter().chain([window_id]).collect();
+    open_before_press.retain(is_open);
     Dispatch::current().admit()?;
     let pressed_at = std::time::Instant::now();
     let err = unsafe { perform_action(element, ax_action) };
@@ -2724,8 +2730,8 @@ fn perform_ax_click(
         // ran; reporting it as failed invites a dangerous retry.
         let check_opened_sheet = press_error_may_have_opened_sheet(err);
         if let Some(outcome) = press_window_outcome(
-            window_open_before_press,
-            || !window_closed(crate::windows::describe_window(window_id).as_ref()),
+            &open_before_press,
+            is_open,
             || {
                 check_opened_sheet
                     && matches!(
@@ -2737,8 +2743,8 @@ fn perform_ax_click(
             SELECTION_READBACK_POLL,
         ) {
             let summary = match outcome {
-                ErroringPressWindowOutcome::Closed => format!(
-                    "Performed {ax_action} on [{idx}] {role} \"{title}\"; its window {window_id} \
+                ErroringPressWindowOutcome::Closed(closed) => format!(
+                    "Performed {ax_action} on [{idx}] {role} \"{title}\"; its window {closed} \
                      closed, although the app returned AX error {err}. Read the app's windows \
                      before acting again."
                 ),
@@ -3337,18 +3343,35 @@ mod tests {
     fn only_a_window_open_before_the_press_counts_as_closed_or_sheet_blocked_by_it() {
         let tick = std::time::Duration::from_millis(1);
         assert_eq!(
-            press_window_outcome(true, || false, || false, tick, tick),
-            Some(ErroringPressWindowOutcome::Closed)
+            press_window_outcome(&[7], |_| false, || false, tick, tick),
+            Some(ErroringPressWindowOutcome::Closed(7))
         );
         assert_eq!(
-            press_window_outcome(true, || true, || true, tick, tick),
+            press_window_outcome(&[7], |_| true, || true, tick, tick),
             Some(ErroringPressWindowOutcome::OpenedSheet)
         );
         // Already gone before the press: not its doing, and not even polled.
         let polled = || panic!("a window missing before the press must not be polled");
         assert_eq!(
-            press_window_outcome(false, polled, polled, tick, tick),
+            press_window_outcome(&[], |_| polled(), polled, tick, tick),
             None
+        );
+    }
+
+    /// #10318: pressing an alert button through a snapshot of the window the
+    /// alert is attached to closes the alert, not that window.
+    #[test]
+    fn a_sheet_button_addressed_through_the_parent_window_closes_its_own_sheet() {
+        let tick = std::time::Duration::from_millis(1);
+        let (parent, alert) = (596, 597);
+        assert_eq!(
+            press_window_outcome(&[alert, parent], |id| *id == parent, || false, tick, tick),
+            Some(ErroringPressWindowOutcome::Closed(alert))
+        );
+        assert_eq!(
+            press_window_outcome(&[alert, parent], |_| true, || false, tick, tick),
+            None,
+            "the alert is still open"
         );
     }
 
@@ -3390,8 +3413,8 @@ mod tests {
         let mut close_reads = 0;
         assert_eq!(
             press_window_outcome(
-                true,
-                || {
+                &[7],
+                |_| {
                     close_reads += 1;
                     close_reads < 3
                 },
@@ -3399,13 +3422,13 @@ mod tests {
                 std::time::Duration::from_millis(200),
                 tick,
             ),
-            Some(ErroringPressWindowOutcome::Closed)
+            Some(ErroringPressWindowOutcome::Closed(7))
         );
         let mut sheet_reads = 0;
         assert_eq!(
             press_window_outcome(
-                true,
-                || true,
+                &[7],
+                |_| true,
                 || {
                     sheet_reads += 1;
                     sheet_reads >= 3
@@ -3418,18 +3441,18 @@ mod tests {
         // Closing takes precedence over sheet detection on the same tick.
         assert_eq!(
             press_window_outcome(
-                true,
-                || false,
+                &[7],
+                |_| false,
                 || panic!("a closed window must return Closed before checking sheet state"),
                 std::time::Duration::from_millis(200),
                 tick,
             ),
-            Some(ErroringPressWindowOutcome::Closed)
+            Some(ErroringPressWindowOutcome::Closed(7))
         );
         assert_eq!(
             press_window_outcome(
-                true,
-                || true,
+                &[7],
+                |_| true,
                 || false,
                 std::time::Duration::from_millis(5),
                 tick,

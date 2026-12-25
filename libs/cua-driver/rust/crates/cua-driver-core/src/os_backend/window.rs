@@ -12,10 +12,7 @@ use crate::{
     security_prompt::PromptInput,
     tool_args::parse_typed_input,
 };
-use cua_driver_contract::{
-    InvokeMenuInput, Platform, SetWindowFrameInput, WINDOW_KIND_PASSIVE_POPUP,
-    WINDOW_KIND_SHARING_INDICATOR,
-};
+use cua_driver_contract::{InvokeMenuInput, Platform, SetWindowFrameInput, WindowKind};
 use serde_json::{json, Value};
 
 pub struct Menu {
@@ -238,9 +235,9 @@ impl WindowList {
             } else {
                 " [off-screen]"
             };
-            let kind = match row["kind"].as_str() {
-                Some(WINDOW_KIND_SHARING_INDICATOR) => " [window-sharing indicator]",
-                Some(WINDOW_KIND_PASSIVE_POPUP) => " [passive popup]",
+            let kind = match WindowKind::from_tag(row["kind"].as_str()) {
+                WindowKind::SharingIndicator => " [window-sharing indicator]",
+                WindowKind::TransientPopup => " [passive popup]",
                 _ => "",
             };
             lines.push(format!(

@@ -73,6 +73,8 @@ pub mod virtual_display;
 #[cfg(target_os = "macos")]
 pub mod window_change_detector;
 #[cfg(target_os = "macos")]
+mod window_kind;
+
 pub mod windows;
 
 use cua_driver_core::tool::ToolRegistry;

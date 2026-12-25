@@ -76,7 +76,7 @@ fn pid_window_target_candidates(pid: i64) -> Vec<WindowTargetCandidate> {
     let enumeration = crate::windows::all_windows_with_space_snapshot();
     let mut windows = enumeration.windows;
     windows.retain(|window| window.pid == pid);
-    crate::windows::retain_ax_reachable(&mut windows, enumeration.current_space_id);
+    crate::window_kind::classify(&mut windows, enumeration.current_space_id.is_some());
     window_target_candidates_for_pid(windows, pid)
 }
 
@@ -102,6 +102,10 @@ fn window_target_candidates_for_pid(
         .into_iter()
         .filter(|window| window.pid == pid)
         .collect();
+    // A popup or an indicator is never what a call without a window means.
+    if windows.iter().any(|window| window.kind.is_target()) {
+        windows.retain(|window| window.kind.is_target());
+    }
     // Only visible windows compete. When none is visible (the app is hidden,
     // its only window is minimized or on another Space) keep them all, so a
     // single real window still resolves and several still refuse.
@@ -143,6 +147,7 @@ mod pid_window_target_tests {
             current_space_id: None,
             on_current_space: None,
             space_ids: None,
+            kind: Default::default(),
         }
     }
 
@@ -193,6 +198,27 @@ mod pid_window_target_tests {
         assert!(matches!(
             resolve_pid_window_target(candidates),
             PidWindowTargetResolution::Resolved(window) if window.window_id == 7
+        ));
+    }
+
+    #[test]
+    fn auxiliary_windows_do_not_make_a_document_ambiguous() {
+        use cua_driver_contract::WindowKind::{ModalOrSheet, SharingIndicator, TransientPopup};
+        let resolve = |kind| {
+            let mut other = window(9, 42);
+            other.kind = kind;
+            let candidates = window_target_candidates_for_pid([other, window(7, 42)], 42);
+            resolve_pid_window_target(candidates)
+        };
+        for kind in [SharingIndicator, TransientPopup] {
+            assert!(matches!(
+                resolve(kind),
+                PidWindowTargetResolution::Resolved(window) if window.window_id == 7
+            ));
+        }
+        assert!(matches!(
+            resolve(ModalOrSheet),
+            PidWindowTargetResolution::Ambiguous(_)
         ));
     }
 

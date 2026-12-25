@@ -274,9 +274,11 @@ impl super::backend::Native {
         // is dropped and used to report "Sent" while the page never moved, but
         // in front the wheel still works and also reaches content the
         // accessibility route cannot reveal (canvas and virtualized pages).
+        let mut pre_scroll_windows = crate::windows::OnScreenWindows::default();
         let use_ax_scroll = !delivery_mode.is_foreground()
             && (crate::browser::is_electron(pid)
-                || (chromium_browser && !wheel_reaches_window(pid, window_id)));
+                || (chromium_browser
+                    && !wheel_reaches_window_in(pid, window_id, &mut pre_scroll_windows)));
         let pre_focus_ptr: Option<usize> = pre_focus_guard.as_ref().map(|g| g.as_ptr());
 
         let gate = Gate {
@@ -290,6 +292,7 @@ impl super::backend::Native {
         // background-safe scroll: no activation, z-order change, or cursor move.
         if matches!(direction, "up" | "down") {
             if let (Some(element_guard), Some(wid)) = (pre_focus_guard.clone(), window_id) {
+                pre_scroll_windows.clear();
                 if let Err(refusal) = gate.admit(BackgroundAction::AxSemantic).await {
                     return refusal;
                 }
@@ -345,6 +348,7 @@ impl super::backend::Native {
             // cached element still belongs to the exact requested window before
             // AXScrollToVisible for every direction, then keep the lease for the
             // stricter pointer revalidation below.
+            pre_scroll_windows.clear();
             if let Err(refusal) = gate.admit(BackgroundAction::AxSemantic).await {
                 return refusal;
             }
@@ -450,6 +454,7 @@ impl super::backend::Native {
                 // delivery. Revalidate the stricter route immediately
                 // before proceeding to wheel dispatch.
                 if !use_ax_scroll {
+                    pre_scroll_windows.clear();
                     if let Err(refusal) = gate.admit(BackgroundAction::WindowPointer).await {
                         return refusal;
                     }
@@ -474,21 +479,28 @@ impl super::backend::Native {
                 .cursor_registry
                 .update_position(&cursor_key, screen_x, screen_y);
 
-            // The cursor glide takes time; if the owner moved the browser out of
-            // the front meanwhile, the wheel would now be dropped.
-            if use_ax_scroll || (chromium_browser && !wheel_reaches_window(pid, window_id)) {
+            // Re-read after admission and cursor animation so a browser moved
+            // out of the front meanwhile is observed fresh, then share that
+            // snapshot into the contiguous detector + focus-guard setup below.
+            pre_scroll_windows.clear();
+            if use_ax_scroll
+                || (chromium_browser
+                    && !wheel_reaches_window_in(pid, window_id, &mut pre_scroll_windows))
+            {
                 let at = Some(aim.screen);
                 return background_reveal_scroll(gate, at, direction, distance).await;
             }
 
             let prior_front = focus_guard::prior_front();
-            let snapshot = WindowChangeDetector::snapshot(prior_front);
+            let snapshot =
+                WindowChangeDetector::snapshot_with_windows(prior_front, &mut pre_scroll_windows);
 
             let fg = delivery_mode.is_foreground() && window_id.is_some();
-            let result = focus_guard::with_focus_suppressed(
+            let result = focus_guard::with_focus_suppressed_with_windows(
                 Some(pid),
                 prior_front,
                 "scroll.CGScrollWheel",
+                pre_scroll_windows,
                 || async move {
                     spawn_blocking(move || -> anyhow::Result<()> {
                         let wheel = || {
@@ -525,6 +537,7 @@ impl super::backend::Native {
             };
         }
 
+        pre_scroll_windows.clear();
         if let Err(refusal) = gate.admit(keyboard_fallback_action()).await {
             return refusal;
         }
@@ -533,7 +546,7 @@ impl super::backend::Native {
         // front meanwhile would drop these keystrokes. Without a point, the
         // accessibility route scrolls at the window's center, so a call that
         // named an element is refused instead (it may sit in another pane).
-        if chromium_browser && !wheel_reaches_window(pid, window_id) {
+        if chromium_browser && !wheel_reaches_window_in(pid, window_id, &mut pre_scroll_windows) {
             return fallback_chromium_left_front(gate, direction, distance).await;
         }
 
@@ -544,15 +557,24 @@ impl super::backend::Native {
             Ok(scope) => scope,
             Err(refusal) => return refusal,
         };
+        let posted_records = key_scope
+            .as_ref()
+            .is_some_and(|scope| scope.posted_records());
+        if posted_records
+            || (pre_scroll_windows.as_deref().is_some()
+                && key_scope.is_some()
+                && crate::input::pointer_toolkit::detect(pid)
+                    == Some(crate::input::pointer_toolkit::PointerReadingToolkit::GdkQuartz))
+        {
+            pre_scroll_windows.clear();
+        }
 
         // Priming key-window records pauses to let the app settle; if a
         // Chrome-family window left the front meanwhile, restore the key scope
         // off the runtime and take the same accessibility fallback.
         if chromium_browser
-            && key_scope
-                .as_ref()
-                .is_some_and(|scope| scope.posted_records())
-            && !wheel_reaches_window(pid, window_id)
+            && posted_records
+            && !wheel_reaches_window_in(pid, window_id, &mut pre_scroll_windows)
         {
             let _ = spawn_blocking(move || drop(key_scope)).await;
             return fallback_chromium_left_front(gate, direction, distance).await;
@@ -567,11 +589,13 @@ impl super::backend::Native {
         // any reflex activations it triggers are caught by both the wildcard
         // snapshot suppressor and the targeted FocusGuard lease.
         let prior_front = focus_guard::prior_front();
-        let snapshot = WindowChangeDetector::snapshot(prior_front);
-        let result = focus_guard::with_focus_suppressed(
+        let snapshot =
+            WindowChangeDetector::snapshot_with_windows(prior_front, &mut pre_scroll_windows);
+        let result = focus_guard::with_focus_suppressed_with_windows(
             Some(pid),
             prior_front,
             "scroll.CGEvent",
+            pre_scroll_windows,
             || async move {
                 spawn_blocking(move || {
                     // Hands the keyboard back when the worker ends.
@@ -627,18 +651,61 @@ impl super::backend::Native {
 /// Whether a wheel event posted to `pid` reaches window `window_id`: the app
 /// is frontmost and the window is its frontmost visible window (Chromium drops
 /// wheel events for every other window). Without a window, the app's front.
-fn wheel_reaches_window(pid: i32, window_id: Option<u32>) -> bool {
+/// Reuses or lazily populates `windows` when a WindowServer snapshot is needed.
+fn wheel_reaches_window_in(
+    pid: i32,
+    window_id: Option<u32>,
+    windows: &mut crate::windows::OnScreenWindows,
+) -> bool {
     let frontmost = crate::apps::frontmost_pid();
     let Some(window_id) = window_id else {
         return frontmost == Some(pid);
     };
-    let mut windows = crate::windows::visible_windows_without_spaces();
-    windows.retain(|window| !crate::cursor::overlay::is_overlay_window(window.window_id));
-    crate::cursor::overlay::target_is_frontmost_visible_window(
-        u64::from(window_id),
+    if frontmost.is_none() {
+        return false;
+    }
+    target_is_frontmost_in_descriptions(
+        windows.get_or_capture(),
+        window_id,
         frontmost,
-        &windows,
+        crate::cursor::overlay::is_overlay_window,
     )
+}
+
+/// Same frontmost-visible check as `cursor::overlay::target_is_frontmost_visible_window`,
+/// evaluated directly over a front-to-back on-screen [`crate::windows::WindowDescription`]
+/// slice (smaller index is frontmost) without building z-index maps or sorting.
+fn target_is_frontmost_in_descriptions(
+    windows: &[crate::windows::WindowDescription],
+    target_wid: u32,
+    frontmost_pid: Option<i32>,
+    is_overlay: impl Fn(u32) -> bool,
+) -> bool {
+    let Some((target_pos, target)) = windows
+        .iter()
+        .enumerate()
+        .find(|(_, window)| window.window_id == target_wid && !is_overlay(window.window_id))
+    else {
+        return false;
+    };
+    if !target.is_on_screen
+        || target.layer != 0
+        || frontmost_pid != Some(target.pid)
+        || target.bounds.width <= 1.0
+        || target.bounds.height <= 1.0
+    {
+        return false;
+    }
+    !windows[..target_pos].iter().any(|window| {
+        if !window.is_on_screen || window.layer != 0 || is_overlay(window.window_id) {
+            return false;
+        }
+        if window.pid != target.pid {
+            crate::windows::overlap_area(&window.bounds, &target.bounds) > 0.0
+        } else {
+            window.bounds.width > 1.0 && window.bounds.height > 1.0
+        }
+    })
 }
 
 async fn fallback_chromium_left_front(gate: Gate, direction: &str, distance: f64) -> ToolResult {
@@ -1751,5 +1818,187 @@ mod tests {
             SessionEndReason::ProcessExit,
         );
         forget_ended_sessions_with_prefix(&prefix);
+    }
+
+    #[test]
+    fn target_is_frontmost_in_descriptions_matches_overlay_helper_and_reuses_cache() {
+        use crate::windows::{WindowBounds, WindowDescription, WindowInfo};
+
+        let make_desc = |id, pid, layer, is_on_screen, x, y, w, h| WindowDescription {
+            window_id: id,
+            pid,
+            app_name: format!("App{id}"),
+            title: String::new(),
+            bounds: WindowBounds {
+                x,
+                y,
+                width: w,
+                height: h,
+            },
+            layer,
+            is_on_screen,
+            alpha: 1.0,
+        };
+        let to_info_layer0 = |descs: &[WindowDescription], overlay_id: u32| -> Vec<WindowInfo> {
+            let mut infos: Vec<WindowInfo> = descs
+                .iter()
+                .filter(|w| w.layer == 0 && w.window_id != overlay_id)
+                .map(|w| WindowInfo {
+                    window_id: w.window_id,
+                    pid: w.pid,
+                    app_name: w.app_name.clone(),
+                    title: w.title.clone(),
+                    bounds: w.bounds.clone(),
+                    layer: w.layer,
+                    z_index: None,
+                    is_on_screen: w.is_on_screen,
+                    current_space_id: None,
+                    on_current_space: None,
+                    space_ids: None,
+                    kind: Default::default(),
+                })
+                .collect();
+            let total = infos.len();
+            for (pos, info) in infos.iter_mut().enumerate() {
+                info.z_index = Some(cua_driver_core::window_target::z_index_from_front_to_back(
+                    total, pos,
+                ));
+            }
+            infos
+        };
+
+        let overlay_id = 900;
+        let cases = [
+            (
+                "frontmost behind overlay, menu, offscreen, non-overlapping foreign, 1x1 helper",
+                vec![
+                    make_desc(overlay_id, 1, 0, true, 0.0, 0.0, 500.0, 500.0),
+                    make_desc(2, 99, 101, true, 0.0, 0.0, 500.0, 500.0),
+                    make_desc(3, 99, 0, false, 0.0, 0.0, 500.0, 500.0),
+                    make_desc(4, 99, 0, true, 600.0, 0.0, 200.0, 200.0),
+                    make_desc(5, 42, 0, true, 0.0, 0.0, 1.0, 1.0),
+                    make_desc(10, 42, 0, true, 0.0, 0.0, 400.0, 300.0),
+                    make_desc(11, 42, 0, true, 0.0, 0.0, 400.0, 300.0),
+                ],
+                10,
+                Some(42),
+                true,
+            ),
+            (
+                "covered by overlapping foreign layer-0 window",
+                vec![
+                    make_desc(4, 99, 0, true, 100.0, 100.0, 100.0, 100.0),
+                    make_desc(10, 42, 0, true, 0.0, 0.0, 400.0, 300.0),
+                ],
+                10,
+                Some(42),
+                false,
+            ),
+            (
+                "behind larger same-pid sibling",
+                vec![
+                    make_desc(11, 42, 0, true, 600.0, 0.0, 200.0, 200.0),
+                    make_desc(10, 42, 0, true, 0.0, 0.0, 400.0, 300.0),
+                ],
+                10,
+                Some(42),
+                false,
+            ),
+            (
+                "non-frontmost app",
+                vec![make_desc(10, 42, 0, true, 0.0, 0.0, 400.0, 300.0)],
+                10,
+                Some(99),
+                false,
+            ),
+            (
+                "1x1 target itself rejected",
+                vec![make_desc(10, 42, 0, true, 0.0, 0.0, 1.0, 1.0)],
+                10,
+                Some(42),
+                false,
+            ),
+            (
+                "target is overlay",
+                vec![
+                    make_desc(overlay_id, 42, 0, true, 0.0, 0.0, 400.0, 300.0),
+                    make_desc(12, 42, 8, true, 0.0, 0.0, 400.0, 300.0),
+                ],
+                overlay_id,
+                Some(42),
+                false,
+            ),
+            (
+                "target is non-layer-0",
+                vec![make_desc(12, 42, 8, true, 0.0, 0.0, 400.0, 300.0)],
+                12,
+                Some(42),
+                false,
+            ),
+            (
+                "target is missing",
+                vec![make_desc(10, 42, 0, true, 0.0, 0.0, 400.0, 300.0)],
+                999,
+                Some(42),
+                false,
+            ),
+            (
+                "no frontmost app",
+                vec![make_desc(10, 42, 0, true, 0.0, 0.0, 400.0, 300.0)],
+                10,
+                None,
+                false,
+            ),
+        ];
+
+        for (label, descs, wid, front, expected) in &cases {
+            let infos = to_info_layer0(descs, overlay_id);
+            let ref_result = crate::cursor::overlay::target_is_frontmost_visible_window(
+                u64::from(*wid),
+                *front,
+                &infos,
+            );
+            let got =
+                target_is_frontmost_in_descriptions(descs, *wid, *front, |id| id == overlay_id);
+            assert_eq!(ref_result, *expected, "{label} (reference)");
+            assert_eq!(got, *expected, "{label} (descriptions)");
+        }
+
+        // Shared OnScreenWindows captures once and recaptures after clear.
+        let mut cache = crate::windows::OnScreenWindows::default();
+        let mut captures = 0usize;
+        let first = target_is_frontmost_in_descriptions(
+            cache.get_or_capture_with(|| {
+                captures += 1;
+                vec![make_desc(10, 42, 0, true, 0.0, 0.0, 400.0, 300.0)]
+            }),
+            10,
+            Some(42),
+            |_| false,
+        );
+        assert!(first);
+        assert!(target_is_frontmost_in_descriptions(
+            cache.get_or_capture_with(|| panic!("must reuse scroll snapshot")),
+            10,
+            Some(42),
+            |_| false,
+        ));
+        assert_eq!(captures, 1);
+
+        cache.clear();
+        let after_clear = target_is_frontmost_in_descriptions(
+            cache.get_or_capture_with(|| {
+                captures += 1;
+                vec![
+                    make_desc(4, 99, 0, true, 0.0, 0.0, 400.0, 300.0),
+                    make_desc(10, 42, 0, true, 0.0, 0.0, 400.0, 300.0),
+                ]
+            }),
+            10,
+            Some(42),
+            |_| false,
+        );
+        assert!(!after_clear);
+        assert_eq!(captures, 2);
     }
 }

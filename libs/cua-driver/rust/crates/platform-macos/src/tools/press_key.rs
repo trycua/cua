@@ -187,12 +187,13 @@ fn popup_key_refusal(
     element_index: Option<usize>,
     element_ptr: Option<usize>,
     doing: &str,
+    windows: Option<&mut crate::windows::OnScreenWindows>,
 ) -> Option<ToolResult> {
     let owned = addressed_or_focused(pid, Some(window_id), element_ptr)?;
     let element = *owned;
     (unsafe { copy_string_attr(element, "AXRole") }.as_deref() == Some("AXPopUpButton")
         && !super::set_value::popup_menu_is_open(element)
-        && crate::key_focus_guard::menu_open_would_raise(pid, window_id))
+        && crate::key_focus_guard::menu_open_would_raise_with_windows(pid, window_id, windows))
     .then(|| {
         let current = unsafe { copy_string_attr(element, "AXValue") }.unwrap_or_default();
         let label = super::menu_raise::label(element);
@@ -209,6 +210,14 @@ fn popup_key_refusal(
             Some(&current),
         )
     })
+}
+
+fn should_clear_after_gate(
+    has_snapshot: bool,
+    elapsed: std::time::Duration,
+    policy: cua_driver_core::background_retry::RetryPolicy,
+) -> bool {
+    has_snapshot && elapsed >= policy.unproven_pause.min(policy.unresponsive_pause)
 }
 
 fn should_route_background_menu_equivalent(
@@ -377,6 +386,7 @@ impl super::backend::Native {
             }
         }
         let pre_focus_ptr: Option<usize> = pre_focus_guard.as_ref().map(|g| g.as_ptr());
+        let mut pre_key_windows = crate::windows::OnScreenWindows::default();
 
         // An arrow, Space or Return on a closed popup button opens its menu,
         // and in a window another app covers that raises the window above the
@@ -387,20 +397,25 @@ impl super::backend::Native {
             if key_may_open_background_popup(fg, point.is_some(), &key, &modifier_refs) {
                 let target = pre_focus_guard.clone();
                 let doing = format!("pressing \"{display_key}\"");
-                let refusal = spawn_blocking(move || {
-                    popup_key_refusal(
+                let mut windows = std::mem::take(&mut pre_key_windows);
+                let outcome = spawn_blocking(move || {
+                    let refusal = popup_key_refusal(
                         pid,
                         wid,
                         element_index,
                         target.as_ref().map(|guard| guard.as_ptr()),
                         &doing,
-                    )
+                        Some(&mut windows),
+                    );
+                    (refusal, windows)
                 })
                 .await
-                .ok()
-                .flatten();
-                if let Some(refusal) = refusal {
-                    return refusal;
+                .ok();
+                if let Some((refusal, windows)) = outcome {
+                    if let Some(refusal) = refusal {
+                        return refusal;
+                    }
+                    pre_key_windows = windows;
                 }
             }
         }
@@ -414,6 +429,12 @@ impl super::backend::Native {
         let mut key_scope: Option<crate::input::skylight::WindowKeyScope> = None;
         if should_route_background_menu_equivalent(fg, locked_input, window_id) {
             if let Some(wid) = window_id {
+                if super::menu_equivalent::Combo::parse(&modifiers, &key).is_some() {
+                    // Menu-equivalent lookup walks AX menus and may acquire a
+                    // key scope or run focus_by_pixel; discard any earlier
+                    // snapshot before entering it.
+                    pre_key_windows.clear();
+                }
                 let chord_display = super::menu_equivalent::format_chord_display(&modifiers, &key);
                 match super::menu_equivalent::try_run_background_menu_equivalent(
                     super::menu_equivalent::BackgroundMenuTarget {
@@ -446,6 +467,9 @@ impl super::backend::Native {
                         return result;
                     }
                     super::menu_equivalent::BackgroundMenuDispatch::FallThrough(scope) => {
+                        if scope.is_some() {
+                            pre_key_windows.clear();
+                        }
                         key_scope = scope;
                     }
                 }
@@ -460,6 +484,7 @@ impl super::backend::Native {
         // including the px focus click. delivery_mode:"foreground" stays the
         // caller's explicit last resort and is not gated here.
         if !fg && point.is_none() && element_index.is_none() && is_paste_combo(&modifiers, &key) {
+            pre_key_windows.clear();
             if let Some(wid) = window_id {
                 let chrome = spawn_blocking(move || {
                     super::type_text::is_browser_pid(pid)
@@ -484,15 +509,30 @@ impl super::backend::Native {
 
         let under_lock = match window_id.filter(|_| !fg) {
             Some(wid) => {
+                let gate_started = std::time::Instant::now();
                 let action = super::window_keyboard_action(
                     cua_driver_core::background_input::BackgroundAction::GenericKey,
                 );
-                match super::gate_background_keys(pid, wid, pre_focus_ptr, action, locked_input)
-                    .await
+                let admitted = match super::gate_background_keys(
+                    pid,
+                    wid,
+                    pre_focus_ptr,
+                    action,
+                    locked_input,
+                )
+                .await
                 {
                     Ok(under_lock) => under_lock,
                     Err(refusal) => return refusal,
+                };
+                if should_clear_after_gate(
+                    pre_key_windows.as_deref().is_some(),
+                    gate_started.elapsed(),
+                    cua_driver_core::background_retry::RetryPolicy::DEFAULT,
+                ) {
+                    pre_key_windows.clear();
                 }
+                admitted
             }
             None => false,
         };
@@ -507,6 +547,15 @@ impl super::backend::Native {
                 Err(refusal) => return refusal,
             },
         };
+        if pre_key_windows.as_deref().is_some()
+            && _key_scope.as_ref().is_some_and(|scope| {
+                scope.posted_records()
+                    || crate::input::pointer_toolkit::detect(pid)
+                        == Some(crate::input::pointer_toolkit::PointerReadingToolkit::GdkQuartz)
+            })
+        {
+            pre_key_windows.clear();
+        }
 
         if let (true, Some(wid), Some(_)) = (under_lock, window_id, point) {
             return super::locked_pixel_refusal(pid, wid);
@@ -517,6 +566,7 @@ impl super::backend::Native {
         // plain background path (the focus-click already handled fronting if fg).
         let px_focus = point.is_some();
         if let Some(point) = point {
+            pre_key_windows.clear();
             if let Err(e) = super::focus_by_pixel(
                 &self.state,
                 cua_driver_core::os_backend::FocusClick {
@@ -539,6 +589,7 @@ impl super::backend::Native {
         // snapshotting windows, or entering foreground HID activation so a
         // closed window fails fast instead of waiting on focus settle.
         if fg && !px_focus {
+            pre_key_windows.clear();
             if let Some(wid) = window_id {
                 match spawn_blocking(move || {
                     crate::input::skylight::check_window_owner(pid as libc::pid_t, wid)
@@ -578,13 +629,15 @@ impl super::backend::Native {
         // so any reflex activations it triggers are caught by both the
         // wildcard snapshot suppressor and the targeted FocusGuard lease.
         let prior_front = focus_guard::prior_front();
-        let snapshot = WindowChangeDetector::snapshot(prior_front);
+        let snapshot =
+            WindowChangeDetector::snapshot_with_windows(prior_front, &mut pre_key_windows);
         let prompt = call.prompt;
 
-        let result = focus_guard::with_focus_suppressed(
+        let result = focus_guard::with_focus_suppressed_with_windows(
             (!fg).then_some(pid),
             prior_front,
             "press_key.CGEvent",
+            pre_key_windows,
             || async move {
                 spawn_blocking(move || {
                     let pre_focus_ptr = pre_focus_guard.as_ref().map(|guard| guard.as_ptr());
@@ -1061,5 +1114,78 @@ mod tests {
         assert_eq!(mismatch_structured["code"], "window_pid_mismatch");
         assert_eq!(mismatch_structured["owner_pid"], 99);
         assert_eq!(mismatch_structured["window_id"], 122);
+    }
+
+    #[test]
+    fn pre_key_snapshot_gate_clear_and_popup_reuse() {
+        use cua_driver_core::background_retry::RetryPolicy;
+        use std::time::Duration;
+
+        let policy = RetryPolicy {
+            unproven_regathers: 3,
+            unproven_pause: Duration::from_millis(100),
+            unresponsive_budget: Duration::from_millis(5_000),
+            unresponsive_pause: Duration::from_millis(250),
+        };
+        assert!(!should_clear_after_gate(
+            false,
+            Duration::from_millis(500),
+            policy
+        ));
+        assert!(!should_clear_after_gate(
+            true,
+            Duration::from_millis(99),
+            policy
+        ));
+        assert!(should_clear_after_gate(
+            true,
+            Duration::from_millis(100),
+            policy
+        ));
+        assert!(should_clear_after_gate(
+            true,
+            Duration::from_millis(250),
+            policy
+        ));
+
+        let make_desc = |window_id, pid| crate::windows::WindowDescription {
+            window_id,
+            pid,
+            app_name: "App".into(),
+            title: "Win".into(),
+            bounds: crate::windows::WindowBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 400.0,
+                height: 300.0,
+            },
+            layer: 0,
+            is_on_screen: true,
+            alpha: 1.0,
+        };
+        let mut cache = crate::windows::OnScreenWindows::default();
+        let mut captures = 0usize;
+        let first = cache.get_or_capture_with(|| {
+            captures += 1;
+            vec![make_desc(1, 10), make_desc(2, 42)]
+        });
+        assert!(crate::key_focus_guard::window_below_another_app_descriptions(first, 42, 2));
+        let reused = cache.as_deref().expect("cached");
+        assert!(!crate::key_focus_guard::target_above_front_descriptions(
+            reused, 42, 10
+        ));
+        assert_eq!(captures, 1);
+
+        // Clearing across a mutating boundary or gate retry forces a fresh read.
+        cache.clear();
+        assert!(cache.as_deref().is_none());
+        let refreshed = cache.get_or_capture_with(|| {
+            captures += 1;
+            vec![make_desc(2, 42), make_desc(1, 10)]
+        });
+        assert!(crate::key_focus_guard::target_above_front_descriptions(
+            refreshed, 42, 10
+        ));
+        assert_eq!(captures, 2);
     }
 }

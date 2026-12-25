@@ -813,22 +813,6 @@ impl BackgroundPixelFocus {
     /// raising or restacking it. Chromium gates and remote-HID proxies such as
     /// iPhone Mirroring require that. The focus record can disturb overlay
     /// ordering, so the agent cursor is pinned above the window again.
-    pub(super) async fn enter(
-        undo: cua_driver_core::desktop_state::UndoWatch,
-        (pid, wid): (i32, u32),
-        prior_front: Option<i32>,
-        cursor_key: &str,
-    ) -> Result<Self, ToolResult> {
-        Self::enter_with_windows(
-            undo,
-            (pid, wid),
-            prior_front,
-            cursor_key,
-            crate::windows::OnScreenWindows::default(),
-        )
-        .await
-    }
-
     pub(super) async fn enter_with_windows(
         undo: cua_driver_core::desktop_state::UndoWatch,
         (pid, wid): (i32, u32),

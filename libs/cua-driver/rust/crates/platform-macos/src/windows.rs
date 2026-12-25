@@ -241,21 +241,6 @@ fn has_listed_on_screen_window(windows: &[WindowDescription], pid: i32) -> bool 
     })
 }
 
-/// On-screen windows of every app on every layer, front to back, without the
-/// Space snapshot. Use this, not [`all_windows_any_layer`], to compare two
-/// apps' window order: the all-windows list (off-screen windows included) did
-/// not follow a raise in Bench v2 (a Chromium window raised over the user's
-/// window still read as behind it), while the on-screen list does.
-pub(crate) fn on_screen_windows_any_layer() -> Vec<WindowInfo> {
-    enumerate_windows(
-        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
-        LayerFilter::AnyLayer,
-        None,
-        false,
-    )
-    .windows
-}
-
 /// The popup or menu of `pid` drawn over `target` at screen point `(x, y)`,
 /// if one is.
 ///

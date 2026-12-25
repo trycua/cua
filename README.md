@@ -154,7 +154,7 @@ https://github.com/user-attachments/assets/a2ccc86b-10d0-48c0-bee6-7ae652ba1c59
 curl -fsSL https://cua.ai/install.sh | sh
 ```
 
-On macOS the installer selects the Cua Spaces app by default and adds the `cua` CLI. You can also [download the signed `.dmg`](https://github.com/trycua/cua/releases/download/cua-spaces-v0.9.4/cua-spaces-v0.9.4-darwin-universal.dmg), or get the `.pkg` from the [Cua Spaces 0.9.4 release](https://github.com/trycua/cua/releases/tag/cua-spaces-v0.9.4).
+On macOS the installer selects the Cua Spaces app by default and adds the `cua` CLI. You can also download the signed `.dmg` or `.pkg` from the latest [Cua Spaces release](https://github.com/trycua/cua/releases?q=cua-spaces-v).
 
 Cua Spaces is free to use on your own computers and is in maintenance mode (no new feature development). See [pricing](https://cua.ai/pricing) for hosted relay limits. The app is source-available under [FSL-1.1-MIT](#licensing).
 

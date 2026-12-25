@@ -4388,8 +4388,10 @@ fn run_permissions_grant() {
 /// surfaces never disagree on which release is "latest".
 ///
 /// Exit codes (mirror `brew outdated` / `npm outdated`):
-///   * `0` — the check itself succeeded (regardless of `update_available`)
-///   * `1` — the check failed (network down, parse error, GitHub 5xx)
+///   * `0` — a latest version is known (regardless of `update_available`),
+///     including a cached one reported together with a lookup `error`
+///   * `1` — the check failed (network down, parse error, GitHub 5xx) and no
+///     cached version could stand in
 ///
 /// We deliberately do NOT use a non-zero exit to mean "outdated" — that
 /// would conflict with every shell script's "non-zero means error"
@@ -4410,15 +4412,21 @@ fn print_check_update_state(state: crate::version_check::UpdateState, json: bool
     } else {
         println!("Current: {}", state.current_version);
         match (&state.latest_version, &state.error) {
-            (Some(latest), _) => {
-                println!("Latest:  {latest}");
+            (Some(latest), error) => {
+                if let Some(err) = error {
+                    println!("Latest:  {latest} (cached)");
+                    println!();
+                    println!("Could not check for updates: {err}");
+                } else {
+                    println!("Latest:  {latest}");
+                }
                 if state.update_available {
                     println!();
                     println!("Update available. Run `cua-driver update --apply` to install.");
                     if let Some(url) = &state.release_notes_url {
                         println!("Release notes: {url}");
                     }
-                } else {
+                } else if error.is_none() {
                     println!();
                     println!("You're on the latest release.");
                 }

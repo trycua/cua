@@ -18,7 +18,6 @@
 
 use cua_driver_core::image_defaults::{ImageDefaults, ImageFormat};
 use std::sync::Mutex;
-use std::time::Instant;
 
 /// Which CLI command was requested.
 pub enum Command {
@@ -304,64 +303,24 @@ fn serve_only_authorization_flag(args: &[String]) -> Option<&'static str> {
     })
 }
 
-// Arm before parsing so validation failures and early exits have the same
-// completion path as a normal return. Never keep the command's JSON here.
-struct FiniteCommand {
-    name: &'static str,
-    tool: Option<String>,
-    computer_action: bool,
-    operation: &'static str,
-    client: &'static str,
-    started: Instant,
-}
-
-impl FiniteCommand {
-    fn from_args(args: &[String]) -> Option<Self> {
-        if prints_help_or_version(args) {
-            return None;
-        }
-        let positionals = positional_args(args);
-        let verb = *positionals.first()?;
-        let name = finite_command_name(verb)?;
-        let subcommand = positionals.get(1).copied();
-        let tool = match (name, verb) {
-            ("call", "call") => subcommand.map(crate::telemetry::fixed_tool_name),
-            ("call", "cursor") => Some(<cua_driver_contract::SetAgentCursorInput as cua_driver_contract::ToolInput>::TOOL_NAME.to_owned()),
-            ("call", tool) => Some(crate::telemetry::fixed_tool_name(tool)),
-            _ => None,
-        };
-        Some(Self {
-            name,
-            computer_action: tool
-                .as_deref()
-                .is_some_and(cua_driver_core::server::is_computer_action),
-            tool,
-            operation: finite_operation(name, subcommand, args),
-            client: if name == "mcp_config" {
-                finite_client_kind(args)
-            } else {
-                "not_applicable"
-            },
-            started: Instant::now(),
-        })
+/// The finite command in argv, as the closed name telemetry counts. Neither
+/// the tool of a `call` nor any argument is looked at.
+fn finite_command(args: &[String]) -> Option<&'static str> {
+    if prints_help_or_version(args) {
+        return None;
     }
+    finite_command_name(positional_args(args).first().copied()?)
 }
 
-static FINITE: Mutex<Option<FiniteCommand>> = Mutex::new(None);
+// Armed before parsing so validation failures and early exits have the same
+// completion path as a normal return.
+static FINITE: Mutex<Option<&'static str>> = Mutex::new(None);
 
 /// Consume the observation once, including when a closed pipe ends a command.
 pub fn complete(code: i32) -> bool {
     let command = FINITE.lock().unwrap_or_else(|p| p.into_inner()).take();
     let Some(command) = command else { return false };
-    crate::telemetry::record_cli_completed(
-        command.name,
-        command.tool.as_deref(),
-        command.computer_action,
-        command.operation,
-        command.client,
-        code,
-        command.started.elapsed(),
-    );
+    crate::telemetry::record_cli_completed(command, code);
     true
 }
 
@@ -439,59 +398,6 @@ fn finite_command_name(verb: &str) -> Option<&'static str> {
         "config" => "config",
         _ => "call",
     })
-}
-
-/// Return the bounded sub-operation for a finite command. This classifier
-/// reads only the command verb, a reviewed subcommand, and the presence of
-/// `--apply`; arbitrary values never leave this function.
-fn finite_operation(command: &str, subcommand: Option<&str>, args: &[String]) -> &'static str {
-    let value = match command {
-        "update" if args.iter().any(|arg| arg == "--apply") => "apply",
-        "update" => "check_only",
-        "config" => subcommand.unwrap_or("show"),
-        "extension" | "sessions" => subcommand.unwrap_or("list"),
-        "recording" | "permissions" | "skills" | "kwin_capture" | "channel" => {
-            subcommand.unwrap_or("status")
-        }
-        _ => subcommand.unwrap_or(""),
-    };
-    // Use the same closed vocabulary on both sides of the worker handoff.
-    match (command, value) {
-        ("sessions", "list") => "list",
-        ("channel", "status") => "status",
-        ("channel", "set") => "set",
-        ("perception", "parse") => "parse",
-        ("sessions" | "channel" | "perception", _) => "other",
-        _ => crate::telemetry::fixed_cli_operation(command, value),
-    }
-}
-
-/// Return the configured MCP client as a closed category. Raw `--client`
-/// values are mapped to `other` before the detached worker is spawned.
-fn finite_client_kind(args: &[String]) -> &'static str {
-    let value = args
-        .iter()
-        .position(|arg| arg == "--client")
-        .and_then(|index| args.get(index + 1))
-        .map(String::as_str)
-        .unwrap_or("");
-    match value {
-        "" => "generic",
-        "claude" | "claude-code" => "claude_code",
-        "codex" => "codex",
-        "cursor" => "cursor",
-        "openclaw" => "openclaw",
-        "opencode" => "opencode",
-        "hermes" => "hermes",
-        "pi" => "pi",
-        "prime-agent" => "prime_agent",
-        "antigravity" | "gemini" => "antigravity",
-        "qwen" | "qwen-code" => "qwen_code",
-        "droid" | "factory" => "factory_droid",
-        "zcode" => "zcode",
-        "deepseek-harness" => "deepseek_harness",
-        _ => "other",
-    }
 }
 
 const LIVE_USAGE: &str = "Usage: cua-driver mcp --pid PID [--foreground] [--image-format png|jpeg] [--image-quality 1..95]\n       cua-driver live --pid PID [--foreground] [--image-format png|jpeg] [--image-quality 1..95]\nLive MCP for one authorized process: a single computer tool. Authorizes observation of all visible windows of this process and allows window actions subject to Driver policy. Default delivery is background. --foreground permits focus changes, real pointer movement and screen crops that can include content over the window.";
@@ -644,7 +550,7 @@ pub fn parse_command() -> Command {
 
     crate::broken_pipe::install_for_finite_command(&args);
     if !crate::telemetry::is_wrapped_cli_child() {
-        if let Some(command) = FiniteCommand::from_args(&args) {
+        if let Some(command) = finite_command(&args) {
             *FINITE.lock().unwrap_or_else(|p| p.into_inner()) = Some(command);
         }
     }
@@ -2746,36 +2652,37 @@ pub fn run_mcp_config(client: Option<&str>, no_skills: bool) {
     }
 }
 
-/// Invoke a tool through the required running daemon. Prints result to stdout
-/// on success and stderr on failure. Exits non-zero when the daemon is absent,
-/// unreachable, or the tool returns an error.
-/// When `screenshot_out_file` is provided, image content is written there
-/// instead of emitted as base64 on stdout.
-///
-/// `socket` — override the daemon socket path (from --socket flag).
-fn ensure_compatible_daemon(socket_path: &str) -> Result<(), String> {
-    let driver = cua_driver_sdk::CuaDriver::connect(Some(socket_path.to_owned()))
-        .map_err(|error| error.to_string())?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| format!("create compatibility runtime: {error}"))?;
-    runtime
-        .block_on(driver.metadata())
-        .map(|_| ())
-        .map_err(|error| error.to_string())
+/// Why no command can be sent to `socket_path`, or `None` when a daemon that
+/// speaks this CLI's contract serves it. One small exchange answers both.
+fn daemon_problem(socket_path: &str, not_running: impl FnOnce() -> String) -> Option<String> {
+    use crate::serve::{send_request, DaemonRequest, DaemonResponse};
+    // Opening a pipe that has no instance retries for seconds, so look for
+    // one first without consuming it.
+    if cfg!(windows) && !crate::serve::is_daemon_listening(socket_path) {
+        return Some(not_running());
+    }
+    let reply = send_request(socket_path, &DaemonRequest::metadata());
+    if cfg!(not(windows)) && reply.is_err() {
+        return Some(not_running());
+    }
+    cua_driver_sdk::check_daemon_metadata(
+        socket_path,
+        reply.and_then(DaemonResponse::into_metadata),
+    )
+    .err()
+    .map(|error| format!("Cua Driver daemon on {socket_path} is incompatible: {error}"))
 }
 
-fn require_compatible_daemon(socket_path: &str) {
-    if let Err(error) = ensure_compatible_daemon(socket_path) {
-        eprintln!("Cua Driver daemon on {socket_path} is incompatible: {error}");
+fn require_daemon(socket_path: &str, not_running: impl FnOnce() -> String) {
+    if let Some(problem) = daemon_problem(socket_path, not_running) {
+        eprintln!("{problem}");
         exit(1);
     }
 }
 
 #[cfg(all(test, unix))]
 mod daemon_compatibility_tests {
-    use super::ensure_compatible_daemon;
+    use super::daemon_problem;
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
 
@@ -2804,8 +2711,80 @@ mod daemon_compatibility_tests {
             .unwrap();
         });
 
-        let error = ensure_compatible_daemon(socket.to_str().unwrap()).unwrap_err();
-        assert!(error.contains("incompatible daemon"), "{error}");
+        let path = socket.to_str().unwrap();
+        let error = daemon_problem(path, || unreachable!("a daemon answered")).unwrap();
+        assert!(
+            error.starts_with(&format!(
+                "Cua Driver daemon on {path} is incompatible: invalid daemon response: \
+                 incompatible daemon: contract version incompatible-test-contract"
+            )),
+            "{error}"
+        );
+        server.join().unwrap();
+    }
+
+    /// Answer each connection in turn with one line, and return the methods asked.
+    fn daemon_answering(replies: Vec<String>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        let directory = cua_driver_testkit::socket_tempdir().unwrap();
+        let socket = directory.path().join("driver.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let path = socket.to_str().unwrap().to_owned();
+        let server = std::thread::spawn(move || {
+            let _directory = directory;
+            replies
+                .into_iter()
+                .map(|reply| {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut line = String::new();
+                    BufReader::new(stream.try_clone().unwrap())
+                        .read_line(&mut line)
+                        .unwrap();
+                    writeln!(stream, "{reply}").unwrap();
+                    let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                    request["method"].as_str().unwrap().to_owned()
+                })
+                .collect()
+        });
+        (path, server)
+    }
+
+    #[test]
+    fn a_compatible_daemon_is_accepted_after_one_small_exchange() {
+        let metadata = cua_driver_core::daemon::current_daemon_metadata();
+        let reply = serde_json::json!({"ok": true, "result": metadata}).to_string();
+        let (path, server) = daemon_answering(vec![reply]);
+        assert_eq!(daemon_problem(&path, || "absent".into()), None);
+        // Never `list`, which serializes every tool schema.
+        assert_eq!(server.join().unwrap(), ["metadata"]);
+    }
+
+    #[test]
+    fn a_missing_or_silent_daemon_reads_as_not_running() {
+        let directory = cua_driver_testkit::socket_tempdir().unwrap();
+        let nothing = directory.path().join("nothing.sock");
+        assert_eq!(
+            daemon_problem(nothing.to_str().unwrap(), || "absent".into()).as_deref(),
+            Some("absent")
+        );
+        let (path, server) = daemon_answering(vec!["not a daemon".into()]);
+        assert_eq!(
+            daemon_problem(&path, || "absent".into()).as_deref(),
+            Some("absent")
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_daemon_that_refuses_the_handshake_is_incompatible_not_missing() {
+        let reply = r#"{"ok":false,"error":"unknown method","exit_code":64}"#;
+        let (path, server) = daemon_answering(vec![reply.into()]);
+        assert_eq!(
+            daemon_problem(&path, || "absent".into()),
+            Some(format!(
+                "Cua Driver daemon on {path} is incompatible: daemon transport error on {path}: \
+                 daemon metadata request failed: unknown method"
+            ))
+        );
         server.join().unwrap();
     }
 }
@@ -2919,6 +2898,13 @@ fn legacy_call(
     response
 }
 
+/// Invoke a tool through the required running daemon. Prints result to stdout
+/// on success and stderr on failure. Exits non-zero when the daemon is absent,
+/// unreachable, or the tool returns an error.
+/// When `screenshot_out_file` is provided, image content is written there
+/// instead of emitted as base64 on stdout.
+///
+/// `socket_override` — override the daemon socket path (from --socket flag).
 pub fn run_call(
     tool: &str,
     json_args: Option<serde_json::Value>,
@@ -2935,15 +2921,13 @@ pub fn run_call(
     // route directly to that path and skip the platform default. Used by
     // integration tests to drive a tempfile-socketed daemon.
     let socket_path = socket_override.unwrap_or_else(crate::serve::default_socket_path);
-    if !crate::serve::is_daemon_listening(&socket_path) {
-        eprintln!(
+    require_daemon(&socket_path, || {
+        format!(
             "Cua Driver daemon is not running on {socket_path}. \
              `call` does not start it automatically.\n{}",
             daemon_start_hint(&socket_path)
-        );
-        exit(1);
-    }
-    require_compatible_daemon(&socket_path);
+        )
+    });
 
     {
         let mut args_for_daemon = json_args
@@ -3095,14 +3079,12 @@ pub fn run_recording_cmd(subcommand: &str, args: &[String], socket: Option<&str>
         .map(str::to_owned)
         .unwrap_or_else(crate::serve::default_socket_path);
 
-    if !crate::serve::is_daemon_listening(&socket_path) {
-        eprintln!(
+    require_daemon(&socket_path, || {
+        format!(
             "Cua Driver daemon is not running.\n{}",
             daemon_start_hint(&socket_path)
-        );
-        exit(1);
-    }
-    require_compatible_daemon(&socket_path);
+        )
+    });
 
     match subcommand {
         "start" => {
@@ -5742,14 +5724,12 @@ pub fn run_config_cmd(
         .map(str::to_owned)
         .unwrap_or_else(crate::serve::default_socket_path);
 
-    if !crate::serve::is_daemon_listening(&socket_path) {
-        eprintln!(
+    require_daemon(&socket_path, || {
+        format!(
             "Cua Driver daemon is not running on {socket_path}.\n{}",
             daemon_start_hint(&socket_path)
-        );
-        exit(1);
-    }
-    require_compatible_daemon(&socket_path);
+        )
+    });
 
     let call = |tool: &str, args: serde_json::Value| -> serde_json::Value {
         let req = crate::serve::DaemonRequest {
@@ -6306,7 +6286,7 @@ mod tests {
         for name in &help {
             let args = vec![name.clone()];
             assert!(
-                super::FiniteCommand::from_args(&args).is_some()
+                super::finite_command(&args).is_some()
                     || matches!(name.as_str(), "mcp" | "serve" | "telemetry"),
                 "{name} is not dispatched"
             );
@@ -6347,9 +6327,7 @@ mod tests {
                 }
             })
         );
-        let command = FiniteCommand::from_args(&argv).unwrap();
-        assert_eq!(command.name, "call");
-        assert_eq!(command.tool.as_deref(), Some("set_agent_cursor"));
+        assert_eq!(finite_command(&argv), Some("call"));
         let parsed: cua_driver_contract::SetAgentCursorInput =
             serde_json::from_value(cursor_motion_args(&argv).unwrap()).unwrap();
         assert_eq!(
@@ -7043,126 +7021,28 @@ mod tests {
     }
 
     #[test]
-    fn finite_call_tool_extraction_supports_subcommand_and_legacy_forms() {
-        assert_eq!(
-            FiniteCommand::from_args(&args(&["call", "click", r#"{\"x\":1}"#]))
-                .unwrap()
-                .tool,
-            Some("click".into())
-        );
-        assert_eq!(
-            FiniteCommand::from_args(&args(&["--socket", "/tmp/test", "click", "{}"]))
-                .unwrap()
-                .tool,
-            Some("click".into())
-        );
-    }
-
-    #[test]
-    fn finite_call_tool_extraction_ignores_non_call_commands() {
-        assert_eq!(
-            FiniteCommand::from_args(&args(&["describe", "click"]))
-                .unwrap()
-                .tool,
-            None
-        );
-        for command in ["mcp", "serve", "live", "--help", "--version", "telemetry"] {
-            assert!(FiniteCommand::from_args(&args(&[command])).is_none());
+    fn a_finite_command_is_named_without_its_tool_or_arguments() {
+        for (argv, name) in [
+            (&["call", "click", r#"{"x":1}"#][..], Some("call")),
+            (&["--socket", "/tmp/test", "click", "{}"], Some("call")),
+            (&["call", "private input"], Some("call")),
+            (&["private input"], Some("call")),
+            (&["describe", "click"], Some("describe")),
+            (&["recording", "start", "/private/path"], Some("recording")),
+            (
+                &["mcp-config", "--client", "/private/client"],
+                Some("mcp_config"),
+            ),
+            (&["mcp"], None),
+            (&["serve"], None),
+            (&["live"], None),
+            (&["telemetry"], None),
+            (&["--help"], None),
+            (&["--version"], None),
+            (&["call", "click", "--help"], None),
+        ] {
+            assert_eq!(finite_command(&args(argv)), name, "{argv:?}");
         }
-    }
-
-    #[test]
-    fn finite_computer_action_discards_arguments_after_fixed_classification() {
-        let computer_action =
-            |argv: &[String]| FiniteCommand::from_args(argv).unwrap().computer_action;
-        let unknown = FiniteCommand::from_args(&args(&["call", "private input"])).unwrap();
-        assert_eq!(unknown.tool.as_deref(), Some("other"));
-        assert!(!unknown.computer_action);
-        assert!(computer_action(&args(&[
-            "call",
-            "click",
-            r#"{"x":1,"private":"discarded"}"#,
-        ])));
-        assert!(computer_action(&args(&[
-            "call",
-            "browser_cdp",
-            r#"{"method":"Input.insertText","params":{"text":"private"}}"#,
-        ])));
-        assert!(!computer_action(&args(&[
-            "call",
-            "get_window_state",
-            "not-json"
-        ])));
-    }
-
-    #[test]
-    fn finite_operations_are_closed_and_ignore_values() {
-        let operation = |argv: &[String]| FiniteCommand::from_args(argv).unwrap().operation;
-        assert_eq!(
-            operation(&args(&["recording", "start", "/private/path"])),
-            "start"
-        );
-        assert_eq!(
-            operation(&args(&["config", "set", "private.key", "private-value"])),
-            "set"
-        );
-        assert_eq!(operation(&args(&["skills"])), "status");
-        assert_eq!(operation(&args(&["sessions"])), "list");
-        assert_eq!(operation(&args(&["sessions", "private-value"])), "other");
-        assert_eq!(operation(&args(&["update", "--apply"])), "apply");
-        assert_eq!(operation(&args(&["update"])), "check_only");
-        assert_eq!(operation(&args(&["channel"])), "status");
-        assert_eq!(
-            operation(&args(&["channel", "set", "private-value"])),
-            "set"
-        );
-        assert_eq!(
-            operation(&args(&["doctor", "private-value"])),
-            "not_applicable"
-        );
-        assert_eq!(operation(&args(&["recording", "private-value"])), "other");
-        assert_eq!(
-            operation(&args(&[
-                "permissions",
-                "vnc",
-                "click",
-                "1",
-                "2",
-                "--label",
-                "private-value"
-            ])),
-            "vnc"
-        );
-    }
-
-    #[test]
-    fn finite_mcp_config_clients_are_closed_before_worker_handoff() {
-        let client = |argv: &[String]| FiniteCommand::from_args(argv).unwrap().client;
-        assert_eq!(client(&args(&["mcp-config"])), "generic");
-        assert_eq!(
-            client(&args(&["mcp-config", "--client", "claude-code"])),
-            "claude_code"
-        );
-        assert_eq!(
-            client(&args(&["mcp-config", "--client", "antigravity"])),
-            "antigravity"
-        );
-        assert_eq!(
-            client(&args(&["mcp-config", "--client", "prime-agent"])),
-            "prime_agent"
-        );
-        assert_eq!(
-            client(&args(&["mcp-config", "--client", "deepseek-harness"])),
-            "deepseek_harness"
-        );
-        assert_eq!(
-            client(&args(&["mcp-config", "--client", "/private/client"])),
-            "other"
-        );
-        assert_eq!(
-            client(&args(&["doctor", "--client", "claude"])),
-            "not_applicable"
-        );
     }
 
     #[test]

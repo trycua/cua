@@ -2219,16 +2219,7 @@ pub(crate) fn run_update_event_worker_if_requested() -> bool {
 
 /// Record a finite CLI command in the local daily rollup without spawning a
 /// detached child process or issuing a per-call HTTP request.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn record_cli_completed(
-    command: &'static str,
-    _tool_name: Option<&str>,
-    _computer_action: bool,
-    _operation: &str,
-    _client_kind: &str,
-    exit_code: i32,
-    _elapsed: Duration,
-) {
+pub(crate) fn record_cli_completed(command: &'static str, exit_code: i32) {
     let command = fixed_cli_command(command);
     let is_error = exit_code != 0;
     record_rollup(Transport::Cli, |counts| {
@@ -2287,91 +2278,6 @@ pub(crate) fn fixed_tool_name(tool_name: &str) -> String {
         // arbitrary argv can reach this branch only when it matches that
         // compile-time registry vocabulary exactly.
         tool_name.to_owned()
-    }
-}
-
-pub(crate) fn fixed_cli_operation(command: &str, operation: &str) -> &'static str {
-    match command {
-        "recording" => match operation {
-            "start" => "start",
-            "stop" => "stop",
-            "status" => "status",
-            "render" => "render",
-            _ => "other",
-        },
-        "permissions" => match operation {
-            "status" => "status",
-            "grant" => "grant",
-            "vnc" => "vnc",
-            _ => "other",
-        },
-        "config" => match operation {
-            "show" => "show",
-            "get" => "get",
-            "set" => "set",
-            "reset" => "reset",
-            _ => "other",
-        },
-        "autostart" => match operation {
-            "enable" => "enable",
-            "disable" => "disable",
-            "status" => "status",
-            "kick" => "kick",
-            _ => "other",
-        },
-        "kwin_capture" => match operation {
-            "status" => "status",
-            "on" => "on",
-            "off" => "off",
-            _ => "other",
-        },
-        "skills" => match operation {
-            "install" => "install",
-            "update" => "update",
-            "uninstall" => "uninstall",
-            "status" => "status",
-            "path" => "path",
-            _ => "other",
-        },
-        "extension" => match operation {
-            "list" => "list",
-            "info" => "info",
-            "status" => "status",
-            "install" => "install",
-            "update" => "update",
-            "uninstall" => "uninstall",
-            "path" => "path",
-            _ => "other",
-        },
-        "update" => match operation {
-            "apply" => "apply",
-            "check_only" => "check_only",
-            _ => "other",
-        },
-        _ => "not_applicable",
-    }
-}
-
-#[cfg(test)]
-fn fixed_cli_client_kind(command: &str, client_kind: &str) -> &'static str {
-    if command != "mcp_config" {
-        return "not_applicable";
-    }
-    match client_kind {
-        "generic" => "generic",
-        "claude_code" => "claude_code",
-        "codex" => "codex",
-        "cursor" => "cursor",
-        "openclaw" => "openclaw",
-        "opencode" => "opencode",
-        "hermes" => "hermes",
-        "pi" => "pi",
-        "antigravity" => "antigravity",
-        "qwen_code" => "qwen_code",
-        "factory_droid" => "factory_droid",
-        "zcode" => "zcode",
-        "deepseek_harness" => "deepseek_harness",
-        _ => "other",
     }
 }
 
@@ -3941,7 +3847,7 @@ mod tests {
                 posts += 1;
                 Ok(200)
             });
-            record_cli_completed("call", Some("click"), true, "na", "na", 0, Duration::ZERO);
+            record_cli_completed("call", 0);
             assert_eq!(posts, 0);
             assert!(read_install_id().is_none());
             assert!(!home.join(ROLLUP_FILE_NAME).exists());
@@ -3967,17 +3873,9 @@ mod tests {
                 observed.lock().unwrap().clear();
             }
 
-            record_cli_completed("call", Some("click"), true, "na", "na", 0, Duration::ZERO);
-            record_cli_completed("status", None, false, "na", "na", 1, Duration::ZERO);
-            record_cli_completed(
-                "private-secret-command",
-                None,
-                false,
-                "na",
-                "na",
-                0,
-                Duration::ZERO,
-            );
+            record_cli_completed("call", 0);
+            record_cli_completed("status", 1);
+            record_cli_completed("private-secret-command", 0);
             capture_start(event::SERVE_START_LEGACY, Transport::Daemon);
             capture_mcp_startup_completed(
                 "daemon_proxy",
@@ -5009,29 +4907,6 @@ mod tests {
         assert_eq!(fixed_tool_name("click"), "click");
         assert_eq!(fixed_tool_name("../../private/secret"), "other");
         assert_eq!(fixed_tool_name("https://example.com/private"), "other");
-    }
-
-    #[test]
-    fn cli_operations_and_client_kinds_are_revalidated_in_the_worker() {
-        assert_eq!(fixed_cli_operation("recording", "start"), "start");
-        assert_eq!(fixed_cli_operation("recording", "/private/path"), "other");
-        assert_eq!(fixed_cli_operation("doctor", "start"), "not_applicable");
-        assert_eq!(
-            fixed_cli_client_kind("mcp_config", "claude_code"),
-            "claude_code"
-        );
-        assert_eq!(
-            fixed_cli_client_kind("mcp_config", "deepseek_harness"),
-            "deepseek_harness"
-        );
-        assert_eq!(
-            fixed_cli_client_kind("mcp_config", "/private/client"),
-            "other"
-        );
-        assert_eq!(
-            fixed_cli_client_kind("doctor", "claude_code"),
-            "not_applicable"
-        );
     }
 
     #[test]

@@ -354,17 +354,12 @@ impl DaemonBackend {
         // result from an earlier process generation.
         let socket_path = self.socket_path.clone();
         let request_path = socket_path.clone();
-        let metadata = tokio::task::spawn_blocking(move || request_daemon_metadata(&request_path))
+        let reply = tokio::task::spawn_blocking(move || request_daemon_metadata(&request_path))
             .await
             .map_err(|error| DriverError::Protocol {
                 reason: format!("daemon compatibility task failed: {error}"),
-            })?
-            .map_err(|error| DriverError::Transport {
-                socket_path,
-                reason: error.to_string(),
             })?;
-        validate_daemon_metadata(&metadata)?;
-        Ok(metadata)
+        check_daemon_metadata(&socket_path, reply)
     }
 }
 
@@ -380,6 +375,21 @@ impl Drop for DaemonBackend {
         };
         let _ = send_request(&self.socket_path, &request);
     }
+}
+
+/// Accept a daemon's answer to a metadata request only when it speaks this
+/// SDK's exact contract. For the CLI, which asks over its own connection.
+#[doc(hidden)]
+pub fn check_daemon_metadata(
+    socket_path: &str,
+    reply: Result<DaemonMetadata, impl std::fmt::Display>,
+) -> Result<DaemonMetadata, DriverError> {
+    let metadata = reply.map_err(|error| DriverError::Transport {
+        socket_path: socket_path.to_owned(),
+        reason: error.to_string(),
+    })?;
+    validate_daemon_metadata(&metadata)?;
+    Ok(metadata)
 }
 
 fn validate_daemon_metadata(metadata: &DaemonMetadata) -> Result<(), DriverError> {

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.23.1](https://github.com/trycua/cua/compare/cua-spacesd-v0.23.0...cua-spacesd-v0.23.1) (2026-12-25)
+
+
+### Bug Fixes
+
+* **cua-driver:** close seven desktop bugs and type the platform interface ([#10340](https://github.com/trycua/cua/issues/10340)) ([2849801](https://github.com/trycua/cua/commit/28498017157daed6ef583f8e654138edead1d93e))
+
 ## [0.23.0](https://github.com/trycua/cua/compare/cua-spacesd-v0.22.6...cua-spacesd-v0.23.0) (2026-12-24)
 
 

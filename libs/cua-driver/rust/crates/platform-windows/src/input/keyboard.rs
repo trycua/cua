@@ -541,7 +541,11 @@ fn enabled_up_to(window: HWND, frame: HWND) -> bool {
     false
 }
 
-/// Post a Unicode character as WM_CHAR.
+/// Post a Unicode character as one or two UTF-16 `WM_CHAR` messages.
+///
+/// Supplementary scalars (`> U+FFFF`, such as emoji) are encoded as a high
+/// then a low UTF-16 surrogate so Win32 controls do not truncate the raw
+/// 32-bit scalar value.
 pub fn post_char(hwnd: u64, ch: char) -> Result<()> {
     if let Some(msg) = crate::input::post_message_blocked_by_uipi(hwnd) {
         anyhow::bail!(msg);
@@ -550,9 +554,11 @@ pub fn post_char(hwnd: u64, ch: char) -> Result<()> {
     // don't forward WM_CHAR to embedded editor children (Scintilla, RichEdit).
     let h_parent = HWND(hwnd as *mut _);
     let h = focused_descendant(h_parent).unwrap_or(h_parent);
-    let code = ch as u32 as usize;
-    unsafe {
-        PostMessageW(Some(h), WM_CHAR, WPARAM(code), LPARAM(1))?;
+    let mut utf16 = [0u16; 2];
+    for unit in ch.encode_utf16(&mut utf16) {
+        unsafe {
+            PostMessageW(Some(h), WM_CHAR, WPARAM(*unit as usize), LPARAM(1))?;
+        }
     }
     Ok(())
 }
@@ -1891,6 +1897,13 @@ fn key_name_to_vk(key: &str) -> Result<VIRTUAL_KEY> {
     // directly so it does not depend on the daemon thread having a current
     // keyboard layout, which VkKeyScanW requires.
     if let Some(vk) = crate::keycodes::ascii_alphanumeric_virtual_key_code(key) {
+        return Ok(VIRTUAL_KEY(vk));
+    }
+    // Resolve standard US-ANSI OEM punctuation physical VK codes directly so
+    // modifier chords (ctrl+/, ctrl+[, ctrl+], ctrl+-, ctrl+=, ctrl+;) work
+    // reliably even when the daemon thread's active layout is non-Latin
+    // (e.g. Russian ЙЦУКЕН where '['/'/' map to Cyrillic or shifted keys).
+    if let Some(vk) = crate::keycodes::ascii_oem_punctuation_virtual_key_code(key) {
         return Ok(VIRTUAL_KEY(vk));
     }
 

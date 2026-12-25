@@ -949,7 +949,7 @@ pub(crate) fn type_into_token_target(
 pub(crate) fn verify_typed(
     written: &WrittenEditable,
     text: &str,
-) -> crate::type_text_readback::ReadbackVerdict {
+) -> cua_driver_core::typed_text::ReadbackVerdict {
     native::verify_typed_ref(&written.object_ref, text, &written.before)
 }
 
@@ -991,7 +991,7 @@ pub(crate) fn snapshot_token_editable(
 pub(crate) fn read_readback_ref(
     object_ref: &native::ObjectRef,
     budget: std::time::Duration,
-) -> crate::type_text_readback::ReadbackValue {
+) -> cua_driver_core::typed_text::ReadbackValue {
     native::read_readback_ref(object_ref, budget)
 }
 

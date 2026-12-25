@@ -7,11 +7,17 @@
 
 mod activation;
 pub use activation::{Decision, UndoWatch};
+mod burst;
 mod feed;
 pub use feed::{Bounds, Ready};
 mod focus;
+pub mod handback;
+mod key_focus;
+pub use key_focus::{FocusGuard, KeyFocus, KeyFocusNative, StackedWindow, Undone, WindowStack};
 mod order;
-pub use order::{FocusOps, OrderWatch};
+pub use order::OrderWatch;
+mod report;
+pub use report::{FocusGuardReport, SameAppWindow};
 mod suppression;
 pub use suppression::{ForegroundHold, SuppressionLease};
 mod watch;
@@ -95,6 +101,7 @@ pub struct BackgroundMachine {
     detached: Mutex<Option<suppression::Pending>>,
     suppression: OnceLock<std::sync::Arc<suppression::Dispatcher>>,
     activation: std::sync::atomic::AtomicU64,
+    key_focus: Mutex<key_focus::Table>,
     feeder: OnceLock<fn(Window)>,
     source_transition: Mutex<()>,
     source: Mutex<Option<feed::Slot>>,
@@ -288,6 +295,38 @@ impl BackgroundMachine {
         }
     }
 
+    /// Park until the desktop's structure changes or `deadline` passes: one
+    /// turn of a poll whose native fact has no notification of its own.
+    pub fn next_change(&self, deadline: Instant) {
+        let epoch = self.snapshot().epoch;
+        self.until(deadline, |s| (s.epoch != epoch).then_some(()));
+    }
+
+    /// Ask `read` again on every structural change, and at least each `poll`,
+    /// until it answers or `deadline` passes: for a native fact whose own
+    /// notification can be missing or coalesced. The change counter is read
+    /// first, so a notice that races `read` is not slept through.
+    pub fn poll<T>(
+        &self,
+        deadline: Instant,
+        poll: Duration,
+        mut read: impl FnMut() -> Option<T>,
+    ) -> Option<T> {
+        loop {
+            let before = self.snapshot().epoch;
+            if let Some(value) = read() {
+                return Some(value);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            self.until(deadline.min(now + poll), |s| {
+                (s.epoch != before).then_some(())
+            });
+        }
+    }
+
     /// Async equivalent for a caller that has already sampled its predicate.
     /// A timeout still lets the caller retry explicit accessibility conditions
     /// on applications that do not publish changes.
@@ -296,6 +335,33 @@ impl BackgroundMachine {
         if self.snapshot().sequence == before.sequence {
             let _ = tokio::time::timeout(limit, changed).await;
         }
+    }
+
+    /// Sleep up to `limit`, waking sooner when the window list or the focus
+    /// changed after `before`, but never before `floor`, so a burst of events
+    /// cannot make the caller scan the desktop back to back. Without a
+    /// connected watcher this is a plain sleep.
+    pub async fn windows_changed_since(
+        &self,
+        before: DesktopSnapshot,
+        limit: Duration,
+        floor: Duration,
+    ) {
+        if !before.connected {
+            return tokio::time::sleep(limit).await;
+        }
+        let now = Instant::now();
+        let deadline = now + limit;
+        let mut seen = before;
+        while seen.windows_epoch == before.windows_epoch && seen.focus_epoch == before.focus_epoch {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            self.changed_since(seen, left).await;
+            seen = self.snapshot();
+        }
+        tokio::time::sleep_until((now + limit.min(floor)).into()).await;
     }
 
     /// Readback is mandatory even when an event names the desired target.
@@ -357,6 +423,87 @@ impl BackgroundMachine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Poll a fact that holds from the `holds_at`th read on, publishing
+    /// `events` during the first read. Answers the reads taken and the time.
+    fn polled(
+        limit: Duration,
+        poll: Duration,
+        holds_at: usize,
+        events: &[Event],
+    ) -> (bool, usize, Duration) {
+        let desktop = BackgroundMachine::default();
+        let (started, mut reads) = (Instant::now(), 0);
+        let held = desktop.poll(started + limit, poll, || {
+            reads += 1;
+            if reads == 1 {
+                events.iter().for_each(|event| desktop.publish(*event));
+            }
+            (reads >= holds_at).then_some(())
+        });
+        (held.is_some(), reads, started.elapsed())
+    }
+
+    #[test]
+    fn a_poll_reads_again_on_a_structural_change_and_at_every_interval() {
+        let ms = Duration::from_millis;
+        let closed = Event::Menu(Window { pid: 42, id: 7 }, false);
+        // An answer already there is taken even past the deadline.
+        assert_eq!(polled(ms(0), ms(5000), 1, &[]).1, 1);
+        // A change that races the read is not slept through.
+        let (held, reads, took) = polled(ms(5000), ms(5000), 2, &[closed]);
+        assert!(held && reads == 2 && took < ms(2000), "{took:?}");
+        // A paint or cursor notice is no structural change.
+        let quiet = [Event::Paint(7), Event::Cursor];
+        let (held, reads, took) = polled(ms(2000), ms(20), 3, &quiet);
+        assert!(held && reads == 3 && took >= ms(40), "{took:?}");
+        let (held, reads, _) = polled(ms(25), ms(10), usize::MAX, &[]);
+        assert!(!held && reads >= 2);
+        assert_eq!(polled(ms(0), ms(5000), usize::MAX, &[]).1, 1);
+    }
+
+    #[tokio::test]
+    async fn a_wait_for_windows_wakes_on_a_window_or_focus_change_but_not_before_the_floor() {
+        let ms = Duration::from_millis;
+        let window = Window { pid: 42, id: 7 };
+        let waited = |connected: bool, event: Option<Event>, limit, floor| async move {
+            let desktop = BackgroundMachine::default();
+            desktop.set_connected(connected);
+            let before = desktop.snapshot();
+            event.into_iter().for_each(|event| desktop.publish(event));
+            let started = Instant::now();
+            desktop.windows_changed_since(before, limit, floor).await;
+            started.elapsed()
+        };
+        let took = waited(true, Some(Event::Open(window)), ms(5000), ms(30)).await;
+        assert!(took >= ms(30) && took < ms(2000), "{took:?}");
+        // A paint is neither, and nothing wakes a wait without a watcher.
+        let took = waited(true, Some(Event::Paint(7)), ms(40), ms(1)).await;
+        assert!(took >= ms(40), "{took:?}");
+        let took = waited(false, Some(Event::Open(window)), ms(40), ms(1)).await;
+        assert!(took >= ms(40), "{took:?}");
+    }
+
+    #[test]
+    fn a_poll_wakes_on_a_change_from_another_thread() {
+        let desktop = std::sync::Arc::new(BackgroundMachine::default());
+        let closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (notifier, menu) = (desktop.clone(), closed.clone());
+        let started = Instant::now();
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            menu.store(true, std::sync::atomic::Ordering::Release);
+            notifier.publish(Event::Menu(Window { pid: 42, id: 7 }, false));
+        });
+        let poll = Duration::from_secs(5);
+        let held = desktop.poll(started + poll, poll, || {
+            closed
+                .load(std::sync::atomic::Ordering::Acquire)
+                .then_some(())
+        });
+        thread.join().unwrap();
+        assert!(held.is_some() && started.elapsed() < Duration::from_secs(2));
+    }
 
     #[test]
     fn subscriptions_do_not_enter_isolation_and_handoff_retires_watches_once() {

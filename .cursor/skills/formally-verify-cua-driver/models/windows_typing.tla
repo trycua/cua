@@ -5,7 +5,7 @@
 \* (platform-windows/src/input/keyboard.rs:736) and the text body of
 \* send_text_synthesized_paced_after_focus (:615), after the target has been
 \* confirmed in front and the input queue attached. The restore rule is
-\* restores_previous in platform-windows/src/typing_turn.rs.
+\* restores_previous in cua-driver-core/src/desktop_state/typing_turn.rs.
 \* Windows: U (the user's window, foreground before the turn), T (the target),
 \* O (any other window, such as a popup that takes the foreground).
 \*

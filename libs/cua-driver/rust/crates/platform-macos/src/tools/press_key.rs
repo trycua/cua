@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::ax::bindings::{copy_bool_attr, copy_string_attr, AXUIElementRef};
 use crate::ax::exact_target::addressed_or_focused;
-use crate::focus_guard;
+use crate::key_focus_guard::{menu_would_raise, stacked, KEY_FOCUS};
 use crate::window_change_detector::WindowChangeDetector;
 use cua_driver_core::pacing::poll_until;
 
@@ -193,7 +193,7 @@ fn popup_key_refusal(
     let element = *owned;
     (unsafe { copy_string_attr(element, "AXRole") }.as_deref() == Some("AXPopUpButton")
         && !super::set_value::popup_menu_is_open(element)
-        && crate::key_focus_guard::menu_open_would_raise_with_windows(pid, window_id, windows))
+        && menu_would_raise(pid, window_id, windows))
     .then(|| {
         let current = unsafe { copy_string_attr(element, "AXValue") }.unwrap_or_default();
         let label = super::menu_raise::label(element);
@@ -628,16 +628,16 @@ impl super::backend::Native {
         // The AX focus_element() pre-write also runs inside the closure
         // so any reflex activations it triggers are caught by both the
         // wildcard snapshot suppressor and the targeted FocusGuard lease.
-        let prior_front = focus_guard::prior_front();
+        let prior_front = KEY_FOCUS.prior();
         let snapshot =
             WindowChangeDetector::snapshot_with_windows(prior_front, &mut pre_key_windows);
         let prompt = call.prompt;
 
-        let result = focus_guard::with_focus_suppressed_with_windows(
+        let result = KEY_FOCUS.suppressed_over(
             (!fg).then_some(pid),
             prior_front,
             "press_key.CGEvent",
-            pre_key_windows,
+            pre_key_windows.as_deref().map(stacked),
             || async move {
                 spawn_blocking(move || {
                     let pre_focus_ptr = pre_focus_guard.as_ref().map(|guard| guard.as_ptr());
@@ -1169,11 +1169,9 @@ mod tests {
             captures += 1;
             vec![make_desc(1, 10), make_desc(2, 42)]
         });
-        assert!(crate::key_focus_guard::window_below_another_app_descriptions(first, 42, 2));
+        assert!(stacked(first).covered(42, 2));
         let reused = cache.as_deref().expect("cached");
-        assert!(!crate::key_focus_guard::target_above_front_descriptions(
-            reused, 42, 10
-        ));
+        assert!(!stacked(reused).raised(42, 10));
         assert_eq!(captures, 1);
 
         // Clearing across a mutating boundary or gate retry forces a fresh read.
@@ -1183,9 +1181,7 @@ mod tests {
             captures += 1;
             vec![make_desc(2, 42), make_desc(1, 10)]
         });
-        assert!(crate::key_focus_guard::target_above_front_descriptions(
-            refreshed, 42, 10
-        ));
+        assert!(stacked(refreshed).raised(42, 10));
         assert_eq!(captures, 2);
     }
 }

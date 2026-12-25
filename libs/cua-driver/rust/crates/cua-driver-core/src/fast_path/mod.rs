@@ -4,9 +4,10 @@
 //! Fast path: act on cached targets with act-time guards instead of a fresh
 //! full window snapshot before every action (CUA-3102).
 //!
-//! Everything in this module is platform-free and std-only. Platforms read
-//! the live state (AX/UIA/AT-SPI attributes, window list, pixel crops) and
-//! hand it to these checks; the checks decide whether acting is safe.
+//! Everything in this module is platform-free, and the checks are std-only.
+//! Platforms read the live state (AX/UIA/AT-SPI attributes, window list, pixel
+//! crops) and hand it to these checks; the checks decide whether acting is
+//! safe, and [`guard`] what the action does then.
 //!
 //! Modes (`fast_path` config key, env `CUA_DRIVER_FAST_PATH`):
 //! - `off` (default): no checks, no behaviour change.
@@ -17,7 +18,11 @@
 //!   re-reads unless a screenshot is asked for.
 
 pub mod classify;
+#[cfg(not(fast_path_standalone))]
+pub mod desktop_pointer;
 pub mod fingerprint;
+#[cfg(not(fast_path_standalone))]
+pub mod guard;
 pub mod pixel;
 pub mod pixel_guard;
 pub mod reason;

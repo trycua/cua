@@ -253,31 +253,24 @@ pub fn ensure_ax_action_enabled_after_activation(
     action: &str,
 ) -> anyhow::Result<()> {
     let element = element_ptr as AXUIElementRef;
-    let deadline = std::time::Instant::now() + ACTIVATION_ENABLE_SETTLE;
     let mut role_checked = false;
     let mut is_link = false;
     let mut in_web_content: Option<bool> = None;
-    loop {
-        let enabled = unsafe { copy_bool_attr(element, "AXEnabled") };
-        if enabled != Some(false) {
-            return Ok(());
+    cua_driver_core::pacing::poll_until(ACTIVATION_ENABLE_SETTLE, ACTIVATION_ENABLE_POLL, || {
+        if unsafe { copy_bool_attr(element, "AXEnabled") } != Some(false) {
+            return Some(());
         }
         if !role_checked {
             role_checked = true;
             is_link = unsafe { copy_string_attr(element, "AXRole") }.as_deref() == Some("AXLink");
         }
-        if is_link
+        (is_link
             && in_web_content != Some(true)
             && unsafe { link_has_confirmed_no_actions(element) }
-            && !*in_web_content.get_or_insert_with(|| unsafe { element_in_web_content(element) })
-        {
-            return Ok(());
-        }
-        if std::time::Instant::now() >= deadline {
-            return ensure_ax_enabled(enabled, action);
-        }
-        std::thread::sleep(ACTIVATION_ENABLE_POLL);
-    }
+            && !*in_web_content.get_or_insert_with(|| unsafe { element_in_web_content(element) }))
+        .then_some(())
+    })
+    .map_or_else(|| ensure_ax_enabled(Some(false), action), Ok)
 }
 
 /// The AX action named by a tool's `action` argument. Accepts the short
@@ -361,17 +354,12 @@ pub fn with_confirmed_key_focus<T>(
     dispatch: impl FnOnce() -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     if let Some(target) = target {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
-        loop {
-            focus(target)?;
-            if is_focused(target) {
-                break;
-            }
-            if std::time::Instant::now() >= deadline {
-                return Err(KeyFocusUnconfirmed.into());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        let ms = std::time::Duration::from_millis;
+        cua_driver_core::pacing::poll_until(ms(200), ms(10), || match focus(target) {
+            Ok(()) => is_focused(target).then_some(Ok(())),
+            Err(error) => Some(Err(error)),
+        })
+        .unwrap_or_else(|| Err(KeyFocusUnconfirmed.into()))?;
     }
     dispatch()
 }

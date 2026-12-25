@@ -1,31 +1,27 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Routing and refusal contract for untargeted background `type_text` on an
-//! unfocused Windows window.
+//! Routing and refusal contract for untargeted background `type_text` on a
+//! window that holds no keyboard focus.
 //!
-//! When a window has no keyboard focus on its UI threads (for example after
-//! `SW_SHOWNOACTIVATE`), posting `WM_CHAR` to the top-level frame is silently
-//! dropped unless the frame itself handles text input. If the window is not a
-//! Chromium/WebView host and contains exactly one visible, enabled, writable
-//! native text control, `type_text` posts directly to that control. Otherwise
-//! it refuses with `background_unavailable` instead of posting to the frame
-//! and reporting characters as sent.
-//!
-//! Kept free of Win32 types so the routing and contract unit tests run on
-//! every host.
+//! Characters posted to a top-level frame are silently dropped unless the
+//! frame itself handles text input. If the window does not host web content
+//! and contains exactly one visible, enabled, writable native text control,
+//! the text goes directly to that control. Otherwise the call is refused with
+//! `background_unavailable` instead of reporting dropped characters as sent.
+//! The adapter only reports what it saw ([`UnfocusedTextProbe`]).
 
-use cua_driver_core::delivery::background_unavailable_result_with_suggestion;
-use cua_driver_core::protocol::ToolResult;
+use crate::delivery::background_unavailable_result_with_suggestion;
+use crate::protocol::ToolResult;
 use serde_json::json;
 
 /// Observation of a target window's UI-thread focus state and usable native
 /// text controls for untargeted background `type_text`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum UnfocusedTextProbe {
-    /// Focus could not be queried reliably (null/invalid HWND, destroyed
-    /// child, or `GetGUIThreadInfo` failure). Keep the existing route so the
-    /// normal Win32 path handles or errors on it.
+pub enum UnfocusedTextProbe {
+    /// Focus could not be queried reliably (an invalid window, a destroyed
+    /// child or a failed query). Keep the existing route so the normal path
+    /// handles or errors on it.
     Unknown,
     /// The target frame itself or one of its descendant windows holds keyboard
     /// focus on its UI thread.
@@ -52,18 +48,17 @@ pub(crate) enum UnfocusedTextProbe {
 
 /// Reason untargeted background `type_text` cannot safely post to the frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum UntargetedTextRefusal {
+pub enum UntargetedTextRefusal {
     NoTextControl,
     MultipleControls(usize),
     FocusedElsewhereOnThread,
     ChromiumHostUnfocused,
 }
 
-/// Chosen dispatch path for background `type_text`'s `WM_CHAR` stage.
+/// Chosen dispatch path for background `type_text`'s posted characters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum UntargetedTextRoute {
-    /// Keep the existing `post_type_text_with_delay(hwnd, ...)` route and
-    /// focused-element read-back.
+pub enum UntargetedTextRoute {
+    /// Keep the existing frame route and focused-element read-back.
     UseFrame,
     /// Post directly to this unfocused text control (the sole usable
     /// descendant, or the frame itself when it is a usable text control) and
@@ -74,17 +69,16 @@ pub(crate) enum UntargetedTextRoute {
     Refuse(UntargetedTextRefusal),
 }
 
-/// Decide how background `type_text` should route text during its `WM_CHAR`
-/// stage.
+/// Decide where background `type_text` posts its characters.
 ///
 /// Calls that already name an element (`element_token`) or point (`x,y`) keep
 /// the existing route without probing. Windows hosting Chromium/WebView
 /// content are never routed to a lone native edit beside the page (such as an
 /// address bar), and are refused when nothing in the window holds focus so
 /// text is not silently dropped on the outer host frame.
-pub(crate) fn decide_untargeted_background_text_route(
+pub fn decide_untargeted_background_text_route(
     targeted: bool,
-    frame_hwnd: u64,
+    frame: u64,
     hosts_chromium: impl FnOnce() -> bool,
     probe: impl FnOnce() -> UnfocusedTextProbe,
 ) -> UntargetedTextRoute {
@@ -99,7 +93,7 @@ pub(crate) fn decide_untargeted_background_text_route(
             UntargetedTextRoute::Refuse(UntargetedTextRefusal::FocusedElsewhereOnThread)
         }
         UnfocusedTextProbe::FrameIsTextControl => {
-            UntargetedTextRoute::DirectUnfocusedControl(frame_hwnd)
+            UntargetedTextRoute::DirectUnfocusedControl(frame)
         }
         other => {
             if hosts_chromium() {
@@ -127,8 +121,8 @@ pub(crate) fn decide_untargeted_background_text_route(
 /// Build the structured `background_unavailable` refusal returned when an
 /// unfocused window has no unambiguous native text target for untargeted
 /// background `type_text`.
-pub(crate) fn unfocused_text_refusal_result(
-    hwnd: u64,
+pub fn unfocused_text_refusal_result(
+    window_id: u64,
     target_class: &str,
     refusal: UntargetedTextRefusal,
 ) -> ToolResult {
@@ -196,7 +190,7 @@ pub(crate) fn unfocused_text_refusal_result(
         ),
     };
     let mut fields = json!({
-        "window_id": hwnd,
+        "window_id": window_id,
         "target_class": target_class,
         "event_kind": "text_input",
         "reason": reason,
@@ -216,10 +210,10 @@ pub(crate) fn unfocused_text_refusal_result(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::action_record::ActionExecutionRecord;
+    use crate::protocol::Content;
+    use crate::recovery_hint::{annotate, Seed};
     use cua_driver_contract::ActionEffect;
-    use cua_driver_core::action_record::ActionExecutionRecord;
-    use cua_driver_core::protocol::Content;
-    use cua_driver_core::recovery_hint::{annotate, Seed};
 
     const FRAME: u64 = 0x100;
     const EDIT: u64 = 0x200;

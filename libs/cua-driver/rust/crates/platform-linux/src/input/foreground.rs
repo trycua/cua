@@ -29,7 +29,9 @@ use crate::x11_focus_ready::{
     ReadinessHost,
 };
 use anyhow::{anyhow, Result};
-use cua_driver_core::desktop_state::{desktop, DesktopMode, Dispatch, Worker};
+use cua_driver_core::desktop_state::{
+    desktop, foreground::FocusAfter, DesktopMode, Dispatch, Worker,
+};
 use cua_driver_core::window_observation::window_change_timeout;
 use std::os::fd::AsRawFd;
 use std::sync::mpsc;
@@ -84,31 +86,6 @@ impl ForegroundOptions {
             settle: Duration::from_millis(1500),
             keyboard: true,
             target_pid: None,
-        }
-    }
-}
-
-/// Where the X input focus was after the body ran.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FocusAfter {
-    /// Inside the target toplevel.
-    Target,
-    /// Inside another toplevel owned by the same process (a dialog opened or
-    /// closed, a new document window, ...).
-    SamePid,
-    /// Somewhere else entirely.
-    Elsewhere,
-    /// Could not be determined before the post-check deadline.
-    Unknown,
-}
-
-impl FocusAfter {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Target => "target",
-            Self::SamePid => "same_pid",
-            Self::Elsewhere => "elsewhere",
-            Self::Unknown => "unknown",
         }
     }
 }
@@ -958,10 +935,7 @@ struct ConfirmOutcome {
 }
 
 fn confirmed(target: Window, active: Option<Window>, focus_within: bool) -> bool {
-    crate::interaction::policy::focused(
-        &target,
-        &crate::interaction::facts::Fact::Known(active.filter(|_| focus_within)),
-    )
+    focus_within && active == Some(target)
 }
 
 fn confirm_phase(
@@ -1083,7 +1057,7 @@ fn post_check(
     ) else {
         return FocusAfter::Unknown;
     };
-    crate::interaction::policy::focus_after(
+    FocusAfter::of(
         x.is_within(focused, target),
         pid_windows
             .iter()

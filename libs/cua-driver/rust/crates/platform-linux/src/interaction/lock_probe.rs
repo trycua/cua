@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-//! Facts an adapter reports to the shared policy, each one known or
-//! unknown with the reason it could not be observed.
+//! Reads the session's screen-lock state from the owned D-Bus screensavers
+//! and `logind`.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -12,22 +12,10 @@ use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 
 use crate::screen_lock::{
     candidate_services, classify_lock, classify_owner_lookup_error, classify_service_error,
-    env_var_from_environ, owner_matches_caller, select_logind_locked, CallerIdentity, LockState,
+    env_var_from_environ, owner_matches_caller, select_logind_locked, CallerIdentity,
     LogindSession, OwnerIdentity, OwnerMatch, ScreenSaverService, ServiceProbe, SessionBusStatus,
 };
-
-/// A fact an adapter observed, or why it could not.
-pub enum Fact<T> {
-    Known(T),
-    Unknown(String),
-}
-
-/// The facts the policy admits an operation on.
-pub struct Facts {
-    pub locked: LockState,
-    /// Whether the target's exact focus was read back right before dispatch.
-    pub focused: Fact<bool>,
-}
+use cua_driver_core::screen_lock::LockState;
 
 const LOCK_PROBE_CAP: Duration = Duration::from_millis(500);
 
@@ -91,7 +79,7 @@ pub fn locked() -> LockState {
         return LockState::Unavailable("no D-Bus session or system bus is available".into());
     }
 
-    let deadline = super::operation_deadline(LOCK_PROBE_CAP);
+    let deadline = cua_driver_core::desktop_state::foreground::operation_deadline(LOCK_PROBE_CAP);
     let wait = deadline.saturating_duration_since(Instant::now());
     if wait.is_zero() {
         return LockState::Unknown("lock probe deadline elapsed".into());

@@ -153,10 +153,9 @@ pub fn save(setting: Setting) -> anyhow::Result<()> {
 /// KWin rereads its desktop-entry cache on its own schedule after
 /// `kbuildsycoca6` exits, so `on` returns once a fresh connection is granted.
 fn wait_until_kwin_lists_windows() {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while super::kwin_capture::list_windows().is_err() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    cua_driver_core::pacing::poll_until(Duration::from_secs(5), Duration::from_millis(100), || {
+        super::kwin_capture::list_windows().ok()
+    });
 }
 
 /// The executable the entry names. A release install's `packages/current` link
@@ -514,14 +513,8 @@ fn refresh_service_cache() {
         return;
     };
     let deadline = Instant::now() + Duration::from_secs(30);
-    while Instant::now() < deadline {
-        if !matches!(child.try_wait(), Ok(None)) {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    let _ = child.kill();
-    let _ = child.wait();
+    let _ =
+        cua_driver_core::process::wait_or_kill(&mut child, deadline, Duration::from_millis(100));
 }
 
 #[cfg(test)]

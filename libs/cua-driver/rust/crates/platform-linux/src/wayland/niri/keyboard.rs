@@ -36,6 +36,7 @@ use std::time::{Duration, Instant};
 
 use crate::wayland::xkb;
 use anyhow::{anyhow, bail, Context, Result};
+use cua_driver_core::desktop_state::foreground::CLEANUP_CAP;
 use wayland_client::protocol::{wl_callback, wl_keyboard, wl_registry, wl_seat};
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
 
@@ -444,10 +445,7 @@ fn run_session(
     let mut sent = Sent::default();
     let typed = type_parts(&mut keyboard, &parts, group, deadline, &mut sent, |sent| {
         let observed = super::keyboard_focus().map_err(super::input_unavailable)?;
-        if crate::interaction::policy::focused(
-            &target,
-            &crate::interaction::facts::Fact::Known(observed),
-        ) {
+        if observed == Some(target) {
             return Ok(());
         }
         Err(focus_moved(target, observed, sent))
@@ -467,14 +465,7 @@ fn closing_group(current: Result<u32>, start: u32) -> u32 {
 /// have taken focus after the activation was confirmed.
 fn admitted_target(expected: Option<u64>, focused: Option<u64>) -> Result<u64> {
     match (expected, focused) {
-        (Some(expected), focused)
-            if crate::interaction::policy::focused(
-                &expected,
-                &crate::interaction::facts::Fact::Known(focused),
-            ) =>
-        {
-            Ok(expected)
-        }
+        (Some(expected), Some(focused)) if expected == focused => Ok(expected),
         (_, None) => Err(anyhow!(
             "foreground_unavailable: no niri window has keyboard focus (the screen may be \
              locked, or the overview, a layer-shell surface or a niri dialog has it); nothing \
@@ -648,7 +639,7 @@ impl<'a> Keyboard<'a> {
     /// keymap back for clients if the device sent another one, and destroy
     /// the device. Runs on its own short deadline, after the call's.
     fn finish(mut self, group: u32) -> Result<()> {
-        let deadline = Instant::now() + crate::interaction::CLEANUP_CAP;
+        let deadline = Instant::now() + CLEANUP_CAP;
         for code in std::mem::take(&mut self.pressed) {
             self.device
                 .key(super::super::event_time_ms(), code, KEY_RELEASED);
@@ -1179,7 +1170,7 @@ mod tests {
         // timeout replaces that with a bare foreground_timeout.
         let now = Instant::now();
         let call = now + Duration::from_secs(5);
-        assert!(session_deadline(now, 1_000, Some(call)) + crate::interaction::CLEANUP_CAP < call);
+        assert!(session_deadline(now, 1_000, Some(call)) + CLEANUP_CAP < call);
         // With time to spare, the keyboard keeps its own budget.
         let far = now + Duration::from_secs(600);
         assert_eq!(session_deadline(now, 10, Some(far)), now + call_budget(10));

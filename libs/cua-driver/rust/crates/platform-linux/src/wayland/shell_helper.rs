@@ -34,8 +34,8 @@ use std::os::unix::fs::MetadataExt;
 mod transport;
 use std::time::{Duration, Instant};
 
-use crate::interaction::operation_deadline;
 use crate::x11::WindowInfo;
+use cua_driver_core::desktop_state::foreground::operation_deadline;
 
 const FOCUS_CONFIRM: Duration = Duration::from_millis(500);
 const CALL_CAP: Duration = Duration::from_millis(800);
@@ -664,8 +664,10 @@ pub fn activate_window(window_id: u64) -> bool {
 }
 
 fn focus_confirmed(deadline: Instant, mut focused: impl FnMut(Instant) -> bool) -> bool {
-    crate::interaction::confirm(deadline, |deadline| Ok::<_, ()>(focused(deadline)))
-        .unwrap_or(false)
+    cua_driver_core::desktop_state::foreground::confirm(deadline, |deadline| {
+        Ok::<_, ()>(focused(deadline))
+    })
+    .unwrap_or(false)
 }
 
 /// Activate exact window `window_id` of `pid` through the verified Shell
@@ -676,7 +678,11 @@ pub fn trusted_focus_window(pid: u32, window_id: u64, deadline: Instant) -> anyh
             .is_some_and(|output| output.trim_start().starts_with("(true,"))
     });
     let confirmed = accepted
-        && crate::interaction::confirm_focus(deadline, (Some(pid), window_id), trusted_focus);
+        && cua_driver_core::desktop_state::foreground::confirm_focus(
+            deadline,
+            (Some(pid), window_id),
+            trusted_focus,
+        );
     if !confirmed {
         anyhow::bail!("GNOME Shell did not confirm activation of exact window {window_id}");
     }

@@ -24,6 +24,8 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use cua_driver_core::{pacing::poll_until, process::wait_or_kill};
+
 use crate::permissions::panel::host_app_name;
 
 static REFUSE_UNGRANTED_AUTOMATION: AtomicBool = AtomicBool::new(false);
@@ -134,30 +136,24 @@ pub fn run_script(script: &str, args: &[&str], timeout: Duration) -> Result<Stri
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.write_all(script.as_bytes());
     }
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(ScriptRefusal {
-                    code: "automation_timeout",
-                    reason: format!(
-                        "the app did not answer within {} s (a macOS Automation prompt may be \
-                         waiting for the user)",
-                        timeout.as_secs()
-                    ),
-                });
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
-            Err(error) => {
-                return Err(ScriptRefusal {
-                    code: "automation_failed",
-                    reason: format!("osascript wait failed: {error}"),
-                })
-            }
-        }
+    let exited = wait_or_kill(
+        &mut child,
+        Instant::now() + timeout,
+        Duration::from_millis(25),
+    )
+    .map_err(|error| ScriptRefusal {
+        code: "automation_failed",
+        reason: format!("osascript wait failed: {error}"),
+    })?;
+    if exited.is_none() {
+        return Err(ScriptRefusal {
+            code: "automation_timeout",
+            reason: format!(
+                "the app did not answer within {} s (a macOS Automation prompt may be \
+                 waiting for the user)",
+                timeout.as_secs()
+            ),
+        });
     }
     let output = child.wait_with_output().map_err(|error| ScriptRefusal {
         code: "automation_failed",
@@ -304,22 +300,17 @@ pub fn finder_rename(path: &Path, new_name: &str) -> Result<std::path::PathBuf, 
         Duration::from_secs(30),
     )?;
     // Read the folder back: the new name is listed and the old one is gone.
-    let deadline = Instant::now() + Duration::from_secs(2);
-    loop {
-        if folder_lists(parent, new_name) && (case_only || !path.exists()) {
-            return Ok(target);
-        }
-        if Instant::now() >= deadline {
-            return Err(ScriptRefusal {
-                code: "rename_unconfirmed",
-                reason: format!(
-                    "Finder accepted the rename, but {} does not list \"{new_name}\"",
-                    parent.display()
-                ),
-            });
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    poll_until(Duration::from_secs(2), Duration::from_millis(50), || {
+        (folder_lists(parent, new_name) && (case_only || !path.exists())).then_some(())
+    })
+    .map(|()| target)
+    .ok_or_else(|| ScriptRefusal {
+        code: "rename_unconfirmed",
+        reason: format!(
+            "Finder accepted the rename, but {} does not list \"{new_name}\"",
+            parent.display()
+        ),
+    })
 }
 
 fn folder_lists(folder: &Path, name: &str) -> bool {
@@ -510,17 +501,10 @@ pub fn wait_for_new_mtime(
     before: Option<std::time::SystemTime>,
     timeout: Duration,
 ) -> bool {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let now = modified_time(path);
-        if now.is_some() && now != before {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    cua_driver_core::pacing::poll_until(timeout, Duration::from_millis(50), || {
+        modified_time(path).filter(|now| Some(*now) != before)
+    })
+    .is_some()
 }
 
 /// The file path of a `file://` URL string, as `AXDocument` and `AXURL`

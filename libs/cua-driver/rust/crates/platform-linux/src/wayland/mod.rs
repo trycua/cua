@@ -1759,7 +1759,7 @@ impl Drop for VptrSession {
                 &self.conn,
                 &mut self.queue,
                 &mut self.state,
-                std::time::Instant::now() + crate::interaction::CLEANUP_CAP,
+                std::time::Instant::now() + cua_driver_core::desktop_state::foreground::CLEANUP_CAP,
             ),
             None => self.conn.flush().map_err(Into::into),
         };
@@ -2112,7 +2112,7 @@ pub fn activate_window_for_input_target(
         let protocol_id = handle.id().protocol_id();
         handle.activate(&seat);
         let deadline = req.deadline(std::time::Duration::from_millis(500));
-        let activated = crate::interaction::confirm(deadline, |_| {
+        let activated = cua_driver_core::desktop_state::foreground::confirm(deadline, |_| {
             queue.roundtrip(&mut state)?;
             anyhow::Ok(
                 state
@@ -2467,18 +2467,21 @@ impl ForeignToplevelSession {
         }
         handle.activate(&self.seat);
         let mut closed = false;
-        let confirmed = crate::interaction::confirm(deadline, |limit| -> anyhow::Result<bool> {
-            wlr_roundtrip(&self.conn, &mut self.queue, &mut self.state, limit)?;
-            let snapshot = snapshot_toplevels(&self.state);
-            match check_activation(protocol_id, &snapshot) {
-                ActivationState::Confirmed => Ok(true),
-                ActivationState::Pending => Ok(false),
-                ActivationState::Closed => {
-                    closed = true;
-                    Ok(true)
+        let confirmed = cua_driver_core::desktop_state::foreground::confirm(
+            deadline,
+            |limit| -> anyhow::Result<bool> {
+                wlr_roundtrip(&self.conn, &mut self.queue, &mut self.state, limit)?;
+                let snapshot = snapshot_toplevels(&self.state);
+                match check_activation(protocol_id, &snapshot) {
+                    ActivationState::Confirmed => Ok(true),
+                    ActivationState::Pending => Ok(false),
+                    ActivationState::Closed => {
+                        closed = true;
+                        Ok(true)
+                    }
                 }
-            }
-        })?;
+            },
+        )?;
         if closed {
             Ok(ConfirmOutcome::Closed)
         } else if confirmed {
@@ -4179,7 +4182,8 @@ impl<'a> InjectSocket<'a> {
     }
 
     fn finish_releases(&mut self) -> anyhow::Result<()> {
-        self.end = std::time::Instant::now() + crate::interaction::CLEANUP_CAP;
+        self.end =
+            std::time::Instant::now() + cua_driver_core::desktop_state::foreground::CLEANUP_CAP;
         use std::os::fd::AsRawFd as _;
         let cleanup = compositor_peer::connect_unix(self.path.as_ref(), self.remaining()?)?;
         anyhow::ensure!(

@@ -180,7 +180,7 @@ impl<'a> Request<'a> {
     }
 
     pub(crate) fn deadline(self, cap: Duration) -> Instant {
-        let end = crate::interaction::operation_deadline(cap);
+        let end = cua_driver_core::desktop_state::foreground::operation_deadline(cap);
         self.action.map_or(end, |action| end.min(action.deadline))
     }
 

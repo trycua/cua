@@ -9,6 +9,8 @@
 //! the tool returns the PARTIAL tree it has, and the response says so with the
 //! same structured fields and the same note on every platform.
 
+pub mod cold_start;
+
 use crate::element_query::Query;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};

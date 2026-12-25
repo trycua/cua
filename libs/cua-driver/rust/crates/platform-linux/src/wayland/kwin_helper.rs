@@ -179,10 +179,7 @@ pub(crate) fn turn_on() {
     write_autostart(true);
     if loaded().is_none() {
         effects_call("loadEffect");
-        let deadline = std::time::Instant::now() + START_TIMEOUT;
-        while loaded().is_none() && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(100));
-        }
+        cua_driver_core::pacing::poll_until(START_TIMEOUT, Duration::from_millis(100), loaded);
     }
 }
 
@@ -813,23 +810,11 @@ fn wait_timeout(mut child: std::process::Child, timeout: Duration) -> Option<Str
         stdout.read_to_end(&mut bytes).ok()?;
         String::from_utf8(bytes).ok()
     });
-    let deadline = crate::interaction::operation_deadline(timeout);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) if status.success() => return reader.join().ok().flatten(),
-            Ok(Some(_)) | Err(_) => return None,
-            Ok(None) if std::time::Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader.join();
-                return None;
-            }
-            Ok(None) => std::thread::sleep(
-                Duration::from_millis(10)
-                    .min(deadline.saturating_duration_since(std::time::Instant::now())),
-            ),
-        }
-    }
+    let deadline = cua_driver_core::desktop_state::foreground::operation_deadline(timeout);
+    let exited =
+        cua_driver_core::process::wait_or_kill(&mut child, deadline, Duration::from_millis(10));
+    let answer = reader.join().ok().flatten();
+    exited.ok()??.success().then_some(answer)?
 }
 
 fn parse_quoted_string(raw: &str) -> Option<String> {

@@ -421,40 +421,15 @@ fn pen_taps(
         let mut result: Result<()> = Ok(());
         let n = count.max(1);
         for i in 0..n {
-            if let Err(error) = Dispatch::current().admit() {
-                let target_ok = IsWindow(Some(target_h)).as_bool()
+            let live = || {
+                let alive = IsWindow(Some(target_h)).as_bool()
                     && target_visible_at_point(target_h, raw_sx, raw_sy);
-                let fg_id = GetForegroundWindow().0 as u64;
-                let snapshot = desktop().snapshot();
-                let snapshot_focus_id = snapshot.focus.map(|w| w.id);
-                let menu_open = snapshot.menu.is_some();
-                if !(i > 0
-                    && crate::focus::allow_target_self_activated_followup(
-                        &error,
-                        target_ok,
-                        fg_id,
-                        snapshot_focus_id,
-                        target_root.0 as u64,
-                        prev_fg.0 as u64,
-                        menu_open,
-                    ))
-                {
-                    if i > 0 {
-                        tracing::warn!(
-                            click_index = i,
-                            target_ok,
-                            fg_id,
-                            ?snapshot_focus_id,
-                            target_root = target_root.0 as u64,
-                            prev_fg = prev_fg.0 as u64,
-                            menu_open,
-                            %error,
-                            "pen_taps aborting follow-up tap"
-                        );
-                    }
-                    result = Err(error);
-                    break;
-                }
+                (alive, GetForegroundWindow().0 as u64)
+            };
+            let (target, prior) = (target_root.0 as u64, prev_fg.0 as u64);
+            if let Err(error) = Dispatch::current().admit_press(i, target, prior, live) {
+                result = Err(error);
+                break;
             }
             let r1 = InjectSyntheticPointerInput(dev, &[down]);
             sleep(Duration::from_millis(25));

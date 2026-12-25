@@ -16,8 +16,8 @@ use crate::ax::bindings::{
     copy_children, copy_element_attr, copy_string_attr, kAXErrorSuccess, perform_action,
     AXUIElementRef, Ax,
 };
-use crate::focus_guard;
 use crate::input::mouse::Aim;
+use crate::key_focus_guard::{stacked, KEY_FOCUS};
 use crate::window_change_detector::WindowChangeDetector;
 use crate::windows::window_bounds_by_id;
 
@@ -491,34 +491,37 @@ impl super::backend::Native {
                 return background_reveal_scroll(gate, at, direction, distance).await;
             }
 
-            let prior_front = focus_guard::prior_front();
+            let prior_front = KEY_FOCUS.prior();
             let snapshot =
                 WindowChangeDetector::snapshot_with_windows(prior_front, &mut pre_scroll_windows);
 
             let fg = delivery_mode.is_foreground() && window_id.is_some();
-            let result = focus_guard::with_focus_suppressed_with_windows(
-                Some(pid),
-                prior_front,
-                "scroll.CGScrollWheel",
-                pre_scroll_windows,
-                || async move {
-                    spawn_blocking(move || -> anyhow::Result<()> {
-                        let wheel = || {
-                            crate::input::mouse::scroll_wheel_at(pid, aim, delta_y, delta_x, amount)
-                        };
-                        // Foreground rung: brief front → wheel → restore prior frontmost.
-                        match window_id.filter(|_| fg) {
-                            Some(wid) => {
-                                crate::input::skylight::with_foreground_assist(pid, wid, wheel)
-                                    .map(drop)
+            let result = KEY_FOCUS
+                .suppressed_over(
+                    Some(pid),
+                    prior_front,
+                    "scroll.CGScrollWheel",
+                    pre_scroll_windows.as_deref().map(stacked),
+                    || async move {
+                        spawn_blocking(move || -> anyhow::Result<()> {
+                            let wheel = || {
+                                crate::input::mouse::scroll_wheel_at(
+                                    pid, aim, delta_y, delta_x, amount,
+                                )
+                            };
+                            // Foreground rung: brief front → wheel → restore prior frontmost.
+                            match window_id.filter(|_| fg) {
+                                Some(wid) => {
+                                    crate::input::skylight::with_foreground_assist(pid, wid, wheel)
+                                        .map(drop)
+                                }
+                                None => wheel(),
                             }
-                            None => wheel(),
-                        }
-                    })
-                    .await
-                },
-            )
-            .await;
+                        })
+                        .await
+                    },
+                )
+                .await;
 
             let changes = snapshot.detect_async().await;
             let mode_label = if fg {
@@ -588,49 +591,51 @@ impl super::backend::Native {
         // The AX focus_element() pre-write also runs inside the closure so
         // any reflex activations it triggers are caught by both the wildcard
         // snapshot suppressor and the targeted FocusGuard lease.
-        let prior_front = focus_guard::prior_front();
+        let prior_front = KEY_FOCUS.prior();
         let snapshot =
             WindowChangeDetector::snapshot_with_windows(prior_front, &mut pre_scroll_windows);
-        let result = focus_guard::with_focus_suppressed_with_windows(
-            Some(pid),
-            prior_front,
-            "scroll.CGEvent",
-            pre_scroll_windows,
-            || async move {
-                spawn_blocking(move || {
-                    // Hands the keyboard back when the worker ends.
-                    let scope = key_scope;
-                    let restore_key = scope.as_ref().is_some_and(|scope| scope.posted_records());
-                    // Pre-focus the element under suppression so its
-                    // side-effects are captured by the snapshot + lease.
-                    if let Some(guard) = pre_focus_guard {
-                        if !crate::input::ax_actions::is_element_focused(pid, guard.as_ptr()) {
-                            let _ = crate::input::ax_actions::focus_element(guard.as_ptr());
-                            std::thread::sleep(SCROLL_PRE_FOCUS_SETTLE);
-                        }
-                        Dispatch::current().admit()?;
-                    }
-                    if let Some(wid) = window_id.filter(|_| !fg) {
-                        send_background_scroll_keystrokes(pid, wid, key, amount)?;
-                    } else {
-                        for sent in 0..amount {
-                            if sent != 0 {
-                                std::thread::sleep(SCROLL_KEY_INTERVAL);
+        let result = KEY_FOCUS
+            .suppressed_over(
+                Some(pid),
+                prior_front,
+                "scroll.CGEvent",
+                pre_scroll_windows.as_deref().map(stacked),
+                || async move {
+                    spawn_blocking(move || {
+                        // Hands the keyboard back when the worker ends.
+                        let scope = key_scope;
+                        let restore_key =
+                            scope.as_ref().is_some_and(|scope| scope.posted_records());
+                        // Pre-focus the element under suppression so its
+                        // side-effects are captured by the snapshot + lease.
+                        if let Some(guard) = pre_focus_guard {
+                            if !crate::input::ax_actions::is_element_focused(pid, guard.as_ptr()) {
+                                let _ = crate::input::ax_actions::focus_element(guard.as_ptr());
+                                std::thread::sleep(SCROLL_PRE_FOCUS_SETTLE);
                             }
-                            crate::input::keyboard::press_key(pid, key, &[])?;
+                            Dispatch::current().admit()?;
                         }
-                    }
-                    // A borrowed key window must consume the last key
-                    // before Drop hands the keyboard back to its sibling.
-                    if restore_key && amount != 0 {
-                        std::thread::sleep(SCROLL_KEY_INTERVAL);
-                    }
-                    anyhow::Ok(())
-                })
-                .await
-            },
-        )
-        .await;
+                        if let Some(wid) = window_id.filter(|_| !fg) {
+                            send_background_scroll_keystrokes(pid, wid, key, amount)?;
+                        } else {
+                            for sent in 0..amount {
+                                if sent != 0 {
+                                    std::thread::sleep(SCROLL_KEY_INTERVAL);
+                                }
+                                crate::input::keyboard::press_key(pid, key, &[])?;
+                            }
+                        }
+                        // A borrowed key window must consume the last key
+                        // before Drop hands the keyboard back to its sibling.
+                        if restore_key && amount != 0 {
+                            std::thread::sleep(SCROLL_KEY_INTERVAL);
+                        }
+                        anyhow::Ok(())
+                    })
+                    .await
+                },
+            )
+            .await;
 
         let changes = snapshot.detect_async().await;
 

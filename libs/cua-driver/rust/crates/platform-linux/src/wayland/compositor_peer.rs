@@ -58,8 +58,9 @@ pub(super) fn probe_ipc_socket(path: &Path) -> IpcSocketState {
     if !path.is_absolute() {
         return IpcSocketState::Inconclusive;
     }
-    let timeout = crate::interaction::operation_deadline(Duration::from_millis(200))
-        .saturating_duration_since(Instant::now());
+    let timeout =
+        cua_driver_core::desktop_state::foreground::operation_deadline(Duration::from_millis(200))
+            .saturating_duration_since(Instant::now());
     match connect_unix(path, timeout) {
         Ok(stream) => {
             if peer_pid(stream.as_raw_fd()).is_ok() {

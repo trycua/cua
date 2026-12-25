@@ -7,6 +7,8 @@
 //! of CFDictionary objects describing each window.
 
 use cua_driver_contract::WindowKind;
+use cua_driver_core::desktop_state::Window;
+use cua_driver_core::fast_path::guard::Cover;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -595,20 +597,6 @@ fn topmost_in(windows: &[WindowDescription], x: f64, y: f64, own_pid: i32) -> Op
         .map(|window| window.window_id)
 }
 
-/// Result of checking whether `target` can receive a screen-point click at `(x, y)`.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) enum WindowCover {
-    /// `target` is on screen, contains `(x, y)`, and no other interactive window covers it.
-    Uncovered,
-    /// Another visible, non-driver window sits in front of `target` and would
-    /// receive the click (or pass-through could not be confirmed).
-    Covered(WindowDescription),
-    /// `target` is not in the on-screen window list.
-    TargetMissing,
-    /// `target` is on screen, but its bounds do not contain `(x, y)`.
-    PointOutsideTarget,
-}
-
 /// Whether `target` is uncovered at screen point `(x, y)`.
 ///
 /// Considers visible, non-driver windows in front of `target` on every layer
@@ -617,7 +605,7 @@ pub(crate) enum WindowCover {
 /// as screen dimmers and notification overlays. Fails closed when `target` is
 /// missing, `(x, y)` is outside `target`'s bounds, or hit-testing cannot
 /// confirm pass-through.
-pub(crate) fn window_covering(target: u32, x: f64, y: f64) -> WindowCover {
+pub(crate) fn window_covering(target: u32, x: f64, y: f64) -> Cover {
     let windows = on_screen_descriptions();
     let own_pid = std::process::id() as i32;
     let probe = CoverProbe {
@@ -645,18 +633,18 @@ fn covering_in(
     probe: CoverProbe,
     run_appkit: impl FnOnce() -> Option<Option<WindowDescription>>,
     skylight_hit_below: impl FnMut(u32) -> Option<u32>,
-) -> WindowCover {
+) -> Cover {
     let Some(at) = windows
         .iter()
         .position(|window| window.window_id == probe.target && window.is_on_screen)
     else {
-        return WindowCover::TargetMissing;
+        return Cover::TargetMissing;
     };
     if !bounds_contain_point(&windows[at].bounds, probe.x, probe.y) {
-        return WindowCover::PointOutsideTarget;
+        return Cover::PointOutsideTarget;
     }
     let Some(front) = topmost_in(&windows[..at], probe.x, probe.y, probe.own_pid) else {
-        return WindowCover::Uncovered;
+        return Cover::Uncovered;
     };
     let fallback = windows[..at]
         .iter()
@@ -674,8 +662,11 @@ fn covering_in(
         run_appkit,
         skylight_hit_below,
     ) {
-        Some(cover) => WindowCover::Covered(cover),
-        None => WindowCover::Uncovered,
+        Some(cover) => Cover::Covered(Window {
+            pid: cover.pid as u32,
+            id: u64::from(cover.window_id),
+        }),
+        None => Cover::Uncovered,
     }
 }
 
@@ -1569,21 +1560,25 @@ fn poll_until_no_menu(
     mut open_menus: impl FnMut() -> Option<usize>,
     timeout: std::time::Duration,
 ) -> Option<bool> {
-    let deadline = std::time::Instant::now() + timeout;
-    loop {
-        if open_menus()? == 0 {
-            return Some(true);
-        }
-        if std::time::Instant::now() >= deadline {
-            return Some(false);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(40));
-    }
+    let poll = std::time::Duration::from_millis(40);
+    cua_driver_core::pacing::poll_until(timeout, poll, || match open_menus() {
+        Some(0) => Some(Some(true)),
+        Some(_) => None,
+        None => Some(None),
+    })
+    .unwrap_or(Some(false))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn covered_by(window: &WindowDescription) -> Cover {
+        Cover::Covered(Window {
+            pid: window.pid as u32,
+            id: u64::from(window.window_id),
+        })
+    }
 
     fn cover_window(window_id: u32, pid: i32, layer: i32, alpha: f64, x: f64) -> WindowDescription {
         WindowDescription {
@@ -1634,9 +1629,9 @@ mod tests {
                 |_| panic!("SkyLight must not run when target is missing or point is outside"),
             )
         };
-        assert_eq!(check(99, 50.0, 50.0), WindowCover::TargetMissing);
-        assert_eq!(check(8, 50.0, 50.0), WindowCover::TargetMissing);
-        assert_eq!(check(7, 0.0, 0.0), WindowCover::Uncovered);
+        assert_eq!(check(99, 50.0, 50.0), Cover::TargetMissing);
+        assert_eq!(check(8, 50.0, 50.0), Cover::TargetMissing);
+        assert_eq!(check(7, 0.0, 0.0), Cover::Uncovered);
         for (x, y) in [
             (-0.1, 50.0),
             (50.0, -0.1),
@@ -1648,11 +1643,11 @@ mod tests {
         ] {
             assert_eq!(
                 check(7, x, y),
-                WindowCover::PointOutsideTarget,
+                Cover::PointOutsideTarget,
                 "point ({x}, {y})"
             );
         }
-        assert_eq!(check(9, 0.0, 50.0), WindowCover::PointOutsideTarget);
+        assert_eq!(check(9, 0.0, 50.0), Cover::PointOutsideTarget);
     }
 
     #[test]
@@ -1684,7 +1679,7 @@ mod tests {
             || panic!("AppKit must not run without a geometric covering candidate"),
             |_| panic!("SkyLight must not run without a geometric covering candidate"),
         );
-        assert_eq!(cover, WindowCover::Uncovered);
+        assert_eq!(cover, Cover::Uncovered);
     }
 
     #[test]
@@ -1715,11 +1710,11 @@ mod tests {
                 || Some(Some(target.clone())),
                 |_| panic!("SkyLight must not run after AppKit returned a result"),
             ),
-            WindowCover::Uncovered
+            Cover::Uncovered
         );
         assert_eq!(
             covering_in(&with_dimmer, probe, || None, |_| Some(7)),
-            WindowCover::Uncovered
+            Cover::Uncovered
         );
 
         // Real interactive windows on higher layers and the same layer are reported.
@@ -1732,11 +1727,11 @@ mod tests {
                     || Some(Some(occluder.clone())),
                     |_| panic!("SkyLight must not run after AppKit returned a result"),
                 ),
-                WindowCover::Covered(occluder.clone())
+                covered_by(occluder)
             );
             assert_eq!(
                 covering_in(&windows, probe, || None, |_| Some(occluder.window_id)),
-                WindowCover::Covered(occluder.clone())
+                covered_by(occluder)
             );
         }
 
@@ -1758,7 +1753,7 @@ mod tests {
                     _ => panic!("unexpected hit-test boundary {below}"),
                 },
             ),
-            WindowCover::Uncovered
+            Cover::Uncovered
         );
         assert_eq!(
             covering_in(
@@ -1771,7 +1766,7 @@ mod tests {
                     _ => panic!("unexpected hit-test boundary {below}"),
                 },
             ),
-            WindowCover::Covered(modal.clone())
+            covered_by(&modal)
         );
 
         // Fail closed when headless, when AppKit returns None, or when SkyLight is inconsistent.
@@ -1786,7 +1781,7 @@ mod tests {
                 || panic!("AppKit must not run without graphic access"),
                 |_| panic!("SkyLight must not run without graphic access"),
             ),
-            WindowCover::Covered(dimmer.clone())
+            covered_by(&dimmer)
         );
         assert_eq!(
             covering_in(
@@ -1795,7 +1790,7 @@ mod tests {
                 || Some(None),
                 |_| panic!("SkyLight must not run after AppKit returned None"),
             ),
-            WindowCover::Covered(dimmer.clone())
+            covered_by(&dimmer)
         );
         let with_behind = vec![own_overlay, dimmer.clone(), target, behind];
         for inconsistent in [None, Some(1), Some(8), Some(999)] {
@@ -1810,7 +1805,7 @@ mod tests {
                         _ => panic!("unexpected hit-test boundary {below}"),
                     },
                 ),
-                WindowCover::Covered(dimmer.clone())
+                covered_by(&dimmer)
             );
         }
 
@@ -1824,7 +1819,7 @@ mod tests {
                 || None,
                 |_| Some(10),
             ),
-            WindowCover::Covered(front_popup)
+            covered_by(&front_popup)
         );
     }
 

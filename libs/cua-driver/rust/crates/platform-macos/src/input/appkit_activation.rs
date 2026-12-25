@@ -33,9 +33,10 @@
 //! actions of a burst and posts the deactivation when the burst goes quiet,
 //! so the app is never left believing it is active.
 
-use cua_driver_core::desktop_state::{desktop, Dispatch};
-use std::sync::{Condvar, Mutex};
-use std::time::{Duration, Instant};
+use cua_driver_core::desktop_state::app_activation::{
+    ActivationLease, Activations, AppActivation, NotActivated,
+};
+use std::time::Duration;
 
 /// `NSEventTypeAppKitDefined`.
 const APPKIT_DEFINED: u64 = 13;
@@ -43,211 +44,44 @@ const APPKIT_DEFINED: u64 = 13;
 const SUBTYPE_ACTIVATED: i16 = 1;
 /// `NSEventSubtypeApplicationDeactivated`.
 const SUBTYPE_DEACTIVATED: i16 = 2;
-/// How long the activated state outlives the last action of a burst. A
-/// sequence of clicks and keys within this window shares one activation; the
-/// deactivation goes out once the target has been idle this long.
-const IDLE_DEACTIVATE: Duration = Duration::from_millis(1500);
-/// How long to wait for `AXFrontmost` to report the activation.
-const ACTIVATION_CONFIRM: Duration = Duration::from_millis(400);
+struct AppKit;
 
-/// One pid's activation as the table tracks it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Phase {
-    /// No pid holds an activation.
-    Idle,
-    /// The activation event went out and is being confirmed; nobody may send
-    /// input to that pid yet.
-    Activating,
-    /// Confirmed. `holders` actions are using it; at zero the idle timer
-    /// deactivates it.
-    Active,
-    /// The deactivation event is being posted. Nobody may activate any pid
-    /// until it has gone out, or the stale event would undo the new one.
-    Deactivating,
-}
+/// The one app this process holds AppKit-active, without raising it or taking
+/// the user's focus.
+static ACTIVATIONS: Activations = Activations::new(&AppKit);
 
-/// What an acquirer does next, from the table as it stands. Pure, so the
-/// lifecycle is testable without a window server.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Decision {
-    /// The pid is already confirmed active: join as another holder.
-    Join,
-    /// Another acquirer is confirming this pid, or another pid has actions in
-    /// flight: wait and look again.
-    Wait,
-    /// Post the activation (after deactivating `previous` when it was active).
-    Activate { deactivate_previous: bool },
-}
-
-fn decide(table_pid: Option<i32>, phase: Phase, holders: usize, pid: i32) -> Decision {
-    match (table_pid, phase) {
-        (_, Phase::Deactivating) => Decision::Wait,
-        (_, Phase::Idle) | (None, _) => Decision::Activate {
-            deactivate_previous: false,
-        },
-        (Some(p), Phase::Active) if p == pid => Decision::Join,
-        (Some(p), Phase::Activating) if p == pid => Decision::Wait,
-        (Some(_), Phase::Activating) => Decision::Wait,
-        (Some(_), Phase::Active) if holders > 0 => Decision::Wait,
-        (Some(_), Phase::Active) => Decision::Activate {
-            deactivate_previous: true,
-        },
-    }
-}
-
-/// The one activation this process holds. Only one pid is AppKit-active
-/// through this route at a time.
-struct Table {
-    pid: Option<i32>,
-    window_id: u32,
-    phase: Phase,
-    holders: usize,
-    /// Bumped on every acquire and release, so a pending idle timer can tell
-    /// whether anything happened since it was armed.
-    generation: u64,
-}
-
-static TABLE: Mutex<Table> = Mutex::new(Table {
-    pid: None,
-    window_id: 0,
-    phase: Phase::Idle,
-    holders: 0,
-    generation: 0,
-});
-static CHANGED: Condvar = Condvar::new();
-
-fn lock() -> std::sync::MutexGuard<'static, Table> {
-    TABLE.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// How long an acquirer waits for another pid's actions or another
-/// acquirer's confirmation before refusing.
-const ACQUIRE_WAIT: Duration = Duration::from_secs(10);
-
-/// Holds `pid` AppKit-active (without raising it or taking the user's focus)
-/// for the duration of one action. When the last holder drops, the
-/// deactivation goes out after [`IDLE_DEACTIVATE`] unless another action
-/// joins first.
-pub struct ActivationLease {
-    pid: i32,
-}
-
-impl ActivationLease {
-    /// Activate `pid` through `window_id`, or join its confirmed activation.
-    /// Returns `Err` when the activation could not be confirmed: input must
-    /// not be sent then, because GDK would activate itself and raise the app.
-    pub fn acquire(pid: i32, window_id: u32) -> Result<Self, String> {
-        let deadline = Instant::now() + ACQUIRE_WAIT;
-        let previous = loop {
-            let mut t = lock();
-            match decide(t.pid, t.phase, t.holders, pid) {
-                Decision::Join => {
-                    t.holders += 1;
-                    t.generation += 1;
-                    return Ok(Self { pid });
-                }
-                Decision::Wait => {
-                    if Instant::now() >= deadline {
-                        return Err(format!(
-                            "pid {pid} could not be made active: another app's background input \
-                             through the AppKit activation route did not finish in time"
-                        ));
-                    }
-                    drop(
-                        CHANGED
-                            .wait_timeout(t, deadline.saturating_duration_since(Instant::now()))
-                            .unwrap_or_else(|e| e.into_inner()),
-                    );
-                }
-                Decision::Activate {
-                    deactivate_previous,
-                } => {
-                    let previous = deactivate_previous
-                        .then_some(t.pid.zip(Some(t.window_id)))
-                        .flatten();
-                    t.pid = Some(pid);
-                    t.window_id = window_id;
-                    t.phase = Phase::Activating;
-                    t.holders = 1;
-                    t.generation += 1;
-                    break previous;
-                }
-            }
+impl AppActivation for AppKit {
+    fn post(&self, pid: i32, window_id: u32, active: bool) {
+        let subtype = if active {
+            SUBTYPE_ACTIVATED
+        } else {
+            SUBTYPE_DEACTIVATED
         };
-        // The table is Activating, so no other acquirer posts anything until
-        // this one finishes: the old app's deactivation and this activation go
-        // out in order.
-        if let Some((old_pid, old_wid)) = previous {
-            post_appkit_event(old_pid, old_wid, SUBTYPE_DEACTIVATED);
-        }
-        post_appkit_event(pid, window_id, SUBTYPE_ACTIVATED);
-        let deadline = Dispatch::current().limit(Instant::now() + ACTIVATION_CONFIRM);
-        let confirmed = desktop().confirm(deadline, || ax_frontmost(pid) == Some(true));
-        let mut t = lock();
-        if confirmed {
-            t.phase = Phase::Active;
-            CHANGED.notify_all();
-            return Ok(Self { pid });
-        }
-        t.phase = Phase::Deactivating;
-        t.holders = 0;
-        t.generation += 1;
-        drop(t);
-        post_appkit_event(pid, window_id, SUBTYPE_DEACTIVATED);
-        finish_deactivation();
-        Err(format!(
-            "pid {pid} did not report itself active after the AppKit activation event \
-             (AXFrontmost stayed false), so no input was sent: its toolkit would have raised \
-             the app instead"
-        ))
+        post_appkit_event(pid, window_id, subtype);
+    }
+
+    fn confirmed(&self, pid: i32) -> bool {
+        ax_frontmost(pid) == Some(true)
     }
 }
 
-impl Drop for ActivationLease {
-    fn drop(&mut self) {
-        let generation = {
-            let mut t = lock();
-            if t.pid != Some(self.pid) || t.holders == 0 {
-                return;
-            }
-            t.holders -= 1;
-            t.generation += 1;
-            CHANGED.notify_all();
-            if t.holders > 0 {
-                return;
-            }
-            t.generation
-        };
-        let pid = self.pid;
-        std::thread::spawn(move || {
-            std::thread::sleep(IDLE_DEACTIVATE);
-            let window_id = {
-                let mut t = lock();
-                if t.pid != Some(pid)
-                    || t.generation != generation
-                    || t.holders > 0
-                    || t.phase != Phase::Active
-                {
-                    return;
-                }
-                t.phase = Phase::Deactivating;
-                t.generation += 1;
-                t.window_id
-            };
-            post_appkit_event(pid, window_id, SUBTYPE_DEACTIVATED);
-            finish_deactivation();
-        });
-    }
-}
-
-/// The deactivation event has been posted: the table is free again.
-fn finish_deactivation() {
-    let mut t = lock();
-    t.pid = None;
-    t.phase = Phase::Idle;
-    CHANGED.notify_all();
-    t.holders = 0;
-    t.generation += 1;
+/// Activate `pid` through `window_id` for one action, or join its confirmed
+/// activation. When it cannot be confirmed no input may be sent, because GDK
+/// would activate itself and raise the app.
+pub fn hold_active(pid: i32, window_id: u32) -> Result<ActivationLease, String> {
+    ACTIVATIONS
+        .acquire(pid, window_id)
+        .map_err(|error| match error {
+            NotActivated::Busy => format!(
+                "pid {pid} could not be made active: another app's background input \
+                 through the AppKit activation route did not finish in time"
+            ),
+            NotActivated::Unconfirmed => format!(
+                "pid {pid} did not report itself active after the AppKit activation event \
+                 (AXFrontmost stayed false), so no input was sent: its toolkit would have raised \
+                 the app instead"
+            ),
+        })
 }
 
 /// Post the AppKit activation or deactivation event to `pid` only.
@@ -365,7 +199,7 @@ const EVENT_GAP: Duration = Duration::from_millis(60);
 
 /// Click `count` times at window-local `local` (top-left origin, points) of
 /// `window_id`, with `screen` the same point in screen coordinates. The
-/// caller holds an [`ActivationLease`] for `pid`.
+/// caller holds `pid` active through [`hold_active`].
 #[cfg(target_os = "macos")]
 pub fn click(
     pid: i32,
@@ -443,40 +277,6 @@ extern "C" {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn acquirers_join_a_confirmed_activation_and_wait_out_an_unconfirmed_one() {
-        let first = Decision::Activate {
-            deactivate_previous: false,
-        };
-        assert_eq!(decide(None, Phase::Idle, 0, 7), first);
-        assert_eq!(decide(Some(7), Phase::Active, 1, 7), Decision::Join);
-        assert_eq!(decide(Some(7), Phase::Active, 0, 7), Decision::Join);
-        assert_eq!(
-            decide(Some(7), Phase::Activating, 1, 7),
-            Decision::Wait,
-            "no input before the activation is confirmed"
-        );
-    }
-
-    #[test]
-    fn nobody_activates_while_a_deactivation_is_being_posted() {
-        assert_eq!(decide(Some(7), Phase::Deactivating, 0, 7), Decision::Wait);
-        assert_eq!(decide(Some(7), Phase::Deactivating, 0, 9), Decision::Wait);
-        assert_eq!(decide(None, Phase::Deactivating, 0, 9), Decision::Wait);
-    }
-
-    #[test]
-    fn another_pid_waits_while_actions_are_in_flight_and_takes_over_an_idle_activation() {
-        assert_eq!(decide(Some(7), Phase::Active, 1, 9), Decision::Wait);
-        assert_eq!(decide(Some(7), Phase::Activating, 1, 9), Decision::Wait);
-        assert_eq!(
-            decide(Some(7), Phase::Active, 0, 9),
-            Decision::Activate {
-                deactivate_previous: true
-            }
-        );
-    }
 
     #[test]
     fn a_click_is_counted_down_up_pairs_between_moves_in_appkit_window_coordinates() {

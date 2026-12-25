@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Cua AI, Inc.
 
-use cua_driver_core::{protocol::ToolResult, tool::ToolDef};
+use std::sync::LazyLock;
+
+use cua_driver_core::{protocol::ToolResult, session_resources::SessionResources, tool::ToolDef};
 use serde_json::{json, Value};
 
 use cua_driver_core::tool_args::ArgsExt;
 
-use crate::session_resources;
 use crate::virtual_display::{self, DisplayInfo};
 
 pub(super) fn def() -> ToolDef {
@@ -64,6 +65,13 @@ fn edge(args: &Value, key: &str, default: u32) -> Result<u32, String> {
     }
 }
 
+/// The displays each session created, removed when it ends.
+static OWNED: LazyLock<SessionResources<u32>> = LazyLock::new(|| {
+    SessionResources::new(|id| {
+        let _ = virtual_display::remove(id);
+    })
+});
+
 pub(super) async fn agent_display(args: Value) -> ToolResult {
     let action = args.get("action").and_then(Value::as_str).unwrap_or("");
     match action {
@@ -79,9 +87,17 @@ pub(super) async fn agent_display(args: Value) -> ToolResult {
                 .unwrap_or("Agent Desktop")
                 .to_owned();
             let session = args.opt_str("_session_id").unwrap_or_default();
-            match session_resources::create_owned(session, move || {
-                virtual_display::create(width, height, &name)
-            })
+            match OWNED.create(
+                session,
+                move || virtual_display::create(width, height, &name),
+                |info| info.display_id,
+                |session, info| {
+                    format!(
+                        "session {session} ended while display {} was being created; it was removed",
+                        info.display_id
+                    )
+                },
+            )
             .await
             {
                 Ok(Ok(info)) => ToolResult::text(format!(
@@ -107,7 +123,7 @@ pub(super) async fn agent_display(args: Value) -> ToolResult {
         {
             Some(id) => match virtual_display::remove(id) {
                 Ok(()) => {
-                    session_resources::forget_display(id);
+                    OWNED.forget(id);
                     ToolResult::text(format!("✅ Removed display {id}."))
                         .with_structured(json!({ "display_id": id }))
                 }

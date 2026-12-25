@@ -6,7 +6,6 @@
 //! [`PointerGate::holds`] rechecks before every later event.
 
 use super::*;
-use crate::interaction::policy::{self, Miss, Point};
 
 /// A layout point for pointer input and, when it was translated from window
 /// coordinates on niri, the window rectangle that translation used. The
@@ -170,7 +169,7 @@ fn settled_window(
     id: u64,
 ) -> Result<Scene> {
     settled(
-        req,
+        req.deadline(SETTLE_CAP),
         scene,
         |scene| scene.window(id).map(|window| window.placement).ok(),
         || {
@@ -212,16 +211,14 @@ fn pointer_admission(window: &Window, points: &[AimedPoint]) -> Result<()> {
         rect,
     } in points
     {
-        let moved_from = rect.filter(|expected| {
-            !policy::fresh(expected, &interaction::facts::Fact::Known(placed.rect))
-        });
+        let moved_from = rect.filter(|expected| *expected != placed.rect);
         let point = Point {
             fresh: moved_from.is_none(),
             on_window: placed.covers(x, y),
             shown: placed.area.contains(x, y),
             unobscured: placed.hits(x, y),
         };
-        let reason = match policy::reach(&point) {
+        let reason = match reach(&point) {
             Ok(()) => continue,
             Err(Miss::Stale) => format!(
                 "niri window {} moved from {:?} to {:?} after its coordinates were computed; take a new screenshot",

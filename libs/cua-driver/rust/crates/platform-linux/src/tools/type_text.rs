@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Cua AI, Inc.
 
 use cua_driver_core::protocol::ToolResult;
+use cua_driver_core::typed_text::ReadbackVerdict;
 use serde_json::json;
 #[cfg(test)]
 use serde_json::Value;
@@ -9,7 +10,7 @@ use std::fs;
 
 use crate::type_text_readback::{
     type_text_key_events_verdict_result, type_text_structured, type_text_verdict_result,
-    AxTypeContext, ReadbackVerdict,
+    AxTypeContext,
 };
 
 use super::impl_::{
@@ -153,18 +154,22 @@ struct KwinReadbackHost<'a> {
     deadline: std::time::Instant,
 }
 
-impl crate::kwin_input_ready::ReadbackHost for KwinReadbackHost<'_> {
+impl cua_driver_core::typed_text::ReadbackHost for KwinReadbackHost<'_> {
     fn remaining(&mut self) -> std::time::Duration {
         self.deadline
             .saturating_duration_since(std::time::Instant::now())
     }
 
-    fn read(&mut self, timeout: std::time::Duration) -> crate::type_text_readback::ReadbackValue {
+    fn read(&mut self, timeout: std::time::Duration) -> cua_driver_core::typed_text::ReadbackValue {
         crate::atspi::read_readback_ref(self.object_ref, timeout)
     }
 
     fn still_focused(&mut self, timeout: std::time::Duration) -> bool {
-        crate::wayland::kwin_gate::holds_focus_for(self.req, self.window_id, timeout)
+        crate::wayland::kwin_gate::holds_focus_for(
+            self.req,
+            self.window_id,
+            timeout.min(crate::kwin_input_ready::CLIENT_PROBE_STEP_TIMEOUT),
+        )
     }
 
     fn sleep(&mut self, duration: std::time::Duration) {
@@ -184,9 +189,9 @@ fn verify_kwin_typed(
     frame: Option<&crate::atspi::native::ObjectRef>,
 ) -> anyhow::Result<ReadbackVerdict> {
     use crate::kwin_input_ready::{
-        format_focus_lost_after_send, poll_readback_guarded, GateDrain, KEY_READBACK_BUDGET,
-        POST_SEND_SYNC_TIMEOUT,
+        format_focus_lost_after_send, GateDrain, KEY_READBACK_BUDGET, POST_SEND_SYNC_TIMEOUT,
     };
+    use cua_driver_core::typed_text::poll_readback_guarded;
     match crate::wayland::kwin_gate::drain_expected_input(req, window_id) {
         GateDrain::Ready => {}
         GateDrain::Dropped | GateDrain::Incomplete => {
@@ -812,7 +817,7 @@ impl super::backend::Native {
                             }
                             let readback_target = if kwin_target
                                 && !chromium_or_webkit
-                                && crate::kwin_input_ready::supports_key_readback(&text_w)
+                                && cua_driver_core::typed_text::supports_key_readback(&text_w)
                             {
                                 let budget = bounded_step(
                                     req,

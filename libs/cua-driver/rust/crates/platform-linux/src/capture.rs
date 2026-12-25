@@ -62,12 +62,15 @@ pub(crate) fn screenshot_window_image(xid: u64) -> Result<CapturedImage> {
 /// Under a compositing window manager, locking or activating the screensaver
 /// stops painting and leaves each window's drawable and Composite backing
 /// pixmap holding the last pre-lock frame. Delegating to
-/// [`crate::screen_lock::capture_if_unlocked`] with
-/// [`crate::interaction::facts::locked`] refuses provably locked sessions
+/// [`cua_driver_core::screen_lock::capture_if_unlocked`] with
+/// [`crate::interaction::lock_probe::locked`] refuses provably locked sessions
 /// (matching `org.*.ScreenSaver.GetActive` and `logind` `LockedHint`) while
 /// admitting headless `Xvfb`, no-D-Bus, and unsupported-compositor sessions.
 fn require_x11_capture_unlocked() -> Result<()> {
-    crate::screen_lock::capture_if_unlocked(crate::interaction::facts::locked, || Ok(()))
+    cua_driver_core::screen_lock::capture_if_unlocked(
+        crate::interaction::lock_probe::locked,
+        || Ok(()),
+    )
 }
 
 /// Like [`screenshot_window_image`], returning how this capture treated the

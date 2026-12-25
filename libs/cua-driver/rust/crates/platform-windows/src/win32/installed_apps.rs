@@ -18,11 +18,10 @@
 //!    Application.Id.
 
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc, OnceLock};
-use std::thread;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use cua_driver_core::single_flight::SingleFlight;
+use cua_driver_core::single_flight::{SingleFlight, Unanswered};
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::Foundation::MAX_PATH;
 use windows::Win32::System::Com::{
@@ -276,59 +275,41 @@ where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
 {
-    let Some(permit) = gate.try_acquire() else {
-        return Err(UwpScanDeadlineError::Busy);
-    };
-    let deadline = permit.deadline();
-
-    let (tx, rx) = mpsc::channel();
-    let spawn = thread::Builder::new()
-        .name("cua-uwp-package-scan".to_owned())
-        .spawn(move || {
-            let _ = tx.send(f());
-            if permit.timed_out() {
-                tracing::warn!(
-                    target: "installed_apps",
-                    "scan_uwp_packages: timed-out WinRT query returned; cooling down before retry"
-                );
-            }
-            // Dropping the permit arms the cooldown after a timeout and
-            // reopens the gate.
-            drop(permit);
-        });
-
-    if let Err(error) = spawn {
-        // The unspawned closure, and with it the permit, is already dropped,
-        // which reopened the gate.
-        tracing::warn!(
-            target: "installed_apps",
-            "scan_uwp_packages: failed to start bounded WinRT worker: {error}"
-        );
-        return Err(UwpScanDeadlineError::Unavailable);
-    }
-
-    match rx.recv_timeout(timeout) {
-        Ok(result) => Ok(result),
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            // Starts the cooldown even when the worker returned in the
-            // narrow interval after `recv_timeout` expired, so that race
-            // cannot immediately launch another package query.
-            deadline.expire();
+    let answer = gate.run("cua-uwp-package-scan", timeout, |timed_out| {
+        let result = f();
+        if timed_out.load(std::sync::atomic::Ordering::Acquire) {
+            tracing::warn!(
+                target: "installed_apps",
+                "scan_uwp_packages: timed-out WinRT query returned; cooling down before retry"
+            );
+        }
+        result
+    });
+    answer.map_err(|unanswered| match unanswered {
+        Unanswered::Refused(_) => UwpScanDeadlineError::Busy,
+        Unanswered::NotStarted(error) => {
+            tracing::warn!(
+                target: "installed_apps",
+                "scan_uwp_packages: failed to start bounded WinRT worker: {error}"
+            );
+            UwpScanDeadlineError::Unavailable
+        }
+        Unanswered::TimedOut => {
             tracing::warn!(
                 target: "installed_apps",
                 "scan_uwp_packages: current-user WinRT query exceeded {}ms; returning Start Menu apps without UWP results. No additional package worker will start until this query returns",
                 timeout.as_millis()
             );
-            Err(UwpScanDeadlineError::Timeout)
+            UwpScanDeadlineError::Timeout
         }
-        Err(mpsc::RecvTimeoutError::Disconnected) => {
+        Unanswered::Lost => {
             tracing::warn!(
                 target: "installed_apps",
                 "scan_uwp_packages: bounded WinRT worker exited without a result"
             );
-            Err(UwpScanDeadlineError::Unavailable)
+            UwpScanDeadlineError::Unavailable
         }
-    }
+    })
 }
 
 fn scan_uwp_packages() -> Vec<InstalledApp> {
@@ -622,6 +603,8 @@ fn read_install_mtime(pkg: &windows::ApplicationModel::Package) -> Option<String
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::thread;
     use std::time::Instant;
 
     #[test]

@@ -217,22 +217,13 @@ unsafe fn wgc_capture_impl(
         .StartCapture()
         .context("GraphicsCaptureSession::StartCapture")?;
 
-    let deadline = std::time::Instant::now() + Duration::from_millis(1500);
-    let mut frame_opt = None;
-    while std::time::Instant::now() < deadline {
-        match pool.TryGetNextFrame() {
-            Ok(f) => {
-                frame_opt = Some(f);
-                break;
-            }
-            Err(_) => {
-                // TryGetNextFrame returns an error when no frame is
-                // available yet. Wait briefly, retry.
-                std::thread::sleep(Duration::from_millis(50));
-            }
-        }
-    }
-    let frame = frame_opt.ok_or_else(|| {
+    // TryGetNextFrame returns an error when no frame is available yet.
+    let frame = cua_driver_core::pacing::poll_until(
+        Duration::from_millis(1500),
+        Duration::from_millis(50),
+        || pool.TryGetNextFrame().ok(),
+    );
+    let frame = frame.ok_or_else(|| {
         anyhow::anyhow!(
             "WGC TryGetNextFrame returned no frame within 1500 ms — \
          DWM may not be compositing this window (cloaked / not actually \

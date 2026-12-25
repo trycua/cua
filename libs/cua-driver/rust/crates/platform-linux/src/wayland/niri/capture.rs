@@ -48,7 +48,7 @@ fn owned_window(scene: &Scene, id: u64, pid: Option<u32>) -> Result<Window, &'st
 /// as [`capture_plan_in`] refuses a window `pid` does not own.
 pub fn toplevel_capture_size(id: u64, pid: Option<u32>) -> Result<Option<(u32, u32)>, String> {
     let scene = ipc()
-        .scene_until(interaction::operation_deadline(QUERY_TIMEOUT))
+        .scene_until(operation_deadline(QUERY_TIMEOUT))
         .map_err(|error| format!("{error:#}"))?;
     owned_window(&scene, id, pid)
         .map(|window| window.size)
@@ -138,14 +138,14 @@ fn capture_window_in(
         )?)
     };
     let plan = settled(
-        crate::input::Request::default(),
+        operation_deadline(SETTLE_CAP),
         &mut plan_now,
         CapturePlan::clone,
         || "the niri window or its output is still changing".to_owned(),
     )?;
     let capture = capture_display(Some(&plan.output)).map_err(|e| format!("{e:#}"))?;
-    let now = plan_now(interaction::operation_deadline(QUERY_TIMEOUT))?;
-    if !interaction::policy::fresh(&plan, &interaction::facts::Fact::Known(now)) {
+    let now = plan_now(operation_deadline(QUERY_TIMEOUT))?;
+    if now != plan {
         return Err("the niri window or its output changed during capture".into());
     }
     if capture.output != plan.output {

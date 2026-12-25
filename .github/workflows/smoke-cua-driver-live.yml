@@ -16,6 +16,7 @@ on:
       - "libs/cua-driver/rust/crates/cua-driver/src/cli.rs"
       - "libs/cua-driver/rust/crates/platform-linux/src/input/focus_guard/**"
       - "libs/cua-driver/rust/crates/platform-linux/src/input/focus_guard.rs"
+      - "libs/cua-driver/rust/crates/cua-driver-core/src/desktop_state/background/**"
       - "libs/cua-driver/rust/crates/platform-windows/src/wgc.rs"
       - "libs/cua-driver/rust/crates/platform-windows/src/wgc/**"
       - "libs/cua-driver/rust/crates/cua-driver-core/src/window_state_view.rs"

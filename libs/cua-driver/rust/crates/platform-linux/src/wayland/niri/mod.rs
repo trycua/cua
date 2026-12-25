@@ -36,7 +36,9 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use super::compositor_peer::peer_pid;
-use crate::interaction::{self, settled};
+use cua_driver_core::desktop_state::foreground::{
+    confirm, newer_choice, operation_deadline, reach, settled, Miss, Point, SETTLE_CAP,
+};
 
 use super::frame::{valid_dimensions, DesktopFrame, DesktopSnapshot, FrameOutput};
 use crate::routes::Backend;
@@ -157,9 +159,7 @@ pub fn health_note() -> Option<String> {
         if std::env::var_os("NIRI_SOCKET").is_none_or(|socket| socket.is_empty()) {
             return None;
         }
-        return Some(inactive_health(probe(interaction::operation_deadline(
-            QUERY_TIMEOUT,
-        ))));
+        return Some(inactive_health(probe(operation_deadline(QUERY_TIMEOUT))));
     }
     if let Err(reason) = crate::wayland_display::WaylandCompositor::Niri.peer() {
         return Some(format!(

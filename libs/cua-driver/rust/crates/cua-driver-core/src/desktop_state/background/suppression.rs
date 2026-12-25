@@ -133,7 +133,7 @@ impl BackgroundMachine {
 
     /// Install a bounded active entry. An intentional activation supersedes
     /// every earlier entry even when a native notification arrives late.
-    pub fn suppress(
+    pub(super) fn suppress(
         &self,
         target: Option<i32>,
         allowed: Option<i32>,
@@ -153,7 +153,7 @@ impl BackgroundMachine {
         })
     }
 
-    pub fn activation_changed(
+    pub(super) fn activation_changed(
         &self,
         pid: i32,
         user_switched: impl Fn() -> bool,

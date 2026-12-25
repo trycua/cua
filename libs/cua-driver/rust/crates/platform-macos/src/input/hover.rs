@@ -18,7 +18,9 @@
 //!   delivers `mouseEnter`/`mouseMove` straight to the renderer.
 
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use cua_driver_core::pacing::poll_until;
 
 use crate::ax::bindings::{
     ancestry, ax_get_window_id, copy_action_names, copy_bool_attr, copy_children,
@@ -139,16 +141,15 @@ unsafe fn text_of(element: &Ax) -> Option<String> {
 /// [`subtree_size`] once it has grown past `before` and stopped changing, or
 /// after [`REVEAL_SETTLE`].
 unsafe fn settled_subtree_size(element: AXUIElementRef, before: usize) -> usize {
-    let deadline = Instant::now() + REVEAL_SETTLE;
     let mut last = before;
-    loop {
-        std::thread::sleep(REVEAL_POLL);
+    std::thread::sleep(REVEAL_POLL);
+    poll_until(REVEAL_SETTLE - REVEAL_POLL, REVEAL_POLL, || {
         let now = subtree_size(element, SUBTREE_DEPTH);
-        if (now > before && now == last) || Instant::now() >= deadline {
-            return now;
-        }
+        let settled = now > before && now == last;
         last = now;
-    }
+        settled.then_some(())
+    });
+    last
 }
 
 /// Number of elements under `element`, `depth` levels deep (bounded).

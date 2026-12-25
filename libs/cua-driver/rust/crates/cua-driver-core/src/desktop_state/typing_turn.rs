@@ -12,7 +12,7 @@
 
 /// How a foreground input turn ended, by what is known about inserted input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TypingTurn {
+pub enum TypingTurn {
     /// Nothing was inserted.
     NotSent,
     /// The target thread read every inserted event.
@@ -29,7 +29,7 @@ pub(crate) enum TypingTurn {
 
 /// Whether to give the previous foreground back. Never while inserted input
 /// may be unread, and never from a window that took the foreground itself.
-pub(crate) fn restores_previous(turn: TypingTurn) -> bool {
+pub fn restores_previous(turn: TypingTurn) -> bool {
     match turn {
         TypingTurn::NotSent | TypingTurn::Drained | TypingTurn::Settled => true,
         TypingTurn::Undrained | TypingTurn::Lost => false,
@@ -40,9 +40,9 @@ pub(crate) fn restores_previous(turn: TypingTurn) -> bool {
 /// report `foreground_restored: false`.
 #[derive(Debug, thiserror::Error)]
 #[error("{error} Focus was not restored: {}", reason(*.turn))]
-pub(crate) struct ForegroundNotRestored {
-    pub(crate) error: anyhow::Error,
-    pub(crate) turn: TypingTurn,
+pub struct ForegroundNotRestored {
+    pub error: anyhow::Error,
+    pub turn: TypingTurn,
 }
 
 fn reason(turn: TypingTurn) -> &'static str {

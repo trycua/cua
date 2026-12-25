@@ -138,7 +138,7 @@ pub fn launch_uwp(aumid: &str, args: &str) -> windows::core::Result<u32> {
 /// loop because UWP activations sometimes push their own window to
 /// foreground a few milliseconds AFTER `ActivateApplication` returns —
 /// a single immediate SetForegroundWindow call would race the AppX
-/// runtime and lose. Three attempts spaced 50ms apart covers the window.
+/// runtime and lose. Asking for 100 ms covers the window.
 ///
 /// **Foreground-lock workaround:** Windows restricts SetForegroundWindow
 /// to processes that meet specific conditions (foreground process,
@@ -168,27 +168,17 @@ fn restore_foreground_best_effort(prior: HWND) {
         keybd_event(VK_NONAME, 0, KEYEVENTF_KEYUP, 0);
     }
 
-    for attempt in 0..3 {
-        if attempt > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(50));
+    let ms = std::time::Duration::from_millis;
+    let restored = cua_driver_core::pacing::poll_until(ms(100), ms(50), || {
+        if !unsafe { IsWindow(Some(prior)) }.as_bool() {
+            tracing::debug!(target: "launch_uwp", "prior foreground HWND no longer valid");
+            return Some(());
         }
-        unsafe {
-            if !IsWindow(Some(prior)).as_bool() {
-                tracing::debug!(target: "launch_uwp", "prior foreground HWND no longer valid");
-                return;
-            }
-            let ok = SetForegroundWindow(prior).as_bool();
-            tracing::debug!(
-                target: "launch_uwp",
-                "SetForegroundWindow attempt {} -> {}",
-                attempt + 1,
-                ok,
-            );
-            if ok {
-                return;
-            }
-        }
-    }
+        unsafe { SetForegroundWindow(prior) }
+            .as_bool()
+            .then_some(())
+    });
+    tracing::debug!(target: "launch_uwp", restored = restored.is_some(), "prior foreground");
 }
 
 /// Heuristic for "this string looks like an AUMID".

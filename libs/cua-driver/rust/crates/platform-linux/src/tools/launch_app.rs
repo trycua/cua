@@ -494,7 +494,8 @@ pub(super) async fn launch(launch: cua_driver_core::os_backend::Launch) -> ToolR
     let Some(focus_wait) = focus_wait else {
         return outcome;
     };
-    let until = (!focus_wait.is_zero()).then(|| crate::interaction::operation_deadline(focus_wait));
+    let until = (!focus_wait.is_zero())
+        .then(|| cua_driver_core::desktop_state::foreground::operation_deadline(focus_wait));
     let focus_guard = restore_launch_focus(focus, until).await;
     attach_launch_focus_guard(outcome, focus_guard.as_ref())
 }

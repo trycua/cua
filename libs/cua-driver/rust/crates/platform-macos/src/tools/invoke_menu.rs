@@ -8,7 +8,7 @@ use cua_driver_core::{
     protocol::ToolResult,
 };
 
-use cua_driver_core::pacing::poll_until;
+use cua_driver_core::pacing::{poll_until, poll_until_held};
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -379,30 +379,21 @@ fn focus_exact_window(pid: i32, window_id: u32) -> Result<(), String> {
     // WindowServer activation is still settling. Menu validation observes the
     // latter. Require the exact app/window pair to remain stable briefly so a
     // loaded desktop cannot expose a transiently disabled contextual item.
-    let deadline = std::time::Instant::now() + Duration::from_millis(800);
-    let mut stable_since = None;
-    loop {
-        let now = std::time::Instant::now();
-        if exact_window_is_ready(
+    let ms = Duration::from_millis;
+    let ready = || {
+        exact_window_is_ready(
             live_frontmost_pid(pid, window_id),
             pid,
             crate::ax::bindings::focused_window_id_of_pid(pid).map(|window| window.own),
             window_id,
-        ) {
-            let since = stable_since.get_or_insert(now);
-            if now.duration_since(*since) >= Duration::from_millis(120) {
-                return Ok(());
-            }
-        } else {
-            stable_since = None;
-        }
-        if now >= deadline {
-            return Err(format!(
-                "invoke_menu: target window {window_id} did not become stably key and frontmost"
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(20));
+        )
+    };
+    if !poll_until_held(ms(800), ms(20), ms(120), ready) {
+        return Err(format!(
+            "invoke_menu: target window {window_id} did not become stably key and frontmost"
+        ));
     }
+    Ok(())
 }
 
 /// How `invoke_menu` reaches the menu of its target window.
@@ -1220,7 +1211,7 @@ pub(super) async fn run_in_background(
         MenuRequest::Path => None,
     };
     let outcome = run_admitted(move |admission| {
-        let _key_focus = crate::key_focus_guard::protect(pid);
+        let _key_focus = crate::key_focus_guard::KEY_FOCUS.protect(pid, None);
         let mut menu_left_open = false;
         let scope = if make_key {
             match make_menu_window_key(pid, window_id, admission) {

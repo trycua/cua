@@ -5,7 +5,7 @@
 //! A single worker per target observes both, including delayed responses
 //! to a background action. Direct input never starts a worker.
 
-use super::{BackgroundMachine, DesktopMode, UndoWatch};
+use super::{BackgroundMachine, DesktopMode, KeyFocus, UndoWatch, WindowStack};
 use std::{
     collections::HashMap,
     sync::MutexGuard,
@@ -220,29 +220,23 @@ impl WatchBudget {
     }
 }
 
-/// Native work is always performed outside the desktop lock.
-#[derive(Clone, Copy)]
-pub struct FocusOps {
-    pub raised: fn(i32, i32) -> bool,
-    pub revert: fn(i32, i32, &UndoWatch) -> bool,
-    pub restore: fn(i32, i32) -> bool,
-}
-
+/// Protects one action. Native work is always performed outside the desktop
+/// lock.
 pub struct OrderWatch {
     desktop: &'static BackgroundMachine,
     target: i32,
     front: i32,
     order: bool,
     undo: UndoWatch,
-    ops: FocusOps,
+    ops: KeyFocus,
 }
 
 impl Drop for OrderWatch {
     fn drop(&mut self) {
         if self.undo.is_armed() {
-            (self.ops.revert)(self.target, self.front, &self.undo);
+            self.ops.revert(self.target, self.front, &self.undo);
             if self.order && self.undo.is_armed() {
-                (self.ops.restore)(self.target, self.front);
+                self.ops.restore_raise(self.target, self.front);
             }
         }
         let restart = self
@@ -260,12 +254,13 @@ impl BackgroundMachine {
         self.order.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    pub fn guard_order(
+    pub(super) fn guard_order(
         &'static self,
         target: i32,
         front: i32,
         undo: UndoWatch,
-        ops: FocusOps,
+        ops: KeyFocus,
+        stack: Option<&WindowStack>,
     ) -> Option<OrderWatch> {
         if DesktopMode::foreground() || !undo.is_armed() {
             return None;
@@ -274,7 +269,11 @@ impl BackgroundMachine {
         let restoring = self
             .order()
             .is_restoring(target, front, Instant::now(), epoch);
-        let order = restoring || !(ops.raised)(target, front);
+        let raised = || match stack {
+            Some(stack) => stack.raised(target, front),
+            None => ops.raised(target, front),
+        };
+        let order = restoring || !raised();
         let started = self
             .order()
             .begin(target, front, order, undo.clone(), Instant::now(), epoch);
@@ -294,7 +293,7 @@ impl BackgroundMachine {
     /// Whether an action on `target`, or on any target, runs or just ended, so
     /// a change by that target answers it. Not once the driver activated an app
     /// since: the change is that activation then.
-    pub fn guards(&self, target: Option<i32>) -> bool {
+    pub(super) fn guards(&self, target: Option<i32>) -> bool {
         let (now, watches) = (Instant::now(), self.order());
         let guards = |w: &Watch| w.is_live(now) && w.undo.current();
         match target {
@@ -303,7 +302,7 @@ impl BackgroundMachine {
         }
     }
 
-    fn watch_order(&'static self, target: i32, ops: FocusOps) {
+    fn watch_order(&'static self, target: i32, ops: KeyFocus) {
         let spawned = std::thread::Builder::new()
             .name("cua-order-watch".into())
             .spawn(move || {
@@ -318,8 +317,8 @@ impl BackgroundMachine {
                             &current,
                             &mut budget,
                             current.undo.is_armed(),
-                            || (ops.revert)(target, current.front, &current.undo),
-                            || current.undo.is_armed() && (ops.restore)(target, current.front),
+                            || ops.revert(target, current.front, &current.undo),
+                            || current.undo.is_armed() && ops.restore_raise(target, current.front),
                         );
                     }
                     let Some(next) = self.order().poll_deadline(target, Instant::now()) else {
@@ -352,7 +351,27 @@ fn step_order_watch(
 
 #[cfg(test)]
 mod tests {
+    use super::super::key_focus::tests::{desk, stack, win, TARGET, USER};
     use super::*;
+
+    /// The checks before one input share a single read of the window order.
+    #[test]
+    fn arming_reuses_a_window_order_the_caller_has_read() {
+        let below = stack(&[win(USER, true, 5), win(TARGET, true, 3)]);
+        let raised = stack(&[win(TARGET, true, 3), win(USER, true, 5)]);
+        // The live order says the opposite of what the caller read.
+        for (read, live, restores) in [
+            (Some(&below), TARGET, true),
+            (Some(&raised), USER, false),
+            (None, USER, true),
+            (None, TARGET, false),
+        ] {
+            let (fake, guard) = desk();
+            fake.desk().lift(live);
+            let watch = guard.protect(TARGET, read).expect("guarded");
+            assert_eq!(watch.order, restores, "{read:?}");
+        }
+    }
 
     #[test]
     fn a_target_is_guarded_through_its_action_and_the_tail_only() {

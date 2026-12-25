@@ -36,10 +36,10 @@ use super::{AtspiIdentity, AtspiNode};
 use crate::session_bus::runtime;
 use crate::snapshot_queries::ReadAhead;
 use crate::type_text_readback::{
-    poll_readback, readback_text_range, ReadbackValue, ReadbackVerdict, READBACK_POLL_INTERVAL,
-    READBACK_SETTLE_BUDGET,
+    readback_text_range, READBACK_POLL_INTERVAL, READBACK_SETTLE_BUDGET,
 };
 use cua_driver_core::accessibility::Node;
+use cua_driver_core::typed_text::{poll_readback, ReadbackValue, ReadbackVerdict};
 use cua_driver_core::{
     accessibility::walk::{anonymous_wrapper, child_depths, render_lines, ParentChain},
     walk_budget::RowBudget,
@@ -1536,7 +1536,7 @@ fn is_chromium_web_app_id(app_id: &str) -> bool {
     let mut tokens = app_id.split('-');
     tokens
         .next()
-        .is_some_and(crate::walk_timeout::is_chromium_identity)
+        .is_some_and(crate::chromium::is_chromium_identity)
         && tokens
             .any(|token| token.len() == 32 && token.bytes().all(|b| (b'a'..=b'p').contains(&b)))
 }
@@ -3160,7 +3160,7 @@ async fn resolve_window_frame(
                 path.file_name()
                     .map(|name| name.to_string_lossy().into_owned())
             })
-            .is_some_and(|name| crate::walk_timeout::is_chromium_identity(&name));
+            .is_some_and(|name| crate::chromium::is_chromium_identity(&name));
         let mut frames = Vec::new();
         for (ordinal, oref) in seeds.iter().enumerate() {
             let acc = call(accessible_for(conn, oref)).await?.ok()?;
@@ -3740,11 +3740,11 @@ async fn collect_visited_bounded_opts<'a>(
             Some(Ok(_)) => false,
             Some(Err(SettlePending::Chromium)) => true,
             Some(Err(SettlePending::ToolkitUnknown)) | None => {
-                crate::walk_timeout::is_chromium_process(pid, None)
+                crate::chromium::is_chromium_process(pid, None)
             }
         }
     } else {
-        crate::walk_timeout::is_chromium_process(pid, None)
+        crate::chromium::is_chromium_process(pid, None)
     };
 
     // Walk the caller's window FIRST when it was resolved: under a short
@@ -4720,7 +4720,7 @@ async fn settle_woken_chromium_tree(
     OP_DEADLINE
         .scope(until, async {
             match toolkit_of(app).await {
-                Some(toolkit) if crate::walk_timeout::is_chromium_toolkit(&toolkit) => {}
+                Some(toolkit) if crate::chromium::is_chromium_toolkit(&toolkit) => {}
                 Some(_) => return Ok(()),
                 None => return Err(SettlePending::ToolkitUnknown),
             }
@@ -10677,7 +10677,7 @@ pub(crate) fn snapshot_editable_ref(
     text: &str,
     budget: Duration,
 ) -> Option<WrittenEditable> {
-    if budget.is_zero() || !crate::kwin_input_ready::supports_key_readback(text) {
+    if budget.is_zero() || !cua_driver_core::typed_text::supports_key_readback(text) {
         return None;
     }
     let object_ref = object_ref.clone();
@@ -10714,7 +10714,7 @@ pub(crate) fn snapshot_focused_editable_in_frame(
     budget: Duration,
 ) -> Option<WrittenEditable> {
     const MAX_BFS_NODES: usize = 256;
-    if budget.is_zero() || !crate::kwin_input_ready::supports_key_readback(text) {
+    if budget.is_zero() || !cua_driver_core::typed_text::supports_key_readback(text) {
         return None;
     }
     let frame = frame.clone();

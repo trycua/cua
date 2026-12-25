@@ -125,40 +125,6 @@ type ShellLaunch = (u32, Option<std::collections::HashSet<u64>>);
 const PACKAGED_WINDOW_MIN_REPOLL_INTERVAL: std::time::Duration =
     std::time::Duration::from_millis(15);
 
-/// Sleep up to `limit`, waking sooner if the desktop watcher reports a window
-/// list or focus change after `before`, while enforcing a 15 ms minimum re-poll
-/// floor capped at `limit`. Falls back to a bounded sleep when the WinEvent
-/// watcher has not been started yet.
-async fn wait_for_packaged_window_signal(
-    before: cua_driver_core::desktop_state::DesktopSnapshot,
-    limit: std::time::Duration,
-) {
-    let desktop = cua_driver_core::desktop_state::desktop();
-    if !before.connected {
-        tokio::time::sleep(limit).await;
-        return;
-    }
-    let now = std::time::Instant::now();
-    let deadline = now + limit;
-    let floor = now + limit.min(PACKAGED_WINDOW_MIN_REPOLL_INTERVAL);
-    let mut seen = before;
-    loop {
-        if seen.windows_epoch != before.windows_epoch || seen.focus_epoch != before.focus_epoch {
-            let pad = floor.saturating_duration_since(std::time::Instant::now());
-            if !pad.is_zero() {
-                tokio::time::sleep(pad).await;
-            }
-            return;
-        }
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
-            return;
-        }
-        desktop.changed_since(seen, remaining).await;
-        seen = desktop.snapshot();
-    }
-}
-
 fn is_explorer_launch_target(target: &str) -> bool {
     let trimmed = target.trim().trim_matches('"');
     if trimmed
@@ -823,7 +789,11 @@ pub(super) async fn launch(launch: cua_driver_core::os_backend::Launch) -> ToolR
                 let before = *snapshot_for_wait
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                wait_for_packaged_window_signal(before, limit)
+                cua_driver_core::desktop_state::desktop().windows_changed_since(
+                    before,
+                    limit,
+                    PACKAGED_WINDOW_MIN_REPOLL_INTERVAL,
+                )
             },
         )
         .await

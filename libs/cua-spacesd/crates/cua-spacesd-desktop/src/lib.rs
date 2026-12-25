@@ -2626,33 +2626,37 @@ async fn resize_native_window(
             "target window identifier is invalid",
         )
     })?;
-    platform_macos::focus_guard::with_focus_suppressed_now(
-        Some(pid),
-        "rcdp.window_geometry",
-        || async move {
-            tokio::task::spawn_blocking(move || {
-                macos_geometry::resize_window_by_id(
-                    pid,
-                    window_id,
-                    f64::from(width_points),
-                    f64::from(height_points),
-                )
-            })
-            .await
-        },
-    )
-    .await
-    .map_err(|error| {
-        ProviderError::new(
-            ProviderErrorCode::DeliveryFailed,
-            format!("host window resize task failed: {error}"),
+    let guard = platform_macos::key_focus_guard::KEY_FOCUS;
+    let resized = guard
+        .suppressed(
+            Some(pid),
+            guard.prior(),
+            "rcdp.window_geometry",
+            || async move {
+                tokio::task::spawn_blocking(move || {
+                    macos_geometry::resize_window_by_id(
+                        pid,
+                        window_id,
+                        f64::from(width_points),
+                        f64::from(height_points),
+                    )
+                })
+                .await
+            },
         )
-    })?
-    .map(|bounds| AppliedWindowGeometry {
-        width_points: bounds.width.round().clamp(1.0, f64::from(u32::MAX)) as u32,
-        height_points: bounds.height.round().clamp(1.0, f64::from(u32::MAX)) as u32,
-    })
-    .map_err(|error| ProviderError::new(ProviderErrorCode::DeliveryFailed, error))
+        .await;
+    resized
+        .map_err(|error| {
+            ProviderError::new(
+                ProviderErrorCode::DeliveryFailed,
+                format!("host window resize task failed: {error}"),
+            )
+        })?
+        .map(|bounds| AppliedWindowGeometry {
+            width_points: bounds.width.round().clamp(1.0, f64::from(u32::MAX)) as u32,
+            height_points: bounds.height.round().clamp(1.0, f64::from(u32::MAX)) as u32,
+        })
+        .map_err(|error| ProviderError::new(ProviderErrorCode::DeliveryFailed, error))
 }
 
 #[cfg(target_os = "windows")]

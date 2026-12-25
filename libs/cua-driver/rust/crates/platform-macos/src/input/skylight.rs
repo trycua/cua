@@ -12,15 +12,17 @@
 //! failure, and event posts fall back to the public `CGEvent::post_to_pid`.
 
 use core_graphics::geometry::CGPoint;
+use cua_driver_core::desktop_state::app_activation::ActivationLease;
+use cua_driver_core::desktop_state::foreground::Turn;
 use cua_driver_core::desktop_state::{desktop, Dispatch, Mode, Window, Worker};
+use cua_driver_core::pacing::poll_until;
 use libc::pid_t;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{c_void, CStr};
 use std::os::raw::c_int;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
-use std::thread::ThreadId;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 type Psn = [u8; 8];
@@ -195,12 +197,12 @@ pub struct WindowKeyScope {
     primed: KeyPrime,
     /// Held for apps that route keys only while AppKit-active (GTK 3); it
     /// drops after key is handed back.
-    activation: Option<crate::input::appkit_activation::ActivationLease>,
+    activation: Option<ActivationLease>,
 }
 
 impl WindowKeyScope {
     /// Keep `lease` for as long as this scope holds the window key.
-    pub fn hold_activation(&mut self, lease: crate::input::appkit_activation::ActivationLease) {
+    pub fn hold_activation(&mut self, lease: ActivationLease) {
         self.activation = Some(lease);
     }
 }
@@ -384,15 +386,16 @@ fn dismiss_first_run_blocker(pid: pid_t, blocker: u32) -> bool {
     if crate::input::keyboard::press_key(pid, "escape", &[]).is_err() {
         return false;
     }
-    let deadline = Instant::now() + Duration::from_millis(1500);
-    while Instant::now() < deadline {
-        let gone = crate::windows::describe_window(blocker).is_none_or(|info| !info.is_on_screen);
-        if gone {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    false
+    poll_until(
+        Duration::from_millis(1500),
+        Duration::from_millis(50),
+        || {
+            crate::windows::describe_window(blocker)
+                .is_none_or(|info| !info.is_on_screen)
+                .then_some(())
+        },
+    )
+    .is_some()
 }
 
 /// Make `target_wid` the app's key window (no activation, no raise, no
@@ -1311,50 +1314,6 @@ pub fn return_key_to(pid: pid_t, wid: u32) -> bool {
     fronted && post_records(pid, wid, &make_key_window_records(wid))
 }
 
-/// Serializes every foreground activation in the daemon.
-///
-/// Each helper below saves the front process, fronts its target, acts, and
-/// restores. Two of them interleaving (an agent issuing `click` and
-/// `type_text` in parallel) restore each other's "previous" front process
-/// mid-flight, so the second never sees its window focused and fails with
-/// "did not become focused" (bench CDB-S02, CDB-G03; CUA-1218). One holder at a
-/// time removes that race. Nested calls on the holding thread pass through.
-static FOREGROUND: (Mutex<Option<ThreadId>>, Condvar) = (Mutex::new(None), Condvar::new());
-
-fn foreground_holder() -> MutexGuard<'static, Option<ThreadId>> {
-    FOREGROUND.0.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-struct ForegroundTurn {
-    nested: bool,
-}
-
-impl Drop for ForegroundTurn {
-    fn drop(&mut self) {
-        if !self.nested {
-            *foreground_holder() = None;
-            FOREGROUND.1.notify_one();
-        }
-    }
-}
-
-fn foreground_turn() -> ForegroundTurn {
-    // Watchers armed before this, including the previous action's detached
-    // window watch, no longer undo an activation.
-    desktop().note_activation();
-    let me = Some(std::thread::current().id());
-    let mut holder = foreground_holder();
-    let nested = *holder == me;
-    if !nested {
-        holder = FOREGROUND
-            .1
-            .wait_while(holder, |holder| holder.is_some())
-            .unwrap_or_else(|e| e.into_inner());
-        *holder = me;
-    }
-    ForegroundTurn { nested }
-}
-
 /// Best-effort assistance for an already pid-addressed delivery. Without
 /// the private SPI it can still deliver to the specified process.
 pub fn with_foreground_assist(
@@ -1383,18 +1342,9 @@ pub fn with_foreground_assist_prepared(
 /// AXObserver may not yet be attached on the first action for an app. Read
 /// again on any desktop event and at a short fallback cadence until `ready`.
 fn settles(end: Instant, ready: impl Fn() -> bool) -> bool {
-    loop {
-        if ready() {
-            return true;
-        }
-        let now = Instant::now();
-        if now >= end {
-            return false;
-        }
-        let epoch = desktop().snapshot().epoch;
-        let next = end.min(now + Duration::from_millis(15));
-        desktop().until(next, |s| (s.epoch != epoch).then_some(()));
-    }
+    desktop()
+        .poll(end, Duration::from_millis(15), || ready().then_some(()))
+        .is_some()
 }
 
 /// The end of one wait for an activation to show.
@@ -1691,7 +1641,7 @@ fn with_activation_using_owner(
         check_window_owner_from(pid, wid, owner_of())?;
     }
     let direct = cua_driver_core::desktop_state::DesktopMode::foreground();
-    let turn = (!direct).then(foreground_turn);
+    let turn = (!direct).then(Turn::take);
     let (Some(set), Some(previous)) = (set_front_process_fn(), front_psn()) else {
         anyhow::ensure!(!hid, "foreground HID delivery is unavailable");
         prepare()?;
@@ -2053,33 +2003,6 @@ mod tests {
         let sheet = AxWindowId::sheet(240, 235);
         assert!(!sibling_holds_focus(Some(sheet), 235));
         assert!(!sibling_holds_focus(None, 235));
-    }
-
-    #[test]
-    fn foreground_turns_serialize_across_threads_and_nest_on_one() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::Arc;
-        let inside = Arc::new(AtomicUsize::new(0));
-        let max_inside = Arc::new(AtomicUsize::new(0));
-        let threads: Vec<_> = (0..4)
-            .map(|_| {
-                let inside = inside.clone();
-                let max_inside = max_inside.clone();
-                std::thread::spawn(move || {
-                    let _turn = foreground_turn();
-                    // A nested helper on the holding thread must not deadlock.
-                    let _nested = foreground_turn();
-                    let now = inside.fetch_add(1, Ordering::SeqCst) + 1;
-                    max_inside.fetch_max(now, Ordering::SeqCst);
-                    std::thread::sleep(Duration::from_millis(5));
-                    inside.fetch_sub(1, Ordering::SeqCst);
-                })
-            })
-            .collect();
-        for thread in threads {
-            thread.join().unwrap();
-        }
-        assert_eq!(max_inside.load(Ordering::SeqCst), 1);
     }
 
     #[test]

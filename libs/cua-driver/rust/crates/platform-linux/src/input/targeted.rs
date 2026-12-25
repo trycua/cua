@@ -410,7 +410,7 @@ pub(crate) fn ensure_point_hits(
     x: i32,
     y: i32,
 ) -> Result<(), TargetedInputError> {
-    let deadline = crate::interaction::operation_deadline(OCCLUSION_SETTLE);
+    let deadline = cua_driver_core::desktop_state::foreground::operation_deadline(OCCLUSION_SETTLE);
     let mut hit = None;
     // This call owns its connection. A restack only needs root notifications.
     let ready = super::foreground::read_on_change(conn, root, target, deadline, || {

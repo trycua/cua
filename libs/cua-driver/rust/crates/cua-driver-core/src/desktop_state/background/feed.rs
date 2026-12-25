@@ -273,7 +273,7 @@ impl BackgroundMachine {
         }
     }
 
-    fn set_connected(&self, connected: bool) {
+    pub(super) fn set_connected(&self, connected: bool) {
         if self.snapshot().connected != connected {
             self.publish(if connected {
                 Event::Connected

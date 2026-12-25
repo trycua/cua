@@ -10,7 +10,9 @@ from __future__ import annotations
 import io
 import json
 from pathlib import Path
+import shutil
 import subprocess
+import sys
 import tarfile
 import zipfile
 
@@ -97,6 +99,7 @@ class FakeMacTools:
         unsigned_names: tuple[str, ...] = (),
         team: str = TEAM,
         requirement: str | None = None,
+        helper_entitlements: str = "",
     ) -> None:
         self.signed = signed
         self.unsigned_names = unsigned_names
@@ -105,6 +108,7 @@ class FakeMacTools:
         self.adhoc_names = adhoc_names
         self.team = team
         self.requirement = requirement
+        self.helper_entitlements = helper_entitlements
         self.calls: list[list[str]] = []
         self.unregistered: list[tuple[str, Path, bool]] = []
 
@@ -130,6 +134,9 @@ class FakeMacTools:
                 return CommandResult(0, f"Executable={target}\ndesignated => cdhash H\"{'ab' * 20}\"\n")
             requirement = self.requirement or gate.expected_designated_requirement(self.team)
             return CommandResult(0, f"Executable={target}\ndesignated => {requirement}\n")
+        if tool == "codesign" and "--entitlements" in argv:
+            xml = self.helper_entitlements if target.name == "cua-launch-helper" else ""
+            return CommandResult(0, f"Executable={target}\n{xml}", stdout=xml)
         if tool == "codesign":
             if adhoc:
                 details = ADHOC_DETAILS
@@ -556,6 +563,108 @@ def test_missing_or_misconfigured_launch_helper_fails_unless_legacy(tmp_path: Pa
         and "library validation is not enabled" in f
         for f in bad.failures
     )
+
+
+EMPTY_ENTITLEMENTS_PLIST = (
+    '<?xml version="1.0" encoding="UTF-8"?>\n'
+    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+    '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+    '<plist version="1.0"><dict/></plist>\n'
+)
+UNEXPECTED_ENTITLEMENTS_PLIST = (
+    '<?xml version="1.0" encoding="UTF-8"?>\n'
+    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+    '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+    '<plist version="1.0"><dict>'
+    "<key>com.apple.security.device.screen-capture</key><true/>"
+    "</dict></plist>\n"
+)
+
+
+def test_launch_helper_must_carry_zero_entitlements(tmp_path: Path) -> None:
+    root = make_darwin_artifacts(tmp_path / "entitlements")
+
+    # No entitlements blob (empty stdout alongside stderr `Executable=...`) passes.
+    no_blob = FakeMacTools(helper_entitlements="")
+    assert verify_macos(root, VERSION, run=no_blob).failures == []
+    ent_calls = [call for call in no_blob.calls if "--entitlements" in call]
+    assert len(ent_calls) == 3
+    assert all(call[:5] == ["codesign", "-d", "--entitlements", "-", "--xml"] for call in ent_calls)
+    assert all(Path(call[-1]).name == "cua-launch-helper" for call in ent_calls)
+
+    # An explicit empty plist dictionary (`{}`) also passes.
+    empty_dict = FakeMacTools(helper_entitlements=EMPTY_ENTITLEMENTS_PLIST)
+    assert verify_macos(root, VERSION, run=empty_dict).failures == []
+
+    # Any entitlement on the helper is rejected.
+    with_ent = FakeMacTools(helper_entitlements=UNEXPECTED_ENTITLEMENTS_PLIST)
+    rejected = verify_macos(root, VERSION, run=with_ent)
+    assert len(rejected.failures) == 3
+    assert all(
+        "Contents/Helpers/cua-launch-helper: must carry zero entitlements" in f
+        and "com.apple.security.device.screen-capture" in f
+        for f in rejected.failures
+    )
+
+    # Malformed XML and failed codesign queries fail closed.
+    malformed = verify_macos(root, VERSION, run=FakeMacTools(helper_entitlements="<not-xml"))
+    assert len(malformed.failures) == 3
+    assert all("could not parse entitlements plist" in f for f in malformed.failures)
+
+    base = FakeMacTools()
+
+    def failing_entitlements(argv):
+        if argv[0] == "codesign" and "--entitlements" in argv:
+            return CommandResult(1, "codesign: internal error", stdout="")
+        return base(argv)
+
+    failed = verify_macos(root, VERSION, run=failing_entitlements)
+    assert len(failed.failures) == 3
+    assert all("could not read entitlements" in f for f in failed.failures)
+
+    # `run_command` keeps stdout separate from stderr so `Executable=...` never
+    # masquerades as an entitlements plist.
+    res = gate.run_command(
+        [sys.executable, "-c", "import sys; sys.stderr.write('Executable=/x\\n')"]
+    )
+    assert res.returncode == 0
+    assert res.stdout == ""
+    assert res.output == "Executable=/x\n"
+
+    # End-to-end check against real `codesign` when running on macOS.
+    if shutil.which("codesign") and Path("/bin/echo").is_file():
+        binary = tmp_path / "cua-launch-helper"
+        shutil.copyfile("/bin/echo", binary)
+        binary.chmod(0o755)
+        subprocess.run(
+            ["codesign", "--force", "--options", "runtime,library", "--sign", "-", str(binary)],
+            check=True,
+            capture_output=True,
+        )
+        ok_report = gate.Report()
+        assert gate.check_no_entitlements(binary, "helper", gate.run_command, ok_report)
+        assert ok_report.failures == []
+
+        ent_file = tmp_path / "ent.plist"
+        ent_file.write_text(UNEXPECTED_ENTITLEMENTS_PLIST, encoding="utf-8")
+        subprocess.run(
+            [
+                "codesign",
+                "--force",
+                "--options",
+                "runtime,library",
+                "--entitlements",
+                str(ent_file),
+                "--sign",
+                "-",
+                str(binary),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        bad_report = gate.Report()
+        assert not gate.check_no_entitlements(binary, "helper", gate.run_command, bad_report)
+        assert any("must carry zero entitlements" in f for f in bad_report.failures)
 
 
 def test_windows_slim_cli_archives_are_verified(tmp_path: Path) -> None:

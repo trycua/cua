@@ -1063,7 +1063,7 @@ fn foreground_drag_events(
     for i in 1..=steps {
         let point = between(from, to, i as f64 / steps as f64);
         let cur = (point.0.round() as i64, point.1.round() as i64);
-        let delta = (cur.0 - prev.0, cur.1 - prev.1);
+        let delta = (cur.0.saturating_sub(prev.0), cur.1.saturating_sub(prev.1));
         prev = cur;
         events.push(ForegroundDragEvent {
             kind: PointerKind::Dragged,
@@ -1741,6 +1741,28 @@ mod tests {
             |_| {},
         );
         assert_eq!(sent_deltas.last(), Some(&(PointerKind::Up, (0, 0))));
+    }
+
+    #[test]
+    fn foreground_drag_deltas_saturate_on_extreme_coordinates() {
+        let single = foreground_drag_events((-1e20, -1e20), (1e20, 1e20), 1);
+        assert_eq!(single.len(), 4);
+        assert_eq!(single[0].delta, (0, 0));
+        assert_eq!(single[1].delta, (0, 0));
+        assert_eq!(single[2].kind, PointerKind::Dragged);
+        assert_eq!(single[2].delta, (i64::MAX, i64::MAX));
+        assert_eq!(single[3].delta, (0, 0));
+
+        let multi = foreground_drag_events((-1e20, -1e20), (1e20, 1e20), 3);
+        let deltas: Vec<_> = multi
+            .iter()
+            .filter(|event| event.kind == PointerKind::Dragged)
+            .map(|event| event.delta)
+            .collect();
+        assert_eq!(deltas, [(0, 0), (i64::MAX, i64::MAX), (0, 0)]);
+
+        let reverse = foreground_drag_events((1e20, 1e20), (-1e20, -1e20), 1);
+        assert_eq!(reverse[2].delta, (i64::MIN, i64::MIN));
     }
 
     #[test]

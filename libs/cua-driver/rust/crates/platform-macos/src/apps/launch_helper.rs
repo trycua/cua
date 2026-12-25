@@ -26,6 +26,7 @@
 //! gives every app it starts, the same as a Finder launch.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -131,18 +132,18 @@ pub(crate) enum LaunchPlan {
 }
 
 /// Resolve the dedicated launch helper relative to `current_exe`:
-/// 1. `<exe_dir>/../Helpers/cua-launch-helper` (macOS `.app` bundle layout),
+/// 1. `<exe_dir>/../Helpers/cua-launch-helper` (only when `current_exe` lives
+///    inside a macOS `<Name>.app/Contents/MacOS` directory),
 /// 2. `<exe_dir>/cua-launch-helper` (flat/dev Cargo target directory).
 ///
-/// Returns `None` when neither candidate is an executable file distinct from
-/// `current_exe`, so `launch` never re-executes the current executable.
+/// Returns `None` when neither candidate is a regular, non-symlink executable
+/// file distinct from `current_exe`, so `launch` never follows helper symlinks
+/// or re-executes the current executable.
 pub(crate) fn resolve_helper_binary(current_exe: &Path) -> Option<PathBuf> {
     let resolved_exe =
         std::fs::canonicalize(current_exe).unwrap_or_else(|_| current_exe.to_path_buf());
     let exe_dir = resolved_exe.parent()?;
-    let bundle_helper = exe_dir
-        .parent()
-        .map(|contents| contents.join("Helpers").join(LAUNCH_HELPER_BIN));
+    let bundle_helper = bundle_helper_path(exe_dir);
     let sibling_helper = exe_dir.join(LAUNCH_HELPER_BIN);
     bundle_helper
         .into_iter()
@@ -150,10 +151,25 @@ pub(crate) fn resolve_helper_binary(current_exe: &Path) -> Option<PathBuf> {
         .find(|candidate| is_executable_file(candidate) && !same_file(candidate, &resolved_exe))
 }
 
+fn bundle_helper_path(exe_dir: &Path) -> Option<PathBuf> {
+    if exe_dir.file_name() != Some(OsStr::new("MacOS")) {
+        return None;
+    }
+    let contents = exe_dir.parent()?;
+    if contents.file_name() != Some(OsStr::new("Contents")) {
+        return None;
+    }
+    let bundle = contents.parent()?;
+    if bundle.extension() != Some(OsStr::new("app")) {
+        return None;
+    }
+    Some(contents.join("Helpers").join(LAUNCH_HELPER_BIN))
+}
+
 fn is_executable_file(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt as _;
-    std::fs::metadata(path)
-        .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0)
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|meta| meta.file_type().is_file() && (meta.permissions().mode() & 0o111) != 0)
 }
 
 fn same_file(a: &Path, b: &Path) -> bool {
@@ -404,6 +420,62 @@ mod tests {
         let standalone_helper = root.join("target/debug/cua-launch-helper");
         write_file(&standalone_helper, 0o755);
         assert_eq!(launch_plan(Some(&standalone_helper)), LaunchPlan::InProcess);
+    }
+
+    #[test]
+    fn helper_resolution_only_probes_parent_helpers_inside_app_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+
+        // Bare binary under `<dir>/sub/cua-driver` must not traverse `../Helpers`.
+        let bare_exe = root.join("sub/cua-driver");
+        write_file(&bare_exe, 0o755);
+        let stray_helper = root.join("Helpers/cua-launch-helper");
+        write_file(&stray_helper, 0o755);
+        assert_eq!(launch_plan(Some(&bare_exe)), LaunchPlan::InProcess);
+
+        // `Contents/MacOS` outside an `.app` bundle (and nameless `.app`) must also not traverse.
+        let non_app_exe = root.join("plain/Contents/MacOS/cua-driver");
+        write_file(&non_app_exe, 0o755);
+        write_file(
+            &root.join("plain/Contents/Helpers/cua-launch-helper"),
+            0o755,
+        );
+        assert_eq!(launch_plan(Some(&non_app_exe)), LaunchPlan::InProcess);
+
+        let dot_app_exe = root.join(".app/Contents/MacOS/cua-driver");
+        write_file(&dot_app_exe, 0o755);
+        write_file(&root.join(".app/Contents/Helpers/cua-launch-helper"), 0o755);
+        assert_eq!(launch_plan(Some(&dot_app_exe)), LaunchPlan::InProcess);
+
+        // A genuine `<Name>.app/Contents/MacOS/cua-driver` picks up `Contents/Helpers`.
+        let app_exe = root.join("App.app/Contents/MacOS/cua-driver");
+        write_file(&app_exe, 0o755);
+        let app_helper = root.join("App.app/Contents/Helpers/cua-launch-helper");
+        write_file(&app_helper, 0o755);
+        assert_eq!(
+            launch_plan(Some(&app_exe)),
+            LaunchPlan::CleanHelper(app_helper)
+        );
+    }
+
+    #[test]
+    fn helper_resolution_rejects_symlink_helper_pointing_to_unrelated_executable() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let exe = root.join("App.app/Contents/MacOS/cua-driver");
+        write_file(&exe, 0o755);
+        let unrelated = root.join("other/unrelated-bin");
+        write_file(&unrelated, 0o755);
+
+        let bundle_helper = root.join("App.app/Contents/Helpers/cua-launch-helper");
+        std::fs::create_dir_all(bundle_helper.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&unrelated, &bundle_helper).unwrap();
+        assert_eq!(launch_plan(Some(&exe)), LaunchPlan::InProcess);
+
+        let sibling_helper = root.join("App.app/Contents/MacOS/cua-launch-helper");
+        std::os::unix::fs::symlink(&unrelated, &sibling_helper).unwrap();
+        assert_eq!(launch_plan(Some(&exe)), LaunchPlan::InProcess);
     }
 
     /// Variables a driver may hold that no launched app may ever see.

@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import plistlib
 from dataclasses import dataclass, field
 from pathlib import Path
 import re
@@ -47,6 +48,7 @@ import sys
 import tempfile
 import zipfile
 from typing import Callable, Sequence
+from xml.parsers.expat import ExpatError
 
 
 RELEASE_TEAM_ID = "YCK386LBJ7"
@@ -68,6 +70,7 @@ PE_SUFFIXES = (".exe", ".dll", ".node")
 class CommandResult:
     returncode: int
     output: str
+    stdout: str | None = None
 
 
 Runner = Callable[[Sequence[str]], CommandResult]
@@ -77,11 +80,15 @@ def run_command(argv: Sequence[str]) -> CommandResult:
     completed = subprocess.run(
         list(argv),
         stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
+        stderr=subprocess.PIPE,
         text=True,
         check=False,
     )
-    return CommandResult(completed.returncode, completed.stdout)
+    if completed.stdout and completed.stderr and not completed.stdout.endswith("\n"):
+        output = f"{completed.stdout}\n{completed.stderr}"
+    else:
+        output = completed.stdout + completed.stderr
+    return CommandResult(completed.returncode, output, stdout=completed.stdout)
 
 
 @dataclass
@@ -159,6 +166,39 @@ def check_developer_id_signature(
         report.fail(f"{label}: " + "; ".join(problems) + f"\n{_indent(details.output)}")
         return False
     report.ok(f"{label}: Developer ID signature from {team_id}")
+    return True
+
+
+def check_no_entitlements(
+    path: Path, label: str, run: Runner, report: Report
+) -> bool:
+    """The executable carries zero embedded entitlements."""
+    result = run(["codesign", "-d", "--entitlements", "-", "--xml", str(path)])
+    if result.returncode != 0:
+        report.fail(f"{label}: could not read entitlements\n{_indent(result.output)}")
+        return False
+    # codesign prints `Executable=...` to stderr and writes the XML plist (or
+    # nothing, when no entitlements blob is present) to stdout.
+    raw = result.output if result.stdout is None else result.stdout
+    if not raw.strip():
+        actual: object = {}
+    else:
+        try:
+            actual = plistlib.loads(raw.encode("utf-8"))
+        except (
+            plistlib.InvalidFileException,
+            ExpatError,
+            UnicodeDecodeError,
+            ValueError,
+        ) as error:
+            report.fail(
+                f"{label}: could not parse entitlements plist ({error})\n{_indent(result.output)}"
+            )
+            return False
+    if actual != {}:
+        report.fail(f"{label}: must carry zero entitlements, got {actual!r}")
+        return False
+    report.ok(f"{label}: zero entitlements")
     return True
 
 
@@ -282,16 +322,18 @@ def _verify_app_bundle(
     if not legacy_unsigned_node_runtime:
         helper = app / LAUNCH_HELPER_EXECUTABLE
         if helper.is_file():
-            check_developer_id_signature(
+            helper_label = f"{label}/{LAUNCH_HELPER_EXECUTABLE}"
+            if check_developer_id_signature(
                 helper,
-                f"{label}/{LAUNCH_HELPER_EXECUTABLE}",
+                helper_label,
                 team_id,
                 run,
                 report,
                 deep=False,
                 identifier=LAUNCH_HELPER_IDENTIFIER,
                 require_library_validation=True,
-            )
+            ):
+                check_no_entitlements(helper, helper_label, run, report)
         else:
             report.fail(f"{label}: {LAUNCH_HELPER_EXECUTABLE} is missing")
 

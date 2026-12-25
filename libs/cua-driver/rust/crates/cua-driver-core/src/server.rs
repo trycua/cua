@@ -44,6 +44,10 @@ impl ToolProvider for ToolRegistry {
         ToolRegistry::tools_list_live(self)
     }
 
+    fn admission_inventory(&self) -> std::borrow::Cow<'_, serde_json::Value> {
+        std::borrow::Cow::Owned(ToolRegistry::tools_list(self))
+    }
+
     fn is_known_tool(&self, name: &str) -> bool {
         ToolRegistry::is_known_tool(self, name)
     }

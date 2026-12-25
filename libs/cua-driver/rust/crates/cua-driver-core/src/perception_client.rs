@@ -314,7 +314,7 @@ impl PerceptionClient {
                 false,
                 Some(
                     "Do not call parse_visual_regions again until it is installed. Read \
-                     controls from get_window_state elements, or use zoom, instead."
+                     controls from get_window_state elements or inspect the screenshot instead."
                         .to_owned(),
                 ),
             )

@@ -542,7 +542,7 @@ fn validate_worker_echo(
 /// succeed. The tool stays listed and callable.
 const NOT_INSTALLED_LIST_NOTE: &str = "Not available now: the optional cua-perception extension \
      is not installed, so every call fails with not_installed. Read controls from \
-     get_window_state elements, or use zoom, instead.";
+     get_window_state elements or inspect the screenshot instead.";
 
 /// Recovery detail for a capture the registry no longer holds.
 const CAPTURE_EXPIRED_DETAIL: &str = "Captures are short-lived and a newer capture can replace \
@@ -684,7 +684,13 @@ mod tests {
         );
         let result = tool.invoke(json!({"capture_id": capture_id})).await;
         assert_eq!(result.is_error, Some(true));
-        assert_eq!(result.structured_content.unwrap()["code"], "not_installed");
+        let structured = result.structured_content.unwrap();
+        assert_eq!(structured["code"], "not_installed");
+        let detail = structured["detail"]
+            .as_str()
+            .expect("not_installed carries recovery guidance");
+        assert!(detail.contains("get_window_state"), "{detail}");
+        assert!(!detail.contains("zoom"), "{detail}");
     }
 
     #[tokio::test]
@@ -907,6 +913,72 @@ mod tests {
         assert_eq!(resolver.resolutions.load(Ordering::SeqCst), 3);
     }
 
+    #[test]
+    fn static_listing_and_admission_skip_live_resolver() {
+        use crate::server::ToolProvider as _;
+
+        let service = Arc::new(CaptureService::default());
+        let binding = service.current_binding("session-a").unwrap();
+        let resolver = Arc::new(SwitchableResolver {
+            installed: std::sync::Mutex::new(None),
+            resolutions: AtomicU64::new(0),
+        });
+        let mut registry = ToolRegistry::new();
+        registry.register(Box::new(ParseVisualRegionsTool::new(
+            service,
+            PerceptionClientHandle::live(resolver.clone()),
+            Arc::new(move |_| Ok(binding.clone())),
+        )));
+
+        let static_desc = registry.tools_list()["tools"][0]["description"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(!static_desc.contains("Not available now"), "{static_desc}");
+        assert_eq!(
+            resolver.resolutions.load(Ordering::SeqCst),
+            0,
+            "static tools_list must not query the live perception resolver"
+        );
+
+        let admission_desc = registry.admission_inventory()["tools"][0]["description"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(admission_desc, static_desc);
+        assert_eq!(
+            resolver.resolutions.load(Ordering::SeqCst),
+            0,
+            "ToolRegistry::admission_inventory must not trigger blocking live resolution"
+        );
+
+        let live_missing = registry.tools_list_live()["tools"][0]["description"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            live_missing.starts_with("Not available now:"),
+            "{live_missing}"
+        );
+        assert!(!live_missing.contains("zoom"), "{live_missing}");
+        assert_eq!(resolver.resolutions.load(Ordering::SeqCst), 1);
+
+        let _ = registry.tools_list_live();
+        assert_eq!(
+            resolver.resolutions.load(Ordering::SeqCst),
+            1,
+            "repeated live listing reuses the resolved client while fingerprint matches"
+        );
+
+        *resolver.installed.lock().unwrap() = Some("/definitely/not/a/perception-worker".into());
+        let live_installed = registry.tools_list_live()["tools"][0]["description"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(live_installed, static_desc);
+        assert_eq!(resolver.resolutions.load(Ordering::SeqCst), 2);
+    }
+
     #[tokio::test]
     async fn expired_capture_fails_at_the_tool_boundary_before_worker_launch() {
         let clock = Arc::new(ManualClock::default());
@@ -926,10 +998,9 @@ mod tests {
             Arc::new(move |_| Ok(binding.clone())),
         );
         let result = tool.invoke(json!({"capture_id": capture_id})).await;
-        assert_eq!(
-            result.structured_content.unwrap()["code"],
-            "capture_expired"
-        );
+        let structured = result.structured_content.unwrap();
+        assert_eq!(structured["code"], "capture_expired");
+        assert_eq!(structured["detail"], CAPTURE_EXPIRED_DETAIL);
     }
 
     #[cfg(unix)]

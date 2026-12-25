@@ -1826,9 +1826,11 @@ impl ToolRegistry {
             .filter_map(|name| self.tools.get(name))
             .map(|tool| {
                 let mut entry = tool.def().to_list_entry();
-                if let Some(note) = tool.list_description_note().filter(|_| live) {
-                    if let Some(description) = entry["description"].as_str() {
-                        entry["description"] = Value::String(format!("{note} {description}"));
+                if live {
+                    if let Some(note) = tool.list_description_note() {
+                        if let Some(description) = entry["description"].as_str() {
+                            entry["description"] = Value::String(format!("{note} {description}"));
+                        }
                     }
                 }
                 entry

@@ -108,6 +108,13 @@ set -uo pipefail
 api() {
   case "$*" in
     *'/check-runs?'*) printf 'check-runs\n' >&2; printf '%s' "${CHECK_RUNS:-}" ;;
+    *'/jobs?filter=all&per_page=1'*)
+      if [[ -n "${ZERO_JOBS_FAIL:-}" ]]; then return 1; fi
+      if [[ "$*" == *'/10/jobs?'* ]]; then
+        printf '%s' "${OLDER_ZERO_JOBS-$([[ -z "$OLDER_JOBS" ]] && printf true || printf false)}"
+      else
+        printf '%s' "${ZERO_JOBS-$([[ -z "$JOBS" ]] && printf true || printf false)}"
+      fi ;;
     *'/jobs?'*)
       if [[ "$*" == *'/10/jobs?'* ]]; then
         printf '%s' "$OLDER_JOBS"
@@ -216,6 +223,119 @@ def test_gate_ignores_runs_superseded_by_concurrency(rows, jobs, code, result):
     completed = run_gate(rows, jobs)
     assert completed.returncode == code, completed.stdout + completed.stderr
     assert result in completed.stdout
+
+
+T2 = '2026-11-29T16:08:39Z'
+
+
+@pytest.mark.parametrize(('rows', 'jobs', 'older_jobs', 'extra_env', 'code', 'result'), [
+    # Fork PR fired opened then edited/labeled: newer approved run skipped all jobs, older stayed action_required.
+    (f'1\t11\tauto-merge\tskipped\tcompleted\t{T1}\n1\t10\tauto-merge\taction_required\tcompleted\t{T0}',
+     '', '', None, 0, 'auto-merge: skipped'),
+    # Multiple older unapproved duplicates are all skipped.
+    (f'1\t12\tauto-merge\tskipped\tcompleted\t{T2}\n1\t11\tauto-merge\taction_required\tcompleted\t{T1}\n1\t10\tauto-merge\taction_required\tcompleted\t{T0}',
+     '', '', None, 0, 'auto-merge: skipped'),
+    # Newer approved success or neutral run with only skipped jobs also supersedes older zero-job action_required.
+    (f'1\t11\tauto-merge\tsuccess\tcompleted\t{T1}\n1\t10\tauto-merge\taction_required\tcompleted\t{T0}',
+     '', '', None, 0, 'auto-merge: skipped'),
+    (f'1\t11\tauto-merge\tneutral\tcompleted\t{T1}\n1\t10\tauto-merge\taction_required\tcompleted\t{T0}',
+     '', '', None, 0, 'auto-merge: skipped'),
+    # Newer approved success run with a real job passes immediately.
+    (f'1\t11\tbuild\tsuccess\tcompleted\t{T1}\n1\t10\tbuild\taction_required\tcompleted\t{T0}',
+     'test\tsuccess', '', None, 0, 'build: pass'),
+    # Same-second tie-break uses run id: higher id skipped supersedes lower id action_required (including 11-digit ids).
+    (f'1\t50636278342\tauto-merge\tskipped\tcompleted\t{T0}\n1\t50633568177\tauto-merge\taction_required\tcompleted\t{T0}',
+     '', '', None, 0, 'auto-merge: skipped'),
+    # Same-second higher id action_required is newer and unapproved, so it fails closed.
+    (f'1\t50636278342\tauto-merge\taction_required\tcompleted\t{T0}\n1\t50633568177\tauto-merge\tskipped\tcompleted\t{T0}',
+     '', '', None, 1, 'auto-merge: fail'),
+    # Lone or multiple unapproved action_required runs fail closed.
+    (f'1\t10\tauto-merge\taction_required\tcompleted\t{T0}',
+     '', '', None, 1, 'auto-merge: fail'),
+    (f'1\t11\tauto-merge\taction_required\tcompleted\t{T1}\n1\t10\tauto-merge\taction_required\tcompleted\t{T0}',
+     '', '', None, 1, 'auto-merge: fail'),
+    # A newer unapproved action_required run after an older approved run fails closed.
+    (f'1\t11\tauto-merge\taction_required\tcompleted\t{T1}\n1\t10\tauto-merge\tskipped\tcompleted\t{T0}',
+     '', '', None, 1, 'auto-merge: fail'),
+    (f'1\t11\tbuild\taction_required\tcompleted\t{T1}\n1\t10\tbuild\tsuccess\tcompleted\t{T0}',
+     '', 'test\tsuccess', None, 1, 'build: fail'),
+    # Preserves original invariant: a newer skipped run must not mask an older failure.
+    (f'1\t11\tbuild\tskipped\tcompleted\t{T1}\n1\t10\tbuild\tfailure\tcompleted\t{T0}',
+     '', 'test\tfailure', None, 1, 'build: fail'),
+    # Skipping a superseded middle action_required continues scanning so an even older real failure still fails.
+    (f'1\t12\tbuild\tskipped\tcompleted\t{T2}\n1\t11\tbuild\taction_required\tcompleted\t{T1}\n1\t10\tbuild\tfailure\tcompleted\t{T0}',
+     '', 'test\tfailure', None, 1, 'build: fail'),
+    # Skipping a superseded middle action_required continues scanning and finds an older passing real run.
+    (f'1\t12\tbuild\tskipped\tcompleted\t{T2}\n1\t11\tbuild\taction_required\tcompleted\t{T1}\n1\t10\tbuild\tsuccess\tcompleted\t{T0}',
+     '', 'test\tsuccess', None, 0, 'build: pass'),
+    # Other zero-job failures (such as startup_failure) are never ignored.
+    (f'1\t11\tbuild\tskipped\tcompleted\t{T1}\n1\t10\tbuild\tstartup_failure\tcompleted\t{T0}',
+     '', '', None, 1, 'build: fail'),
+    # An older action_required run with a non-skipped job fails closed.
+    (f'1\t11\tbuild\tskipped\tcompleted\t{T1}\n1\t10\tbuild\taction_required\tcompleted\t{T0}',
+     '', 'deploy\taction_required', None, 1, 'build: fail'),
+    # An older action_required run with only skipped jobs (non-zero total_count) fails closed.
+    (f'1\t11\tauto-merge\tskipped\tcompleted\t{T1}\n1\t10\tauto-merge\taction_required\tcompleted\t{T0}',
+     '', '', {'OLDER_ZERO_JOBS': 'false'}, 1, 'auto-merge: fail'),
+    # Empty or unexpected zero-job query output fails closed.
+    (f'1\t11\tauto-merge\tskipped\tcompleted\t{T1}\n1\t10\tauto-merge\taction_required\tcompleted\t{T0}',
+     '', '', {'OLDER_ZERO_JOBS': ''}, 1, 'auto-merge: fail'),
+    # API error during zero-job verification fails closed.
+    (f'1\t11\tauto-merge\tskipped\tcompleted\t{T1}\n1\t10\tauto-merge\taction_required\tcompleted\t{T0}',
+     '', '', {'ZERO_JOBS_FAIL': '1'}, 1, ''),
+    # Missing or non-UTC creation times cannot prove supersession and fail closed.
+    ('1\t11\tauto-merge\tskipped\tcompleted\n1\t10\tauto-merge\taction_required\tcompleted',
+     '', '', None, 1, 'auto-merge: fail'),
+    (f'1\t11\tauto-merge\tskipped\tcompleted\t{T1}\n1\t12\tauto-merge\taction_required\tcompleted\t',
+     '', '', None, 1, 'auto-merge: fail'),
+    (f'1\t11\tauto-merge\tskipped\tcompleted\t2026-11-29T16:08:38.500Z\n1\t10\tauto-merge\taction_required\tcompleted\t{T0}',
+     '', '', None, 1, 'auto-merge: fail'),
+    (f'1\t11\tauto-merge\tskipped\tcompleted\t2026-11-29T16:08:38+00:00\n1\t10\tauto-merge\taction_required\tcompleted\t{T0}',
+     '', '', None, 1, 'auto-merge: fail'),
+    # Concurrency-cancelled run alongside a newer skipped run still allows skipping an older action_required duplicate.
+    (f'1\t12\tauto-merge\tcancelled\tcompleted\t{T1}\n1\t11\tauto-merge\tskipped\tcompleted\t{T1}\n1\t10\tauto-merge\taction_required\tcompleted\t{T0}',
+     '', '', None, 0, 'auto-merge: skipped'),
+    # Concurrency-cancelled run alongside only action_required runs still fails closed.
+    (f'1\t12\tauto-merge\tcancelled\tcompleted\t{T1}\n1\t10\tauto-merge\taction_required\tcompleted\t{T1}',
+     '', '', None, 1, 'auto-merge: fail'),
+    # State never leaks across distinct workflows.
+    (f'1\t11\tauto-merge\tskipped\tcompleted\t{T1}\n2\t10\tother\taction_required\tcompleted\t{T0}',
+     '', '', None, 1, 'other: fail'),
+])
+def test_gate_ignores_superseded_action_required_duplicates(rows, jobs, older_jobs, extra_env, code, result):
+    completed = run_gate(rows, jobs, older_jobs, extra_env=extra_env)
+    assert completed.returncode == code, completed.stdout + completed.stderr
+    if result:
+        assert result in completed.stdout
+
+
+@pytest.mark.parametrize('newer_conclusion', ['skipped', 'success', 'neutral'])
+def test_merge_queue_never_ignores_action_required_runs(newer_conclusion):
+    queue = (f'1\t12\tbuild\t{newer_conclusion}\tcompleted\t{T1}\tbuild.yml\n'
+             f'1\t10\tbuild\taction_required\tcompleted\t{T0}\tbuild.yml')
+    completed = run_queue_gate(DONE, queue, jobs='')
+    assert completed.returncode == 1, completed.stdout + completed.stderr
+    assert 'build (merge queue): fail' in completed.stdout
+
+
+@pytest.mark.parametrize(('payload', 'expected'), [
+    ({'total_count': 0, 'jobs': []}, 'true'),
+    ({'total_count': 1, 'jobs': [{'name': 'auto-merge', 'conclusion': 'skipped'}]}, 'false'),
+    ({'total_count': 1, 'jobs': []}, 'false'),
+    ({'total_count': 0, 'jobs': [{'name': 'auto-merge'}]}, 'false'),
+    ({'total_count': 0}, 'false'),
+    ({'total_count': None, 'jobs': []}, 'false'),
+    ({'total_count': '0', 'jobs': []}, 'false'),
+    ({}, 'false'),
+])
+def test_zero_jobs_jq_filter_requires_empty_count_and_array(payload, expected):
+    match = re.search(r"jobs\?filter=all&per_page=1\" \\\n\s*--jq '([^']+)'", SCRIPT)
+    assert match is not None
+    out = subprocess.run(
+        ['jq', '-r', match[1]], input=json.dumps(payload),
+        capture_output=True, text=True, check=True, timeout=10,
+    ).stdout.strip()
+    assert out == expected
 
 
 @pytest.mark.parametrize('rows', ['', '1\t11\tbuild\t\tin_progress'])

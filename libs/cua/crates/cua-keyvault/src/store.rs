@@ -832,22 +832,34 @@ impl Vault {
     /// Appends an audit event (MAC'd when unlocked) and re-anchors the head
     /// in the sealed metadata.
     pub fn audit(&mut self, event: AuditEvent) -> Result<AuditEntry> {
-        let mut entries = self.audit_all(vec![event])?;
-        Ok(entries.pop().expect("one entry per event"))
-    }
-
-    /// [`Self::audit`] for several events. The metadata holds the whole index
-    /// and is sealed again on every save, so they share one.
-    pub(crate) fn audit_all(&mut self, events: Vec<AuditEvent>) -> Result<Vec<AuditEntry>> {
-        if events.is_empty() {
-            return Ok(Vec::new());
-        }
         let key = self.keys.as_ref().map(|k| &k.audit);
-        let entries = self.audit.append_all(events, key)?;
+        let entry = self.audit.append(event, key)?;
         if self.keys.is_some() {
             self.save_meta()?;
         }
-        Ok(entries)
+        Ok(entry)
+    }
+
+    /// Best-effort delivery records only. Sync each entry independently but
+    /// seal the full index just once, after the last successful append.
+    pub(crate) fn audit_all(&mut self, events: impl IntoIterator<Item = AuditEvent>) -> Result<()> {
+        let key = self.keys.as_ref().map(|k| &k.audit);
+        let mut appended = 0usize;
+        for event in events {
+            match self.audit.append(event, key) {
+                Ok(_) => appended += 1,
+                Err(e) => tracing::warn!(error = %e, "keyvault audit append failed"),
+            }
+        }
+        if appended == 0 || self.keys.is_none() {
+            return Ok(());
+        }
+        // A later item used to retry a failed save. Retry the metadata only,
+        // never the delivery or an event already written to the log.
+        match self.save_meta() {
+            Err(Error::Io(_)) if appended > 1 => self.save_meta(),
+            result => result,
+        }
     }
 
     /// Recent audit entries.
@@ -1003,6 +1015,38 @@ mod tests {
         std::fs::write(&meta, serde_json::to_vec(&s).unwrap()).unwrap();
         let mut v2 = Vault::open(&dir).unwrap();
         assert!(matches!(v2.unlock(&pp()), Err(Error::Corrupt(_))));
+    }
+
+    #[test]
+    fn an_oversized_delivery_does_not_drop_adjacent_audit_entries() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("kv");
+        let mut v = Vault::create(&dir, &[&pp()]).unwrap();
+        let delivery = |item: &str| AuditEvent {
+            kind: "teleport.deliver".into(),
+            actor: "t".into(),
+            caller_fp: "fp".into(),
+            item: Some(item.into()),
+            target: Some("dev-1".into()),
+            decision: "allow".into(),
+            detail: String::new(),
+        };
+        let oversized = "x".repeat(crate::audit::MAX_LINE_BYTES);
+        v.audit_all(vec![
+            delivery("first"),
+            delivery(&oversized),
+            delivery("last"),
+        ])
+        .unwrap();
+        drop(v);
+
+        let mut v = Vault::open(&dir).unwrap();
+        v.unlock(&pp()).unwrap();
+        let entries = v.audit_tail(3).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].event, delivery("first"));
+        assert_eq!(entries[1].event, delivery("last"));
+        assert!(v.verify_audit().unwrap().ok());
     }
 
     #[test]

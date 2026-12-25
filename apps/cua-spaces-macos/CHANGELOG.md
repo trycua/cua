@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.45.3](https://github.com/trycua/cua/compare/cua-spaces-v0.45.2...cua-spaces-v0.45.3) (2026-12-25)
+
+
+### Bug Fixes
+
+* **cua-vmm:** correct Windows host wording in runtime diagnostics ([#10243](https://github.com/trycua/cua/issues/10243)) ([0ec86d2](https://github.com/trycua/cua/commit/0ec86d245877a4c4b9a640d39db73b7d2bbcf18b))
+
 ## [0.45.2](https://github.com/trycua/cua/compare/cua-spaces-v0.45.1...cua-spaces-v0.45.2) (2026-12-25)
 
 

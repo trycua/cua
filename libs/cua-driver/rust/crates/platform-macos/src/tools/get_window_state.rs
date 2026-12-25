@@ -179,6 +179,90 @@ fn record_screenshot_only_failure(
     )
 }
 
+/// Choose which row update to pass to `SnapshotStore` for `window_scope`.
+/// `NotFound` and `OwnerPidMismatch` must already have been refused before
+/// reaching snapshot storage. `AxUnresolved` retires stale AX element tokens
+/// while the caller still passes `frame_input` through unmodified so a
+/// WindowServer-verified screenshot remains usable for pixel actions (and a
+/// failed capture records `capture_failed` instead of `no_screenshot`).
+fn scoped_snapshot_rows(
+    window_scope: Option<&crate::ax::WindowScope>,
+    prepared_snapshot: Option<crate::ax::snapshot::AxSnapshot>,
+) -> Rows<crate::ax::snapshot::AxSnapshot> {
+    debug_assert!(matches!(
+        window_scope,
+        None | Some(crate::ax::WindowScope::Matched | crate::ax::WindowScope::AxUnresolved { .. })
+    ));
+    if window_scope.is_none_or(crate::ax::WindowScope::is_matched) {
+        prepared_snapshot.into()
+    } else {
+        Rows::Retire
+    }
+}
+
+fn ax_walk_backstop_error_message(
+    pid: i32,
+    timeout_ms: u64,
+    backstop: std::time::Duration,
+) -> String {
+    format!(
+        "AX tree walk for pid={pid} did not return within {} s: an          accessibility call stopped answering past the {timeout_ms} ms          timeout_ms budget. Retry, or act by pixel (x,y) off a          screenshot-only get_window_state (include_accessibility_tree:false).",
+        backstop.as_secs()
+    )
+}
+
+/// Handle expiry of the outer AX tree-walk backstop. When a screenshot was
+/// requested (`should_capture`), synthesize an empty `AppUnresponsive` /
+/// `AxUnresolved` result and carry the error message forward so a valid
+/// prefetched screenshot degrades cleanly instead of being discarded.
+fn backstop_timeout_fallback(
+    pid: i32,
+    timeout_ms: u64,
+    backstop: std::time::Duration,
+    should_capture: bool,
+) -> Result<(crate::ax::tree::TreeWalkResult, String), ToolResult> {
+    let message = ax_walk_backstop_error_message(pid, timeout_ms, backstop);
+    if !should_capture {
+        return Err(ToolResult::error(message));
+    }
+    let outcome = cua_driver_core::walk_budget::WalkOutcome {
+        timeout_ms,
+        stop: Some(cua_driver_core::walk_budget::WalkStop::AppUnresponsive),
+        nodes_visited: 0,
+        nodes_pending: 0,
+        elapsed_ms: backstop.as_millis().min(u128::from(u64::MAX)) as u64,
+    };
+    let scope = Some(crate::ax::WindowScope::AxUnresolved {
+        ax_window_count: 0,
+        ax_windows_error: Some(crate::ax::bindings::kAXErrorCannotComplete),
+    });
+    Ok((
+        crate::ax::tree::TreeWalkResult::empty(outcome, scope, 0),
+        message,
+    ))
+}
+
+fn finish_backstop_without_screenshot(
+    view: &cua_driver_core::os_backend::WindowView,
+    snapshots: &crate::ax::snapshot::Snapshots,
+    target: (i32, u32),
+    session_id: Option<&str>,
+    screenshot_frame_error: Option<&super::px_frame::PxFrameError>,
+    capture_timed_out: bool,
+    message: String,
+) -> ToolResult {
+    if let Some(error) = screenshot_frame_error {
+        view.snapshot(
+            snapshots,
+            (target.0, u64::from(target.1)),
+            session_id,
+            Rows::Retire,
+            frame_update(None, None, Some(error), capture_timed_out),
+        );
+    }
+    ToolResult::error(message)
+}
+
 fn apply_screenshot_frame_error(
     structured: &mut serde_json::Value,
     error: &super::px_frame::PxFrameError,
@@ -1075,9 +1159,15 @@ impl LiveBackgroundFactsSource {
         if !cap_ax_timeout(app, self.deadline) {
             return false;
         }
-        unsafe { crate::ax::enablement::ensure_chromium_ax_enabled(self.pid, **app) };
+        let stop = unsafe {
+            crate::ax::enablement::ensure_chromium_ax_enabled_within(
+                self.pid,
+                **app,
+                Some(self.deadline),
+            )
+        };
         self.chromium_ax_ensured = true;
-        remaining_until(self.deadline).is_some()
+        stop.is_none() && remaining_until(self.deadline).is_some()
     }
 }
 
@@ -1422,6 +1512,7 @@ impl super::backend::Native {
             })
         });
         let ax_started = std::time::Instant::now();
+        let mut backstop_error: Option<String> = None;
         let (tree_result, prepared_snapshot) = if want_tree {
             let q = view.key.query.clone();
             // A search, a driver-internal check and a full read look at every
@@ -1453,13 +1544,13 @@ impl super::backend::Native {
                 Ok(Ok((tree, payload))) => (Some(tree), Some(payload)),
                 Ok(Err(e)) => return ToolResult::error(format!("AX tree walk failed: {e}")),
                 Err(_elapsed) => {
-                    return ToolResult::error(format!(
-                        "AX tree walk for pid={pid} did not return within {} s: an \
-                         accessibility call stopped answering past the {timeout_ms} ms \
-                         timeout_ms budget. Retry, or act by pixel (x,y) off a \
-                         screenshot-only get_window_state (include_accessibility_tree:false).",
-                        backstop.as_secs()
-                    ));
+                    match backstop_timeout_fallback(pid, timeout_ms, backstop, should_capture) {
+                        Ok((tree, message)) => {
+                            backstop_error = Some(message);
+                            (Some(tree), None)
+                        }
+                        Err(error) => return error,
+                    }
                 }
             }
         } else {
@@ -1689,6 +1780,19 @@ impl super::backend::Native {
         } else {
             None
         };
+        if screenshot.is_none() {
+            if let Some(message) = backstop_error {
+                return finish_backstop_without_screenshot(
+                    &view,
+                    &self.state.snapshots,
+                    (pid, window_id),
+                    session_id.as_deref(),
+                    screenshot_frame_error.as_ref(),
+                    capture_trace.timed_out,
+                    message,
+                );
+            }
+        }
         let post_capture_deadline = post_capture_deadline
             .unwrap_or_else(|| std::time::Instant::now() + POST_CAPTURE_PROBE_BUDGET);
 
@@ -1837,13 +1941,11 @@ impl super::backend::Native {
             capture_trace.timed_out,
         );
         // A screenshot-only read adds an image but no new element rows, so it
-        // refreshes the frame and keeps the current tokens valid. A walk that
-        // could not find this window vouches for neither rows nor a new image.
-        let (rows, frame_input) = match (scope_matched, should_capture) {
-            (true, _) => (prepared_snapshot.into(), frame_input),
-            (false, false) => (Rows::Retire, frame_input),
-            (false, true) => (Rows::Retire, FrameUpdate::Omitted { geometry: None }),
-        };
+        // refreshes the frame and keeps the current tokens valid. An unresolved
+        // AX scope retires stale AX element tokens, while `frame_input` passes
+        // through unmodified so a WindowServer-verified screenshot remains
+        // usable for pixel actions (and failed captures record `capture_failed`).
+        let rows = scoped_snapshot_rows(window_scope.as_ref(), prepared_snapshot);
         let update = view.snapshot(
             &self.state.snapshots,
             (pid, u64::from(window_id)),
@@ -4470,6 +4572,245 @@ mod tests {
             entries[0].get("element_token").is_none(),
             "observation-only entries must not emit unregistered element_token: {}",
             entries[0]
+        );
+    }
+
+    fn default_test_view() -> cua_driver_core::os_backend::WindowView {
+        use cua_driver_core::{
+            os_backend::WindowView,
+            window_state_view::{ViewKey, ViewOptions},
+        };
+        WindowView {
+            options: ViewOptions::from_args(&json!({})).expect("default view options"),
+            key: ViewKey {
+                query: None,
+                max_elements: 250,
+                max_depth: Some(25),
+            },
+            observation_only: false,
+            display_only: false,
+        }
+    }
+
+    #[test]
+    fn unresolved_ax_scope_with_verified_screenshot_records_captured_frame_and_retires_rows() {
+        use crate::ax::snapshot::AxSnapshot;
+        use crate::ax::WindowScope;
+        use cua_driver_core::element_token::token_for;
+
+        let state = ToolState::new(false, false, None);
+        let nodes = vec![node(Some(0), "AXButton", Some("OK"), 0, None, None, vec![])];
+        let (prior_sid, _) = state
+            .snapshots
+            .publish_for_session(42, 7, AxSnapshot::from_nodes(&nodes), Some("s1"), Some(2.0))
+            .expect("seed prior snapshot");
+
+        let scope = WindowScope::AxUnresolved {
+            ax_window_count: 1,
+            ax_windows_error: None,
+        };
+        let frame_input = frame_update(Some(1.0), GEOMETRY, None, false);
+        let rows = scoped_snapshot_rows(Some(&scope), Some(AxSnapshot::from_nodes(&[])));
+        let update =
+            default_test_view().snapshot(&state.snapshots, (42, 7), Some("s1"), rows, frame_input);
+
+        assert_eq!(
+            update.id, None,
+            "unresolved AX scope must not mint a new snapshot id"
+        );
+        assert_eq!(update.invalidated, vec![prior_sid]);
+
+        let token_err = state
+            .snapshots
+            .resolve(
+                42,
+                &json!({ "element_token": token_for(prior_sid, 0), "_session_id": "s1" }),
+            )
+            .expect_err("prior AX token must be retired");
+        let token_body = token_err
+            .structured_content
+            .expect("token error structured");
+        assert_eq!(token_body["refusal"]["code"], "stale_element_token");
+
+        let ctx = state
+            .snapshots
+            .screenshot_context(42, Some(7), Some("s1"))
+            .expect("verified screenshot must remain recorded for pixel actions");
+        assert_eq!(ctx.scale, 1.0);
+    }
+
+    #[test]
+    fn unresolved_ax_scope_with_failed_screenshot_records_capture_failed() {
+        use super::super::px_frame::PxFrameError;
+        use crate::ax::snapshot::AxSnapshot;
+        use crate::ax::WindowScope;
+
+        let state = ToolState::new(false, false, None);
+        state
+            .snapshots
+            .publish_for_session(42, 7, AxSnapshot::from_nodes(&[]), Some("s1"), Some(2.0))
+            .expect("seed prior snapshot");
+
+        let scope = WindowScope::AxUnresolved {
+            ax_window_count: 0,
+            ax_windows_error: Some(crate::ax::bindings::kAXErrorCannotComplete),
+        };
+        let err = PxFrameError::CaptureUnavailable {
+            window_id: 7,
+            reason: "capture timed out".into(),
+        };
+        let frame_input = frame_update(None, None, Some(&err), true);
+        let rows = scoped_snapshot_rows(Some(&scope), None);
+        let update =
+            default_test_view().snapshot(&state.snapshots, (42, 7), Some("s1"), rows, frame_input);
+        assert_eq!(update.id, None);
+
+        let refusal = state
+            .snapshots
+            .screenshot_context(42, Some(7), Some("s1"))
+            .expect_err("failed capture must refuse pixel actions");
+        let body = refusal.structured_content.expect("refusal structured");
+        assert_eq!(body["code"], "screenshot_context_missing");
+        assert_eq!(body["reason"], "capture_failed");
+        assert_eq!(body["capture_error_code"], "px_capture_unavailable");
+        assert_eq!(body["capture_timed_out"], true);
+    }
+
+    #[test]
+    fn not_found_and_foreign_pid_still_refuse_before_snapshot_write() {
+        use crate::ax::snapshot::AxSnapshot;
+        use crate::ax::WindowScope;
+
+        let state = ToolState::new(false, false, None);
+        let (sid, _) = state
+            .snapshots
+            .publish_for_session(42, 7, AxSnapshot::from_nodes(&[]), Some("s1"), Some(2.0))
+            .expect("seed prior snapshot");
+        let prior_ctx = state
+            .snapshots
+            .screenshot_context(42, Some(7), Some("s1"))
+            .expect("prior screenshot context");
+
+        for (scope, expected_code) in [
+            (WindowScope::NotFound, "window_id_not_found"),
+            (
+                WindowScope::OwnerPidMismatch {
+                    owner_pid: 99,
+                    owner_app_name: "OtherApp".into(),
+                },
+                "window_owner_pid_mismatch",
+            ),
+        ] {
+            let refusal = window_scope_refusal(42, 7, &scope)
+                .expect("NotFound and OwnerPidMismatch must refuse before snapshot write");
+            let body = refusal.structured_content.expect("refusal structured");
+            assert_eq!(body["code"], expected_code);
+            let after_ctx = state
+                .snapshots
+                .screenshot_context(42, Some(7), Some("s1"))
+                .expect("prior snapshot must remain untouched on refusal");
+            assert_eq!(after_ctx, prior_ctx);
+            assert!(sid > 0);
+        }
+    }
+
+    #[test]
+    fn backstop_timeout_preserves_prefetched_screenshot_as_degraded_snapshot() {
+        use crate::ax::WindowScope;
+        use cua_driver_core::image_utils::ScreenshotEncoding;
+        use cua_driver_core::os_backend::WindowImage;
+        use cua_driver_core::walk_budget::WalkStop;
+
+        let backstop = std::time::Duration::from_secs(7);
+
+        // When no screenshot was requested, hitting the backstop returns an error.
+        let err = backstop_timeout_fallback(42, 1_000, backstop, false)
+            .err()
+            .expect("should_capture=false must error on backstop timeout");
+        assert_eq!(err.is_error, Some(true));
+
+        // When a screenshot was requested and succeeded, backstop produces an
+        // AppUnresponsive + AxUnresolved degraded snapshot with a recorded frame.
+        let (tree, message) = backstop_timeout_fallback(42, 1_000, backstop, true)
+            .expect("should_capture=true must yield degraded fallback");
+        assert!(message.contains("did not return within 7 s"), "{message}");
+        assert_eq!(tree.walk.stop, Some(WalkStop::AppUnresponsive));
+        assert_eq!(
+            tree.window_scope,
+            Some(WindowScope::AxUnresolved {
+                ax_window_count: 0,
+                ax_windows_error: Some(crate::ax::bindings::kAXErrorCannotComplete),
+            })
+        );
+
+        let degradation = degradation_for(true, 0, tree.window_scope.as_ref(), tree.walk.stop);
+        assert_eq!(degradation, Degradation::AppUnresponsive);
+
+        let state = ToolState::new(false, false, None);
+        let view = default_test_view();
+        let rows = scoped_snapshot_rows(tree.window_scope.as_ref(), None);
+        let update = view.snapshot(
+            &state.snapshots,
+            (42, 7),
+            Some("s1"),
+            rows,
+            frame_update(Some(2.0), GEOMETRY, None, false),
+        );
+        assert_eq!(update.id, None);
+        assert_eq!(
+            state
+                .snapshots
+                .screenshot_context(42, Some(7), Some("s1"))
+                .expect("degraded backstop snapshot must retain valid screenshot context")
+                .scale,
+            2.0
+        );
+
+        let image = WindowImage::encode(
+            &[0x89, b'P', b'N', b'G'],
+            (800, 600),
+            (1600, 1200),
+            ScreenshotEncoding::Png,
+            None,
+        )
+        .expect("encode image");
+        let mut structured = json!({
+            "window_id": 7,
+            "pid": 42,
+            "degraded": true,
+            "degraded_reason": crate::ax::responsiveness::unresponsive_reason(42),
+        });
+        image.publish(&mut structured, &view, true, None);
+        assert_eq!(structured["degraded"], true);
+        assert_eq!(structured["screenshot_frame_valid"], true);
+        assert!(structured["degraded_reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("app_unresponsive:"));
+
+        // When the prefetched capture also failed, return the backstop error
+        // while retiring rows and recording `capture_failed`.
+        let cap_err = super::super::px_frame::PxFrameError::CaptureUnavailable {
+            window_id: 7,
+            reason: "capture timed out".into(),
+        };
+        let failed = finish_backstop_without_screenshot(
+            &view,
+            &state.snapshots,
+            (42, 7),
+            Some("s1"),
+            Some(&cap_err),
+            true,
+            message.clone(),
+        );
+        assert_eq!(failed.is_error, Some(true));
+        let refusal = state
+            .snapshots
+            .screenshot_context(42, Some(7), Some("s1"))
+            .expect_err("failed capture after backstop must retire prior frame");
+        assert_eq!(
+            refusal.structured_content.expect("structured")["reason"],
+            "capture_failed"
         );
     }
 }

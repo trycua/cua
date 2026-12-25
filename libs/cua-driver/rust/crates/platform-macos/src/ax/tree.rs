@@ -15,15 +15,22 @@
 //! - AXStaticText with no title/value is omitted.
 //! - Tree is walked depth-first; element_index is assigned in DFS order.
 
-use super::batch::{copy_rows, copy_string_attrs, NodeAttr, NodeAttributes};
+use super::batch::{
+    copy_rows_within, copy_string_attrs, copy_string_attrs_within, NodeAttr, NodeAttributes,
+};
 use super::bindings::*;
 use super::launch::{is_still_launching, LaunchStep, LaunchWait};
 use super::menu_reads::{children_read_for, is_native_menu_subtree_root, may_read_children};
 pub(crate) use super::responsiveness::AX_MESSAGING_TIMEOUT_SECONDS;
+use super::responsiveness::{
+    apply_messaging_timeout, clamped_timeout_seconds, classify_ipc_error, AxIpcStop,
+    MIN_AX_MESSAGING_TIMEOUT_SECONDS,
+};
 use super::window_scope::{decide_window_scope, ScopeDecision, TopLevelCandidate, WindowScope};
 use cua_driver_core::accessibility::walk::{anonymous_wrapper, child_depths, SiblingShares, Walk};
 use cua_driver_core::accessibility::{Frame, Node};
 use cua_driver_core::walk_budget::{WalkBudget, WalkOutcome};
+use std::collections::HashMap;
 use std::time::Instant;
 
 /// Default maximum depth for AX tree walks. Deep menus and complex web views
@@ -48,6 +55,10 @@ pub const DEFAULT_MAX_ELEMENTS: usize = 2_000;
 /// Most windows of one app a walk brings up to date (see
 /// [`super::enablement::flush_pending_web_updates`]).
 const MAX_WEB_FLUSH_WINDOWS: usize = 4;
+
+/// Maximum nested `AXSheet` depth checked when matching a sheet's window id,
+/// matching `super::exact_target::MAX_SHEET_NESTING`.
+const MAX_SHEET_NESTING: usize = 8;
 
 /// A single node in the AX tree.
 #[derive(Debug, Clone)]
@@ -194,6 +205,14 @@ pub(crate) unsafe fn title_element_text(label: Ax, timeout_seconds: f32) -> Opti
     label.set_timeout(timeout_seconds);
     let [value, title] = copy_string_attrs(*label, ["AXValue", "AXTitle"]);
     value.filter(|v| !v.trim().is_empty()).or(title)
+}
+
+unsafe fn title_element_text_within(
+    label: Ax,
+    deadline: Option<Instant>,
+) -> (Option<String>, Option<AxIpcStop>) {
+    let ([value, title], stop) = copy_string_attrs_within(*label, ["AXValue", "AXTitle"], deadline);
+    (value.filter(|v| !v.trim().is_empty()).or(title), stop)
 }
 
 fn role_supports_value_addressing(role: &str) -> bool {
@@ -352,7 +371,11 @@ pub struct TreeWalkResult {
 
 impl TreeWalkResult {
     /// A walk that stopped before it read any row.
-    fn empty(walk: WalkOutcome, window_scope: Option<WindowScope>, launch_wait_ms: u64) -> Self {
+    pub(crate) fn empty(
+        walk: WalkOutcome,
+        window_scope: Option<WindowScope>,
+        launch_wait_ms: u64,
+    ) -> Self {
         Self {
             tree_markdown: walk.note().unwrap_or_default(),
             nodes: Vec::new(),
@@ -475,7 +498,8 @@ pub(crate) fn walk_tree_reaching(
     let mut rows_out_of_view = 0;
 
     unsafe {
-        let Some(app) = Ax::app_within(pid, AX_MESSAGING_TIMEOUT_SECONDS) else {
+        let time_limit = budget.time_limit();
+        let Some(app) = Ax::app(pid) else {
             let scope = window_id.map(|_| WindowScope::AxUnresolved {
                 ax_window_count: 0,
                 ax_windows_error: None,
@@ -483,9 +507,13 @@ pub(crate) fn walk_tree_reaching(
             return TreeWalkResult::empty(budget.outcome(), scope, 0);
         };
 
-        // A window-scoped walk of an app that is still launching waits, within
-        // the caller's budget, for the app to answer AX (see `super::launch`).
-        let mut launch_wait = LaunchWait::new(budget.time_limit());
+        // Bound setup and the walk to a single wall-clock budget once the app
+        // is past launch so sequential AX IPCs cannot stack past `timeout_ms`.
+        // Launch-wait keeps its own `LaunchWait(timeout_ms)` ceiling, so total
+        // elapsed time stays within `2 * timeout_ms` plus at most one clamped
+        // IPC slice.
+        let setup_deadline = time_limit.map(|limit| Instant::now() + limit);
+        let mut launch_wait = LaunchWait::new(time_limit);
         let launch_wait_started = Instant::now();
         let mut waited_for_launch = false;
         let waited_ms = |waited: bool| {
@@ -498,15 +526,21 @@ pub(crate) fn walk_tree_reaching(
         let walk_these = loop {
             // When a specific window is requested, validate WindowServer
             // existence and PID ownership BEFORE any AX IPC. A stale or
-            // foreign window_id fails fast here without waiting 2s on a
-            // frozen app's Electron enablement or AXWindows fetch (#9253).
+            // foreign window_id fails fast here without waiting on a frozen
+            // app's Chromium enablement or AXWindows fetch (#9253).
+            let mut known_owner = None;
             if let Some(wid) = window_id {
                 use super::window_scope::scope_from_owner;
-                // The caller already checked this id before starting capture.
-                // Only an actual launch retry needs fresh ownership evidence.
-                let owner = first_owner
-                    .take()
-                    .unwrap_or_else(|| crate::windows::resolve_window_owner(pid, wid));
+                // Reuse the caller's preflight owner across this first attempt
+                // (including inside `scope_top_level`); only an actual launch
+                // retry needs fresh ownership evidence.
+                let owner = match first_owner.take() {
+                    Some(owner) => {
+                        known_owner = Some(owner.clone());
+                        owner
+                    }
+                    None => crate::windows::resolve_window_owner(pid, wid),
+                };
                 if let Some(scope) = scope_from_owner(&owner) {
                     return TreeWalkResult::empty(
                         budget.outcome(),
@@ -516,6 +550,25 @@ pub(crate) fn walk_tree_reaching(
                 }
             }
 
+            if apply_messaging_timeout(*app, setup_deadline, AX_MESSAGING_TIMEOUT_SECONDS).is_none()
+            {
+                if window_id.is_some() && is_still_launching(pid) {
+                    waited_for_launch = true;
+                    budget.stop_for_app_lookup_timeout();
+                } else {
+                    budget.stop_for_timeout();
+                }
+                let scope = window_id.map(|_| WindowScope::AxUnresolved {
+                    ax_window_count: 0,
+                    ax_windows_error: None,
+                });
+                return TreeWalkResult::empty(
+                    budget.outcome(),
+                    scope,
+                    waited_ms(waited_for_launch),
+                );
+            }
+
             // Record attempt start before Chromium enablement for
             // launch_wait.step, so the attempt timestamp includes the
             // enablement settle time.
@@ -523,19 +576,79 @@ pub(crate) fn walk_tree_reaching(
 
             // Chromium/Electron apps (Arc, VS Code, Electron shells) ship their
             // web-content AX tree OFF and only build it once an assistive client
-            // asks for it. Without this, the first walk of such an app returns an
-            // empty/title-bar-only tree (#1616). Flip the enablement attribute,
-            // then — only when the flip actually took and only the first time we
-            // see this process lifetime — let the asynchronously-built tree settle
-            // before we read it. Native Cocoa apps reject the attribute, so they
-            // pay no settle cost. This relies on the MAX_ELEMENTS node cap to keep
-            // the now-materialized (potentially large) tree bounded. An app that
-            // has not started answering AX rejects the flip without caching the
-            // refusal, so each launch-wait attempt asks again.
-            super::enablement::ensure_chromium_ax_enabled(pid, *app);
+            // asks for it (#1616). `ensure_chromium_ax_enabled_within` checks
+            // `is_chromium_family` before sending `AXManualAccessibility`, so
+            // native and WebKit apps pay zero AX IPCs. On a timeout or
+            // unresponsive Chromium app, short-circuit instead of cascading
+            // into `copy_top_level`.
+            if let Some(stop) =
+                super::enablement::ensure_chromium_ax_enabled_within(pid, *app, setup_deadline)
+            {
+                match finish_setup_stop(
+                    pid,
+                    window_id,
+                    stop,
+                    attempt_started,
+                    setup_deadline,
+                    &mut launch_wait,
+                    &mut waited_for_launch,
+                    &mut budget,
+                ) {
+                    Some(pause) => {
+                        std::thread::sleep(pause);
+                        continue;
+                    }
+                    None => {
+                        let scope = window_id.map(|_| WindowScope::AxUnresolved {
+                            ax_window_count: 0,
+                            ax_windows_error: (stop == AxIpcStop::AppUnresponsive)
+                                .then_some(kAXErrorCannotComplete),
+                        });
+                        return TreeWalkResult::empty(
+                            budget.outcome(),
+                            scope,
+                            waited_ms(waited_for_launch),
+                        );
+                    }
+                }
+            }
 
-            let (mut top_level, ax_windows_error, ax_windows_elapsed, mut enumeration) =
-                copy_top_level(*app, pid, window_id);
+            let top_read = copy_top_level(*app, pid, window_id, setup_deadline);
+            let mut top_level = top_read.elements;
+            let known_window_ids = top_read.known_window_ids;
+            let ax_windows_error = top_read.ax_windows_error;
+            let mut enumeration = top_read.enumeration;
+            if let Some(stop) = top_read.stop {
+                match finish_setup_stop(
+                    pid,
+                    window_id,
+                    stop,
+                    attempt_started,
+                    setup_deadline,
+                    &mut launch_wait,
+                    &mut waited_for_launch,
+                    &mut budget,
+                ) {
+                    Some(pause) => {
+                        std::thread::sleep(pause);
+                        continue;
+                    }
+                    None => {
+                        let scope = window_id.map(|_| WindowScope::AxUnresolved {
+                            ax_window_count: 0,
+                            ax_windows_error: ax_windows_error.or_else(|| {
+                                (stop == AxIpcStop::AppUnresponsive)
+                                    .then_some(kAXErrorCannotComplete)
+                            }),
+                        });
+                        return TreeWalkResult::empty(
+                            budget.outcome(),
+                            scope,
+                            waited_ms(waited_for_launch),
+                        );
+                    }
+                }
+            }
 
             // Scope: keep non-window children (menu bar) + the target window —
             // but ONLY once the target window has actually been identified. When
@@ -543,20 +656,51 @@ pub(crate) fn walk_tree_reaching(
             // and walks nothing; it must never fall back to "everything that isn't
             // a window", which is how issue #2237 returned menu bars as panels.
             let Some(wid) = window_id else {
-                // window_id == None: check whether the app is frozen. When
-                // copy_top_level returned an AXWindows error that waited out
-                // the messaging timeout, the app's main thread is blocked.
-                if ax_windows_error.is_some_and(|e| {
-                    super::responsiveness::waited_out_timeout(e, ax_windows_elapsed)
-                }) && !is_still_launching(pid)
-                {
-                    budget.stop_for_app_unresponsive();
-                    return TreeWalkResult::empty(budget.outcome(), None, 0);
-                }
                 break top_level;
             };
-            let decision =
-                scope_top_level(&mut top_level, pid, wid, ax_windows_error, &mut enumeration);
+            let decision = match scope_top_level(
+                &mut top_level,
+                &known_window_ids,
+                pid,
+                wid,
+                ax_windows_error,
+                known_owner,
+                setup_deadline,
+                &mut enumeration,
+            ) {
+                Ok(decision) => decision,
+                Err(stop) => {
+                    match finish_setup_stop(
+                        pid,
+                        window_id,
+                        stop,
+                        attempt_started,
+                        setup_deadline,
+                        &mut launch_wait,
+                        &mut waited_for_launch,
+                        &mut budget,
+                    ) {
+                        Some(pause) => {
+                            std::thread::sleep(pause);
+                            continue;
+                        }
+                        None => {
+                            let scope = Some(WindowScope::AxUnresolved {
+                                ax_window_count: enumeration.ax_window_count,
+                                ax_windows_error: ax_windows_error.or_else(|| {
+                                    (stop == AxIpcStop::AppUnresponsive)
+                                        .then_some(kAXErrorCannotComplete)
+                                }),
+                            });
+                            return TreeWalkResult::empty(
+                                budget.outcome(),
+                                scope,
+                                waited_ms(waited_for_launch),
+                            );
+                        }
+                    }
+                }
+            };
             if matches!(decision.scope, WindowScope::AxUnresolved { .. }) {
                 match launch_wait.step(attempt_started, Instant::now(), || is_still_launching(pid))
                 {
@@ -571,30 +715,7 @@ pub(crate) fn walk_tree_reaching(
                         waited_for_launch = true;
                         budget.stop_for_app_lookup_timeout();
                     }
-                    LaunchStep::Proceed => {
-                        // The app is past its launch. Classify app_unresponsive
-                        // from the real AXWindows fetch: if the fetch returned
-                        // kAXErrorCannotComplete after most of the messaging
-                        // timeout, the app's main thread is blocked. This
-                        // replaces the former upfront `app_unresponsive` probe,
-                        // avoiding a redundant AX IPC round-trip on every
-                        // healthy snapshot (#9253). WindowServer checks
-                        // (window_id_not_found, owner_pid_mismatch) are handled
-                        // by the upfront pre-check and take precedence.
-                        if ax_windows_error.is_some_and(|e| {
-                            super::responsiveness::waited_out_timeout(e, ax_windows_elapsed)
-                        }) {
-                            budget.stop_for_app_unresponsive();
-                            return TreeWalkResult::empty(
-                                budget.outcome(),
-                                Some(WindowScope::AxUnresolved {
-                                    ax_window_count: 0,
-                                    ax_windows_error: Some(kAXErrorCannotComplete),
-                                }),
-                                waited_ms(waited_for_launch),
-                            );
-                        }
-                    }
+                    LaunchStep::Proceed => {}
                 }
             }
             let walk = decision
@@ -608,14 +729,34 @@ pub(crate) fn walk_tree_reaching(
             break walk;
         };
         launch_wait_ms = waited_ms(waited_for_launch);
+        // If we actually waited for a launching app, grant the walk its own
+        // `timeout_ms` (total stays within `2 * timeout_ms`). Otherwise setup
+        // and the walk share the single `setup_deadline`.
+        let walk_deadline = if waited_for_launch {
+            time_limit.map(|limit| Instant::now() + limit)
+        } else {
+            setup_deadline
+        };
 
         // A hidden or covered Chromium window holds back the page changes of
         // the last action until it is asked something; ask first so the walk
         // reads the page as it is now.
         if super::enablement::chromium_web_process(pid) {
             for child in walk_these.iter().take(MAX_WEB_FLUSH_WINDOWS) {
-                if copy_string_attr(**child, "AXRole").as_deref() == Some("AXWindow") {
-                    super::enablement::flush_pending_web_updates(pid, **child);
+                let ([role], stop) = copy_string_attrs_within(**child, ["AXRole"], walk_deadline);
+                if let Some(stop) = stop {
+                    record_ipc_stop(&mut budget, stop);
+                    break;
+                }
+                if role.as_deref() == Some("AXWindow") {
+                    if let (_, Some(stop)) = super::enablement::flush_pending_web_updates_within(
+                        pid,
+                        **child,
+                        walk_deadline,
+                    ) {
+                        record_ipc_stop(&mut budget, stop);
+                        break;
+                    }
                 }
             }
         }
@@ -640,6 +781,7 @@ pub(crate) fn walk_tree_reaching(
                 false,
                 &mut tree,
                 every_row,
+                walk_deadline,
                 &mut rows_out_of_view,
             );
         }
@@ -674,19 +816,136 @@ pub(crate) fn walk_tree_reaching(
 /// limitation); `AXWindows` returns the window list regardless of activation
 /// state, so the union is the only way to see background windows. The
 /// summary holds the list sizes; [`scope_top_level`] adds the window counts.
+fn record_ipc_stop(budget: &mut WalkBudget, stop: AxIpcStop) {
+    match stop {
+        AxIpcStop::AppUnresponsive => budget.stop_for_app_unresponsive(),
+        AxIpcStop::Timeout => budget.stop_for_timeout(),
+    }
+}
+
+/// Run one deadline-gated AX step. Returns `Err(AxIpcStop::Timeout)` without
+/// invoking `op` once `now >= deadline`; otherwise passes the clamped timeout
+/// (always strictly positive) to `op`.
+fn run_deadline_step<T>(
+    deadline: Option<Instant>,
+    now: Instant,
+    max_seconds: f32,
+    op: impl FnOnce(f32) -> Result<T, AxIpcStop>,
+) -> Result<T, AxIpcStop> {
+    let applied = match deadline {
+        Some(deadline) => {
+            clamped_timeout_seconds(deadline, now, max_seconds).ok_or(AxIpcStop::Timeout)?
+        }
+        None => max_seconds.max(MIN_AX_MESSAGING_TIMEOUT_SECONDS),
+    };
+    op(applied)
+}
+
+fn collect_top_level_candidates<E, C>(
+    items: &[E],
+    deadline: Option<Instant>,
+    mut now: impl FnMut() -> Instant,
+    mut inspect: impl FnMut(&E, f32) -> Result<C, AxIpcStop>,
+) -> Result<Vec<C>, AxIpcStop> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let candidate =
+            run_deadline_step(deadline, now(), AX_MESSAGING_TIMEOUT_SECONDS, |applied| {
+                inspect(item, applied)
+            })?;
+        out.push(candidate);
+    }
+    Ok(out)
+}
+
+fn resolve_cached_window_id<K: Eq + std::hash::Hash>(
+    key: &K,
+    known: &HashMap<K, Option<u32>>,
+    lookup: impl FnOnce() -> Result<Option<u32>, AxIpcStop>,
+) -> Result<Option<u32>, AxIpcStop> {
+    if let Some(&cached) = known.get(key) {
+        return Ok(cached);
+    }
+    lookup()
+}
+
+/// Decide whether a setup-phase [`AxIpcStop`] returns immediately or retries
+/// while the app is still launching. Returns `Some(pause)` only when a launch
+/// retry is permitted.
+#[allow(clippy::too_many_arguments)]
+fn finish_setup_stop(
+    pid: i32,
+    window_id: Option<u32>,
+    stop: AxIpcStop,
+    attempt_started: Instant,
+    setup_deadline: Option<Instant>,
+    launch_wait: &mut LaunchWait,
+    waited_for_launch: &mut bool,
+    budget: &mut WalkBudget,
+) -> Option<std::time::Duration> {
+    if window_id.is_none() {
+        match stop {
+            AxIpcStop::AppUnresponsive if !is_still_launching(pid) => {
+                budget.stop_for_app_unresponsive();
+            }
+            _ => budget.stop_for_timeout(),
+        }
+        return None;
+    }
+    if stop == AxIpcStop::Timeout {
+        if is_still_launching(pid) {
+            *waited_for_launch = true;
+            budget.stop_for_app_lookup_timeout();
+        } else {
+            budget.stop_for_timeout();
+        }
+        return None;
+    }
+    match launch_wait.step(attempt_started, Instant::now(), || is_still_launching(pid)) {
+        LaunchStep::Retry(pause) if setup_deadline.is_none_or(|d| Instant::now() + pause < d) => {
+            *waited_for_launch = true;
+            Some(pause)
+        }
+        LaunchStep::Retry(_) | LaunchStep::TimedOut => {
+            *waited_for_launch = true;
+            budget.stop_for_app_lookup_timeout();
+            None
+        }
+        LaunchStep::Proceed => {
+            budget.stop_for_app_unresponsive();
+            None
+        }
+    }
+}
+
+struct TopLevelRead {
+    elements: Vec<Ax>,
+    known_window_ids: HashMap<Ax, Option<u32>>,
+    ax_windows_error: Option<AXError>,
+    enumeration: AXEnumerationSummary,
+    stop: Option<AxIpcStop>,
+}
+
 unsafe fn copy_top_level(
     app_elem: AXUIElementRef,
     pid: i32,
     window_id: Option<u32>,
-) -> (
-    Vec<Ax>,
-    Option<AXError>,
-    std::time::Duration,
-    AXEnumerationSummary,
-) {
-    // Time copy_children separately: if it already waited out the timeout
-    // the app is frozen, and calling copy_ax_windows would just block for
-    // another 2s.
+    deadline: Option<Instant>,
+) -> TopLevelRead {
+    let mut known_window_ids = HashMap::new();
+    let Some(children_applied) =
+        apply_messaging_timeout(app_elem, deadline, AX_MESSAGING_TIMEOUT_SECONDS)
+    else {
+        return TopLevelRead {
+            elements: Vec::new(),
+            known_window_ids,
+            ax_windows_error: None,
+            enumeration: AXEnumerationSummary::default(),
+            stop: Some(AxIpcStop::Timeout),
+        };
+    };
+    // Time copy_children separately: if it already waited out its timeout
+    // the app is frozen, and calling copy_ax_windows would waste the budget.
     let children_started = Instant::now();
     let (mut top_level, children_error) = match copy_children_checked(app_elem) {
         Ok(children) => (children, None),
@@ -695,31 +954,86 @@ unsafe fn copy_top_level(
     let children_elapsed = children_started.elapsed();
     let children_count = top_level.len();
 
-    if children_error
-        .is_some_and(|e| super::responsiveness::waited_out_timeout(e, children_elapsed))
-    {
-        let enumeration = AXEnumerationSummary {
-            children_count,
-            ..AXEnumerationSummary::default()
+    if let Some(error) = children_error {
+        if let Some(stop) = classify_ipc_error(
+            error,
+            children_elapsed,
+            children_applied,
+            deadline,
+            Instant::now(),
+        ) {
+            return TopLevelRead {
+                elements: top_level,
+                known_window_ids,
+                ax_windows_error: Some(error),
+                enumeration: AXEnumerationSummary {
+                    children_count,
+                    ..AXEnumerationSummary::default()
+                },
+                stop: Some(stop),
+            };
+        }
+    } else if deadline.is_some_and(|d| Instant::now() >= d) {
+        return TopLevelRead {
+            elements: top_level,
+            known_window_ids,
+            ax_windows_error: None,
+            enumeration: AXEnumerationSummary {
+                children_count,
+                union_count: children_count,
+                ..AXEnumerationSummary::default()
+            },
+            stop: Some(AxIpcStop::Timeout),
         };
-        return (top_level, children_error, children_elapsed, enumeration);
     }
 
-    // Time ax_windows strictly around the AXWindows copy so
-    // copy_children time does not inflate the unresponsive check.
-    let ax_windows_started = Instant::now();
     // A requested window on another Space is absent from AXWindows; the
-    // `_including` variant recovers it by exact CGWindowID. Both branches
-    // preserve the AX error so the caller can detect app_unresponsive.
-    let (from_windows, ax_windows_error) = match window_id {
-        Some(wid) => copy_ax_windows_including_or_error(app_elem, pid, wid),
-        None => match copy_ax_windows_or_error(app_elem) {
-            Ok(windows) => (windows, None),
-            Err(error) => (Vec::new(), Some(error)),
-        },
+    // `_including_within` variant recovers it by exact CGWindowID while
+    // sharing `deadline` and recording queried window ids for deduplication.
+    let (from_windows, ax_windows_error, stop) = match window_id {
+        Some(wid) => {
+            let read = copy_ax_windows_including_within(app_elem, pid, wid, deadline);
+            (read.windows, read.error, read.stop)
+        }
+        None => {
+            let Some(applied) =
+                apply_messaging_timeout(app_elem, deadline, AX_MESSAGING_TIMEOUT_SECONDS)
+            else {
+                return TopLevelRead {
+                    elements: top_level,
+                    known_window_ids,
+                    ax_windows_error: None,
+                    enumeration: AXEnumerationSummary {
+                        children_count,
+                        union_count: children_count,
+                        ..AXEnumerationSummary::default()
+                    },
+                    stop: Some(AxIpcStop::Timeout),
+                };
+            };
+            let started = Instant::now();
+            match copy_ax_windows_or_error(app_elem) {
+                Ok(windows) => {
+                    let stop = deadline
+                        .is_some_and(|d| Instant::now() >= d)
+                        .then_some(AxIpcStop::Timeout);
+                    (windows.into_iter().map(|w| (w, None)).collect(), None, stop)
+                }
+                Err(error) => (
+                    Vec::new(),
+                    Some(error),
+                    classify_ipc_error(error, started.elapsed(), applied, deadline, Instant::now()),
+                ),
+            }
+        }
     };
     let windows_count = from_windows.len();
-    for window in from_windows {
+    for (window, known_id) in from_windows {
+        // Record queried ids before deduplicating by AX identity so an equal
+        // proxy already present from `AXChildren` reuses the cached lookup.
+        if let Some(id) = known_id {
+            known_window_ids.entry(window.clone()).or_insert(id);
+        }
         // By identity: a second proxy for the same window would duplicate its
         // subtree and turn one exact dialog action into a false ambiguity.
         if !top_level.contains(&window) {
@@ -732,8 +1046,79 @@ unsafe fn copy_top_level(
         union_count: top_level.len(),
         ..AXEnumerationSummary::default()
     };
-    let ax_windows_elapsed = ax_windows_started.elapsed();
-    (top_level, ax_windows_error, ax_windows_elapsed, enumeration)
+    TopLevelRead {
+        elements: top_level,
+        known_window_ids,
+        ax_windows_error,
+        enumeration,
+        stop,
+    }
+}
+
+unsafe fn attached_sheets_within(
+    window: AXUIElementRef,
+    deadline: Option<Instant>,
+) -> Result<Vec<Ax>, AxIpcStop> {
+    let mut sheets = Vec::new();
+    let mut parents: Vec<Ax> = Ax::retain(window).into_iter().collect();
+    for _ in 0..MAX_SHEET_NESTING {
+        let mut next_parents = Vec::new();
+        for parent in &parents {
+            let Some(applied) =
+                apply_messaging_timeout(**parent, deadline, AX_MESSAGING_TIMEOUT_SECONDS)
+            else {
+                return Err(AxIpcStop::Timeout);
+            };
+            let started = Instant::now();
+            let children = match copy_children_checked(**parent) {
+                Ok(children) => children,
+                Err(error) => {
+                    if let Some(stop) = classify_ipc_error(
+                        error,
+                        started.elapsed(),
+                        applied,
+                        deadline,
+                        Instant::now(),
+                    ) {
+                        return Err(stop);
+                    }
+                    continue;
+                }
+            };
+            for child in children {
+                let Some(applied) =
+                    apply_messaging_timeout(*child, deadline, AX_MESSAGING_TIMEOUT_SECONDS)
+                else {
+                    return Err(AxIpcStop::Timeout);
+                };
+                let started = Instant::now();
+                match read_attr(*child, "AXRole") {
+                    Ok(value) => {
+                        if value.as_ref().and_then(string_of).as_deref() == Some("AXSheet") {
+                            next_parents.push(child);
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(stop) = classify_ipc_error(
+                            error,
+                            started.elapsed(),
+                            applied,
+                            deadline,
+                            Instant::now(),
+                        ) {
+                            return Err(stop);
+                        }
+                    }
+                }
+            }
+        }
+        if next_parents.is_empty() {
+            break;
+        }
+        sheets.extend(next_parents.iter().cloned());
+        parents = next_parents;
+    }
+    Ok(sheets)
 }
 
 /// Decide which of `top_level` a walk scoped to `wid` covers.
@@ -742,61 +1127,102 @@ unsafe fn copy_top_level(
 /// window it is attached to. When no window claims `wid`, the matching
 /// attached sheet is appended to `top_level`, so the walk covers that sheet
 /// and not the parent window's own controls.
+#[allow(clippy::too_many_arguments)]
 unsafe fn scope_top_level(
     top_level: &mut Vec<Ax>,
+    known_window_ids: &HashMap<Ax, Option<u32>>,
     pid: i32,
     wid: u32,
     ax_windows_error: Option<AXError>,
+    known_owner: Option<crate::windows::WindowOwner>,
+    deadline: Option<Instant>,
     enumeration: &mut AXEnumerationSummary,
-) -> ScopeDecision {
-    let mut candidates: Vec<TopLevelCandidate> = top_level
-        .iter()
-        .map(|child| top_level_candidate(child))
-        .collect();
+) -> Result<ScopeDecision, AxIpcStop> {
+    let mut candidates =
+        collect_top_level_candidates(top_level, deadline, Instant::now, |child, _applied| {
+            top_level_candidate_within(child, known_window_ids, deadline)
+        })?;
     enumeration.count_windows(&candidates);
-    if !candidates
+    let can_probe_sheets = !candidates
         .iter()
         .any(|candidate| candidate.ax_window_id == Some(wid))
-    {
-        let sheets: Vec<Ax> = top_level
-            .iter()
-            .zip(&candidates)
-            .filter(|(_, candidate)| candidate.role == "AXWindow")
-            .flat_map(|(window, _)| super::exact_target::attached_sheets(**window))
-            .collect();
-        for sheet in sheets {
-            let candidate = top_level_candidate(&sheet);
-            if candidate.ax_window_id == Some(wid)
-                && !candidates.iter().any(|c| c.ax_window_id == Some(wid))
-            {
-                top_level.push(sheet);
-                candidates.push(candidate);
+        && ax_windows_error != Some(kAXErrorAPIDisabled);
+    if can_probe_sheets {
+        'windows: for (window, candidate) in top_level.iter().zip(&candidates) {
+            if candidate.role != "AXWindow" {
+                continue;
+            }
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return Err(AxIpcStop::Timeout);
+            }
+            let sheets = attached_sheets_within(**window, deadline)?;
+            for sheet in sheets {
+                let sheet_candidate =
+                    top_level_candidate_within(&sheet, known_window_ids, deadline)?;
+                if sheet_candidate.ax_window_id == Some(wid) {
+                    top_level.push(sheet);
+                    candidates.push(sheet_candidate);
+                    break 'windows;
+                }
             }
         }
     }
-    decide_window_scope(&candidates, wid, ax_windows_error, || {
-        crate::windows::resolve_window_owner(pid, wid)
-    })
+    Ok(decide_window_scope(
+        &candidates,
+        wid,
+        ax_windows_error,
+        || known_owner.unwrap_or_else(|| crate::windows::resolve_window_owner(pid, wid)),
+    ))
 }
 
-unsafe fn top_level_candidate(child: &Ax) -> TopLevelCandidate {
-    child.set_timeout(AX_MESSAGING_TIMEOUT_SECONDS);
-    let [role, subrole, identifier] =
-        copy_string_attrs(**child, ["AXRole", "AXSubrole", "AXIdentifier"]);
+unsafe fn top_level_candidate_within(
+    child: &Ax,
+    known_window_ids: &HashMap<Ax, Option<u32>>,
+    deadline: Option<Instant>,
+) -> Result<TopLevelCandidate, AxIpcStop> {
+    let ([role, subrole, identifier], stop) =
+        copy_string_attrs_within(**child, ["AXRole", "AXSubrole", "AXIdentifier"], deadline);
+    if let Some(stop) = stop {
+        return Err(stop);
+    }
     let role = role.unwrap_or_default();
     // Match AX window element → CGWindowID via private SPI. Only windows and
-    // sheets carry one, so skip the round-trip elsewhere.
+    // sheets carry one, and any id already read during `AXWindows` collection
+    // is reused without a second IPC.
     let ax_window_id = if matches!(role.as_str(), "AXWindow" | "AXSheet") {
-        ax_get_window_id(**child)
+        resolve_cached_window_id(child, known_window_ids, || {
+            let Some(applied) =
+                apply_messaging_timeout(**child, deadline, AX_MESSAGING_TIMEOUT_SECONDS)
+            else {
+                return Err(AxIpcStop::Timeout);
+            };
+            let started = Instant::now();
+            match ax_get_window_id_checked(**child) {
+                Ok(id) => Ok(id),
+                Err(error) => {
+                    if let Some(stop) = classify_ipc_error(
+                        error,
+                        started.elapsed(),
+                        applied,
+                        deadline,
+                        Instant::now(),
+                    ) {
+                        Err(stop)
+                    } else {
+                        Ok(None)
+                    }
+                }
+            }
+        })?
     } else {
         None
     };
-    TopLevelCandidate {
+    Ok(TopLevelCandidate {
         role,
         subrole,
         identifier,
         ax_window_id,
-    }
+    })
 }
 
 fn is_layout_container(role: &str) -> bool {
@@ -900,6 +1326,34 @@ fn rows_out_of_view_note(count: usize) -> String {
     )
 }
 
+/// Sequence the three phases of one node visit under a single `deadline`.
+/// If `deadline` expires after `read_attrs`, `read_row` (secondary IPCs such
+/// as `copy_action_names_checked`) and `read_children` are skipped. If it
+/// expires after `emit_row`, the emitted node stays in the partial tree and
+/// `read_children` is skipped.
+fn run_node_phases<A, R, C>(
+    deadline: Option<Instant>,
+    mut now: impl FnMut() -> Instant,
+    read_attrs: impl FnOnce(f32) -> Result<A, AxIpcStop>,
+    read_row: impl FnOnce(&A) -> Result<R, AxIpcStop>,
+    emit_row: impl FnOnce(&A, R) -> Result<bool, AxIpcStop>,
+    read_children: impl FnOnce(A) -> Result<C, AxIpcStop>,
+) -> Result<Option<C>, AxIpcStop> {
+    let attrs = run_deadline_step(deadline, now(), AX_MESSAGING_TIMEOUT_SECONDS, read_attrs)?;
+    if deadline.is_some_and(|d| now() >= d) {
+        return Err(AxIpcStop::Timeout);
+    }
+    let row = read_row(&attrs)?;
+    let reads_children = emit_row(&attrs, row)?;
+    if !reads_children {
+        return Ok(None);
+    }
+    if deadline.is_some_and(|d| now() >= d) {
+        return Err(AxIpcStop::Timeout);
+    }
+    read_children(attrs).map(Some)
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn walk_element(
     element: &Ax,
@@ -910,113 +1364,158 @@ unsafe fn walk_element(
     in_web_content: bool,
     tree: &mut Walk<'_, AXNode>,
     every_row: bool,
+    walk_deadline: Option<Instant>,
     rows_out_of_view: &mut usize,
 ) {
+    if walk_deadline.is_some_and(|d| Instant::now() >= d) {
+        tree.budget.stop_for_timeout();
+    }
     if !tree.enter(depth, walk_depth) {
         return;
     }
 
-    element.set_timeout(AX_MESSAGING_TIMEOUT_SECONDS);
-
-    // Under a native menu subtree the children are deferred until
-    // `may_read_children` decides the menu is open.
-    let started = Instant::now();
-    let attrs = NodeAttributes::read(**element, children_read_for(in_native_menu));
-    if let Some(error) = attrs.unanswered_error() {
-        if super::responsiveness::waited_out_timeout(error, started.elapsed()) {
-            tree.budget.stop_for_app_unresponsive();
-            return;
-        }
-    }
-    let role = attrs
-        .string(NodeAttr::Role)
-        .unwrap_or_else(|| "AXUnknown".into());
-
-    // A Single fallback whose circuit breaker tripped means the app stopped
-    // answering individual attribute reads. Stop the walk for the same reason
-    // as an Unanswered batch, so WalkBudget reports AppUnresponsive instead
-    // of letting siblings pay 2s each until plain Timeout.
-    if attrs.timed_out() {
-        tree.budget.stop_for_app_unresponsive();
-        return;
-    }
-
-    // Compute in_web_content BEFORE the menu-read decision: ARIA
-    // `role="menuitem"` maps to AXMenuItem but is NOT a native AppKit menu,
-    // so its children must always be read inside web content.
-    let in_web_content = in_web_content || is_web_content_role(&role);
-
-    // Sticky: once inside a native menu subtree (outside web content),
-    // all descendants use Deferred so intermediate wrappers (AXGroup,
-    // AXScrollArea) cannot trigger batched AXChildren reads.
-    let in_native_menu = !in_web_content && (in_native_menu || is_native_menu_subtree_root(&role));
-
-    let node = read_row(
-        element,
-        &attrs,
-        &role,
-        depth,
-        parent_index,
-        in_web_content,
-        tree.indexed,
-    );
-
-    // Use the row's own selection and frame for menu gating. Even a
-    // collapsed menu must be known open before we ask for its children.
-    let reads_children = !in_native_menu
-        || may_read_children(
-            &role,
-            if matches!(role.as_str(), "AXMenuBarItem" | "AXMenuItem") {
-                node.as_ref()
-                    .filter(|n| n.element_index.is_some())
-                    .map_or_else(|| attrs.bool(NodeAttr::Selected), |n| n.selected)
-            } else {
-                None
-            },
-            role == "AXMenu"
-                && node
-                    .as_ref()
-                    .map_or_else(|| attrs.screen_rect().is_some(), |n| n.frame.is_some()),
-        );
+    let next_index = tree.indexed;
+    let mut role = String::new();
+    let mut next_in_web_content = in_web_content;
+    let mut next_in_native_menu = in_native_menu;
     let mut next_parent = parent_index;
     let mut child_depth = depth;
-    if let Some(node) = node {
-        next_parent = node.element_index.or(parent_index);
-        child_depth += 1;
-        let mut line = format_node_line(&node);
-        if role == "AXMenuBar" {
-            line.push(' ');
-            line.push_str(COLLAPSED_MENU_NOTE);
-        }
-        let index = node.element_index;
-        tree.push(node, depth, index, Some(line));
-    } else if !is_layout_container(&role) {
-        child_depth += 1;
-    }
 
-    if attrs.timed_out() {
-        tree.budget.stop_for_app_unresponsive();
-        return;
-    }
-    let (mut children, children_timed_out) = if reads_children {
-        attrs.children_of(**element)
-    } else {
-        (Vec::new(), false)
+    let phase_result = run_node_phases(
+        walk_deadline,
+        Instant::now,
+        |applied| {
+            element.set_timeout(applied);
+            // Under a native menu subtree the children are deferred until
+            // `may_read_children` decides the menu is open.
+            let started = Instant::now();
+            let attrs = NodeAttributes::read_within(
+                **element,
+                children_read_for(in_native_menu),
+                walk_deadline,
+            );
+            if let Some(error) = attrs.unanswered_error() {
+                if let Some(stop) = classify_ipc_error(
+                    error,
+                    started.elapsed(),
+                    applied,
+                    walk_deadline,
+                    Instant::now(),
+                ) {
+                    return Err(stop);
+                }
+            }
+            let read_role = attrs
+                .string(NodeAttr::Role)
+                .unwrap_or_else(|| "AXUnknown".into());
+            // A Single fallback whose circuit breaker tripped means the app
+            // stopped answering individual attribute reads (or the deadline
+            // expired). Stop the walk immediately.
+            if let Some(stop) = attrs.ipc_stop() {
+                return Err(stop);
+            }
+            Ok((attrs, read_role))
+        },
+        |(attrs, read_role)| {
+            // Compute in_web_content BEFORE the menu-read decision: ARIA
+            // `role="menuitem"` maps to AXMenuItem but is NOT a native AppKit menu,
+            // so its children must always be read inside web content.
+            let web = in_web_content || is_web_content_role(read_role);
+            let mut ipc_stop = None;
+            let node = read_row(
+                element,
+                attrs,
+                read_role,
+                depth,
+                parent_index,
+                web,
+                next_index,
+                walk_deadline,
+                &mut ipc_stop,
+            );
+            if let Some(stop) = ipc_stop.or_else(|| attrs.ipc_stop()) {
+                return Err(stop);
+            }
+            Ok((node, web))
+        },
+        |(attrs, read_role), (node, web)| {
+            role = read_role.clone();
+            next_in_web_content = web;
+            // Sticky: once inside a native menu subtree (outside web content),
+            // all descendants use Deferred so intermediate wrappers (AXGroup,
+            // AXScrollArea) cannot trigger batched AXChildren reads.
+            next_in_native_menu =
+                !web && (in_native_menu || is_native_menu_subtree_root(read_role));
+
+            // Use the row's own selection and frame for menu gating. Even a
+            // collapsed menu must be known open before we ask for its children.
+            let reads_children = !next_in_native_menu
+                || may_read_children(
+                    read_role,
+                    if matches!(read_role.as_str(), "AXMenuBarItem" | "AXMenuItem") {
+                        node.as_ref()
+                            .filter(|n| n.element_index.is_some())
+                            .map_or_else(|| attrs.bool(NodeAttr::Selected), |n| n.selected)
+                    } else {
+                        None
+                    },
+                    read_role == "AXMenu"
+                        && node
+                            .as_ref()
+                            .map_or_else(|| attrs.screen_rect().is_some(), |n| n.frame.is_some()),
+                );
+            if let Some(stop) = attrs.ipc_stop() {
+                return Err(stop);
+            }
+            if let Some(node) = node {
+                next_parent = node.element_index.or(parent_index);
+                child_depth += 1;
+                let mut line = format_node_line(&node);
+                if read_role == "AXMenuBar" {
+                    line.push(' ');
+                    line.push_str(COLLAPSED_MENU_NOTE);
+                }
+                let index = node.element_index;
+                tree.push(node, depth, index, Some(line));
+            } else if !is_layout_container(read_role) {
+                child_depth += 1;
+            }
+            Ok(reads_children)
+        },
+        |(attrs, _)| {
+            let (children, children_stop) = attrs.children_of_within(**element, walk_deadline);
+            if let Some(stop) = children_stop {
+                return Err(stop);
+            }
+            Ok(children)
+        },
+    );
+
+    let mut children = match phase_result {
+        Ok(Some(children)) => children,
+        Ok(None) => Vec::new(),
+        Err(stop) => {
+            record_ipc_stop(tree.budget, stop);
+            tree.mark_incomplete();
+            return;
+        }
     };
-    if children_timed_out {
-        tree.budget.stop_for_app_unresponsive();
-    }
-    drop(attrs);
     // A web table's rows are all laid out, and its "visible" ones are all of
     // them, so only native containers are worth asking.
-    if !every_row && !in_web_content && has_rows(&role) && !children.is_empty() {
-        if let Some((rows, visible)) = copy_rows(**element) {
+    if !every_row && !next_in_web_content && has_rows(&role) && !children.is_empty() {
+        let (rows_result, rows_stop) = copy_rows_within(**element, walk_deadline);
+        if let Some(stop) = rows_stop {
+            record_ipc_stop(tree.budget, stop);
+            tree.mark_incomplete();
+            return;
+        }
+        if let Some((rows, visible)) = rows_result {
             let left_out;
             (children, left_out) = children_in_view(children, rows, &visible);
             *rows_out_of_view += left_out;
         }
     }
-    let shares = SiblingShares::reserve(tree.budget, in_web_content, children.len());
+    let shares = SiblingShares::reserve(tree.budget, next_in_web_content, children.len());
     for (position, child) in children.into_iter().enumerate() {
         tree.budget.release(shares.of(position));
         walk_element(
@@ -1024,10 +1523,11 @@ unsafe fn walk_element(
             child_depth,
             child_walk_depth(&role, walk_depth),
             next_parent,
-            in_native_menu,
-            in_web_content,
+            next_in_native_menu,
+            next_in_web_content,
             tree,
             every_row,
+            walk_deadline,
             rows_out_of_view,
         );
     }
@@ -1035,6 +1535,7 @@ unsafe fn walk_element(
 
 /// Decide whether this element has its own row. Child admission and
 /// sibling budgets are the same for kept rows and collapsed wrappers.
+#[allow(clippy::too_many_arguments)]
 unsafe fn read_row(
     element: &Ax,
     attrs: &NodeAttributes,
@@ -1043,6 +1544,8 @@ unsafe fn read_row(
     parent_index: Option<usize>,
     in_web_content: bool,
     next_index: usize,
+    walk_deadline: Option<Instant>,
+    ipc_stop: &mut Option<AxIpcStop>,
 ) -> Option<AXNode> {
     // Keep AXTitle and AXDescription SEPARATE so that the tree format matches
     // the Swift reference: title → "title", description → (description).
@@ -1062,13 +1565,33 @@ unsafe fn read_row(
         .string(NodeAttr::Help)
         .filter(|h| !h.trim().is_empty());
 
-    if attrs.timed_out() {
+    if let Some(stop) = attrs.ipc_stop() {
+        *ipc_stop = Some(stop);
         return None;
     }
 
     // AX action names have a separate API. Even an unnamed group can
     // advertise a custom action. Share this one result with the kept row.
+    let Some(actions_applied) =
+        apply_messaging_timeout(**element, walk_deadline, AX_MESSAGING_TIMEOUT_SECONDS)
+    else {
+        *ipc_stop = Some(AxIpcStop::Timeout);
+        return None;
+    };
+    let actions_started = Instant::now();
     let raw_actions = copy_action_names_checked(**element);
+    if let Err(error) = raw_actions {
+        if let Some(stop) = classify_ipc_error(
+            error,
+            actions_started.elapsed(),
+            actions_applied,
+            walk_deadline,
+            Instant::now(),
+        ) {
+            *ipc_stop = Some(stop);
+            return None;
+        }
+    }
     let actions_confirmed_empty =
         super::actions::confirmed_empty(raw_actions.as_deref().map_err(|&error| error));
     let advertised = super::actions::split(raw_actions.unwrap_or_default());
@@ -1090,9 +1613,33 @@ unsafe fn read_row(
     // field but unable to call set_value on it. Probe writability only for the
     // small family of value controls so arbitrary display nodes do not pay an
     // extra AX round trip.
-    let value_settable = advertised.is_empty()
-        && role_supports_value_addressing(role)
-        && is_attribute_settable(**element, "AXValue");
+    let value_settable = if advertised.is_empty() && role_supports_value_addressing(role) {
+        let Some(applied) =
+            apply_messaging_timeout(**element, walk_deadline, AX_MESSAGING_TIMEOUT_SECONDS)
+        else {
+            *ipc_stop = Some(AxIpcStop::Timeout);
+            return None;
+        };
+        let started = Instant::now();
+        match is_attribute_settable_checked(**element, "AXValue") {
+            Ok(settable) => settable,
+            Err(error) => {
+                if let Some(stop) = classify_ipc_error(
+                    error,
+                    started.elapsed(),
+                    applied,
+                    walk_deadline,
+                    Instant::now(),
+                ) {
+                    *ipc_stop = Some(stop);
+                    return None;
+                }
+                false
+            }
+        }
+    } else {
+        false
+    };
     let actions_present = !advertised.is_empty();
     let mut frame_cache: Option<Option<[f64; 4]>> = None;
     let is_actionable = is_addressable(
@@ -1117,13 +1664,21 @@ unsafe fn read_row(
         } else {
             None
         };
+    let mut title_stop = None;
     let title = if is_actionable {
         title_or_title_element(title.as_deref(), description.as_deref(), || {
-            title_element_text(attrs.title_element()?, AX_MESSAGING_TIMEOUT_SECONDS)
+            let label = attrs.title_element()?;
+            let (text, stop) = title_element_text_within(label, walk_deadline);
+            title_stop = stop;
+            text
         })
     } else {
         title
     };
+    if let Some(stop) = title_stop.or_else(|| attrs.ipc_stop()) {
+        *ipc_stop = Some(stop);
+        return None;
+    }
     let identity = read_identity_attrs(is_actionable, value.is_none(), |attr| attrs.string(attr));
     // An empty field with a hint is still worth a row; the hint stays out of
     // `value` (#3786).
@@ -1173,6 +1728,11 @@ unsafe fn read_row(
             None
         },
     });
+    let identifier = attrs.string(NodeAttr::Identifier);
+    if let Some(stop) = attrs.ipc_stop() {
+        *ipc_stop = Some(stop);
+        return None;
+    }
     Some(AXNode {
         element_index: is_actionable.then_some(next_index),
         role: role.to_owned(),
@@ -1181,7 +1741,7 @@ unsafe fn read_row(
         description: (!visible_description.is_empty()).then_some(visible_description),
         placeholder: identity.placeholder,
         subrole: identity.subrole,
-        identifier: attrs.string(NodeAttr::Identifier),
+        identifier,
         help,
         actions: advertised.standard,
         custom_actions: advertised.custom,
@@ -1877,5 +2437,146 @@ mod tests {
         for role in ["AXButton", "AXStaticText", "AXImage", "AXTextField"] {
             assert!(!role_exposes_link_url(role), "{role}");
         }
+    }
+
+    #[test]
+    fn scope_top_level_candidates_short_circuit_on_deadline_and_unresponsive() {
+        use std::time::Duration;
+
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(200);
+        let clock = Cell::new(start);
+        let mut seen = Vec::new();
+        let result: Result<Vec<&str>, AxIpcStop> = collect_top_level_candidates(
+            &["w1", "w2", "w3"],
+            Some(deadline),
+            || clock.get(),
+            |item, applied| {
+                seen.push((*item, applied));
+                clock.set(deadline + Duration::from_millis(1));
+                Ok(*item)
+            },
+        );
+        assert_eq!(result, Err(AxIpcStop::Timeout));
+        assert_eq!(seen.len(), 1, "must stop inspecting once deadline expires");
+        assert!(
+            (seen[0].1 - 0.2).abs() < 1e-4,
+            "applied timeout was {}",
+            seen[0].1
+        );
+
+        let mut seen_unresponsive = Vec::new();
+        let result: Result<Vec<&str>, AxIpcStop> = collect_top_level_candidates(
+            &["w1", "w2"],
+            Some(start + Duration::from_secs(5)),
+            || start,
+            |item, _| {
+                seen_unresponsive.push(*item);
+                Err(AxIpcStop::AppUnresponsive)
+            },
+        );
+        assert_eq!(result, Err(AxIpcStop::AppUnresponsive));
+        assert_eq!(seen_unresponsive, vec!["w1"]);
+    }
+
+    #[test]
+    fn top_level_window_id_reuses_cached_lookup_once() {
+        let mut known = HashMap::new();
+        known.insert("win-a", Some(101));
+        known.insert("win-unmapped", None);
+        assert_eq!(
+            resolve_cached_window_id(&"win-a", &known, || {
+                panic!("cached window id must not issue a second _AXUIElementGetWindow IPC")
+            }),
+            Ok(Some(101))
+        );
+        assert_eq!(
+            resolve_cached_window_id(&"win-unmapped", &known, || {
+                panic!("cached None must not issue a second _AXUIElementGetWindow IPC")
+            }),
+            Ok(None)
+        );
+        let calls = Cell::new(0);
+        assert_eq!(
+            resolve_cached_window_id(&"win-b", &known, || {
+                calls.set(calls.get() + 1);
+                Ok(Some(202))
+            }),
+            Ok(Some(202))
+        );
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn mid_node_deadline_stops_secondary_ax_ipcs_and_returns_partial_tree() {
+        use cua_driver_core::walk_budget::WalkStop;
+        use std::time::Duration;
+
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(50);
+        let mut budget = WalkBudget::new(50, 100);
+        let mut tree: Walk<'_, &str> = Walk::new(&mut budget, 10);
+
+        // First node completes before the deadline and stays in the partial tree.
+        assert!(tree.enter(0, 0));
+        let first = run_node_phases(
+            Some(deadline),
+            || start,
+            |_| Ok("AXWindow"),
+            |_| Ok("window-row"),
+            |_, row| {
+                tree.push(row, 0, Some(0), Some("- [0] AXWindow".into()));
+                Ok(true)
+            },
+            |_| Ok(vec!["child-1"]),
+        );
+        assert_eq!(first, Ok(Some(vec!["child-1"])));
+        assert_eq!(tree.nodes, vec!["window-row"]);
+
+        // Second node exhausts the deadline during NodeAttributes::read:
+        // read_row (copy_action_names_checked) and read_children (children_of)
+        // must both be skipped, and the walk records WalkStop::Timeout with
+        // the earlier node intact.
+        assert!(tree.enter(1, 1));
+        let clock = Cell::new(start);
+        let second: Result<Option<Vec<&str>>, AxIpcStop> = run_node_phases(
+            Some(deadline),
+            || clock.get(),
+            |_| {
+                clock.set(deadline + Duration::from_millis(5));
+                Ok("AXWebArea")
+            },
+            |_| panic!("copy_action_names_checked must be skipped after deadline expiry"),
+            |_, (): ()| panic!("emit_row must not run when read_row was skipped"),
+            |_| panic!("children_of must be skipped after deadline expiry"),
+        );
+        assert_eq!(second, Err(AxIpcStop::Timeout));
+        record_ipc_stop(tree.budget, second.unwrap_err());
+        tree.mark_incomplete();
+        assert_eq!(tree.budget.outcome().stop, Some(WalkStop::Timeout));
+        assert_eq!(tree.nodes, vec!["window-row"]);
+
+        // When the deadline expires after read_row/emit_row, the emitted node
+        // survives in the partial tree while read_children is skipped.
+        let mut budget2 = WalkBudget::new(50, 100);
+        let mut tree2: Walk<'_, &str> = Walk::new(&mut budget2, 10);
+        assert!(tree2.enter(0, 0));
+        let clock2 = Cell::new(start);
+        let third: Result<Option<Vec<&str>>, AxIpcStop> = run_node_phases(
+            Some(deadline),
+            || clock2.get(),
+            |_| Ok("AXButton"),
+            |_| {
+                clock2.set(deadline + Duration::from_millis(1));
+                Ok("button-row")
+            },
+            |_, row| {
+                tree2.push(row, 0, Some(0), Some("- [0] AXButton".into()));
+                Ok(true)
+            },
+            |_| panic!("children_of must be skipped once read_row exhausts deadline"),
+        );
+        assert_eq!(third, Err(AxIpcStop::Timeout));
+        assert_eq!(tree2.nodes, vec!["button-row"]);
     }
 }

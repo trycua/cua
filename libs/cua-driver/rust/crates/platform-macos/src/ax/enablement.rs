@@ -24,8 +24,12 @@ use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use super::bindings::{
-    copy_children, copy_element_attr, copy_string_attr, element_at_screen_position,
-    element_screen_rect, enable_chromium_accessibility, AXUIElementRef, AccessibilityOptIn, Ax,
+    copy_children_checked, copy_element_attr, element_at_screen_position, element_screen_rect,
+    enable_chromium_accessibility_within, read_attr, string_of, AXUIElementRef, AccessibilityOptIn,
+    Ax,
+};
+use super::responsiveness::{
+    apply_messaging_timeout, classify_ipc_error, AxIpcStop, AX_MESSAGING_TIMEOUT_SECONDS,
 };
 
 const CHROMIUM_SETTLE_MAX_SECONDS: f64 = 0.5;
@@ -211,56 +215,133 @@ fn wait_outcome(
     }
 }
 
-unsafe fn count_web_area_descendants(element: AXUIElementRef, depth: u32, cap: &mut u32) -> u32 {
-    if depth == 0 || *cap == 0 {
+unsafe fn copy_children_within(
+    element: AXUIElementRef,
+    deadline: Option<Instant>,
+    stop: &mut Option<AxIpcStop>,
+) -> Vec<Ax> {
+    if stop.is_some() {
+        return Vec::new();
+    }
+    let Some(applied) = apply_messaging_timeout(element, deadline, AX_MESSAGING_TIMEOUT_SECONDS)
+    else {
+        *stop = Some(AxIpcStop::Timeout);
+        return Vec::new();
+    };
+    let started = Instant::now();
+    match copy_children_checked(element) {
+        Ok(children) => children,
+        Err(error) => {
+            if let Some(ipc_stop) =
+                classify_ipc_error(error, started.elapsed(), applied, deadline, Instant::now())
+            {
+                *stop = Some(ipc_stop);
+            }
+            Vec::new()
+        }
+    }
+}
+
+unsafe fn copy_role_within(
+    element: AXUIElementRef,
+    deadline: Option<Instant>,
+    stop: &mut Option<AxIpcStop>,
+) -> Option<String> {
+    if stop.is_some() {
+        return None;
+    }
+    let Some(applied) = apply_messaging_timeout(element, deadline, AX_MESSAGING_TIMEOUT_SECONDS)
+    else {
+        *stop = Some(AxIpcStop::Timeout);
+        return None;
+    };
+    let started = Instant::now();
+    match read_attr(element, "AXRole") {
+        Ok(value) => value.as_ref().and_then(string_of),
+        Err(error) => {
+            if let Some(ipc_stop) =
+                classify_ipc_error(error, started.elapsed(), applied, deadline, Instant::now())
+            {
+                *stop = Some(ipc_stop);
+            }
+            None
+        }
+    }
+}
+
+unsafe fn count_web_area_descendants(
+    element: AXUIElementRef,
+    depth: u32,
+    cap: &mut u32,
+    deadline: Option<Instant>,
+    stop: &mut Option<AxIpcStop>,
+) -> u32 {
+    if depth == 0 || *cap == 0 || stop.is_some() {
         return 0;
     }
     let mut total = 0u32;
-    for child in copy_children(element) {
-        if *cap == 0 {
+    for child in copy_children_within(element, deadline, stop) {
+        if *cap == 0 || stop.is_some() {
             break;
         }
         *cap -= 1;
-        total += 1 + count_web_area_descendants(*child, depth - 1, cap);
+        total += 1 + count_web_area_descendants(*child, depth - 1, cap, deadline, stop);
     }
     total
 }
 
-unsafe fn find_populated_web_area(element: AXUIElementRef, depth: u32, visits: &mut u32) -> u32 {
-    if depth == 0 {
+unsafe fn find_populated_web_area(
+    element: AXUIElementRef,
+    depth: u32,
+    visits: &mut u32,
+    deadline: Option<Instant>,
+    stop: &mut Option<AxIpcStop>,
+) -> u32 {
+    if depth == 0 || stop.is_some() {
         return 0;
     }
-    for child in copy_children(element) {
-        if *visits == 0 {
+    for child in copy_children_within(element, deadline, stop) {
+        if *visits == 0 || stop.is_some() {
             break;
         }
         *visits -= 1;
-        let populated_nodes = match copy_string_attr(*child, "AXRole").as_deref() {
+        let populated_nodes = match copy_role_within(*child, deadline, stop).as_deref() {
             // Menu items are numerous and never hold web content.
             Some(MENU_BAR_ROLE) => 0,
             // An AXWebArea with no children is a stub: Chrome has not
             // built the page tree yet, so it does not count as content.
             Some(WEB_AREA_ROLE) => {
                 let mut sample_cap = WEB_AREA_SETTLE_SAMPLE_CAP;
-                count_web_area_descendants(*child, 4, &mut sample_cap)
+                count_web_area_descendants(*child, 4, &mut sample_cap, deadline, stop)
             }
-            _ => find_populated_web_area(*child, depth - 1, visits),
+            _ => find_populated_web_area(*child, depth - 1, visits, deadline, stop),
         };
-        if populated_nodes > 0 {
+        if populated_nodes > 0 || stop.is_some() {
             return populated_nodes;
         }
     }
     0
 }
 
-unsafe fn probe_web_content(app_element: AXUIElementRef) -> WebContent {
+unsafe fn probe_web_content_within(
+    app_element: AXUIElementRef,
+    deadline: Option<Instant>,
+) -> (WebContent, Option<AxIpcStop>) {
     let mut visits = WEB_AREA_PROBE_NODES;
-    let nodes = find_populated_web_area(app_element, WEB_AREA_MAX_DEPTH, &mut visits);
-    if nodes > 0 {
+    let mut stop = None;
+    let nodes = find_populated_web_area(
+        app_element,
+        WEB_AREA_MAX_DEPTH,
+        &mut visits,
+        deadline,
+        &mut stop,
+    );
+    let content = if nodes > 0 {
         WebContent::Present { nodes }
     } else {
         WebContent::Absent
-    }
+    };
+    (content, stop)
 }
 
 /// Wait `seconds`, turning the main run loop a bounded number of times so
@@ -286,7 +367,31 @@ fn pump_bounded(seconds: f64, mut pump: impl FnMut(f64)) {
     }
 }
 
+/// Pure gate ensuring `is_chromium` is evaluated before `enable` issues any
+/// `AXManualAccessibility` IPC. Non-Chromium apps receive `NotNeeded` and
+/// perform zero AX calls.
+fn resolve_chromium_opt_in(
+    is_chromium: impl FnOnce() -> bool,
+    enable: impl FnOnce() -> (AccessibilityOptIn, Option<AxIpcStop>),
+) -> (AccessibilityOptIn, Option<AxIpcStop>) {
+    if !is_chromium() {
+        return (AccessibilityOptIn::NotNeeded, None);
+    }
+    enable()
+}
+
+#[cfg(test)]
 fn await_web_content(
+    probe: impl FnMut() -> WebContent,
+    reassert: impl FnMut(),
+    settle: impl FnMut(f64),
+) -> bool {
+    await_web_content_until(None, Instant::now, probe, reassert, settle)
+}
+
+fn await_web_content_until(
+    deadline: Option<Instant>,
+    mut now: impl FnMut() -> Instant,
     mut probe: impl FnMut() -> WebContent,
     mut reassert: impl FnMut(),
     mut settle: impl FnMut(f64),
@@ -294,17 +399,32 @@ fn await_web_content(
     let steps = (MATERIALIZE_TIMEOUT_SECONDS / MATERIALIZE_POLL_SECONDS).round() as u32;
     let reassert_step = steps / 2;
     let settle_slices = (CHROMIUM_SETTLE_MAX_SECONDS / CHROMIUM_SETTLE_POLL_SECONDS).round() as u32;
+    let remaining_secs = |deadline: Option<Instant>, now: Instant| {
+        deadline.map(|d| d.saturating_duration_since(now).as_secs_f64())
+    };
     for step in 0..=steps {
+        if remaining_secs(deadline, now()).is_some_and(|rem| rem <= 0.0) {
+            return false;
+        }
         match probe() {
             WebContent::Present { nodes: initial } => {
-                reassert();
+                if remaining_secs(deadline, now()).is_none_or(|rem| rem > 0.0) {
+                    reassert();
+                }
                 // Poll in bounded 50 ms slices up to 500 ms rather than paying
                 // a blind 500 ms sleep when the AXWebArea subtree is already
                 // populated and stable.
                 let mut prev = initial;
                 for slice in 0..settle_slices {
-                    settle(CHROMIUM_SETTLE_POLL_SECONDS);
-                    if slice + 1 == settle_slices {
+                    let wait = match remaining_secs(deadline, now()) {
+                        Some(rem) if rem <= 0.0 => break,
+                        Some(rem) => CHROMIUM_SETTLE_POLL_SECONDS.min(rem),
+                        None => CHROMIUM_SETTLE_POLL_SECONDS,
+                    };
+                    settle(wait);
+                    if slice + 1 == settle_slices
+                        || remaining_secs(deadline, now()).is_some_and(|rem| rem <= 0.0)
+                    {
                         break;
                     }
                     if let WebContent::Present { nodes: current } = probe() {
@@ -319,10 +439,18 @@ fn await_web_content(
             WebContent::Absent => {}
         }
         if step == reassert_step {
+            if remaining_secs(deadline, now()).is_some_and(|rem| rem <= 0.0) {
+                return false;
+            }
             reassert();
         }
         if step < steps {
-            settle(MATERIALIZE_POLL_SECONDS);
+            let wait = match remaining_secs(deadline, now()) {
+                Some(rem) if rem <= 0.0 => return false,
+                Some(rem) => MATERIALIZE_POLL_SECONDS.min(rem),
+                None => MATERIALIZE_POLL_SECONDS,
+            };
+            settle(wait);
         }
     }
     false
@@ -332,15 +460,30 @@ fn await_web_content(
 ///
 /// `app_element` must be a valid application `AXUIElementRef` for `pid`.
 pub unsafe fn ensure_chromium_ax_enabled(pid: i32, app_element: AXUIElementRef) {
+    let _ = ensure_chromium_ax_enabled_within(pid, app_element, None);
+}
+
+/// [`ensure_chromium_ax_enabled`] bounded by `deadline`. Checks
+/// [`is_chromium_family`] before sending any `AXManualAccessibility` IPC and
+/// returns any [`AxIpcStop`] immediately so callers do not cascade into
+/// subsequent AX calls after a timeout or unresponsive application.
+///
+/// # Safety
+///
+/// `app_element` must be a valid application `AXUIElementRef` for `pid`.
+pub(crate) unsafe fn ensure_chromium_ax_enabled_within(
+    pid: i32,
+    app_element: AXUIElementRef,
+    deadline: Option<Instant>,
+) -> Option<AxIpcStop> {
     let stamp = process_start_stamp(pid);
     let cached = ENABLEMENT_STATE
         .lock()
         .ok()
         .and_then(|state| state.get(&pid).copied());
     let attempted_at = Instant::now();
-    let chromium_family = || is_chromium_family(pid);
     let prior_timeouts = match next_attempt(cached.as_ref(), stamp, attempted_at) {
-        Attempt::Skip => return,
+        Attempt::Skip => return None,
         Attempt::Run { prior_timeouts } => prior_timeouts,
         Attempt::Check { reassert } => {
             let (
@@ -355,41 +498,83 @@ pub unsafe fn ensure_chromium_ax_enabled(pid: i32, app_element: AXUIElementRef) 
                 }),
             ) = (stamp, cached)
             else {
-                return;
+                return None;
             };
-            let content = probe_web_content(app_element);
-            let reasserted_at = (reassert && content == WebContent::Absent).then(|| {
-                enable_chromium_accessibility(app_element, chromium_family);
-                attempted_at
-            });
+            let (content, probe_stop) = probe_web_content_within(app_element, deadline);
+            if probe_stop.is_some() {
+                return probe_stop;
+            }
+            let reasserted_at = if reassert && content == WebContent::Absent {
+                let (_, stop) =
+                    enable_chromium_accessibility_within(app_element, deadline, || true);
+                if stop.is_some() {
+                    return stop;
+                }
+                Some(attempted_at)
+            } else {
+                None
+            };
             let wait = check_outcome(content, attempts, reasserted_at, cached_at);
             if let Ok(mut state) = ENABLEMENT_STATE.lock() {
                 state.insert(pid, ProcessEnablement { stamp, wait });
             }
-            return;
+            return None;
         }
     };
-    let outcome = wait_outcome(
-        enable_chromium_accessibility(app_element, chromium_family),
-        prior_timeouts,
-        attempted_at,
-        |reassert| {
-            await_web_content(
-                || probe_web_content(app_element),
-                || {
-                    if reassert {
-                        enable_chromium_accessibility(app_element, chromium_family);
-                    }
-                },
-                pump_for,
-            )
-        },
+    let (opt_in, initial_stop) = resolve_chromium_opt_in(
+        || is_chromium_family(pid),
+        || enable_chromium_accessibility_within(app_element, deadline, || true),
     );
+    if initial_stop.is_some() {
+        return initial_stop;
+    }
+    let ipc_stop = std::cell::Cell::new(None);
+    let outcome = wait_outcome(opt_in, prior_timeouts, attempted_at, |reassert| {
+        let materialized = std::cell::Cell::new(false);
+        let _ = await_web_content_until(
+            deadline,
+            Instant::now,
+            || {
+                if ipc_stop.get().is_some() {
+                    return WebContent::Absent;
+                }
+                let (content, stop) = probe_web_content_within(app_element, deadline);
+                if stop.is_some() {
+                    ipc_stop.set(stop);
+                    return WebContent::Absent;
+                }
+                if matches!(content, WebContent::Present { .. }) {
+                    materialized.set(true);
+                }
+                content
+            },
+            || {
+                if reassert && ipc_stop.get().is_none() {
+                    let (_, stop) =
+                        enable_chromium_accessibility_within(app_element, deadline, || true);
+                    if stop.is_some() {
+                        ipc_stop.set(stop);
+                    }
+                }
+            },
+            |secs| {
+                if ipc_stop.get().is_none() {
+                    pump_for(secs);
+                }
+            },
+        );
+        materialized.get() && ipc_stop.get() != Some(AxIpcStop::AppUnresponsive)
+    });
+    let ipc_stop = ipc_stop.get();
+    if ipc_stop == Some(AxIpcStop::AppUnresponsive) {
+        return ipc_stop;
+    }
     if let (Some(stamp), Some(wait)) = (stamp, outcome) {
         if let Ok(mut state) = ENABLEMENT_STATE.lock() {
             state.insert(pid, ProcessEnablement { stamp, wait });
         }
     }
+    ipc_stop
 }
 
 /// Whether the cached entry is an accepted opt-in of the process lifetime observed now.
@@ -466,21 +651,27 @@ fn hit_test_point(web_area: [f64; 4], window: Option<[f64; 4]>) -> (f64, f64) {
 }
 
 /// First `AXWebArea` under `element` within a bounded walk.
-unsafe fn find_web_area(element: AXUIElementRef, depth: u32, visits: &mut u32) -> Option<Ax> {
-    if depth == 0 {
+unsafe fn find_web_area(
+    element: AXUIElementRef,
+    depth: u32,
+    visits: &mut u32,
+    deadline: Option<Instant>,
+    stop: &mut Option<AxIpcStop>,
+) -> Option<Ax> {
+    if depth == 0 || stop.is_some() {
         return None;
     }
-    for child in copy_children(element) {
-        if *visits == 0 {
+    for child in copy_children_within(element, deadline, stop) {
+        if *visits == 0 || stop.is_some() {
             break;
         }
         *visits -= 1;
-        let found = match copy_string_attr(*child, "AXRole").as_deref() {
+        let found = match copy_role_within(*child, deadline, stop).as_deref() {
             Some(MENU_BAR_ROLE) => None,
             Some(WEB_AREA_ROLE) => return Some(child),
-            _ => find_web_area(*child, depth - 1, visits),
+            _ => find_web_area(*child, depth - 1, visits, deadline, stop),
         };
-        if found.is_some() {
+        if found.is_some() || stop.is_some() {
             return found;
         }
     }
@@ -504,17 +695,65 @@ unsafe fn find_web_area(element: AXUIElementRef, depth: u32, visits: &mut u32) -
 ///
 /// `window` must be a valid `AXUIElementRef` of a window of `pid`.
 pub unsafe fn flush_pending_web_updates(pid: i32, window: AXUIElementRef) -> bool {
+    flush_pending_web_updates_within(pid, window, None).0
+}
+
+/// [`flush_pending_web_updates`] clamped to `deadline`.
+///
+/// # Safety
+///
+/// `window` must be a valid `AXUIElementRef` of a window of `pid`.
+pub(crate) unsafe fn flush_pending_web_updates_within(
+    pid: i32,
+    window: AXUIElementRef,
+    deadline: Option<Instant>,
+) -> (bool, Option<AxIpcStop>) {
     if !chromium_web_process(pid) {
-        return false;
+        return (false, None);
     }
     let mut visits = WEB_AREA_PROBE_NODES;
-    let Some(area) = find_web_area(window, WEB_AREA_MAX_DEPTH, &mut visits)
-        .and_then(|web_area| element_screen_rect(*web_area))
+    let mut stop = None;
+    let Some(web_area) =
+        find_web_area(window, WEB_AREA_MAX_DEPTH, &mut visits, deadline, &mut stop)
     else {
-        return false;
+        return (false, stop);
     };
+    if apply_messaging_timeout(*web_area, deadline, AX_MESSAGING_TIMEOUT_SECONDS).is_none() {
+        return (false, Some(AxIpcStop::Timeout));
+    }
+    let Some(area) = element_screen_rect(*web_area) else {
+        return (
+            false,
+            deadline
+                .is_some_and(|d| Instant::now() >= d)
+                .then_some(AxIpcStop::Timeout),
+        );
+    };
+    if apply_messaging_timeout(window, deadline, AX_MESSAGING_TIMEOUT_SECONDS).is_none() {
+        return (false, Some(AxIpcStop::Timeout));
+    }
     let (x, y) = hit_test_point(area, element_screen_rect(window));
-    element_at_screen_position(pid, x, y).is_some()
+    let flushed = match deadline {
+        Some(deadline) => {
+            let Some(applied) = super::responsiveness::clamped_timeout_seconds(
+                deadline,
+                Instant::now(),
+                AX_MESSAGING_TIMEOUT_SECONDS,
+            ) else {
+                return (false, Some(AxIpcStop::Timeout));
+            };
+            Ax::app_within(pid, applied)
+                .and_then(|app| app.at(x, y))
+                .is_some()
+        }
+        None => element_at_screen_position(pid, x, y).is_some(),
+    };
+    (
+        flushed,
+        deadline
+            .is_some_and(|d| Instant::now() >= d)
+            .then_some(AxIpcStop::Timeout),
+    )
 }
 
 /// [`flush_pending_web_updates`] for the window holding `element`.
@@ -1023,5 +1262,57 @@ mod tests {
                 .any(|e| e == &format!("settle:{CHROMIUM_SETTLE_POLL_SECONDS}")),
             "no post-materialization settle when nothing materialized"
         );
+    }
+
+    #[test]
+    fn non_chromium_app_skips_manual_accessibility_ipc() {
+        let events = RefCell::new(Vec::new());
+        let (opt_in, stop) = resolve_chromium_opt_in(
+            || {
+                events.borrow_mut().push("is_chromium");
+                false
+            },
+            || {
+                events.borrow_mut().push("enable");
+                panic!("non-Chromium apps must not issue AXManualAccessibility IPCs");
+            },
+        );
+        assert_eq!(*events.borrow(), vec!["is_chromium"]);
+        assert_eq!(opt_in, AccessibilityOptIn::NotNeeded);
+        assert_eq!(stop, None);
+        assert_eq!(
+            wait_outcome(opt_in, 0, Instant::now(), |_| {
+                panic!("NotNeeded must not poll for web content")
+            }),
+            Some(Wait::NotNeeded)
+        );
+
+        let chromium_events = RefCell::new(Vec::new());
+        let (opt_in, stop) = resolve_chromium_opt_in(
+            || {
+                chromium_events.borrow_mut().push("is_chromium");
+                true
+            },
+            || {
+                chromium_events.borrow_mut().push("enable");
+                (AccessibilityOptIn::ManualAccessibility, None)
+            },
+        );
+        assert_eq!(*chromium_events.borrow(), vec!["is_chromium", "enable"]);
+        assert_eq!(opt_in, AccessibilityOptIn::ManualAccessibility);
+        assert_eq!(stop, None);
+    }
+
+    #[test]
+    fn await_web_content_until_stops_at_expired_deadline() {
+        let now = Instant::now();
+        let materialized = await_web_content_until(
+            Some(now),
+            || now,
+            || panic!("expired deadline must not probe"),
+            || panic!("expired deadline must not reassert"),
+            |_| panic!("expired deadline must not sleep"),
+        );
+        assert!(!materialized);
     }
 }

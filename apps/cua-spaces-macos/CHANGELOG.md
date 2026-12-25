@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.45.6](https://github.com/trycua/cua/compare/cua-spaces-v0.45.5...cua-spaces-v0.45.6) (2026-12-25)
+
+
+### Bug Fixes
+
+* **bench:** report peak running count for density runs ([#9922](https://github.com/trycua/cua/issues/9922)) ([c847bdd](https://github.com/trycua/cua/commit/c847bdd0378e9f7032e23066b8b2afb3db34df04))
+
 ## [0.45.5](https://github.com/trycua/cua/compare/cua-spaces-v0.45.4...cua-spaces-v0.45.5) (2026-12-25)
 
 

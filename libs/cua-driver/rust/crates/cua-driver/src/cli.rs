@@ -3857,12 +3857,26 @@ fn permission_status_text(structured: &serde_json::Value, cli_name: &str) -> Str
     let b = |k: &str| structured.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
     let on_off = |on: bool| if on { "✅ on" } else { "❌ off" };
     let ax = b("accessibility");
+    let ax_scope = structured
+        .get("accessibility_scope")
+        .and_then(|v| v.as_str());
     let sr = b("screen_recording");
-    let _ = writeln!(
-        out,
-        "Accessibility (use your mouse and keyboard): {}",
-        on_off(ax)
-    );
+    if ax && ax_scope == Some("per_app") {
+        let _ = writeln!(
+            out,
+            "Accessibility (use your mouse and keyboard): ✅ on (selected apps only)"
+        );
+        let _ = writeln!(
+            out,
+            "  Unselected apps are denied, and selected apps set to Ask First still need your approval."
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "Accessibility (use your mouse and keyboard): {}",
+            on_off(ax)
+        );
+    }
     let _ = writeln!(
         out,
         "Screen Recording (see your screen):          {}",
@@ -5536,18 +5550,26 @@ fn diagnose_tcc_section() -> String {
         .filter(|response| response.ok)
         .and_then(|response| response.result)
         .and_then(|result| result.get("structuredContent").cloned());
+    format_diagnose_tcc_section(status.as_ref())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn format_diagnose_tcc_section(status: Option<&serde_json::Value>) -> String {
     let display = |key: &str| {
         status
-            .as_ref()
             .and_then(|value| value.get(key))
             .and_then(serde_json::Value::as_bool)
             .map(|value| value.to_string())
             .unwrap_or_else(|| "unknown (daemon unavailable)".to_owned())
     };
     let ax = display("accessibility");
+    let ax_scope_line = status
+        .and_then(|value| value.get("accessibility_scope"))
+        .and_then(serde_json::Value::as_str)
+        .map(|scope| format!("accessibility scope (all applications): {scope}\n"))
+        .unwrap_or_default();
     let sr = display("screen_recording");
     let direct = status
-        .as_ref()
         .and_then(|value| value.get("direct_capture_status"))
         .and_then(serde_json::Value::as_str)
         .unwrap_or("unknown (daemon unavailable)");
@@ -5555,6 +5577,7 @@ fn diagnose_tcc_section() -> String {
     format!(
         "## tcc probes (daemon)\n\
          accessibility     (AXIsProcessTrusted): {ax}\n\
+         {ax_scope_line}\
          screen recording  (CGPreflightScreenCaptureAccess): {sr}\n\
          direct capture    (prompt-capable probe): {direct}\n\n\
          diagnose is read-only and never runs the direct ScreenCaptureKit probe;\n\
@@ -7329,16 +7352,41 @@ mod tests {
 
         let on = serde_json::json!({
             "accessibility": true,
+            "accessibility_scope": "all_apps",
             "screen_recording": true,
             "screen_recording_capturable": true,
         });
         let text = permission_status_text(&on, "cua-driver");
         assert!(!text.contains("Next:"));
+        assert!(text.contains("Accessibility (use your mouse and keyboard): ✅ on\n"));
         assert!(text.contains("Test screenshot"));
+
+        let per_app = serde_json::json!({
+            "accessibility": true,
+            "accessibility_scope": "per_app",
+            "screen_recording": true,
+            "screen_recording_capturable": true,
+            "source": {"attribution": "driver-daemon"},
+        });
+        let per_app_text = permission_status_text(&per_app, "cua-driver");
+        assert!(
+            per_app_text.contains(
+                "Accessibility (use your mouse and keyboard): ✅ on (selected apps only)"
+            ),
+            "{per_app_text}"
+        );
+        assert!(
+            per_app_text.contains(
+                "Unselected apps are denied, and selected apps set to Ask First still need your approval."
+            ),
+            "{per_app_text}"
+        );
+        assert!(!per_app_text.contains("Next:"));
 
         for text in [
             permission_status_text(&off, "cua-driver"),
             permission_status_text(&on, "cua-driver"),
+            per_app_text,
             permission_status_unavailable("cua-driver", false).0,
             permission_status_unavailable("cua-driver", false).1,
         ] {
@@ -7346,6 +7394,45 @@ mod tests {
                 assert!(!text.contains(banned), "{text:?} contains {banned:?}");
             }
         }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn diagnose_tcc_section_reports_accessibility_scope_when_present() {
+        let with_scope = serde_json::json!({
+            "accessibility": true,
+            "accessibility_scope": "per_app",
+            "screen_recording": true,
+            "direct_capture_status": "not_checked",
+        });
+        let section = format_diagnose_tcc_section(Some(&with_scope));
+        assert!(
+            section.contains("accessibility     (AXIsProcessTrusted): true\n"),
+            "{section}"
+        );
+        assert!(
+            section.contains("accessibility scope (all applications): per_app\n"),
+            "{section}"
+        );
+
+        let without_scope = serde_json::json!({
+            "accessibility": true,
+            "screen_recording": false,
+            "direct_capture_status": "not_checked",
+        });
+        let legacy = format_diagnose_tcc_section(Some(&without_scope));
+        assert!(!legacy.contains("accessibility scope"), "{legacy}");
+
+        let unavailable = format_diagnose_tcc_section(None);
+        assert!(
+            unavailable
+                .contains("accessibility     (AXIsProcessTrusted): unknown (daemon unavailable)"),
+            "{unavailable}"
+        );
+        assert!(
+            !unavailable.contains("accessibility scope"),
+            "{unavailable}"
+        );
     }
 
     /// #4802: `call` does not start a daemon. Its hint names a start that

@@ -10,7 +10,11 @@
 //!    running fails fast without marking `desktop()` connected.
 //! 4. Rapid alternating and concurrent `events::watch(pid_a)` / `watch(pid_b)`
 //!    cycles complete cleanly with `_dispatch_main_q` active and responsive.
-//! 5. `CFRunLoopStop(CFRunLoopGetMain())` exits `run_main_runloop()` cleanly.
+//! 5. Tearing down an active `AXObserver` while `_dispatch_main_q` is blocked
+//!    longer than `MAIN_QUEUE_DETACH_TIMEOUT` returns cleanly without
+//!    finalizing off-thread, completes finalization on OS thread 0 once
+//!    unblocked, and allows subsequent attach/detach cycles to succeed.
+//! 6. `platform_macos::stop_main_runloop()` exits `run_main_runloop()` cleanly.
 
 #[cfg(not(target_os = "macos"))]
 fn main() {}
@@ -22,7 +26,6 @@ fn main() {
 
 #[cfg(target_os = "macos")]
 mod native {
-    use core_foundation::runloop::{CFRunLoopGetMain, CFRunLoopStop};
     use cua_driver_core::desktop_state::{desktop, Window};
     use objc2_foundation::MainThreadMarker;
     use std::ffi::c_void;
@@ -69,28 +72,36 @@ mod native {
         work();
     }
 
+    fn dispatch_main_async<F: FnOnce() + Send + 'static>(work: F) {
+        let ctx = Box::into_raw(Box::new(work)).cast::<c_void>();
+        unsafe {
+            dispatch_async_f(
+                &raw const _dispatch_main_q as *const c_void,
+                ctx,
+                run_boxed::<F>,
+            );
+        }
+    }
+
     fn dispatch_main_sync<F, T>(timeout: Duration, work: F) -> T
     where
         F: FnOnce() -> T + Send + 'static,
         T: Send + 'static,
     {
         let (tx, rx) = mpsc::sync_channel(1);
-        let boxed = Box::new(move || {
+        dispatch_main_async(move || {
             let _ = tx.send(work());
         });
-        fn enqueue<G: FnOnce() + Send + 'static>(work: Box<G>) {
-            let ctx = Box::into_raw(work).cast::<c_void>();
-            unsafe {
-                dispatch_async_f(
-                    &raw const _dispatch_main_q as *const c_void,
-                    ctx,
-                    run_boxed::<G>,
-                );
-            }
-        }
-        enqueue(boxed);
         rx.recv_timeout(timeout)
             .expect("main dispatch queue barrier timed out")
+    }
+
+    struct StopMainOnDrop;
+
+    impl Drop for StopMainOnDrop {
+        fn drop(&mut self) {
+            platform_macos::stop_main_runloop();
+        }
     }
 
     pub fn run() {
@@ -138,6 +149,7 @@ mod native {
         );
 
         let worker = thread::spawn(move || {
+            let _stop_on_exit = StopMainOnDrop;
             // Confirm `run_main_runloop()` entered and drains `_dispatch_main_q`
             // on OS thread 0 without initializing `NSApp`.
             let (ran_on, ns_app_is_null) = dispatch_main_sync(Duration::from_secs(5), || {
@@ -206,16 +218,128 @@ mod native {
 
             // Wait for any active observer to stop cleanly on the active main run loop.
             let _ = desktop().feed("cua-ax-events-drain", 0, Duration::from_secs(2), |_| {});
+            dispatch_main_sync(Duration::from_secs(2), || {});
+
+            // Stalled-main-queue teardown regression: block `_dispatch_main_q`
+            // longer than `MAIN_QUEUE_DETACH_TIMEOUT` while tearing down an
+            // active observer, verify teardown returns cleanly without
+            // finalizing off-thread, completes on thread 0 once unblocked, and
+            // allows subsequent attach/detach cycles to succeed.
+            let detach_timeout = platform_macos::events::MAIN_QUEUE_DETACH_TIMEOUT_FOR_TEST;
+            let finalized_before = platform_macos::events::finalized_count_for_test();
+            let (stalled_exited_tx, stalled_exited_rx) = mpsc::sync_channel::<()>(1);
+            let _ = desktop().feed(
+                "cua-ax-events-stall",
+                pid_a,
+                Duration::from_secs(2),
+                move |ready| {
+                    platform_macos::events::subscribe_for_test(pid_a, ready);
+                    let _ = stalled_exited_tx.try_send(());
+                },
+            );
+            assert!(
+                stalled_exited_rx.try_recv().is_err(),
+                "observer exited before stalled teardown test began"
+            );
+            assert_eq!(
+                platform_macos::events::finalized_count_for_test(),
+                finalized_before
+            );
+
+            let (stall_entered_tx, stall_entered_rx) = mpsc::sync_channel::<()>(1);
+            let (stall_release_tx, stall_release_rx) = mpsc::sync_channel::<()>(1);
+            let stall_started = Instant::now();
+            dispatch_main_async(move || {
+                let _ = stall_entered_tx.send(());
+                let _ = stall_release_rx.recv_timeout(Duration::from_secs(5));
+            });
+            stall_entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("stall block did not begin on thread 0");
+
+            let teardown_started = Instant::now();
+            let _ = desktop().feed(
+                "cua-ax-events-stall-stop",
+                0,
+                Duration::from_secs(2),
+                |_| {},
+            );
+            let teardown_elapsed = teardown_started.elapsed();
+            assert!(
+                teardown_elapsed + Duration::from_millis(25) >= detach_timeout,
+                "stalled teardown returned too early: {teardown_elapsed:?} < {detach_timeout:?}"
+            );
+            assert!(
+                teardown_elapsed < Duration::from_secs(2),
+                "stalled teardown blocked past detach timeout: {teardown_elapsed:?}"
+            );
+            assert!(
+                stalled_exited_rx.try_recv().is_ok(),
+                "observer thread must return cleanly after detach timeout"
+            );
+            assert_eq!(
+                platform_macos::events::finalized_count_for_test(),
+                finalized_before,
+                "observer must not be finalized while _dispatch_main_q is blocked"
+            );
+
+            // Keep `_dispatch_main_q` stalled past 700ms total before unblocking.
+            let hold_remaining = Duration::from_millis(750).saturating_sub(stall_started.elapsed());
+            if !hold_remaining.is_zero() {
+                thread::sleep(hold_remaining);
+            }
+            assert_eq!(
+                platform_macos::events::finalized_count_for_test(),
+                finalized_before,
+                "observer finalizer must wait until _dispatch_main_q unblocks"
+            );
+
+            let _ = stall_release_tx.send(());
+            let barrier_thread =
+                dispatch_main_sync(Duration::from_secs(2), || thread::current().id());
+            assert_eq!(barrier_thread, main_thread_id);
+            assert_eq!(
+                platform_macos::events::finalized_count_for_test(),
+                finalized_before + 1,
+                "deferred observer finalizer must complete on thread 0 once unblocked"
+            );
+
+            // Subsequent attach/detach must succeed and finalize on thread 0.
+            let post_before = platform_macos::events::finalized_count_for_test();
+            let (post_exited_tx, post_exited_rx) = mpsc::sync_channel::<()>(1);
+            let _ = desktop().feed(
+                "cua-ax-events-post-stall",
+                pid_b,
+                Duration::from_secs(2),
+                move |ready| {
+                    platform_macos::events::subscribe_for_test(pid_b, ready);
+                    let _ = post_exited_tx.try_send(());
+                },
+            );
+            assert!(
+                post_exited_rx.try_recv().is_err(),
+                "subsequent observer failed to stay active after stall recovery"
+            );
+            let _ = desktop().feed(
+                "cua-ax-events-post-stall-stop",
+                0,
+                Duration::from_secs(2),
+                |_| {},
+            );
+            assert!(post_exited_rx.try_recv().is_ok());
+            assert_eq!(
+                platform_macos::events::finalized_count_for_test(),
+                post_before + 1,
+                "subsequent observer must finalize cleanly on thread 0"
+            );
+
             drop(child_a);
             drop(child_b);
 
             let elapsed = stress_started.elapsed();
-
-            // Stop `CFRunLoopGetMain()` from inside `_dispatch_main_q` so the
-            // stop cannot race ahead of `CFRunLoop::run_current()`.
-            dispatch_main_sync(Duration::from_secs(2), || unsafe {
-                CFRunLoopStop(CFRunLoopGetMain());
-            });
+            // Flush prior main-queue work; `_stop_on_exit` calls
+            // `platform_macos::stop_main_runloop()` cleanly on return.
+            dispatch_main_sync(Duration::from_secs(2), || {});
             elapsed
         });
 

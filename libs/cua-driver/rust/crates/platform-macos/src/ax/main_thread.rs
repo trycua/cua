@@ -146,6 +146,19 @@ pub fn run_main_runloop() {
     CFRunLoop::run_current();
 }
 
+/// Stop [`run_main_runloop`] on the OS main thread.
+///
+/// Safe to call from any thread, including before `CFRunLoop::run_current()`
+/// begins waiting: enqueuing `CFRunLoopStop(CFRunLoopGetMain())` onto
+/// `_dispatch_main_q` avoids a lost wakeup and lets previously queued
+/// main-queue finalizers drain first.
+pub fn stop_main_runloop() {
+    use core_foundation::runloop::{CFRunLoopGetMain, CFRunLoopStop};
+    dispatch_main_uncancellable(|| unsafe {
+        CFRunLoopStop(CFRunLoopGetMain());
+    });
+}
+
 fn main_queue_pumped_for(
     driver_owned_nsapp: bool,
     active_driver_loops: usize,
@@ -214,21 +227,30 @@ unsafe extern "C" fn run_request<F, T>(context: *mut c_void)
 where
     F: FnOnce() -> T,
 {
-    let request = unsafe { Arc::from_raw(context.cast::<Request<F, T>>()) };
-    let pending = {
-        let mut guard = request.slot.lock().unwrap_or_else(|e| e.into_inner());
-        match std::mem::replace(&mut *guard, Slot::Done) {
-            Slot::Pending { work, tx } => Some((work, tx)),
-            Slot::Cancelled => {
-                request.stalled.fetch_sub(1, Ordering::AcqRel);
-                None
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let request = unsafe { Arc::from_raw(context.cast::<Request<F, T>>()) };
+        let pending = {
+            let mut guard = request.slot.lock().unwrap_or_else(|e| e.into_inner());
+            match std::mem::replace(&mut *guard, Slot::Done) {
+                Slot::Pending { work, tx } => Some((work, tx)),
+                Slot::Cancelled => {
+                    request.stalled.fetch_sub(1, Ordering::AcqRel);
+                    None
+                }
+                Slot::Done => None,
             }
-            Slot::Done => None,
+        };
+        if let Some((work, tx)) = pending {
+            let _ = tx.send(work());
         }
-    };
-    if let Some((work, tx)) = pending {
-        let _ = tx.send(work());
-    }
+    }));
+}
+
+unsafe extern "C" fn run_uncancellable<F: FnOnce()>(context: *mut c_void) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let work = unsafe { Box::from_raw(context.cast::<F>()) };
+        work();
+    }));
 }
 
 fn enqueue_on_main_queue(context: *mut c_void, work: unsafe extern "C" fn(*mut c_void)) {
@@ -236,6 +258,21 @@ fn enqueue_on_main_queue(context: *mut c_void, work: unsafe extern "C" fn(*mut c
         let main_queue = &raw const _dispatch_main_q as *const c_void;
         dispatch_async_f(main_queue, context, work);
     }
+}
+
+/// Enqueue `work` directly onto `_dispatch_main_q`, bypassing
+/// `STALLED_IN_FLIGHT` and never cancelling on timeout.
+///
+/// Used for strict FIFO main-thread attach/finalization (such as invalidating
+/// and releasing an `AXObserver` on OS thread 0) so `_dispatch_main_q` retains
+/// ownership until every prior block on thread 0 has completed. Panics are
+/// caught so nothing unwinds across the C dispatch callback boundary.
+pub(crate) fn dispatch_main_uncancellable<F>(work: F)
+where
+    F: FnOnce() + Send + 'static,
+{
+    let context = Box::into_raw(Box::new(work)).cast::<c_void>();
+    enqueue_on_main_queue(context, run_uncancellable::<F>);
 }
 
 fn run_queued<F, T>(
@@ -540,5 +577,25 @@ mod tests {
         release_tx.send(()).unwrap();
         handle.unwrap().join().unwrap();
         assert_eq!(STALLED.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn dispatch_callbacks_catch_panics_without_unwinding() {
+        static STALLED: AtomicUsize = AtomicUsize::new(0);
+        let result: Result<(), RecvTimeoutError> = run_queued(
+            Duration::from_secs(1),
+            || panic!("simulated main-queue request panic"),
+            true,
+            &STALLED,
+            |ctx, cb| unsafe { cb(ctx) },
+        );
+        assert_eq!(result, Err(RecvTimeoutError::Disconnected));
+        assert_eq!(STALLED.load(Ordering::Acquire), 0);
+
+        fn run_box<F: FnOnce() + Send + 'static>(work: F) {
+            let ctx = Box::into_raw(Box::new(work)).cast::<c_void>();
+            unsafe { run_uncancellable::<F>(ctx) };
+        }
+        run_box(|| panic!("simulated uncancellable panic"));
     }
 }

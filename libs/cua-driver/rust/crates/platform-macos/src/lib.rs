@@ -77,7 +77,7 @@ mod window_kind;
 pub mod windows;
 
 #[cfg(target_os = "macos")]
-pub use ax::main_thread::run_main_runloop;
+pub use ax::main_thread::{run_main_runloop, stop_main_runloop};
 
 use cua_driver_core::tool::ToolRegistry;
 

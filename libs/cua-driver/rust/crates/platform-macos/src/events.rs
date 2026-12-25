@@ -16,7 +16,7 @@
 
 use crate::ax::{
     bindings::{self, AXUIElementRef, Ax},
-    main_thread::{main_queue_available, run_on_main_queue},
+    main_thread::{dispatch_main_uncancellable, main_queue_available},
 };
 use crate::window_kind::AX_READ_TIMEOUT_SECONDS;
 use core_foundation::{
@@ -29,12 +29,13 @@ use core_foundation::{
 };
 use cua_driver_core::desktop_state::{desktop, Bounds, Event, Ready, Window};
 use std::{
+    any::Any,
     ffi::c_void,
     sync::{
-        atomic::{AtomicU64, Ordering},
-        mpsc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc, Arc, Mutex, OnceLock,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const WATCH_WAIT_TIMEOUT: Duration = Duration::from_millis(1000);
@@ -43,6 +44,8 @@ const AX_TEARDOWN_TIMEOUT_SECONDS: f32 = 0.25;
 const MAIN_QUEUE_ATTACH_TIMEOUT: Duration = Duration::from_millis(500);
 const MAIN_QUEUE_DETACH_TIMEOUT: Duration = Duration::from_millis(500);
 const DISPATCH_QUEUE_CAPACITY: usize = 1024;
+const OVERFLOW_WARN_INTERVAL: Duration = Duration::from_secs(5);
+const OVERFLOW_COALESCE_BATCH: usize = 64;
 
 const NOTIFICATIONS: &[&str] = &[
     "AXFocusedWindowChanged",
@@ -66,6 +69,8 @@ struct ActiveObserver {
 
 static ACTIVE_OBSERVER: Mutex<Option<ActiveObserver>> = Mutex::new(None);
 static CURRENT_GENERATION: AtomicU64 = AtomicU64::new(0);
+static DISPATCH_OVERFLOW_DROPPED: AtomicU64 = AtomicU64::new(0);
+static FINALIZED_ON_MAIN_COUNT: AtomicU64 = AtomicU64::new(0);
 
 fn is_current_generation(generation: u64) -> bool {
     CURRENT_GENERATION.load(Ordering::Acquire) == generation
@@ -84,6 +89,13 @@ fn clear_active_observer(observer_addr: usize) {
 }
 
 struct OwnedObserver(CFTypeRef);
+
+// SAFETY: CoreFoundation reference-counts `AXObserver` objects atomically.
+// After `AXObserverAddNotification` / `AXObserverRemoveNotification` return,
+// ownership of `OwnedObserver` is transferred solely onto `_dispatch_main_q`
+// via `dispatch_main_uncancellable` so its final `CFRelease` always runs on OS
+// thread 0 strictly after every prior HIServices block and run-loop callback.
+unsafe impl Send for OwnedObserver {}
 
 impl OwnedObserver {
     fn as_ptr(&self) -> CFTypeRef {
@@ -145,6 +157,128 @@ struct RawAxEvent {
     name: String,
 }
 
+fn panic_message(payload: &(dyn Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("unknown panic payload")
+}
+
+struct OverflowReporter {
+    last_warn: Option<Instant>,
+    suppressed: u64,
+}
+
+impl OverflowReporter {
+    fn new() -> Self {
+        Self {
+            last_warn: None,
+            suppressed: 0,
+        }
+    }
+
+    /// Record `dropped` newly observed overflow drops at `now`. Returns
+    /// `Some(total_since_last_warn)` when a rate-limited warning should emit.
+    fn record(&mut self, dropped: u64, now: Instant) -> Option<u64> {
+        let total = self.suppressed.saturating_add(dropped);
+        let should_warn = self
+            .last_warn
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= OVERFLOW_WARN_INTERVAL);
+        if should_warn {
+            self.last_warn = Some(now);
+            self.suppressed = 0;
+            Some(total)
+        } else {
+            self.suppressed = total;
+            None
+        }
+    }
+}
+
+fn try_enqueue_event<T>(tx: &mpsc::SyncSender<T>, event: T, overflow_dropped: &AtomicU64) {
+    if let Err(mpsc::TrySendError::Full(event)) = tx.try_send(event) {
+        // Record the overflow before retrying so `run_dispatch_loop` cannot
+        // drain the queue, observe 0, sleep in `recv()`, and strand the wake.
+        overflow_dropped.fetch_add(1, Ordering::SeqCst);
+        if tx.try_send(event).is_ok() {
+            let mut current = overflow_dropped.load(Ordering::Acquire);
+            while let Some(next) = current.checked_sub(1) {
+                match overflow_dropped.compare_exchange_weak(
+                    current,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(observed) => current = observed,
+                }
+            }
+        }
+    }
+}
+
+fn run_dispatch_loop<T>(
+    rx: mpsc::Receiver<T>,
+    overflow_dropped: &AtomicU64,
+    mut handle: impl FnMut(T),
+    mut on_overflow: impl FnMut(),
+) {
+    let mut reporter = OverflowReporter::new();
+    let mut flush_overflow = || {
+        let dropped = overflow_dropped.swap(0, Ordering::SeqCst);
+        if dropped == 0 {
+            return;
+        }
+        if let Some(total) = reporter.record(dropped, Instant::now()) {
+            tracing::warn!(
+                dropped = total,
+                capacity = DISPATCH_QUEUE_CAPACITY,
+                "AX event dispatch queue overflowed; triggering window-list reconciliation"
+            );
+        }
+        if let Err(payload) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut on_overflow))
+        {
+            tracing::error!(
+                panic = panic_message(payload.as_ref()),
+                "panic while signaling AX event dispatch overflow"
+            );
+        }
+    };
+
+    while let Ok(mut raw) = rx.recv() {
+        let mut batch = 0usize;
+        loop {
+            if let Err(payload) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(raw)))
+            {
+                tracing::error!(
+                    panic = panic_message(payload.as_ref()),
+                    "panic while dispatching AX event"
+                );
+            }
+            batch += 1;
+            if batch >= OVERFLOW_COALESCE_BATCH {
+                flush_overflow();
+                batch = 0;
+            }
+            match rx.try_recv() {
+                Ok(next) => raw = next,
+                Err(mpsc::TryRecvError::Empty) => {
+                    flush_overflow();
+                    break;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    flush_overflow();
+                    return;
+                }
+            }
+        }
+    }
+    flush_overflow();
+}
+
 fn dispatch_sender() -> Option<&'static mpsc::SyncSender<RawAxEvent>> {
     static DISPATCH_TX: OnceLock<Option<mpsc::SyncSender<RawAxEvent>>> = OnceLock::new();
     DISPATCH_TX
@@ -153,9 +287,9 @@ fn dispatch_sender() -> Option<&'static mpsc::SyncSender<RawAxEvent>> {
             match std::thread::Builder::new()
                 .name("cua-ax-dispatch".into())
                 .spawn(move || {
-                    for raw in rx {
-                        handle_raw_event(raw);
-                    }
+                    run_dispatch_loop(rx, &DISPATCH_OVERFLOW_DROPPED, handle_raw_event, || {
+                        desktop().notice(Event::WindowList, None);
+                    });
                 }) {
                 Ok(_) => Some(tx),
                 Err(error) => {
@@ -237,23 +371,25 @@ unsafe extern "C" fn changed(
     name: CFStringRef,
     _data: *mut c_void,
 ) {
-    if observer.is_null() || name.is_null() {
-        return;
-    }
-    let Some(active) = lookup_active_observer(observer as usize) else {
-        return;
-    };
-    let element = unsafe { Ax::retain(element) };
-    let name = unsafe { CFString::wrap_under_get_rule(name) }.to_string();
-    let event = RawAxEvent {
-        generation: active.generation,
-        pid: active.pid,
-        element,
-        name,
-    };
-    if let Some(tx) = dispatch_sender() {
-        let _ = tx.try_send(event);
-    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if observer.is_null() || name.is_null() {
+            return;
+        }
+        let Some(active) = lookup_active_observer(observer as usize) else {
+            return;
+        };
+        let element = unsafe { Ax::retain(element) };
+        let name = unsafe { CFString::wrap_under_get_rule(name) }.to_string();
+        let event = RawAxEvent {
+            generation: active.generation,
+            pid: active.pid,
+            element,
+            name,
+        };
+        if let Some(tx) = dispatch_sender() {
+            try_enqueue_event(tx, event, &DISPATCH_OVERFLOW_DROPPED);
+        }
+    }));
 }
 
 fn handle_raw_event(raw: RawAxEvent) {
@@ -420,6 +556,66 @@ fn remove_notifications(observer: &OwnedObserver, app: &Ax, registered: &[&'stat
     }
 }
 
+fn teardown_observer(
+    source: Option<RetainedRunLoopSource>,
+    app: Ax,
+    observer: OwnedObserver,
+    registered: &[&'static str],
+    aborted: Option<&AtomicBool>,
+) {
+    let observer_addr = observer.as_ptr() as usize;
+
+    // 1. Invalidate the generation, prevent any still-queued attach block from
+    //    attaching late, and clear `ACTIVE_OBSERVER` if it still names this
+    //    observer. Safe against address reuse because `observer` stays alive
+    //    until the finalizer below releases it on OS thread 0.
+    CURRENT_GENERATION.fetch_add(1, Ordering::AcqRel);
+    if let Some(aborted) = aborted {
+        aborted.store(true, Ordering::Release);
+    }
+    clear_active_observer(observer_addr);
+
+    // 2. Unregister every notification added above while `observer` and `app`
+    //    are still owned here, enqueueing HIServices's
+    //    `___AXObserverRemoveNotificationAndCheckRemote_block_invoke` blocks
+    //    onto `_dispatch_main_q`.
+    remove_notifications(&observer, &app, registered);
+
+    // 3. Hand ownership of `(source, app, observer)` to an uncancellable
+    //    `_dispatch_main_q` finalizer (bypassing `STALLED_IN_FLIGHT`). Strict
+    //    FIFO order guarantees every prior attach block, `_XXMIGPostNotification`
+    //    callout, and HIServices add/remove block has already completed before
+    //    invalidation and `CFRelease` run on OS thread 0.
+    let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+    dispatch_main_uncancellable(move || {
+        clear_active_observer(observer_addr);
+        if let Some(source) = source {
+            unsafe {
+                CFRunLoopRemoveSource(CFRunLoopGetMain(), source.as_ptr(), kCFRunLoopCommonModes);
+            }
+            source.invalidate();
+            drop(source);
+        }
+        drop(app);
+        drop(observer);
+        if objc2_foundation::MainThreadMarker::new().is_some() {
+            FINALIZED_ON_MAIN_COUNT.fetch_add(1, Ordering::AcqRel);
+        }
+        let _ = done_tx.try_send(());
+    });
+
+    // 4. Wait up to `MAIN_QUEUE_DETACH_TIMEOUT` for thread 0 to finalize. If
+    //    the main thread is transiently stalled, return cleanly without
+    //    invalidating or releasing off-thread; `_dispatch_main_q` retains full
+    //    ownership and frees them in FIFO order once thread 0 resumes.
+    if done_rx.recv_timeout(MAIN_QUEUE_DETACH_TIMEOUT).is_err() {
+        tracing::warn!(
+            timeout_ms = MAIN_QUEUE_DETACH_TIMEOUT.as_millis() as u64,
+            "timed out waiting for AXObserver main-queue finalizer; cleanup remains queued on thread 0"
+        );
+    }
+}
+
 /// Manages one `AXObserver` lifecycle on `cua-ax-events`, attaching its run-loop
 /// source exclusively to `CFRunLoopGetMain()` via `_dispatch_main_q` FIFO
 /// barriers.
@@ -470,10 +666,7 @@ fn subscribe(pid: u32, ready: Ready) {
         (unsafe { RetainedRunLoopSource::retain(AXObserverGetRunLoopSource(observer.as_ptr())) })
     else {
         drop(ready);
-        remove_notifications(&observer, &app, &registered);
-        let _ = run_on_main_queue(MAIN_QUEUE_DETACH_TIMEOUT, main_queue_available(), || {});
-        drop(app);
-        drop(observer);
+        teardown_observer(None, app, observer, &registered, None);
         return;
     };
 
@@ -492,20 +685,28 @@ fn subscribe(pid: u32, ready: Ready) {
 
     // FIFO ordering on `_dispatch_main_q` guarantees every
     // `___AXObserverAddNotificationAndCheckRemote_block_invoke` enqueued above
-    // completes before `CFRunLoopAddSource` attaches the source.
+    // completes before `CFRunLoopAddSource` attaches the source. Use
+    // `dispatch_main_uncancellable` guarded by `aborted` so a timed-out attach
+    // neither attaches late, nor drops its retained source off-thread, nor
+    // trips `STALLED_IN_FLIGHT` against its own teardown.
+    let aborted = Arc::new(AtomicBool::new(false));
+    let attach_aborted = Arc::clone(&aborted);
     let attach_source = source.clone();
-    let attached = run_on_main_queue(
-        MAIN_QUEUE_ATTACH_TIMEOUT,
-        main_queue_available(),
-        move || unsafe {
+    let (attach_tx, attach_rx) = mpsc::sync_channel::<()>(1);
+    dispatch_main_uncancellable(move || {
+        if attach_aborted.load(Ordering::Acquire) {
+            return;
+        }
+        unsafe {
             CFRunLoopAddSource(
                 CFRunLoopGetMain(),
                 attach_source.as_ptr(),
                 kCFRunLoopCommonModes,
             );
-        },
-    )
-    .is_ok();
+        }
+        let _ = attach_tx.try_send(());
+    });
+    let attached = attach_rx.recv_timeout(MAIN_QUEUE_ATTACH_TIMEOUT).is_ok();
 
     if attached {
         let (stop_tx, stop_rx) = mpsc::sync_channel::<()>(1);
@@ -518,47 +719,9 @@ fn subscribe(pid: u32, ready: Ready) {
         drop(ready);
     }
 
-    // Strict teardown (always runs on stop, when `ready.up` returns `false`,
-    // or when attaching the source failed/timed out):
-    // 1. Invalidate the generation and detach the source on `_dispatch_main_q`
-    //    (with a direct fallback if the main queue is stalled or exited).
-    CURRENT_GENERATION.fetch_add(1, Ordering::AcqRel);
-    let remove_source = source.clone();
-    let detached = run_on_main_queue(
-        MAIN_QUEUE_DETACH_TIMEOUT,
-        main_queue_available(),
-        move || {
-            clear_active_observer(observer_addr);
-            unsafe {
-                CFRunLoopRemoveSource(
-                    CFRunLoopGetMain(),
-                    remove_source.as_ptr(),
-                    kCFRunLoopCommonModes,
-                );
-            }
-        },
-    )
-    .is_ok();
-    if !detached {
-        clear_active_observer(observer_addr);
-        unsafe {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), source.as_ptr(), kCFRunLoopCommonModes);
-        }
-    }
-
-    // 2. Explicitly unregister every notification added above.
-    remove_notifications(&observer, &app, &registered);
-
-    // 3. Drain `_dispatch_main_q` so every
-    //    `___AXObserverRemoveNotificationAndCheckRemote_block_invoke` finishes
-    //    mutating `remoteNotificationDict` before invalidation and release.
-    let _ = run_on_main_queue(MAIN_QUEUE_DETACH_TIMEOUT, main_queue_available(), || {});
-
-    // 4. Invalidate and release in strict order: source, app, observer.
-    source.invalidate();
-    drop(source);
-    drop(app);
-    drop(observer);
+    // Strict teardown (always runs on normal stop, when `ready.up` returns
+    // `false`, or when attaching the source timed out).
+    teardown_observer(Some(source), app, observer, &registered, Some(&aborted));
 }
 
 /// Test hook for integration tests running without an Accessibility TCC grant
@@ -569,11 +732,21 @@ pub fn subscribe_for_test(pid: u32, ready: Ready) {
     subscribe(pid, ready);
 }
 
+/// Test hook returning how many `AXObserver` finalizers completed on OS
+/// thread 0.
+#[doc(hidden)]
+pub fn finalized_count_for_test() -> u64 {
+    FINALIZED_ON_MAIN_COUNT.load(Ordering::Acquire)
+}
+
+/// Test hook exposing `MAIN_QUEUE_DETACH_TIMEOUT` for stalled-queue tests.
+#[doc(hidden)]
+pub const MAIN_QUEUE_DETACH_TIMEOUT_FOR_TEST: Duration = MAIN_QUEUE_DETACH_TIMEOUT;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use cua_driver_core::desktop_state::DesktopState;
-    use std::time::Instant;
 
     static TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -668,5 +841,57 @@ mod tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .is_none());
+    }
+
+    #[test]
+    fn dispatch_loop_recovers_from_panic_and_coalesces_overflow() {
+        let (tx, rx) = mpsc::sync_channel::<u32>(2);
+        let overflow = AtomicU64::new(0);
+        // Queue 1 (ok), 2 (panics), then overflow 3, 4, 5 while full.
+        for item in 1..=5 {
+            try_enqueue_event(&tx, item, &overflow);
+        }
+        assert_eq!(overflow.load(Ordering::Acquire), 3);
+
+        let seen = Mutex::new(Vec::new());
+        let wakes = AtomicU64::new(0);
+        let worker = std::thread::spawn(move || {
+            run_dispatch_loop(
+                rx,
+                &overflow,
+                |item| {
+                    if item == 2 {
+                        panic!("simulated dispatch handler panic");
+                    }
+                    seen.lock().unwrap().push(item);
+                },
+                || {
+                    wakes.fetch_add(1, Ordering::AcqRel);
+                },
+            );
+            (
+                seen.into_inner().unwrap(),
+                wakes.load(Ordering::Acquire),
+                overflow.load(Ordering::Acquire),
+            )
+        });
+
+        // After draining the first burst, a subsequent event still runs.
+        tx.send(6).unwrap();
+        drop(tx);
+        let (seen, wakes, remaining_overflow) = worker.join().unwrap();
+        assert_eq!(seen, vec![1, 6]);
+        assert!(wakes >= 1, "overflow must trigger reconciliation wake");
+        assert_eq!(remaining_overflow, 0);
+    }
+
+    #[test]
+    fn overflow_reporter_rate_limits_and_accumulates_drops() {
+        let mut reporter = OverflowReporter::new();
+        let t0 = Instant::now();
+        assert_eq!(reporter.record(4, t0), Some(4));
+        assert_eq!(reporter.record(7, t0 + Duration::from_secs(1)), None);
+        assert_eq!(reporter.record(3, t0 + Duration::from_secs(2)), None);
+        assert_eq!(reporter.record(2, t0 + OVERFLOW_WARN_INTERVAL), Some(12));
     }
 }

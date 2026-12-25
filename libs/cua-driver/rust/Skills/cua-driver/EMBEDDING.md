@@ -318,9 +318,16 @@ it:
 - Any other background action starts no sooner than 50 ms after the click.
 - A click starts no sooner than 165 ms after the last key or wheel event.
 
+A pointer action with window-local coordinates also needs the pixel size of the
+window. The driver measures it with a capture and then reuses it. It captures
+again when the window's owner, frame, layer, visibility or display changes. A
+`get_window_state` screenshot of the window counts as such a capture. Without
+the capture consent or the Screen Recording grant the action is refused, as
+before.
+
 Set `CUA_DRIVER_INPUT_PACING=fixed` at trusted launch to always use the fixed
-waits. `EmbeddedCuaDriverHost` admits this variable too. Linux and Windows
-ignore it.
+waits. A background action then also captures the window every time.
+`EmbeddedCuaDriverHost` admits this variable too. Linux and Windows ignore it.
 
 ## The `screencapture` fallback (macOS)
 

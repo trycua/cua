@@ -1017,8 +1017,7 @@ pub(crate) fn process_render_wake(
 #[cfg(target_os = "linux")]
 fn next_maintenance_deadline(
     last_tick: Instant,
-    last_z_order_tick: Instant,
-    z_order_interval: Duration,
+    next_z_order_tick: Instant,
     z_order_tick_needed: bool,
     idle_wait_interval: Option<Duration>,
     x11_event_poll_interval: Duration,
@@ -1030,23 +1029,12 @@ fn next_maintenance_deadline(
         deadline = Some(deadline.map_or(at, |d| d.min(at)));
     };
     if z_order_tick_needed {
-        earliest(last_z_order_tick + z_order_interval);
+        earliest(next_z_order_tick);
     }
     if let Some(interval) = idle_wait_interval {
         earliest(last_tick + interval);
     }
     deadline
-}
-
-#[cfg(target_os = "linux")]
-fn z_order_reassertion_needed(
-    had_msg: bool,
-    screen_changed: bool,
-    pin_changed: bool,
-    periodic_tick_needed: bool,
-    periodic_tick_due: bool,
-) -> bool {
-    had_msg || screen_changed || pin_changed || (periodic_tick_needed && periodic_tick_due)
 }
 
 #[cfg(target_os = "linux")]
@@ -1413,7 +1401,7 @@ fn run_overlay_thread(cfg: CursorConfig, rx: Receiver<Command>) {
     let frame_dur = Duration::from_millis(16);
     let z_order_interval = Duration::from_millis(80);
     let mut last_tick = Instant::now();
-    let mut last_ztick = Instant::now();
+    let mut pin = cursor_overlay::PinSlot::default();
     let mut frame_tick_needed = false;
     let mut maintenance_deadline = Some(last_tick + X11_EVENT_POLL_INTERVAL);
     // Block on the X socket plus the wake eventfd while parked, so a hidden
@@ -1425,7 +1413,6 @@ fn run_overlay_thread(cfg: CursorConfig, rx: Receiver<Command>) {
     // A RandR change read off the socket while preparing to park; serviced
     // by the next pass instead of sitting unseen in x11rb's event queue.
     let mut pending_screen_change = false;
-    let mut last_pinned: Option<u64> = None;
     let mut last_compositor_poll = last_tick;
     // Constructed after the geometry query and window setup, so the cache can
     // never be primed against a placeholder geometry. This window has painted
@@ -1625,16 +1612,13 @@ fn run_overlay_thread(cfg: CursorConfig, rx: Receiver<Command>) {
         // Reassert immediately after a command or target change, then at most
         // every 80 ms while any cursor remains visible. Hidden event-service
         // heartbeats neither reassert z-order nor authorize a repaint.
-        let pin_changed = pinned_wid != last_pinned;
-        last_pinned = pinned_wid;
-        if z_order_reassertion_needed(
-            had_msg,
-            screen_changed,
-            pin_changed,
-            next_z_order_tick_needed,
-            last_ztick.elapsed() >= z_order_interval,
+        if pin.due(
+            pinned_wid,
+            Instant::now(),
+            z_order_interval,
+            had_msg || screen_changed,
+            || next_z_order_tick_needed,
         ) {
-            last_ztick = Instant::now();
             // Deliberately does not invalidate the backdrop cache. Restacking
             // *us* does not change what is beneath us, and invalidating here
             // would force a fresh read inside our own silhouette every 80 ms.
@@ -1748,8 +1732,7 @@ fn run_overlay_thread(cfg: CursorConfig, rx: Receiver<Command>) {
         frame_tick_needed = next_frame_tick_needed || paint_deferred;
         maintenance_deadline = next_maintenance_deadline(
             last_tick,
-            last_ztick,
-            z_order_interval,
+            pin.next(last_tick, z_order_interval),
             next_z_order_tick_needed,
             next_idle_wait_interval,
             X11_EVENT_POLL_INTERVAL,
@@ -4896,8 +4879,7 @@ mod tests {
         let z_order_tick = state_tick + Duration::from_millis(5);
         let deadline = next_maintenance_deadline(
             state_tick,
-            z_order_tick,
-            Duration::from_millis(80),
+            z_order_tick + Duration::from_millis(80),
             true,
             Some(Duration::from_millis(20)),
             X11_EVENT_POLL_INTERVAL,
@@ -4937,8 +4919,7 @@ mod tests {
         let state_tick = Instant::now();
         let deadline = next_maintenance_deadline(
             state_tick,
-            state_tick,
-            Duration::from_millis(80),
+            state_tick + Duration::from_millis(80),
             false,
             None,
             X11_EVENT_POLL_INTERVAL,
@@ -4953,8 +4934,7 @@ mod tests {
         let state_tick = Instant::now();
         let deadline = next_maintenance_deadline(
             state_tick,
-            state_tick,
-            Duration::from_millis(80),
+            state_tick + Duration::from_millis(80),
             true,
             None,
             X11_EVENT_POLL_INTERVAL,
@@ -4969,8 +4949,7 @@ mod tests {
         let state_tick = Instant::now();
         let deadline = next_maintenance_deadline(
             state_tick,
-            state_tick,
-            Duration::from_millis(80),
+            state_tick + Duration::from_millis(80),
             false,
             Some(Duration::from_millis(700)),
             X11_EVENT_POLL_INTERVAL,
@@ -5131,8 +5110,7 @@ mod tests {
         let state_tick = Instant::now();
         let deadline = next_maintenance_deadline(
             state_tick,
-            state_tick,
-            Duration::from_millis(80),
+            state_tick + Duration::from_millis(80),
             false,
             None,
             X11_EVENT_POLL_INTERVAL,
@@ -5147,8 +5125,7 @@ mod tests {
         let state_tick = Instant::now();
         let deadline = next_maintenance_deadline(
             state_tick,
-            state_tick,
-            Duration::from_millis(80),
+            state_tick + Duration::from_millis(80),
             true,
             None,
             X11_EVENT_POLL_INTERVAL,

@@ -36,14 +36,14 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::hash::{Hash, Hasher};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cua_driver_core::agent_cursor::{OverlayHostState, OverlayUnavailableReason};
 use cursor_overlay::{
-    CursorConfig, CursorKey, Overlay, OverlayCommand, OverlayMsg, RenderEntry, RenderStateCore,
-    ScreenFrame, SurfaceGeometry, ZOrderEnforcer,
+    CursorConfig, CursorKey, Overlay, OverlayCommand, OverlayMsg, PinSlot, RenderEntry,
+    RenderStateCore, ScreenFrame, SurfaceGeometry, ZOrderEnforcer,
 };
 
 pub(crate) use cursor_overlay::draws_cursor;
@@ -83,11 +83,6 @@ fn settle_show(request: Option<u64>, ordered: bool) {
     );
 }
 
-/// Set when another window was raised over the overlay's pin target, so the
-/// render loop re-orders the overlay above it even though the target did not
-/// change and no cursor is animating.
-static REPIN_REQUESTED: AtomicBool = AtomicBool::new(false);
-
 /// Re-order the overlay above its pinned window. Call after raising a window
 /// for input: the raise puts it over the normal-level overlay, and a resting
 /// cursor's parked render loop would otherwise leave it covered.
@@ -95,8 +90,7 @@ pub(crate) fn request_repin() {
     if !cua_driver_core::desktop_state::Dispatch::draw_cursor() {
         return;
     }
-    REPIN_REQUESTED.store(true, Ordering::Release);
-    OVERLAY.post(OverlayMsg::Wake);
+    OVERLAY.ask(&OVERLAY.repin);
 }
 
 /// Re-order the overlay when the active application actually changes.
@@ -169,18 +163,12 @@ pub(crate) static REPIN_TEST_LOCK: Mutex<()> = Mutex::new(());
 /// Read and clear the pending repin request.
 #[cfg(test)]
 pub(crate) fn take_repin_request() -> bool {
-    REPIN_REQUESTED.swap(false, Ordering::AcqRel)
+    OVERLAY.repin.take()
 }
 
-/// Whether the render loop re-orders the overlay above `pinned` this frame.
-fn should_repin(
-    pinned: Option<u64>,
-    pin_changed: bool,
-    requested: bool,
-    repin_frames: u32,
-) -> bool {
-    pinned.is_some() && (pin_changed || requested || repin_frames >= 60)
-}
+/// How often an active render loop puts the overlay above its target again,
+/// in case something covered it unnoticed.
+const REPIN_PERIOD: Duration = Duration::from_secs(1);
 
 pub(crate) fn is_overlay_window(window_id: u32) -> bool {
     window_id != 0 && WINDOW_IDS.lock().unwrap().contains(&window_id)
@@ -1322,11 +1310,10 @@ fn render_loop(
     let mut hover_poll_needed = false;
     let mut idle_fade_wait: Option<Duration> = None;
     let mut theme_frame_wait: Option<Duration> = None;
-    // Repin bookkeeping: track last pinned wid and a frame counter for
-    // the periodic defensive-repin (every ~60 active frames ≈ 1 s).
+    let mut pin = PinSlot::default();
+    // What an overlay without a cursor to follow stays above.
     let mut last_pinned: Option<u64> = None;
     let mut owner: Option<CursorKey> = None;
-    let mut repin_frames: u32 = 0;
     let mut last_display_check = Instant::now();
 
     loop {
@@ -1576,33 +1563,24 @@ fn render_loop(
             }
         }
 
-        // Repin: immediately on target change, then defensive every ~1 s while
-        // the render loop is active. When quiescent, z-order is left unchanged
-        // until the next command wakes the loop. The pin is tracked on hidden
-        // frames too: a cursor can take its target before it moves onto a
-        // display, and ordering the windows in follows it.
-        let pin_changed = pinned_wid != last_pinned;
         last_pinned = pinned_wid;
-        let repin_requested = REPIN_REQUESTED.load(Ordering::Acquire);
-        if show_pending
-            || (has_pixels && (continuous_tick_needed || had_msg || refit || repin_requested))
-        {
+        // Hidden frames leave the slot alone, so a target taken before the
+        // cursor reaches a display is still new once it shows. When quiescent,
+        // the order is left unchanged until the next command wakes the loop.
+        let wanted = continuous_tick_needed || had_msg || refit || OVERLAY.repin.is_raised();
+        if show_pending || (has_pixels && wanted) {
             let request = show_pending.then_some(show_request);
-            repin_frames += 1;
-            let requested = REPIN_REQUESTED.swap(false, Ordering::AcqRel);
-            if should_repin(
-                pinned_wid,
-                show_pending || pin_changed || refit,
-                requested,
-                repin_frames,
-            ) {
+            let now_needed = OVERLAY.repin.take() || show_pending || refit;
+            let due = pin.due(pinned_wid, Instant::now(), REPIN_PERIOD, now_needed, || {
+                true
+            });
+            if due && pinned_wid.is_some() {
                 MacZOrderEnforcer {
                     win_ptrs: win_ptrs(&surfaces),
                     request,
                 }
                 .reassert(pinned_wid);
                 may_be_ordered_in = true;
-                repin_frames = 0;
             } else if raise_unpinned || show_pending {
                 // A desktop hover has no target window to pin against.
                 // Raise the normal-level, click-through overlay without
@@ -1610,9 +1588,6 @@ fn render_loop(
                 // cannot cover a standalone session cursor.
                 dispatch_visibility(win_ptrs(&surfaces), true, request);
                 may_be_ordered_in = true;
-                repin_frames = 0;
-            } else if repin_frames >= 60 {
-                repin_frames = 0;
             }
         }
 
@@ -2096,11 +2071,11 @@ mod tests {
     #[test]
     fn another_apps_activation_requests_a_repin_and_our_own_does_not() {
         let _serial = REPIN_TEST_LOCK.lock().unwrap();
-        REPIN_REQUESTED.store(false, Ordering::Release);
+        take_repin_request();
         repin_on_application_activation(100, 100);
-        assert!(!REPIN_REQUESTED.load(Ordering::Acquire));
+        assert!(!take_repin_request());
         repin_on_application_activation(200, 100);
-        assert!(REPIN_REQUESTED.swap(false, Ordering::AcqRel));
+        assert!(take_repin_request());
     }
 
     // The keyed lifecycle, sentinel seed, and shared frame-tick predicate are

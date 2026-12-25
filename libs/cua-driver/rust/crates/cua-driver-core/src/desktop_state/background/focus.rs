@@ -63,7 +63,7 @@ impl Owner {
                     .as_mut()
                     .filter(|l| Arc::ptr_eq(self, &l.owner))
                 {
-                    loan.expire(Instant::now());
+                    loan.check_worker(Instant::now());
                 }
             }
         }
@@ -150,8 +150,19 @@ impl Loan {
     }
 
     fn expire(&mut self, now: Instant) {
-        if self.mode == Mode::Borrowed && self.deadline().is_some_and(|limit| now >= limit) {
+        if self.mode == Mode::Borrowed
+            && self.release == Release::Request
+            && self.deadline().is_some_and(|limit| now >= limit)
+        {
             self.revoke("borrowed focus expired");
+        }
+    }
+
+    /// A closed target stops the request only through a worker still using it.
+    fn check_worker(&mut self, now: Instant) {
+        self.expire(now);
+        if self.busy && self.release == Release::Interrupted {
+            self.revoke("target closed");
         }
     }
 
@@ -166,7 +177,7 @@ impl Loan {
     // guard. A selection in that gap must never be followed by a restore.
     fn watch_handback(&mut self, state: &super::State, before: u64, check: OnDialog) -> bool {
         if self.mode != Mode::Borrowed
-            || self.owner.stopped.get().is_none()
+            || (self.owner.stopped.get().is_none() && self.release != Release::Interrupted)
             || self.prior.pid == 0
             || self.prior.pid == self.target.pid
             || state.view.epoch - before > state.changes.len() as u64
@@ -253,7 +264,10 @@ impl Loan {
             Event::Disconnected => self.revoke("desktop event stream disconnected"),
             Event::Modal(w) if affects_target(w) => self.revoke("target opened a modal window"),
             Event::Menu(w, true) if affects_target(w) => self.revoke("target opened a menu"),
-            Event::Close(w) if w.id == target.id => self.revoke("target closed"),
+            Event::Close(w) if w.id == target.id => {
+                self.release = Release::Interrupted;
+                self.yield_focus();
+            }
             Event::Focus(w) if w != Window::default() => {
                 let expected = if self.mode == Mode::Background {
                     self.prior
@@ -461,7 +475,7 @@ impl Dispatch {
         let now = Instant::now();
         let state = &mut *state;
         if let Some(loan) = state.loan.as_mut().filter(|l| Arc::ptr_eq(owner, &l.owner)) {
-            loan.expire(now);
+            loan.check_worker(now);
             if loan.phase != Phase::Holding || !loan.busy {
                 loan.revoke("no checked worker owns the desktop");
             } else if loan.ticket != epoch {
@@ -749,7 +763,7 @@ impl Worker {
         let current = state.view.epoch;
         let loan = state.loan.as_mut().expect("the worker owns a loan");
         let now = Instant::now();
-        loan.expire(now);
+        loan.check_worker(now);
         if let Some(why) = self.owner.stopped.get() {
             bail!("input interrupted: {why}");
         }
@@ -1143,7 +1157,6 @@ mod tests {
             Event::Menu(TARGET, true),
             Event::Menu(Window { pid: 0, ..TARGET }, true),
             Event::Disconnected,
-            Event::Close(TARGET),
         ] {
             let mut held = loan(Instant::now());
             held.observe(event, 1);
@@ -1151,6 +1164,23 @@ mod tests {
             assert!(held.owner.stopped.get().is_some(), "{event:?}");
             assert_eq!(held.phase, Phase::Draining);
         }
+    }
+
+    #[test]
+    fn a_closed_target_interrupts_its_loan_but_not_the_request() {
+        let hub = BackgroundMachine::default();
+        let held = loan(Instant::now());
+        let owner = held.owner.clone();
+        hub.lock().loan = Some(held);
+        hub.publish(Event::Close(TARGET));
+        hub.publish(Event::Focus(PRIOR));
+        assert!(owner.stopped.get().is_none());
+        let mut held = hub.lock().loan.take().unwrap();
+        assert_eq!(held.phase, Phase::Draining);
+        assert_eq!(held.release, Release::Interrupted);
+        held.expire(Instant::now() + MAX_BORROW_DURATION);
+        assert!(owner.stopped.get().is_none());
+        assert!(held.watch_handback(&hub.lock(), 0, Box::new(|_| Ok(()))));
     }
 
     #[test]
@@ -1534,6 +1564,36 @@ mod tests {
             error.downcast_ref::<FocusCleanupError>(),
             Some(FocusCleanupError::Restore(_))
         ));
+
+        let other = Window { id: 6, ..TARGET };
+        request(async {
+            let worker = Worker::begin(TARGET, PRIOR, Mode::Background, |_| Ok(())).unwrap();
+            worker.checked(desktop().snapshot().epoch).unwrap();
+            worker.run(|| Ok(())).unwrap();
+            drop(worker);
+            desktop().publish(Event::Close(TARGET));
+            Dispatch::current().prepare(other, false).await.unwrap();
+            let worker = Worker::begin(other, PRIOR, Mode::Background, |_| Ok(())).unwrap();
+            desktop().publish(Event::Close(other));
+            assert!(worker.checked(desktop().snapshot().epoch).is_err());
+            assert!(Dispatch::current().check().is_err());
+        })
+        .await
+        .unwrap();
+
+        request(async {
+            let worker = Worker::begin(TARGET, PRIOR, Mode::Background, |_| Ok(())).unwrap();
+            worker.checked(desktop().snapshot().epoch).unwrap();
+            let error = worker
+                .run(|| {
+                    desktop().publish(Event::Close(TARGET));
+                    Dispatch::current().admit()
+                })
+                .unwrap_err();
+            assert_eq!(error.to_string(), "input interrupted: target closed");
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test(start_paused = true)]

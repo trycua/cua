@@ -34,6 +34,7 @@ pub mod peer {
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
     use tokio::net::TcpStream;
     use tokio::sync::mpsc;
+    use tokio::task::JoinSet;
 
     /// Serves the peer end of a hotspot channel: dials every `OPEN` with
     /// `dial` and relays bytes, until `source` ends.
@@ -58,7 +59,8 @@ pub mod peer {
         T: AsyncRead + AsyncWrite + Send + 'static,
     {
         let (out_tx, mut out_rx) = mpsc::channel::<Frame>(CHANNEL_DEPTH);
-        let writer = tokio::spawn(async move {
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async move {
             while let Some(frame) = out_rx.recv().await {
                 if sink.send(frame.encode()).await.is_err() {
                     break;
@@ -68,6 +70,7 @@ pub mod peer {
         let dial = Arc::new(dial);
         let mut streams: HashMap<u32, mpsc::Sender<Vec<u8>>> = HashMap::new();
         while let Some(message) = source.next().await {
+            while tasks.try_join_next().is_some() {}
             let Ok(frame) = Frame::decode(&message) else {
                 continue;
             };
@@ -77,7 +80,7 @@ pub mod peer {
                     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(CHANNEL_DEPTH);
                     streams.insert(stream, tx);
                     let connect = dial(host, port);
-                    tokio::spawn(async move {
+                    tasks.spawn(async move {
                         let target = match connect.await {
                             Ok(target) => target,
                             Err(error) => {
@@ -119,7 +122,7 @@ pub mod peer {
                 _ => {}
             }
         }
-        writer.abort();
+        tasks.shutdown().await;
     }
 }
 
@@ -205,5 +208,48 @@ mod tests {
             }
         );
         assert_eq!(next(&mut out_rx).await, Frame::Close { stream: 1 });
+    }
+
+    #[tokio::test]
+    async fn aborting_peer_drops_its_writer_and_open_stream() {
+        let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>(1);
+        let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(1);
+        let source = futures_util::stream::unfold(in_rx, |mut rx| async move {
+            rx.recv().await.map(|m| (m, rx))
+        });
+        let sink = futures_util::sink::unfold(out_tx, |tx, m: Vec<u8>| async move {
+            tx.send(m).await.map_err(|_| ())?;
+            Ok::<_, ()>(tx)
+        });
+        let (guest, mut target) = tokio::io::duplex(16);
+        let guest = std::sync::Mutex::new(Some(guest));
+        let peer = tokio::spawn(peer::serve_streams(
+            Box::pin(source),
+            Box::pin(sink),
+            move |_, _| std::future::ready(Ok(guest.lock().unwrap().take().unwrap())),
+        ));
+        in_tx
+            .send(
+                Frame::Open {
+                    stream: 1,
+                    host: "test".into(),
+                    port: 1,
+                }
+                .encode(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(next(&mut out_rx).await, Frame::OpenOk { stream: 1 });
+
+        // Keep the incoming channel and target open while ending the owner.
+        peer.abort();
+        assert!(peer.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(Duration::from_secs(1), async {
+            assert_eq!(out_rx.recv().await, None);
+            assert_eq!(target.read(&mut [0; 1]).await.unwrap(), 0);
+        })
+        .await
+        .expect("aborting the peer closes its writer and target");
+        drop(in_tx);
     }
 }

@@ -24,7 +24,7 @@ use super::menu_reads::{children_read_for, is_native_menu_subtree_root, may_read
 pub(crate) use super::responsiveness::AX_MESSAGING_TIMEOUT_SECONDS;
 use super::responsiveness::{
     apply_messaging_timeout, clamped_timeout_seconds, classify_ipc_error, AxIpcStop,
-    MIN_AX_MESSAGING_TIMEOUT_SECONDS,
+    ElementTimeoutReset, MIN_AX_MESSAGING_TIMEOUT_SECONDS,
 };
 use super::window_scope::{decide_window_scope, ScopeDecision, TopLevelCandidate, WindowScope};
 use cua_driver_core::accessibility::walk::{anonymous_wrapper, child_depths, SiblingShares, Walk};
@@ -1069,6 +1069,7 @@ unsafe fn attached_sheets_within(
             else {
                 return Err(AxIpcStop::Timeout);
             };
+            let _parent_reset = deadline.map(|_| ElementTimeoutReset::new(parent));
             let started = Instant::now();
             let children = match copy_children_checked(**parent) {
                 Ok(children) => children,
@@ -1092,7 +1093,11 @@ unsafe fn attached_sheets_within(
                     return Err(AxIpcStop::Timeout);
                 };
                 let started = Instant::now();
-                match read_attr(*child, "AXRole") {
+                let role_read = {
+                    let _child_reset = deadline.map(|_| ElementTimeoutReset::new(&child));
+                    read_attr(*child, "AXRole")
+                };
+                match role_read {
                     Ok(value) => {
                         if value.as_ref().and_then(string_of).as_deref() == Some("AXSheet") {
                             next_parents.push(child);
@@ -1196,6 +1201,7 @@ unsafe fn top_level_candidate_within(
             else {
                 return Err(AxIpcStop::Timeout);
             };
+            let _reset = deadline.map(|_| ElementTimeoutReset::new(child));
             let started = Instant::now();
             match ax_get_window_id_checked(**child) {
                 Ok(id) => Ok(id),
@@ -1354,6 +1360,26 @@ fn run_node_phases<A, R, C>(
     read_children(attrs).map(Some)
 }
 
+/// Admit a node only while `walk_deadline` has not expired.
+///
+/// Checking `walk_deadline` before `tree.enter` prevents a previously recorded
+/// `WalkStop::NodeBudget` from masking timeout expiry when a sibling's reserved
+/// share is released (`stop_for_timeout` keeps the earlier stop reason).
+fn enter_walk_node<N>(
+    tree: &mut Walk<'_, N>,
+    depth: usize,
+    walk_depth: usize,
+    walk_deadline: Option<Instant>,
+    now: Instant,
+) -> bool {
+    if walk_deadline.is_some_and(|d| now >= d) {
+        tree.budget.stop_for_timeout();
+        tree.mark_incomplete();
+        return false;
+    }
+    tree.enter(depth, walk_depth)
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn walk_element(
     element: &Ax,
@@ -1367,10 +1393,7 @@ unsafe fn walk_element(
     walk_deadline: Option<Instant>,
     rows_out_of_view: &mut usize,
 ) {
-    if walk_deadline.is_some_and(|d| Instant::now() >= d) {
-        tree.budget.stop_for_timeout();
-    }
-    if !tree.enter(depth, walk_depth) {
+    if !enter_walk_node(tree, depth, walk_depth, walk_deadline, Instant::now()) {
         return;
     }
 
@@ -1381,6 +1404,7 @@ unsafe fn walk_element(
     let mut next_parent = parent_index;
     let mut child_depth = depth;
 
+    let timeout_reset = ElementTimeoutReset::new(element);
     let phase_result = run_node_phases(
         walk_deadline,
         Instant::now,
@@ -1515,6 +1539,7 @@ unsafe fn walk_element(
             *rows_out_of_view += left_out;
         }
     }
+    drop(timeout_reset);
     let shares = SiblingShares::reserve(tree.budget, next_in_web_content, children.len());
     for (position, child) in children.into_iter().enumerate() {
         tree.budget.release(shares.of(position));
@@ -2578,5 +2603,123 @@ mod tests {
         );
         assert_eq!(third, Err(AxIpcStop::Timeout));
         assert_eq!(tree2.nodes, vec!["button-row"]);
+    }
+
+    #[test]
+    fn element_timeout_reset_restores_default_on_normal_and_early_exit() {
+        use super::super::responsiveness::MessagingTimeout;
+        use std::rc::Rc;
+        use std::time::Duration;
+
+        #[derive(Default)]
+        struct FakeAx {
+            current: Cell<f32>,
+        }
+
+        impl MessagingTimeout for FakeAx {
+            fn set_messaging_timeout(&self, seconds: f32) {
+                self.current.set(seconds);
+            }
+        }
+
+        enum Mode {
+            Normal,
+            StopAfterEmit,
+            StopInCopyRows,
+        }
+
+        let run = |mode: Mode| -> (Rc<FakeAx>, Vec<Rc<FakeAx>>, f32) {
+            let start = Instant::now();
+            let deadline = start + Duration::from_millis(10);
+            let element = Rc::new(FakeAx::default());
+            let mut retained = Vec::new();
+            let seen_in_scope = Cell::new(-1.0f32);
+
+            let visit = |element: &Rc<FakeAx>, retained: &mut Vec<Rc<FakeAx>>| {
+                let timeout_reset = ElementTimeoutReset::new(element.as_ref());
+                let clock = Cell::new(start);
+                let phase_result = run_node_phases(
+                    Some(deadline),
+                    || clock.get(),
+                    |applied| {
+                        element.set_messaging_timeout(applied);
+                        seen_in_scope.set(element.current.get());
+                        Ok("AXTable")
+                    },
+                    |_| Ok("row"),
+                    |_, _| {
+                        retained.push(Rc::clone(element));
+                        if matches!(mode, Mode::StopAfterEmit) {
+                            clock.set(deadline + Duration::from_millis(1));
+                        }
+                        Ok(true)
+                    },
+                    |_| Ok(vec!["child"]),
+                );
+                let _children = match phase_result {
+                    Ok(Some(children)) => children,
+                    Ok(None) => Vec::new(),
+                    Err(_) => return,
+                };
+                if matches!(mode, Mode::StopInCopyRows) {
+                    element.set_messaging_timeout(MIN_AX_MESSAGING_TIMEOUT_SECONDS);
+                    return;
+                }
+                drop(timeout_reset);
+            };
+
+            visit(&element, &mut retained);
+            (element, retained, seen_in_scope.get())
+        };
+
+        for mode in [Mode::Normal, Mode::StopAfterEmit, Mode::StopInCopyRows] {
+            let (element, retained, in_scope) = run(mode);
+            assert_eq!(in_scope, MIN_AX_MESSAGING_TIMEOUT_SECONDS);
+            assert_eq!(element.current.get(), 0.0);
+            assert_eq!(retained.len(), 1);
+            assert_eq!(retained[0].current.get(), 0.0);
+        }
+
+        let panicked = Rc::new(FakeAx::default());
+        let handle = Rc::clone(&panicked);
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _reset = ElementTimeoutReset::new(handle.as_ref());
+            handle.set_messaging_timeout(MIN_AX_MESSAGING_TIMEOUT_SECONDS);
+            panic!("simulated unwind");
+        }));
+        assert!(caught.is_err());
+        assert_eq!(panicked.current.get(), 0.0);
+    }
+
+    #[test]
+    fn expired_walk_deadline_refuses_node_even_after_node_budget_stop() {
+        use cua_driver_core::walk_budget::WalkStop;
+        use std::time::Duration;
+
+        let mut budget = WalkBudget::new(60_000, 2);
+        let mut tree: Walk<'_, &str> = Walk::new(&mut budget, 10);
+        let held = tree.budget.reserve(1);
+        assert_eq!(held, 1);
+        assert!(tree.enter(0, 0));
+        assert!(!tree.enter(1, 1));
+        assert_eq!(tree.budget.outcome().stop, Some(WalkStop::NodeBudget));
+
+        // Releasing the sibling's share makes `tree.enter` able to admit
+        // again, yet an expired `walk_deadline` must refuse the node.
+        tree.budget.release(held);
+        let now = Instant::now();
+        let expired = now - Duration::from_millis(1);
+        assert!(!enter_walk_node(&mut tree, 0, 0, Some(expired), now));
+        assert!(!tree.complete);
+        assert_eq!(tree.budget.outcome().nodes_visited, 1);
+
+        // When no prior stop was recorded, expiry records `WalkStop::Timeout`
+        // and marks the walk incomplete without admitting the node.
+        let mut fresh_budget = WalkBudget::new(60_000, 2);
+        let mut fresh_tree: Walk<'_, &str> = Walk::new(&mut fresh_budget, 10);
+        assert!(!enter_walk_node(&mut fresh_tree, 0, 0, Some(expired), now));
+        assert!(!fresh_tree.complete);
+        assert_eq!(fresh_tree.budget.outcome().nodes_visited, 0);
+        assert_eq!(fresh_tree.budget.outcome().stop, Some(WalkStop::Timeout));
     }
 }

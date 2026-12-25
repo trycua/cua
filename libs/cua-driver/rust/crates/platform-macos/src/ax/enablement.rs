@@ -29,7 +29,8 @@ use super::bindings::{
     Ax,
 };
 use super::responsiveness::{
-    apply_messaging_timeout, classify_ipc_error, AxIpcStop, AX_MESSAGING_TIMEOUT_SECONDS,
+    apply_messaging_timeout, classify_ipc_error, AxIpcStop, ElementTimeoutReset, RawTimeoutReset,
+    AX_MESSAGING_TIMEOUT_SECONDS,
 };
 
 const CHROMIUM_SETTLE_MAX_SECONDS: f64 = 0.5;
@@ -94,8 +95,8 @@ enum Attempt {
     },
 }
 
-/// Chromium, Electron or WebView2: a Chromium-family name or bundle id, or an
-/// app bundle that carries Electron or WebView2.
+/// Chromium, CEF, Electron or WebView2: a Chromium-family name or bundle id,
+/// or an app bundle that carries CEF, Electron or WebView2.
 fn is_chromium_family(pid: i32) -> bool {
     crate::browser::platform::is_chromium(
         &crate::apps::get_app_name_for_pid(pid).unwrap_or_default(),
@@ -228,6 +229,7 @@ unsafe fn copy_children_within(
         *stop = Some(AxIpcStop::Timeout);
         return Vec::new();
     };
+    let _reset = deadline.map(|_| RawTimeoutReset::new(element));
     let started = Instant::now();
     match copy_children_checked(element) {
         Ok(children) => children,
@@ -255,6 +257,7 @@ unsafe fn copy_role_within(
         *stop = Some(AxIpcStop::Timeout);
         return None;
     };
+    let _reset = deadline.map(|_| RawTimeoutReset::new(element));
     let started = Instant::now();
     match read_attr(element, "AXRole") {
         Ok(value) => value.as_ref().and_then(string_of),
@@ -721,6 +724,7 @@ pub(crate) unsafe fn flush_pending_web_updates_within(
     if apply_messaging_timeout(*web_area, deadline, AX_MESSAGING_TIMEOUT_SECONDS).is_none() {
         return (false, Some(AxIpcStop::Timeout));
     }
+    let _web_area_reset = deadline.map(|_| ElementTimeoutReset::new(&web_area));
     let Some(area) = element_screen_rect(*web_area) else {
         return (
             false,
@@ -732,6 +736,7 @@ pub(crate) unsafe fn flush_pending_web_updates_within(
     if apply_messaging_timeout(window, deadline, AX_MESSAGING_TIMEOUT_SECONDS).is_none() {
         return (false, Some(AxIpcStop::Timeout));
     }
+    let _window_reset = deadline.map(|_| RawTimeoutReset::new(window));
     let (x, y) = hit_test_point(area, element_screen_rect(window));
     let flushed = match deadline {
         Some(deadline) => {

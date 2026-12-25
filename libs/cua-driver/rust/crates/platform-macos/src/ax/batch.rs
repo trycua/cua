@@ -13,7 +13,8 @@
 
 use super::bindings::*;
 use super::responsiveness::{
-    apply_messaging_timeout, classify_ipc_error, AxIpcStop, AX_MESSAGING_TIMEOUT_SECONDS,
+    apply_messaging_timeout, classify_ipc_error, AxIpcStop, RawTimeoutReset,
+    AX_MESSAGING_TIMEOUT_SECONDS,
 };
 use core_foundation::{
     array::{CFArray, CFArrayRef},
@@ -231,6 +232,7 @@ impl NodeAttributes {
                     stop.set(Some(AxIpcStop::Timeout));
                     return None;
                 };
+                let _reset = deadline.map(|_| RawTimeoutReset::new(*element));
                 let started = Instant::now();
                 read_attr(*element, attr.name()).unwrap_or_else(|error| {
                     if let Some(ipc_stop) = classify_ipc_error(
@@ -359,6 +361,7 @@ impl NodeAttributes {
                 else {
                     return (Vec::new(), Some(AxIpcStop::Timeout));
                 };
+                let _reset = deadline.map(|_| RawTimeoutReset::new(element));
                 let started = Instant::now();
                 match copy_children_checked(element) {
                     Ok(children) => (children, None),
@@ -458,6 +461,7 @@ pub(crate) unsafe fn copy_string_attrs_within<const N: usize>(
     else {
         return (std::array::from_fn(|_| None), Some(AxIpcStop::Timeout));
     };
+    let _reset = deadline.map(|_| RawTimeoutReset::new(element));
     let cf_names = CFArray::from_CFTypes(&names.map(CFString::new));
     let started = Instant::now();
     match copy_multiple(element, &cf_names) {
@@ -511,6 +515,7 @@ pub(crate) unsafe fn copy_rows_within(
     else {
         return (None, Some(AxIpcStop::Timeout));
     };
+    let _reset = deadline.map(|_| RawTimeoutReset::new(element));
     let names = CFArray::from_CFTypes(&["AXRows", "AXVisibleRows"].map(CFString::new));
     let started = Instant::now();
     let values = match copy_multiple(element, &names) {

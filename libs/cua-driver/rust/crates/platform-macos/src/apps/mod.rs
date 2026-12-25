@@ -161,12 +161,16 @@ fn bundle_root_of_executable(path: &str) -> Option<&str> {
     Some(&path[..at + ".app".len()])
 }
 
-/// Frameworks that put a Chromium web view inside an app bundle. New
-/// Microsoft Teams ships WebView2 instead of Electron (#9352).
-const CHROMIUM_RUNTIME_FRAMEWORKS: [&str; 2] =
-    ["Electron Framework.framework", "MSWebView2.framework"];
+/// Frameworks that put a Chromium web view inside an app bundle: Chromium
+/// Embedded Framework (CEF), Electron, and Microsoft's WebView2 (shipped by
+/// new Microsoft Teams instead of Electron, #9352).
+const CHROMIUM_RUNTIME_FRAMEWORKS: [&str; 3] = [
+    "Chromium Embedded Framework.framework",
+    "Electron Framework.framework",
+    "MSWebView2.framework",
+];
 
-/// Whether `pid` runs from an app bundle that carries Electron or
+/// Whether `pid` runs from an app bundle that carries CEF, Electron or
 /// Microsoft's WebView2.
 pub fn bundles_chromium_runtime(pid: i32) -> bool {
     path_of_pid(pid).is_some_and(|path| executable_bundles_chromium_runtime(&path))
@@ -1512,9 +1516,13 @@ mod tests {
         assert!(!bundles_chromium_runtime(std::process::id() as i32));
         let root =
             std::env::temp_dir().join(format!("cua-chromium-runtime-shape-{}", std::process::id()));
-        for (i, framework) in ["Electron Framework.framework", "MSWebView2.framework"]
-            .into_iter()
-            .enumerate()
+        for (i, framework) in [
+            "Chromium Embedded Framework.framework",
+            "Electron Framework.framework",
+            "MSWebView2.framework",
+        ]
+        .into_iter()
+        .enumerate()
         {
             let app = root.join(format!("Fake{i}.app"));
             let exe = app.join("Contents/MacOS/Fake");
@@ -1526,6 +1534,13 @@ mod tests {
                 "{framework}"
             );
         }
+        let native_app = root.join("Native.app");
+        let native_exe = native_app.join("Contents/MacOS/Native");
+        std::fs::create_dir_all(native_exe.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(native_app.join("Contents/Frameworks/Sparkle.framework")).unwrap();
+        assert!(!executable_bundles_chromium_runtime(
+            native_exe.to_str().unwrap()
+        ));
         std::fs::remove_dir_all(&root).unwrap();
     }
 

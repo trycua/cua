@@ -1050,7 +1050,8 @@ pub(crate) unsafe fn enable_chromium_accessibility_within(
     is_chromium_family: impl FnOnce() -> bool,
 ) -> (AccessibilityOptIn, Option<super::responsiveness::AxIpcStop>) {
     use super::responsiveness::{
-        apply_messaging_timeout, classify_ipc_error, AxIpcStop, AX_MESSAGING_TIMEOUT_SECONDS,
+        apply_messaging_timeout, classify_ipc_error, AxIpcStop, RawTimeoutReset,
+        AX_MESSAGING_TIMEOUT_SECONDS,
     };
     let stop = std::cell::Cell::new(None);
     let opt_in = choose_accessibility_opt_in(
@@ -1063,6 +1064,7 @@ pub(crate) unsafe fn enable_chromium_accessibility_within(
                 }
                 return kAXErrorCannotComplete;
             };
+            let _reset = deadline.map(|_| RawTimeoutReset::new(app_element));
             let started = std::time::Instant::now();
             let err = set_bool_attr_true(app_element, attr);
             if err != kAXErrorSuccess {
@@ -1091,6 +1093,7 @@ pub(crate) unsafe fn enable_chromium_accessibility_within(
                 }
                 return false;
             };
+            let _reset = deadline.map(|_| RawTimeoutReset::new(app_element));
             let started = std::time::Instant::now();
             match read_attr(app_element, attr) {
                 Ok(value) => value.as_ref().and_then(bool_of) == Some(true),
@@ -1443,7 +1446,8 @@ pub(crate) unsafe fn copy_ax_windows_including_within(
     deadline: Option<std::time::Instant>,
 ) -> AxWindowsRead {
     use super::responsiveness::{
-        apply_messaging_timeout, classify_ipc_error, AxIpcStop, AX_MESSAGING_TIMEOUT_SECONDS,
+        apply_messaging_timeout, classify_ipc_error, AxIpcStop, ElementTimeoutReset,
+        RawTimeoutReset, AX_MESSAGING_TIMEOUT_SECONDS,
     };
     let Some(applied) = apply_messaging_timeout(app, deadline, AX_MESSAGING_TIMEOUT_SECONDS) else {
         return AxWindowsRead {
@@ -1452,6 +1456,7 @@ pub(crate) unsafe fn copy_ax_windows_including_within(
             stop: Some(AxIpcStop::Timeout),
         };
     };
+    let _app_reset = deadline.map(|_| RawTimeoutReset::new(app));
     let started = std::time::Instant::now();
     let initial = match copy_ax_windows_or_error(app) {
         Ok(windows) => {
@@ -1489,6 +1494,7 @@ pub(crate) unsafe fn copy_ax_windows_including_within(
             else {
                 return Err(AxIpcStop::Timeout);
             };
+            let _reset = deadline.map(|_| ElementTimeoutReset::new(window));
             let started = std::time::Instant::now();
             match ax_get_window_id_checked(**window) {
                 Ok(id) => Ok(id),

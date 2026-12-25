@@ -125,6 +125,57 @@ extern "C" {
     ) -> AXError;
 }
 
+/// Target whose per-element AX messaging timeout can be updated or reset.
+pub(crate) trait MessagingTimeout {
+    fn set_messaging_timeout(&self, seconds: f32);
+}
+
+impl MessagingTimeout for Ax {
+    fn set_messaging_timeout(&self, seconds: f32) {
+        self.set_timeout(seconds);
+    }
+}
+
+/// Restores an element's AX messaging timeout to `0.0` on drop so a clamped
+/// per-element timeout never leaks onto a handle retained past this scope.
+/// When [`install_default_messaging_timeout`] has run, `0.0` restores the
+/// process-wide [`AX_MESSAGING_TIMEOUT_SECONDS`] default.
+pub(crate) struct ElementTimeoutReset<'a, T: MessagingTimeout = Ax>(&'a T);
+
+impl<'a, T: MessagingTimeout> ElementTimeoutReset<'a, T> {
+    pub(crate) fn new(element: &'a T) -> Self {
+        Self(element)
+    }
+}
+
+impl<T: MessagingTimeout> Drop for ElementTimeoutReset<'_, T> {
+    fn drop(&mut self) {
+        self.0.set_messaging_timeout(0.0);
+    }
+}
+
+/// Raw-pointer counterpart to [`ElementTimeoutReset`] for `unsafe fn` helpers
+/// operating on a borrowed `AXUIElementRef`.
+pub(crate) struct RawTimeoutReset(AXUIElementRef);
+
+impl RawTimeoutReset {
+    /// # Safety
+    ///
+    /// `element` must remain a valid, live `AXUIElementRef` until the returned
+    /// guard is dropped.
+    pub(crate) unsafe fn new(element: AXUIElementRef) -> Self {
+        Self(element)
+    }
+}
+
+impl Drop for RawTimeoutReset {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = AXUIElementSetMessagingTimeout(self.0, 0.0);
+        }
+    }
+}
+
 /// Set [`AX_MESSAGING_TIMEOUT_SECONDS`] as this process's default for every
 /// accessibility element, including those created by code that never sets
 /// one. Without it a request to a blocked application waits the system

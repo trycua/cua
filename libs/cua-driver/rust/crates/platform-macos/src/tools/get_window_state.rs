@@ -206,7 +206,10 @@ fn ax_walk_backstop_error_message(
     backstop: std::time::Duration,
 ) -> String {
     format!(
-        "AX tree walk for pid={pid} did not return within {} s: an          accessibility call stopped answering past the {timeout_ms} ms          timeout_ms budget. Retry, or act by pixel (x,y) off a          screenshot-only get_window_state (include_accessibility_tree:false).",
+        "AX tree walk for pid={pid} did not return within {} s: an \
+         accessibility call stopped answering past the {timeout_ms} ms \
+         timeout_ms budget. Retry, or act by pixel (x,y) off a \
+         screenshot-only get_window_state (include_accessibility_tree:false).",
         backstop.as_secs()
     )
 }
@@ -4734,6 +4737,7 @@ mod tests {
         let (tree, message) = backstop_timeout_fallback(42, 1_000, backstop, true)
             .expect("should_capture=true must yield degraded fallback");
         assert!(message.contains("did not return within 7 s"), "{message}");
+        assert!(!message.contains("  "), "{message}");
         assert_eq!(tree.walk.stop, Some(WalkStop::AppUnresponsive));
         assert_eq!(
             tree.window_scope,

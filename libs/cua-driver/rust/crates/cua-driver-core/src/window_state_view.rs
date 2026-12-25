@@ -2376,6 +2376,63 @@ mod tests {
     }
 
     #[test]
+    fn sparse_indices_shift_as_one_range() {
+        let rows = |shift: usize| {
+            (1..=30)
+                .map(|i| format!("- [{}] AXButton \"Button {i}\"\n", i * 10 + shift))
+                .collect::<String>()
+        };
+        let new = format!("- [5] AXButton \"New\"\n{}", rows(1));
+        let report = diff_markdown(&rows(0), &new).unwrap();
+        assert_eq!(report.reindexed, [(10, 300, 1)]);
+    }
+
+    #[test]
+    fn changed_values_with_the_same_shift_stay_in_one_range() {
+        let rows = |shift: usize, value: &str| {
+            (0..61)
+                .map(|i| match i % 2 {
+                    0 => format!("- [{}] AXButton \"Button {i}\"\n", i + shift),
+                    _ => format!(
+                        "- [{}] AXTextField \"Field {i}\" = \"{value}\"\n",
+                        i + shift
+                    ),
+                })
+                .collect::<String>()
+        };
+        let new = format!("- [0] AXButton \"New\"\n{}", rows(1, "new"));
+        let report = diff_markdown(&rows(0, "old"), &new).unwrap();
+        assert_eq!(report.changed.len(), 30);
+        assert_eq!(report.reindexed, [(0, 60, 1)]);
+    }
+
+    #[test]
+    fn reindexed_ranges_skip_swapped_changed_rows() {
+        let old = "- [0] AXButton \"Top\"\n- [1] AXTextField \"X\" = \"a\"\n- [2] AXTextField \"Y\" = \"a\"\n- [3] AXButton \"Bottom\"";
+        let new = "- [0] AXButton \"New\"\n- [1] AXButton \"Top\"\n- [2] AXTextField \"Y\" = \"b\"\n- [3] AXTextField \"X\" = \"b\"\n- [4] AXButton \"Bottom\"";
+        let report = diff_markdown(old, new).unwrap();
+        assert_eq!(report.changed.len(), 2);
+        assert_eq!(report.reindexed, [(0, 0, 1), (3, 3, 1)]);
+    }
+
+    #[test]
+    fn reindexed_ranges_skip_a_row_that_lost_its_index() {
+        let old = "- [0] AXButton \"Top\"\n- [1] AXButton \"Middle\"\n- [2] AXButton \"Bottom\"";
+        let new = "- [0] AXButton \"New\"\n- [1] AXButton \"Top\"\n- AXButton \"Middle\"\n- [3] AXButton \"Bottom\"";
+        let report = diff_markdown(old, new).unwrap();
+        assert_eq!(report.reindexed, [(0, 0, 1), (2, 2, 1)]);
+    }
+
+    #[test]
+    fn removing_an_unindexed_row_keeps_one_range() {
+        let old = "- [0] AXButton \"Top\"\n- AXStaticText = \"hint\"\n- [1] AXButton \"Bottom\"";
+        let new = "- [0] AXButton \"New\"\n- [1] AXButton \"Top\"\n- [2] AXButton \"Bottom\"";
+        let report = diff_markdown(old, new).unwrap();
+        assert_eq!(report.removed.len(), 1);
+        assert_eq!(report.reindexed, [(0, 1, 1)]);
+    }
+
+    #[test]
     fn a_rewritten_tree_falls_back_to_full() {
         let window = 7005;
         let (mut c1, mut s1) = payload("s000000c1", OLD);

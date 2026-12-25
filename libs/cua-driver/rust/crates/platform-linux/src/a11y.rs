@@ -164,11 +164,18 @@ impl Ledger {
         let needs = holder.needs.clone();
         self.holders.push(holder);
         let mut first_error = None;
-        for flag in needs {
+        // Read every flag before writing one: at-spi-bus-launcher turns
+        // `IsEnabled` on together with `ScreenReaderEnabled`, and a read after
+        // that write would take the driver's own change for someone else's.
+        let current: Vec<_> = needs
+            .into_iter()
+            .map(|flag| (flag, bus.get(flag)))
+            .collect();
+        for (flag, value) in current {
             // Don't clobber a screen reader the user is already running: only
             // write when a flag is currently false, so an active Orca session
             // stays authoritative and is never recorded as ours.
-            let result = match bus.get(flag) {
+            let result = match value {
                 Ok(true) => Ok(()),
                 Ok(false) => bus.set(flag, true).map(|()| {
                     self.owned.insert(flag);
@@ -741,6 +748,10 @@ mod tests {
         fn set(&mut self, flag: StatusFlag, value: bool) -> anyhow::Result<()> {
             anyhow::ensure!(!self.unreachable, "bus unreachable");
             self.flags.insert(flag, value);
+            // at-spi-bus-launcher turns `IsEnabled` on with a screen reader.
+            if flag == ScreenReaderEnabled && value {
+                self.flags.insert(IsEnabled, true);
+            }
             self.writes.push((flag, value));
             Ok(())
         }

@@ -1161,10 +1161,11 @@ async fn serve_claimed_socket(
         std::future::pending::<()>().await;
     };
     tokio::pin!(executable_replaced);
-    // A standalone daemon can restore its windows on an orderly signal.
+    // A standalone daemon can restore its windows and the session's
+    // accessibility flags on an orderly signal.
     // Embedded hosts retain control of their own signal handlers.
     let termination = async {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if !cua_driver_core::embedded_mode() {
             use tokio::signal::unix::{signal, SignalKind};
             if let (Ok(mut term), Ok(mut interrupt)) = (

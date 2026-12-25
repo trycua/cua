@@ -601,6 +601,12 @@ impl<'a> Locator<'a> {
                 transient_for: None,
             });
         }
+        self.listed_window(spec).await
+    }
+
+    /// Like [`Self::window`], but always confirms the window through
+    /// `list_windows`, so the result carries its app name and title.
+    pub async fn listed_window(&self, spec: &WindowSpec) -> Result<Window, Miss> {
         let mut windows = self.listed_windows(spec).await?;
         if spec.app.is_some() || spec.title.is_some() {
             if windows.iter().any(|window| window.on_screen) {
@@ -609,16 +615,9 @@ impl<'a> Locator<'a> {
             if windows.len() > 1
                 && (spec.title.is_some() || !is_single_owner_dialog_stack(&windows))
             {
-                return Err(ambiguous_window(spec, "the step", &windows));
+                return Err(ambiguous_window(spec, "the target", &windows));
             }
         }
-        Ok(windows.remove(0))
-    }
-
-    /// Like [`Self::window`], but always confirms the window through
-    /// `list_windows`, so the result carries its app name and title.
-    pub async fn listed_window(&self, spec: &WindowSpec) -> Result<Window, Miss> {
-        let mut windows = self.listed_windows(spec).await?;
         Ok(windows.remove(0))
     }
 
@@ -1242,23 +1241,16 @@ fn spreadsheet_cell_hint(spec: &ElementSpec) -> String {
 fn ambiguous_window(spec: &WindowSpec, what: &str, windows: &[Window]) -> Miss {
     let listed: Vec<String> = windows
         .iter()
-        .take(CANDIDATES_SHOWN)
         .map(|window| format!("pid {} {}", window.pid, window.describe()))
         .collect();
-    let more = windows.len().saturating_sub(CANDIDATES_SHOWN);
     Miss::new(
         "ambiguous_window",
         format!(
             "{what} could mean any of {} windows for {}; name one with `window` (a title \
-             substring) or `pid` and `window_id`: {}{}",
+             substring) or `pid` and `window_id`: {}",
             windows.len(),
             spec.describe(),
             listed.join("; "),
-            if more > 0 {
-                format!("; and {more} more")
-            } else {
-                String::new()
-            }
         ),
     )
 }

@@ -144,6 +144,8 @@ fn def() -> ToolDef {
             permission and approval checks apply. Failed calls throw CuaError.\n\
             \n\
             `cua.getApp(nameOrBundleId | {pid,windowId})` follows the frontmost window unless pinned. \
+            A name or title that matches more than one window fails with `ambiguous_window`; pass \
+            {pid} to follow that process or {pid,windowId} to pin one. \
             Also available are launch(nameOrBundleId), listApps(), listWindows({pid?}), sleep(ms) and \
             computer.target.\n\
             `app.getState(opts?)` accepts get_window_state options. `app.query({role?,name?,text?})` \

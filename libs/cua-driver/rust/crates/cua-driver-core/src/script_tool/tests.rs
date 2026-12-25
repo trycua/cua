@@ -677,3 +677,55 @@ async fn script_actions_refuse_ambiguous_app_or_title_and_resolve_app_with_windo
     );
     assert!(harness.calls("press_key").is_empty());
 }
+
+#[tokio::test]
+async fn get_app_refuses_a_name_or_title_that_matches_two_windows() {
+    let harness = Harness::new();
+    let window = |pid: i64, window_id: u64, title: &str, z_index: i64| {
+        json!({
+            "pid": pid, "window_id": window_id, "app_name": "Notes", "title": title,
+            "z_index": z_index, "is_on_screen": true,
+            "bounds": {"x": 0.0, "y": 0.0, "width": 800.0, "height": 600.0}
+        })
+    };
+    // Two processes, then two documents of one process.
+    for second_pid in [43, 42] {
+        *harness.windows.lock().unwrap() = vec![
+            window(42, 7, "Draft 1", 1),
+            window(second_pid, 8, "Draft 2", 2),
+        ];
+        for which in [
+            "'Notes'",
+            "{app: 'Notes', title: 'Draft'}",
+            "{title: 'Draft'}",
+        ] {
+            let result = harness
+                .run(&format!(
+                    "const app = await cua.getApp({which});\n\
+                     await app.setValue({{role: 'textfield', name: 'Name'}}, 'Grace');"
+                ))
+                .await;
+            assert_eq!(result.is_error, Some(true), "{which}");
+            assert_eq!(
+                structured(&result)["error"]["code"],
+                "ambiguous_window",
+                "{which}: {}",
+                text(&result)
+            );
+        }
+    }
+    assert!(harness.calls("set_value").is_empty(), "nothing typed");
+
+    // A title that names one window pins it; a pid follows the front window.
+    let result = harness
+        .run(
+            "const one = await cua.getApp({app: 'Notes', title: 'Draft 1'});\n\
+             const front = await cua.getApp({pid: 42});\n\
+             await one.setValue({role: 'textfield', name: 'Name'}, 'Grace');\n\
+             return [one.windowId, front.windowId];",
+        )
+        .await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    assert_eq!(structured(&result)["value"], json!([7, 8]));
+    assert_eq!(harness.calls("set_value")[0]["window_id"], 7);
+}

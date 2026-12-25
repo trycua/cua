@@ -498,6 +498,12 @@ struct PointerStep {
 }
 
 const OFF_SCREEN: (f64, f64) = (-1.0, -1.0);
+/// The off-screen primer's stamp where the stamp is window-local. (-1, -1)
+/// there is the window's own corner, on the resize edge of a resizable
+/// window, and AppKit replays a press on that edge to the view the target
+/// click reached about half a second later (#8725). No window edge reaches
+/// this far.
+const PRIMER_WINDOW_LOCAL: (f64, f64) = (-10_000.0, -10_000.0);
 /// Settle after the stamped `mouseMoved`, so the target updates its cursor
 /// state before the primer (Swift `MouseInput.swift`, v0.1: "one frame+ after
 /// mouseMoved"). Not bisected.
@@ -511,7 +517,14 @@ const CHROMIUM_PRIMER_GAP_MS: u64 = 100;
 impl PointerStep {
     /// The stamped move and the off-screen down/up at (-1, -1) that satisfies
     /// Chromium's user-activation gate without hitting any DOM element.
-    fn chromium_primer(point: (f64, f64), local: (f64, f64)) -> [Self; 3] {
+    /// `primer_local` is the primer pair's `CGEventSetWindowLocation` stamp
+    /// ([`PRIMER_WINDOW_LOCAL`] where the stamp is window-local, [`OFF_SCREEN`]
+    /// where it is a screen point).
+    fn chromium_primer(
+        point: (f64, f64),
+        local: (f64, f64),
+        primer_local: (f64, f64),
+    ) -> [Self; 3] {
         let step = |kind, point, local, click_state, phase, delay_after_ms| Self {
             kind,
             point,
@@ -524,8 +537,8 @@ impl PointerStep {
         use PointerKind::*;
         [
             step(Move, point, local, 0, 2, CHROMIUM_MOVE_SETTLE_MS),
-            step(Down, OFF_SCREEN, OFF_SCREEN, 1, 1, 1),
-            step(Up, OFF_SCREEN, OFF_SCREEN, 1, 2, CHROMIUM_PRIMER_GAP_MS),
+            step(Down, OFF_SCREEN, primer_local, 1, 1, 1),
+            step(Up, OFF_SCREEN, primer_local, 1, 2, CHROMIUM_PRIMER_GAP_MS),
         ]
     }
 
@@ -597,7 +610,7 @@ fn click_plan(
         delay_after_ms,
     };
     let (mut steps, count) = if recipe.primer {
-        let primer = PointerStep::chromium_primer(point, local);
+        let primer = PointerStep::chromium_primer(point, local, PRIMER_WINDOW_LOCAL);
         (primer.to_vec(), count.clamp(1, 2))
     } else {
         let settled = step(PointerKind::Move, 0, phase(2), recipe.settle_ms);
@@ -801,19 +814,24 @@ const DRAG_SESSION_POLL: Duration = Duration::from_millis(4);
 /// The complete background drag gesture, as data.
 ///
 /// The Chromium primer, then one down, `steps` interpolated drags and one up.
-/// Every event is posted exactly once. `stamp_origin` is the window's screen
-/// origin on macOS 27+, which reads the location stamp as window-local, and
-/// `(0, 0)` before, which reads it as the screen point.
+/// Every event is posted exactly once. `window_origin` is the window's screen
+/// origin on macOS 27+, which reads the location stamp as window-local (giving
+/// the primer pair [`PRIMER_WINDOW_LOCAL`]), and `None` before, which reads it
+/// as the screen point.
 fn background_drag_plan(
     from: (f64, f64),
     to: (f64, f64),
     steps: usize,
     duration_ms: u64,
-    stamp_origin: (f64, f64),
+    window_origin: Option<(f64, f64)>,
 ) -> Vec<PointerStep> {
     let steps = steps.max(1);
     let step_delay_ms = duration_ms / steps as u64;
-    let local = |(x, y): (f64, f64)| (x - stamp_origin.0, y - stamp_origin.1);
+    let (origin, primer_local) = match window_origin {
+        Some(origin) => (origin, PRIMER_WINDOW_LOCAL),
+        None => ((0.0, 0.0), OFF_SCREEN),
+    };
+    let local = |(x, y): (f64, f64)| (x - origin.0, y - origin.1);
     // A plain mouse drag (subtype 0), like the foreground drag.
     let step = |kind, point, delay_after_ms| PointerStep {
         kind,
@@ -824,7 +842,7 @@ fn background_drag_plan(
         subtype: 0,
         delay_after_ms,
     };
-    let mut plan = PointerStep::chromium_primer(from, local(from)).to_vec();
+    let mut plan = PointerStep::chromium_primer(from, local(from), primer_local).to_vec();
     // A short hold before the first drag lets drag sources (NSTableView,
     // Chromium pointer capture) arm their tracking.
     plan.push(step(PointerKind::Down, from, 30));
@@ -865,11 +883,8 @@ pub fn drag_background(
     let (wid, local) = drag.from.window.ok_or_else(|| {
         anyhow::anyhow!("a background drag needs the exact target window (window_id)")
     })?;
-    let stamp_origin = if window_location_is_window_local() {
-        (from.0 - local.0, from.1 - local.1)
-    } else {
-        (0.0, 0.0)
-    };
+    let window_origin =
+        window_location_is_window_local().then_some((from.0 - local.0, from.1 - local.1));
     let gesture = Gesture {
         source: agent_event_source()?,
         route: background_route(),
@@ -879,7 +894,7 @@ pub fn drag_background(
         flags: modifier_flags(drag.modifiers),
         id: gesture_id(),
     };
-    let plan = background_drag_plan(from, to, drag.steps, drag.duration_ms, stamp_origin);
+    let plan = background_drag_plan(from, to, drag.steps, drag.duration_ms, window_origin);
     let drop_point = *plan
         .iter()
         .rfind(|step| step.kind == PointerKind::Dragged)
@@ -1523,8 +1538,8 @@ mod tests {
             plan,
             [
                 (Move, screen, local, 0, 2, 15),
-                (Down, OFF_SCREEN, OFF_SCREEN, 1, 1, 1),
-                (Up, OFF_SCREEN, OFF_SCREEN, 1, 2, 100),
+                (Down, OFF_SCREEN, (-10_000.0, -10_000.0), 1, 1, 1),
+                (Up, OFF_SCREEN, (-10_000.0, -10_000.0), 1, 2, 100),
                 (Down, screen, local, 1, 3, 1),
                 (Up, screen, local, 1, 3, 0),
             ]
@@ -1791,7 +1806,7 @@ mod tests {
     #[test]
     fn background_drag_plan_is_one_gesture_from_start_to_drop() {
         use PointerKind::*;
-        let plan = background_drag_plan((100.0, 200.0), (300.0, 100.0), 4, 400, (0.0, 0.0));
+        let plan = background_drag_plan((100.0, 200.0), (300.0, 100.0), 4, 400, None);
         let kinds: Vec<_> = plan.iter().map(|step| step.kind).collect();
         assert_eq!(
             kinds,
@@ -1828,7 +1843,7 @@ mod tests {
         // (270, 294) would land at (270, 294) inside the window, not (100, 100).
         let origin = (170.0, 194.0);
         let plan = |origin| background_drag_plan((270.0, 294.0), (370.0, 394.0), 2, 0, origin);
-        let stamps: Vec<_> = plan(origin)
+        let stamps: Vec<_> = plan(Some(origin))
             .iter()
             .map(|step| (step.kind, step.local))
             .collect();
@@ -1837,8 +1852,8 @@ mod tests {
             stamps,
             [
                 (Move, (100.0, 100.0)),
-                (Down, OFF_SCREEN),
-                (Up, OFF_SCREEN),
+                (Down, (-10_000.0, -10_000.0)),
+                (Up, (-10_000.0, -10_000.0)),
                 (Down, (100.0, 100.0)),
                 (Dragged, (150.0, 150.0)),
                 (Dragged, (200.0, 200.0)),
@@ -1846,14 +1861,20 @@ mod tests {
             ]
         );
         assert!(
-            plan((0.0, 0.0)).iter().all(|step| step.local == step.point),
+            plan(None).iter().all(|step| step.local == step.point),
             "before macOS 27 the stamp stays the screen point"
+        );
+        let at_zero = plan(Some((0.0, 0.0)));
+        assert_eq!(
+            [at_zero[1].local, at_zero[2].local],
+            [(-10_000.0, -10_000.0); 2],
+            "a macOS 27+ window at (0, 0) still gets the window-local primer stamp"
         );
     }
 
     #[test]
     fn background_drag_plan_keeps_one_drag_for_zero_steps() {
-        let plan = background_drag_plan((0.0, 0.0), (10.0, 0.0), 0, 0, (0.0, 0.0));
+        let plan = background_drag_plan((0.0, 0.0), (10.0, 0.0), 0, 0, None);
         let drags: Vec<_> = plan
             .iter()
             .filter(|step| step.kind == PointerKind::Dragged)

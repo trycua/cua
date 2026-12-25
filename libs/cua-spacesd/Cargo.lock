@@ -1625,7 +1625,7 @@ dependencies = [
 
 [[package]]
 name = "cua-relay"
-version = "0.23.1"
+version = "0.23.2"
 dependencies = [
  "axum 0.8.9",
  "base64 0.22.1",
@@ -1689,7 +1689,7 @@ dependencies = [
 
 [[package]]
 name = "cua-spacesd"
-version = "0.23.1"
+version = "0.23.2"
 dependencies = [
  "axum 0.7.9",
  "bytes",
@@ -1773,7 +1773,7 @@ dependencies = [
 
 [[package]]
 name = "cua-spacesd-desktop"
-version = "0.23.1"
+version = "0.23.2"
 dependencies = [
  "async-trait",
  "axum 0.8.9",
@@ -1822,7 +1822,7 @@ dependencies = [
 
 [[package]]
 name = "cua-spacesd-doctor"
-version = "0.23.1"
+version = "0.23.2"
 dependencies = [
  "bytes",
  "cua-hotspot",
@@ -1864,7 +1864,7 @@ dependencies = [
 
 [[package]]
 name = "cua-spacesd-provider-api"
-version = "0.23.1"
+version = "0.23.2"
 dependencies = [
  "cua-media-protocol",
  "serde_json",
@@ -1873,7 +1873,7 @@ dependencies = [
 
 [[package]]
 name = "cua-spacesd-server"
-version = "0.23.1"
+version = "0.23.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1941,7 +1941,7 @@ dependencies = [
 
 [[package]]
 name = "cua-spacesd-session"
-version = "0.23.1"
+version = "0.23.2"
 dependencies = [
  "cua-media-codec",
  "cua-media-protocol",
@@ -1958,7 +1958,7 @@ dependencies = [
 
 [[package]]
 name = "cua-spacesd-socks"
-version = "0.23.1"
+version = "0.23.2"
 dependencies = [
  "cua-hotspot",
  "futures-util",
@@ -1968,14 +1968,14 @@ dependencies = [
 
 [[package]]
 name = "cua-spacesd-supervise"
-version = "0.23.1"
+version = "0.23.2"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "cua-spacesd-teleport"
-version = "0.23.1"
+version = "0.23.2"
 dependencies = [
  "cua-chromium-storage",
  "cua-teleport-bundle",
@@ -1992,7 +1992,7 @@ dependencies = [
 
 [[package]]
 name = "cua-spacesd-test-apps"
-version = "0.23.1"
+version = "0.23.2"
 dependencies = [
  "libc",
  "libloading",

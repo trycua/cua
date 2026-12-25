@@ -182,10 +182,6 @@ pub(crate) fn overlay_window_id() -> Option<u32> {
 /// The layer update reaches WindowServer asynchronously, so a frame that just
 /// cleared is still treated as visible this long.
 const OVERLAY_CLEAR_GRACE: Duration = Duration::from_millis(250);
-/// Cursor art and click effects fit within this many points of the anchor.
-const CURSOR_TILE_MARGIN: f64 = 64.0;
-/// The session badge's glow reaches this far past its pill.
-const BADGE_GLOW_PAD: f64 = cursor_overlay::session_badge_extents().above as f64;
 
 /// Whether overlay pixels may be on screen right now: a cursor, its session
 /// pill, a fade, or a focus rect. Desktop captures only need to exclude the
@@ -244,85 +240,22 @@ fn paint_surface<'a>(
     }
 }
 
-fn single_cursor_raw_bounds(rs: &RenderState, geometry: SurfaceGeometry) -> Option<[f64; 4]> {
-    let core = &rs.core;
-    if !finite_position(core.pos) || !core.is_revealed() || core.pinned_target_off_workspace {
-        return None;
-    }
-    let mut bounds: Option<[f64; 4]> = None;
-    let mut add = |[x0, y0, x1, y1]: [f64; 4]| {
-        if ![x0, y0, x1, y1].iter().all(|v| v.is_finite()) {
-            return;
-        }
-        bounds = Some(match bounds {
-            None => [x0, y0, x1, y1],
-            Some([a, b, c, d]) => [a.min(x0), b.min(y0), c.max(x1), d.max(y1)],
-        });
-    };
-    let f = geometry.frame;
-    let (ox, oy, w, h) = (f.x, f.y, f.width, f.height);
-    let scale = geometry.scale.max(1.0);
-    if let Some([x, y, bw, bh]) = core.theme_bounds() {
-        add([x, y, x + bw, y + bh]);
-    }
-    add([
-        core.pos.0 - CURSOR_TILE_MARGIN,
-        core.pos.1 - CURSOR_TILE_MARGIN,
-        core.pos.0 + CURSOR_TILE_MARGIN,
-        core.pos.1 + CURSOR_TILE_MARGIN,
-    ]);
-    // The badge is clamped into the screen, so near an edge it shifts
-    // away from the cursor.
-    if contains(f, core.pos) {
-        if let Some(layout) = cursor_overlay::session_badge_layout(core.session_badge_input(
-            (
-                ((core.pos.0 - ox) * scale) as f32,
-                ((core.pos.1 - oy) * scale) as f32,
-            ),
-            scale as f32,
-            Some(((w * scale) as f32, (h * scale) as f32)),
-        )) {
-            let rect = layout.rect;
-            add([
-                ox + f64::from(rect.left()) / scale - BADGE_GLOW_PAD,
-                oy + f64::from(rect.top()) / scale - BADGE_GLOW_PAD,
-                ox + f64::from(rect.right()) / scale + BADGE_GLOW_PAD,
-                oy + f64::from(rect.bottom()) / scale + BADGE_GLOW_PAD,
-            ]);
-        }
-    }
-    if let Some([x, y, ew, eh]) = core.effect_bounds() {
-        add([x, y, x + ew, y + eh]);
-    }
-    bounds
+fn single_cursor_raw_bounds(rs: &RenderState, geometry: SurfaceGeometry) -> Option<ScreenFrame> {
+    let frame = geometry.frame;
+    rs.core
+        .paint_bounds(frame, geometry.scale, contains(frame, rs.core.pos))
 }
 
-fn rects_intersect([ax0, ay0, ax1, ay1]: [f64; 4], [bx0, by0, bx1, by1]: [f64; 4]) -> bool {
-    ax0 < bx1 && ax1 > bx0 && ay0 < by1 && ay1 > by0
+fn rects_intersect(a: ScreenFrame, b: ScreenFrame) -> bool {
+    a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y
 }
 
 fn cursor_paint_bounds<'a>(
     cursors: impl Iterator<Item = &'a RenderState>,
     geometry: SurfaceGeometry,
-) -> Option<[f64; 4]> {
-    let mut bounds: Option<[f64; 4]> = None;
-    for rs in cursors {
-        let Some([x0, y0, x1, y1]) = single_cursor_raw_bounds(rs, geometry) else {
-            continue;
-        };
-        bounds = Some(match bounds {
-            None => [x0, y0, x1, y1],
-            Some([a, b, c, d]) => [a.min(x0), b.min(y0), c.max(x1), d.max(y1)],
-        });
-    }
-    let f = geometry.frame;
-    let (ox, oy, w, h) = (f.x, f.y, f.width, f.height);
-    let [x0, y0, x1, y1] = bounds?;
-    let left = x0.floor().clamp(ox, ox + w);
-    let top = y0.floor().clamp(oy, oy + h);
-    let right = x1.ceil().clamp(ox, ox + w);
-    let bottom = y1.ceil().clamp(oy, oy + h);
-    (right > left && bottom > top).then_some([left, top, right, bottom])
+) -> Option<ScreenFrame> {
+    ScreenFrame::union(cursors.filter_map(|rs| single_cursor_raw_bounds(rs, geometry)))?
+        .round_out_within(geometry.frame)
 }
 
 fn tile_has_pixels(tile: &PaintTile) -> bool {
@@ -351,26 +284,26 @@ fn paint_tile_for(map: &RenderMap, geometry: SurfaceGeometry) -> Option<PaintTil
 fn rasterize_tile<'a>(
     cursors: impl Iterator<Item = &'a RenderState>,
     geometry: SurfaceGeometry,
-    [left, top, right, bottom]: [f64; 4],
+    bounds: ScreenFrame,
 ) -> Option<PaintTile> {
     let scale = geometry.scale.max(1.0);
     let mut pixmap = tiny_skia::Pixmap::new(
-        ((right - left) * scale).ceil() as u32,
-        ((bottom - top) * scale).ceil() as u32,
+        (bounds.width * scale).ceil() as u32,
+        (bounds.height * scale).ceil() as u32,
     )?;
     paint_surface(
         &mut pixmap,
         cursors,
-        (left, top),
+        (bounds.x, bounds.y),
         scale as f32,
         geometry.frame,
     );
     Some(PaintTile {
         frame: [
-            left - geometry.frame.x,
-            top - geometry.frame.y,
-            right - left,
-            bottom - top,
+            bounds.x - geometry.frame.x,
+            bounds.y - geometry.frame.y,
+            bounds.width,
+            bounds.height,
         ],
         scale,
         pixmap,
@@ -742,13 +675,12 @@ struct SurfaceFrameKey {
 fn surface_frame_key<'a>(
     cursors: impl Iterator<Item = &'a RenderState>,
     geometry: SurfaceGeometry,
-    bounds: [f64; 4],
+    bounds: ScreenFrame,
 ) -> Option<SurfaceFrameKey> {
     let scale = geometry.scale.max(1.0);
     let f = geometry.frame;
-    let [left, top, right, bottom] = bounds;
-    let pm_w = ((right - left) * scale).ceil() as f32;
-    let pm_h = ((bottom - top) * scale).ceil() as f32;
+    let pm_w = (bounds.width * scale).ceil() as f32;
+    let pm_h = (bounds.height * scale).ceil() as f32;
     let mut keys = Vec::new();
     for rs in cursors {
         let core = &rs.core;
@@ -779,8 +711,8 @@ fn surface_frame_key<'a>(
             Some(anim.canonical_frame_index(idx))
         });
         let badge = if contains(f, core.pos) {
-            let px = ((core.pos.0 - left) * scale) as f32;
-            let py = ((core.pos.1 - top) * scale) as f32;
+            let px = ((core.pos.0 - bounds.x) * scale) as f32;
+            let py = ((core.pos.1 - bounds.y) * scale) as f32;
             let input = core.session_badge_input((px, py), scale as f32, Some((pm_w, pm_h)));
             let label_alpha = input.label_alpha.clamp(0.0, 1.0);
             let chip_alpha = input.chip_alpha.clamp(0.0, 1.0);
@@ -815,10 +747,10 @@ fn surface_frame_key<'a>(
         display_origin: [f64_bits(f.x), f64_bits(f.y)],
         scale: f64_bits(scale),
         bounds: [
-            f64_bits(left),
-            f64_bits(top),
-            f64_bits(right),
-            f64_bits(bottom),
+            f64_bits(bounds.x),
+            f64_bits(bounds.y),
+            f64_bits(bounds.width),
+            f64_bits(bounds.height),
         ],
         cursors: keys,
     })
@@ -2064,6 +1996,7 @@ fn pixmap_to_cgimage(pixmap: tiny_skia::Pixmap) -> Option<RetainedCgImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cursor_overlay::render_state::CURSOR_PAINT_MARGIN;
 
     /// A raised target window must get the overlay back above it at once,
     /// even with no pin change and a parked render loop; nothing re-orders
@@ -2113,7 +2046,7 @@ mod tests {
         SurfaceGeometry::new(ScreenFrame::new(0.0, 0.0, width, height), scale)
     }
 
-    fn bounds(map: &RenderMap, main: SurfaceGeometry) -> Option<[f64; 4]> {
+    fn bounds(map: &RenderMap, main: SurfaceGeometry) -> Option<ScreenFrame> {
         cursor_paint_bounds(map.cursors.values(), main)
     }
 
@@ -2643,7 +2576,7 @@ mod tests {
         let mut map = empty_map();
         placed(&mut map, "sessA");
         let mut paints_from_outside = false;
-        for d in 1..CURSOR_TILE_MARGIN as i32 {
+        for d in 1..CURSOR_PAINT_MARGIN as i32 {
             let d = f64::from(d);
             for pos in [
                 (-d, 150.0),
@@ -2839,7 +2772,7 @@ mod tests {
         let main = main_display(1440.0, 900.0, 2.0);
         placed(&mut map, "sessA").core.pos = (400.0, 300.0);
         let default_bounds = bounds(&map, main).expect("default tile");
-        assert_ne!(default_bounds, [0.0, 0.0, 1440.0, 900.0]);
+        assert_ne!(default_bounds, main.frame);
 
         // A renamed copy of `cua.default` gets the exact same tight tile.
         let mut renamed = (*cursor_overlay::embedded_default_theme()).clone();
@@ -2869,11 +2802,13 @@ mod tests {
         core.theme = Some(oversized);
         let expanded = bounds(&map, main).expect("oversized tile");
         assert!(
-            expanded[2] > 180.0 + CURSOR_TILE_MARGIN,
+            expanded.x + expanded.width > 180.0 + CURSOR_PAINT_MARGIN,
             "expanded right edge {expanded:?} must exceed default margin"
         );
         assert!(
-            expanded[2] < 600.0 && expanded[1] > 0.0 && expanded[3] < 400.0,
+            expanded.x + expanded.width < 600.0
+                && expanded.y > 0.0
+                && expanded.y + expanded.height < 400.0,
             "expanded tile {expanded:?} must stay smaller than the full display"
         );
         assert_tile_matches_full_screen(&map, main);

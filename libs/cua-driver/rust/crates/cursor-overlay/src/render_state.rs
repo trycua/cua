@@ -39,10 +39,15 @@ use crate::cursor_pose::FloatOffset;
 use crate::trajectory::{plan_move, MoveRequest, Pt, Trajectory};
 use crate::{
     BadgeMode, CompiledTheme, CursorAction, CursorConfig, CursorOptions, CursorVisualState,
-    DeliveryModifier, MotionConfig, OverlayCommand, SessionBadgeInput, TargetModifier,
+    DeliveryModifier, MotionConfig, OverlayCommand, ScreenFrame, SessionBadgeInput, TargetModifier,
 };
 use cua_driver_core::agent_cursor::{AgentCursorVisibility, AGENT_CURSOR_HIDDEN_ALPHA};
 use std::sync::Arc;
+
+/// Cursor art and click effects fit within this many points of the anchor.
+pub const CURSOR_PAINT_MARGIN: f64 = 64.0;
+/// The session badge's glow reaches this far past its pill.
+const BADGE_GLOW_PAD: f64 = crate::session_badge_extents().above as f64;
 
 pub const SESSION_BADGE_HOLD_SECS: f64 = 2.0;
 pub const SESSION_BADGE_FADE_SECS: f64 = 0.4;
@@ -390,6 +395,66 @@ impl RenderStateCore {
             add(ripple.x - r, ripple.y - r, ripple.x + r, ripple.y + r);
         }
         bounds.map(|[x0, y0, x1, y1]| [x0, y0, x1 - x0, y1 - y0])
+    }
+
+    /// Global logical bounds of everything painted this frame on the surface
+    /// covering `frame`, neither rounded nor clipped to it. `None` when the
+    /// cursor paints nothing. The badge is clamped into `frame`, so near an
+    /// edge it shifts away from the cursor.
+    pub fn paint_bounds(
+        &self,
+        frame: ScreenFrame,
+        scale: f64,
+        show_badge: bool,
+    ) -> Option<ScreenFrame> {
+        let (x, y) = self.pos;
+        if !x.is_finite()
+            || !y.is_finite()
+            || !self.is_revealed()
+            || self.pinned_target_off_workspace
+        {
+            return None;
+        }
+        let scale = scale.max(1.0);
+        let badge = show_badge
+            .then(|| {
+                crate::session_badge_layout(self.session_badge_input(
+                    (
+                        ((x - frame.x) * scale) as f32,
+                        ((y - frame.y) * scale) as f32,
+                    ),
+                    scale as f32,
+                    Some(((frame.width * scale) as f32, (frame.height * scale) as f32)),
+                ))
+            })
+            .flatten()
+            .map(|layout| {
+                let rect = layout.rect;
+                [
+                    frame.x + f64::from(rect.left()) / scale - BADGE_GLOW_PAD,
+                    frame.y + f64::from(rect.top()) / scale - BADGE_GLOW_PAD,
+                    f64::from(rect.width()) / scale + 2.0 * BADGE_GLOW_PAD,
+                    f64::from(rect.height()) / scale + 2.0 * BADGE_GLOW_PAD,
+                ]
+            });
+        let around = [
+            x - CURSOR_PAINT_MARGIN,
+            y - CURSOR_PAINT_MARGIN,
+            2.0 * CURSOR_PAINT_MARGIN,
+            2.0 * CURSOR_PAINT_MARGIN,
+        ];
+        ScreenFrame::union(
+            [
+                Some(around),
+                badge,
+                self.theme_bounds(),
+                self.effect_bounds(),
+            ]
+            .into_iter()
+            .flatten()
+            .filter(|rect| rect.iter().all(|v| v.is_finite()))
+            .map(|[x, y, w, h]| ScreenFrame::new(x, y, w, h)),
+        )
     }
 
     /// Whether a planned move is still travelling (not just fading effects).

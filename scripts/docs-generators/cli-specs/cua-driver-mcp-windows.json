@@ -973,7 +973,7 @@
       "type": "string"
      },
      "key": {
-      "description": "Key name (return, tab, escape, up, down, left, right, space, delete, home, end, pageup, pagedown, f1-f12, letter, digit).",
+      "description": "Key name (return/enter, tab, escape, backspace, up, down, left, right, space, delete, insert, home, end, pageup, pagedown, capslock, numlock, f1-f12, letter, digit).",
       "type": "string"
      },
      "modifiers": {

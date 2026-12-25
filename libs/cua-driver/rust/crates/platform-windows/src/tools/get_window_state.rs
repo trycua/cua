@@ -143,6 +143,22 @@ mod get_window_state_actions_tests {
         assert_eq!(redact_password_value(secret.clone(), Some(false)), secret);
         assert_eq!(redact_password_value(secret.clone(), None), secret);
     }
+
+    #[test]
+    fn uipi_degradation_does_not_recommend_pixel_clicks() {
+        let mut structured = json!({});
+        let refusal = "uia_uipi_blocked: window 0x10 (pid 42) runs at High integrity";
+        apply_uipi_degradation(&mut structured, refusal);
+        assert_eq!(structured["degraded"], true);
+        assert_eq!(structured["degraded_reason"], refusal);
+        assert_eq!(structured["escalation"]["recommended"], "elevate");
+        assert_ne!(structured["escalation"]["recommended"], "px");
+        let reason = structured["escalation"]["reason"].as_str().unwrap();
+        assert!(reason.contains("screenshot"), "{reason}");
+        assert!(reason.contains("elevated"), "{reason}");
+        assert!(reason.contains("non-elevated"), "{reason}");
+        assert!(!reason.contains("act by pixel"), "{reason}");
+    }
 }
 
 /// The UIA walker's own caps, which bound the saved walk defaults.
@@ -187,6 +203,23 @@ async fn read_window<T, I>(
     }
     let (tree, image) = tokio::join!(biased; walk, capture);
     Ok((tree?, image))
+}
+
+/// Mark a `get_window_state` response degraded when UIPI blocks its UIA walk.
+/// Unlike an empty non-AX tree, pixel clicks (`px`) will also be blocked by
+/// UIPI (`PostMessage` / `SendInput`), so direct callers to observe the
+/// screenshot and run Cua Driver elevated (or use a non-elevated instance).
+fn apply_uipi_degradation(structured: &mut serde_json::Value, refusal: &str) {
+    structured["degraded"] = json!(true);
+    structured["degraded_reason"] = json!(refusal);
+    structured["escalation"] = json!({
+        "recommended": "elevate",
+        "reason": "observation-only: UIPI blocks UI Automation and input \
+                   (including pixel clicks, PostMessage, and SendInput) against \
+                   this window at Cua Driver's current integrity level. Observe \
+                   the returned screenshot, run Cua Driver elevated to interact \
+                   with it, or interact with a non-elevated instance of the app."
+    });
 }
 
 impl super::backend::Native {
@@ -478,14 +511,7 @@ impl super::backend::Native {
                     // deliberate move is an element px action — read the screenshot
                     // already in this response and click by pixel (x,y).
                     if let Some(refusal) = uipi_refusal.as_deref() {
-                        structured["degraded"] = json!(true);
-                        structured["degraded_reason"] = json!(refusal);
-                        structured["escalation"] = json!({
-                            "recommended": "px",
-                            "reason": "the window runs above Cua Driver's integrity level; \
-                                       act by pixel (x,y) off the screenshot in this \
-                                       response, or run Cua Driver elevated."
-                        });
+                        apply_uipi_degradation(&mut structured, refusal);
                     } else if is_msaa {
                         structured["degraded"] = json!(true);
                         structured["degraded_reason"] = json!(

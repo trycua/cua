@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.45.10](https://github.com/trycua/cua/compare/cua-spaces-v0.45.9...cua-spaces-v0.45.10) (2026-12-25)
+
+
+### Performance Improvements
+
+* **cua-cli:** stop loading the system certificates in every command ([#10348](https://github.com/trycua/cua/issues/10348)) ([54508c4](https://github.com/trycua/cua/commit/54508c4e2d0f79311071ee10650dddd7c9dc1bcb))
+
 ## [0.45.9](https://github.com/trycua/cua/compare/cua-spaces-v0.45.8...cua-spaces-v0.45.9) (2026-12-25)
 
 

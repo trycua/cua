@@ -1,0 +1,28 @@
+{
+  "arch": "x86_64",
+  "digest": "sha256:793e2860c5b0de4a2aa259f0a46c9bf1778409f43be3d948ecefe92881b50385",
+  "lanes": {
+    "windows": {
+      "counts": {
+        "fail": 0,
+        "pass": 85,
+        "skip": 11,
+        "warn": 0
+      },
+      "date": "2026-12-25T04:48:44Z",
+      "manifest_sha256": "827dd70575fcf3d5720370b9d9069f2bb04a4038fb3703cd3a96c76f2cb0d002",
+      "producer": "cua-spacesd",
+      "report": "ghcr.io/trycua/windows@sha256:46853a02c0139adb43e0da8470b78b41be7f8459950f132d0dc94d8da403bca1",
+      "spacesd_version": "0.23.1",
+      "status": "pass",
+      "strict": true,
+      "workflow_run": "https://github.com/trycua/cua/actions/runs/51719238499"
+    }
+  },
+  "os": "windows",
+  "repo": "ghcr.io/trycua/windows",
+  "schema_version": 1,
+  "status": "pass",
+  "updated": "2026-12-25T04:48:44Z",
+  "variant": "containerdisk"
+}

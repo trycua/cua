@@ -27,6 +27,7 @@ pub(super) struct Binding {
     pub tab_id: String,
     pinned: bool,
     pub last_view: Option<page::LastView>,
+    pub isolated: Option<IsolatedKey>,
 }
 
 #[derive(Deserialize)]
@@ -138,6 +139,34 @@ pub(super) fn error_code(error: &anyhow::Error) -> Option<&str> {
     error.downcast_ref::<Refusal>().map(|e| e.code.as_str())
 }
 
+#[cfg(test)]
+pub(super) fn refusal(code: &str, message: &str) -> anyhow::Error {
+    Refusal {
+        code: code.to_owned(),
+        message: message.to_owned(),
+    }
+    .into()
+}
+
+fn is_stale_error(error: &anyhow::Error) -> bool {
+    matches!(
+        error_code(error),
+        Some("browser_binding_stale" | "browser_tab_not_found" | "browser_wrong_target_refused")
+    )
+}
+
+fn pick_isolated_window_id(windows: &[&Value]) -> Option<u64> {
+    let valid = |w: &&Value| w["window_id"].as_u64().filter(|&id| id > 0);
+    if let [only] = windows {
+        return valid(only);
+    }
+    windows
+        .iter()
+        .filter_map(|w| Some((w["z_index"].as_i64(), valid(w)?)))
+        .max_by_key(|(rank, _)| *rank)
+        .map(|(_, id)| id)
+}
+
 fn accepted(reply: &ToolResult, data: &Value) -> Result<()> {
     if reply.is_error
         || matches!(data["status"].as_str(), Some("refused" | "partial"))
@@ -194,18 +223,116 @@ impl Host<'_> {
         Ok((structured(&reply).unwrap_or_default(), reply))
     }
 
+    async fn send_unbound(
+        &self,
+        driver: &Driver,
+        tool: &str,
+        mut args: Value,
+    ) -> Result<(Value, ToolResult)> {
+        ensure!(
+            self.desktop.lists(tool),
+            "Browser operation disabled by the host"
+        );
+        args["session"] = json!(self.desktop.transport());
+        let reply = invoke(driver, tool, args).await?;
+        Ok((structured(&reply).unwrap_or_default(), reply))
+    }
+
     pub(super) async fn page_call(&self, tool: &str, args: Value) -> Result<(Value, ToolResult)> {
         let (data, reply) = self.send(&self.binding()?.driver, tool, args).await?;
         accepted(&reply, &data)?;
         Ok((data, reply))
     }
 
+    pub(super) async fn internal_view_call(&self, mut args: Value) -> Result<(Value, ToolResult)> {
+        ensure!(
+            self.desktop.lists("browser_cdp"),
+            "Browser operation disabled by the host"
+        );
+        args["session"] = json!(self.desktop.transport());
+        let reply = call_browser_view(&self.binding()?.driver, args).await?;
+        let data = structured(&reply).unwrap_or_default();
+        accepted(&reply, &data)?;
+        Ok((data, reply))
+    }
+
+    fn install_binding(
+        &mut self,
+        driver: Driver,
+        window_id: u64,
+        target_id: String,
+        mut tabs: Vec<Tab>,
+        isolated: Option<IsolatedKey>,
+    ) -> Result<()> {
+        let (tab_id, pinned) =
+            update_tabs(&mut tabs, &[], &mut self.live.browser.next_id, "", false)?;
+        self.live.browser.state = Attachment::Attached(Box::new(Binding {
+            driver,
+            window_id,
+            target_id,
+            tabs,
+            tab_id,
+            pinned,
+            last_view: None,
+            isolated,
+        }));
+        Ok(())
+    }
+
+    fn isolated_key_for_pid(&self, pid: u32) -> Option<IsolatedKey> {
+        self.live
+            .browser
+            .isolated_pids
+            .iter()
+            .find(|(_, &tracked)| tracked == pid)
+            .map(|(key, _)| key.clone())
+    }
+
     // Resolve a single window for the entire batch before dispatching steps.
-    pub(super) async fn attach(&mut self, selector: Option<&request::Selector>) -> Result<()> {
-        let window = match self.live.browser_window(selector).await {
+    pub(super) async fn attach(&mut self, request: &request::Request) -> Result<()> {
+        match &request.profile {
+            request::Profile::IsolatedNew => {
+                return self.attach_isolated(IsolatedKey::Anonymous).await;
+            }
+            request::Profile::IsolatedNamed(name) => {
+                return self.attach_isolated(IsolatedKey::Named(name.clone())).await;
+            }
+            request::Profile::Existing => {}
+        }
+        let selector = request.selector.as_ref();
+        // When the session is already attached to its selected isolated browser
+        // and the caller sent `browser({})` (omitting profile/selector/window),
+        // stay on that isolated browser across turns.
+        if !request.explicit_profile
+            && selector.is_none()
+            && request.window_id.is_none()
+            && self.live.browser.attached().is_some_and(|b| {
+                b.isolated.is_some()
+                    && b.driver.target.verify().is_ok()
+                    && self.live.selected() == Some(b.driver.target.pid)
+            })
+        {
+            match self.refresh_tabs().await {
+                Ok(()) => return Ok(()),
+                Err(e) if is_stale_error(&e) => {
+                    self.live.browser.detach();
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let exclude_pids: Vec<u32> = if request.explicit_profile && selector.is_none() {
+            self.live.browser.isolated_pids.values().copied().collect()
+        } else {
+            Vec::new()
+        };
+        let window = match self
+            .live
+            .browser_window(selector, request.window_id, &exclude_pids)
+            .await
+        {
             Ok(window) => window,
             Err(error) => {
-                if selector.is_none() {
+                if selector.is_none() && request.window_id.is_none() {
                     self.live.browser.detach();
                 }
                 return Err(error);
@@ -224,6 +351,151 @@ impl Host<'_> {
         Ok(())
     }
 
+    async fn try_attach_existing_isolated(&mut self, pid: u32, key: &IsolatedKey) -> Result<bool> {
+        let Ok(data) = self.live.driver.windows_of(pid).await else {
+            return Ok(false);
+        };
+        let Ok(mut map) = crate::live::apps::usable(&data) else {
+            return Ok(false);
+        };
+        let Some(windows) = map.remove(&pid) else {
+            return Ok(false);
+        };
+        let Some(window_id) = pick_isolated_window_id(&windows) else {
+            return Ok(false);
+        };
+        if self.live.bind(pid).await.is_err() {
+            return Ok(false);
+        }
+        let driver = self.live.driver.clone();
+        let (mut state, reply) = self
+            .send(
+                &driver,
+                "get_browser_state",
+                json!({"pid": pid, "window_id": window_id}),
+            )
+            .await?;
+        if accepted(&reply, &state).is_ok() && state["binding_quality"] == "exact" {
+            let target_id = string(&state["target_id"])?.into();
+            let tabs: Vec<Tab> = serde_json::from_value(state["tabs"].take())?;
+            self.install_binding(driver, window_id, target_id, tabs, Some(key.clone()))?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    async fn attach_isolated(&mut self, key: IsolatedKey) -> Result<()> {
+        if self
+            .live
+            .browser
+            .attached()
+            .is_some_and(|b| b.isolated.as_ref() == Some(&key) && b.driver.target.verify().is_ok())
+        {
+            match self.refresh_tabs().await {
+                Ok(()) => return Ok(()),
+                Err(e) if is_stale_error(&e) => {
+                    self.log.push(
+                        "Previous isolated browser binding expired. Reattaching before any steps.",
+                    );
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if let Some(pid) = self.live.browser.isolated_pids.get(&key).copied() {
+            if Target::select(pid).is_ok() && self.try_attach_existing_isolated(pid, &key).await? {
+                return Ok(());
+            }
+            self.live.browser.isolated_pids.remove(&key);
+        }
+        self.live.browser.detach();
+        ensure!(
+            self.desktop.lists("browser_prepare"),
+            "Isolated browser launch is disabled by the host"
+        );
+        let profile = match &key {
+            IsolatedKey::Anonymous => json!({"mode": "isolated_new"}),
+            IsolatedKey::Named(name) => json!({"mode": "isolated_named", "name": name}),
+        };
+        let (mut prep, receipt) = self
+            .send_unbound(
+                &self.live.driver,
+                "browser_prepare",
+                json!({"allow_launch": true, "profile": profile}),
+            )
+            .await?;
+        accepted(&receipt, &prep)?;
+        ensure!(
+            prep["prepared"] == true,
+            "Browser setup unavailable: {}",
+            prep["message"]
+        );
+        let pid = prep["prepared_pid"]
+            .as_u64()
+            .and_then(|p| u32::try_from(p).ok())
+            .filter(|&p| p > 0)
+            .context("Isolated browser returned no process ID")?;
+        self.live.bind(pid).await?;
+        self.live.browser.isolated_pids.insert(key.clone(), pid);
+        let driver = self.live.driver.clone();
+        if let (Some(wid), Some(target_id)) = (
+            prep["window_id"].as_u64().filter(|&id| id > 0),
+            prep["target_id"].as_str().map(str::to_owned),
+        ) {
+            if let Ok(tabs) = serde_json::from_value::<Vec<Tab>>(prep["tabs"].take()) {
+                if !tabs.is_empty() {
+                    return self.install_binding(driver, wid, target_id, tabs, Some(key));
+                }
+            }
+        }
+        let mut window_id = None;
+        for delay in [0, 100, 250, 500, 1000, 1500, 2000] {
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+            if let Ok(data) = driver.windows_of(pid).await {
+                if let Ok(mut map) = crate::live::apps::usable(&data) {
+                    if let Some(windows) = map.remove(&pid) {
+                        window_id = pick_isolated_window_id(&windows);
+                        if window_id.is_some() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let window_id = window_id
+            .context("Isolated browser opened no visible window yet. Retry browser({}).")?;
+        let anchor = json!({"pid": pid, "window_id": window_id});
+        let mut state = Value::Null;
+        let mut reply = None;
+        for delay in [0, 200, 500] {
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+            let (data, res) = self
+                .send(&driver, "get_browser_state", anchor.clone())
+                .await?;
+            let retryable = matches!(
+                data["refusal"]["code"].as_str(),
+                Some("browser_wrong_target_refused")
+            );
+            state = data;
+            reply = Some(res);
+            if !retryable {
+                break;
+            }
+        }
+        let reply = reply.expect("at least one get_browser_state attempt");
+        accepted(&reply, &state)?;
+        ensure!(
+            state["binding_quality"] == "exact",
+            "Cannot prove the browser window. Check apps."
+        );
+        let target_id = string(&state["target_id"])?.into();
+        let tabs: Vec<Tab> = serde_json::from_value(state["tabs"].take())?;
+        self.install_binding(driver, window_id, target_id, tabs, Some(key))
+    }
+
     // Returns whether setup already activated the requested window.
     async fn attach_window(&mut self, window: discovery::Window, explicit: bool) -> Result<bool> {
         if self.live.browser.attached().is_some_and(|b| {
@@ -233,16 +505,7 @@ impl Host<'_> {
         }) {
             match self.refresh_tabs().await {
                 Ok(()) => return Ok(false),
-                Err(e)
-                    if matches!(
-                        error_code(&e),
-                        Some(
-                            "browser_binding_stale"
-                                | "browser_tab_not_found"
-                                | "browser_wrong_target_refused"
-                        )
-                    ) =>
-                {
+                Err(e) if is_stale_error(&e) => {
                     self.log
                         .push("Previous binding expired. Reattaching before any steps.");
                 }
@@ -250,6 +513,7 @@ impl Host<'_> {
             }
         }
         self.live.browser.detach();
+        let isolated = self.isolated_key_for_pid(window.pid);
         let mut driver = self.live.driver.clone();
         if !explicit && self.live.selected() != Some(window.pid) {
             driver.target = Arc::new(Target::select(window.pid)?);
@@ -286,6 +550,16 @@ impl Host<'_> {
                 prep["prepared_pid"].is_null() || prep["prepared_pid"] == window.pid,
                 "Browser process changed during setup. Check apps."
             );
+            let same_window = prep["window_id"].is_null() || prep["window_id"] == window.id;
+            if same_window && prep["target_id"].is_string() && prep["tabs"].is_array() {
+                if let Ok(tabs) = serde_json::from_value::<Vec<Tab>>(prep["tabs"].take()) {
+                    if !tabs.is_empty() {
+                        let target_id = string(&prep["target_id"])?.into();
+                        self.install_binding(driver, window.id, target_id, tabs, isolated)?;
+                        return Ok(focused_for_prompt);
+                    }
+                }
+            }
             (data, reply) = self.send(&driver, "get_browser_state", anchor).await?;
         }
         accepted(&reply, &data)?;
@@ -293,18 +567,9 @@ impl Host<'_> {
             data["binding_quality"] == "exact",
             "Cannot prove the browser window. Check apps."
         );
-        let mut tabs: Vec<Tab> = serde_json::from_value(data["tabs"].take())?;
-        let (tab_id, pinned) =
-            update_tabs(&mut tabs, &[], &mut self.live.browser.next_id, "", false)?;
-        self.live.browser.state = Attachment::Attached(Box::new(Binding {
-            driver,
-            window_id: window.id,
-            target_id: string(&data["target_id"])?.into(),
-            tabs,
-            tab_id,
-            pinned,
-            last_view: None,
-        }));
+        let tabs: Vec<Tab> = serde_json::from_value(data["tabs"].take())?;
+        let target_id = string(&data["target_id"])?.into();
+        self.install_binding(driver, window.id, target_id, tabs, isolated)?;
         Ok(focused_for_prompt)
     }
 

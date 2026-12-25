@@ -177,10 +177,16 @@ pub fn owned_by(_pid: u32, _window: u64) -> bool {
     false
 }
 
-/// Only classify a visible process. Listing windows must never connect to
-/// a debugger, enumerate private tabs or initiate browser approval.
-pub async fn browser(pid: u32) -> Option<cua_driver_core::browser::BrowserClassification> {
-    use cua_driver_core::browser::BrowserPlatform;
+/// Only classify a visible process and resolve its profile path from process
+/// metadata. Never connects to a debugger, reads a profile, enumerates private
+/// tabs, or initiates browser approval.
+pub async fn browser_info(
+    pid: u32,
+) -> Option<(
+    cua_driver_core::browser::BrowserClassification,
+    Option<std::path::PathBuf>,
+)> {
+    use cua_driver_core::browser::{profile_directory, BrowserPlatform};
     #[cfg(target_os = "linux")]
     use platform_linux::browser_platform::LinuxBrowserPlatform as Platform;
     #[cfg(target_os = "macos")]
@@ -188,5 +194,13 @@ pub async fn browser(pid: u32) -> Option<cua_driver_core::browser::BrowserClassi
     #[cfg(target_os = "windows")]
     use platform_windows::browser_platform::WindowsBrowserPlatform as Platform;
     let process = Platform.process(i64::from(pid)).await.ok()?;
-    Some(process.classification).filter(|c| c.is_browser())
+    if !process.classification.is_browser() {
+        return None;
+    }
+    let profile = profile_directory(&Platform, &process);
+    Some((process.classification, profile))
+}
+
+pub async fn browser(pid: u32) -> Option<cua_driver_core::browser::BrowserClassification> {
+    browser_info(pid).await.map(|(class, _)| class)
 }

@@ -117,6 +117,33 @@ async fn call(driver: &Driver, name: &str, args: Value) -> Result<ToolResult> {
     result
 }
 
+/// Trusted internal `browser_cdp` read for packed `browser`'s pinned read-only
+/// `view.js` snapshot. All caller-supplied steps must use [`call`].
+async fn call_browser_view(driver: &Driver, mut args: Value) -> Result<ToolResult> {
+    driver.target.verify()?;
+    use cua_driver_core::desktop_state::DesktopMode;
+    let mode = if driver.foreground {
+        DesktopMode::Foreground
+    } else {
+        DesktopMode::Background
+    };
+    let result = mode
+        .scope(async {
+            let transport = driver
+                .transport
+                .as_deref()
+                .context("internal browser view requires a desktop transport session")?;
+            scope_label(&mut args, &driver.scope, transport);
+            crate::proxy::stamp_direct_session_identity(&mut args, transport);
+            Box::pin(driver.sdk.call_browser_view_from_trusted_adapter(args))
+                .await
+                .map_err(anyhow::Error::from)
+        })
+        .await;
+    driver.target.verify()?;
+    result
+}
+
 fn structured(reply: &ToolResult) -> Result<Value> {
     Ok(serde_json::from_str(
         reply

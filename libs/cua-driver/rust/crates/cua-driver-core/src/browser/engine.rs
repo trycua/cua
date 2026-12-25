@@ -114,11 +114,11 @@ pub(super) enum PrepareAction {
     AttachedExistingProfile,
 }
 
-#[derive(Debug)]
 pub(super) struct Prepared {
     pub action: PrepareAction,
     pub pid: i64,
     pub created_profile: bool,
+    pub target: Option<Arc<Target>>,
 }
 
 #[derive(Debug)]
@@ -289,13 +289,16 @@ impl BrowserEngine {
         }
         let mut executable = None;
         if let Some(pid) = request.pid {
-            let ready = Prepared {
-                action: PrepareAction::AlreadyPrepared,
-                pid,
-                created_profile: false,
-            };
             if self.route(&request.caller, pid).is_some() {
-                return Ok(ready);
+                let target = self
+                    .try_bind_already_prepared(&request.caller, pid, request.window_id)
+                    .await;
+                return Ok(Prepared {
+                    action: PrepareAction::AlreadyPrepared,
+                    pid,
+                    created_profile: false,
+                    target,
+                });
             }
             let process = self.cdp_process(pid).await?;
             if process.classification.process_role == BrowserProcessRole::EmbeddedApplication
@@ -304,7 +307,15 @@ impl BrowserEngine {
                     .await?
                     .is_some()
             {
-                return Ok(ready);
+                let target = self
+                    .try_bind_already_prepared(&request.caller, pid, request.window_id)
+                    .await;
+                return Ok(Prepared {
+                    action: PrepareAction::AlreadyPrepared,
+                    pid,
+                    created_profile: false,
+                    target,
+                });
             }
             executable = self.platform.process_fingerprint(pid).await?.executable;
         }
@@ -316,6 +327,7 @@ impl BrowserEngine {
                  to a running one",
             )
         })?;
+        self.authorize_isolated(&profile)?;
         let executable = executable
             .map(PathBuf::from)
             .or_else(|| {
@@ -343,10 +355,14 @@ impl BrowserEngine {
             Arc::new(conn),
             Some((browser, process)),
         );
+        let target = self
+            .try_bind_after_prepare(&request.caller, pid, None, true)
+            .await;
         Ok(Prepared {
             action: PrepareAction::LaunchedIsolatedBrowser,
             pid,
             created_profile,
+            target,
         })
     }
 
@@ -363,13 +379,14 @@ impl BrowserEngine {
         let ask = self.authorize_existing(pid, window_id)?;
         let process = self.cdp_process(pid).await?;
         self.window(pid, window_id).await?;
-        let attached = Prepared {
-            action: PrepareAction::AttachedExistingProfile,
-            pid,
-            created_profile: false,
-        };
         if self.route(&request.caller, pid).is_some() {
-            return Ok(attached);
+            let target = self.try_bind_ready(&request.caller, pid, window_id).await;
+            return Ok(Prepared {
+                action: PrepareAction::AttachedExistingProfile,
+                pid,
+                created_profile: false,
+                target,
+            });
         }
         let product = process.classification.product_kind;
         let url = match endpoint::discover(self.platform.as_ref(), pid, &process).await {
@@ -410,7 +427,225 @@ impl BrowserEngine {
         let conn = self.connect(&url, limit).await?;
         let access = EndpointAccessClass::ExistingProfileApproved;
         self.add_route(&request.caller, pid, access, url, conn, None);
-        Ok(attached)
+        let target = self.try_bind_ready(&request.caller, pid, window_id).await;
+        Ok(Prepared {
+            action: PrepareAction::AttachedExistingProfile,
+            pid,
+            created_profile: false,
+            target,
+        })
+    }
+
+    fn existing_target(
+        &self,
+        session: &str,
+        pid: i64,
+        window_id: Option<u64>,
+    ) -> Option<Arc<Target>> {
+        let state = self.state.lock().unwrap();
+        let mut matches = state.targets.values().filter(|target| {
+            target.session == session
+                && target.pid == pid
+                && !target.conn.is_closed()
+                && window_id.is_none_or(|id| target.window_id == id)
+        });
+        let first = matches.next()?;
+        matches.next().is_none().then(|| first.clone())
+    }
+
+    fn private_observation_requires_host_consent(mode: PermissionMode) -> bool {
+        crate::authorization::ENFORCEMENT_ADAPTERS
+            .iter()
+            .find(|adapter| adapter.id == "private_observation")
+            .is_some_and(|adapter| {
+                matches!(
+                    adapter.profile_behavior.for_mode(mode),
+                    crate::authorization::ModeBehavior::RequireGrant
+                        | crate::authorization::ModeBehavior::Deny
+                )
+            })
+    }
+
+    fn has_non_manifest_consent_boundary(
+        &self,
+        caller: &Caller,
+        pid: i64,
+        context: Option<&crate::session_authorization::EffectiveAuthorizationContext>,
+    ) -> bool {
+        if self.owns_browser(&caller.session, pid) {
+            return false;
+        }
+        if context.is_some_and(|c| Self::private_observation_requires_host_consent(c.mode())) {
+            return true;
+        }
+        context.and_then(|c| c.capability_manifest()).is_none()
+            && self.broker.provider_id().is_some()
+    }
+
+    async fn can_emit_additive_target(
+        &self,
+        caller: &Caller,
+        pid: i64,
+        window_id: u64,
+        context: Option<&crate::session_authorization::EffectiveAuthorizationContext>,
+    ) -> bool {
+        let args = json!({"pid": pid, "window_id": window_id, "session": caller.session});
+        let Some(context) = context else {
+            return crate::policy::authorize_tool_call("get_browser_state", &args).is_ok();
+        };
+        if crate::authorization::authorize_tool_call_with_context(
+            "get_browser_state",
+            &args,
+            context,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        if let Some(manifest) = context.capability_manifest() {
+            // Match ToolRegistry's private_observation enforcement whenever a
+            // capability manifest is active, including for driver-owned targets.
+            let mut resource = json!({"kind": "window", "pid": pid, "window_id": window_id});
+            if manifest
+                .authorize_protected_resource("private_observation", &resource)
+                .is_err()
+            {
+                if let Ok(fingerprint) = self.platform.process_fingerprint(pid).await {
+                    if fingerprint.pid == pid {
+                        resource["fingerprint"] = json!(fingerprint);
+                    }
+                }
+                if manifest
+                    .authorize_protected_resource("private_observation", &resource)
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    async fn try_bind_already_prepared(
+        &self,
+        caller: &Caller,
+        pid: i64,
+        window_id: Option<u64>,
+    ) -> Option<Arc<Target>> {
+        let context = current_dispatch_authorization_context();
+        if self.has_non_manifest_consent_boundary(caller, pid, context.as_deref()) {
+            // An embedding host gates private window observation on
+            // `get_browser_state`; only echo an already-bound target here,
+            // gated on the same `get_browser_state` policy and manifest checks.
+            let target = self.existing_target(&caller.session, pid, window_id)?;
+            return self
+                .can_emit_additive_target(caller, pid, target.window_id, context.as_deref())
+                .await
+                .then_some(target);
+        }
+        self.try_bind_after_prepare(caller, pid, window_id, false)
+            .await
+    }
+
+    async fn try_bind_after_prepare(
+        &self,
+        caller: &Caller,
+        pid: i64,
+        window_id: Option<u64>,
+        wait_for_window: bool,
+    ) -> Option<Arc<Target>> {
+        let context = current_dispatch_authorization_context();
+        if self.has_non_manifest_consent_boundary(caller, pid, context.as_deref()) {
+            return None;
+        }
+        if context
+            .as_ref()
+            .and_then(|c| c.capability_manifest())
+            .is_some_and(|m| {
+                m.decision("get_browser_state") != crate::session_manifest::ManifestDecision::Allow
+            })
+        {
+            return None;
+        }
+        let resolved = if let Some(id) = window_id {
+            id
+        } else {
+            let delays: &[u64] = if wait_for_window {
+                &[0, 50, 100, 200]
+            } else {
+                &[0]
+            };
+            let mut found = None;
+            for &delay in delays {
+                if delay > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                }
+                if let Ok(windows) = self.platform.windows(pid).await {
+                    if let [only] = windows.as_slice() {
+                        found = Some(only.id);
+                        break;
+                    }
+                    if !windows.is_empty() {
+                        return None;
+                    }
+                }
+            }
+            found?
+        };
+        self.try_bind_ready(caller, pid, resolved).await
+    }
+
+    /// Best-effort exact bind emitted alongside `browser_prepare` once ready.
+    /// Never probes tab visibility (avoiding unexpected extra CDP attaches for
+    /// callers that follow up with `get_browser_state`) and never weakens
+    /// `get_browser_state` manifest, policy, or host consent gates.
+    async fn try_bind_ready(
+        &self,
+        caller: &Caller,
+        pid: i64,
+        window_id: u64,
+    ) -> Option<Arc<Target>> {
+        let context = current_dispatch_authorization_context();
+        if self.has_non_manifest_consent_boundary(caller, pid, context.as_deref()) {
+            return None;
+        }
+        if !self
+            .can_emit_additive_target(caller, pid, window_id, context.as_deref())
+            .await
+        {
+            return None;
+        }
+        self.bind_inner(caller, pid, window_id, None, false)
+            .await
+            .ok()
+    }
+
+    /// Whether the active capability manifest permits launching an isolated
+    /// browser with `profile` (defense in depth alongside `ToolRegistry`).
+    fn authorize_isolated(&self, profile: &IsolatedProfile) -> Result<(), BrowserRefusal> {
+        let Some(context) = current_dispatch_authorization_context() else {
+            return Ok(());
+        };
+        let refuse = |message| BrowserRefusal::new(Code::BrowserConsentRequired, message);
+        let manifest = match context.capability_manifest() {
+            Some(manifest) => manifest,
+            None if context.mode() == PermissionMode::Bounded => {
+                return Err(refuse(
+                    "bounded mode needs an approved capability manifest".to_owned(),
+                ));
+            }
+            None => return Ok(()),
+        };
+        let mode = match profile {
+            IsolatedProfile::IsolatedNew => "isolated_new",
+            IsolatedProfile::IsolatedNamed { .. } => "isolated_named",
+        };
+        manifest
+            .authorize_call(
+                "browser_prepare",
+                &json!({"allow_launch": true, "profile": {"mode": mode}}),
+            )
+            .map_err(refuse)
     }
 
     /// Whether the runtime lets this session use a person's own profile.
@@ -556,6 +791,22 @@ impl BrowserEngine {
         window_id: u64,
         refresh: Option<&str>,
     ) -> Result<Arc<Target>, BrowserRefusal> {
+        let allow_visibility_probe = current_dispatch_authorization_context()
+            .as_ref()
+            .and_then(|c| c.capability_manifest())
+            .is_none();
+        self.bind_inner(caller, pid, window_id, refresh, allow_visibility_probe)
+            .await
+    }
+
+    async fn bind_inner(
+        &self,
+        caller: &Caller,
+        pid: i64,
+        window_id: u64,
+        refresh: Option<&str>,
+        allow_visibility_probe: bool,
+    ) -> Result<Arc<Target>, BrowserRefusal> {
         if let Some(id) = refresh {
             let target = self.target(&caller.session, id)?;
             if (target.pid, target.window_id) != (pid, window_id) {
@@ -581,10 +832,6 @@ impl BrowserEngine {
                 attached.ok_or_else(|| embedded_app_closed(&caller.session, pid))?
             }
         };
-        let allow_visibility_probe = current_dispatch_authorization_context()
-            .as_ref()
-            .and_then(|c| c.capability_manifest())
-            .is_none();
         let (pages, active) = resolve_pages(&conn, &native, alone, allow_visibility_probe).await?;
         let mut state = self.state.lock().unwrap();
         let previous = state.targets.values().find(|target| {

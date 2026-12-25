@@ -69,14 +69,23 @@ fn profile_root() -> Option<PathBuf> {
         .map(|state| state.join("cua-driver/browser-profiles"));
 }
 
+/// Whether `name` is a valid path-safe isolated profile identifier (1-64 ASCII
+/// letters, digits, `'-'`, or `'_'`).
+pub fn is_valid_isolated_profile_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
 impl IsolatedProfile {
     /// The profile's directory, which may not exist yet.
     pub(super) fn path(&self) -> Result<PathBuf, BrowserRefusal> {
         let name = match self {
             Self::IsolatedNew => format!("isolated-{}", uuid::Uuid::new_v4()),
             Self::IsolatedNamed { name } => {
-                let safe = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_');
-                if name.is_empty() || name.len() > 64 || !name.bytes().all(safe) {
+                if !is_valid_isolated_profile_name(name) {
                     return Err(failed(
                         "profile.name must be 1-64 ASCII letters, digits, '-' or '_'",
                     ));

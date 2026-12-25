@@ -1689,6 +1689,33 @@ impl CuaDriver {
         self.invoke(name, arguments).await
     }
 
+    /// Rust-only ingress for packed `browser`'s pinned read-only `view.js`
+    /// snapshot. Only available on the in-process embedded backend; never
+    /// reachable from public SDK callers, the C ABI, or any wire transport.
+    #[doc(hidden)]
+    pub async fn call_browser_view_from_trusted_adapter(
+        &self,
+        arguments: Value,
+    ) -> Result<ToolResult, DriverError> {
+        if !arguments.is_object() {
+            return Err(DriverError::InvalidArguments {
+                tool: "browser_cdp".into(),
+                reason: "arguments must be a JSON object".into(),
+            });
+        }
+        match &self.backend {
+            DriverBackend::Embedded(runtime) => {
+                let raw = runtime
+                    .invoke_browser_view_from_trusted_adapter(arguments)
+                    .await?;
+                normalize_result("browser_cdp", raw)
+            }
+            _ => Err(DriverError::Protocol {
+                reason: "internal browser view is only available on an in-process runtime".into(),
+            }),
+        }
+    }
+
     async fn invoke_typed<T: ToolInput>(
         &self,
         name: &str,

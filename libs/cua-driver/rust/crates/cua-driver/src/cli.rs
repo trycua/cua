@@ -542,6 +542,37 @@ fn mcp_command(
     })
 }
 
+/// Warning emitted when `--foreground` alone forces `direct = true` on macOS.
+fn foreground_direct_warning(
+    macos: bool,
+    foreground: bool,
+    explicit_direct: bool,
+    explicit_live: bool,
+) -> Option<&'static str> {
+    (macos && foreground && !explicit_direct && !explicit_live).then_some(
+        "cua-driver mcp: --foreground forces a direct runtime on macOS (TCC permissions attach to \
+         this host process instead of CuaDriver.app). Use --allow-foreground instead for \
+         daemon-backed prompt focus with CuaDriver.app TCC attribution, or pass --direct \
+         explicitly to silence this warning.",
+    )
+}
+
+fn parse_mcp_command(args: &[String], socket: Option<String>, grants: Vec<String>) -> Command {
+    let command = mcp_command(args, socket, grants).unwrap_or_else(|error| {
+        eprintln!("cua-driver mcp: {error}");
+        exit(64);
+    });
+    if let Some(warning) = foreground_direct_warning(
+        cfg!(target_os = "macos"),
+        args.iter().any(|a| a == "--foreground"),
+        args.iter().any(|a| a == "--direct"),
+        args.iter().any(|a| a == "--live"),
+    ) {
+        eprintln!("{warning}");
+    }
+    command
+}
+
 /// Parse the first non-flag positional argument from argv to determine which
 /// subcommand to run.  Cursor-overlay flags are consumed by `CursorConfig`
 /// independently; we only care about the first non-`--` arg here.
@@ -871,15 +902,9 @@ pub fn parse_command() -> Command {
                 eprintln!("  cua-driver mcp");
                 exit(0);
             }
-            mcp_command(&args, socket.clone(), grants.clone()).unwrap_or_else(|error| {
-                eprintln!("cua-driver mcp: {error}");
-                exit(64);
-            })
+            parse_mcp_command(&args, socket.clone(), grants.clone())
         }
-        Some("mcp") => mcp_command(&args, socket.clone(), grants.clone()).unwrap_or_else(|error| {
-            eprintln!("cua-driver mcp: {error}");
-            exit(64);
-        }),
+        Some("mcp") => parse_mcp_command(&args, socket.clone(), grants.clone()),
         Some("list-tools") => Command::ListTools,
         Some("connect") => Command::Connect {
             clients: flag_values(&args, "--client"),
@@ -6733,6 +6758,20 @@ mod tests {
             assert!(parse(&["mcp", flag, "--allow-foreground"]).is_err());
         }
         assert!(parse(&["mcp", "--image-quality=1", "--image-quality", "95"]).is_err());
+    }
+
+    #[test]
+    fn foreground_direct_warning_targets_macos_implicit_direct_only() {
+        let warning = foreground_direct_warning(true, true, false, false)
+            .expect("macOS --foreground without --direct/--live must warn");
+        assert!(warning.contains("--allow-foreground"), "{warning}");
+        assert!(warning.contains("CuaDriver.app"), "{warning}");
+        assert!(warning.contains("--direct"), "{warning}");
+        // Non-macOS, missing --foreground, or explicit --direct/--live stay silent.
+        assert_eq!(foreground_direct_warning(false, true, false, false), None);
+        assert_eq!(foreground_direct_warning(true, false, false, false), None);
+        assert_eq!(foreground_direct_warning(true, true, true, false), None);
+        assert_eq!(foreground_direct_warning(true, true, false, true), None);
     }
 
     #[test]

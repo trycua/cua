@@ -1022,6 +1022,17 @@ pub fn authorize_tool_call_with_context(
     args: &Value,
     context: &crate::session_authorization::EffectiveAuthorizationContext,
 ) -> Result<RiskAssessment, crate::policy::AuthorizationError> {
+    authorize_tool_call_with_context_and_internal_view(tool, args, context, false)
+}
+
+/// Internal variant used by [`crate::tool::ToolRegistry`] to forward the
+/// non-spoofable `internal_browser_view` flag from trusted in-process evidence.
+pub(crate) fn authorize_tool_call_with_context_and_internal_view(
+    tool: &str,
+    args: &Value,
+    context: &crate::session_authorization::EffectiveAuthorizationContext,
+    allow_internal_browser_view: bool,
+) -> Result<RiskAssessment, crate::policy::AuthorizationError> {
     enforce_hard_invariants(tool, args)?;
     if context.is_expired() {
         return Err(crate::policy::AuthorizationError::Denied(
@@ -1047,7 +1058,7 @@ pub fn authorize_tool_call_with_context(
             .map_err(crate::policy::AuthorizationError::Denied)?;
         match manifest.decision(tool) {
             crate::session_manifest::ManifestDecision::Allow => manifest
-                .authorize_call(tool, args)
+                .authorize_call_with_internal_view(tool, args, allow_internal_browser_view)
                 .map_err(crate::policy::AuthorizationError::Denied)?,
             crate::session_manifest::ManifestDecision::Deny
             | crate::session_manifest::ManifestDecision::Ask => {

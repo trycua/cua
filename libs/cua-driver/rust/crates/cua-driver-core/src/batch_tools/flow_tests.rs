@@ -46,7 +46,8 @@ struct Ui {
 
 impl Ui {
     fn elements(&mut self, window_id: u64) -> Vec<(&'static str, String, Option<String>)> {
-        if window_id == 9 {
+        // 9 and the ids from 20 up are windows without an "Email" field.
+        if window_id == 9 || window_id >= 20 {
             return vec![("AXButton", "Done".into(), None)];
         }
         if window_id == 11 {
@@ -414,6 +415,44 @@ async fn an_element_in_two_windows_of_the_app_is_refused_until_one_is_named() {
     );
     let target = &result.structured_content.unwrap()["steps"][0]["target"]["window"];
     assert_eq!(target["title"], "Scratch");
+}
+
+#[tokio::test]
+async fn every_window_of_the_app_is_searched_however_many_are_open() {
+    let harness = Harness::new();
+    let mut windows = vec![
+        demo_window(42, 7, "Main", 1, true),
+        demo_window(43, 11, "Scratch", 9, true),
+    ];
+    windows.extend((20..26).map(|id| demo_window(42, id, "Other", id as i64 - 18, true)));
+    harness.ui.lock().unwrap().custom_windows = Some(windows);
+
+    // The bottom window also holds the element, so the top one is refused.
+    let result = harness
+        .run(json!({"steps": [
+            {"set_value": {"app": "Demo", "role": "textfield", "name": "Email", "value": "ada"}}
+        ]}))
+        .await;
+    assert_eq!(
+        result.structured_content.as_ref().unwrap()["steps"][0]["code"],
+        "ambiguous_window",
+        "{}",
+        text(&result)
+    );
+    assert!(harness.calls("set_value").is_empty(), "nothing typed");
+
+    // An element only the bottom window holds is found, and is not "gone".
+    let result = harness
+        .run(json!({"steps": [{"click": {"app": "Demo", "role": "button", "name": "Next"}}]}))
+        .await;
+    assert_ne!(result.is_error, Some(true), "{}", text(&result));
+    assert_eq!(harness.calls("click")[0]["window_id"], 7);
+    let result = harness
+        .run(json!({"app": "Demo", "steps": [
+            {"expect": [{"role": "button", "name": "Back", "gone": true, "timeout_ms": 0}]}
+        ]}))
+        .await;
+    assert_eq!(result.is_error, Some(true), "{}", text(&result));
 }
 
 #[tokio::test]

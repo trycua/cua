@@ -64,8 +64,6 @@ const EARLY_RETRY_PAUSES: [Duration; 3] = [
     Duration::from_millis(60),
 ];
 const CANDIDATES_SHOWN: usize = 5;
-/// Most windows of one app a lookup reads per poll.
-const MAX_WINDOWS_SEARCHED: usize = 4;
 
 /// Which window a step or check addresses.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -763,20 +761,19 @@ impl<'a> Locator<'a> {
     /// The windows a lookup searches, best first. An exact pid/window_id is
     /// the only one; otherwise the app's on-screen windows in stacking
     /// order, so an element in a dialog on top is found first and one in
-    /// the main window is still found when a transient popup is on top.
+    /// the main window is still found when a transient popup is on top. No
+    /// window is left out: an unread one could hold a second match.
     pub async fn search_windows(&self, spec: &WindowSpec) -> Result<Vec<Window>, Miss> {
         if spec.exact().is_some() {
             return Ok(vec![self.window(spec).await?]);
         }
         let windows = self.listed_windows(spec).await?;
         let on_screen: Vec<Window> = windows.iter().filter(|w| w.on_screen).cloned().collect();
-        let mut pool = if on_screen.is_empty() {
+        Ok(if on_screen.is_empty() {
             windows
         } else {
             on_screen
-        };
-        pool.truncate(MAX_WINDOWS_SEARCHED);
-        Ok(pool)
+        })
     }
 
     /// Pids of running apps whose name or bundle id matches.

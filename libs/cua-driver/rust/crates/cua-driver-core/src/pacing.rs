@@ -62,6 +62,18 @@ macro_rules! once {
     };
 }
 
+/// The gap [`MOUSE_PRIMER_ENV`] or [`CLICK_GAP_ENV`] asks for when the target is
+/// confirmed ready: the host's own value if it set one, otherwise none.
+pub fn confirmed_mouse_gap(name: &str) -> Duration {
+    confirmed_mouse_gap_from_raw(std::env::var(name).ok().as_deref())
+}
+
+fn confirmed_mouse_gap_from_raw(raw: Option<&str>) -> Duration {
+    parse_ms(raw).map_or(Duration::ZERO, |gap| {
+        gap.clamp(MIN_MOUSE_GAP, MAX_MOUSE_GAP)
+    })
+}
+
 // Keep independent caches. A protected click and a foreground click can
 // run in either order in the same host. Explicit host timings win in both.
 fn mouse_timing(
@@ -148,6 +160,39 @@ pub fn poll_until<T>(
         }
         std::thread::sleep(poll.min(left));
     }
+}
+
+/// Host opt-out: `CUA_DRIVER_INPUT_PACING=fixed` sleeps every wait of
+/// [`confirm_within`] in full, as if no state could ever be confirmed.
+pub const FIXED_WAITS_ENV: &str = "CUA_DRIVER_INPUT_PACING";
+
+fn fixed_waits_from_raw(raw: Option<&str>) -> bool {
+    raw.is_some_and(|value| value.trim().eq_ignore_ascii_case("fixed"))
+}
+
+/// Whether the host asked for the fixed waits (see [`FIXED_WAITS_ENV`]).
+pub fn fixed_waits() -> bool {
+    static FIXED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FIXED.get_or_init(|| fixed_waits_from_raw(std::env::var(FIXED_WAITS_ENV).ok().as_deref()))
+}
+
+/// Gap between two reads of [`confirm_within`].
+const CONFIRM_POLL: Duration = Duration::from_millis(1);
+
+/// Block until `ready()` reads true, for at most `cap`. Returns whether it
+/// did. When it never does, the caller has waited the whole `cap`, exactly as
+/// the fixed wait it replaces. Callers pick their event gaps from the answer,
+/// before any event is sent, so falling back never sends an event twice.
+pub fn confirm_within(cap: Duration, ready: impl FnMut() -> bool) -> bool {
+    confirm(fixed_waits(), cap, ready)
+}
+
+fn confirm(fixed: bool, cap: Duration, mut ready: impl FnMut() -> bool) -> bool {
+    if fixed {
+        std::thread::sleep(cap);
+        return false;
+    }
+    poll_until(cap, CONFIRM_POLL, || ready().then_some(())).is_some()
 }
 
 /// Gap between synthesized key events, in milliseconds.
@@ -358,6 +403,36 @@ mod tests {
             MAX_WEBKIT_SETTLE_CAP
         );
         assert_eq!(webkit_settle_cap_from_raw(Some("x")), ms(800));
+    }
+
+    #[test]
+    fn a_confirmed_target_needs_no_gap_unless_the_host_set_one() {
+        assert_eq!(confirmed_mouse_gap_from_raw(None), Duration::ZERO);
+        assert_eq!(confirmed_mouse_gap_from_raw(Some("x")), Duration::ZERO);
+        assert_eq!(confirmed_mouse_gap_from_raw(Some("20")), ms(20));
+        assert_eq!(confirmed_mouse_gap_from_raw(Some("9999")), MAX_MOUSE_GAP);
+    }
+
+    #[test]
+    fn a_state_ends_the_wait_and_its_absence_costs_all_of_it() {
+        let run = |fixed, cap, state: bool| {
+            let started = Instant::now();
+            (confirm(fixed, ms(cap), || state), started.elapsed())
+        };
+        let (confirmed, spent) = run(false, 5000, true);
+        assert!(confirmed && spent < ms(5000));
+        for (fixed, state) in [(false, false), (true, false), (true, true)] {
+            let (confirmed, spent) = run(fixed, 30, state);
+            assert!(!confirmed && spent >= ms(30), "{fixed} {state} {spent:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_word_fixed_asks_for_the_fixed_waits() {
+        assert!(fixed_waits_from_raw(Some(" Fixed\n")));
+        for raw in [None, Some(""), Some("0"), Some("fast")] {
+            assert!(!fixed_waits_from_raw(raw), "{raw:?}");
+        }
     }
 
     /// Fake clock: `sleep` advances it, `ready` flips at `ready_at`.

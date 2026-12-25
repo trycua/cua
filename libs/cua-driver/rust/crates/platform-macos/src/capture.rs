@@ -715,16 +715,46 @@ pub(crate) fn window_display_scale(info: &crate::windows::WindowDescription) -> 
     f64::from(f32::from_bits(identity.point_pixel_scale))
 }
 
-/// A capture plan can supply dimensions for a foreground pointer action
-/// only while the entire live identity still matches. No screen read, AX
-/// query or second window lookup on a warm hit.
-pub(crate) fn cached_window_dimensions(
-    info: &crate::windows::WindowDescription,
-) -> Option<(u32, u32)> {
-    let mode = WindowCaptureMode::Snapshot;
-    let plan = lock_window_plan_cache().get_cloned_at(&(info.window_id, mode), Instant::now())?;
-    (plan.identity == window_capture_identity(info, mode))
-        .then(|| (plan.config.width(), plan.config.height()))
+/// The native pixel size of a window's last capture and the identity that
+/// WindowServer reported for the window both before and after that capture.
+type MeasuredWindowSize = (WindowCaptureIdentity, (u32, u32));
+
+/// The capture size follows from what the identity holds, so an entry has no
+/// expiry: it answers for as long as the window's live identity is the same.
+const MEASURED_SIZE_CAPACITY: usize = 256;
+
+fn lock_measured_sizes() -> std::sync::MutexGuard<'static, TimedCache<u32, MeasuredWindowSize>> {
+    static SIZES: OnceLock<Mutex<TimedCache<u32, MeasuredWindowSize>>> = OnceLock::new();
+    SIZES
+        .get_or_init(|| Mutex::new(TimedCache::new(Duration::MAX, MEASURED_SIZE_CAPACITY)))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn remember_window_size(window_id: u32, identity: WindowCaptureIdentity, size: (u32, u32)) {
+    lock_measured_sizes().insert_at(window_id, (identity, size), Instant::now());
+}
+
+fn remembered_window_size(window_id: u32, identity: WindowCaptureIdentity) -> Option<(u32, u32)> {
+    lock_measured_sizes()
+        .get_cloned_at(&window_id, Instant::now())
+        .filter(|(measured, _)| *measured == identity)
+        .map(|(_, size)| size)
+}
+
+/// The native pixel size that an earlier capture of this window measured, so
+/// that a pointer action needs no capture of its own. `info` is the caller's
+/// fresh WindowServer read.
+///
+/// `None` means "take the capture": the window was never measured, its owner,
+/// frame, layer, visibility or display changed since, or a capture would be
+/// refused now and has to answer with that refusal.
+pub(crate) fn measured_window_size(info: &crate::windows::WindowDescription) -> Option<(u32, u32)> {
+    let identity = window_capture_identity(info, WindowCaptureMode::Snapshot);
+    let size = remembered_window_size(info.window_id, identity)?;
+    (refuse_without_direct_capture_consent().is_ok()
+        && crate::permissions::status::screen_recording_granted())
+    .then_some(size)
 }
 
 const WINDOW_PLAN_CACHE_TTL: Duration = Duration::from_secs(2);
@@ -1449,7 +1479,7 @@ fn capture_snapshot_from_plan_validated(
     deadline: Instant,
 ) -> anyhow::Result<CaptureIdentityValidation> {
     let outcome = capture_window_from_plan_validated(window_id, plan)?;
-    capture_with_transparent_fallback(plan.uses_display_crop, outcome, || {
+    let outcome = capture_with_transparent_fallback(plan.uses_display_crop, outcome, || {
         if remaining_budget(deadline).is_none() {
             anyhow::bail!(
                 "display-cropped capture of window {window_id} was fully transparent; \
@@ -1493,7 +1523,13 @@ fn capture_snapshot_from_plan_validated(
             }
         }
         Ok(fallback_outcome)
-    })
+    })?;
+    if let CaptureIdentityValidation::Matched(image) = &outcome {
+        if let Ok(size) = image.dimensions() {
+            remember_window_size(window_id, plan.identity, size);
+        }
+    }
+    Ok(outcome)
 }
 
 fn evict_window_capture_plan(
@@ -3307,6 +3343,96 @@ mod tests {
         assert!(error.contains("native denied"), "{error}");
         assert!(error.contains("fallback denied"), "{error}");
         assert!(error.contains("skylight denied"), "{error}");
+    }
+
+    #[test]
+    fn a_measured_size_answers_only_for_the_same_window_identity() {
+        use screencapturekit::cg::CGRect;
+        let on = |display_id: u32, scale: f32| WindowDisplayBinding {
+            display_id: Some(display_id),
+            display_frame: Some(RectBits::from_cg_rect(CGRect::new(0., 0., 1512., 982.))),
+            point_pixel_scale: scale_to_bits(scale),
+        };
+        let identity = |pid, layer, visible, frame: CGRect, display| {
+            WindowCaptureIdentity::new(
+                WindowCaptureMode::Snapshot,
+                pid,
+                layer,
+                visible,
+                frame,
+                display,
+            )
+        };
+        let frame = CGRect::new(10., 20., 800., 600.);
+        let measured = identity(42, 0, true, frame, on(1, 2.0));
+        // No real window has these ids, so the shared cache stays undisturbed.
+        let (window, other) = (u32::MAX - 1, u32::MAX - 2);
+        remember_window_size(window, measured, (1600, 1200));
+
+        assert_eq!(remembered_window_size(window, measured), Some((1600, 1200)));
+        assert_eq!(remembered_window_size(other, measured), None);
+        for changed in [
+            identity(43, 0, true, frame, on(1, 2.0)),
+            identity(42, 3, true, frame, on(1, 2.0)),
+            identity(42, 0, false, frame, on(1, 2.0)),
+            identity(42, 0, true, CGRect::new(11., 20., 800., 600.), on(1, 2.0)),
+            identity(42, 0, true, CGRect::new(10., 20., 801., 600.), on(1, 2.0)),
+            identity(42, 0, true, frame, on(2, 2.0)),
+            identity(42, 0, true, frame, on(1, 1.0)),
+        ] {
+            assert_eq!(remembered_window_size(window, changed), None, "{changed:?}");
+        }
+        // A new capture replaces the old size.
+        let resized = identity(42, 0, true, CGRect::new(10., 20., 801., 600.), on(1, 2.0));
+        remember_window_size(window, resized, (1602, 1200));
+        assert_eq!(remembered_window_size(window, resized), Some((1602, 1200)));
+        assert_eq!(remembered_window_size(window, measured), None);
+    }
+
+    #[test]
+    fn a_cache_without_expiry_keeps_old_entries_but_stays_bounded() {
+        let t0 = Instant::now();
+        let day = Duration::from_secs(24 * 60 * 60);
+        let mut cache = TimedCache::new(Duration::MAX, 2);
+        cache.insert_at(1, "first", t0);
+        cache.insert_at(2, "second", t0 + day);
+        assert_eq!(cache.get_cloned_at(&1, t0 + day), Some("first"));
+        cache.insert_at(3, "third", t0 + day);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.get_cloned_at(&1, t0 + day), None);
+    }
+
+    /// Compares the remembered size of every visible window with a new
+    /// capture of it. Sends no input and prints ids and sizes only.
+    #[test]
+    #[ignore = "needs a desktop session and the Screen Recording grant"]
+    fn measured_sizes_match_new_captures() {
+        let mut compared = 0;
+        for window in crate::windows::visible_windows_without_spaces() {
+            let id = window.window_id;
+            if screenshot_window_image(id).is_err() {
+                continue;
+            }
+            let Some(info) = crate::windows::describe_window(id) else {
+                continue;
+            };
+            let Some(size) = measured_window_size(&info) else {
+                eprintln!("window {id}: left to the capture");
+                continue;
+            };
+            lock_window_plan_cache().map.clear();
+            let captured = screenshot_window_image(id)
+                .and_then(|image| image.dimensions())
+                .expect("capture");
+            // A window that moved or resized in between proves nothing.
+            if crate::windows::window_bounds_by_id(id).as_ref() != Some(&info.bounds) {
+                continue;
+            }
+            eprintln!("window {id}: {size:?}");
+            assert_eq!(size, captured, "window {id}");
+            compared += 1;
+        }
+        assert!(compared > 0, "no window could be compared");
     }
 
     #[test]

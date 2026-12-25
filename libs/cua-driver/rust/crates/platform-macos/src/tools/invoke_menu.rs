@@ -1219,6 +1219,7 @@ pub(super) async fn run_in_background(
         MenuRequest::Path => None,
     };
     let outcome = run_admitted(move |admission| {
+        crate::input::order::FAST_CLICK.settle();
         let _key_focus = crate::key_focus_guard::protect(pid);
         let mut menu_left_open = false;
         let scope = if make_key {

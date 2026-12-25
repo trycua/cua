@@ -37,6 +37,7 @@ impl super::backend::Native {
             u32::try_from(height)
                 .map_err(|_| ToolResult::error("Desktop screen height is out of range."))?,
         );
+        crate::input::order::FAST_CLICK.keep_distance();
         let (mut png, overlay) =
             crate::capture::screenshot_display_bytes_excluding_overlay().map_err(capture_failed)?;
         let original = crate::capture::png_dimensions(&png).map_err(capture_failed)?;

@@ -883,6 +883,7 @@ async fn background_keyboard_policy(
     // `super::post_keys_to_window`), so a sibling window is not ambiguous.
     let action = super::window_keyboard_action(BackgroundAction::InsertText);
     let (facts, decision) = match spawn_blocking(move || {
+        crate::input::order::FAST_CLICK.settle();
         let element_ptr = element_guard.as_ref().map(|guard| guard.as_ptr());
         let mut source = super::LiveFactSource::new(pid, window_id, element_ptr);
         let (facts, decision, _) = cua_driver_core::background_retry::decide_with_retry(
@@ -1635,6 +1636,7 @@ fn type_text_blocking(
             }
         }
     } else {
+        crate::input::order::await_field(pid, route.window_id);
         None
     };
     let route = KeyboardRoute {

@@ -133,12 +133,15 @@ fn resolve(pid: Option<i32>, window_id: u32) -> Result<WindowPxFrame, PxFrameErr
             pid.is_none_or(|pid| w.pid == pid) && w.bounds.width > 0. && w.bounds.height > 0.
         })
         .ok_or(PxFrameError::WindowNotFound { window_id })?;
-    let cached = cua_driver_core::desktop_state::DesktopMode::foreground()
-        .then(|| crate::capture::cached_window_dimensions(&info))
-        .flatten();
+    // The host's fixed pacing also keeps the capture before every background
+    // action: it takes time that some targets may rely on.
+    let measured = (cua_driver_core::desktop_state::DesktopMode::foreground()
+        || !cua_driver_core::pacing::fixed_waits())
+    .then(|| crate::capture::measured_window_size(&info))
+    .flatten();
     // Keep raw pixels on a miss. Encoding a PNG to immediately decode its
     // dimensions used to dominate this branch.
-    let native_size = match cached {
+    let native_size = match measured {
         Some(size) => size,
         None => crate::capture::screenshot_window_image(window_id)
             .and_then(|raw| raw.dimensions())

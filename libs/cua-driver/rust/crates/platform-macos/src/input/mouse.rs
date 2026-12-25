@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use super::keyboard::{modifier_flags, with_global_modifier_keys};
 use super::skylight::{set_integer_field, set_window_location};
 use super::source::agent_event_source;
-use super::strict_timer;
+use super::{order, strict_timer};
 
 /// Bounds on the wait between a desktop click's warp and its press.
 const WARP_SETTLE_CAP: Duration = Duration::from_millis(40);
@@ -345,6 +345,7 @@ pub fn scroll_wheel_desktop(
         })
         .ok_or_else(|| anyhow::anyhow!("CGEventCreateScrollWheelEvent2 failed"))?;
         dispatch_mouse_event(PostRoute::Hid, 0, &event);
+        order::KEY_OR_WHEEL.note();
     }
     Ok(())
 }
@@ -397,28 +398,109 @@ extern "C" {
 /// user's window. Callers re-pin their cursor overlay after this returns, then
 /// post the click sequence.
 ///
-/// Returns whether the private focus-without-raise recipe succeeded. Event
-/// posting remains best-effort when the private APIs are unavailable.
-pub fn prepare_background_pixel_click(pid: i32, wid: u32) -> bool {
+/// Event posting remains best-effort when the private APIs are unavailable.
+pub fn prepare_background_pixel_click(pid: i32, wid: u32) -> BackgroundActivation {
+    order::FAST_CLICK.settle();
     // No AppKit transition is needed when the exact target already has
     // both WindowServer and AX focus. Never infer this from the pid alone.
     if super::skylight::key_focus_pid() == Some(pid)
         && super::skylight::front_process_matches(pid, wid) == Some(true)
         && crate::ax::bindings::focused_window_id_of_pid(pid).is_some_and(|w| w.own == wid)
     {
-        return false;
+        return BackgroundActivation::default();
     }
     // Post only the focus record to the target. The defocus record to the
     // current front process made the user's key window resign key, and
     // re-activating that process afterwards did not make the window key
     // again, so the user's typing was dropped until they clicked it.
-    let activated = super::skylight::activate_without_raise(pid, wid);
-    // Match Swift's settle interval so AppKit updates its active/key-window
-    // routing before the mouseMoved + primer + target stream arrives.
-    if activated {
-        sleep(Duration::from_millis(50));
+    let posted = super::skylight::activate_without_raise(pid, wid);
+    let confirmed = posted
+        && pacing::confirm_within(BACKGROUND_ACTIVATION_SETTLE, || {
+            app_reports_active(pid) == Some(true)
+        });
+    BackgroundActivation { posted, confirmed }
+}
+
+/// What [`prepare_background_pixel_click`] did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BackgroundActivation {
+    /// The private focus-without-raise recipe succeeded.
+    pub posted: bool,
+    /// The target reported itself active afterwards.
+    pub confirmed: bool,
+}
+
+/// Longest wait for AppKit to update its active/key-window routing before the
+/// mouseMoved + primer + target stream (Swift's fixed settle interval).
+const BACKGROUND_ACTIVATION_SETTLE: Duration = Duration::from_millis(50);
+
+/// How long one accessibility read of the target may take, so a hung app
+/// costs about the fixed wait and no more.
+const ACTIVE_READ_TIMEOUT_SECONDS: f32 = 0.05;
+
+/// Whether `pid` says it is the active app; `None` when it does not answer.
+/// The app answers on its main thread, so `true` means it has finished
+/// handling its activation.
+fn app_reports_active(pid: i32) -> Option<bool> {
+    let app = crate::ax::bindings::Ax::app_within(pid, ACTIVE_READ_TIMEOUT_SECONDS)?;
+    // SAFETY: the element is live until this function returns.
+    unsafe { crate::ax::bindings::copy_bool_attr(*app, "AXFrontmost") }
+}
+
+/// The gaps between the events of one background gesture. An app takes its
+/// events in the order they were posted, so the gaps protect only a target
+/// whose state could not be read. The choice is made before the first event,
+/// never by sending an event again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackgroundPacing {
+    /// The target reported the state the gesture needs: no gaps.
+    Confirmed,
+    /// It did not: keep the fixed waits.
+    Fixed,
+}
+
+impl BackgroundPacing {
+    /// For gestures that need the target active: AppKit drops the first click
+    /// on an inactive app's window unless the view accepts the first mouse.
+    /// Without gaps, the gesture first keeps its distance from earlier keys.
+    fn for_active(pid: i32) -> Self {
+        let pace = Self::when(app_reports_active(pid) == Some(true));
+        if pace == Self::Confirmed {
+            order::KEY_OR_WHEEL.keep_distance();
+        }
+        pace
     }
-    activated
+
+    /// For right clicks, middle clicks and wheel events, which inactive
+    /// windows take as well: the target only has to be answering.
+    fn for_responsive(pid: i32) -> Self {
+        Self::when(app_reports_active(pid).is_some())
+    }
+
+    fn when(confirmed: bool) -> Self {
+        if confirmed && !pacing::fixed_waits() {
+            Self::Confirmed
+        } else {
+            Self::Fixed
+        }
+    }
+
+    /// `fixed_ms`, or nothing for a confirmed target.
+    fn gap(self, fixed_ms: u64) -> u64 {
+        match self {
+            Self::Confirmed => 0,
+            Self::Fixed => fixed_ms,
+        }
+    }
+
+    /// A gap the host can set through `env`: `fixed`, or for a confirmed
+    /// target only what the host asked for.
+    fn host_gap(self, env: &str, fixed: Duration) -> Duration {
+        match self {
+            Self::Confirmed => pacing::confirmed_mouse_gap(env),
+            Self::Fixed => fixed,
+        }
+    }
 }
 
 /// The window-routing fields of an event posted to a pid.
@@ -500,18 +582,17 @@ struct PointerStep {
 const OFF_SCREEN: (f64, f64) = (-1.0, -1.0);
 /// Settle after the stamped `mouseMoved`, so the target updates its cursor
 /// state before the primer (Swift `MouseInput.swift`, v0.1: "one frame+ after
-/// mouseMoved"). Not bisected.
+/// mouseMoved"). Fixed pacing only.
 const CHROMIUM_MOVE_SETTLE_MS: u64 = 15;
-/// Gap between the off-screen primer and the target pair, so Chromium sees
-/// two gestures rather than one run-on (Swift `MouseInput.swift`, v0.1:
-/// "≥1 frame"). The bound is one frame; this keeps Swift's margin, since it
-/// was never bisected on Chrome, Electron and GPUI.
+/// Gap between the off-screen primer and the target pair, for a target that
+/// does not report itself active. An active one takes its events in the order
+/// they were posted, so the primer is spent when the target pair arrives.
 const CHROMIUM_PRIMER_GAP_MS: u64 = 100;
 
 impl PointerStep {
     /// The stamped move and the off-screen down/up at (-1, -1) that satisfies
     /// Chromium's user-activation gate without hitting any DOM element.
-    fn chromium_primer(point: (f64, f64), local: (f64, f64)) -> [Self; 3] {
+    fn chromium_primer(point: (f64, f64), local: (f64, f64), pace: BackgroundPacing) -> [Self; 3] {
         let step = |kind, point, local, click_state, phase, delay_after_ms| Self {
             kind,
             point,
@@ -523,9 +604,16 @@ impl PointerStep {
         };
         use PointerKind::*;
         [
-            step(Move, point, local, 0, 2, CHROMIUM_MOVE_SETTLE_MS),
-            step(Down, OFF_SCREEN, OFF_SCREEN, 1, 1, 1),
-            step(Up, OFF_SCREEN, OFF_SCREEN, 1, 2, CHROMIUM_PRIMER_GAP_MS),
+            step(Move, point, local, 0, 2, pace.gap(CHROMIUM_MOVE_SETTLE_MS)),
+            step(Down, OFF_SCREEN, OFF_SCREEN, 1, 1, pace.gap(1)),
+            step(
+                Up,
+                OFF_SCREEN,
+                OFF_SCREEN,
+                1,
+                2,
+                pace.gap(CHROMIUM_PRIMER_GAP_MS),
+            ),
         ]
     }
 
@@ -539,8 +627,9 @@ impl PointerStep {
 /// What a PID-routed click's plan depends on besides its target.
 #[derive(Clone, Copy)]
 struct ClickRecipe {
-    /// Send the off-screen activation primer of the Chromium recipe.
-    primer: bool,
+    /// Send the off-screen activation primer of the Chromium recipe, with
+    /// these gaps.
+    primer: Option<BackgroundPacing>,
     /// Stamp the gesture phases.
     phases: bool,
     subtype: i64,
@@ -550,28 +639,35 @@ struct ClickRecipe {
 }
 
 impl ClickRecipe {
-    /// The Chromium-compatible background left click.
-    const CHROMIUM: Self = Self {
-        primer: true,
-        phases: true,
-        subtype: 3,
-        settle_ms: CHROMIUM_MOVE_SETTLE_MS,
-        hold_ms: 1,
-        gap_ms: 80,
-    };
+    /// The Chromium-compatible background left click. The pacing changes the
+    /// gaps between the events, never the events.
+    fn chromium(pace: BackgroundPacing) -> Self {
+        Self {
+            primer: Some(pace),
+            phases: true,
+            subtype: 3,
+            settle_ms: pace.gap(CHROMIUM_MOVE_SETTLE_MS),
+            hold_ms: pace.gap(1),
+            gap_ms: pace.gap(80),
+        }
+    }
 
     /// A mouse's pacing. An NSButton's mouseDown enters a modal tracking loop
     /// that polls for the matching mouseUp, and too short a hold can race its
     /// first poll and drop the click.
     fn mouse(phases: bool, subtype: i64) -> Self {
-        let ms = |duration: Duration| duration.as_millis() as u64;
+        Self::paced_mouse(phases, subtype, BackgroundPacing::Fixed)
+    }
+
+    fn paced_mouse(phases: bool, subtype: i64, pace: BackgroundPacing) -> Self {
+        let ms = |env, fixed| pace.host_gap(env, fixed).as_millis() as u64;
         Self {
-            primer: false,
+            primer: None,
             phases,
             subtype,
-            settle_ms: ms(pacing::mouse_primer_settle()),
-            hold_ms: ms(pacing::click_gap()),
-            gap_ms: ms(pacing::multi_click_gap()),
+            settle_ms: ms(pacing::MOUSE_PRIMER_ENV, pacing::mouse_primer_settle()),
+            hold_ms: ms(pacing::CLICK_GAP_ENV, pacing::click_gap()),
+            gap_ms: ms(pacing::MULTI_CLICK_GAP_ENV, pacing::multi_click_gap()),
         }
     }
 }
@@ -596,8 +692,8 @@ fn click_plan(
         subtype: recipe.subtype,
         delay_after_ms,
     };
-    let (mut steps, count) = if recipe.primer {
-        let primer = PointerStep::chromium_primer(point, local);
+    let (mut steps, count) = if let Some(pace) = recipe.primer {
+        let primer = PointerStep::chromium_primer(point, local, pace);
         (primer.to_vec(), count.clamp(1, 2))
     } else {
         let settled = step(PointerKind::Move, 0, phase(2), recipe.settle_ms);
@@ -703,6 +799,10 @@ pub fn click_pid(
     delivery: PidClick,
     still_target: &dyn Fn() -> bool,
 ) -> anyhow::Result<bool> {
+    if button != PointerButton::Left {
+        order::FAST_CLICK.settle();
+    }
+    let mut unpaced = false;
     let (route, recipe, count) = match (button, aim.window, delivery) {
         (PointerButton::Left, None, _) => (
             PostRoute::SkyLightAndPublic,
@@ -716,14 +816,23 @@ pub fn click_pid(
             (background_route(), ClickRecipe::mouse(true, 0), count)
         }
         (PointerButton::Left, _, PidClick::Background) => {
-            (background_route(), ClickRecipe::CHROMIUM, count)
+            let pace = BackgroundPacing::for_active(pid);
+            unpaced = pace == BackgroundPacing::Confirmed;
+            (background_route(), ClickRecipe::chromium(pace), count)
         }
         (PointerButton::Right, _, PidClick::JavaAwt) => {
             (background_route(), ClickRecipe::mouse(false, 0), 1)
         }
         // Posting a right click through both transports delivered it to an
         // AppKit view twice: down, down, up, up (#4679).
-        _ => (background_route(), ClickRecipe::mouse(false, 3), 1),
+        _ => {
+            let pace = BackgroundPacing::for_responsive(pid);
+            (
+                background_route(),
+                ClickRecipe::paced_mouse(false, 3, pace),
+                1,
+            )
+        }
     };
     let (wid, local) = aim.window.unzip();
     let steps = click_plan(aim.screen, local.unwrap_or(aim.screen), count, recipe);
@@ -746,6 +855,9 @@ pub fn click_pid(
         }
         gesture.post(step)?;
         strict_timer::wait(Duration::from_millis(step.delay_after_ms));
+    }
+    if unpaced {
+        order::FAST_CLICK.note();
     }
     Ok(true)
 }
@@ -781,7 +893,7 @@ fn window_location_is_window_local() -> bool {
 pub enum BackgroundDragOutcome {
     /// No drag-and-drop session showed; every planned event was posted and
     /// the release landed on the drop point.
-    Completed,
+    Completed { released: Instant },
     /// A drag-and-drop session started during the path. The gesture went
     /// straight to the drop point and held it there; `ended` says whether the
     /// session closed (and so dropped there) before the hold ran out.
@@ -801,7 +913,9 @@ const DRAG_SESSION_POLL: Duration = Duration::from_millis(4);
 /// The complete background drag gesture, as data.
 ///
 /// The Chromium primer, then one down, `steps` interpolated drags and one up.
-/// Every event is posted exactly once. `stamp_origin` is the window's screen
+/// Every event is posted exactly once. A confirmed target gets no gap around
+/// the primer; the time of the path and the holds that the target's own frames
+/// advance through stay. `stamp_origin` is the window's screen
 /// origin on macOS 27+, which reads the location stamp as window-local, and
 /// `(0, 0)` before, which reads it as the screen point.
 fn background_drag_plan(
@@ -810,6 +924,7 @@ fn background_drag_plan(
     steps: usize,
     duration_ms: u64,
     stamp_origin: (f64, f64),
+    pace: BackgroundPacing,
 ) -> Vec<PointerStep> {
     let steps = steps.max(1);
     let step_delay_ms = duration_ms / steps as u64;
@@ -824,18 +939,19 @@ fn background_drag_plan(
         subtype: 0,
         delay_after_ms,
     };
-    let mut plan = PointerStep::chromium_primer(from, local(from)).to_vec();
+    let mut plan = PointerStep::chromium_primer(from, local(from), pace).to_vec();
     // A short hold before the first drag lets drag sources (NSTableView,
     // Chromium pointer capture) arm their tracking.
     plan.push(step(PointerKind::Down, from, 30));
     for i in 1..=steps {
         // The last drag lands on the drop point; give the target one
-        // run-loop turn to process it before the release.
+        // run-loop turn to process it before the release. The hold also ends
+        // the motion, so a map or a canvas does not fling on.
         let delay = step_delay_ms.max(if i == steps { 50 } else { 0 });
         let point = between(from, to, i as f64 / steps as f64);
         plan.push(step(PointerKind::Dragged, point, delay));
     }
-    plan.push(step(PointerKind::Up, to, 100));
+    plan.push(step(PointerKind::Up, to, pace.gap(100)));
     plan
 }
 
@@ -879,17 +995,20 @@ pub fn drag_background(
         flags: modifier_flags(drag.modifiers),
         id: gesture_id(),
     };
-    let plan = background_drag_plan(from, to, drag.steps, drag.duration_ms, stamp_origin);
+    let pace = BackgroundPacing::for_active(pid);
+    let plan = background_drag_plan(from, to, drag.steps, drag.duration_ms, stamp_origin, pace);
     let drop_point = *plan
         .iter()
         .rfind(|step| step.kind == PointerKind::Dragged)
         .expect("a drag has at least one step");
     let mut session: Option<bool> = None;
+    let mut released = Instant::now();
     for step in plan {
         if session.is_some() && step.kind == PointerKind::Dragged {
             continue;
         }
         gesture.post(&step)?;
+        released = Instant::now();
         if !step.is_primer() && step.kind != PointerKind::Up {
             observe(step.point.0, step.point.1);
         }
@@ -922,7 +1041,7 @@ pub fn drag_background(
     }
     Ok(match session {
         Some(ended) => BackgroundDragOutcome::DragSession { ended },
-        None => BackgroundDragOutcome::Completed,
+        None => BackgroundDragOutcome::Completed { released },
     })
 }
 
@@ -1081,6 +1200,9 @@ fn global_mouse_event(
         .ok_or_else(|| anyhow::anyhow!("CGEventCreateMouseEvent({event_type:?}) failed"))
 }
 
+/// Gap between two wheel notches (fixed pacing).
+const WHEEL_TICK_GAP_MS: u64 = 30;
+
 /// Synthesize a targeted mouse-wheel scroll at `aim`, posted to `pid`.
 ///
 /// Unlike the keystroke path (PageDown / arrow keys), which only ever drives
@@ -1096,8 +1218,9 @@ fn global_mouse_event(
 /// RIGHT. The direction→delta mapping lives in the `scroll` tool.
 ///
 /// `ticks` discrete wheel events are posted (one per notch), mirroring the
-/// keystroke path's `amount` repetitions, each separated by a short gap so the
-/// renderer animates per-notch instead of coalescing into a single jump.
+/// keystroke path's `amount` repetitions. An app that answers takes them in
+/// order and adds up their distance; for one that does not, a short gap
+/// separates them.
 pub fn scroll_wheel_at(
     pid: i32,
     aim: Aim,
@@ -1107,6 +1230,7 @@ pub fn scroll_wheel_at(
 ) -> anyhow::Result<()> {
     let (x, y) = aim.screen;
     let source = agent_event_source()?;
+    order::FAST_CLICK.keep_distance();
     // Prime AppKit/WebKit's tracking state at the target before the wheel
     // gesture. Background windows can retain a stale hit-test location; a
     // nested overflow scroller then receives the wheel nowhere even though
@@ -1127,11 +1251,12 @@ pub fn scroll_wheel_at(
         subtype: 3,
     });
     post_stamped(PostRoute::SkyLightAndPublic, pid, &moved, stamp);
-    sleep(pacing::mouse_primer_settle());
+    let pace = BackgroundPacing::for_responsive(pid);
+    sleep(pace.host_gap(pacing::MOUSE_PRIMER_ENV, pacing::mouse_primer_settle()));
 
     for tick in 0..ticks.max(1) {
         if tick != 0 {
-            sleep(Duration::from_millis(30));
+            sleep(Duration::from_millis(pace.gap(WHEEL_TICK_GAP_MS)));
         }
         Dispatch::current().admit()?;
         // wheel_count = 2 → both axes carried (vertical = wheel1/axis-1,
@@ -1157,6 +1282,7 @@ pub fn scroll_wheel_at(
         // SkyLight reaches backgrounded Chromium/Catalyst; the public path
         // lands on AppKit/WKWebView.
         post_stamped(PostRoute::SkyLightAndPublic, pid, &event, None);
+        order::KEY_OR_WHEEL.note();
     }
     Ok(())
 }
@@ -1473,12 +1599,27 @@ mod tests {
         );
     }
 
+    /// The pacing changes only the waits: a confirmed target gets the same
+    /// events in the same order, back to back.
+    #[test]
+    fn a_confirmed_click_drops_every_wait_and_no_event() {
+        for count in [1, 2] {
+            let plan = |pace| click_plan(AT, AT, count, ClickRecipe::chromium(pace));
+            let mut fixed = plan(BackgroundPacing::Fixed);
+            let waits: u64 = fixed.iter().map(|step| step.delay_after_ms).sum();
+            assert!(waits >= 115, "an unconfirmed click keeps its waits");
+            fixed.iter_mut().for_each(|step| step.delay_after_ms = 0);
+            assert_eq!(plan(BackgroundPacing::Confirmed), fixed);
+        }
+    }
+
     /// `still_target` runs once, after both primers and before any button
     /// event at the target point.
     #[test]
     fn background_route_rechecks_the_target_once_before_its_first_down() {
         for count in [1, 2] {
-            let plan = click_plan((564.0, 504.0), (394.0, 310.0), count, ClickRecipe::CHROMIUM);
+            let recipe = ClickRecipe::chromium(BackgroundPacing::Fixed);
+            let plan = click_plan((564.0, 504.0), (394.0, 310.0), count, recipe);
             assert_eq!(first_target_down(&plan), Some(3), "count {count}");
             assert!(plan[..3].iter().all(PointerStep::is_primer));
         }
@@ -1518,7 +1659,8 @@ mod tests {
         assert_eq!((screen, local), ((564.0, 504.0), capture_local));
 
         use PointerKind::*;
-        let plan = click_plan(screen, local, 1, ClickRecipe::CHROMIUM);
+        let recipe = ClickRecipe::chromium(BackgroundPacing::Fixed);
+        let plan = click_plan(screen, local, 1, recipe);
         assert_eq!(
             plan,
             [
@@ -1791,7 +1933,8 @@ mod tests {
     #[test]
     fn background_drag_plan_is_one_gesture_from_start_to_drop() {
         use PointerKind::*;
-        let plan = background_drag_plan((100.0, 200.0), (300.0, 100.0), 4, 400, (0.0, 0.0));
+        let fixed = BackgroundPacing::Fixed;
+        let plan = background_drag_plan((100.0, 200.0), (300.0, 100.0), 4, 400, (0.0, 0.0), fixed);
         let kinds: Vec<_> = plan.iter().map(|step| step.kind).collect();
         assert_eq!(
             kinds,
@@ -1827,7 +1970,9 @@ mod tests {
         // A window at (170, 194): on macOS 27 a screen-point stamp at
         // (270, 294) would land at (270, 294) inside the window, not (100, 100).
         let origin = (170.0, 194.0);
-        let plan = |origin| background_drag_plan((270.0, 294.0), (370.0, 394.0), 2, 0, origin);
+        let fixed = BackgroundPacing::Fixed;
+        let plan =
+            |origin| background_drag_plan((270.0, 294.0), (370.0, 394.0), 2, 0, origin, fixed);
         let stamps: Vec<_> = plan(origin)
             .iter()
             .map(|step| (step.kind, step.local))
@@ -1852,8 +1997,37 @@ mod tests {
     }
 
     #[test]
+    fn a_confirmed_drag_keeps_its_events_its_path_time_and_its_holds() {
+        let plan = |pace| background_drag_plan((0.0, 0.0), (40.0, 0.0), 4, 80, (0.0, 0.0), pace);
+        let fixed = plan(BackgroundPacing::Fixed);
+        let mut confirmed = plan(BackgroundPacing::Confirmed);
+        let waits = |plan: &[PointerStep]| -> Vec<_> {
+            plan.iter().map(|step| step.delay_after_ms).collect()
+        };
+        assert_eq!(waits(&fixed), [15, 1, 100, 30, 20, 20, 20, 50, 100]);
+        assert_eq!(waits(&confirmed), [0, 0, 0, 30, 20, 20, 20, 50, 0]);
+        for (step, fixed) in confirmed.iter_mut().zip(&fixed) {
+            step.delay_after_ms = fixed.delay_after_ms;
+        }
+        assert_eq!(confirmed, fixed);
+    }
+
+    #[test]
+    fn pacing_is_fixed_unless_the_target_was_confirmed() {
+        assert_eq!(BackgroundPacing::when(false), BackgroundPacing::Fixed);
+        assert_eq!(BackgroundPacing::when(true), BackgroundPacing::Confirmed);
+        // No process has this pid, so nothing can answer for it.
+        assert_eq!(BackgroundPacing::for_active(-1), BackgroundPacing::Fixed);
+        assert_eq!(
+            BackgroundPacing::for_responsive(-1),
+            BackgroundPacing::Fixed
+        );
+    }
+
+    #[test]
     fn background_drag_plan_keeps_one_drag_for_zero_steps() {
-        let plan = background_drag_plan((0.0, 0.0), (10.0, 0.0), 0, 0, (0.0, 0.0));
+        let fixed = BackgroundPacing::Fixed;
+        let plan = background_drag_plan((0.0, 0.0), (10.0, 0.0), 0, 0, (0.0, 0.0), fixed);
         let drags: Vec<_> = plan
             .iter()
             .filter(|step| step.kind == PointerKind::Dragged)

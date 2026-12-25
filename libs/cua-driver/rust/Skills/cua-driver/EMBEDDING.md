@@ -288,6 +288,47 @@ change the gap. An explicit `type_text` `delay_ms` still applies on top of it.
   load. Read the field back after typing before relying on a low value for a
   new target. The 2 ms floor exists because `0` posts events with no gap at all.
 
+## Waits around background mouse events (macOS)
+
+Before a background mouse gesture, the driver asks the target app for its
+state. If the app confirms the state that the gesture needs, the driver sends
+the events without the fixed waits between them. If not, the driver waits as
+before. The question is asked before the first event, so no event is ever sent
+twice.
+
+| Gesture | State that the app must confirm | Waits that remain |
+| --- | --- | --- |
+| Left click, double click | It is active | None |
+| Drag | It is active | `duration_ms`, 30 ms after the press, 50 ms at the drop point, and up to 100 ms after the release to notice a drag-and-drop session |
+| Right click, middle click, wheel | It answers | None |
+
+A value set with `CUA_DRIVER_MOUSE_PRIMER_MS` still applies to right clicks,
+middle clicks and the wheel, and one set with `CUA_DRIVER_CLICK_GAP_MS` to
+right and middle clicks. A wheel event for a window with
+`delivery_mode:"foreground"` takes the same route and follows the same rule.
+
+After a click without those waits, only an action that needs a wait pays for
+it:
+
+- `type_text` and `press_key` wait up to 500 ms for the clicked text field to
+  report the keyboard focus. This applies when the click had a `window_id`.
+- A wheel event, a window or display screenshot, an accessibility tree read,
+  and keys for anything but a text field start no sooner than 165 ms after the
+  click.
+- Any other background action starts no sooner than 50 ms after the click.
+- A click starts no sooner than 165 ms after the last key or wheel event.
+
+A pointer action with window-local coordinates also needs the pixel size of the
+window. The driver measures it with a capture and then reuses it. It captures
+again when the window's owner, frame, layer, visibility or display changes. A
+`get_window_state` screenshot of the window counts as such a capture. Without
+the capture consent or the Screen Recording grant the action is refused, as
+before.
+
+Set `CUA_DRIVER_INPUT_PACING=fixed` at trusted launch to always use the fixed
+waits. A background action then also captures the window every time.
+`EmbeddedCuaDriverHost` admits this variable too. Linux and Windows ignore it.
+
 ## The `screencapture` fallback (macOS)
 
 When ScreenCaptureKit cannot capture a window, the driver can fall back to

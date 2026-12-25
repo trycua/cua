@@ -547,7 +547,7 @@
    "read_only": false
   },
   {
-   "description": "Use element_token from the latest AX tree for this window. For custom surfaces use visible window screenshot x/y. Right-click on a token uses AXShowMenu. A double-click uses AXOpen where advertised, otherwise the element centre. Middle-click uses its centre. Use show_alternate_ui for supported hover controls.\n\nA popup press waits up to 1 s for items and leaves the menu open. Prefer set_value for a known choice. Background presses that would raise a web select or covered popup are refused (select_menu_would_raise_window or background_unavailable with popup_menu_would_raise_window). A menu button can raise its window. It waits for 3 s of keyboard and button inactivity and 0.5 s of pointer inactivity. After 8 s, user_busy means nothing was sent. Several known actions: one `run_steps` (`get_guide({topic:\"batching\"})`).",
+   "description": "Use element_token from the latest AX tree for this window. For custom surfaces use visible window screenshot x/y. Right-click on a token uses AXShowMenu. A double-click uses AXOpen where advertised, otherwise the element centre. Middle-click uses its centre. Use show_alternate_ui for supported hover controls. To hover with the real pointer (hover-only controls, tooltips), pass button:\"none\" and delivery_mode:\"foreground\" with the window target: it moves the real pointer to that window point without fronting.\n\nA popup press waits up to 1 s for items and leaves the menu open. Prefer set_value for a known choice. Background presses that would raise a web select or covered popup are refused (select_menu_would_raise_window or background_unavailable with popup_menu_would_raise_window). A menu button can raise its window. It waits for 3 s of keyboard and button inactivity and 0.5 s of pointer inactivity. After 8 s, user_busy means nothing was sent. Several known actions: one `run_steps` (`get_guide({topic:\"batching\"})`).",
    "destructive": true,
    "idempotent": false,
    "input_schema": {
@@ -601,7 +601,7 @@
       "type": "string"
      },
      "delivery_mode": {
-      "description": "Default \"background\" (no fronting). \"foreground\" briefly fronts the window, acts, then restores the prior app; needs window_id and is required for modified clicks. Escalate in order: AX element_token, background pixel, foreground, checking state between rungs; a click has no read-back except list-row selection.",
+      "description": "Default \"background\" (no fronting). \"foreground\" briefly fronts the window, acts, then restores the prior app; needs window_id and is required for modified clicks. With button:\"none\" and a window target, \"background\" moves only the agent cursor, and \"foreground\" moves the real pointer to that window point without fronting so the app sees a hover (x,y stay window screenshot pixels); use it only when nobody is using this screen or the user agreed. Escalate in order: AX element_token, background pixel, foreground, checking state between rungs; a click has no read-back except list-row selection.",
       "enum": [
        "background",
        "foreground"

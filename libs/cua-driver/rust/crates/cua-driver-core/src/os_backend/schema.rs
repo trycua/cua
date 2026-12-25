@@ -79,7 +79,9 @@ impl Operation {
                 Macos => "Use element_token from the latest AX tree for this window. For custom surfaces use visible \
                     window screenshot x/y. Right-click on a token uses AXShowMenu. A double-click uses AXOpen where \
                     advertised, otherwise the element centre. Middle-click uses its centre. Use show_alternate_ui \
-                    for supported hover controls.\n\nA popup press waits up to 1 s for items and leaves the menu \
+                    for supported hover controls. To hover with the real pointer (hover-only controls, \
+                    tooltips), pass button:\"none\" and delivery_mode:\"foreground\" with the window target: \
+                    it moves the real pointer to that window point without fronting.\n\nA popup press waits up to 1 s for items and leaves the menu \
                     open. Prefer set_value for a known choice. Background presses that would raise a web select or \
                     covered popup are refused (select_menu_would_raise_window or background_unavailable with \
                     popup_menu_would_raise_window). A menu button can raise its window. It waits for 3 s of keyboard \
@@ -489,8 +491,12 @@ impl Operation {
                     Macos => json!({"type": "string", "enum": ["background","foreground"],
                         "description": "Default \"background\" (no fronting). \"foreground\" briefly fronts the \
                         window, acts, then restores the prior app; needs window_id and is required for modified \
-                        clicks. Escalate in order: AX element_token, background pixel, foreground, checking \
-                        state between rungs; a click has no read-back except list-row selection."}),
+                        clicks. With button:\"none\" and a window target, \"background\" moves only the agent \
+                        cursor, and \"foreground\" moves the real pointer to that window point without fronting \
+                        so the app sees a hover (x,y stay window screenshot pixels); use it only when nobody is \
+                        using this screen or the user agreed. Escalate in order: AX element_token, background \
+                        pixel, foreground, checking state between rungs; a click has no read-back except \
+                        list-row selection."}),
                 }),
             }),
             PressKey => json!({
@@ -1141,4 +1147,17 @@ fn linux_bring_to_front_warns_activation_does_not_bind_later_input() {
     assert_eq!(def.name, "bring_to_front");
     assert!(def.description.contains("does not bind subsequent input"));
     assert!(!def.description.contains("so subsequent input lands on it"));
+}
+
+#[test]
+fn macos_click_documents_foreground_window_hover() {
+    let def = Click.definition(Macos);
+    assert!(def.description.contains("button:\"none\""));
+    assert!(def.description.contains("delivery_mode:\"foreground\""));
+    let delivery = def.input_schema["properties"]["delivery_mode"]["description"]
+        .as_str()
+        .expect("macOS click delivery_mode description");
+    assert!(delivery.contains("button:\"none\""));
+    assert!(delivery.contains("real pointer"));
+    assert!(delivery.contains("without fronting"));
 }
